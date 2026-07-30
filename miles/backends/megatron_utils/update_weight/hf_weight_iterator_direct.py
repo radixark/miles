@@ -44,11 +44,23 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        parallel = get_parallel_state()
-        self._convert_experts_before_gather = parallel.etp.size == 1
-        non_expert_infos, expert_infos = _get_megatron_local_param_infos(
+        self._non_expert_infos, self._expert_infos = _get_megatron_local_param_infos(
             self.args, self.model, gather_pp=self.placement.gather_pp
         )
+        self._plan_batches(self._non_expert_infos, self._expert_infos)
+
+    def exclude_transferred_weights(self, *, native_names: set[str], hf_names: set[str]) -> None:
+        super().exclude_transferred_weights(native_names=native_names, hf_names=hf_names)
+        # Filter before EDP ownership and packing so peers plan the same rounds
+        # and no cached ExpertGather layout survives a changed routing plan.
+        self._plan_batches(
+            [info for info in self._non_expert_infos if info.name not in native_names],
+            [info for info in self._expert_infos if info.name not in native_names],
+        )
+
+    def _plan_batches(self, non_expert_infos, expert_infos):
+        parallel = get_parallel_state()
+        self._convert_experts_before_gather = parallel.etp.size == 1
         ep_size = parallel.ep.size
         self._non_expert_batches = _pack_param_infos_by_size(self.args, non_expert_infos)
         self._expert_batches = []

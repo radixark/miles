@@ -114,6 +114,26 @@ def test_the_rollout_profile_follows_the_hardware(monkeypatch, tmp_path, overrid
     assert f"--sglang-ep-size {expected_size}" in train_command
 
 
+def test_nccl_m2n_uses_disaggregated_gb300_profile(monkeypatch, tmp_path):
+    command = _train_command(
+        monkeypatch,
+        tmp_path,
+        dict(
+            hardware="GB300",
+            num_nodes=16,
+            num_gpus_per_node=4,
+            rollout_num_nodes=8,
+            update_weight_transfer_mode="nccl-m2n",
+            m2n_pp_concurrency=3,
+        ),
+    )
+    assert "--rollout-num-gpus-per-engine 8" in command
+    assert "--colocate-memory-peak-device" not in command
+    assert command.count("--update-weight-transfer-mode") == 1
+    assert "--update-weight-transfer-mode nccl-m2n" in command
+    assert "--m2n-pp-concurrency 3" in command
+
+
 _W4A8 = "mxfp8-mxfp4-routed-expert"
 
 
@@ -317,6 +337,7 @@ def test_disaggregated_mxfp4_rollout_broadcasts_packed_buckets(
     train_args = _run_train(monkeypatch, module, args)["train_args"]
 
     assert ("--update-weight-transfer-mode broadcast_packed " in train_args) == packed
+    assert train_args.count("--update-weight-transfer-mode") == int(packed)
 
 
 def test_explicit_backends_override_the_rollout_precision_defaults(tmp_path, monkeypatch):

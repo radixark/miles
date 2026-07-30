@@ -74,6 +74,7 @@ class WeightUpdater:
             model_name=model_name,
             quantization_config=quantization_config,
         )
+        self.protocol.configure_model(self._hf_weight_iterator)
         # the last export, kept until the next one: a poll may find only some ranks done
         self._weights_export: WeightsExportWriter | None = None
         self.weights_getter = weights_getter
@@ -191,6 +192,8 @@ class WeightUpdater:
                 f"bucket; {self.args.update_weight_transfer_mode!r} weight transfer gathers only "
                 f"{self._hf_weight_iterator.placement}"
             )
+        if self._hf_weight_iterator.excluded_hf_names:
+            return "a native shard transfer omits directly transferred weights from the HF stream"
         if self._hf_weight_iterator.yields_rank_local_experts:
             return (
                 f"{self.args.update_weight_transfer_mode!r} weight transfer streams each rank's own experts, so the "
@@ -206,17 +209,18 @@ class WeightUpdater:
 
         driver = dist.get_rank() == 0
         cell_updaters = list(protocol.cell_updaters_of_cell_id.values())
-        if protocol.use_weight_update_session and driver:
-            maybe_pause_engines(self.args, cell_updaters)
-            self._register_new_lora_adapters(protocol.rollout_engines, adapters)
-            begin_weight_update(
-                cell_updaters,
-                weight_update_selector(
-                    speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
-                    enable_mtp_training=self.args.enable_mtp_training,
-                ),
-                sync_base=sync_base,
-            )
+        with protocol.engine_session_guard():
+            if protocol.use_weight_update_session and driver:
+                maybe_pause_engines(self.args, cell_updaters)
+                self._register_new_lora_adapters(protocol.rollout_engines, adapters)
+                begin_weight_update(
+                    cell_updaters,
+                    weight_update_selector(
+                        speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
+                        enable_mtp_training=self.args.enable_mtp_training,
+                    ),
+                    sync_base=sync_base,
+                )
         _mark_cells_errored_on_any_rank(cell_updaters)
         dist.barrier(group=get_gloo_group())
 
@@ -224,10 +228,13 @@ class WeightUpdater:
         # a full gather gives rank 0 the whole adapter; a PP-local sync splits it across senders
         records_checksums = protocol.is_sender and (driver or not self._hf_weight_iterator.placement.gather_pp)
         with timer("update_weights_implementation"):
+            weights = self.weights_getter()
+            if sync_base:
+                protocol.before_base_weights(weights)
             pbar = tqdm(desc=f"[{protocol.group_name}] Update weights", total=0) if protocol.is_sender else None
             for index, bucket in enumerate(
                 self._hf_weight_iterator.iter_hf_weights(
-                    self.weights_getter(),
+                    weights,
                     include_base=sync_base,
                     adapters=adapters,
                     # an export needs the converted tensors on every rank, not only on the senders
@@ -249,10 +256,11 @@ class WeightUpdater:
         with timer("finalize_and_resume_engines"):
             protocol.finalize(weight_version)
             _mark_cells_errored_on_any_rank(cell_updaters)
-            if protocol.use_weight_update_session and driver:
-                end_weight_update(cell_updaters, expected_lora_checksums=checksums)
-                set_weight_version(cell_updaters, weight_version)
-                maybe_resume_engines(self.args, cell_updaters)
+            with protocol.engine_session_guard():
+                if protocol.use_weight_update_session and driver:
+                    end_weight_update(cell_updaters, expected_lora_checksums=checksums)
+                    set_weight_version(cell_updaters, weight_version)
+                    maybe_resume_engines(self.args, cell_updaters)
             _mark_cells_errored_on_any_rank(cell_updaters)
             dist.barrier(group=get_gloo_group())
         protocol.after_engines_resumed()

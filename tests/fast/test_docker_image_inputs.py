@@ -15,6 +15,11 @@ def test_dockerfile_and_requirements_are_inputs():
     assert image_inputs._matches("docker/patch/cu13/some.patch")
 
 
+def test_nccl_extensions_pin_only_rebuilds_cuda_images():
+    for variant, hardware in image_inputs.HARDWARE_BY_VARIANT.items():
+        assert image_inputs._matches("docker/nccl-extensions.txt", variant) == (hardware == "cuda")
+
+
 def test_rocm_dockerfile_is_not_a_cu13_input():
     """pr-test.yml builds the cu13 image only; ROCm has its own pipeline."""
     assert not image_inputs._matches("docker/Dockerfile.rocm")

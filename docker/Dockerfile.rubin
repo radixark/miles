@@ -206,6 +206,10 @@ RUN git init /opt/build/fast-hadamard-transform && \
 
 # ====================================== Finalize runtime ============================================
 
+# Install the M2N transport on both trainers and rollout workers.
+RUN --mount=type=bind,source=docker/nccl-extensions.txt,target=/tmp/nccl-extensions.txt \
+    python3 -m pip install --no-cache-dir -c /tmp/nccl-extensions.txt "nccl-extensions[cu13]"
+
 # The base runtime copies site-packages but omits some console scripts.
 # Reinstall the same versions to restore torchrun and hf without changing dependencies.
 RUN python3 -m pip install --no-cache-dir --force-reinstall --no-deps \

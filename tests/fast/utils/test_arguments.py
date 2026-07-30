@@ -4242,6 +4242,40 @@ class TestWeightTransferModeSelection:
         args = self._parse(["--update-weight-transfer-mode", "broadcast_packed"])
         assert args.update_weight_transfer_mode == "broadcast_packed"
 
+    def test_nccl_m2n_resolves_disaggregated_config(self):
+        config = parse_megatron_test_config(
+            "--update-weight-transfer-mode",
+            "nccl-m2n",
+            "--rollout-num-gpus",
+            "2",
+            "--rollout-num-gpus-per-engine",
+            "2",
+            "--m2n-pp-concurrency",
+            "3",
+        )
+        assert config.update_weight_transfer_mode == "nccl-m2n"
+        assert config.m2n_pp_concurrency == 3
+        assert config.sglang.actor_value("ep_size") == 1
+
+    @pytest.mark.parametrize(
+        "extra, message",
+        [
+            (["--colocate"], "disaggregated"),
+            (["--m2n-pp-concurrency", "0"], "must be positive"),
+            (["--lora-rank", "8"], "LoRA"),
+        ],
+    )
+    def test_nccl_m2n_rejects_incompatible_modes(self, extra, message):
+        args = self._parse(["--update-weight-transfer-mode", "nccl-m2n", *extra])
+        _set_megatron_parallel_sizes(args)
+        with pytest.raises(ValueError, match=message):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize("pp,dp", [(2, 1), (1, 2)])
+    def test_nccl_m2n_rejects_unsupported_rollout_topology(self, pp, dp):
+        with pytest.raises(ValueError, match="PP=1 and DP=1"):
+            arguments_module._validate_nccl_m2n_rollout(make_sglang_config(pp_size=pp, dp_size=dp))
+
     def test_unknown_mode_is_rejected(self):
         with pytest.raises(SystemExit):
             self._parse(["--update-weight-transfer-mode", "typo"])

@@ -6,6 +6,17 @@ from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.schema import A, Arg, BaseConfig
 from miles.utils.object_store_config import ObjectStoreBackend
 
+WEIGHT_TRANSFER_MODES = (
+    "broadcast",
+    "broadcast_packed",
+    "nccl-m2n",
+    "p2p",
+    "disk-delta",
+    "ici",
+    "http-lora",
+    "tpu-sync",
+)
+
 
 # rollout
 class RolloutRelatedConfig(BaseConfig):
@@ -272,9 +283,11 @@ class RolloutRelatedConfig(BaseConfig):
         str,
         Arg(
             type_parser=None,
-            choices=["broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "tpu-sync"],
+            choices=WEIGHT_TRANSFER_MODES,
             help=(
                 "The method to transfer weights to remote rollout engines during update weight. "
+                "'nccl-m2n' reshards supported Megatron FFN weights to disaggregated CUDA engines "
+                "and broadcasts the remaining tensors. "
                 "'disk-delta' diffs each sync against a CPU snapshot of the previous one and publishes "
                 "only the changed bytes to --update-weight-disk-dir; each engine's /pull_weights applies "
                 "them into a host-local checkpoint that the engine reloads from. "
@@ -289,6 +302,10 @@ class RolloutRelatedConfig(BaseConfig):
             ),
         ),
     ] = "broadcast"
+    m2n_pp_concurrency: A[
+        int,
+        Arg(help="Maximum trainer PP stages per NCCL M2N transfer wave. Set to 1 for sequential updates."),
+    ] = 2
     http_lora_ship: A[
         str,
         Arg(

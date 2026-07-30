@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
@@ -104,6 +105,9 @@ def _make_updater(
         ),
         required_placement=MagicMock(),
         supports_lora=False,
+        configure_model=MagicMock(),
+        engine_session_guard=MagicMock(),
+        before_base_weights=MagicMock(),
         begin_sync=begin_sync,
         begin_sync_versions=begin_sync_versions,
         send_bucket=MagicMock(),
@@ -111,7 +115,9 @@ def _make_updater(
         finalize=MagicMock(),
         after_engines_resumed=MagicMock(),
     )
-    iterator = MagicMock(placement=WeightUpdatePlacement(gather_pp=True), yields_rank_local_experts=False)
+    iterator = MagicMock(
+        placement=WeightUpdatePlacement(gather_pp=True), yields_rank_local_experts=False, excluded_hf_names=set()
+    )
     iterator.iter_hf_weights.return_value = iter([])
     args = TrainerConfig.model_construct(
         pause_generation_mode=pause_generation_mode,
@@ -219,6 +225,38 @@ class TestWeightUpdateSessionFrame:
         assert _kwargs_of(calls, "pause_generation") == [{"mode": pause_generation_mode}] * _ENGINE_COUNT
         assert _kwargs_of(calls, "begin_weight_update") == [{"selector": "all", "sync_base": True}] * _ENGINE_COUNT
         assert _kwargs_of(calls, "update_weight_version") == [{"weight_version": "1"}] * _ENGINE_COUNT
+
+    def test_native_shards_and_residuals_share_the_session_and_source_weights(self):
+        calls = []
+        updater = _make_updater(_make_engines(calls))
+        weights = {"native": torch.tensor([1.0])}
+        updater.weights_getter = MagicMock(return_value=weights)
+        iterator = updater._hf_weight_iterator
+        updater.protocol.configure_model.assert_called_once_with(iterator)
+        events = []
+
+        def native(source):
+            assert _phases(calls) == _PREPARE_PHASES
+            assert source is weights
+            events.append("native")
+
+        def residual(source, **kwargs):
+            assert source is weights
+            events.append("residual")
+            yield [("other", torch.tensor([2.0]))]
+
+        updater.protocol.before_base_weights.side_effect = native
+        iterator.iter_hf_weights.side_effect = residual
+        _run(updater)
+        updater.weights_getter.assert_called_once_with()
+        updater.protocol.send_bucket.assert_called_once()
+        assert events == ["native", "residual"]
+        assert _phases(calls) == _PREPARE_PHASES + _FINALIZE_PHASES
+
+    def test_native_transfer_cannot_export_only_the_residual_buckets(self):
+        updater = _make_updater(_make_engines([]))
+        updater._hf_weight_iterator.excluded_hf_names = {"routed"}
+        assert "native shard" in updater._export_refusal()
 
     def test_in_place_pause_mode_skips_the_flush(self):
         """in_place pause keeps the running requests, so their cache must survive."""
