@@ -22,7 +22,6 @@ from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.core import ProxyRequest
 from miles.rollout.session.sessions import setup_session_routes
 from miles.utils.logging_utils import configure_logger_raw
-from miles.utils.routed_experts import uses_addition_r3
 from miles.utils.workers.argv_utils import parse_config_argv
 
 logger = logging.getLogger(__name__)
@@ -66,7 +65,9 @@ class SessionServer:
         except LookupError:
             self.proxy, self.proxy_auth = None, None
 
-        self.use_addition_r3 = uses_addition_r3(config.pause_generation_mode)
+        # Preserve decode-time routing from earlier turns, even when retract
+        # recomputes their prefix with updated weights.
+        self.use_addition_r3 = True
         self._core = setup_session_routes(self.app, self, config, use_addition_r3=self.use_addition_r3)
 
     @asynccontextmanager
