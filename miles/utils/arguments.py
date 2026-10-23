@@ -1181,6 +1181,21 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
     RolloutEngineProcessorArgs.from_sglang_config(sglang, hf_checkpoint=args.hf_checkpoint)
 
 
+def _validate_rollout_routing_replay_forcing(args) -> None:
+    """The Miles side of routing replay forcing; SGLang refuses at startup the engine settings it cannot honor."""
+    if not args.use_rollout_routing_replay_forcing:
+        return
+    if not args.use_rollout_routing_replay or args.use_session_server not in (True, "v1"):
+        raise ValueError(
+            "--use-rollout-routing-replay-forcing requires --use-rollout-routing-replay and --use-session-server v1"
+        )
+    if args.router == RouterKind.MILES or args.sglang_router_policy not in (None, "manual", "consistent_hashing"):
+        raise ValueError(
+            "--use-rollout-routing-replay-forcing needs a router policy that pins a session to one engine "
+            "(manual or consistent_hashing, with --router sglang)"
+        )
+
+
 def miles_validate_args(args):
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
@@ -1998,6 +2013,7 @@ def miles_validate_args(args):
 
     if args.use_rollout_routing_replay:
         args.use_routing_replay = True
+    _validate_rollout_routing_replay_forcing(args)
 
     args.rollout_external = _compute_rollout_external(args)
     args.custom_inference_engine_provider_path = _compute_custom_inference_engine_provider_path(args)

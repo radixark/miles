@@ -82,6 +82,7 @@ def _serve_session(backend_url: str) -> Iterator[str]:
         raw_megatron=MegatronConfig(trainers=[], base_args={}),
         use_session_server="v1",
         use_rollout_routing_replay=True,
+        use_rollout_routing_replay_forcing=False,
         use_rollout_indexer_replay=False,
         rollout_indexer_topk_num_streams=None,
         replay_layer_splits=[],
