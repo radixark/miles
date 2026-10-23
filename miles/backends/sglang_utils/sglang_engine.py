@@ -159,6 +159,10 @@ def _compute_server_args(
 
     if args.use_rollout_routing_replay:
         kwargs["enable_return_routed_experts"] = True
+    if args.use_rollout_routing_replay_forcing:
+        # Forcing replays a session's rows through the gates that replay a retracted request's.
+        kwargs["enable_replay_routed_experts_on_retraction"] = True
+        kwargs["enable_routed_experts_forcing"] = True
     if args.use_rollout_indexer_replay:
         kwargs["enable_return_indexer_topk"] = True
     # SGLang v0.5.23 turns DeepSeek-V4.1 decoder SWA bounded replay on when this is unset; it is not

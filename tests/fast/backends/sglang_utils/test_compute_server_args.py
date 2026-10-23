@@ -27,6 +27,7 @@ def make_args(**overrides: object) -> SimpleNamespace:
         sglang_ep_size=1,
         sglang_mem_fraction_static=0.7,
         use_rollout_routing_replay=False,
+        use_rollout_routing_replay_forcing=False,
         use_rollout_indexer_replay=False,
         fp16=False,
         lora_adapter_path=None,
@@ -203,6 +204,20 @@ class TestOutputStore:
 
     def test_without_the_switch_no_store_is_set(self):
         assert "output_store_backend" not in compute(make_args())
+
+
+def test_routing_replay_forcing_turns_forcing_on_in_the_engine(monkeypatch):
+    fields = [
+        ("gated_launch_port", int),
+        ("enable_replay_routed_experts_on_retraction", bool),
+        ("enable_routed_experts_forcing", bool),
+    ]
+    monkeypatch.setattr(sglang_engine, "ServerArgs", dataclasses.make_dataclass("ServerArgs", fields))
+
+    server_args = compute(make_args(use_rollout_routing_replay_forcing=True))
+
+    assert server_args["enable_replay_routed_experts_on_retraction"] is True
+    assert server_args["enable_routed_experts_forcing"] is True
 
 
 class TestAdapterOwnership:
