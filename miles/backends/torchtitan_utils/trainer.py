@@ -7,10 +7,12 @@ import torch
 import torch.distributed as dist
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.pipelining.schedules import PipelineScheduleSingle
+from torch.nn.attention.flex_attention import flex_attention
 from torchtitan.config import Configurable
 from torchtitan.config.validation import validate_model_training_config
 from torchtitan.distributed import ParallelismContext
 from torchtitan.models.base import BaseModel
+from torchtitan.models.common.attention import FlexInnerAttention
 from torchtitan.training_engine import TrainingEngine
 
 from miles import platforms
@@ -56,6 +58,16 @@ class _TrainingEngine(TrainingEngine):
         super()._initialize_model(hf_assets_path=hf_assets_path, **kwargs)
         if self.state_dict_adapter is not None and self._checkpoint_model is not self.model_config:
             self.state_dict_adapter = type(self.state_dict_adapter)(self._checkpoint_model, hf_assets_path)
+
+
+def _compile_flex_attention_for_dynamic_shapes() -> None:
+    """torchtitan compiles flex_attention for the first shape it sees and dynamically from the second; the two
+    kernels round differently, so the log-prob pass's first microbatch and the same microbatch in training
+    disagree in the last bits (ppo_kl != 0 on step 0). One dynamic kernel serves every microbatch."""
+    # fullgraph and recompile_limit as in torchtitan's own compile
+    FlexInnerAttention._compiled_flex_attn = torch.compile(
+        flex_attention, dynamic=True, fullgraph=True, options=FlexInnerAttention.inductor_configs, recompile_limit=16
+    )
 
 
 class TitanTrainer(Configurable):
@@ -116,6 +128,8 @@ class TitanTrainer(Configurable):
                     config.activation_remat.apply(model)
         if config.compile_backend is not None:
             _compile_blocks(self.model_parts, backend=config.compile_backend)
+        if platforms.current_platform.flex_attention:
+            _compile_flex_attention_for_dynamic_shapes()
         self.optimizers = self.engine.optim.optimizers
         if config.params_on_device:
             install_host_adamw(self.engine.optim)
@@ -309,8 +323,12 @@ class TitanTrainer(Configurable):
                     self.engine.pp_schedule.eval(**self._pipeline_microbatches(prepared))
             else:
                 for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
-                    with valid_token_mask(valid_masks[index]):
-                        pred = self.model_parts[0](inputs, **model_kwargs)
+                    # where flex_attention is a compiled kernel, torch.compile guards on grad mode, so a no-grad
+                    # forward compiles (and autotunes) it again, and FullAC wraps blocks only under grad; either
+                    # makes these log-probs differ from the training forward's in the last bits (ppo_kl != 0)
+                    with valid_token_mask(valid_masks[index]), torch.set_grad_enabled(platforms.current_platform.flex_attention):
+                        # detached at once: a bound prediction would keep its graph alive through the next forward
+                        pred = self.model_parts[0](inputs, **model_kwargs).detach()
                     self.loss_fn(pred, labels)
                 self._reshard_kept_params()
         return self.loss_fn.collect() if self.has_last_stage() else []
