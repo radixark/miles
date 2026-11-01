@@ -2,6 +2,7 @@ import logging
 from typing import Any
 
 from miles.router.backend import make_router_backend
+from miles.utils.media_refs import run_media_dir
 from miles.utils.output_store.config import output_store_backend_config
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
 
@@ -95,7 +96,7 @@ def compute_session_server_config(
         ),  # config-access-exempt: legacy session inputs omit rollout_temperature
         output_store_backend_config=(output_store_backend_config(args) if args.use_output_store else None),
         multimodal_token_space_processing=args.multimodal_token_space_processing,
-        shared_media_dir=args.shared_media_dir,
+        shared_media_dir=run_media_dir(args),
         inline_media=args.inline_media,
         replay_layer_splits=args.replay_layer_splits,
     )

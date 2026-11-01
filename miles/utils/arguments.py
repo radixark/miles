@@ -2250,6 +2250,7 @@ def miles_validate_args(args):
             )
 
     args.run_uuid = _resolve_run_uuid(args)
+    args.keep_run_media = args.save_debug_rollout_data is not None
 
     _resolve_event_logging(args)
     _resolve_sample_ownership_check(args)

@@ -1,5 +1,6 @@
 import asyncio
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -22,6 +23,7 @@ from miles.ray import wiring
 from miles.utils import object_store
 from miles.utils.async_utils import with_disposer
 from miles.utils.data import RolloutDataPack
+from miles.utils.media_refs import materialize_media_ref, run_media_dir
 from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo
 
 
@@ -46,6 +48,7 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         fully_async=False,
         ft_components=[],
         hf_checkpoint=None,
+        keep_run_media=False,
         keep_old_actor=False,
         num_critic_only_steps=0,
         num_rollout=0,
@@ -552,3 +555,27 @@ class TestOutputStoreRelease:
             await asyncio.wait_for(driver, timeout=10)
 
         assert events.index("release_done:0") < events.index("executor_dispose")
+
+
+class TestRunMedia:
+    @pytest.mark.parametrize("save", [None, "/fake/checkpoints"])
+    async def test_the_run_media_outlives_the_rollout_executor_and_stays_for_checkpoints(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, save: str | None
+    ):
+        events: list[str] = []
+        args = _make_args(num_rollout=1, shared_media_dir=str(tmp_path), run_uuid="run-1", save=save)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        written = Path(materialize_media_ref(b"screenshot", run_media_dir(args)))
+        seen_at_executor_dispose = []
+        dispose_executor = components.rollout_executor._dispose
+
+        async def record_and_dispose() -> None:
+            seen_at_executor_dispose.append(written.exists())
+            await dispose_executor()
+
+        components.rollout_executor._dispose = record_and_dispose
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert seen_at_executor_dispose == [True]
+        assert written.exists() == (save is not None)

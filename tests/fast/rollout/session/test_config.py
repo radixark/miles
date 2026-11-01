@@ -41,13 +41,12 @@ _ARGS_TO_CONFIG_FIELD = {
     "rollout_sampling_logprobs_mode": "rollout_sampling_logprobs_mode",
     "rollout_temperature": "rollout_temperature",
     "multimodal_token_space_processing": "multimodal_token_space_processing",
-    "shared_media_dir": "shared_media_dir",
     "inline_media": "inline_media",
 }
 
 _CALL_SITE_FIELDS = ("host", "port", "instance_id", "backend_url")
 # Derived from several args, tested on their own below.
-_DERIVED_FIELDS = ("output_store_backend_config",)
+_DERIVED_FIELDS = ("output_store_backend_config", "shared_media_dir")
 _ROUTER_DERIVED_FIELDS = ("routing_key_header",)
 
 _DISTINCT_ARGS_VALUES = dict(
@@ -82,6 +81,7 @@ _DISTINCT_ARGS_VALUES = dict(
     multimodal_token_space_processing=True,
     shared_media_dir="/fake/media",
     inline_media=True,
+    run_uuid="run-1",
     use_output_store=False,
     **sglang_router_args("manual"),
 )
@@ -126,6 +126,13 @@ class TestComputeSessionServerConfig:
             _make_args(), host="10.0.0.1", port=5001, instance_id="abc", backend_url="http://10.0.0.2:3000"
         )
         assert getattr(config, config_field) == _DISTINCT_ARGS_VALUES[args_attr]
+
+    @pytest.mark.parametrize("shared_media_dir,expected", [("/fake/media", "/fake/media/run-1"), (None, None)])
+    def test_session_media_is_written_under_the_run(self, shared_media_dir: str | None, expected: str | None):
+        config = compute_session_server_config(
+            _make_args(shared_media_dir=shared_media_dir), host="h", port=1, instance_id=None, backend_url="http://b"
+        )
+        assert config.shared_media_dir == expected
 
     @pytest.mark.parametrize("flag_value", [True, False])
     def test_a_boolean_session_server_flag_reaches_the_config_unchanged(self, flag_value: bool):
