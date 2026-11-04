@@ -250,6 +250,39 @@ def parse_args(
     return args
 
 
+def _resolve_dsa_indexer_args(args, hf_config) -> None:
+    """Populate DSA indexer metadata from *hf_config* for replay stream sizing."""
+    if not is_dsa(hf_config):
+        return
+    getter = getattr(
+        hf_config, "get_text_config", None
+    )  # config-access-exempt: model-family schemas differ in optional get_text_config metadata
+    text_config = (
+        getter() if callable(getter) else getattr(hf_config, "text_config", None)
+    ) or hf_config  # config-access-exempt: HF configs may wrap text_config for multimodal checkpoints
+    args.indexer_rope_interleave = bool(
+        getattr(text_config, "indexer_rope_interleave", False)
+    )  # config-access-exempt: model-family schemas differ in optional indexer_rope_interleave metadata
+    logger.info(f"Setting indexer_rope_interleave: {args.indexer_rope_interleave} into args")
+    dsa_config = getattr(
+        text_config, "dsa_config", None
+    )  # config-access-exempt: Kimi-K3.1 nests DSA metadata under text_config.dsa_config
+    if dsa_config is not None:
+        # Kimi-K3.1 lists 1-indexed DSA layer numbers (pruned checkpoints may keep the full 93-layer list).
+        args.rollout_indexer_topk_num_streams = sum(
+            layer <= text_config.num_hidden_layers for layer in dsa_config["dsa_layers"]
+        )
+        args.rollout_indexer_topk_width = dsa_config["index_topk"]
+    else:
+        # one indexer top-k stream per DSA layer; GLM-5.3-Flash's KDA layers have none
+        layer_types = (
+            getattr(text_config, "layer_types", None) or []
+        )  # config-access-exempt: HF model families may omit layer_types metadata
+        args.rollout_indexer_topk_num_streams = text_config.num_hidden_layers - layer_types.count("linear_attention")
+        # ids per stream and token; sizes the output store buffer
+        args.rollout_indexer_topk_width = text_config.index_topk
+
+
 def parse_args_and_get_parser(
     add_custom_arguments: Callable[[argparse.ArgumentParser], argparse.ArgumentParser] | None = None,
     entry: str = "train",
@@ -292,26 +325,7 @@ def parse_args_and_get_parser(
             hf_validate_args(args, hf_config)
             validate_routed_expert_quantization_args(args, hf_config)
 
-            if is_dsa(hf_config):
-                getter = getattr(
-                    hf_config, "get_text_config", None
-                )  # config-access-exempt: model-family schemas differ in optional get_text_config metadata
-                text_config = (
-                    getter() if callable(getter) else getattr(hf_config, "text_config", None)
-                ) or hf_config  # config-access-exempt: HF configs may wrap text_config for multimodal checkpoints
-                args.indexer_rope_interleave = bool(
-                    getattr(text_config, "indexer_rope_interleave", False)
-                )  # config-access-exempt: model-family schemas differ in optional indexer_rope_interleave metadata
-                logger.info(f"Setting indexer_rope_interleave: {args.indexer_rope_interleave} into args")
-                # one indexer top-k stream per DSA layer; GLM-5.3-Flash's KDA layers have none
-                layer_types = (
-                    getattr(text_config, "layer_types", None) or []
-                )  # config-access-exempt: HF model families may omit layer_types metadata
-                args.rollout_indexer_topk_num_streams = text_config.num_hidden_layers - layer_types.count(
-                    "linear_attention"
-                )
-                # ids per stream and token; sizes the output store buffer
-                args.rollout_indexer_topk_width = text_config.index_topk
+            _resolve_dsa_indexer_args(args, hf_config)
 
         # TODO: unify this .rank and .world_size w/ indep_dp logics
         args.rank = 0
