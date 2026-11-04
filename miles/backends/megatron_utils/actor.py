@@ -72,7 +72,7 @@ from miles.utils.memory_utils import clear_memory, print_memory
 from miles.utils.misc import partition
 from miles.utils.object_store import StoreObjectRef, ValueSpec
 from miles.utils.reloadable_process_group import destroy_process_groups, monkey_patch_torch_dist, reload_process_groups
-from miles.utils.replay_base import all_replay_managers, routing_replay_manager
+from miles.utils.replay_base import all_replay_managers, indexer_replay_manager, routing_replay_manager
 from miles.utils.test_utils.fault_injector.actions.base import FaultHookContext, FaultHookResources
 from miles.utils.test_utils.fault_injector.controller import fault_hook_controller
 from miles.utils.test_utils.fault_injector.models import FaultHookOwner
@@ -244,6 +244,10 @@ class MegatronTrainRayActor(TrainRayActor):
         self._post_init_random_state = RandomState.capture()
 
         parallel_state = get_parallel_state()
+        if indexer_replay_manager.enabled and args.use_rollout_indexer_replay and parallel_state.cp.size > 1:
+            assert all(
+                r.supports_zigzag_cp for r in indexer_replay_manager.replays
+            ), "rollout indexer replay under context parallelism requires a DSA layer that supports zigzag CP"
         if parallel_state.cp.size > 1:
             from miles_plugins.models.hf_attention import detect_and_setup_hybrid_cp
 

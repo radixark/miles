@@ -115,6 +115,8 @@ def test_explicit_indexer_training_objective_is_preserved(loss_coeff):
         ({"context_parallel_size": 2, "allgather_cp": True}, "uses zigzag CP token partitioning"),
         ({"cp_comm_type": ["p2p"]}, "requires --cp-comm-type allgather"),
         ({"cp_comm_type": ["allgather", "a2a"]}, "requires --cp-comm-type allgather"),
+        ({"use_indexer_replay": True}, "does not support --use-indexer-replay"),
+        ({"use_rollout_indexer_replay": True}, "does not support --use-indexer-replay"),
     ],
     ids=[
         "negative-loss",
@@ -124,6 +126,8 @@ def test_explicit_indexer_training_objective_is_preserved(loss_coeff):
         "contiguous-cp",
         "explicit-p2p",
         "mixed-cp",
+        "indexer-replay",
+        "rollout-indexer-replay",
     ],
 )
 def test_incompatible_native_configuration_fails_early(overrides, message):

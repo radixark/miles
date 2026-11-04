@@ -164,11 +164,14 @@ def attach_replay_data(
             replay_data = torch.cat(replay_data, dim=0)
         else:
             if manager.replay_indices_are_token_positions:
-                # map indices to thd format
+                assert layout.cp_size == 1 or all(
+                    r.supports_zigzag_cp for r in manager.replays
+                ), f"{data_key} replay under zigzag CP is not supported by this model"
+                # A sample spans cp_size times its local rows in the global packed KV stream.
                 offset = 0
                 for i, r in enumerate(replay_data):
                     replay_data[i] = torch.where(r != -1, r + offset, r)
-                    offset += r.shape[0]
+                    offset += r.shape[0] * layout.cp_size
             replay_data = torch.cat(replay_data, dim=0)
             pad = (pad_size - replay_data.size(0) % pad_size) % pad_size
             if pad != 0:
