@@ -33,7 +33,11 @@ from miles.utils.chat_template_utils.tito_tokenizer.deepseek import (
 )
 from miles.utils.chat_template_utils.tito_tokenizer.glm import GLM47TITOTokenizer, GLM53TITOTokenizer
 from miles.utils.chat_template_utils.tito_tokenizer.inkling import InklingTITOTokenizer
-from miles.utils.chat_template_utils.tito_tokenizer.kimi import Kimi25TITOTokenizer, Kimi26TITOTokenizer
+from miles.utils.chat_template_utils.tito_tokenizer.kimi import (
+    Kimi25TITOTokenizer,
+    Kimi26TITOTokenizer,
+    KimiK3TITOTokenizer,
+)
 from miles.utils.chat_template_utils.tito_tokenizer.minimax import MinimaxM25TITOTokenizer, MinimaxM27TITOTokenizer
 from miles.utils.chat_template_utils.tito_tokenizer.muse_spark import MuseSparkTITOTokenizer
 from miles.utils.chat_template_utils.tito_tokenizer.nemotron import Nemotron3TITOTokenizer
@@ -56,6 +60,7 @@ __all__ = [
     "InklingTITOTokenizer",
     "Kimi25TITOTokenizer",
     "Kimi26TITOTokenizer",
+    "KimiK3TITOTokenizer",
     "MinimaxM25TITOTokenizer",
     "MinimaxM27TITOTokenizer",
     "MuseSparkTITOTokenizer",
@@ -95,6 +100,7 @@ class TITOTokenizerType(StrEnum):
     NEMOTRON3 = "nemotron3"
     KIMI25 = "kimi25"
     KIMI26 = "kimi26"
+    KIMI_K3 = "kimi_k3"
     MINIMAX_M25 = "minimax_m25"
     MINIMAX_M27 = "minimax_m27"
     DEEPSEEKV32 = "deepseekv32"
@@ -129,6 +135,8 @@ class TITOTokenizerType(StrEnum):
                 return Kimi25TITOTokenizer
             case cls.KIMI26:
                 return Kimi26TITOTokenizer
+            case cls.KIMI_K3:
+                return KimiK3TITOTokenizer
             case cls.MINIMAX_M25:
                 return MinimaxM25TITOTokenizer
             case cls.MINIMAX_M27:
