@@ -7,10 +7,10 @@ from typing import Any
 
 from miles.utils.chat_template_utils import deepseek
 from miles.utils.chat_template_utils.message_matcher_hub import assert_messages_append_only_with_allowed_role
+from miles.utils.chat_template_utils.templates import encoding_dsv4
 from miles.utils.chat_template_utils.tito_tokenizer.base import FixedTemplate, TITOTokenizer, _from_last_assistant
 from miles.utils.chat_template_utils.truncation import MarkerPair, TruncationGrammar
 from miles.utils.reasoning import REASONING_DELIMITERS
-
 
 _DEEPSEEK_MODE_KWARG_ALIASES = frozenset({"thinking_mode", "enable_thinking", "thinking"})
 
@@ -267,8 +267,35 @@ class DeepSeekV4TITOTokenizer(TITOTokenizer):
         choice: dict[str, Any],
         assistant_message: dict[str, Any],
         completion_token_ids: list[int],
+        template_args: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Store the whitespace recipe's parser stripped before the content; the client's message stays as is."""
+        """Reparse complete V4 turns and retain the recipe whitespace path for other formats."""
+        if template_args is not None and self.tool_call_parser == "deepseekv4":
+            thinking_mode = "thinking" if deepseek.V4.render_thinking_enabled(template_args) else "chat"
+            completion_text = self.tokenizer.decode(completion_token_ids, skip_special_tokens=False)
+            meta_info = choice.setdefault("meta_info", {})
+            meta_info["miles_response_parser"] = "encoding_dsv4"
+            try:
+                parsed = encoding_dsv4.parse_message_from_completion_text(completion_text, thinking_mode)
+                tool_calls = [
+                    {**upstream_call, "function": parsed_call["function"]}
+                    for upstream_call, parsed_call in zip(
+                        assistant_message.get("tool_calls") or [], parsed["tool_calls"], strict=True
+                    )
+                ]
+            except (AssertionError, ValueError) as exc:
+                meta_info["miles_response_parse_error"] = str(exc)
+                return assistant_message
+            restored = {
+                **assistant_message,
+                "content": parsed["content"],
+                "reasoning_content": parsed["reasoning_content"] or None,
+            }
+            if tool_calls:
+                restored["tool_calls"] = tool_calls
+            choice["message"] = restored
+            return restored
+
         text = self.tokenizer.decode(completion_token_ids, skip_special_tokens=False)
         whitespace = deepseek.stripped_content_whitespace(text, assistant_message.get("content") or "")
         if not whitespace:

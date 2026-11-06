@@ -50,6 +50,7 @@ from miles.rollout.session.token_space import (
     store_message_media,
 )
 from miles.rollout.session.types import GetSessionResponse, SessionRecord, is_aborted_choice
+from miles.utils.chat_template_utils.tito_tokenizer import extract_template_args
 from miles.utils.http_utils import NO_RETRY_HEADER
 from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY, StorePlanError
 
@@ -550,6 +551,7 @@ class SessionCore:
             choice=choice,
             assistant_message=assistant_message,
             completion_token_ids=completion_token_ids,
+            template_args=extract_template_args(request_body),
         )
 
         # --- Phase 3: update state (lock held briefly) ---
