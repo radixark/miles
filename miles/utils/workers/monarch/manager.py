@@ -12,6 +12,7 @@ from miles.utils.test_utils.fault_injector.models import FaultHookRecord, Observ
 from miles.utils.workers.backend_capability.base import BackendCapability
 from miles.utils.workers.monarch.base import MilesActor
 from miles.utils.workers.monarch.handles import call_endpoint, get_endpoint
+from miles.utils.workers.monarch.hosts import acquire_worker_hosts, check_mooncake_master_reaches_every_host
 from miles.utils.workers.monarch.runtime import (
     GpuLayoutRequest,
     MonarchWorkerRuntime,
@@ -19,6 +20,7 @@ from miles.utils.workers.monarch.runtime import (
     install_manager_handle,
     installed_manager_handle,
     probe_hosts,
+    read_run_env,
 )
 from miles.utils.workers.types import WorkerCommBackend
 from miles.utils.workers.worker_handle import BaseWorkerHandle
@@ -55,7 +57,15 @@ class MonarchWorkerManager(MilesActor):
         report_process_ends: bool = False,
     ) -> MonarchWorkerManager:
         """Spawn the manager in a process of its own on the driver's host, and start every cell."""
+        # Attach before this_host() starts this process's runtime: loading a job's state sets the transport the
+        # job's hosts reply on, and a runtime already serving on a node-local socket never hears their replies.
+        worker_hosts = acquire_worker_hosts()
+        if worker_hosts is not None:
+            check_mooncake_master_reaches_every_host(
+                args.mooncake_store_init_kwargs, num_hosts=worker_hosts.extent.nelements
+            )
         head_host = this_host()
+        worker_hosts = worker_hosts or head_host
         manager_procs = head_host.spawn_procs(per_host={"procs": 1}, name=_MANAGER_NAME)
         manager = manager_procs.spawn(_MANAGER_NAME, MonarchWorkerManager)
         install_manager_handle(manager)
@@ -66,10 +76,9 @@ class MonarchWorkerManager(MilesActor):
                 comm_backend=comm_backend,
                 gpu_layout=gpu_layout,
                 head_host=head_host,
-                # TODO: a run is single-host for now, so its workers run on the driver's host; a following commit
-                # attaches to the hosts of a multi-node Monarch job and passes those instead.
-                worker_hosts=head_host,
+                worker_hosts=worker_hosts,
                 manager=manager,
+                run_env=read_run_env(),
                 worker_env=worker_env,
                 report_process_ends=report_process_ends,
             ).get()
@@ -91,6 +100,7 @@ class MonarchWorkerManager(MilesActor):
         head_host: HostMesh,
         worker_hosts: HostMesh,
         manager: MonarchWorkerManager,
+        run_env: dict[str, str],
         worker_env: dict[str, str] | None = None,
         report_process_ends: bool = False,
     ) -> None:
@@ -100,7 +110,7 @@ class MonarchWorkerManager(MilesActor):
         registry a worker could look the manager up in.
         """
         install_manager_handle(manager)
-        hosts = await probe_hosts(worker_hosts)
+        hosts = await probe_hosts(worker_hosts, run_env=run_env)
         layout = compute_monarch_gpu_layout(request=gpu_layout, hosts=hosts)
         logger.info(f"Monarch hosts {hosts} lay out {gpu_layout.num_gpus} gpus as {layout}")
         self._runtime = MonarchWorkerRuntime(
@@ -109,6 +119,7 @@ class MonarchWorkerManager(MilesActor):
             layout=layout,
             manager=manager,
             capability_factory=installed_monarch_backend_capability,
+            run_env=run_env,
         )
         await self._core.init_pools(
             args,
