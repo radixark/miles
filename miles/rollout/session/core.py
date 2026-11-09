@@ -243,6 +243,27 @@ def _check_routed_experts_forcing_honored(meta_info: dict) -> None:
         )
 
 
+def extract_counted_completion(session, request_body: dict, result: dict) -> tuple | None:
+    completion = None
+    try:
+        if result["status_code"] == 200:
+            completion = extract_completion(result)
+            choice = completion[1]
+            if "routed_experts_session_key" in request_body:
+                _check_routed_experts_forcing_honored(choice["meta_info"])
+            adopt_token_space_prompt(request_body, choice)
+    except (UpstreamResponseError, UpstreamGenerationAbortedError):
+        _record_model_call(session, failed=True)
+        raise
+    _record_model_call(session, failed=result["status_code"] >= 500)
+    return completion
+
+
+def _record_model_call(session, *, failed: bool) -> None:
+    session.last_model_call_failed = failed
+    session.backend_failures += failed
+
+
 class SessionCore:
     """HTTP session operations over one ``SessionRegistry``."""
 
@@ -360,6 +381,8 @@ class SessionCore:
         metadata["accumulated_token_ids"] = session.token_ids
         metadata["max_trim_tokens"] = self.registry.tito_tokenizer.max_trim_tokens
         metadata["turn_args"] = filter_turn_args(session.turn_args)
+        metadata["backend_failures"] = session.backend_failures
+        metadata["last_model_call_failed"] = session.last_model_call_failed
         return metadata
 
     async def get_session(self, session_id: str) -> Response:
@@ -519,15 +542,8 @@ class SessionCore:
         )
         await self._take_store_ref(session, request_body, result)
 
-        # Non-200 (e.g. 400 context too long) passes through unrecorded so the
-        # agent can retry or handle the error.
-        if result["status_code"] != 200:
-            return proxy_result_to_response(result)
-
         try:
-            response, choice, assistant_message, completion_token_ids = extract_completion(result)
-            if "routed_experts_session_key" in request_body:
-                _check_routed_experts_forcing_honored(choice["meta_info"])
+            completion = extract_counted_completion(session, request_body, result)
         except RoutingReplayForcingRefusedError as exc:
             logger.error(f"Session {session_id}: {exc}; its sample will be aborted")
             async with session.lock:
@@ -538,7 +554,12 @@ class SessionCore:
             async with session.lock:
                 session.forcing_contract_error = str(exc)
             raise
-        adopt_token_space_prompt(request_body, choice)
+        # Non-200 (e.g. 400 context too long) passes through unrecorded so the
+        # agent can retry or handle the error.
+        if completion is None:
+            return proxy_result_to_response(result)
+
+        response, choice, assistant_message, completion_token_ids = completion
         prompt_token_ids = request_body["input_ids"]
         assistant_message = tito_tokenizer.postprocess_completion(
             choice=choice,
