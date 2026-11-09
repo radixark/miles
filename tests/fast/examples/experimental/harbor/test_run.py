@@ -24,7 +24,7 @@ def _train_args(launcher, monkeypatch, **overrides) -> str:
     captured = {}
     monkeypatch.setattr(BaseCommandBackend, "execute_train", lambda _self, **kwargs: captured.update(kwargs))
     monkeypatch.setattr(launcher, "preflight_task_dirs", lambda *_args: None)
-    monkeypatch.setattr(launcher, "harbor_env_vars", lambda _args: {})
+    monkeypatch.setattr(launcher, "harbor_env_vars", lambda _args, **_kwargs: {})
     launcher.execute(launcher.ScriptArgs(**overrides))
     return captured["train_args"]
 
