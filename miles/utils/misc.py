@@ -55,6 +55,19 @@ def merge_asserting_consistency(a: dict[_K, _V], b: dict[_K, _V]) -> dict[_K, _V
     return a | b
 
 
+def load_agent_sibling(agent_function_path, name: str) -> Any | None:
+    """What the module of the configured agent function holds under ``name``, or None if it holds nothing there."""
+    if not agent_function_path:
+        return None
+    module_path, _, _ = agent_function_path.path.rpartition(".")
+    if not module_path:
+        return None
+    try:
+        return load_function(f"{module_path}.{name}")
+    except (AttributeError, ModuleNotFoundError):
+        return None
+
+
 async def call_agent_abort_hook(args) -> None:
     """Cancel this rollout's agent calls, then invoke the optional abort hook of every agent function the run can call.
 
@@ -101,15 +114,13 @@ def _agent_function_hooks(
     called: list[tuple[str, Any]] = []
     for agent_function in agent_functions:
         module_path, _, _ = agent_function.path.rpartition(".")
-        if not module_path or (module_path, agent_function.config) in called:
+        if (module_path, agent_function.config) in called:
             continue
         called.append((module_path, agent_function.config))
-        hook_path = f"{module_path}.{hook_name}"
-        try:
-            hook = load_function(hook_path)
-        except (AttributeError, ModuleNotFoundError):
+        hook = load_agent_sibling(agent_function, hook_name)
+        if hook is None:
             continue  # plugin doesn't expose this hook
-        yield hook_path, hook, agent_function
+        yield f"{module_path}.{hook_name}", hook, agent_function
 
 
 class SingletonMeta(type):
