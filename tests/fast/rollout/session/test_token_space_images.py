@@ -462,6 +462,26 @@ def test_an_engine_without_token_space_processing_is_refused(tokenizer, processo
     assert registry.get_session(session_id).tree.nodes == [], "nothing was committed"
 
 
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_a_reply_without_the_expanded_prompt_is_a_failed_last_call(version, tokenizer, processor_core, tmp_path):
+    engine = TokenSpaceEngine(processor_core, tokenizer)
+    core, registry = _make_core(version, tokenizer, engine, tmp_path)
+    session_id = registry.create_session()
+    turn1 = [_user("look", _data_url(64, 64, (1, 2, 3)))]
+    assistant = json.loads(asyncio.run(_chat(core, session_id, turn1)).body)["choices"][0]["message"]
+
+    engine.return_prompt = False
+    with pytest.raises(UpstreamResponseError, match="did not return the expanded prompt") as refused:
+        asyncio.run(_chat(core, session_id, turn1 + [assistant, _user("next", _data_url(64, 64, (4, 5, 6)))]))
+
+    reply = asyncio.run(core.collect_samples(session_id, max_seq_len=None))
+    fields = COMPUTED_FIELDS_V2 if version == "v2" else COMPUTED_FIELDS
+    collected = decode_samples_and_merge_input_sample(reply.body, Sample(), fields=fields)
+    assert refused.value.status_code == 502
+    assert len(collected.samples) == 1, "the turn before it is still recorded"
+    assert collected.session_metadata["last_model_call_failed"] is True
+
+
 @pytest.mark.parametrize("field, value", [("mm_token_expansion_start_len", 3), ("mm_placeholder_suffix", [1, 2])])
 def test_a_client_cannot_set_the_expansion_fields(field, value, tokenizer, processor_core, tmp_path):
     engine = TokenSpaceEngine(processor_core, tokenizer)

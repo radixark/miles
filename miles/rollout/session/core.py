@@ -252,7 +252,7 @@ def extract_counted_completion(session, request_body: dict, result: dict) -> tup
             if "routed_experts_session_key" in request_body:
                 _check_routed_experts_forcing_honored(choice["meta_info"])
             adopt_token_space_prompt(request_body, choice)
-    except (UpstreamResponseError, UpstreamGenerationAbortedError):
+    except Exception:
         _record_model_call(session, failed=True)
         raise
     _record_model_call(session, failed=result["status_code"] >= 500)
@@ -365,6 +365,11 @@ class SessionCore:
             max_seq_len=max_seq_len,
         )
         return Response(content=_render_json({"session_id": session_id}), status_code=200, media_type=JSON_MEDIA_TYPE)
+
+    def record_rejected_call(self, session_id: str) -> None:
+        session = self.registry.sessions.get(session_id)
+        if session is not None:
+            _record_model_call(session, failed=False)
 
     def _session_metadata(self, session_id: str, session) -> dict:
         """The per-session assembly/inspection metadata dict, shared by
