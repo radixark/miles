@@ -37,6 +37,7 @@ from miles.rollout.session.linear_trajectory import (
 from miles.rollout.session.request_args import (
     PreparedChatRequest,
     assert_room_for_reply,
+    chat_template_errors_as_validation_errors,
     fit_reply_to_max_seq_len,
     prepare_chat_request,
 )
@@ -89,6 +90,7 @@ def attach_point_for_request(
 ) -> AttachPoint:
     """Where *request_messages* attaches: the deepest node whose path is a
     prefix of the request, ``node=None`` for a new root. Pure."""
+    state.tree.check_node_cap()
     attach = state.tree.find_attach_point(request_messages, message_matcher=message_matcher)
 
     if attach.node is not state.latest():
@@ -128,13 +130,14 @@ def prepare_token_ids_and_request_args(
         # A parent that fills the limit leaves no room whatever the request appends. Refuse it before the
         # render, where a parent cut at the limit would get the truncated-continuation 409 instead.
         assert_room_for_reply(prompt_len=len(parent.token_ids), max_seq_len=state.max_seq_len)
-    prepared.body["input_ids"] = _render_token_ids(
-        parent,
-        request_messages,
-        template_args=prepared.template_args,
-        tito_tokenizer=tito_tokenizer,
-        allow_truncated_continuation=config.allow_truncated_continuation,
-    )
+    with chat_template_errors_as_validation_errors():
+        prepared.body["input_ids"] = _render_token_ids(
+            parent,
+            request_messages,
+            template_args=prepared.template_args,
+            tito_tokenizer=tito_tokenizer,
+            allow_truncated_continuation=config.allow_truncated_continuation,
+        )
     fit_reply_to_max_seq_len(prepared.body, prompt_len=len(prepared.body["input_ids"]), max_seq_len=state.max_seq_len)
     return prepared, parent
 
