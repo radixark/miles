@@ -17,7 +17,7 @@ import httpx
 
 from miles.rollout.agentic.errors import InfraAbort
 from miles.rollout.agentic.rollout_limits import UNSHARED_ENV_VAR
-from miles.rollout.agentic.worker.client import call_on_worker
+from miles.rollout.agentic.worker.client import _client, call_on_worker
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,7 @@ async def _start(start_fn: StartFn, label: str) -> tuple[Callable[[], None], str
 
 async def _wait_healthy(worker_url: str, label: str) -> None:
     deadline = time.monotonic() + _HEALTH_DEADLINE_S
-    async with httpx.AsyncClient(base_url=worker_url, timeout=10) as client:
+    async with _client(worker_url) as client:
         while True:
             if await _is_healthy(client):
                 return
@@ -113,7 +113,7 @@ async def _wait_healthy(worker_url: str, label: str) -> None:
 
 async def _is_healthy(client: httpx.AsyncClient) -> bool:
     try:
-        return (await client.get("/health")).status_code == 200
+        return (await client.get("/health", timeout=10)).status_code == 200
     except httpx.TransportError:
         return False
 
