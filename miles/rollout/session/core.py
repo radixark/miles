@@ -243,7 +243,7 @@ def _check_routed_experts_forcing_honored(meta_info: dict) -> None:
         )
 
 
-def extract_counted_completion(session, request_body: dict, result: dict) -> tuple | None:
+def extract_flagged_completion(session, request_body: dict, result: dict) -> tuple | None:
     completion = None
     try:
         if result["status_code"] == 200:
@@ -261,7 +261,6 @@ def extract_counted_completion(session, request_body: dict, result: dict) -> tup
 
 def _record_model_call(session, *, failed: bool) -> None:
     session.last_model_call_failed = failed
-    session.backend_failures += failed
 
 
 class SessionCore:
@@ -386,7 +385,6 @@ class SessionCore:
         metadata["accumulated_token_ids"] = session.token_ids
         metadata["max_trim_tokens"] = self.registry.tito_tokenizer.max_trim_tokens
         metadata["turn_args"] = filter_turn_args(session.turn_args)
-        metadata["backend_failures"] = session.backend_failures
         metadata["last_model_call_failed"] = session.last_model_call_failed
         return metadata
 
@@ -548,7 +546,7 @@ class SessionCore:
         await self._take_store_ref(session, request_body, result)
 
         try:
-            completion = extract_counted_completion(session, request_body, result)
+            completion = extract_flagged_completion(session, request_body, result)
         except RoutingReplayForcingRefusedError as exc:
             logger.error(f"Session {session_id}: {exc}; its sample will be aborted")
             async with session.lock:

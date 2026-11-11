@@ -178,7 +178,6 @@ class LinearTrajectory:
     forcing_refused_turns: int = 0
     # Why a turn showed routing replay forcing is not wired; /samples fails with it too.
     forcing_contract_error: str | None = None
-    backend_failures: int = 0
     last_model_call_failed: bool = False
 
     def snapshot(self) -> "LinearTrajectory":
