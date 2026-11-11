@@ -12,11 +12,14 @@ The protocol (caller side: ``miles.rollout.agentic.worker.client``):
     GET    /calls/{id}?after=n&wait=s   -> {state: running|done, reports: [b64 pickle, ...], next, outcome?}
     DELETE /calls/{id}          cancel: the worker's child gets SIGTERM, as a cancelled subproc call's does
     GET    /health
+
+When ``MILES_AGENT_WORKER_SECRET`` or the file ``MILES_AGENT_WORKER_SECRET_FILE`` names holds a secret, every request
+carries it as a bearer token and the worker refuses requests without it.
 """
 
 import argparse
 import asyncio
-import fnmatch
+import hmac
 import importlib
 import json
 import logging
@@ -30,7 +33,7 @@ from aiohttp import web
 from miles.rollout.agentic import rollout_limits
 from miles.rollout.agentic.agent_function import call_agent_function
 from miles.rollout.agentic.errors import InfraAbort
-from miles.rollout.agentic.worker.client import MAX_POLL_WAIT_S, encode_report
+from miles.rollout.agentic.worker.client import MAX_POLL_WAIT_S, _matches, encode_report, worker_secret
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +65,7 @@ def _finish(call: dict[str, Any], outcome: dict[str, Any]) -> None:
 
 
 def _call_env(forwarded: dict[str, str], keep_env: Sequence[str]) -> dict[str, str]:
-    return {k: v for k, v in forwarded.items() if not any(fnmatch.fnmatchcase(k, p) for p in keep_env)}
+    return {k: v for k, v in forwarded.items() if not _matches(k, keep_env)}
 
 
 def _resolve(path: str) -> Any:
@@ -100,8 +103,17 @@ def create_app(
     orphan_timeout_s: float = _ORPHAN_TIMEOUT_S,
     retention_s: float = _RETENTION_S,
     keep_env: Sequence[str] = (),
+    secret: str | None = None,
 ) -> web.Application:
     calls: dict[str, dict[str, Any]] = {}
+    secret = secret or worker_secret()
+    expected_authorization = f"Bearer {secret}".encode() if secret else None
+
+    @web.middleware
+    async def require_secret(request: web.Request, handler):
+        if not hmac.compare_digest(request.headers.get("Authorization", "").encode(), expected_authorization):
+            raise web.HTTPUnauthorized(text="missing or wrong agent worker secret")
+        return await handler(request)
 
     async def submit(request: web.Request) -> web.Response:
         body = await request.json()
@@ -167,7 +179,9 @@ def create_app(
             if call["task"] is not None and not call["task"].done():
                 call["task"].cancel()
 
-    app = web.Application(client_max_size=64 * 1024 * 1024)
+    app = web.Application(
+        client_max_size=64 * 1024 * 1024, middlewares=[require_secret] if expected_authorization else []
+    )
     app.add_routes(
         [
             web.post("/calls", submit),
