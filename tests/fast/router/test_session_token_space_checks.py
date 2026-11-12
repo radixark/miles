@@ -321,6 +321,19 @@ class TestEngineExpansionCheck:
             response = chat(env, session_id, second)
             assert response.status_code == 200, response.content
 
+    def test_image_settings_the_count_cannot_follow_keep_the_prefix_check(self, vlm, tmp_path):
+        image = {"do_resize": False}
+        square = png(224, 224, (90, 30, 10))
+        shot = tmp_path / "square.png"
+        shot.write_bytes(square)
+        engine = TokenSpaceChatBackend(vlm, image_kwargs=image)
+        assert engine._count(str(shot)) != TokenSpaceChatBackend(vlm)._count(str(shot))
+        sglang = make_sglang_config(speculative_algorithm=None, mm_process_config={"image": image})
+        with session_server(vlm, tmp_path, engine_image_kwargs=image, sglang=sglang) as env:
+            session_id = _create_session(env.url)
+            response = chat(env, session_id, [user_turn(square, "one")])
+            assert response.status_code == 200, response.content
+
 
 class TestQwen38ExpansionCheck:
     def test_matching_expansions_pass_across_turns(self, qwen38, tmp_path):
