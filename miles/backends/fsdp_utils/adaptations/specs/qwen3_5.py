@@ -10,8 +10,9 @@ from miles.backends.fsdp_utils.models.replay_routers import install_qwen3_router
 class Qwen35Adapter(ArchAdapter):
     model_types = frozenset({"qwen3_5", "qwen3_5_text", "qwen3_next"})
 
-    def packing_kwargs(self, *, cu_seqlens, cu_seqlens_host, max_seqlen, num_documents):
-        # GatedDeltaNet reads seq_idx (causal conv) and cu_seq_lens_q (FLA chunk rule) from **kwargs.
+    def packing_kwargs(self, *, cu_seqlens, cu_seqlens_host, max_seqlen, num_documents, attn_implementation=None):
+        # GatedDeltaNet reads seq_idx (causal conv) and cu_seq_lens_q (FLA chunk rule) from **kwargs, for every
+        # attention implementation.
         return hf_packing_kwargs(cu_seqlens=cu_seqlens, cu_seqlens_host=cu_seqlens_host, max_seqlen=max_seqlen)
 
     def patch_model(self, model, args):

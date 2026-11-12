@@ -16,6 +16,16 @@ from miles.backends.fsdp_utils.adaptations.packing import hf_attention_packing_k
 from miles.backends.fsdp_utils.adaptations.precision import PrecisionPolicy
 from miles.backends.fsdp_utils.adaptations.routing_replay import RoutingReplayAdapter
 
+# only sdpa is checked to give the same logits without the flash-attention varlen kwargs
+_ATTENTION_WITHOUT_VARLEN_KWARGS = frozenset({"sdpa"})
+
+
+def _reads_no_varlen_kwargs(attn_implementation) -> bool:
+    """Whether the run's attention implementation reads no varlen kwargs. A per-tower mapping (HF's
+    {"text_config": ..., "vision_config": ...}) or no value keeps them."""
+    return isinstance(attn_implementation, str) and attn_implementation in _ATTENTION_WITHOUT_VARLEN_KWARGS
+
+
 # (name, full unsharded tensor, model) -> the (name, tensor) pairs the rollout engine loads instead
 ParamExpand = Callable[[str, torch.Tensor, nn.Module], Iterable[tuple[str, torch.Tensor]]]
 
@@ -41,11 +51,18 @@ class ArchAdapter:
         and the ref model, so it must be idempotent."""
 
     def packing_kwargs(
-        self, *, cu_seqlens: torch.Tensor, cu_seqlens_host: tuple[int, ...], max_seqlen: int, num_documents: int
+        self,
+        *,
+        cu_seqlens: torch.Tensor,
+        cu_seqlens_host: tuple[int, ...],
+        max_seqlen: int,
+        num_documents: int,
+        attn_implementation: str | None = None,
     ) -> dict[str, object]:
         """Extra forward kwargs that tell this architecture's modeling where the packed documents that
-        ``get_batch`` recorded start."""
-        if not self.passes_attention_packing_kwargs:
+        ``get_batch`` recorded start. A model on HF's sdpa attention gets none: sdpa takes the boundaries from
+        ``position_ids`` and reads no varlen kwargs."""
+        if not self.passes_attention_packing_kwargs or _reads_no_varlen_kwargs(attn_implementation):
             return {}
         return hf_attention_packing_kwargs(
             cu_seqlens=cu_seqlens, cu_seqlens_host=cu_seqlens_host, num_documents=num_documents

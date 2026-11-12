@@ -620,3 +620,47 @@ def test_first_training_snapshot_is_recorded_once(monkeypatch: pytest.MonkeyPatc
     actor._before_train()
     actor._before_train()
     assert recorded == [{"stage": "train_first_step", "config": {"args": actor.args, "role": "actor"}}]
+
+
+def test_a_model_on_sdpa_gets_no_varlen_kwargs_and_flash_still_does():
+    """sdpa takes the boundaries from position_ids, so the varlen tensors would only add device ops."""
+    boundaries = _packed_boundaries(3, 2)
+    for model_type in ("glm4_moe_lite", "qwen3", "qwen3_moe", "qwen3_vl"):
+        assert _adapter(model_type).packing_kwargs(**boundaries, attn_implementation="sdpa") == {}, model_type
+        assert "cu_seq_lens_q" in _adapter(model_type).packing_kwargs(
+            **boundaries, attn_implementation="flash_attention_2"
+        ), model_type
+    # GatedDeltaNet reads its kwargs for every attention implementation
+    assert "seq_idx" in _adapter("qwen3_5").packing_kwargs(**boundaries, attn_implementation="sdpa")
+
+
+def test_qwen3_on_sdpa_gives_the_same_logits_without_the_varlen_kwargs():
+    """What makes leaving them out safe: HF's sdpa attention does not read them."""
+    from transformers import Qwen3Config
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
+
+    torch.manual_seed(0)
+    cfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+    )
+    cfg._attn_implementation = "sdpa"
+    model = Qwen3ForCausalLM(cfg).eval()
+    inputs = dict(input_ids=torch.arange(5).view(1, 5), position_ids=torch.tensor([[0, 1, 2, 0, 1]]))
+    with torch.no_grad():
+        with_kwargs = model(**inputs, **_adapter("qwen3").packing_kwargs(**_packed_boundaries(3, 2))).logits
+        without = model(**inputs).logits
+    torch.testing.assert_close(without, with_kwargs, rtol=0, atol=0)
+
+
+def test_a_per_tower_attention_mapping_keeps_the_varlen_kwargs():
+    """HF accepts {"text_config": ..., "vision_config": ...}; the text tower's choice is not judged here."""
+    kwargs = _adapter("qwen3_vl").packing_kwargs(
+        **_packed_boundaries(3, 2), attn_implementation={"text_config": "sdpa", "vision_config": "eager"}
+    )
+    assert "cu_seq_lens_q" in kwargs
