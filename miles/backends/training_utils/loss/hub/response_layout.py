@@ -6,9 +6,11 @@ the layout's `sum_of_sample_mean`; only the layout knows which rows exist. The l
 
 - `PackedSlices`, on a platform with dynamic shapes: the rows are the responses, each sliced out of the packed
   logits and concatenated, `[sum(R)]` on this CP rank.
-- `PaddedRows`, on a platform without dynamic shapes with the torchtitan trainer. TorchTPU compiles every eager
-  op per input shape, and RL responses rarely repeat a length, so slicing compiles thousands of programs per
-  step. The rows are the `[T]` rows of the padded microbatch, which the trainer rounds to a few lengths:
+- `PaddedRows`, on a platform without dynamic shapes with a torch-native trainer (torchtitan or FSDP, which
+  share the actor and its packed `thd` microbatches). Such a platform compiles every eager op per input
+  shape, and RL responses rarely repeat a length, so slicing compiles thousands of programs per step. The rows are
+  the `[T]` rows of the padded microbatch, which the trainer rounds to a bounded set of lengths (torchtitan: its
+  length buckets; FSDP: multiples of `--data-pad-size-multiplier`):
   prompt and padding rows are masked out, and a per-row divisor reproduces the per-sample mean and its
   gradient. Per-sample tensors stay on the host and reach the device in one copy each; a forward-only pass
   copies its results back without waiting and reads them once, after its last microbatch.
@@ -61,7 +63,9 @@ _PADDED_ROWS_ADVANTAGE_ESTIMATORS = ("grpo", "reinforce_plus_plus", "reinforce_p
 # all-gathers the per-row results of the CP ranks' shares)
 _PADDED_ROWS_REQUIREMENTS: dict[str, Callable[[Namespace], bool]] = {
     "--qkv-format thd": lambda args: args.qkv_format == "thd",
-    "--pipeline-model-parallel-size 1": lambda args: args.pipeline_model_parallel_size == 1,
+    # FSDP has no pipeline parallelism, so no such option
+    "--pipeline-model-parallel-size 1": lambda args: args.train_backend == "fsdp"
+    or args.pipeline_model_parallel_size == 1,
     f"--advantage-estimator in {_PADDED_ROWS_ADVANTAGE_ESTIMATORS}": lambda args: args.advantage_estimator
     in _PADDED_ROWS_ADVANTAGE_ESTIMATORS,
 }
@@ -77,6 +81,9 @@ _UNSUPPORTED_FEATURES: dict[str, Callable[[Namespace], bool]] = {
     "--custom-pg-loss-reducer-function-path": lambda args: args.custom_pg_loss_reducer_function_path is not None,
     "--dump-details": lambda args: args.dump_details is not None,
     "multi-LoRA": is_multi_lora_enabled,
+    # on padded rows, true on-policy scoring is implemented only for the torchtitan trainer
+    "--true-on-policy-mode with --train-backend fsdp": lambda args: args.train_backend == "fsdp"
+    and args.true_on_policy_mode,
 }
 
 # fn(chunk logits [n, V], targets [n], per-row side input [n, ...] or None) -> named per-row results
@@ -151,11 +158,15 @@ class ResponseLayout(Protocol):
         """
 
 
+# the trainers built on the torch-native actor, which pads each packed microbatch
+_PADDED_ROWS_TRAIN_BACKENDS = ("torchtitan", "fsdp")
+
+
 def padded_rows_enabled(args: Namespace) -> bool:
-    """Whether losses run on `PaddedRows`: the torchtitan trainer pads every microbatch on such a platform."""
+    """Whether losses run on `PaddedRows`: a torch-native trainer pads every microbatch on such a platform."""
     return (
         not platforms.current_platform.dynamic_shapes
-        and args.train_backend == "torchtitan"
+        and args.train_backend in _PADDED_ROWS_TRAIN_BACKENDS
         and args.loss_type in _PADDED_ROWS_LOSS_TYPES
     )
 

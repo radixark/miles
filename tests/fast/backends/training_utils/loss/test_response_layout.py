@@ -373,9 +373,10 @@ def static_shapes(monkeypatch):
         (dict(), True),
         (dict(loss_type="score_centering"), True),
         (dict(loss_type="sft_loss"), False),
-        (dict(train_backend="fsdp"), False),
+        (dict(train_backend="fsdp"), True),
+        (dict(train_backend="megatron"), False),
     ],
-    ids=["policy-loss", "score-centering", "sft-loss", "fsdp"],
+    ids=["policy-loss", "score-centering", "sft-loss", "fsdp", "megatron"],
 )
 def test_a_static_shape_platform_pads_the_losses_written_on_the_layout(static_shapes, overrides, enabled):
     assert padded_rows_enabled(_startup_args(**overrides)) is enabled
@@ -388,6 +389,8 @@ def test_a_static_shape_platform_pads_the_losses_written_on_the_layout(static_sh
         (dict(loss_type="score_centering", use_sampling_support_replay=True), "--use-sampling-support-replay"),
         (dict(advantage_estimator="gspo"), "--advantage-estimator"),
         (dict(log_probs_backend="fused"), "--log-probs-backend fused"),
+        # on padded rows, true on-policy scoring is implemented only for the torchtitan trainer
+        (dict(train_backend="fsdp", true_on_policy_mode=True), "--true-on-policy-mode with --train-backend fsdp"),
     ],
 )
 def test_a_static_shape_platform_refuses_what_padded_rows_cannot_score(static_shapes, overrides, refused):
@@ -404,6 +407,7 @@ def test_a_supported_run_and_every_dynamic_shape_run_pass_startup(static_shapes,
         # the custom TIS function is never called without --use-tis
         validate_response_layout_args(_startup_args(custom_tis_function_path="pkg.tis"))
         validate_response_layout_args(_startup_args(use_opd=True))  # its advantages and metric are per token
+        validate_response_layout_args(_startup_args(true_on_policy_mode=True))  # torchtitan's own scorer
         assert not caplog.records
         validate_response_layout_args(_startup_args(loss_type="sft_loss", use_tis=True))  # not on the layout
         assert "per-sample loss path" in caplog.text
@@ -462,3 +466,27 @@ def _cp_worker(rank: int, world_size: int, port: int) -> None:
 def test_padded_rows_on_a_cp_share_of_the_logits_match_the_whole_logits():
     """Four CP ranks (32 rows each): the last response straddles the third boundary, the fourth rank ends in padding."""
     run_multiprocess(_cp_worker, world_size=4)
+
+
+@pytest.mark.parametrize(
+    "flags,refused",
+    [
+        (["--advantage-estimator", "gspo"], "--advantage-estimator"),
+        (["--rollout-top-k", "10"], "--use-sampling-support-replay"),
+    ],
+)
+def test_fsdp_on_a_static_shape_platform_refuses_at_parsing_what_padded_rows_cannot_score(
+    static_shapes, flags, refused
+):
+    """Miles' own parser, not a namespace: FSDP's argument validation runs the layout's startup check."""
+    from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
+
+    with pytest.raises(ValueError, match=re.escape(refused)):
+        parse_fsdp_test_config(*flags)
+
+
+def test_fsdp_on_a_static_shape_platform_parses_a_run_padded_rows_scores(static_shapes):
+    from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
+
+    config = parse_fsdp_test_config("--advantage-estimator", "grpo")
+    assert config.train_backend == "fsdp"

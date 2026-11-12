@@ -414,10 +414,13 @@ def parse_args_and_get_parser(
             validate_kernel_backend_args,
             validate_platform_args,
         )
+        from miles.backends.training_utils.loss.hub.response_layout import validate_response_layout_args
 
         validate_hybrid_shard_args(args)
         validate_kernel_backend_args(args)
         validate_platform_args(args)
+        # FSDP scores padded rows on a platform without dynamic shapes, as torchtitan does
+        validate_response_layout_args(args)
 
     if backend != "megatron":
         training_backend_arg_names.update(
