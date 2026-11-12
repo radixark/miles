@@ -1,4 +1,5 @@
 import gc
+import time
 import weakref
 from argparse import Namespace
 
@@ -281,7 +282,16 @@ class TestGetRolloutDataMediaRebuild:
 
 
 class TestTokenSpaceMediaWindow:
-    def _run(self, monkeypatch: pytest.MonkeyPatch, *, whole_round: bool, schedule: list[list[int]] | None):
+    _KEYS = (
+        "tokens",
+        "multimodal_train_inputs",
+        "mrope_position_ids",
+        "loss_masks",
+        "total_lengths",
+        "response_lengths",
+    )
+
+    def _open(self, monkeypatch: pytest.MonkeyPatch, *, whole_round: bool, schedule: list[list[int]] | None):
         num_samples, micro_batch_size = 6, 2
         scheduled = {} if schedule is None else {"micro_batch_indices": schedule, "num_microbatches": [len(schedule)]}
         built = []
@@ -311,6 +321,14 @@ class TestTokenSpaceMediaWindow:
             gc.collect()
             return sum(ref() is not None for ref in built)
 
+        submitted = []
+        submit = token_space_media_process._submit_sample_build
+
+        def record_submit(processor, sample_multimodal_inputs, *args, **kwargs):
+            submitted.append(int(sample_multimodal_inputs["images"][0].split("/")[-1].split(".")[0]))
+            return submit(processor, sample_multimodal_inputs, *args, **kwargs)
+
+        monkeypatch.setattr(token_space_media_process, "_submit_sample_build", record_submit)
         monkeypatch.setattr(data_utils, "get_parallel_state", lambda: _parallel_state(dp_size=1))
         monkeypatch.setattr(context_parallel, "get_parallel_state", lambda: _parallel_state(dp_size=1))
         monkeypatch.setattr(data_utils, "process_rollout_data", process)
@@ -337,34 +355,64 @@ class TestTokenSpaceMediaWindow:
             token_space_processor=token_space_media_process.TrainerProcessor(core=Processor(), image_device=None),
         )
         (data_iterator,), (num_microbatches,) = data_utils.get_data_iterator(args, None, rollout)
-        keys = ["tokens", "multimodal_train_inputs", "mrope_position_ids", "loss_masks"]
-        keys += ["total_lengths", "response_lengths"]
+        return data_iterator, num_microbatches, micro_batch_size, submitted, built, live
 
-        live_after_forward, pixels = [], []
+    def _run(self, monkeypatch: pytest.MonkeyPatch, *, whole_round: bool, schedule: list[list[int]] | None):
+        data_iterator, num_microbatches, micro_batch_size, submitted, _, live = self._open(
+            monkeypatch, whole_round=whole_round, schedule=schedule
+        )
+        live_after_forward, pixels, started = [], [], []
         for _ in range(2):
             data_iterator.reset()
             for _ in range(num_microbatches):
-                batch = data_utils.get_batch(data_iterator, keys)
+                batch = data_utils.get_batch(data_iterator, self._KEYS)
                 pixels.append(batch["multimodal_train_inputs"]["pixel_values"][::2, 0].tolist())
                 del batch
                 live_after_forward.append(live())
-        return live_after_forward, pixels, micro_batch_size
+                started.append([*submitted])
+                submitted.clear()
+        return live_after_forward, pixels, started, micro_batch_size
 
     @pytest.mark.parametrize(
-        ("schedule", "expected"),
-        [(None, [[0.0, 1.0], [2.0, 3.0], [4.0, 5.0]]), ([[4, 1], [0, 5], [3, 2]], [[4.0, 1.0], [0.0, 5.0], [3.0, 2.0]])],
+        ("schedule", "expected", "expected_started"),
+        [
+            (None, [[0.0, 1.0], [2.0, 3.0], [4.0, 5.0]], [[0, 1, 2, 3], [4, 5], []]),
+            ([[4, 1], [0, 5], [3, 2]], [[4.0, 1.0], [0.0, 5.0], [3.0, 2.0]], [[4, 1, 0, 5], [3, 2], []]),
+        ],
     )
     def test_each_micro_batch_is_built_just_ahead_and_freed_after_use(
-        self, monkeypatch: pytest.MonkeyPatch, schedule: list[list[int]] | None, expected: list[list[float]]
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        schedule: list[list[int]] | None,
+        expected: list[list[float]],
+        expected_started: list[list[int]],
     ) -> None:
-        live_after_forward, pixels, micro_batch_size = self._run(monkeypatch, whole_round=False, schedule=schedule)
+        live_after_forward, pixels, started, micro_batch_size = self._run(
+            monkeypatch, whole_round=False, schedule=schedule
+        )
 
         assert pixels == expected * 2
+        assert started == expected_started * 2
         assert max(live_after_forward) <= micro_batch_size
         assert live_after_forward[2] == 0
 
+    def test_reset_frees_the_builds_a_pass_cut_short_had_started(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        data_iterator, _, _, _, built, live = self._open(monkeypatch, whole_round=False, schedule=None)
+
+        def wait_until(condition) -> None:
+            deadline = time.monotonic() + 10
+            while not condition():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+
+        data_utils.get_batch(data_iterator, self._KEYS)
+        wait_until(lambda: len(built) == 4)
+        data_iterator.reset()
+        wait_until(lambda: live() == 0)
+
     def test_whole_round_keeps_every_build_for_the_step(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        live_after_forward, pixels, _ = self._run(monkeypatch, whole_round=True, schedule=None)
+        live_after_forward, pixels, started, _ = self._run(monkeypatch, whole_round=True, schedule=None)
 
         assert pixels == [[0.0, 1.0], [2.0, 3.0], [4.0, 5.0]] * 2
-        assert live_after_forward == [6] * 6
+        assert started == [[0, 1, 2, 3, 4, 5], *[[]] * 5]
+        assert live_after_forward[2:] == [6] * 4
