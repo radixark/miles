@@ -80,8 +80,9 @@ def user_turn(payload: bytes | None, text: str, mime_type: str = "image/png") ->
 class TokenSpaceChatBackend:
     """An engine that expands each image placeholder after mm_token_expansion_start_len as its processor does."""
 
-    def __init__(self, vlm, *, count_bias_on_call: dict[int, int] | None = None):
+    def __init__(self, vlm, *, count_bias_on_call: dict[int, int] | None = None, image_kwargs: dict | None = None):
         self.vlm = vlm
+        self.image_kwargs = image_kwargs or {}
         self.count_bias_on_call = count_bias_on_call or {}
         self.calls: list[dict[str, Any]] = []
         self.host = "127.0.0.1"
@@ -113,7 +114,7 @@ class TokenSpaceChatBackend:
         image_processor = self.vlm.processor.image_processor
         source = io.BytesIO(base64.b64decode(ref.partition(",")[2])) if ref.startswith("data:") else ref
         with Image.open(source) as handle:
-            grid = image_processor(images=[handle.convert("RGB")], return_tensors="pt")
+            grid = image_processor(images=[handle.convert("RGB")], return_tensors="pt", **self.image_kwargs)
         return int(grid["image_grid_thw"][0].prod()) // image_processor.merge_size**2
 
     def _expand(self, payload: dict) -> list[int]:
@@ -172,7 +173,7 @@ def server_args(shared_media_dir: Path, **extra) -> dict[str, Any]:
         "use_output_store": False,
         "rollout_top_logprobs_num": 0,
         "rollout_sampling_logprobs_mode": "selected",
-        "sglang": make_sglang_config(speculative_algorithm=None),
+        "sglang": make_sglang_config(speculative_algorithm=None, mm_process_config=None),
         "num_layers": None,
         "raw_megatron": MegatronConfig(trainers=[], base_args={}),
         "save_debug_trajectory_data": None,
@@ -196,8 +197,15 @@ def server_args(shared_media_dir: Path, **extra) -> dict[str, Any]:
 
 
 @contextmanager
-def session_server(vlm, shared_media_dir: Path, *, count_bias_on_call: dict[int, int] | None = None, **extra):
-    backend = TokenSpaceChatBackend(vlm, count_bias_on_call=count_bias_on_call)
+def session_server(
+    vlm,
+    shared_media_dir: Path,
+    *,
+    count_bias_on_call: dict[int, int] | None = None,
+    engine_image_kwargs: dict | None = None,
+    **extra,
+):
+    backend = TokenSpaceChatBackend(vlm, count_bias_on_call=count_bias_on_call, image_kwargs=engine_image_kwargs)
     backend.start()
     args = SimpleNamespace(**server_args(shared_media_dir, **extra))
     try:
@@ -292,6 +300,22 @@ class TestEngineExpansionCheck:
             response = chat(env, session_id, second)
             assert response.status_code == 200, response.content
             assert env.backend.calls[-1]["input_ids"].count(vlm.video_pad_id) == 1
+
+    def test_images_are_counted_with_the_engines_image_settings(self, vlm, tmp_path):
+        image = {"min_pixels": 4096, "max_pixels": 16384}
+        shot = tmp_path / "shot2.png"
+        shot.write_bytes(SHOT2)
+        engine = TokenSpaceChatBackend(vlm, image_kwargs=image)
+        assert engine._count(str(shot)) != TokenSpaceChatBackend(vlm)._count(str(shot))
+        sglang = make_sglang_config(speculative_algorithm=None, mm_process_config={"image": image})
+        with session_server(vlm, tmp_path, engine_image_kwargs=image, sglang=sglang) as env:
+            session_id = _create_session(env.url)
+            first = [user_turn(SHOT1, "one")]
+            response = chat(env, session_id, first)
+            assert response.status_code == 200, response.content
+            second = first + [response.json()["choices"][0]["message"], user_turn(SHOT2, "two")]
+            response = chat(env, session_id, second)
+            assert response.status_code == 200, response.content
 
 
 class TestQwen38ExpansionCheck:

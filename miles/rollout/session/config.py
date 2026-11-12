@@ -54,6 +54,8 @@ class SessionServerConfig(FrozenStrictBaseModel):
     inline_media: bool
     # Sent with each output store request; see pp_layer_splits.
     replay_layer_splits: list[int]
+    # The actor engines' mm_process_config["image"], which their image processor takes as kwargs.
+    image_process_config: dict[str, Any]
 
 
 def compute_session_server_config(
@@ -99,6 +101,11 @@ def compute_session_server_config(
         shared_media_dir=run_media_dir(args),
         inline_media=args.inline_media,
         replay_layer_splits=args.replay_layer_splits,
+        image_process_config=(
+            (args.sglang.actor_value("mm_process_config") or {}).get("image") or {}
+            if args.multimodal_token_space_processing
+            else {}
+        ),
     )
 
 
