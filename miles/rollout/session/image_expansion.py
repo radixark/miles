@@ -68,6 +68,10 @@ def expand_input_ids(ids: Sequence[int], counts: Sequence[int], placeholder_id: 
     return expanded
 
 
+def carries_only_images(request_body: dict[str, Any]) -> bool:
+    return set(stored_media_refs(request_body.get("messages") or []) or {}) <= {"images"}
+
+
 def expected_expansion(request_body: dict[str, Any], counter: ImageTokenCounter) -> list[int]:
     """The placeholder suffix that was sent, with each new image expanded into its counted tokens."""
     suffix = request_body[MM_PLACEHOLDER_SUFFIX]
@@ -83,7 +87,8 @@ def expected_expansion(request_body: dict[str, Any], counter: ImageTokenCounter)
 
 def assert_engine_expansion_matches(request_body: dict[str, Any], counter: ImageTokenCounter) -> None:
     """Compare the engine's expansion after ``adopt_token_space_prompt``, which checked the prefix it kept."""
-    if MM_PLACEHOLDER_SUFFIX not in request_body:
+    # Video and audio placeholders are not counted, so their turns keep the prefix check alone.
+    if MM_PLACEHOLDER_SUFFIX not in request_body or not carries_only_images(request_body):
         return
     start = request_body[MM_TOKEN_EXPANSION_START_LEN]
     effective = request_body["input_ids"][start:]
