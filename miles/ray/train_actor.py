@@ -3,9 +3,10 @@ import functools
 import logging
 import os
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import ray
@@ -23,6 +24,7 @@ from miles.backends.training_utils.types import TrainStepOutput
 from miles.platforms import current_platform, tpu_shared_slice
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.utils import object_store, observers
+from miles.utils.args.configs.train import parse_train_env_vars
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.process_identity import TrainProcessIdentity
@@ -99,6 +101,94 @@ def _get_nvml_pci_bus_id(device: int) -> str:
     props = torch.cuda.get_device_properties(device)
     # NVML's canonical nvmlPciInfo_t.busId form: 8-hex-digit domain, uppercase, function 0
     return f"{props.pci_domain_id:08X}:{props.pci_bus_id:02X}:{props.pci_device_id:02X}.0"
+
+
+_MAX_AUTO_TRAINER_CPU_THREADS = 48
+_DEFAULT_CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+
+def _affinity_host_cpus() -> int:
+    try:
+        count = len(os.sched_getaffinity(0))
+        if count > 0:
+            return count
+    except (AttributeError, OSError):
+        pass
+    return os.cpu_count() or 1
+
+
+def _cgroup_cpu_quota(cgroup_root: Path | None = None) -> int | None:
+    root = _DEFAULT_CGROUP_ROOT if cgroup_root is None else cgroup_root
+    # cgroup v2: "<max> <period>" (e.g. "1600000 100000" -> 16, "max 100000" -> unlimited).
+    try:
+        parts = (root / "cpu.max").read_text().split()
+        if len(parts) >= 2:
+            if parts[0] == "max":
+                return None
+            quota, period = int(parts[0]), int(parts[1])
+            if quota > 0 and period > 0:
+                return max(1, quota // period)
+            return None
+    except (OSError, ValueError):
+        pass
+
+    # cgroup v1 fallback: cpu.cfs_quota_us / cpu.cfs_period_us (-1 means unlimited).
+    try:
+        quota = int((root / "cpu" / "cpu.cfs_quota_us").read_text().strip())
+        period = int((root / "cpu" / "cpu.cfs_period_us").read_text().strip())
+        if quota > 0 and period > 0:
+            return max(1, quota // period)
+    except (OSError, ValueError):
+        pass
+
+    return None
+
+
+def _available_host_cpus(cgroup_root: Path | None = None) -> int:
+    avail = _affinity_host_cpus()
+    quota = _cgroup_cpu_quota(cgroup_root)
+    if quota is not None:
+        return min(avail, quota)
+    return avail
+
+
+def resolve_trainer_cpu_threads(
+    *,
+    trainer_cpu_threads: int | None,
+    optimizer_cpu_offload: bool,
+    train_env_vars: Mapping[str, str] | str,
+    avail_cpus: int,
+    devices_on_node: int,
+    numa_cpus: int | None = None,
+    current_threads: int | None = None,
+    max_auto_threads: int = _MAX_AUTO_TRAINER_CPU_THREADS,
+) -> int | None:
+    # Ray reserves num_cpus=0.4 per trainer actor so rollout engines can co-schedule, which makes Ray set
+    # OMP_NUM_THREADS=1 and leaves torch with 1 intra-op thread. Conversely, when torch sizes its pool for the
+    # whole host across multi-rank nodes without OMP_NUM_THREADS pinned, N ranks oversubscribe the host N-fold.
+    # Under --optimizer-cpu-offload (or explicit --trainer-cpu-threads), size each rank's intra-op pool explicitly.
+    env_vars = parse_train_env_vars(train_env_vars)
+    if trainer_cpu_threads is not None:
+        if "OMP_NUM_THREADS" in env_vars:
+            raise ValueError(
+                "Cannot set both --trainer-cpu-threads and OMP_NUM_THREADS in --train-env-vars; pass one or the other."
+            )
+        return trainer_cpu_threads
+    if "OMP_NUM_THREADS" in env_vars:
+        return None
+    if not optimizer_cpu_offload:
+        return None
+    divisor = max(1, devices_on_node)
+    per_worker_cpus = avail_cpus // divisor
+    threads = max(1, min(per_worker_cpus, max_auto_threads))
+    effective_avail = min(avail_cpus, numa_cpus) if numa_cpus is not None and numa_cpus > 0 else avail_cpus
+    if numa_cpus is not None and numa_cpus > 0:
+        threads = max(1, min(threads, numa_cpus))
+    # On a non-Ray single-worker pod (e.g. Kubernetes with OMP_NUM_THREADS unset), torch already sizes its pool to the
+    # host; avoid lowering it to max_auto_threads while it fits within the available/cgroup/NUMA CPU budget.
+    if divisor == 1 and current_threads is not None and threads < current_threads <= effective_avail:
+        return None
+    return threads
 
 
 class TrainRayActor(NodeProbeMixin):
@@ -272,6 +362,12 @@ class TrainRayActor(NodeProbeMixin):
             args.backend.world_size = dist.get_world_size()
         rebind_env_reporting(args)
 
+        # Sample container/host CPU affinity (and cgroup quota) before NVML pins this process to a single socket's
+        # NUMA node, so dividing by the node's device count does not halve the per-worker thread budget on
+        # multi-socket hosts.
+        host_avail_cpus = _available_host_cpus()
+        numa_bound = False
+
         try:
             if not current_platform.nvml_numa_affinity:
                 logger.info(f"{current_platform.device_type} trainer: no NVML device to bind NUMA affinity to")
@@ -290,6 +386,7 @@ class TrainRayActor(NodeProbeMixin):
                 handle = pynvml.nvmlDeviceGetHandleByPciBusId(bus_id)
                 nvml_index = pynvml.nvmlDeviceGetIndex(handle)
                 pynvml.nvmlDeviceSetCpuAffinity(handle)
+                numa_bound = True
 
                 logger.info(f"Set NUMA affinity for cuda:{device} (NVML index {nvml_index}, PCI bus id {bus_id})")
                 pynvml.nvmlShutdown()
@@ -298,6 +395,29 @@ class TrainRayActor(NodeProbeMixin):
             logger.info("Warning: pynvml not available, skipping NUMA affinity setup")
         except Exception as e:
             logger.info(f"Warning: Failed to set NUMA affinity: {e}")
+
+        # Divide by the node's device count (args.num_gpus_per_node) rather than per-role GPUs per node so critic
+        # ranks sharing the actor's placement group and trainers sharing a host with rollout engines do not
+        # oversubscribe host CPUs.
+        devices_on_node = args.num_gpus_per_node
+        cpu_threads = resolve_trainer_cpu_threads(
+            trainer_cpu_threads=args.trainer_cpu_threads,
+            optimizer_cpu_offload=args.backend.optimizer_cpu_offload,
+            train_env_vars=args.train_env_vars,
+            avail_cpus=host_avail_cpus,
+            devices_on_node=devices_on_node,
+            numa_cpus=_affinity_host_cpus() if numa_bound else None,
+            current_threads=torch.get_num_threads(),
+        )
+        if cpu_threads is not None:
+            torch.set_num_threads(cpu_threads)
+            if args.backend.rank == 0:
+                source = (
+                    "--trainer-cpu-threads"
+                    if args.trainer_cpu_threads is not None
+                    else f"--optimizer-cpu-offload auto ({host_avail_cpus} host CPUs / {devices_on_node} devices per node)"
+                )
+                logger.info(f"Configured PyTorch intra-op CPU threads to {cpu_threads} ({source})")
 
         self._heartbeat.bump()
 
