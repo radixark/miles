@@ -171,12 +171,27 @@ def padded_rows_enabled(args: Namespace) -> bool:
     )
 
 
+def _fsdp_pads_to_one_length(args: Namespace) -> bool:
+    """Whether every FSDP microbatch within --max-tokens-per-gpu pads to one length, --data-pad-size-multiplier."""
+    return bool(
+        args.use_dynamic_batch_size
+        and args.max_tokens_per_gpu is not None
+        and args.data_pad_size_multiplier >= args.max_tokens_per_gpu
+    )
+
+
+# RowLogProb compiles one program per padded length, and torch._dynamo fails a step past its recompile limit
+_FSDP_ONE_LENGTH = "--use-dynamic-batch-size with --data-pad-size-multiplier >= --max-tokens-per-gpu"
+
+
 def validate_response_layout_args(args: Namespace) -> None:
     """On a platform without dynamic shapes, refuse at startup a run `PaddedRows` cannot score.
 
     The per-sample path it would otherwise need compiles a program per response length on such a platform,
     so the run would be impractically slow rather than wrong. A loss not written on the layout takes that
-    path, which is only warned about.
+    path, which is only warned about. FSDP with --entropy-coef 0 scores with `RowLogProb`, compiled once per
+    padded length, so it needs one length (`_FSDP_ONE_LENGTH`); torchtitan pads every microbatch to
+    --seq-length itself.
     """
     if platforms.current_platform.dynamic_shapes:
         return
@@ -188,7 +203,10 @@ def validate_response_layout_args(args: Namespace) -> None:
         )
         return
     problems = []
-    if missing := [name for name, met in _PADDED_ROWS_REQUIREMENTS.items() if not met(args)]:
+    missing = [name for name, met in _PADDED_ROWS_REQUIREMENTS.items() if not met(args)]
+    if args.train_backend == "fsdp" and args.entropy_coef == 0 and not _fsdp_pads_to_one_length(args):
+        missing.append(f"{_FSDP_ONE_LENGTH} (one padded length for the compiled log-prob op)")
+    if missing:
         problems.append(f"needs {', '.join(missing)}")
     if unsupported := [name for name, enabled in _UNSUPPORTED_FEATURES.items() if enabled(args)]:
         problems.append(f"does not implement {', '.join(unsupported)}")

@@ -357,6 +357,10 @@ def _startup_args(**overrides) -> Namespace:
         custom_pg_loss_reducer_function_path=None,
         dump_details=None,
         multi_lora=False,
+        entropy_coef=0.0,
+        use_dynamic_batch_size=True,
+        max_tokens_per_gpu=2048,
+        data_pad_size_multiplier=2048,
     )
     return Namespace(**{**values, **overrides})
 
@@ -485,8 +489,88 @@ def test_fsdp_on_a_static_shape_platform_refuses_at_parsing_what_padded_rows_can
         parse_fsdp_test_config(*flags)
 
 
+_ONE_LENGTH_FLAGS = ("--use-dynamic-batch-size", "--max-tokens-per-gpu", "2048", "--data-pad-size-multiplier", "2048")
+
+
 def test_fsdp_on_a_static_shape_platform_parses_a_run_padded_rows_scores(static_shapes):
     from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
 
-    config = parse_fsdp_test_config("--advantage-estimator", "grpo")
+    config = parse_fsdp_test_config("--advantage-estimator", "grpo", *_ONE_LENGTH_FLAGS)
     assert config.train_backend == "fsdp"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        dict(use_dynamic_batch_size=False, max_tokens_per_gpu=None),
+        dict(data_pad_size_multiplier=128),
+        dict(max_tokens_per_gpu=4096),
+        dict(max_tokens_per_gpu=None),
+    ],
+    ids=["fixed-micro-batches", "small-pad", "cap-above-pad", "no-cap"],
+)
+def test_fsdp_with_the_compiled_log_prob_op_refuses_more_than_one_padded_length(static_shapes, overrides):
+    """RowLogProb compiles one program per padded length; past torch._dynamo's recompile limit a step fails."""
+    with pytest.raises(ValueError, match=re.escape(response_layout._FSDP_ONE_LENGTH)):
+        validate_response_layout_args(_startup_args(train_backend="fsdp", **overrides))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        dict(),
+        dict(data_pad_size_multiplier=4096),
+        dict(entropy_coef=0.01, data_pad_size_multiplier=128),  # the eager chunked path, not RowLogProb
+        dict(train_backend="torchtitan", data_pad_size_multiplier=128),  # pads every microbatch to --seq-length
+    ],
+    ids=["pad-equals-cap", "pad-above-cap", "entropy-coef", "torchtitan"],
+)
+def test_one_padded_length_or_no_compiled_log_prob_op_passes_startup(static_shapes, overrides):
+    validate_response_layout_args(_startup_args(**{"train_backend": "fsdp", **overrides}))
+
+
+def test_fsdp_refuses_at_parsing_a_run_with_more_than_one_padded_length(static_shapes):
+    from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
+
+    with pytest.raises(ValueError, match=re.escape(response_layout._FSDP_ONE_LENGTH)):
+        parse_fsdp_test_config("--advantage-estimator", "grpo")  # fixed micro-batches of 1 sample
+    with pytest.raises(ValueError, match=re.escape(response_layout._FSDP_ONE_LENGTH)):
+        parse_fsdp_test_config(
+            "--advantage-estimator", "grpo", "--use-dynamic-batch-size", "--max-tokens-per-gpu", "2048"
+        )  # the default --data-pad-size-multiplier 128: up to 16 padded lengths
+
+
+_RECOMPILE_PROBE = """
+import torch
+from miles import platforms
+
+platforms.current_platform.dynamic_shapes = False
+platforms.current_platform.compile_backend = "eager"
+from miles.backends.training_utils.loss.hub.row_log_prob import RowLogProb
+
+def step(rows):
+    logits = torch.randn(rows, 64).to(torch.bfloat16).requires_grad_(True)
+    targets = torch.randint(0, 64, (rows,))
+    log_probs, _ = RowLogProb.apply(logits, targets, 1.0, False)
+    log_probs.sum().backward()
+
+lengths = [128 * k for k in range(1, int(__import__("sys").argv[1]) + 1)]
+for rows in lengths:
+    step(rows)
+print("ok", len(lengths))
+"""
+
+
+@pytest.mark.parametrize("lengths,fails", [(1, False), (8, False), (9, True)])
+def test_the_compiled_log_prob_op_fails_past_the_recompile_limit(lengths, fails):
+    """Why one padded length: the ninth length fails the step (torch._dynamo's recompile limit, 8 in torch 2.14)."""
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, "-c", _RECOMPILE_PROBE, str(lengths)], capture_output=True, text=True, timeout=600
+    )
+    if fails:
+        assert result.returncode != 0 and "Hard failure due to fullgraph=True" in result.stderr, result.stderr[-2000:]
+    else:
+        assert result.returncode == 0 and f"ok {lengths}" in result.stdout, result.stderr[-2000:]
