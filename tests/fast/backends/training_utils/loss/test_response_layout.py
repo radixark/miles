@@ -24,6 +24,7 @@ from miles.backends.training_utils.loss.hub.losses import policy_loss_function
 from miles.backends.training_utils.loss.hub.response_layout import (
     PackedSlices,
     PaddedRows,
+    check_one_padded_length,
     padded_rows_enabled,
     validate_response_layout_args,
 )
@@ -538,6 +539,62 @@ def test_fsdp_refuses_at_parsing_a_run_with_more_than_one_padded_length(static_s
         parse_fsdp_test_config(
             "--advantage-estimator", "grpo", "--use-dynamic-batch-size", "--max-tokens-per-gpu", "2048"
         )  # the default --data-pad-size-multiplier 128: up to 16 padded lengths
+
+
+def _fsdp_args(**overrides):
+    args = _args(entropy_coef=0.0)
+    for name, value in {
+        "train_backend": "fsdp",
+        "data_pad_size_multiplier": PADDED_ROWS,
+        "max_tokens_per_gpu": PADDED_ROWS,
+        **overrides,
+    }.items():
+        setattr(args, name, value)
+    return args
+
+
+def test_fsdp_scores_one_padded_length_with_the_compiled_log_prob_op():
+    """PaddedRows refuses, before RowLogProb compiles it, a microbatch padded beyond --data-pad-size-multiplier."""
+    common = dict(with_entropy=True, use_sampling_mask=False)
+    for args, refused in ((_fsdp_args(), False), (_fsdp_args(data_pad_size_multiplier=PADDED_ROWS // 2), True)):
+        inputs = _inputs(args)
+        batch = _batch(inputs, "policy_loss")
+        padded = _padded(inputs["policy_logits"])
+        layout = PaddedRows.build(args, batch, padded)
+        if refused:
+            with pytest.raises(ValueError, match=f"a padded microbatch of {PADDED_ROWS} rows"):
+                layout.forward_log_probs(padded, **common)
+        else:
+            layout.forward_log_probs(padded, **common)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_fsdp_microbatches_of_an_accepted_run_pad_to_one_length_unless_a_sample_exceeds_the_cap(seed):
+    """Through Miles' own fixed-shape scheduling and get_batch's padding, with the cap equal to the pad."""
+    from miles.backends.training_utils.data.rollout import _num_microbatches_within_cap
+    from miles.utils.data import padded_token_count
+    from miles.utils.seqlen_balancing import get_seqlen_balanced_partitions
+
+    rng = np.random.default_rng(seed)
+    cap = pad = 2048
+    args = _fsdp_args(data_pad_size_multiplier=pad, max_tokens_per_gpu=cap)
+    lengths = [int(x) for x in rng.integers(20, cap + 1, size=int(rng.integers(1, 40)))]
+    for oversized in (False, True):
+        if oversized:
+            lengths = [*lengths, int(rng.integers(cap + 1, 4 * cap))]
+        num = _num_microbatches_within_cap(lengths, cap)
+        padded = {
+            padded_token_count(sum(lengths[i] for i in part), pad)
+            for part in get_seqlen_balanced_partitions(lengths, num, equal_size=False)
+        }
+        if not oversized:
+            assert padded == {pad}
+            check_one_padded_length(args, pad)
+        else:
+            assert max(padded) > pad
+            with pytest.raises(ValueError, match="FSDP's compiled log-prob op runs one padded length"):
+                for rows in padded:
+                    check_one_padded_length(args, rows)
 
 
 _RECOMPILE_PROBE = """

@@ -184,6 +184,23 @@ def _fsdp_pads_to_one_length(args: Namespace) -> bool:
 _FSDP_ONE_LENGTH = "--use-dynamic-batch-size with --data-pad-size-multiplier >= --max-tokens-per-gpu"
 
 
+def check_one_padded_length(args: Namespace, num_rows: int) -> None:
+    """Refuse an FSDP microbatch whose padded length is not --data-pad-size-multiplier, before RowLogProb compiles it.
+
+    With `_FSDP_ONE_LENGTH` (checked at startup) every microbatch within the cap pads to that one length; only a sample
+    longer than --max-tokens-per-gpu, which gets a microbatch of its own, pads to more. So RowLogProb compiles one
+    padded length: two forwards (with and without entropy) and one backward, within torch._dynamo's recompile limit.
+    """
+    if args.train_backend == "fsdp" and num_rows != args.data_pad_size_multiplier:
+        raise ValueError(
+            f"a padded microbatch of {num_rows} rows on {platforms.current_platform.device_type}: FSDP's compiled "
+            f"log-prob op runs one padded length, --data-pad-size-multiplier {args.data_pad_size_multiplier}, and a "
+            f"sample longer than --max-tokens-per-gpu {args.max_tokens_per_gpu} would compile another; raise both "
+            "to at least the longest prompt plus --rollout-max-response-len, or drop longer prompts with "
+            "--rollout-max-prompt-len"
+        )
+
+
 def validate_response_layout_args(args: Namespace) -> None:
     """On a platform without dynamic shapes, refuse at startup a run `PaddedRows` cannot score.
 
@@ -469,6 +486,7 @@ class PaddedRows:
         targets = self._targets[self._local_rows]
         # RowLogProb has no entropy gradient and needs the whole vocabulary on this rank.
         if self.args.entropy_coef == 0 and get_parallel_state().tp.size == 1:
+            check_one_padded_length(self.args, self.num_rows)
             log_probs, entropy = RowLogProb.apply(
                 logits.squeeze(0), targets, self.args.rollout_temperature, with_entropy
             )
