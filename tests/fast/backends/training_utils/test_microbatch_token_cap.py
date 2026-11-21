@@ -55,5 +55,5 @@ def test_dp_ranks_raise_the_count_until_every_rank_fits_the_sample_cap(monkeypat
     monkeypatch.setattr(
         rollout, "GeneralPGUtil", SimpleNamespace(create=lambda g: SimpleNamespace(all_reduce=all_reduce))
     )
-    counts = rollout._agree_on_counts_within_sample_cap(torch.tensor([3]), [lengths], 8192, 4, dp_group=None)
+    counts = rollout._agree_on_counts_within_caps(torch.tensor([3]), [lengths], 8192, 4, dp_group=None)
     assert counts.tolist() == [4]

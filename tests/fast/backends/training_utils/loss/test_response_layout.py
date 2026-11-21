@@ -9,6 +9,7 @@ import dataclasses
 import itertools
 import logging
 import re
+import threading
 from argparse import Namespace
 
 import numpy as np
@@ -31,6 +32,7 @@ from miles.backends.training_utils.loss.hub.response_layout import (
 from miles.backends.training_utils.loss.hub.row_log_prob import RowLogProb
 from miles.backends.training_utils.loss.hub.score_centering_loss import score_centering_loss_function
 from miles.backends.training_utils.parallel import GroupInfo, get_parallel_state, set_parallel_state
+from miles.utils.seqlen_balancing import get_seqlen_balanced_partitions
 
 from .loss_test_utils import make_args, make_batch, make_inputs, make_parallel_state
 
@@ -595,6 +597,151 @@ def test_fsdp_microbatches_of_an_accepted_run_pad_to_one_length_unless_a_sample_
             with pytest.raises(ValueError, match="FSDP's compiled log-prob op runs one padded length"):
                 for rows in padded:
                     check_one_padded_length(args, rows)
+
+
+# rank 0 needs 9 microbatches and rank 1 needs 10; rank 0's balanced partition into 10 puts 2059 tokens in one
+_RANK0 = [
+    858,
+    1111,
+    1055,
+    861,
+    539,
+    1005,
+    449,
+    1358,
+    642,
+    471,
+    555,
+    958,
+    876,
+    1008,
+    162,
+    866,
+    1041,
+    812,
+    1165,
+    602,
+    482,
+    901,
+]
+_RANK1 = [1500] * 10 + [10] * 12
+
+
+def _largest_partition(lengths: list[int], num_partitions: int) -> int:
+    partitions = get_seqlen_balanced_partitions(lengths, num_partitions, equal_size=False)
+    return max(sum(lengths[i] for i in partition) for partition in partitions)
+
+
+class _ThreadDPGroup:
+    """GeneralPGUtil for DP ranks run as threads: each all_reduce takes the MAX over the ranks, a barrier per call (a
+    rank that skips a collective leaves its peer waiting until the barrier times out, as a stalled run would)."""
+
+    def __init__(self, world_size: int):
+        self.local = threading.local()
+        self.barrier = threading.Barrier(world_size, timeout=10)
+        self.inputs = [None] * world_size
+        self.calls = [0] * world_size
+
+    def create(self, group):
+        return self
+
+    def all_reduce(self, tensor, group, op):
+        assert op == dist.ReduceOp.MAX
+        rank = self.local.rank
+        self.calls[rank] += 1
+        self.inputs[rank] = tensor.clone()
+        self.barrier.wait()
+        result = torch.stack(self.inputs).amax(0)
+        self.barrier.wait()
+        tensor.copy_(result)
+
+    def run_on_every_rank(self, run_rank):
+        """`run_rank(rank)` on each DP rank, a thread; per rank what it returned or raised."""
+        outcomes = [None] * len(self.inputs)
+
+        def run(rank):
+            self.local.rank = rank
+            try:
+                outcomes[rank] = run_rank(rank)
+            except Exception as error:  # the test reads what each rank raised
+                outcomes[rank] = error
+
+        threads = [threading.Thread(target=run, args=(rank,)) for rank in range(len(outcomes))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        return outcomes
+
+
+def test_dp_ranks_raise_the_count_until_every_rank_fits_the_token_cap(monkeypatch):
+    """Without a sample cap too: two ranks end on the same counts after the same collectives, within the token cap."""
+    from miles.backends.training_utils.data import rollout
+
+    cap = 2048
+    ranks = [[_RANK0, _RANK1], [_RANK1, _RANK0]]  # two steps per rank
+    first = [max(rollout._num_microbatches_within_cap(rank[step], cap) for rank in ranks) for step in range(2)]
+    assert first == [10, 10] and _largest_partition(_RANK0, 10) > cap
+    group = _ThreadDPGroup(2)
+    monkeypatch.setattr(rollout, "GeneralPGUtil", group)
+    counts = group.run_on_every_rank(
+        lambda rank: rollout._agree_on_counts_within_caps(
+            torch.tensor(first), ranks[rank], cap, None, dp_group=None
+        ).tolist()
+    )
+    assert counts[0] == counts[1] and group.calls[0] == group.calls[1] >= 2, (counts, group.calls)
+    for rank in range(2):
+        for step in range(2):
+            assert _largest_partition(ranks[rank][step], counts[rank][step]) <= cap, (rank, step, counts)
+
+
+def _schedule_on_dp_ranks(monkeypatch, args, rank_lengths):
+    """get_data_iterator on each DP rank (a thread with its own samples); per rank its counts or what it raised, and the
+    all-reduces each rank ran."""
+    from miles.backends.training_utils.data import rollout
+    from miles.backends.training_utils.parallel import GroupInfo, ParallelState
+
+    trivial = GroupInfo(rank=0, size=1, group=None)
+    dp = GroupInfo(rank=0, size=len(rank_lengths), group=None)
+    state = ParallelState(
+        intra_dp=dp, intra_dp_cp=dp, cp=trivial, tp=trivial, pp=trivial, ep=trivial, etp=trivial, indep_dp=trivial
+    )
+    group = _ThreadDPGroup(len(rank_lengths))
+    monkeypatch.setattr(rollout, "get_parallel_state", lambda: state)
+    monkeypatch.setattr(response_layout, "get_parallel_state", lambda: state)
+    monkeypatch.setattr(rollout, "GeneralPGUtil", group)
+    monkeypatch.setattr(rollout.current_platform, "current_device", lambda: torch.device("cpu"))
+    outcomes = group.run_on_every_rank(
+        lambda rank: rollout.get_data_iterator(args, None, {"total_lengths": rank_lengths[rank]})[1]
+    )
+    return outcomes, group.calls
+
+
+def _fsdp_schedule_args(**overrides) -> Namespace:
+    values = dict(
+        train_backend="fsdp",
+        multimodal_token_space_processing=False,
+        use_dynamic_global_batch_size=False,
+        backend=Namespace(global_batch_size=4),  # two DP ranks of two samples, one step
+    )
+    return _startup_args(**{**values, **overrides})
+
+
+@pytest.mark.parametrize("dynamic_shapes", [False, True], ids=["fixed-shapes", "dynamic-shapes"])
+def test_a_fixed_shape_schedule_keeps_every_rank_within_the_token_cap(monkeypatch, dynamic_shapes):
+    """get_data_iterator on two DP ranks with no sample cap: on a fixed-shape platform the ranks raise the DP-wide count
+    until every rank's microbatches fit --max-tokens-per-gpu; with dynamic shapes the DP-wide count stands, after its
+    one all-reduce."""
+    monkeypatch.setattr(response_layout.platforms.current_platform, "dynamic_shapes", dynamic_shapes)
+    args = _fsdp_schedule_args(backend=Namespace(global_batch_size=44))  # two DP ranks of 22 samples, one step
+    outcomes, calls = _schedule_on_dp_ranks(monkeypatch, args, [_RANK0, _RANK1])
+    assert outcomes[0] == outcomes[1] and calls[0] == calls[1], (outcomes, calls)
+    (count,) = outcomes[0]
+    if dynamic_shapes:
+        assert calls == [1, 1]
+    else:
+        assert count > 10 and calls[0] >= 3, (count, calls)
+        assert all(_largest_partition(lengths, count) <= args.max_tokens_per_gpu for lengths in (_RANK0, _RANK1))
 
 
 _RECOMPILE_PROBE = """

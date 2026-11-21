@@ -651,8 +651,8 @@ def get_data_iterator(
 
         num_microbatches = torch.tensor(num_microbatches, dtype=torch.int, device=current_platform.current_device())
         GeneralPGUtil.create(dp_group).all_reduce(num_microbatches, dp_group, op=dist.ReduceOp.MAX)
-        if max_samples_per_microbatch is not None:
-            num_microbatches = _agree_on_counts_within_sample_cap(
+        if not current_platform.dynamic_shapes or max_samples_per_microbatch is not None:
+            num_microbatches = _agree_on_counts_within_caps(
                 num_microbatches, step_lengths, max_tokens, max_samples_per_microbatch, dp_group
             )
 
@@ -711,11 +711,12 @@ def _num_microbatches_within_cap(
     return num
 
 
-def _agree_on_counts_within_sample_cap(
-    counts: torch.Tensor, step_lengths: list[list[int]], max_tokens: int, max_samples: int, dp_group
+def _agree_on_counts_within_caps(
+    counts: torch.Tensor, step_lengths: list[list[int]], max_tokens: int, max_samples: int | None, dp_group
 ) -> torch.Tensor:
     """DP ranks run each step's largest count, and the balanced partition at a count above a rank's own can still
-    put more than `max_samples` samples in one microbatch: raise the counts until every rank fits at them."""
+    put more than `max_tokens` tokens, or more than `max_samples` samples, in one microbatch: raise the counts until
+    every rank fits at them. Every rank runs the same rounds: each ends on one all-reduced value."""
     while True:
         fitting = torch.tensor(
             [
