@@ -634,8 +634,7 @@ def test_a_model_on_sdpa_gets_no_varlen_kwargs_and_flash_still_does():
     assert "seq_idx" in _adapter("qwen3_5").packing_kwargs(**boundaries, attn_implementation="sdpa")
 
 
-def test_qwen3_on_sdpa_gives_the_same_logits_without_the_varlen_kwargs():
-    """What makes leaving them out safe: HF's sdpa attention does not read them."""
+def _tiny_qwen3_on_sdpa():
     from transformers import Qwen3Config
     from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
 
@@ -650,12 +649,54 @@ def test_qwen3_on_sdpa_gives_the_same_logits_without_the_varlen_kwargs():
         head_dim=8,
     )
     cfg._attn_implementation = "sdpa"
-    model = Qwen3ForCausalLM(cfg).eval()
-    inputs = dict(input_ids=torch.arange(5).view(1, 5), position_ids=torch.tensor([[0, 1, 2, 0, 1]]))
+    return Qwen3ForCausalLM(cfg).eval()
+
+
+_DOCUMENTS = (3, 2)
+
+
+def _packed_documents(position_ids=None):
+    """Two documents packed as FSDP feeds them: positions restart at each document, no attention mask, no cache."""
+    input_ids = torch.randint(0, 64, (1, sum(_DOCUMENTS)), generator=torch.Generator().manual_seed(1))
+    if position_ids is None:
+        position_ids = torch.cat([torch.arange(length) for length in _DOCUMENTS]).view(1, -1)
+    return dict(input_ids=input_ids, position_ids=position_ids, attention_mask=None, use_cache=False)
+
+
+def _each_document_alone(model, inputs):
+    """The logits of every document run alone, in packed order."""
+    documents = inputs["input_ids"].split(_DOCUMENTS, dim=1)
+    return torch.cat(
+        [
+            model(input_ids=document, position_ids=torch.arange(document.size(1)).view(1, -1), use_cache=False).logits
+            for document in documents
+        ],
+        dim=1,
+    )
+
+
+def test_qwen3_on_sdpa_gives_the_same_logits_without_the_varlen_kwargs():
+    """HF's sdpa attention does not read the kwargs, and the packed run attends within each document."""
+    model = _tiny_qwen3_on_sdpa()
+    inputs = _packed_documents()
     with torch.no_grad():
-        with_kwargs = model(**inputs, **_adapter("qwen3").packing_kwargs(**_packed_boundaries(3, 2))).logits
+        with_kwargs = model(**inputs, **_adapter("qwen3").packing_kwargs(**_packed_boundaries(*_DOCUMENTS))).logits
         without = model(**inputs).logits
+        alone = _each_document_alone(model, inputs)
     torch.testing.assert_close(without, with_kwargs, rtol=0, atol=0)
+    torch.testing.assert_close(without, alone, rtol=1e-5, atol=1e-6)
+
+
+def test_qwen3_on_sdpa_attends_across_documents_whose_positions_do_not_restart():
+    """The control of the test above: with positions that do not restart, the second document attends to the first."""
+    model = _tiny_qwen3_on_sdpa()
+    inputs = _packed_documents(position_ids=torch.arange(sum(_DOCUMENTS)).view(1, -1))
+    with torch.no_grad():
+        packed = model(**inputs).logits
+        alone = _each_document_alone(model, inputs)
+    first = _DOCUMENTS[0]
+    torch.testing.assert_close(packed[:, :first], alone[:, :first], rtol=1e-5, atol=1e-6)  # causal: nothing before
+    assert (packed[:, first:] - alone[:, first:]).abs().max() > 1e-2
 
 
 def test_a_per_tower_attention_mapping_keeps_the_varlen_kwargs():
