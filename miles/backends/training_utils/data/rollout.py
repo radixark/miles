@@ -1,3 +1,4 @@
+import itertools
 import logging
 from argparse import Namespace
 from collections.abc import Sequence
@@ -20,6 +21,10 @@ from miles.backends.training_utils.data.token_space_media_process import (
     compute_multimodal_train_inputs,
     resolved_mrope_position_ids,
     resolved_multimodal_train_inputs,
+)
+from miles.backends.training_utils.loss.hub.response_layout import (
+    checks_one_padded_length,
+    refuse_one_padded_length_on_every_rank,
 )
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.platforms import current_platform
@@ -685,6 +690,24 @@ def get_data_iterator(
             micro_batch_indices.extend(partitions)
 
         assert len(set(sum(micro_batch_indices, []))) == num_local_samples
+
+        if checks_one_padded_length(args):
+            # the loss's check raises on one rank after a forward, and its peers stall: refuse here on every rank first
+            def all_reduce_max(flags: list[int]) -> list[int]:
+                t = torch.tensor(flags, dtype=torch.int, device=current_platform.current_device())
+                GeneralPGUtil.create(dp_group).all_reduce(t, dp_group, op=dist.ReduceOp.MAX)
+                return t.tolist()
+
+            bounds = list(itertools.accumulate(num_microbatches, initial=0))
+            lengths = rollout_data["total_lengths"]
+            refuse_one_padded_length_on_every_rank(
+                args,
+                [
+                    [[lengths[k] for k in partition] for partition in micro_batch_indices[first:last]]
+                    for first, last in itertools.pairwise(bounds)
+                ],
+                all_reduce_max,
+            )
 
         data_iterator = _generate_data_iterator(rollout_data, None, micro_batch_indices)
 

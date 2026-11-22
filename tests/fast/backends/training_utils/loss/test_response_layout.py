@@ -744,6 +744,61 @@ def test_a_fixed_shape_schedule_keeps_every_rank_within_the_token_cap(monkeypatc
         assert all(_largest_partition(lengths, count) <= args.max_tokens_per_gpu for lengths in (_RANK0, _RANK1))
 
 
+@pytest.mark.parametrize(
+    "overrides,checked",
+    [
+        (dict(), True),
+        (dict(loss_type="score_centering"), True),
+        (dict(entropy_coef=0.01), False),  # the eager chunked path, not RowLogProb
+        (dict(true_on_policy_mode=True), False),  # its own scoring op, not RowLogProb
+        (dict(train_backend="torchtitan"), False),  # pads every microbatch to --seq-length
+        (dict(loss_type="sft_loss"), False),  # PackedSlices
+    ],
+    ids=["policy-loss", "score-centering", "entropy-coef", "true-on-policy", "torchtitan", "sft-loss"],
+)
+def test_the_dp_wide_refusal_applies_where_the_loss_checks_one_padded_length(static_shapes, overrides, checked):
+    make_parallel_state()
+    assert response_layout.checks_one_padded_length(_startup_args(**{"train_backend": "fsdp", **overrides})) is checked
+
+
+def test_no_dp_wide_refusal_on_a_dynamic_shape_platform():
+    make_parallel_state()
+    assert not response_layout.checks_one_padded_length(_startup_args(train_backend="fsdp"))
+
+
+# with cap = pad = 2048: rank 0's 2049-token sample pads its microbatch to 4096 rows; rank 1's pad to 2048
+_OVERSIZED_ON_RANK_0 = [[2049, 1000], [1500, 1500]]
+
+
+def test_a_microbatch_beyond_the_pad_on_one_rank_is_refused_on_every_rank_before_a_forward(static_shapes, monkeypatch):
+    """Both ranks refuse the step after the same collectives; rank 1 has no oversized sample."""
+    outcomes, calls = _schedule_on_dp_ranks(monkeypatch, _fsdp_schedule_args(), _OVERSIZED_ON_RANK_0)
+    assert all(isinstance(outcome, ValueError) for outcome in outcomes), outcomes
+    for outcome in outcomes:
+        assert "refused on every rank before the forwards" in str(outcome)
+        assert "FSDP's compiled log-prob op runs one padded length" in str(outcome)
+    assert "samples of [2049] tokens, 2049 in all, padded to 4096 rows" in str(outcomes[0])
+    assert "this rank: none" in str(outcomes[1])
+    assert calls[0] == calls[1], calls
+
+
+@pytest.mark.parametrize(
+    "overrides,dynamic_shapes,rank_lengths",
+    [
+        (dict(), False, [[2048, 1000], [1500, 1500]]),  # every microbatch within the pad
+        (dict(entropy_coef=0.01), False, _OVERSIZED_ON_RANK_0),  # the eager path compiles no fixed length
+        (dict(), True, _OVERSIZED_ON_RANK_0),  # PackedSlices, as on CUDA
+    ],
+    ids=["within-the-pad", "entropy-coef", "dynamic-shapes"],
+)
+def test_no_rank_refuses_a_schedule_the_loss_accepts(monkeypatch, overrides, dynamic_shapes, rank_lengths):
+    monkeypatch.setattr(response_layout.platforms.current_platform, "dynamic_shapes", dynamic_shapes)
+    outcomes, calls = _schedule_on_dp_ranks(monkeypatch, _fsdp_schedule_args(**overrides), rank_lengths)
+    assert outcomes[0] == outcomes[1] == [2], outcomes
+    if dynamic_shapes:
+        assert calls == [1, 1]  # the DP-wide count alone, as before the fixed-shape rounds
+
+
 _RECOMPILE_PROBE = """
 import torch
 from miles import platforms

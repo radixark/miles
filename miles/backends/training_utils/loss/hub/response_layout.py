@@ -50,6 +50,7 @@ from miles.backends.training_utils.loss.hub.math_utils import (
 )
 from miles.backends.training_utils.loss.hub.row_log_prob import RowLogProb
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.data import padded_token_count
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.types import RolloutBatch
 
@@ -184,21 +185,67 @@ def _fsdp_pads_to_one_length(args: Namespace) -> bool:
 _FSDP_ONE_LENGTH = "--use-dynamic-batch-size with --data-pad-size-multiplier >= --max-tokens-per-gpu"
 
 
+def _scores_with_row_log_prob(args: Namespace) -> bool:
+    """Whether `PaddedRows` scores with `RowLogProb`. True on-policy mode scores with its own op; RowLogProb has no
+    entropy gradient and needs the whole vocabulary on this rank."""
+    return not args.true_on_policy_mode and args.entropy_coef == 0 and get_parallel_state().tp.size == 1
+
+
+def checks_one_padded_length(args: Namespace) -> bool:
+    """Whether `check_one_padded_length` runs on this run's microbatches: FSDP on `PaddedRows` (a platform without
+    dynamic shapes) scoring with `RowLogProb` (--entropy-coef 0)."""
+    return padded_rows_enabled(args) and args.train_backend == "fsdp" and _scores_with_row_log_prob(args)
+
+
+def _one_padded_length_remedy(args: Namespace) -> str:
+    return (
+        f"FSDP's compiled log-prob op runs one padded length, --data-pad-size-multiplier "
+        f"{args.data_pad_size_multiplier}, and a sample longer than --max-tokens-per-gpu {args.max_tokens_per_gpu} "
+        "would compile another; raise both to at least the longest prompt plus --rollout-max-response-len, or drop "
+        "longer prompts with --rollout-max-prompt-len"
+    )
+
+
 def check_one_padded_length(args: Namespace, num_rows: int) -> None:
     """Refuse an FSDP microbatch whose padded length is not --data-pad-size-multiplier, before RowLogProb compiles it.
-
-    With `_FSDP_ONE_LENGTH` (checked at startup) every microbatch within the cap pads to that one length; only a sample
-    longer than --max-tokens-per-gpu, which gets a microbatch of its own, pads to more. So RowLogProb compiles one
-    padded length: two forwards (with and without entropy) and one backward, within torch._dynamo's recompile limit.
-    """
+    `refuse_one_padded_length_on_every_rank` refuses it first, on every DP rank; this check is the backstop."""
     if args.train_backend == "fsdp" and num_rows != args.data_pad_size_multiplier:
         raise ValueError(
-            f"a padded microbatch of {num_rows} rows on {platforms.current_platform.device_type}: FSDP's compiled "
-            f"log-prob op runs one padded length, --data-pad-size-multiplier {args.data_pad_size_multiplier}, and a "
-            f"sample longer than --max-tokens-per-gpu {args.max_tokens_per_gpu} would compile another; raise both "
-            "to at least the longest prompt plus --rollout-max-response-len, or drop longer prompts with "
-            "--rollout-max-prompt-len"
+            f"a padded microbatch of {num_rows} rows on {platforms.current_platform.device_type}: "
+            f"{_one_padded_length_remedy(args)}"
         )
+
+
+def refuse_one_padded_length_on_every_rank(
+    args: Namespace,
+    microbatches: Sequence[Sequence[Sequence[int]]],
+    all_reduce_max: Callable[[list[int]], list[int]],
+) -> None:
+    """Refuse on every DP rank, before any forward, the microbatches `check_one_padded_length` would refuse.
+    `microbatches[step]` holds the sample lengths of each microbatch this rank scheduled for the step;
+    `all_reduce_max` reduces one flag per step over the DP ranks, so every rank must call this function."""
+    pad = args.data_pad_size_multiplier
+    local = [
+        (step, lengths)
+        for step, step_microbatches in enumerate(microbatches)
+        for lengths in step_microbatches
+        if padded_token_count(sum(lengths), pad) != pad
+    ]
+    flagged = {step for step, _ in local}
+    flags = all_reduce_max([int(step in flagged) for step in range(len(microbatches))])
+    refused = [step for step, flag in enumerate(flags) if flag]
+    if not refused:
+        return
+    seen = "; ".join(
+        f"step {step}: samples of {list(lengths)} tokens, {sum(lengths)} in all, padded to "
+        f"{padded_token_count(sum(lengths), pad)} rows"
+        for step, lengths in local
+    )
+    raise ValueError(
+        f"a padded microbatch longer than {pad} rows in steps {refused} on a DP rank on "
+        f"{platforms.current_platform.device_type}, refused on every rank before the forwards (this rank: "
+        f"{seen or 'none'}): {_one_padded_length_remedy(args)}"
+    )
 
 
 def validate_response_layout_args(args: Namespace) -> None:
@@ -484,8 +531,7 @@ class PaddedRows:
         if self.args.true_on_policy_mode:
             return self._true_on_policy_score(logits.squeeze(0), with_entropy=with_entropy)
         targets = self._targets[self._local_rows]
-        # RowLogProb has no entropy gradient and needs the whole vocabulary on this rank.
-        if self.args.entropy_coef == 0 and get_parallel_state().tp.size == 1:
+        if _scores_with_row_log_prob(self.args):
             check_one_padded_length(self.args, self.num_rows)
             log_probs, entropy = RowLogProb.apply(
                 logits.squeeze(0), targets, self.args.rollout_temperature, with_entropy
