@@ -1,5 +1,6 @@
 import argparse
 import logging
+import math
 import os
 import re
 import tempfile
@@ -66,6 +67,7 @@ from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV
 from miles.utils.workers.argv_utils import with_relax_parser_required_args, with_suppressed_parser_help
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH, DNS_LABEL_PATTERN
+from miles.utils.workers.rpc.client.handle import DEFAULT_CALL_TIMEOUT_SECONDS
 from miles.utils.workers.types import ClusterBackend, DeployComponent, WorkerCommBackend, resolve_worker_comm_backend
 from miles.utils.workers.worker_provider.static import parse_host_and_port
 
@@ -918,6 +920,27 @@ def validate_miles_ext_kernels_args(args) -> None:
         import miles_ext_kernels
 
         miles_ext_kernels.validate_args(args)
+
+
+def validate_external_engine_discovery_timeout(args) -> None:
+    timeout = args.rollout_external_engine_discovery_timeout
+    if not (math.isfinite(timeout) and timeout > 0):
+        raise ValueError(
+            f"--rollout-external-engine-discovery-timeout must be a positive, finite number of seconds, got {timeout}"
+        )
+    # Discovery runs inside the inference controller's init(), which the driver calls over RPC with a fixed
+    # budget under --worker-comm-backend rpc; that budget, not this flag, then bounds the wait.
+    if (
+        args.rollout_external_engine_addrs is not None
+        and WorkerCommBackend(args.worker_comm_backend) is WorkerCommBackend.RPC
+        and timeout >= DEFAULT_CALL_TIMEOUT_SECONDS
+    ):
+        logger.warning(
+            f"--rollout-external-engine-discovery-timeout {timeout:g} has no effect beyond "
+            f"{DEFAULT_CALL_TIMEOUT_SECONDS:g} s under --worker-comm-backend rpc (the default of --cluster-backend "
+            f"kubernetes): the inference controller's init(), which runs discovery, is an RPC call that times out "
+            f"after {DEFAULT_CALL_TIMEOUT_SECONDS:g} s and must also cover router startup after discovery"
+        )
 
 
 def validate_log_probs_backend_args(args) -> None:
@@ -2013,6 +2036,7 @@ def miles_validate_args(args):
     args.worker_comm_backend = resolve_worker_comm_backend(
         cluster_backend=ClusterBackend(args.cluster_backend), requested=args.worker_comm_backend
     ).value
+    validate_external_engine_discovery_timeout(args)
 
     if ClusterBackend(args.cluster_backend) == ClusterBackend.KUBERNETES:
         assert (

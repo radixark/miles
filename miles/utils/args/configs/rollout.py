@@ -248,6 +248,19 @@ class RolloutRelatedConfig(BaseConfig):
             )
         ),
     ] = False
+    rollout_external_engine_discovery_timeout: A[
+        float,
+        Arg(
+            help=(
+                "With --rollout-external-engine-addrs: seconds to keep probing each external engine's "
+                "/server_info before the run gives up on it; must be positive and finite. An engine that loads a "
+                "large checkpoint from a network mount can take well over the default 600 s to answer. Under "
+                "--worker-comm-backend rpc (the default of --cluster-backend kubernetes) discovery runs inside "
+                "the inference controller's init() RPC, which times out after 3600 s, so values near or above "
+                "that have no effect there."
+            )
+        ),
+    ] = 600.0
     custom_inference_engine_provider_path: A[
         CustomFunctionConfig | None,
         Arg(
