@@ -1,12 +1,18 @@
 """Shared-prefix (trie) packing for training micro-batches.
 
 GRPO rollout sequences can share long system prompts. Packing a micro-batch's samples into one prefix trie
-stores and trains each shared token once. Samples merge wherever their tokens agree, responses included.
+stores and trains each shared token once: a token attends to its ancestors and itself, which one masked attention
+call computes over the row in place (``TriePackedLayout.subtree_ends``).
+Samples merge wherever their tokens agree, responses included, and each reads its rows back along its own
+path through the trie, so its per-token values stay its own.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
+
+import torch
 
 from miles.utils.compressed_trie import TriePackedSequences
 from miles.utils.token_trie_builder import TokenTrieBuilder
@@ -64,3 +70,86 @@ def pack_trie_bins(
             bin_builders.append(TokenTrieBuilder())
         bin_builders[bin_index].add(token_seq, tag=sample_index)
     return [builder.flatten() for builder in bin_builders]
+
+
+@dataclass(frozen=True)
+class TriePackedLayout:
+    """A ``TriePackedSequences`` tensorized as one model-ready row: the trie's tokens flattened depth-first, plus what
+    attention and the loss need to treat each sample as if it were alone.
+
+    Entry ``p`` of ``tokens``, ``positions`` and ``subtree_ends`` is token ``p``'s id, logical position, and the end
+    of its subtree: depth-first order puts a token's descendants right after it, up to ``subtree_ends[p]``. Attention
+    reads the row in place: key ``p`` is visible to query ``q`` iff ``p <= q < subtree_ends[p]``. The positions alone
+    fix the tree: a token's parent is the token before it if its position is one more, else the latest earlier token
+    one position back. Trailing padding is a sequence of its own, at positions 0, 1, ....
+    A sample is one rollout (miles' ``Sample``: a prompt and its response), packed as one sequence of the trie. Samples
+    are named by their index in the pool handed to ``pack_trie_bins``, and the per-sample fields run in that order: in
+    a row holding the whole pool, entry ``i`` is sample ``i``, as in standard packing. ``sample_paths[i]`` is sample
+    ``sample_indices[i]``'s path through the trie: its tokens' indices in ``tokens``, position by position.
+    """
+
+    tokens: torch.Tensor
+    positions: torch.Tensor
+    subtree_ends: torch.Tensor
+    sample_indices: tuple[int, ...]
+    sample_paths: tuple[torch.Tensor, ...]
+
+    @property
+    def num_tokens(self) -> int:
+        return self.tokens.numel()
+
+
+def _subtree_ends(starts: list[int], lengths: list[int], ancestors: list[list[int]]) -> torch.Tensor:
+    """Each token's ``TriePackedLayout.subtree_ends`` entry, from the segments' row starts, lengths and ancestor
+    chains."""
+    ends = [start + length for start, length in zip(starts, lengths, strict=True)]
+    segment_subtree_ends = list(ends)
+    for segment, chain in enumerate(ancestors):
+        for ancestor in chain:
+            segment_subtree_ends[ancestor] = max(segment_subtree_ends[ancestor], ends[segment])
+    return torch.repeat_interleave(
+        torch.tensor(segment_subtree_ends, dtype=torch.int32), torch.tensor(lengths, dtype=torch.long)
+    )
+
+
+def build_trie_layout(packed: TriePackedSequences, *, pad_multiple: int = 1) -> TriePackedLayout:
+    """Lay out one packed trie for a micro-batch, padded to a multiple of ``pad_multiple`` tokens."""
+    segments = packed.trie.segments
+    lengths = [segment.length for segment in segments]
+    start_positions = [segment.start_depth for segment in segments]
+    physical_starts = [0] * len(segments)
+    for index in range(1, len(segments)):
+        physical_starts[index] = physical_starts[index - 1] + lengths[index - 1]
+    ancestors: list[list[int]] = []
+    for segment in segments:
+        ancestors.append(
+            [] if segment.parent_index is None else ancestors[segment.parent_index] + [segment.parent_index]
+        )
+    segment_token_indices = [
+        torch.arange(start, start + length) for start, length in zip(physical_starts, lengths, strict=True)
+    ]
+    # a sample's path: its last segment's ancestors' tokens, then the first of that segment's own
+    sample_paths = tuple(
+        torch.cat([segment_token_indices[segment] for segment in [*ancestors[last], last]])[:length]
+        for last, length in zip(packed.last_segment_indices, packed.lengths, strict=True)
+    )
+
+    unpadded_width = packed.trie.num_tokens
+    padding = (-unpadded_width) % pad_multiple
+    if padding:
+        lengths = lengths + [padding]
+        start_positions = start_positions + [0]
+        physical_starts = physical_starts + [unpadded_width]
+        ancestors = ancestors + [[]]
+    token_ids = [token for segment in segments for token in segment.token_ids]
+    tokens = torch.tensor(token_ids + [0] * padding, dtype=torch.long)
+    positions = torch.cat(
+        [torch.arange(start, start + length) for start, length in zip(start_positions, lengths, strict=True)]
+    )
+    return TriePackedLayout(
+        tokens=tokens,
+        positions=positions,
+        subtree_ends=_subtree_ends(physical_starts, lengths, ancestors),
+        sample_indices=tuple(packed.tags),
+        sample_paths=sample_paths,
+    )
