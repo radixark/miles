@@ -1008,11 +1008,11 @@ def test_local_experts_find_their_range_under_the_names_the_adapter_converted_to
     key = "layers.1.feed_forward.routed_experts.w13.weight"
     state = {key: torch.zeros(16, 2, 3)}
 
-    exported = dict(hf_weight_iterator._local_experts(_SplittingExpertAdapter(4, 8), state, [key]))
+    exported = dict(hf_weight_iterator._local_experts(_SplittingExpertAdapter(4, 8), state, [key], engine_devices=4))
     assert set(exported) == {"model.layers.1.mlp.experts.4.w1_EFD", "model.layers.1.mlp.experts.4.w3_EFD"}
 
     with pytest.raises(AssertionError, match="not the engine's even split"):
-        list(hf_weight_iterator._local_experts(_SplittingExpertAdapter(0, 4), state, [key]))
+        list(hf_weight_iterator._local_experts(_SplittingExpertAdapter(0, 4), state, [key], engine_devices=4))
 
 
 def test_grouped_experts_go_out_per_expert_under_their_global_ids():
@@ -1078,7 +1078,11 @@ def test_grouped_experts_go_out_only_under_an_even_split_in_torchtitans_layout(m
         w13 = DTensor.from_local(
             local, rank_1_of_4_mesh, [placement], shape=shape, stride=torch.empty(shape).stride(), run_check=False
         )
-        return list(hf_weight_iterator._local_experts(_GroupedExpertAdapter(gpt_oss=gpt_oss), {key: w13}, [key]))
+        return list(
+            hf_weight_iterator._local_experts(
+                _GroupedExpertAdapter(gpt_oss=gpt_oss), {key: w13}, [key], engine_devices=4
+            )
+        )
 
     prefix = "model.language_model.layers.1.mlp.experts"
     assert [name for name, _ in export(Shard(0), num_experts=8)] == [
@@ -1093,6 +1097,158 @@ def test_grouped_experts_go_out_only_under_an_even_split_in_torchtitans_layout(m
         export(Shard(0), num_experts=6)
     with pytest.raises(AssertionError, match="projections stacked as rows"):
         export(Shard(0), num_experts=8, gpt_oss=True)
+
+
+@pytest.fixture
+def rank_9_of_2x8_mesh():
+    """An HSDP trainer of 16 ranks: 2 replicas of 8 shards; rank 9 is shard 1 of replica 1."""
+    dist.init_process_group("fake", rank=9, world_size=16, store=FakeStore())
+    try:
+        yield init_device_mesh("cpu", (2, 8), mesh_dim_names=("dp_replicate", "dp_shard"))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_hsdp_grouped_experts_split_over_the_shard_group_not_the_world(monkeypatch, rank_9_of_2x8_mesh):
+    """Under HSDP the experts are Shard(0) along the shard axis and replicated along the other, so shard s of every
+    replica holds experts [s * E / 8, (s + 1) * E / 8): the EP shard of the engine TP rank it pairs with. Splitting
+    over the 16-rank world would send each engine rank half of the experts it owns."""
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    monkeypatch.setattr(
+        hf_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
+    )
+    key = "layers.1.feed_forward.routed_experts.w13.weight"
+    local = torch.arange(4 * 2 * 2 * 3, dtype=torch.float32).reshape(4, 2, 2, 3)  # 4 local experts of w13 [F=2, D=3]
+
+    def export(placements, num_experts=32):
+        shape = (num_experts, 2, 2, 3)
+        w13 = DTensor.from_local(
+            local, rank_9_of_2x8_mesh, placements, shape=shape, stride=torch.empty(shape).stride(), run_check=False
+        )
+        return dict(hf_weight_iterator._local_experts(_GroupedExpertAdapter(), {key: w13}, [key], engine_devices=8))
+
+    prefix = "model.language_model.layers.1.mlp.experts"
+    exported = export([Replicate(), Shard(0)])
+    assert list(exported) == [
+        f"{prefix}.{expert}.{projection}.weight" for expert in range(4, 8) for projection in ("gate_proj", "up_proj")
+    ]
+    assert torch.equal(exported[f"{prefix}.7.up_proj.weight"], local[3, 1])
+    # a plain tensor (no mesh to read) keeps the world's split
+    assert hf_weight_iterator._expert_split(torch.zeros(2), key) == (9, 16)
+    for placements in ([Shard(0), Shard(0)], [Replicate(), Replicate()], [Replicate(), Shard(1)]):
+        with pytest.raises(AssertionError, match="grouped experts need trainer EP = 1"):
+            export(placements)
+    with pytest.raises(AssertionError, match="do not split evenly"):
+        export([Replicate(), Shard(0)], num_experts=30)
+
+
+def test_hsdp_split_experts_find_the_shard_groups_range(monkeypatch, rank_9_of_2x8_mesh):
+    """An adapter that splits the grouped tensor per expert (GLM-4.7-Flash) is checked against the same split."""
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    monkeypatch.setattr(
+        hf_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
+    )
+    key = "layers.1.feed_forward.routed_experts.w13.weight"
+    shape = (16, 2, 3)
+    w13 = DTensor.from_local(
+        torch.zeros(2, 2, 3),
+        rank_9_of_2x8_mesh,
+        [Replicate(), Shard(0)],
+        shape=shape,
+        stride=torch.empty(shape).stride(),
+        run_check=False,
+    )
+
+    class _LocalSplittingExpertAdapter(_SplittingExpertAdapter):
+        def to_hf(self, state):
+            return super().to_hf({key: value.to_local() for key, value in state.items()})
+
+    exported = dict(
+        hf_weight_iterator._local_experts(_LocalSplittingExpertAdapter(2, 4), {key: w13}, [key], engine_devices=8)
+    )
+    assert set(exported) == {"model.layers.1.mlp.experts.2.w1_EFD", "model.layers.1.mlp.experts.2.w3_EFD"}
+    with pytest.raises(AssertionError, match="not the engine's even split"):
+        list(
+            hf_weight_iterator._local_experts(_LocalSplittingExpertAdapter(9, 10), {key: w13}, [key], engine_devices=8)
+        )
+
+
+def _sharded_w13(mesh, placements, num_experts=32):
+    local = torch.zeros(num_experts // 8, 2, 2, 3)
+    shape = (num_experts, 2, 2, 3)
+    return DTensor.from_local(local, mesh, placements, shape=shape, stride=torch.empty(shape).stride(), run_check=False)
+
+
+@pytest.mark.parametrize(
+    ("rank", "world", "mesh_shape", "mesh_names", "submesh", "placements", "engine_devices"),
+    [
+        # PP 2 x FSDP 4: the experts' mesh is one stage's dp_shard, not the world (main refused this too)
+        (5, 8, (2, 4), ("pp", "dp_shard"), "dp_shard", [Shard(0)], 4),
+        # HSDP 2 x 8 sharded along dp_replicate instead of dp_shard
+        (9, 16, (2, 8), ("dp_replicate", "dp_shard"), None, [Shard(0), Replicate()], 8),
+        # plain FSDP over 16 ranks behind 2 engines of 8
+        (9, 16, (16,), ("dp_shard",), None, [Shard(0)], 8),
+        # HSDP 2 x 8 behind 4 engines of 4
+        (9, 16, (2, 8), ("dp_replicate", "dp_shard"), None, [Replicate(), Shard(0)], 4),
+    ],
+)
+def test_an_expert_split_other_than_one_engine_is_refused(
+    monkeypatch, rank, world, mesh_shape, mesh_names, submesh, placements, engine_devices
+):
+    """Rank i's experts go to TP rank i % k of an engine of k devices, which drops every expert outside its EP shard;
+    a split that is not exactly that engine would keep experts stale every step without an error."""
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    monkeypatch.setattr(
+        hf_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
+    )
+    key = "layers.1.feed_forward.routed_experts.w13.weight"
+    dist.init_process_group("fake", rank=rank, world_size=world, store=FakeStore())
+    try:
+        mesh = init_device_mesh("cpu", mesh_shape, mesh_dim_names=mesh_names)
+        w13 = _sharded_w13(mesh[submesh] if submesh else mesh, placements)
+        with pytest.raises(ValueError, match="expert shard group must be one engine"):
+            list(
+                hf_weight_iterator._local_experts(
+                    _GroupedExpertAdapter(), {key: w13}, [key], engine_devices=engine_devices
+                )
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_hsdp_with_trailing_size_1_axes_is_one_engine(monkeypatch):
+    """torchtitan may pass FSDP a (dp_replicate, dp_shard, cp, tp) mesh; cp = tp = 1 leaves dp_shard innermost."""
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    monkeypatch.setattr(
+        hf_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
+    )
+    key = "layers.1.feed_forward.routed_experts.w13.weight"
+    dist.init_process_group("fake", rank=9, world_size=16, store=FakeStore())
+    try:
+        mesh = init_device_mesh("cpu", (2, 8, 1, 1), mesh_dim_names=("dp_replicate", "dp_shard", "cp", "tp"))
+        w13 = _sharded_w13(mesh, [Replicate(), Shard(0), Replicate(), Replicate()])
+        exported = list(hf_weight_iterator._local_experts(_GroupedExpertAdapter(), {key: w13}, [key], engine_devices=8))
+    finally:
+        dist.destroy_process_group()
+    assert exported[0][0] == "model.language_model.layers.1.mlp.experts.4.gate_proj.weight"
+
+
+def test_a_plain_tensor_is_the_worlds_split_and_must_be_one_engine(monkeypatch):
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    monkeypatch.setattr(hf_weight_iterator.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(hf_weight_iterator.dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(
+        hf_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
+    )
+    key = "layers.1.feed_forward.routed_experts.w13.weight"
+    state = {key: torch.zeros(16, 2, 3)}
+    with pytest.raises(ValueError, match="expert shard group must be one engine"):
+        list(hf_weight_iterator._local_experts(_SplittingExpertAdapter(4, 8), state, [key], engine_devices=2))
 
 
 @pytest.mark.parametrize(

@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 import safetensors
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor import DTensor
 
 from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.torchtitan_utils import lora_names
@@ -41,8 +41,12 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
     def _iter_hf_param_units(self, weights, *, materialize):
         # an engine sharing the slice over ICI takes each EP rank's experts from the paired trainer rank
         local_experts = self.args.update_weight_transfer_mode == "ici"
+        engine_devices = self.args.rollout_num_gpus_per_engine if local_experts else None
         for name, tensor in hf_weights(
-            self.model, complete_across_pp=self.placement.gather_pp, local_experts=local_experts
+            self.model,
+            complete_across_pp=self.placement.gather_pp,
+            local_experts=local_experts,
+            engine_devices=engine_devices,
         ):
             if materialize:
                 yield [(name, self._to_engine_dtype(name, tensor))]
@@ -69,7 +73,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
 
 
 def hf_weights(
-    trainer, *, complete_across_pp: bool = True, local_experts: bool = False
+    trainer, *, complete_across_pp: bool = True, local_experts: bool = False, engine_devices: int | None = None
 ) -> Iterator[tuple[str, torch.Tensor]]:
     # FSDP2 CPU offload keeps the shards on the host; gather_full_param moves one tensor at a time
     offloaded = (
@@ -80,7 +84,9 @@ def hf_weights(
         for part in trainer.model_parts:
             part.to(current_platform.current_device())
     try:
-        yield from _hf_weights_on_device(trainer, complete_across_pp=complete_across_pp, local_experts=local_experts)
+        yield from _hf_weights_on_device(
+            trainer, complete_across_pp=complete_across_pp, local_experts=local_experts, engine_devices=engine_devices
+        )
     finally:
         if offloaded:
             for part in trainer.model_parts:
@@ -115,7 +121,7 @@ _GROUPED_EXPERTS = ".routed_experts."
 
 
 def _hf_weights_on_device(
-    trainer, *, complete_across_pp: bool, local_experts: bool
+    trainer, *, complete_across_pp: bool, local_experts: bool, engine_devices: int | None = None
 ) -> Iterator[tuple[str, torch.Tensor]]:
     sd_adapter = _state_dict_adapter(trainer)
     state = {
@@ -128,7 +134,8 @@ def _hf_weights_on_device(
 
     mine = sorted(k for k in state if _GROUPED_EXPERTS in k)
     if local_experts:
-        yield from _local_experts(sd_adapter, state, mine)
+        assert engine_devices is not None, "local experts go to the paired engine rank; pass its engine's devices"
+        yield from _local_experts(sd_adapter, state, mine, engine_devices=engine_devices)
         return
     everyone: list = [None] * layout.world
     dist.all_gather_object(everyone, mine)
@@ -136,11 +143,63 @@ def _hf_weights_on_device(
         yield from layout.stream(sd_adapter.to_hf({key: gather_full_param(state[key])}) if key in state else {})
 
 
-def _local_experts(sd_adapter, state, keys: list[str]) -> Iterator[tuple[str, torch.Tensor]]:
+def _expert_split(tensor: torch.Tensor, name: str) -> tuple[int, int]:
+    """(this rank's index, group size) of the split that holds ``tensor``'s experts: the one mesh axis a DTensor is
+    Shard(0) along. Under FSDP that axis is the whole world; under HSDP (--dp-replicate-size > 1) it is the shard
+    group beside the replicate axis, and every replica holds the same expert ranges. A plain tensor is the world's."""
+    if not isinstance(tensor, DTensor):
+        return dist.get_rank(), dist.get_world_size()
+    placements = tensor.placements
+    shard_dims = [dim for dim, placement in enumerate(placements) if placement.is_shard(0)]
+    assert len(shard_dims) == 1 and all(
+        placement.is_replicate() for dim, placement in enumerate(placements) if dim not in shard_dims
+    ), (
+        f"{name} is not FSDP's Shard(0) over one mesh axis (replicated along any other, as under HSDP), but "
+        f"{placements} over a mesh of shape {tuple(tensor.device_mesh.shape)}; grouped experts need trainer EP = 1"
+    )
+    [dim] = shard_dims
+    coordinate = tensor.device_mesh.get_coordinate()
+    assert coordinate is not None, f"this rank is not part of {name}'s mesh"
+    return coordinate[dim], tensor.device_mesh.size(dim)
+
+
+def _check_split_is_one_engine(tensor: torch.Tensor, name: str, rank: int, world: int, engine_devices: int) -> None:
+    """Trainer rank i sends its own experts to TP rank i % k of engine i // k (k = ``engine_devices``), and that
+    engine rank loads only its EP shard, experts [s * E / k, (s + 1) * E / k) for s = i % k, dropping the rest. So
+    the split must be one engine: shard i % k of k, along the innermost axis of a mesh over the whole trainer world
+    (dp_shard under HSDP, replicated along dp_replicate; plain FSDP when there is one engine; trailing axes of size 1,
+    such as cp and tp, do not count). Anything else, PP > 1, Shard(0) along dp_replicate, FSDP wider than one engine,
+    keeps experts stale without an error."""
+    global_rank, global_world = dist.get_rank(), dist.get_world_size()
+    if isinstance(tensor, DTensor):
+        mesh = tensor.device_mesh
+        axes = mesh.mesh_dim_names or tuple(f"axis{dim}" for dim in range(mesh.ndim))
+        [shard_axis] = [dim for dim, placement in enumerate(tensor.placements) if placement.is_shard(0)]
+        layout = f"{tensor.placements} over mesh {dict(zip(axes, mesh.shape, strict=True))}"
+        innermost = all(size == 1 for size in mesh.shape[shard_axis + 1 :])
+        spans_world = mesh.size() == global_world and innermost
+    else:
+        layout = f"a plain tensor (the world's split over {global_world} ranks)"
+        spans_world = True
+    if spans_world and world == engine_devices and rank == global_rank % engine_devices:
+        return
+    raise ValueError(
+        f"--update-weight-transfer-mode ici: trainer rank {global_rank} holds the experts of {name} as shard {rank} "
+        f"of {world} ({layout}), but sends them to TP rank {global_rank % engine_devices} of an engine of "
+        f"{engine_devices} devices (--rollout-num-gpus-per-engine), which loads only EP shard "
+        f"{global_rank % engine_devices} of {engine_devices}. The trainer's expert shard group must be one engine: "
+        f"Shard(0) along the innermost mesh axis of all {global_world} ranks with size {engine_devices} (FSDP for one "
+        f"engine, HSDP with dp_shard = {engine_devices} for several; PP = 1)"
+    )
+
+
+def _local_experts(sd_adapter, state, keys: list[str], *, engine_devices: int) -> Iterator[tuple[str, torch.Tensor]]:
     """This rank's experts as whole HF tensors on its device, named by their global expert ids."""
-    rank, world = dist.get_rank(), dist.get_world_size()
     device = current_platform.current_device()
     for key in keys:
+        # the engine paired with this rank owns the experts of this rank's position in the expert split
+        rank, world = _expert_split(state[key], key)
+        _check_split_is_one_engine(state[key], key, rank, world, engine_devices)
         # under FSDP CPU offload the shards live on the host; the bucket goes out from the device
         converted = sd_adapter.to_hf({key: _on_device(state[key], device)})
         if any(_GROUPED_EXPERT_NAME.search(name) for name in converted):
@@ -179,12 +238,15 @@ def _grouped_experts_by_id(
     rank's Shard(0) slice still as a DTensor. The engine's grouped loader indexes all E experts, so this rank's experts
     go out under the per-expert names the engine also loads (experts.{id}.gate_proj.weight).
 
-    Trainer EP = 1 only: FSDP alone shards the experts, so rank r holds the engine EP rank r's experts. Trainer EP > 1
-    is refused at startup on TPU, and its expert layout (EP and FSDP shards combined) is not handled here."""
+    Trainer EP = 1 only: FSDP alone shards the experts, so shard r of ``world`` holds the engine EP rank r's experts
+    (under HSDP each replica's shard group is one such split, paired with its own engine). Trainer EP > 1 is refused
+    at startup on TPU, and its expert layout (EP and FSDP shards combined) is not handled here."""
     for name, grouped in converted.items():
-        assert (
-            isinstance(grouped, DTensor) and grouped.placements == (Shard(0),) and grouped.device_mesh.size() == world
-        ), f"{name} is not FSDP's Shard(0) over all {world} ranks; grouped experts need trainer EP = 1"
+        assert isinstance(grouped, DTensor), f"{name} is not a DTensor; grouped experts need trainer EP = 1"
+        assert _expert_split(grouped, name) == (
+            rank,
+            world,
+        ), f"{name} is not split like its torchtitan tensor (shard {rank} of {world}); grouped experts need trainer EP = 1"
         num_experts = grouped.shape[0]
         # the engine skips experts it does not own, so an uneven split would leave some stale silently
         assert num_experts % world == 0, f"{num_experts} experts of {name} do not split evenly over {world} ranks"
