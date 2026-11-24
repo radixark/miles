@@ -131,6 +131,9 @@ class Glm5NextKDA(nn.Module):
 class Glm5NextKDAAttention(HuggingfaceAttention):
 
     hybrid_cp = True
+    # the KDA core holds the CP group that build_gdn_cp_context reads; without it the core would get this rank's
+    # rows with the whole stream's sequence bounds, and no state from the rank before
+    linear_attn_attr = "kda"
 
     def __init__(
         self,
