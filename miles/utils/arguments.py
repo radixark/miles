@@ -381,6 +381,9 @@ def parse_args_and_get_parser(
         validate_kernel_backend_args(args)
 
     if backend != "megatron":
+        from miles.utils.profile_utils import validate_profiler_args
+
+        validate_profiler_args(args)
         training_backend_arg_names.update(
             {
                 "bf16",
