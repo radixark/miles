@@ -18,6 +18,7 @@ from transformers import AttentionInterface, PretrainedConfig
 from transformers.masking_utils import AttentionMaskInterface, flash_attention_mask
 
 from miles.backends.fsdp_utils.adaptations.trie_gather import TrieChains, gather_rows, trie_chains
+from miles.backends.fsdp_utils.adaptations.trie_linear_attention import TrieLinearSchedule
 from miles.backends.training_utils.data.trie_packing import TriePackedLayout
 
 TRIE_ATTENTION = "miles_trie"
@@ -48,6 +49,7 @@ TRIE_LAYER_TYPES = frozenset(
     {
         "full_attention",
         "sliding_attention",
+        "linear_attention",
     }
 )
 # Attention arguments trie attention does not pass on: attention sinks (gpt-oss) and logit soft-capping (Gemma 2).
@@ -66,6 +68,7 @@ class TrieAttentionArgs:
         self.subtree_ends = torch.nn.functional.pad(layout.subtree_ends, (0, max(_KEY_TILES.values()))).to(device)
         self._tiles: dict[int, tuple] = {}
         self._windows: dict[int, TrieChains] = {}
+        self._linear: TrieLinearSchedule | None = None
 
     def tiles(self, key_tile: int) -> tuple:
         """FA4's block-sparse tile lists for the row's mask, forward and backward (``_tile_lists``), built once per
@@ -81,6 +84,13 @@ class TrieAttentionArgs:
             chains = trie_chains(self.layout.positions, window_left, SLIDING_WINDOW_START_MULTIPLE)
             self._windows[window_left] = chains.to(self.device)
         return self._windows[window_left]
+
+    def linear(self) -> TrieLinearSchedule:
+        """The convolution and recurrence schedule of the row's linear-attention layers, built on the first one's
+        call."""
+        if self._linear is None:
+            self._linear = TrieLinearSchedule(self.layout, self.device)
+        return self._linear
 
 
 def _tile_lists(subtree_ends: torch.Tensor, key_tile: int) -> tuple:
@@ -159,8 +169,8 @@ def _layer_types(text_config: PretrainedConfig) -> tuple[str, ...]:
 
 
 def validate_trie_model(text_config: PretrainedConfig) -> None:
-    """Refuse, from its config, a model trie attention does not run over a trie row: a layer type other than
-    full and sliding attention, or a sliding window no layer type names."""
+    """Refuse, from its config, a model trie attention does not run over a trie row: a layer type other than full,
+    sliding and GatedDeltaNet linear attention, or a sliding window no layer type names."""
     layer_types = _layer_types(text_config)
     if unsupported := sorted(set(layer_types) - TRIE_LAYER_TYPES):
         raise ValueError(f"--trie-packing does not implement layer types {unsupported}")
@@ -170,6 +180,8 @@ def validate_trie_model(text_config: PretrainedConfig) -> None:
     if window is not None and "sliding_attention" not in layer_types:
         # such models' layers pass it anyway (Mistral, Phi-3, StarCoder2), every layer then sliding: unverified
         raise ValueError(f"--trie-packing: sliding_window={window} is set, but no layer type is sliding_attention")
+    if "linear_attention" in layer_types:
+        _require_gated_deltanet(text_config)
 
 
 def trie_attn_implementation(config: PretrainedConfig, tower_attn_implementation: str) -> str | dict[str, str]:
@@ -179,6 +191,15 @@ def trie_attn_implementation(config: PretrainedConfig, tower_attn_implementation
     if not towers:
         return TRIE_ATTENTION
     return {"": TRIE_ATTENTION, "text_config": TRIE_ATTENTION} | {key: tower_attn_implementation for key in towers}
+
+
+def _require_gated_deltanet(text_config: PretrainedConfig) -> None:
+    """Refuse linear attention other than GatedDeltaNet, the only one with a trie path."""
+    size = getattr(
+        text_config, "linear_conv_kernel_dim", None
+    )  # config-access-exempt: only GatedDeltaNet configs name it
+    if size is None:
+        raise ValueError("--trie-packing has a trie path for GatedDeltaNet linear attention only")
 
 
 def trie_attention_forward(
