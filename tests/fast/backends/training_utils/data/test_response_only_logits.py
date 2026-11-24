@@ -63,7 +63,7 @@ def test_a_response_without_a_prompt_token_is_refused(one_rank):
 
 def _fsdp_actor():
     actor = object.__new__(actor_module.FSDPTrainRayActor)
-    actor.args = SimpleNamespace()
+    actor.args = SimpleNamespace(trie_packing=False)
     actor.arch_adapter = resolve_arch_adapter(SimpleNamespace(model_type="qwen3"))
     return actor
 

@@ -242,6 +242,7 @@ def _train_one_dp_rank(rank: int, world_size: int, port: int) -> None:
         data_pad_size_multiplier=1,
         response_only_logits=False,
         ci_test=False,
+        trie_packing=False,
     )
     samples = _local_samples(rank)
     rollout_data = {
