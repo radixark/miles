@@ -329,6 +329,12 @@ def test_a_layer_type_that_would_mix_across_samples_is_refused():
         validate_trie_model(config)
 
 
+def test_linear_attention_other_than_gated_deltanet_is_refused():
+    config = SimpleNamespace(layer_types=["linear_attention"], sliding_window=None)
+    with pytest.raises(ValueError, match="GatedDeltaNet linear attention only"):
+        validate_trie_model(config)
+
+
 def test_a_call_without_the_trie_row_is_refused(reference_flash_attn):
     q = k = v = torch.zeros(1, 2, 8, 8)
     with pytest.raises(ValueError, match="miles_trie_attn_args"):
