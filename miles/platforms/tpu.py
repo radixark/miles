@@ -3,7 +3,7 @@
 import torch
 import torch_tpu  # noqa: F401  registers the tpu device with torch
 
-from miles.platforms import Platform
+from miles.platforms import Platform, tpu_profiler
 
 
 class TpuPlatform(Platform):
@@ -49,3 +49,10 @@ class TpuPlatform(Platform):
         if tensor.device.type == "tpu" and torch.compiler.is_compiling():
             return torch.tpu.ops.optimization_barrier([tensor])[0]
         return tensor
+
+    def create_trace_profiler(self, args, name: str) -> tpu_profiler.XprofProfiler:
+        # torch.profiler sees no TPU activity; libtpu's tracer writes an XProf xplane of the device and host planes
+        return tpu_profiler.XprofProfiler(args, name=name)
+
+    def validate_profiler_args(self, args) -> None:
+        tpu_profiler.validate_profiler_args(args)

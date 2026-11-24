@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from miles.platforms import current_platform
 from miles.utils.memory_utils import print_memory
 
 if TYPE_CHECKING:
@@ -21,7 +22,7 @@ class TrainProfiler:
         self._memory_profiler_overall = None
 
         if _torch_profiler_enabled(args, name="train_overall"):
-            self._torch_profiler_overall = _create_torch_profiler(args, name="train_overall")
+            self._torch_profiler_overall = current_platform.create_trace_profiler(args, name="train_overall")
 
         if args.backend.record_memory_history and ("train_overall" in args.profile_target):
             self._memory_profiler_overall = _BaseMemoryProfiler.create(args)
@@ -34,6 +35,10 @@ class TrainProfiler:
     def step(self, rollout_id: int):
         if self._torch_profiler_overall is not None:
             self._torch_profiler_overall.step()
+            if self.args.num_rollout is not None and rollout_id >= self.args.num_rollout - 1:
+                # a run that ends inside the window still writes what it recorded
+                self._torch_profiler_overall.stop()
+                self._torch_profiler_overall = None
 
         if (
             self._memory_profiler_overall is not None
@@ -61,14 +66,21 @@ def _profile_simple_loop(iterator, args: "TrainerConfig", name: str):
         yield from iterator
         return
 
-    torch_profiler = _create_torch_profiler(args, name=name)
+    torch_profiler = current_platform.create_trace_profiler(args, name=name)
     torch_profiler.start()
-    for item in iterator:
-        yield item
-        torch_profiler.step()
+    try:
+        for item in iterator:
+            yield item
+            torch_profiler.step()
+    finally:
+        # the window ends with the loop, even one shorter than the window or cut short by an error: a loop shorter
+        # than the window still writes what it recorded, and no session outlives it (libtpu allows one per process)
+        torch_profiler.stop()
 
 
-def _create_torch_profiler(args: "TrainerConfig", name: str) -> torch.profiler.profile:
+def create_torch_profiler(args: "TrainerConfig", name: str) -> torch.profiler.profile:
+    """Platform.create_trace_profiler's tracer: torch.profiler on the --profile-step-start .. --profile-step-end - 1
+    window, written under --tensorboard-dir/<name>_rank_<rank>."""
     return torch.profiler.profile(
         schedule=torch.profiler.schedule(
             # TODO the train_actor and train_log_probs ones may need to have different args to control step

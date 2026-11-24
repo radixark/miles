@@ -24,6 +24,7 @@ from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
+from miles.platforms import current_platform
 from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
@@ -379,6 +380,8 @@ def parse_args_and_get_parser(
 
         validate_hybrid_shard_args(args)
         validate_kernel_backend_args(args)
+
+    current_platform.validate_profiler_args(args)
 
     if backend != "megatron":
         training_backend_arg_names.update(
