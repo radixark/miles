@@ -42,6 +42,10 @@ def pack_trie_bins(
     """Best-fit samples into tries of at most ``max_bin_width`` tokens before padding; ``None`` sets no bound, so
     every sample goes in one trie.
 
+    Each trie becomes one micro-batch row, whose memory grows with the tokens it stores, so the micro-batch
+    schedule (``schedule_trie_micro_batches``) passes ``--max-tokens-per-gpu``, the budget set to what one GPU
+    can train on at once.
+
     A sample longer than ``max_bin_width`` gets a trie of its own, as it trains alone under standard packing: no
     other sample fits beside it.
     """
@@ -153,3 +157,29 @@ def build_trie_layout(packed: TriePackedSequences, *, pad_multiple: int = 1) -> 
         sample_indices=tuple(packed.tags),
         sample_paths=sample_paths,
     )
+
+
+def pack_trie_row(
+    tokens: Sequence[Sequence[int]],
+    response_lengths: Sequence[int],
+    *,
+    pad_multiple: int,
+) -> TriePackedLayout:
+    """The samples packed into one trie, laid out as one row, in their order: sample ``i``'s path is
+    ``sample_paths[i]``."""
+    # a response's first token is predicted from the last prompt token's row
+    if any(len(sample) - response < 1 for sample, response in zip(tokens, response_lengths, strict=True)):
+        raise ValueError("trie packing needs at least one prompt token per sample")
+    (packed,) = pack_trie_bins(tokens, None)  # no bound: one trie
+    return build_trie_layout(packed, pad_multiple=pad_multiple)
+
+
+def trie_logits_to_keep(layout: TriePackedLayout, response_lengths: Sequence[int]) -> torch.Tensor:
+    """The rows of a trie row (``pack_trie_row``) that predict each response's tokens, responses back to back.
+
+    Row ``i`` of a sample predicts its token ``i + 1``, so a response of ``R`` tokens ending a sample of ``T``
+    tokens is predicted by the sample's rows at positions ``T - R - 1 .. T - 2``. A row several samples share
+    appears once for each, so each sample's loss reads its own copy.
+    """
+    rows = [path[-response - 1 : -1] for path, response in zip(layout.sample_paths, response_lengths, strict=True)]
+    return torch.cat(rows) if rows else torch.empty(0, dtype=torch.long)
