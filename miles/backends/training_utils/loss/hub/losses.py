@@ -504,6 +504,7 @@ def sft_loss_function(
         response_lengths=response_lengths,
         with_entropy=False,
         max_seq_lens=batch.get("max_seq_lens", None),
+        response_only_logits=batch.get("response_only_logits", False),
         lm_head=batch.get("lm_head"),
     )
 

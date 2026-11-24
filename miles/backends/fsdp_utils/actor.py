@@ -435,6 +435,10 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
             )
         )
 
+        if batch.get("response_only_logits"):
+            # only the rows that predict a response, back to back (--response-only-logits)
+            model_args["logits_to_keep"] = batch["logits_to_keep"]
+
         if batch.get("multimodal_train_inputs"):
             model_args.update(batch["multimodal_train_inputs"])
 
