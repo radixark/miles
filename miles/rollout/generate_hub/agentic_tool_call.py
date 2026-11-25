@@ -49,6 +49,7 @@ from miles.rollout.generate_utils.openai_endpoint_utils import OpenAIEndpointTra
 from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
 from miles.utils.function_registry import load_function
+from miles.utils.http_utils import PostStatusError
 from miles.utils.output_store.dropped import record_dropped_samples
 from miles.utils.rollout_data_config import lower_limit
 from miles.utils.types import Sample
@@ -130,7 +131,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         except (TimeoutError, httpx.TransportError) as e:
             collect_failed = True
             logger.warning(f"{log_prefix} Failed collecting samples: {e!r}", exc_info=True)
-        except Exception as e:
+        except PostStatusError as e:
             if infra_abort is None:
                 raise
             collect_failed = True
