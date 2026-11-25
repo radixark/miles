@@ -39,11 +39,14 @@ from miles.rollout.session.samples.merge import (
 )
 from miles.rollout.session.store_refs import response_store_ref
 from miles.rollout.session.types import GetSessionResponse, SessionRecord
-from miles.utils.output_store.plan import StorePlanError
+from miles.utils.http_utils import NO_RETRY_HEADER
+from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY, StorePlanError
 
 logger = logging.getLogger(__name__)
 
 JSON_MEDIA_TYPE = "application/json"
+_PROXY_TURN_RETRY_DELAY = 1.0
+_PROXY_TURN_MAX_RETRIES = 60
 
 # Hop-by-hop / length-framing headers dropped from the upstream response so the
 # transport layer recomputes them from the body we actually send. "server" and
@@ -141,6 +144,10 @@ def _chat_client_response(result: dict, response: dict, response_intent: ClientR
         headers=headers,
         media_type=JSON_MEDIA_TYPE,
     )
+
+
+def _mark_no_retry(result: dict) -> dict:
+    return {**result, "headers": {**result.get("headers", {}), NO_RETRY_HEADER: "false"}}
 
 
 def proxy_result_to_response(result: dict) -> Response:
@@ -436,8 +443,13 @@ class SessionCore:
 
         # --- Phase 2: proxy to backend (NO lock held) ---
         headers = self._with_routing_key(headers, session_id)
-        result = await self.backend.do_proxy(
-            ProxyRequest(method=method, query=query), "v1/chat/completions", body=proxy_body, headers=headers
+        result = await self._proxy_turn(
+            session,
+            method=method,
+            query=query,
+            body=proxy_body,
+            headers=headers,
+            request_body=request_body,
         )
         await self._take_store_ref(session, request_body, result)
 
@@ -494,6 +506,36 @@ class SessionCore:
         # --- lock released ---
 
         return _chat_client_response(result, response, response_intent)
+
+    async def _proxy_turn(
+        self,
+        session,
+        *,
+        method: str,
+        query: str,
+        body: bytes,
+        headers: dict,
+        request_body: dict,
+        max_retries: int = _PROXY_TURN_MAX_RETRIES,
+    ) -> dict:
+        # The session records a turn only after a 200, so a turn lost in transport is safe to retry.
+        # With the output store, a failure after connect may leave an unreferenced store object whose
+        # ref never arrived, so only pre-dispatch connect failures retry.
+        request = ProxyRequest(method=method, query=query)
+        retryable = ("connect",) if request_body.get(OUTPUT_STORE_REQUEST_KEY) else ("connect", "other")
+        for attempt in range(1, max_retries + 1):
+            result = await self.backend.do_proxy(request, "v1/chat/completions", body=body, headers=headers)
+            if "transport_error" not in result:
+                return result
+            if result["transport_error"] not in retryable or session.closing:
+                return _mark_no_retry(result)
+            if attempt == max_retries:
+                logger.info("Max retries (%d) reached, failing... (path=v1/chat/completions)", max_retries)
+                return _mark_no_retry(result)
+            logger.info("Transport error, retrying... (attempt %d/%d, path=v1/chat/completions)", attempt, max_retries)
+            await asyncio.sleep(_PROXY_TURN_RETRY_DELAY)
+            if session.closing:
+                return _mark_no_retry(result)
 
     def _with_routing_key(self, headers: dict, session_id: str) -> dict:
         header = self.config.routing_key_header

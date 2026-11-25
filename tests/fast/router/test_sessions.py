@@ -14,14 +14,16 @@ import requests
 from fastapi.responses import JSONResponse
 from tests.fast.fixtures.session_fixtures import make_session_server_config
 
+from miles.rollout.session import core as session_core
+from miles.rollout.session.core import SessionCore
 from miles.rollout.session.server import SessionServer
 from miles.utils.chat_template_utils import strict_message_matches
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer
-from miles.utils.http_utils import find_available_port
+from miles.utils.http_utils import NO_RETRY_HEADER, find_available_port
+from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY
 from miles.utils.test_utils.mock_sglang_server import MockSGLangServer, ProcessResult, with_mock_server
 from miles.utils.test_utils.openai_stream_client import stream_chat_completions
 from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
-
 
 _INSTANCE_ID = "0123456789abcdef-0"
 
@@ -770,3 +772,160 @@ class TestSessionExtraKey:
 
         assert response.status_code == 200
         assert len(response.json()["session_id"]) == 32
+
+
+def _fake_502(body: bytes, *, transport_error: str | None = "other", error: str = "lost") -> dict:
+    return {
+        "request_body": body,
+        "response_body": json.dumps({"error": error}).encode(),
+        "status_code": 502,
+        "headers": {"content-type": "application/json"},
+        "transport_error": transport_error,
+    }
+
+
+def test_a_turn_lost_in_transport_is_retried_and_recorded_once(router_env):
+    proxy, lost = SessionServer.do_proxy, []
+
+    async def lose_the_first_turn(self, request, path, *, body, headers):
+        if path == "v1/chat/completions" and not lost:
+            lost.append(path)
+            return _fake_502(body)
+        return await proxy(self, request, path, body=body, headers=headers)
+
+    session_id = _create_session(router_env.url)
+    with (
+        patch.object(SessionServer, "do_proxy", lose_the_first_turn),
+        patch.object(session_core, "_PROXY_TURN_RETRY_DELAY", 0),
+    ):
+        response = _post_chat(router_env.url, session_id, {"messages": [{"role": "user", "content": "hi"}]})
+
+    records = requests.get(f"{router_env.url}/sessions/{session_id}", timeout=5.0).json()["records"]
+    assert (response.status_code, len(lost), len(records)) == (200, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("result_extra", "expected_no_retry"),
+    [({"transport_error": None}, "false"), ({}, None)],
+    ids=["local_timeout_marks_no_retry", "upstream_502_stays_retryable"],
+)
+def test_non_retryable_502_sets_no_retry_only_for_local_transport_errors(router_env, result_extra, expected_no_retry):
+    calls = []
+
+    async def respond_502(self, request, path, *, body, headers):
+        calls.append(path)
+        return {
+            "request_body": body,
+            "response_body": b'{"error": "bad gateway"}',
+            "status_code": 502,
+            "headers": {"content-type": "application/json"},
+            **result_extra,
+        }
+
+    session_id = _create_session(router_env.url)
+    with patch.object(SessionServer, "do_proxy", respond_502):
+        failed = _post_chat(router_env.url, session_id, {"messages": [{"role": "user", "content": "hi"}]})
+    assert (failed.status_code, len(calls), failed.headers.get(NO_RETRY_HEADER)) == (502, 1, expected_no_retry)
+
+
+@pytest.mark.asyncio
+async def test_openai_sdk_does_not_retry_502_with_no_retry_header(router_env):
+    openai = pytest.importorskip("openai")
+    calls = []
+
+    async def respond_502(self, request, path, *, body, headers):
+        calls.append(path)
+        return _fake_502(body, transport_error=None, error="timed out")
+
+    session_id = _create_session(router_env.url)
+    client = openai.AsyncOpenAI(base_url=f"{router_env.url}/sessions/{session_id}/v1", api_key="test")
+    assert client.max_retries > 0
+    try:
+        with patch.object(SessionServer, "do_proxy", respond_502):
+            with pytest.raises(openai.InternalServerError):
+                await client.chat.completions.create(model="mock-model", messages=[{"role": "user", "content": "hi"}])
+    finally:
+        await client.close()
+
+    assert len(calls) == 1
+
+
+def test_exhausted_transport_retries_sets_no_retry_header(router_env):
+    calls = []
+
+    async def always_lost(self, request, path, *, body, headers):
+        calls.append(path)
+        return _fake_502(body, error="backend lost")
+
+    session_id = _create_session(router_env.url)
+    with (
+        patch.object(SessionServer, "do_proxy", always_lost),
+        patch.object(session_core, "_PROXY_TURN_RETRY_DELAY", 0),
+    ):
+        failed = _post_chat(router_env.url, session_id, {"messages": [{"role": "user", "content": "hi"}]})
+    assert (failed.status_code, len(calls), failed.headers.get(NO_RETRY_HEADER)) == (502, 60, "false")
+
+
+@pytest.mark.asyncio
+async def test_proxy_turn_stops_retrying_when_session_closes_during_sleep():
+    calls = 0
+
+    async def always_lost(request, path, *, body, headers):
+        nonlocal calls
+        calls += 1
+        return _fake_502(body)
+
+    core = SessionCore(SimpleNamespace(do_proxy=always_lost), registry=None, config=None)
+    session = SimpleNamespace(closing=False)
+
+    async def close_on_sleep(_delay):
+        session.closing = True
+
+    try:
+        with patch.object(session_core.asyncio, "sleep", close_on_sleep):
+            result = await core._proxy_turn(
+                session, method="POST", query="", body=b"{}", headers={}, request_body={}, max_retries=5
+            )
+    finally:
+        await core.close()
+
+    assert (result["status_code"], calls, result["headers"].get(NO_RETRY_HEADER)) == (502, 1, "false")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transport_error", "expected_status", "expected_calls", "expected_no_retry"),
+    [("other", 502, 1, "false"), ("connect", 200, 2, None)],
+    ids=["post_dispatch_not_retried", "connect_error_retried"],
+)
+async def test_store_backed_turn_retries_only_connect_errors(
+    transport_error, expected_status, expected_calls, expected_no_retry
+):
+    calls = 0
+
+    async def fake_proxy(request, path, *, body, headers):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _fake_502(body, transport_error=transport_error)
+        return {"status_code": 200, "headers": {}, "response_body": b"{}"}
+
+    core = SessionCore(SimpleNamespace(do_proxy=fake_proxy), registry=None, config=None)
+    try:
+        with patch.object(session_core, "_PROXY_TURN_RETRY_DELAY", 0):
+            result = await core._proxy_turn(
+                SimpleNamespace(closing=False),
+                method="POST",
+                query="",
+                body=b"{}",
+                headers={},
+                request_body={OUTPUT_STORE_REQUEST_KEY: True},
+            )
+    finally:
+        await core.close()
+
+    assert (result["status_code"], calls, result["headers"].get(NO_RETRY_HEADER)) == (
+        expected_status,
+        expected_calls,
+        expected_no_retry,
+    )
