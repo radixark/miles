@@ -8,8 +8,9 @@ instead, which rounds every BF16 shard stochastically on the GPU
 the next step:
 
 - ``DistributedOptimizer._copy_main_params_to_model_params`` (FP32 main shards held by the
-  distributed optimizer, with the optimizer on the GPU or on the host) calls
-  :func:`stochastic_round_main_param`;
+  distributed optimizer, with the optimizer on the GPU or on the host) and a LayerWise child's
+  ``Float16OptimizerWithFloat16Params._copy_main_params_to_model_params`` (multi-LoRA slots: whole
+  parameters, all-gathered from their owner after the step) call :func:`stochastic_round_main_param`;
 - ``HybridDeviceOptimizer``'s copy-back hooks (``--optimizer-cpu-offload
   --use-precision-aware-optimizer``, masters held by the offloaded optimizer) call
   :func:`stochastic_round_copy_back`. A master on the host is staged on the GPU one shard at a
@@ -171,9 +172,11 @@ def replay_stochastic_round_copy_back(hdo) -> None:
 
 
 @torch.no_grad()
-def stochastic_round_main_param(dist_opt, main_param: torch.Tensor, model_shard: torch.Tensor) -> None:
-    """``DistributedOptimizer``'s main-to-model copy of one shard, rounding BF16 shards stochastically."""
-    optimizer = dist_opt.optimizer
+def stochastic_round_main_param(
+    mixed_precision_optimizer, main_param: torch.Tensor, model_shard: torch.Tensor
+) -> None:
+    """A mixed-precision optimizer's main-to-model copy of one shard, rounding BF16 shards stochastically."""
+    optimizer = mixed_precision_optimizer.optimizer
 
     def philox_key() -> tuple[int, int]:
         shard_index, group_index = _shard_index(optimizer)[main_param]

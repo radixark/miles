@@ -14,6 +14,7 @@ from miles.backends.training_utils.checkpoint.adapter.adapter_state import (
     LocalShardSpec,
     raise_if_any_rank_failed,
 )
+from miles.utils.bf16_stochastic_rounding import BF16_STOCHASTIC_ROUNDING_FLAG
 from miles.utils.distributed_utils import init_gloo_group
 
 register_cpu_ci(est_time=30, suite="stage-b-cpu", labels=["lora", "ckpt"])
@@ -39,6 +40,17 @@ def test_a_slot_whose_master_holds_nan_still_exports():
     master = torch.tensor([[1.0, float("nan")]])
     state = _members(master.to(torch.bfloat16), master).export_adapter_state(0)
     assert torch.equal(state.weights[0].isnan(), master.isnan())
+
+
+def test_a_slot_export_accepts_either_bf16_rounding_under_stochastic_rounding(monkeypatch):
+    spacing = 2.0**-7
+    master = torch.tensor([[1 + spacing / 8, -1 - spacing / 8]])
+    param = torch.tensor([[1 + spacing, -1 - spacing]], dtype=torch.bfloat16)
+    monkeypatch.delenv(BF16_STOCHASTIC_ROUNDING_FLAG, raising=False)
+    with pytest.raises(AssertionError, match="not its master"):
+        _members(param, master).export_adapter_state(0)
+    monkeypatch.setenv(BF16_STOCHASTIC_ROUNDING_FLAG, "1")
+    assert torch.equal(_members(param, master).export_adapter_state(0).weights[0], master)
 
 
 class _NotHeld(torch.Tensor):
