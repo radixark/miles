@@ -254,6 +254,8 @@ def _validate_true_on_policy_args(args) -> None:
     # the installed forward multiplies each projection's BF16 weight directly, skipping the FP8 linear
     if args.titan_fp8_recipe is not None:
         raise ValueError("--true-on-policy-mode does not cover --titan-fp8-recipe")
-    # the MoE value reruns the engine's routing on current weights; only the gradient path would replay the ids
     if args.use_routing_replay or args.use_rollout_routing_replay:
-        raise ValueError("--true-on-policy-mode routes as the engine does; drop the routing replay flags")
+        raise ValueError(
+            "--true-on-policy-mode reruns the engine's routing for the MoE value, so routing replay would reach only "
+            "the gradient; drop the routing replay flags"
+        )
