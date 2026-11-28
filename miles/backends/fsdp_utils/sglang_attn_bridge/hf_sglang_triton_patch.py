@@ -25,7 +25,7 @@ class TritonAttnFunction(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, q, k, v, B, S):
+    def forward(ctx, q, k, v, B, S, cu_seqlens=None, max_len=None):
         """
         Args:
             q: [total, num_heads, D], bf16, contiguous
@@ -42,10 +42,18 @@ class TritonAttnFunction(torch.autograd.Function):
         device = q.device
 
         o = torch.empty_like(q)
-        qo_indptr = torch.arange(0, B + 1, device=device, dtype=torch.int32) * S
+        if cu_seqlens is not None:
+            # packed row: one request per document (and per pad segment), the way the engine scores them
+            qo_indptr = cu_seqlens.to(device=device, dtype=torch.int32)
+            num_reqs = qo_indptr.numel() - 1
+            max_len_extend = int(max_len)
+        else:
+            qo_indptr = torch.arange(0, B + 1, device=device, dtype=torch.int32) * S
+            num_reqs = B
+            max_len_extend = S
         kv_indptr = qo_indptr.clone()
         kv_indices = torch.arange(total, device=device, dtype=torch.int64)
-        prefix_lens = torch.zeros(B, device=device, dtype=torch.int32)
+        prefix_lens = torch.zeros(num_reqs, device=device, dtype=torch.int32)
 
         extend_attention_fwd_unified(
             q,
@@ -58,13 +66,14 @@ class TritonAttnFunction(torch.autograd.Function):
             kv_indptr=kv_indptr,
             kv_indices=kv_indices,
             prefix_lens=prefix_lens,
-            max_len_extend=S,
+            max_len_extend=max_len_extend,
             is_causal=True,
         )
 
         ctx.save_for_backward(q, k, v, o)
         ctx.B = B
         ctx.S = S
+        ctx.cu_seqlens_host = None if cu_seqlens is None else [int(x) for x in cu_seqlens.tolist()]
         return o
 
     @staticmethod
@@ -74,9 +83,27 @@ class TritonAttnFunction(torch.autograd.Function):
 
         q, k, v, o = ctx.saved_tensors
         B, S = ctx.B, ctx.S
-
-        dq, dk, dv = dense_attention_backward(q, k, v, o, grad_output, B, S)
-        return dq, dk, dv, None, None
+        if ctx.cu_seqlens_host is None:
+            dq, dk, dv = dense_attention_backward(q, k, v, o, grad_output, B, S)
+            return dq, dk, dv, None, None, None, None
+        # packed row: causal attention never crosses a document, so the gradient is the per-document gradient
+        dq, dk, dv = torch.zeros_like(q), torch.zeros_like(k), torch.zeros_like(v)
+        bounds = ctx.cu_seqlens_host
+        for start, end in zip(bounds[:-1], bounds[1:], strict=True):
+            if end <= start:
+                continue
+            seg = slice(start, end)
+            dq_s, dk_s, dv_s = dense_attention_backward(
+                q[seg].contiguous(),
+                k[seg].contiguous(),
+                v[seg].contiguous(),
+                o[seg].contiguous(),
+                grad_output[seg].contiguous(),
+                1,
+                end - start,
+            )
+            dq[seg], dk[seg], dv[seg] = dq_s, dk_s, dv_s
+        return dq, dk, dv, None, None, None, None
 
 
 def _sglang_triton_attention(
@@ -94,9 +121,18 @@ def _sglang_triton_attention(
     Input:  query [B, num_heads, S, D], key/value [B, num_kv_heads, S, D]
     Output: attn_output [B, S, num_heads, D], None
     """
+    # Packed rows (Miles thd packing, e.g. --use-dynamic-batch-size): the arch adapter passes the document boundaries
+    # as cu_seq_lens_q / max_length_q (miles/backends/fsdp_utils/adaptations/packing.py). Ignoring them would run each
+    # [B, S] row as one causal sequence, so later documents would attend to earlier ones.
+    cu_seqlens = kwargs.get("cu_seq_lens_q")
+    max_len = kwargs.get("max_length_q")
     del attention_mask, scaling, dropout, kwargs
 
     B, num_heads, S, D = query.shape
+    if cu_seqlens is not None:
+        assert B == 1, "packed documents are expected in a single row"
+        if max_len is None:
+            max_len = int((cu_seqlens[1:] - cu_seqlens[:-1]).max())
     num_kv_heads = key.shape[1]
     total = B * S
 
@@ -110,7 +146,7 @@ def _sglang_triton_attention(
     k = k.to(torch.bfloat16)
     v = v.to(torch.bfloat16)
 
-    o = TritonAttnFunction.apply(q, k, v, B, S)
+    o = TritonAttnFunction.apply(q, k, v, B, S, cu_seqlens, max_len)
 
     attn_output = o.view(B, S, num_heads, D)
     return attn_output, None
