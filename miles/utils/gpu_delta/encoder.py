@@ -28,14 +28,15 @@ def _xor_count_kernel(parameters, counts, nframes, TILE: tl.constexpr, BLOCK: tl
     current = tl.load(parameters + nframes + frame).to(tl.pointer_type(tl.uint8))
     length = tl.load(parameters + 2 * nframes + frame)
     lanes = tl.arange(0, BLOCK)
-    changed = tl.full((), 0, tl.int32)
+    changed = tl.zeros((BLOCK,), dtype=tl.int32)
     for base in range(tile * TILE, tl.minimum((tile + 1) * TILE, length), BLOCK):
         offset = base + lanes
         valid = offset < length
         delta = tl.load(previous + offset, valid, other=0) ^ tl.load(current + offset, valid, other=0)
         tl.store(previous + offset, delta, valid)
-        changed += tl.sum(((delta != 0) & valid).to(tl.int32), axis=0)
-    tl.store(counts + frame * tl.num_programs(1) + tile, changed)
+        # Invalid lanes load 0 ^ 0 == 0, so (delta != 0) already excludes out-of-bounds lanes.
+        changed += (delta != 0).to(tl.int32)
+    tl.store(counts + frame * tl.num_programs(1) + tile, tl.sum(changed, axis=0))
 
 
 def _validate_snapshots(tensors, device):
@@ -63,16 +64,17 @@ def _xor_frames(previous_gpu, current_gpu, frame_bytes, keepalive):
         new_frames.extend(new_parts)
         frames.extend(old_parts)
         owners.extend((index, offset * frame_bytes) for offset in range(len(old_parts)))
+    lengths = [frame.numel() for frame in frames]
     parameters = torch.empty((3, len(frames)), dtype=torch.int64, device="cpu", pin_memory=True)
     parameters.numpy()[:] = [
         [frame.data_ptr() for frame in frames],
         [frame.data_ptr() for frame in new_frames],
-        [frame.numel() for frame in frames],
+        lengths,
     ]
     keepalive["host"] = parameters
     keepalive["device"] = parameters.to(previous_gpu[0].device, non_blocking=True)
     tile_bytes = 1 << 16
-    tiles = (frame_bytes + tile_bytes - 1) // tile_bytes
+    tiles = (max(lengths) + tile_bytes - 1) // tile_bytes
     counts = torch.empty((len(frames), tiles), dtype=torch.int32, device=previous_gpu[0].device)
     # Mutate only uploaded old scratch. Parallel 64 KiB tiles reduce counts in
     # registers, avoiding a model-sized count buffer or another host fence.
@@ -202,6 +204,9 @@ class GpuBatchEncoder:
         validate_frame_bytes(frame_bytes)
         self.device, self.codec, self.frame_bytes = torch.device(device), codec, frame_bytes
         self.stream = torch.cuda.Stream(device=self.device)
+        self._event = torch.cuda.Event()
+        self._host_meta = None
+        self._last_slab = None
         inner_codec, outer_codec = CODECS[codec]
         self.compressor = NvcompCompressor(inner_codec, self.device)
         self.outer_compressor = NvcompCompressor(outer_codec, self.device) if outer_codec else None
@@ -212,6 +217,18 @@ class GpuBatchEncoder:
             raise ValueError("GPU delta frame_bytes must preserve nvCOMP input alignment")
         if self.outer_compressor is not None and 16 % self.outer_compressor.alignments.input:
             raise RuntimeError("GPU outer Zstd input alignment exceeds the wire contract")
+
+    def _host_metadata_buffer(self, rows: int, cols: int) -> torch.Tensor:
+        needed = rows * cols
+        if self._host_meta is None or self._host_meta.numel() < needed:
+            capacity = max(needed, self._host_meta.numel() * 2 if self._host_meta is not None else needed)
+            self._host_meta = torch.empty(capacity, dtype=torch.int64, device="cpu", pin_memory=True)
+        return self._host_meta[:needed].view(rows, cols)
+
+    def take_last_slab(self):
+        """Consume the pre-aligned wire slab from the most recent ``finish_device`` call, if any."""
+        slab, self._last_slab = self._last_slab, None
+        return slab
 
     def encode_device(self, tensors):
         _validate_snapshots(tensors, self.device)
@@ -230,16 +247,14 @@ class GpuBatchEncoder:
                     if current.device.type == "cuda":
                         current.record_stream(self.stream)
                 frames, owners, counts = _xor_frames(previous_gpu, current_gpu, self.frame_bytes, xor_metadata)
-                # The one batch may contain frames from many allocations and
-                # tensors. No per-tensor metadata readback serializes submission.
-                batch = self.compressor.compress(frames, self.stream)
+                # Compact output bounds avoid reserving max-frame HBM for small tensors in mixed batches.
+                batch = self.compressor.compress(frames, self.stream, compact_outputs=True)
                 metadata = torch.stack((counts, batch.sizes, batch.statuses.to(torch.int64)))
-                host_metadata = torch.empty(metadata.shape, dtype=torch.int64, device="cpu", pin_memory=True)
+                host_metadata = self._host_metadata_buffer(metadata.shape[0], metadata.shape[1])
                 host_metadata.copy_(metadata, non_blocking=True)
-                ready = torch.cuda.Event()
-                ready.record()
+                self._event.record(self.stream)
             wait_started = time.monotonic()
-            ready.synchronize()
+            self._event.synchronize()
             metadata_wait_s = time.monotonic() - wait_started
             host_counts, sizes, statuses = host_metadata.tolist()
             if any(status != 0 for status in statuses):
@@ -272,12 +287,11 @@ class GpuBatchEncoder:
             with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
                 batch = self.outer_compressor.compress(frames, self.stream, compact_outputs=True)
                 metadata = torch.stack((batch.sizes, batch.statuses.to(torch.int64)))
-                host = torch.empty(metadata.shape, dtype=torch.int64, device="cpu", pin_memory=True)
+                host = self._host_metadata_buffer(metadata.shape[0], metadata.shape[1])
                 host.copy_(metadata, non_blocking=True)
-                ready = torch.cuda.Event()
-                ready.record()
+                self._event.record(self.stream)
             waiting = time.monotonic()
-            ready.synchronize()
+            self._event.synchronize()
             metadata_wait = time.monotonic() - waiting
             sizes, statuses = host.tolist()
             if any(status != 0 for status in statuses):
@@ -305,6 +319,7 @@ class GpuBatchEncoder:
 
     def finish_device(self, tensors: list[DeviceEncodedTensor]):
         """Optionally Zstd-wrap, then pack all owner tensors into one pinned slab."""
+        self._last_slab = None
         started, transfer = time.monotonic(), {}
         wrapped = self.outer_compressor is not None
         # Unwrapped codecs already have aligned inner arenas; preserve them intact.
@@ -338,10 +353,9 @@ class GpuBatchEncoder:
                 arenas, offsets, packed = _pack_device_arenas(encoded_groups, self._alignment_padding)
                 # Retain alignment and perform only one owner-wide D2H.
                 _copy_payload_slab(packed, transfer)
-                done = torch.cuda.Event()
-                done.record()
+                self._event.record(self.stream)
             waiting = time.monotonic()
-            done.synchronize()
+            self._event.synchronize()
             payload_wait = time.monotonic() - waiting
             pack_wall = time.monotonic() - pack_started
         except Exception:
@@ -357,17 +371,23 @@ class GpuBatchEncoder:
             "outer_zstd_metadata_wait_s": metadata_wait,
             "payload_d2h_wait_s": payload_wait,
         }
-        return _finished_results(tensors, groups, encoded_groups, arenas, offsets, transfer, wrapped)
+        results, slab, slab_offsets = _finished_results(
+            tensors, groups, encoded_groups, arenas, offsets, transfer, wrapped
+        )
+        self._last_slab = (slab, slab_offsets)
+        return results
 
 
 def _finished_results(tensors, groups, encoded_groups, arenas, offsets, transfer, wrapped):
-    storage, cursor, results = memoryview(transfer["host"].numpy()), 0, []
+    storage, cursor, results, slab_offsets = memoryview(transfer["host"].numpy()), 0, [], []
+    device_base = transfer["device"].data_ptr()
     for item, inputs, outputs, arena, starts in zip(tensors, groups, encoded_groups, arenas, offsets, strict=True):
         size = arena.numel() if arena is not None else 0
-        start = arena.data_ptr() - transfer["device"].data_ptr() if arena is not None else cursor
+        start = arena.data_ptr() - device_base if arena is not None else cursor
         payload, outer = storage[start : start + size], None
         transfer_bytes = start + size - cursor
         cursor = start + size
+        slab_offsets.append(start)
         if arena is not None:
             outer = dict(
                 encoded_bytes=size,
@@ -375,12 +395,14 @@ def _finished_results(tensors, groups, encoded_groups, arenas, offsets, transfer
                 frames=(
                     [
                         dict(
-                            encoded_offset=start,
+                            encoded_offset=frame_start,
                             encoded_bytes=output.numel(),
                             decoded_offset=index * FRAME_BYTES,
                             decoded_bytes=original.numel(),
                         )
-                        for index, (original, output, start) in enumerate(zip(inputs, outputs, starts, strict=True))
+                        for index, (original, output, frame_start) in enumerate(
+                            zip(inputs, outputs, starts, strict=True)
+                        )
                     ]
                     if wrapped
                     else []
@@ -388,7 +410,7 @@ def _finished_results(tensors, groups, encoded_groups, arenas, offsets, transfer
             )
         metrics = dict(item.metrics, encoded_d2h_bytes=transfer_bytes)
         results.append((item.frames, payload, outer, item.changed, metrics))
-    return results
+    return results, storage, slab_offsets
 
 
 @dataclass
@@ -403,26 +425,51 @@ class RecoveryPayload:
     raw: dict[str, bytes]
     codec: str
     frame_bytes: int
+    slab: tuple | None = None
 
     @classmethod
     def encode(cls, encoder, batches, raw_names, base, target):
         names, encoded = [], []
         for batch in batches:
             names.extend(batch)
-            encoded.extend(encoder.encode_device([(base[name], target[name]) for name in batch]))
+            # Re-pin pageable _hf_snapshot entries one bounded batch at a time when needed.
+            pairs = [
+                (
+                    base[name].pin_memory() if base[name].numel() and not base[name].is_pinned() else base[name],
+                    target[name],
+                )
+                for name in batch
+            ]
+            encoded.extend(encoder.encode_device(pairs))
         finalized = encoder.finish_device(encoded)
+        slab = (
+            encoder.take_last_slab()
+            if isinstance(GpuBatchEncoder, type) and isinstance(encoder, GpuBatchEncoder)
+            else None
+        )
         return cls(
             list(zip(names, finalized, strict=True)),
             {name: np.bitwise_xor(base[name].numpy(), target[name].numpy()).tobytes() for name in raw_names},
             encoder.codec,
             encoder.frame_bytes,
+            slab=slab,
         )
 
     def write(self, directory, metadata, owner, plan):
         writer = PublicationWriter(directory, owner=owner, codec=self.codec, frame_bytes=self.frame_bytes, **metadata)
         try:
-            for name, result in self.matrices:
-                writer.add_encoded_tensor(name, *result[:4], plan[name])
+            if self.slab is not None:
+                slab_view, slab_offsets = self.slab
+                writer.add_encoded_slab(
+                    (
+                        (name, result[0], slab_offset, result[2], result[3], plan[name])
+                        for (name, result), slab_offset in zip(self.matrices, slab_offsets, strict=True)
+                    ),
+                    slab_view,
+                )
+            else:
+                for name, result in self.matrices:
+                    writer.add_encoded_tensor(name, *result[:4], plan[name])
             for name, value in self.raw.items():
                 writer.add_raw_xor_tensor(name, value, plan[name])
             return writer.finish_shard()

@@ -36,6 +36,9 @@ _DTYPES = {
 }
 
 _TORCH_DTYPES = {name: dtype for dtype, name in _DTYPES.items()}
+_CANONICAL_DTYPE_NAMES = frozenset(_DTYPES.values())
+_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+_EXPERT_RE = re.compile(r"(.+\.experts)\.(\d+)\.(gate|up|down)_proj\.(.+)")
 
 STATIC_CALIBRATION = "static activation calibration"
 REMOTE_EXPERT = "expert projection owned by another EP/TP rank"
@@ -50,7 +53,7 @@ def _full_slices(shape):
 
 
 def _require_canonical_dtype(meta):
-    if meta["dtype"] not in _DTYPES.values():
+    if meta["dtype"] not in _CANONICAL_DTYPE_NAMES:
         raise _DtypeMismatch(f"unsupported checkpoint dtype: {meta['dtype']}")
 
 
@@ -87,7 +90,7 @@ class TensorBinding:
             raise ValueError(f"a raw-mask binding targets one typed tensor: {self.name}")
         self.raw_ue8m0 = self.format == "fp8-block128-ue8m0" and self.dtype == "U8"
         self._selection = tuple(slice(start, stop) for start, stop in self.slices)
-        layer = re.search(r"(?:^|\.)layers\.(\d+)\.", self.name)
+        layer = _LAYER_RE.search(self.name)
         self.layer = int(layer[1]) if layer else None
 
     @cached_property
@@ -388,6 +391,12 @@ class ComputedImage:
             bits = _bits(destination)
             torch.where(ok, _bits(value), bits, out=bits)
 
+    def verification_predicates(self):
+        return [
+            torch.eq(_bits(value), _bits(destination)).all()
+            for destination, value in zip(self.destinations, self.values(), strict=True)
+        ]
+
     def verify(self):
         for destination, value in zip(self.destinations, self.values(), strict=True):
             if not torch.equal(_bits(value), _bits(destination)):
@@ -398,11 +407,13 @@ class ComputedImage:
 
 
 def _tensor_identity(tensor):
+    offset = tensor.storage_offset()
+    base = tensor.data_ptr() if offset == 0 else tensor.data_ptr() - offset * tensor.element_size()
     return (
-        tensor.untyped_storage().data_ptr(),
-        tensor.storage_offset(),
-        tuple(tensor.shape),
-        tuple(tensor.stride()),
+        base,
+        offset,
+        tensor.shape,
+        tensor.stride(),
         tensor.dtype,
         tensor.device,
     )
@@ -558,16 +569,19 @@ class AliasGroups:
         if name in self._groups:
             raise ValueError(f"fused view declared twice: {name}")
         low, high = _byte_extent(buffer)
+        buffer_key = _storage_key(buffer)
         members = self._extents.setdefault(group, [])
         views = [view for segment in binding.segments for view in segment.destinations] or binding.storage
+        added = []
         for view in views:
             start, stop = _byte_extent(view)
-            if _storage_key(view) != _storage_key(buffer) or start < low or stop > high:
+            if _storage_key(view) != buffer_key or start < low or stop > high:
                 raise ValueError(f"{name} is not a view of its fused buffer {group}")
             for other, other_start, other_stop in members:
                 if other != name and start < other_stop and other_start < stop:
                     raise ValueError(f"fused views overlap in {group}: {other} and {name}")
-        members.extend((name, *_byte_extent(view)) for view in views)
+            added.append((name, start, stop))
+        members.extend(added)
         self._groups[name] = group
 
     def __call__(self, a, b):
@@ -642,6 +656,8 @@ class CanonicalShadows:
 
     def fill(self, checkpoint, names):
         """Copy the immutable checkpoint's rows into every unfilled shadow, at the first prepare."""
+        staged = []
+        synced_devices = set()
         for name in names:
             shadow = self.store[name]
             if shadow.filled:
@@ -651,15 +667,24 @@ class CanonicalShadows:
             meta = checkpoint.inventory[name]
             if (meta["dtype"], tuple(meta["shape"])) != (shadow.dtype, shadow.shape):
                 raise ValueError(f"canonical shadow geometry changed: {name}")
-            data = torch.from_numpy(checkpoint.read_rows(name, *shadow.rows).copy())
+            raw = checkpoint.read_rows(name, *shadow.rows)
             target = shadow.tensor.view(torch.uint8).reshape(-1)
-            if data.numel() != target.numel():
+            if raw.nbytes != target.numel():
                 raise ValueError(f"canonical shadow geometry changed: {name}")
             if shadow.allocation_ready is not None:
                 torch.cuda.current_stream(shadow.tensor.device).wait_event(shadow.allocation_ready)
-            target.copy_(data)
+            if target.device.type == "cuda":
+                pinned = torch.empty(raw.nbytes, dtype=torch.uint8, pin_memory=True)
+                pinned.numpy()[:] = raw
+                target.copy_(pinned, non_blocking=True)
+                staged.append(pinned)
+                synced_devices.add(shadow.tensor.device)
+            else:
+                target.copy_(torch.from_numpy(raw.copy()))
             shadow.filled = True
             shadow.allocation_ready = None
+        for device in synced_devices:
+            torch.cuda.current_stream(device).synchronize()
 
 
 class ParameterBindings:
@@ -707,7 +732,7 @@ class ParameterBindings:
         """Bind canonical ``name`` to the served ``target_name``: a routed-expert slot, a dense parameter, or a
         loader shard of a merged gate/up projection."""
         _require_canonical_dtype(meta)
-        match = re.fullmatch(r"(.+\.experts)\.(\d+)\.(gate|up|down)_proj\.(.+)", target_name)
+        match = _EXPERT_RE.fullmatch(target_name)
         if match:
             prefix, expert, projection, suffix = match.groups()
             layer = self.modules.get(prefix)

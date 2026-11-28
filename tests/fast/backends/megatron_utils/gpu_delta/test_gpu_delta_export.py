@@ -1,5 +1,6 @@
 """GPU-delta owner export, collective ordering and source-buffer lifetime."""
 
+import importlib
 import sys
 import types
 from argparse import Namespace
@@ -12,8 +13,42 @@ from miles.backends.training_utils.weight_update import updater
 from miles.backends.training_utils.weight_update.protocols.gpu_delta.protocol import UpdateWeightFromGpuDelta
 from miles.utils.types import ParamInfo
 
-direct_module = test_hf_weight_iterator_direct.direct_module
-_param = test_hf_weight_iterator_direct._param
+
+@pytest.fixture
+def direct_module(monkeypatch):
+    module_names = [
+        "miles.backends.megatron_utils.sglang",
+        "miles.backends.megatron_utils.megatron_to_hf",
+        "miles.backends.megatron_utils.megatron_to_hf.processors",
+        "miles.backends.megatron_utils.megatron_to_hf.processors.quantizer_fp8",
+        "miles.backends.megatron_utils.megatron_to_hf.processors.quantizer_mxfp8",
+        "miles.backends.megatron_utils.named_weights",
+        "miles.backends.megatron_utils.update_weight.hf_weight_iterator",
+        "miles.backends.megatron_utils.update_weight.hf_weight_iterator_direct",
+    ]
+    saved_modules = {name: sys.modules.get(name) for name in module_names}
+    for name in module_names:
+        sys.modules.pop(name, None)
+
+    test_hf_weight_iterator_direct._install_import_stubs(monkeypatch)
+    yield importlib.import_module("miles.backends.megatron_utils.update_weight.hf_weight_iterator_direct")
+
+    for name, module in saved_modules.items():
+        if module is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = module
+
+
+def _param(name: str, size: int, src_rank: int = 0) -> ParamInfo:
+    return ParamInfo(
+        name=name,
+        dtype=torch.float32,
+        shape=torch.Size([size]),
+        attrs={},
+        size=size,
+        src_rank=src_rank,
+    )
 
 
 @pytest.mark.parametrize("materialize", [True, False])
@@ -528,3 +563,34 @@ def test_gpu_delta_full_snapshot_uses_direct_factory(direct_module, gpu_delta_mo
     )
     assert type(iterator) is direct_module.HfWeightIteratorDirect
     assert captured["placement"] == full
+
+
+@pytest.mark.parametrize("expert", [False, True])
+def test_generic_batch_load_preserves_sync_before_gather(direct_module, monkeypatch, expert):
+    events = []
+    value = torch.arange(4, dtype=torch.float32)
+    info = _param("weight", 4)
+    args = Namespace()
+
+    class Weight:
+        def to(self, device, non_blocking):
+            assert device == "cpu" and non_blocking
+            events.append("load")
+            return value
+
+    def gather(args, params):
+        events.append("gather")
+        return [param for _, param in params]
+
+    monkeypatch.setattr(direct_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(direct_module.torch.cuda, "current_device", lambda: "cpu")
+    monkeypatch.setattr(direct_module.torch.cuda, "synchronize", lambda: events.append("sync"))
+    monkeypatch.setattr(direct_module, "get_parallel_state", lambda: Namespace(ep=Namespace(size=1)))
+    monkeypatch.setattr(direct_module, "all_gather_params_async", gather)
+    load = direct_module._gather_megatron_expert_batch if expert else direct_module._materialize_non_expert_batch
+
+    result = load(args, [info], {"weight": Weight()}, gather_pp=False)
+
+    assert events == ["load", "sync", "gather"]
+    assert len(result) == 1 and result[0][0] == "weight"
+    assert torch.equal(result[0][1], value)

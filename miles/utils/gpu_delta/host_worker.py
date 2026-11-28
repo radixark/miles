@@ -47,6 +47,11 @@ TENSOR_DTYPE = np.dtype(
     ]
 )
 
+_NATURAL_SPLIT = re.compile(r"(\d+)")
+# 512 KiB chunks keep each read slice L2-resident for immediate incremental SHA-256 without a second DRAM pass.
+_READ_HASH_CHUNK_BYTES = 512 << 10
+_GIL_RELEASE_COPY_BYTES = 256 << 10
+
 
 def retryable_prepare_errno(error):
     """Storage errors for which rebuilding the same immutable publication can succeed."""
@@ -85,7 +90,7 @@ def configured_cpu_workers():
 
 def copy_bytes(destination, source):
     """Copy between retained byte buffers without holding the GIL for large spans."""
-    if len(source) < 64 << 10:
+    if len(source) < _GIL_RELEASE_COPY_BYTES:
         destination[:] = source
     else:
         np.copyto(
@@ -114,8 +119,14 @@ class HostPayloadPool:
         # The existing pool supplies concurrency; native decode stays single-threaded.
         decoded = self.local.decoder.multi_decompress_to_buffer(payloads, decompressed_sizes=decoded_sizes, threads=0)
         # Native decode verifies every declared output size before copying any result.
-        for segment, offset, size in zip(decoded, offsets, sizes, strict=True):
-            copy_bytes(destination[offset : offset + size], memoryview(segment))
+        dst_u8 = np.frombuffer(destination, dtype=np.uint8)
+        offset_list = offsets.tolist() if isinstance(offsets, np.ndarray) else offsets
+        size_list = sizes.tolist() if isinstance(sizes, np.ndarray) else sizes
+        for segment, offset, size in zip(decoded, offset_list, size_list, strict=True):
+            if size < _GIL_RELEASE_COPY_BYTES:
+                destination[offset : offset + size] = memoryview(segment)
+            else:
+                np.copyto(dst_u8[offset : offset + size], np.frombuffer(segment, dtype=np.uint8))
         return time.perf_counter() - started
 
     def close(self):
@@ -200,28 +211,45 @@ def _reserve_cache(directory, previous, size, metrics, kind):
 
 @annotate("gpu_delta.host.read_verify_worker")
 def _read_verify_payload(source, destination, expected, skip_payload_hash):
-    started = time.perf_counter()
+    read_s = 0.0
+    hash_s = 0.0
+    digest = None if skip_payload_hash else hashlib.sha256()
     with source.open("rb", buffering=0) as incoming:
         before = os.fstat(incoming.fileno())
         if before.st_size != expected["nbytes"]:
             raise ValueError("delta payload size mismatch")
+        total = len(destination)
         position = 0
-        while position < len(destination):
-            count = incoming.readinto(destination[position:])
-            if not count:
-                raise ValueError("truncated delta payload")
-            position += count
+        if digest is None:
+            started = time.perf_counter()
+            while position < total:
+                count = incoming.readinto(destination[position:])
+                if not count:
+                    raise ValueError("truncated delta payload")
+                position += count
+            read_s = time.perf_counter() - started
+        else:
+            # Hash each retained slice while it is still L2-hot, never rereading the source file.
+            while position < total:
+                end = min(position + _READ_HASH_CHUNK_BYTES, total)
+                t0 = time.perf_counter()
+                count = incoming.readinto(destination[position:end])
+                t1 = time.perf_counter()
+                read_s += t1 - t0
+                if not count:
+                    raise ValueError("truncated delta payload")
+                digest.update(destination[position : position + count])
+                hash_s += time.perf_counter() - t1
+                position += count
+        t0 = time.perf_counter()
         after = _stat_key(os.fstat(incoming.fileno()))
-        if incoming.read(1) or _stat_key(before) != after:
+        trailing = incoming.read(1)
+        read_s += time.perf_counter() - t0
+        if trailing or _stat_key(before) != after:
             raise ValueError("delta payload size mismatch or source changed")
-    read_s = time.perf_counter() - started
-    if skip_payload_hash:
-        return read_s, 0.0
-    started = time.perf_counter()
-    # Authenticate the retained copy, never reread the publication file.
-    if hashlib.sha256(destination).hexdigest() != expected["sha256"]:
+    if digest is not None and digest.hexdigest() != expected["sha256"]:
         raise ValueError("delta payload SHA256 mismatch")
-    return read_s, time.perf_counter() - started
+    return read_s, hash_s
 
 
 @annotate("gpu_delta.host.read_verify")
@@ -253,7 +281,7 @@ def _read_verify_payloads(publication, backing, file_spans, definitions, pool, m
 
 
 def natural_key(name):
-    return tuple(int(piece) if piece.isdigit() else piece for piece in re.split(r"(\d+)", name))
+    return tuple(int(piece) if piece.isdigit() else piece for piece in _NATURAL_SPLIT.split(name))
 
 
 def _is_raw(encoding):
@@ -279,10 +307,17 @@ def _read_sidecar(publication, record):
     return raw
 
 
-def _metadata_views(mapping, counts):
+def _metadata_layout(counts):
     tensor_count, frame_count, gap_count = counts
     frames_offset = (tensor_count * TENSOR_DTYPE.itemsize + 15) // 16 * 16
     gaps_offset = frames_offset + 4 * frame_count * 8
+    total_size = gaps_offset + gap_count * 16
+    return frames_offset, gaps_offset, total_size
+
+
+def _metadata_views(mapping, counts):
+    tensor_count, frame_count, gap_count = counts
+    frames_offset, gaps_offset, _ = _metadata_layout(counts)
     return (
         np.ndarray(tensor_count, dtype=TENSOR_DTYPE, buffer=mapping),
         np.ndarray((4, frame_count), dtype="<i8", buffer=mapping, offset=frames_offset),
@@ -372,11 +407,11 @@ def _prepare_arena(destination, tensors, raw, backing, file_spans, columns, orde
         for ordinal in active[raw[active]]:
             _copy_tensor(ordinal, destination, backing, file_spans, columns, tensors)
         count = min(4 * pool.workers, len(jobs))
-        for index in range(count):
+        for start in range(count):
             futures.append(
                 pool.executor.submit(
                     worker,
-                    jobs[index::count],
+                    jobs[start::count],
                     destination,
                     backing,
                     file_spans,
@@ -551,9 +586,14 @@ class HostBuilder(_MetadataMapping):
         return descriptor
 
     @annotate("gpu_delta.host.tensor_layout")
-    def _prepare_metadata(self, publication, manifest, previous, metrics):
+    def _prepare_metadata(self, publication, manifest, previous, metrics, prefetched_metadata=None):
         catalog = self._catalog(publication, manifest, previous)
-        columns = load_columns(_read_sidecar(publication, manifest["metadata"]))
+        raw_metadata = (
+            prefetched_metadata
+            if prefetched_metadata is not None
+            else _read_sidecar(publication, manifest["metadata"])
+        )
+        columns = load_columns(raw_metadata)
         count = len(self._raw)
         if any(len(value) != count for key, value in columns.items() if key.startswith("tensors.")):
             raise ValueError("publication canonical tensor set changed")
@@ -562,7 +602,7 @@ class HostBuilder(_MetadataMapping):
             len(columns["frames.encoded_offset"]),
             len(columns["gaps.offset"]),
         )
-        size = (count * TENSOR_DTYPE.itemsize + 15) // 16 * 16 + counts[1] * 32 + counts[2] * 16
+        _, _, size = _metadata_layout(counts)
         allocation = _reserve_cache(
             self.directory,
             previous["metadata"] if previous else None,
@@ -573,7 +613,14 @@ class HostBuilder(_MetadataMapping):
         self._attach_metadata(allocation)
         tensors, frames, gaps = _metadata_views(self._metadata_mapping, counts)
         tensors["changed_bytes"] = columns["tensors.changed_bytes"]
-        frame_counts = np.diff(columns["tensors.frame_end"], prepend=0)
+        frame_ends = columns["tensors.frame_end"]
+        frame_counts = np.diff(frame_ends, prepend=0)
+        tensors["frame_count"] = frame_counts
+        tensors["frame_start"] = frame_ends - frame_counts
+        gap_ends = columns["tensors.gap_end"]
+        gap_counts = np.diff(gap_ends, prepend=0)
+        tensors["gap_count"] = gap_counts
+        tensors["gap_start"] = gap_ends - gap_counts
         tensors["prepared_nbytes"] = np.where(
             self._raw,
             columns["tensors.payload_nbytes"],
@@ -583,20 +630,20 @@ class HostBuilder(_MetadataMapping):
         offsets, prepared_size = arena_layout(sizes)
         tensors["prepared_offset"][self._shared_order] = offsets
         tensors["prepared_offset"][tensors["prepared_nbytes"] == 0] = -1
-        for kind in ("frame", "gap"):
-            ends = columns["tensors." + kind + "_end"]
-            tensors[kind + "_count"] = np.diff(ends, prepend=0)
-            tensors[kind + "_start"] = ends - tensors[kind + "_count"]
         for index, field in enumerate(("encoded_offset", "encoded_bytes", "decoded_bytes", "decoded_offset")):
             frames[index] = columns["frames." + field]
         gaps[:, 0], gaps[:, 1] = columns["gaps.offset"], columns["gaps.nbytes"]
         return catalog, allocation, counts, columns, tensors, prepared_size, size
 
     @annotate("gpu_delta.host.prepare_shared")
-    def _prepare_shared_arena(self, index, previous, backing, file_spans, manifest, metrics):
+    def _prepare_shared_arena(self, index, previous, backing, file_spans, manifest, metrics, prefetched_metadata=None):
         layout_started = time.perf_counter()
         catalog, metadata, counts, columns, tensors, size, metadata_size = self._prepare_metadata(
-            Path(index["publication"]["manifest_path"]), manifest, previous, metrics
+            Path(index["publication"]["manifest_path"]),
+            manifest,
+            previous,
+            metrics,
+            prefetched_metadata=prefetched_metadata,
         )
         metrics["host_prepared_cache_layout_s"] = time.perf_counter() - layout_started
         prepared = _reserve_cache(
@@ -663,22 +710,31 @@ class HostBuilder(_MetadataMapping):
         )
         index["encoded"] = encoded
         backing, file_spans = _map_encoded(self.directory, encoded, definitions)
-        _read_verify_payloads(
-            publication,
-            backing,
-            file_spans,
-            definitions,
-            self.pool,
-            metrics,
-            expected["skip_payload_hash"],
-        )
+        # Overlap metadata.safetensors read+SHA256 with owner file reads (uses 1 idle pool thread).
+        metadata_future = self.pool.executor.submit(_read_sidecar, publication, manifest["metadata"])
+        try:
+            _read_verify_payloads(
+                publication,
+                backing,
+                file_spans,
+                definitions,
+                self.pool,
+                metrics,
+                expected["skip_payload_hash"],
+            )
+        except BaseException:
+            wait((metadata_future,))
+            raise
         if not expected["skip_payload_hash"]:
             metrics["host_encoded_cache_hash_bytes"] = encoded_bytes
             metrics["host_encoded_cache_hash_files"] = len(definitions)
         index["build_s"] = time.perf_counter() - build_started
-        self._prepare_shared_arena(index, previous, backing, file_spans, manifest, metrics)
+        prefetched_metadata = metadata_future.result()
+        self._prepare_shared_arena(
+            index, previous, backing, file_spans, manifest, metrics, prefetched_metadata=prefetched_metadata
+        )
         release_started = time.perf_counter()
-        del manifest, content, backing
+        del manifest, content, backing, prefetched_metadata
         metrics["host_rank_metadata_release_s"] = time.perf_counter() - release_started
         metrics["host_encoded_cache_created"] = 1
         index["cpu_worker"] = self.identity

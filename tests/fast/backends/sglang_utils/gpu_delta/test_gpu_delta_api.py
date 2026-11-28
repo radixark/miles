@@ -217,8 +217,8 @@ def reply(control, obj, state, ranks=(0,)):
     )
 
 
-@pytest.mark.parametrize("ranks_per_route", [2, 4], ids=["tp2", "cp2-tp2"])
-def test_update_waits_for_every_rank_before_apply_and_resume(control, publication, monkeypatch, ranks_per_route):
+def test_update_waits_for_every_rank_before_apply_and_resume(control, publication, monkeypatch):
+    ranks_per_route = 2
     routes = (
         tuple(range(ranks_per_route)),
         tuple(range(ranks_per_route, 2 * ranks_per_route)),

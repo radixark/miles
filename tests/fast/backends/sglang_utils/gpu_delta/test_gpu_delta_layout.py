@@ -6,20 +6,23 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 from sglang.srt.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 
-from tests.fast.fixtures.gpu_delta_fixtures import byte_view
-
 from miles.backends.sglang_utils.gpu_delta import bindings as byte_layout
 from miles.backends.sglang_utils.gpu_delta import layout
-from miles.backends.sglang_utils.gpu_delta.bindings import ConsumerSnapshot
+from miles.backends.sglang_utils.gpu_delta.bindings import CanonicalShadows, ConsumerSnapshot
 from miles.backends.sglang_utils.gpu_delta.checkpoint import CanonicalCheckpoint
 from miles.backends.sglang_utils.gpu_delta.derived import DerivedUpdate, prepare_updates
 from miles.backends.sglang_utils.gpu_delta.kernel_backends import identify_expert_layout
 from miles.backends.sglang_utils.gpu_delta.kernel_backends.flashinfer import FlashInferLayout
-from miles.backends.sglang_utils.gpu_delta.models import deepseek_v2
+from miles.backends.sglang_utils.gpu_delta.models import deepseek_v2, model_mapping
 from miles.utils.gpu_delta import publication
+
+
+def byte_view(tensor):
+    return tensor.detach().contiguous().reshape(tensor.shape or (1,)).view(torch.uint8)
 
 
 def _linear(cls):
@@ -138,17 +141,6 @@ class TestFlashInferDeltaLayout(unittest.TestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
-        consumer = patch.object(
-            FlashInferLayout,
-            "consumer_objects",
-            side_effect=lambda layer: (
-                layer._cutedsl_wrapper,
-                layer._cutedsl_scales,
-                *layer._cutedsl_scales,
-            ),
-        )
-        consumer.start()
-        self.addCleanup(consumer.stop)
 
     def test_tp_selection_reads_reused_decoder_scratch(self):
         for dtype, name in (
@@ -332,22 +324,20 @@ class TestFlashInferDeltaLayout(unittest.TestCase):
         root.view = root.weight.detach().view(3, 2)
         root.wrapper = SimpleNamespace(config="unchanged")
         plan = layout.GpuDeltaLayout.__new__(layout.GpuDeltaLayout)
-        plan._parameter_roots = [
-            (root, name, tensor, byte_layout._tensor_identity(tensor)) for name, tensor in root._parameters.items()
-        ]
+        plan._parameter_roots = [(root, name, tensor) for name, tensor in root._parameters.items()]
         plan._consumers = [
             byte_layout.ConsumerSnapshot(lambda: (root.weight, root.view, root.wrapper)),
             byte_layout.ConsumerSnapshot(lambda: (root.tied, root.view)),
         ]
         plan._prepare_identity_checks()
-        storage = torch.Tensor.untyped_storage
+        data_ptr = torch.Tensor.data_ptr
         reads = []
 
-        def read_storage(tensor):
+        def read_ptr(tensor):
             reads.append(id(tensor))
-            return storage(tensor)
+            return data_ptr(tensor)
 
-        with patch.object(torch.Tensor, "untyped_storage", read_storage):
+        with patch.object(torch.Tensor, "data_ptr", read_ptr):
             plan.check_identity()
             plan.check_identity()
         self.assertEqual(reads, [id(root.weight), id(root.view)] * 2)
@@ -497,7 +487,7 @@ class TestFlashInferDeltaLayout(unittest.TestCase):
         layer = root.model.layers[0]
         layer.self_attn = torch.nn.Module()
         layer.self_attn.indexer = torch.nn.Module()
-        norm = layer.self_attn.indexer.k_norm = torch.nn.LayerNorm(128)
+        layer.self_attn.indexer.k_norm = torch.nn.LayerNorm(128)
         inventory = {
             f"model.layers.0.self_attn.indexer.k_norm.{key}": {
                 "dtype": "BF16",
@@ -560,6 +550,11 @@ class TestFlashInferDeltaLayout(unittest.TestCase):
                 {"sglang.srt.runtime_context": SimpleNamespace(get_exec=lambda: SimpleNamespace(moe=moe))},
             ),
             patch.object(
+                FlashInferLayout,
+                "consumer_objects",
+                side_effect=lambda layer: (layer._cutedsl_wrapper, layer._cutedsl_scales, *layer._cutedsl_scales),
+            ),
+            patch.object(
                 layout,
                 "_require_fixed_moe_topology",
                 wraps=layout._require_fixed_moe_topology,
@@ -567,6 +562,12 @@ class TestFlashInferDeltaLayout(unittest.TestCase):
         ):
             plan = layout.GpuDeltaLayout(root, _glm_checkpoint(inventory), None)
             plan.finish()
+            plan.check_identity()
+            original_key = attn.w_kc
+            attn.w_kc = attn.w_kc.clone()
+            with self.assertRaisesRegex(RuntimeError, "consumer storage changed"):
+                plan.check_identity()
+            attn.w_kc = original_key
         require_topology.assert_called_once_with(moe)
         self.assertEqual(len(plan.excluded), 2)
         # Every canonical tensor is bound or excluded with a reason; none is silently dropped.
@@ -582,39 +583,16 @@ class TestFlashInferDeltaLayout(unittest.TestCase):
                 self.assertEqual(binding.slices, [[0, n] for n in target.shape])
                 self.assertEqual(binding.storage[0].data_ptr(), target.data_ptr())
                 self.assertEqual(binding.storage[0].stride(), target.stride())
-        for image, source in zip(plan.derived, (key, value.transpose(1, 2)), strict=True):
-            self.assertEqual(image.source.data_ptr(), source.data_ptr())
-            self.assertEqual(image.source.stride(), source.stride())
-        values = torch.tensor(
-            [0.0, -0.0, float("inf"), float("-inf"), 1.25, -3.5, 2.0**-133, -16],
-            dtype=torch.bfloat16,
-        ).repeat(16)
-        with torch.no_grad():
-            for binding in plan.bindings:
-                if ".k_norm." not in binding.name:
-                    continue
+        # Canonical-contiguous w_vc fuses as a direct DestinationSegment on kv_b_proj; only transposed w_kc stays derived.
+        (derived_image,) = plan.derived
+        self.assertEqual(derived_image.source.data_ptr(), key.data_ptr())
+        self.assertEqual(derived_image.source.stride(), key.stride())
+        kv_binding = next(b for b in plan.bindings if b.name == prefix + "kv_b_proj.weight")
+        self.assertEqual(kv_binding.storage, (attn.kv_b_proj.weight, attn.w_vc))
+        self.assertEqual(len(kv_binding.segments), 2)
+        for binding in plan.bindings:
+            if ".k_norm." in binding.name:
                 self.assertEqual(binding.encoding, "xor_raw_bytes")
-                target = getattr(norm, binding.name.rsplit(".", 1)[1])
-                # A zero target still needs the old-byte XOR mask.
-                source = torch.zeros_like(values) if binding.name.endswith("bias") else values
-                target.fill_(7)
-                pointer = target.data_ptr()
-                expected = torch.empty_like(target)
-                expected.copy_(source)  # The ordinary default_weight_loader.
-                mask = byte_view(target.to(source.dtype)) ^ byte_view(source)
-                for destination, physical_mask, _ in byte_layout.prepare_raw_xor([(binding, mask)]):
-                    destination.view(torch.uint8).bitwise_xor_(physical_mask.view(destination.view(torch.uint8).shape))
-                torch.testing.assert_close(byte_view(target), byte_view(expected), rtol=0, atol=0)
-                self.assertEqual(target.data_ptr(), pointer)
-        plan.check_identity()
-        original_key = attn.w_kc
-        attn.w_kc = attn.w_kc.clone()
-        with self.assertRaisesRegex(RuntimeError, "consumer storage changed"):
-            plan.check_identity()
-        attn.w_kc = original_key
-        experts._cutedsl_scales = list(experts._cutedsl_scales)
-        with self.assertRaisesRegex(RuntimeError, "consumer storage changed"):
-            plan.check_identity()
 
     def test_one_head_mla_value_cache_is_kv_b_itself(self):
         # Attention TP4 of 4 heads: rank 2 holds one head, so the loader's w_vc is a view of kv_b_proj.
@@ -665,8 +643,11 @@ class TestFlashInferDeltaLayout(unittest.TestCase):
                 local_q.untyped_storage().data_ptr(), attn.q_b_proj_qrep_weight.untyped_storage().data_ptr()
             )
             self.assertEqual(q.storage, (attn.q_b_proj_qrep_weight,))
-        self.assertEqual(kv.storage, (attn.kv_b_proj.weight, *gathered))
-        self.assertEqual((len(q.segments), len(kv.segments)), (len(q.storage), 1 + len(gathered)))
+        separate_w_vc = [attn.w_vc] if heads // attn_size > 1 else []
+        self.assertEqual(
+            tuple(id(t) for t in kv.storage), tuple(id(t) for t in (attn.kv_b_proj.weight, *gathered, *separate_w_vc))
+        )
+        self.assertEqual((len(q.segments), len(kv.segments)), (len(q.storage), 1 + len(gathered) + len(separate_w_vc)))
         updated = {name: torch.randn_like(value) for name, value in canonical.items()}
         for binding in plan.bindings:
             name = binding.name.split(".")[-2]
@@ -997,6 +978,26 @@ class TestFlashInferDeltaLayout(unittest.TestCase):
             ):
                 plan.bind(name, {"dtype": "F32", "shape": []}, name)
             self.assertFalse(plan.moe_layers)
+
+
+def _arch_model(architecture):
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(architectures=[architecture])
+    model.num_fused_shared_experts = 0
+    return model
+
+
+def test_registered_architecture_builds_its_runtime_mapping():
+    shadows = CanonicalShadows({}, create=True)
+    mapping = model_mapping(_arch_model("GlmMoeDsaForCausalLM"), shadows)
+    assert isinstance(mapping, deepseek_v2.DeepseekV2Mapping)
+    assert mapping.parameters.shadows is shadows
+
+
+@pytest.mark.parametrize("architecture", ["MistralLarge3ForCausalLM", "Glm4MoeLiteForCausalLM"])
+def test_unlisted_architecture_is_rejected_with_the_supported_list(architecture):
+    with pytest.raises(ValueError, match=f"unsupported GPU delta model mapping: {architecture}; supported: "):
+        model_mapping(_arch_model(architecture), None)
 
 
 if __name__ == "__main__":

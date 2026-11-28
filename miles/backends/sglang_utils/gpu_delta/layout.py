@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from itertools import chain
 
 import torch
 
@@ -78,7 +77,7 @@ class GpuDeltaLayout:
             )
         self.bindings.sort(key=lambda b: natural_key(b.name))
         self._parameter_roots = [
-            (module, name, tensor, _tensor_identity(tensor))
+            (module, name, tensor)
             for module in mapping.parameters.modules.values()
             for name, tensor in module._parameters.items()
             if tensor is not None
@@ -127,22 +126,22 @@ class GpuDeltaLayout:
     def _prepare_identity_checks(self):
         # Deduplicate geometry once, not in the per-update validation loop.
         # Separate views sharing storage still require separate geometry checks.
-        checks = chain(
-            ((tensor, expected, "parameter identity") for _, _, tensor, expected in self._parameter_roots),
-            (
-                (consumer.objects[index], expected, "consumer storage")
-                for consumer in self._consumers
-                for index, expected in consumer.tensors
-            ),
-        )
         unique = {}
-        for tensor, expected, kind in checks:
-            unique.setdefault(id(tensor), (tensor, expected, kind))
+        for _, _, tensor in self._parameter_roots:
+            tid = id(tensor)
+            if tid not in unique:
+                unique[tid] = (tensor, _tensor_identity(tensor), "parameter identity")
+        for consumer in self._consumers:
+            for index, expected in consumer.tensors:
+                tensor = consumer.objects[index]
+                tid = id(tensor)
+                if tid not in unique:
+                    unique[tid] = (tensor, expected, "consumer storage")
         self._tensor_checks = tuple(unique.values())
 
     @profiling.annotate("gpu_delta.check_identity")
     def check_identity(self):
-        for module, name, tensor, _ in self._parameter_roots:
+        for module, name, tensor in self._parameter_roots:
             if module._parameters.get(name) is not tensor:
                 raise RuntimeError("GPU delta parameter identity changed; readmission required")
         for consumer in self._consumers:
@@ -174,7 +173,7 @@ class GpuDeltaLayout:
                 if any(pointer not in bound for pointer in image.source_pointers):
                     raise ValueError(f"{kind} {image.name} reads storage no canonical binding owns")
         # A replaced, pinned consumer fails the identity check; an unpinned one would go stale silently.
-        pinned = {_storage_key(tensor) for _, _, tensor, _ in self._parameter_roots}
+        pinned = {_storage_key(tensor) for _, _, tensor in self._parameter_roots}
         pinned.update(
             _storage_key(consumer.objects[index]) for consumer in self._consumers for index, _ in consumer.tensors
         )
@@ -188,10 +187,22 @@ class GpuDeltaLayout:
                 raise ValueError(f"computed image {image.name} writes an unpinned consumer")
             if any(tensor.device.type != "cuda" for tensor in (*image.sources, *image.destinations)):
                 raise ValueError(f"computed images require CUDA-resident storage: {image.name}")
-        tensors = [tensor for image in self.computed for tensor in (*image.sources, *image.destinations)]
-        with _side_stream(tensors):
-            for image in self.computed:
-                image.verify()
+        if self.computed:
+            tensors = [tensor for image in self.computed for tensor in (*image.sources, *image.destinations)]
+            with _side_stream(tensors):
+                checks = [(image, image.verification_predicates()) for image in self.computed]
+                preds = [pred for _, image_preds in checks for pred in image_preds]
+                if preds:
+                    results = torch.stack(preds).cpu().tolist()
+                    offset = 0
+                    for image, image_preds in checks:
+                        count = len(image_preds)
+                        if not all(results[offset : offset + count]):
+                            raise ValueError(
+                                f"computed image {image.name} does not reproduce its live consumer; "
+                                "the engine must serve the immutable checkpoint"
+                            )
+                        offset += count
 
     def _reject_overlaps(self, aliases):
         # Routed experts share their layer's allocations through disjoint byte maps; the served name classifies

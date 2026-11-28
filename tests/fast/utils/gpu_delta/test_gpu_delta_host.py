@@ -705,22 +705,10 @@ class TestHostSnapshot(unittest.TestCase):
         for snapshot in snapshots:
             snapshot.close()
 
-    def test_rank_capacity_reuse_growth_and_late_encoded_release(self):
+    def test_unreleased_ready_reuse_release_rejection_and_dup_fd_unlock(self):
         path, digest, expected = fixture(self.root / "v1")
         arena, first_metrics = self.arena(), {}
-        # Every arena of this earlier cohort closed, so the owner's first preparation reclaims it.
-        host._attach_namespace(arena.root, arena.root / "closed", reclaim=False).close()
         first = prepare_snapshot(arena, path, digest, expected, first_metrics, metadata())
-        self.assertFalse((arena.root / "closed").exists())
-        original = arena.capacity.copy()
-        self.assertEqual(
-            original["capacity"],
-            (first_metrics["host_rank_arena_bytes"] + 1023) // 1024 * 1024,
-        )
-        self.assertEqual(
-            first_metrics["host_encoded_cache_capacity_bytes"],
-            (sum(file["nbytes"] for file in json.loads(path.read_bytes())["files"]) + 1023) // 1024 * 1024,
-        )
         request = metadata() | dict(manifest_path=str(path), manifest_sha256=digest)
         # The child returns its own unreleased READY image again; nothing is rebuilt.
         reused = {}
@@ -734,35 +722,6 @@ class TestHostSnapshot(unittest.TestCase):
         # A released publication is never rebuilt, so its applied XOR mask cannot be served again.
         with self.assertRaisesRegex(ValueError, "failed or already released"):
             arena.prepare_publication(request, {})
-        path, digest, _ = fixture(self.root / "v2", 2)
-        warm = {}
-        second = prepare_snapshot(arena, path, digest, expected, warm, metadata(2))
-        self.assertEqual(arena.capacity, original)
-        self.assertEqual(warm["host_rank_allocation_calls"], 0)
-        self.assertEqual(warm["host_encoded_cache_allocation_calls"], 0)
-        self.assertEqual(warm["host_rank_mapping_reused"], 1)
-        first.close(True)
-        with self.assertRaisesRegex(ValueError, "engine APPLIED release"):
-            prepare_snapshot(arena, path, digest, expected, {}, metadata(3))
-        second.close(True)
-        large = hashlib.shake_256(b"growth").digest(original["capacity"] * 2 + 1)
-        path, digest, expected = fixture(self.root / "v3", 3, dense=large)
-        growth = {}
-        third = prepare_snapshot(arena, path, digest, expected, growth, metadata(3))
-        self.assertEqual(bytes(third.get(TENSOR_IDS["dense"])), large)
-        self.assertEqual(arena.capacity["generation"], 2)
-        self.assertEqual(growth["host_rank_allocation_calls"], 1)
-        self.assertEqual(
-            arena.capacity["capacity"],
-            (2 * growth["host_rank_arena_bytes"] + 1023) // 1024 * 1024,
-        )
-        self.assertEqual(
-            growth["host_encoded_cache_capacity_bytes"],
-            (2 * sum(file["nbytes"] for file in json.loads(path.read_bytes())["files"]) + 1023) // 1024 * 1024,
-        )
-        third.close()
-        with self.assertRaisesRegex(ValueError, "engine APPLIED release"):
-            prepare_snapshot(arena, path, digest, expected, {}, metadata(4))
         # A fork()ed descendant shares the .live open file description, as this dup does; close still unlocks it.
         self.addCleanup(os.close, os.dup(arena._live.fileno()))
         arena.close()

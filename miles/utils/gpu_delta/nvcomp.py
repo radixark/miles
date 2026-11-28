@@ -12,6 +12,8 @@ from dataclasses import dataclass
 
 import torch
 
+_MAX_QUERY_CACHE = 4096
+
 
 class _Options(ctypes.Structure):
     # nvCOMP 6 Snappy and Zstd compression options have the same public ABI.
@@ -78,13 +80,16 @@ class _NvcompApi:
         if not count:
             return 0
         key = count, maximum, total, cuda_stream
-        if key not in self._temporary_sizes:
+        cached = self._temporary_sizes.get(key)
+        if cached is None:
             size = ctypes.c_size_t()
             # The query enqueues no work. Cache its result for the batch geometry
             # and stream on this instance's fixed device/options.
             self._check(self._temporary(count, maximum, self._options, ctypes.byref(size), total, cuda_stream))
-            self._temporary_sizes[key] = size.value
-        return self._temporary_sizes[key]
+            if len(self._temporary_sizes) >= _MAX_QUERY_CACHE:
+                self._temporary_sizes.clear()
+            cached = self._temporary_sizes[key] = size.value
+        return cached
 
 
 @dataclass(frozen=True)
@@ -133,11 +138,14 @@ class NvcompCompressor(_NvcompApi):
         self._bound_cache = {}
 
     def _output_bound(self, length):
-        if length not in self._bound_cache:
+        cached = self._bound_cache.get(length)
+        if cached is None:
             bound = ctypes.c_size_t()
             self._check(self._bound(length, self._options, ctypes.byref(bound)))
-            self._bound_cache[length] = bound.value
-        return self._bound_cache[length]
+            if len(self._bound_cache) >= _MAX_QUERY_CACHE:
+                self._bound_cache.clear()
+            cached = self._bound_cache[length] = bound.value
+        return cached
 
     def compress(
         self, frames: list[torch.Tensor], stream: torch.cuda.Stream, compact_outputs=False

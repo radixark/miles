@@ -53,6 +53,10 @@ class DerivedUpdate:
     def mixed_sources(self):
         return any(source.device != self.compute_device for source in self.sources)
 
+    @cached_property
+    def _live_source_storages(self):
+        return frozenset(_storage_key(source) for source in self.sources)
+
     def _prepare(self, overrides):
         # Device predicates are returned unchecked: prepare_updates validates
         # every update's predicates once, before returning any prepared copies.
@@ -64,13 +68,16 @@ class DerivedUpdate:
             if len(outputs) != len(self.destinations):
                 raise ValueError("GPU delta derived output count changed")
             result, snapshots = [], {}
+            input_storages = self._live_source_storages | {_storage_key(value) for value in values}
             for destination, value in zip(self.destinations, outputs, strict=False):
                 _same_geometry(destination, value)
-                # Retain complete target values independently of live buffers;
-                # later source copies must not alter a prepared update.
-                if id(value) not in snapshots:
-                    snapshots[id(value)] = value.detach().clone()
-                result.append(PreparedCopy(destination, snapshots[id(value)]))
+                # Retain complete target values independently of live buffers and caller overrides;
+                # freshly allocated non-aliasing outputs already own private storage.
+                vid = id(value)
+                if vid not in snapshots:
+                    detached = value.detach()
+                    snapshots[vid] = detached.clone() if _storage_key(detached) in input_storages else detached
+                result.append(PreparedCopy(destination, snapshots[vid]))
             checks = self.checks(outputs) if self.checks is not None else ()
         return tuple(result), checks
 
@@ -97,6 +104,9 @@ def _same_geometry(destination, value):
 
 
 def _element_offsets(tensor):
+    if tensor.is_contiguous():
+        start = tensor.storage_offset()
+        return range(start, start + tensor.numel())
     return [
         tensor.storage_offset() + sum(i * stride for i, stride in zip(index, tensor.stride(), strict=False))
         for index in product(*(range(size) for size in tensor.shape))
@@ -128,12 +138,20 @@ def plan_updates(updates, targets):
             for target in patches:
                 if target.dtype != original.dtype:
                     raise ValueError("GPU delta scalar view dtype mismatch")
-                offsets = set(_element_offsets(target))
-                if any(offset < start or offset >= stop for offset in offsets):
-                    raise ValueError("GPU delta scalar view is outside its source")
-                if len(offsets) != target.numel() or offsets & written:
-                    raise ValueError("GPU delta scalar updates overlap")
-                written.update(offsets)
+                offsets = _element_offsets(target)
+                if isinstance(offsets, range):
+                    if offsets and (offsets[0] < start or offsets[-1] >= stop):
+                        raise ValueError("GPU delta scalar view is outside its source")
+                    if len(offsets) != target.numel() or any(o in written for o in offsets):
+                        raise ValueError("GPU delta scalar updates overlap")
+                    written.update(offsets)
+                else:
+                    offset_set = set(offsets)
+                    if any(offset < start or offset >= stop for offset in offset_set):
+                        raise ValueError("GPU delta scalar view is outside its source")
+                    if len(offset_set) != target.numel() or offset_set & written:
+                        raise ValueError("GPU delta scalar updates overlap")
+                    written.update(offset_set)
             sources.append((original, tuple(patches)))
         plans.append((update, tuple(sources)))
     return tuple(plans)
@@ -144,7 +162,11 @@ def prepare_updates(plans, raw_values):
 
     ``raw_values`` maps ``id(target)`` of a raw binding target to its predicted value.
     """
-    prepared, checks = [], []
+    if not raw_values or not plans:
+        return ()
+    # Stage all source patches first so one batched _foreach_copy_ covers all layers per device.
+    active_updates = []
+    copies_by_device = {}
     for update, sources in plans:
         overrides = {}
         for original, targets in sources:
@@ -158,16 +180,23 @@ def prepare_updates(plans, raw_values):
                 if sum(target.numel() for target in changed) == original.numel()
                 else original.detach().clone()
             )
-            destinations, values = [], []
+            dsts, vals = copies_by_device.setdefault(original.device, ([], []))
+            base_offset = original.storage_offset()
             for target in changed:
-                offset = target.storage_offset() - original.storage_offset()
-                destinations.append(complete.as_strided(target.shape, target.stride(), offset))
-                values.append(raw_values[id(target)])
-            torch._foreach_copy_(destinations, values)
+                offset = target.storage_offset() - base_offset
+                dsts.append(complete.as_strided(target.shape, target.stride(), offset))
+                vals.append(raw_values[id(target)])
             overrides[id(original)] = complete
         if overrides:
-            copies, predicates = update._prepare(overrides)
-            prepared.extend(copies)
-            checks.extend(predicates)
+            active_updates.append((update, overrides))
+    if not active_updates:
+        return ()
+    for dsts, vals in copies_by_device.values():
+        torch._foreach_copy_(dsts, vals)
+    prepared, checks = [], []
+    for update, overrides in active_updates:
+        copies, predicates = update._prepare(overrides)
+        prepared.extend(copies)
+        checks.extend(predicates)
     _validate_checks(checks)
     return tuple(prepared)

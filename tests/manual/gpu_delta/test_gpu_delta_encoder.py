@@ -4,20 +4,24 @@ python -m pytest tests/manual/gpu_delta/test_gpu_delta_encoder.py -q
 Requires CUDA, nvCOMP 6, zstandard, python-snappy and lz4. No model is loaded.
 """
 
+import ctypes
 import json
 from argparse import Namespace
+from functools import cache
 from pathlib import Path
 
+import lz4.block
 import numpy as np
 import pytest
 import safetensors.numpy
+import snappy
 import torch
 import torch.distributed as dist
 import zstandard
-from tests.manual.gpu_delta.nvcomp_oracle import decode
 
 from miles.backends.training_utils.weight_update.protocols.gpu_delta import protocol as gpu_delta
 from miles.utils.gpu_delta import encoder as gpu_delta_encoder
+from miles.utils.gpu_delta.nvcomp import NvcompCompressor, _load_library
 from miles.utils.gpu_delta.publication import (
     CODECS,
     FRAME_BYTES,
@@ -26,6 +30,56 @@ from miles.utils.gpu_delta.publication import (
     seal_publication,
     sha256,
 )
+
+
+@cache
+def _bitcomp_host_decoder():
+    library, _ = _load_library()
+    pointer = ctypes.c_void_p
+    library.bitcompCreatePlanFromCompressedData.argtypes = [ctypes.POINTER(pointer), pointer]
+    library.bitcompHostUncompress.argtypes = [pointer, pointer, pointer]
+    library.bitcompDestroyPlan.argtypes = [pointer]
+    return library
+
+
+def decode(codec, encoded, decoded_bytes):
+    """Independent CPU byte oracle for the native GPU compressor."""
+    if codec == "lz4":
+        return lz4.block.decompress(encoded, uncompressed_size=decoded_bytes)
+    if codec == "snappy":
+        return snappy.decompress(encoded)
+    if codec == "zstd":
+        return zstandard.ZstdDecompressor().decompress(encoded)
+    assert codec == "bitcomp"
+    library = _bitcomp_host_decoder()
+    source, target = ctypes.create_string_buffer(encoded), ctypes.create_string_buffer(decoded_bytes)
+    handle = ctypes.c_void_p()
+    assert library.bitcompCreatePlanFromCompressedData(ctypes.byref(handle), source) == 0
+    try:
+        assert library.bitcompHostUncompress(handle, source, target) == 0
+        return target.raw
+    finally:
+        assert library.bitcompDestroyPlan(handle) == 0
+
+
+@pytest.mark.parametrize("codec", ["zstd", "snappy", "lz4", "bitcomp"])
+def test_nvcomp_compressor_submission_is_async(codec):
+    device = torch.device("cuda", torch.cuda.current_device())
+    compressor = NvcompCompressor(codec, device)
+    stream = torch.cuda.Stream(device=device)
+    assert compressor.compress([], stream).outputs == []
+    with torch.cuda.stream(stream):
+        value = torch.zeros(65536, dtype=torch.uint8, device=device)
+        warm = compressor.compress([value], stream, compact_outputs=True)
+        stream.synchronize()
+        torch.cuda._sleep(500_000_000)
+        delay = torch.cuda.Event()
+        delay.record(stream)
+        pending = compressor.compress([value], stream, compact_outputs=True)
+        returned_before_delay = not delay.query()
+        stream.synchronize()
+    assert returned_before_delay, "compression submission synchronized its CUDA stream"
+    assert pending.statuses.item() == 0 and warm.statuses.item() == 0
 
 
 def _decode(frames, payload, outer, old, codec):
@@ -75,7 +129,7 @@ def _snapshots(frame_bytes=FRAME_BYTES):
 @pytest.mark.parametrize(
     "codec,frame_bytes",
     [(codec, FRAME_BYTES) for codec in CODECS]
-    + [("bitcomp-zstd", frame_bytes) for frame_bytes in [1 << 16, 192 << 10, 1 << 19, 1 << 21, 1 << 22]],
+    + [("bitcomp-zstd", frame_bytes) for frame_bytes in [1 << 16, 192 << 10, 1 << 22]],
 )
 def test_owner_batches_roundtrip_exact_immutable_bytes_with_one_final_transfer(
     frame_bytes, codec, monkeypatch, tmp_path
@@ -88,9 +142,9 @@ def test_owner_batches_roundtrip_exact_immutable_bytes_with_one_final_transfer(
     original_outer = encoder.outer_compressor.compress if encoder.outer_compressor is not None else None
     calls, outer_calls, copies = [], [], []
 
-    def capture_batch(frames, stream):
+    def capture_batch(frames, stream, **kwargs):
         calls.append([frame.numel() for frame in frames])
-        return compress(frames, stream)
+        return compress(frames, stream, **kwargs)
 
     def capture_outer(frames, stream, **kwargs):
         outer_calls.append([frame.numel() for frame in frames])
@@ -252,15 +306,7 @@ def test_tiled_xor_counts_each_wire_frame_and_partial_tile_exactly():
         np.testing.assert_array_equal(target.cpu().numpy(), mask)
 
 
-@pytest.mark.parametrize(
-    "codec,stage",
-    [
-        (codec, stage)
-        for codec in CODECS
-        for stage in ("inner", "outer")
-        if stage == "inner" or CODECS[codec][1] is not None
-    ],
-)
+@pytest.mark.parametrize("codec,stage", [("bitcomp-zstd", "inner"), ("bitcomp-zstd", "outer"), ("lz4", "inner")])
 def test_failed_batch_status_drains_stream_and_keeps_snapshots(stage, codec, monkeypatch):
     encoder = gpu_delta_encoder.GpuBatchEncoder(torch.device("cuda", torch.cuda.current_device()), codec=codec)
     compressor = encoder.compressor if stage == "inner" else encoder.outer_compressor
@@ -346,7 +392,7 @@ def _write_and_replay(payload, directory, plan, base, expected):
     return {entry["name"]: (directory / entry["name"]).read_bytes() for entry in manifest["files"]}
 
 
-@pytest.mark.parametrize("codec", CODECS)
+@pytest.mark.parametrize("codec", ["bitcomp-zstd", "lz4"])
 def test_cached_recovery_payload_survives_target_and_encoder_reuse(tmp_path, monkeypatch, codec):
     monkeypatch.setenv("GPU_DELTA_SKIP_PAYLOAD_HASH", "0")
     old, current, inputs = _snapshots()

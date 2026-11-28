@@ -7,7 +7,6 @@ from contextlib import ExitStack, nullcontext
 import torch
 import torch.distributed as dist
 from megatron.training.async_utils import maybe_finalize_async_save
-from megatron.training.checkpointing import get_checkpoint_name
 from torch_memory_saver import torch_memory_saver
 
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
@@ -19,6 +18,7 @@ from miles.backends.megatron_utils.lora.utils import is_lora_enabled, lora_rollo
 from miles.backends.megatron_utils.megatron_config import has_megatron_checkpoint
 from miles.backends.megatron_utils.megatron_to_hf import converter_model_name
 from miles.backends.megatron_utils.rematerialize_utils import build_main_cast_context
+from miles.backends.megatron_utils.update_weight.gpu_delta import lifecycle as gpu_delta_lifecycle
 from miles.backends.megatron_utils.update_weight.hf_weight_iterator import get_hf_weight_iterator
 from miles.backends.training_utils.data.rollout import (
     DataIterator,
@@ -45,10 +45,6 @@ from miles.backends.training_utils.replay.data import (
 )
 from miles.backends.training_utils.types import TrainStepOutput
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
-from miles.backends.training_utils.weight_update.protocols.gpu_delta.eval import (
-    uses_gpu_delta_eval,
-    write_eval_snapshot,
-)
 from miles.backends.training_utils.weight_update.snapshot_publisher import SnapshotPublisher
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
 from miles.ray.rollout.inference_controller import UpdatableEngines
@@ -299,20 +295,7 @@ class MegatronTrainRayActor(TrainRayActor):
             )
 
         self._init_training_state()
-        if (
-            self.weight_updater is not None
-            and args.update_weight_transfer_mode == "gpu-delta"
-            and ckpt_load_config.load is not None
-            and load_output.start_rollout_id == load_output.loaded_rollout_id + 1
-        ):
-            # Use the iteration Megatron actually restored, before the trainer can take another step.
-            checkpoint_dir = get_checkpoint_name(
-                ckpt_load_config.load, load_output.loaded_rollout_id, return_base_dir=True
-            )
-            with self._gpu_delta_allocations():
-                self.weight_updater.restore_gpu_delta_checkpoint(
-                    checkpoint_dir, load_output.loaded_rollout_id, publish_eval_stream=indep_dp_info.alive_rank == 0
-                )
+        gpu_delta_lifecycle.restore_checkpoint(self, ckpt_load_config, load_output, indep_dp_info)
 
         self.rollout_data_postprocess = None
         if (x := self.args.rollout_data_postprocess_path) is not None:
@@ -331,7 +314,7 @@ class MegatronTrainRayActor(TrainRayActor):
         args = self.args
         self._init_weight_updater_and_publisher(
             update_weights=not args.debug_train_only,
-            publish_snapshots=exports_hf_snapshots(args),
+            publish_snapshots=exports_hf_snapshots(args) and gpu_delta_lifecycle.needs_hf_snapshot_publisher(args),
         )
 
     def _init_weight_updater_and_publisher(self, *, update_weights: bool, publish_snapshots: bool) -> None:
@@ -516,12 +499,7 @@ class MegatronTrainRayActor(TrainRayActor):
     def _finalize_pending_async_save(self) -> None:
         if self.args.backend.async_save:
             maybe_finalize_async_save(blocking=True)
-        if self.weight_updater is not None:
-            self.weight_updater.finalize_gpu_delta_checkpoint()
-
-    def _gpu_delta_allocations(self):
-        # Keep persistent codec and recovery allocations outside the offloaded model allocator.
-        return torch_memory_saver.disable() if self.args.offload_train else nullcontext()
+        gpu_delta_lifecycle.finalize_checkpoint(self)
 
     @with_logs
     @timer
@@ -979,16 +957,7 @@ class MegatronTrainRayActor(TrainRayActor):
             adapter_slots=self.adapter_slots,
             schedule_first_rollout=self._schedule_first_rollout,
         )
-        if (
-            self.role == "actor"
-            and self.weight_updater is not None
-            and self.args.update_weight_transfer_mode == "gpu-delta"
-        ):
-            checkpoint_dir = get_checkpoint_name(self.args.backend.save, rollout_id, return_base_dir=True)
-            with self._gpu_delta_allocations():
-                self.weight_updater.prepare_gpu_delta_checkpoint(
-                    checkpoint_dir, rollout_id, self._get_actor_weight_version()
-                )
+        gpu_delta_lifecycle.prepare_checkpoint(self, rollout_id)
 
         if self.args.save_hf is not None and self.role == "actor":
             assert self.snapshot_publisher is not None, "HF export requires a snapshot publisher"
@@ -999,21 +968,15 @@ class MegatronTrainRayActor(TrainRayActor):
                 publisher=self.snapshot_publisher,
                 adapter_slots=self.adapter_slots,
             )
-            # Dedicated eval pins --save-hf only without --eval-hf-dir.
-            if uses_gpu_delta_eval(self.args) and self.args.eval_hf_dir is None:
-                with self._gpu_delta_allocations():
-                    self.weight_updater.export_gpu_delta_snapshot(
-                        self.args.save_hf.format(rollout_id=rollout_id),
-                        rollout_id,
-                        self._get_actor_weight_version(),
-                        in_hf_export=True,
-                    )
+            gpu_delta_lifecycle.export_hf_eval_snapshot(self, rollout_id)
 
         # A collective finalize publishes the companion's READY once Megatron's writer has drained.
         if force_sync or not self.args.backend.async_save or self.args.custom_megatron_post_save_hook_path is not None:
             self._finalize_pending_async_save()
 
         if (x := self.args.custom_megatron_post_save_hook_path) is not None and dist.get_rank() == 0:
+            from megatron.training.checkpointing import get_checkpoint_name
+
             from miles.utils.function_registry import load_function
 
             checkpoint_dir = get_checkpoint_name(self.args.backend.save, rollout_id, return_base_dir=True)
@@ -1037,6 +1000,8 @@ class MegatronTrainRayActor(TrainRayActor):
         that failed to export can be skipped loudly.
         """
         self._heartbeat.bump()
+        if gpu_delta_lifecycle.export_eval_snapshot(self, rollout_id, path):
+            return
         assert self.snapshot_publisher is not None, "HF export requires a snapshot publisher"
         save_hf_model(
             self.args,
@@ -1047,18 +1012,6 @@ class MegatronTrainRayActor(TrainRayActor):
             path=path,
             raise_on_error=True,
         )
-
-    @with_logs
-    @timer
-    def export_eval_snapshot(self, rollout_id: int, path: str) -> None:
-        """Export an immutable publication for dedicated GPU-delta eval, otherwise HF."""
-        if not uses_gpu_delta_eval(self.args):
-            self.export_hf(rollout_id, path)
-            return
-        self._heartbeat.bump()
-        # EvalDispatcher onloads the trainer first.
-        with self._gpu_delta_allocations():
-            write_eval_snapshot(self.weight_updater, path, rollout_id, self._get_actor_weight_version())
 
     def _named_actor_weights(self, *, translate_gpu_to_cpu: bool = False, include_model_companion: bool = False):
         return named_params_and_buffers(
@@ -1137,7 +1090,9 @@ class MegatronTrainRayActor(TrainRayActor):
                     snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
                 )
             ):
-                self.weight_updater.update_weights(weight_version=weight_version, rollout_id=self._last_rollout_id)
+                self.weight_updater.update_weights(
+                    weight_version=weight_version, **gpu_delta_lifecycle.update_weights_kwargs(self)
+                )
             print_memory("after update_weights")
 
             cell_updaters = self.weight_updater.protocol.cell_updaters_of_cell_id

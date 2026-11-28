@@ -284,8 +284,9 @@ class HostArena(_MetadataMapping):
         if replace:
             self._close_shared()
             if prepared["capacity"]:
-                mapping = _map_cache(self.directory, prepared, flags=mmap.MAP_SHARED | mmap.MAP_POPULATE)
-                self.shared_allocation = HostMapping(mapping)
+                self.shared_allocation = HostMapping(
+                    _map_cache(self.directory, prepared, flags=mmap.MAP_SHARED | mmap.MAP_POPULATE)
+                )
             self.shared_capacity = prepared
         if not hardware:
             if self.shared_allocation is not None and not self.shared_allocation.registered:
@@ -368,9 +369,9 @@ class HostArena(_MetadataMapping):
                             break
                         fcntl.flock(lock, fcntl.LOCK_UN)
                     if cancelled is None:
-                        time.sleep(0.01)
+                        time.sleep(0.001)
                     else:
-                        cancelled.wait(0.01)
+                        cancelled.wait(0.001)
             metrics.update(host_encoded_cache_wait_s=time.perf_counter() - waiting, host_encoded_cache_reused=1)
         # The prepared image is created, awaited and reused together with its encoded cache.
         for name in ("created", "reused", "wait_s"):
@@ -416,16 +417,28 @@ class HostArena(_MetadataMapping):
         if hardware:
             self._reserve_rank_arena(size, timings)
             prepare_started = time.perf_counter()
-            for tensor_id in selected:
-                count = int(tensors["prepared_nbytes"][tensor_id])
-                if count:
-                    source = int(tensors["prepared_offset"][tensor_id])
-                    target = int(offsets[tensor_id])
-                    copy_bytes(
-                        self.mapping[target : target + count],
-                        self.shared_allocation.view[source : source + count],
-                    )
-                    staging_bytes += count
+            src_view = self.shared_allocation.view
+            dst_view = self.mapping
+            src_offsets = tensors["prepared_offset"][selected]
+            nbytes_sel = tensors["prepared_nbytes"][selected]
+            dst_offsets = offsets[selected]
+            nonempty = nbytes_sel != 0
+            if np.any(nonempty):
+                s_off = src_offsets[nonempty]
+                d_off = dst_offsets[nonempty]
+                lens = nbytes_sel[nonempty]
+                # Coalesce adjacent runs whose source and destination gaps match (e.g. contiguous 16B-padded tensors).
+                contiguous = (s_off[1:] - s_off[:-1]) == (d_off[1:] - d_off[:-1])
+                contiguous &= (s_off[1:] - (s_off[:-1] + lens[:-1])) <= 15
+                breaks = np.flatnonzero(~contiguous)
+                starts = np.r_[0, breaks + 1]
+                ends = np.r_[breaks, len(s_off) - 1]
+                for run_start, run_end in zip(starts.tolist(), ends.tolist(), strict=True):
+                    src_begin = int(s_off[run_start])
+                    dst_begin = int(d_off[run_start])
+                    span = int(s_off[run_end] + lens[run_end]) - src_begin
+                    copy_bytes(dst_view[dst_begin : dst_begin + span], src_view[src_begin : src_begin + span])
+                staging_bytes = int(lens.sum())
             staging_s = time.perf_counter() - prepare_started
         else:
             prepare_started = time.perf_counter()

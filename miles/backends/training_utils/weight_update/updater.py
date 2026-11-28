@@ -61,8 +61,6 @@ class WeightUpdater:
         self.args = args
         self.parallel_state = parallel_state
         self.protocol = get_weight_transfer_protocol(args)
-        # Match the factory's fixed mode without importing the GPU-delta protocol for other transports.
-        self._uses_gpu_delta = args.update_weight_transfer_mode == "gpu-delta" and not args.colocate
         self.conn_status = ConnStatusManager()
         assert (
             not is_lora or self.protocol.supports_lora
@@ -74,8 +72,7 @@ class WeightUpdater:
             model_name=model_name,
             quantization_config=quantization_config,
         )
-        if self._uses_gpu_delta:
-            self._hf_weight_iterator.local_consumer = self.protocol
+        self.protocol.attach_iterator(self._hf_weight_iterator, parallel_state)
         self.weights_getter = weights_getter
         self.is_lora = is_lora
         if is_lora:
@@ -141,31 +138,10 @@ class WeightUpdater:
         return self.protocol.pop_metrics()
 
     @torch.no_grad()
-    def restore_gpu_delta_checkpoint(self, checkpoint_dir, rollout_id, publish_eval_stream):
-        self.protocol.initialize_export(self.parallel_state, self._hf_weight_iterator.placement)
-        self.protocol.restore_checkpoint(checkpoint_dir, rollout_id, self._iter_base_buckets, publish_eval_stream)
-
-    @torch.no_grad()
-    def prepare_gpu_delta_checkpoint(self, checkpoint_dir: str, rollout_id: int, weight_version: int) -> None:
-        if self._uses_gpu_delta:
-            self.protocol.initialize_export(self.parallel_state, self._hf_weight_iterator.placement)
-            self.protocol.prepare_checkpoint(checkpoint_dir, rollout_id, weight_version, self._iter_base_buckets)
-
-    @torch.no_grad()
-    def export_gpu_delta_snapshot(self, path: str, rollout_id: int, weight_version: int, in_hf_export: bool = False):
-        self.protocol.initialize_export(self.parallel_state, self._hf_weight_iterator.placement)
-        return self.protocol.export_snapshot(path, rollout_id, weight_version, self._iter_base_buckets, in_hf_export)
-
-    def finalize_gpu_delta_checkpoint(self) -> None:
-        if self._uses_gpu_delta:
-            self.protocol.finalize_checkpoint()
-
-    @torch.no_grad()
     def update_weights(self, weight_version: int, rollout_id: int | None = None) -> bool:
         """Run one weight sync: session frame + base-bucket stream + adapter pushes for LoRA."""
         protocol = self.protocol
-        # GPU delta alone takes the rollout: its sync reuses a target that a checkpoint of that rollout captured.
-        rollout = (rollout_id,) if self._uses_gpu_delta else ()
+        rollout = (rollout_id,) if protocol.accepts_rollout_id else ()
         if not protocol.begin_sync(weight_version, self._iter_base_buckets, *rollout):
             return False
 
@@ -216,7 +192,8 @@ class WeightUpdater:
                 end_weight_update(cell_updaters, expected_lora_checksums=checksums)
                 set_weight_version(cell_updaters, weight_version)
                 maybe_resume_engines(self.args, cell_updaters)
-            _mark_cells_errored_on_any_rank(cell_updaters)
+            if protocol.use_weight_update_session:
+                _mark_cells_errored_on_any_rank(cell_updaters)
             dist.barrier(group=get_gloo_group())
         protocol.after_engines_resumed()
         return True

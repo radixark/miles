@@ -29,6 +29,7 @@ class WeightTransferProtocol(ABC):
     # Opt in only when separate instances own independent transfer state.
     supports_receiver_pools: ClassVar[bool] = False
     use_weight_update_session: ClassVar[bool] = True
+    accepts_rollout_id: ClassVar[bool] = False
     needs_base_resync_for_lora: bool = False
 
     def __init__(self, args: Namespace) -> None:
@@ -38,6 +39,9 @@ class WeightTransferProtocol(ABC):
         self.group_name = "miles"
         self.update_weight_metrics: dict[str, float] = {}
         self.cell_updaters_of_cell_id: dict[str, _RolloutCellUpdater] = {}
+
+    def attach_iterator(self, iterator, parallel_state: ParallelState) -> None:  # noqa: B027 — optional hook
+        """Hook once the updater builds its HF weight iterator."""
 
     @abstractmethod
     def connect(

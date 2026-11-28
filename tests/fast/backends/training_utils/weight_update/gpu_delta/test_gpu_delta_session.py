@@ -135,23 +135,31 @@ class _Engine:
         return self.completed
 
 
-@pytest.mark.parametrize("weight_version,payload_checksum_format", [(None, "sha256"), ("42", "none")])
-def test_fast_engine_resumes_while_other_engine_still_prepares(monkeypatch, weight_version, payload_checksum_format):
+@pytest.mark.parametrize(
+    "weight_version,payload_checksum_format,pause_mode",
+    [(None, "sha256", None), ("42", "none", "in_place")],
+)
+def test_fast_engine_resumes_while_other_engine_still_prepares(
+    monkeypatch, weight_version, payload_checksum_format, pause_mode
+):
     # Requesters follow the writer's recorded hash policy, never their own environment.
     monkeypatch.setenv("GPU_DELTA_SKIP_PAYLOAD_HASH", "0" if payload_checksum_format == "none" else "1")
     clients, descriptions, publication, events = _setup(payload_checksum_format=payload_checksum_format)
     identities = session.engine_identities(descriptions)
     result = asyncio.run(
-        session.activate_publication(clients, identities, publication, session_id="s", weight_version=weight_version)
+        session.activate_publication(
+            clients, identities, publication, session_id="s", weight_version=weight_version, pause_mode=pause_mode
+        )
     )
     for client in clients:
         assert client.calls == 1
-        # An unset weight version stays off the wire, like every unset option.
+        # An unset weight version or pause mode stays off the wire, like every unset option.
         assert client.args == {
             **{key: value for key, value in publication.items() if key not in ("codec", "payload_checksum_format")},
             "session_id": "s",
             "participants": tuple(client.identities),
             **({} if weight_version is None else {"weight_version": weight_version}),
+            **({} if pause_mode is None else {"pause_mode": pause_mode}),
             "validate_payload_hash": payload_checksum_format == "sha256",
         }
     assert len(result["receipts"]) == 4
@@ -170,17 +178,6 @@ def test_fast_engine_resumes_while_other_engine_still_prepares(monkeypatch, weig
     ]
     assert set(result["coordinator_timings"]) == {"activation_s"}
     assert result["coordinator_timings"]["activation_s"] > 0
-
-
-@pytest.mark.parametrize("pause_mode", ["retract", "in_place"])
-def test_rollout_sync_requests_its_pause_mode(pause_mode):
-    # Eval pins and recovery omit the mode and retain the receiver's retracting default.
-    clients, descriptions, publication, _ = _setup()
-    identities = session.engine_identities(descriptions)
-    asyncio.run(session.activate_publication(clients, identities, publication, session_id="s", pause_mode=pause_mode))
-    for client in clients:
-        assert client.args["pause_mode"] == pause_mode
-        assert "flush_cache" not in client.args
 
 
 @pytest.mark.parametrize("failure,requests", [("before", 2), ("reply", 1)])
@@ -290,3 +287,26 @@ def test_engine_identities_contain_only_identity_and_reject_duplicate_membership
             asyncio.run(session.activate_publication(selected_clients, selected, publication))
     assert not events
     assert all(client.args is None for client in clients)
+
+
+async def test_receiver_controls_use_the_engine_client(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+    from miles.backends.training_utils.weight_update.protocols.gpu_delta.client import (
+        clear_gpu_delta_state,
+        get_gpu_delta_info,
+    )
+    from miles.utils.http_utils import GeneralHttpClientProvider
+
+    server_url = "http://fake-host:1234"
+    transport = AsyncMock()
+    transport.post.return_value = httpx.Response(200, json={}, request=httpx.Request("POST", server_url))
+    monkeypatch.setattr(GeneralHttpClientProvider, "client", lambda: transport)
+    client = SGLangApiClient(server_url=server_url)
+    await get_gpu_delta_info(client, "engine-1")
+    await clear_gpu_delta_state(client)
+    assert [(call.args[0], call.kwargs["json"]) for call in transport.post.await_args_list] == [
+        (f"{server_url}/get_gpu_delta_info", {"engine_id": "engine-1"}),
+        (f"{server_url}/clear_gpu_delta_state", {}),
+    ]
