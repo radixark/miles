@@ -20,7 +20,7 @@ from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.conn_status import ConnStatusManager
-from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol
+from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol, get_weight_transfer_protocol
 from miles.backends.training_utils.weight_update.receiver_pool import ReceiverPools
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
 from miles.backends.training_utils.weight_update.session import (
@@ -72,7 +72,8 @@ class WeightUpdater:
             model_name=model_name,
             quantization_config=quantization_config,
         )
-        self.protocol.attach_iterator(self._hf_weight_iterator, parallel_state)
+        if isinstance(self.protocol, WeightTransferProtocol):
+            self.protocol.attach_iterator(self._hf_weight_iterator, parallel_state)
         self.weights_getter = weights_getter
         self.is_lora = is_lora
         if is_lora:
@@ -141,7 +142,7 @@ class WeightUpdater:
     def update_weights(self, weight_version: int, rollout_id: int | None = None) -> bool:
         """Run one weight sync: session frame + base-bucket stream + adapter pushes for LoRA."""
         protocol = self.protocol
-        rollout = (rollout_id,) if protocol.accepts_rollout_id else ()
+        rollout = (rollout_id,) if isinstance(protocol, WeightTransferProtocol) and protocol.accepts_rollout_id else ()
         if not protocol.begin_sync(weight_version, self._iter_base_buckets, *rollout):
             return False
 
