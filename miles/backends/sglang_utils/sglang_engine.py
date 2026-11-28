@@ -4,6 +4,7 @@ import logging
 import os
 import shlex
 
+from sglang.srt.environ import Envs
 from sglang.srt.server_args import ServerArgs
 
 from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
@@ -254,4 +255,13 @@ def _assert_launch_gate_served() -> None:
     assert "gated_launch_port" in _record_field_names(ServerArgs), (
         "this sglang has no --gated-launch-port, and miles launches every inference engine through "
         "that gate; upgrade sglang to one that serves it"
+    )
+
+
+@functools.cache
+def assert_routed_experts_retract_forcing_served() -> None:
+    # An SGLang that does not know the variable would ignore it and re-select the experts silently.
+    assert "SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING" in vars(Envs), (
+        "--rollout-routing-replay-retract-forcing needs an sglang with SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING; "
+        "upgrade sglang to one that serves it"
     )

@@ -840,6 +840,25 @@ def _resolve_ft_components(args: argparse.Namespace) -> list[str]:
     return list(args.ft_components)
 
 
+def _validate_rollout_routing_replay_retract_forcing(args) -> None:
+    if args.rollout_routing_replay_retract_forcing:
+        assert args.use_rollout_routing_replay, (
+            "--rollout-routing-replay-retract-forcing keeps routed experts for R3; "
+            "it requires --use-rollout-routing-replay"
+        )
+        assert args.pause_generation_mode == "retract", (
+            "--rollout-routing-replay-retract-forcing only acts on requests a weight update retracts; "
+            f"it requires --pause-generation-mode retract, got {args.pause_generation_mode!r}"
+        )
+    elif args.fully_async and args.use_rollout_routing_replay and args.pause_generation_mode == "retract":
+        logger.warning(
+            "--fully-async with --use-rollout-routing-replay and --pause-generation-mode retract: a request "
+            "retracted around a weight update selects its routed experts again when it re-prefills, so R3 "
+            "replays experts its earlier tokens were not sampled with; pass "
+            "--rollout-routing-replay-retract-forcing to keep them"
+        )
+
+
 def _validate_rematerialize_param_from_master_weight(args):
     if not args.rematerialize_param_from_master_weight:
         return
@@ -1283,9 +1302,9 @@ def miles_validate_args(args):
         logger.warning(
             "--use-session-server with --use-rollout-routing-replay and "
             "--pause-generation-mode=retract returns full R3 data on every turn; "
-            "R3 payloads can become very large. TODO: Retract-mode weight updates R3 "
-            "have known issues in SGLang and need to be fixed."
+            "R3 payloads can become very large."
         )
+    _validate_rollout_routing_replay_retract_forcing(args)
 
     if not 0.0 < args.rollout_top_p <= 1.0:
         raise ValueError(f"--rollout-top-p must be in (0, 1], got {args.rollout_top_p}")

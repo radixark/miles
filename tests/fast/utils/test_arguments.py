@@ -47,6 +47,7 @@ from miles.utils.arguments import (
     _validate_deploy_component,
     _validate_fused_lm_head_lora_targets,
     _validate_rematerialize_param_from_master_weight,
+    _validate_rollout_routing_replay_retract_forcing,
     get_miles_extra_args_provider,
     miles_validate_args,
     parse_args_and_get_parser,
@@ -4680,3 +4681,35 @@ class TestMultimodalTokenSpaceProcessingArgs:
             _check_multimodal_token_space_processing_args(
                 args, sglang=SglangConfig(models=[actor], base_args=self._SUPPORTED)
             )
+
+
+class TestRolloutRoutingReplayRetractForcing:
+    @staticmethod
+    def _args(**overrides) -> SimpleNamespace:
+        defaults = dict(
+            rollout_routing_replay_retract_forcing=True,
+            use_rollout_routing_replay=True,
+            pause_generation_mode="retract",
+            fully_async=True,
+        )
+        return SimpleNamespace(**(defaults | overrides))
+
+    def test_forcing_with_r3_and_retract_is_accepted(self):
+        _validate_rollout_routing_replay_retract_forcing(self._args())
+
+    def test_forcing_without_r3_is_rejected(self):
+        """Forcing keeps routed experts only for R3 to replay; without R3 the flag would do nothing."""
+        with pytest.raises(AssertionError, match="requires --use-rollout-routing-replay"):
+            _validate_rollout_routing_replay_retract_forcing(self._args(use_rollout_routing_replay=False))
+
+    @pytest.mark.parametrize("mode", ["abort", "in_place"])
+    def test_forcing_without_retract_is_rejected(self, mode):
+        """Only a retracted request re-prefills, so other pause modes leave nothing to force."""
+        with pytest.raises(AssertionError, match="requires --pause-generation-mode retract"):
+            _validate_rollout_routing_replay_retract_forcing(self._args(pause_generation_mode=mode))
+
+    def test_fully_async_r3_retract_without_forcing_warns(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
+            _validate_rollout_routing_replay_retract_forcing(self._args(rollout_routing_replay_retract_forcing=False))
+
+        assert "--rollout-routing-replay-retract-forcing" in caplog.text

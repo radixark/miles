@@ -263,6 +263,18 @@ class AlgoConfig(BaseConfig):
             )
         ),
     ] = False
+    rollout_routing_replay_retract_forcing: A[
+        bool,
+        Arg(
+            help=(
+                "With --use-rollout-routing-replay and --pause-generation-mode retract: a request retracted "
+                "around a weight update re-prefills with the routed experts its tokens were sampled with, so "
+                "R3 replays the routing that produced them. Sets SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING "
+                "on the engines; SGLang rejects the engine options it does not support (TP > 1, speculative "
+                "decoding, ...) at startup."
+            )
+        ),
+    ] = False
     use_indexer_replay: A[
         bool,
         Arg(help="Replay indexer topk decisions for layers with indexers."),

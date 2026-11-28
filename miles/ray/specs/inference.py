@@ -6,7 +6,11 @@ from typing_extensions import Self
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig
-from miles.backends.sglang_utils.sglang_engine import compute_engine_launch_cmd, compute_health_check_timeout_seconds
+from miles.backends.sglang_utils.sglang_engine import (
+    assert_routed_experts_retract_forcing_served,
+    compute_engine_launch_cmd,
+    compute_health_check_timeout_seconds,
+)
 from miles.backends.sglang_utils.sglang_scaling_config import ServerGroupScalingConfig
 from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 from miles.rollout.session.config import compute_session_server_config
@@ -478,6 +482,9 @@ def compute_inference_engine_env_vars(
     env_vars["SGLANG_HEALTH_CHECK_TIMEOUT"] = str(health_check_timeout_seconds)
     if args.sglang_pp_layer_partition is not None and pp_size > 1:
         env_vars["SGLANG_PP_LAYER_PARTITION"] = args.sglang_pp_layer_partition
+    if args.rollout_routing_replay_retract_forcing:
+        assert_routed_experts_retract_forcing_served()
+        env_vars["SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING"] = "1"
     if args.dumper_enable or args.dumper_inference:
         from miles.utils import dumper_utils
 

@@ -94,6 +94,14 @@ the driver's step schedule:
    while `in_place` freezes them and resumes on the existing cache. Passing `abort`
    would kill them outright, which is why fully async rejects it.
 
+With `--use-rollout-routing-replay` (R3), a retracted request's recomputation also selects
+its MoE experts again, under the new weights, so the routing R3 replays for its earlier
+tokens is not the routing they were sampled with. `--rollout-routing-replay-retract-forcing`
+keeps the experts captured before the retraction and routes the recomputation by them. It
+needs an SGLang build with `SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING`; SGLang rejects
+the engine options it does not support (TP above 1, speculative decoding, DP attention, and
+others) at startup.
+
 Because generation spans those weight updates, the samples in one group can carry
 different weight versions. The gap between a group's oldest weight version and the
 engines' current one is its **staleness**, and it is the reason a group that finished
