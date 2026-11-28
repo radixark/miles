@@ -114,6 +114,12 @@ def execute():
         "--attn-implementation triton "  # training side: SGLang Triton bridge
         "--deterministic-mode "
         "--true-on-policy-mode "
+        # The engine's Qwen3 decoder norms follow the formal contract (fp32 math) in true-on-policy mode; the
+        # contract flag also switches the FSDP trainer to it (fp32 params + bf16 autocast). Without it the
+        # trainer's RMSNorm runs in bf16 and the two sides differ from layer 0 on.
+        "--sglang-true-on-policy-contract qwen3_dense_true_on_policy_v1 "
+        # Rollout log-probs from SGLang's prefill kernels, which match the trainer; the decode kernels do not.
+        "--recompute-logprobs-via-prefill "
     )
     true_on_policy_envs = {
         "NCCL_ALGO": "allreduce:tree",
