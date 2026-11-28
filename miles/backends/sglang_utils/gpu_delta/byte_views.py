@@ -10,6 +10,7 @@ Padding is deliberately outside every destination.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 
@@ -57,6 +58,8 @@ def _same_image(a, b):
 
 
 def _unique_images(images):
+    if len(images) == 1:
+        return images
     unique = []
     for image in images:
         if not any(_same_image(image, current) for current in unique):
@@ -72,6 +75,34 @@ def _row_pieces(rows):
         if count:
             yield start, start + count * unit, unit
             start += count * unit
+
+
+@lru_cache(maxsize=1024)
+def _column_pieces(cols, element_size, column_block, column_stride, block_stride):
+    byte_cols = cols * element_size
+    full = byte_cols // column_block * column_block
+    columns = [(0, full)] if full else []
+    if full < byte_cols:
+        columns.append((full, byte_cols))
+    result = []
+    for c0, c1 in columns:
+        if (c1 - c0) % column_block == 0:
+            cshape = ((c1 - c0) // column_block, column_block)
+            cstrides = (block_stride, column_stride)
+        else:
+            cshape, cstrides = (c1 - c0,), (column_stride,)
+        result.append(((c0 // element_size, c1 // element_size), c0 // column_block * block_stride, cshape, cstrides))
+    return tuple(result)
+
+
+@lru_cache(maxsize=512)
+def _row_piece_templates(rows):
+    templates = []
+    for r0, r1, unit in _row_pieces(rows):
+        bits = tuple(1 << bit for bit in reversed(range(unit.bit_length() - 1)))
+        shape = ((r1 - r0) // unit, *(2 for _ in bits))
+        templates.append((r0, r1, unit, bits, shape))
+    return tuple(templates)
 
 
 def _factored_segments(
@@ -90,35 +121,24 @@ def _factored_segments(
     Columns need at most a full-block rectangle and one tail. No tensor data,
     index tensor, or weight-sized intermediate is constructed.
     """
-    byte_cols = cols * element_size
-    full = byte_cols // column_block * column_block
-    columns = [(0, full)] if full else []
-    if full < byte_cols:
-        columns.append((full, byte_cols))
-    images = tuple(_byte_view(image) for image in _unique_images(images))
+    columns = _column_pieces(cols, element_size, column_block, column_stride, block_stride)
+    views_and_offsets = tuple(
+        (view, view.storage_offset()) for view in (_byte_view(image) for image in _unique_images(images))
+    )
     result = []
-    for r0, r1, unit in _row_pieces(rows):
-        bits = [1 << bit for bit in reversed(range(unit.bit_length() - 1))]
-        shape = ((r1 - r0) // unit, *(2 for _ in bits))
+    for r0, r1, unit, bits, shape in _row_piece_templates(rows):
         origin = row_offset(r0)
         strides = (
             row_offset(r0 + unit) - origin,
             *(row_offset(r0 + bit) - origin for bit in bits),
         )
-        for c0, c1 in columns:
-            if (c1 - c0) % column_block == 0:
-                cshape = ((c1 - c0) // column_block, column_block)
-                cstrides = (block_stride, column_stride)
-            else:
-                cshape, cstrides = (c1 - c0,), (column_stride,)
-            offset = origin + c0 // column_block * block_stride
+        for col_slice, col_offset, cshape, cstrides in columns:
+            full_shape = (*shape, *cshape)
+            full_strides = (*strides, *cstrides)
+            offset = origin + col_offset
             destinations = tuple(
-                image.as_strided(
-                    (*shape, *cshape),
-                    (*strides, *cstrides),
-                    image.storage_offset() + offset,
-                )
-                for image in images
+                view.as_strided(full_shape, full_strides, base_offset + offset)
+                for view, base_offset in views_and_offsets
             )
-            result.append(DestinationSegment(((r0, r1), (c0 // element_size, c1 // element_size)), destinations))
+            result.append(DestinationSegment(((r0, r1), col_slice), destinations))
     return tuple(result)

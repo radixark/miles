@@ -79,7 +79,8 @@ def get_hf_weight_iterator(
     }[args.megatron_to_hf_mode]
     if (
         args.megatron_to_hf_mode == "raw"
-        and args.update_weight_transfer_mode == "gpu-delta"
+        and getattr(args, "update_weight_transfer_mode", None)
+        == "gpu-delta"  # config-access-exempt: lightweight test stubs may omit unrelated transfer-mode fields
         and not required_placement.gather_pp
     ):
         from miles.backends.megatron_utils.update_weight.gpu_delta.export import HfWeightIteratorGpuDelta

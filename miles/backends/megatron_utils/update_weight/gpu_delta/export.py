@@ -30,9 +30,12 @@ class _OrdinaryBatch:
     owner: int
 
 
+_UNIT_LAYER_RE = re.compile(r"\.(decoder|mtp)\.layers\.(\d+)\.")
+
+
 def _unit_key(name: str) -> tuple[int, int, int]:
     # Put embedding/head last so the tail balances fewer layers with higher-precision tensors.
-    if match := re.search(r"\.(decoder|mtp)\.layers\.(\d+)\.", name):
+    if match := _UNIT_LAYER_RE.search(name):
         # Names already contain global PP/VPP layer indices. Keep MTP's own
         # namespace separate; never infer missing layers or a tied LM head.
         return (0, match[1] == "mtp", int(match[2]))
@@ -213,12 +216,15 @@ class HfWeightIteratorGpuDelta(HfWeightIteratorDirect):
         )
         if self._rank == batch.owner:
             try:
+                bucket = []
                 for name, tensor, outputs, partition in pending:
                     if partition is not None:
                         stride, dim = partition
                         tensor = _gather_with_stride(outputs, dim, stride)
                     for unit in self._convert_to_hf_param_units([(name, tensor)]):
-                        self.local_consumer.send_bucket(unit)
+                        bucket.extend(unit)
+                if bucket:
+                    self.local_consumer.send_bucket(bucket)
             except Exception as error:
                 # Gather handles have drained before owner-only reconstruction
                 # or conversion can fail. Peers must still visit later batches.

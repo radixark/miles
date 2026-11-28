@@ -6,7 +6,8 @@ The hot path calls the public C API directly: no nvCOMP Python array finalizers,
 implicit size discovery, host scalar reads or wrapper-added synchronization.
 The nvCOMP DE backend and Bitcomp batched decoder may wait for earlier work on
 the calling stream before submitting decompression, despite the Async API name.
-CUDA decoding uses two compressed device slots so H2D can overlap decode/apply.
+CUDA decoding uses two compressed device slots so H2D can overlap decode/apply,
+and one decoded output slot since decode and apply share the compute stream.
 """
 
 from __future__ import annotations
@@ -118,6 +119,11 @@ class NvcompDecoder(_NvcompApi):
         )
         self._bind_queries()
 
+    @property
+    def decoded_slot_count(self) -> int:
+        # DE overlaps decoding slot (i+1)%2 with SM apply on slot i%2; CUDA decode/apply share one stream.
+        return 2 if self.hardware else 1
+
     def empty(self, shape, dtype):
         if self.hardware:
             from miles.utils.gpu_delta.memory import device_empty
@@ -134,14 +140,14 @@ class NvcompDecoder(_NvcompApi):
             tensor.record_stream(stream)
 
     def _allocate_workspace(self, geometry, cuda_stream) -> DecodeWorkspace:
-        """One decode stream shares scratch; statuses/sizes belong to two slots."""
-
+        """One decode stream shares scratch; statuses/sizes match the decoded slot ring."""
         maximum_count = max((batch[0] for batch in geometry), default=0)
         temporary = max((self.temporary_bytes(batch, cuda_stream) for batch in geometry), default=0)
+        slots = self.decoded_slot_count
         workspace = DecodeWorkspace(
             self.empty((temporary,), torch.uint8),
-            self.empty((2, maximum_count), torch.int64),
-            self.empty((2, maximum_count), torch.int32),
+            self.empty((slots, maximum_count), torch.int64),
+            self.empty((slots, maximum_count), torch.int32),
         )
         if temporary and workspace.temporary.data_ptr() % self.alignments.temp:
             raise ValueError("Misaligned decoder workspace")
@@ -153,46 +159,54 @@ class NvcompDecoder(_NvcompApi):
             raise ValueError("Expected contiguous int64(4,N) frame metadata")
         if not 0 <= input_base <= _INT64_MAX - input_bytes:
             raise ValueError("Input pointer arithmetic exceeds signed metadata")
-        bounds, remainders, geometry = [0, 0], [None, None], []
+        slots = self.decoded_slot_count
+        bounds, remainders, geometry = [0] * slots, [None] * slots, []
         maximum = self.maximum_chunk_bytes
+        decoded_limit = min(MAX_FRAME_BYTES, maximum)
+        in_align = self.alignments.input
+        out_align = self.alignments.output
         offset = 0
         for index, count in enumerate(counts):
             inputs, encoded, decoded, outputs = table[:, offset : offset + count]
             offset += count
-            slot = index % 2
+            slot = index % slots
             if not count:
                 geometry.append((0, 0, 0))
                 continue
             # HARDWARE does not check oversized buffers. Check actual lengths,
             # not the compressor's worst-case allocation: compressible 4 MiB
             # frames can fit the device limit.
+            decoded_max = int(decoded.max())
             if (
-                np.any(decoded <= 0)
-                or np.any(decoded > min(MAX_FRAME_BYTES, maximum))
-                or np.any(encoded <= 0)
-                or np.any(encoded > maximum)
+                int(decoded.min()) <= 0
+                or decoded_max > decoded_limit
+                or int(encoded.min()) <= 0
+                or int(encoded.max()) > maximum
             ):
                 raise ValueError(
                     "GPU-delta frames require positive lengths, <=4 MiB "
                     f"output and both lengths <= device limit {maximum}"
                 )
-            if np.any(inputs < 0) or np.any(inputs > input_bytes - encoded):
+            if int(inputs.min()) < 0 or np.any(inputs > input_bytes - encoded):
                 raise ValueError("Encoded frame outside input allocation")
-            if np.any(outputs < 0) or np.any(outputs > _INT64_MAX - decoded):
+            if int(outputs.min()) < 0 or np.any(outputs > _INT64_MAX - decoded):
                 raise ValueError("Output arithmetic exceeds signed metadata")
-            if np.any(outputs[1:] < outputs[:-1] + decoded[:-1]):
+            if count > 1 and np.any(outputs[1:] < outputs[:-1] + decoded[:-1]):
                 raise ValueError("Overlapping or unordered decoded frames")
-            if np.any((inputs + input_base) % self.alignments.input):
+            if in_align > 1 and np.any((inputs + input_base) % in_align):
                 raise ValueError("Misaligned encoded frame")
-            remainder = outputs % self.alignments.output
-            first = int(remainder[0])
-            if np.any(remainder != first) or remainders[slot] not in (None, first):
-                raise ValueError("Misaligned decoded frame")
+            if out_align > 1:
+                remainder = outputs % out_align
+                first = int(remainder[0])
+                if np.any(remainder != first) or remainders[slot] not in (None, first):
+                    raise ValueError("Misaligned decoded frame")
+            else:
+                first = 0
             remainders[slot] = first
             bounds[slot] = max(bounds[slot], int(outputs[-1] + decoded[-1]))
-            if count > _INT64_MAX // int(decoded.max()):
+            if count > _INT64_MAX // decoded_max:
                 raise ValueError("Decoded geometry sum exceeds signed metadata")
-            geometry.append((count, int(decoded.max()), int(decoded.sum())))
+            geometry.append((count, decoded_max, int(decoded.sum())))
         return geometry, bounds, remainders
 
     @profiling.annotate("gpu_delta.prepare.decoder_metadata")
@@ -220,7 +234,8 @@ class NvcompDecoder(_NvcompApi):
             workspace = self._allocate_workspace(geometry, stream.cuda_stream)
             host = torch.empty(table.shape, dtype=torch.int64, device="cpu", pin_memory=True)
             host_rows = host.numpy()
-            np.add(table[0], input_base, out=host_rows[0])
+            if self.hardware:
+                np.add(table[0], input_base, out=host_rows[0])
             host_rows[1:3] = table[1:3]
             metadata = self.empty(host.shape, torch.int64)
             if metadata.numel():
@@ -243,24 +258,36 @@ class NvcompDecoder(_NvcompApi):
 
 def _pack_inputs(inputs, sizes, alignment):
     """Merge adjacent frames into bounded H2D spans, retaining frame alignment."""
-    if not len(inputs):
+    n = len(inputs)
+    if not n:
         return np.empty(0, dtype=np.int64), (), 0
     alignment = max(16, alignment)  # Publication frames carry 16-byte padding.
-    order = np.argsort(inputs)
-    starts = inputs[order]
-    ends = np.maximum.accumulate(starts + sizes[order])
+    if n > 1 and np.any(inputs[1:] < inputs[:-1]):
+        order = np.argsort(inputs)
+        starts = inputs[order]
+        ends = np.maximum.accumulate(starts + sizes[order])
+    else:
+        order = None
+        starts = inputs
+        ends = np.maximum.accumulate(starts + sizes)
     boundaries = np.r_[True, starts[1:] > ends[:-1] + alignment - 1]
     first = np.flatnonzero(boundaries)
-    last = np.r_[first[1:] - 1, len(starts) - 1]
+    last = np.r_[first[1:] - 1, n - 1]
     lengths = ends[last] - starts[first]
     padded = (lengths + alignment - 1) // alignment * alignment
     destinations = np.r_[0, np.cumsum(padded[:-1])]
     groups = np.cumsum(boundaries) - 1
-    offsets = np.empty_like(inputs)
-    offsets[order] = starts - starts[first][groups] + destinations[groups]
+    packed = starts - starts[first][groups] + destinations[groups]
+    if order is None:
+        offsets = packed
+    else:
+        offsets = np.empty_like(inputs)
+        offsets[order] = packed
     ranges = tuple(
         (int(source), int(destination), int(length))
-        for source, destination, length in zip(starts[first], destinations, lengths, strict=False)
+        for source, destination, length in zip(
+            starts[first].tolist(), destinations.tolist(), lengths.tolist(), strict=False
+        )
     )
     return offsets, ranges, int(destinations[-1] + lengths[-1])
 
@@ -293,14 +320,22 @@ class PreparedDecodePlan:
         self.input_bytes = self.input_capacity_bytes = 0
         self.input_bounds = [0, 0]
         self.batches = []
+        self._all_output_offsets = output_offsets
+        self._all_input_offsets = None if decoder.hardware else np.empty(len(output_offsets), dtype=np.int64)
+        self._odd_frame_mask = np.zeros(len(output_offsets), dtype=bool)
         temporary = workspace.temporary
+        decoded_slot_count = decoder.decoded_slot_count
         offset = 0
         for index, count in enumerate(counts):
-            slot = index % 2
-            rows = metadata[:, offset : offset + count]
-            host_rows = host_metadata[:, offset : offset + count]
-            statuses = workspace.statuses[slot, :count]
-            actual_sizes = workspace.actual_sizes[slot, :count]
+            input_slot = index % 2
+            decoded_slot = index % decoded_slot_count
+            end = offset + count
+            if input_slot:
+                self._odd_frame_mask[offset:end] = True
+            rows = metadata[:, offset:end]
+            host_rows = host_metadata[:, offset:end]
+            statuses = workspace.statuses[decoded_slot, :count]
+            actual_sizes = workspace.actual_sizes[decoded_slot, :count]
             expected_sizes = rows[2]
             arguments = (
                 rows[0].data_ptr(),
@@ -316,9 +351,10 @@ class PreparedDecodePlan:
                 stream.cuda_stream,
             )
             if not decoder.hardware:
-                inputs, sizes = input_frames[:, offset : offset + count]
+                inputs, sizes = input_frames[:, offset:end]
                 input_offsets, copy_ranges, capacity = _pack_inputs(inputs, sizes, decoder.alignments.input)
-                self.input_bounds[slot] = max(self.input_bounds[slot], capacity)
+                self._all_input_offsets[offset:end] = input_offsets
+                self.input_bounds[input_slot] = max(self.input_bounds[input_slot], capacity)
                 self.input_bytes += sum(length for _, _, length in copy_ranges)
             else:
                 input_offsets, copy_ranges = None, ()
@@ -335,7 +371,7 @@ class PreparedDecodePlan:
                     actual_sizes=actual_sizes,
                     expected_sizes=expected_sizes,
                     _arguments=arguments,
-                    output_offsets=output_offsets[offset : offset + count],
+                    output_offsets=output_offsets[offset:end],
                     output_pointers=host_rows[3].numpy(),
                     input_slots=self.input_slots,
                     input_offsets=input_offsets,
@@ -343,7 +379,7 @@ class PreparedDecodePlan:
                     input_copies=[],
                 )
             )
-            offset += count
+            offset = end
         self.record_stream(stream)
 
     def record_stream(self, stream):
@@ -368,7 +404,8 @@ class PreparedDecodePlan:
         The caller waits for prior apply readers before reusing each output and
         its status/actual-size row. Scratch is reused on the selected decode stream.
         """
-        if len(decoded_slots) != 2:
+        expected_slots = self.decoder.decoded_slot_count
+        if len(decoded_slots) != expected_slots:
             raise ValueError("Decoded output count differs from prepared slots")
         for tensor in decoded_slots:
             if tensor.device != self.decoder.device or tensor.dtype != torch.uint8 or not tensor.is_contiguous():
@@ -376,7 +413,8 @@ class PreparedDecodePlan:
         bases = [tensor.data_ptr() for tensor in decoded_slots]
         capacities = [tensor.numel() for tensor in decoded_slots]
         if (
-            capacities[0]
+            expected_slots == 2
+            and capacities[0]
             and capacities[1]
             and bases[0] < bases[1] + capacities[1]
             and bases[1] < bases[0] + capacities[0]
@@ -392,28 +430,31 @@ class PreparedDecodePlan:
         for tensor in decoded_slots:
             self.decoder._record_stream(tensor, self.stream)
         with torch.cuda.device(self.decoder.device), torch.cuda.stream(self.stream):
+            has_frames = bool(self.metadata.numel())
             if not self.decoder.hardware:
                 self.input_slots[:] = [self.decoder.empty(size, torch.uint8) for size in self.input_bounds]
                 self.input_capacity_bytes = sum(self.input_bounds)
+                in_bases = (self.input_slots[0].data_ptr(), self.input_slots[1].data_ptr())
+                if has_frames:
+                    input_base_vec = np.where(self._odd_frame_mask, in_bases[1], in_bases[0])
+                    np.add(self._all_input_offsets, input_base_vec, out=self.host_metadata[0].numpy())
+                    self.metadata[0].copy_(self.host_metadata[0], non_blocking=True)
                 for index, batch in enumerate(self.batches):
                     slot = self.input_slots[index % 2]
-                    np.add(
-                        batch.input_offsets,
-                        slot.data_ptr(),
-                        out=batch.host_metadata[0].numpy(),
-                    )
+                    host_input = batch.host_input
                     batch.input_copies[:] = [
                         (
                             slot[destination : destination + length],
-                            batch.host_input[source : source + length],
+                            host_input[source : source + length],
                         )
                         for source, destination, length in batch.copy_ranges
                     ]
-                if self.metadata.numel():
-                    self.metadata[0].copy_(self.host_metadata[0], non_blocking=True)
-            for index, batch in enumerate(self.batches):
-                np.add(batch.output_offsets, bases[index % 2], out=batch.output_pointers)
-            if self.metadata.numel():
+            if has_frames:
+                if expected_slots == 1:
+                    np.add(self._all_output_offsets, bases[0], out=self.host_metadata[3].numpy())
+                else:
+                    output_base_vec = np.where(self._odd_frame_mask, bases[1], bases[0])
+                    np.add(self._all_output_offsets, output_base_vec, out=self.host_metadata[3].numpy())
                 self.metadata[3].copy_(self.host_metadata[3], non_blocking=True)
         self.decoded_slots[:] = decoded_slots
         return self.batches
@@ -441,8 +482,9 @@ class PreparedDecode:
 
     @profiling.annotate("gpu_delta.pause.h2d_input")
     def copy_input(self, stream) -> None:
-        if self.input_copies:
-            self.decoder._record_stream(self.input_copies[0][0], stream)
+        if not self.input_copies:
+            return
+        self.decoder._record_stream(self.input_copies[0][0], stream)
         with torch.cuda.stream(stream):
             for destination, source in self.input_copies:
                 destination.copy_(source, non_blocking=True)

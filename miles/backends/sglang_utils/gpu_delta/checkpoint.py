@@ -6,11 +6,11 @@ lifetime; this is metadata discovery, not proof of the current model's weight
 values. Ordinary loaders and model methods are never modified.
 """
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import orjson
 
 from miles.utils.gpu_delta.checkpoint_digest import checkpoint_content_digest
 from miles.utils.gpu_delta.publication import (
@@ -87,7 +87,7 @@ def read_canonical_checkpoint(model_runner):
     folder = Path(model_config.model_path)
     if not folder.is_dir():
         raise ValueError("GPU delta requires the original immutable local checkpoint")
-    policy = static_policy(json.loads((folder / "config.json").read_text()))
+    policy = static_policy(orjson.loads((folder / "config.json").read_bytes()))
     # Match the default loader's primary source (empty prefix, no draft remap).
     # Reuse its index filtering and bundled-MTP rules without invoking downloads,
     # tensor loading or checkpoint page-cache prefetch.

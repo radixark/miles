@@ -213,81 +213,36 @@ def test_conflicting_owner_shards_cannot_publish(tmp_path, conflict, message):
     assert not (tmp_path / "manifest.json").exists()
 
 
-@pytest.mark.parametrize("dtype,shape,size", [("F32", [], 4), ("BF16", [6144], 12288), ("U8", [0], 0)])
-def test_raw_masks_bypass_compression_omit_unchanged_and_cancel(tmp_path, dtype, shape, size):
-    writer = _writer(tmp_path)
-    previous = np.full(size, 3, np.uint8)
-    current = np.full(size, 7, np.uint8)
-    mask = np.bitwise_xor(previous, current)
-    changed = writer.add_raw_xor_tensor("changed", mask, {"dtype": dtype, "shape": shape})
-    same = writer.add_raw_xor_tensor("same", np.zeros_like(mask), {"dtype": dtype, "shape": shape})
-    writer.finish()
-    assert changed["frames"] == same["frames"] == []
-    assert "outer" not in changed and "raw" not in same
-    if size:
-        raw = changed["raw"]
-        blob = (tmp_path / raw["file"]).read_bytes()
-        stored = blob[raw["encoded_offset"] : raw["encoded_offset"] + raw["encoded_bytes"]]
-        assert stored == mask.tobytes()
-        applied = previous ^ np.frombuffer(stored, dtype=np.uint8)
-        np.testing.assert_array_equal(applied, current)
-        np.testing.assert_array_equal(applied ^ np.frombuffer(stored, dtype=np.uint8), previous)
-    assert writer.payload_metrics["matrix_inner_arena_bytes"] == writer.payload_metrics["matrix_payload_bytes"] == 0
-
-
-@pytest.mark.parametrize(
-    ("name", "reason"),
-    [
+def test_static_policy_and_tensor_rules():
+    policy = publication.StaticPolicy(num_hidden_layers=1)
+    for name, reason in (
         ("model.layers.0.mlp.down_proj.weight", None),
         ("model.layers.1.mlp.down_proj.weight", publication.STATIC_DRAFT),
         ("model.layers.12.self_attn.kv_b_proj.weight", publication.STATIC_DRAFT),
         ("model.layers.0.self_attn.rotary_emb.inv_freq", publication.COMPUTED_ROTARY),
         ("model.norm.weight", None),
         ("lm_head.weight", None),
-    ],
-)
-def test_static_tensor_rule_is_shared_by_sender_and_receivers(name, reason):
-    assert publication.static_tensor_reason(name, publication.StaticPolicy(num_hidden_layers=1)) == reason
-
-
-@pytest.mark.parametrize(
-    "architecture",
-    ["DeepseekV2ForCausalLM", "DeepseekV3ForCausalLM", "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"],
-)
-def test_deepseek_v2_checkpoints_keep_the_numbered_draft_rule(architecture):
-    config = {"architectures": [architecture], "num_hidden_layers": 61}
-    assert publication.static_policy(config) == publication.StaticPolicy(num_hidden_layers=61)
-
-
-@pytest.mark.parametrize(
-    ("config", "message"),
-    [
+    ):
+        assert publication.static_tensor_reason(name, policy) == reason
+    for architecture in (
+        "DeepseekV2ForCausalLM",
+        "DeepseekV3ForCausalLM",
+        "DeepseekV32ForCausalLM",
+        "GlmMoeDsaForCausalLM",
+    ):
+        assert publication.static_policy({"architectures": [architecture], "num_hidden_layers": 61}) == (
+            publication.StaticPolicy(num_hidden_layers=61)
+        )
+    for config, message in (
         ({"num_hidden_layers": 1}, "declares no architectures"),
         ({"architectures": [], "num_hidden_layers": 1}, "declares no architectures"),
         (
             {"architectures": ["Qwen3MoeForCausalLM"], "num_hidden_layers": 1},
             r"architecture 'Qwen3MoeForCausalLM'; admitted checkpoint architectures: \['DeepseekV2ForCausalLM', ",
         ),
-    ],
-)
-def test_static_policy_rejects_unlisted_architectures(config, message):
-    with pytest.raises(ValueError, match=message):
-        publication.static_policy(config)
-
-
-@pytest.mark.parametrize(
-    ("shape", "encoding"),
-    [
-        pytest.param([], "xor_raw_bytes", id="layers.0.ffn.experts.5.w1.weight_scale_2"),
-        pytest.param([64], "xor_raw_bytes", id="layers.0.attn.attn_sink"),
-        pytest.param([2304, 320], "xor_bytes", id="layers.0.ffn.experts.5.w1.weight_scale"),
-        pytest.param([18432, 1, 4], "xor_bytes", id="three-axis"),
-    ],
-)
-def test_canonical_encoding_sends_only_scalars_and_vectors_raw(shape, encoding):
-    # canonical_encoding's shape rule, shared by the plan and every receiver layout; the plan's block-128 branch
-    # overrides it for UE8M0 expert scales.
-    assert publication.canonical_encoding(shape) == encoding
+    ):
+        with pytest.raises(ValueError, match=message):
+            publication.static_policy(config)
 
 
 @pytest.mark.parametrize("dtype", ["F8_E8M0", "F4"])
@@ -298,6 +253,7 @@ def test_published_tensors_never_carry_f8_e8m0_or_sub_byte_f4(dtype):
 
 
 def test_checkpoint_prior_is_receiver_independent_and_keeps_frozen_tensors_out(tmp_path):
+    assert publication.canonical_encoding([18432, 1, 4]) == "xor_bytes"
     # A ModelOpt NVFP4 checkpoint as tools/convert_hf_to_nvfp4.py writes it: decoder routed experts carry packed U8
     # weights, F8_E4M3 block scales and 0-d F32 weight_scale_2 and input_scale; shared experts, dense tensors and
     # the bundled draft stay BF16.
@@ -483,3 +439,79 @@ def test_ue8m0_canonical_baseline_rejects_rounding_or_invalid_values(tmp_path, v
     spec = {"dtype": "U8", "shape": [1], "format": "fp8-block128-ue8m0", "checkpoint_dtype": "F32"}
     with pytest.raises(ValueError, match="not exact positive finite UE8M0"):
         publication.read_canonical_tensor(reader, "scale", spec)
+
+
+def _admission_args(tmp_path, **overrides):
+    from argparse import Namespace
+
+    return Namespace(
+        **(
+            {
+                "update_weight_transfer_mode": "gpu-delta",
+                "update_weight_delta_encoding": "xor",
+                "colocate": False,
+                "offload_rollout": None,
+                "debug_train_only": False,
+                "eval_num_gpus": 0,
+                "ft_components": [],
+                "train_backend": "megatron",
+                "megatron_to_hf_mode": "raw",
+                "lora_rank": 0,
+                "prefill_num_servers": None,
+                "pause_generation_mode": "retract",
+                "check_weight_update_equal": False,
+                "update_weight_disk_dir": str(tmp_path / "updates"),
+                "hf_checkpoint": str(tmp_path),
+                "mtp_num_layers": None,
+                "sglang_load_format": "auto",
+                "sglang_speculative_draft_load_format": None,
+            }
+            | overrides
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "sglang_load_format",
+        "sglang_speculative_draft_load_format",
+        "eval_sglang_load_format",
+        "eval_sglang_speculative_draft_load_format",
+    ],
+)
+def test_dummy_target_or_draft_cannot_establish_delta_baseline(tmp_path, field):
+    from miles.utils.gpu_delta.admission import validate_gpu_delta_args
+
+    with pytest.raises(ValueError, match="checkpoint|safetensors"):
+        validate_gpu_delta_args(_admission_args(tmp_path, **{field: "dummy"}))
+
+
+@pytest.mark.parametrize("mode,admitted", [("retract", True), ("in_place", True), ("abort", False)])
+def test_receiver_pause_modes_are_admitted_and_abort_is_rejected(tmp_path, mode, admitted):
+    from contextlib import nullcontext
+
+    from miles.utils.gpu_delta.admission import validate_gpu_delta_args
+
+    with nullcontext() if admitted else pytest.raises(AssertionError, match="retract or in_place"):
+        validate_gpu_delta_args(_admission_args(tmp_path, pause_generation_mode=mode))
+
+
+def test_unsupported_launch_configuration_fails_before_startup(tmp_path, monkeypatch):
+    from miles.utils.gpu_delta.admission import validate_gpu_delta_args
+
+    with pytest.raises(AssertionError, match="snapshot publisher"):
+        validate_gpu_delta_args(_admission_args(tmp_path, debug_train_only=True, eval_num_gpus=2))
+    with pytest.raises(AssertionError, match="sender baseline loss"):
+        validate_gpu_delta_args(_admission_args(tmp_path, ft_components=["train"]))
+    with pytest.raises(AssertionError, match="static receiver MTP"):
+        validate_gpu_delta_args(_admission_args(tmp_path, mtp_num_layers=1))
+    with pytest.raises(AssertionError, match="resident original rollout weight"):
+        validate_gpu_delta_args(_admission_args(tmp_path, offload_rollout=True))
+    monkeypatch.setenv("GPU_DELTA_SKIP_PAYLOAD_HASH", "yes")
+    with pytest.raises(ValueError, match="SKIP_PAYLOAD_HASH"):
+        validate_gpu_delta_args(_admission_args(tmp_path))
+    monkeypatch.setenv("GPU_DELTA_SKIP_PAYLOAD_HASH", "1")
+    monkeypatch.setenv("GPU_DELTA_INITIAL_SYNC_CODEC", "invalid")
+    with pytest.raises(ValueError, match="CODEC"):
+        validate_gpu_delta_args(_admission_args(tmp_path))

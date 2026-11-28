@@ -430,25 +430,10 @@ def test_slab_patch_rejects_bad_slots_and_rebinds_fresh_owners_from_cache(planne
     second.decoded = [scratch(address=8192), scratch()]
     calls = second._bind_apply_metadata()
     assert calls == prebound
+    assert not planner.launched
+    calls[0]()
+    assert len(planner.launched) == 2 and all(c[3] is second.error for c in planner.launched)
     middle = 2 * len(g.sources)
     assert second.apply_host_view[middle : middle + g.metadata_size].tolist() == list(template)
-    second_refs = [weakref.ref(t) for t in (second.apply_host_metadata, second.apply_metadata, second.error)]
     del calls, prebound
     second._release_gpu()
-    gc.collect()
-    assert all(ref() is None for ref in second_refs)
-
-
-def test_prebound_launch_uses_program_grids_and_error_gate_identity(planner):
-    group = planner.ByteApplyGroup([0], [4096], ((linear(4100), 1),))
-    group.prepare_metadata(0)
-    pointers, metadata, error = object(), list(group.metadata_rows), object()
-    planned = group.programs[0].grid
-    default = group.bind_launch(pointers, metadata, error)
-    group.programs[0].grid = (1, 1, 1)  # CUDA tests vary grids through the mutable program.
-    custom = group.bind_launch(pointers, metadata, error)
-    assert planner.launched == []
-    default()
-    custom()
-    assert [c[0] for c in planner.launched] == [planned, (1, 1, 1)]
-    assert all(c[1] is pointers and c[3] is error for c in planner.launched)

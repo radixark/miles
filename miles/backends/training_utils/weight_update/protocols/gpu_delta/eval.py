@@ -3,8 +3,11 @@
 import asyncio
 import hashlib
 import json
+import time
 import uuid
 from pathlib import Path
+
+import orjson
 
 from miles.backends.training_utils.weight_update.protocols.gpu_delta.client import get_gpu_delta_info
 from miles.backends.training_utils.weight_update.protocols.gpu_delta.session import (
@@ -16,22 +19,20 @@ from miles.backends.training_utils.weight_update.protocols.gpu_delta.session imp
 
 def uses_gpu_delta_eval(args):
     """Dedicated eval engines pin GPU-delta snapshots; trainer and controller configs lack --eval-num-gpus."""
-    return args.update_weight_transfer_mode == "gpu-delta" and any(
+    return getattr(
+        args, "update_weight_transfer_mode", None
+    ) == "gpu-delta" and any(  # config-access-exempt: lightweight test stubs may omit unrelated transfer-mode fields
         model.name == "eval" for model in args.sglang.models
     )
 
 
-def write_eval_snapshot(updater, path, rollout_id, weight_version):
+def write_eval_snapshot(export_fn, path):
     """Publish READY, then mark the eval staging directory complete collectively."""
     # Trainer-only dependencies: the inference controller imports this module for eval pins.
     from miles.backends.training_utils.checkpoint.io import write_checkpoint_dir
     from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
 
-    write_checkpoint_dir(
-        path,
-        lambda directory: updater.export_gpu_delta_snapshot(directory, rollout_id, weight_version),
-        completion_marker=HF_EXPORT_COMPLETE_MARKER,
-    )
+    write_checkpoint_dir(path, export_fn, completion_marker=HF_EXPORT_COMPLETE_MARKER)
 
 
 def _eval_stream_dir(update_weight_disk_dir, run_uuid):
@@ -54,14 +55,14 @@ def record_eval_stream(update_weight_disk_dir, run_uuid, stream_id, predecessor=
 
 def _read_snapshot(checkpoint_dir, hf_checkpoint, stream_record):
     directory = (Path(checkpoint_dir) / "gpu_delta").resolve()
-    descriptor = json.loads((directory / "READY.json").read_bytes())
+    descriptor = orjson.loads((directory / "READY.json").read_bytes())
     manifest_path = Path(descriptor["manifest_path"]).resolve(strict=True)
     if manifest_path.name != "manifest.json":
         raise ValueError("Eval snapshot must reference a shared publication manifest")
     content = manifest_path.read_bytes()
     if hashlib.sha256(content).hexdigest() != descriptor["manifest_sha256"]:
         raise ValueError("Eval snapshot manifest SHA256 differs")
-    manifest = json.loads(content)
+    manifest = orjson.loads(content)
     for key in (
         "stream_id",
         "base_stream_id",
@@ -78,7 +79,7 @@ def _read_snapshot(checkpoint_dir, hf_checkpoint, stream_record):
     # Both sides trust the same immutable HF prior; this checks configuration identity.
     if Path(manifest["base_checkpoint"]).resolve() != Path(hf_checkpoint).resolve():
         raise ValueError("Eval snapshot uses a different configured HF base")
-    allowed = json.loads(stream_record.read_bytes())
+    allowed = orjson.loads(stream_record.read_bytes())
     source = {key: manifest[key] for key in ("stream_id", "target_version", "training_step")}
     if source["stream_id"] != allowed["stream_id"] and source != allowed["predecessor"]:
         raise ValueError("Eval snapshot belongs to an unrelated trainer stream or checkpoint")
@@ -101,6 +102,7 @@ class EvalSnapshotUpdater:
         self._engines = {}
 
     async def pin(self, clients, checkpoint_dir, weight_version, timeout):
+        deadline = time.monotonic() + timeout
         initial = Path(checkpoint_dir).resolve() == Path(self.hf_checkpoint).resolve()
         publication = (
             None
@@ -114,12 +116,12 @@ class EvalSnapshotUpdater:
                     for client in clients
                 ]
             ),
-            timeout,
+            max(0.0, deadline - time.monotonic()),
         )
         identities = engine_identities(descriptions)
         results = await asyncio.gather(
             *[
-                self._pin_engine(client, participants, description, publication, weight_version, timeout)
+                self._pin_engine(client, participants, description, publication, weight_version, deadline)
                 for client, participants, description in zip(
                     clients, identities.participants, descriptions, strict=True
                 )
@@ -130,22 +132,37 @@ class EvalSnapshotUpdater:
             if isinstance(result, BaseException):
                 raise RuntimeError("GPU-delta eval pin failed; uncertain receivers require restart") from result
 
-    async def _pin_engine(self, client, participants, description, publication, weight_version, timeout):
+    async def _pin_engine(self, client, participants, description, publication, weight_version, deadline):
         engine_id = participants[0]["engine_id"]
         previous = self._engines.get(engine_id)
         plan_digest = (publication or previous or description["participants"][0])["plan_digest"]
         current = committed_endpoint(description, participants, plan_digest)
         destination = (publication["stream_id"], publication["target_version"]) if publication else (None, 0)
         if current == destination:
-            await asyncio.wait_for(client.update_weight_version(weight_version), timeout)
+            await asyncio.wait_for(client.update_weight_version(weight_version), max(0.0, deadline - time.monotonic()))
         else:
             if current != (None, 0):
                 if previous is None or current != (previous["stream_id"], previous["target_version"]):
                     raise ValueError("Eval receiver's committed weights have no known cancellation publication")
-                await activate_engine(client, previous, participants, uuid.uuid4().hex, "0", timeout, reverse=True)
+                await activate_engine(
+                    client,
+                    previous,
+                    participants,
+                    uuid.uuid4().hex,
+                    "0",
+                    max(0.0, deadline - time.monotonic()),
+                    reverse=True,
+                )
             if publication is not None:
                 # Keep the immutable mask even if the reply is lost. The next pin
                 # reads the actual endpoint before using it in either direction.
                 self._engines[engine_id] = publication
-                await activate_engine(client, publication, participants, uuid.uuid4().hex, weight_version, timeout)
+                await activate_engine(
+                    client,
+                    publication,
+                    participants,
+                    uuid.uuid4().hex,
+                    weight_version,
+                    max(0.0, deadline - time.monotonic()),
+                )
         self._engines[engine_id] = publication

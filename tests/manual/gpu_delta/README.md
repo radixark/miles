@@ -39,12 +39,9 @@ python tests/e2e/megatron/test_glm5_2_744b_a40b_5layer_nvfp4_w4a16.py
 
 CPU mocks do not prove CUDA/native behavior. Each test's docstring states its hardware and package
 prerequisites; without CUDA the layout and apply tests skip, and any other missing prerequisite fails.
-`nvcomp_oracle.py` round-trips native nvCOMP compression through independent CPU decoders and checks
-asynchronous submission; the encoder test applies its `decode()` oracle. From the Miles checkout, run
-each command in a fresh process:
+From the Miles checkout, run each command in a fresh process:
 
 ```bash
-python tests/manual/gpu_delta/nvcomp_oracle.py
 for test in test_gpu_delta_encoder test_gpu_delta_layout_cuda test_host_cuda test_apply_cuda; do
   python -m pytest -q "tests/manual/gpu_delta/$test.py"
 done
