@@ -468,10 +468,14 @@ class TestReceiverPreparation(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "must be positive"):
                     receiver.GpuDeltaBackend(model_runner, {"engine_id": "invalid"}, shadows)
             read_checkpoint.assert_called_once()
-            # A rejected layout names the rank and creates no host resources.
+            # A rejected checkpoint or layout names the rank and creates no host resources.
             layout_type.side_effect = ValueError("mismatched dtypes")
             with self.assertRaisesRegex(ValueError, "^tp_rank=1 dp_rank=2: mismatched dtypes$"):
                 receiver.GpuDeltaBackend(model_runner, {"engine_id": "rejected", "tp_rank": 1, "dp_rank": 2}, shadows)
+            read_checkpoint.side_effect = ValueError("unsupported checkpoint architecture")
+            with self.assertRaisesRegex(ValueError, "^tp_rank=1 dp_rank=2: unsupported checkpoint architecture$"):
+                receiver.GpuDeltaBackend(model_runner, {"engine_id": "rejected", "tp_rank": 1, "dp_rank": 2}, shadows)
+            read_checkpoint.side_effect = None
             arena_type.assert_called_once_with("test-engine", 0, {"engine_id": "test-engine"})
             backend.host_arena.prepare_publication.side_effect = ValueError("bad manifest")
             with patch.object(torch.cuda, "device", return_value=nullcontext()):

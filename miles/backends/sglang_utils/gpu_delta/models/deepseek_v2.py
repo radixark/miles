@@ -156,8 +156,8 @@ def _dcp_layout(attn):
         raise ValueError(f"unsupported DCP replicated projection layout: {type(attn).__name__} declares no w_kc_qrep")
 
 
-def _kv_replicas(attn):
-    """The consumer snapshot and the DCP-gathered K (and V) images of one MLA layer's kv_b_proj."""
+def _kv_replicas(attn, binding):
+    """The consumer snapshot and the DCP-gathered / contiguous local V images of one MLA layer's kv_b_proj."""
     layout = _dcp_layout(attn)
     if layout == "main":
         value = attn.w_vc_qrep
@@ -188,7 +188,37 @@ def _kv_replicas(attn):
         if attn.w_kc_qrep is None:
             raise ValueError("unsupported DCP replicated projection layout: a gathered V image without its K image")
         replicas.append(DcpReplica(value, rows_per_head, (nope, rows_per_head), transposed=True))
-    return ConsumerSnapshot(read), tuple(replicas)
+    # When local w_vc is a separate BF16 buffer whose transpose(1, 2) is canonical-contiguous
+    # (the standard SGLang w_vc = value.contiguous().transpose(1, 2) layout), fuse its XOR directly
+    # into kv_b_proj's vectorized apply batch instead of refreshing it unoverlapped at pause tail.
+    local_w_vc_segment = None
+    w_vc = attn.w_vc
+    if (
+        isinstance(w_vc, torch.Tensor)
+        and binding.dtype == "BF16"
+        and w_vc.dtype == torch.bfloat16
+        and binding.shape[0] % rows_per_head == 0
+    ):
+        local_start, local_stop = binding.slices[0]
+        local_heads = (local_stop - local_start) // rows_per_head
+        if (
+            (local_stop - local_start) % rows_per_head == 0
+            and local_start % rows_per_head == 0
+            and tuple(w_vc.shape) == (local_heads, binding.shape[1], attn.v_head_dim)
+            and w_vc.transpose(1, 2).is_contiguous()
+        ):
+            existing = {_storage_key(t) for t in (*binding.storage, *(r.image for r in replicas))}
+            if _storage_key(w_vc) not in existing:
+                head_start = local_start // rows_per_head
+                local_w_vc_segment = (
+                    w_vc,
+                    DestinationSegment(
+                        ((head_start, head_start + local_heads), (nope, rows_per_head), (0, binding.shape[1])),
+                        (_byte_view(w_vc.transpose(1, 2)),),
+                        (binding.shape[0] // rows_per_head, rows_per_head, binding.shape[1]),
+                    ),
+                )
+    return ConsumerSnapshot(read), tuple(replicas), local_w_vc_segment
 
 
 class MlaKvLayer(NamedTuple):
@@ -197,13 +227,15 @@ class MlaKvLayer(NamedTuple):
     prefix: str
     attn: torch.nn.Module  # its mla_derived_images source
     snapshot: ConsumerSnapshot  # pins its absorbed and DCP-gathered consumers
+    bound_w_vc: bool = False  # True when local w_vc is XORed directly via a kv_b_proj DestinationSegment
 
 
 def mla_projection_binding(modules, name, target_name, binding):
     """Extend an MLA layer's ``q_b_proj`` and ``kv_b_proj`` bindings to the consumers derived from them.
 
     A Q projection (``q_b_proj``, or ``q_proj`` without a Q LoRA) also XORs its DCP-gathered image.
-    ``kv_b_proj`` XORs the gathered K rows (and, on SGLang main, the gathered transposed V rows).
+    ``kv_b_proj`` XORs the gathered K rows (and, on SGLang main, the gathered transposed V rows) as
+    well as the local contiguous BF16 ``w_vc`` cache when separate from ``kv_b_proj``.
     Returns ``(binding, kv_layer)``: for ``kv_b_proj`` an ``MlaKvLayer`` the caller records in its
     consumers and for ``mla_derived_images``, otherwise None. Any other binding is returned unchanged.
     """
@@ -217,20 +249,33 @@ def mla_projection_binding(modules, name, target_name, binding):
     elif ".kv_b_proj.weight" in name:
         prefix = target_name.rsplit(".kv_b_proj.weight", 1)[0]
         attn = modules[prefix]
-        snapshot, replicas = _kv_replicas(attn)
+        snapshot, replicas, local_w_vc = _kv_replicas(attn, binding)
         if replicas:
             binding = with_dcp_replicas(binding, replicas)
-        return binding, MlaKvLayer(prefix, attn, snapshot)
+        if local_w_vc is not None:
+            w_vc_tensor, w_vc_segment = local_w_vc
+            base_segments = (
+                binding.segments
+                if binding.segments
+                else (DestinationSegment(tuple(tuple(axis) for axis in binding.slices), binding.destinations),)
+            )
+            binding = replace(
+                binding,
+                storage=(*binding.storage, w_vc_tensor),
+                destinations=(),
+                segments=(*base_segments, w_vc_segment),
+            )
+        return binding, MlaKvLayer(prefix, attn, snapshot, bound_w_vc=local_w_vc is not None)
     else:
         return binding, None
 
 
-def mla_derived_images(prefix, attn):
+def mla_derived_images(prefix, attn, *, skip_w_vc=False):
     """The BF16 ``w_kc``/``w_vc`` absorbed caches, refreshed from the layer's local ``kv_b_proj``.
 
     With one head per rank, the loader's ``w_vc.contiguous().transpose(1, 2)`` is the identical view
-    of ``kv_b_proj`` itself (a size-1 dimension never forces a copy). That cache is the bound
-    canonical storage, so it gets no copy.
+    of ``kv_b_proj`` itself (a size-1 dimension never forces a copy). When ``w_vc`` is already fused
+    into ``kv_b_proj``'s apply segments (``skip_w_vc=True``), only ``w_kc`` remains a derived copy.
     """
     if attn.kv_b_proj.weight.dtype != torch.bfloat16:
         raise ValueError("MLA delta cache refresh currently requires BF16 canonical weights")
@@ -238,9 +283,14 @@ def mla_derived_images(prefix, attn):
     key, value = attn.kv_b_proj.weight.unflatten(0, (-1, attn.qk_nope_head_dim + attn.v_head_dim)).split(
         [attn.qk_nope_head_dim, attn.v_head_dim], dim=1
     )
+    pairs = (
+        (("w_kc", attn.w_kc, key),)
+        if skip_w_vc
+        else (("w_kc", attn.w_kc, key), ("w_vc", attn.w_vc, value.transpose(1, 2)))
+    )
     return tuple(
         DerivedImage(f"{prefix}.{name}", cache, source)
-        for name, cache, source in (("w_kc", attn.w_kc, key), ("w_vc", attn.w_vc, value.transpose(1, 2)))
+        for name, cache, source in pairs
         if _tensor_identity(cache) != _tensor_identity(source)
     )
 
@@ -282,13 +332,13 @@ class DeepseekV2Mapping:
             self.parameters.aliases.declare(name, target_name, binding, self.parameters.params[target_name])
         binding, kv_layer = mla_projection_binding(self.parameters.modules, name, target_name, binding)
         if kv_layer is not None:
-            self._mla_layers[kv_layer.prefix] = kv_layer.attn
+            self._mla_layers[kv_layer.prefix] = kv_layer
             self.consumers.append(kv_layer.snapshot)
         return binding
 
     def finish(self):
-        for prefix, attn in self._mla_layers.items():
-            self.derived.extend(mla_derived_images(prefix, attn))
+        for prefix, kv_layer in self._mla_layers.items():
+            self.derived.extend(mla_derived_images(prefix, kv_layer.attn, skip_w_vc=kv_layer.bound_w_vc))
 
     def _fused_rows(self, meta, target_name):
         """``(fused parameter name, rows)`` the loader fills from ``target_name``; None for any other tensor.

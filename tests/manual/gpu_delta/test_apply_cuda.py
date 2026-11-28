@@ -3,9 +3,7 @@
 Run on CUDA; the CPU suite covers validation and planning independently.
 """
 
-import gc
 import math
-import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -316,12 +314,8 @@ def test_preplanned_slab_all_families_status_and_leases():
         assert calls[0] is prebound
         assert _compiled.cache_info().misses == cache.misses
     torch.cuda.synchronize()
-    prepared.batches = [SimpleNamespace(apply=calls[0])]
-    metadata_ref = weakref.ref(prepared.apply_metadata)
     del calls, prebound
     prepared._release_gpu()
-    gc.collect()
-    assert metadata_ref() is None
     assert prepared.apply_host_view is None and prepared.apply_bindings == []
 
 

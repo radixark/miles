@@ -78,6 +78,20 @@ _LAYER_ROUTES = MappingProxyType(
 )
 
 
+def _route_and_layer(name):
+    match = _LAYER.fullmatch(name)
+    if match is None:
+        kind = _MODEL_ROUTES.get(name)
+        layer_idx = None
+    else:
+        layer_idx = int(match[1])
+        tail = match[2]
+        kind = "routed" if _ROUTED.fullmatch(tail) else _LAYER_ROUTES.get(tail)
+    if kind is None:
+        raise ValueError(f"unclassified DeepSeek-V4.1 tensor: {name}")
+    return kind, layer_idx
+
+
 def route(name):
     """How the mapping binds one DeepSeek-V4.1 canonical tensor, from its served SGLang name.
 
@@ -85,16 +99,7 @@ def route(name):
     compressor, shared or routed; raises for anything else, which includes every name the shared static
     policy excludes and every scale of a quantized dense projection. Pure.
     """
-    match = _LAYER.fullmatch(name)
-    if match is None:
-        kind = _MODEL_ROUTES.get(name)
-    elif _ROUTED.fullmatch(match[2]):
-        kind = "routed"
-    else:
-        kind = _LAYER_ROUTES.get(match[2])
-    if kind is None:
-        raise ValueError(f"unclassified DeepSeek-V4.1 tensor: {name}")
-    return kind
+    return _route_and_layer(name)[0]
 
 
 @cache
@@ -255,9 +260,8 @@ class DeepseekV4Mapping:
 
     def bind(self, name, meta):
         live = self._remap(name)
-        kind = route(live)
-        match = _LAYER.fullmatch(live)
-        layer = None if match is None else self._layer(int(match[1]))
+        kind, layer_idx = _route_and_layer(live)
+        layer = None if layer_idx is None else self._layer(layer_idx)
         if kind in ("plain", "routed"):
             # Unquantized linears, norms, mHC and router parameters, and routed experts; generic binding rejects
             # a quantized dense module and identifies each MoE layer's expert layout.

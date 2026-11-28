@@ -14,10 +14,9 @@ import numpy as np
 import pytest
 import torch
 
-from miles.backends.sglang_utils.gpu_delta.receiver import PreparedDelta, _plan_decode, _PreparedBatch
+from miles.backends.sglang_utils.gpu_delta.receiver import PreparedDelta, _PreparedBatch
 from miles.utils.gpu_delta.apply import prepare_status_check
 from miles.utils.gpu_delta.codec import NvcompDecoder
-from miles.utils.gpu_delta.host_worker import TENSOR_DTYPE
 from miles.utils.gpu_delta.memory import HostAllocation, device_empty
 from miles.utils.gpu_delta.publication import CODECS
 
@@ -133,8 +132,6 @@ def test_batched_plans_share_metadata_and_reuse_tensor_scratch(codec, sort_chunk
     with torch.cuda.device(device), torch.cuda.stream(stream):
         prepared.error = torch.zeros(1, dtype=torch.int32, device=device)
         for index, (plan, frames, size) in enumerate(zip(plans, batches, output_sizes, strict=False)):
-            tensors = np.zeros(1, dtype=TENSOR_DTYPE)
-            tensors["frame_count"] = len(frames)
             holes, cursor = [], 0
             for _, _, count, offset in frames:
                 if offset > cursor:
@@ -142,24 +139,11 @@ def test_batched_plans_share_metadata_and_reuse_tensor_scratch(codec, sort_chunk
                 cursor = offset + count
             if cursor < size:
                 holes.append((cursor, size - cursor))
-            tensors["gap_count"] = len(holes)
-            publication = SimpleNamespace(
-                tensors=tensors,
-                frames=_frame_table([frames])[0],
-                gaps=np.asarray(holes, dtype="<i8").reshape(-1, 2),
-            )
-            mapped, mapped_counts, gaps = _plan_decode(
-                [(np.array([[0], [0]], dtype="<i8"), size, None)],
-                publication,
-                np.zeros(1, dtype=np.int64),
-            )
-            np.testing.assert_array_equal(mapped, _frame_table([frames])[0])
-            assert mapped_counts == [len(frames)]
             prepared_batches.append(
                 _PreparedBatch(
                     decoder=plan,
                     apply=observe,
-                    zero_ranges=[decoded[index % 2][offset : offset + length] for offset, length in gaps[0]],
+                    zero_ranges=[decoded[index % 2][offset : offset + length] for offset, length in holes],
                     check_status=prepare_status_check(plan, prepared.error),
                 )
             )
@@ -240,7 +224,7 @@ def test_cuda_decode_overlaps_h2d_and_reuses_double_buffer(algorithm, monkeypatc
         batches.append(rows)
         references.append(bytes(reference))
     decoder = NvcompDecoder(device, algorithm)
-    assert decoder.backend == "cuda" and decoder._options.backend == 2
+    assert decoder.backend == "cuda" and decoder._options.backend == 2 and decoder.decoded_slot_count == 1
     table, counts = _frame_table(batches)
     plan = decoder.prepare_batches(table, counts, host, compute)
     assert not plan.input_slots  # No compressed device arena before the pause.
@@ -251,15 +235,15 @@ def test_cuda_decode_overlaps_h2d_and_reuses_double_buffer(algorithm, monkeypatc
     snapshots = []
 
     def snapshot():
-        # Apply follows its decode on the compute stream. Poison the slot again,
+        # Apply follows its decode on the compute stream. Poison the single slot again,
         # so the next decode into it must write every frame byte.
         index = len(snapshots)
-        slot = outputs[index % 2]
+        slot = outputs[0]
         snapshots.append(slot[: len(references[index])].clone())
         slot.fill_(0xA5)
 
     with torch.cuda.stream(compute):
-        outputs = [torch.full((max(map(len, references)),), 0xA5, dtype=torch.uint8, device=device) for _ in range(2)]
+        outputs = [torch.full((max(map(len, references)),), 0xA5, dtype=torch.uint8, device=device)]
         error = torch.zeros(1, dtype=torch.int32, device=device)
         prepared.batches = [
             _PreparedBatch(

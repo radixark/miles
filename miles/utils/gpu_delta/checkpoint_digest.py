@@ -10,6 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+_SHA256_RE = re.compile("[0-9a-f]{64}")
+
 
 def _fingerprint(paths):
     # ctime also catches an in-place rewrite with a restored mtime, inode catches replacement.
@@ -28,7 +30,7 @@ def _cached(record, fingerprint):
     if not isinstance(entry, dict) or entry.get("files") != fingerprint:
         return None
     digest = entry.get("sha256")
-    return digest if isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest) else None
+    return digest if isinstance(digest, str) and _SHA256_RE.fullmatch(digest) else None
 
 
 def _shard_hash(path):
@@ -47,7 +49,8 @@ def _get_or_create(record, paths):
         fingerprint = _fingerprint(paths)
         digest = _cached(record, fingerprint)
         if digest is None:
-            with ThreadPoolExecutor(max_workers=min(4, len(paths))) as pool:
+            workers = min(32, os.cpu_count() or 4, len(paths))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
                 encoded = json.dumps(list(zip((p.name for p in paths), pool.map(_shard_hash, paths), strict=True)))
             if _fingerprint(paths) != fingerprint:
                 raise ValueError("GPU-delta checkpoint changed while hashing its base shards")

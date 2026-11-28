@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import shutil
 import time
 import uuid
@@ -25,7 +26,6 @@ import torch
 import torch.distributed as dist
 
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
-from miles.backends.training_utils.weight_update.protocols.delta import _safetensors_dtype
 from miles.backends.training_utils.weight_update.protocols.gpu_delta import client as gpu_delta_client
 from miles.backends.training_utils.weight_update.protocols.gpu_delta import metrics as gpu_delta_metrics
 from miles.backends.training_utils.weight_update.protocols.gpu_delta import session as gpu_delta_session
@@ -48,6 +48,45 @@ from miles.utils.test_utils.fault_injector.models import FaultHookName
 
 logger = logging.getLogger(__name__)
 
+_SAFETENSORS_DTYPE_BY_TORCH_DTYPE = {
+    torch.float64: "F64",
+    torch.float32: "F32",
+    torch.float16: "F16",
+    torch.bfloat16: "BF16",
+    torch.int64: "I64",
+    torch.int32: "I32",
+    torch.int16: "I16",
+    torch.int8: "I8",
+    torch.uint8: "U8",
+    torch.bool: "BOOL",
+    torch.complex64: "C64",
+    **{
+        getattr(
+            torch, torch_dtype_name
+        ): safetensors_dtype  # config-access-exempt: attribute selected at runtime from torch_dtype_name
+        for torch_dtype_name, safetensors_dtype in (
+            ("float8_e4m3fn", "F8_E4M3"),
+            ("float8_e4m3fnuz", "F8_E4M3FNUZ"),
+            ("float8_e5m2", "F8_E5M2"),
+            ("float8_e5m2fnuz", "F8_E5M2FNUZ"),
+            ("uint64", "U64"),
+            ("uint32", "U32"),
+            ("uint16", "U16"),
+        )
+        if hasattr(
+            torch, torch_dtype_name
+        )  # config-access-exempt: attribute selected at runtime from torch_dtype_name
+    },
+}
+
+
+def _safetensors_dtype(dtype: torch.dtype) -> str:
+    try:
+        return _SAFETENSORS_DTYPE_BY_TORCH_DTYPE[dtype]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported safetensors dtype {dtype!r}") from exc
+
+
 _PLAIN_FLOAT_DTYPE_BY_SAFETENSORS_DTYPE = {
     _safetensors_dtype(dtype): dtype for dtype in (torch.float64, torch.float32, torch.float16, torch.bfloat16)
 }
@@ -57,8 +96,11 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
     """Publish owner-local GPU deltas and commit baselines after activation."""
 
     use_weight_update_session = False
+    accepts_rollout_id = True
 
     def __init__(self, args):
+        self._encoder_pool = None
+        self._raw_pool = None
         super().__init__(args)
         self._update_codec = gpu_delta_publication.configured_codec()
         self._initial_sync_codec = gpu_delta_publication.configured_codec(initial_sync=True)
@@ -90,13 +132,30 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._staging_stream = None
         self._gpu_encoder = None
         self._gpu_encoders = {}
+        self._encoder_pool = None
+        self._raw_pool = None
+        self._cached_catalog = None
+        self._catalog_cached = False
+        self._owner_tensor_count = 0
+        self._owner_canonical_bytes = 0
+        self._owner_raw_mask = None
+        self._direct_gpu = {}
+        self._direct_gpu_bytes = 0
         self._reset_sync()
         self._post_write_hook = None
         if args.custom_update_weight_post_write_path:
             self._post_write_hook = load_function(args.custom_update_weight_post_write_path)
 
+    def __del__(self):
+        for pool in (self.__dict__.get("_encoder_pool"), self.__dict__.get("_raw_pool")):
+            if pool is not None:
+                pool.shutdown(wait=False)
+
+    def attach_iterator(self, iterator, parallel_state):
+        iterator.local_consumer = self
+
     def _reset_sync(self):
-        """Reset update-local work; retain the stream, snapshots and checkpoint cache."""
+        """Reset update-local work; retain the stream, pools, snapshots and checkpoint cache."""
         self._error, self._seen = None, set()
         self._encode_wall_s = 0.0
         self._encoded_transfer_bytes = dict.fromkeys(
@@ -106,9 +165,11 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._export_staging_wait_s = self._bulk_encode_s = 0.0
         self._raw_tail_wait_s = self._raw_cpu_write_s = 0.0
         self._gpu_batch_count = 0
-        self._writer = self._encoder_pool = None
+        self._writer = None
         self._encoding_jobs = []
         self._encoding_started = None
+        self._direct_gpu.clear()
+        self._direct_gpu_bytes = 0
         self._batch_remaining = [len(names) for names in self._gpu_batch_names]
 
     def connect(
@@ -243,7 +304,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 frame_bytes=self._gpu_encoder.frame_bytes,
                 codec=self.codec,
             )
-            if self._gpu_batch_names:
+            if self._gpu_batch_names and self._encoder_pool is None:
                 self._encoder_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-delta-encode")
             if not self.requires_export:
                 # A checkpoint already captured this target; encode it without another export.
@@ -254,8 +315,6 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         try:
             _collective_check(self._error, "publication setup")
         except Exception:
-            if self._encoder_pool is not None:
-                self._encoder_pool.shutdown(wait=True)
             if self._writer is not None:
                 self._writer.close()
             raise
@@ -288,6 +347,8 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         finally:
             if self._capture_only:
                 self._staging_stream.synchronize()
+            if isinstance(self._read_baseline, gpu_delta_publication._CheckpointReader):
+                self._read_baseline.close()
             self._capturing = self._capture_only = False
             self._read_baseline = None
         if self._error is None:
@@ -383,7 +444,12 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 self._seen.add(name)
                 if self._capturing:
                     original = gpu_delta_publication.read_canonical_tensor(self._read_baseline, name, self._plan[name])
-                    self._snapshot[name] = torch.from_numpy(original).pin_memory()
+                    # Restoring keeps the HF prior strictly for rare recovery/checkpoint exports; keep it pageable.
+                    self._snapshot[name] = (
+                        torch.from_numpy(original.copy())
+                        if self._capture_only
+                        else torch.from_numpy(original).pin_memory()
+                    )
                     if not self._capture_only:
                         continue
                 if name not in self._snapshot:
@@ -413,6 +479,19 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 self._error = error
 
     def _enqueue_ready_batches(self, current_tensors):
+        if not self._batch_by_name:
+            return
+        worker_busy = bool(self._encoding_jobs) and not self._encoding_jobs[-1][1].done()
+        if worker_busy:
+            self._direct_gpu.clear()
+            self._direct_gpu_bytes = 0
+        else:
+            limit = self.args.update_weight_buffer_size
+            for name, flat in current_tensors.items():
+                if name in self._batch_by_name and flat.device.type == "cuda":
+                    if self._direct_gpu_bytes + flat.nbytes <= limit and name not in self._direct_gpu:
+                        self._direct_gpu[name] = flat
+                        self._direct_gpu_bytes += flat.nbytes
         complete = []
         for name in current_tensors:
             index = self._batch_by_name.get(name)
@@ -423,21 +502,42 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         if complete:
             if not self._encoding_jobs:
                 self._encoding_started = time.monotonic()
-            ready = torch.cuda.Event()
-            ready.record(self._staging_stream)
+            staging_ready = None
+            export_ready = None
             for index in complete:
                 batch_names = self._gpu_batch_names[index]
                 # Only the idle worker may retain current-bucket GPU inputs.
                 # Queued/earlier buckets use pinned snapshots, bounding live
                 # exporter storage to one batch without blocking export.
-                direct = current_tensors if not self._encoding_jobs or self._encoding_jobs[-1][1].done() else None
-                tensors = [
-                    (
-                        self._snapshot[name],
-                        direct.get(name, self._next_snapshot[name]) if direct else self._next_snapshot[name],
-                    )
-                    for name in batch_names
-                ]
+                idle = not self._encoding_jobs or self._encoding_jobs[-1][1].done()
+                if not idle:
+                    self._direct_gpu.clear()
+                    self._direct_gpu_bytes = 0
+                tensors = []
+                all_cuda_direct = idle
+                for name in batch_names:
+                    if idle:
+                        direct_tensor = self._direct_gpu.pop(name, None)
+                        if direct_tensor is not None:
+                            self._direct_gpu_bytes -= direct_tensor.nbytes
+                            current = direct_tensor
+                        else:
+                            current = current_tensors.get(name, self._next_snapshot[name])
+                            if current.device.type != "cuda":
+                                all_cuda_direct = False
+                    else:
+                        current = self._next_snapshot[name]
+                    tensors.append((self._snapshot[name], current))
+                if all_cuda_direct:
+                    if export_ready is None:
+                        export_ready = torch.cuda.Event()
+                        export_ready.record(torch.cuda.current_stream())
+                    ready = export_ready
+                else:
+                    if staging_ready is None:
+                        staging_ready = torch.cuda.Event()
+                        staging_ready.record(self._staging_stream)
+                    ready = staging_ready
                 job = self._encoder_pool.submit(self._encode_ready_batch, tensors, ready)
                 self._encoding_jobs.append((batch_names, job))
 
@@ -453,10 +553,11 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         started = time.monotonic() if self._encoding_started is None else self._encoding_started
         names, encoded = [], []
         raw_job = None
-        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-delta-raw") if self._raw_names else None
+        if self._raw_names and self._raw_pool is None:
+            self._raw_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-delta-raw")
         try:
-            if pool is not None:
-                raw_job = pool.submit(self._write_raw_tensors)
+            if self._raw_names:
+                raw_job = self._raw_pool.submit(self._write_raw_tensors)
             for batch_names, job in self._encoding_jobs:
                 result = job.result()
                 names.extend(batch_names)
@@ -464,22 +565,37 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 self._gpu_batch_count += 1
             finalized = self._gpu_encoder.finish_device(encoded)
             self._bulk_encode_s = time.monotonic() - started
-            for name, result in zip(names, finalized, strict=True):
+            for result in finalized:
                 metrics = result[4]
                 self._encode_wall_s += metrics["encode_wall_s"]
                 for key in self._encoded_transfer_bytes:
                     self._encoded_transfer_bytes[key] += metrics[key]
-                self._writer.add_encoded_tensor(name, *result[:4], self._plan[name])
+            slab = (
+                self._gpu_encoder.take_last_slab()
+                if isinstance(gpu_delta_encoder.GpuBatchEncoder, type)
+                and isinstance(self._gpu_encoder, gpu_delta_encoder.GpuBatchEncoder)
+                else None
+            )
+            if slab is not None and names:
+                slab_view, slab_offsets = slab
+                self._writer.add_encoded_slab(
+                    (
+                        (name, result[0], slab_offset, result[2], result[3], self._plan[name])
+                        for name, result, slab_offset in zip(names, finalized, slab_offsets, strict=True)
+                    ),
+                    slab_view,
+                )
+            else:
+                for name, result in zip(names, finalized, strict=True):
+                    self._writer.add_encoded_tensor(name, *result[:4], self._plan[name])
         finally:
-            if pool is not None:
+            if raw_job is not None:
                 # Always drain the one raw writer before closing payloads or
                 # releasing buffer leases, including after GPU encoding fails.
                 started = time.monotonic()
                 try:
-                    if raw_job is not None:
-                        raw_job.result()
+                    raw_job.result()
                 finally:
-                    pool.shutdown(wait=True)
                     self._raw_tail_wait_s += time.monotonic() - started
 
     def _write_raw_tensors(self):
@@ -519,8 +635,18 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._raw_names, self._gpu_batch_names = tuple(raw_names), tuple(batches)
         self._batch_by_name = {name: index for index, names in enumerate(batches) for name in names}
         self._batch_remaining = [len(names) for names in batches]
+        sorted_names = sorted(self._snapshot)
+        self._owner_tensor_count = len(sorted_names)
+        self._owner_canonical_bytes = sum(self._snapshot[name].numel() for name in sorted_names)
+        self._owner_raw_mask = np.fromiter(
+            (self._plan[name]["encoding"] == "xor_raw_bytes" for name in sorted_names),
+            dtype=bool,
+            count=len(sorted_names),
+        )
 
     def after_base_weights(self):
+        self._direct_gpu.clear()
+        self._direct_gpu_bytes = 0
         started = time.monotonic()
         try:
             # Matrix encoding already runs on ready buckets. This final D2H
@@ -540,9 +666,12 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             except Exception as error:
                 self._error = error
             self._encoding_tail_wait_s = time.monotonic() - started
-        if self._encoder_pool is not None:
-            self._encoder_pool.shutdown(wait=True)
         if self._error is not None:
+            for _, job in self._encoding_jobs:
+                try:
+                    job.result()
+                except Exception as error:
+                    self.record_export_error(error)
             try:
                 self._gpu_encoder.stream.synchronize()
             except Exception as error:
@@ -555,7 +684,14 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             raise
         self._target_step = self._source_step
 
-    def _commit_baseline(self):
+    def _active_engine_ids(self):
+        return [
+            engine_id
+            for engine_id, cell_id in zip(self._receivers.engine_ids, self._engine_cell_ids, strict=True)
+            if not self.cell_updaters_of_cell_id[cell_id].is_errored
+        ]
+
+    def _commit_baseline(self, active=None):
         """Advance the baseline only after receiver activation succeeds."""
         reusable = {} if self._snapshot is self._hf_snapshot else self._snapshot
         self._snapshot, self._next_snapshot = self._next_snapshot, reusable
@@ -567,13 +703,8 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         if self._recovery_step != self._snapshot_step:
             # Step keys repeat after a load_state rollback; keep only the committed target's payload.
             self._recovery_payload = self._recovery_publication = self._recovery_step = None
-        active = _on_root(
-            lambda: [
-                engine_id
-                for engine_id, cell_id in zip(self._receivers.engine_ids, self._engine_cell_ids, strict=True)
-                if not self.cell_updaters_of_cell_id[cell_id].is_errored
-            ]
-        )
+        if active is None:
+            active = _on_root(self._active_engine_ids)
         self._committed_incarnations = {
             engine_id: identity for engine_id, identity in self._incarnations().items() if engine_id in active
         }
@@ -605,12 +736,19 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             target_version=target_version,
             plan_digest=self._plan_digest,
         )
-        with _collective_phase("recovery publication"):
-            shard = self._recovery_payload.write(directory, metadata, dist.get_rank(), self._plan)
-        shards = [None] * dist.get_world_size() if dist.get_rank() == 0 else None
-        dist.gather_object(shard, shards, dst=0, group=get_gloo_group())
+        payload = {}
+        try:
+            payload["shard"] = self._recovery_payload.write(directory, metadata, dist.get_rank(), self._plan)
+        except Exception as caught:
+            payload["error"] = f"{type(caught).__name__}: {caught}"
+        gathered = [None] * dist.get_world_size() if dist.get_rank() == 0 else None
+        dist.gather_object(payload, gathered, dst=0, group=get_gloo_group())
 
         def seal():
+            for rank, item in enumerate(gathered):
+                if "error" in item:
+                    raise RuntimeError(f"GPU-delta recovery publication failed on rank {rank}: {item['error']}")
+            shards = [item["shard"] for item in gathered]
             provenance = {
                 "base_checkpoint": str(self.args.hf_checkpoint),
                 "training_step": training_step,
@@ -619,7 +757,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 provenance["state_sha256"] = state_sha256
             for owner in shards:
                 owner["metadata"].update(provenance)
-            return gpu_delta_publication.seal_publication(directory, shards)
+            return gpu_delta_publication.seal_publication(directory, shards, cached_catalog=self._cached_catalog)
 
         return _on_root(seal)
 
@@ -748,7 +886,13 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         # Only at save/restore. Hash existing pinned bytes in place and send hashes rather than tensors.
         # Sort by canonical name, so a different trainer parallelism can restore the same checkpoint.
         with _collective_phase("checkpoint state digest"):
-            local = [(name, hashlib.sha256(value.numpy()).hexdigest()) for name, value in snapshot.items()]
+            items = list(snapshot.items())
+            if len(items) > 1:
+                workers = min(16, os.cpu_count() or 4, len(items))
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="gpu-delta-digest") as pool:
+                    local = list(pool.map(lambda pair: (pair[0], hashlib.sha256(pair[1].numpy()).hexdigest()), items))
+            else:
+                local = [(name, hashlib.sha256(value.numpy()).hexdigest()) for name, value in items]
         entries = sorted(entry for shard in _gather_all(local) for entry in shard)
         return hashlib.sha256(gpu_delta_publication.canonical_json(entries)).hexdigest()
 
@@ -850,46 +994,73 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
     def _publish(self):
         """Seal owner payloads independently of receiver activation."""
         seal_started = time.monotonic()
-        with _collective_phase("payload sealing"):
-            shard = self._writer.finish_shard()
+        payload = {}
+        try:
+            if self._catalog_cached and isinstance(self._writer, gpu_delta_publication.PublicationWriter):
+                shard = self._writer.finish_shard(include_tensors=False)
+            else:
+                shard = self._writer.finish_shard()
             columns = shard["columns"]
-            raw = np.fromiter((t["encoding"] == "xor_raw_bytes" for t in shard["tensors"]), dtype=bool)
+            if self._owner_raw_mask is not None and len(self._owner_raw_mask) == len(
+                columns["tensors.payload_nbytes"]
+            ):
+                raw = self._owner_raw_mask
+                tensor_count = self._owner_tensor_count
+                canonical_bytes = self._owner_canonical_bytes
+            else:
+                tensors = shard["tensors"]
+                raw = np.fromiter((t["encoding"] == "xor_raw_bytes" for t in tensors), dtype=bool)
+                tensor_count = len(tensors)
+                canonical_bytes = sum(t["nbytes"] for t in tensors)
             raw_bytes = columns["tensors.payload_nbytes"][raw]
-        shard["producer_metrics"] = {
-            "owner_rank": dist.get_rank(),
-            "codec": self.codec,
-            "tensor_count": len(shard["tensors"]),
-            "canonical_bytes": sum(t["nbytes"] for t in shard["tensors"]),
-            "changed_bytes": int(columns["tensors.changed_bytes"].sum()),
-            "raw_tensor_count": raw_bytes.size,
-            "raw_changed_tensors": int(np.count_nonzero(raw_bytes)),
-            "raw_bytes": int(raw_bytes.sum()),
-            "wire_bytes": sum(f["nbytes"] for f in shard["files"]),
-            "producer_wall_s": time.monotonic() - self._started,
-            "encode_tensor_wall_sum_s": self._encode_wall_s,
-            "encoding_tail_wait_s": self._encoding_tail_wait_s,
-            "export_staging_wait_s": self._export_staging_wait_s,
-            "bulk_encode_s": self._bulk_encode_s,
-            "encoded_hash_write_s": self._writer.payload_metrics["matrix_hash_write_s"],
-            "encoder_batches": self._gpu_batch_count,
-            "encoding_granularity": "batch",
-            "owner_seal_s": time.monotonic() - seal_started,
-            **self._encoded_transfer_bytes,
-            # baseline_d2h_bytes counts the current export; the old pinned baseline
-            # is retained, not transferred back from the GPU.
-            "baseline_d2h_bytes": self._encoded_transfer_bytes["baseline_d2h_bytes"]
-            + sum(t.nbytes for t in self._next_snapshot.values()),
-            "raw_cpu_write_s": self._raw_cpu_write_s,
-            "raw_tail_wait_s": self._raw_tail_wait_s,
-            "raw_export_d2h_bytes": sum(self._next_snapshot[name].nbytes for name in self._raw_names),
-            **self._writer.payload_metrics,
-            **self._gpu_encoder.finalization_metrics,
-        }
-        shards = [None] * dist.get_world_size() if dist.get_rank() == 0 else None
-        dist.gather_object(shard, shards, dst=0, group=get_gloo_group())
+            shard["producer_metrics"] = {
+                "owner_rank": dist.get_rank(),
+                "codec": self.codec,
+                "tensor_count": tensor_count,
+                "canonical_bytes": canonical_bytes,
+                "changed_bytes": int(columns["tensors.changed_bytes"].sum()),
+                "raw_tensor_count": raw_bytes.size,
+                "raw_changed_tensors": int(np.count_nonzero(raw_bytes)),
+                "raw_bytes": int(raw_bytes.sum()),
+                "wire_bytes": sum(f["nbytes"] for f in shard["files"]),
+                "producer_wall_s": time.monotonic() - self._started,
+                "encode_tensor_wall_sum_s": self._encode_wall_s,
+                "encoding_tail_wait_s": self._encoding_tail_wait_s,
+                "export_staging_wait_s": self._export_staging_wait_s,
+                "bulk_encode_s": self._bulk_encode_s,
+                "encoded_hash_write_s": self._writer.payload_metrics["matrix_hash_write_s"],
+                "encoder_batches": self._gpu_batch_count,
+                "encoding_granularity": "batch",
+                "owner_seal_s": time.monotonic() - seal_started,
+                **self._encoded_transfer_bytes,
+                # baseline_d2h_bytes counts the current export; the old pinned baseline
+                # is retained, not transferred back from the GPU.
+                "baseline_d2h_bytes": self._encoded_transfer_bytes["baseline_d2h_bytes"]
+                + sum(t.nbytes for t in self._next_snapshot.values()),
+                "raw_cpu_write_s": self._raw_cpu_write_s,
+                "raw_tail_wait_s": self._raw_tail_wait_s,
+                "raw_export_d2h_bytes": sum(self._next_snapshot[name].nbytes for name in self._raw_names),
+                **self._writer.payload_metrics,
+                **self._gpu_encoder.finalization_metrics,
+            }
+            payload["shard"] = shard
+        except Exception as caught:
+            payload["error"] = f"{type(caught).__name__}: {caught}"
+        gathered = [None] * dist.get_world_size() if dist.get_rank() == 0 else None
+        dist.gather_object(payload, gathered, dst=0, group=get_gloo_group())
+        shards = None
 
         def seal():
-            descriptor = gpu_delta_publication.seal_publication(self._version_dir, shards)
+            nonlocal shards
+            for rank, item in enumerate(gathered):
+                if "error" in item:
+                    raise RuntimeError(f"GPU-delta payload sealing failed on rank {rank}: {item['error']}")
+            shards = [item["shard"] for item in gathered]
+            if self._cached_catalog is None:
+                self._cached_catalog = gpu_delta_publication.build_cached_catalog(self._plan_digest, shards)
+            descriptor = gpu_delta_publication.seal_publication(
+                self._version_dir, shards, cached_catalog=self._cached_catalog
+            )
             descriptor["summary_counts"] = {
                 key: sum(owner["producer_metrics"][key] for owner in shards)
                 for key in (
@@ -910,6 +1081,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             return descriptor
 
         publication = _on_root(seal)
+        self._catalog_cached = True
         # Keep full owner timing distributions on root; other trainers need only
         # the small publication descriptor, not all owners' diagnostics.
         if dist.get_rank() == 0:
@@ -960,22 +1132,29 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                     }
                 ).decode(),
             )
-            return gpu_delta_metrics.activation_metrics(result) if result["resumed_receipts"] else {}
+            metrics = gpu_delta_metrics.activation_metrics(result) if result["resumed_receipts"] else {}
+            return metrics, self._active_engine_ids()
 
         # Drain HTTP even on an encoding error; never abandon an in-flight XOR.
         joined = time.monotonic()
-        activation = _on_root(settle)
+        activation, active = _on_root(settle)
         self._activation_join_s = time.monotonic() - joined
         if fresh:
             _collective_check(error, "base-relative compression")
             descriptor = self._recovery_descriptor()
-            activation.update(
-                _on_root(lambda: async_utils.run(self._update_restarted_engines(descriptor, fresh, weight_version)))
-            )
-        self._commit_activation(publication, activation)
 
-    def _commit_activation(self, publication, activation):
-        self._commit_baseline()
+            def recover():
+                return (
+                    async_utils.run(self._update_restarted_engines(descriptor, fresh, weight_version)),
+                    self._active_engine_ids(),
+                )
+
+            recovery_metrics, active = _on_root(recover)
+            activation.update(recovery_metrics)
+        self._commit_activation(publication, activation, active)
+
+    def _commit_activation(self, publication, activation, active=None):
+        self._commit_baseline(active=active)
         counts = publication["summary_counts"]
         wire, changed, total = (counts[key] for key in ("wire_bytes", "changed_bytes", "canonical_bytes"))
         elapsed = time.monotonic() - self._started

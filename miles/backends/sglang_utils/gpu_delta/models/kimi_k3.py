@@ -128,20 +128,16 @@ _MAPPER = (
 )
 
 
-@cache
-def _weights_mapper():
-    """SGLang's ``WeightsMapper`` over the ``_MAPPER`` rules."""
-    from sglang.srt.models.utils import WeightsMapper
-
-    prefix, substr, suffix = (dict(rules) for rules in _MAPPER)
-    return WeightsMapper(orig_to_new_prefix=prefix, orig_to_new_substr=substr, orig_to_new_suffix=suffix)
-
-
 def sglang_name(name):
-    """The live parameter name ``hf_to_sglang_mapper`` gives a canonical name: ``_MAPPER`` applied by SGLang's
-    own ``WeightsMapper``, which tries the substring, then the prefix, then the suffix rules."""
-    (live,) = _weights_mapper().apply_list([name])
-    return live
+    """The live parameter name ``hf_to_sglang_mapper`` gives a canonical name.
+
+    Mirrors ``WeightsMapper`` over ``_MAPPER`` (substring, then prefix) without per-tensor list overhead.
+    """
+    if "block_sparse_moe" in name:
+        name = name.replace("block_sparse_moe", "mlp")
+    if name.startswith("language_model.layers."):
+        name = "language_model.model.layers." + name.removeprefix("language_model.layers.")
+    return name
 
 
 def _leaf(live):
@@ -422,8 +418,8 @@ class KimiK3Mapping:
             self.derived.append(_o_norm_image(prefix, attn, shadow))
         for prefix, attn in self._stashes.items():
             self.derived.extend(_stash_copies(prefix, attn))
-        for prefix, attn in self._mla_layers.items():
-            self.derived.extend(mla_derived_images(prefix, attn))
+        for prefix, kv_layer in self._mla_layers.items():
+            self.derived.extend(mla_derived_images(prefix, kv_layer.attn, skip_w_vc=kv_layer.bound_w_vc))
 
     def _layer(self, index):
         """Admit one decoder layer at its first canonical tensor and pin its layer-wide consumers."""
@@ -523,7 +519,7 @@ class KimiK3Mapping:
         binding = self.parameters.bind(name, meta, live)
         binding, kv_layer = mla_projection_binding(self.parameters.modules, name, live, binding)
         if kv_layer is not None:
-            self._mla_layers[kv_layer.prefix] = kv_layer.attn
+            self._mla_layers[kv_layer.prefix] = kv_layer
             self.consumers.append(kv_layer.snapshot)
         return binding
 

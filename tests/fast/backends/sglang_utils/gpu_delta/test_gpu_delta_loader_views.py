@@ -113,14 +113,15 @@ def test_loader_shard_helpers_reject_other_classes_shards_and_geometry():
         merged_column_target(weight, merged, 0, [8, 6])
 
 
-@pytest.mark.parametrize("method", ["ModelOptFp4LinearMethod", "Fp8LinearMethod"])
-def test_gate_up_shards_reject_a_quantized_merged_projection(method):
+def test_gate_up_shards_reject_a_quantized_merged_projection():
     model = torch.nn.Module()
     model.mlp = torch.nn.Module()
     model.mlp.gate_up_proj = _sglang_linear(MergedColumnParallelLinear, 1, 0, 2, [4, 4], params_dtype=torch.bfloat16)
-    model.mlp.gate_up_proj.quant_method = type(method, (), {})()
+    model.mlp.gate_up_proj.quant_method = type("ModelOptFp4LinearMethod", (), {})()
     parameters = ParameterBindings(model, [("gate_up_proj", "gate_proj", 0), ("gate_up_proj", "up_proj", 1)])
-    with pytest.raises(ValueError, match=f"^unsupported dense delta quantization {method}: mlp.gate_proj.weight$"):
+    with pytest.raises(
+        ValueError, match=r"^unsupported dense delta quantization ModelOptFp4LinearMethod: mlp\.gate_proj\.weight$"
+    ):
         parameters.bind("mlp.gate_proj.weight", {"dtype": "BF16", "shape": [4, 2]}, "mlp.gate_proj.weight")
 
 
@@ -151,8 +152,9 @@ def test_bind_view_checks_dtype_quantization_selection_and_storage():
     meta = {"dtype": "BF16", "shape": [8, 6], "encoding": "xor_bytes"}
     binding = parameters.bind_view("w", meta, None, target, [[4, 8], [0, 6]])
     assert binding.slices == [[4, 8], [0, 6]] and binding.storage[0] is target and not binding.is_raw
-    with pytest.raises(ValueError, match="unsupported checkpoint dtype: F8_E8M0"):
-        parameters.bind_view("w", meta | {"dtype": "F8_E8M0"}, None, target, [[4, 8], [0, 6]])
+    for unsupported in ("F8_E8M0", "F4"):
+        with pytest.raises(_DtypeMismatch, match=f"unsupported checkpoint dtype: {unsupported}"):
+            parameters.bind_view("w", meta | {"dtype": unsupported}, None, target, [[4, 8], [0, 6]])
     quantized = SimpleNamespace(quant_method=type("Fp8LinearMethod", (), {})())
     with pytest.raises(ValueError, match="unsupported dense delta quantization Fp8LinearMethod: w"):
         parameters.bind_view("w", meta, quantized, target, [[4, 8], [0, 6]])
@@ -169,13 +171,6 @@ def test_raw_binding_targets_one_typed_tensor():
     for storage, segments in (((target[0], target[1]), ()), ((target[0],), (DestinationSegment(((0, 2),), ()),))):
         with pytest.raises(ValueError, match="^a raw-mask binding targets one typed tensor: b$"):
             TensorBinding("b", "BF16", (8,), [[0, 8]], storage, encoding="xor_raw_bytes", segments=segments)
-
-
-def test_sub_byte_f4_stays_an_unsupported_canonical_dtype():
-    parameters = ParameterBindings(torch.nn.Module())
-    meta = {"dtype": "F4", "shape": [4, 8], "encoding": "xor_bytes"}
-    with pytest.raises(_DtypeMismatch, match="unsupported checkpoint dtype: F4"):
-        parameters.bind_view("w", meta, None, torch.zeros(4, 4, dtype=torch.uint8), [[0, 4], [0, 8]])
 
 
 def test_alias_groups_admit_only_disjoint_views_of_one_fused_buffer():

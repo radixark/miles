@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from collections.abc import Callable
@@ -20,7 +21,27 @@ from miles.utils.gpu_delta import profiling
 from miles.utils.gpu_delta.codec import NvcompDecoder
 from miles.utils.gpu_delta.host import HostArena
 from miles.utils.gpu_delta.host_worker import copy_bytes
-from miles.utils.gpu_delta.publication import CODECS, catalog_entry, plan_digest, tensor_metadata
+from miles.utils.gpu_delta.publication import CODECS, DTYPE_BYTES, plan_digest
+
+
+@dataclass
+class _CachedApplySlab:
+    """Persistent pointer/descriptor buffers reused across updates with identical layer membership."""
+
+    key: tuple
+    host_pointers: torch.Tensor
+    host_pointers_view: np.ndarray
+    device_pointers: torch.Tensor
+    device_metadata: torch.Tensor
+    source_patches: list[tuple[np.ndarray, np.ndarray]]
+    apply_bindings: list
+    cpu_storages: dict
+    cpu_target_groups: list
+    pointer_bytes: int
+    descriptor_bytes: int
+    grid_ctas: int
+    contracts: int
+    word32_contracts: int
 
 
 class GpuDeltaBackend:
@@ -29,6 +50,7 @@ class GpuDeltaBackend:
     def __init__(self, model_runner, identity, shadows):
         self.binding_table = None
         self.batch_plan = None
+        self.apply_slab_cache = None
         self.raw_plan = None
         self.layers_per_batch = int(os.environ.get("GPU_DELTA_LAYERS_PER_BATCH", "1"))
         if self.layers_per_batch < 1:
@@ -52,6 +74,12 @@ class GpuDeltaBackend:
         self.decoders = {}
         self.apply_stream = None
         self.io_stream = None
+        self.error = None
+        self.error_host = None
+        self.apply_done_event = None
+        self.decoded_ready = None
+        self.decoded_free = None
+        self.meta_ready_events = None
 
     def prepare(self, request, cancelled=None):
         # Called by the background worker. Small scalar calibration may be read
@@ -71,6 +99,11 @@ class GpuDeltaBackend:
                 raise
 
     def close(self):
+        self.apply_slab_cache = None
+        self.raw_plan = None
+        self.error = self.error_host = None
+        self.apply_done_event = None
+        self.decoded_ready = self.decoded_free = self.meta_ready_events = None
         self.host_arena.close()
 
 
@@ -129,7 +162,7 @@ class _BindingTable:
                 if binding.is_raw
             }
             self.apply_pieces = tuple(
-                () if binding.is_raw else apply_geometry(binding.apply_bindings(), size, cpu_storages)
+                () if binding.is_raw else apply_geometry((binding,), size, cpu_storages)
                 for binding, size in zip(self.bindings, self.nbytes.tolist(), strict=True)
             )
 
@@ -208,11 +241,15 @@ def _plan_decode(plans, publication, offsets):
         position += count
 
         gap_counts = tensors["gap_count"]
-        starts = tensors["gap_start"] - (np.cumsum(gap_counts) - gap_counts)
-        indices = np.repeat(starts, gap_counts) + np.arange(int(gap_counts.sum()), dtype=np.int64)
-        batch_gaps = publication.gaps[indices]
-        batch_gaps[:, 0] += np.repeat(output_offsets, gap_counts)
-        gaps.append(batch_gaps)
+        total_gaps = int(gap_counts.sum())
+        if total_gaps:
+            starts = tensors["gap_start"] - (np.cumsum(gap_counts) - gap_counts)
+            indices = np.repeat(starts, gap_counts) + np.arange(total_gaps, dtype=np.int64)
+            batch_gaps = publication.gaps[indices]
+            batch_gaps[:, 0] += np.repeat(output_offsets, gap_counts)
+            gaps.append(batch_gaps)
+        else:
+            gaps.append(np.empty((0, 2), dtype=np.int64))
     return table, counts, gaps
 
 
@@ -231,16 +268,34 @@ def _qualify_canonical_plan(backend, publication):
     if len(entries) != len(catalog["tensors"]):
         raise ValueError("duplicate canonical tensor")
     bound = {binding.name for binding in backend.layout.bindings}
+    excluded = backend.layout.excluded
+    inventory = backend.layout.inventory
     for name, (_, entry) in entries.items():
         # Only a tensor this rank binds, or a routed expert another rank owns, may carry a delta;
         # any other exclusion, or an unbound tensor without one, would silently drop its mask.
-        exclusion = backend.layout.excluded.get(name)
+        exclusion = excluded.get(name)
         if not (exclusion == REMOTE_EXPERT or (exclusion is None and name in bound)):
             raise ValueError(f"delta publication has an unadmitted tensor: {name}")
-        spec = {"name": name, **backend.layout.inventory[name]}
-        if entry != catalog_entry(tensor_metadata(**spec)):
+        meta = inventory[name]
+        dtype = meta["dtype"]
+        shape = meta["shape"]
+        shape_list = shape if type(shape) is list else list(shape)
+        fmt = meta.get("format")
+        ckpt_dtype = meta.get("checkpoint_dtype")
+        expected_len = 6 + (fmt is not None) + (ckpt_dtype is not None)
+        if (
+            len(entry) != expected_len
+            or entry.get("name") != name
+            or entry.get("dtype") != dtype
+            or entry.get("shape") != shape_list
+            or entry.get("nbytes") != math.prod(shape_list) * DTYPE_BYTES[dtype]
+            or entry.get("encoding") != meta["encoding"]
+            or entry.get("byte_order") != "little"
+            or (fmt is not None and entry.get("format") != fmt)
+            or (ckpt_dtype is not None and entry.get("checkpoint_dtype") != ckpt_dtype)
+        ):
             raise ValueError(f"canonical tensor metadata mismatch: {name}")
-    expected = bound | {name for name, reason in backend.layout.excluded.items() if reason == REMOTE_EXPERT}
+    expected = bound | {name for name, reason in excluded.items() if reason == REMOTE_EXPERT}
     missing = expected - entries.keys()
     if missing:
         raise ValueError(f"publication is missing canonical tensors: {sorted(missing)}")
@@ -252,11 +307,14 @@ def _qualify_canonical_plan(backend, publication):
 
 
 class PreparedDelta:
+    _batch0_copied = False
+
     def __init__(self, backend):
         self.stream = None
         self.io_stream = None
         self.host_snapshot = None
         self._gpu_complete = False
+        self._batch0_copied = False
         self.raw_apply = None
         self.raw_apply_inputs = None
         self.raw_pointer_host = None
@@ -268,6 +326,8 @@ class PreparedDelta:
         self.status_checks = []
         self.apply_bindings, self.apply_source_patches = [], []
         self.apply_host_view = None
+        self.error = None
+        self.error_host = None
         self.backend, self.device = backend, backend.device
 
     @profiling.annotate("gpu_delta.prepare.layout")
@@ -305,31 +365,38 @@ class PreparedDelta:
         self.raw_tensor_count = len(raw_rows)
         self.timings["host_tensor_prepare_s"] = time.perf_counter() - tensors_started
 
-        # Pack the small uncompressed XOR masks once on the host. Decoded-mask
-        # storage waits for the actual serving pause; kernel warmup is below.
+        # Pack CUDA raw masks in a contiguous prefix followed by CPU raw masks so only CUDA bytes upload here.
         raw_started = time.perf_counter()
-        raw_targets, raw_h2d_bytes = [], 0
+        cuda_rows, cpu_rows = [], []
         for row in raw_rows:
+            binding = table.bindings[row]
+            (cuda_rows if binding.storage[0].device.type == "cuda" else cpu_rows).append(row)
+        ordered_raw_rows = cuda_rows + cpu_rows
+        raw_targets, raw_total_bytes, cuda_raw_bytes = [], 0, 0
+        for index, row in enumerate(ordered_raw_rows):
             binding, size = table.bindings[row], int(table.nbytes[row])
-            position = (raw_h2d_bytes + 7) // 8 * 8
+            position = (raw_total_bytes + 7) // 8 * 8
             raw_targets.append((binding, position, size))
-            raw_h2d_bytes = position + size
-        self.raw_pinned = torch.empty(raw_h2d_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+            raw_total_bytes = position + size
+            if index + 1 == len(cuda_rows):
+                cuda_raw_bytes = raw_total_bytes
+        self.raw_pinned = torch.empty(raw_total_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
         raw_view = memoryview(self.raw_pinned.numpy())
-        for ordinal, (_, position, size) in zip(table.ordinals[raw_rows], raw_targets, strict=True):
+        for ordinal, (_, position, size) in zip(table.ordinals[ordered_raw_rows], raw_targets, strict=True):
             copy_bytes(raw_view[position : position + size], self.host_snapshot.get(int(ordinal)))
+        self._cuda_raw_bytes = cuda_raw_bytes
         self.timings.update(
             host_raw_pack_s=time.perf_counter() - raw_started,
             raw_tensors=len(raw_rows),
             raw_bytes=int(table.nbytes[raw_rows].sum()),
-            raw_h2d_bytes=raw_h2d_bytes,
+            raw_h2d_bytes=cuda_raw_bytes,
             compressed_batches=len(self.static_plans),
             computed_images=len(self.computed),
             layers_per_batch=backend.layers_per_batch,
             compressed_tensors=self.matrix_tensor_count,
             de_host_input_bytes=int(frame_table[1].sum()) if self.hardware else 0,
             decoded_zero_ranges=sum(map(len, self.gaps)),
-            decoded_zero_bytes=sum(int(gaps[:, 1].sum()) for gaps in self.gaps),
+            decoded_zero_bytes=sum(int(gaps[:, 1].sum()) for gaps in self.gaps if len(gaps)),
         )
         self._prepare_gpu_metadata(frame_table, frame_counts, raw_targets)
         self.timings["host_prepare_s"] = time.perf_counter() - preparation_started
@@ -343,12 +410,19 @@ class PreparedDelta:
             apply_stream = torch.cuda.Stream(device=self.device)
             io_stream = torch.cuda.Stream(device=self.device)
             backend.apply_stream, backend.io_stream = apply_stream, io_stream
+        if backend.error is None:
+            backend.error = torch.zeros(1, dtype=torch.int32, device=self.device)
+            backend.error_host = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+            backend.apply_done_event = torch.cuda.Event()
+            backend.decoded_ready = [torch.cuda.Event() for _ in range(2)]
+            backend.decoded_free = [torch.cuda.Event() for _ in range(2)]
+            backend.meta_ready_events = [torch.cuda.Event() for _ in range(2)]
         self.stream, self.io_stream = backend.apply_stream, backend.io_stream
-        self.decoded_ready = [torch.cuda.Event() for _ in range(2)]
-        self.decoded_free = [torch.cuda.Event() for _ in range(2)]
+        self.decoded_ready, self.decoded_free = backend.decoded_ready, backend.decoded_free
+        self.error, self.error_host = backend.error, backend.error_host
         with torch.cuda.stream(self.stream):
             raw_updates = self._prepare_raw_masks(raw_targets)
-            self.error = torch.zeros(1, dtype=torch.int32, device=self.device)
+            self.error.zero_()
             from miles.utils.gpu_delta.apply import kernel_cache_info
 
             compile_started = time.perf_counter()
@@ -365,34 +439,25 @@ class PreparedDelta:
                     and cache_after.misses == cache_before.misses
                 ),
             )
-            self.apply_host_metadata = torch.empty(
-                sum(2 * len(group.sources) + group.metadata_size for _, _, group in self.static_plans),
-                dtype=torch.int64,
-                pin_memory=True,
-            )
-            self.apply_metadata = torch.empty(self.apply_host_metadata.numel(), dtype=torch.int64, device=self.device)
-            self._prepare_apply_bindings()
+            slab, slab_uploaded_bytes = self._get_or_build_apply_slab()
         self._prepare_decode_plan(frame_table, frame_counts)
         # PREPARED includes small input transfers, never output-slot allocation,
         # decoding or synchronization with rollout. The fixed apply kernel
         # is already compiled/loaded; membership never specializes its code.
-        ready = []
-        for stream in (self.stream, self.io_stream):
-            event = torch.cuda.Event()
-            event.record(stream)
-            ready.append(event)
-        apply_groups = [group for _, _, group in self.static_plans]
-        raw_metadata = 0
-        if self.raw_apply_inputs is not None:
-            apply_groups.append(backend.raw_plan[1])
-            raw_metadata = sum(t.numel() * t.element_size() for t in self.raw_apply_inputs[1:])
+        ready = backend.meta_ready_events
+        ready[0].record(self.stream)
+        ready[1].record(self.io_stream)
+        raw_group = backend.raw_plan[1] if self.raw_apply_inputs is not None else None
+        raw_metadata = self._raw_metadata_h2d_bytes if raw_group is not None else 0
         self.timings.update(
-            apply_metadata_h2d_bytes=self.apply_metadata.numel() * 8 + raw_metadata,
-            apply_descriptor_h2d_bytes=sum(group.metadata_size for group in apply_groups) * 8,
-            apply_groups=len(apply_groups),
-            apply_grid_ctas=sum(group.grid_ctas for group in apply_groups),
-            apply_contracts=sum(len(group.contracts) for group in apply_groups),
-            apply_word32_contracts=sum(group.word32_contracts for group in apply_groups),
+            apply_metadata_h2d_bytes=slab_uploaded_bytes + raw_metadata,
+            apply_descriptor_h2d_bytes=slab.descriptor_bytes
+            + (raw_group.metadata_size * 8 if raw_group is not None else 0),
+            apply_groups=len(self.static_plans) + int(raw_group is not None),
+            apply_grid_ctas=slab.grid_ctas + (raw_group.grid_ctas if raw_group is not None else 0),
+            apply_contracts=slab.contracts + (len(raw_group.contracts) if raw_group is not None else 0),
+            apply_word32_contracts=slab.word32_contracts
+            + (raw_group.word32_contracts if raw_group is not None else 0),
         )
         waiting = time.perf_counter()
         for event in ready:
@@ -404,18 +469,97 @@ class PreparedDelta:
             decoder_workspace_bytes=(self.workspace.temporary.numel() if self.workspace else 0),
         )
 
+    @profiling.annotate("gpu_delta.prepare.apply_bindings")
+    def _get_or_build_apply_slab(self):
+        """Reuse static apply descriptors and pre-bound pointer slabs across warm updates."""
+        backend = self.backend
+        slots = self.decoder.decoded_slot_count
+        plan_key = backend.batch_plan[0] if backend.batch_plan is not None else b""
+        cache_key = (plan_key, slots)
+        slab = backend.apply_slab_cache
+        uploaded_descriptors = False
+        if slab is None or slab.key != cache_key:
+            pointer_total = sum(2 * len(group.sources) for _, _, group in self.static_plans)
+            meta_total = sum(group.metadata_size for _, _, group in self.static_plans)
+            host_pointers = torch.empty(pointer_total, dtype=torch.int64, pin_memory=True)
+            host_view = host_pointers.numpy()
+            device_pointers = torch.empty(pointer_total, dtype=torch.int64, device=self.device)
+            host_meta = torch.empty(meta_total, dtype=torch.int64, pin_memory=True)
+            host_meta_view = host_meta.numpy()
+            device_metadata = torch.empty(meta_total, dtype=torch.int64, device=self.device)
+            indices = [[] for _ in range(slots)]
+            offsets = [[] for _ in range(slots)]
+            apply_bindings = []
+            cpu_storages, cpu_target_groups = {}, []
+            ptr_pos = meta_pos = 0
+            grid_ctas = contracts = word32_contracts = 0
+            for index, (_, _, group) in enumerate(self.static_plans):
+                ptr_count = 2 * len(group.sources)
+                ptr_end = ptr_pos + ptr_count
+                meta_end = meta_pos + group.metadata_size
+                host_view[ptr_pos:ptr_end] = group.base_pointers_array
+                if group.cpu_targets:
+                    cpu_storages.update(group.cpu_storages)
+                    cpu_target_groups.append((group, host_view[ptr_pos:ptr_end]))
+                host_meta_view[meta_pos:meta_end] = group.metadata_array
+                apply_bindings.append(
+                    group.bind_launch(
+                        device_pointers[ptr_pos:ptr_end],
+                        device_metadata[meta_pos:meta_end],
+                        self.error,
+                    )
+                )
+                slot = index % slots
+                indices[slot].extend(ptr_pos + i for i in group.source_indices)
+                offsets[slot].extend(group.sources)
+                grid_ctas += group.grid_ctas
+                contracts += len(group.contracts)
+                word32_contracts += group.word32_contracts
+                ptr_pos, meta_pos = ptr_end, meta_end
+            if meta_total:
+                device_metadata.copy_(host_meta, non_blocking=True)
+                self._staged_apply_meta = host_meta
+                uploaded_descriptors = True
+            slab = _CachedApplySlab(
+                key=cache_key,
+                host_pointers=host_pointers,
+                host_pointers_view=host_view,
+                device_pointers=device_pointers,
+                device_metadata=device_metadata,
+                source_patches=[
+                    (np.asarray(i, dtype=np.int64), np.asarray(o, dtype=np.int64))
+                    for i, o in zip(indices, offsets, strict=True)
+                ],
+                apply_bindings=apply_bindings,
+                cpu_storages=cpu_storages,
+                cpu_target_groups=cpu_target_groups,
+                pointer_bytes=pointer_total * 8,
+                descriptor_bytes=meta_total * 8,
+                grid_ctas=grid_ctas,
+                contracts=contracts,
+                word32_contracts=word32_contracts,
+            )
+            backend.apply_slab_cache = slab
+        self.apply_host_metadata = slab.host_pointers
+        self.apply_metadata = slab.device_pointers
+        self.apply_host_view = slab.host_pointers_view
+        self.apply_source_patches = slab.source_patches
+        self.apply_bindings = slab.apply_bindings
+        if slab.cpu_storages:
+            self.cpu_storages.update(slab.cpu_storages)
+            self.cpu_target_groups.extend(slab.cpu_target_groups)
+        return slab, slab.pointer_bytes + (slab.descriptor_bytes if uploaded_descriptors else 0)
+
     def _prepare_raw_masks(self, raw_targets):
         """Upload the raw masks, predict derived values without live writes, and split derived copies by device.
 
         Runs on the apply stream; returns ``prepare_raw_xor``'s physical masks.
         """
         self.raw_device = (
-            self.raw_pinned.to(self.device, non_blocking=True)
-            if any(binding.storage[0].device.type == "cuda" for binding, _, _ in raw_targets)
+            self.raw_pinned[: self._cuda_raw_bytes].to(self.device, non_blocking=True)
+            if self._cuda_raw_bytes
             else None
         )
-        if self.raw_device is None:
-            self.timings["raw_h2d_bytes"] = 0
         raw_updates = prepare_raw_xor(
             [
                 (
@@ -460,6 +604,7 @@ class PreparedDelta:
 
     def _prepare_raw_apply(self, updates):
         """Bind the small-mask XOR launch completely before the scheduler pause."""
+        self._raw_metadata_h2d_bytes = 0
         if not updates:
             return False
         from miles.utils.gpu_delta.apply import group_apply
@@ -467,6 +612,7 @@ class PreparedDelta:
         # prepare_raw_xor may reorder by conversion dtype. Preserve the physical mask order.
         key = tuple(id(target) for target, _, _ in updates)
         cached = self.backend.raw_plan
+        metadata_uploaded = False
         if cached is None or cached[0] != key:
             pieces = self.backend.binding_table.raw_pieces
             placed, offset = [], 0
@@ -474,9 +620,16 @@ class PreparedDelta:
                 placed.append((pieces[id(target)], offset))
                 offset += mask.numel()
             group = group_apply(placed)
-            self.backend.raw_plan = key, group
+            reused = group.prepare_metadata(self.device.index)
+            meta_host = torch.empty(group.metadata_size, dtype=torch.int64, pin_memory=True)
+            meta_host.numpy()[:] = group.metadata_array
+            metadata = meta_host.to(self.device, non_blocking=True)
+            self._staged_raw_meta = meta_host
+            self.backend.raw_plan = key, group, metadata
+            metadata_uploaded = True
         else:
-            group = cached[1]
+            _, group, metadata = cached
+            reused = group.prepare_metadata(self.device.index)
         if group.cpu_targets:
             self.timings["raw_h2d_bytes"] += sum(
                 mask.numel() * mask.element_size() for _, mask, _ in updates if mask.device.type == "cpu"
@@ -489,18 +642,17 @@ class PreparedDelta:
             )
         else:
             masks = torch.cat([mask for _, mask, _ in updates])
-        reused = group.prepare_metadata(self.device.index)
         group.bind(masks)
+        pointer_rows = list(group.pointer_rows(masks.data_ptr(), allow_unbound_cpu=bool(group.cpu_targets)))
+        pointer_host = torch.tensor(pointer_rows, dtype=torch.int64, pin_memory=True)
+        pointers = pointer_host.to(self.device, non_blocking=True)
         if group.cpu_targets:
-            self.raw_pointer_host = torch.tensor(
-                list(group.pointer_rows(masks.data_ptr(), allow_unbound_cpu=True)), dtype=torch.int64, pin_memory=True
-            )
-            pointers = self.raw_pointer_host.to(self.device, non_blocking=True)
+            self.raw_pointer_host = pointer_host
             self.cpu_storages.update(group.cpu_storages)
             self.cpu_target_groups.append((group, self.raw_pointer_host.numpy()))
         else:
-            pointers = torch.tensor(list(group.pointer_rows(masks.data_ptr())), dtype=torch.int64, device=self.device)
-        metadata = torch.tensor(group.metadata_rows, dtype=torch.int64, device=self.device)
+            self._staged_raw_pointers = pointer_host
+        self._raw_metadata_h2d_bytes = pointers.numel() * 8 + (metadata.numel() * 8 if metadata_uploaded else 0)
         self.raw_apply = group.bind_launch(pointers, metadata, self.error)
         self.raw_apply_inputs = masks, pointers, metadata
         return reused
@@ -515,11 +667,11 @@ class PreparedDelta:
         for index, (_, _, group) in enumerate(self.static_plans):
             count = 2 * len(group.sources)
             start, stop = position + count, position + count + group.metadata_size
-            self.apply_host_view[position:start] = list(group.pointer_rows(0, allow_unbound_cpu=True))
+            self.apply_host_view[position:start] = group.base_pointers_array
             if group.cpu_targets:
                 self.cpu_storages.update(group.cpu_storages)
                 self.cpu_target_groups.append((group, self.apply_host_view[position:start]))
-            self.apply_host_view[start:stop] = group.metadata_rows
+            self.apply_host_view[start:stop] = group.metadata_array
             self.apply_bindings.append(
                 group.bind_launch(self.apply_metadata[position:start], self.apply_metadata[start:stop], self.error)
             )
@@ -537,8 +689,9 @@ class PreparedDelta:
     @profiling.annotate("gpu_delta.pause.bind_apply_metadata")
     def _bind_apply_metadata(self):
         """Validate decoded slots, then patch only actual source bases."""
+        slots = len(self.decoded)
         for index, (_, _, group) in enumerate(self.static_plans):
-            group.bind(self.decoded[index % 2])
+            group.bind(self.decoded[index % slots])
         for slot, (indices, offsets) in enumerate(self.apply_source_patches):
             if indices.size:
                 # Each group's constant-time bound check above proves no int64
@@ -582,19 +735,28 @@ class PreparedDelta:
     def _allocate_paused(self):
         """Allocate reusable decoded outputs, then bind their pointers."""
         started = time.perf_counter()
+        slots = self.decoder.decoded_slot_count
         self.decoded = (
-            [self.decoder.empty(self.max_decoded, torch.uint8) for _ in range(2)] if self.static_plans else []
+            [self.decoder.empty(self.max_decoded, torch.uint8) for _ in range(slots)] if self.static_plans else []
         )
         decoders = self.decode_plan.bind_outputs(self.decoded) if self.decode_plan else []
+        self._batch0_copied = False
+        if decoders and not self.hardware:
+            # Start batch-0 compressed H2D immediately while CPU patches and uploads apply pointers.
+            self.io_stream.wait_stream(self.stream)
+            self._copy_decoder(decoders[0], 0)
+            self._batch0_copied = True
         apply_calls = self._bind_apply_metadata()
-        self.apply_metadata.copy_(self.apply_host_metadata, non_blocking=True)
+        if self.apply_metadata.numel():
+            self.apply_metadata.copy_(self.apply_host_metadata, non_blocking=True)
         for index, decode in enumerate(decoders):
-            scratch = self.decoded[index % 2]
+            scratch = self.decoded[index % slots]
+            batch_gaps = self.gaps[index]
             self.batches.append(
                 _PreparedBatch(
                     decode,
                     apply_calls[index],
-                    [scratch[offset : offset + size] for offset, size in self.gaps[index]],
+                    [scratch[offset : offset + size] for offset, size in batch_gaps] if len(batch_gaps) else [],
                     self.status_checks[index],
                 )
             )
@@ -632,12 +794,13 @@ class PreparedDelta:
                 self._apply_raw()
                 self._allocate_paused()
                 self._apply_matrices()
-                done = torch.cuda.Event()
+                self.error_host.copy_(self.error, non_blocking=True)
+                done = self.backend.apply_done_event
                 done.record(self.stream)
         completion_started = time.perf_counter()
         done.synchronize()
         self.timings["host_apply_completion_wait_s"] = time.perf_counter() - completion_started
-        if self.error.item() != 0:
+        if self.error_host.item() != 0:
             raise RuntimeError("direct GPU delta decompression failed; session is poisoned")
         if self.cpu_storages or self.cpu_derived:
             self._commit_cpu()
@@ -662,10 +825,11 @@ class PreparedDelta:
     @profiling.annotate("gpu_delta.pause.paused_gpu_pipeline")
     def _apply_matrices(self):
         if self.batches:
-            self.io_stream.wait_stream(self.stream)
             if self.hardware:
+                self.io_stream.wait_stream(self.stream)
                 self._decode_batch(self.batches[0], 0)
-            else:
+            elif not self._batch0_copied:
+                self.io_stream.wait_stream(self.stream)
                 self._copy_batch(self.batches[0], 0)
         matrices_started = time.perf_counter()
         if self.batches:
@@ -698,13 +862,16 @@ class PreparedDelta:
                 self._decode_batch(self.batches[index + 1], index + 1)
 
     @profiling.annotate("gpu_delta.pause.h2d")
-    def _copy_batch(self, batch, index):
+    def _copy_decoder(self, decoder, index):
         with torch.cuda.stream(self.io_stream):
             slot = index % 2
             if index >= 2:
                 self.io_stream.wait_event(self.decoded_free[slot])
-            batch.decoder.copy_input(self.io_stream)
+            decoder.copy_input(self.io_stream)
             self.decoded_ready[slot].record(self.io_stream)
+
+    def _copy_batch(self, batch, index):
+        self._copy_decoder(batch.decoder, index)
 
     def _apply_cuda_batches(self):
         # CUDA decode and apply share one compute stream. Only compressed H2D
@@ -747,17 +914,19 @@ class PreparedDelta:
         self.status_checks.clear()
         self.raw_apply = self.raw_apply_inputs = None
         self.raw_pointer_host = None
+        self._staged_apply_meta = self._staged_raw_meta = self._staged_raw_pointers = None
         self.cpu_mirrors.clear()
         self.cpu_storages.clear()
         self.cpu_target_groups.clear()
         self.cpu_derived = []
         self.derived = []
         self.computed = []
-        self.apply_bindings.clear()
-        self.apply_source_patches.clear()
+        # Rebind to fresh lists instead of mutating cached slab lists in place.
+        self.apply_bindings = []
+        self.apply_source_patches = []
         self.apply_host_view = None
         self.apply_metadata = self.apply_host_metadata = None
-        self.decoded = self.raw_device = self.error = self.workspace = self.decode_plan = None
+        self.decoded = self.raw_device = self.error = self.error_host = self.workspace = self.decode_plan = None
 
     @profiling.annotate("gpu_delta.release_host")
     def close(self, reuse_host=False):

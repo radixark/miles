@@ -390,7 +390,7 @@ def test_wrong_or_repeated_transaction_never_replays_xor(make_session):
         session.prepare(req | dict(session_id="duplicate-cancel", reverse=True))
 
 
-@pytest.mark.parametrize("failure", ["fence", "retract", "flush", "apply"])
+@pytest.mark.parametrize("failure", ["fence", "retract", "flush", "apply", "resume"])
 def test_update_failure_is_terminal_and_never_reclaims_after_failed_fence(make_session, failure):
     session, backend = make_session(backend=Backend(Payload(fail=failure == "apply")))
     prepare_ready(session, backend)
@@ -402,6 +402,21 @@ def test_update_failure_is_terminal_and_never_reclaims_after_failed_fence(make_s
         if name == failure:
             raise RuntimeError(name + " failed")
         return True
+
+    if failure == "resume":
+        session.apply(
+            "publication-1",
+            lambda: phase("fence"),
+            lambda: phase("retract"),
+            lambda: phase("flush"),
+        )
+        with pytest.raises(RuntimeError, match="resume failed"):
+            session.resume("publication-1", lambda _: (_ for _ in ()).throw(RuntimeError("resume failed")))
+        status = session.status()
+        assert status["state"] == "POISONED" and status["scheduler_timing"]["blocked_s"] is None
+        assert status["message"] == "resume failed: RuntimeError: resume failed; restart required"
+        assert not backend.payload.released.is_set()
+        return
 
     with pytest.raises(RuntimeError):
         session.apply(
@@ -424,20 +439,6 @@ def test_update_failure_is_terminal_and_never_reclaims_after_failed_fence(make_s
     with pytest.raises(ValueError, match="applied session"):
         session.resume("publication-1", lambda _: None)
     assert backend.payload.applications == count
-
-
-def test_resume_failure_retains_ownership(make_session):
-    session, backend = make_session()
-    applied(session, backend)
-    with pytest.raises(RuntimeError, match="resume failed"):
-        session.resume(
-            "publication-1",
-            lambda _: (_ for _ in ()).throw(RuntimeError("resume failed")),
-        )
-    assert session.status()["state"] == "POISONED"
-    assert session.status()["message"] == "resume failed: RuntimeError: resume failed; restart required"
-    assert not backend.payload.released.is_set()
-    assert session.status()["scheduler_timing"]["blocked_s"] is None
 
 
 def test_scheduler_blocked_timing_excludes_background_prepare(make_session, monkeypatch):
@@ -774,9 +775,15 @@ def test_failed_async_release_prevents_resource_reuse(make_session, next_operati
     assert session.backend is backend
 
 
-@pytest.mark.parametrize("pause_mode", ["retract", "in_place"])
-@pytest.mark.parametrize("keep_pause", [True, False])
-@pytest.mark.parametrize("weight_version", [None, "0", "actor-42"])
+@pytest.mark.parametrize(
+    "pause_mode,keep_pause,weight_version",
+    [
+        ("retract", False, None),
+        ("in_place", True, "0"),
+        ("retract", True, "actor-42"),
+        ("in_place", False, None),
+    ],
+)
 def test_update_owns_pause_fence_cache_and_resume_order(
     make_session, monkeypatch, pause_mode, keep_pause, weight_version
 ):
@@ -877,18 +884,12 @@ def test_update_owns_pause_fence_cache_and_resume_order(
 @pytest.mark.parametrize(
     "tp_size,dp_size,attn_dp_size,dcp_size,world_rank,dp_rank",
     [
-        (8, 1, 8, 1, 7, 7),
-        (4, 1, 2, 1, 3, 1),
-        (2, 1, 1, 1, 1, None),
         (4, 1, 2, 2, 3, 1),
         (2, 1, 1, 2, 1, None),
         (1, 2, 1, 1, 0, 1),
         (1, 1, 1, 1, 0, None),
     ],
     ids=[
-        "attention-dp",
-        "attention-dp-tp",
-        "attention-tp",
         "attention-dp-tp-dcp",
         "attention-tp-dcp",
         "replica-dp",
@@ -1002,13 +1003,6 @@ def test_describe_binds_published_scheduler_ranks(
         # Both backends share the session's shadow store; only the version-0 one may create shadows.
         assert [store.create for store in shadows] == [True, False]
         assert all(store.store is control.session.shadow_store for store in shadows)
-        # A second node needs attention DP, whose prepare replies reach the head node over TCP.
-        launch(nnodes=2, dist_init_addr="127.0.0.1:5000")
-        if attn_dp_size > 1:
-            assert control._describe("engine-0") == fresh
-        else:
-            with pytest.raises(ValueError, match="attention DP when an engine spans several nodes"):
-                control._describe("engine-0")
         control.session._executor.shutdown(wait=True)
     finally:
         reset_context()

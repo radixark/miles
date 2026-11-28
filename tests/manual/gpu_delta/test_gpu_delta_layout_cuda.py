@@ -13,12 +13,81 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from tests.manual.gpu_delta.receiver_apply import apply_prepared_masks
 
 from miles.backends.sglang_utils.gpu_delta.kernel_backends.flashinfer import FlashInferLayout, nvfp4_derived_update
 from miles.utils.gpu_delta.publication import canonical_encoding
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+
+@torch.no_grad()
+def apply_prepared_masks(bindings, masks, derived=(), *, check_gate=False):
+    """Exercise the prepared grouped path without autograd, as PreparedDelta.apply does."""
+    from miles.backends.sglang_utils.gpu_delta.receiver import PreparedDelta, _PreparedBatch
+    from miles.utils.gpu_delta.apply import plan_apply, prepare_status_check
+
+    outputs, size = [], 0
+    for binding, mask in zip(bindings, masks, strict=True):
+        offset = (size + 15) // 16 * 16
+        outputs.append((binding, offset, mask.numel()))
+        size = offset + mask.numel()
+    payload = torch.zeros(size, dtype=torch.uint8, device="cuda")
+    for (_, offset, length), mask in zip(outputs, masks, strict=True):
+        payload[offset : offset + length].copy_(mask.reshape(-1))
+    prepared = PreparedDelta.__new__(PreparedDelta)
+    prepared.error = torch.zeros(1, dtype=torch.int32, device="cuda")
+    decoded = torch.empty(size, dtype=torch.uint8, device="cuda")
+    outputs = [(view, offset, size) for binding, offset, size in outputs for view in binding.apply_bindings()]
+    group = plan_apply(outputs)
+    saved = [(value, value.clone()) for binding in bindings for value in binding.storage]
+    saved.extend((image.destination, image.destination.clone()) for image in derived)
+
+    def apply_derived():
+        for image in derived:
+            image.refresh(prepared.error == 0)
+
+    group.prepare_metadata(decoded.device.index)
+    group.bind(decoded)
+    pointers = torch.tensor(list(group.pointer_rows(decoded.data_ptr())), dtype=torch.int64, device="cuda")
+    metadata = torch.tensor(group.metadata_rows, dtype=torch.int64, device="cuda")
+    apply = group.bind_launch(pointers, metadata, prepared.error)
+    for value, before in saved:
+        torch.testing.assert_close(
+            value.contiguous().view(torch.uint8),
+            before.contiguous().view(torch.uint8),
+            rtol=0,
+            atol=0,
+        )
+    decoder = SimpleNamespace(
+        enqueue=lambda: decoded[:size].copy_(payload),
+        statuses=torch.zeros(1, dtype=torch.int32, device="cuda"),
+        actual_sizes=torch.tensor([size], device="cuda"),
+        expected_sizes=torch.tensor([size], device="cuda"),
+    )
+    batch = _PreparedBatch(decoder, apply, [], prepare_status_check(decoder, prepared.error))
+    if check_gate:
+        for prior, status, actual in ((1, 0, size), (0, 1, size), (0, 0, size - 1)):
+            prepared.error.fill_(prior)
+            decoder.statuses.fill_(status)
+            decoder.actual_sizes.fill_(actual)
+            decoder.enqueue()
+            prepared._apply_batch(batch)
+            apply_derived()
+            assert prepared.error.item() == 1
+            for value, before in saved:
+                torch.testing.assert_close(
+                    value.contiguous().view(torch.uint8),
+                    before.contiguous().view(torch.uint8),
+                    rtol=0,
+                    atol=0,
+                )
+    prepared.error.zero_()
+    decoder.statuses.zero_()
+    decoder.actual_sizes.fill_(size)
+    decoder.enqueue()
+    prepared._apply_batch(batch)
+    apply_derived()
+    return group
 
 
 def _raw_backend(device, items):
@@ -330,7 +399,7 @@ def test_cached_mla_refresh_survives_graph_replay_and_failure_gate():
         [[60, 80], [0, 8]],
     )
     mask = torch.randint(256, (80 * 8 * 2,), dtype=torch.uint8, device="cuda")
-    apply_prepared_masks([binding], [mask], derived)
+    apply_prepared_masks([binding], [mask], derived, check_gate=True)
     expected = mask.view(torch.bfloat16).reshape(8, 10, 8)
     torch.testing.assert_close(
         weight.view(torch.uint8),

@@ -6,7 +6,6 @@ import importlib.util
 import json
 import logging
 import os
-import re
 import sys
 import tempfile
 import types
@@ -18,8 +17,7 @@ from unittest.mock import patch
 import torch
 from safetensors.torch import save_file
 
-from miles.backends.sglang_utils.gpu_delta import checkpoint, receiver
-from miles.backends.sglang_utils.gpu_delta.bindings import CanonicalShadows
+from miles.backends.sglang_utils.gpu_delta import checkpoint
 from miles.utils.gpu_delta.publication import (
     checkpoint_plan_digest,
     plan_digest,
@@ -162,23 +160,6 @@ class TestCanonicalCheckpointHeaders(unittest.TestCase):
         (self.folder / "config.json").unlink()
         with self.assertRaises(FileNotFoundError):
             self.read()
-
-    def test_backend_names_the_rank_that_rejects_its_checkpoint(self):
-        # Describe reports a checkpoint its static policy rejects like any layout rejection: prefixed by the rank.
-        self.save("model.safetensors", {"model.layers.0.mlp.weight": torch.zeros(2, 2, dtype=torch.bfloat16)})
-        self.config({"architectures": ["Qwen3MoeForCausalLM"], "num_hidden_layers": 1})
-        admitted = re.escape(
-            "admitted checkpoint architectures: ['DeepseekV2ForCausalLM', 'DeepseekV32ForCausalLM', "
-            "'DeepseekV3ForCausalLM', 'DeepseekV41ForCausalLM', 'GlmMoeDsaForCausalLM', "
-            "'KimiK3ForConditionalGeneration']"
-        )
-        message = (
-            f"GPU delta has no static-tensor policy for checkpoint architecture 'Qwen3MoeForCausalLM'; {admitted}$"
-        )
-        with self.assertRaisesRegex(ValueError, f"^tp_rank=1 dp_rank=2: {message}"):
-            receiver.GpuDeltaBackend(
-                self.runner, {"engine_id": "engine", "tp_rank": 1, "dp_rank": 2}, CanonicalShadows({}, create=True)
-            )
 
     def test_index_selects_shards_and_excludes_duplicate_consolidated_file(self):
         self.save("shard.safetensors", {"weight": torch.zeros(2, 3)})

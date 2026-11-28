@@ -10,14 +10,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
 import safetensors.numpy
 import torch
 
-from miles.backends.training_utils.weight_update import updater as updater_module
 from miles.backends.training_utils.weight_update.protocols.gpu_delta import protocol as gpu_delta
 from miles.utils.gpu_delta import encoder as gpu_delta_encoder
 from miles.utils.gpu_delta import publication as gpu_delta_publication
@@ -825,13 +824,6 @@ def test_checkpoint_target_reuse_and_healthy_updates_skip_recovery_encoding(tmp_
     assert cached.raw["w"] == bytes([4, 4, 4, 12])
     assert protocol._recovery_payload is None  # Only the committed step's payload is kept.
     assert protocol.update_weight_metrics["perf/gpu_delta/recovery_owner_encode_s"] == 0
-    # Completion logging receives this update's rollout and the connect-time metrics rank.
-    completed = dict(protocol.update_weight_metrics)
-    log = Mock()
-    monkeypatch.setattr(gpu_delta.gpu_delta_metrics, "log_completed_update", log)
-    protocol.after_engines_resumed()
-    log.assert_called_once_with(protocol.args, ANY, rollout_id=1, is_primary_rank=True)
-    assert log.call_args.args[1].items() > completed.items() and protocol.update_weight_metrics == {}
     # The earlier checkpoint remains intact; no recovery publication is needed.
     assert not (protocol._stream_dir / "recovery_v000002").exists()
     # Eval after commit uses the already captured current target, even though
@@ -856,17 +848,6 @@ def test_checkpoint_target_reuse_and_healthy_updates_skip_recovery_encoding(tmp_
     assert exports == [True] and protocol._recovery_payload.raw["w"] == bytes([4, 4, 4, 12])
 
 
-def test_completed_update_logs_only_on_connected_metrics_rank(tmp_path, single_rank, monkeypatch):
-    protocol = _ready_protocol(tmp_path, monkeypatch, connect=False)
-    parallel_state = SimpleNamespace(is_metrics_rank=False)
-    protocol.connect(protocol.rollout_engines, [1, 1], [0, 1], ["cell-0", "cell-1"], parallel_state, None, None)
-    protocol._started, protocol._rollout_id, protocol.update_weight_metrics = 0.0, 3, {}
-    log = Mock()
-    monkeypatch.setattr(gpu_delta.gpu_delta_metrics, "log_completed_update", log)
-    protocol.after_engines_resumed()
-    assert log.call_args.kwargs == {"rollout_id": 3, "is_primary_rank": False}
-
-
 def test_eval_snapshot_needs_no_receivers_and_shares_checkpoint_payload(tmp_path, single_rank, monkeypatch):
     protocol = _ready_protocol(tmp_path, monkeypatch, connect=False)
     protocol.is_sender = None
@@ -883,18 +864,15 @@ def test_eval_snapshot_needs_no_receivers_and_shares_checkpoint_payload(tmp_path
         exports.append(True)
         yield from _buckets(materialize)
 
-    updater = object.__new__(updater_module.WeightUpdater)
-    updater.protocol, updater.parallel_state = protocol, None
-    updater._hf_weight_iterator = SimpleNamespace(placement=None)
-    updater._iter_base_buckets = export
     assert not protocol._baseline_captured
-    first = updater.export_gpu_delta_snapshot(str(tmp_path / "eval-first"), 0, 1)
+    protocol.initialize_export(None, None)
+    first = protocol.export_snapshot(str(tmp_path / "eval-first"), 0, 1, export)
     assert exports == [True, True]  # Once for HF ownership, once for current weights.
     cached = protocol._recovery_payload
     assert cached.raw["w"] == bytes([4, 4, 4, 12])
     assert (tmp_path / "eval-first/gpu_delta/READY.json").is_file()
     assert not (tmp_path / "eval-first/.complete").exists()  # The actor owns snapshot completion.
-    again = updater.export_gpu_delta_snapshot(str(tmp_path / "eval-again"), 0, 1)
+    again = protocol.export_snapshot(str(tmp_path / "eval-again"), 0, 1, export)
     # Retiring the eval queue's staging directory must not remove the XOR
     # publication needed to cancel a previously applied snapshot.
     first_manifest = Path(first["manifest_path"])
@@ -1165,25 +1143,6 @@ def test_restarted_engine_uses_negotiated_update_and_retains_cache(
     assert protocol._hf_snapshot["w"].tolist() == [1, 2, 3, 4]
 
 
-@pytest.mark.parametrize("uses_gpu_delta", [True, False])
-def test_checkpoint_companion_glue_reaches_only_the_gpu_delta_protocol(uses_gpu_delta):
-    updater = object.__new__(updater_module.WeightUpdater)
-    updater.protocol, updater.parallel_state = Mock(), "parallel"
-    updater._uses_gpu_delta = uses_gpu_delta
-    updater._hf_weight_iterator = SimpleNamespace(placement="placement")
-    updater.prepare_gpu_delta_checkpoint("/checkpoints/iter_0000001", 1, 7)
-    updater.finalize_gpu_delta_checkpoint()
-    protocol = updater.protocol
-    if uses_gpu_delta:
-        protocol.initialize_export.assert_called_once_with("parallel", "placement")
-        protocol.prepare_checkpoint.assert_called_once_with(
-            "/checkpoints/iter_0000001", 1, 7, updater._iter_base_buckets
-        )
-        protocol.finalize_checkpoint.assert_called_once_with()
-    else:
-        assert not protocol.method_calls
-
-
 def test_participant_reply_order_does_not_change_engine_incarnation(tmp_path):
     protocol, _ = _setup(tmp_path)
     cohort_type = gpu_delta.gpu_delta_session.EngineIdentities
@@ -1192,50 +1151,3 @@ def test_participant_reply_order_does_not_change_engine_incarnation(tmp_path):
     initial = protocol._incarnations()
     protocol._receivers = cohort_type((participants[::-1],), ("engine",))
     assert initial == protocol._incarnations()
-
-
-def _updater(monkeypatch, uses_gpu_delta):
-    updater = object.__new__(updater_module.WeightUpdater)
-    protocol = Mock(spec=gpu_delta.UpdateWeightFromGpuDelta)
-    protocol.begin_sync.return_value = True
-    protocol.needs_base_resync_for_lora = False
-    protocol.use_weight_update_session = False
-    protocol.is_sender = True
-    protocol.group_name = "test"
-    protocol.cell_updaters_of_cell_id = {}
-    protocol.finalize.return_value = None
-    updater.protocol = protocol
-    updater._uses_gpu_delta = uses_gpu_delta
-    updater._receiver_pools = updater_module.ReceiverPools()
-    updater.is_lora = False
-    updater.args = SimpleNamespace(check_lora_weight_equal=False, update_weight_transfer_mode="gpu-delta")
-    updater.weights_getter = Mock(return_value={"w": object()})
-    updater._hf_weight_iterator = Mock()
-    updater._hf_weight_iterator.iter_hf_weights.return_value = [[("w", object())]]
-    monkeypatch.setattr(updater_module.dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(updater_module.dist, "barrier", Mock())
-    monkeypatch.setattr(updater_module.dist, "get_world_size", lambda **kwargs: 1)
-    monkeypatch.setattr(
-        updater_module.dist, "all_gather_object", lambda values, value, **kwargs: values.__setitem__(0, value)
-    )
-    monkeypatch.setattr(updater_module, "get_gloo_group", lambda: None)
-    monkeypatch.setattr(updater_module, "tqdm", Mock())
-    return updater, protocol
-
-
-@pytest.mark.parametrize("uses_gpu_delta", [True, False])
-def test_only_a_gpu_delta_sync_receives_its_rollout(monkeypatch, uses_gpu_delta):
-    updater, protocol = _updater(monkeypatch, uses_gpu_delta)
-
-    assert updater.update_weights(42, rollout_id=9) is True
-
-    # The rollout identifies a target a checkpoint already captured; the owner exporter then skips its export.
-    rollout = (9,) if uses_gpu_delta else ()
-    protocol.begin_sync.assert_called_once_with(42, updater._iter_base_buckets, *rollout)
-    updater._hf_weight_iterator.iter_hf_weights.assert_called_once()
-    assert protocol.send_bucket.call_count == 1
-    protocol.after_base_weights.assert_called_once_with()
-    protocol.finalize.assert_called_once_with(42)
-    protocol.after_engines_resumed.assert_called_once_with()
-    protocol.pop_metrics.assert_not_called()  # The protocol logs its completed update.
-    assert "weight_version" not in vars(updater)

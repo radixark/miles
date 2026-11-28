@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -732,6 +733,8 @@ class ByteApplyGroup:
                 )
         # Every family slice has even length, so the next slab slice stays 16-byte aligned.
         self.metadata_size = len(self.metadata_rows)
+        self.metadata_array = np.asarray(self.metadata_rows, dtype=np.int64)
+        self.base_pointers_array = np.asarray(list(self.pointer_rows(0, allow_unbound_cpu=True)), dtype=np.int64)
         self.grid_ctas = sum(program.grid[0] for program in self.programs)
 
     def bind_launch(self, pointers, metadata, error):
@@ -772,17 +775,64 @@ def _piece(source, source_offset, target, cpu_storage_views):
     return contract, source_offset, pointer, cpu
 
 
+def _slice_byte_geometry(shape, slices, element_size, expected_nbytes):
+    """Pure integer equivalent of ``_byte_view(canonical.view(dtype).reshape(shape)[slices])``."""
+    ndim = len(shape)
+    if ndim == 0:
+        if element_size != expected_nbytes:
+            raise ValueError("canonical scalar size mismatch")
+        return (element_size, (element_size,), (1,)), 0
+    elem_strides = [1] * ndim
+    for i in range(ndim - 2, -1, -1):
+        elem_strides[i] = elem_strides[i + 1] * shape[i + 1]
+    if shape[0] * elem_strides[0] * element_size != expected_nbytes:
+        raise ValueError("canonical tensor size mismatch")
+    offset_elems = 0
+    sliced_shape = []
+    for (start, stop), stride in zip(slices, elem_strides, strict=True):
+        offset_elems += start * stride
+        sliced_shape.append(stop - start)
+    byte_shape = (*sliced_shape[:-1], sliced_shape[-1] * element_size)
+    byte_stride = (*(s * element_size for s in elem_strides[:-1]), 1)
+    norm_shape, norm_stride = _normalize(byte_shape, byte_stride)
+    return (math.prod(norm_shape), norm_shape, norm_stride), offset_elems * element_size
+
+
 def apply_geometry(views, size, cpu_storage_views):
     """Resolve matrix destinations relative to one canonical decoded tensor, shared by all its segments."""
-    canonical = torch.empty(size, dtype=torch.uint8, device="meta")
+    canonical = None
     pieces = []
     for view in views:
+        try:
+            segments = view.segments
+        except AttributeError:
+            segments = ()
+        if segments:
+            element_size = view.torch_dtype.itemsize
+            base_shape = view.shape
+            for segment in segments:
+                if not segment.destinations:
+                    raise ValueError("GPU delta apply requires affine byte destinations")
+                src_shape = base_shape if segment.source_shape is None else segment.source_shape
+                source, offset = _slice_byte_geometry(src_shape, segment.slices, element_size, size)
+                pieces.extend(_piece(source, offset, target, cpu_storage_views) for target in segment.destinations)
+            continue
         if not view.destinations:
             raise ValueError("GPU delta apply requires affine byte destinations")
-        selected = view.selected_bytes(canonical)
-        shape, stride = _normalize(selected.shape, selected.stride())
-        source = math.prod(shape), shape, stride
-        offset = selected.storage_offset()
+        try:
+            torch_dtype = view.torch_dtype
+            slices = view.slices
+        except AttributeError:
+            torch_dtype = slices = None
+        if torch_dtype is not None and slices is not None:
+            source, offset = _slice_byte_geometry(view.shape, slices, torch_dtype.itemsize, size)
+        else:
+            if canonical is None:
+                canonical = torch.empty(size, dtype=torch.uint8, device="meta")
+            selected = view.selected_bytes(canonical)
+            shape, stride = _normalize(selected.shape, selected.stride())
+            source = math.prod(shape), shape, stride
+            offset = selected.storage_offset()
         pieces.extend(_piece(source, offset, target, cpu_storage_views) for target in view.destinations)
     return tuple(pieces)
 

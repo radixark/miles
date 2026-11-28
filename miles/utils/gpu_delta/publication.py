@@ -16,7 +16,9 @@ import struct
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -61,6 +63,10 @@ _MAX_HEADER_BYTES = 100_000_000
 # SGLang load formats that read the local safetensors checkpoint as-is; launch and receiver admission share them.
 ADMITTED_LOAD_FORMATS = frozenset({"auto", "safetensors", "fastsafetensors"})
 
+_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+_BLOCK_FP8_PROJ_RE = re.compile(r"\.(?:experts\.\d+|shared_experts)\.(?:gate|up|down)_proj\.weight$")
+_ZERO_PAD = tuple(bytes(i) for i in range(16))
+
 
 def read_safetensors_headers(files):
     """Locate every tensor from safetensors headers alone; names must be unique across files.
@@ -73,7 +79,8 @@ def read_safetensors_headers(files):
             header_bytes = struct.unpack("<Q", source.read(8))[0]
             if header_bytes > _MAX_HEADER_BYTES:
                 raise ValueError(f"Invalid safetensors header length in {path}")
-            header = json.loads(source.read(header_bytes))
+            header = orjson.loads(source.read(header_bytes))
+        base = 8 + header_bytes
         # Name order within a file matches safetensors' safe_open keys.
         for name, metadata in sorted(header.items()):
             if name == "__metadata__":
@@ -81,7 +88,7 @@ def read_safetensors_headers(files):
             if name in locations:
                 raise ValueError(f"Ambiguous canonical checkpoint tensor: {name}")
             start, end = metadata["data_offsets"]
-            locations[name] = (path, 8 + header_bytes + start, end - start, metadata["dtype"], metadata["shape"])
+            locations[name] = (path, base + start, end - start, metadata["dtype"], metadata["shape"])
     return locations
 
 
@@ -90,25 +97,52 @@ def _checkpoint_files(checkpoint):
     checkpoint = Path(checkpoint)
     index = checkpoint / "model.safetensors.index.json"
     return (
-        [checkpoint / name for name in sorted(set(json.loads(index.read_text())["weight_map"].values()))]
+        [checkpoint / name for name in sorted(set(orjson.loads(index.read_bytes())["weight_map"].values()))]
         if index.exists()
         else sorted(checkpoint.glob("*.safetensors"))
     )
 
 
-def make_checkpoint_reader(checkpoint):
-    """Read bytes from the same indexed prior used by the canonical contract."""
-    locations = read_safetensors_headers(_checkpoint_files(checkpoint))
+class _CheckpointReader:
+    """Bounded-FD reader over immutable checkpoint shards."""
 
-    def read(name, expected_dtype, expected_shape):
-        path, offset, size, dtype, shape = locations[name]
+    def __init__(self, locations, max_open=8):
+        self._locations = locations
+        self._max_open = max_open
+        self._handles: OrderedDict[object, object] = OrderedDict()
+
+    def _file(self, path):
+        handle = self._handles.get(path)
+        if handle is not None:
+            self._handles.move_to_end(path)
+            return handle
+        if len(self._handles) >= self._max_open:
+            _, evicted = self._handles.popitem(last=False)
+            evicted.close()
+        handle = open(path, "rb")
+        self._handles[path] = handle
+        return handle
+
+    def __call__(self, name, expected_dtype, expected_shape):
+        path, offset, size, dtype, shape = self._locations[name]
         if dtype != expected_dtype or shape != expected_shape:
             raise ValueError(f"Checkpoint tensor metadata changed: {name}")
-        with open(path, "rb") as source:
-            source.seek(offset)
-            return np.frombuffer(source.read(size), dtype=np.uint8)
+        source = self._file(path)
+        source.seek(offset)
+        return np.frombuffer(source.read(size), dtype=np.uint8)
 
-    return read
+    def close(self):
+        while self._handles:
+            _, handle = self._handles.popitem(last=False)
+            handle.close()
+
+    def __del__(self):
+        self.close()
+
+
+def make_checkpoint_reader(checkpoint):
+    """Read bytes from the same indexed prior used by the canonical contract."""
+    return _CheckpointReader(read_safetensors_headers(_checkpoint_files(checkpoint)))
 
 
 STATIC_DRAFT = "static bundled draft"
@@ -205,7 +239,7 @@ def static_tensor_reason(name, policy):
     """
     if policy.draft is not None and policy.draft.search(name):
         return STATIC_DRAFT
-    layer = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
+    layer = _LAYER_RE.search(name)
     if layer and int(layer[1]) >= policy.num_hidden_layers:
         return STATIC_DRAFT
     if name.endswith("rotary_emb.inv_freq"):
@@ -234,7 +268,7 @@ def read_checkpoint_plan(checkpoint):
     layouts are receiver-local and never appear in this contract.
     """
     checkpoint = Path(checkpoint)
-    config = json.loads((checkpoint / "config.json").read_text())
+    config = orjson.loads((checkpoint / "config.json").read_bytes())
     policy = static_policy(config)
     quantization = config.get("quantization_config") or {}
     block_fp8 = quantization.get("quant_method") == "fp8" and quantization.get("weight_block_size") == [128, 128]
@@ -245,18 +279,18 @@ def read_checkpoint_plan(checkpoint):
         if static_tensor_reason(name, policy) is not None or name.endswith(".input_scale"):
             continue
         spec = dict(name=name, dtype=dtype, shape=list(shape), encoding=canonical_encoding(shape))
-        weight_name = name.removesuffix("_scale_inv")
-        projection = re.search(r"\.(?:experts\.\d+|shared_experts)\.(?:gate|up|down)_proj\.weight$", weight_name)
-        if block_fp8 and projection and locations[weight_name][3] == "F8_E4M3":
-            spec["format"] = "fp8-block128-ue8m0"
-            if name.endswith(".weight_scale_inv"):
-                if dtype == "F32":
-                    spec["checkpoint_dtype"] = dtype
-                elif dtype != "U8":
-                    raise ValueError(f"Block128 scales require exact UE8M0 storage: {name}")
-                spec.update(dtype="U8", encoding="xor_raw_bytes")
-            elif not name.endswith(".weight") or dtype != "F8_E4M3":
-                raise ValueError(f"Unsupported block128 canonical tensor: {name}")
+        if block_fp8:
+            weight_name = name.removesuffix("_scale_inv")
+            if _BLOCK_FP8_PROJ_RE.search(weight_name) and locations[weight_name][3] == "F8_E4M3":
+                spec["format"] = "fp8-block128-ue8m0"
+                if name.endswith(".weight_scale_inv"):
+                    if dtype == "F32":
+                        spec["checkpoint_dtype"] = dtype
+                    elif dtype != "U8":
+                        raise ValueError(f"Block128 scales require exact UE8M0 storage: {name}")
+                    spec.update(dtype="U8", encoding="xor_raw_bytes")
+                elif not name.endswith(".weight") or dtype != "F8_E4M3":
+                    raise ValueError(f"Unsupported block128 canonical tensor: {name}")
         plan.append(spec)
     if not plan:
         raise ValueError("GPU-delta checkpoint has no canonical tensors")
@@ -268,7 +302,12 @@ def checkpoint_plan_digest(checkpoint, plan):
 
 
 def plan_digest(plan, base_digest):
-    return sha256(canonical_json([base_digest, sorted(plan, key=lambda spec: spec["name"])]))
+    payload = [base_digest, sorted(plan, key=lambda spec: spec["name"])]
+    encoded = orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)
+    # Match canonical_json's ASCII escaping if any non-ASCII tensor name appears.
+    if not encoded.isascii():
+        encoded = canonical_json(payload)
+    return sha256(encoded)
 
 
 def read_canonical_tensor(reader, name, spec):
@@ -404,6 +443,7 @@ class PublicationWriter:
         }
         self._filename = f"owner-{owner:05d}.bin"
         self._file = (self.directory / self._filename).open("xb")
+        self._offset = 0
         self._lock = threading.Lock()
         self._entries: dict[str, dict] = {}
 
@@ -436,23 +476,60 @@ class PublicationWriter:
             self._entries[name] = entry
         return entry
 
+    def add_encoded_slab(self, items, slab):
+        """Write one pre-aligned owner matrix slab in a single write/hash call.
+
+        ``items`` yields ``(name, frames, slab_offset, outer, changed_bytes, spec)`` where
+        every nonempty tensor already sits at a 16-byte-aligned ``slab_offset`` inside ``slab``
+        with zero inter-tensor padding, matching consecutive ``add_encoded_tensor`` calls bit-for-bit.
+        """
+        with self._lock:
+            base_offset = 0
+            if len(slab):
+                started = time.monotonic()
+                base_offset = self._append(slab)
+                self.payload_metrics["matrix_hash_write_s"] += time.monotonic() - started
+            inner_bytes = 0
+            payload_bytes = 0
+            filename = self._filename
+            entries = self._entries
+            for name, frames, slab_offset, outer, changed_bytes, spec in items:
+                entry = _spec_metadata(name, spec, "xor_bytes")
+                entry["changed_bytes"] = changed_bytes
+                entry["frames"] = frames
+                if outer is not None:
+                    entry["outer"] = dict(outer, file=filename, encoded_offset=base_offset + slab_offset)
+                    inner_bytes += outer["decoded_bytes"]
+                    payload_bytes += outer["encoded_bytes"]
+                entries[name] = entry
+            self.payload_metrics["matrix_inner_arena_bytes"] += inner_bytes
+            self.payload_metrics["matrix_payload_bytes"] += payload_bytes
+
     def _append(self, payload):
         """Write 16-byte alignment padding and ``payload`` under the lock; return the payload offset."""
-        for data in (bytes((-self._file.tell()) % 16), payload):
-            self._file.write(data)
+        pad = (-self._offset) & 15
+        if pad:
+            padding = _ZERO_PAD[pad]
+            self._file.write(padding)
             if self._hash is not None:
-                self._hash.update(data)
-        return self._file.tell() - len(payload)
+                self._hash.update(padding)
+            self._offset += pad
+        offset = self._offset
+        self._file.write(payload)
+        if self._hash is not None:
+            self._hash.update(payload)
+        self._offset = offset + len(payload)
+        return offset
 
-    def finish_shard(self) -> dict:
+    def finish_shard(self, *, include_tensors: bool = True) -> dict:
         with self._lock:
             self._file.flush()
             os.fsync(self._file.fileno())
-            size = self._file.tell()
+            size = self._offset
             self._file.close()
             entries = sorted(self._entries.values(), key=lambda entry: entry["name"])
             self._entries.clear()
-            return {
+            shard = {
                 "metadata": self.metadata,
                 "files": [
                     {
@@ -461,9 +538,11 @@ class PublicationWriter:
                         "sha256": self._hash.hexdigest() if self._hash is not None else None,
                     }
                 ],
-                "tensors": [catalog_entry(entry) for entry in entries],
                 "columns": _owner_columns(entries, self._filename),
             }
+            if include_tensors:
+                shard["tensors"] = [catalog_entry(entry) for entry in entries]
+            return shard
 
     def finish(self) -> dict:
         return seal_publication(self.directory, [self.finish_shard()])
@@ -473,7 +552,35 @@ class PublicationWriter:
             self._file.close()
 
 
-def seal_publication(directory, shards: Iterable[Mapping]) -> dict:
+@dataclass(frozen=True)
+class CachedCatalog:
+    """Reusable static catalog serialization and merge order for fixed owner inventories."""
+
+    plan_digest: str
+    names: tuple[str, ...]
+    order: np.ndarray | None
+    catalog_bytes: bytes
+    catalog_sha256: str
+
+
+def build_cached_catalog(plan_digest: str, shards: Iterable[Mapping]) -> CachedCatalog:
+    """Precompute the sorted catalog JSON and global merge index once per stable inventory."""
+    shards = list(shards)
+    tensors = [t for shard in shards for t in shard["tensors"]]
+    names = tuple(tensor["name"] for tensor in tensors)
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate canonical tensor ownership")
+    if len(shards) == 1:
+        order = None
+    else:
+        order_list = sorted(range(len(names)), key=names.__getitem__)
+        tensors = [tensors[index] for index in order_list]
+        order = np.asarray(order_list, dtype=np.intp)
+    catalog_bytes = orjson.dumps({"plan_digest": plan_digest, "tensors": tensors}, option=orjson.OPT_SORT_KEYS)
+    return CachedCatalog(plan_digest, names, order, catalog_bytes, sha256(catalog_bytes))
+
+
+def seal_publication(directory, shards: Iterable[Mapping], *, cached_catalog: CachedCatalog | None = None) -> dict:
     """Publish manifest last; reject conflicting owner metadata or duplicate names."""
     shards = list(shards)
     if not shards:
@@ -481,23 +588,33 @@ def seal_publication(directory, shards: Iterable[Mapping]) -> dict:
     metadata = dict(shards[0]["metadata"])
     if any(s["metadata"] != metadata for s in shards):
         raise ValueError("Owner publication identities differ")
-    tensors = [t for shard in shards for t in shard["tensors"]]
-    names = [tensor["name"] for tensor in tensors]
-    if len(set(names)) != len(names):
-        raise ValueError("Duplicate canonical tensor ownership")
+    if cached_catalog is None:
+        tensors = [t for shard in shards for t in shard["tensors"]]
+        names = [tensor["name"] for tensor in tensors]
+        if len(set(names)) != len(names):
+            raise ValueError("Duplicate canonical tensor ownership")
     files = [f for shard in shards for f in shard["files"]]
     if len({f["name"] for f in files}) != len(files):
         raise ValueError("Duplicate owner payload path")
     files.sort(key=lambda entry: entry["name"])
-    if len(shards) == 1:
-        columns = shards[0]["columns"]
+    file_ids = {entry["name"]: index for index, entry in enumerate(files)}
+    if cached_catalog is not None:
+        if cached_catalog.plan_digest != metadata["plan_digest"]:
+            raise ValueError("Cached catalog plan_digest differs from shard metadata")
+        columns = shards[0]["columns"] if len(shards) == 1 else _merge_columns(shards, file_ids, cached_catalog.order)
+        catalog_bytes, catalog_sha256 = cached_catalog.catalog_bytes, cached_catalog.catalog_sha256
     else:
-        order = sorted(range(len(names)), key=names.__getitem__)
-        tensors = [tensors[index] for index in order]
-        file_ids = {entry["name"]: index for index, entry in enumerate(files)}
-        columns = _merge_columns(shards, file_ids, np.asarray(order, dtype=np.intp))
-    catalog = {"plan_digest": metadata["plan_digest"], "tensors": tensors}
-    return _write_publication_metadata(Path(directory), metadata, files, catalog, columns)
+        if len(shards) == 1:
+            columns = shards[0]["columns"]
+        else:
+            order = sorted(range(len(names)), key=names.__getitem__)
+            tensors = [tensors[index] for index in order]
+            columns = _merge_columns(shards, file_ids, np.asarray(order, dtype=np.intp))
+        catalog_bytes = orjson.dumps(
+            {"plan_digest": metadata["plan_digest"], "tensors": tensors}, option=orjson.OPT_SORT_KEYS
+        )
+        catalog_sha256 = sha256(catalog_bytes)
+    return _write_publication_metadata(Path(directory), metadata, files, catalog_bytes, catalog_sha256, columns)
 
 
 _CATALOG_FIELDS = ("name", "dtype", "shape", "nbytes", "encoding", "byte_order", "format", "checkpoint_dtype")
@@ -520,54 +637,90 @@ def catalog_entry(metadata):
 
 def _owner_columns(entries, filename):
     """Build the numeric columns in catalog order while the owner's frame records are local."""
-    file_ids = {filename: 0}
-    columns = {
-        "tensors." + key: []
-        for key in (
-            "changed_bytes",
-            "payload_file",
-            "payload_offset",
-            "payload_nbytes",
-            "inner_nbytes",
-            "frame_end",
-            "outer_end",
-            "gap_end",
-        )
-    }
-    columns.update({group + "." + field: [] for group in ("frames", "outer_frames") for field in _FRAME_FIELDS})
-    columns.update({"gaps.offset": [], "gaps.nbytes": []})
+    t_changed = []
+    t_file = []
+    t_offset = []
+    t_nbytes = []
+    t_inner = []
+    t_frame_end = []
+    t_outer_end = []
+    t_gap_end = []
+    f_enc_off = []
+    f_enc_len = []
+    f_dec_off = []
+    f_dec_len = []
+    o_enc_off = []
+    o_enc_len = []
+    o_dec_off = []
+    o_dec_len = []
+    g_off = []
+    g_len = []
     for entry in entries:
         raw = is_raw_encoding(entry["encoding"])
         payload = entry.get("raw" if raw else "outer")
-        values = {
-            "changed_bytes": entry["changed_bytes"],
-            "payload_file": file_ids[payload["file"]] if payload else -1,
-            "payload_offset": payload["encoded_offset"] if payload else 0,
-            "payload_nbytes": payload["encoded_bytes"] if payload else 0,
-            "inner_nbytes": payload["decoded_bytes"] if payload and not raw else 0,
-        }
-        for key, value in values.items():
-            columns["tensors." + key].append(value)
-        for group, frames in (
-            ("frames", entry["frames"]),
-            ("outer_frames", payload.get("frames", []) if payload else []),
-        ):
-            for field in _FRAME_FIELDS:
-                columns[group + "." + field].extend(frame[field] for frame in frames)
-        columns["tensors.frame_end"].append(len(columns["frames.encoded_offset"]))
-        columns["tensors.outer_end"].append(len(columns["outer_frames.encoded_offset"]))
+        t_changed.append(entry["changed_bytes"])
+        if payload:
+            if payload["file"] != filename:
+                raise KeyError(payload["file"])
+            t_file.append(0)
+            t_offset.append(payload["encoded_offset"])
+            t_nbytes.append(payload["encoded_bytes"])
+            t_inner.append(0 if raw else payload["decoded_bytes"])
+        else:
+            t_file.append(-1)
+            t_offset.append(0)
+            t_nbytes.append(0)
+            t_inner.append(0)
+        frames = entry["frames"]
+        if frames:
+            for frame in frames:
+                f_enc_off.append(frame["encoded_offset"])
+                f_enc_len.append(frame["encoded_bytes"])
+                f_dec_off.append(frame["decoded_offset"])
+                f_dec_len.append(frame["decoded_bytes"])
+        if payload and not raw:
+            outer_frames = payload.get("frames")
+            if outer_frames:
+                for frame in outer_frames:
+                    o_enc_off.append(frame["encoded_offset"])
+                    o_enc_len.append(frame["encoded_bytes"])
+                    o_dec_off.append(frame["decoded_offset"])
+                    o_dec_len.append(frame["decoded_bytes"])
+        t_frame_end.append(len(f_enc_off))
+        t_outer_end.append(len(o_enc_off))
         if not raw:
             cursor = 0
-            for frame in entry["frames"]:
-                if cursor < frame["decoded_offset"]:
-                    columns["gaps.offset"].append(cursor)
-                    columns["gaps.nbytes"].append(frame["decoded_offset"] - cursor)
-                cursor = frame["decoded_offset"] + frame["decoded_bytes"]
-            if cursor < entry["nbytes"]:
-                columns["gaps.offset"].append(cursor)
-                columns["gaps.nbytes"].append(entry["nbytes"] - cursor)
-        columns["tensors.gap_end"].append(len(columns["gaps.offset"]))
-    return {key: np.asarray(values, dtype="<i8") for key, values in columns.items()}
+            for frame in frames:
+                dec_off = frame["decoded_offset"]
+                if cursor < dec_off:
+                    g_off.append(cursor)
+                    g_len.append(dec_off - cursor)
+                cursor = dec_off + frame["decoded_bytes"]
+            nbytes = entry["nbytes"]
+            if cursor < nbytes:
+                g_off.append(cursor)
+                g_len.append(nbytes - cursor)
+        t_gap_end.append(len(g_off))
+    return {
+        "tensors.changed_bytes": np.asarray(t_changed, dtype="<i8"),
+        "tensors.payload_file": np.asarray(t_file, dtype="<i8"),
+        "tensors.payload_offset": np.asarray(t_offset, dtype="<i8"),
+        "tensors.payload_nbytes": np.asarray(t_nbytes, dtype="<i8"),
+        "tensors.inner_nbytes": np.asarray(t_inner, dtype="<i8"),
+        "tensors.frame_end": np.asarray(t_frame_end, dtype="<i8"),
+        "tensors.outer_end": np.asarray(t_outer_end, dtype="<i8"),
+        "tensors.gap_end": np.asarray(t_gap_end, dtype="<i8"),
+        "frames.encoded_offset": np.asarray(f_enc_off, dtype="<i8"),
+        "frames.encoded_bytes": np.asarray(f_enc_len, dtype="<i8"),
+        "frames.decoded_offset": np.asarray(f_dec_off, dtype="<i8"),
+        "frames.decoded_bytes": np.asarray(f_dec_len, dtype="<i8"),
+        "outer_frames.encoded_offset": np.asarray(o_enc_off, dtype="<i8"),
+        "outer_frames.encoded_bytes": np.asarray(o_enc_len, dtype="<i8"),
+        "outer_frames.decoded_offset": np.asarray(o_dec_off, dtype="<i8"),
+        "outer_frames.decoded_bytes": np.asarray(o_dec_len, dtype="<i8"),
+        "gaps.offset": np.asarray(g_off, dtype="<i8"),
+        "gaps.nbytes": np.asarray(g_len, dtype="<i8"),
+    }
 
 
 def _merge_columns(shards, file_ids, order):
@@ -602,15 +755,22 @@ def _merge_columns(shards, file_ids, order):
     return merged
 
 
-def _write_publication_metadata(directory, header, files, catalog, columns):
+def _write_publication_metadata(directory, header, files, catalog_bytes, catalog_sha256, columns):
     """Seal the catalog and numeric columns, then link the manifest into place."""
-    records = {}
-    for kind, filename, content in (
-        ("catalog", "catalog.json", orjson.dumps(catalog, option=orjson.OPT_SORT_KEYS)),
-        ("metadata", "metadata.safetensors", save_columns(columns)),
-    ):
-        _write_exclusive(directory / filename, content)
-        records[kind] = {"file": filename, "nbytes": len(content), "sha256": sha256(content)}
+    metadata_bytes = save_columns(columns)
+
+    def _emit_metadata():
+        _write_exclusive(directory / "metadata.safetensors", metadata_bytes)
+        return {"file": "metadata.safetensors", "nbytes": len(metadata_bytes), "sha256": sha256(metadata_bytes)}
+
+    # Overlap fsync of catalog.json and metadata.safetensors + metadata SHA-256.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-delta-seal") as pool:
+        meta_future = pool.submit(_emit_metadata)
+        _write_exclusive(directory / "catalog.json", catalog_bytes)
+        records = {
+            "catalog": {"file": "catalog.json", "nbytes": len(catalog_bytes), "sha256": catalog_sha256},
+            "metadata": meta_future.result(),
+        }
     content = orjson.dumps(header | {"files": files, **records}, option=orjson.OPT_SORT_KEYS)
     temporary = directory / "manifest.json.pending"
     _write_exclusive(temporary, content)
