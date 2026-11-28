@@ -359,26 +359,33 @@ def test_failed_metadata_preparation_cannot_bind_and_is_retryable(planner, monke
     group.bind(scratch())
 
 
-def owner(groups, device="cpu"):
+def owner(groups, device="cpu", *, slots=2, backend=None):
     """A PreparedDelta apply owner over real tensors; tests/manual reuses it on CUDA."""
     value = PreparedDelta.__new__(PreparedDelta)
+    value.device = torch.device(device)
+    if backend is None:
+        backend = SimpleNamespace(
+            batch_plan=None,
+            apply_slab_cache=None,
+            error=torch.zeros(1, dtype=torch.int32, device=value.device),
+        )
+    value.backend = backend
+    value.decoder = SimpleNamespace(decoded_slot_count=slots)
     value.static_plans = [(None, None, g) for g in groups]
-    value.apply_bindings, value.apply_source_patches = [], []
-    size = sum(2 * len(g.sources) + g.metadata_size for g in groups)
-    # Real tensors exercise the exact NumPy slab patch and tensor-view leases.
-    value.apply_host_metadata = torch.empty(size, dtype=torch.int64, pin_memory=device != "cpu")
-    value.apply_metadata = torch.empty(size, dtype=torch.int64, device=device)
-    value.error = torch.zeros(1, dtype=torch.int32, device=device)
+    value.error = backend.error
     value.batches, value.status_checks = [], []
     value.raw_apply = value.raw_apply_inputs = None
     value.raw_pointer_host = None
+    value._staged_apply_meta = value._staged_raw_meta = value._staged_raw_pointers = None
     value.cpu_storages, value.cpu_mirrors = {}, {}
     value.cpu_target_groups, value.cpu_derived = [], []
-    value._prepare_apply_bindings()
+    value.derived, value.computed = [], []
+    value._get_or_build_apply_slab()
     return value
 
 
-def test_slab_patch_rejects_bad_slots_and_rebinds_fresh_owners_from_cache(planner):
+@pytest.mark.parametrize("slots", [1, 2])
+def test_slab_patch_rejects_bad_slots_and_rebinds_fresh_owners_from_cache(planner, slots):
     m = planner
     affine = (420, (420,), (1,), (3, 5, 7, 4), (140, 4, 20, 1))
     g = m.ByteApplyGroup([0, 8192], [4096, 16384], ((linear(4100), 1), (affine, 1)))
@@ -386,54 +393,60 @@ def test_slab_patch_rejects_bad_slots_and_rebinds_fresh_owners_from_cache(planne
     for group in (g, h):
         group.prepare_metadata(0)
     template = tuple(g.metadata_rows)
-    first = owner([g, h])
+    first = owner([g, h], slots=slots)
     prebound = list(first.apply_bindings)
+    slab = first.backend.apply_slab_cache
     for origin in (4096, 8192):
-        first.decoded = [scratch(address=origin), scratch(address=origin + 4096)]
+        first.decoded = [scratch(address=origin + slot * 4096) for slot in range(slots)]
         calls = first._bind_apply_metadata()
         assert calls == prebound
-        position = 0
+        ptr_pos = meta_pos = 0
         for index, group in enumerate((g, h)):
-            middle = position + 2 * len(group.sources)
-            stop = middle + group.metadata_size
-            assert first.apply_host_view[position:middle].tolist() == list(
-                group.pointer_rows(first.decoded[index % 2].data_ptr())
+            ptr_end = ptr_pos + 2 * len(group.sources)
+            meta_end = meta_pos + group.metadata_size
+            assert first.apply_host_view[ptr_pos:ptr_end].tolist() == list(
+                group.pointer_rows(first.decoded[index % slots].data_ptr())
             )
-            assert first.apply_host_view[middle:stop].tolist() == group.metadata_rows
-            assert middle % 2 == position % 2 == 0
-            position = stop
+            assert slab.device_metadata[meta_pos:meta_end].tolist() == group.metadata_rows
+            assert ptr_end % 2 == ptr_pos % 2 == 0
+            ptr_pos, meta_pos = ptr_end, meta_end
     # Undersized or misaligned slots fail before any slab patch.
     before = first.apply_host_view.copy()
-    for decoded, error in (
-        ([scratch(1), scratch()], "exceeds decoded"),
-        ([scratch(address=4104), scratch()], "16-byte aligned"),
-    ):
-        first.decoded = decoded
+    for bad, error in ((scratch(1), "exceeds decoded"), (scratch(address=4104), "16-byte aligned")):
+        first.decoded = [bad, *(scratch() for _ in range(slots - 1))]
         with pytest.raises(ValueError, match=error):
             first._bind_apply_metadata()
         assert first.apply_host_view.tolist() == before.tolist()
-    # The cached template, still unchanged, prepares a fresh owner's own slab
+    # Same backend and slot count reuse the cached slab without re-uploading descriptors.
+    reused = owner([g, h], slots=slots, backend=first.backend)
+    assert reused.backend.apply_slab_cache is slab
+    assert reused.apply_metadata is first.apply_metadata and reused.apply_bindings == prebound
+    reused._release_gpu()
+    # The cached template, still unchanged, prepares a fresh backend's own slab
     # and error gate before any later bind.
     assert g.prepare_metadata(0)
     assert tuple(g.metadata_rows) == template
     assert [program.family for program in g.programs] == ["packed", "word_affine"]
-    second = owner([g, h])
+    second = owner([g, h], slots=slots)
     assert second.apply_metadata is not first.apply_metadata and second.error is not first.error
-    # Bound closures own tensor views until explicit release; the cached groups
-    # must not retain those per-update tensors afterward.
-    first_refs = [weakref.ref(t) for t in (first.apply_host_metadata, first.apply_metadata, first.error)]
-    del calls, prebound
+    # Releasing the owner and clearing the backend slab cache drops all tensor leases;
+    # cached ByteApplyGroup templates must not retain per-backend slab tensors.
+    first_refs = [
+        weakref.ref(t) for t in (first.apply_host_metadata, first.apply_metadata, slab.device_metadata, first.error)
+    ]
+    del calls, prebound, slab
     first._release_gpu()
+    first.backend.apply_slab_cache = None
+    first.backend.error = None
     gc.collect()
     assert all(ref() is None for ref in first_refs)
     prebound = list(second.apply_bindings)
-    second.decoded = [scratch(address=8192), scratch()]
+    second.decoded = [scratch(address=8192 + slot * 4096) for slot in range(slots)]
     calls = second._bind_apply_metadata()
     assert calls == prebound
     assert not planner.launched
     calls[0]()
     assert len(planner.launched) == 2 and all(c[3] is second.error for c in planner.launched)
-    middle = 2 * len(g.sources)
-    assert second.apply_host_view[middle : middle + g.metadata_size].tolist() == list(template)
+    assert second.backend.apply_slab_cache.device_metadata[: g.metadata_size].tolist() == list(template)
     del calls, prebound
     second._release_gpu()
