@@ -479,12 +479,13 @@ class PreparedDelta:
         slab = backend.apply_slab_cache
         uploaded_descriptors = False
         if slab is None or slab.key != cache_key:
+            pin = torch.device(self.device).type == "cuda"
             pointer_total = sum(2 * len(group.sources) for _, _, group in self.static_plans)
             meta_total = sum(group.metadata_size for _, _, group in self.static_plans)
-            host_pointers = torch.empty(pointer_total, dtype=torch.int64, pin_memory=True)
+            host_pointers = torch.empty(pointer_total, dtype=torch.int64, pin_memory=pin)
             host_view = host_pointers.numpy()
             device_pointers = torch.empty(pointer_total, dtype=torch.int64, device=self.device)
-            host_meta = torch.empty(meta_total, dtype=torch.int64, pin_memory=True)
+            host_meta = torch.empty(meta_total, dtype=torch.int64, pin_memory=pin)
             host_meta_view = host_meta.numpy()
             device_metadata = torch.empty(meta_total, dtype=torch.int64, device=self.device)
             indices = [[] for _ in range(slots)]
@@ -517,7 +518,7 @@ class PreparedDelta:
                 word32_contracts += group.word32_contracts
                 ptr_pos, meta_pos = ptr_end, meta_end
             if meta_total:
-                device_metadata.copy_(host_meta, non_blocking=True)
+                device_metadata.copy_(host_meta, non_blocking=pin)
                 self._staged_apply_meta = host_meta
                 uploaded_descriptors = True
             slab = _CachedApplySlab(
@@ -656,35 +657,6 @@ class PreparedDelta:
         self.raw_apply = group.bind_launch(pointers, metadata, self.error)
         self.raw_apply_inputs = masks, pointers, metadata
         return reused
-
-    @profiling.annotate("gpu_delta.prepare.apply_bindings")
-    def _prepare_apply_bindings(self):
-        """Prepare fixed descriptors, target pointers and source-index patches."""
-        self.apply_host_view = self.apply_host_metadata.numpy()
-        indices = [[], []]
-        offsets = [[], []]
-        position = 0
-        for index, (_, _, group) in enumerate(self.static_plans):
-            count = 2 * len(group.sources)
-            start, stop = position + count, position + count + group.metadata_size
-            self.apply_host_view[position:start] = group.base_pointers_array
-            if group.cpu_targets:
-                self.cpu_storages.update(group.cpu_storages)
-                self.cpu_target_groups.append((group, self.apply_host_view[position:start]))
-            self.apply_host_view[start:stop] = group.metadata_array
-            self.apply_bindings.append(
-                group.bind_launch(self.apply_metadata[position:start], self.apply_metadata[start:stop], self.error)
-            )
-            slot = index % 2
-            indices[slot].extend(position + i for i in group.source_indices)
-            offsets[slot].extend(group.sources)
-            position = stop
-        if position != self.apply_host_metadata.numel():
-            raise RuntimeError("GPU delta apply metadata slab capacity mismatch")
-        self.apply_source_patches = [
-            (np.asarray(i, dtype=np.int64), np.asarray(o, dtype=np.int64))
-            for i, o in zip(indices, offsets, strict=True)
-        ]
 
     @profiling.annotate("gpu_delta.pause.bind_apply_metadata")
     def _bind_apply_metadata(self):

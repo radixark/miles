@@ -558,6 +558,7 @@ class CachedCatalog:
 
     plan_digest: str
     names: tuple[str, ...]
+    shard_counts: tuple[int, ...]
     order: np.ndarray | None
     catalog_bytes: bytes
     catalog_sha256: str
@@ -566,6 +567,7 @@ class CachedCatalog:
 def build_cached_catalog(plan_digest: str, shards: Iterable[Mapping]) -> CachedCatalog:
     """Precompute the sorted catalog JSON and global merge index once per stable inventory."""
     shards = list(shards)
+    shard_counts = tuple(len(shard["tensors"]) for shard in shards)
     tensors = [t for shard in shards for t in shard["tensors"]]
     names = tuple(tensor["name"] for tensor in tensors)
     if len(set(names)) != len(names):
@@ -577,7 +579,7 @@ def build_cached_catalog(plan_digest: str, shards: Iterable[Mapping]) -> CachedC
         tensors = [tensors[index] for index in order_list]
         order = np.asarray(order_list, dtype=np.intp)
     catalog_bytes = orjson.dumps({"plan_digest": plan_digest, "tensors": tensors}, option=orjson.OPT_SORT_KEYS)
-    return CachedCatalog(plan_digest, names, order, catalog_bytes, sha256(catalog_bytes))
+    return CachedCatalog(plan_digest, names, shard_counts, order, catalog_bytes, sha256(catalog_bytes))
 
 
 def seal_publication(directory, shards: Iterable[Mapping], *, cached_catalog: CachedCatalog | None = None) -> dict:
@@ -601,7 +603,17 @@ def seal_publication(directory, shards: Iterable[Mapping], *, cached_catalog: Ca
     if cached_catalog is not None:
         if cached_catalog.plan_digest != metadata["plan_digest"]:
             raise ValueError("Cached catalog plan_digest differs from shard metadata")
-        columns = shards[0]["columns"] if len(shards) == 1 else _merge_columns(shards, file_ids, cached_catalog.order)
+        shard_counts = tuple(len(shard["columns"]["tensors.changed_bytes"]) for shard in shards)
+        if shard_counts != cached_catalog.shard_counts:
+            raise ValueError(
+                f"Cached catalog shard row counts {cached_catalog.shard_counts} differ from merged shards {shard_counts}"
+            )
+        if len(shards) == 1:
+            columns = shards[0]["columns"]
+        else:
+            if cached_catalog.order is None or sum(shard_counts) != len(cached_catalog.order):
+                raise ValueError("Cached catalog merge order size differs from merged shard rows")
+            columns = _merge_columns(shards, file_ids, cached_catalog.order)
         catalog_bytes, catalog_sha256 = cached_catalog.catalog_bytes, cached_catalog.catalog_sha256
     else:
         if len(shards) == 1:
@@ -726,6 +738,9 @@ def _owner_columns(entries, filename):
 def _merge_columns(shards, file_ids, order):
     """Interleave owner rows in global name order and keep each tensor's variable-length runs together."""
     owners = [shard["columns"] for shard in shards]
+    total_rows = sum(len(owner["tensors.changed_bytes"]) for owner in owners)
+    if total_rows != len(order):
+        raise ValueError(f"Merged shard row count {total_rows} differs from merge order length {len(order)}")
     merged = {}
     for key in ("changed_bytes", "payload_offset", "payload_nbytes", "inner_nbytes"):
         column = "tensors." + key
