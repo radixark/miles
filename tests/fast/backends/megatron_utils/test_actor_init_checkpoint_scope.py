@@ -60,6 +60,7 @@ class TestActorInitCheckpointScope:
             no_load_optim=mode == "fresh",
             no_load_rng=mode == "fresh",
             ckpt_step=7 if mode == "explicit" else (0 if mode == "fresh" else None),
+            adapter_no_load_optim=mode == "fresh",
         )
         expected = MegatronCkptLoadConfig.for_peer_recovery() if mode == "peer" else request
         expected_fields = {name: vars(expected)[name] for name in CHECKPOINT_LOAD_FIELDS}
