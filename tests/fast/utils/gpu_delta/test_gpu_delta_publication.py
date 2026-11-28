@@ -170,6 +170,71 @@ def test_concurrent_shards_merge_interleaved_tensor_and_frame_rows(tmp_path):
         publication.seal_publication(tmp_path, shards)
 
 
+def test_seal_publication_cached_catalog_matches_cold_and_rejects_drift(tmp_path):
+    cold_dir, warm_dir = tmp_path / "cold", tmp_path / "warm"
+    writers_cold = [_writer(cold_dir, i) for i in range(2)]
+    writers_warm = [_writer(warm_dir, i) for i in range(2)]
+    for writers in (writers_cold, writers_warm):
+        _add(writers[0], "b.weight")
+        writers[0].add_raw_xor_tensor("d.bias", b"1234", {"dtype": "F32", "shape": []})
+        _add(writers[1], "a.weight")
+        writers[1].add_raw_xor_tensor("c.bias", b"abcd", {"dtype": "F32", "shape": []})
+    cold_shards = [w.finish_shard(include_tensors=True) for w in writers_cold]
+    warm_shards = [w.finish_shard(include_tensors=False) for w in writers_warm]
+    cached = publication.build_cached_catalog(cold_shards[0]["metadata"]["plan_digest"], cold_shards)
+    publication.seal_publication(cold_dir, cold_shards)
+    publication.seal_publication(warm_dir, warm_shards, cached_catalog=cached)
+    for filename in ("manifest.json", "catalog.json", "metadata.safetensors"):
+        assert (warm_dir / filename).read_bytes() == (cold_dir / filename).read_bytes()
+
+    # Plan digest mismatch fails cleanly.
+    bad_digest = copy.deepcopy(warm_shards)
+    for shard in bad_digest:
+        shard["metadata"]["plan_digest"] = "c" * 64
+    with pytest.raises(ValueError, match="plan_digest"):
+        publication.seal_publication(tmp_path / "bad_digest", bad_digest, cached_catalog=cached)
+
+    # Drifted total row count fails cleanly before indexing in _merge_columns.
+    dropped_dir = tmp_path / "dropped"
+    w0, w1 = _writer(dropped_dir, 0), _writer(dropped_dir, 1)
+    _add(w0, "b.weight")
+    _add(w1, "a.weight")
+    w1.add_raw_xor_tensor("c.bias", b"abcd", {"dtype": "F32", "shape": []})
+    with pytest.raises(ValueError, match="shard row counts"):
+        publication.seal_publication(
+            dropped_dir,
+            [w0.finish_shard(include_tensors=False), w1.finish_shard(include_tensors=False)],
+            cached_catalog=cached,
+        )
+
+    # Shifted per-shard ownership with the same total count fails cleanly too.
+    shifted_dir = tmp_path / "shifted"
+    w0, w1 = _writer(shifted_dir, 0), _writer(shifted_dir, 1)
+    _add(w0, "b.weight")
+    _add(w1, "a.weight")
+    w1.add_raw_xor_tensor("c.bias", b"abcd", {"dtype": "F32", "shape": []})
+    w1.add_raw_xor_tensor("d.bias", b"1234", {"dtype": "F32", "shape": []})
+    with pytest.raises(ValueError, match="shard row counts"):
+        publication.seal_publication(
+            shifted_dir,
+            [w0.finish_shard(include_tensors=False), w1.finish_shard(include_tensors=False)],
+            cached_catalog=cached,
+        )
+
+    # Shard count mismatch (single-shard cached catalog reused with two shards) fails cleanly.
+    single_dir = tmp_path / "single"
+    ws = _writer(single_dir, 0)
+    _add(ws, "a.weight")
+    single_cached = publication.build_cached_catalog(cold_shards[0]["metadata"]["plan_digest"], [ws.finish_shard()])
+    with pytest.raises(ValueError, match="shard row counts"):
+        publication.seal_publication(tmp_path / "mismatch_shards", warm_shards, cached_catalog=single_cached)
+
+    # Direct _merge_columns call with mismatched order length fails cleanly.
+    file_ids = {s["files"][0]["name"]: i for i, s in enumerate(warm_shards)}
+    with pytest.raises(ValueError, match="merge order length"):
+        publication._merge_columns(warm_shards, file_ids, np.arange(3, dtype=np.intp))
+
+
 def test_unicode_manifest_authenticates_written_bytes_without_changing_plan_json(tmp_path):
     name = "层.é.weight_scale"
     plan = {"name": name}
