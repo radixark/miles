@@ -10,6 +10,7 @@ import torch
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
+from miles.utils.lora.utils import lora_sync_reloads_adapter
 
 if TYPE_CHECKING:
     from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
@@ -83,7 +84,7 @@ def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
     if mode == "broadcast_packed" and (args.train_backend != "megatron" or args.colocate):
         raise ValueError("broadcast_packed requires Megatron non-colocated weight transfer")
-    if args.colocate and args.lora_sync_reload:
+    if lora_sync_reloads_adapter(args):
         from miles.backends.training_utils.weight_update.protocols.lora_reload import UpdateLoraFromTensorsReload
 
         return UpdateLoraFromTensorsReload(args)

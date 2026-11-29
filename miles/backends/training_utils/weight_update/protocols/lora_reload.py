@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 
 class UpdateLoraFromTensorsReload(UpdateWeightFromTensor):
-    """``--lora-sync-reload``: every sync replaces the served adapter with the trainer's."""
+    """Upstream SGLang (lora_sync_reloads_adapter): every sync replaces the served adapter with the trainer's."""
 
     use_weight_update_session = False
 
@@ -67,20 +67,20 @@ class UpdateLoraFromTensorsReload(UpdateWeightFromTensor):
             placement,
             selector,
         )
-        assert not self.needs_base_resync_for_lora, "--lora-sync-reload carries no base weights"
+        assert not self.needs_base_resync_for_lora, "the adapter reload sync carries no base weights"
         self._adapter.clear()
 
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
         for name, tensor in bucket:
             lora_name, hf_key = name.split(":", 1) if ":" in name else (None, name)
-            assert lora_name == LORA_ADAPTER_NAME, f"--lora-sync-reload got a non-adapter tensor {name!r}"
+            assert lora_name == LORA_ADAPTER_NAME, f"the adapter reload sync got a non-adapter tensor {name!r}"
             self._adapter.append((hf_key, tensor.detach()))
 
     def finalize(self, weight_version: int) -> None:
         if self._ipc_gather_group is None:
             return
         adapter, self._adapter = self._adapter, []
-        assert adapter, "--lora-sync-reload: no adapter tensors were streamed"
+        assert adapter, "the adapter reload sync: no adapter tensors were streamed"
         bucket = FlattenedTensorBucket(named_tensors=adapter)
         payload = {"flattened_tensor": bucket.get_flattened_tensor(), "metadata": bucket.get_metadata()}
         serialized = MultiprocessingSerializer.serialize(payload, output_str=True)

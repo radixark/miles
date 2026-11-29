@@ -1,3 +1,4 @@
+import functools
 import json
 import os
 from argparse import Namespace
@@ -44,6 +45,22 @@ def lora_rollout_enabled(args: Namespace) -> bool:
     ``lora_path``, and the adapter weight sync. Training-side LoRA is unaffected.
     """
     return is_lora_enabled(args) and not args.lora_train_only
+
+
+@functools.cache
+def _sglang_updates_adapters_in_place() -> bool:
+    """sglang-miles can refresh a served adapter in place (register_lora_adapter); upstream SGLang cannot."""
+    # local: this module is imported where SGLang is not installed
+    from sglang.srt.managers import io_struct
+
+    return hasattr(io_struct, "RegisterLoRAAdapterReqInput")
+
+
+def lora_sync_reloads_adapter(args: Namespace) -> bool:
+    """A colocated LoRA run on upstream SGLang: each sync unloads the served adapter and loads the trainer's.
+
+    The colocated engines run the SGLang installed beside the trainer, so its API decides the sync."""
+    return args.colocate and lora_rollout_enabled(args) and not _sglang_updates_adapters_in_place()
 
 
 def engine_loads_adapter_from_disk(args: Namespace) -> bool:
