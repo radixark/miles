@@ -269,7 +269,10 @@ class TrainRayActor(NodeProbeMixin):
         init_gloo_group()
 
         if args.train_backend in ("fsdp", "torchtitan") and args.backend.optimizer_cpu_offload:
-            ranks_per_node = args.critic_num_gpus_per_node if role == "critic" else args.actor_num_gpus_per_node
+            # the FSDP backends place one trainer rank per device and fill whole nodes, so the node's device count is
+            # the number of ranks that share its CPUs (the per-role --actor/--critic-num-gpus-per-node are not part of
+            # the trainer's config)
+            ranks_per_node = args.num_gpus_per_node
             threads = host_optimizer_threads(args.backend, ranks_per_node=ranks_per_node)
             if threads is not None:
                 torch.set_num_threads(threads)

@@ -93,3 +93,12 @@ def test_host_optimizer_threads_share_the_node(monkeypatch: pytest.MonkeyPatch) 
     assert host_optimizer_threads(default, ranks_per_node=8, cpu_count=224) is None
     # without the host optimizer there is nothing to size
     assert host_optimizer_threads(_parse(monkeypatch), ranks_per_node=8, cpu_count=224) is None
+
+
+def test_trainer_config_exposes_the_rank_count_the_actor_divides_by() -> None:
+    """TrainRayActor sizes the host pool from args.num_gpus_per_node; the trainer's config must carry that field."""
+    from miles.utils.args.runtime import TrainerConfig
+
+    fields = getattr(TrainerConfig, "model_fields", None) or {f.name for f in dataclasses.fields(TrainerConfig)}
+    assert "num_gpus_per_node" in fields
+    assert "actor_num_gpus_per_node" not in fields  # the per-role counts stay outside the trainer's config
