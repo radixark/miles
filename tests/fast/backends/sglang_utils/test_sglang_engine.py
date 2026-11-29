@@ -12,11 +12,7 @@ pytest.importorskip("sglang")
 from miles.backends.sglang_utils import sglang_engine
 from miles.backends.sglang_utils.server_args_utils import parse_server_args_argv
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
-from miles.backends.sglang_utils.sglang_engine import (
-    _assert_launch_gate_served,
-    assert_routed_experts_retract_forcing_served,
-    compute_engine_launch_cmd,
-)
+from miles.backends.sglang_utils.sglang_engine import _assert_launch_gate_served, compute_engine_launch_cmd
 from miles.utils.lora.utils import build_lora_config
 
 
@@ -184,31 +180,3 @@ class TestTheLaunchGateSglangMustServe:
 
         with pytest.raises(AssertionError, match="--gated-launch-port"):
             _assert_launch_gate_served()
-
-
-class _EnvsWithRetractForcing:
-    SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING = object()
-
-
-class _EnvsWithoutRetractForcing:
-    pass
-
-
-class TestRetractForcingServedCheck:
-    @pytest.fixture(autouse=True)
-    def _fresh_check(self):
-        assert_routed_experts_retract_forcing_served.cache_clear()
-        yield
-        assert_routed_experts_retract_forcing_served.cache_clear()
-
-    def test_an_sglang_that_knows_the_variable_is_accepted(self, monkeypatch) -> None:
-        monkeypatch.setattr(sglang_engine, "Envs", _EnvsWithRetractForcing)
-
-        assert_routed_experts_retract_forcing_served()
-
-    def test_an_sglang_without_the_variable_is_refused(self, monkeypatch) -> None:
-        """Such an sglang would ignore the variable and re-select the experts of every retracted request."""
-        monkeypatch.setattr(sglang_engine, "Envs", _EnvsWithoutRetractForcing)
-
-        with pytest.raises(AssertionError, match="SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING"):
-            assert_routed_experts_retract_forcing_served()

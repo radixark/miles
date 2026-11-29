@@ -617,24 +617,6 @@ class TestInferenceEngineEnvVars:
 
         assert envs.get("SGLANG_PP_LAYER_PARTITION") == expected
 
-    @pytest.mark.parametrize("forcing, expected", [(True, "1"), (False, None)])
-    def test_retract_forcing_reaches_the_engines_only_when_asked(self, monkeypatch, forcing, expected):
-        """SGLang reads retract forcing only from its environment."""
-        served_checks = []
-        monkeypatch.setattr(
-            inference_specs, "assert_routed_experts_retract_forcing_served", lambda: served_checks.append(True)
-        )
-
-        envs = compute_inference_engine_env_vars(
-            make_args(rollout_routing_replay_retract_forcing=forcing),
-            tp_size=1,
-            pp_size=1,
-            health_check_timeout_seconds=20,
-        )
-
-        assert envs.get("SGLANG_ENABLE_ROUTED_EXPERTS_RETRACT_FORCING") == expected
-        assert served_checks == ([True] if forcing else [])
-
     def test_the_engine_gets_the_health_check_budget_its_cell_probes_with(self, monkeypatch):
         monkeypatch.setenv("SGLANG_HEALTH_CHECK_TIMEOUT", "600")
 

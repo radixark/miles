@@ -1,9 +1,9 @@
-"""Qwen3.5-35B-A3B fully-async rollout with R3, retract pauses and retract forcing.
+"""Qwen3.5-35B-A3B fully-async rollout with R3, retract pauses and routed-experts replay on retraction.
 
-4 train GPUs (TP1, DP4, EP4) + four TP1 engines, no DeepEP and no speculative decoding (retract
-forcing rejects TP > 1, DP attention and speculative decoding). Each weight update retracts the
-in-flight requests; their re-prefills are forced to the routed experts captured before the
-retraction, so R3 replays the experts the tokens were sampled with.
+4 train GPUs (TP1, DP4, EP4) + four TP1 engines, no DeepEP and no speculative decoding (the replay
+rejects TP > 1, DP attention and speculative decoding). Each weight update retracts the in-flight
+requests; their re-prefills replay the routed experts captured before the retraction, so R3 replays
+the experts the tokens were sampled with.
 """
 
 import os
@@ -46,10 +46,10 @@ CASE = CaseConfig(
     # miles has no VLM/vision implementation on the training side, so vision weights are
     # never synced; exclude them from the weight-equality check.
     check_weight_update_skip_list=("visual",),
-    # Forcing needs a MoE runner whose routing runs in select_experts.
+    # The replay needs a MoE runner whose routing runs in select_experts.
     extra_args=(
         "--pause-generation-mode retract "
-        "--rollout-routing-replay-retract-forcing "
+        "--sglang-enable-replay-routed-experts-on-retraction "
         "--sglang-moe-runner-backend triton "
     ),
 )

@@ -501,6 +501,8 @@ def _eval_sglang_overrides(args) -> dict:
         # Eval samples never feed training, so the replay side-channels are pure overhead.
         "enable_return_routed_experts": False,
         "enable_return_indexer_topk": False,
+        # The replay requires the routed experts returned, which the line above turns off.
+        "enable_replay_routed_experts_on_retraction": False,
     }
     if args.eval_num_gpus_per_engine != args.rollout_num_gpus_per_engine:
         # Inheriting these across a different engine size gives an engine SGLang refuses to boot.

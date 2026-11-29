@@ -55,8 +55,8 @@ CASE = CaseConfig(
     # miles has no VLM/vision implementation on the training side, so vision weights are
     # never synced; exclude them from the weight-equality check.
     check_weight_update_skip_list=("visual",),
-    # in_place pause: under retract, R3 needs --rollout-routing-replay-retract-forcing, which SGLang
-    # rejects with DP attention; the ..._tp1x4_..._retractforcing case covers retract.
+    # in_place pause: under retract, R3 needs --sglang-enable-replay-routed-experts-on-retraction, which SGLang
+    # rejects with DP attention; the ..._tp1x4_..._retractreplay case covers retract.
     extra_args="--pause-generation-mode in_place "
     + (
         "--sglang-disable-shared-experts-fusion --debug-unified-grad-fused-logprob "
