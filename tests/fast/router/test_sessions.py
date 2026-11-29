@@ -28,8 +28,12 @@ from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
 _INSTANCE_ID = "0123456789abcdef-0"
 
 
-def _create_session(url: str, *, extra_key: str | None = None) -> str:
-    body = {} if extra_key is None else {"extra_key": extra_key}
+def _create_session(url: str, *, extra_key: str | None = None, priority: int | None = None) -> str:
+    body = {}
+    if extra_key is not None:
+        body["extra_key"] = extra_key
+    if priority is not None:
+        body["priority"] = priority
     return requests.post(f"{url}/sessions", json=body, timeout=5.0).json()["session_id"]
 
 
@@ -929,3 +933,26 @@ async def test_store_backed_turn_retries_only_connect_errors(
         expected_calls,
         expected_no_retry,
     )
+
+
+class TestSessionPriority:
+    MESSAGES = [{"role": "user", "content": "prioritize me"}]
+
+    @pytest.mark.parametrize(
+        ("session_priority", "client_body", "expected"),
+        [
+            (0, {}, 0),
+            (3, {"priority": 99}, 3),
+            (None, {"priority": 99}, 99),
+        ],
+        ids=["absent", "overrides_client", "session_unset"],
+    )
+    def test_session_priority_is_forwarded_and_overrides_client_priority(
+        self, router_env, session_priority, client_body, expected
+    ):
+        session_id = _create_session(router_env.url, priority=session_priority)
+
+        response = _post_chat(router_env.url, session_id, {"messages": self.MESSAGES, **client_body})
+
+        assert response.status_code == 200
+        assert router_env.backend.request_log[-1]["priority"] == expected

@@ -156,6 +156,7 @@ def expected_request(
     return_routed_experts: bool = False,
     return_indexer_topk: bool = False,
     extra_key: str | None = None,
+    priority: int | None = None,
 ) -> dict:
     result = {
         "input_ids": input_ids,
@@ -166,6 +167,8 @@ def expected_request(
     }
     if extra_key is not None:
         result["extra_key"] = extra_key
+    if priority is not None:
+        result["priority"] = priority
     return result
 
 
@@ -295,6 +298,30 @@ class TestRadixCacheExtraKey:
                 expected_request(S.SECOND_PROMPT_TOKEN_IDS, extra_key=extra_key),
             ]
         assert [s.kv_cache_namespace for s in listify(result.sample)] == ["train:-:7"]
+
+
+class TestRequestPriority:
+    @pytest.mark.parametrize("priority", [0, 5])
+    def test_every_turn_of_a_sample_carries_its_request_priority(self, variant, generation_env, priority):
+        """Both turns of a multi-turn sample send the same priority and the sample keeps it."""
+        generation_env.mock_server.process_fn = TwoTurnStub.process_fn
+
+        S = TwoTurnStub
+        sample = make_sample(prompt=S.PROMPT)
+        sample.request_priority = priority
+        result = _run_generate(variant, generation_env, sample)
+
+        if is_agentic_variant(variant):
+            assert _strip_pretokenized(result.requests) == [
+                expected_openai_request(S.OPENAI_MESSAGES_FIRST_TURN, priority=priority),
+                expected_openai_request(S.OPENAI_MESSAGES_SECOND_TURN_FROM_CLIENT, priority=priority),
+            ]
+        else:
+            assert result.requests == [
+                expected_request(S.FIRST_PROMPT_TOKEN_IDS, priority=priority),
+                expected_request(S.SECOND_PROMPT_TOKEN_IDS, priority=priority),
+            ]
+        assert [s.request_priority for s in listify(result.sample)] == [priority]
 
 
 class TestExitConditions:
