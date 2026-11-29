@@ -1,0 +1,303 @@
+"""Ergo RL launcher: full-parameter GRPO with a bf16 Megatron trainer and an online-MXFP8 sglang rollout.
+
+Requires the bf16 Ergo export at {model_dir}/{model_name} (Ergo-1-4layer is its first four layers: the dense
+layer 0, MoE layers 1-3 with all 256 experts, layer 3 global).
+
+Args:
+    --model-name: Ergo-1 or Ergo-1-4layer
+    --mode: debug_minimal trains with SGD on a few short samples
+    --tp-size-override / --ep-size-override / --pipeline-parallel-size: the full model's trainer layout
+    --rollout-tp-size: GPUs per sglang engine, which is also its EP size
+
+python scripts/run_ergo.py prepare-data
+python scripts/run_ergo.py prepare-torch-dist --model-name Ergo-1-4layer
+python scripts/run_ergo.py train --model-name Ergo-1-4layer --mode debug_minimal
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+import typer
+
+import miles.utils.external_utils.command_utils as U
+
+app = typer.Typer()
+
+_MEGATRON_MODEL_TYPE = {"Ergo-1": "ergo", "Ergo-1-4layer": "ergo-4layer"}
+_NUM_LAYERS = {"Ergo-1": 64, "Ergo-1-4layer": 4}
+_NUM_QUERY_GROUPS = 8
+_NUM_EXPERTS = 256
+
+
+@dataclass
+class ScriptArgs(U.ExecuteTrainConfig):
+    mode: Literal["normal", "debug_minimal"] = "normal"
+    run_id: str = U.create_run_id()
+    model_name: Literal["Ergo-1", "Ergo-1-4layer"] = "Ergo-1-4layer"
+    task: Literal["gsm8k", "dapo-math"] = "dapo-math"
+    hardware: Literal["auto", "H200", "B200", "B300", "GB200", "GB300"] = "auto"
+    num_gpus_per_node: int | None = None
+
+    data_dir: str = "/root/datasets"
+    model_dir: str = "/root/models"
+    save_dir: str = "/personal/checkpoints"
+    megatron_path: str = "/root/Megatron-LM"
+
+    pipeline_parallel_size: int = 1
+    tp_size_override: int | None = None
+    ep_size_override: int | None = None
+    rollout_tp_size: int | None = None
+
+    reward_model: Literal["deterministic_random", "deepscaler", "math"] | None = None
+    num_rollout: int | None = None
+    rollout_batch_size: int | None = None
+    n_samples_per_prompt: int | None = None
+    rollout_max_response_len: int | None = None
+    global_batch_size: int | None = None
+    max_tokens_per_gpu: int | None = None
+    lr: float = 1e-6
+    skip_saving: bool = False
+
+    # None: on for the toy, whose sync every rollout can afford to verify
+    check_weight_update_equal: bool | None = None
+    extra_args: str = ""
+
+    def __post_init__(self):
+        self.hardware = U.resolve_hardware(self)
+        self.num_gpus_per_node = self.num_gpus_per_node or U.NUM_GPUS_OF_HARDWARE[self.hardware]
+        if self.rollout_tp_size is None:
+            self.rollout_tp_size = min(_NUM_QUERY_GROUPS, self.num_gpus)
+        if self.check_weight_update_equal is None:
+            self.check_weight_update_equal = self.is_4layer
+
+        if self.num_gpus % self.rollout_tp_size != 0 or _NUM_EXPERTS % self.rollout_tp_size != 0:
+            raise ValueError(
+                f"rollout_tp_size {self.rollout_tp_size} must divide {self.num_gpus} GPUs and 256 experts"
+            )
+        if self.tensor_parallel_size > _NUM_QUERY_GROUPS:
+            raise ValueError(f"TP {self.tensor_parallel_size} exceeds the {_NUM_QUERY_GROUPS} KV heads")
+        if self.is_4layer:
+            if self.pipeline_parallel_size != 1:
+                raise NotImplementedError("The toy trains on one node without pipeline parallelism")
+            return
+        if self.tp_size_override is None or self.ep_size_override is None:
+            raise NotImplementedError(
+                "No validated full-model layout yet; pass --tp-size-override and --ep-size-override"
+            )
+        model_parallel = self.tensor_parallel_size * self.pipeline_parallel_size
+        if (
+            self.num_gpus % model_parallel != 0
+            or (self.num_gpus // self.pipeline_parallel_size) % self.expert_parallel_size
+        ):
+            raise ValueError(
+                f"TP{self.tensor_parallel_size} PP{self.pipeline_parallel_size} EP{self.expert_parallel_size} "
+                f"does not tile {self.num_gpus} GPUs"
+            )
+
+    @property
+    def is_4layer(self) -> bool:
+        return self.model_name == "Ergo-1-4layer"
+
+    @property
+    def num_gpus(self) -> int:
+        return self.num_nodes * self.num_gpus_per_node
+
+    @property
+    def hf_checkpoint(self) -> str:
+        return f"{self.model_dir}/{self.model_name}"
+
+    @property
+    def megatron_model_type(self) -> str:
+        return _MEGATRON_MODEL_TYPE[self.model_name]
+
+    @property
+    def tensor_parallel_size(self) -> int:
+        if self.tp_size_override is not None:
+            return self.tp_size_override
+        return min(_NUM_QUERY_GROUPS, self.num_gpus)
+
+    @property
+    def expert_parallel_size(self) -> int:
+        if self.ep_size_override is not None:
+            return self.ep_size_override
+        return self.tensor_parallel_size
+
+
+def _download_dataset(args: ScriptArgs) -> None:
+    backend = args.create_backend()
+    if args.task == "gsm8k":
+        backend.hf_download_dataset("zhuzilin/gsm8k", data_dir=args.data_dir)
+    else:
+        backend.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
+
+
+@app.command()
+@U.dataclass_cli
+def prepare_data(args: ScriptArgs) -> None:
+    _download_dataset(args)
+
+
+def _prepare_torch_dist(args: ScriptArgs) -> None:
+    """bf16 export -> torch_dist; the output re-shards at load."""
+    if not args.is_4layer:
+        raise NotImplementedError("The full model (2.2 TB bf16) needs a multi-node conversion that is not wired yet")
+    # EP alone shards the routed experts that dominate the toy
+    backend = args.create_backend()
+    backend.convert_checkpoint(
+        model_name=args.model_name,
+        megatron_model_type=args.megatron_model_type,
+        num_gpus_per_node=args.num_gpus_per_node,
+        extra_args=(
+            "--bf16 --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1 "
+            f"--expert-model-parallel-size {args.num_gpus_per_node} --expert-tensor-parallel-size 1 "
+            "--megatron-to-hf-mode raw "
+        ),
+        dir_dst=args.model_dir,
+        hf_checkpoint=args.hf_checkpoint,
+        megatron_path=args.megatron_path,
+    )
+
+
+@app.command()
+@U.dataclass_cli
+def prepare_torch_dist(args: ScriptArgs) -> None:
+    _prepare_torch_dist(args)
+
+
+def _train(args: ScriptArgs) -> None:
+    is_debug = args.mode == "debug_minimal"
+    if args.task == "gsm8k":
+        dataset, input_key = Path(args.data_dir) / "gsm8k" / "train.parquet", "messages"
+    else:
+        dataset, input_key = Path(args.data_dir) / "dapo-math-17k" / "dapo-math-17k.jsonl", "prompt"
+
+    ckpt_args = (
+        f"--hf-checkpoint {args.hf_checkpoint} "
+        f"--ref-load {args.model_dir}/{args.model_name}_torch_dist "
+        "--megatron-to-hf-mode raw "
+        "--model-name ergo "
+    )
+
+    reward_model = args.reward_model or (
+        "math" if args.task == "gsm8k" else ("deterministic_random" if is_debug else "deepscaler")
+    )
+    num_rollout = args.num_rollout if args.num_rollout is not None else (2 if is_debug else 3000)
+    rollout_batch_size = args.rollout_batch_size if args.rollout_batch_size is not None else (8 if is_debug else 32)
+    n_samples_per_prompt = (
+        args.n_samples_per_prompt if args.n_samples_per_prompt is not None else (2 if is_debug else 8)
+    )
+    rollout_max_response_len = (
+        args.rollout_max_response_len if args.rollout_max_response_len is not None else (32 if is_debug else 8192)
+    )
+    global_batch_size = args.global_batch_size if args.global_batch_size is not None else (16 if is_debug else 256)
+    rollout_args = (
+        f"--prompt-data {dataset} "
+        f"--input-key {input_key} "
+        "--label-key label "
+        "--apply-chat-template "
+        "--rollout-shuffle "
+        "--balance-data "
+        f"--rm-type {reward_model} "
+        f"--num-rollout {num_rollout} "
+        f"--rollout-batch-size {rollout_batch_size} "
+        f"--n-samples-per-prompt {n_samples_per_prompt} "
+        f"--rollout-max-response-len {rollout_max_response_len} "
+        "--rollout-temperature 1 "
+        f"--global-batch-size {global_batch_size} "
+    )
+
+    max_tokens_per_gpu = (
+        args.max_tokens_per_gpu if args.max_tokens_per_gpu is not None else (2048 if args.is_4layer else 8192)
+    )
+    perf_args = (
+        f"--tensor-model-parallel-size {args.tensor_parallel_size} "
+        "--sequence-parallel "
+        f"--pipeline-model-parallel-size {args.pipeline_parallel_size} "
+        "--context-parallel-size 1 "
+        f"--expert-model-parallel-size {args.expert_parallel_size} "
+        # the expert output norm needs each expert's whole output
+        "--expert-tensor-parallel-size 1 "
+        "--recompute-granularity full "
+        "--recompute-method uniform "
+        "--recompute-num-layers 1 "
+        "--use-dynamic-batch-size "
+        f"--max-tokens-per-gpu {max_tokens_per_gpu} "
+    )
+
+    optimizer_args = (
+        "--optimizer sgd --sgd-momentum 0 --lr 1e-6 --lr-decay-style constant --weight-decay 0 "
+        if is_debug
+        else (
+            f"--optimizer adam --lr {args.lr} --lr-decay-style constant "
+            "--weight-decay 0.1 --adam-beta1 0.9 --adam-beta2 0.98 "
+            "--optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer "
+        )
+    )
+
+    grpo_args = (
+        "--advantage-estimator grpo "
+        "--use-kl-loss "
+        "--kl-loss-coef 0.0 "
+        "--kl-loss-type low_var_kl "
+        "--entropy-coef 0.0 "
+        "--eps-clip 0.2 "
+        "--eps-clip-high 0.28 "
+    )
+
+    # Ergo's routed experts serve online-quantized to MXFP8 on DeepGEMM; the per-expert output norm forbids
+    # splitting an expert across TP ranks, so the engine's EP equals its TP
+    sglang_args = (
+        f"--rollout-num-gpus-per-engine {args.rollout_tp_size} "
+        f"--sglang-ep-size {args.rollout_tp_size} "
+        "--sglang-quantization mxfp8 "
+        "--sglang-moe-runner-backend deep_gemm "
+        "--sglang-mem-fraction-static 0.7 "
+    )
+    if is_debug:
+        sglang_args += "--sglang-context-length 8192 "
+
+    misc_args = (
+        "--accumulate-allreduce-grads-in-fp32 "
+        "--colocate "
+        "--offload-train "
+        f"--actor-num-nodes {args.num_nodes} "
+        f"--actor-num-gpus-per-node {args.num_gpus_per_node} "
+        f"--num-gpus-per-node {args.num_gpus_per_node} "
+        # the bf16 experts re-quantize to MXFP8 in the engine on every sync
+        "--check-weight-update-allow-quant-error "
+    )
+    if args.check_weight_update_equal:
+        misc_args += "--check-weight-update-equal "
+    if not args.skip_saving:
+        misc_args += f"--save {args.save_dir}/{args.run_id} --save-interval 50 "
+
+    train_args = (
+        f"{ckpt_args} "
+        f"{rollout_args} "
+        f"{perf_args} "
+        f"{grpo_args} "
+        f"{optimizer_args} "
+        f"{sglang_args} "
+        f"{misc_args} "
+        f"{U.get_default_wandb_args(__file__, run_id=args.run_id)} "
+        f"{args.extra_args} "
+    )
+    backend = args.create_backend()
+    backend.execute_train(
+        train_args=train_args,
+        num_gpus_per_node=args.num_gpus_per_node,
+        megatron_model_type=args.megatron_model_type,
+        extra_env_vars={"NCCL_TIMEOUT": "3600"},
+        megatron_path=args.megatron_path,
+    )
+
+
+@app.command()
+@U.dataclass_cli
+def train(args: ScriptArgs) -> None:
+    _train(args)
+
+
+if __name__ == "__main__":
+    app()
