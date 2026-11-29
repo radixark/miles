@@ -1,0 +1,94 @@
+import torch
+from megatron.core.inference.contexts import BaseInferenceContext
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.transformer.moe.moe_layer import MoELayer
+from megatron.core.transformer.transformer_layer import TransformerLayer
+
+from miles_plugins.models.ergo.ops import ErgoExpertOutputNorm, ErgoResidualBlend, ErgoRMSNorm
+
+
+class ErgoTransformerLayer(TransformerLayer):
+    """Sandwich-normed block on an fp32 residual stream: for the attention and then the FFN branch,
+    h = blend(post_norm(branch(pre_norm(h))), h)."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        assert self.config.hidden_dropout == 0.0, "Ergo has no hidden dropout"
+        self.post_attention_residual = ErgoResidualBlend(self.config)
+        self.post_ffn_residual = ErgoResidualBlend(self.config)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        context: torch.Tensor | None = None,
+        context_mask: torch.Tensor | None = None,
+        rotary_pos_emb: torch.Tensor | None = None,
+        rotary_pos_cos: torch.Tensor | None = None,
+        rotary_pos_sin: torch.Tensor | None = None,
+        rotary_pos_cos_sin: torch.Tensor | None = None,
+        attention_bias: torch.Tensor | None = None,
+        inference_context: BaseInferenceContext | None = None,
+        packed_seq_params: PackedSeqParams | None = None,
+        sequence_len_offset: torch.Tensor | None = None,
+        padding_mask: torch.Tensor | None = None,
+        input_ids: torch.Tensor | None = None,
+        **kwargs,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        del context_mask, kwargs
+        assert hidden_states.dtype == torch.float32, "Ergo's residual stream is fp32 (--fp32-residual-connection)"
+        attention_output, bias = self.self_attention(
+            self.input_layernorm(hidden_states),
+            attention_mask=attention_mask,
+            inference_context=inference_context,
+            rotary_pos_emb=rotary_pos_emb,
+            rotary_pos_cos=rotary_pos_cos,
+            rotary_pos_sin=rotary_pos_sin,
+            rotary_pos_cos_sin=rotary_pos_cos_sin,
+            attention_bias=attention_bias,
+            packed_seq_params=packed_seq_params,
+            sequence_len_offset=sequence_len_offset,
+        )
+        assert bias is None
+        hidden_states = self.post_attention_residual(self.post_self_attn_layernorm(attention_output), hidden_states)
+
+        mlp_kwargs = {"padding_mask": padding_mask}
+        if self.is_moe_layer:
+            mlp_kwargs["input_ids"] = input_ids
+        mlp_output, bias = self.mlp(self.pre_mlp_layernorm(hidden_states), **mlp_kwargs)
+        assert bias is None
+        hidden_states = self.post_ffn_residual(self.post_mlp_layernorm(mlp_output), hidden_states)
+        return hidden_states, context
+
+
+class ErgoMoELayer(MoELayer):
+    """Megatron's MoE layer plus the two output norms it has no slot for: each routed expert's output is
+    RMS-normalized with that expert's weight before its routing weight applies, and the shared expert's
+    output with its own weight before it joins the routed sum."""
+
+    def __init__(self, config, *args, **kwargs) -> None:
+        super().__init__(config, *args, **kwargs)
+        # A routing weight applied inside the experts would be cancelled by the norm after them; only the
+        # alltoall dispatcher applies --moe-combine-in-fp32's probs at the combine instead.
+        assert config.moe_combine_in_fp32 and config.moe_token_dispatcher_type == "alltoall"
+        assert config.expert_tensor_parallel_size == 1, "the expert norm needs each expert's whole output"
+        assert not config.moe_shared_expert_overlap, "the shared expert output is normed in postprocess"
+        assert not (
+            config.log_moe_overload_factor or config.overlap_dispatch_backward_with_experts_wgrad
+        ), "routed_experts_compute below does not carry these"
+        self.expert_output_norm = ErgoExpertOutputNorm(config)
+        self.shared_expert_output_norm = ErgoRMSNorm(config, config.hidden_size, config.layernorm_epsilon)
+
+    def routed_experts_compute(self, hidden_states: torch.Tensor, probs: torch.Tensor):
+        dispatched_input, tokens_per_expert, permuted_probs = self.token_dispatcher.dispatch_postprocess(
+            hidden_states, probs
+        )
+        expert_output, mlp_bias = self.experts(dispatched_input, tokens_per_expert, permuted_probs)
+        expert_output = self.expert_output_norm(expert_output, tokens_per_expert.tolist(), self.local_expert_indices)
+        return self.token_dispatcher.combine_preprocess(expert_output), mlp_bias
+
+    def postprocess(self, output: torch.Tensor, shared_expert_output: torch.Tensor) -> torch.Tensor:
+        routed = self.token_dispatcher.combine_postprocess(output)
+        dtype = shared_expert_output.dtype
+        shared = self.shared_expert_output_norm(shared_expert_output).to(dtype)
+        return (routed + shared).to(dtype)
