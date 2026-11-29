@@ -515,6 +515,7 @@ def run_forward_backward_pass(
                 "rollout_mask_sums",
                 "loss_weights",
                 "target_tokens",
+                "answer_position",
                 "sample_indices",
                 *sampling_mask_keys,
             ],
