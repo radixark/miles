@@ -14,6 +14,7 @@ from torchtitan.training_engine import TrainingEngine
 
 from miles import platforms
 from miles.backends.torchtitan_utils import routing_replay
+from miles.backends.torchtitan_utils.lora_experts import all_reduce_shared_factor_grads, broadcast_shared_factors
 from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 
 _FLEX_BLOCK = 128
@@ -100,6 +101,14 @@ class TitanTrainer(Configurable):
         self.optimizers = self.engine.optim.optimizers
         self.device = self.engine.device
         self.loss_fn = self.engine.loss_fn
+        ep_mesh = self.parallelism.get_optional_mesh("ep")
+        # the EP peers that each hold a copy of the shared expert LoRA factors
+        self._shared_factor_group = ep_mesh.get_group() if ep_mesh is not None and ep_mesh.size() > 1 else None
+
+    def sync_shared_expert_factors(self) -> None:
+        """Make every EP rank hold EP rank 0's shared expert LoRA factors; call after init and after any load."""
+        if self._shared_factor_group is not None:
+            broadcast_shared_factors(self.model_parts, self._shared_factor_group)
 
     @property
     def step(self) -> int:
@@ -250,6 +259,9 @@ class TitanTrainer(Configurable):
         self.engine.loss = torch.zeros((), device=self.device)
 
     def apply_optimizer_step(self) -> StepMetrics:
+        # before clipping, so the norm and the step see the summed gradient
+        if self._shared_factor_group is not None:
+            all_reduce_shared_factor_grads(self.model_parts, self._shared_factor_group)
         if self.config.row_norm_projection:
             for part in self.model_parts:
                 part.project_row_norms()

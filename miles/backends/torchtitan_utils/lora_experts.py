@@ -10,7 +10,9 @@ from dataclasses import dataclass
 
 import spmd_types as spmd
 import torch
+import torch.distributed as dist
 from torch import nn
+from torch.distributed.tensor import DTensor
 from torchtitan.models.base.module import Module
 from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common.decoder_sharding import dense_param_placement
@@ -81,6 +83,37 @@ class SharedOuterLoRAGroupedLinear(GroupedLinear):
             inner_RL = torch._grouped_mm(x_RI, lora_a.transpose(-2, -1), offs=offsets_E)
             lora_RO = inner_RL @ lora_b[0].t()
         return base_RO + self._lora_scaling * lora_RO
+
+
+def shared_factors(model_parts: list[nn.Module]) -> list[nn.Parameter]:
+    """The factors every expert shares: gate/up ``lora_a`` and down ``lora_b``."""
+    return [
+        (module.lora_a if module.num_linears > 1 else module.lora_b).weight
+        for part in model_parts
+        for module in part.modules()
+        if isinstance(module, SharedOuterLoRAGroupedLinear)
+    ]
+
+
+def _local(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor._local_tensor if isinstance(tensor, DTensor) else tensor
+
+
+def broadcast_shared_factors(model_parts: list[nn.Module], ep_group: dist.ProcessGroup) -> None:
+    """torchtitan's FSDP puts every routed-expert param on the expert-FSDP mesh, which spans no EP peers, so each EP
+    rank holds its own copy of a shared factor and initializes it from its own RNG: make EP rank 0's the copy."""
+    src = dist.get_global_rank(ep_group, 0)
+    with torch.no_grad():
+        for param in shared_factors(model_parts):
+            dist.broadcast(_local(param), src=src, group=ep_group)
+
+
+def all_reduce_shared_factor_grads(model_parts: list[nn.Module], ep_group: dist.ProcessGroup) -> None:
+    """Each EP rank's gradient of a shared factor covers only its own experts' rows; the factor's gradient is their
+    sum (torchtitan sums gradients and divides by the global token count in the loss)."""
+    for param in shared_factors(model_parts):
+        if param.grad is not None:
+            dist.all_reduce(_local(param.grad), op=dist.ReduceOp.SUM, group=ep_group)
 
 
 def _factor_shardings(base: ShardingConfig | None) -> tuple[ShardingConfig | None, ShardingConfig | None]:

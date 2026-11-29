@@ -129,6 +129,8 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
             self._lora_checkpoint = TorchtitanLoraCheckpoint(self.trainer, args, _steps_per_rollout(args))
             if args.lora_adapter_path is not None:
                 iteration = self._lora_checkpoint.restore()
+        # after init, the checkpoint load and the restore, any of which may leave EP ranks with different copies
+        self.trainer.sync_shared_expert_factors()
         # after the restore, which may set the step
         start_rollout_id = self.trainer.step // _steps_per_rollout(args) if iteration is None else iteration + 1
         # after the restore: setup keeps the moments it wrote
