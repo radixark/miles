@@ -137,6 +137,21 @@ async def test_disposing_an_executor_that_never_initialized_is_a_no_op() -> None
     assert executor._init_once.state is InitState.NOT_INITED
 
 
+async def test_disposing_an_initialized_executor_finishes_its_tracking_writers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its W&B writer uploads in the background, so rows it has not sent are lost when the driver kills the actor."""
+    executor = _fresh_executor()
+    with executor._init_once.guarding():
+        pass
+    finished = []
+    monkeypatch.setattr(executor_module, "finish_tracking", lambda: finished.append(True))
+
+    await executor.dispose()
+
+    assert finished == [True]
+
+
 async def test_disposing_an_executor_whose_init_failed_still_sweeps_the_output_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
