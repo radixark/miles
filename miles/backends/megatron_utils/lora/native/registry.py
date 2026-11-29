@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from miles.backends.megatron_utils.lora.native.naming import DeclaredNaming
 from miles.backends.megatron_utils.lora.native.spec.attention import (
     DeepSeekV41AttentionSpec,
+    ErgoAttentionSpec,
     Glm5NextAttentionSpec,
     GQAAttentionSpec,
     HybridGQAGDNAttentionSpec,
@@ -24,6 +25,7 @@ from miles.backends.megatron_utils.lora.native.spec.layout import AttentionSpecB
 from miles.backends.megatron_utils.lora.native.spec.lm_head import InklingLMHeadSpec, LMHeadSpec
 from miles.backends.megatron_utils.lora.native.spec.mlp import (
     DeepSeekV4SharedExpertSpec,
+    ErgoSharedExpertSpec,
     FusedGateUpMLPSpec,
     SplitGateUpMLPSpec,
 )
@@ -96,6 +98,19 @@ def _kimi_k3_arch_spec() -> LoRAArchSpec:
     )
 
 
+def _ergo_arch_spec() -> LoRAArchSpec:
+    attention = ErgoAttentionSpec()
+    return LoRAArchSpec(
+        name=attention.name,
+        attention=attention,
+        mlp=ErgoSharedExpertSpec(),
+        # SGLang serves the adapters under its modules, which carry a `model.` prefix the export's names lack
+        declared_naming=DeclaredNaming(
+            "model.layers.", {"self_attention.": "attention.", "mlp.shared_experts.": "feed_forward."}
+        ),
+    )
+
+
 def _glm5_next_arch_spec() -> LoRAArchSpec:
     attention = Glm5NextAttentionSpec()
     return LoRAArchSpec(
@@ -162,6 +177,7 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "kimi_k25": mla,
         "joyai_llm_flash": mla,
         "kimi_k3": _kimi_k3_arch_spec(),
+        "ergo": _ergo_arch_spec(),
         "inkling_text": inkling,
         "inkling_model": inkling,
         "inkling_mm_model": inkling,

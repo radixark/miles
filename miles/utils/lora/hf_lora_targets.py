@@ -272,6 +272,12 @@ def _inkling_targets(config):
     return attention, tuple(mlp)
 
 
+def _ergo_targets(config):
+    # day-0 adapters: no routed experts, no leading dense FFN
+    mlp = _prefix_paths("feed_forward", "shared_up_proj", "shared_down_proj") if config["num_experts"] else ()
+    return _prefix_paths("attention", "wqkv", "wo"), mlp
+
+
 def _mimo_v2_targets(config):
     # moe_layer_freq lists every layer's MLP: 1 for routed experts (per-expert modules), 0 for dense.
     mlp = []
@@ -349,6 +355,7 @@ _HF_LORA_MODELS = {
         _glm5_next_targets, layer_prefix="model.language_model.layers.*", unwrap_text_config=True
     ),
     "mimo_v2": _HfLoraModelSpec(_mimo_v2_targets),
+    "ergo": _HfLoraModelSpec(_ergo_targets, unembed="output"),
     "inkling_text": _HfLoraModelSpec(_inkling_targets, default_train_unembed=True),
     "inkling_model": _HfLoraModelSpec(_inkling_targets, default_train_unembed=True),
     "inkling_mm_model": _HfLoraModelSpec(

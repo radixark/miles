@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import dataclasses
 
+import torch
 import torch.nn as nn
 
 from miles.backends.megatron_utils.lora.native.modules.linear import (
     LoRAGroupedColumnLinear,
+    LoRALinear,
     LoRAReplicatedPlainLinear,
     LoRASplitAdapter,
     LoRASplitQKV,
@@ -426,6 +428,100 @@ class InklingAttentionSpec(AttentionSpecBase):
             ),
         ),
     )
+
+
+class LoRAPackedQKV(LoRALinear):
+    """One adapter over an HF projection packed [q | k | v] whose MCore host interleaves q, k, v per KV group.
+
+    B trains in the host's layout, so export regroups it: each rank holds whole KV groups, so gathering the
+    ranks' q, k and v rows separately yields the packed HF rows, and load slices them back per group.
+    """
+
+    def _rows_per_group(self) -> tuple[int, int]:
+        config = self.context.transformer_config
+        return config.num_attention_heads // config.num_query_groups * config.kv_channels, config.kv_channels
+
+    def _local_qkv(self, b: torch.Tensor) -> list[torch.Tensor]:
+        q_rows, kv_rows = self._rows_per_group()
+        grouped = b.view(-1, q_rows + 2 * kv_rows, b.shape[1])
+        q, k, v = grouped.split([q_rows, kv_rows, kv_rows], dim=1)
+        return [part.reshape(-1, b.shape[1]) for part in (q, k, v)]
+
+    def export_plan(self, gather) -> list:
+        a = getattr(
+            self, f"{self.param_prefix}_A"
+        )  # config-access-exempt: the projection prefix selects its registered A parameter
+        b = getattr(
+            self, f"{self.param_prefix}_B"
+        )  # config-access-exempt: the projection prefix selects its registered B parameter
+        parts = [gather.request(part, 0) for part in self._local_qkv(b)]
+        name = f"{self.hf_prefix}{self.projection_specs[0].hf_leaf}"
+        return [
+            (f"{name}.lora_A.weight", a),
+            (f"{name}.lora_B.weight", lambda: torch.cat([part() for part in parts], dim=0)),
+        ]
+
+    def load_plan(self, take) -> list:
+        a = getattr(
+            self, f"{self.param_prefix}_A"
+        )  # config-access-exempt: the projection prefix selects its registered A parameter
+        b = getattr(
+            self, f"{self.param_prefix}_B"
+        )  # config-access-exempt: the projection prefix selects its registered B parameter
+        name = f"{self.hf_prefix}{self.projection_specs[0].hf_leaf}"
+        config = self.context.transformer_config
+        q_rows, kv_rows = self._rows_per_group()
+        full_b = take(f"{name}.lora_B.weight")
+        full_q, full_k, full_v = full_b.split(
+            [config.num_query_groups * q_rows, config.num_query_groups * kv_rows, config.num_query_groups * kv_rows]
+        )
+        local_groups = b.shape[0] // (q_rows + 2 * kv_rows)
+        groups = range(self.tp_rank * local_groups, (self.tp_rank + 1) * local_groups)
+        local_b = torch.cat(
+            [
+                torch.cat(
+                    [
+                        full_q[g * q_rows : (g + 1) * q_rows],
+                        full_k[g * kv_rows : (g + 1) * kv_rows],
+                        full_v[g * kv_rows : (g + 1) * kv_rows],
+                    ]
+                )
+                for g in groups
+            ]
+        )
+        return [(a, take(f"{name}.lora_A.weight")), (b, local_b)]
+
+
+class ErgoAttentionSpec(AttentionSpecBase):
+    """Ergo's packed ``attention.wqkv`` as one adapter, plus the row-parallel ``attention.wo``."""
+
+    name = "ergo"
+    family = AttentionFamily.GQA
+    layout = ModuleLayout(
+        name="ergo_attention",
+        present_when_attr="linear_qkv",
+        hf_block_prefix="attention.",
+        singles=(
+            ProjectionBinding(
+                projection=ProjectionSpec("wqkv", "qkv", ShardLayout.COLUMN),
+                module_attr="linear_qkv",
+                in_dim=L.hidden_size,
+                out_dim=L.host_out_local("linear_qkv"),
+                adapter_attr="lora_qkv_adapter",
+                adapter_class=LoRAPackedQKV,
+            ),
+            ProjectionBinding(
+                projection=ProjectionSpec("wo", "o", ShardLayout.ROW),
+                module_attr="linear_proj",
+                in_dim=L.gqa_o_in_local,
+                out_dim=L.hidden_size,
+                adapter_attr="lora_o_adapter",
+            ),
+        ),
+    )
+
+    def validate(self, config, *, tp_size: int) -> None:
+        assert config.num_query_groups % tp_size == 0, "LoRAPackedQKV needs whole KV groups on every TP rank"
 
 
 def _is_replicated_linear(module: nn.Module, full_out: int) -> bool:

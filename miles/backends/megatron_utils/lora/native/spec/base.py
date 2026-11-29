@@ -91,6 +91,8 @@ class MLPLoRASpec(Protocol):
     supported_targets: frozenset[str]
     # regex of the HF blocks (below ``layers.N.``) whose projections this spec adapts
     hf_block_pattern: str
+    # the FC1 layout the spec splits: [gate; up] when True
+    gated_linear_unit: bool
 
     def attach(self, mlp: nn.Module, layer: nn.Module, context: AttachContext) -> int: ...
 
@@ -187,5 +189,7 @@ class LoRAArchSpec:
         )
 
     def validate(self, context: AttachContext) -> None:
-        assert context.transformer_config.gated_linear_unit, "native LoRA's MLP specs assume a gated (SwiGLU) MLP"
+        assert (
+            context.transformer_config.gated_linear_unit == self.mlp.gated_linear_unit
+        ), f"native LoRA's {self.mlp.name} spec assumes gated_linear_unit={self.mlp.gated_linear_unit}"
         self.attention.validate(context.transformer_config, tp_size=context.tp_size)
