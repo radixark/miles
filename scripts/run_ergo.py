@@ -1,10 +1,12 @@
-"""Ergo RL launcher: full-parameter GRPO with a bf16 Megatron trainer and an online-MXFP8 sglang rollout.
+"""Ergo RL launcher: full-parameter or LoRA GRPO with a bf16 Megatron trainer and an online-MXFP8 sglang rollout.
 
 Requires the bf16 Ergo export at {model_dir}/{model_name} (Ergo-1-4layer is its first four layers: the dense
 layer 0, MoE layers 1-3 with all 256 experts, layer 3 global).
 
 Args:
     --model-name: Ergo-1 or Ergo-1-4layer
+    --train-mode: full, or lora (attention wqkv/wo and the shared expert); --lora-train-only keeps serving the base
+    --rollout-bf16 / --no-rollout-fp32-lm-head: serve the experts unquantized / the lm head in bf16
     --mode: debug_minimal trains with SGD on a few short samples
     --tp-size-override / --ep-size-override / --pipeline-parallel-size: the full model's trainer layout
     --rollout-tp-size: GPUs per sglang engine, which is also its EP size
@@ -12,6 +14,7 @@ Args:
 python scripts/run_ergo.py prepare-data
 python scripts/run_ergo.py prepare-torch-dist --model-name Ergo-1-4layer
 python scripts/run_ergo.py train --model-name Ergo-1-4layer --mode debug_minimal
+python scripts/run_ergo.py train --model-name Ergo-1-4layer --mode debug_minimal --train-mode lora
 """
 
 from dataclasses import dataclass
@@ -35,6 +38,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     mode: Literal["normal", "debug_minimal"] = "normal"
     run_id: str = U.create_run_id()
     model_name: Literal["Ergo-1", "Ergo-1-4layer"] = "Ergo-1-4layer"
+    train_mode: Literal["full", "lora"] = "full"
     task: Literal["gsm8k", "dapo-math"] = "dapo-math"
     hardware: Literal["auto", "H200", "B200", "B300", "GB200", "GB300"] = "auto"
     num_gpus_per_node: int | None = None
@@ -62,11 +66,19 @@ class ScriptArgs(U.ExecuteTrainConfig):
     rollout_max_response_len: int | None = None
     global_batch_size: int | None = None
     max_tokens_per_gpu: int | None = None
-    lr: float = 1e-6
+    lr: float | None = None
     skip_saving: bool = False
 
-    # None: on for the toy, whose sync every rollout can afford to verify
+    # adapters on attention wqkv/wo and the shared expert, the projections the engine serves LoRA on
+    lora_rank: int = 32
+    lora_alpha: int = 32
+    # train the adapter but keep serving the frozen base, the unserved leg of a served/unserved A/B
+    lora_train_only: bool = False
+
+    # None: on for the full-parameter toy, whose base sync every rollout can afford to verify
     check_weight_update_equal: bool | None = None
+    # None: on for a served adapter
+    check_lora_weight_equal: bool | None = None
     extra_args: str = ""
 
     def __post_init__(self):
@@ -74,8 +86,14 @@ class ScriptArgs(U.ExecuteTrainConfig):
         self.num_gpus_per_node = self.num_gpus_per_node or U.NUM_GPUS_OF_HARDWARE[self.hardware]
         if self.rollout_tp_size is None:
             self.rollout_tp_size = min(_NUM_QUERY_GROUPS, self.num_gpus)
+        if self.lr is None:
+            self.lr = 1e-5 if self.is_lora else 1e-6
         if self.check_weight_update_equal is None:
-            self.check_weight_update_equal = self.is_4layer
+            self.check_weight_update_equal = self.is_4layer and not self.is_lora
+        if self.check_lora_weight_equal is None:
+            self.check_lora_weight_equal = self.is_lora and not self.lora_train_only
+        if self.lora_train_only and not self.is_lora:
+            raise ValueError("--lora-train-only needs --train-mode lora")
 
         if self.num_gpus % self.rollout_tp_size != 0 or _NUM_EXPERTS % self.rollout_tp_size != 0:
             raise ValueError(
@@ -100,6 +118,16 @@ class ScriptArgs(U.ExecuteTrainConfig):
                 f"TP{self.tensor_parallel_size} PP{self.pipeline_parallel_size} EP{self.expert_parallel_size} "
                 f"does not tile {self.num_gpus} GPUs"
             )
+
+    @property
+    def is_lora(self) -> bool:
+        return self.train_mode == "lora"
+
+    @property
+    def resident_trainer(self) -> bool:
+        """The full-parameter toy trainer (bf16 params, fp32 grads and masters: ~188 GB/GPU at TP4/EP4) backed up to
+        pinned host memory overflows the node's ~944 GB, so it stays on the GPUs and the engine takes 20% of HBM."""
+        return self.is_4layer and not self.is_lora
 
     @property
     def is_4layer(self) -> bool:
@@ -232,7 +260,7 @@ def _train(args: ScriptArgs) -> None:
     )
 
     optimizer_args = (
-        "--optimizer sgd --sgd-momentum 0 --lr 1e-6 --lr-decay-style constant --weight-decay 0 "
+        f"--optimizer sgd --sgd-momentum 0 --lr {args.lr} --lr-decay-style constant --weight-decay 0 "
         if is_debug
         else (
             f"--optimizer adam --lr {args.lr} --lr-decay-style constant "
@@ -260,7 +288,7 @@ def _train(args: ScriptArgs) -> None:
         # all-reduce EP, the backend validated for serving (Ergo otherwise picks DeepEP v2 when EP > 1)
         "--sglang-moe-a2a-backend none "
         "--sglang-attention-backend trtllm_mha "
-        f"--sglang-mem-fraction-static {0.2 if args.is_4layer else 0.7} "
+        f"--sglang-mem-fraction-static {0.2 if args.resident_trainer else 0.7} "
         f"--sglang-context-length {args.sglang_context_length} "
         f"--sglang-chunked-prefill-size {args.sglang_chunked_prefill_size} "
         # the full-attention layers keep every token; the sliding-window pool needs only a window per request
@@ -276,9 +304,7 @@ def _train(args: ScriptArgs) -> None:
     misc_args = (
         "--accumulate-allreduce-grads-in-fp32 "
         "--colocate "
-        # The toy's full-parameter trainer (bf16 params, fp32 grads and masters: ~188 GB/GPU at TP4/EP4) backed up
-        # to pinned host memory overflows the node's ~944 GB, so it stays resident and the engine takes 20% of HBM
-        f"--{'no-' if args.is_4layer else ''}offload-train "
+        f"--{'no-' if args.resident_trainer else ''}offload-train "
         f"--actor-num-nodes {args.num_nodes} "
         f"--actor-num-gpus-per-node {args.num_gpus_per_node} "
         f"--num-gpus-per-node {args.num_gpus_per_node} "
@@ -291,8 +317,25 @@ def _train(args: ScriptArgs) -> None:
     if not args.skip_saving:
         misc_args += f"--save {args.save_dir}/{args.run_id} --save-interval 50 "
 
+    lora_args = ""
+    if args.is_lora:
+        lora_args = (
+            f"--lora-rank {args.lora_rank} "
+            f"--lora-alpha {args.lora_alpha} "
+            "--target-modules all-linear "
+            "--no-gradient-accumulation-fusion "
+            # host mirror of the rollout base, so releasing it does not re-ship the frozen base every step
+            "--lora-base-cpu-backup "
+            "--sglang-lora-backend csgmv "
+        )
+        if args.lora_train_only:
+            lora_args += "--lora-train-only "
+        if args.check_lora_weight_equal:
+            lora_args += "--check-lora-weight-equal "
+
     train_args = (
         f"{ckpt_args} "
+        f"{lora_args} "
         f"{rollout_args} "
         f"{perf_args} "
         f"{grpo_args} "

@@ -61,7 +61,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --hf-checkpoint <SANDBOX>/models/Ergo-1-4layer
   --ref-load <SANDBOX>/models/Ergo-1-4layer_torch_dist
   --megatron-to-hf-mode raw
-  --model-name ergo 
+  --model-name ergo  
   --prompt-data /root/datasets/dapo-math-17k/dapo-math-17k.jsonl
   --input-key prompt
   --label-key label
