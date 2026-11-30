@@ -5,6 +5,8 @@ layer 0, MoE layers 1-3 with all 256 experts, layer 3 global).
 
 Args:
     --model-name: Ergo-1 or Ergo-1-4layer
+    --recipe: dapo-math-lora (the day-0 example: LoRA r32/a64 on dapo-math, AIME eval every 10 steps, 100 steps)
+    --hf-checkpoint: the bf16 export, default {model_dir}/{model_name}
     --train-mode: full, or lora (attention wqkv/wo and the shared expert); --lora-train-only keeps serving the base
     --rollout-bf16 / --no-rollout-fp32-lm-head: serve the experts unquantized / the lm head in bf16
     --mode: debug_minimal trains with SGD on a few short samples
@@ -15,6 +17,8 @@ python scripts/run_ergo.py prepare-data
 python scripts/run_ergo.py prepare-torch-dist --model-name Ergo-1-4layer
 python scripts/run_ergo.py train --model-name Ergo-1-4layer --mode debug_minimal
 python scripts/run_ergo.py train --model-name Ergo-1-4layer --mode debug_minimal --train-mode lora
+MILES_SCRIPT_EXTERNAL_RAY=1 python scripts/run_ergo.py train --model-name Ergo-1 --recipe dapo-math-lora \
+    --hardware GB300 --num-nodes 4 --hf-checkpoint /path/to/ergo-1
 """
 
 from dataclasses import dataclass
@@ -31,6 +35,43 @@ _MEGATRON_MODEL_TYPE = {"Ergo-1": "ergo", "Ergo-1-4layer": "ergo-4layer"}
 _NUM_LAYERS = {"Ergo-1": 64, "Ergo-1-4layer": 4}
 _NUM_QUERY_GROUPS = 8
 _NUM_EXPERTS = 256
+# validated on 4 GB300 nodes: trainer TP8/EP16, one TP16/EP16 engine
+_FULL_MODEL_GPUS = 16
+
+
+@dataclass(frozen=True)
+class _Recipe:
+    task: str
+    reward_model: str
+    train_mode: str
+    lora_rank: int
+    lora_alpha: int
+    rollout_batch_size: int
+    n_samples_per_prompt: int
+    rollout_max_response_len: int
+    global_batch_size: int
+    lr: float
+    num_rollout: int
+    eval_interval: int
+
+
+# the day-0 example: LoRA GRPO on dapo-math with AIME eval, as Kimi K3's validated LoRA run
+_RECIPES = {
+    "dapo-math-lora": _Recipe(
+        task="dapo-math",
+        reward_model="deepscaler",
+        train_mode="lora",
+        lora_rank=32,
+        lora_alpha=64,
+        rollout_batch_size=8,
+        n_samples_per_prompt=8,
+        rollout_max_response_len=4096,
+        global_batch_size=64,
+        lr=1e-5,
+        num_rollout=100,
+        eval_interval=10,
+    )
+}
 
 
 @dataclass
@@ -38,13 +79,17 @@ class ScriptArgs(U.ExecuteTrainConfig):
     mode: Literal["normal", "debug_minimal"] = "normal"
     run_id: str = U.create_run_id()
     model_name: Literal["Ergo-1", "Ergo-1-4layer"] = "Ergo-1-4layer"
-    train_mode: Literal["full", "lora"] = "full"
-    task: Literal["gsm8k", "dapo-math"] = "dapo-math"
+    # fills every recipe field left unset below
+    recipe: Literal["custom", "dapo-math-lora"] = "custom"
+    train_mode: Literal["full", "lora"] | None = None
+    task: Literal["gsm8k", "dapo-math"] | None = None
     hardware: Literal["auto", "H200", "B200", "B300", "GB200", "GB300"] = "auto"
     num_gpus_per_node: int | None = None
 
     data_dir: str = "/root/datasets"
     model_dir: str = "/root/models"
+    # None: {model_dir}/{model_name}
+    hf_checkpoint: str | None = None
     save_dir: str = "/personal/checkpoints"
     megatron_path: str = "/root/Megatron-LM"
 
@@ -67,11 +112,12 @@ class ScriptArgs(U.ExecuteTrainConfig):
     global_batch_size: int | None = None
     max_tokens_per_gpu: int | None = None
     lr: float | None = None
+    eval_interval: int | None = None
     skip_saving: bool = False
 
     # adapters on attention wqkv/wo and the shared expert, the projections the engine serves LoRA on
-    lora_rank: int = 32
-    lora_alpha: int = 32
+    lora_rank: int | None = None
+    lora_alpha: int | None = None
     # train the adapter but keep serving the frozen base, the unserved leg of a served/unserved A/B
     lora_train_only: bool = False
 
@@ -84,8 +130,23 @@ class ScriptArgs(U.ExecuteTrainConfig):
     def __post_init__(self):
         self.hardware = U.resolve_hardware(self)
         self.num_gpus_per_node = self.num_gpus_per_node or U.NUM_GPUS_OF_HARDWARE[self.hardware]
+        if self.recipe != "custom":
+            for name, value in vars(_RECIPES[self.recipe]).items():
+                if getattr(self, name) is None:  # config-access-exempt: the recipe names ScriptArgs fields
+                    setattr(self, name, value)
+        if self.train_mode is None:
+            self.train_mode = "full"
+        if self.task is None:
+            self.task = "dapo-math"
+        if self.lora_rank is None:
+            self.lora_rank = 32
+        if self.lora_alpha is None:
+            self.lora_alpha = 32
+        if self.hf_checkpoint is None:
+            self.hf_checkpoint = f"{self.model_dir}/{self.model_name}"
         if self.rollout_tp_size is None:
-            self.rollout_tp_size = min(_NUM_QUERY_GROUPS, self.num_gpus)
+            # the full model's MXFP8 engine needs 16 GPUs' HBM beside the offloaded trainer's handoff
+            self.rollout_tp_size = min(_NUM_QUERY_GROUPS, self.num_gpus) if self.is_4layer else _FULL_MODEL_GPUS
         if self.lr is None:
             self.lr = 1e-5 if self.is_lora else 1e-6
         if self.check_weight_update_equal is None:
@@ -105,9 +166,10 @@ class ScriptArgs(U.ExecuteTrainConfig):
             if self.pipeline_parallel_size != 1:
                 raise NotImplementedError("The toy trains on one node without pipeline parallelism")
             return
-        if self.tp_size_override is None or self.ep_size_override is None:
+        if self.num_gpus != _FULL_MODEL_GPUS and (self.tp_size_override is None or self.ep_size_override is None):
             raise NotImplementedError(
-                "No validated full-model layout yet; pass --tp-size-override and --ep-size-override"
+                f"The full-model layout is validated on {_FULL_MODEL_GPUS} GPUs; pass --tp-size-override and "
+                f"--ep-size-override for {self.num_gpus}"
             )
         model_parallel = self.tensor_parallel_size * self.pipeline_parallel_size
         if (
@@ -138,10 +200,6 @@ class ScriptArgs(U.ExecuteTrainConfig):
         return self.num_nodes * self.num_gpus_per_node
 
     @property
-    def hf_checkpoint(self) -> str:
-        return f"{self.model_dir}/{self.model_name}"
-
-    @property
     def megatron_model_type(self) -> str:
         return _MEGATRON_MODEL_TYPE[self.model_name]
 
@@ -155,7 +213,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     def expert_parallel_size(self) -> int:
         if self.ep_size_override is not None:
             return self.ep_size_override
-        return self.tensor_parallel_size
+        return self.tensor_parallel_size if self.is_4layer else self.num_gpus // self.pipeline_parallel_size
 
 
 def _download_dataset(args: ScriptArgs) -> None:
@@ -206,9 +264,11 @@ def _train(args: ScriptArgs) -> None:
     else:
         dataset, input_key = Path(args.data_dir) / "dapo-math-17k" / "dapo-math-17k.jsonl", "prompt"
 
+    # the full model loads its trainer base straight from the export; mbridge reads each rank's expert slabs
+    ref_load = f"{args.model_dir}/{args.model_name}_torch_dist" if args.is_4layer else args.hf_checkpoint
     ckpt_args = (
         f"--hf-checkpoint {args.hf_checkpoint} "
-        f"--ref-load {args.model_dir}/{args.model_name}_torch_dist "
+        f"--ref-load {ref_load} "
         "--megatron-to-hf-mode raw "
         "--model-name ergo "
     )
@@ -240,6 +300,17 @@ def _train(args: ScriptArgs) -> None:
         "--rollout-temperature 1 "
         f"--global-batch-size {global_batch_size} "
     )
+    if args.eval_interval is not None:
+        # AIME with the sampling Ergo is served with
+        rollout_args += (
+            f"--eval-interval {args.eval_interval} "
+            f"--eval-prompt-data aime {Path(args.data_dir) / 'aime-2024' / 'aime-2024.jsonl'} "
+            "--eval-input-key prompt "
+            "--n-samples-per-eval-prompt 1 "
+            "--eval-temperature 1.0 "
+            "--eval-top-p 0.99 "
+            f"--eval-max-response-len {rollout_max_response_len} "
+        )
 
     max_tokens_per_gpu = (
         args.max_tokens_per_gpu if args.max_tokens_per_gpu is not None else (4096 if args.is_4layer else 8192)
@@ -271,7 +342,6 @@ def _train(args: ScriptArgs) -> None:
 
     grpo_args = (
         "--advantage-estimator grpo "
-        "--use-kl-loss "
         "--kl-loss-coef 0.0 "
         "--kl-loss-type low_var_kl "
         "--entropy-coef 0.0 "
@@ -309,6 +379,9 @@ def _train(args: ScriptArgs) -> None:
         f"--actor-num-gpus-per-node {args.num_gpus_per_node} "
         f"--num-gpus-per-node {args.num_gpus_per_node} "
     )
+    if not args.is_4layer:
+        # the full model's colocated handoff peaks on the GPU; a host-side peak overflows the node with the backups
+        misc_args += "--colocate-memory-peak-device gpu "
     if not args.rollout_bf16:
         # the bf16 experts re-quantize to MXFP8 in the engine on every sync
         misc_args += "--check-weight-update-allow-quant-error "

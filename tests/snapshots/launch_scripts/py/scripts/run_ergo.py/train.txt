@@ -87,7 +87,6 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --use-dynamic-batch-size
   --max-tokens-per-gpu 4096 
   --advantage-estimator grpo
-  --use-kl-loss
   --kl-loss-coef 0.0
   --kl-loss-type low_var_kl
   --entropy-coef 0.0
