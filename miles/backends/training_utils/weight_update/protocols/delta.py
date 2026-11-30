@@ -401,7 +401,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
             )
             if mode != "in_place":
                 async_utils.wait_futures([async_utils.submit(client.flush_cache()) for client in self.rollout_engines])
-            wave = self.args.update_weight_disk_reload_wave or len(self.rollout_engines)
+            wave = self.args.update_weight_disk_reload_wave or max(1, len(self.rollout_engines))
             results = []
             for start in range(0, len(self.rollout_engines), wave):
                 results += async_utils.wait_futures(
