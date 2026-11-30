@@ -48,6 +48,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     tp_size_override: int | None = None
     ep_size_override: int | None = None
     rollout_tp_size: int | None = None
+    sglang_context_length: int = 32768
+    sglang_chunked_prefill_size: int = 8192
 
     reward_model: Literal["deterministic_random", "deepscaler", "math"] | None = None
     num_rollout: int | None = None
@@ -182,15 +184,15 @@ def _train(args: ScriptArgs) -> None:
     reward_model = args.reward_model or (
         "math" if args.task == "gsm8k" else ("deterministic_random" if is_debug else "deepscaler")
     )
-    num_rollout = args.num_rollout if args.num_rollout is not None else (2 if is_debug else 3000)
+    num_rollout = args.num_rollout if args.num_rollout is not None else (3 if is_debug else 3000)
     rollout_batch_size = args.rollout_batch_size if args.rollout_batch_size is not None else (8 if is_debug else 32)
     n_samples_per_prompt = (
-        args.n_samples_per_prompt if args.n_samples_per_prompt is not None else (2 if is_debug else 8)
+        args.n_samples_per_prompt if args.n_samples_per_prompt is not None else (4 if is_debug else 8)
     )
     rollout_max_response_len = (
-        args.rollout_max_response_len if args.rollout_max_response_len is not None else (32 if is_debug else 8192)
+        args.rollout_max_response_len if args.rollout_max_response_len is not None else (1024 if is_debug else 8192)
     )
-    global_batch_size = args.global_batch_size if args.global_batch_size is not None else (16 if is_debug else 256)
+    global_batch_size = args.global_batch_size if args.global_batch_size is not None else (32 if is_debug else 256)
     rollout_args = (
         f"--prompt-data {dataset} "
         f"--input-key {input_key} "
@@ -208,7 +210,7 @@ def _train(args: ScriptArgs) -> None:
     )
 
     max_tokens_per_gpu = (
-        args.max_tokens_per_gpu if args.max_tokens_per_gpu is not None else (2048 if args.is_4layer else 8192)
+        args.max_tokens_per_gpu if args.max_tokens_per_gpu is not None else (4096 if args.is_4layer else 8192)
     )
     perf_args = (
         f"--tensor-model-parallel-size {args.tensor_parallel_size} "
@@ -252,15 +254,25 @@ def _train(args: ScriptArgs) -> None:
         f"--sglang-ep-size {args.rollout_tp_size} "
         "--sglang-quantization mxfp8 "
         "--sglang-moe-runner-backend deep_gemm "
-        "--sglang-mem-fraction-static 0.7 "
+        # all-reduce EP, the backend validated for serving (Ergo otherwise picks DeepEP v2 when EP > 1)
+        "--sglang-moe-a2a-backend none "
+        "--sglang-attention-backend trtllm_mha "
+        "--sglang-enable-fp32-lm-head "
+        f"--sglang-mem-fraction-static {0.2 if args.is_4layer else 0.7} "
+        f"--sglang-context-length {args.sglang_context_length} "
+        f"--sglang-chunked-prefill-size {args.sglang_chunked_prefill_size} "
+        # the full-attention layers keep every token; the sliding-window pool needs only a window per request
+        "--sglang-swa-full-tokens-ratio 0.05 "
+        # the engine's weight-update endpoints require it; the key only has to agree between miles and its engines
+        f"--sglang-admin-api-key ergo-{args.run_id} "
     )
-    if is_debug:
-        sglang_args += "--sglang-context-length 8192 "
 
     misc_args = (
         "--accumulate-allreduce-grads-in-fp32 "
         "--colocate "
-        "--offload-train "
+        # The toy's full-parameter trainer (bf16 params, fp32 grads and masters: ~188 GB/GPU at TP4/EP4) backed up
+        # to pinned host memory overflows the node's ~944 GB, so it stays resident and the engine takes 20% of HBM
+        f"--{'no-' if args.is_4layer else ''}offload-train "
         f"--actor-num-nodes {args.num_nodes} "
         f"--actor-num-gpus-per-node {args.num_gpus_per_node} "
         f"--num-gpus-per-node {args.num_gpus_per_node} "
@@ -288,7 +300,11 @@ def _train(args: ScriptArgs) -> None:
         train_args=train_args,
         num_gpus_per_node=args.num_gpus_per_node,
         megatron_model_type=args.megatron_model_type,
-        extra_env_vars={"NCCL_TIMEOUT": "3600"},
+        extra_env_vars={
+            "NCCL_TIMEOUT": "3600",
+            # sglang's membind pins the whole TMS host backup to one NUMA node, which cannot hold it
+            "SGLANG_NUMA_BIND_V2": "0",
+        },
         megatron_path=args.megatron_path,
     )
 
