@@ -48,6 +48,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     tp_size_override: int | None = None
     ep_size_override: int | None = None
     rollout_tp_size: int | None = None
+    # serve the experts in bf16 instead of online MXFP8, to separate quantization from other train/rollout gaps
+    rollout_bf16: bool = False
     sglang_context_length: int = 32768
     sglang_chunked_prefill_size: int = 8192
 
@@ -252,7 +254,6 @@ def _train(args: ScriptArgs) -> None:
     sglang_args = (
         f"--rollout-num-gpus-per-engine {args.rollout_tp_size} "
         f"--sglang-ep-size {args.rollout_tp_size} "
-        "--sglang-quantization mxfp8 "
         "--sglang-moe-runner-backend deep_gemm "
         # all-reduce EP, the backend validated for serving (Ergo otherwise picks DeepEP v2 when EP > 1)
         "--sglang-moe-a2a-backend none "
@@ -266,6 +267,8 @@ def _train(args: ScriptArgs) -> None:
         # the engine's weight-update endpoints require it; the key only has to agree between miles and its engines
         f"--sglang-admin-api-key ergo-{args.run_id} "
     )
+    if not args.rollout_bf16:
+        sglang_args += "--sglang-quantization mxfp8 "
 
     misc_args = (
         "--accumulate-allreduce-grads-in-fp32 "
@@ -276,9 +279,10 @@ def _train(args: ScriptArgs) -> None:
         f"--actor-num-nodes {args.num_nodes} "
         f"--actor-num-gpus-per-node {args.num_gpus_per_node} "
         f"--num-gpus-per-node {args.num_gpus_per_node} "
-        # the bf16 experts re-quantize to MXFP8 in the engine on every sync
-        "--check-weight-update-allow-quant-error "
     )
+    if not args.rollout_bf16:
+        # the bf16 experts re-quantize to MXFP8 in the engine on every sync
+        misc_args += "--check-weight-update-allow-quant-error "
     if args.check_weight_update_equal:
         misc_args += "--check-weight-update-equal "
     if not args.skip_saving:

@@ -104,7 +104,6 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --use-precision-aware-optimizer 
   --rollout-num-gpus-per-engine 8
   --sglang-ep-size 8
-  --sglang-quantization mxfp8
   --sglang-moe-runner-backend deep_gemm
   --sglang-moe-a2a-backend none
   --sglang-attention-backend trtllm_mha
@@ -113,7 +112,8 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --sglang-context-length 32768
   --sglang-chunked-prefill-size 8192
   --sglang-swa-full-tokens-ratio 0.05
-  --sglang-admin-api-key ergo-260101-000000-000 
+  --sglang-admin-api-key ergo-260101-000000-000
+  --sglang-quantization mxfp8 
   --accumulate-allreduce-grads-in-fp32
   --colocate
   --no-offload-train
