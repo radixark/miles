@@ -9,7 +9,7 @@ from torch.distributed.tensor import DTensor
 from miles.backends.training_utils.torch_native.offload import move_train_state
 
 register_cuda_ci(
-    est_time=30, suite="stage-b-2-gpu-h200", labels=["fsdp", "torchtitan"], hardware=["hopper"], num_gpus=2
+    est_time=60, suite="stage-b-2-gpu-h200", labels=["fsdp", "torchtitan"], hardware=["hopper"], num_gpus=2
 )
 register_rocm_ci(est_time=60, suite="stage-c-2-gpu-mi350", labels=["fsdp", "torchtitan"])
 
@@ -53,6 +53,36 @@ def test_offload_round_trips_fsdp_state_through_pinned_host_memory(monkeypatch):
         optimizer.step()
     finally:
         dist.destroy_process_group()
+
+
+def _uneven_round_trip(rank: int, port: int) -> None:
+    dist.init_process_group("nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    try:
+        torch.cuda.set_device(rank)
+        torch.manual_seed(0)
+        # 3 rows over 2 ranks: rank 1 holds 1 row of a 2-row padded shard, which FSDP2's _apply re-pads on the host
+        model = nn.Linear(64, 3, bias=False).cuda()
+        fully_shard(model, mesh=init_device_mesh("cuda", (2,)))
+        before = model.weight.full_tensor().cpu()
+
+        # queue GPU work ahead of the device-to-host copy, so a non-blocking copy is still pending when _apply
+        # re-pads from the pinned buffer
+        busy = torch.randn(4096, 4096, device="cuda")
+        for _ in range(50):
+            busy = busy @ busy
+            busy = busy / busy.norm()
+        move_train_state([model], [], to_host=True)
+        move_train_state([model], [], to_host=False)
+
+        assert torch.equal(model.weight.full_tensor().cpu(), before)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_offload_round_trips_unevenly_sharded_fsdp_params():
+    import torch.multiprocessing as mp
+
+    mp.spawn(_uneven_round_trip, args=(29542,), nprocs=2, join=True)
 
 
 if __name__ == "__main__":
