@@ -54,6 +54,7 @@ class _Recipe:
     lr: float
     num_rollout: int
     eval_interval: int
+    sglang_enable_shared_experts_attn_tp: bool
 
 
 # the day-0 example: LoRA GRPO on dapo-math with AIME eval, as Kimi K3's validated LoRA run
@@ -71,6 +72,8 @@ _RECIPES = {
         lr=1e-5,
         num_rollout=100,
         eval_interval=10,
+        # shards the shared expert over the engine's TP group: 15.7 GiB/GPU off the 240 GiB handoff peak
+        sglang_enable_shared_experts_attn_tp=True,
     )
 }
 
@@ -106,6 +109,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     rollout_fp32_lm_head: bool = True
     sglang_context_length: int = 32768
     sglang_chunked_prefill_size: int = 8192
+    sglang_enable_shared_experts_attn_tp: bool | None = None
 
     reward_model: Literal["deterministic_random", "deepscaler", "math"] | None = None
     num_rollout: int | None = None
@@ -377,6 +381,8 @@ def _train(args: ScriptArgs) -> None:
         sglang_args += "--sglang-quantization mxfp8 "
     if args.rollout_fp32_lm_head:
         sglang_args += "--sglang-enable-fp32-lm-head "
+    if args.sglang_enable_shared_experts_attn_tp:
+        sglang_args += "--sglang-enable-shared-experts-attn-tp "
 
     misc_args = (
         "--accumulate-allreduce-grads-in-fp32 "
