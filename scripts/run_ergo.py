@@ -132,6 +132,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     check_weight_update_equal: bool | None = None
     # None: on for a served adapter
     check_lora_weight_equal: bool | None = None
+    # replay the rollout's expert choice in the trainer; without it the train/rollout KL is ~4x higher
+    enable_r3: bool = True
     extra_args: str = ""
 
     def __post_init__(self):
@@ -359,6 +361,8 @@ def _train(args: ScriptArgs) -> None:
         "--eps-clip 0.2 "
         "--eps-clip-high 0.28 "
     )
+    if args.enable_r3:
+        grpo_args += "--use-rollout-routing-replay "
 
     # Ergo's routed experts serve online-quantized to MXFP8 on DeepGEMM; the per-expert output norm forbids
     # splitting an expert across TP ranks, so the engine's EP equals its TP
