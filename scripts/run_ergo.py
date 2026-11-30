@@ -303,6 +303,8 @@ def _train(args: ScriptArgs) -> None:
         f"--n-samples-per-prompt {n_samples_per_prompt} "
         f"--rollout-max-response-len {rollout_max_response_len} "
         "--rollout-temperature 1 "
+        # the response keeps the CONTROL pieces the reward finds the answer by
+        "--custom-generate-function-path miles_plugins.models.ergo.rollout.generate "
         f"--global-batch-size {global_batch_size} "
     )
     if args.eval_interval is not None:

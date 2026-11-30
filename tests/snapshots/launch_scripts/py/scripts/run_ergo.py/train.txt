@@ -74,6 +74,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --n-samples-per-prompt 8
   --rollout-max-response-len 8192
   --rollout-temperature 1
+  --custom-generate-function-path miles_plugins.models.ergo.rollout.generate
   --global-batch-size 256 
   --tensor-model-parallel-size 8
   --sequence-parallel
