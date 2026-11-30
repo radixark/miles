@@ -273,8 +273,12 @@ def _inkling_targets(config):
 
 
 def _ergo_targets(config):
-    # day-0 adapters: no routed experts, no leading dense FFN
-    mlp = _prefix_paths("feed_forward", "shared_up_proj", "shared_down_proj") if config["num_experts"] else ()
+    # the leading dense FFN has no adapter; routed experts are named stacked, one tensor per factor
+    mlp = (
+        _prefix_paths("feed_forward", "shared_up_proj", "shared_down_proj", "experts.up_proj", "experts.down_proj")
+        if config["num_experts"]
+        else ()
+    )
     return _prefix_paths("attention", "wqkv", "wo"), mlp
 
 

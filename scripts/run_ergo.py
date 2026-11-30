@@ -8,6 +8,7 @@ Args:
     --recipe: dapo-math-lora (the day-0 example: LoRA r32/a64 on dapo-math, AIME eval every 10 steps, 100 steps)
     --hf-checkpoint: the bf16 export, default {model_dir}/{model_name}
     --train-mode: full, or lora (attention wqkv/wo and the shared expert); --lora-train-only keeps serving the base
+    --lora-routed-experts: also adapt the routed experts (per-expert A and B)
     --rollout-bf16 / --no-rollout-fp32-lm-head: serve the experts unquantized / the lm head in bf16
     --mode: debug_minimal trains with SGD on a few short samples
     --tp-size-override / --ep-size-override / --pipeline-parallel-size: the full model's trainer layout
@@ -39,6 +40,10 @@ _NUM_QUERY_GROUPS = 8
 _NUM_EXPERTS = 256
 # validated on 4 GB300 nodes: trainer TP8/EP16, one TP16/EP16 engine
 _FULL_MODEL_GPUS = 16
+# the day-0 adapter; all-linear adds the routed experts
+_ATTENTION_AND_SHARED_EXPERT_TARGETS = (
+    "attn,model.layers.*.feed_forward.shared_up_proj,model.layers.*.feed_forward.shared_down_proj"
+)
 
 
 @dataclass(frozen=True)
@@ -128,6 +133,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     lora_alpha: int | None = None
     # train the adapter but keep serving the frozen base, the unserved leg of a served/unserved A/B
     lora_train_only: bool = False
+    lora_routed_experts: bool = False
 
     # None: on for the full-parameter toy, whose base sync every rollout can afford to verify
     check_weight_update_equal: bool | None = None
@@ -167,6 +173,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
             self.check_lora_weight_equal = self.is_lora and not self.lora_train_only
         if self.lora_train_only and not self.is_lora:
             raise ValueError("--lora-train-only needs --train-mode lora")
+        if self.lora_routed_experts and not self.is_lora:
+            raise ValueError("--lora-routed-experts needs --train-mode lora")
 
         if self.num_gpus % self.rollout_tp_size != 0 or _NUM_EXPERTS % self.rollout_tp_size != 0:
             raise ValueError(
@@ -430,7 +438,7 @@ def _train(args: ScriptArgs) -> None:
         lora_args = (
             f"--lora-rank {args.lora_rank} "
             f"--lora-alpha {args.lora_alpha} "
-            "--target-modules all-linear "
+            f"--target-modules {'all-linear' if args.lora_routed_experts else _ATTENTION_AND_SHARED_EXPERT_TARGETS} "
             "--no-gradient-accumulation-fusion "
             # host mirror of the rollout base, so releasing it does not re-ship the frozen base every step
             "--lora-base-cpu-backup "

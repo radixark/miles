@@ -114,6 +114,8 @@ class ExpertsLoRASpec(Protocol):
 
     hf_block_pattern: str | None
     supported_targets: frozenset[str]
+    # one A (gate/up) and one B (down) shared by all experts, as opposed to per-expert A and B
+    shared_outer: bool
 
     def attach(self, mlp: nn.Module, layer: nn.Module, context: AttachContext) -> int: ...
 

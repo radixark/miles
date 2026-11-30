@@ -29,7 +29,11 @@ from miles.backends.megatron_utils.lora.native.spec.mlp import (
     FusedGateUpMLPSpec,
     SplitGateUpMLPSpec,
 )
-from miles.backends.megatron_utils.lora.native.spec.moe import GroupedExpertsSpec, PackedGroupedExpertsSpec
+from miles.backends.megatron_utils.lora.native.spec.moe import (
+    ErgoExpertsSpec,
+    GroupedExpertsSpec,
+    PackedGroupedExpertsSpec,
+)
 from miles.utils.lora.hf_lora_targets import resolve_hf_lora_targets
 from miles.utils.lora.utils import exports_hf_snapshots, matches_lora_target
 
@@ -104,9 +108,15 @@ def _ergo_arch_spec() -> LoRAArchSpec:
         name=attention.name,
         attention=attention,
         mlp=ErgoSharedExpertSpec(),
+        experts=ErgoExpertsSpec(),
         # SGLang serves the adapters under its modules, which carry a `model.` prefix the export's names lack
         declared_naming=DeclaredNaming(
-            "model.layers.", {"self_attention.": "attention.", "mlp.shared_experts.": "feed_forward."}
+            "model.layers.",
+            {
+                "self_attention.": "attention.",
+                "mlp.shared_experts.": "feed_forward.",
+                "mlp.experts.": "feed_forward.experts.",
+            },
         ),
     )
 
@@ -227,8 +237,11 @@ def resolve_adapter_targets(
     )
     _model_type, spec = resolve_config_spec(hf_config)
     assert (
-        not _selects_experts(spec, hf_modules, hf_targets) or experts_shared_outer_loras
-    ), f"native {spec.name} LoRA trains shared-outer expert adapters; pass --experts-shared-outer-loras"
+        not _selects_experts(spec, hf_modules, hf_targets) or experts_shared_outer_loras == spec.experts.shared_outer
+    ), (
+        f"native {spec.name} LoRA trains {'shared-outer' if spec.experts.shared_outer else 'per-expert'} expert "
+        f"adapters; {'pass' if spec.experts.shared_outer else 'drop'} --experts-shared-outer-loras"
+    )
     if spec.fixed_targets is not None:
         _assert_fixed_target_layout(spec, hf_config, hf_targets)
         return spec.fixed_targets.serving(hf_targets)
