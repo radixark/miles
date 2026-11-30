@@ -107,13 +107,13 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --sglang-moe-runner-backend deep_gemm
   --sglang-moe-a2a-backend none
   --sglang-attention-backend trtllm_mha
-  --sglang-enable-fp32-lm-head
   --sglang-mem-fraction-static 0.2
   --sglang-context-length 32768
   --sglang-chunked-prefill-size 8192
   --sglang-swa-full-tokens-ratio 0.05
   --sglang-admin-api-key ergo-260101-000000-000
-  --sglang-quantization mxfp8 
+  --sglang-quantization mxfp8
+  --sglang-enable-fp32-lm-head 
   --accumulate-allreduce-grads-in-fp32
   --colocate
   --no-offload-train

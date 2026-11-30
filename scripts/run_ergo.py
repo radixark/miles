@@ -50,6 +50,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     rollout_tp_size: int | None = None
     # serve the experts in bf16 instead of online MXFP8, to separate quantization from other train/rollout gaps
     rollout_bf16: bool = False
+    # the engine's lm head in fp32; the trainer's logits are bf16
+    rollout_fp32_lm_head: bool = True
     sglang_context_length: int = 32768
     sglang_chunked_prefill_size: int = 8192
 
@@ -258,7 +260,6 @@ def _train(args: ScriptArgs) -> None:
         # all-reduce EP, the backend validated for serving (Ergo otherwise picks DeepEP v2 when EP > 1)
         "--sglang-moe-a2a-backend none "
         "--sglang-attention-backend trtllm_mha "
-        "--sglang-enable-fp32-lm-head "
         f"--sglang-mem-fraction-static {0.2 if args.is_4layer else 0.7} "
         f"--sglang-context-length {args.sglang_context_length} "
         f"--sglang-chunked-prefill-size {args.sglang_chunked_prefill_size} "
@@ -269,6 +270,8 @@ def _train(args: ScriptArgs) -> None:
     )
     if not args.rollout_bf16:
         sglang_args += "--sglang-quantization mxfp8 "
+    if args.rollout_fp32_lm_head:
+        sglang_args += "--sglang-enable-fp32-lm-head "
 
     misc_args = (
         "--accumulate-allreduce-grads-in-fp32 "
