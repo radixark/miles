@@ -12,6 +12,7 @@ Args:
     --mode: debug_minimal trains with SGD on a few short samples
     --tp-size-override / --ep-size-override / --pipeline-parallel-size: the full model's trainer layout
     --rollout-tp-size: GPUs per sglang engine, which is also its EP size
+    --no-offload-train: keep the trainer on the GPUs, e.g. the toy rehearsing the full model's 4-node layout
 
 python scripts/run_ergo.py prepare-data
 python scripts/run_ergo.py prepare-torch-dist --model-name Ergo-1-4layer
@@ -97,6 +98,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     tp_size_override: int | None = None
     ep_size_override: int | None = None
     rollout_tp_size: int | None = None
+    # None: offload, except the resident full-parameter toy
+    offload_train: bool | None = None
     # serve the experts in bf16 instead of online MXFP8, to separate quantization from other train/rollout gaps
     rollout_bf16: bool = False
     # the engine's lm head in fp32; the trainer's logits are bf16
@@ -147,6 +150,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
         if self.rollout_tp_size is None:
             # the full model's MXFP8 engine needs 16 GPUs' HBM beside the offloaded trainer's handoff
             self.rollout_tp_size = min(_NUM_QUERY_GROUPS, self.num_gpus) if self.is_4layer else _FULL_MODEL_GPUS
+        if self.offload_train is None:
+            self.offload_train = not self.resident_trainer
         if self.lr is None:
             self.lr = 1e-5 if self.is_lora else 1e-6
         if self.check_weight_update_equal is None:
@@ -164,7 +169,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
             raise ValueError(f"TP {self.tensor_parallel_size} exceeds the {_NUM_QUERY_GROUPS} KV heads")
         if self.is_4layer:
             if self.pipeline_parallel_size != 1:
-                raise NotImplementedError("The toy trains on one node without pipeline parallelism")
+                raise NotImplementedError("The toy trains without pipeline parallelism")
             return
         if self.num_gpus != _FULL_MODEL_GPUS and (self.tp_size_override is None or self.ep_size_override is None):
             raise NotImplementedError(
@@ -374,7 +379,7 @@ def _train(args: ScriptArgs) -> None:
     misc_args = (
         "--accumulate-allreduce-grads-in-fp32 "
         "--colocate "
-        f"--{'no-' if args.resident_trainer else ''}offload-train "
+        f"--{'' if args.offload_train else 'no-'}offload-train "
         f"--actor-num-nodes {args.num_nodes} "
         f"--actor-num-gpus-per-node {args.num_gpus_per_node} "
         f"--num-gpus-per-node {args.num_gpus_per_node} "
