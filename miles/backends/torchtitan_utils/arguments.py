@@ -157,6 +157,11 @@ def _validate_platform_args(args) -> None:
         raise ValueError(
             f"--log-probs-backend fused is a Triton kernel; on {platform.device_type} use --log-probs-backend torch"
         )
+    if args.tensor_model_parallel_size != 1 and not platform.tensor_parallel:
+        raise NotImplementedError(
+            f"--tensor-model-parallel-size {args.tensor_model_parallel_size} is not supported on "
+            f"{platform.device_type} yet; train with FSDP alone"
+        )
     # colocate syncs through CUDA IPC, outside the transfer modes
     modes = platform.weight_transfer_modes
     if modes is not None and (args.colocate or args.update_weight_transfer_mode not in modes):
