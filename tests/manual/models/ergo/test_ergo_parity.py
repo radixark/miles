@@ -75,7 +75,8 @@ def naive():
 
 
 def _make_checkpoint(config: dict, seed: int = 0) -> dict[str, torch.Tensor]:
-    """Random weights under the export's names, shapes and dtypes: bf16 matmuls, fp32 norms/router/scales."""
+    """Random weights under the export's names, shapes and dtypes: fp32 embedding, norms, router bias and
+    scales, bf16 matmuls and router."""
     generator = torch.Generator().manual_seed(seed)
     hidden, head_dim = config["hidden_size"], config["head_dim"]
     num_heads, num_kv_heads = config["num_attention_heads"], config["num_key_value_heads"]
@@ -88,7 +89,7 @@ def _make_checkpoint(config: dict, seed: int = 0) -> dict[str, torch.Tensor]:
         return 1.0 + 0.1 * torch.randn(*shape, generator=generator)
 
     state = {
-        "tok_embeddings.weight": torch.randn(config["vocab_size"], hidden, generator=generator).bfloat16(),
+        "tok_embeddings.weight": torch.randn(config["vocab_size"], hidden, generator=generator),
         "norm.weight": norm(hidden),
         "output.weight": matmul(config["vocab_size"], hidden, fan_in=hidden),
     }
@@ -114,8 +115,7 @@ def _make_checkpoint(config: dict, seed: int = 0) -> dict[str, torch.Tensor]:
             continue
         shared = config["shared_intermediate_size"]
         state |= {
-            # bf16-representable: the trainer and sglang route with bf16-rounded router weights
-            prefix + "feed_forward.gate_kernel": matmul(hidden, num_experts, fan_in=hidden).float(),
+            prefix + "feed_forward.gate_kernel": matmul(hidden, num_experts, fan_in=hidden),
             prefix + "feed_forward.router_bias": 0.01 * torch.randn(num_experts, generator=generator),
             prefix + "feed_forward.up_proj": matmul(num_experts, hidden, inter, fan_in=hidden),
             prefix + "feed_forward.down_proj": matmul(num_experts, inter, hidden, fan_in=inter),
@@ -404,12 +404,11 @@ def _toy_megatron_config():
 @pytest.fixture(scope="module")
 def megatron_model():
     from megatron.core import parallel_state
-    from megatron.core.models.gpt import GPTModel
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     from megatron.core.transformer.module import Float16Module
 
     from miles.backends.megatron_utils.fp32_param_utils import enforce_marked_param_dtypes
-    from miles_plugins.models.ergo.model import build_ergo_spec, check_ergo_config
+    from miles_plugins.models.ergo.model import build_ergo_model
 
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
     os.environ.setdefault("MASTER_PORT", "29571")
@@ -419,15 +418,11 @@ def megatron_model():
     model_parallel_cuda_manual_seed(0)
 
     config = _toy_megatron_config()
-    check_ergo_config(config)
-    model = GPTModel(
-        config=config,
-        transformer_layer_spec=build_ergo_spec(config),
+    model = build_ergo_model(
+        config,
         vocab_size=TOY_CONFIG["vocab_size"],
         max_sequence_length=TOY_CONFIG["max_position_embeddings"],
-        position_embedding_type="rope",
         rotary_base=TOY_CONFIG["rope_theta"],
-        share_embeddings_and_output_weights=False,
     ).cuda()
     # as miles builds it: Float16Module casts everything to bf16, the marked norms go back to fp32
     model = Float16Module(config, model)
@@ -438,9 +433,18 @@ def megatron_model():
 
 
 def _write_export(state: dict, directory) -> None:
-    """The export's layout: one tensor per shard, indexed by ergo_export_manifest.json."""
+    """The export's layout: one tensor per shard, expert stacks in slabs `<stack>[first:end]`, indexed by
+    ergo_export_manifest.json."""
+    pieces = []
+    for name, tensor in state.items():
+        if name.endswith(("feed_forward.up_proj", "feed_forward.down_proj")):
+            pieces += [
+                (f"{name}[{first}:{first + 4}]", tensor[first : first + 4]) for first in range(0, len(tensor), 4)
+            ]
+        else:
+            pieces.append((name, tensor))
     shards = []
-    for index, (name, tensor) in enumerate(state.items()):
+    for index, (name, tensor) in enumerate(pieces):
         shard = f"shard-{index:05d}.safetensors"
         save_file({name: tensor.contiguous()}, os.path.join(directory, shard))
         shards.append({"tensor": name, "shard": shard})

@@ -2,6 +2,7 @@
 
 import json
 import os
+from collections import defaultdict
 
 import torch
 from megatron.core.activations import squared_relu
@@ -15,20 +16,40 @@ _VOCAB_PADDED_NAMES = ("embedding.word_embeddings.weight", "output_layer.weight"
 
 
 class _ErgoSafeTensorIO(SafeTensorIO):
-    """The export indexes its one-tensor shards in ergo_export_manifest.json rather than
-    model.safetensors.index.json, and a slab name `<stack>[first:end]` reads only those experts."""
+    """The export indexes its shards in ergo_export_manifest.json rather than model.safetensors.index.json, and
+    stores each expert stack as slabs `<stack>[first:end]`; a requested slab is read from the stored slab that
+    holds it, without the rest of that slab."""
 
     def __init__(self, hf_dir: str) -> None:
         super().__init__(hf_dir)
         with open(os.path.join(hf_dir, "ergo_export_manifest.json")) as f:
-            self.index = {shard["tensor"]: shard["shard"] for shard in json.load(f)["shards"]}
+            shards = json.load(f)["shards"]
+        self.index = {}
+        # stack -> [(first, end, stored name, shard)]
+        self.slabs = defaultdict(list)
+        for shard in shards:
+            stack, slab = weight_mapping.split_slab_name(shard["tensor"])
+            if slab is None:
+                self.index[stack] = shard["shard"]
+            else:
+                self.slabs[stack].append((slab.start, slab.stop, shard["tensor"], shard["shard"]))
 
     def load_some_hf_weight(self, hf_weight_names: list[str]) -> dict[str, torch.Tensor]:
         weights = {}
         for name in hf_weight_names:
             stack, slab = weight_mapping.split_slab_name(name)
-            with safe_open(os.path.join(self.hf_dir, self.index[stack]), framework="pt", device="cpu") as f:
-                weights[name] = f.get_tensor(stack) if slab is None else f.get_slice(stack)[slab]
+            if slab is None:
+                with safe_open(os.path.join(self.hf_dir, self.index[name]), framework="pt", device="cpu") as f:
+                    weights[name] = f.get_tensor(name)
+                continue
+            (first, stored_name, shard), *rest = [
+                (first, stored_name, shard)
+                for first, end, stored_name, shard in self.slabs[stack]
+                if first <= slab.start and slab.stop <= end
+            ]
+            assert not rest, f"{name} lies in more than one stored slab"
+            with safe_open(os.path.join(self.hf_dir, shard), framework="pt", device="cpu") as f:
+                weights[name] = f.get_slice(stored_name)[slab.start - first : slab.stop - first]
         return weights
 
 
@@ -56,10 +77,14 @@ class ErgoBridge(LLMBridge):
         return [weight_mapping.hf_name(mcore_weights_name)]
 
     def _weight_to_mcore_format(self, mcore_weights_name: str, hf_weights: list[torch.Tensor]) -> torch.Tensor:
-        if mcore_weights_name in _VOCAB_PADDED_NAMES:
-            return super()._weight_to_mcore_format(mcore_weights_name, hf_weights)
-        # the load casts to the param dtype, so the fp32 norms stay fp32 and the router rounds to bf16 as in sglang
+        # the load casts to the param dtype, so the fp32 embedding and norms stay fp32 (mbridge's own vocab
+        # padding would round them to bf16 first)
         (hf_weight,) = hf_weights
+        if mcore_weights_name in _VOCAB_PADDED_NAMES:
+            assert hf_weight.shape[0] == self.vocab_size
+            return torch.cat(
+                [hf_weight, hf_weight.new_zeros(self.padded_vocab_size - self.vocab_size, hf_weight.shape[1])]
+            )
         hf_config = self.hf_config
         shapes = weight_mapping.ErgoShapes(
             num_attention_heads=hf_config.num_attention_heads,
