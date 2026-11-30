@@ -137,8 +137,16 @@ class TestServerArgsToArgv:
     def test_the_identity_flags_are_always_rendered_exactly_once(self):
         """Model path, addressing, and device must stay explicit even at CLI defaults."""
         argv = server_args_to_argv(_server_args())
-        for flag in ("--trust-remote-code", "--model-path", "--host", "--port", "--device"):
+        for flag in ("--trust-remote-code", "--model-path", "--host", "--port", "--device", "--moe-a2a-backend"):
             assert argv.count(flag) == 1
+
+    def test_a_default_moe_a2a_backend_is_rendered_explicitly(self):
+        """sglang tells an explicit `--moe-a2a-backend none` from the default, so the default must still render."""
+        server_args = _server_args()
+        server_args["moe_a2a_backend"] = "none"
+        argv = server_args_to_argv(server_args)
+        assert argv[argv.index("--moe-a2a-backend") + 1] == "none"
+        _assert_roundtrips(server_args)
 
     def test_an_unspecified_device_renders_the_auto_detected_accelerator(self, monkeypatch):
         """An unset low-level device renders the accelerator chosen by ServerArgs instead of the text None."""
