@@ -26,6 +26,8 @@ class NeuronPlatform(Platform):
     triton_kernels = False
     # neuronx-cc cannot lower torch._grouped_mm; routed experts run on the NKI blockwise kernels
     grouped_mm = False
+    # a compiled, rematerialized block under TP fails in dynamo (it traces a tensor with a grad_fn)
+    tensor_parallel = False
     # sglang-neuron reloads a checkpoint from disk into its compiled graphs; it takes no tensor or NCCL updates
     weight_transfer_modes = frozenset({"disk-delta"})
     # upstream SGLang, which sglang-neuron plugs into, has no --enable-prefill-weight-versions

@@ -76,7 +76,7 @@ def build_model_config(
     model = builder(args.backend.titan_model_flavor, **kwargs)
     _disable_load_balancing(model)
     if not platforms.current_platform.grouped_mm:
-        _use_neuron_routed_experts(model, parallelism=parallelism, seq_len=args.backend.seq_length)
+        _use_neuron_routed_experts(model, seq_len=args.backend.seq_length)
     if not platforms.current_platform.flex_attention:
         _replace_inner_attention(model)
         _check_gated_delta_runs_without_tp(model, tp=parallelism.tensor_parallel_degree)
@@ -359,18 +359,13 @@ class NeuronRoutedExperts(RoutedExperts):
         return output_TD.type_as(x_TD)
 
 
-# the NKI blockwise MoE kernels take whole experts and a multiple of this many tokens a call
+# the NKI blockwise MoE kernels take a multiple of this many tokens a call
 _NEURON_MOE_TOKEN_MULTIPLE = 8192
 
 
-def _use_neuron_routed_experts(model: BaseModel.Config, *, parallelism: ParallelismConfig, seq_len: int) -> None:
+def _use_neuron_routed_experts(model: BaseModel.Config, *, seq_len: int) -> None:
     for layer in model.layers:
         for _, experts, parent, field_name in layer.traverse(RoutedExperts.Config, recurse=True):
-            if parallelism.tensor_parallel_degree > 1:
-                raise NotImplementedError(
-                    f"--tensor-model-parallel-size {parallelism.tensor_parallel_degree} with MoE is not supported on "
-                    "neuron: its MoE kernels take whole experts"
-                )
             # every microbatch pads to --seq-length (static shapes)
             if seq_len % _NEURON_MOE_TOKEN_MULTIPLE:
                 raise ValueError(
