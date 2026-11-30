@@ -101,3 +101,58 @@ def test_restricted_datum_validates_128_bin_distribution_and_answer_token():
     bad = {**datum, "target_tokens": [193, 194, 200]}
     with pytest.raises(UserInputError, match="selected answer token"):
         validate_batch_payload(CommandOp.FORWARD_BACKWARD, {**payload, "datums": [bad]}, config)
+
+
+@pytest.mark.parametrize("dp_size", [1, 4, 8])
+@pytest.mark.parametrize("num_microbatches", [1, 3])
+def test_restricted_loss_global_mean_survives_dp_and_microbatch_scaling(dp_size, num_microbatches):
+    from dataclasses import replace
+
+    from miles.backends.training_utils.loss.objective import loss_function
+    from miles.backends.training_utils.parallel import GroupInfo, set_parallel_state
+
+    torch.manual_seed(19)
+    batch_size, vocab_size = 24, 192
+    candidates = list(range(32, 160))
+    noise = torch.randn(batch_size, 2, vocab_size)
+    targets = torch.softmax(torch.randn(batch_size, 128), -1)
+    parameter = torch.randn(vocab_size, requires_grad=True)
+    reference_parameter = parameter.detach().clone().requires_grad_(True)
+    reference = -(
+        (reference_parameter + noise[:, 0])[:, candidates].log_softmax(-1) * targets
+    ).sum() / batch_size
+    reference.backward()
+    aggregate_gradient = torch.zeros_like(parameter)
+    args = make_args(true_on_policy_mode=False, multi_lora=True, vocab_size=vocab_size)
+    rows_per_microbatch = batch_size // dp_size // num_microbatches
+    for rank in range(dp_size):
+        state = make_parallel_state()
+        dp = GroupInfo(rank=rank, size=dp_size, group=None)
+        set_parallel_state(replace(state, intra_dp=dp, intra_dp_cp=dp))
+        for microbatch in range(num_microbatches):
+            start = (rank * num_microbatches + microbatch) * rows_per_microbatch
+            end = start + rows_per_microbatch
+            logits = (parameter + noise[start:end]).reshape(1, -1, vocab_size)
+            batch = {
+                "loss_fn": "restricted_cross_entropy",
+                "loss_fn_config": {
+                    "candidate_token_ids": ",".join(map(str, candidates)),
+                    "global_batch_size": float(batch_size),
+                },
+                "unconcat_tokens": [torch.arange(2) for _ in range(rows_per_microbatch)],
+                "target_tokens": [[candidates[0]] for _ in range(rows_per_microbatch)],
+                "answer_position": [[0] for _ in range(rows_per_microbatch)],
+                "loss_weights": targets[start:end].tolist(),
+                "loss_masks": [torch.ones(1) for _ in range(rows_per_microbatch)],
+                "total_lengths": [2] * rows_per_microbatch,
+                "response_lengths": [1] * rows_per_microbatch,
+                "sample_indices": list(range(start, end)),
+            }
+            loss, _, _ = loss_function(
+                args, batch, num_microbatches, logits,
+                apply_megatron_loss_scaling=True, num_rollouts=batch_size,
+            )
+            gradient = torch.autograd.grad(loss, parameter)[0]
+            aggregate_gradient += gradient / num_microbatches / dp_size
+    torch.testing.assert_close(aggregate_gradient, reference_parameter.grad, rtol=1e-5, atol=1e-6)
+    make_parallel_state()
