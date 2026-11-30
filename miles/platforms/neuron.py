@@ -20,6 +20,8 @@ class NeuronPlatform(Platform):
     flex_attention = False
     # gather's scatter_add backward races the collectives and reads out of bounds
     gather_backward = False
+    # no Triton on neuron (--log-probs-backend fused is refused)
+    triton_kernels = False
 
     def __init__(self) -> None:
         # torch-neuronx's allocator is not a c10 DeviceAllocator, so torch.accelerator's memory
