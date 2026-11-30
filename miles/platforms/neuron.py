@@ -22,6 +22,8 @@ class NeuronPlatform(Platform):
     flex_attention = False
     # gather's scatter_add backward races the collectives and reads out of bounds
     gather_backward = False
+    # no Triton on neuron (--log-probs-backend fused is refused)
+    triton_kernels = False
     # neuronx-cc cannot lower torch._grouped_mm; routed experts run on the NKI blockwise kernels
     grouped_mm = False
     # sglang-neuron reloads a checkpoint from disk into its compiled graphs; it takes no tensor or NCCL updates
