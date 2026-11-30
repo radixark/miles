@@ -3,7 +3,7 @@ from model_args_utils import moe_layer_freq
 
 def model_args(nlayers: int = 64) -> str:
     return (
-        "--spec miles_plugins.models.ergo get_ergo_spec "
+        "--custom-model-provider-path miles_plugins.models.ergo.ergo_model_provider "
         "--disable-bias-linear "
         f"--num-layers {nlayers} "
         "--hidden-size 8192 "

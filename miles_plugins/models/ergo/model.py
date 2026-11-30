@@ -1,12 +1,16 @@
 import copy
 from functools import partial
 
+import torch
 from megatron.core.activations import squared_relu
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear
+from megatron.core.models.gpt import GPTModel
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.utils import is_layer_window_attention
+from megatron.training.arguments import core_transformer_config_from_args
 
+from miles.backends.megatron_utils.fp32_param_utils import mark_param_dtype
 from miles_plugins.models.ergo.layers import ErgoMoELayer, ErgoTransformerLayer
 from miles_plugins.models.ergo.ops import ErgoCastRMSNorm, ErgoRMSNorm
 
@@ -52,7 +56,31 @@ def build_ergo_spec(config, vp_stage=None):
     return block_spec
 
 
-def get_ergo_spec(args, config, vp_stage):
-    del args
+def build_ergo_model(config, *, vocab_size: int, max_sequence_length: int, rotary_base: float, **kwargs) -> GPTModel:
     check_ergo_config(config)
-    return build_ergo_spec(config, vp_stage=vp_stage)
+    model = GPTModel(
+        config=config,
+        transformer_layer_spec=build_ergo_spec(config, vp_stage=kwargs.get("vp_stage")),
+        vocab_size=vocab_size,
+        max_sequence_length=max_sequence_length,
+        position_embedding_type="rope",
+        rotary_base=rotary_base,
+        share_embeddings_and_output_weights=False,
+        **kwargs,
+    )
+    if model.pre_process:
+        # the checkpoint's embedding is fp32 and feeds the fp32 residual stream unrounded
+        mark_param_dtype(model.embedding.word_embeddings.weight, torch.float32)
+    return model
+
+
+def ergo_model_provider(pre_process=True, post_process=True, vp_stage=None, *, args) -> GPTModel:
+    return build_ergo_model(
+        core_transformer_config_from_args(args.backend),
+        vocab_size=args.backend.padded_vocab_size,
+        max_sequence_length=args.backend.max_position_embeddings,
+        rotary_base=args.backend.rotary_base,
+        pre_process=pre_process,
+        post_process=post_process,
+        vp_stage=vp_stage,
+    )

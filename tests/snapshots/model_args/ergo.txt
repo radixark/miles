@@ -1,6 +1,5 @@
-"--spec"
-"miles_plugins.models.ergo"
-"get_ergo_spec"
+"--custom-model-provider-path"
+"miles_plugins.models.ergo.ergo_model_provider"
 "--disable-bias-linear"
 "--num-layers"
 "64"

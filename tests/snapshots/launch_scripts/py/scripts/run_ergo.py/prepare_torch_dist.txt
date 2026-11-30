@@ -1,7 +1,7 @@
 ### 0
 PYTHONPATH=<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath torchrun
   --nproc-per-node 8 <REPO_ROOT>/tools/convert_hf_to_torch_dist.py
-  --spec miles_plugins.models.ergo get_ergo_spec
+  --custom-model-provider-path miles_plugins.models.ergo.ergo_model_provider
   --disable-bias-linear
   --num-layers 4
   --hidden-size 8192

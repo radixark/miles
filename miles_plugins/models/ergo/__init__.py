@@ -1,7 +1,7 @@
-def get_ergo_spec(*args, **kwargs):
-    from .model import get_ergo_spec as get_spec
+def ergo_model_provider(*args, **kwargs):
+    from .model import ergo_model_provider as provider
 
-    return get_spec(*args, **kwargs)
+    return provider(*args, **kwargs)
 
 
-__all__ = ["get_ergo_spec"]
+__all__ = ["ergo_model_provider"]
