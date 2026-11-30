@@ -951,6 +951,21 @@ def test_disaggregated_weight_sync_reads_host_backup_only_when_asleep(
 
 
 @pytest.mark.parametrize("offload_train", [False, True])
+def test_colocated_lora_reads_memory_saver_backup_only_when_offloaded(
+    actor_module: Any, monkeypatch: pytest.MonkeyPatch, offload_train: bool
+) -> None:
+    worker = _weight_update_worker(actor_module, monkeypatch)
+    worker.args.colocate = True
+    worker.args.offload_train = offload_train
+    worker.args.offload_train_target = "cpu"
+    worker.with_ref = False
+    worker.with_opd_teacher = False
+    monkeypatch.setattr(actor_module, "is_lora_enabled", lambda _args: True)
+
+    assert worker._weight_sync_reads_tms_backup is offload_train
+
+
+@pytest.mark.parametrize("offload_train", [False, True])
 def test_offloading_keeps_weight_backup_without_reference_model(
     actor_module: Any, monkeypatch: pytest.MonkeyPatch, offload_train: bool
 ) -> None:
