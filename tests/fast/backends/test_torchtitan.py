@@ -987,11 +987,19 @@ def test_sleep_and_wake_leave_cpu_offloaded_training_state_on_the_host(monkeypat
     actor = titan_actor.TorchtitanTrainRayActor.__new__(titan_actor.TorchtitanTrainRayActor)
     actor.args = SimpleNamespace(offload_train=True, backend=SimpleNamespace(optimizer_cpu_offload=cpu_offload))
     actor.model_parts, actor.optimizers = [], []
+    # torchtitan's checkpoint cache, which a move drops and rebuilds (checkpoint_cache_released)
+    from torchtitan.components.checkpointer import MODEL
+
+    rebuilt: list[bool] = []
+    cache = SimpleNamespace(cached_state_dict={"stale": None}, state_dict=lambda: rebuilt.append(True))
+    actor.trainer = SimpleNamespace(engine=SimpleNamespace(checkpointer=SimpleNamespace(states={MODEL: cache})))
 
     actor.sleep()
     actor.wake_up()
 
     assert moved == ([] if cpu_offload else [True, False])
+    assert len(rebuilt) == len(moved)
+    assert cache.cached_state_dict == ({"stale": None} if cpu_offload else {})
 
 
 class _SplittingExpertAdapter:
