@@ -269,6 +269,46 @@ def test_full_distribution_has_zero_constant_reward_gradient(mode: str) -> None:
     torch.testing.assert_close(gradient, torch.zeros_like(gradient), atol=1e-12, rtol=0)
 
 
+def test_opd_advantage_needs_trainer_log_probs_for_the_reverse_kl_gradient() -> None:
+    """Expected OPD update under a stale sampler q, enumerating every sampled token.
+
+    With exact importance weights, the advantage log t - log p (trainer) gives the reverse-KL gradient;
+    log t - log q (sampler) adds a term that increases KL(p||q), pushing the trainer away from the sampler.
+    """
+    logits = torch.tensor([0.7, -1.2, 2.3, 0.0, 0.4], dtype=torch.float64, requires_grad=True)
+    q = torch.tensor([0.1, 0.3, 0.35, 0.15, 0.1], dtype=torch.float64)
+    teacher = torch.tensor([0.25, 0.05, 0.4, 0.2, 0.1], dtype=torch.float64)
+
+    def kl_gradient(target: torch.Tensor) -> torch.Tensor:
+        logp = logits.log_softmax(-1)
+        return torch.autograd.grad((logp.exp() * (logp - target.log())).sum(), logits)[0]
+
+    def expected_gradient(advantage: torch.Tensor) -> torch.Tensor:
+        logp = logits.log_softmax(-1)
+        vocab = logp.numel()
+        loss, _ = score_centering_loss(
+            ScoreCenteringInputs(
+                train_log_probs=logp,
+                train_head_log_probs=logp.expand(vocab, vocab),
+                rollout_log_probs=q.log(),
+                rollout_head_log_probs=q.log().expand(vocab, vocab),
+                head_mask=torch.ones(vocab, vocab, dtype=torch.bool),
+                advantages=advantage,
+                mode="tis",
+                tis_clip=1e6,  # never binds here, so the weights are exact p / q
+            ),
+        )
+        return torch.autograd.grad((q * loss).sum(), logits)[0]
+
+    trainer_logp = logits.detach().log_softmax(-1)
+    torch.testing.assert_close(
+        expected_gradient(teacher.log() - trainer_logp), kl_gradient(teacher), atol=1e-12, rtol=0
+    )
+    torch.testing.assert_close(
+        expected_gradient(teacher.log() - q.log()), kl_gradient(teacher) - kl_gradient(q), atol=1e-12, rtol=0
+    )
+
+
 def test_matched_policies_have_no_correction() -> None:
     logp = torch.tensor([[0.7, 0.2, 0.1]], dtype=torch.float64).log().requires_grad_()
     loss, metrics = score_centering_loss(

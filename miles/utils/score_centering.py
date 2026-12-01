@@ -32,7 +32,6 @@ def validate_score_centering_args(args: Namespace) -> None:
         "recompute_logprobs_via_prefill": "sampler probabilities must be recorded at generation time",
         "custom_pg_loss_reducer_function_path": "use the standard token/sample reducer",
         "multi_lora": "per-sample Tinker losses bypass the score-centering loss",
-        "use_opd": "distillation composition is not supported",
         "custom_convert_samples_to_train_data_path": "custom converters skip rollout top-k logprobs validation",
     }
     for option, reason in incompatible.items():
@@ -40,6 +39,8 @@ def validate_score_centering_args(args: Namespace) -> None:
             args, option
         ):  # config-access-exempt: option is selected from the required compatibility field names
             raise ValueError(f"Score centering is incompatible with --{option.replace('_', '-')}: {reason}")
+    if args.use_opd:
+        _validate_opd(args)
     speculative = args.sglang_speculative_algorithm
     if speculative and speculative.upper() != "DFLASH":
         raise ValueError(
@@ -55,3 +56,23 @@ def validate_score_centering_args(args: Namespace) -> None:
         )
     if os.environ.get("SGLANG_RETURN_ORIGINAL_LOGPROB", "").lower() in ("1", "true"):
         raise ValueError("Score centering requires SGLANG_RETURN_ORIGINAL_LOGPROB=0 on rollout servers")
+
+
+def _validate_opd(args: Namespace) -> None:
+    """Score centering cancels only the per-state mean of the OPD advantage.
+
+    The OPD advantage must be log teacher - log p with the trainer's current log probs: with the
+    sampler's log q instead, the expected update also increases KL(p||q), and centering keeps that term.
+    """
+    if args.opd_log_prob_top_k > 0:
+        raise ValueError(
+            "Score centering supports sampled-token OPD only: top-k OPD forms its reverse KL from the rollout's candidates"
+        )
+    sampler_baselines = {
+        "use_rollout_logprobs": "it uses the sampler's log probs in the OPD advantage",
+        "keep_old_actor": "it recomputes the OPD advantage with the sampler's weights",
+        "skip_actor_forward_only": "without trainer log probs the OPD advantage is not applied",
+    }
+    for option, reason in sampler_baselines.items():
+        if getattr(args, option):  # config-access-exempt: option is selected from the required field names above
+            raise ValueError(f"Score centering with OPD is incompatible with --{option.replace('_', '-')}: {reason}")

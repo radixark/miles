@@ -128,6 +128,26 @@ def test_invalid_options_fail_early(field: str, value: object) -> None:
         validate_score_centering_args(_args(**{field: value}))
 
 
+def test_sampled_token_opd_is_accepted() -> None:
+    validate_score_centering_args(_args(use_opd=True))
+    # Without OPD the sampler's log probs may still stand in for the trainer's.
+    validate_score_centering_args(_args(use_rollout_logprobs=True))
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("opd_log_prob_top_k", 4),
+        ("use_rollout_logprobs", True),
+        ("keep_old_actor", True),
+        ("skip_actor_forward_only", True),
+    ],
+)
+def test_opd_without_trainer_log_probs_is_rejected(field: str, value: object) -> None:
+    with pytest.raises(ValueError, match="OPD"):
+        validate_score_centering_args(_args(use_opd=True, **{field: value}))
+
+
 def test_dflash_is_accepted_with_exact_acceptance() -> None:
     validate_score_centering_args(_args(sglang_speculative_algorithm="DFLASH"))
     with pytest.raises(ValueError, match="accept-threshold"):
