@@ -29,6 +29,9 @@ class WeightTransferProtocol(ABC):
     # Opt in only when separate instances own independent transfer state.
     supports_receiver_pools: ClassVar[bool] = False
     use_weight_update_session: ClassVar[bool] = True
+    # Whether ``connect`` makes the engines join a weight-update group, which pipeline-parallel engines
+    # can only do with no micro-batch in flight (see ``pause_pipeline_parallel_engines``).
+    joins_engine_group: ClassVar[bool] = False
     needs_base_resync_for_lora: bool = False
 
     def __init__(self, args: Namespace) -> None:
