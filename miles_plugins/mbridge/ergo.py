@@ -16,17 +16,25 @@ _VOCAB_PADDED_NAMES = ("embedding.word_embeddings.weight", "output_layer.weight"
 
 
 class _ErgoSafeTensorIO(SafeTensorIO):
-    """The export indexes its shards in ergo_export_manifest.json rather than model.safetensors.index.json, and
-    stores each expert stack as slabs `<stack>[first:end]`; a requested slab is read from the stored slab that
-    holds it, without the rest of that slab."""
+    """Reads either layout of the Ergo checkpoint: the HF release (model.safetensors.index.json, whole expert
+    stacks) or the raw export (ergo_export_manifest.json, each expert stack stored as slabs `<stack>[first:end]`).
+    A requested slab is read from the stored tensor that holds it, without the rest of that tensor."""
 
     def __init__(self, hf_dir: str) -> None:
         super().__init__(hf_dir)
-        with open(os.path.join(hf_dir, "ergo_export_manifest.json")) as f:
-            shards = json.load(f)["shards"]
         self.index = {}
-        # stack -> [(first, end, stored name, shard)]
+        # stack -> [(first, end, stored name, shard)]; end None: the whole stack is stored as one tensor
         self.slabs = defaultdict(list)
+        manifest = os.path.join(hf_dir, "ergo_export_manifest.json")
+        if not os.path.exists(manifest):
+            with open(os.path.join(hf_dir, "model.safetensors.index.json")) as f:
+                weight_map = json.load(f)["weight_map"]
+            for name, shard in weight_map.items():
+                self.index[name] = shard
+                self.slabs[name].append((0, None, name, shard))
+            return
+        with open(manifest) as f:
+            shards = json.load(f)["shards"]
         for shard in shards:
             stack, slab = weight_mapping.split_slab_name(shard["tensor"])
             if slab is None:
@@ -42,14 +50,17 @@ class _ErgoSafeTensorIO(SafeTensorIO):
                 with safe_open(os.path.join(self.hf_dir, self.index[name]), framework="pt", device="cpu") as f:
                     weights[name] = f.get_tensor(name)
                 continue
-            (first, stored_name, shard), *rest = [
-                (first, stored_name, shard)
+            (first, end, stored_name, shard), *rest = [
+                (first, end, stored_name, shard)
                 for first, end, stored_name, shard in self.slabs[stack]
-                if first <= slab.start and slab.stop <= end
+                if first <= slab.start and (end is None or slab.stop <= end)
             ]
             assert not rest, f"{name} lies in more than one stored slab"
             with safe_open(os.path.join(self.hf_dir, shard), framework="pt", device="cpu") as f:
-                weights[name] = f.get_slice(stored_name)[slab.start - first : slab.stop - first]
+                stored = f.get_slice(stored_name)
+                if end is None:
+                    assert slab.stop <= stored.get_shape()[0], f"{name} exceeds {stored_name} {stored.get_shape()}"
+                weights[name] = stored[slab.start - first : slab.stop - first]
         return weights
 
 
