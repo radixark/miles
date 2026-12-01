@@ -210,6 +210,17 @@ class TestComputeZeroStdMetrics:
         assert out["zero_std/count_1.0"] == 1
         assert not any(key.startswith("zero_std/count_None") for key in out)
 
+    def test_non_numeric_reward_group_gets_no_reward_bucket(self):
+        """sglang OPD keeps the teacher's response dict as the reward; with one sample per prompt it crashed."""
+        args = make_args(advantage_estimator="grpo", reward_key=None)
+        teacher_response = {"meta_info": {"input_token_logprobs": [[-0.1, 1, None]]}}
+        samples = [make_sample(group_index=0, reward=teacher_response), make_sample(group_index=1, reward=1.0)]
+
+        out = _compute_zero_std_metrics(args, samples)
+
+        assert out["zero_std/count_1.0"] == 1
+        assert [key for key in out if key.startswith("zero_std/count_")] == ["zero_std/count_1.0"]
+
     def test_returns_empty_for_ppo_regardless_of_reward_distribution(self):
         args = make_args(advantage_estimator="ppo")
         out = _compute_zero_std_metrics(args, make_samples_grouped(2, 4, rewards=[1.0] * 8))

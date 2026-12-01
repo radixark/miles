@@ -1,4 +1,5 @@
-"""The training process's platform: what differs between CUDA and TPU (torch_tpu), chosen once by MILES_ACCELERATOR.
+"""The training process's platform: what differs between CUDA, TPU (torch_tpu) and Neuron (torch-neuronx), chosen
+once by MILES_ACCELERATOR.
 
 Everything `torch.accelerator` covers (synchronize, empty_cache, memory stats, the device index) is called directly.
 """
@@ -33,8 +34,16 @@ class Platform:
     dynamic_shapes = True
     # NVML sees the devices, so each training rank is pinned to its GPU's NUMA node
     nvml_numa_affinity = True
+    # gather's backward (scatter_add) is ordered with the collectives around it
+    gather_backward = True
+    # torch._grouped_mm compiles here; elsewhere routed experts run on the platform's own MoE kernels
+    grouped_mm = True
+    # torchtitan trains with --tensor-model-parallel-size > 1 here
+    tensor_parallel = True
     # the rollout engines' KV cache dtype when --sglang-kv-cache-dtype is left at "auto"; None keeps the engine's choice
     rollout_kv_cache_dtype: str | None = None
+    # under --true-on-policy-mode the engine returns log-probs in the trainer's precision (bf16); True: in fp32
+    true_on_policy_fp32_logprobs = False
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
         torch.cuda.set_device(f"cuda:{local_rank}")
@@ -60,7 +69,11 @@ def _select_platform() -> Platform:
         from miles.platforms.tpu import TpuPlatform
 
         return TpuPlatform()
-    raise ValueError(f"MILES_ACCELERATOR={device_type!r}; expected cuda or tpu")
+    if device_type == "neuron":
+        from miles.platforms.neuron import NeuronPlatform
+
+        return NeuronPlatform()
+    raise ValueError(f"MILES_ACCELERATOR={device_type!r}; expected cuda, tpu or neuron")
 
 
 current_platform = _select_platform()

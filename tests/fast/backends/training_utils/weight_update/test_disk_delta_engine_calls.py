@@ -8,6 +8,7 @@ import safetensors.numpy
 import torch
 import zstandard
 
+from miles.backends.training_utils.weight_update.protocols import delta as delta_module
 from miles.backends.training_utils.weight_update.protocols.delta import UpdateWeightFromDiskDelta
 
 _MODULE = "miles.backends.training_utils.weight_update.protocols.delta"
@@ -29,6 +30,7 @@ def _make_protocol(calls: list[tuple[str, dict]]) -> UpdateWeightFromDiskDelta:
     protocol = UpdateWeightFromDiskDelta.__new__(UpdateWeightFromDiskDelta)
     protocol.args = Namespace(
         update_weight_local_checkpoint_dir="/local/ckpt",
+        update_weight_disk_reload_wave=None,
         update_weight_disk_dir="/shared/delta",
         pause_generation_mode="retract",
         check_weight_update_equal=False,
@@ -76,6 +78,44 @@ def test_in_place_pause_mode_skips_the_flush():
         protocol._reload_engines(weight_version=42)
 
     assert "flush_cache" not in [name for name, _kwargs in calls]
+
+
+def test_reload_wave_reloads_the_engines_in_batches_of_the_wave():
+    """Engines reload `--update-weight-disk-reload-wave` at a time, each exactly once."""
+    calls: list[tuple[str, dict]] = []
+    protocol = _make_protocol(calls)
+    protocol.args.update_weight_disk_reload_wave = 2
+    protocol.rollout_engines = [_RecordingApiClient(calls) for _ in range(5)]
+    fan_out_sizes: list[int] = []
+    wait_futures = delta_module.async_utils.wait_futures
+
+    def recording_wait_futures(futures):
+        fan_out_sizes.append(len(futures))
+        return wait_futures(futures)
+
+    with (
+        patch(f"{_MODULE}.dist") as dist_mock,
+        patch(f"{_MODULE}.get_gloo_group", return_value=MagicMock()),
+        patch(f"{_MODULE}.async_utils.wait_futures", side_effect=recording_wait_futures),
+    ):
+        dist_mock.get_rank.return_value = 0
+        protocol._reload_engines(weight_version=42)
+
+    # pull, pause and flush reach all 5 engines, the reload goes 2 + 2 + 1, then continue reaches all 5
+    assert fan_out_sizes == [5, 5, 5, 2, 2, 1, 5]
+
+
+def test_no_updatable_engine_reloads_nothing():
+    """A sync with no updatable engine is a no-op, not a crash in the wave loop."""
+    calls: list[tuple[str, dict]] = []
+    protocol = _make_protocol(calls)
+    protocol.rollout_engines = []
+
+    with patch(f"{_MODULE}.dist") as dist_mock, patch(f"{_MODULE}.get_gloo_group", return_value=MagicMock()):
+        dist_mock.get_rank.return_value = 0
+        protocol._reload_engines(weight_version=42)
+
+    assert "update_weights_from_disk" not in [name for name, _kwargs in calls]
 
 
 def test_non_source_rank_issues_no_requests():
@@ -153,6 +193,7 @@ def test_initial_sync_encodes_loaded_trainer_from_hf_baseline(tmp_path, changed)
             hf_checkpoint=str(tmp_path),
             update_weight_disk_dir=str(tmp_path / "delta"),
             update_weight_local_checkpoint_dir="/local/ckpt",
+            update_weight_disk_reload_wave=None,
             update_weight_delta_encoding="xor",
             update_weight_delta_checksum="adler32",
             custom_update_weight_post_write_path=None,
