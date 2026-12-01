@@ -101,7 +101,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     true_on_policy: bool = False
     # the engine shares this host's TPU session, so a run must not SIGKILL anything holding a TPU
     graceful_ray_stop: bool = True
-    # keeps the trainer's compiled programs across runs (torch_tpu's tier-3 cache); a rerun's step 0 then loads them
+    # keeps compiled programs across runs: the trainer's in torch_tpu's tier-3 cache, so a rerun's step 0 loads them,
+    # and the engine's warmup programs in sglang-torchtpu's lowered-graph store under engine/
     compile_cache_dir: str = ""
     # compiles the first step's programs while the engine starts; off for a run whose options the warmup refuses
     compile_warmup: bool = True
@@ -169,6 +170,10 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
     U = args.create_backend()
     _clear_chip_masks()
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))
+    # the store hands back each warmup program it holds and traces, compiles and saves the rest
+    compile_cache = (
+        f"--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/engine " if args.compile_cache_dir else ""
+    )
     U.exec_command_cpu(
         f"source {args.sglang_env_script} && "
         f"SGLANG_TPU_SHARED_SLICE={_shared_slice(args, rank_offset=_layout(args).trainer_devices)} "
@@ -201,6 +206,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         "--torch-compile-max-bs 128 "
         f"{model.sglang_args}"
         f"{'--enable-return-routed-experts ' if model.routing_replay else ''}"
+        f"{compile_cache}"
         f"--host 0.0.0.0 --port {args.sglang_port}"
     )
 

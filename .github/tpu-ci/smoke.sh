@@ -33,7 +33,7 @@ key = m.version("torch") + m.distribution("torch_tpu").read_text("RECORD")
 print(hashlib.sha256(key.encode()).hexdigest()[:16])') \
     || { echo "FAIL: cannot read torch's version or torch_tpu's RECORD"; exit 1; }
   args+=(--compile-cache-dir "${COMPILE_CACHE_ROOT}/torch_tpu-${build}")
-  echo "trainer compile cache: ${COMPILE_CACHE_ROOT}/torch_tpu-${build}"
+  echo "compile cache: ${COMPILE_CACHE_ROOT}/torch_tpu-${build}"
 fi
 
 # the engine serves the checkpoint, so it must be on disk before sglang starts
