@@ -137,7 +137,9 @@ Host conventions:
   `github_runner/gpu-job-lock.sh` (see
   [`manage-gh-runners`](../../.claude/skills/manage-gh-runners/)); on b200-oma
   the second set's names add a suffix (`b200-oma-<n>gpu-<i>-<suffix>`) and lease
-  from the same `/data/miles_ci/b200-gpu-leases` pool.
+  from the same `/data/miles_ci/b200-gpu-leases` pool. A `gh-runner` runner
+  created before the lock does not take it: `remove` + `add` every runner on the
+  host before adding the second set.
 
 This README does not track which runners live on which host. Query the live
 registrations and labels with

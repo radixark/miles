@@ -73,15 +73,16 @@ cmd_list() {
   local ids
   ids=$(docker ps -q --filter "ancestor=$IMAGE")
   [ -n "$ids" ] || { echo "no $IMAGE containers running"; return 0; }
-  printf "%-24s %-12s %-12s %s\n" NAME STATUS CVD LABELS
+  printf "%-24s %-12s %-12s %-28s %s\n" NAME STATUS CVD HOOK LABELS
   for c in $ids; do
-    local name status cvd labels
+    local name status cvd env labels hook
     name=$(docker inspect -f '{{.Name}}' "$c" | tr -d /)
     status=$(docker inspect -f '{{.State.Status}}' "$c")
     cvd=$(docker exec "$c" printenv CUDA_VISIBLE_DEVICES 2>/dev/null || echo -)
-    labels=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" \
-             | awk -F= '/^RUNNER_LABELS=/{ $1=""; sub(/^=/,""); print }')
-    printf "%-24s %-12s %-12s %s\n" "$name" "$status" "$cvd" "$labels"
+    env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c")
+    labels=$(awk -F= '/^RUNNER_LABELS=/{ $1=""; sub(/^=/,""); print }' <<<"$env")
+    hook=$(awk -F= '/^ACTIONS_RUNNER_HOOK_JOB_STARTED=/{ n = split($2, p, "/"); print p[n] }' <<<"$env")
+    printf "%-24s %-12s %-12s %-28s %s\n" "$name" "$status" "$cvd" "${hook:--}" "$labels"
   done
 }
 

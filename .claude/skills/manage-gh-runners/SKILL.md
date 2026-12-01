@@ -145,7 +145,10 @@ A few invariants the script encodes that are easy to get wrong by hand:
   every device in the runner's `--cvd` under `/data/miles_ci/gpu-leases`
   (identity-mounted, `GPU_LEASE_DIR`) and holds them until `Runner.Worker`
   exits, so two runners pinned to overlapping devices (e.g. one runner set
-  per repository) never run jobs on the same GPU at once.
+  per repository) never run jobs on the same GPU at once. The hook is fixed at
+  `docker create`: a runner created before `gpu-job-start.sh` still runs only
+  `remove-foreign-checkouts.sh` and takes no lock, so `remove` + `add` every
+  runner on the host before adding a second set; `list` shows each runner's hook.
 * **Job-container docker hook** on every runner:
   [`tests/ci/github_runner/job-container-docker/docker`](../../../tests/ci/github_runner/job-container-docker/docker),
   installed under `/data/runner-setup/hooks/job-container-docker` and first in
