@@ -3,13 +3,18 @@
 SGLang returns raw int32 rows by default and, with ``--sglang-routed-experts-encoding zstd``,
 its compressed payload (``sglang.srt.state_capturer.routed_experts_codec``), whose rows
 arrive in the capturer's narrow host dtype; rollout keeps them that narrow and the
-trainer widens them before padding.
+trainer widens them before padding. The codec is imported only for a zstd payload, so
+Miles also runs on SGLang builds without it.
 """
 
 import numpy as np
 import pybase64
-from sglang.srt.state_capturer.routed_experts_codec import decode_routed_experts as _decode_zstd
-from sglang.srt.state_capturer.routed_experts_codec import is_zstd_routed_experts
+
+# Every dtype rollout routed-experts rows may hold: the zstd payload's host dtypes
+# (``routed_experts_codec.ROUTED_EXPERTS_DTYPES``), which include the default int32.
+ROUTED_EXPERTS_DTYPES = (np.dtype("|u1"), np.dtype("<i2"), np.dtype("<i4"))
+# The zstd payload's magic; a base64 int32 payload cannot start with it.
+_ZSTD_MAGIC = b"SGRE"
 
 
 def decode_routed_experts(
@@ -23,8 +28,10 @@ def decode_routed_experts(
     payload = meta_info.get("routed_experts")
     if payload is None:
         return None
-    if is_zstd_routed_experts(payload):
-        rows = _decode_zstd(payload)
+    if pybase64.b64decode(payload[:8])[:4] == _ZSTD_MAGIC:
+        from sglang.srt.state_capturer.routed_experts_codec import decode_routed_experts as decode_zstd
+
+        rows = decode_zstd(payload)
     else:
         rows = _decode_int32(payload, num_tokens, num_layers)
     if allow_extra_tail_row and rows.shape[0] == num_tokens + 1:

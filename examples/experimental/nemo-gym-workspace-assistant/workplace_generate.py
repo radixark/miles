@@ -3,10 +3,9 @@
 import math
 from typing import Any
 
-from sglang.srt.state_capturer.routed_experts_codec import ROUTED_EXPERTS_DTYPES
-
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.generate_hub.agentic_tool_call import generate as agentic_generate
+from miles.utils.routed_experts import ROUTED_EXPERTS_DTYPES
 from miles.utils.types import Sample
 
 

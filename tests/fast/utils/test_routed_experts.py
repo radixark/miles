@@ -3,10 +3,11 @@ from types import SimpleNamespace
 import numpy as np
 import pybase64
 import pytest
+from sglang.srt.state_capturer import routed_experts_codec
 from sglang.srt.state_capturer.routed_experts_codec import RoutedExpertsEncoder
 
 from miles.rollout.generate_utils.generate_endpoint_utils import _merge_routed_experts, request_routed_experts_patch
-from miles.utils.routed_experts import decode_routed_experts
+from miles.utils.routed_experts import ROUTED_EXPERTS_DTYPES, decode_routed_experts
 from miles.utils.types import Sample
 
 _ENCODER = RoutedExpertsEncoder()
@@ -55,6 +56,10 @@ def test_decode_drops_only_an_allowed_stop_edge_tail_row():
 def test_decode_rejects_wrong_layer_count():
     with pytest.raises(ValueError, match="do not match"):
         decode_routed_experts(_meta(_routing(4, num_layers=2)), 4, 3)
+
+
+def test_dtypes_match_the_sglang_codec():
+    assert ROUTED_EXPERTS_DTYPES == routed_experts_codec.ROUTED_EXPERTS_DTYPES
 
 
 def test_decode_missing_payload_and_empty():
