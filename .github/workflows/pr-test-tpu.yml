@@ -251,7 +251,7 @@ jobs:
   # GitHub emails a failed scheduled run only to whoever last edited its cron line
   notify-nightly-failure:
     needs: pr-test-tpu-finish
-    if: failure() && github.event_name == 'schedule'
+    if: failure() && github.repository == 'radixark/miles' && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

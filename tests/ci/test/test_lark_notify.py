@@ -711,5 +711,5 @@ def test_tpu_workflow_reports_only_a_failed_nightly():
     workflow = (SCRIPT_DIR.parents[0] / "pr-test-tpu.yml").read_text()
     job = workflow.split("\n  notify-nightly-failure:\n", 1)[1]
     assert "needs: pr-test-tpu-finish" in job
-    assert "if: failure() && github.event_name == 'schedule'" in job
+    assert "if: failure() && github.repository == 'radixark/miles' && github.event_name == 'schedule'" in job
     assert "secrets.LARK_WEBHOOK" in job and "lark_notify.py tpu-nightly-failure" in job
