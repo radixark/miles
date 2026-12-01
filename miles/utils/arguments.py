@@ -1100,6 +1100,33 @@ def _resolve_allow_truncated_continuation(args: argparse.Namespace) -> bool:
     return allowed
 
 
+def _check_singleton_group_dynamic_filter(args: argparse.Namespace) -> None:
+    """Reject a dynamic sampling filter that can never accept a single-sample group.
+
+    ``apply_reward_nonzero_std_filter`` keeps a group only when
+    ``torch.tensor(rewards, dtype=torch.float64).std() > 1e-8``. torch's std applies
+    Bessel's correction, so a one-element tensor is ``nan`` and ``nan > 1e-8`` is False:
+    every group is rejected regardless of its reward, including one that solved the task.
+
+    The rollout loop resamples until ``--rollout-batch-size`` groups are *accepted*
+    (``inference_rollout_train.py``), so the run never takes a gradient step -- it spins,
+    burning generation, rather than failing. Fail here instead, where the cause can be
+    named. Within-group variance is a precondition of GRPO's advantage, not a tuning knob.
+
+    Mirrors the singleton handling a few lines below in ``miles_validate_args``, which
+    already disables ``grpo_std_normalization`` for the same reason.
+    """
+    path = args.dynamic_sampling_filter_path
+    if args.n_samples_per_prompt > 1 or not path or "nonzero_std" not in path:
+        return
+    raise ValueError(
+        f"--n-samples-per-prompt {args.n_samples_per_prompt} cannot be combined with "
+        f"--dynamic-sampling-filter-path {path}: the std of a single reward is nan, so the "
+        "filter rejects every group and the rollout loop never fills a batch -- the run spins "
+        "instead of failing. Use --n-samples-per-prompt >= 2, or drop the nonzero-std filter."
+    )
+
+
 def _check_stop_token_replace_streaming_session(args: argparse.Namespace, *, sglang: SglangConfig) -> None:
     if args.allow_stop_token_replace and sglang.common_value("enable_streaming_session"):
         raise ValueError(
@@ -1967,6 +1994,10 @@ def miles_validate_args(args):
     if args.n_samples_per_prompt == 1 and not args.multi_lora:
         args.grpo_std_normalization = False
         logger.info("n_samples_per_prompt is set to 1, grpo_std_normalization will be set to False.")
+
+    # The dynamic sampling filter computes std independently of the normalization above,
+    # and a singleton group is unsatisfiable there rather than merely uninformative.
+    _check_singleton_group_dynamic_filter(args)
 
     if args.entry == "train":
         assert args.rollout_batch_size is not None, "please set --rollout-batch-size"
