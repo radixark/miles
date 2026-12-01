@@ -58,8 +58,8 @@ forward pass so recorded routes are used instead of recomputed ones.
 `(num_tokens - 1) × num_layers × top_k × 4` bytes in rollout with the default
 `int32` rows; with `zstd`, one byte per expert id up to 256 experts, two beyond.
 For a 32K-token sequence, 60 layers, and `top_k = 8`, that is roughly 60 MB per
-sample of routing metadata, or 15 MB with `zstd`. The trainer widens each
-microbatch to `int32` before padding.
+sample of routing metadata, or 15 MB with `zstd`. The trainer widens `uint8`
+rows to `int16` before the `-1` padding, and to `int32` on the GPU.
 
 ## When R3 is not required
 
