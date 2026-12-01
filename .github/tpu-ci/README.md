@@ -34,9 +34,10 @@ pr-test-tpu.yml: plan ─▶ image-build (PRs that change the TPU image) ─▶ 
    never the container overlay.
 3. **Pod.** `smoke.sh` checks out the commit under test over the image's `/root/miles`, installs it without
    dependencies, runs the launcher's `prepare`, starts `sglang` in the background, then `train`. The pod's exit code
-   is `train`'s, or 1 if the engine dies first. On a PR it passes `--compile-cache-dir
-   gs://sglang-torchtpu-ci-compile-cache/miles/torch_tpu-<build>`, one directory per torch and torch_tpu build, so
-   the trainer loads the programs an earlier PR run compiled (torch_tpu's tier-3 cache); the engine still compiles cold.
+   is `train`'s, or 1 if the engine dies first. On a PR it mounts sglang-torchtpu's bucket
+   `gs://sglang-torchtpu-ci-compile-cache` at `/compile-cache` through gcsfuse, as sglang-torchtpu's CI does, and
+   passes `--compile-cache-dir /compile-cache/miles/torch_tpu-<build>`, one directory per torch and torch_tpu build,
+   so the trainer loads the programs an earlier PR run compiled (torch_tpu's tier-3 cache); the engine still compiles cold.
 4. **Runner.** `run_jobset.sh` creates the JobSet, fails if Kueue made no Workload for it, waits for admission with
    whatever the 6-hour runner budget leaves after the run, re-mints the one-hour cluster token every 40 minutes,
    streams the pod log and reports the JobSet's `Completed` / `Failed` condition. The JobSet is deleted when the
@@ -54,7 +55,7 @@ Deadlines per launcher are in `pr-test-tpu.yml`'s `plan` step (download, both co
 - **GitHub.** Create the `run-ci-tpu` label in `radixark/miles` (`tests/ci/labels.py` lists it).
 - **Hugging Face.** Pods read the optional `hf-token` secret in `tpu-ci`, as sglang-torchtpu's do.
 - **Compile cache.** sglang-torchtpu's bucket `gs://sglang-torchtpu-ci-compile-cache` grants `roles/storage.objectUser`
-  to every pod in the `tpu-ci` namespace; PR runs write under its `miles/` prefix.
+  to every pod in the `tpu-ci` namespace and deletes objects after 7 days; PR runs write under its `miles/` prefix.
 
 ## Changing it
 

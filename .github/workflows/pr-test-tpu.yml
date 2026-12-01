@@ -42,7 +42,7 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       ref: ${{ steps.plan.outputs.ref }}
       recipe: ${{ steps.plan.outputs.recipe }}
-      compile_cache_root: ${{ steps.plan.outputs.compile_cache_root }}
+      compile_cache_bucket: ${{ steps.plan.outputs.compile_cache_bucket }}
       image: ${{ steps.image.outputs.image }}
       build_image: ${{ steps.image.outputs.build }}
     steps:
@@ -87,7 +87,7 @@ jobs:
           declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180)
           all="qwen3_4b qwen3_30b_a3b glm4_7_flash_4layer qwen3_5:Qwen3.8-27B qwen3_5:Qwen3.6-35B-A3B"
           recipe=smoke
-          compile_cache_root=""
+          compile_cache_bucket=""
           case "$EVENT_NAME" in
             pull_request)
               selected=""
@@ -98,8 +98,8 @@ jobs:
                 fi
                 selected="$all"
                 recipe=two_step
-                # sglang-torchtpu's CI bucket, which every pod in the tpu-ci namespace can write
-                compile_cache_root=gs://sglang-torchtpu-ci-compile-cache/miles
+                # sglang-torchtpu's CI bucket, writable by every tpu-ci pod; objects expire after 7 days
+                compile_cache_bucket=sglang-torchtpu-ci-compile-cache
               fi
               ;;
             schedule) selected="$all" ;;
@@ -115,11 +115,11 @@ jobs:
           done
           matrix="[$(IFS=,; echo "${entries[*]}")]"
           echo "TPU launchers: ${matrix}"
-          echo "TPU recipe: ${recipe}, compile cache: ${compile_cache_root:-none}"
+          echo "TPU recipe: ${recipe}, compile cache: ${compile_cache_bucket:-none}"
           echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
           echo "ref=${REF}" >> "$GITHUB_OUTPUT"
           echo "recipe=${recipe}" >> "$GITHUB_OUTPUT"
-          echo "compile_cache_root=${compile_cache_root}" >> "$GITHUB_OUTPUT"
+          echo "compile_cache_bucket=${compile_cache_bucket}" >> "$GITHUB_OUTPUT"
 
   # the PR's own image, built and pushed the way _build-pr-ci-image.yml builds pr-<number>
   image-build:
@@ -217,7 +217,7 @@ jobs:
           MODEL_NAME: ${{ matrix.model_name }}
           TIMEOUT_MINUTES: ${{ matrix.timeout_minutes }}
           RECIPE: ${{ needs.plan.outputs.recipe }}
-          COMPILE_CACHE_ROOT: ${{ needs.plan.outputs.compile_cache_root }}
+          COMPILE_CACHE_BUCKET: ${{ needs.plan.outputs.compile_cache_bucket }}
         run: |
           set -euo pipefail
           deadline_s=$((TIMEOUT_MINUTES * 60))
@@ -227,7 +227,7 @@ jobs:
             --launcher "$LAUNCHER" \
             --model-name "$MODEL_NAME" \
             --recipe "$RECIPE" \
-            --compile-cache-root "$COMPILE_CACHE_ROOT" \
+            --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
             --deadline-s "$deadline_s" \
             --run-label "$RUN_LABEL" > "$RUNNER_TEMP/jobset.json"
           # outlast the JobSet's deadline, which restarts when a scale-up outlasts Kueue's 5-minute PodsReady wait

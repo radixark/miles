@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # TPU CI pod entrypoint (render_jobset.py): run one scripts/tpu launcher's recipe on the pod's v7x 2x2x1 host.
 # Env: MILES_SHA, LAUNCHER (run_<LAUNCHER>_torchtitan.py), MODEL_NAME (the launcher's --model-name, may be empty),
-# RECIPE, COMPILE_CACHE_ROOT (may be empty). Exits with train's code, or 1 if sglang dies first.
+# RECIPE, COMPILE_CACHE_ROOT (set with the cache mounted). Exits with train's code, or 1 if sglang dies first.
 set -uo pipefail
 
 # core files of crashed TPU processes run to tens of GB
