@@ -1,7 +1,7 @@
 from model_args_utils import moe_layer_freq
 
 
-def model_args(nlayers: int = 64) -> str:
+def model_args(nlayers: int = 64, num_experts: int = 256) -> str:
     return (
         "--custom-model-provider-path miles_plugins.models.ergo.ergo_model_provider "
         "--disable-bias-linear "
@@ -32,7 +32,7 @@ def model_args(nlayers: int = 64) -> str:
         "--no-rope-freq 4 "
         "--window-size 511,0 "
         "--window-attn-skip-freq 4 "
-        "--num-experts 256 "
+        f"--num-experts {num_experts} "
         f"--moe-layer-freq {moe_layer_freq(nlayers=nlayers, first_k_dense_replace=1)} "
         "--moe-ffn-hidden-size 4096 "
         "--moe-shared-expert-intermediate-size 8192 "

@@ -1,10 +1,11 @@
 """Ergo RL launcher: full-parameter or LoRA GRPO with a bf16 Megatron trainer and an online-MXFP8 sglang rollout.
 
 Requires the bf16 Ergo export at {model_dir}/{model_name}, which prepare-download fetches (Ergo-4layer is its
-first four layers: the dense layer 0, MoE layers 1-3 with all 256 experts, layer 3 global).
+first four layers: the dense layer 0, MoE layers 1-3 with all 256 experts, layer 3 global; Ergo-4layer-64experts
+keeps the first 64 routed experts of each MoE layer).
 
 Args:
-    --model-name: Ergo or Ergo-4layer
+    --model-name: Ergo, Ergo-4layer or Ergo-4layer-64experts
     --recipe: dapo-math-lora (the day-0 example: LoRA r32/a64 on dapo-math, AIME eval every 10 steps, 100 steps)
     --hf-checkpoint: the bf16 export, default {model_dir}/{model_name}
     --train-mode: full, or lora (attention wqkv/wo and the shared expert); --lora-train-only keeps serving the base
@@ -34,11 +35,19 @@ import miles.utils.external_utils.command_utils as U
 
 app = typer.Typer()
 
-_HF_REPO = {"Ergo": "Amazon-FMR/Ergo-bf16", "Ergo-4layer": "Pinaster/Ergo-4layer"}
-_MEGATRON_MODEL_TYPE = {"Ergo": "ergo", "Ergo-4layer": "ergo-4layer"}
-_NUM_LAYERS = {"Ergo": 64, "Ergo-4layer": 4}
+_HF_REPO = {
+    "Ergo": "Amazon-FMR/Ergo-bf16",
+    "Ergo-4layer": "Pinaster/Ergo-4layer",
+    "Ergo-4layer-64experts": "Pinaster/Ergo-4layer-64experts",
+}
+_MEGATRON_MODEL_TYPE = {
+    "Ergo": "ergo",
+    "Ergo-4layer": "ergo-4layer",
+    "Ergo-4layer-64experts": "ergo-4layer-64experts",
+}
+_NUM_LAYERS = {"Ergo": 64, "Ergo-4layer": 4, "Ergo-4layer-64experts": 4}
 _NUM_QUERY_GROUPS = 8
-_NUM_EXPERTS = 256
+_NUM_EXPERTS = {"Ergo": 256, "Ergo-4layer": 256, "Ergo-4layer-64experts": 64}
 # validated on 4 GB300 nodes: trainer TP8/EP16, one TP16/EP16 engine
 _FULL_MODEL_GPUS = 16
 # the day-0 adapter; all-linear adds the routed experts
@@ -89,7 +98,7 @@ _RECIPES = {
 class ScriptArgs(U.ExecuteTrainConfig):
     mode: Literal["normal", "debug_minimal"] = "normal"
     run_id: str = U.create_run_id()
-    model_name: Literal["Ergo", "Ergo-4layer"] = "Ergo-4layer"
+    model_name: Literal["Ergo", "Ergo-4layer", "Ergo-4layer-64experts"] = "Ergo-4layer"
     # fills every recipe field left unset below
     recipe: Literal["custom", "dapo-math-lora"] = "custom"
     train_mode: Literal["full", "lora"] | None = None
@@ -178,9 +187,10 @@ class ScriptArgs(U.ExecuteTrainConfig):
         if self.lora_routed_experts and not self.is_lora:
             raise ValueError("--lora-routed-experts needs --train-mode lora")
 
-        if self.num_gpus % self.rollout_tp_size != 0 or _NUM_EXPERTS % self.rollout_tp_size != 0:
+        num_experts = _NUM_EXPERTS[self.model_name]
+        if self.num_gpus % self.rollout_tp_size != 0 or num_experts % self.rollout_tp_size != 0:
             raise ValueError(
-                f"rollout_tp_size {self.rollout_tp_size} must divide {self.num_gpus} GPUs and 256 experts"
+                f"rollout_tp_size {self.rollout_tp_size} must divide {self.num_gpus} GPUs and {num_experts} experts"
             )
         # CP is all-to-all (Ulysses), the only Transformer Engine CP that takes both THD and a sliding window:
         # each CP rank attends with its share of the TP rank's KV heads over the whole sequence
@@ -218,7 +228,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     @property
     def is_4layer(self) -> bool:
-        return self.model_name == "Ergo-4layer"
+        return _NUM_LAYERS[self.model_name] == 4
 
     @property
     def num_gpus(self) -> int:
