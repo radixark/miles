@@ -56,11 +56,26 @@ def _sglang_updates_adapters_in_place() -> bool:
     return hasattr(io_struct, "RegisterLoRAAdapterReqInput")
 
 
+def sglang_resolves_hf_lora_target_paths() -> bool:
+    """sglang-miles takes --lora-target-modules as HF target paths and resolves them per model; upstream SGLang's
+    parser accepts only its served module names."""
+    return _sglang_updates_adapters_in_place()
+
+
 def lora_sync_reloads_adapter(args: Namespace) -> bool:
     """A colocated LoRA run on upstream SGLang: each sync unloads the served adapter and loads the trainer's.
 
     The colocated engines run the SGLang installed beside the trainer, so its API decides the sync."""
     return args.colocate and lora_rollout_enabled(args) and not _sglang_updates_adapters_in_place()
+
+
+def lora_sync_needs_sglang_miles(args: Namespace) -> bool:
+    """A non-colocated run whose trainer pushes the adapter, with upstream SGLang installed: that sync opens with
+    register_lora_adapter, which upstream lacks. Only engines miles starts run the installed SGLang."""
+    pushes_adapter = lora_rollout_enabled(args) and not (
+        args.debug_rollout_only or args.debug_train_only or args.debug_skip_weight_update
+    )
+    return pushes_adapter and not args.colocate and not _sglang_updates_adapters_in_place()
 
 
 def engine_loads_adapter_from_disk(args: Namespace) -> bool:

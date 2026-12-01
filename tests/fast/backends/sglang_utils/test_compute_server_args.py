@@ -319,3 +319,21 @@ def test_a_lora_rollout_starts_on_an_sglang_without_the_dp_attention_flag():
 
     assert server_args["enable_lora"] is True
     assert server_args["max_loras_per_batch"] == 1
+
+
+@pytest.mark.parametrize("sglang_miles", [True, False], ids=["sglang-miles", "upstream"])
+def test_lora_target_modules_follow_the_installed_sglang(monkeypatch, sglang_miles):
+    """sglang-miles resolves HF target paths per model (a bare leaf would pick the wrong module there), so it
+    gets the paths; upstream SGLang's parser accepts only served module names."""
+    monkeypatch.setattr(sglang_engine, "sglang_resolves_hf_lora_target_paths", lambda: sglang_miles)
+    targets = [f"model.layers.*.self_attn.{projection}_proj" for projection in ("q", "k", "v")]
+
+    server_args = compute(make_args(lora_rank=16, lora_adapter_targets=targets))
+
+    if sglang_miles:
+        assert server_args["lora_target_modules"] == targets
+    else:
+        from sglang.srt.lora.utils import get_normalized_target_modules
+
+        assert server_args["lora_target_modules"] == sorted(get_normalized_target_modules(targets))
+        assert not set(server_args["lora_target_modules"]) & set(targets)

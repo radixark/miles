@@ -95,9 +95,10 @@ class LoraConfig(BaseConfig):
                 "Train LoRA adapters in Megatron but keep rollout engines on the frozen "
                 "base policy: SGLang LoRA serving and adapter weight sync are disabled "
                 "(only the base weights are synced). For models without SGLang LoRA "
-                "support (e.g. Inkling native LoRA). The torchtitan backend instead syncs the base "
-                "with the adapters merged in for a family whose engine serves no adapters "
-                "(Inkling 2 Mini), so rollouts follow the trained policy."
+                "support (e.g. Inkling native LoRA). For Inkling 2 Mini the torchtitan backend instead "
+                "syncs the base with the adapters merged in, so rollouts follow the trained policy on an "
+                "engine started without LoRA; the engine's loader must take a weight update in buckets "
+                "(sgl-project/sglang#53710)."
             )
         ),
     ] = False

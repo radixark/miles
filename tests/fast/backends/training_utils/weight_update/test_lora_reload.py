@@ -145,3 +145,31 @@ def test_only_upstream_sglang_colocated_lora_reloads_the_adapter(monkeypatch, in
     monkeypatch.setattr(cuda_ipc, "UpdateWeightFromTensor", lambda args: chosen.append("in_place"))
     get_weight_transfer_protocol(Namespace(update_weight_transfer_mode="broadcast", colocate=True, **lora))
     assert chosen == ["in_place" if in_place else "reload"]
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_a_non_colocated_adapter_sync_needs_sglang_miles(monkeypatch, in_place):
+    """Outside --colocate the adapter sync opens with register_lora_adapter, which upstream SGLang lacks; runs
+    whose trainer pushes no adapter are not affected."""
+    from miles.utils.lora import utils as lora_utils
+
+    monkeypatch.setattr(lora_utils, "_sglang_updates_adapters_in_place", lambda: in_place)
+    run = dict(
+        lora_rank=16,
+        lora_adapter_path=None,
+        lora_train_only=False,
+        colocate=False,
+        debug_rollout_only=False,
+        debug_train_only=False,
+        debug_skip_weight_update=False,
+    )
+    assert lora_utils.lora_sync_needs_sglang_miles(Namespace(**run)) is not in_place
+    for other in (
+        dict(colocate=True),
+        dict(lora_train_only=True),
+        dict(debug_rollout_only=True),
+        dict(debug_train_only=True),
+        dict(debug_skip_weight_update=True),
+        dict(lora_rank=0),
+    ):
+        assert not lora_utils.lora_sync_needs_sglang_miles(Namespace(**{**run, **other}))

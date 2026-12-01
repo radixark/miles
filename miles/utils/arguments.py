@@ -52,7 +52,7 @@ from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_af
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
 from miles.utils.lora.utils import (
     is_lora_enabled,
-    lora_rollout_enabled,
+    lora_sync_needs_sglang_miles,
     lora_sync_reloads_adapter,
     lora_sync_sends_base,
 )
@@ -1723,6 +1723,14 @@ def miles_validate_args(args):
             "which only --http-lora-ship tensors uses; path mode has no checksum to compare against."
         )
 
+    starts_own_engines = (
+        not _compute_rollout_external(args) and DeployComponent(args.deploy_component).deploys_own_inference_engines()
+    )
+    assert not (starts_own_engines and lora_sync_needs_sglang_miles(args)), (
+        "a non-colocated LoRA sync registers the adapter with the engines (register_lora_adapter), which only "
+        "sglang-miles has, and the installed SGLang is upstream: run --colocate (each sync then reloads the served "
+        "adapter), use --lora-train-only, or install sglang-miles"
+    )
     if lora_sync_reloads_adapter(args):
         upstream = "upstream SGLang has no in-place adapter update, so each sync reloads the served adapter"
         assert not args.multi_lora, f"{upstream}: it serves one adapter, not multi-LoRA"

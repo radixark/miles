@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import torch
 
 from miles.backends.fsdp_utils.arguments import FSDPArgs, build_dataclass_parser, load_args_from_parser
+from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.torchtitan_utils.lora_names import GROUPED_LORA_RANK_MULTIPLE
 from miles.backends.training_utils.loss.hub.response_layout import validate_response_layout_args
 from miles.kernels.tpu import FLASH_ATTENTION_BLOCK
@@ -144,6 +145,8 @@ def _validate_lora_args(args) -> None:
             f"shared-outer routed-expert LoRA runs grouped matmuls that need --lora-rank divisible by "
             f"{GROUPED_LORA_RANK_MULTIPLE}; got {args.lora_rank}"
         )
+    if args.experts_shared_outer_loras and lora_rollout_enabled(args):
+        _validate_served_expert_lora_args(args)
     if args.lora_type != "lora":
         raise ValueError(
             "torchtitan fuses q/k/v and gate/up and shares one lora_A across each, which is --lora-type lora; "
@@ -160,6 +163,28 @@ def _validate_lora_args(args) -> None:
         raise ValueError(
             "--colocate-memory-peak-device gpu pauses the LoRA grad buffers of the megatron backend, "
             "which the torchtitan backend does not have; use the default cpu"
+        )
+
+
+def _validate_served_expert_lora_args(args) -> None:
+    """What SGLang's Inkling 2 expert LoRA accepts (sgl-project/sglang#53710); it would refuse these at engine
+    start or at the first batch. --lora-train-only serves no adapter, so it is not checked here."""
+    rank = args.lora_rank
+    if rank < 16 or rank & (rank - 1):
+        raise ValueError(
+            f"SGLang serves Inkling 2 expert LoRA only at a power-of-two rank of 16 or more; got --lora-rank {rank}. "
+            f"Use 16, 32, 64, ..., or --lora-train-only, whose merged sync takes any multiple of "
+            f"{GROUPED_LORA_RANK_MULTIPLE}"
+        )
+    if sglang_attention_dp_enabled(
+        attn_dp_size=args.sglang_attn_dp_size,
+        # SGLang main has no --enable-dp-attention
+        enable_dp_attention=getattr(args, "sglang_enable_dp_attention", False),
+        dp_size=args.sglang_dp_size,
+    ):
+        raise ValueError(
+            "SGLang serves Inkling 2 expert LoRA with one adapter per batch (--max-loras-per-batch 1), and attention "
+            "DP needs 2; drop --sglang-attn-dp-size / --sglang-enable-dp-attention, or use --lora-train-only"
         )
 
 

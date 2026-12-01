@@ -252,8 +252,8 @@ def one_rank_group(tmp_path, monkeypatch):
 
 
 def test_the_weight_sync_carries_the_adapters_merged_into_the_base(tmp_path, cpu_kernels, one_rank_group):
-    """The sync of a family whose engine serves no adapters (Inkling 2 Mini): the HF tensors the engine loads give
-    the adapted model's logits, and the trainer's stored base is left as it was."""
+    """The merged sync of --lora-train-only (Inkling 2 Mini, engine started without LoRA): the HF tensors the engine
+    loads give the adapted model's logits, and the trainer's stored base is left as it was."""
     base, lora = _base_and_lora(tmp_path, random_lora_b=True)
     sd_adapter = model_config(tmp_path)._owner.state_dict_adapter_cls(model_config(tmp_path), str(tmp_path))
     trainer = SimpleNamespace(

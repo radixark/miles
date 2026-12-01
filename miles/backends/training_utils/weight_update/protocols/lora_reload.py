@@ -1,9 +1,9 @@
 """Colocated adapter-only sync for upstream SGLang: unload, then load_lora_adapter_from_tensors.
 
-The weight-update session path (register_lora_adapter, adapter tensors inside
-update_weights_from_tensor, end_weight_update) exists only in sglang-miles. Upstream
-SGLang loads a whole adapter in one call, so this protocol collects the streamed
-adapter tensors and, at finalize, hands them to the engine as one CUDA-IPC bucket
+Only sglang-miles has register_lora_adapter, which lets a weight-update session refresh a
+served adapter in place. Upstream SGLang has the session endpoints (begin_weight_update,
+end_weight_update) but loads a whole adapter in one call, so this protocol collects the
+streamed adapter tensors and, at finalize, hands them to the engine as one CUDA-IPC bucket
 per engine rank. The base stays in the engine (--lora-base-cpu-backup).
 """
 

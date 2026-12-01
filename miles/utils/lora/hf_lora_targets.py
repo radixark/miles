@@ -29,7 +29,8 @@ class HfLoraTargets:
     # the HF vocab: the most head lora_B rows an HF-shaped source may hold
     vocab_size: int | None = None
     # with --lora-train-only the sync carries the base with the adapters merged in, so rollouts follow the trained
-    # policy on an engine that serves no adapters for this family (SGLang before sgl-project/sglang#53710)
+    # policy on an engine started without LoRA. The engine's loader must take a weight update in buckets
+    # (sgl-project/sglang#53710 from 5ad02b7a48)
     merged_sync_when_train_only: bool = False
 
 
@@ -378,8 +379,8 @@ _HF_LORA_MODELS = {
         unwrap_text_config=True,
         default_train_unembed=True,
     ),
-    # Inkling 2 Small and the looped Inkling 2 Mini share one layout; SGLang serves the looped model's adapters
-    # from sgl-project/sglang#53710 on
+    # Inkling 2 Small and the looped Inkling 2 Mini share one layout; SGLang serves Inkling 2 adapters from
+    # sgl-project/sglang#53710 on (Small not run)
     "inkling2": _INKLING2,
     "inkling2_loop": replace(_INKLING2, merged_sync_when_train_only=True),
 }

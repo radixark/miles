@@ -23,6 +23,7 @@ from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
 from miles.utils.arguments import parse_args_and_get_parser
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.lora import arguments as lora_arguments
+from miles.utils.lora import utils as lora_utils
 
 register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
 
@@ -84,6 +85,8 @@ def _args(**overrides) -> Namespace:
         dump_details=None,
         multi_lora=False,
         multimodal_keys=None,
+        sglang_attn_dp_size=1,
+        sglang_dp_size=1,
     )
     return Namespace(**{**base, **overrides})
 
@@ -306,7 +309,8 @@ def test_lora_flags_torchtitan_cannot_honor_are_rejected(tmp_path, monkeypatch):
     mini = write_checkpoint_config(tmp_path / "mini")
     small = write_checkpoint_config(tmp_path / "small", model_type="inkling2")
     validate_torchtitan_args(_args(lora_rank=8, hf_checkpoint=str(qwen3)))
-    # both serve adapters (the looped Mini from sgl-project/sglang#53710 on) or sync merged weights with train-only
+    # SGLang serves Inkling 2 adapters from sgl-project/sglang#53710 on (Small not run); Mini can also sync merged
+    # weights with train-only
     validate_torchtitan_args(_args(lora_rank=8, titan_model_name="inkling2", hf_checkpoint=small))
     validate_torchtitan_args(_args(lora_rank=8, titan_model_name="inkling2", hf_checkpoint=mini))
     validate_torchtitan_args(_args(lora_rank=8, titan_model_name="inkling2", hf_checkpoint=mini, lora_train_only=True))
@@ -320,6 +324,18 @@ def test_lora_flags_torchtitan_cannot_honor_are_rejected(tmp_path, monkeypatch):
         validate_torchtitan_args(
             _args(lora_rank=4, titan_model_name="inkling2", hf_checkpoint=small, experts_shared_outer_loras=True)
         )
+    # SGLang's Inkling 2 expert LoRA takes a power-of-two rank >= 16 and one adapter per batch; the merged sync
+    # of --lora-train-only serves no adapter, so it keeps the multiple-of-8 rule alone
+    experts = dict(titan_model_name="inkling2", hf_checkpoint=mini, experts_shared_outer_loras=True)
+    for rank in (8, 24, 40):
+        with pytest.raises(ValueError, match="power-of-two rank of 16 or more"):
+            validate_torchtitan_args(_args(lora_rank=rank, **experts))
+        validate_torchtitan_args(_args(lora_rank=rank, lora_train_only=True, **experts))
+    for rank in (16, 32, 64):
+        validate_torchtitan_args(_args(lora_rank=rank, **experts))
+    with pytest.raises(ValueError, match="one adapter per batch"):
+        validate_torchtitan_args(_args(lora_rank=16, sglang_attn_dp_size=2, **experts))
+    validate_torchtitan_args(_args(lora_rank=16, sglang_attn_dp_size=2, lora_train_only=True, **experts))
     with pytest.raises(ValueError, match="--lora-type lora"):
         validate_torchtitan_args(_args(lora_rank=8, lora_type="canonical_lora"))
     with pytest.raises(ValueError, match="kaiming"):
@@ -372,6 +388,9 @@ def test_lora_defaults_are_the_values_torchtitan_honors(tmp_path, monkeypatch):
             "1024",
         ],
     )
+
+    # this command is not colocated, and such a LoRA sync is refused when upstream SGLang is installed
+    monkeypatch.setattr(lora_utils, "_sglang_updates_adapters_in_place", lambda: True)
 
     args, _ = parse_args_and_get_parser()
 
