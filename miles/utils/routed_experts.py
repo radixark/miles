@@ -1,12 +1,15 @@
 """Decode SGLang's routed-experts payloads for rollout routing replay (R3).
 
-SGLang owns the wire format (``sglang.srt.state_capturer.routed_experts_codec``); the
-rows arrive in the capturer's host dtype, so rollout keeps them that narrow and the
+SGLang returns raw int32 rows by default and, with ``--sglang-routed-experts-encoding zstd``,
+its compressed payload (``sglang.srt.state_capturer.routed_experts_codec``), whose rows
+arrive in the capturer's narrow host dtype; rollout keeps them that narrow and the
 trainer widens them before padding.
 """
 
 import numpy as np
-from sglang.srt.state_capturer.routed_experts_codec import decode_routed_experts as _decode_payload
+import pybase64
+from sglang.srt.state_capturer.routed_experts_codec import decode_routed_experts as _decode_zstd
+from sglang.srt.state_capturer.routed_experts_codec import is_zstd_routed_experts
 
 
 def decode_routed_experts(
@@ -20,7 +23,10 @@ def decode_routed_experts(
     payload = meta_info.get("routed_experts")
     if payload is None:
         return None
-    rows = _decode_payload(payload)
+    if is_zstd_routed_experts(payload):
+        rows = _decode_zstd(payload)
+    else:
+        rows = _decode_int32(payload, num_tokens, num_layers)
     if allow_extra_tail_row and rows.shape[0] == num_tokens + 1:
         rows = rows[:num_tokens]
     if rows.shape[:2] != (num_tokens, num_layers):
@@ -30,3 +36,14 @@ def decode_routed_experts(
         "(topk-bypassing --moe-runner-backend such as flashinfer_trtllm?)."
     )
     return rows
+
+
+def _decode_int32(payload: str, num_tokens: int, num_layers: int) -> np.ndarray:
+    """Raw int32 rows, whose topk is recovered from the payload length."""
+    flat = np.frombuffer(pybase64.b64decode(payload, validate=True), dtype=np.int32)
+    if flat.size == 0:
+        return flat.reshape(0, num_layers, 0)
+    topk = flat.size // max(1, num_tokens * num_layers)
+    if topk == 0 or flat.size % (num_layers * topk):
+        raise ValueError(f"routed_experts payload of {flat.size} ids does not fit ({num_tokens}, {num_layers}, topk)")
+    return flat.reshape(-1, num_layers, topk)

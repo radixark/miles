@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pybase64
 import pytest
 from sglang.srt.state_capturer.routed_experts_codec import RoutedExpertsEncoder
 
@@ -27,6 +28,21 @@ def test_decode_keeps_the_captured_dtype(dtype):
     out = decode_routed_experts(_meta(rows), 9, 3)
     assert out.dtype == dtype
     np.testing.assert_array_equal(out, rows)
+
+
+def _int32_meta(rows):
+    return {"routed_experts": pybase64.b64encode(rows.astype(np.int32).tobytes()).decode()}
+
+
+def test_decode_reads_the_default_int32_payload():
+    rows = _routing(9, dtype=np.int32)
+    out = decode_routed_experts(_int32_meta(rows), 9, 3)
+    assert out.dtype == np.int32
+    np.testing.assert_array_equal(out, rows)
+    np.testing.assert_array_equal(decode_routed_experts(_int32_meta(rows), 8, 3, allow_extra_tail_row=True), rows[:8])
+    with pytest.raises(ValueError):
+        decode_routed_experts(_int32_meta(rows[:, :2]), 9, 3)
+    assert decode_routed_experts(_int32_meta(rows[:0]), 0, 3).shape == (0, 3, 0)
 
 
 def test_decode_drops_only_an_allowed_stop_edge_tail_row():

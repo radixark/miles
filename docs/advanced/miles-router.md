@@ -30,9 +30,12 @@ so numerical noise no longer flips routes.
 **SGLang side.** Miles enables `enable_return_routed_experts` automatically when
 `--use-rollout-routing-replay` is on. SGLang then includes `routed_experts`
 in `meta_info` of each response: rows of shape `(seq_len - 1, num_layers, top_k)`,
-sorted within each row, in `uint8` (`int16` past 256 experts), zstd-compressed
-with a small self-describing header. Miles decodes it with SGLang's
-`routed_experts_codec`, so the two always agree on the format.
+`int32` by default. With `--sglang-routed-experts-encoding zstd`, the rows are
+sorted within each row, in `uint8` (`int16` past 256 experts), and zstd-compressed
+behind a small self-describing header, several times smaller on the wire. Miles
+decodes either format (`miles/utils/routed_experts.py`, using SGLang's
+`routed_experts_codec`). Under PD disaggregation, enable `zstd` only with a router
+that merges the payloads by rows.
 
 **Miles side.** Enable R3 with:
 
@@ -41,8 +44,8 @@ with a small self-describing header. Miles decodes it with SGLang's
 ```
 
 Rollout sends `return_routed_experts=true` in each request and stores the
-results in `sample.rollout_routed_experts` (`miles/utils/types.py`) in that
-narrow dtype (`miles/utils/routed_experts.py`). In multi-turn
+results in `sample.rollout_routed_experts` (`miles/utils/types.py`) in the
+dtype SGLang sent. In multi-turn
 rollouts, each turn after the first asks only for the rows the sample does not
 hold yet (`routed_experts_start_len`), unless `--pause-generation-mode retract`
 can recompute the prefix on a weight update. The
@@ -52,10 +55,11 @@ forward pass so recorded routes are used instead of recomputed ones.
 
 ## Memory cost
 
-`(num_tokens - 1) × num_layers × top_k` bytes in rollout (one byte per
-expert id up to 256 experts, two beyond). For a 32K-token sequence, 60 layers,
-and `top_k = 8`, that is roughly 15 MB per sample of routing metadata. The
-trainer widens each microbatch to `int32` before padding.
+`(num_tokens - 1) × num_layers × top_k × 4` bytes in rollout with the default
+`int32` rows; with `zstd`, one byte per expert id up to 256 experts, two beyond.
+For a 32K-token sequence, 60 layers, and `top_k = 8`, that is roughly 60 MB per
+sample of routing metadata, or 15 MB with `zstd`. The trainer widens each
+microbatch to `int32` before padding.
 
 ## When R3 is not required
 
