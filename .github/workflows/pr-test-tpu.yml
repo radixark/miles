@@ -1,8 +1,7 @@
 # doc-dev: docs/developer/ci/00-stage.md
 name: PR Test (TPU)
 
-# scripts/tpu launchers on TPU v7x (two_step recipe on PRs, smoke otherwise); .github/tpu-ci/README.md has the
-# triggers and the cluster side.
+# scripts/tpu launchers on TPU v7x; .github/tpu-ci/README.md has the triggers, their recipes and the cluster side.
 
 on:
   pull_request:

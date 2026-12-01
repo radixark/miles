@@ -95,13 +95,14 @@ checkpoint it serves, and the Qwen3.5 launcher's adds dapo-math's "Answer:" inst
    ```
 
    `--recipe smoke` runs 3 small rollouts (32 samples each) to check the setup, `--recipe two_step` the same with 2
-   rollouts, the fewest that send trained weights to the engine; `--recipe bench` runs 4 rollouts at full shapes without eval, for timing. `--compile-cache-dir <dir>` reuses compiled programs across runs.
+   rollouts, the fewest that send trained weights to the engine; `--recipe bench` runs 4 rollouts at full shapes
+   without eval, for timing. `--compile-cache-dir <dir>` reuses compiled programs across runs.
    Pass extra `train.py` flags through `--extra-args`.
 
 wandb is on when `WANDB_API_KEY` is set.
 
-CI runs each launcher this way on a v7x host: `two_step` on PRs labelled `run-ci-tpu`, `smoke` nightly
-(`.github/workflows/pr-test-tpu.yml`; `.github/tpu-ci/README.md`).
+CI runs each launcher this way on a v7x host (`.github/workflows/pr-test-tpu.yml`, label `run-ci-tpu`;
+`.github/tpu-ci/README.md` has the recipe each trigger runs).
 
 `--extra-args "--titan-fsdp-reduce-dtype bfloat16 --no-titan-fsdp-gather-once"` reduce-scatters FSDP's
 gradients in bfloat16, halving the reduce buffers and the bytes over ICI. The Qwen3-4B launcher passes
