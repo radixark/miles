@@ -336,7 +336,8 @@ def test_float8_linear_forward_and_backward_match_fp32_reference(monkeypatch, fp
 
     from miles.backends.torchtitan_utils.float8 import get_float8_linear
 
-    monkeypatch.setattr(torch, "_scaled_mm", _cpu_scaled_mm_standin)
+    scaled_mm = MagicMock(side_effect=_cpu_scaled_mm_standin)
+    monkeypatch.setattr(torch, "_scaled_mm", scaled_mm)
     torch.manual_seed(0)
 
     ref_linear = Linear.Config(
@@ -363,8 +364,12 @@ def test_float8_linear_forward_and_backward_match_fp32_reference(monkeypatch, fp
     out_ref.backward(grad_out.float())
 
     out_fp8 = fp8_linear(x_bf16)
+    fprop_calls = scaled_mm.call_count
     out_fp8.backward(grad_out)
 
+    # the tolerances below also admit a BF16 GEMM, so pin that fprop, dgrad and (rowwise) wgrad ran in FP8
+    assert fprop_calls >= 1
+    assert scaled_mm.call_count == fprop_calls * (3 if fp8_wgrad else 2)
     assert out_fp8.shape == (4, 16, 2, 32) and out_fp8.dtype == torch.bfloat16
     assert (out_fp8.float() - out_ref).norm() / out_ref.norm() < 0.06
     assert (x_bf16.grad.float() - x_fp32.grad).norm() / x_fp32.grad.norm() < 0.08
@@ -382,7 +387,8 @@ def test_float8_grouped_linear_forward_and_backward_match_fp32_reference(monkeyp
 
     from miles.backends.torchtitan_utils.float8 import get_float8_grouped_linear
 
-    monkeypatch.setattr(torch, "_scaled_grouped_mm", _cpu_scaled_grouped_mm_standin)
+    scaled_grouped_mm = MagicMock(side_effect=_cpu_scaled_grouped_mm_standin)
+    monkeypatch.setattr(torch, "_scaled_grouped_mm", scaled_grouped_mm)
     monkeypatch.setattr(torch, "_grouped_mm", _cpu_grouped_mm_standin)
     torch.manual_seed(1)
 
@@ -399,7 +405,12 @@ def test_float8_grouped_linear_forward_and_backward_match_fp32_reference(monkeyp
     grad_out[41:] = 0
 
     out_fp8 = fp8_grouped(x_bf16, offsets_e)
+    fprop_calls = scaled_grouped_mm.call_count
     out_fp8.backward(grad_out)
+
+    # the tolerances below also admit a BF16 grouped GEMM, so pin that fprop and dgrad ran in FP8
+    assert fprop_calls >= 1
+    assert scaled_grouped_mm.call_count == 2 * fprop_calls
 
     # Exact FP32 ragged reference
     x_ref = x_bf16.detach().float().requires_grad_(True)
