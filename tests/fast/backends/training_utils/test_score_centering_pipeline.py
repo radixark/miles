@@ -208,6 +208,59 @@ def test_opd_advantage_uses_trainer_log_probs_while_rollout_probabilities_weight
     torch.testing.assert_close(logits.grad, reference_logits.grad, atol=1e-6, rtol=1e-5)
 
 
+def test_opd_advantage_from_the_training_forward_matches_the_actor_pass(single_rank: None) -> None:
+    """With --skip-actor-forward-only the loss builds the OPD term from this forward's log probs; it must equal
+    the advantage built from a separate actor pass over the same weights."""
+
+    def opd_args(skip_actor_forward_only: bool) -> Namespace:
+        return _args(
+            use_rollout_logprobs=False,
+            skip_actor_forward_only=skip_actor_forward_only,
+            use_opd=True,
+            opd_type="sglang",
+            opd_kl_coef=0.5,
+            normalize_advantages=False,
+            kl_coef=0,
+            entropy_coef=0,
+            use_kl_loss=False,
+            calculate_per_token_loss=True,
+            recompute_loss_function=False,
+            global_batch_size=1,
+        )
+
+    sample = _turn([0, 1], [2, 3], [0.5, 0.25])
+    logits = torch.randn(1, 4, 10, generator=torch.Generator().manual_seed(5), requires_grad=True)
+    response_logp = (logits.detach()[0, 1:3, :8] / 0.7).log_softmax(-1)
+    trainer_log_probs = response_logp[torch.arange(2), torch.tensor([2, 3])]
+
+    def run(skip_actor_forward_only: bool) -> tuple[torch.Tensor, dict, torch.Tensor]:
+        args = opd_args(skip_actor_forward_only)
+        batch = convert_samples_to_train_data(args, [sample], {}, None, None)
+        batch.update(
+            total_lengths=[4],
+            unconcat_tokens=[torch.tensor(sample.tokens)],
+            loss_masks=[torch.tensor([1, 1])],
+            rollout_mask_sums=torch.tensor([2]),
+            rollout_log_probs=[torch.tensor([np.log(0.5), np.log(0.25)], dtype=torch.float32)],
+            teacher_log_probs=[torch.tensor([-0.4, -2.0])],
+        )
+        if not skip_actor_forward_only:
+            batch["log_probs"] = [trainer_log_probs.clone()]
+        compute_advantages_and_returns(args, batch)
+        leaf = logits.detach().clone().requires_grad_()
+        loss, _, metrics = loss_function(args, batch, 1, leaf, apply_megatron_loss_scaling=True)
+        loss.backward()
+        return loss, dict(zip(metrics["keys"], metrics["values"][1:], strict=True)), leaf.grad
+
+    reference_loss, reference_metrics, reference_grad = run(skip_actor_forward_only=False)
+    loss, metrics, grad = run(skip_actor_forward_only=True)
+    torch.testing.assert_close(loss, reference_loss)
+    torch.testing.assert_close(grad, reference_grad)
+    assert reference_loss.abs() > 0 and "opd_reverse_kl" not in reference_metrics
+    expected_reverse_kl = (trainer_log_probs - torch.tensor([-0.4, -2.0])).sum()
+    torch.testing.assert_close(metrics["opd_reverse_kl"], expected_reverse_kl, check_dtype=False)
+
+
 def test_score_centering_rejects_a_precomputed_opd_reverse_kl() -> None:
     """A rollout-side reverse KL would bypass the trainer's log probs."""
     args = Namespace(loss_type="score_centering", opd_kl_coef=1.0)

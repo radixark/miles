@@ -512,6 +512,7 @@ def run_forward_backward_pass(
                 "max_seq_lens",
                 "witness_ids",
                 "opd_reverse_kl",
+                "teacher_log_probs",
                 "rollout_mask_sums",
                 "loss_weights",
                 "target_tokens",

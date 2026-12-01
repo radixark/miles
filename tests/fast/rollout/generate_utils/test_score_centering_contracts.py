@@ -135,6 +135,8 @@ def _opd_args(**overrides: object) -> Namespace:
 
 def test_sampled_token_opd_is_accepted() -> None:
     validate_score_centering_args(_opd_args())
+    # The loss then builds the OPD term from the training forward's log probs.
+    validate_score_centering_args(_opd_args(skip_actor_forward_only=True))
     # Without OPD the sampler's log probs may still stand in for the trainer's.
     validate_score_centering_args(_args(use_rollout_logprobs=True))
 
@@ -145,7 +147,6 @@ def test_sampled_token_opd_is_accepted() -> None:
         ("opd_log_prob_top_k", 4, "sampled-token OPD only"),
         ("use_rollout_logprobs", True, "--use-rollout-logprobs"),
         ("keep_old_actor", True, "--keep-old-actor"),
-        ("skip_actor_forward_only", True, "--skip-actor-forward-only"),
         ("compute_advantages_and_returns", False, "--disable-compute-advantages-and-returns"),
         ("calculate_per_token_loss", False, "--calculate-per-token-loss"),
     ],
@@ -153,6 +154,13 @@ def test_sampled_token_opd_is_accepted() -> None:
 def test_opd_without_an_unbiased_trainer_baseline_is_rejected(field: str, value: object, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         validate_score_centering_args(_opd_args(**{field: value}))
+
+
+def test_opd_in_the_loss_rejects_advantage_whitening() -> None:
+    """Whitening runs before the loss adds the OPD term."""
+    validate_score_centering_args(_opd_args(normalize_advantages=True))
+    with pytest.raises(ValueError, match="--normalize-advantages"):
+        validate_score_centering_args(_opd_args(skip_actor_forward_only=True, normalize_advantages=True))
 
 
 @pytest.mark.parametrize("overrides", [{"num_steps_per_rollout": 2}, {"rollout_batch_size": 2}])

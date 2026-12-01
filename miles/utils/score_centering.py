@@ -72,7 +72,6 @@ def _validate_opd(args: Namespace) -> None:
     sampler_baselines = {
         "use_rollout_logprobs": "it uses the sampler's log probs in the OPD advantage",
         "keep_old_actor": "it recomputes the OPD advantage with the sampler's weights",
-        "skip_actor_forward_only": "without trainer log probs the OPD advantage is not applied",
     }
     for option, reason in sampler_baselines.items():
         if getattr(args, option):  # config-access-exempt: option is selected from the required field names above
@@ -86,5 +85,10 @@ def _validate_opd(args: Namespace) -> None:
         # A per-sample mean weights each token by 1 / its response length, which depends on the sampled tokens,
         # so the advantage's per-state mean no longer cancels.
         raise ValueError("Score centering with OPD requires --calculate-per-token-loss")
+    if args.skip_actor_forward_only and args.normalize_advantages:
+        # The OPD term is added in the loss, after advantages are whitened.
+        raise ValueError(
+            "Score centering with OPD and --skip-actor-forward-only is incompatible with --normalize-advantages"
+        )
     # The OPD advantage is fixed before the first optimizer step, so later steps would use stale trainer log probs.
     assert_one_optimizer_step_per_rollout(args, "Score centering with OPD")

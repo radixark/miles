@@ -131,6 +131,9 @@ def score_centering_loss_function(
         candidate_ids=layout.rows_at_positions(candidates, fill=-1),
         rollout_head_log_probs=layout.rows_at_positions(head_log_probs),
         ref_log_probs=layout.rows(batch["ref_log_probs"]) if args.use_kl_loss else None,
+        teacher_log_probs=(
+            layout.rows(batch["teacher_log_probs"]) if args.use_opd and args.skip_actor_forward_only else None
+        ),
         reduce=layout.sum_of_sample_mean,
     )
 
@@ -145,16 +148,23 @@ def score_centering_objective(
     candidate_ids: torch.Tensor,
     rollout_head_log_probs: torch.Tensor,
     ref_log_probs: torch.Tensor | None,
+    teacher_log_probs: torch.Tensor | None,
     reduce: Callable[[torch.Tensor], torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """The loss and metrics from rows laid out by the caller: per-sample responses or padded microbatch rows.
 
     ``scored`` comes from ``score_candidates``; row tensors are ``[N]`` and candidate tensors ``[N, K]``.
     ``reduce`` sums a ``[N]`` row value into the step loss the way the caller's layout needs.
+    ``teacher_log_probs`` is given when the OPD term is built here from this forward's log probs.
     """
     selected = scored["selected"]
     rollout = torch.where(active, rollout_log_probs.detach(), 0.0)
     advantages = torch.where(active, advantages.detach(), 0.0)
+    opd_reverse_kl = None
+    if teacher_log_probs is not None:
+        # With one optimizer step per rollout, this forward has the weights the skipped actor pass would use.
+        opd_reverse_kl = torch.where(active, selected[:, 0].detach() - teacher_log_probs.detach(), 0.0)
+        advantages = advantages - args.opd_kl_coef * opd_reverse_kl
     token_loss, metrics = score_centering_loss(
         ScoreCenteringInputs(
             train_log_probs=selected[:, 0],
@@ -183,6 +193,8 @@ def score_centering_objective(
     loss = loss + pg_loss
     log.update({key: reduce(value).detach() for key, value in metrics.as_log_dict().items()})
     log.update(loss=loss.detach(), pg_loss=pg_loss.detach())
+    if opd_reverse_kl is not None:
+        log["opd_reverse_kl"] = reduce(opd_reverse_kl).detach()
     train_log_probs = torch.where(active, selected[:, 0].detach(), 0.0)
     log["train_rollout_logprob_abs_diff"] = reduce((train_log_probs - rollout).abs()).detach()
     # Match the policy-loss diagnostic: sampled-token k3 estimate of KL(rollout || train).

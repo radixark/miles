@@ -43,6 +43,8 @@ def _args(**overrides: object) -> Namespace:
         use_rollout_logprobs=False,
         keep_old_actor=False,
         skip_actor_forward_only=False,
+        normalize_advantages=False,
+        opd_kl_coef=1.0,
         num_steps_per_rollout=None,
         compute_advantages_and_returns=True,
         rollout_batch_size=1,

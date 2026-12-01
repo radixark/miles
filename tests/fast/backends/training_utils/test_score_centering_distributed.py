@@ -104,6 +104,8 @@ def _check_loss(
         use_unbiased_kl=False,
         kl_loss_type="k2",
         kl_loss_coef=0.1,
+        use_opd=False,
+        skip_actor_forward_only=False,
     )
     generator = torch.Generator().manual_seed(19)
     totals, responses, masks = samples

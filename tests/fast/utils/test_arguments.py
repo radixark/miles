@@ -3626,6 +3626,12 @@ class TestValidateSkipActorForwardOnly:
     def test_tis_configuration_passes(self):
         validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(use_tis=True))
 
+    @pytest.mark.parametrize("use_opd", [False, True])
+    def test_score_centering_configuration_passes(self, use_opd):
+        validate_skip_actor_forward_only(
+            _make_skip_actor_forward_only_args(loss_type="score_centering", use_opd=use_opd)
+        )
+
     def test_rollout_logprobs_configuration_passes(self):
         validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(use_rollout_logprobs=True))
 

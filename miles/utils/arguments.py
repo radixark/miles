@@ -2105,7 +2105,10 @@ def miles_validate_args(args):
 def validate_skip_actor_forward_only(args) -> None:
     option = "--skip-actor-forward-only"
     assert args.train_backend == "megatron", f"{option} only supports --train-backend megatron"
-    assert args.loss_type == "policy_loss", f"{option} only supports --loss-type policy_loss"
+    assert args.loss_type in (
+        "policy_loss",
+        "score_centering",
+    ), f"{option} only supports --loss-type policy_loss or score_centering"
     assert args.compute_advantages_and_returns, f"{option} requires actor advantage computation"
 
     incompatible_options = [
@@ -2113,7 +2116,8 @@ def validate_skip_actor_forward_only(args) -> None:
         for name, enabled in (
             ("--keep-old-actor", args.keep_old_actor),
             ("--kl-coef", args.kl_coef != 0),
-            ("--use-opd", args.use_opd),
+            # score centering adds the OPD term in the loss from the training forward's log probs
+            ("--use-opd", args.use_opd and args.loss_type != "score_centering"),
             ("--hidden-dropout", args.hidden_dropout != 0),
             ("--attention-dropout", args.attention_dropout != 0),
             ("--lora-dropout", args.lora_dropout != 0),
