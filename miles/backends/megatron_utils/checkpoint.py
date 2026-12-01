@@ -1,5 +1,4 @@
 import logging
-import os
 import re
 import shutil
 from collections.abc import Sequence
@@ -27,9 +26,11 @@ from miles.utils import megatron_bridge_utils
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
+from miles.utils.msc_utils import storage_is_dir, storage_is_file, storage_path, storage_reader
 from miles_plugins.models.deepseek_v4.arguments import assert_checkpoint_is_current, is_dsv4_model
 
 from .model_provider import LinearForLastLayer
+from .msc import assert_megatron_msc_enabled, reject_msc_hf_checkpoint
 
 try:
     # Here we patch out the `validate_non_overlapping_shards_metadata` in both functions
@@ -137,8 +138,8 @@ def load_checkpoint(
     if has_local_checkpoint_manager:
         logger.info("Skipping disk path validation: using in-memory checkpoint via local_checkpoint_manager")
     else:
-        assert Path(load_path).exists() and _is_dir_nonempty(
-            load_path
+        assert (
+            load_path and storage_path(load_path).exists() and _is_dir_nonempty(load_path)
         ), f"{args.backend.load=} does not exist or is an empty directory. Did you specify the wrong folder?"
 
     if SNAPSHOT_TESTING_ENABLED:
@@ -155,6 +156,8 @@ def load_checkpoint(
             assert_checkpoint_is_current(checkpoint_path)
         if not has_local_checkpoint_manager and _has_linear_attention(ddp_model):
             assert_linear_attn_checkpoint_is_current(checkpoint_path)
+        if not has_local_checkpoint_manager:
+            assert_megatron_msc_enabled(load_path)
         with safe_globals([MegatronArgsNamespace]), args.backend.mutable():
             result_iteration, _ = _load_checkpoint_megatron(
                 ddp_model=ddp_model,
@@ -167,6 +170,8 @@ def load_checkpoint(
             raise ValueError(f"Requested checkpoint step {ckpt_step}, but Megatron loaded step {result_iteration}")
         restored_trained_iteration = not args.backend.finetune
     else:
+        # The HF loaders read local paths only; validate_msc_checkpoint_args rejects this at launch already.
+        reject_msc_hf_checkpoint("--load", load_path)
         if args.backend.exit_on_missing_checkpoint and not has_hf_checkpoint(load_path):
             raise FileNotFoundError(f"No checkpoint found under --load={load_path!r}")
         result_iteration, _ = _load_checkpoint_hf(
@@ -205,17 +210,15 @@ def assert_linear_attn_checkpoint_is_current(load_dir: str) -> None:
     """Reject torch_dist checkpoints written before the shared linear-attention layer (group-major GDN
     q/k/v and conv rows, Kimi-K3 KDA under linear_attn.*). Megatron skips tensors a checkpoint lacks, so
     such a checkpoint would load scrambled or half-initialized instead of failing."""
-    from torch.distributed.checkpoint import FileSystemReader
-
-    path = Path(load_dir)
+    path = storage_path(load_dir)
     step_file = path / "latest_checkpointed_iteration.txt"
-    if step_file.is_file():
+    if storage_is_file(step_file):
         step = step_file.read_text().strip()
         path = path / (step if step == "release" else f"iter_{int(step):07d}")
-    if not path.is_dir():
+    if not storage_is_dir(path):
         return
     if not any(
-        key.endswith(LINEAR_ATTN_LAYOUT_KEY) for key in FileSystemReader(path).read_metadata().state_dict_metadata
+        key.endswith(LINEAR_ATTN_LAYOUT_KEY) for key in storage_reader(str(path)).read_metadata().state_dict_metadata
     ):
         raise ValueError(
             f"{load_dir} was written before the shared linear-attention layer's weight layout and would load "
@@ -224,9 +227,8 @@ def assert_linear_attn_checkpoint_is_current(load_dir: str) -> None:
 
 
 def _is_megatron_checkpoint(path: str | Path) -> bool:
-    return (Path(path) / "latest_checkpointed_iteration.txt").is_file() or bool(
-        re.fullmatch(r"iter_\d{7}", Path(path).name)
-    )
+    path = storage_path(path)
+    return storage_is_file(path / "latest_checkpointed_iteration.txt") or bool(re.fullmatch(r"iter_\d{7}", path.name))
 
 
 @contextmanager
@@ -324,5 +326,4 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str):
 
 
 def _is_dir_nonempty(path):
-    with os.scandir(path) as it:
-        return any(it)
+    return any(storage_path(path).iterdir())
