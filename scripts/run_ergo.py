@@ -1,7 +1,7 @@
 """Ergo RL launcher: full-parameter or LoRA GRPO with a bf16 Megatron trainer and an online-MXFP8 sglang rollout.
 
-Requires the bf16 Ergo export at {model_dir}/{model_name} (Ergo-1-4layer is its first four layers: the dense
-layer 0, MoE layers 1-3 with all 256 experts, layer 3 global).
+Requires the bf16 Ergo export at {model_dir}/{model_name}, which prepare-download fetches (Ergo-1-4layer is its
+first four layers: the dense layer 0, MoE layers 1-3 with all 256 experts, layer 3 global).
 
 Args:
     --model-name: Ergo-1 or Ergo-1-4layer
@@ -14,7 +14,7 @@ Args:
     --rollout-tp-size: GPUs per sglang engine, which is also its EP size
     --no-offload-train: keep the trainer on the GPUs, e.g. the toy rehearsing the full model's 4-node layout
 
-python scripts/run_ergo.py prepare-data
+python scripts/run_ergo.py prepare-download --model-name Ergo-1-4layer
 python scripts/run_ergo.py prepare-torch-dist --model-name Ergo-1-4layer
 python scripts/run_ergo.py train --model-name Ergo-1-4layer --mode debug_minimal
 python scripts/run_ergo.py train --model-name Ergo-1-4layer --mode debug_minimal --train-mode lora
@@ -32,6 +32,7 @@ import miles.utils.external_utils.command_utils as U
 
 app = typer.Typer()
 
+_HF_REPO = {"Ergo-1": "Amazon-FMR/Ergo-bf16", "Ergo-1-4layer": "Pinaster/Ergo-1-4layer"}
 _MEGATRON_MODEL_TYPE = {"Ergo-1": "ergo", "Ergo-1-4layer": "ergo-4layer"}
 _NUM_LAYERS = {"Ergo-1": 64, "Ergo-1-4layer": 4}
 _NUM_QUERY_GROUPS = 8
@@ -241,6 +242,21 @@ def _download_dataset(args: ScriptArgs) -> None:
 @U.dataclass_cli
 def prepare_data(args: ScriptArgs) -> None:
     _download_dataset(args)
+
+
+def _prepare_download(args: ScriptArgs) -> None:
+    """bf16 checkpoint + task datasets. Idempotent: hf skips existing blobs."""
+    backend = args.create_backend()
+    backend.exec_command_cpu(f"mkdir -p {args.model_dir} {args.data_dir}")
+    if args.hf_checkpoint == f"{args.model_dir}/{args.model_name}":
+        backend.exec_command_cpu(f"hf download {_HF_REPO[args.model_name]} --local-dir {args.hf_checkpoint}")
+    _download_dataset(args)
+
+
+@app.command()
+@U.dataclass_cli
+def prepare_download(args: ScriptArgs) -> None:
+    _prepare_download(args)
 
 
 def _prepare_torch_dist(args: ScriptArgs) -> None:
