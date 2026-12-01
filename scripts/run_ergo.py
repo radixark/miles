@@ -1,10 +1,10 @@
 """Ergo RL launcher: full-parameter or LoRA GRPO with a bf16 Megatron trainer and an online-MXFP8 sglang rollout.
 
-Requires the bf16 Ergo export at {model_dir}/{model_name}, which prepare-download fetches (Ergo-1-4layer is its
+Requires the bf16 Ergo export at {model_dir}/{model_name}, which prepare-download fetches (Ergo-4layer is its
 first four layers: the dense layer 0, MoE layers 1-3 with all 256 experts, layer 3 global).
 
 Args:
-    --model-name: Ergo-1 or Ergo-1-4layer
+    --model-name: Ergo or Ergo-4layer
     --recipe: dapo-math-lora (the day-0 example: LoRA r32/a64 on dapo-math, AIME eval every 10 steps, 100 steps)
     --hf-checkpoint: the bf16 export, default {model_dir}/{model_name}
     --train-mode: full, or lora (attention wqkv/wo and the shared expert); --lora-train-only keeps serving the base
@@ -14,12 +14,12 @@ Args:
     --rollout-tp-size: GPUs per sglang engine, which is also its EP size
     --no-offload-train: keep the trainer on the GPUs, e.g. the toy rehearsing the full model's 4-node layout
 
-python scripts/run_ergo.py prepare-download --model-name Ergo-1-4layer
-python scripts/run_ergo.py prepare-torch-dist --model-name Ergo-1-4layer
-python scripts/run_ergo.py train --model-name Ergo-1-4layer --mode debug_minimal
-python scripts/run_ergo.py train --model-name Ergo-1-4layer --mode debug_minimal --train-mode lora
-MILES_SCRIPT_EXTERNAL_RAY=1 python scripts/run_ergo.py train --model-name Ergo-1 --recipe dapo-math-lora \
-    --hardware GB300 --num-nodes 4 --hf-checkpoint /path/to/ergo-1
+python scripts/run_ergo.py prepare-download --model-name Ergo-4layer
+python scripts/run_ergo.py prepare-torch-dist --model-name Ergo-4layer
+python scripts/run_ergo.py train --model-name Ergo-4layer --mode debug_minimal
+python scripts/run_ergo.py train --model-name Ergo-4layer --mode debug_minimal --train-mode lora
+MILES_SCRIPT_EXTERNAL_RAY=1 python scripts/run_ergo.py train --model-name Ergo --recipe dapo-math-lora \
+    --hardware GB300 --num-nodes 4 --hf-checkpoint /path/to/ergo
 """
 
 from dataclasses import dataclass
@@ -32,9 +32,9 @@ import miles.utils.external_utils.command_utils as U
 
 app = typer.Typer()
 
-_HF_REPO = {"Ergo-1": "Amazon-FMR/Ergo-bf16", "Ergo-1-4layer": "Pinaster/Ergo-1-4layer"}
-_MEGATRON_MODEL_TYPE = {"Ergo-1": "ergo", "Ergo-1-4layer": "ergo-4layer"}
-_NUM_LAYERS = {"Ergo-1": 64, "Ergo-1-4layer": 4}
+_HF_REPO = {"Ergo": "Amazon-FMR/Ergo-bf16", "Ergo-4layer": "Pinaster/Ergo-4layer"}
+_MEGATRON_MODEL_TYPE = {"Ergo": "ergo", "Ergo-4layer": "ergo-4layer"}
+_NUM_LAYERS = {"Ergo": 64, "Ergo-4layer": 4}
 _NUM_QUERY_GROUPS = 8
 _NUM_EXPERTS = 256
 # validated on 4 GB300 nodes: trainer TP8/EP16, one TP16/EP16 engine
@@ -83,7 +83,7 @@ _RECIPES = {
 class ScriptArgs(U.ExecuteTrainConfig):
     mode: Literal["normal", "debug_minimal"] = "normal"
     run_id: str = U.create_run_id()
-    model_name: Literal["Ergo-1", "Ergo-1-4layer"] = "Ergo-1-4layer"
+    model_name: Literal["Ergo", "Ergo-4layer"] = "Ergo-4layer"
     # fills every recipe field left unset below
     recipe: Literal["custom", "dapo-math-lora"] = "custom"
     train_mode: Literal["full", "lora"] | None = None
@@ -205,7 +205,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     @property
     def is_4layer(self) -> bool:
-        return self.model_name == "Ergo-1-4layer"
+        return self.model_name == "Ergo-4layer"
 
     @property
     def num_gpus(self) -> int:

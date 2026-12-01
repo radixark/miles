@@ -1,6 +1,6 @@
 """The dapo-math reward on an Ergo answer tokenized by the real Ergo tokenizer (not in CI: the tokenizer is not public).
 
-ERGO_CHECKPOINT=/path/to/ergo-1 python -m pytest tests/manual/models/ergo/test_ergo_reward.py -s
+ERGO_CHECKPOINT=/path/to/ergo python -m pytest tests/manual/models/ergo/test_ergo_reward.py -s
 """
 
 import asyncio

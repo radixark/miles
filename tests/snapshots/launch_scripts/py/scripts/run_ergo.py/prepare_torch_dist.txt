@@ -42,8 +42,8 @@ PYTHONPATH=<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath torchrun
   --moe-token-dispatcher-type alltoall
   --moe-grouped-gemm
   --moe-combine-in-fp32
-  --hf-checkpoint <SANDBOX>/models/Ergo-1-4layer
-  --save <SANDBOX>/models/Ergo-1-4layer_torch_dist
+  --hf-checkpoint <SANDBOX>/models/Ergo-4layer
+  --save <SANDBOX>/models/Ergo-4layer_torch_dist
   --bf16
   --tensor-model-parallel-size 1
   --pipeline-model-parallel-size 1
