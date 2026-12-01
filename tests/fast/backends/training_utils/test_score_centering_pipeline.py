@@ -1,5 +1,6 @@
 """Exercise candidate transport through the real rollout and training consumers."""
 
+from argparse import Namespace
 from copy import deepcopy
 
 import numpy as np
@@ -10,6 +11,7 @@ from tests.fast.fixtures.score_centering_fixtures import _args, _Tokenizer, _tur
 from miles.backends.training_utils import parallel
 from miles.backends.training_utils.data.context_parallel import get_sum_of_sample_mean
 from miles.backends.training_utils.loss.hub.losses import get_loss_function
+from miles.backends.training_utils.loss.hub.opd import apply_opd_kl_to_advantages
 from miles.backends.training_utils.loss.hub.score_centering import ScoreCenteringInputs, score_centering_loss
 from miles.backends.training_utils.loss.objective import compute_advantages_and_returns, loss_function
 from miles.backends.training_utils.parallel import GroupInfo, ParallelState
@@ -146,3 +148,68 @@ def test_shared_advantages_loss_scaling_and_regularization(
     torch.testing.assert_close(logits.grad, reference_logits.grad, atol=1e-6, rtol=1e-5)
     assert normalizer == 1 and "entropy_loss" in metrics["keys"] and "kl_loss" in metrics["keys"]
     assert "train_rollout_kl" in metrics["keys"]
+
+
+def test_opd_advantage_uses_trainer_log_probs_while_rollout_probabilities_weight_the_loss(single_rank: None) -> None:
+    """The OPD advantage takes the trainer's log probs; the sampler's recorded probabilities stay in the loss."""
+
+    def opd_args(use_opd: bool) -> Namespace:
+        return _args(
+            use_rollout_logprobs=False,
+            skip_actor_forward_only=False,
+            use_opd=use_opd,
+            opd_type="sglang",
+            opd_kl_coef=1.0,
+            normalize_advantages=False,
+            kl_coef=0,
+            entropy_coef=0,
+            use_kl_loss=False,
+            calculate_per_token_loss=True,
+            recompute_loss_function=False,
+            global_batch_size=1,
+        )
+
+    sample = _turn([0, 1], [2, 3], [0.5, 0.25])
+    trainer_log_probs = torch.tensor([-0.9, -1.1])
+    teacher_log_probs = torch.tensor([-0.4, -2.0])
+    batch = convert_samples_to_train_data(opd_args(True), [sample], {}, None, None)
+    batch.update(
+        total_lengths=[4],
+        unconcat_tokens=[torch.tensor(sample.tokens)],
+        loss_masks=[torch.tensor([1, 0])],
+        rollout_mask_sums=torch.tensor([1]),
+        rollout_log_probs=[torch.tensor([np.log(0.5), np.log(0.25)], dtype=torch.float32)],
+        log_probs=[trainer_log_probs.clone()],
+        teacher_log_probs=[teacher_log_probs.clone()],
+    )
+    without_opd = deepcopy(batch)
+    compute_advantages_and_returns(opd_args(False), without_opd)
+    compute_advantages_and_returns(opd_args(True), batch)
+    advantages = batch["advantages"][0]
+    torch.testing.assert_close(advantages, without_opd["advantages"][0] - (trainer_log_probs - teacher_log_probs))
+
+    logits = torch.randn(1, 4, 10, generator=torch.Generator().manual_seed(21), requires_grad=True)
+    actual, _, _ = loss_function(opd_args(True), batch, 2, logits, apply_megatron_loss_scaling=True)
+    reference_logits = logits.detach().clone().requires_grad_()
+    logp = (reference_logits[0, 1, :8] / 0.7).log_softmax(-1)
+    expected, _ = score_centering_loss(
+        ScoreCenteringInputs(
+            train_log_probs=logp[2:3],
+            train_head_log_probs=logp[torch.tensor([[2, 3]])],
+            rollout_log_probs=torch.tensor([np.log(0.5)]),
+            rollout_head_log_probs=torch.tensor([[np.log(0.5), np.log(0.25)]]),
+            head_mask=torch.ones(1, 2, dtype=torch.bool),
+            advantages=advantages[:1].double(),
+        ),
+    )
+    torch.testing.assert_close(actual, expected.sum(), check_dtype=False)
+    actual.backward()
+    expected.sum().backward()
+    torch.testing.assert_close(logits.grad, reference_logits.grad, atol=1e-6, rtol=1e-5)
+
+
+def test_score_centering_rejects_a_precomputed_opd_reverse_kl() -> None:
+    """A rollout-side reverse KL would bypass the trainer's log probs."""
+    args = Namespace(loss_type="score_centering", opd_kl_coef=1.0)
+    with pytest.raises(ValueError, match="precomputed opd_reverse_kl"):
+        apply_opd_kl_to_advantages(args, {"opd_reverse_kl": [torch.zeros(2)]}, [torch.zeros(2)], [torch.zeros(2)])

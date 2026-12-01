@@ -22,7 +22,7 @@ from .loss_test_utils import make_parallel_state
 
 
 def _args(opd_kl_coef: float = 1.0) -> Namespace:
-    return Namespace(use_opd=True, opd_type="sglang", opd_kl_coef=opd_kl_coef)
+    return Namespace(use_opd=True, opd_type="sglang", opd_kl_coef=opd_kl_coef, loss_type="policy_loss")
 
 
 def test_subtracts_weighted_reverse_kl_and_stores_metric():

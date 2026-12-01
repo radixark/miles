@@ -1,5 +1,6 @@
 """Validate score-centering sampling and candidate transport contracts."""
 
+from argparse import Namespace
 from copy import deepcopy
 
 import numpy as np
@@ -128,31 +129,37 @@ def test_invalid_options_fail_early(field: str, value: object) -> None:
         validate_score_centering_args(_args(**{field: value}))
 
 
+def _opd_args(**overrides: object) -> Namespace:
+    return _args(**{"use_opd": True, "calculate_per_token_loss": True, **overrides})
+
+
 def test_sampled_token_opd_is_accepted() -> None:
-    validate_score_centering_args(_args(use_opd=True))
+    validate_score_centering_args(_opd_args())
     # Without OPD the sampler's log probs may still stand in for the trainer's.
     validate_score_centering_args(_args(use_rollout_logprobs=True))
 
 
 @pytest.mark.parametrize(
-    "field,value",
+    "field,value,match",
     [
-        ("opd_log_prob_top_k", 4),
-        ("use_rollout_logprobs", True),
-        ("keep_old_actor", True),
-        ("skip_actor_forward_only", True),
+        ("opd_log_prob_top_k", 4, "sampled-token OPD only"),
+        ("use_rollout_logprobs", True, "--use-rollout-logprobs"),
+        ("keep_old_actor", True, "--keep-old-actor"),
+        ("skip_actor_forward_only", True, "--skip-actor-forward-only"),
+        ("compute_advantages_and_returns", False, "--disable-compute-advantages-and-returns"),
+        ("calculate_per_token_loss", False, "--calculate-per-token-loss"),
     ],
 )
-def test_opd_without_trainer_log_probs_is_rejected(field: str, value: object) -> None:
-    with pytest.raises(ValueError, match="OPD"):
-        validate_score_centering_args(_args(use_opd=True, **{field: value}))
+def test_opd_without_an_unbiased_trainer_baseline_is_rejected(field: str, value: object, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        validate_score_centering_args(_opd_args(**{field: value}))
 
 
 @pytest.mark.parametrize("overrides", [{"num_steps_per_rollout": 2}, {"rollout_batch_size": 2}])
 def test_opd_with_several_optimizer_steps_per_rollout_is_rejected(overrides: dict) -> None:
     """The OPD advantage is fixed before the first step, so a second step would use stale trainer log probs."""
     with pytest.raises(AssertionError, match="exactly one optimizer step"):
-        validate_score_centering_args(_args(use_opd=True, **overrides))
+        validate_score_centering_args(_opd_args(**overrides))
     validate_score_centering_args(_args(**overrides))
 
 

@@ -44,6 +44,7 @@ def _args(**overrides: object) -> Namespace:
         keep_old_actor=False,
         skip_actor_forward_only=False,
         num_steps_per_rollout=None,
+        compute_advantages_and_returns=True,
         rollout_batch_size=1,
         n_samples_per_prompt=1,
         score_centering_is="none",
@@ -82,6 +83,7 @@ def _args(**overrides: object) -> Namespace:
     return Namespace(
         **values,
         global_batch_size=backend.global_batch_size,
+        calculate_per_token_loss=backend.calculate_per_token_loss,
         train_backend="megatron",
         backend=backend,
         sglang=sglang,

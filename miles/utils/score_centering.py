@@ -77,5 +77,14 @@ def _validate_opd(args: Namespace) -> None:
     for option, reason in sampler_baselines.items():
         if getattr(args, option):  # config-access-exempt: option is selected from the required field names above
             raise ValueError(f"Score centering with OPD is incompatible with --{option.replace('_', '-')}: {reason}")
+    if not args.compute_advantages_and_returns:
+        raise ValueError(
+            "Score centering with OPD is incompatible with --disable-compute-advantages-and-returns: "
+            "the OPD advantage would not be built from the trainer's log probs"
+        )
+    if not args.calculate_per_token_loss:
+        # A per-sample mean weights each token by 1 / its response length, which depends on the sampled tokens,
+        # so the advantage's per-state mean no longer cancels.
+        raise ValueError("Score centering with OPD requires --calculate-per-token-loss")
     # The OPD advantage is fixed before the first optimizer step, so later steps would use stale trainer log probs.
     assert_one_optimizer_step_per_rollout(args, "Score centering with OPD")

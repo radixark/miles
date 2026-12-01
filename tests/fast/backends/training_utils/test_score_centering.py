@@ -269,44 +269,66 @@ def test_full_distribution_has_zero_constant_reward_gradient(mode: str) -> None:
     torch.testing.assert_close(gradient, torch.zeros_like(gradient), atol=1e-12, rtol=0)
 
 
-def test_opd_advantage_needs_trainer_log_probs_for_the_reverse_kl_gradient() -> None:
-    """Expected OPD update under a stale sampler q, enumerating every sampled token.
+_OPD_SAMPLER = torch.tensor([0.1, 0.3, 0.35, 0.15, 0.1], dtype=torch.float64)
+_OPD_TEACHER = torch.tensor([0.25, 0.05, 0.4, 0.2, 0.1], dtype=torch.float64)
 
-    With exact importance weights, the advantage log t - log p (trainer) gives the reverse-KL gradient;
+
+def _expected_opd_update(
+    logits: torch.Tensor, advantage: torch.Tensor, **weighting
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expected gradient and correction under the stale sampler, enumerating every sampled token."""
+    logp = logits.log_softmax(-1)
+    vocab = logp.numel()
+    loss, metrics = score_centering_loss(
+        ScoreCenteringInputs(
+            train_log_probs=logp,
+            train_head_log_probs=logp.expand(vocab, vocab),
+            rollout_log_probs=_OPD_SAMPLER.log(),
+            rollout_head_log_probs=_OPD_SAMPLER.log().expand(vocab, vocab),
+            head_mask=torch.ones(vocab, vocab, dtype=torch.bool),
+            advantages=advantage,
+            **weighting,
+        ),
+    )
+    return torch.autograd.grad((_OPD_SAMPLER * loss).sum(), logits)[0], metrics.correction
+
+
+def test_opd_advantage_needs_trainer_log_probs_for_the_reverse_kl_gradient() -> None:
+    """With exact importance weights, the advantage log t - log p (trainer) gives the reverse-KL gradient;
     log t - log q (sampler) adds a term that increases KL(p||q), pushing the trainer away from the sampler.
     """
     logits = torch.tensor([0.7, -1.2, 2.3, 0.0, 0.4], dtype=torch.float64, requires_grad=True)
-    q = torch.tensor([0.1, 0.3, 0.35, 0.15, 0.1], dtype=torch.float64)
-    teacher = torch.tensor([0.25, 0.05, 0.4, 0.2, 0.1], dtype=torch.float64)
+    exact = {"mode": "tis", "tis_clip": 1e6}  # the clip never binds here, so the weights are exact p / q
 
     def kl_gradient(target: torch.Tensor) -> torch.Tensor:
         logp = logits.log_softmax(-1)
         return torch.autograd.grad((logp.exp() * (logp - target.log())).sum(), logits)[0]
 
-    def expected_gradient(advantage: torch.Tensor) -> torch.Tensor:
-        logp = logits.log_softmax(-1)
-        vocab = logp.numel()
-        loss, _ = score_centering_loss(
-            ScoreCenteringInputs(
-                train_log_probs=logp,
-                train_head_log_probs=logp.expand(vocab, vocab),
-                rollout_log_probs=q.log(),
-                rollout_head_log_probs=q.log().expand(vocab, vocab),
-                head_mask=torch.ones(vocab, vocab, dtype=torch.bool),
-                advantages=advantage,
-                mode="tis",
-                tis_clip=1e6,  # never binds here, so the weights are exact p / q
-            ),
-        )
-        return torch.autograd.grad((q * loss).sum(), logits)[0]
+    trainer_baseline, _ = _expected_opd_update(logits, _OPD_TEACHER.log() - logits.detach().log_softmax(-1), **exact)
+    sampler_baseline, _ = _expected_opd_update(logits, _OPD_TEACHER.log() - _OPD_SAMPLER.log(), **exact)
+    torch.testing.assert_close(trainer_baseline, kl_gradient(_OPD_TEACHER), atol=1e-12, rtol=0)
+    torch.testing.assert_close(
+        sampler_baseline, kl_gradient(_OPD_TEACHER) - kl_gradient(_OPD_SAMPLER), atol=1e-12, rtol=0
+    )
 
-    trainer_logp = logits.detach().log_softmax(-1)
-    torch.testing.assert_close(
-        expected_gradient(teacher.log() - trainer_logp), kl_gradient(teacher), atol=1e-12, rtol=0
-    )
-    torch.testing.assert_close(
-        expected_gradient(teacher.log() - q.log()), kl_gradient(teacher) - kl_gradient(q), atol=1e-12, rtol=0
-    )
+
+@pytest.mark.parametrize(
+    "weighting",
+    [{"mode": "none"}, {"mode": "tis", "tis_clip": 1.2}, {"mode": "mis", "mis_low": 0.8, "mis_high": 1.25}],
+)
+def test_opd_centering_cancels_the_advantage_mean_where_the_weights_are_inexact(weighting: dict) -> None:
+    """With inexact weights the correction is nonzero, and it removes the per-state mean of the OPD advantage;
+    p = t is a fixed point with the trainer baseline but not with the sampler's."""
+    logits = torch.tensor([0.7, -1.2, 2.3, 0.0, 0.4], dtype=torch.float64, requires_grad=True)
+    advantage = _OPD_TEACHER.log() - logits.detach().log_softmax(-1)
+    update, correction = _expected_opd_update(logits, advantage, **weighting)
+    assert correction.abs().max() > 1e-3
+    shifted, _ = _expected_opd_update(logits, advantage - (_OPD_SAMPLER * advantage).sum(), **weighting)
+    torch.testing.assert_close(update, shifted, atol=1e-12, rtol=0)
+
+    at_teacher = _OPD_TEACHER.log().clone().requires_grad_()
+    sampler_baseline, _ = _expected_opd_update(at_teacher, _OPD_TEACHER.log() - _OPD_SAMPLER.log(), **weighting)
+    assert sampler_baseline.abs().max() > 1e-3
 
 
 def test_matched_policies_have_no_correction() -> None:

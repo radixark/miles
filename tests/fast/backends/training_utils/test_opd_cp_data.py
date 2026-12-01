@@ -110,7 +110,7 @@ def test_sglang_opd_response_fields_follow_rollout_log_prob_cp_slice(
     advantages = [torch.ones(len(expected_indices), dtype=torch.float32)]
     student_log_probs = [rollout_data[opd_key][0] + 0.25]
     apply_opd_kl_to_advantages(
-        Namespace(opd_type="sglang", opd_kl_coef=0.5),
+        Namespace(opd_type="sglang", opd_kl_coef=0.5, loss_type="policy_loss"),
         rollout_data,
         advantages,
         student_log_probs,

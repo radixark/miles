@@ -32,6 +32,11 @@ def apply_opd_kl_to_advantages(
 
     precomputed_reverse_kls = rollout_data.get("opd_reverse_kl")
     if precomputed_reverse_kls is not None:
+        if args.loss_type == "score_centering":
+            raise ValueError(
+                "Score centering with OPD needs the advantage from the trainer's log probs, "
+                "but the rollout data carries a precomputed opd_reverse_kl"
+            )
         if len(advantages) != len(precomputed_reverse_kls):
             raise ValueError(
                 f"OPD length mismatch: advantages={len(advantages)}, "
