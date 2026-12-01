@@ -324,12 +324,14 @@ def request_routed_experts_patch(args, payload: dict, sample: Sample) -> None:
 
 def _merge_routed_experts(args, sample: Sample, payload: dict, output: dict):
     meta_info = output["meta_info"]
+    if meta_info.get("routed_experts") is None:
+        return None
     start = payload.get("routed_experts_start_len", 0)
     # The engine's token count: it may expand multimodal prompts beyond sample.tokens.
     patch = get_routed_experts_from_response(
         args, output, meta_info["prompt_tokens"] + meta_info["completion_tokens"] - 1 - start
     )
-    if start == 0 or patch is None:
+    if start == 0:
         return patch
     retained = sample.rollout_routed_experts
     assert retained is not None and len(retained) == start, (
