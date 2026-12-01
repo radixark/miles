@@ -49,6 +49,20 @@ shapes would save little compute for a compile each. With the launcher's setting
 the smoke recipe) a cold run's step 0 ended 34:40 after launch instead of 40:48, and the step itself took 16 s
 instead of 31 min; that warmup compiled four power-of-two lengths (1024 to 8192) in 32 min of the trainer's init.
 
+`--engine-max-running-requests N` caps the requests the sglang server decodes at once (and sizes its torch.compile
+batch bucket). The default, 0, is the samples of one rollout step (`--rollout-batch-size` x `--n-samples-per-prompt`:
+128 for `bench` and `full`, 32 for `smoke` and `two_step`, after any override of either flag in `--extra-args`), so a
+step's samples decode as one wave. The cap is set by the `sglang` command, which derives it from its own `--recipe`
+and `--extra-args`: give the `sglang` and `train` commands the same `--recipe` and `--extra-args` (the `sglang`
+command reads only the two batch flags from `--extra-args`), and pass `--engine-max-running-requests` to the `sglang`
+command. Both commands print the number they derive (`sglang: engine running-request cap ...`, `train: ... samples
+per rollout step`); a cap below the train side's count splits each step into sequential waves that each wait for
+their longest sample. On the multi-host Qwen3.5-35B-A3B GRPO launcher this one descends from (not in this repo; 64
+v7x chips, 4 x TP16 engines, 512 requests per engine per step), raising the cap from 256 to 512 took the step from
+30.8 s to 23.8 s (two seeds; GSM8K unchanged); this launcher's `bench` and `full` commands keep the 128 they had. A
+larger bucket costs a one-time compile in the first steps. miles itself sends at most `--sglang-server-concurrency`
+(512) requests to an engine at once, so a cap above 512 also needs that flag raised through `--extra-args`.
+
 ## Run
 
 One launcher per model family, each with the same `prepare`, `sglang` and `train` commands:
@@ -87,8 +101,10 @@ checkpoint it serves, and the Qwen3.5 launcher's adds dapo-math's "Answer:" inst
    sglang, without waiting for it:
 
    ```bash
-   python3 scripts/tpu/run_qwen3_4b_torchtitan.py sglang
+   python3 scripts/tpu/run_qwen3_4b_torchtitan.py sglang --recipe full
    ```
+
+   Pass it the same `--recipe` (and `--extra-args`) as `train`: the engine sizes its running-request cap from them.
 
 4. Train on devices 0-3:
 
