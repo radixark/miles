@@ -9,6 +9,7 @@ from miles.utils import checkpoint_decay
 from miles.utils.arguments import validate_async_off_policy_correction
 from miles.utils.async_utils import Disposer, eager_create_task, with_disposer
 from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
+from miles.utils.ft_utils.api_server.operations import create_training_loop_run_operations
 from miles.utils.ft_utils.mini_ft_controller import maybe_start_mini_ft_controller
 from miles.utils.misc import should_run_periodic_action
 from miles.utils.orchestration_utils import (
@@ -36,12 +37,14 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     )
     inference_controller, rollout_executor, num_rollout_per_epoch = components
 
+    run_operations = create_training_loop_run_operations(args)
     disposer.add(
         maybe_start_api_server(
             args,
             trainer_models={"actor": actor_model},
             inference_controller=inference_controller,
             capability=capability,
+            run_operations=run_operations,
         )
     )
     disposer.add(rollout_executor)
@@ -125,7 +128,9 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         remove_rollout_data_refs(args, rollout_data_curr_ref)
         await rollout_executor.release(rollout_id)
 
-        external_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
+        sentinel_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
+        checkpoint_requests = run_operations.claim_pending("checkpoint")
+        external_save = sentinel_save or bool(checkpoint_requests)
         if external_save or should_run_periodic_action(
             rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
         ):
@@ -143,8 +148,9 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                     keep_every=args.keep_checkpoint_every,
                     pin_saved=external_save,
                 )
-            if external_save:
+            if sentinel_save:
                 os.remove(args.save_trigger_sentinel)
+            run_operations.mark_succeeded(checkpoint_requests, result={"rollout_id": rollout_id, "save": args.save})
 
         if args.colocate:
             await offload_train()

@@ -16,7 +16,16 @@ from starlette.responses import JSONResponse
 from miles.ray.specs.inference import POOL_CATEGORY_INFERENCE_ENGINE
 from miles.ray.specs.train import compute_trainer_pool_id
 from miles.utils.ft_utils.api_server.handles import _CellHandler
-from miles.utils.ft_utils.api_server.models import Cell, CellList, CellPatch, K8sStatus, _OkResponse
+from miles.utils.ft_utils.api_server.models import (
+    Cell,
+    CellList,
+    CellPatch,
+    K8sStatus,
+    RunOperation,
+    RunOperationList,
+    _OkResponse,
+)
+from miles.utils.ft_utils.api_server.operations import OperationUnavailableError, RunOperationStore
 from miles.utils.ft_utils.api_server.registry import _CellRegistry
 from miles.utils.test_utils.fault_injector.controller import FaultHookCommand, FaultHookConflictError
 from miles.utils.test_utils.fault_injector.models import FaultHookRecord, ObservedFaultHookTarget
@@ -54,6 +63,7 @@ def start_api_server(
     port: int,
     ft_components: list[str],
     cell_operations: BaseCellOperations,
+    run_operations: RunOperationStore,
 ) -> ApiServerHandle:
     handlers: list[_CellHandler] = []
 
@@ -83,11 +93,13 @@ def start_api_server(
             )
         )
 
-    return _start_api_server_raw(registry=_CellRegistry(handlers), host=host, port=port)
+    return _start_api_server_raw(registry=_CellRegistry(handlers), run_operations=run_operations, host=host, port=port)
 
 
-def _start_api_server_raw(*, registry: _CellRegistry, port: int, host: str) -> ApiServerHandle:
-    app = _create_api_app(registry)
+def _start_api_server_raw(
+    *, registry: _CellRegistry, run_operations: RunOperationStore, port: int, host: str
+) -> ApiServerHandle:
+    app = _create_api_app(registry, run_operations=run_operations)
 
     server = uvicorn.Server(uvicorn.Config(app, host=host, port=port))
     thread = _start_and_wait_thread(
@@ -102,7 +114,7 @@ def _start_api_server_raw(*, registry: _CellRegistry, port: int, host: str) -> A
 # -------------------------- main app ------------------------------
 
 
-def _create_api_app(registry: _CellRegistry) -> FastAPI:
+def _create_api_app(registry: _CellRegistry, *, run_operations: RunOperationStore) -> FastAPI:
     app = FastAPI()
 
     # -------------------------- exceptions ------------------------------
@@ -163,6 +175,26 @@ def _create_api_app(registry: _CellRegistry) -> FastAPI:
         handler = await _resolve(name)
         with _translate_fault_errors(name, action="Fault hook"):
             return await handler.control_fault_hook(body)
+
+    @app.post("/api/v1/checkpoints", status_code=202)
+    async def request_checkpoint() -> RunOperation:
+        try:
+            return run_operations.submit("checkpoint")
+        except OperationUnavailableError as err:
+            raise _K8sError(status_code=409, reason="Conflict", message=str(err)) from err
+
+    @app.get("/api/v1/operations")
+    async def get_operations() -> RunOperationList:
+        return RunOperationList(items=run_operations.list())
+
+    @app.get("/api/v1/operations/{operation_id}")
+    async def get_operation(operation_id: str) -> RunOperation:
+        try:
+            return run_operations.get(operation_id)
+        except KeyError:
+            raise _K8sError(
+                status_code=404, reason="NotFound", message=f"Operation '{operation_id}' not found"
+            ) from None
 
     # -------------------------- utils ------------------------------
 

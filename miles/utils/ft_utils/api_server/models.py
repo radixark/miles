@@ -5,7 +5,7 @@ try:
 except ImportError:
     from backports.strenum import StrEnum
 
-from typing import Literal
+from typing import Any, Literal
 
 from miles.utils.pydantic_utils import StrictBaseModel
 
@@ -89,6 +89,23 @@ class CellPatchSpec(StrictBaseModel):
 
 class CellPatch(StrictBaseModel):
     spec: CellPatchSpec | None = None
+
+
+RunOperationKind = Literal["checkpoint"]
+
+
+class RunOperation(StrictBaseModel):
+    apiVersion: Literal["miles.io/v1"] = "miles.io/v1"
+    kind: RunOperationKind
+    id: str
+    phase: Literal["Pending", "Running", "Succeeded"]
+    result: dict[str, Any] | None = None
+
+
+class RunOperationList(StrictBaseModel):
+    apiVersion: Literal["miles.io/v1"] = "miles.io/v1"
+    kind: Literal["RunOperationList"] = "RunOperationList"
+    items: list[RunOperation]
 
 
 class K8sStatus(StrictBaseModel):

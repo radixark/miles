@@ -15,6 +15,7 @@ from miles.ray.placement_group import (
 from miles.ray.specs.train import compute_trainer_configs
 from miles.utils.async_utils import Disposer, wait_cancelling_pending_on_first_completion, with_disposer
 from miles.utils.data import remove_rollout_data_refs
+from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.ft_utils.mini_ft_controller import maybe_start_mini_ft_controller
 from miles.utils.misc import should_run_periodic_action
 from miles.utils.multi_policy.checkpoint_state import MultiPolicyCheckpointState
@@ -65,6 +66,9 @@ async def train_multi_policy(startup_info: OrchestratorStartupInfo, *, disposer:
         },
         inference_controller=inference_controller,
         capability=capability,
+        run_operations=RunOperationStore(
+            unavailable_reasons={"checkpoint": "a multi-policy run takes checkpoint requests only by its sentinel"}
+        ),
     )
     disposer.add(api_server)
     maybe_start_mini_ft_controller(args)

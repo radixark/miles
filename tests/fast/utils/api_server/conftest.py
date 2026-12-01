@@ -8,6 +8,7 @@ import pytest
 
 from miles.utils.ft_utils.api_server.handles import _CellHandler
 from miles.utils.ft_utils.api_server.models import Cell, CellCondition, CellSpec, CellStatus
+from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.ft_utils.api_server.registry import _CellRegistry
 from miles.utils.ft_utils.api_server.server import _create_api_app
 from miles.utils.test_utils.fault_injector.actions.process import KillProcessAction
@@ -305,7 +306,12 @@ def registry(actor_handler: MockHandler, rollout_handler: MockHandler) -> _CellR
 
 
 @pytest.fixture
-def async_client(registry: _CellRegistry) -> httpx.AsyncClient:
-    app = _create_api_app(registry)
+def run_operations() -> RunOperationStore:
+    return RunOperationStore(unavailable_reasons={})
+
+
+@pytest.fixture
+def async_client(registry: _CellRegistry, run_operations: RunOperationStore) -> httpx.AsyncClient:
+    app = _create_api_app(registry, run_operations=run_operations)
     transport = httpx.ASGITransport(app=app)
     return httpx.AsyncClient(transport=transport, base_url="http://test")

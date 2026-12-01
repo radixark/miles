@@ -15,6 +15,7 @@ from miles.ray.rollout.server_cell import compute_pending_rollout_cell_status
 from miles.ray.specs.inference import POOL_CATEGORY_INFERENCE_ENGINE
 from miles.utils.ft_utils.api_server import server
 from miles.utils.ft_utils.api_server.handles import _CellHandler
+from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.ft_utils.api_server.registry import _CellRegistry
 from miles.utils.http_utils import find_available_port
 from miles.utils.test_utils.fault_injector.actions.process import KillProcessAction
@@ -296,6 +297,42 @@ class TestPatchCell:
         }
 
 
+class TestRunOperations:
+    async def test_a_requested_checkpoint_is_accepted_and_can_be_followed(
+        self, async_client: httpx.AsyncClient, run_operations: RunOperationStore
+    ) -> None:
+        """The request returns before the save happens, so its id is what the caller polls."""
+        resp = await async_client.post("/api/v1/checkpoints")
+
+        assert resp.status_code == 202
+        operation = resp.json()
+        assert (operation["kind"], operation["phase"]) == ("checkpoint", "Pending")
+
+        run_operations.mark_succeeded(run_operations.claim_pending("checkpoint"), result={"rollout_id": 3})
+        followed = (await async_client.get(f"/api/v1/operations/{operation['id']}")).json()
+        assert (followed["phase"], followed["result"]) == ("Succeeded", {"rollout_id": 3})
+        assert [item["id"] for item in (await async_client.get("/api/v1/operations")).json()["items"]] == [
+            operation["id"]
+        ]
+
+    async def test_a_run_that_cannot_checkpoint_refuses_the_request(self, registry: _CellRegistry) -> None:
+        """Without a checkpoint directory the request could never finish, so it conflicts with the run's config."""
+        app = server._create_api_app(
+            registry, run_operations=RunOperationStore(unavailable_reasons={"checkpoint": "started without --save"})
+        )
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post("/api/v1/checkpoints")
+
+        assert resp.status_code == 409
+        assert resp.json()["message"] == "started without --save"
+
+    async def test_an_unknown_operation_is_not_found(self, async_client: httpx.AsyncClient) -> None:
+        resp = await async_client.get("/api/v1/operations/missing")
+
+        assert resp.status_code == 404
+        assert resp.json()["reason"] == "NotFound"
+
+
 class TestStartApiServerRegistration:
     def _start(
         self,
@@ -312,7 +349,9 @@ class TestStartApiServerRegistration:
         registries: list[_CellRegistry] = []
 
         monkeypatch.setattr(
-            server, "_start_api_server_raw", lambda *, registry, port, host: registries.append(registry)
+            server,
+            "_start_api_server_raw",
+            lambda *, registry, run_operations, port, host: registries.append(registry),
         )
 
         server.start_api_server(
@@ -326,6 +365,7 @@ class TestStartApiServerRegistration:
             cell_operations=RayCellOperations(
                 worker_manager_handle=manager,
             ),
+            run_operations=RunOperationStore(unavailable_reasons={}),
         )
 
         (registry,) = registries
@@ -408,7 +448,9 @@ class TestStartApiServerRegistration:
         """The FT controller is told this port out of band, so binding any other one makes the api unreachable."""
         ports: list[int] = []
         manager = MockWorkerManager(make_cell_summaries("trainer-engine-actor-0"))
-        monkeypatch.setattr(server, "_start_api_server_raw", lambda *, registry, port, host: ports.append(port))
+        monkeypatch.setattr(
+            server, "_start_api_server_raw", lambda *, registry, run_operations, port, host: ports.append(port)
+        )
 
         server.start_api_server(
             args=make_rollout_args(),
@@ -419,6 +461,7 @@ class TestStartApiServerRegistration:
             cell_operations=RayCellOperations(
                 worker_manager_handle=manager,
             ),
+            run_operations=RunOperationStore(unavailable_reasons={}),
         )
 
         assert ports == [19137]
@@ -438,7 +481,12 @@ class TestStartApiServerRaw:
         monkeypatch.setattr(server, "_start_and_wait_thread", _record_thread)
         port = find_available_port(21200)
 
-        running = server._start_api_server_raw(registry=_CellRegistry([]), port=port, host="127.0.0.1")
+        running = server._start_api_server_raw(
+            registry=_CellRegistry([]),
+            run_operations=RunOperationStore(unavailable_reasons={}),
+            port=port,
+            host="127.0.0.1",
+        )
 
         try:
             [thread] = serving_threads
@@ -464,7 +512,12 @@ class TestStartApiServerRaw:
         monkeypatch.setattr(server, "_start_and_wait_thread", _record_thread)
         port = find_available_port(21300)
 
-        running = server._start_api_server_raw(registry=_CellRegistry([]), port=port, host="0.0.0.0")
+        running = server._start_api_server_raw(
+            registry=_CellRegistry([]),
+            run_operations=RunOperationStore(unavailable_reasons={}),
+            port=port,
+            host="0.0.0.0",
+        )
 
         try:
             assert (running.server.config.host, running.server.config.port) == ("0.0.0.0", port)
@@ -476,7 +529,12 @@ class TestStartApiServerRaw:
         """The happy path must still return once uvicorn is actually accepting connections."""
         port = find_available_port(21000)
 
-        running = server._start_api_server_raw(registry=_CellRegistry([]), port=port, host="127.0.0.1")
+        running = server._start_api_server_raw(
+            registry=_CellRegistry([]),
+            run_operations=RunOperationStore(unavailable_reasons={}),
+            port=port,
+            host="127.0.0.1",
+        )
         try:
             resp = httpx.get(f"http://127.0.0.1:{port}/api/v1/health", timeout=10.0)
             assert resp.status_code == 200
@@ -493,7 +551,12 @@ class TestStartApiServerRaw:
             occupied.listen()
 
             with pytest.raises(RuntimeError, match=f"port {port} failed during startup"):
-                server._start_api_server_raw(registry=_CellRegistry([]), port=port, host="127.0.0.1")
+                server._start_api_server_raw(
+                    registry=_CellRegistry([]),
+                    run_operations=RunOperationStore(unavailable_reasons={}),
+                    port=port,
+                    host="127.0.0.1",
+                )
 
 
 class TestApiServerHandle:
@@ -713,7 +776,9 @@ class TestSeveralTrainers:
         registries: list[_CellRegistry] = []
         monkeypatch.setattr(server, "compute_trainer_pool_id", lambda trainer_id: f"trainer-engine-{trainer_id}")
         monkeypatch.setattr(
-            server, "_start_api_server_raw", lambda *, registry, port, host: registries.append(registry)
+            server,
+            "_start_api_server_raw",
+            lambda *, registry, run_operations, port, host: registries.append(registry),
         )
 
         server.start_api_server(
@@ -726,6 +791,7 @@ class TestSeveralTrainers:
             port=1234,
             ft_components=["train"],
             cell_operations=object(),
+            run_operations=RunOperationStore(unavailable_reasons={}),
         )
 
         [handler] = registries[0]._handlers
@@ -751,7 +817,9 @@ class TestOperationsSelection:
         registries: list[_CellRegistry] = []
         monkeypatch.setattr(server, "compute_trainer_pool_id", lambda role: f"trainer-{role}")
         monkeypatch.setattr(
-            server, "_start_api_server_raw", lambda *, registry, port, host: registries.append(registry)
+            server,
+            "_start_api_server_raw",
+            lambda *, registry, run_operations, port, host: registries.append(registry),
         )
 
         server.start_api_server(
@@ -761,6 +829,7 @@ class TestOperationsSelection:
             port=1234,
             ft_components=["train", "rollout"],
             cell_operations=operations,
+            run_operations=RunOperationStore(unavailable_reasons={}),
         )
 
         handlers = registries[0]._handlers

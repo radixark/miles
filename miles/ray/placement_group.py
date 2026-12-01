@@ -41,6 +41,7 @@ from miles.utils.audit_utils.event_logger.models import (
     InferenceEngineChecksumCollectionFailedEvent,
     InferenceEngineWeightChecksumEvent,
 )
+from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.ft_utils.api_server.server import ApiServerHandle, start_api_server
 from miles.utils.hot_restart import (
     init_or_reset_inference_controller,
@@ -486,6 +487,7 @@ def maybe_start_api_server(
     trainer_models: dict[str, BaseWorkerHandle],
     inference_controller: BaseWorkerHandle,
     capability: BackendCapability,
+    run_operations: RunOperationStore,
 ) -> ApiServerHandle | None:
     if not args.api_server_port:
         return
@@ -498,6 +500,7 @@ def maybe_start_api_server(
         port=args.api_server_port,
         ft_components=args.ft_components,
         cell_operations=capability.cell_operations(),
+        run_operations=run_operations,
     )
 
 

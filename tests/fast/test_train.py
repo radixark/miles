@@ -41,6 +41,7 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         offload_rollout=False,
         offload_rollout_level="",
         offload_train=False,
+        save=None,
         save_interval=None,
         keep_recent_checkpoints=None,
         save_trigger_sentinel=None,
@@ -421,3 +422,28 @@ class TestOutputStoreRelease:
         await with_disposer(train_driver.train, _startup_info(args))
 
         assert trained_at_release == [(0, [0]), (1, [0, 1]), (2, [0, 1, 2])]
+
+
+class TestRequestedCheckpoint:
+    async def test_a_checkpoint_requested_over_the_api_is_saved_at_the_next_step_boundary(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A request saves once, off the periodic schedule, and reports the step it saved."""
+        events: list[str] = []
+        args = _make_args(num_rollout=2, save="/ckpt", save_interval=None, api_server_port=8123)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        requested = []
+        monkeypatch.setattr(
+            placement_group,
+            "start_api_server",
+            lambda **kwargs: requested.append(
+                (kwargs["run_operations"], kwargs["run_operations"].submit("checkpoint"))
+            ),
+        )
+
+        await with_disposer(train_driver.train, _startup_info(args))
+
+        ((run_operations, operation),) = requested
+        assert components.actor_model.saved == [0]
+        assert run_operations.get(operation.id).phase == "Succeeded"
+        assert run_operations.get(operation.id).result == {"rollout_id": 0, "save": "/ckpt"}
