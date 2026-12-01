@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-from sglang.srt.state_capturer.routed_experts_codec import RoutedExpertsEncoder
+from sglang.srt.state_capturer.routed_experts_codec import BASE64_INT32, ZSTD, RoutedExpertsEncoder
 from tests.fast.fixtures.score_centering_fixtures import _flat_sampling_mask
 from tests.fast.utils.output_store.test_plan import Ref, Spec, fake_store_refs, read_rows, stored_parts
 
@@ -812,8 +812,8 @@ def _r3_rows(num_rows: int, seed: int) -> np.ndarray:
     return np.arange(seed, seed + size, dtype=np.int32).reshape(num_rows, _ARGS_R3.num_layers, _R3_TOPK)
 
 
-def _r3_patch(rows: np.ndarray) -> str:
-    return RoutedExpertsEncoder().encode(rows)
+def _r3_patch(rows: np.ndarray, encoding: str = ZSTD) -> str:
+    return RoutedExpertsEncoder(encoding).encode(rows)
 
 
 def _merge_addition(records, accumulated, max_trim_tokens=0):
@@ -836,7 +836,8 @@ class TestAdditionR3Assembly:
     one (len(tokens) - 1, num_layers, topk) tensor after the ordinary merge.
     """
 
-    def test_two_patches_reconstruct_full_reference(self):
+    @pytest.mark.parametrize("encoding", [BASE64_INT32, ZSTD])
+    def test_two_patches_reconstruct_full_reference(self, encoding):
         """Patches must rebuild byte-for-byte the tensor full-R3 responses give
         for the same tokens under the same in-place lifecycle."""
         full = _r3_rows(7, seed=0)
@@ -844,14 +845,19 @@ class TestAdditionR3Assembly:
         # Turn 1: 5-token checkpoint -> rows [0, 4). Turn 2 extends it by one
         # env token -> start = checkpoint rows = 4, rows [4, 7).
         addition_records = [
-            _make_record([1, 2, 3], [10, 11], routed_experts=_r3_patch(full[:4]), routed_experts_start_len=0),
             _make_record(
-                [1, 2, 3, 10, 11, 4], [20, 21], routed_experts=_r3_patch(full[4:]), routed_experts_start_len=4
+                [1, 2, 3], [10, 11], routed_experts=_r3_patch(full[:4], encoding), routed_experts_start_len=0
+            ),
+            _make_record(
+                [1, 2, 3, 10, 11, 4],
+                [20, 21],
+                routed_experts=_r3_patch(full[4:], encoding),
+                routed_experts_start_len=4,
             ),
         ]
         full_records = [
-            _make_record([1, 2, 3], [10, 11], routed_experts=_r3_patch(full[:4])),
-            _make_record([1, 2, 3, 10, 11, 4], [20, 21], routed_experts=_r3_patch(full)),
+            _make_record([1, 2, 3], [10, 11], routed_experts=_r3_patch(full[:4], encoding)),
+            _make_record([1, 2, 3, 10, 11, 4], [20, 21], routed_experts=_r3_patch(full, encoding)),
         ]
 
         merged_addition = _merge_addition(addition_records, accumulated)

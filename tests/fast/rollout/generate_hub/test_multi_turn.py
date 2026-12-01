@@ -7,7 +7,7 @@ from itertools import groupby
 import httpx
 import numpy as np
 import pytest
-from sglang.srt.state_capturer.routed_experts_codec import RoutedExpertsEncoder
+from sglang.srt.state_capturer.routed_experts_codec import BASE64_INT32, ZSTD, RoutedExpertsEncoder
 from tests.ci.ci_register import register_cpu_ci
 from tests.fast.fixtures.generation_fixtures import GenerateEnv, generation_env, listify, make_sample, run_generate
 
@@ -609,7 +609,8 @@ class TestRoutedExpertsMultiTurn:
         ],
         indirect=True,
     )
-    def test_two_turns_routed_experts(self, variant, generation_env):
+    @pytest.mark.parametrize("encoding", [BASE64_INT32, ZSTD])
+    def test_two_turns_routed_experts(self, variant, generation_env, encoding):
         S = TwoTurnStub
         num_layers, moe_router_topk = generation_env.args.num_layers, 4
         if is_agentic_variant(variant):
@@ -654,7 +655,7 @@ class TestRoutedExpertsMultiTurn:
             return ProcessResult(
                 text=text,
                 finish_reason="stop",
-                meta_info=ProcessResultMetaInfo(routed_experts=RoutedExpertsEncoder().encode(routed_experts)),
+                meta_info=ProcessResultMetaInfo(routed_experts=RoutedExpertsEncoder(encoding).encode(routed_experts)),
             )
 
         generation_env.mock_server.process_fn = process_fn
