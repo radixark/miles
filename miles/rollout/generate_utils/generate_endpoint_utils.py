@@ -31,7 +31,7 @@ from miles.utils.output_store.plan import (
     store_ref_from_dict,
 )
 from miles.utils.processing_utils import encode_image_for_rollout_engine, extract_multimodal_train_inputs
-from miles.utils.routed_experts import decode_routed_experts
+from miles.utils.routed_experts import decode_routed_experts, uses_addition_r3
 from miles.utils.types import Sample
 
 
@@ -312,12 +312,11 @@ def get_routed_experts_from_response(args, output, num_tokens: int):
 def request_routed_experts_patch(args, payload: dict, sample: Sample) -> None:
     """Ask SGLang only for the R3 rows `sample` does not hold yet (additional R3).
 
-    The retained rows must be a causal prefix of `payload["input_ids"]`. Off under
-    `retract` pause mode, where a weight update recomputes (and re-routes) the prefix.
+    The retained rows must be a causal prefix of `payload["input_ids"]`.
     """
     if not payload.get("return_routed_experts") or sample.rollout_routed_experts is None:
         return
-    if args.pause_generation_mode == "retract":
+    if not uses_addition_r3(args.pause_generation_mode):
         return
     payload["routed_experts_start_len"] = len(sample.rollout_routed_experts)
 

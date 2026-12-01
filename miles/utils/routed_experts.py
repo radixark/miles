@@ -17,6 +17,15 @@ ROUTED_EXPERTS_DTYPES = (np.dtype("|u1"), np.dtype("<i2"), np.dtype("<i4"))
 _ZSTD_MAGIC = b"SGRE"
 
 
+def uses_addition_r3(pause_generation_mode: str) -> bool:
+    """Whether R3 may fetch only the rows a sample does not hold yet.
+
+    ``retract`` may recompute (and re-route) earlier rows on a weight update, so it
+    fetches every row; the other pause modes keep prior rows.
+    """
+    return pause_generation_mode != "retract"
+
+
 def decode_routed_experts(
     meta_info: dict, num_tokens: int, num_layers: int, *, allow_extra_tail_row: bool = False
 ) -> np.ndarray | None:
