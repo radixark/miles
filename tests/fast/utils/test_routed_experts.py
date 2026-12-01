@@ -79,7 +79,8 @@ def test_additional_r3_requests_and_appends_only_new_rows():
     assert payload["routed_experts_start_len"] == 6
 
     sample.tokens = list(range(11))  # input (8) + 3 generated tokens -> 10 rows
-    merged = _merge_routed_experts(_args(), sample, payload, {"meta_info": _meta(rows[6:])})
+    meta_info = {**_meta(rows[6:]), "prompt_tokens": 8, "completion_tokens": 3}
+    merged = _merge_routed_experts(_args(), sample, payload, {"meta_info": meta_info})
     np.testing.assert_array_equal(merged, rows)
 
 

@@ -308,8 +308,6 @@ class TestRoutedExperts:
             num_tokens - 1, num_layers, moe_router_topk
         )
 
-        generation_env.args.num_layers = num_layers
-        generation_env.args.moe_router_topk = moe_router_topk
         routed_experts_str = RoutedExpertsEncoder().encode(routed_experts_array)
         generation_env.mock_server.process_fn = lambda _: ProcessResult(
             text=RESPONSE_TEXT,
