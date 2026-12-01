@@ -393,3 +393,37 @@ class TestUpdateWeightsFaultHookContext:
         reach_fault_hook(FaultHookName.TRAINER_WEIGHT_UPDATE_BEFORE_ALL_GATHER)
 
         assert log == []
+
+
+@pytest.mark.parametrize(
+    "model_config,backend,enable_witness,pads",
+    [
+        (dict(moe_aux_loss_coeff=0.0, moe_z_loss_coeff=None, mtp_num_layers=None), {}, False, True),
+        (dict(moe_aux_loss_coeff=1e-3, moe_z_loss_coeff=None, mtp_num_layers=None), {}, False, False),
+        (dict(moe_aux_loss_coeff=[0.0, 1e-3], moe_z_loss_coeff=None, mtp_num_layers=None), {}, False, False),
+        (dict(moe_aux_loss_coeff=0.0, moe_z_loss_coeff=1e-3, mtp_num_layers=None), {}, False, False),
+        (dict(moe_aux_loss_coeff=0.0, moe_z_loss_coeff=None, mtp_num_layers=1), {}, False, False),
+        (dict(moe_aux_loss_coeff=0.0, moe_z_loss_coeff=None, mtp_num_layers=None), {"per_token": True}, False, False),
+        (dict(moe_aux_loss_coeff=0.0, moe_z_loss_coeff=None, mtp_num_layers=None), {}, True, False),
+    ],
+)
+def test_padding_micro_batches_only_when_no_loss_trains_outside_loss_mask(
+    actor_module, monkeypatch, model_config, backend, enable_witness, pads
+):
+    """A zero-mask clone is inert only if every loss term goes through loss_mask; the built model decides that."""
+    train_actor = object.__new__(actor_module.MegatronTrainRayActor)
+    train_actor.model = [object()]
+    train_actor.args = SimpleNamespace(
+        backend=SimpleNamespace(calculate_per_token_loss=backend.get("per_token", False)),
+        enable_witness=enable_witness,
+    )
+    monkeypatch.setattr(actor_module, "get_model_config", lambda model: SimpleNamespace(**model_config))
+    monkeypatch.setattr(
+        actor_module,
+        "get_parallel_state",
+        lambda: SimpleNamespace(train_parallel_config=lambda **flags: flags),
+    )
+
+    assert train_actor._make_train_parallel_config() == dict(
+        supports_precomputed_schedule=True, supports_padding_micro_batches=pads
+    )

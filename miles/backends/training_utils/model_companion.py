@@ -183,6 +183,7 @@ class SampleIdentityExtractor:
             if micro_batch_indices is not None
             else list(range(start_offset, end_offset))
         )
+        padding_rows = set(data.get("padding_rows", ()))
         return [
             SampleLineage(
                 source_sample_index=data["lineage_source_sample_indices"][index],
@@ -190,6 +191,7 @@ class SampleIdentityExtractor:
                 output_count=data["lineage_output_counts"][index],
             )
             for index in indices
+            if index not in padding_rows
         ]
 
     @staticmethod

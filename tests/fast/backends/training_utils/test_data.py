@@ -87,7 +87,11 @@ class TestGetDataIteratorPrecomputedSchedule:
             "rollout_ids": list(range(256)),
         }
         shards = split_train_data_by_dp_scheduled_raw(
-            args, raw, train_parallel_config=state.train_parallel_config(supports_precomputed_schedule=True)
+            args,
+            raw,
+            train_parallel_config=state.train_parallel_config(
+                supports_precomputed_schedule=True, supports_padding_micro_batches=False
+            ),
         )
 
         for shard in shards:
@@ -143,7 +147,11 @@ class TestGetDataIteratorUnsupportedSchedule:
         }
 
         shards = split_train_data_by_dp(
-            args, raw, train_parallel_config=state.train_parallel_config(supports_precomputed_schedule=False)
+            args,
+            raw,
+            train_parallel_config=state.train_parallel_config(
+                supports_precomputed_schedule=False, supports_padding_micro_batches=False
+            ),
         )
 
         assert len(shards) == 3
@@ -168,7 +176,7 @@ class TestGetRolloutDataParallelWiring:
             etp=trivial,
             indep_dp=GroupInfo(rank=2, size=3, group=None),
         )
-        config = state.train_parallel_config(supports_precomputed_schedule=True)
+        config = state.train_parallel_config(supports_precomputed_schedule=True, supports_padding_micro_batches=False)
         seen: list[tuple[int, TrainParallelConfig, object]] = []
         store_result = object()
 

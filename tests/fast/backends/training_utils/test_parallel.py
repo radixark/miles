@@ -153,9 +153,9 @@ class TestTrainParallelConfig:
         state.vpp_size = 2
         state.microbatch_group_size_per_vp_stage = 4
 
-        before = state.train_parallel_config(supports_precomputed_schedule=True)
+        before = state.train_parallel_config(supports_precomputed_schedule=True, supports_padding_micro_batches=False)
         state.indep_dp = GroupInfo(rank=2, size=3, group=None)
-        after = state.train_parallel_config(supports_precomputed_schedule=True)
+        after = state.train_parallel_config(supports_precomputed_schedule=True, supports_padding_micro_batches=False)
 
         assert before.dp_size == 4
         assert after.dp_size == 3
@@ -173,7 +173,7 @@ class TestTrainParallelConfig:
         )
         state.cp = GroupInfo(rank=1, size=2, group=None)
 
-        config = state.train_parallel_config(supports_precomputed_schedule=False)
+        config = state.train_parallel_config(supports_precomputed_schedule=False, supports_padding_micro_batches=False)
 
         assert config.dp_size == 4
         assert config.cp_size == 2

@@ -12,7 +12,6 @@ from miles.backends.training_utils.checkpoint.adapter.adapter_dir import (
 )
 from miles.backends.training_utils.checkpoint.adapter.commit import UncommittedAdapterDir
 from miles.backends.training_utils.data.rollout import get_rollout_data
-from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.object_store import StoreObjectRef
 from miles.utils.tracking_utils.structured_log import with_logs
 
@@ -30,7 +29,7 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
                 args=self.args,
                 rollout_data_ref=rollout_data_ref,
                 output_store=self.output_store,
-                train_parallel_config=get_parallel_state().train_parallel_config(supports_precomputed_schedule=True),
+                train_parallel_config=self._make_train_parallel_config(),
                 token_space_processor=self.token_space_processor,
             )
             stack.enter_context(store_get_result)
@@ -53,7 +52,7 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
                 args=self.args,
                 rollout_data_ref=rollout_data_ref,
                 output_store=self.output_store,
-                train_parallel_config=get_parallel_state().train_parallel_config(supports_precomputed_schedule=True),
+                train_parallel_config=self._make_train_parallel_config(),
                 token_space_processor=self.token_space_processor,
             )
             stack.enter_context(store_get_result)

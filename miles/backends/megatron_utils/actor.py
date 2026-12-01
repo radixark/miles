@@ -6,6 +6,7 @@ from contextlib import ExitStack, nullcontext
 
 import torch
 import torch.distributed as dist
+from megatron.core.utils import get_model_config
 from megatron.training.async_utils import maybe_finalize_async_save
 from torch_memory_saver import torch_memory_saver
 
@@ -59,6 +60,7 @@ from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRec
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.context_utils import with_defer
 from miles.utils.distributed_utils import get_gloo_group
+from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.logging_utils import rebind_env_reporting
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
@@ -104,6 +106,12 @@ from .replay_utils import assign_routed_experts_streams
 logging.getLogger("megatron").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
+
+
+def _is_nonzero(coeff: float | list[float] | None) -> bool:
+    # Megatron takes one coefficient per aux loss type as a list
+    return any(coeff) if isinstance(coeff, list) else bool(coeff)
+
 
 CRITIC_VALUES_VALUE_SPEC: dict[str, ValueSpec] = {"values": ValueSpec(codec="typed_ragged")}
 
@@ -193,9 +201,6 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self.load_hf_assets()
 
-        self.train_parallel_config = (
-            None if args.indep_dp else get_parallel_state().train_parallel_config(supports_precomputed_schedule=True)
-        )
         dist.barrier(group=get_gloo_group())
 
         if args.offload_train:
@@ -232,6 +237,7 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         with ckpt_load_config.apply(args.backend):
             self.model, self.optimizer, self.opt_param_scheduler = build_model_and_optimizer(args, role=role)
+        self.train_parallel_config = None if args.indep_dp else self._make_train_parallel_config()
         if routing_replay_manager.enabled and args.use_rollout_routing_replay:
             assign_routed_experts_streams(routing_replay_manager.replays, self.model)
         self._post_init_random_state = RandomState.capture()
@@ -307,6 +313,21 @@ class MegatronTrainRayActor(TrainRayActor):
         self.prof.on_init_end()
 
         return load_output.start_rollout_id
+
+    def _make_train_parallel_config(self) -> TrainParallelConfig:
+        config = get_model_config(self.model[0])
+        # Every loss term these leave out of loss_mask would also train on a padding micro-batch's clone
+        loss_outside_mask = (
+            _is_nonzero(config.moe_aux_loss_coeff)
+            or _is_nonzero(config.moe_z_loss_coeff)
+            or bool(config.mtp_num_layers)
+            # count_loss_tokens counts a zero-mask sample as one token
+            or self.args.backend.calculate_per_token_loss
+            or self.args.enable_witness
+        )
+        return get_parallel_state().train_parallel_config(
+            supports_precomputed_schedule=True, supports_padding_micro_batches=not loss_outside_mask
+        )
 
     def _init_training_state(self) -> None:
         args = self.args
@@ -688,9 +709,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     output_store=self.output_store,
                     witness_info=witness_info,
                     token_space_processor=self.token_space_processor,
-                    train_parallel_config=get_parallel_state().train_parallel_config(
-                        supports_precomputed_schedule=True
-                    ),
+                    train_parallel_config=self._make_train_parallel_config(),
                 )
                 stack.enter_context(store_get_result)
                 # Before the shard is released, on failure too: the replay fills still read it.

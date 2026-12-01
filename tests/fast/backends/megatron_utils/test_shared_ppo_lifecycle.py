@@ -171,7 +171,9 @@ class TestTrainParallelConfigWiring:
             vpp_size=2,
             microbatch_group_size_per_vp_stage=4,
         )
-        worker.train_parallel_config = state.train_parallel_config(supports_precomputed_schedule=True)
+        worker.train_parallel_config = state.train_parallel_config(
+            supports_precomputed_schedule=True, supports_padding_micro_batches=False
+        )
         state.indep_dp = GroupInfo(rank=2, size=3, group=None)
         received: list[TrainParallelConfig] = []
 
@@ -225,7 +227,9 @@ class TestTrainParallelConfigWiring:
             vpp_size=2,
             microbatch_group_size_per_vp_stage=4,
         )
-        worker.train_parallel_config = state.train_parallel_config(supports_precomputed_schedule=True)
+        worker.train_parallel_config = state.train_parallel_config(
+            supports_precomputed_schedule=True, supports_padding_micro_batches=False
+        )
         state.indep_dp = GroupInfo(rank=1, size=3, group=None)
         received: list[TrainParallelConfig] = []
 

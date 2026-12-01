@@ -46,7 +46,9 @@ def make_args(
     )
 
 
-def make_tp(dp_size=1, cp_size=1, vpp_size=1, microbatch_group_size_per_vp_stage=None):
+def make_tp(
+    dp_size=1, cp_size=1, vpp_size=1, microbatch_group_size_per_vp_stage=None, supports_padding_micro_batches=False
+):
     return TrainParallelConfig(
         dp_size=dp_size,
         cp_size=cp_size,
@@ -54,6 +56,7 @@ def make_tp(dp_size=1, cp_size=1, vpp_size=1, microbatch_group_size_per_vp_stage
         microbatch_group_size_per_vp_stage=microbatch_group_size_per_vp_stage,
         independent_dp=False,
         supports_precomputed_schedule=True,
+        supports_padding_micro_batches=supports_padding_micro_batches,
     )
 
 
@@ -111,7 +114,7 @@ def test_static_stride_single_step():
     args = make_args(micro_batch_size=2)
     tp = make_tp(dp_size=4)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, _padding = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=16, rollout_indices=rollout_indices
     )
 
@@ -134,7 +137,7 @@ def test_static_balance_multi_step():
     args = make_args(micro_batch_size=2, balance_data=True)
     tp = make_tp(dp_size=2)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, _padding = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=8, rollout_indices=rollout_indices
     )
 
@@ -157,7 +160,7 @@ def test_dynamic_uniform():
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
     tp = make_tp(dp_size=2)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, _padding = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=8, rollout_indices=rollout_indices
     )
 
@@ -180,7 +183,7 @@ def test_dynamic_oversized_sample_lands_alone():
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
     tp = make_tp(dp_size=2)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, _padding = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=8, rollout_indices=rollout_indices
     )
 
@@ -213,7 +216,7 @@ def test_dynamic_with_vpp_rounds_to_mb_group():
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=8)
     tp = make_tp(dp_size=2, vpp_size=2, microbatch_group_size_per_vp_stage=2)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, _padding = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=16, rollout_indices=rollout_indices
     )
 
@@ -238,7 +241,7 @@ def test_rollout_grouping_keeps_samples_together():
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=12)
     tp = make_tp(dp_size=1)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, _padding = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=1, rollout_indices=rollout_indices
     )
 
@@ -277,7 +280,7 @@ def test_trims_trailing_rollouts_that_dont_fill_a_step():
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=12)
     tp = make_tp(dp_size=1)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, _padding = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=2, rollout_indices=rollout_indices
     )
 
@@ -302,7 +305,7 @@ def test_partial_final_step_opt_in():
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=12, allow_partial_train_step=True)
     tp = make_tp(dp_size=1)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, _padding = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=2, rollout_indices=rollout_indices
     )
 
@@ -326,7 +329,7 @@ def test_partial_final_step_skipped_when_below_dp_size():
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=12, allow_partial_train_step=True)
     tp = make_tp(dp_size=2)
 
-    _, _, nmb, num_rollouts_per_step = build_dp_schedule(
+    _, _, nmb, num_rollouts_per_step, _padding = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=2, rollout_indices=rollout_indices
     )
 
@@ -369,6 +372,56 @@ def test_dynamic_batch_alignment_checked_at_startup(dp_size):
             schedule()
 
 
+def test_a_trainer_that_pads_accepts_any_step_size_at_startup():
+    """With padding, the dp 6 step of pe-train-r4 trains: 256 samples become 258 micro-batches, 43 per rank."""
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=32768, global_batch_size=256)
+    tp = make_tp(dp_size=6, cp_size=4, supports_padding_micro_batches=True)
+
+    check_dynamic_batch_alignment(args, tp)
+    *_, nmb, _, padding_rows = build_dp_schedule(
+        args, tp, [100_000] * 256, global_batch_size=256, rollout_indices=list(range(256))
+    )
+
+    assert nmb == [43]
+    assert sum(len(rows) for rows in padding_rows) == 2
+
+
+def test_a_step_of_unpackable_samples_is_padded_with_zero_loss_clones():
+    """pe-train-r4 shape at small scale: 4 samples too long to share a micro-batch on dp 3. Each rank gets 2
+    micro-batches; the 2 missing ones are clones of the shortest sample, and every real sample runs exactly once."""
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=100, global_batch_size=4)
+    tp = make_tp(dp_size=3, supports_padding_micro_batches=True)
+    lengths = [90, 70, 80, 95]
+
+    partitions, mbi, nmb, num_rollouts, padding_rows = build_dp_schedule(
+        args, tp, lengths, global_batch_size=4, rollout_indices=[0, 1, 2, 3]
+    )
+
+    assert nmb == [2] and num_rollouts == [4]
+    assert all(len(rank_mbi) == 2 for rank_mbi in mbi)
+    padded = [partitions[rank][row] for rank in range(3) for row in padding_rows[rank]]
+    assert padded == [1, 1], "the padding clones the shortest sample"
+    real = sorted(
+        partitions[rank][row]
+        for rank in range(3)
+        for row in range(len(partitions[rank]))
+        if row not in padding_rows[rank]
+    )
+    assert real == [0, 1, 2, 3]
+    for rank in range(3):
+        for row in padding_rows[rank]:
+            assert [row] in mbi[rank], "a clone is a micro-batch of its own"
+
+
+def test_a_step_that_splitting_aligns_gets_no_padding():
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=100, global_batch_size=6)
+    tp = make_tp(dp_size=3, supports_padding_micro_batches=True)
+
+    *_, padding_rows = build_dp_schedule(args, tp, [10] * 6, global_batch_size=6, rollout_indices=list(range(6)))
+
+    assert padding_rows == [[], [], []]
+
+
 def test_randomized_invariants_dynamic():
     """Randomized sweep of the documented invariants on the dynamic path,
     including random compact rollout groupings."""
@@ -386,7 +439,7 @@ def test_randomized_invariants_dynamic():
 
         args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=max_tokens, balance_data=balance)
         tp = make_tp(dp_size=dp_size)
-        partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+        partitions, mbi, nmb, num_rollouts_per_step, _padding = build_dp_schedule(
             args, tp, total_lengths, global_batch_size=gbs, rollout_indices=rollout_indices
         )
 
@@ -420,7 +473,7 @@ def test_balance_by_flops_packs_and_distributes(quadratic_model_flops):
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=600, balance_by_flops=True)
     tp = make_tp(dp_size=2)
 
-    partitions, mbi, nmb, num_rollouts_per_step = build_dp_schedule(
+    partitions, mbi, nmb, num_rollouts_per_step, _padding = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=8, rollout_indices=rollout_indices
     )
 
@@ -442,7 +495,7 @@ def test_balance_by_flops_singleton_fallback(quadratic_model_flops):
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=100, balance_by_flops=True)
     tp = make_tp(dp_size=2)
 
-    partitions, mbi, nmb, _ = build_dp_schedule(
+    partitions, mbi, nmb, _, _padding = build_dp_schedule(
         args, tp, total_lengths, global_batch_size=4, rollout_indices=list(range(4))
     )
     assert sum(nmb) * 2 == 4  # 4 singleton micro_batch over 2 ranks

@@ -168,6 +168,27 @@ def aggregate_forward_results(
     return rollout_data
 
 
+# Lists that are not one entry per row of the shard
+_NON_ROW_KEYS = {"raw_reward", "num_microbatches", "micro_batch_indices", "num_rollouts", "prompt_group_sizes"}
+
+
+def _without_padding_rows(rollout_data: RolloutBatch) -> RolloutBatch:
+    """Drop the zero-loss clones a DP schedule adds to fill micro-batches: they are not samples of the rollout."""
+    if "padding_rows" not in rollout_data:
+        return rollout_data
+    padding_rows = set(rollout_data["padding_rows"])
+    num_rows = len(rollout_data["total_lengths"])
+    filtered = {}
+    for key, val in rollout_data.items():
+        if key == "padding_rows":
+            continue
+        if padding_rows and isinstance(val, list) and key not in _NON_ROW_KEYS:
+            assert len(val) == num_rows, f"{key} has {len(val)} entries for {num_rows} rows"
+            val = [v for i, v in enumerate(val) if i not in padding_rows]
+        filtered[key] = val
+    return filtered
+
+
 def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatch) -> None:
     """
     Summarize rollout fields and log reduced metrics on PP last stage, TP rank 0.
@@ -178,6 +199,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
     - Non-tensor lists are averaged elementwise.
     - Scalars are converted to Python numbers.
     """
+    rollout_data = _without_padding_rows(rollout_data)
     parallel_state = get_parallel_state()
     if parallel_state.tp.rank == 0 and parallel_state.is_pp_last_stage:
         cp_size = parallel_state.cp.size
