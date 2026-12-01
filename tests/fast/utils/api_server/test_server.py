@@ -15,6 +15,8 @@ from miles.ray.rollout.server_cell import compute_pending_rollout_cell_status
 from miles.ray.specs.inference import POOL_CATEGORY_INFERENCE_ENGINE
 from miles.utils.ft_utils.api_server import server
 from miles.utils.ft_utils.api_server.handles import _CellHandler
+from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsHolder
+from miles.utils.ft_utils.api_server.models import LoopSettings
 from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.ft_utils.api_server.registry import _CellRegistry
 from miles.utils.http_utils import find_available_port
@@ -315,10 +317,14 @@ class TestRunOperations:
             operation["id"]
         ]
 
-    async def test_a_run_that_cannot_checkpoint_refuses_the_request(self, registry: _CellRegistry) -> None:
+    async def test_a_run_that_cannot_checkpoint_refuses_the_request(
+        self, registry: _CellRegistry, loop_settings: LoopSettingsHolder
+    ) -> None:
         """Without a checkpoint directory the request could never finish, so it conflicts with the run's config."""
         app = server._create_api_app(
-            registry, run_operations=RunOperationStore(unavailable_reasons={"checkpoint": "started without --save"})
+            registry,
+            run_operations=RunOperationStore(unavailable_reasons={"checkpoint": "started without --save"}),
+            loop_settings=loop_settings,
         )
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post("/api/v1/checkpoints")
@@ -357,6 +363,34 @@ class TestRunOperations:
         assert resp.json()["reason"] == "NotFound"
 
 
+class TestLoopSettings:
+    async def test_a_patched_interval_is_what_the_loop_reads_next(
+        self, async_client: httpx.AsyncClient, loop_settings: LoopSettingsHolder
+    ) -> None:
+        """A field left out of the patch keeps its value."""
+        resp = await async_client.patch("/api/v1/config", json={"save_interval": 5})
+
+        assert resp.status_code == 200
+        assert resp.json() == {"save_interval": 5, "eval_interval": 20}
+        assert loop_settings.current() == LoopSettings(save_interval=5, eval_interval=20)
+        assert (await async_client.get("/api/v1/config")).json() == {"save_interval": 5, "eval_interval": 20}
+
+    async def test_a_patch_the_run_cannot_honour_changes_nothing(
+        self, async_client: httpx.AsyncClient, loop_settings: LoopSettingsHolder
+    ) -> None:
+        """The run's startup rules apply to a change too, and a refused change must leave no half of itself."""
+        resp = await async_client.patch("/api/v1/config", json={"save_interval": 7, "eval_interval": 30})
+
+        assert resp.status_code == 409
+        assert resp.json()["message"] == "eval must follow a save"
+        assert loop_settings.current() == LoopSettings(save_interval=10, eval_interval=20)
+
+    @pytest.mark.parametrize("body", [{"save_interval": 0}, {"lr": 1e-5}])
+    async def test_only_positive_intervals_can_be_patched(self, async_client: httpx.AsyncClient, body: dict) -> None:
+        """Anything outside the listed loop settings, such as a training hyperparameter, is not a field at all."""
+        assert (await async_client.patch("/api/v1/config", json=body)).status_code == 422
+
+
 class TestStartApiServerRegistration:
     def _start(
         self,
@@ -375,7 +409,7 @@ class TestStartApiServerRegistration:
         monkeypatch.setattr(
             server,
             "_start_api_server_raw",
-            lambda *, registry, run_operations, port, host: registries.append(registry),
+            lambda *, registry, run_operations, loop_settings, port, host: registries.append(registry),
         )
 
         server.start_api_server(
@@ -390,6 +424,9 @@ class TestStartApiServerRegistration:
                 worker_manager_handle=manager,
             ),
             run_operations=RunOperationStore(unavailable_reasons={}),
+            loop_settings=LoopSettingsHolder.refusing_changes(
+                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
+            ),
         )
 
         (registry,) = registries
@@ -473,7 +510,9 @@ class TestStartApiServerRegistration:
         ports: list[int] = []
         manager = MockWorkerManager(make_cell_summaries("trainer-engine-actor-0"))
         monkeypatch.setattr(
-            server, "_start_api_server_raw", lambda *, registry, run_operations, port, host: ports.append(port)
+            server,
+            "_start_api_server_raw",
+            lambda *, registry, run_operations, loop_settings, port, host: ports.append(port),
         )
 
         server.start_api_server(
@@ -486,6 +525,9 @@ class TestStartApiServerRegistration:
                 worker_manager_handle=manager,
             ),
             run_operations=RunOperationStore(unavailable_reasons={}),
+            loop_settings=LoopSettingsHolder.refusing_changes(
+                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
+            ),
         )
 
         assert ports == [19137]
@@ -508,6 +550,9 @@ class TestStartApiServerRaw:
         running = server._start_api_server_raw(
             registry=_CellRegistry([]),
             run_operations=RunOperationStore(unavailable_reasons={}),
+            loop_settings=LoopSettingsHolder.refusing_changes(
+                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
+            ),
             port=port,
             host="127.0.0.1",
         )
@@ -539,6 +584,9 @@ class TestStartApiServerRaw:
         running = server._start_api_server_raw(
             registry=_CellRegistry([]),
             run_operations=RunOperationStore(unavailable_reasons={}),
+            loop_settings=LoopSettingsHolder.refusing_changes(
+                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
+            ),
             port=port,
             host="0.0.0.0",
         )
@@ -556,6 +604,9 @@ class TestStartApiServerRaw:
         running = server._start_api_server_raw(
             registry=_CellRegistry([]),
             run_operations=RunOperationStore(unavailable_reasons={}),
+            loop_settings=LoopSettingsHolder.refusing_changes(
+                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
+            ),
             port=port,
             host="127.0.0.1",
         )
@@ -578,6 +629,9 @@ class TestStartApiServerRaw:
                 server._start_api_server_raw(
                     registry=_CellRegistry([]),
                     run_operations=RunOperationStore(unavailable_reasons={}),
+                    loop_settings=LoopSettingsHolder.refusing_changes(
+                        initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
+                    ),
                     port=port,
                     host="127.0.0.1",
                 )
@@ -802,7 +856,7 @@ class TestSeveralTrainers:
         monkeypatch.setattr(
             server,
             "_start_api_server_raw",
-            lambda *, registry, run_operations, port, host: registries.append(registry),
+            lambda *, registry, run_operations, loop_settings, port, host: registries.append(registry),
         )
 
         server.start_api_server(
@@ -816,6 +870,9 @@ class TestSeveralTrainers:
             ft_components=["train"],
             cell_operations=object(),
             run_operations=RunOperationStore(unavailable_reasons={}),
+            loop_settings=LoopSettingsHolder.refusing_changes(
+                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
+            ),
         )
 
         [handler] = registries[0]._handlers
@@ -843,7 +900,7 @@ class TestOperationsSelection:
         monkeypatch.setattr(
             server,
             "_start_api_server_raw",
-            lambda *, registry, run_operations, port, host: registries.append(registry),
+            lambda *, registry, run_operations, loop_settings, port, host: registries.append(registry),
         )
 
         server.start_api_server(
@@ -854,6 +911,9 @@ class TestOperationsSelection:
             ft_components=["train", "rollout"],
             cell_operations=operations,
             run_operations=RunOperationStore(unavailable_reasons={}),
+            loop_settings=LoopSettingsHolder.refusing_changes(
+                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
+            ),
         )
 
         handlers = registries[0]._handlers

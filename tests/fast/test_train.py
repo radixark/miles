@@ -18,6 +18,7 @@ from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutpu
 from miles.ray import placement_group, wiring
 from miles.utils import object_store
 from miles.utils.async_utils import with_disposer
+from miles.utils.ft_utils.api_server.models import LoopSettingsPatch
 from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo
 
 
@@ -489,3 +490,22 @@ class TestRequestedProfile:
 
         assert "actor_train:0" in events
         assert (operation.phase, operation.message) == ("Failed", "already profiling")
+
+
+class TestPatchedLoopSettings:
+    async def test_a_save_interval_patched_mid_run_decides_the_remaining_saves(self, monkeypatch: pytest.MonkeyPatch):
+        """The loop reads its settings each rollout, so a patch takes effect without a restart."""
+        events: list[str] = []
+        args = _make_args(
+            num_rollout=6, save="/ckpt", save_interval=4, api_server_port=8123, eval_uses_snapshots=False
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+        monkeypatch.setattr(
+            placement_group,
+            "start_api_server",
+            lambda **kwargs: kwargs["loop_settings"].patch(LoopSettingsPatch(save_interval=2)) and None,
+        )
+
+        await with_disposer(train_driver.train, _startup_info(args))
+
+        assert components.actor_model.saved == [1, 3, 5]

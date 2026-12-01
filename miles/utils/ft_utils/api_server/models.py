@@ -7,7 +7,9 @@ except ImportError:
 
 from typing import Any, Literal
 
-from miles.utils.pydantic_utils import StrictBaseModel
+from pydantic import Field
+
+from miles.utils.pydantic_utils import FrozenStrictBaseModel, StrictBaseModel
 
 CELL_TYPE_LABEL: str = "miles.io/cell-type"
 
@@ -108,6 +110,18 @@ class RunOperationList(StrictBaseModel):
     apiVersion: Literal["miles.io/v1"] = "miles.io/v1"
     kind: Literal["RunOperationList"] = "RunOperationList"
     items: list[RunOperation]
+
+
+class LoopSettings(FrozenStrictBaseModel):
+    save_interval: int | None
+    eval_interval: int | None
+
+
+class LoopSettingsPatch(StrictBaseModel):
+    """A field left out keeps its value; an interval cannot be switched off here."""
+
+    save_interval: int | None = Field(default=None, gt=0)
+    eval_interval: int | None = Field(default=None, gt=0)
 
 
 class K8sStatus(StrictBaseModel):

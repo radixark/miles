@@ -7,6 +7,7 @@ from miles.ray.placement_group import (
     create_components,
     create_trainer_handles,
     create_training_loop_run_operations,
+    create_training_loop_settings,
     maybe_start_api_server,
     update_weights,
 )
@@ -44,6 +45,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     inference_controller, rollout_executor, num_rollout_per_epoch = components
 
     run_operations = create_training_loop_run_operations(args)
+    loop_settings = create_training_loop_settings(args)
     disposer.add(
         maybe_start_api_server(
             args,
@@ -51,6 +53,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             inference_controller=inference_controller,
             capability=capability,
             run_operations=run_operations,
+            loop_settings=loop_settings,
         )
     )
     disposer.add(rollout_executor)
@@ -135,11 +138,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         remove_rollout_data_refs(args, rollout_data_curr_ref)
         await rollout_executor.release(rollout_id)
 
+        # read once per rollout, so a change over the api server never splits one rollout's save and eval decisions
+        settings = loop_settings.current()
         sentinel_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
         checkpoint_requests = run_operations.claim_pending("checkpoint")
         external_save = sentinel_save or bool(checkpoint_requests)
         if external_save or should_run_periodic_action(
-            rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
+            rollout_id, settings.save_interval, num_rollout_per_epoch, args.num_rollout
         ):
             force_sync = external_save or rollout_id == args.num_rollout - 1
             await save_training_model(actor_model, rollout_id, force_sync)
@@ -178,7 +183,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             if rollout_id + 1 < args.num_rollout:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
-        if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout):
+        if should_run_periodic_action(rollout_id, settings.eval_interval, num_rollout_per_epoch, args.num_rollout):
             await inference_controller.prepare_eval()
             await eval_dispatcher.dispatch(rollout_id, force=rollout_id == args.num_rollout - 1)
 

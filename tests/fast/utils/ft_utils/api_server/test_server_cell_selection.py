@@ -5,6 +5,8 @@ import pytest
 from tests.fast.utils.ft_utils.api_server.conftest import _CellApi
 
 from miles.utils.ft_utils.api_server import server
+from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsHolder
+from miles.utils.ft_utils.api_server.models import LoopSettings
 from miles.utils.ft_utils.api_server.operations import RunOperationStore
 
 
@@ -29,6 +31,9 @@ class TestCellSelection:
             ft_components=components,
             cell_operations=cell_api.operations,
             run_operations=RunOperationStore(unavailable_reasons={}),
+            loop_settings=LoopSettingsHolder.refusing_changes(
+                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
+            ),
         )
 
         try:

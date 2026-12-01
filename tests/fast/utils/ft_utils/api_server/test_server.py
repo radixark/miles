@@ -3,6 +3,8 @@ from types import SimpleNamespace
 import pytest
 
 from miles.utils.ft_utils.api_server import server
+from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsHolder
+from miles.utils.ft_utils.api_server.models import LoopSettings
 from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.test_utils.fault_injector.controller import FaultHookCommand
 from miles.utils.test_utils.fault_injector.models import FaultHookRecord, ObservedFaultHookTarget
@@ -42,4 +44,7 @@ class TestStartApiServer:
                 ft_components=["rollout"],
                 cell_operations=FakeCellOperations(),
                 run_operations=RunOperationStore(unavailable_reasons={}),
+                loop_settings=LoopSettingsHolder.refusing_changes(
+                    initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
+                ),
             )

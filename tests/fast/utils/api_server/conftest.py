@@ -7,7 +7,8 @@ import httpx
 import pytest
 
 from miles.utils.ft_utils.api_server.handles import _CellHandler
-from miles.utils.ft_utils.api_server.models import Cell, CellCondition, CellSpec, CellStatus
+from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsHolder
+from miles.utils.ft_utils.api_server.models import Cell, CellCondition, CellSpec, CellStatus, LoopSettings
 from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.ft_utils.api_server.registry import _CellRegistry
 from miles.utils.ft_utils.api_server.server import _create_api_app
@@ -311,7 +312,19 @@ def run_operations() -> RunOperationStore:
 
 
 @pytest.fixture
-def async_client(registry: _CellRegistry, run_operations: RunOperationStore) -> httpx.AsyncClient:
-    app = _create_api_app(registry, run_operations=run_operations)
+def loop_settings() -> LoopSettingsHolder:
+    def compute_conflicts(settings: LoopSettings) -> list[str]:
+        return [] if settings.eval_interval % settings.save_interval == 0 else ["eval must follow a save"]
+
+    return LoopSettingsHolder(
+        initial=LoopSettings(save_interval=10, eval_interval=20), compute_conflicts=compute_conflicts
+    )
+
+
+@pytest.fixture
+def async_client(
+    registry: _CellRegistry, run_operations: RunOperationStore, loop_settings: LoopSettingsHolder
+) -> httpx.AsyncClient:
+    app = _create_api_app(registry, run_operations=run_operations, loop_settings=loop_settings)
     transport = httpx.ASGITransport(app=app)
     return httpx.AsyncClient(transport=transport, base_url="http://test")

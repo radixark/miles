@@ -16,11 +16,14 @@ from starlette.responses import JSONResponse
 from miles.ray.specs.inference import POOL_CATEGORY_INFERENCE_ENGINE
 from miles.ray.specs.train import compute_trainer_pool_id
 from miles.utils.ft_utils.api_server.handles import _CellHandler
+from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsConflictError, LoopSettingsHolder
 from miles.utils.ft_utils.api_server.models import (
     Cell,
     CellList,
     CellPatch,
     K8sStatus,
+    LoopSettings,
+    LoopSettingsPatch,
     RunOperation,
     RunOperationList,
     _OkResponse,
@@ -65,6 +68,7 @@ def start_api_server(
     ft_components: list[str],
     cell_operations: BaseCellOperations,
     run_operations: RunOperationStore,
+    loop_settings: LoopSettingsHolder,
 ) -> ApiServerHandle:
     handlers: list[_CellHandler] = []
 
@@ -94,13 +98,24 @@ def start_api_server(
             )
         )
 
-    return _start_api_server_raw(registry=_CellRegistry(handlers), run_operations=run_operations, host=host, port=port)
+    return _start_api_server_raw(
+        registry=_CellRegistry(handlers),
+        run_operations=run_operations,
+        loop_settings=loop_settings,
+        host=host,
+        port=port,
+    )
 
 
 def _start_api_server_raw(
-    *, registry: _CellRegistry, run_operations: RunOperationStore, port: int, host: str
+    *,
+    registry: _CellRegistry,
+    run_operations: RunOperationStore,
+    loop_settings: LoopSettingsHolder,
+    port: int,
+    host: str,
 ) -> ApiServerHandle:
-    app = _create_api_app(registry, run_operations=run_operations)
+    app = _create_api_app(registry, run_operations=run_operations, loop_settings=loop_settings)
 
     server = uvicorn.Server(uvicorn.Config(app, host=host, port=port))
     thread = _start_and_wait_thread(
@@ -115,7 +130,9 @@ def _start_api_server_raw(
 # -------------------------- main app ------------------------------
 
 
-def _create_api_app(registry: _CellRegistry, *, run_operations: RunOperationStore) -> FastAPI:
+def _create_api_app(
+    registry: _CellRegistry, *, run_operations: RunOperationStore, loop_settings: LoopSettingsHolder
+) -> FastAPI:
     app = FastAPI()
 
     # -------------------------- exceptions ------------------------------
@@ -203,6 +220,17 @@ def _create_api_app(registry: _CellRegistry, *, run_operations: RunOperationStor
             raise _K8sError(
                 status_code=404, reason="NotFound", message=f"Operation '{operation_id}' not found"
             ) from None
+
+    @app.get("/api/v1/config")
+    async def get_config() -> LoopSettings:
+        return loop_settings.current()
+
+    @app.patch("/api/v1/config")
+    async def patch_config(body: LoopSettingsPatch) -> LoopSettings:
+        try:
+            return loop_settings.patch(body)
+        except LoopSettingsConflictError as err:
+            raise _K8sError(status_code=409, reason="Conflict", message=str(err)) from err
 
     # -------------------------- utils ------------------------------
 

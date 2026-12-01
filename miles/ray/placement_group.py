@@ -31,6 +31,7 @@ from miles.ray.specs.train import (
 from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.ray.train_actor import WeightUpdateOutput
 from miles.utils.args.runtime import OrchestratorConfig
+from miles.utils.arguments import compute_loop_interval_conflicts
 from miles.utils.async_utils import Disposer, eager_create_task
 from miles.utils.audit_utils.checksum_utils import (
     ChecksumCollectionFailure,
@@ -43,7 +44,8 @@ from miles.utils.audit_utils.event_logger.models import (
     InferenceEngineChecksumCollectionFailedEvent,
     InferenceEngineWeightChecksumEvent,
 )
-from miles.utils.ft_utils.api_server.models import RunOperationKind
+from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsHolder
+from miles.utils.ft_utils.api_server.models import LoopSettings, RunOperationKind
 from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.ft_utils.api_server.server import ApiServerHandle, start_api_server
 from miles.utils.hot_restart import (
@@ -497,6 +499,15 @@ def create_training_loop_run_operations(args: Namespace) -> RunOperationStore:
     return RunOperationStore(unavailable_reasons=unavailable_reasons)
 
 
+def create_training_loop_settings(args: Namespace) -> LoopSettingsHolder:
+    return LoopSettingsHolder(
+        initial=LoopSettings(save_interval=args.save_interval, eval_interval=args.eval_interval),
+        compute_conflicts=lambda settings: compute_loop_interval_conflicts(
+            args, save_interval=settings.save_interval, eval_interval=settings.eval_interval
+        ),
+    )
+
+
 @contextlib.asynccontextmanager
 async def carrying_out_profile_requests(
     run_operations: RunOperationStore, actor_model: BaseWorkerHandle, *, rollout_id: int
@@ -525,6 +536,7 @@ def maybe_start_api_server(
     inference_controller: BaseWorkerHandle,
     capability: BackendCapability,
     run_operations: RunOperationStore,
+    loop_settings: LoopSettingsHolder,
 ) -> ApiServerHandle | None:
     if not args.api_server_port:
         return
@@ -538,6 +550,7 @@ def maybe_start_api_server(
         ft_components=args.ft_components,
         cell_operations=capability.cell_operations(),
         run_operations=run_operations,
+        loop_settings=loop_settings,
     )
 
 
