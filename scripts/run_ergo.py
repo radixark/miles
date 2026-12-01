@@ -11,7 +11,8 @@ Args:
     --lora-routed-experts: also adapt the routed experts (per-expert A and B)
     --rollout-bf16 / --no-rollout-fp32-lm-head: serve the experts unquantized / the lm head in bf16
     --mode: debug_minimal trains with SGD on a few short samples
-    --tp-size-override / --ep-size-override / --pipeline-parallel-size: the full model's trainer layout
+    --tp-size-override / --ep-size-override / --pipeline-parallel-size / --context-parallel-size: the trainer layout;
+        experts shard over every GPU of a pipeline stage, CP ranks included
     --rollout-tp-size: GPUs per sglang engine, which is also its EP size
     --no-offload-train: keep the trainer on the GPUs, e.g. the toy rehearsing the full model's 4-node layout
 
@@ -104,6 +105,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     megatron_path: str = "/root/Megatron-LM"
 
     pipeline_parallel_size: int = 1
+    context_parallel_size: int = 1
     tp_size_override: int | None = None
     ep_size_override: int | None = None
     rollout_tp_size: int | None = None
@@ -180,25 +182,28 @@ class ScriptArgs(U.ExecuteTrainConfig):
             raise ValueError(
                 f"rollout_tp_size {self.rollout_tp_size} must divide {self.num_gpus} GPUs and 256 experts"
             )
-        if self.tensor_parallel_size > _NUM_QUERY_GROUPS:
-            raise ValueError(f"TP {self.tensor_parallel_size} exceeds the {_NUM_QUERY_GROUPS} KV heads")
-        if self.is_4layer:
-            if self.pipeline_parallel_size != 1:
-                raise NotImplementedError("The toy trains without pipeline parallelism")
-            return
-        if self.num_gpus != _FULL_MODEL_GPUS and (self.tp_size_override is None or self.ep_size_override is None):
-            raise NotImplementedError(
-                f"The full-model layout is validated on {_FULL_MODEL_GPUS} GPUs; pass --tp-size-override and "
-                f"--ep-size-override for {self.num_gpus}"
+        # CP is all-to-all (Ulysses), the only Transformer Engine CP that takes both THD and a sliding window:
+        # each CP rank attends with its share of the TP rank's KV heads over the whole sequence
+        if _NUM_QUERY_GROUPS % (self.tensor_parallel_size * self.context_parallel_size):
+            raise ValueError(
+                f"TP{self.tensor_parallel_size} x CP{self.context_parallel_size} does not divide the "
+                f"{_NUM_QUERY_GROUPS} KV heads"
             )
-        model_parallel = self.tensor_parallel_size * self.pipeline_parallel_size
+        model_parallel = self.tensor_parallel_size * self.pipeline_parallel_size * self.context_parallel_size
         if (
             self.num_gpus % model_parallel != 0
             or (self.num_gpus // self.pipeline_parallel_size) % self.expert_parallel_size
         ):
             raise ValueError(
-                f"TP{self.tensor_parallel_size} PP{self.pipeline_parallel_size} EP{self.expert_parallel_size} "
-                f"does not tile {self.num_gpus} GPUs"
+                f"TP{self.tensor_parallel_size} PP{self.pipeline_parallel_size} CP{self.context_parallel_size} "
+                f"EP{self.expert_parallel_size} does not tile {self.num_gpus} GPUs"
+            )
+        if self.is_4layer:
+            return
+        if self.num_gpus != _FULL_MODEL_GPUS and (self.tp_size_override is None or self.ep_size_override is None):
+            raise NotImplementedError(
+                f"The full-model layout is validated on {_FULL_MODEL_GPUS} GPUs; pass --tp-size-override and "
+                f"--ep-size-override for {self.num_gpus}"
             )
 
     @property
@@ -233,7 +238,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     def expert_parallel_size(self) -> int:
         if self.ep_size_override is not None:
             return self.ep_size_override
-        return self.tensor_parallel_size if self.is_4layer else self.num_gpus // self.pipeline_parallel_size
+        return self.num_gpus // self.pipeline_parallel_size
 
 
 def _download_dataset(args: ScriptArgs) -> None:
@@ -358,7 +363,7 @@ def _train(args: ScriptArgs) -> None:
         f"--tensor-model-parallel-size {args.tensor_parallel_size} "
         "--sequence-parallel "
         f"--pipeline-model-parallel-size {args.pipeline_parallel_size} "
-        "--context-parallel-size 1 "
+        f"--context-parallel-size {args.context_parallel_size} "
         f"--expert-model-parallel-size {args.expert_parallel_size} "
         # the expert output norm needs each expert's whole output
         "--expert-tensor-parallel-size 1 "
@@ -368,6 +373,8 @@ def _train(args: ScriptArgs) -> None:
         "--use-dynamic-batch-size "
         f"--max-tokens-per-gpu {max_tokens_per_gpu} "
     )
+    if args.context_parallel_size > 1:
+        perf_args += "--cp-comm-type a2a "
 
     optimizer_args = (
         f"--optimizer sgd --sgd-momentum 0 --lr {args.lr} --lr-decay-style constant --weight-decay 0 "
