@@ -3,10 +3,12 @@ from dataclasses import dataclass
 import torch
 
 from miles.backends.fsdp_utils.arguments import FSDPArgs, build_dataclass_parser, load_args_from_parser
+from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
+from miles.backends.torchtitan_utils.lora_names import GROUPED_LORA_RANK_MULTIPLE
 from miles.backends.training_utils.loss.hub.response_layout import validate_response_layout_args
 from miles.kernels.tpu import FLASH_ATTENTION_BLOCK
 from miles.platforms import current_platform, tpu_shared_slice
-from miles.utils.lora.utils import is_lora_enabled, lora_rollout_enabled
+from miles.utils.lora.utils import installed_sglang_is_upstream, is_lora_enabled, lora_rollout_enabled
 
 _FSDP_REDUCE_DTYPES = ("float32", "bfloat16")
 
@@ -123,12 +125,28 @@ def validate_torchtitan_args(args) -> None:
     validate_response_layout_args(args)
 
 
+_LORA_MODELS = ("qwen3", "inkling2")
+
+
 def _validate_lora_args(args) -> None:
-    if args.titan_model_name != "qwen3":
+    if args.titan_model_name not in _LORA_MODELS:
         raise ValueError(
-            f"torchtitan LoRA is validated on --titan-model-name qwen3 only; {args.titan_model_name} builds "
-            "projections whose module paths or HF names the LoRA target mapping does not handle yet"
+            f"torchtitan LoRA is validated on --titan-model-name {' / '.join(_LORA_MODELS)} only; "
+            f"{args.titan_model_name} builds projections whose module paths or HF names the LoRA target mapping "
+            "does not handle yet"
         )
+    if args.optimizer != "adam":
+        raise ValueError(
+            f"torchtitan LoRA trains its adapters with AdamW and has no --optimizer {args.optimizer} layout for them; "
+            "use --optimizer adam with LoRA"
+        )
+    if args.experts_shared_outer_loras and args.lora_rank % GROUPED_LORA_RANK_MULTIPLE:
+        raise ValueError(
+            f"shared-outer routed-expert LoRA runs grouped matmuls that need --lora-rank divisible by "
+            f"{GROUPED_LORA_RANK_MULTIPLE}; got {args.lora_rank}"
+        )
+    if args.experts_shared_outer_loras and lora_rollout_enabled(args) and installed_sglang_is_upstream():
+        _validate_served_expert_lora_args(args)
     if args.lora_type != "lora":
         raise ValueError(
             "torchtitan fuses q/k/v and gate/up and shares one lora_A across each, which is --lora-type lora; "
@@ -145,6 +163,29 @@ def _validate_lora_args(args) -> None:
         raise ValueError(
             "--colocate-memory-peak-device gpu pauses the LoRA grad buffers of the megatron backend, "
             "which the torchtitan backend does not have; use the default cpu"
+        )
+
+
+def _validate_served_expert_lora_args(args) -> None:
+    """What upstream SGLang's Inkling 2 expert LoRA accepts (sgl-project/sglang#53710); it would refuse these at
+    engine start or at the first batch. --lora-train-only serves no adapter, so it is not checked here; neither is
+    sglang-miles, whose limits are its own."""
+    rank = args.lora_rank
+    if rank < 16 or rank & (rank - 1):
+        raise ValueError(
+            f"SGLang serves Inkling 2 expert LoRA only at a power-of-two rank of 16 or more; got --lora-rank {rank}. "
+            f"Use 16, 32, 64, ..., or --lora-train-only, whose merged sync takes any multiple of "
+            f"{GROUPED_LORA_RANK_MULTIPLE}"
+        )
+    if sglang_attention_dp_enabled(
+        attn_dp_size=args.sglang_attn_dp_size,
+        # SGLang main has no --enable-dp-attention
+        enable_dp_attention=getattr(args, "sglang_enable_dp_attention", False),
+        dp_size=args.sglang_dp_size,
+    ):
+        raise ValueError(
+            "SGLang serves Inkling 2 expert LoRA with one adapter per batch (--max-loras-per-batch 1), and attention "
+            "DP needs 2; drop --sglang-attn-dp-size / --sglang-enable-dp-attention, or use --lora-train-only"
         )
 
 

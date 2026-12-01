@@ -23,6 +23,7 @@ from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
 from miles.utils.arguments import parse_args_and_get_parser
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.lora import arguments as lora_arguments
+from miles.utils.lora import utils as lora_utils
 
 register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
 
@@ -47,6 +48,7 @@ def _args(**overrides) -> Namespace:
         ci_test=False,
         use_routing_replay=False,
         use_rollout_routing_replay=False,
+        optimizer="adam",
         optimizer_cpu_offload=False,
         stream_optimizer_state_to_disk=False,
         stream_optimizer_state_moment_dtype="fp32",
@@ -61,6 +63,8 @@ def _args(**overrides) -> Namespace:
         lora_dropout=0.0,
         lora_adapter_path=None,
         lora_train_only=False,
+        experts_shared_outer_loras=False,
+        hf_checkpoint=None,
         colocate_memory_peak_device="cpu",
         titan_fsdp_reduce_dtype="float32",
         # read by the padded-rows loss layout's startup check on a static-shape platform
@@ -81,6 +85,8 @@ def _args(**overrides) -> Namespace:
         dump_details=None,
         multi_lora=False,
         multimodal_keys=None,
+        sglang_attn_dp_size=1,
+        sglang_dp_size=1,
     )
     return Namespace(**{**base, **overrides})
 
@@ -293,11 +299,48 @@ def test_recording_routes_in_a_compiled_block_is_refused_without_dynamic_shapes(
     validate_torchtitan_args(_args(use_routing_replay=True))
 
 
-def test_lora_flags_torchtitan_cannot_honor_are_rejected(monkeypatch):
+def test_lora_flags_torchtitan_cannot_honor_are_rejected(tmp_path, monkeypatch):
+    from tests.fast.backends.inkling2_tiny import write_checkpoint_config
+
     monkeypatch.setattr(torch, "__version__", "2.14.0")
-    validate_torchtitan_args(_args(lora_rank=8))
-    with pytest.raises(ValueError, match="qwen3 only"):
+    qwen3 = tmp_path / "qwen3"
+    qwen3.mkdir()
+    (qwen3 / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    mini = write_checkpoint_config(tmp_path / "mini")
+    small = write_checkpoint_config(tmp_path / "small", model_type="inkling2")
+    validate_torchtitan_args(_args(lora_rank=8, hf_checkpoint=str(qwen3)))
+    # SGLang serves Inkling 2 adapters from sgl-project/sglang#53710 on (Small not run); Mini can also sync merged
+    # weights with train-only
+    validate_torchtitan_args(_args(lora_rank=8, titan_model_name="inkling2", hf_checkpoint=small))
+    validate_torchtitan_args(_args(lora_rank=8, titan_model_name="inkling2", hf_checkpoint=mini))
+    validate_torchtitan_args(_args(lora_rank=8, titan_model_name="inkling2", hf_checkpoint=mini, lora_train_only=True))
+    with pytest.raises(ValueError, match="qwen3 / inkling2 only"):
         validate_torchtitan_args(_args(lora_rank=8, titan_model_name="glm5_next"))
+    with pytest.raises(ValueError, match="use --optimizer adam with LoRA"):
+        validate_torchtitan_args(
+            _args(lora_rank=8, titan_model_name="inkling2", hf_checkpoint=small, optimizer="muon")
+        )
+    with pytest.raises(ValueError, match="divisible by 8"):
+        validate_torchtitan_args(
+            _args(lora_rank=4, titan_model_name="inkling2", hf_checkpoint=small, experts_shared_outer_loras=True)
+        )
+    # SGLang's Inkling 2 expert LoRA takes a power-of-two rank >= 16 and one adapter per batch; the merged sync
+    # of --lora-train-only serves no adapter, so it keeps the multiple-of-8 rule alone
+    experts = dict(titan_model_name="inkling2", hf_checkpoint=mini, experts_shared_outer_loras=True)
+    # the rules are upstream SGLang's; sglang-miles is left to its own
+    monkeypatch.setattr(lora_utils, "_sglang_updates_adapters_in_place", lambda: True)
+    validate_torchtitan_args(_args(lora_rank=8, **experts))
+    validate_torchtitan_args(_args(lora_rank=16, sglang_attn_dp_size=2, **experts))
+    monkeypatch.setattr(lora_utils, "_sglang_updates_adapters_in_place", lambda: False)
+    for rank in (8, 24, 40):
+        with pytest.raises(ValueError, match="power-of-two rank of 16 or more"):
+            validate_torchtitan_args(_args(lora_rank=rank, **experts))
+        validate_torchtitan_args(_args(lora_rank=rank, lora_train_only=True, **experts))
+    for rank in (16, 32, 64):
+        validate_torchtitan_args(_args(lora_rank=rank, **experts))
+    with pytest.raises(ValueError, match="one adapter per batch"):
+        validate_torchtitan_args(_args(lora_rank=16, sglang_attn_dp_size=2, **experts))
+    validate_torchtitan_args(_args(lora_rank=16, sglang_attn_dp_size=2, lora_train_only=True, **experts))
     with pytest.raises(ValueError, match="--lora-type lora"):
         validate_torchtitan_args(_args(lora_rank=8, lora_type="canonical_lora"))
     with pytest.raises(ValueError, match="kaiming"):
@@ -305,7 +348,7 @@ def test_lora_flags_torchtitan_cannot_honor_are_rejected(monkeypatch):
     with pytest.raises(ValueError, match="no dropout"):
         validate_torchtitan_args(_args(lora_rank=8, lora_dropout=0.05))
     with pytest.raises(ValueError, match="grad buffers"):
-        validate_torchtitan_args(_args(lora_rank=8, colocate_memory_peak_device="gpu"))
+        validate_torchtitan_args(_args(lora_rank=8, hf_checkpoint=str(qwen3), colocate_memory_peak_device="gpu"))
     validate_torchtitan_args(_args(lora_rank=8, colocate_memory_peak_device="gpu", lora_train_only=True))
 
 
@@ -350,6 +393,9 @@ def test_lora_defaults_are_the_values_torchtitan_honors(tmp_path, monkeypatch):
             "1024",
         ],
     )
+
+    # this command is not colocated, and such a LoRA sync is refused when upstream SGLang is installed
+    monkeypatch.setattr(lora_utils, "_sglang_updates_adapters_in_place", lambda: True)
 
     args, _ = parse_args_and_get_parser()
 
@@ -946,11 +992,19 @@ def test_sleep_and_wake_leave_cpu_offloaded_training_state_on_the_host(monkeypat
     actor = titan_actor.TorchtitanTrainRayActor.__new__(titan_actor.TorchtitanTrainRayActor)
     actor.args = SimpleNamespace(offload_train=True, backend=SimpleNamespace(optimizer_cpu_offload=cpu_offload))
     actor.model_parts, actor.optimizers = [], []
+    # torchtitan's checkpoint cache, which a move drops and rebuilds (checkpoint_cache_released)
+    from torchtitan.components.checkpointer import MODEL
+
+    rebuilt: list[bool] = []
+    cache = SimpleNamespace(cached_state_dict={"stale": None}, state_dict=lambda: rebuilt.append(True))
+    actor.trainer = SimpleNamespace(engine=SimpleNamespace(checkpointer=SimpleNamespace(states={MODEL: cache})))
 
     actor.sleep()
     actor.wake_up()
 
     assert moved == ([] if cpu_offload else [True, False])
+    assert len(rebuilt) == len(moved)
+    assert cache.cached_state_dict == ({"stale": None} if cpu_offload else {})
 
 
 class _SplittingExpertAdapter:

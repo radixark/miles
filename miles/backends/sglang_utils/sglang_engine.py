@@ -15,6 +15,7 @@ from miles.utils.lora.utils import (
     is_multi_lora_enabled,
     lora_base_cpu_backup_enabled,
     lora_rollout_enabled,
+    sglang_resolves_hf_lora_target_paths,
 )
 from miles.utils.output_store.config import sglang_output_store_server_args
 from miles.utils.workers.argv_utils import _record_field_names
@@ -90,6 +91,19 @@ def compute_engine_launch_cmd(
 
     launch_args = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
     return shlex.join([*interpreter_prefix, "-m", "sglang.launch_server", *server_args_to_argv(launch_args)])
+
+
+def _lora_target_modules(adapter_targets: list[str] | str) -> list[str]:
+    """--lora-target-modules for the installed SGLang. sglang-miles takes the HF target paths and resolves them per
+    model. Upstream SGLang's parser accepts only its served module names, the ones it reduces those paths to
+    (get_normalized_target_modules)."""
+    if adapter_targets == "all-linear":
+        return ["all"]
+    if sglang_resolves_hf_lora_target_paths():
+        return adapter_targets
+    from sglang.srt.lora.utils import get_normalized_target_modules
+
+    return sorted(get_normalized_target_modules(adapter_targets))
 
 
 def _compute_server_args(
@@ -176,22 +190,19 @@ def _compute_server_args(
         kwargs["enable_lora"] = True
         kwargs["max_loras_per_batch"] = args.multi_lora_n_adapters
         kwargs["max_lora_rank"] = max(args.lora_rank, 1)
-        kwargs["lora_target_modules"] = (
-            ["all"] if args.lora_adapter_targets == "all-linear" else args.lora_adapter_targets
-        )
+        kwargs["lora_target_modules"] = _lora_target_modules(args.lora_adapter_targets)
     elif lora_rollout_enabled(args):
         attention_dp = sglang_attention_dp_enabled(
             attn_dp_size=base_args["attn_dp_size"],
-            enable_dp_attention=base_args["enable_dp_attention"],
+            # SGLang main has no --enable-dp-attention; attention DP there is attn_dp_size > 1 alone
+            enable_dp_attention=base_args.get("enable_dp_attention", False),
             dp_size=base_args["dp_size"],
         )
         kwargs["enable_lora"] = True
         # attention DP serves only pinned adapters (sgl-project/sglang#36389), and SGLang never pins the last slot
         kwargs["max_loras_per_batch"] = 2 if attention_dp else 1
         kwargs["max_lora_rank"] = max(args.lora_rank, 1)
-        kwargs["lora_target_modules"] = (
-            ["all"] if args.lora_adapter_targets == "all-linear" else args.lora_adapter_targets
-        )
+        kwargs["lora_target_modules"] = _lora_target_modules(args.lora_adapter_targets)
 
         if engine_loads_adapter_from_disk(args):
             if attention_dp:
