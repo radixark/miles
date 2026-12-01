@@ -61,7 +61,7 @@ class UpdateWeightFromIci(WeightTransferProtocol):
         self._engine_slice_rank = trainer_size + dist.get_rank()
         tpu_shared_slice.reset_tags()
         if dist.get_rank() == 0:
-            if self.args.titan_fp8_recipe is not None:
+            if self.args.backend.titan_fp8_recipe is not None:
                 _assert_engines_serve_fp8(self.cell_updaters_of_cell_id)
             futures = [
                 updater.submit_client_call(

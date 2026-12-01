@@ -104,7 +104,11 @@ def _connected_protocol(
     engine: _Engine, *, rank: int, shared=_SHARED, titan_fp8_recipe: str | None = None
 ) -> UpdateWeightFromIci:
     protocol = UpdateWeightFromIci(
-        Namespace(update_weight_engine_request_timeout=10, ft_components=(), titan_fp8_recipe=titan_fp8_recipe)
+        Namespace(
+            update_weight_engine_request_timeout=10,
+            ft_components=(),
+            backend=SimpleNamespace(titan_fp8_recipe=titan_fp8_recipe),
+        )
     )
     with (
         patch.object(tpu_shared_slice, "spec", return_value=shared),
