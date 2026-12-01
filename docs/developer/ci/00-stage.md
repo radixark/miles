@@ -141,8 +141,8 @@ test files. Each run is the launcher's `smoke` recipe (3 rollouts; the sglang-to
 trainer share one TPU v7x 2x2x1 host and sync weights over ICI) in a JobSet on sglang-torchtpu's GKE CI cluster,
 queued through its Kueue PR-gate queue alongside sglang-torchtpu's PR jobs. A PR runs the Qwen3-4B smoke only while
 it carries `run-ci-tpu`, again on every push; the nightly runs every launcher on `main`, and `workflow_dispatch` takes
-a launcher list and any branch. A nightly with a failed row posts one card naming those rows to the Miles CI Lark group
-(`lark_notify.py tpu-nightly-failure`); cancelled rows alone post nothing.
+a launcher list and any branch. A nightly with a failed or timed-out row posts one card naming those rows to the Miles CI
+Lark group (`lark_notify.py tpu-nightly-failure`).
 It runs only in `radixark/miles`, on every trigger: the cluster and the `dev-tpu` / `pr-<number>-tpu` images belong to that
 repository. Fork PRs cannot run it either: the cluster's credentials come from GitHub's OIDC token through Workload
 Identity Federation.

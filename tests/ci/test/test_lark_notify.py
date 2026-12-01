@@ -684,12 +684,14 @@ def test_wheels_without_failed_jobs_do_not_post(monkeypatch, conclusion):
     assert not posted
 
 
-def test_tpu_nightly_card_names_the_failed_row_but_not_the_finish_job(monkeypatch, capsys):
+def test_tpu_nightly_card_names_failed_and_timed_out_rows_but_not_the_finish_job(monkeypatch, capsys):
     failed = job(name="smoke (qwen3_5 Qwen3.6-35B-A3B)")
     failed["steps"] = [{"name": "Run on TPU", "conclusion": "failure"}]
+    timed_out = job(40, "smoke (qwen3_30b_a3b)", "cancelled")
+    timed_out["steps"] = [{"name": "Run on TPU", "conclusion": "cancelled"}]
     gh = FakeGitHub(
         run(name="PR Test (TPU)", status="in_progress", conclusion=None),
-        [failed, job(20, "smoke (qwen3_4b)", "success"), job(30, "pr-test-tpu-finish")],
+        [failed, timed_out, job(20, "smoke (qwen3_4b)", "success"), job(30, "pr-test-tpu-finish")],
     )
     monkeypatch.setattr(HANDLER, "GitHub", lambda *unused: gh)
     monkeypatch.setattr(
@@ -701,6 +703,7 @@ def test_tpu_nightly_card_names_the_failed_row_but_not_the_finish_job(monkeypatc
     assert card["card"]["header"]["title"]["content"] == "PR Test (TPU): FAILED"
     content = markdown(card)
     assert "- [smoke (qwen3_5 Qwen3.6-35B-A3B)](https://example/jobs/10) at `Run on TPU`" in content
+    assert "- [smoke (qwen3_30b_a3b)](https://example/jobs/40) (cancelled)" in content
     assert "qwen3_4b" not in content and "pr-test-tpu-finish" not in content
 
 

@@ -5,7 +5,7 @@ Post Miles CI health cards to a Lark group via an incoming webhook.
 Used by .github/workflows/ci-lark-notify.yml (scheduled PR Test results),
 .github/workflows/docker-build.yml (failed automatic image builds),
 .github/workflows/build-wheels.yml (failed wheel builds and publication), and
-.github/workflows/pr-test-tpu.yml (failed rows of the TPU nightly). Needs
+.github/workflows/pr-test-tpu.yml (failed or timed-out rows of the TPU nightly). Needs
 GITHUB_TOKEN and LARK_WEBHOOK, or --dry-run to print the card JSON instead of posting.
 """
 
@@ -613,7 +613,7 @@ def render_build_failure(run: dict, failed: list) -> dict:
     rows = []
     for job in failed[:MAX_LISTED_JOBS]:
         steps = ", ".join(f"`{name}`" for name in failed_steps(job))
-        rows.append(f"- [{job['name']}]({job['html_url']})" + (f" at {steps}" if steps else ""))
+        rows.append(f"- [{job['name']}]({job['html_url']})" + (f" at {steps}" if steps else f" ({job['conclusion']})"))
     if len(failed) > MAX_LISTED_JOBS:
         rows.append(f"- ... and {len(failed) - MAX_LISTED_JOBS} more")
     elements = [
@@ -625,14 +625,19 @@ def render_build_failure(run: dict, failed: list) -> dict:
     return build_card(f"{run['name']}: FAILED", "red", elements, [("View run on GitHub", run["html_url"])])
 
 
-def cmd_build_failure(args: argparse.Namespace, gh: GitHub) -> None:
+def cmd_build_failure(args: argparse.Namespace, gh: GitHub, conclusions: set[str] = FAILED_CONCLUSIONS) -> None:
     # Runs as a job of the build's own workflow run, so the run is still in progress.
     run = gh.run(args.run_id)
-    failed = list(failed_job_names(gh.run_jobs(run["id"])).values())
+    failed = [job for job in gh.run_jobs(run["id"]) if is_reportable_job(job) and job.get("conclusion") in conclusions]
     if not failed:
         print(f"run {args.run_id} has no failed job; skipping")
         return
     post_card(render_build_failure(run, failed), args.webhook, args.dry_run)
+
+
+def cmd_tpu_nightly_failure(args: argparse.Namespace, gh: GitHub) -> None:
+    # a row that outruns its job's timeout-minutes ends cancelled, not failed
+    cmd_build_failure(args, gh, FAILED_CONCLUSIONS | {"cancelled"})
 
 
 # --------------------------------------------------------------------------
@@ -658,7 +663,7 @@ def main() -> int:
     p = sub.add_parser("wheels-build-failure", help="report a failed wheel build or publication")
     p.add_argument("--run-id", type=int, required=True)
 
-    p = sub.add_parser("tpu-nightly-failure", help="report failed rows of the scheduled TPU smoke run")
+    p = sub.add_parser("tpu-nightly-failure", help="report failed or timed-out rows of the scheduled TPU smoke run")
     p.add_argument("--run-id", type=int, required=True)
 
     args = parser.parse_args()
@@ -674,7 +679,7 @@ def main() -> int:
         "ci-status": cmd_ci_status,
         "docker-build-failure": cmd_build_failure,
         "wheels-build-failure": cmd_build_failure,
-        "tpu-nightly-failure": cmd_build_failure,
+        "tpu-nightly-failure": cmd_tpu_nightly_failure,
     }
     commands[args.command](args, gh)
     return 0
