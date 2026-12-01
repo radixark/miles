@@ -54,7 +54,7 @@ def both_layouts(tmp_path, tensors):
 
 def test_release_and_export_layouts_read_the_same_expert_slabs(both_layouts, tensors):
     release, export = both_layouts
-    names = [f"{stack}[{e}:{e + 1}]" for stack in STACKS for e in range(NUM_EXPERTS)] + [f"{STACKS[0]}[2:6]", DENSE]
+    names = [f"{stack}[{e}:{e + 1}]" for stack in STACKS for e in range(NUM_EXPERTS)] + [f"{STACKS[0]}[5:7]", DENSE]
     from_release, from_export = release.load_some_hf_weight(names), export.load_some_hf_weight(names)
     for name in names:
         assert torch.equal(from_release[name], from_export[name]), name
