@@ -1,6 +1,6 @@
 # TPU CI
 
-`pr-test-tpu.yml` runs the `scripts/tpu` launchers' `smoke` recipe on TPU v7x. It runs on sglang-torchtpu's TPU CI
+`pr-test-tpu.yml` runs the `scripts/tpu` launchers on TPU v7x. It runs on sglang-torchtpu's TPU CI
 cluster (`sgl-project/sglang-torchtpu`, `.github/tpu-ci/README.md`): the GKE cluster `tpu-cluster` (project
 `sglang-torchtpu`, `us-central1-c`), its `tpu-ci` namespace, its Kueue PR-gate queue and its `tpu-ci@` service
 account. miles adds no node pool or queue of its own.
@@ -12,11 +12,11 @@ pr-test-tpu.yml: plan ─▶ image-build (PRs that change the TPU image) ─▶ 
                                                                         the pod runs smoke.sh; run_jobset.sh streams its log
 ```
 
-| When | Runs |
-|---|---|
-| PR labelled `run-ci-tpu` (each push while labelled) | `qwen3_4b` |
-| Nightly, 12:00 UTC, `main` | `qwen3_4b`, `qwen3_30b_a3b`, `glm4_7_flash_4layer`, `qwen3_5:Qwen3.8-27B`, `qwen3_5:Qwen3.6-35B-A3B` |
-| `gh workflow run pr-test-tpu.yml --ref <branch> -f launchers=qwen3_30b_a3b` | the listed launchers |
+| When | Runs | Recipe |
+|---|---|---|
+| PR labelled `run-ci-tpu` (each push while labelled) | every launcher, as nightly | `one_step` (1 rollout, 1 training step), trainer compile cache in GCS |
+| Nightly, 12:00 UTC, `main` | `qwen3_4b`, `qwen3_30b_a3b`, `glm4_7_flash_4layer`, `qwen3_5:Qwen3.8-27B`, `qwen3_5:Qwen3.6-35B-A3B` | `smoke` (3 rollouts), cold caches |
+| `gh workflow run pr-test-tpu.yml --ref <branch> -f launchers=qwen3_30b_a3b` | the listed launchers | `smoke`, cold caches |
 
 ## One run
 
@@ -34,7 +34,9 @@ pr-test-tpu.yml: plan ─▶ image-build (PRs that change the TPU image) ─▶ 
    never the container overlay.
 3. **Pod.** `smoke.sh` checks out the commit under test over the image's `/root/miles`, installs it without
    dependencies, runs the launcher's `prepare`, starts `sglang` in the background, then `train`. The pod's exit code
-   is `train`'s, or 1 if the engine dies first.
+   is `train`'s, or 1 if the engine dies first. On a PR it passes `--compile-cache-dir
+   gs://sglang-torchtpu-ci-compile-cache/miles/torch_tpu-<build>`, one directory per torch_tpu build, so the trainer
+   loads the programs an earlier PR run compiled (torch_tpu's tier-3 cache); the engine still compiles cold.
 4. **Runner.** `run_jobset.sh` creates the JobSet, fails if Kueue made no Workload for it, waits for admission with
    whatever the 6-hour runner budget leaves after the run, re-mints the one-hour cluster token every 40 minutes,
    streams the pod log and reports the JobSet's `Completed` / `Failed` condition. The JobSet is deleted when the
@@ -51,6 +53,8 @@ Deadlines per launcher are in `pr-test-tpu.yml`'s `plan` step (download, both co
   `tpu-ci@` already holds the `tpu-ci` namespace, which sglang-torchtpu's CI uses.
 - **GitHub.** Create the `run-ci-tpu` label in `radixark/miles` (`tests/ci/labels.py` lists it).
 - **Hugging Face.** Pods read the optional `hf-token` secret in `tpu-ci`, as sglang-torchtpu's do.
+- **Compile cache.** sglang-torchtpu's bucket `gs://sglang-torchtpu-ci-compile-cache` grants `roles/storage.objectUser`
+  to every pod in the `tpu-ci` namespace; PR runs write under its `miles/` prefix.
 
 ## Changing it
 
@@ -58,5 +62,4 @@ Deadlines per launcher are in `pr-test-tpu.yml`'s `plan` step (download, both co
 |---|---|
 | Run another launcher | Add `scripts/tpu/run_<name>_torchtitan.py` with `prepare` / `sglang` / `train` commands, and its deadline to `plan` in `pr-test-tpu.yml`. |
 | Run one model of a launcher with a model table | Add `<name>:<model-name>` (its `--model-name`) with its deadline to `plan`, e.g. `qwen3_5:Qwen3.8-27B`. |
-| Run it on PRs by default | Add it to the `pull_request` case of `plan`. |
 | Test a TPU image change | Change `docker/Dockerfile.tpu` or `docker/tpu_patch/` in the PR; its runs build `pr-<number>-tpu`. |

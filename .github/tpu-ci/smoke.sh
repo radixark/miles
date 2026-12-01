@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # TPU CI pod entrypoint (render_jobset.py): run one scripts/tpu launcher's recipe on the pod's v7x 2x2x1 host.
 # Env: MILES_SHA, LAUNCHER (run_<LAUNCHER>_torchtitan.py), MODEL_NAME (the launcher's --model-name, may be empty),
-# RECIPE. Exits with train's code, or 1 if sglang dies first.
+# RECIPE, COMPILE_CACHE_ROOT (may be empty). Exits with train's code, or 1 if sglang dies first.
 set -uo pipefail
 
 # core files of crashed TPU processes run to tens of GB
 ulimit -c 0
 export PYTHONUNBUFFERED=1
 # keep caches off the container's root overlay: filling it gets the pod evicted
-export HF_HOME=/data/hf XDG_CACHE_HOME=/tmp/cache TORCH_TPU_TIER3_ROOT=/dev/shm/torch_tpu_tier3
+export HF_HOME=/data/hf XDG_CACHE_HOME=/tmp/cache
 
 cd /root/miles || exit 1
 if ! git fetch -q --depth 1 origin "$MILES_SHA" || ! git checkout -q FETCH_HEAD; then
@@ -25,6 +25,14 @@ script="scripts/tpu/run_${LAUNCHER}_torchtitan.py"
 args=(--recipe "$RECIPE" --model-dir /data/models --data-dir /data/datasets)
 if [ -n "${MODEL_NAME:-}" ]; then
   args+=(--model-name "$MODEL_NAME")
+fi
+if [ -n "${COMPILE_CACHE_ROOT:-}" ]; then
+  # one directory per torch_tpu build: patched rebuilds keep the wheel's version, but not its RECORD of file hashes
+  build=$(python3 -c 'import hashlib, importlib.metadata as m
+print(hashlib.sha256(m.distribution("torch_tpu").read_text("RECORD").encode()).hexdigest()[:16])') \
+    || { echo "FAIL: cannot read torch_tpu's RECORD"; exit 1; }
+  args+=(--compile-cache-dir "${COMPILE_CACHE_ROOT}/torch_tpu-${build}")
+  echo "trainer compile cache: ${COMPILE_CACHE_ROOT}/torch_tpu-${build}"
 fi
 
 # the engine serves the checkpoint, so it must be on disk before sglang starts

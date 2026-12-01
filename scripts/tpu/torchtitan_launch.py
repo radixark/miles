@@ -76,6 +76,8 @@ class _Recipe:
 
 
 _RECIPES: dict[str, _Recipe] = {
+    # train.py syncs no weights after the last step, so this never sends trained weights to the engine
+    "one_step": _Recipe(1, 8, 4, 7168, 32, enable_eval=False),
     "smoke": _Recipe(3, 8, 4, 7168, 32, enable_eval=False),
     "bench": _Recipe(4, 16, 8, 7168, 128, enable_eval=False),
     "full": _Recipe(100, 16, 8, 7168, 128, enable_eval=True),
@@ -85,7 +87,7 @@ _RECIPES: dict[str, _Recipe] = {
 @dataclass
 class ScriptArgs(command_utils.ExecuteTrainConfig):
     run_id: str = command_utils.create_run_id()
-    recipe: Literal["smoke", "bench", "full"] = "full"
+    recipe: Literal["one_step", "smoke", "bench", "full"] = "full"
     model_dir: str = "/root/models"
     data_dir: str = "/root/datasets"
     sglang_port: int = 30000

@@ -14,7 +14,16 @@ SMOKE_SCRIPT = Path(__file__).with_name("smoke.sh")
 
 
 def render(
-    *, image: str, sha: str, launcher: str, model_name: str, recipe: str, queue: str, deadline_s: int, run_label: str
+    *,
+    image: str,
+    sha: str,
+    launcher: str,
+    model_name: str,
+    recipe: str,
+    compile_cache_root: str,
+    queue: str,
+    deadline_s: int,
+    run_label: str,
 ) -> dict:
     pod_spec = {
         "restartPolicy": "Never",
@@ -50,6 +59,7 @@ def render(
                     {"name": "LAUNCHER", "value": launcher},
                     {"name": "MODEL_NAME", "value": model_name},
                     {"name": "RECIPE", "value": recipe},
+                    {"name": "COMPILE_CACHE_ROOT", "value": compile_cache_root},
                     # gated checkpoints; optional so the pod still starts without the secret
                     {
                         "name": "HF_TOKEN",
@@ -113,6 +123,7 @@ def main() -> None:
     parser.add_argument("--launcher", required=True, help="scripts/tpu/run_<launcher>_torchtitan.py")
     parser.add_argument("--model-name", default="", help="the launcher's --model-name, for a launcher with a table")
     parser.add_argument("--recipe", default="smoke")
+    parser.add_argument("--compile-cache-root", default="", help="trainer compile cache root; empty for none")
     parser.add_argument("--queue", default="tpu-prgate-1h", help="Kueue LocalQueue in the tpu-ci namespace")
     parser.add_argument("--deadline-s", type=int, required=True, help="the JobSet's activeDeadlineSeconds")
     parser.add_argument("--run-label", required=True, help="value of the miles-ci-run label")
@@ -125,6 +136,7 @@ def main() -> None:
         launcher=args.launcher,
         model_name=args.model_name,
         recipe=args.recipe,
+        compile_cache_root=args.compile_cache_root,
         queue=args.queue,
         deadline_s=args.deadline_s,
         run_label=args.run_label,
