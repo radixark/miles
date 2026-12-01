@@ -326,6 +326,30 @@ class TestRunOperations:
         assert resp.status_code == 409
         assert resp.json()["message"] == "started without --save"
 
+    async def test_a_requested_profile_carries_its_parameters_to_the_run(
+        self, async_client: httpx.AsyncClient, run_operations: RunOperationStore
+    ) -> None:
+        resp = await async_client.post(
+            "/api/v1/profiles", json={"target": "train_actor", "num_microbatches": 2, "output_dir": "/shared/p"}
+        )
+
+        assert resp.status_code == 202
+        (claimed,) = run_operations.claim_pending("profile")
+        assert claimed.spec == {
+            "target": "train_actor",
+            "num_microbatches": 2,
+            "ranks": [],
+            "output_dir": "/shared/p",
+            "record_shapes": False,
+            "with_stack": False,
+        }
+
+    async def test_a_profile_without_an_output_directory_is_rejected(self, async_client: httpx.AsyncClient) -> None:
+        """Trainer nodes write the traces, so only the requester knows a directory they all reach."""
+        resp = await async_client.post("/api/v1/profiles", json={"target": "train_actor", "num_microbatches": 2})
+
+        assert resp.status_code == 422
+
     async def test_an_unknown_operation_is_not_found(self, async_client: httpx.AsyncClient) -> None:
         resp = await async_client.get("/api/v1/operations/missing")
 

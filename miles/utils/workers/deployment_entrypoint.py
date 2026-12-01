@@ -55,9 +55,10 @@ def _maybe_serve_fault_tolerance(args, *, component: DeployComponent) -> None:
         ft_components=args.ft_components,
         cell_operations=capability.cell_operations(),
         run_operations=RunOperationStore(
-            unavailable_reasons={
-                "checkpoint": "this deployment carries no orchestration script: ask the primary deployment"
-            }
+            unavailable_reasons=dict.fromkeys(
+                ("checkpoint", "profile"),
+                "this deployment carries no orchestration script: ask the primary deployment",
+            )
         ),
     )
     maybe_start_mini_ft_controller(args)

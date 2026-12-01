@@ -119,6 +119,7 @@ class FakeTrainingModel:
         self.role = role
         self.trained: list[int] = []
         self.saved: list[int] = []
+        self.profile_refusals: list[str] = []
         self.external_data: dict[int, Any] = {}
         self.train_outputs: dict[int, Any] = {}
         self.train_started: dict[int, asyncio.Event] = defaultdict(asyncio.Event)
@@ -132,6 +133,10 @@ class FakeTrainingModel:
             consume(external_data)
         self.train_started[rollout_id].set()
         return self.train_outputs.get(rollout_id, f"{self.role}-values-{rollout_id}")
+
+    async def request_profile(self, request: Any) -> list[str]:
+        self.events.append(f"{self.role}_request_profile:{request.target}")
+        return self.profile_refusals
 
     async def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
         self.events.append(f"{self.role}_save:{rollout_id}")

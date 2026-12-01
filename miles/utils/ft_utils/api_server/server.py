@@ -27,6 +27,7 @@ from miles.utils.ft_utils.api_server.models import (
 )
 from miles.utils.ft_utils.api_server.operations import OperationUnavailableError, RunOperationStore
 from miles.utils.ft_utils.api_server.registry import _CellRegistry
+from miles.utils.profile_utils import TrainProfileRequest
 from miles.utils.test_utils.fault_injector.controller import FaultHookCommand, FaultHookConflictError
 from miles.utils.test_utils.fault_injector.models import FaultHookRecord, ObservedFaultHookTarget
 from miles.utils.workers.cell_operations.base import BaseCellOperations, StaleFaultTargetError
@@ -180,6 +181,13 @@ def _create_api_app(registry: _CellRegistry, *, run_operations: RunOperationStor
     async def request_checkpoint() -> RunOperation:
         try:
             return run_operations.submit("checkpoint")
+        except OperationUnavailableError as err:
+            raise _K8sError(status_code=409, reason="Conflict", message=str(err)) from err
+
+    @app.post("/api/v1/profiles", status_code=202)
+    async def request_profile(body: TrainProfileRequest) -> RunOperation:
+        try:
+            return run_operations.submit("profile", spec=body.model_dump())
         except OperationUnavailableError as err:
             raise _K8sError(status_code=409, reason="Conflict", message=str(err)) from err
 

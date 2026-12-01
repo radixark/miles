@@ -39,3 +39,15 @@ class TestRunOperationStore:
 
         with pytest.raises(AssertionError, match="was not claimed"):
             store.mark_succeeded([operation], result={})
+
+    def test_a_second_profile_is_refused_while_one_is_unfinished(self) -> None:
+        """Profile requests carry parameters, so the run cannot fold two of them into one recording."""
+        store = RunOperationStore(unavailable_reasons={})
+        first = store.submit("profile", spec={"num_microbatches": 1})
+
+        with pytest.raises(OperationUnavailableError, match=first.id):
+            store.submit("profile", spec={"num_microbatches": 2})
+
+        store.mark_failed(store.claim_pending("profile"), message="refused")
+        assert store.get(first.id).message == "refused"
+        assert store.submit("profile", spec={"num_microbatches": 2}).phase == "Pending"

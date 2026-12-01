@@ -47,7 +47,7 @@ from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.lora.utils import build_lora_config, lora_rollout_enabled
 from miles.utils.memory_utils import clear_memory, print_memory
 from miles.utils.object_store import StoreObjectRef
-from miles.utils.profile_utils import TrainProfiler
+from miles.utils.profile_utils import TrainProfiler, TrainProfileRequest
 from miles.utils.timer import Timer, inverse_timer, timer
 
 logger = logging.getLogger(__name__)
@@ -197,6 +197,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
         )
         self._heartbeat.bump()
         return TrainStepOutput(outcome=TrainStepOutcome.NORMAL)
+
+    def request_profile(self, request: TrainProfileRequest) -> str | None:
+        return self.prof.request(request)
 
     def _compile_warmup_passes(self, shard: dict[str, Any]) -> None:
         """Run the per-rollout passes on a synthetic shard (as the rollout side packages one), leaving the weights

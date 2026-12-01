@@ -2,14 +2,20 @@ import asyncio
 import logging
 import os
 
-from miles.ray.placement_group import create_components, create_trainer_handles, maybe_start_api_server, update_weights
+from miles.ray.placement_group import (
+    carrying_out_profile_requests,
+    create_components,
+    create_trainer_handles,
+    create_training_loop_run_operations,
+    maybe_start_api_server,
+    update_weights,
+)
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
 from miles.ray.specs.train import compute_trainer_configs
 from miles.utils import checkpoint_decay
 from miles.utils.arguments import validate_async_off_policy_correction
 from miles.utils.async_utils import Disposer, eager_create_task, with_disposer
 from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
-from miles.utils.ft_utils.api_server.operations import create_training_loop_run_operations
 from miles.utils.ft_utils.mini_ft_controller import maybe_start_mini_ft_controller
 from miles.utils.misc import should_run_periodic_action
 from miles.utils.orchestration_utils import (
@@ -124,7 +130,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                     await actor_model.offload()
             remove_train_output_refs(values)
         else:
-            await actor_model.train(rollout_id, rollout_data_curr_ref)
+            async with carrying_out_profile_requests(run_operations, actor_model, rollout_id=rollout_id):
+                await actor_model.train(rollout_id, rollout_data_curr_ref)
         remove_rollout_data_refs(args, rollout_data_curr_ref)
         await rollout_executor.release(rollout_id)
 

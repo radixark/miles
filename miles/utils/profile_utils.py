@@ -2,11 +2,13 @@ import logging
 import time
 import traceback
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
+from pydantic import Field
 
 from miles.utils.memory_utils import print_memory
+from miles.utils.pydantic_utils import FrozenStrictBaseModel
 
 if TYPE_CHECKING:
     from miles.utils.args.runtime import TrainerConfig
@@ -14,9 +16,24 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class TrainProfileRequest(FrozenStrictBaseModel):
+    """One torch profile of a running trainer: the first microbatches of the next loop of ``target``."""
+
+    target: Literal["train_actor", "train_log_probs"]
+    # One more microbatch runs first as the profiler's warmup and is not recorded.
+    num_microbatches: int = Field(gt=0, le=64)
+    # An empty list records every rank.
+    ranks: list[int] = []
+    # Every trainer node writes its ranks' traces here, so it must be a directory they all reach.
+    output_dir: str
+    record_shapes: bool = False
+    with_stack: bool = False
+
+
 class TrainProfiler:
     def __init__(self, args: "TrainerConfig") -> None:
         self.args = args
+        self._requested: TrainProfileRequest | None = None
         self._torch_profiler_overall = None
         self._memory_profiler_overall = None
 
@@ -42,11 +59,28 @@ class TrainProfiler:
         ):
             self._memory_profiler_overall.stop()
 
+    def request(self, request: TrainProfileRequest) -> str | None:
+        """Take a profile for the next loop of its target. Returns why this trainer refuses it, if it does: a
+        refusal travels as a value, since an exception here would cost the run a trainer cell."""
+        if self.args.backend.use_pytorch_profiler:
+            return "this run already profiles by --use-pytorch-profiler, and two torch profilers cannot record at once"
+        self._requested = request
+        return None
+
     def iterate_train_actor(self, iterator):
-        return _profile_simple_loop(iterator, self.args, name="train_actor")
+        return self._iterate(iterator, name="train_actor")
 
     def iterate_train_log_probs(self, iterator):
-        return _profile_simple_loop(iterator, self.args, name="train_log_probs")
+        return self._iterate(iterator, name="train_log_probs")
+
+    def _iterate(self, iterator, *, name: str):
+        request = self._requested
+        if request is None or request.target != name:
+            return _profile_simple_loop(iterator, self.args, name=name)
+        self._requested = None
+        if request.ranks and torch.distributed.get_rank() not in request.ranks:
+            return iterator
+        return _profile_requested_loop(iterator, request)
 
 
 def _torch_profiler_enabled(args: "TrainerConfig", name: str) -> bool:
@@ -66,6 +100,34 @@ def _profile_simple_loop(iterator, args: "TrainerConfig", name: str):
     for item in iterator:
         yield item
         torch_profiler.step()
+
+
+def _profile_requested_loop(iterator, request: TrainProfileRequest):
+    torch_profiler = torch.profiler.profile(
+        schedule=torch.profiler.schedule(wait=0, warmup=1, active=request.num_microbatches, repeat=1),
+        on_trace_ready=torch.profiler.tensorboard_trace_handler(
+            request.output_dir,
+            worker_name=f"{request.target}_rank_{torch.distributed.get_rank()}",
+            use_gzip=True,
+        ),
+        record_shapes=request.record_shapes,
+        with_stack=request.with_stack,
+    )
+    num_steps_left = request.num_microbatches + 1
+    torch_profiler.start()
+    try:
+        for item in iterator:
+            yield item
+            if num_steps_left > 0:
+                torch_profiler.step()
+                num_steps_left -= 1
+                if num_steps_left == 0:
+                    # the rest of the loop runs unprofiled
+                    torch_profiler.stop()
+    finally:
+        if num_steps_left > 0:
+            # a loop shorter than the request still exports what it recorded
+            torch_profiler.stop()
 
 
 def _create_torch_profiler(args: "TrainerConfig", name: str) -> torch.profiler.profile:

@@ -67,7 +67,10 @@ async def train_multi_policy(startup_info: OrchestratorStartupInfo, *, disposer:
         inference_controller=inference_controller,
         capability=capability,
         run_operations=RunOperationStore(
-            unavailable_reasons={"checkpoint": "a multi-policy run takes checkpoint requests only by its sentinel"}
+            unavailable_reasons={
+                "checkpoint": "a multi-policy run takes checkpoint requests only by its sentinel",
+                "profile": "a multi-policy run takes no profile requests",
+            }
         ),
     )
     disposer.add(api_server)

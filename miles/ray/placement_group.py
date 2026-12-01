@@ -1,7 +1,9 @@
 import asyncio
+import contextlib
 import logging
 import socket
 from argparse import Namespace
+from collections.abc import AsyncIterator
 from typing import NamedTuple
 
 import ray
@@ -41,6 +43,7 @@ from miles.utils.audit_utils.event_logger.models import (
     InferenceEngineChecksumCollectionFailedEvent,
     InferenceEngineWeightChecksumEvent,
 )
+from miles.utils.ft_utils.api_server.models import RunOperationKind
 from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.ft_utils.api_server.server import ApiServerHandle, start_api_server
 from miles.utils.hot_restart import (
@@ -49,6 +52,7 @@ from miles.utils.hot_restart import (
     wait_trainers_idle,
     wait_until_worker_not_initialized,
 )
+from miles.utils.profile_utils import TrainProfileRequest
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook_async
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.workers.backend_capability.base import BackendCapability
@@ -478,6 +482,39 @@ def _log_inference_engine_weight_checksums(
             )
     except Exception:
         logger.exception("Could not record inference engine checksum observation")
+
+
+def create_training_loop_run_operations(args: Namespace) -> RunOperationStore:
+    unavailable_reasons: dict[RunOperationKind, str] = {}
+    if not args.save:
+        unavailable_reasons["checkpoint"] = "this run was started without --save, so it has no checkpoint directory"
+    if args.train_backend == "megatron":
+        unavailable_reasons["profile"] = (
+            "the megatron backend profiles only by its startup flags (--use-pytorch-profiler)"
+        )
+    elif args.use_critic:
+        unavailable_reasons["profile"] = "untested with a critic, whose steps can leave the actor untrained"
+    return RunOperationStore(unavailable_reasons=unavailable_reasons)
+
+
+@contextlib.asynccontextmanager
+async def carrying_out_profile_requests(
+    run_operations: RunOperationStore, actor_model: BaseWorkerHandle, *, rollout_id: int
+) -> AsyncIterator[None]:
+    """Wraps the actor's training of one rollout: the trainers record the profiles requested before it."""
+    operations = run_operations.claim_pending("profile")
+    refusals_of_id = {
+        operation.id: await actor_model.request_profile(TrainProfileRequest(**operation.spec))
+        for operation in operations
+    }
+    yield
+    for operation in operations:
+        if refusals := refusals_of_id[operation.id]:
+            run_operations.mark_failed([operation], message="; ".join(refusals))
+        else:
+            run_operations.mark_succeeded(
+                [operation], result={"rollout_id": rollout_id, "output_dir": operation.spec["output_dir"]}
+            )
 
 
 # TODO: move (when reorganizing files)

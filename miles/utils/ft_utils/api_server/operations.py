@@ -7,18 +7,12 @@ from typing import Any
 from miles.utils.ft_utils.api_server.models import RunOperation, RunOperationKind
 
 
+# Requests of these kinds carry parameters, so two of them cannot be folded into one execution.
+_ONE_AT_A_TIME_KINDS: frozenset[RunOperationKind] = frozenset({"profile"})
+
+
 class OperationUnavailableError(Exception):
     pass
-
-
-def create_training_loop_run_operations(args) -> RunOperationStore:
-    return RunOperationStore(
-        unavailable_reasons=(
-            {}
-            if args.save
-            else {"checkpoint": "this run was started without --save, so it has no checkpoint directory"}
-        )
-    )
 
 
 class RunOperationStore:
@@ -30,13 +24,24 @@ class RunOperationStore:
         self._lock = threading.Lock()
         self._operations: dict[str, RunOperation] = {}
 
-    def submit(self, kind: RunOperationKind) -> RunOperation:
+    def submit(self, kind: RunOperationKind, *, spec: dict[str, Any] | None = None) -> RunOperation:
         if (reason := self._unavailable_reasons.get(kind)) is not None:
             raise OperationUnavailableError(reason)
-        operation = RunOperation(id=uuid.uuid4().hex, kind=kind, phase="Pending")
+        operation = RunOperation(id=uuid.uuid4().hex, kind=kind, phase="Pending", spec=spec)
         with self._lock:
+            if kind in _ONE_AT_A_TIME_KINDS and (unfinished := self._unfinished(kind)):
+                raise OperationUnavailableError(
+                    f"{kind} operation {unfinished[0].id} has not finished, and the run carries out one at a time"
+                )
             self._operations[operation.id] = operation
         return operation
+
+    def _unfinished(self, kind: RunOperationKind) -> list[RunOperation]:
+        return [
+            operation
+            for operation in self._operations.values()
+            if operation.kind == kind and operation.phase in ("Pending", "Running")
+        ]
 
     def get(self, operation_id: str) -> RunOperation:
         with self._lock:
@@ -61,3 +66,9 @@ class RunOperationStore:
             for operation in operations:
                 assert self._operations[operation.id].phase == "Running", f"operation {operation.id} was not claimed"
                 self._operations[operation.id] = operation.model_copy(update={"phase": "Succeeded", "result": result})
+
+    def mark_failed(self, operations: list[RunOperation], *, message: str) -> None:
+        with self._lock:
+            for operation in operations:
+                assert self._operations[operation.id].phase == "Running", f"operation {operation.id} was not claimed"
+                self._operations[operation.id] = operation.model_copy(update={"phase": "Failed", "message": message})
