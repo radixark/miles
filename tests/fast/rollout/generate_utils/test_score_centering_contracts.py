@@ -148,6 +148,14 @@ def test_opd_without_trainer_log_probs_is_rejected(field: str, value: object) ->
         validate_score_centering_args(_args(use_opd=True, **{field: value}))
 
 
+@pytest.mark.parametrize("overrides", [{"num_steps_per_rollout": 2}, {"rollout_batch_size": 2}])
+def test_opd_with_several_optimizer_steps_per_rollout_is_rejected(overrides: dict) -> None:
+    """The OPD advantage is fixed before the first step, so a second step would use stale trainer log probs."""
+    with pytest.raises(AssertionError, match="exactly one optimizer step"):
+        validate_score_centering_args(_args(use_opd=True, **overrides))
+    validate_score_centering_args(_args(**overrides))
+
+
 def test_dflash_is_accepted_with_exact_acceptance() -> None:
     validate_score_centering_args(_args(sglang_speculative_algorithm="DFLASH"))
     with pytest.raises(ValueError, match="accept-threshold"):

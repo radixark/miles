@@ -38,6 +38,7 @@ from miles.utils.args.custom_function import (
 )
 from miles.utils.args.runtime import AllConfig
 from miles.utils.args.schema import reset_arg
+from miles.utils.args.utils import assert_one_optimizer_step_per_rollout
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.config_snapshot.generated_value_registry import generated_value_registry
 from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME
@@ -2148,16 +2149,7 @@ def validate_skip_actor_forward_only(args) -> None:
     ]
     assert not incompatible_options, f"{option} is incompatible with: {', '.join(incompatible_options)}"
 
-    assert args.num_steps_per_rollout in (None, 1), (
-        f"{option} requires exactly one optimizer step per rollout; "
-        f"got --num-steps-per-rollout {args.num_steps_per_rollout}"
-    )
-    if not args.use_dynamic_global_batch_size and not args.multi_lora:
-        samples_per_rollout = args.rollout_batch_size * args.n_samples_per_prompt
-        assert args.global_batch_size == samples_per_rollout, (
-            f"{option} requires exactly one optimizer step for {samples_per_rollout} rollout samples; "
-            f"got --global-batch-size {args.global_batch_size}"
-        )
+    assert_one_optimizer_step_per_rollout(args, option)
 
 
 def validate_compile_warmup(args) -> None:

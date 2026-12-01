@@ -4,6 +4,7 @@ import math
 import os
 from argparse import Namespace
 
+from miles.utils.args.utils import assert_one_optimizer_step_per_rollout
 from miles.utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sampling
 
 
@@ -76,3 +77,5 @@ def _validate_opd(args: Namespace) -> None:
     for option, reason in sampler_baselines.items():
         if getattr(args, option):  # config-access-exempt: option is selected from the required field names above
             raise ValueError(f"Score centering with OPD is incompatible with --{option.replace('_', '-')}: {reason}")
+    # The OPD advantage is fixed before the first optimizer step, so later steps would use stale trainer log probs.
+    assert_one_optimizer_step_per_rollout(args, "Score centering with OPD")

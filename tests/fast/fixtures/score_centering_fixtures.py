@@ -43,6 +43,9 @@ def _args(**overrides: object) -> Namespace:
         use_rollout_logprobs=False,
         keep_old_actor=False,
         skip_actor_forward_only=False,
+        num_steps_per_rollout=None,
+        rollout_batch_size=1,
+        n_samples_per_prompt=1,
         score_centering_is="none",
         score_centering_tis_clip=2.0,
         score_centering_mis_low=0.5,
@@ -76,7 +79,13 @@ def _args(**overrides: object) -> Namespace:
         **{name: values.pop(name) for name in ("vocab_size", "calculate_per_token_loss", "global_batch_size")}
     )
     sglang = SglangConfig(models=[], base_args={"speculative_algorithm": values["sglang_speculative_algorithm"]})
-    return Namespace(**values, train_backend="megatron", backend=backend, sglang=sglang)
+    return Namespace(
+        **values,
+        global_batch_size=backend.global_batch_size,
+        train_backend="megatron",
+        backend=backend,
+        sglang=sglang,
+    )
 
 
 def _turn(prompt: list[int], output: list[int], probabilities: list[float]) -> Sample:
