@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from miles.backends.sglang_utils import sglang_api_client
-from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType
 from miles.utils.http_utils import GeneralHttpClientProvider
 
 SERVER_URL = "http://fake-host:1234"
@@ -573,6 +573,9 @@ _AUTHENTICATED_CALLS = [
     ("stop_profile", lambda c: c.stop_profile()),
 ]
 
+# the calls whose routes SGLang declares NORMAL (/health_generate, /server_info, /model_info)
+_NORMAL_ROUTE_CALLS = {"health_generate", "get_server_info", "get_weight_version"}
+
 
 class TestEveryRequestIsAuthenticated:
     """An engine started with --sglang-api-key answers 401 to any request that carries no bearer token."""
@@ -589,6 +592,20 @@ class TestEveryRequestIsAuthenticated:
         await call(SGLangApiClient(server_url=SERVER_URL, api_key="secret"))
 
         assert rec.calls[0][2]["headers"]["Authorization"] == "Bearer secret"
+
+    @pytest.mark.parametrize("name, call", _AUTHENTICATED_CALLS, ids=[name for name, _call in _AUTHENTICATED_CALLS])
+    async def test_a_client_holding_both_keys_sends_the_one_each_route_checks(self, monkeypatch, name, call):
+        """With both keys set, SGLang checks api_key on its NORMAL routes and admin_api_key on every other one."""
+        rec = _Recorder()
+        rec.install(
+            monkeypatch,
+            responses=[_FakeResponse(payload={"weight_version": "v1", "remote_instance_transfer_engine_info": {}})],
+        )
+
+        await call(SGLangApiClient(server_url=SERVER_URL, api_key="normal", admin_api_key="admin"))
+
+        expected = "normal" if name in _NORMAL_ROUTE_CALLS else "admin"
+        assert rec.calls[0][2]["headers"]["Authorization"] == f"Bearer {expected}"
 
 
 class TestMethodsThatBypassMakeRequest:
@@ -801,6 +818,17 @@ class TestWeightControlPayloads:
             "selector": "draft",
         }
 
+    async def test_check_weights_asks_for_exactly_the_named_tensors(self, client, recorder):
+        """A raw checksum of one P2P write must cover the written names, not the whole model."""
+        await client.check_weights(action="raw_checksum", names=["w", "qk"])
+
+        assert recorder.calls[0][2]["json"] == {
+            "action": "raw_checksum",
+            "allow_quant_error": False,
+            "selector": "all",
+            "names": ["w", "qk"],
+        }
+
     async def test_begin_weight_update_forwards_a_custom_selector(self, client, recorder):
         """The session must open on the same submodel the update will write to."""
         await client.begin_weight_update(selector="draft")
@@ -892,3 +920,27 @@ class TestABodylessSuccess:
         await client.abort_all_requests()
 
         assert "timeout" not in recorder.calls[0][2]
+
+
+class TestWorkerTypeInfer:
+    def test_a_prefill_engine_is_recognized_from_its_disaggregation_mode(self):
+        """PD registration reads the role off /server_info."""
+        assert WorkerType.from_server_info({"disaggregation_mode": "prefill"}) == WorkerType.PREFILL
+
+    def test_a_decode_engine_is_recognized_from_its_disaggregation_mode(self):
+        """The decode half of a PD fleet must be told apart from a regular engine."""
+        assert WorkerType.from_server_info({"disaggregation_mode": "decode"}) == WorkerType.DECODE
+
+    def test_an_engine_outside_pd_is_regular(self):
+        """sglang reports "null" for an engine that serves both phases."""
+        assert WorkerType.from_server_info({"disaggregation_mode": "null"}) == WorkerType.REGULAR
+
+    def test_an_engine_that_does_not_report_the_mode_at_all_is_refused(self):
+        """An engine whose /server_info lacks the key is a contract break, not a regular engine."""
+        with pytest.raises(KeyError):
+            WorkerType.from_server_info({})
+
+    def test_an_engine_reporting_an_unknown_mode_is_refused(self):
+        """A mode miles does not know must fail closed instead of being served as regular."""
+        with pytest.raises(ValueError):
+            WorkerType.from_server_info({"disaggregation_mode": "something_new"})

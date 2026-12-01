@@ -2,16 +2,18 @@ import asyncio
 import ipaddress
 import json
 import logging
+import mmap
 import multiprocessing
 import os
 import random
 import socket
 import subprocess
 import time
+import urllib.parse
 
+import aiohttp
 import httpx
-
-from miles.utils.logging_utils import configure_logger_raw
+import numpy as np
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +22,12 @@ MILES_PREFER_IPV6_ENV = "MILES_PREFER_IPV6"
 
 _CONNECT_ATTEMPT_TIMEOUT_SECONDS = 1.0
 _CONNECT_RETRY_INTERVAL_SECONDS = 0.5
+
+
+class ResponseDecodeError(ValueError):
+    """Decoder failures are permanent unless the decoder explicitly allows retry."""
+
+    retryable = False
 
 
 def find_available_port(base_port: int):
@@ -138,6 +146,8 @@ def router_worker_base_urls(urls: list[str]) -> list[str]:
 
 
 def run_router(args):
+    from miles.utils.logging_utils import configure_logger_raw
+
     # Spawned as a fresh interpreter, so it inherits no logging config.
     configure_logger_raw("router")
     try:
@@ -194,7 +204,7 @@ class GeneralHttpClientProvider:
 # TODO: the client below is not general — it carries a rollout-specific connection limit and an
 # optional ray-distributed POST path. Rename it (or fold it into GeneralHttpClientProvider with the
 # limit as an argument) once the rollout request path is reworked.
-_http_client: httpx.AsyncClient | None = None
+_http_clients: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
 _client_concurrency: int = 0
 
 # Optional Ray-based distributed POST dispatch
@@ -212,25 +222,49 @@ def _next_actor():
     return actor
 
 
-async def _post(client, url, payload, max_retries=60, action="post", headers=None):
+async def _post(
+    client, url, payload, max_retries=60, action="post", headers=None, response_decoder=None, response_timeout=None
+):
+    if response_decoder is not None and action != "post":
+        raise ResponseDecodeError("response_decoder supports only action='post'")
     retry_count = 0
     while retry_count < max_retries:
         try:
+            if response_decoder is not None:
+                async with asyncio.timeout(response_timeout):
+                    async with client.stream(action.upper(), url, json=payload or {}, headers=headers) as response:
+                        if not response.is_success:
+                            # Buffer error bodies within the attempt deadline for the existing HTTP diagnostics.
+                            await response.aread()
+                        response.raise_for_status()
+                        return await response_decoder(response)
             if action in ("delete", "get"):
                 assert not payload
-                response = await getattr(client, action)(url, headers=headers)
+                response = await getattr(client, action)(
+                    url, headers=headers
+                )  # config-access-exempt: attribute selected at runtime from action
             else:
-                response = await getattr(client, action)(url, json=payload or {}, headers=headers)
+                response = await getattr(client, action)(
+                    url, json=payload or {}, headers=headers
+                )  # config-access-exempt: attribute selected at runtime from action
             response.raise_for_status()
             try:
                 output = response.json()
             except json.JSONDecodeError:
                 output = response.text
         except Exception as e:
+            if isinstance(e, ResponseDecodeError) and not e.retryable:
+                raise
             retry_count += 1
 
             if isinstance(e, httpx.HTTPStatusError):
                 response_text = e.response.text
+                if 400 <= e.response.status_code < 500 and e.response.status_code not in (408, 429):
+                    # The server's reply says what was wrong with the request (e.g. an expanded multimodal prompt
+                    # past the engine's context length); the status line alone does not.
+                    raise httpx.HTTPStatusError(
+                        f"{e}: {response_text[:2000]}", request=e.request, response=e.response
+                    ) from None
             else:
                 response_text = None
 
@@ -269,35 +303,84 @@ async def wait_http_ok(url: str, *, json_payload=None, timeout: float = 180.0, r
             await asyncio.sleep(5)
 
 
-async def post_bytes_no_retry(url: str, payload: dict, *, timeout: float) -> bytes:
-    """Perform one raw-bytes POST with a total timeout."""
-    assert _http_client is not None, "init_http_client() must run before post_bytes_no_retry()"
+class PostStatusError(RuntimeError):
+    """A non-2xx reply to ``post_buffer_no_retry``, with its status and body for the caller to map."""
 
-    async def _do() -> bytes:
-        response = await _http_client.post(url, json=payload)
-        if not (200 <= response.status_code < 300):
-            raise RuntimeError(f"POST {url} failed with {response.status_code}: {response.text}")
-        return response.content
+    def __init__(self, url: str, status: int, body: str):
+        super().__init__(f"POST {url} failed with {status}: {body}")
+        self.status = status
+        self.body = body
 
-    return await asyncio.wait_for(_do(), timeout=timeout)
+
+async def post_buffer_no_retry(url: str, payload: dict, *, timeout: float) -> np.ndarray:
+    """POST once and return a writable buffer; bound the whole operation by timeout.
+
+    Plain HTTP only. Transport failures remain httpx.TransportError for the rollout
+    abort handler; non-2xx responses raise PostStatusError carrying the response body.
+    """
+    return await asyncio.wait_for(_post_buffer(url, payload), timeout=timeout)
+
+
+async def _post_buffer(url: str, payload: dict) -> np.ndarray:
+    if urllib.parse.urlsplit(url).scheme != "http":
+        raise ValueError(f"post_buffer_no_retry supports http:// only, got {url}")
+    try:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=None),
+            auto_decompress=False,
+            skip_auto_headers={"Accept-Encoding"},
+            cookie_jar=aiohttp.DummyCookieJar(),
+        ) as client:
+            async with client.post(
+                url, json=payload, headers={"Connection": "close"}, allow_redirects=False
+            ) as response:
+                if not (200 <= response.status < 300):
+                    body = (await response.read()).decode(errors="replace")
+                    raise PostStatusError(url, response.status, body)
+                length = response.content_length
+                if length is None:
+                    raise httpx.RemoteProtocolError("reply without Content-Length")
+                # Private mmap avoids numpy huge-page compaction; prefault on a worker keeps page
+                # faults out of the event-loop copy into the reply buffer. mmap rejects length 0.
+                try:
+                    mapping = await asyncio.to_thread(
+                        mmap.mmap,
+                        -1,
+                        max(length, 1),
+                        flags=mmap.MAP_PRIVATE
+                        | mmap.MAP_ANONYMOUS
+                        | getattr(
+                            mmap, "MAP_POPULATE", 0
+                        ),  # config-access-exempt: MAP_POPULATE is an optional platform mmap constant
+                    )
+                except (OSError, OverflowError) as exc:
+                    raise httpx.ReadError(f"cannot allocate reply buffer for Content-Length {length}") from exc
+                reply = np.frombuffer(mapping, dtype=np.uint8)[:length]
+                view = memoryview(reply)
+                filled = 0
+                async for chunk in response.content.iter_any():
+                    view[filled : filled + len(chunk)] = chunk
+                    filled += len(chunk)
+                if filled != length:
+                    raise httpx.ReadError(f"connection closed after {filled} of {length} body bytes")
+                return reply
+    except aiohttp.ClientConnectorError as exc:
+        raise httpx.ConnectError(str(exc)) from exc
+    except aiohttp.ClientError as exc:
+        raise httpx.ReadError(str(exc)) from exc
 
 
 def init_http_client(args):
     """Initialize HTTP client and optionally enable distributed POST via Ray."""
-    global _http_client, _client_concurrency, _distributed_post_enabled
-    rollout_num_gpus = args.rollout_num_gpus or 0
-    if rollout_num_gpus == 0 and not args.eval_uses_snapshots:
+    global _client_concurrency, _distributed_post_enabled
+    if args.inference_runtime_mut_state.engine_count == 0 and not args.eval_uses_snapshots:
         return
 
-    _client_concurrency = args.sglang_server_concurrency * rollout_num_gpus // args.rollout_num_gpus_per_engine
-    if args.eval_num_gpus > 0:
-        _client_concurrency += args.sglang_server_concurrency * args.eval_num_gpus // args.eval_num_gpus_per_engine
+    initial_engine_count = (
+        args.inference_runtime_mut_state.engine_count + args.inference_runtime_mut_state.eval_engine_count
+    )
+    _client_concurrency = args.sglang_server_concurrency * initial_engine_count
     _client_concurrency = max(_client_concurrency, args.sglang_server_concurrency)
-    if _http_client is None:
-        _http_client = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=_client_concurrency),
-            timeout=httpx.Timeout(None),
-        )
 
     # Optionally initialize distributed POST via Ray without changing interfaces
     if args.use_distributed_post:
@@ -333,8 +416,26 @@ def _init_ray_distributed_post(args):
                 timeout=httpx.Timeout(None),
             )
 
-        async def do_post(self, url, payload, max_retries=60, action="post", headers=None):
-            return await _post(self._client, url, payload, max_retries, action=action, headers=headers)
+        async def do_post(
+            self,
+            url,
+            payload,
+            max_retries=60,
+            action="post",
+            headers=None,
+            response_decoder=None,
+            response_timeout=None,
+        ):
+            return await _post(
+                self._client,
+                url,
+                payload,
+                max_retries,
+                action=action,
+                headers=headers,
+                response_decoder=response_decoder,
+                response_timeout=response_timeout,
+            )
 
     # Create actors per node
     created = []
@@ -360,22 +461,57 @@ def _init_ray_distributed_post(args):
 
 def _rollout_client() -> httpx.AsyncClient:
     # a process where init_http_client never ran, such as a subproc agent call, gets a default client
-    return _http_client if _http_client is not None else GeneralHttpClientProvider.client()
+    if _client_concurrency == 0:
+        return GeneralHttpClientProvider.client()
+
+    loop = asyncio.get_running_loop()
+    if (client := _http_clients.get(loop)) is None:
+        client = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=_client_concurrency),
+            timeout=httpx.Timeout(None),
+        )
+        _http_clients[loop] = client
+    return client
 
 
 # TODO may generalize the name since it now contains http DELETE/GET etc (with retries and remote-execution)
-async def post(url, payload, max_retries=60, action="post", headers=None):
+async def post(
+    url, payload, max_retries=60, action="post", headers=None, response_decoder=None, response_timeout=None
+):
     # If distributed mode is enabled and actors exist, dispatch via Ray.
     if _distributed_post_enabled and _post_actors:
         try:
             actor = _next_actor()
             if actor is not None:
-                return await actor.do_post.remote(url, payload, max_retries, action=action, headers=headers)
+                return await actor.do_post.remote(
+                    url,
+                    payload,
+                    max_retries,
+                    action=action,
+                    headers=headers,
+                    response_decoder=response_decoder,
+                    response_timeout=response_timeout,
+                )
+        except ResponseDecodeError:
+            # A completed decoder failure is not an actor outage; do not replay it locally.
+            raise
         except Exception as e:
+            if response_decoder is not None and isinstance(e, (TimeoutError, httpx.HTTPError)):
+                # The actor already exhausted this streamed HTTP attempt budget.
+                raise
             logger.info(f"[http_utils] Distributed POST failed, falling back to local: {e} (url={url})")
             # fall through to local
 
-    return await _post(_rollout_client(), url, payload, max_retries, action=action, headers=headers)
+    return await _post(
+        _rollout_client(),
+        url,
+        payload,
+        max_retries,
+        action=action,
+        headers=headers,
+        response_decoder=response_decoder,
+        response_timeout=response_timeout,
+    )
 
 
 # TODO unify w/ `post` to add retries and remote-execution

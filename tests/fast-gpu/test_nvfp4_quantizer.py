@@ -6,7 +6,7 @@ register_cuda_ci(est_time=60, suite="stage-c-4-gpu-b200", labels=["precision"], 
 import json
 import os
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import safetensors
@@ -34,8 +34,10 @@ from miles.kernels.quant.nvfp4_qdq import (
 )
 from miles.utils.nvfp4 import (
     NVFP4_GROUP_SIZE,
+    _clear_negative_zero,
     nvfp4_global_decode_scale_te,
     nvfp4_global_encode_scale_te,
+    nvfp4_quantize_1d,
     nvfp4_quantize_1d_pair,
     nvfp4_weight_e4m3_max,
 )
@@ -143,11 +145,20 @@ def test_nvfp4_global_scale_exact_without_host_scalar_read(device, e4m3_max, sha
         torch.testing.assert_close(decoded.cpu(), torch.div(1.0, expected_encode), rtol=0, atol=0, equal_nan=True)
 
 
+def _quantizer_args(
+    *, extra_high_precision_layers_megatron: tuple[str, ...] | None = None, **backend_fields: object
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        backend=SimpleNamespace(**backend_fields),
+        extra_high_precision_layers_megatron=extra_high_precision_layers_megatron,
+    )
+
+
 def test_nvfp4_quantize_params_requires_complete_gated_pair():
     weight = torch.randn((4, NVFP4_GROUP_SIZE), dtype=torch.float32)
     with pytest.raises(ValueError, match="requires gate/up tensors to be quantized together"):
         quantize_params_nvfp4(
-            args=None,
+            args=_quantizer_args(),
             megatron_name="decoder.layers.0.mlp.experts.linear_fc1.weight0",
             converted_named_params=[
                 ("model.layers.0.mlp.experts.0.gate_proj.weight", weight),
@@ -162,7 +173,7 @@ def test_nvfp4_quantize_params_respects_extra_high_precision_layers_megatron():
         ("model.layers.0.mlp.experts.0.gate_proj.weight", weight),
         ("model.layers.0.mlp.experts.0.up_proj.weight", weight),
     ]
-    args = type("Args", (), {"extra_high_precision_layers_megatron": ("linear_fc1",)})()
+    args = _quantizer_args(extra_high_precision_layers_megatron=("linear_fc1",))
 
     out = quantize_params_nvfp4(
         args=args,
@@ -181,16 +192,12 @@ def test_nvfp4_quantize_params_respects_first_last_layers_bf16(layer_idx):
         ("model.layers.0.mlp.experts.0.gate_proj.weight", weight),
         ("model.layers.0.mlp.experts.0.up_proj.weight", weight),
     ]
-    args = type(
-        "Args",
-        (),
-        {
-            "first_last_layers_bf16": True,
-            "num_layers": 4,
-            "num_layers_at_start_in_bf16": 1,
-            "num_layers_at_end_in_bf16": 1,
-        },
-    )()
+    args = _quantizer_args(
+        first_last_layers_bf16=True,
+        num_layers=4,
+        num_layers_at_start_in_bf16=1,
+        num_layers_at_end_in_bf16=1,
+    )
 
     out = quantize_params_nvfp4(
         args=args,
@@ -217,7 +224,7 @@ def test_nvfp4_quantize_params_omits_static_input_scale(monkeypatch):
     )
 
     out = quantize_params_nvfp4(
-        args=None,
+        args=_quantizer_args(),
         megatron_name="decoder.layers.0.mlp.experts.linear_fc1.weight0",
         converted_named_params=[
             ("model.layers.0.mlp.experts.0.gate_proj.weight", weight),
@@ -382,6 +389,32 @@ def test_nvfp4_quantize_pair_reuses_adjacent_storage(monkeypatch):
     assert up_block_scale.shape == (16, 4)
 
 
+def test_clear_negative_zero_rewrites_only_negative_zero_codes():
+    """Each byte packs two E2M1 codes; a -0 (0x8) in either half becomes +0 and every other code stays."""
+    qweight = torch.tensor([[0x08, 0x80, 0x88, 0x89, 0x98, 0x8F, 0x00, 0x11, 0xF7]], dtype=torch.uint8)
+    expected = torch.tensor([[0x00, 0x00, 0x00, 0x09, 0x90, 0x0F, 0x00, 0x11, 0xF7]], dtype=torch.uint8)
+
+    torch.testing.assert_close(_clear_negative_zero(qweight), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("use_4over6", [False, True], ids=["default", "4over6"])
+def test_nvfp4_quantize_keeps_the_bytes_of_a_weight_crossing_zero(use_4over6, monkeypatch):
+    if use_4over6:
+        monkeypatch.setenv("NVTE_NVFP4_4OVER6", "all")
+        monkeypatch.setenv("NVTE_NVFP4_4OVER6_ERR_MODE", "MSE")
+    else:
+        monkeypatch.delenv("NVTE_NVFP4_4OVER6", raising=False)
+    torch.manual_seed(42)
+    weight = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
+    rounds_to_zero = torch.rand(weight.shape, device="cuda") < 0.25
+    weight[rounds_to_zero] = 1e-30
+
+    qweight, _, _ = nvfp4_quantize_1d(weight)
+    crossed_zero, _, _ = nvfp4_quantize_1d(torch.where(rounds_to_zero, -weight, weight))
+
+    torch.testing.assert_close(crossed_zero, qweight, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "quantize_fn",
     [processor_quantize_nvfp4, tool_quantize_nvfp4],
@@ -409,7 +442,8 @@ def test_nvfp4_quantize_matches_te_reference_bitwise(quantize_fn, shape, dtype, 
         row_scaled_nvfp4=False,
     )
 
-    torch.testing.assert_close(qweight, qweight_ref, rtol=0, atol=0)
+    # The export clears TE's negative zeros; every other byte matches TE.
+    torch.testing.assert_close(qweight, _clear_negative_zero(qweight_ref), rtol=0, atol=0)
     torch.testing.assert_close(block_scale.view(torch.uint8), block_scale_ref.view(torch.uint8), rtol=0, atol=0)
     torch.testing.assert_close(global_scale, global_scale_ref, rtol=0, atol=0)
 
@@ -433,7 +467,7 @@ def test_nvfp4_quantize_pair_matches_te_reference_bitwise(shape, dtype, init_dat
         up_qweight,
         up_block_scale,
         up_global_scale,
-    ) = nvfp4_quantize_1d_pair(gate, up)
+    ) = nvfp4_quantize_1d_pair(gate, up, clear_negative_zero=False)
 
     combined = torch.cat((gate, up), dim=0)
     qweight_ref, block_scale_ref, global_scale_ref = _te_nvfp4_reference(
@@ -673,8 +707,10 @@ def test_current_nvfp4_qdq_config_rejects_non_numeric_bool_flags(
         current_nvfp4_qdq_config()
 
 
+@pytest.mark.parametrize("fuse_wgrad", [False, True], ids=["unfused", "fused"])
 def test_te_grouped_linear_real_discrete_weight_qdq_and_backward(
     monkeypatch: pytest.MonkeyPatch,
+    fuse_wgrad: bool,
 ) -> None:
     from megatron.core.extensions import transformer_engine as te_extension
     from megatron.core.process_groups_config import ProcessGroupCollection
@@ -691,7 +727,7 @@ def test_te_grouped_linear_real_discrete_weight_qdq_and_backward(
         hidden_size=columns,
         num_attention_heads=1,
         params_dtype=torch.bfloat16,
-        gradient_accumulation_fusion=False,
+        gradient_accumulation_fusion=fuse_wgrad,
         moe_single_grouped_weight=False,
     )
     pg_collection = ProcessGroupCollection()
@@ -709,7 +745,7 @@ def test_te_grouped_linear_real_discrete_weight_qdq_and_backward(
         pg_collection=pg_collection,
     )
 
-    assert layer.fuse_wgrad_accumulation is False
+    assert layer.fuse_wgrad_accumulation is fuse_wgrad
     assert not getattr(layer, "single_grouped_weight", False)
     assert getattr(layer, "weight", None) is None
     weights = [getattr(layer, f"weight{group_idx}") for group_idx in range(group_count)]
@@ -726,17 +762,57 @@ def test_te_grouped_linear_real_discrete_weight_qdq_and_backward(
         for actual, expected in zip(actual_weights, expected_weights, strict=False)
     )
 
-    m_splits = [2, 1, 3]
-    inp = torch.ones((sum(m_splits), columns), dtype=torch.bfloat16, device="cuda", requires_grad=True)
-    output, bias = layer(inp, m_splits)
-    output.backward(torch.ones_like(output))
+    # Native TE operating on the same rounded weights is the fused/unfused reference.
+    reference = te.GroupedLinear(
+        group_count, columns, rows, bias=False, params_dtype=torch.bfloat16, fuse_wgrad_accumulation=fuse_wgrad
+    )
+    reference_weights = list(reference.parameters())
+    with torch.no_grad():
+        for param, rounded in zip(reference_weights, expected_weights, strict=True):
+            param.copy_(rounded)
+    original_weights = [weight.detach().clone() for weight in weights]
 
-    assert bias is None
-    assert tuple(output.shape) == (sum(m_splits), rows)
-    assert inp.grad is not None and torch.isfinite(inp.grad).all()
-    for weight, m_split in zip(weights, m_splits, strict=False):
-        assert weight.grad is not None
-        torch.testing.assert_close(weight.grad, torch.full_like(weight.grad, m_split), rtol=0, atol=0)
+    ready = []
+
+    def ddp_post_hook(param):
+        # Match Megatron's post-accumulate hook, including its overlap readiness requirement.
+        assert param.grad is not None
+        if not param.grad_added_to_main_grad or param.zero_out_wgrad:
+            param.main_grad.add_(param.grad)
+        param.grad = None
+        ready.append(id(param))
+
+    for index, (weight, ref_weight) in enumerate(zip(weights, reference_weights, strict=True)):
+        for param in (weight, ref_weight):
+            param.main_grad = torch.zeros_like(param, dtype=torch.float32)
+            param.grad_added_to_main_grad = False
+            param.zero_out_wgrad = index == 0
+            param.register_post_accumulate_grad_hook(ddp_post_hook)
+
+    expected_ready = sorted(id(param) for param in weights + reference_weights)
+    for microbatch, m_splits in enumerate(([2, 1, 3], [1, 3, 2])):
+        ready.clear()
+        # Each BF16 product (129/128)^2 has bits below BF16 precision.
+        inp = torch.full((sum(m_splits), columns), 129 / 128, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        ref_inp = inp.detach().clone().requires_grad_()
+        output, bias = layer(inp, m_splits)
+        ref_output = reference(ref_inp, m_splits, is_first_microbatch=(microbatch == 0))
+        assert bias is None
+        assert torch.equal(output, ref_output)
+        grad_output = torch.full_like(output, 129 / 128)
+        output.backward(grad_output)
+        ref_output.backward(grad_output)
+
+        assert sorted(ready) == expected_ready
+        assert torch.equal(inp.grad, ref_inp.grad)
+        for weight, ref_weight, original in zip(weights, reference_weights, original_weights, strict=True):
+            assert torch.equal(weight, original)
+            assert torch.equal(weight.main_grad, ref_weight.main_grad)
+        if microbatch == 0:
+            expected = (129 / 128) ** 2
+            if not fuse_wgrad:
+                expected = torch.tensor(expected, dtype=torch.bfloat16).item()
+            assert torch.all(weights[1].main_grad == expected)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])

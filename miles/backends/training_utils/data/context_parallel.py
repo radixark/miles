@@ -1,5 +1,7 @@
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -59,6 +61,160 @@ def get_logits_and_tokens_offset_with_cp(
         token_1 = (0, 0)
 
     return chunk_size, (chunk_0, chunk_1), (logits_0, logits_1), (token_0, token_1)
+
+
+class LocalResponseRows(NamedTuple):
+    """The rows of this rank's flattened logits that score one sample's response."""
+
+    row_ranges: tuple[tuple[int, int], ...]  # half-open, in order; each row scores the next token
+    tokens: torch.Tensor  # 1D, the token each of those rows scores
+    response_indices: Sequence[int]  # index in the full response of each row, if requested
+
+
+def iter_local_response_rows(
+    num_rows: int,
+    *,
+    unconcat_tokens: list[torch.Tensor],
+    total_lengths: list[int],
+    response_lengths: list[int],
+    qkv_format: str,
+    allgather_cp: bool,
+    max_seq_lens: list[int] | None = None,
+    include_response_indices: bool,
+) -> Iterator[LocalResponseRows]:
+    """Per sample, the rows of this rank's ``[num_rows, V]`` logits that score its response.
+
+    Without context parallelism a response is one run of rows. Under all-gather CP this rank holds
+    at most one run of it; under zigzag CP it holds two, one per zigzag half, and either may be empty.
+    """
+    cp = get_parallel_state().cp
+    slot_start = 0  # first local row of the sample's slot, without CP or under zigzag CP
+    seq_start = 0  # first global token of the sample, under all-gather CP
+    for i, (tokens, total_length, response_length) in enumerate(
+        zip(unconcat_tokens, total_lengths, response_lengths, strict=False)
+    ):
+        max_seq_len = max_seq_lens[i] if max_seq_lens is not None else None
+        if cp.size == 1:
+            if qkv_format == "bshd":
+                slot_start = max_seq_len * i
+            sample_rows = _response_rows_without_cp(
+                tokens,
+                slot_start=slot_start,
+                total_length=total_length,
+                response_length=response_length,
+                include_response_indices=include_response_indices,
+            )
+            slot_start += total_length
+        elif allgather_cp:
+            # thd splits the concatenated samples into one contiguous piece per rank; bshd splits
+            # each padded sample on its own, so every sample has a piece of max_seq_len // cp rows
+            piece_rows = max_seq_len // cp.size if qkv_format == "bshd" else num_rows
+            sample_rows = _response_rows_allgather_cp(
+                tokens,
+                local_start=piece_rows * i if qkv_format == "bshd" else 0,
+                global_start=cp.rank * piece_rows,
+                piece_rows=piece_rows,
+                seq_start=0 if qkv_format == "bshd" else seq_start,
+                total_length=total_length,
+                response_length=response_length,
+                include_response_indices=include_response_indices,
+            )
+        else:
+            sample_rows, slot_rows = _response_rows_zigzag_cp(
+                tokens,
+                slot_start=slot_start,
+                total_length=total_length,
+                response_length=response_length,
+                qkv_format=qkv_format,
+                max_seq_len=max_seq_len,
+                include_response_indices=include_response_indices,
+            )
+            slot_start += slot_rows
+        seq_start += total_length
+
+        row_ranges, tokens_chunk, response_indices = sample_rows
+        assert all(0 <= start <= end <= num_rows for start, end in row_ranges), f"{row_ranges} vs {num_rows} rows"
+        assert sum(end - start for start, end in row_ranges) == tokens_chunk.size(0)
+        if include_response_indices:
+            assert len(response_indices) == tokens_chunk.size(0)
+        yield sample_rows
+
+
+def _response_rows_without_cp(
+    tokens, *, slot_start, total_length, response_length, include_response_indices
+) -> LocalResponseRows:
+    """One run: the response ends the sample, whose slot starts at local row ``slot_start``."""
+    end = slot_start + total_length - 1
+    tokens_chunk = tokens[-response_length:] if response_length else tokens[0:0]
+    return LocalResponseRows(
+        ((end - response_length, end),),
+        tokens_chunk,
+        range(response_length) if include_response_indices else (),
+    )
+
+
+def _response_rows_allgather_cp(
+    tokens,
+    *,
+    local_start,
+    global_start,
+    piece_rows,
+    seq_start,
+    total_length,
+    response_length,
+    include_response_indices,
+) -> LocalResponseRows:
+    """At most one run: the response's rows within this rank's contiguous piece of the sequence.
+
+    The piece is global rows ``[global_start, global_start + piece_rows)``, held from local row
+    ``local_start``; the sample starts at global row ``seq_start``.
+    """
+    logit_start = seq_start + total_length - response_length - 1
+    logit_end = seq_start + total_length - 1
+    start, end = max(logit_start, global_start), min(logit_end, global_start + piece_rows)
+    if end <= start:
+        return LocalResponseRows(((local_start, local_start),), tokens[0:0], ())
+    offset = local_start - global_start
+    return LocalResponseRows(
+        ((start + offset, end + offset),),
+        tokens[start + 1 - seq_start : end + 1 - seq_start],
+        range(start - logit_start, end - logit_start) if include_response_indices else (),
+    )
+
+
+def _response_rows_zigzag_cp(
+    tokens, *, slot_start, total_length, response_length, qkv_format, max_seq_len, include_response_indices
+) -> tuple[LocalResponseRows, int]:
+    """Two runs, one per zigzag half, and the number of local rows the sample's slot takes."""
+    chunk_size, chunks_offset, logits_offset, tokens_offset = get_logits_and_tokens_offset_with_cp(
+        total_length, response_length, qkv_format, max_seq_len
+    )
+    row_ranges = tuple(
+        _zigzag_half_rows(half_start, logits_offset[half], chunks_offset[half][0])
+        for half, half_start in enumerate((slot_start, slot_start + chunk_size))
+    )
+    token_halves = [tokens[start:end] for start, end in tokens_offset]
+    for (row_start, row_end), token_half in zip(row_ranges, token_halves, strict=True):
+        assert row_end - row_start == token_half.size(0), f"{row_end - row_start} vs {token_half.size(0)}"
+    prompt_length = total_length - response_length
+    response_indices = (
+        [index - prompt_length for start, end in tokens_offset for index in range(start, end)]
+        if include_response_indices
+        else ()
+    )
+    return LocalResponseRows(row_ranges, torch.cat(token_halves, dim=0), response_indices), 2 * chunk_size
+
+
+def _zigzag_half_rows(half_start: int, logits_range: tuple[int, int], chunk_start: int) -> tuple[int, int]:
+    """Local rows of one zigzag half; a half holding none of the response stays empty at its start.
+
+    ``get_logits_and_tokens_offset_with_cp`` marks such a half ``(0, 0)``, which would map to a
+    negative row.
+    """
+    start, end = logits_range
+    if start >= end:
+        return half_start, half_start
+    return half_start + start - chunk_start, half_start + end - chunk_start
 
 
 def _slice_loss_mask_for_local_cp(
@@ -247,6 +403,108 @@ def all_gather_with_cp(
     return full_tensor
 
 
+@dataclass(frozen=True)
+class CPLayout:
+    """Which token positions of each sequence in a micro batch this context-parallel rank holds."""
+
+    cp_rank: int
+    cp_size: int
+    zigzag: bool
+    max_seq_len: int | None  # bshd: every sequence is padded to this length before the split
+    pack_multiple: int | None  # thd all-gather CP: the concatenation is padded to a multiple of this
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        qkv_format: str,
+        allgather_cp: bool,
+        cp_rank: int,
+        cp_size: int,
+        max_seq_len: int | None = None,
+        pad_size: int | None = None,
+    ) -> "CPLayout":
+        if qkv_format == "bshd":
+            assert max_seq_len is not None
+            if allgather_cp:
+                assert max_seq_len % cp_size == 0, f"max_seq_len {max_seq_len} not divisible by cp_size {cp_size}"
+        per_pack = qkv_format == "thd" and allgather_cp and cp_size > 1
+        if per_pack:
+            assert pad_size is not None, "thd all-gather CP pads the concatenation to a multiple of cp_size * pad_size"
+        return cls(
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            zigzag=cp_size > 1 and not allgather_cp,
+            max_seq_len=max_seq_len if qkv_format == "bshd" else None,
+            pack_multiple=cp_size * pad_size if per_pack else None,
+        )
+
+    @property
+    def per_pack(self) -> bool:
+        """Whether the micro batch's sequences are concatenated and split once (thd all-gather CP)."""
+        return self.pack_multiple is not None
+
+    def local_ranges(self, lengths: Sequence[int]) -> list[tuple[tuple[int, int], ...]]:
+        """Per sequence, the half-open position ranges this rank holds, in local order.
+
+        Positions at or past a sequence's length are padding.
+        """
+        # thd all-gather CP
+        if self.per_pack:
+            return self._pack_ranges(lengths)
+        # bshd
+        if self.max_seq_len is not None:
+            return [self._split(self.max_seq_len) for _ in lengths]
+        # thd zigzag, or no CP
+        return [self._split(length) for length in lengths]
+
+    def _pack_ranges(self, lengths: Sequence[int]) -> list[tuple[tuple[int, int], ...]]:
+        """Cut this rank's piece of the padded concatenation back into per-sequence ranges."""
+        total = sum(lengths)
+        padded = (total + self.pack_multiple - 1) // self.pack_multiple * self.pack_multiple
+        ((rank_start, rank_end),) = self._split(padded)
+        ranges = []
+        seq_start = 0
+        for i, length in enumerate(lengths):
+            # The pack padding has no sequence of its own, so it counts as the end of the last one.
+            seq_end = padded if i == len(lengths) - 1 else seq_start + length
+            overlap_start, overlap_end = max(rank_start, seq_start), min(rank_end, seq_end)
+            if overlap_start < overlap_end:
+                ranges.append(((overlap_start - seq_start, overlap_end - seq_start),))
+            else:
+                ranges.append(((0, 0),))
+            seq_start += length
+        return ranges
+
+    def _split(self, length: int) -> tuple[tuple[int, int], ...]:
+        rank = self.cp_rank
+        if self.zigzag:
+            chunk = (length + 2 * self.cp_size - 1) // (2 * self.cp_size)
+            back = 2 * self.cp_size - 1 - rank
+            return ((chunk * rank, chunk * (rank + 1)), (chunk * back, chunk * (back + 1)))
+        piece = length // self.cp_size
+        return ((piece * rank, piece * (rank + 1)),)
+
+
+def take_ranges(
+    tensor: torch.Tensor, ranges: Sequence[tuple[int, int]], pad_value: int | float | Callable
+) -> torch.Tensor:
+    """Concatenate the rows of ``tensor`` in ``ranges`` along dim 0; rows past its end are padding.
+
+    ``pad_value`` is a fill value, or a function ``(tensor, num_rows) -> tensor`` that appends
+    ``num_rows`` rows of padding.
+    """
+    end = max(stop for _, stop in ranges)
+    if end > tensor.size(0):
+        pad = end - tensor.size(0)
+        if callable(pad_value):
+            tensor = pad_value(tensor, pad)
+        else:
+            tensor = F.pad(tensor, (0, 0) * (tensor.dim() - 1) + (0, pad), value=pad_value)
+    pieces = [tensor[start:stop] for start, stop in ranges]
+    return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+
+
 def slice_with_cp(
     tokens: torch.Tensor,
     pad_value: tuple[int, float, Callable],
@@ -259,42 +517,49 @@ def slice_with_cp(
     """
     if parallel_state is None:
         parallel_state = get_parallel_state()
-    cp_rank = parallel_state.cp.rank
-    cp_size = parallel_state.cp.size
+    layout = CPLayout.build(
+        qkv_format=qkv_format,
+        allgather_cp=False,
+        cp_rank=parallel_state.cp.rank,
+        cp_size=parallel_state.cp.size,
+        max_seq_len=max_seq_len,
+    )
+    (ranges,) = layout.local_ranges([tokens.size(0)])
+    return take_ranges(tokens, ranges, pad_value)
 
-    if qkv_format == "bshd":
-        assert max_seq_len is not None
 
-    def pad_tokens(tokens, pad):
-        if isinstance(pad_value, Callable):
-            pad_func = pad_value
-            tokens = pad_func(tokens, pad)
-        else:
-            # pad on the first dimension
-            pad_tuple = (0, 0) * (tokens.dim() - 1) + (0, pad)
-            tokens = F.pad(tokens, pad_tuple, value=pad_value)
-        return tokens
+def natural_to_local_cp_rows(
+    positions: torch.Tensor, *, sample_start: int, sample_end: int, cp_size: int, cp_rank: int
+) -> torch.Tensor:
+    """Map a sample's token indices to this CP rank's packed rows, -1 where another rank holds the token.
 
+    The sample spans the natural rows ``[sample_start, sample_end)``, padded to ``2 * cp_size`` chunks by
+    :func:`slice_with_cp`; this rank holds chunks ``cp_rank`` and ``2 * cp_size - 1 - cp_rank``, packed from
+    row ``sample_start // cp_size``.
+    """
     if cp_size == 1:
-        if qkv_format == "bshd":
-            pad = max_seq_len - tokens.size(0)
-            tokens = pad_tokens(tokens, pad)
-        return tokens
+        return positions + sample_start
+    chunk_size = (sample_end - sample_start) // (2 * cp_size)
+    chunk, within = positions // chunk_size, positions % chunk_size
+    local = sample_start // cp_size + torch.where(chunk == cp_rank, within, chunk_size + within)
+    on_rank = (chunk == cp_rank) | (chunk == 2 * cp_size - 1 - cp_rank)
+    return torch.where(on_rank, local, -1)
 
-    token_len = len(tokens)
-    if qkv_format == "thd":
-        chunk_size = (token_len + 2 * cp_size - 1) // (2 * cp_size)
-    else:
-        chunk_size = (max_seq_len + 2 * cp_size - 1) // (2 * cp_size)
 
-    # pad
-    pad = 2 * cp_size * chunk_size - token_len
-    tokens = pad_tokens(tokens, pad)
+def scatter_cp_rows(decoder_input: torch.Tensor, rows: torch.Tensor, positions: torch.Tensor, *, sp_rank: int):
+    """Write ``rows`` at the packed ``positions`` that fall in this rank's ``[s_local, 1, h]`` window.
 
-    # get 2 chunk for thd cp
-    start_1, end_1 = chunk_size * cp_rank, chunk_size * (cp_rank + 1)
-    start_2, end_2 = chunk_size * (2 * cp_size - cp_rank - 1), chunk_size * (2 * cp_size - cp_rank)
-    return torch.cat([tokens[start_1:end_1], tokens[start_2:end_2]])
+    ``positions`` are this CP rank's packed rows from :func:`natural_to_local_cp_rows`: -1 marks a row whose token
+    another context-parallel rank holds, and the window check drops it as it drops the rows of the other
+    sequence-parallel ranks. The input is cloned, so the embedding's autograd graph stays intact.
+    """
+    s_local = decoder_input.shape[0]
+    local = positions - sp_rank * s_local
+    keep = (local >= 0) & (local < s_local)
+    decoder_input = decoder_input.clone()
+    if keep.any():
+        decoder_input[local[keep], 0] = rows[keep].to(decoder_input.dtype)
+    return decoder_input
 
 
 def natural_to_zigzag_slice(tensor: torch.Tensor, dim: int, cp_size: int, cp_rank: int) -> torch.Tensor:

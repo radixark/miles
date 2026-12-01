@@ -10,8 +10,10 @@ https://github.com/radixark/miles/settings/secrets/actions
 
 ### Step 0: Prepare `/data/miles_ci`
 
-The miles CI workflow bind-mounts `/data/miles_ci` (and its `models`,
-`datasets`, `hf_cache` subdirectories) from the host into every job container.
+The miles CI workflow bind-mounts the `jit`, `dumps`, `models`, `datasets` and
+`hf_cache` subdirectories of `/data/miles_ci` from the host into every job
+container, never `/data/miles_ci` itself: the runners of a host share it, and a
+job must not read another runner's work directory.
 `models` also holds the `<model>_torch_dist` checkpoints that
 `convert_checkpoint` writes by default, so a host converts each model once and
 every later job on it reuses the result.
@@ -24,16 +26,38 @@ patched by our image. Remove unused host caches only while the host has no
 running jobs; later jobs rebuild missing entries.
 Every CI host must provide `/data/miles_ci` either as a real directory on its
 biggest disk or as a symlink to wherever the big disk is.
-[`tests/ci/skills/setup-ci-host`](skills/setup-ci-host/) automates this:
+[`setup-ci-host`](../../.claude/skills/setup-ci-host/) automates this:
 
 ```shell
-cd /root/miles/tests/ci/skills/setup-ci-host
+cd /root/miles/.claude/skills/setup-ci-host
 ./setup-host.sh
 ```
 
 The script probes mounts with `df`, picks the biggest non-system mount, and
 ensures `/data/miles_ci` resolves there (real dir if `/data` is biggest;
 symlink otherwise). Idempotent.
+
+### Step 0.5: Install the job-start hook
+
+`docker-compose.yml` runs `remove-foreign-checkouts.sh` before every job: a job
+container mounts its runner's whole work directory, so the checkouts that other
+repositories' jobs left there must go first.
+
+```shell
+sudo install -d /data/miles_ci/runner-hooks
+sudo install -m 755 tests/ci/github_runner/remove-foreign-checkouts.sh /data/miles_ci/runner-hooks/
+```
+
+### Step 0.6: Install the job-container docker hook
+
+`docker-compose.yml` puts `job-container-docker/docker` first in the runner's
+`PATH`: it drops the host docker socket the runner would otherwise mount into
+every job container.
+
+```shell
+sudo install -D -m 755 tests/ci/github_runner/job-container-docker/docker \
+  /data/miles_ci/runner-hooks/job-container-docker/docker
+```
 
 ### Step 1: Env
 
@@ -43,7 +67,7 @@ The token can be found at https://github.com/radixark/miles/settings/actions/run
 WARN: The `GITHUB_RUNNER_TOKEN` changes after a while.
 
 > Steps 1-3 cover the `docker-compose` flow. For hosts that use the
-> `gh-runner` image flow instead, see [`manage-gh-runners`](skills/manage-gh-runners/).
+> `gh-runner` image flow instead, see [`manage-gh-runners`](../../.claude/skills/manage-gh-runners/).
 
 ### Step 2: Prepare `/home/runner/externals`
 
@@ -63,7 +87,7 @@ docker compose up -d
 ```
 
 The base `docker-compose.yml` defines a template `runner` service; the per-host
-concrete runner services (e.g. `scitix-72-0`, `scitix-72-1`) live in
+concrete runner services (e.g. `<host>-0`, `<host>-1`) live in
 `docker-compose.override.yml`. The base service is set to `replicas: 1` so a
 stray `docker compose up` without the override never silently spins up many
 runners.
@@ -87,16 +111,13 @@ GPU exposure to inner CI job containers happens in two layers:
 
 Host conventions:
 
-* **scitix-72** (H200, 2 runners): `scitix-72-0` pins `CUDA_VISIBLE_DEVICES=0,1,2,3`;
-  `scitix-72-1` pins `4,5,6,7`. Per-runner CVD is defined in
-  `docker-compose.override.yml`.
-* **scitix-73** (H200, 3 runners, externally managed via `gh-runner` image):
-  `scitix-73-4gpu-0` pins `0,1,2,3` (label `4gpu`); `scitix-73-2gpu-0` pins
-  `4,5` and `scitix-73-2gpu-1` pins `6,7` (label `2gpu`). CVD is injected
-  via the container's `RUNNER_LABELS` + `CUDA_VISIBLE_DEVICES` env at
-  `docker run` time — see [`manage-gh-runners`](skills/manage-gh-runners/).
-* **novita-host2 / novita-host4** (H100, 1 runner each, externally managed):
-  CVD intentionally left unset so jobs see all 8 GPUs. The bare
+* **Fixed partitions**: each runner on a shared host pins a contiguous slice
+  that no other runner on the host uses, and the slices cover the host, e.g.
+  `0,1,2,3` + `4,5,6,7`, or `0,1,2,3` + `4,5` + `6,7` on an 8-GPU host. The
+  runner's `<N>gpu` label equals its slice size. Compose hosts set CVD in
+  `docker-compose.override.yml`; `gh-runner` hosts set it with
+  [`manage-gh-runners`](../../.claude/skills/manage-gh-runners/).
+* **Whole-host runners** leave CVD unset so jobs see every GPU. The bare
   `--env CUDA_VISIBLE_DEVICES` forwards the "unset" state, and CUDA defaults
   to seeing every visible device.
 * **b200-oma** (20 logical runners on one 8-GPU host): for each count `n` from 1 to 8,
@@ -108,6 +129,12 @@ Host conventions:
   The repository-wide `b200-oma` workflow queue keeps one PR's finite job set
   ahead of the next PR; B200 file reruns use the same queue. Within a run, mixes
   such as `4+2+1+1` and noncontiguous free sets can execute concurrently.
+
+This README does not track which runners live on which host. Query the live
+registrations and labels with
+`gh api --paginate repos/radixark/miles/actions/runners --jq '.runners[] | {name,status,labels:[.labels[].name]}'`,
+and a host's partition with `docker exec <runner> printenv CUDA_VISIBLE_DEVICES`
+(or `manage-runners.sh list` on a `gh-runner` host).
 
 ### Rolling out the B200 allocator
 
@@ -135,6 +162,7 @@ registration token in `.env`:
 
 ```shell
 sudo install -d /data/miles_ci/runner-hooks
+sudo install -m 755 remove-foreign-checkouts.sh /data/miles_ci/runner-hooks/
 sudo install -m 755 b200-job-start.sh /data/miles_ci/runner-hooks/
 sudo install -m 644 b200_job_lock.py /data/miles_ci/runner-hooks/
 docker compose --env-file .env -f docker-compose.b200.yml config --quiet
@@ -169,8 +197,8 @@ Step 0's `setup-host.sh` guarantees `/data/miles_ci` exists on the host
 wherever the big disk is). Either way, the bind mount works uniformly across
 hosts.
 
-The workflow `.github/workflows/_run-ci.yml`'s four data mounts use the same
-literal path (no parameterization). Tests hardcode the container-side targets
+The workflow `.github/workflows/_run-ci.yml`'s data mounts use literal host
+paths (no parameterization). Tests hardcode the container-side targets
 (`/root/models`, `/root/datasets`, `/root/.cache/huggingface`); the host side
 is always `/data/miles_ci/...`.
 
@@ -201,24 +229,23 @@ Logs
 docker compose logs -f
 
 # One container
-docker logs -f scitix-72-0
+docker logs -f <runner>
 ```
 
 Exec
 
 ```shell
-docker exec -it scitix-72-0 /bin/bash
+docker exec -it <runner> /bin/bash
 ```
 
 Verify a runner's CUDA partition
 
 ```shell
-docker exec scitix-72-0 printenv CUDA_VISIBLE_DEVICES   # -> 0,1,2,3
-docker exec scitix-72-1 printenv CUDA_VISIBLE_DEVICES   # -> 4,5,6,7
+docker exec <runner> printenv CUDA_VISIBLE_DEVICES   # e.g. 0,1,2,3
 ```
 
 Quickly iterate
 
 ```shell
-docker compose down -v && docker compose up -d && docker logs -f scitix-72-0
+docker compose down -v && docker compose up -d && docker logs -f <runner>
 ```

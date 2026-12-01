@@ -9,8 +9,9 @@ register_cuda_ci(
 )
 register_rocm_ci(
     est_time=2400,
-    suite="nightly-stage-c-4-gpu-mi350",
+    suite="stage-c-4-gpu-mi350",
     labels=["long"],
+    nightly=True,
 )
 
 MODEL_NAME = "Qwen3-0.6B"
@@ -84,7 +85,7 @@ def execute():
     )
 
     ci_args = (
-        "--ci-test "
+        "--ci-test --no-enable-sample-ownership-checker "
         "--ci-disable-kl-checker "
         "--ci-metric-checker-key eval/gsm8k "
         "--ci-metric-checker-threshold 0.71 "  # loose threshold at 60 step

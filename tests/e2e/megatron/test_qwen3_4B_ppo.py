@@ -10,7 +10,7 @@ register_cuda_ci(
 )
 register_rocm_ci(
     est_time=800,
-    suite="nightly-stage-c-4-gpu-mi350",
+    suite="stage-c-4-gpu-mi350",
     labels=["megatron"],
 )
 
@@ -101,7 +101,7 @@ def execute():
         "--sglang-enable-metrics "
     )
 
-    ci_args = "--ci-test "
+    ci_args = "--ci-test --no-enable-sample-ownership-checker "
 
     misc_args = (
         # default dropout in megatron is 0.1
