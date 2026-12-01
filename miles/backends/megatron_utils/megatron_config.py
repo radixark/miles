@@ -126,6 +126,7 @@ MODEL_DEFINITION_ARGS: frozenset[str] = frozenset(
         "mscale_all_dim",
         "mtp_num_layers",
         "multi_latent_attention",
+        "no_moe_permute_fusion",
         "norm_epsilon",
         "normalization",
         "num_attention_heads",
@@ -420,6 +421,26 @@ def _apply_critical_derived_overrides(ans: Namespace, *, base: Namespace, traine
         ans.tokenizer_model = ans.hf_checkpoint
     if "mtp_num_layers" in trainer.overrides:
         resolve_mtp_num_layers(ans)
+    _resolve_moe_permute_fusion(ans, trainer=trainer)
+
+
+def _resolve_moe_permute_fusion(ans: Namespace, *, trainer: MegatronTrainerConfig) -> None:
+    """A trainer that sets one of --moe-permute-fusion / --no-moe-permute-fusion replaces the run's other.
+
+    A policy's model args (e.g. from ``compute_model_args_overrides``) carry one of the pair, while the base
+    command line may carry the other from another policy's model script. Keeping both would leave raw Megatron
+    on the fused permute and Bridge off it.
+    """
+    overridden = {"moe_permute_fusion", "no_moe_permute_fusion"} & set(trainer.overrides)
+    if overridden == {"no_moe_permute_fusion"} and ans.no_moe_permute_fusion:
+        ans.moe_permute_fusion = False
+    elif overridden == {"moe_permute_fusion"} and ans.moe_permute_fusion:
+        ans.no_moe_permute_fusion = False
+    elif len(overridden) == 2:
+        assert not (ans.moe_permute_fusion and ans.no_moe_permute_fusion), (
+            f"--megatron-config trainer {trainer.trainer_id!r} sets both moe_permute_fusion and "
+            f"no_moe_permute_fusion, which contradict each other"
+        )
 
 
 def resolve_mtp_num_layers(args: Namespace) -> None:
