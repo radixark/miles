@@ -139,7 +139,8 @@ Host conventions:
   the second set's names add a suffix (`b200-oma-<n>gpu-<i>-<suffix>`) and lease
   from the same `/data/miles_ci/b200-gpu-leases` pool. A `gh-runner` runner
   created before the lock does not take it: `remove` + `add` every runner on the
-  host before adding the second set.
+  host before adding the second set. Compose hosts take no lock and serve one
+  runner set only.
 
 This README does not track which runners live on which host. Query the live
 registrations and labels with
