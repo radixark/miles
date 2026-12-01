@@ -1,7 +1,7 @@
 # doc-dev: docs/developer/ci/00-stage.md
 name: PR Test (TPU)
 
-# scripts/tpu launchers on TPU v7x (one_step recipe on PRs, smoke otherwise); .github/tpu-ci/README.md has the
+# scripts/tpu launchers on TPU v7x (two_step recipe on PRs, smoke otherwise); .github/tpu-ci/README.md has the
 # triggers and the cluster side.
 
 on:
@@ -97,7 +97,7 @@ jobs:
                   exit 1
                 fi
                 selected="$all"
-                recipe=one_step
+                recipe=two_step
                 # sglang-torchtpu's CI bucket, which every pod in the tpu-ci namespace can write
                 compile_cache_root=gs://sglang-torchtpu-ci-compile-cache/miles
               fi

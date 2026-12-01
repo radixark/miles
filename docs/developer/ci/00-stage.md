@@ -140,7 +140,7 @@ The [shared CUDA/ROCm rules](#shared-by-cuda-and-rocm) apply. This section conta
 test files. Each run is a launcher recipe (the sglang-torchtpu engine and the torchtitan trainer share one TPU v7x
 2x2x1 host and sync weights over ICI) in a JobSet on sglang-torchtpu's GKE CI cluster, queued through its Kueue
 PR-gate queue alongside sglang-torchtpu's PR jobs. A PR runs every launcher only while it carries `run-ci-tpu`, again
-on every push, with the `one_step` recipe (1 rollout, 1 training step) and the trainer's compile cache in GCS; the
+on every push, with the `two_step` recipe (2 rollouts, 2 training steps) and the trainer's compile cache in GCS; the
 nightly runs every launcher's `smoke` recipe (3 rollouts) on `main` with cold caches, and `workflow_dispatch` takes a
 launcher list and any branch.
 A nightly with a failed or timed-out row posts one card naming those rows to the Miles CI

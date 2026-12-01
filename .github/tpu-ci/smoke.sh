@@ -27,10 +27,11 @@ if [ -n "${MODEL_NAME:-}" ]; then
   args+=(--model-name "$MODEL_NAME")
 fi
 if [ -n "${COMPILE_CACHE_ROOT:-}" ]; then
-  # one directory per torch_tpu build: patched rebuilds keep the wheel's version, but not its RECORD of file hashes
+  # one directory per torch and torch_tpu build: a patched torch_tpu rebuild keeps the wheel's version, not its RECORD
   build=$(python3 -c 'import hashlib, importlib.metadata as m
-print(hashlib.sha256(m.distribution("torch_tpu").read_text("RECORD").encode()).hexdigest()[:16])') \
-    || { echo "FAIL: cannot read torch_tpu's RECORD"; exit 1; }
+key = m.version("torch") + m.distribution("torch_tpu").read_text("RECORD")
+print(hashlib.sha256(key.encode()).hexdigest()[:16])') \
+    || { echo "FAIL: cannot read torch's version or torch_tpu's RECORD"; exit 1; }
   args+=(--compile-cache-dir "${COMPILE_CACHE_ROOT}/torch_tpu-${build}")
   echo "trainer compile cache: ${COMPILE_CACHE_ROOT}/torch_tpu-${build}"
 fi
