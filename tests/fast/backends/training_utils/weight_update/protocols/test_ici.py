@@ -185,7 +185,7 @@ def test_rank_0_opens_the_group_and_posts_each_bucket(membership, receiver_contr
     )
 
 
-def test_an_fp8_trainer_refuses_a_bf16_engine():
+def test_an_fp8_trainer_refuses_a_bf16_engine(membership):
     """An FP8 trainer must not sample from a BF16 engine, whose forward differs from the one it trains."""
     with pytest.raises(ValueError, match="serves --quantization None"):
         _connected_protocol(_Engine(), rank=0, titan_fp8_recipe="rowwise")
