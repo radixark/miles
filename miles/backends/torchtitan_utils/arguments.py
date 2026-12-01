@@ -8,7 +8,7 @@ from miles.backends.torchtitan_utils.lora_names import GROUPED_LORA_RANK_MULTIPL
 from miles.backends.training_utils.loss.hub.response_layout import validate_response_layout_args
 from miles.kernels.tpu import FLASH_ATTENTION_BLOCK
 from miles.platforms import current_platform, tpu_shared_slice
-from miles.utils.lora.utils import is_lora_enabled, lora_rollout_enabled
+from miles.utils.lora.utils import installed_sglang_is_upstream, is_lora_enabled, lora_rollout_enabled
 
 _FSDP_REDUCE_DTYPES = ("float32", "bfloat16")
 
@@ -145,7 +145,7 @@ def _validate_lora_args(args) -> None:
             f"shared-outer routed-expert LoRA runs grouped matmuls that need --lora-rank divisible by "
             f"{GROUPED_LORA_RANK_MULTIPLE}; got {args.lora_rank}"
         )
-    if args.experts_shared_outer_loras and lora_rollout_enabled(args):
+    if args.experts_shared_outer_loras and lora_rollout_enabled(args) and installed_sglang_is_upstream():
         _validate_served_expert_lora_args(args)
     if args.lora_type != "lora":
         raise ValueError(
@@ -167,8 +167,9 @@ def _validate_lora_args(args) -> None:
 
 
 def _validate_served_expert_lora_args(args) -> None:
-    """What SGLang's Inkling 2 expert LoRA accepts (sgl-project/sglang#53710); it would refuse these at engine
-    start or at the first batch. --lora-train-only serves no adapter, so it is not checked here."""
+    """What upstream SGLang's Inkling 2 expert LoRA accepts (sgl-project/sglang#53710); it would refuse these at
+    engine start or at the first batch. --lora-train-only serves no adapter, so it is not checked here; neither is
+    sglang-miles, whose limits are its own."""
     rank = args.lora_rank
     if rank < 16 or rank & (rank - 1):
         raise ValueError(

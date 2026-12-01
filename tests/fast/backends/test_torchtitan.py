@@ -327,6 +327,11 @@ def test_lora_flags_torchtitan_cannot_honor_are_rejected(tmp_path, monkeypatch):
     # SGLang's Inkling 2 expert LoRA takes a power-of-two rank >= 16 and one adapter per batch; the merged sync
     # of --lora-train-only serves no adapter, so it keeps the multiple-of-8 rule alone
     experts = dict(titan_model_name="inkling2", hf_checkpoint=mini, experts_shared_outer_loras=True)
+    # the rules are upstream SGLang's; sglang-miles is left to its own
+    monkeypatch.setattr(lora_utils, "_sglang_updates_adapters_in_place", lambda: True)
+    validate_torchtitan_args(_args(lora_rank=8, **experts))
+    validate_torchtitan_args(_args(lora_rank=16, sglang_attn_dp_size=2, **experts))
+    monkeypatch.setattr(lora_utils, "_sglang_updates_adapters_in_place", lambda: False)
     for rank in (8, 24, 40):
         with pytest.raises(ValueError, match="power-of-two rank of 16 or more"):
             validate_torchtitan_args(_args(lora_rank=rank, **experts))

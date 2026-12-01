@@ -56,6 +56,11 @@ def _sglang_updates_adapters_in_place() -> bool:
     return hasattr(io_struct, "RegisterLoRAAdapterReqInput")
 
 
+def installed_sglang_is_upstream() -> bool:
+    """Upstream SGLang (sgl-project/sglang), not sglang-miles: its limits on a served adapter apply."""
+    return not _sglang_updates_adapters_in_place()
+
+
 def sglang_resolves_hf_lora_target_paths() -> bool:
     """sglang-miles takes --lora-target-modules as HF target paths and resolves them per model; upstream SGLang's
     parser accepts only its served module names."""
