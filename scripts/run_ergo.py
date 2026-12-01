@@ -233,6 +233,8 @@ def _download_dataset(args: ScriptArgs) -> None:
         backend.hf_download_dataset("zhuzilin/gsm8k", data_dir=args.data_dir)
     else:
         backend.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
+    if args.eval_interval is not None:
+        backend.hf_download_dataset("zhuzilin/aime-2024", data_dir=args.data_dir)
 
 
 @app.command()
