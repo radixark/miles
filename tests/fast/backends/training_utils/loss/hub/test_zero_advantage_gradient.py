@@ -26,7 +26,7 @@ def _micro_batch(row: int) -> dict:
     }
 
 
-def _accumulated_gradient(args: Namespace, rows: list[int]) -> torch.Tensor:
+def _accumulated_gradient(args: Namespace, rows: list[int], *, megatron_loss_scaling: bool = False) -> torch.Tensor:
     weight = torch.linspace(-1.0, 1.0, _VOCAB * _VOCAB).reshape(_VOCAB, _VOCAB).requires_grad_()
     for row in rows:
         batch = _micro_batch(row)
@@ -36,10 +36,11 @@ def _accumulated_gradient(args: Namespace, rows: list[int]) -> torch.Tensor:
             batch=batch,
             num_microbatches=len(rows),
             logits=logits,
-            apply_megatron_loss_scaling=False,
+            apply_megatron_loss_scaling=megatron_loss_scaling,
             num_rollouts=len(_ADVANTAGES),
         )
-        loss.backward()
+        # megatron's schedule averages the micro-batch losses, which its loss scaling multiplies back
+        (loss / len(rows) if megatron_loss_scaling else loss).backward()
     return weight.grad
 
 
@@ -60,3 +61,16 @@ class TestZeroAdvantageGradient:
         self, native_backend_owner_state: None, policy_backend_args: Namespace
     ) -> None:
         assert not _accumulated_gradient(policy_backend_args, rows=[1, 3]).any()
+
+    def test_megatron_loss_scaling_does_not_depend_on_the_micro_batch_count(
+        self, native_backend_owner_state: None, policy_backend_args: Namespace
+    ) -> None:
+        """megatron multiplies the loss by the micro-batch count and its schedule divides it back, so fewer
+        micro-batches leave each remaining sample's share of the gradient unchanged."""
+        with_every_row = _accumulated_gradient(policy_backend_args, rows=[0, 1, 2, 3], megatron_loss_scaling=True)
+        without_zero_advantage_rows = _accumulated_gradient(
+            policy_backend_args, rows=[0, 2], megatron_loss_scaling=True
+        )
+
+        assert with_every_row.abs().sum() > 0
+        torch.testing.assert_close(with_every_row, without_zero_advantage_rows, rtol=1e-6, atol=0)

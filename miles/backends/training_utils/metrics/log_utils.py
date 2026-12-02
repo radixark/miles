@@ -168,6 +168,17 @@ def aggregate_forward_results(
     return rollout_data
 
 
+def train_rollout_logprob_abs_diffs(rollout_data: RolloutBatch) -> list[torch.Tensor]:
+    """Per-sample |trainer log-prob - rollout log-prob| over every scored sample. The loss reports this gap over
+    the samples it trains on only."""
+    return [
+        (log_probs.float() - rollout_log_probs.float().to(log_probs.device)).abs()
+        for log_probs, rollout_log_probs in zip(
+            rollout_data["log_probs"], rollout_data["rollout_log_probs"], strict=True
+        )
+    ]
+
+
 def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatch) -> None:
     """
     Summarize rollout fields and log reduced metrics on PP last stage, TP rank 0.
@@ -213,7 +224,9 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "num_microbatches",
                 "micro_batch_indices",
                 "num_rollouts",
+                "num_trained_rollouts",
                 "num_score_only_microbatches",
+                "num_local_rows_per_step",
                 "n_adapters",
                 "adapter_slots",
                 "prompt_group_sizes",

@@ -31,6 +31,7 @@ from miles.backends.training_utils.metrics.log_utils import (
     aggregate_train_losses,
     log_rollout_data,
     log_train_step,
+    train_rollout_logprob_abs_diffs,
 )
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.backends.training_utils.replay import routing_replay
@@ -259,13 +260,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
             rollout_data.update(self._log_probs(runner, data_iterator, scored_microbatches))
         routing_replay.rewind()
         if num_score_only_microbatches:
-            # The loss reports this gap over the rows it trains on; this one covers every scored row.
-            rollout_data["train_rollout_logprob_abs_diff"] = [
-                (log_probs.float() - rollout_log_probs.float().to(log_probs.device)).abs()
-                for log_probs, rollout_log_probs in zip(
-                    rollout_data["log_probs"], rollout_data["rollout_log_probs"], strict=True
-                )
-            ]
+            rollout_data["train_rollout_logprob_abs_diff"] = train_rollout_logprob_abs_diffs(rollout_data)
 
         # PaddedRows keeps the per-sample tensors on the host, so their whitening reduces over the gloo group
         on_host = response_layout_type(self.args).sample_device is not None

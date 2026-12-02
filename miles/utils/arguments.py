@@ -1563,10 +1563,13 @@ def miles_validate_args(args):
     args.use_critic = args.advantage_estimator == "ppo"
     args.zero_advantage_has_no_gradient = _zero_advantage_has_no_gradient(args)
     if args.score_untrained_samples:
-        assert args.train_backend != "megatron", (
-            "--score-untrained-samples is untested with the megatron backend, whose scoring pass walks the "
-            "training micro-batch schedule"
+        assert args.train_backend == "megatron" and not args.indep_dp, (
+            "--score-untrained-samples needs the micro-batch schedule computed on the rollout side, which only "
+            "the megatron backend without --indep-dp consumes"
         )
+        assert (
+            args.advantage_estimator != "ppo"
+        ), "--score-untrained-samples is unsupported with a critic: its values cover only the trained samples"
         assert not args.use_rollout_routing_replay and not args.use_rollout_indexer_replay, (
             "--score-untrained-samples is untested with routing or indexer replay: the replayed decisions are "
             "attached per training micro-batch"
@@ -2447,6 +2450,4 @@ def _zero_advantage_has_no_gradient(args) -> bool:
         and args.custom_pg_loss_reducer_function_path is None
         # the per-token loss is normalized by the tokens the trainer sees, which leaving samples out would change
         and not args.calculate_per_token_loss
-        # megatron scales the loss by its micro-batch count; untested there
-        and args.train_backend != "megatron"
     )

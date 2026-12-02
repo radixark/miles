@@ -2,7 +2,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from miles.ray.rollout.train_data_conversion import _rows_without_gradient
+from miles.ray.rollout.train_data_conversion import (
+    _rows_of_training_side_schedule,
+    _rows_without_gradient,
+    split_train_data_by_dp_raw,
+)
 from miles.utils.arguments import _zero_advantage_has_no_gradient
 
 
@@ -40,7 +44,6 @@ class TestZeroAdvantageHasNoGradient:
             {"custom_tis_function_path": "pkg.fn"},
             {"custom_pg_loss_reducer_function_path": "pkg.fn"},
             {"calculate_per_token_loss": True},
-            {"train_backend": "megatron"},
         ],
     )
     def test_any_term_or_rescaling_outside_the_advantage_keeps_the_sample_in_training(self, override: dict) -> None:
@@ -71,7 +74,80 @@ class TestRowsWithoutGradient:
 
         assert _rows_without_gradient(args, {**self._DATA, "advantages": [[1.0]] * 4}) == {1}
 
-    def test_megatron_keeps_every_row(self) -> None:
-        args = SimpleNamespace(train_backend="megatron", zero_advantage_has_no_gradient=True)
 
-        assert _rows_without_gradient(args, self._DATA) == frozenset()
+def _training_side_args(**overrides) -> SimpleNamespace:
+    values = dict(
+        use_dynamic_batch_size=True,
+        global_batch_size=8,
+        zero_advantage_has_no_gradient=True,
+        score_untrained_samples=False,
+        balance_data=False,
+        multi_lora=False,
+        enable_sample_ownership_checker=False,
+    )
+    return SimpleNamespace(**{**values, **overrides})
+
+
+def _training_side_data(rewards: list[float], lengths: list[int] | None = None) -> dict:
+    lengths = lengths or [4] * len(rewards)
+    return {
+        "tokens": [[0] * length for length in lengths],
+        "loss_masks": [[1] * length for length in lengths],
+        "rewards": rewards,
+    }
+
+
+class TestRowsOfTrainingSideSchedule:
+    """Backends that schedule on the trainer cut their shard into steps of equal row counts."""
+
+    def test_zero_advantage_rows_leave_a_one_step_rollout(self) -> None:
+        data = _training_side_data([1.0, 0.0, -1.0, 0.0, 0.0, 0.5, 0.0, -0.5])
+
+        assert _rows_of_training_side_schedule(_training_side_args(), data, dp_size=2) == [0, 2, 5, 7]
+
+    def test_the_shortest_rows_stay_to_fill_every_rank(self) -> None:
+        """3 rows carry a gradient and 2 ranks need equal counts, so the shortest zero-advantage row stays."""
+        data = _training_side_data([1.0, 0.0, -1.0, 0.0, 0.0, 0.5, 0.0, 0.0], lengths=[4, 9, 4, 7, 3, 4, 8, 6])
+
+        assert _rows_of_training_side_schedule(_training_side_args(), data, dp_size=2) == [0, 2, 4, 5]
+
+    def test_a_rollout_without_any_gradient_still_gives_every_rank_a_row(self) -> None:
+        data = _training_side_data([0.0] * 8, lengths=[9, 8, 7, 6, 5, 4, 3, 2])
+
+        assert _rows_of_training_side_schedule(_training_side_args(), data, dp_size=2) == [6, 7]
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"use_dynamic_batch_size": False},
+            {"global_batch_size": 4},
+            {"score_untrained_samples": True},
+            {"zero_advantage_has_no_gradient": False},
+        ],
+    )
+    def test_every_row_stays_when_the_step_cannot_be_repacked_or_must_be_scored(self, override: dict) -> None:
+        data = _training_side_data([1.0, 0.0, -1.0, 0.0, 0.0, 0.5, 0.0, -0.5])
+
+        assert _rows_of_training_side_schedule(_training_side_args(**override), data, dp_size=2) == list(range(8))
+
+    def test_a_multi_lora_batch_keeps_every_row(self) -> None:
+        data = _training_side_data([1.0, 0.0, -1.0, 0.0, 0.0, 0.5, 0.0, -0.5])
+        data["adapter_slots"] = [0] * 8
+
+        assert _rows_of_training_side_schedule(_training_side_args(), data, dp_size=2) == list(range(8))
+
+    def test_the_shards_tell_the_trainer_how_many_rows_a_step_holds(self) -> None:
+        data = _training_side_data([1.0, 0.0, -1.0, 0.0, 0.0, 0.5, 0.0, -0.5])
+
+        shards = split_train_data_by_dp_raw(_training_side_args(), data, dp_size=2)
+
+        assert [list(shard["partition"]) for shard in shards] == [[0, 5], [2, 7]]
+        assert all(shard["num_local_rows_per_step"] == 2 for shard in shards)
+        assert all(shard["num_trained_rollouts"] == [4] for shard in shards)
+
+    def test_shards_of_a_rollout_trained_in_full_carry_no_row_count(self) -> None:
+        data = _training_side_data([1.0, 0.5, -1.0, 0.25, -0.25, 0.5, 2.0, -0.5])
+
+        shards = split_train_data_by_dp_raw(_training_side_args(), data, dp_size=2)
+
+        assert all("num_local_rows_per_step" not in shard for shard in shards)
