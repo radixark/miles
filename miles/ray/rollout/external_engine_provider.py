@@ -116,6 +116,7 @@ class _ExternalEngineInfo:
     num_gpus: int
     pp_size: int
     disaggregation_bootstrap_port: int | None
+    fp32_lm_head: bool
 
 
 def _compute_cells(*, args: Any, engines: list[_ExternalEngineInfo]) -> dict[str, _ExternalCell]:
@@ -232,6 +233,7 @@ async def _discover_external_engine(url: str, *, api_key: str | None) -> _Extern
         disaggregation_bootstrap_port=(
             int(x) if (x := server_info.get("disaggregation_bootstrap_port")) is not None else None
         ),
+        fp32_lm_head=bool(server_info.get("enable_fp32_lm_head")),
     )
 
 
@@ -269,4 +271,11 @@ def _assert_engines_match_args(args: Any, *, engines: list[_ExternalEngineInfo])
     }, (
         f"--rollout-external-router-pd needs prefill and decode engines, got "
         f"{[(engine.url, engine.worker_type) for engine in engines]}"
+    )
+
+    # miles turns the fp32 LM head on for score centering only on engines it launches itself
+    without_fp32_lm_head = [engine.url for engine in engines if not engine.fp32_lm_head]
+    assert args.loss_type != "score_centering" or not without_fp32_lm_head, (
+        f"--loss-type score_centering needs rollout probabilities from an fp32 LM head, but {without_fp32_lm_head} "
+        f"serve without one; launch them with --enable-fp32-lm-head"
     )
