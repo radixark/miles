@@ -38,8 +38,14 @@ def _core_worker(
     return worker, seen
 
 
-def _vocabulary_worker(*, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch, vocab_size: int | None) -> Any:
-    args = _parsed_trainer("--debug-train-only", "--megatron-to-hf-mode", "raw")
+def _vocabulary_worker(
+    *,
+    actor_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    vocab_size: int | None,
+    debug_mode_argv: tuple[str, ...] = ("--debug-train-only",),
+) -> Any:
+    args = _parsed_trainer(*debug_mode_argv, "--megatron-to-hf-mode", "raw")
     with args.backend.mutable():
         args.backend.vocab_size = vocab_size
     worker = object.__new__(actor_module.MegatronTrainRayActor)
@@ -47,7 +53,7 @@ def _vocabulary_worker(*, actor_module: ModuleType, monkeypatch: pytest.MonkeyPa
     worker.role = "actor"
     worker._rank = 0
     worker.tokenizer = SimpleNamespace(vocab_size=128)
-    parallel = SimpleNamespace(cp=SimpleNamespace(size=1), train_parallel_config=lambda **kwargs: None)
+    parallel = SimpleNamespace(cp=SimpleNamespace(size=1), train_parallel_config=lambda **kwargs: kwargs)
 
     monkeypatch.setattr(actor_module.TrainRayActor, "_init_common", lambda *args, **kwargs: None)
     monkeypatch.setattr(actor_module, "monkey_patch_torch_dist", lambda: None)

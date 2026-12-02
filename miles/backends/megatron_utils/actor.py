@@ -231,6 +231,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 _setup_disk_offload_reclaim(os.environ.get("TMS_DISK_BACKUP_DIR"))
 
         if self.args.debug_rollout_only:
+            # no model to read the micro-batch collectives from: keep DP ranks at equal counts
+            self._dp_ranks_need_equal_micro_batch_counts = True
+            self.train_parallel_config = None if args.indep_dp else self._make_train_parallel_config()
             return 0
 
         if role != "critic":
