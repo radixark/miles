@@ -9,7 +9,8 @@ scripts/tpu/README.md describes the environment both expect.
 Args:
   --model-name: Qwen3.5-4B, Qwen3.5-27B, Qwen3.6-35B-A3B or Qwen3.8-27B; also the checkpoint's directory under
     --model-dir.
-  --recipe: smoke (3 short rollouts), bench (4 full-shape rollouts, no eval) or full.
+  --recipe: smoke (3 short rollouts), bench (4 full-shape rollouts, no eval), full, or two_step (2 rollouts and
+    2 training steps).
   --model-dir / --data-dir: directories holding the model / dapo-math-17k, aime-2024 and the aime-2024-dapo
     copy `prepare` derives from it.
   --sglang-port: port of the sglang server `train` connects to.

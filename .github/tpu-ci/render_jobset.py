@@ -14,7 +14,16 @@ SMOKE_SCRIPT = Path(__file__).with_name("smoke.sh")
 
 
 def render(
-    *, image: str, sha: str, launcher: str, model_name: str, recipe: str, queue: str, deadline_s: int, run_label: str
+    *,
+    image: str,
+    sha: str,
+    launcher: str,
+    model_name: str,
+    recipe: str,
+    compile_cache_bucket: str,
+    queue: str,
+    deadline_s: int,
+    run_label: str,
 ) -> dict:
     pod_spec = {
         "restartPolicy": "Never",
@@ -71,6 +80,23 @@ def render(
             }
         ],
     }
+    pod_metadata = {"labels": {"app": "miles-tpu-ci"}}
+    if compile_cache_bucket:
+        # mounted as sglang-torchtpu's CI mounts it: on a gs:// root torch_tpu creates its cache directory through
+        # storage.buckets.get, which pods in the tpu-ci namespace lack
+        pod_metadata["annotations"] = {"gke-gcsfuse/volumes": "true"}
+        pod_spec["volumes"].append(
+            {
+                "name": "compile-cache",
+                "csi": {
+                    "driver": "gcsfuse.csi.storage.gke.io",
+                    "volumeAttributes": {"bucketName": compile_cache_bucket, "mountOptions": "implicit-dirs"},
+                },
+            }
+        )
+        container = pod_spec["containers"][0]
+        container["volumeMounts"].append({"name": "compile-cache", "mountPath": "/compile-cache"})
+        container["env"].append({"name": "COMPILE_CACHE_ROOT", "value": "/compile-cache/miles"})
     return {
         "apiVersion": "jobset.x-k8s.io/v1alpha2",
         "kind": "JobSet",
@@ -97,7 +123,7 @@ def render(
                             "completions": 1,
                             "parallelism": 1,
                             "activeDeadlineSeconds": deadline_s,
-                            "template": {"metadata": {"labels": {"app": "miles-tpu-ci"}}, "spec": pod_spec},
+                            "template": {"metadata": pod_metadata, "spec": pod_spec},
                         }
                     },
                 }
@@ -113,6 +139,7 @@ def main() -> None:
     parser.add_argument("--launcher", required=True, help="scripts/tpu/run_<launcher>_torchtitan.py")
     parser.add_argument("--model-name", default="", help="the launcher's --model-name, for a launcher with a table")
     parser.add_argument("--recipe", default="smoke")
+    parser.add_argument("--compile-cache-bucket", default="", help="GCS bucket for the trainer's compile cache")
     parser.add_argument("--queue", default="tpu-prgate-1h", help="Kueue LocalQueue in the tpu-ci namespace")
     parser.add_argument("--deadline-s", type=int, required=True, help="the JobSet's activeDeadlineSeconds")
     parser.add_argument("--run-label", required=True, help="value of the miles-ci-run label")
@@ -125,6 +152,7 @@ def main() -> None:
         launcher=args.launcher,
         model_name=args.model_name,
         recipe=args.recipe,
+        compile_cache_bucket=args.compile_cache_bucket,
         queue=args.queue,
         deadline_s=args.deadline_s,
         run_label=args.run_label,

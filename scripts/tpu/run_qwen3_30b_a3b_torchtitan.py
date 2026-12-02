@@ -10,7 +10,8 @@ healthy only once `train` joins.
 scripts/tpu/README.md describes the environment both expect.
 
 Args:
-  --recipe: smoke (3 short rollouts), bench (4 full-shape rollouts, no eval) or full.
+  --recipe: smoke (3 short rollouts), bench (4 full-shape rollouts, no eval), full, or two_step (2 rollouts and
+    2 training steps).
   --model-dir / --data-dir: directories holding Qwen3-30B-A3B / dapo-math-17k and aime-2024.
   --sglang-port: port of the sglang server `train` connects to.
   --kv-cache-dtype: the engine's KV cache dtype; bfloat16 (default) or fp8_e4m3 for capacity.
