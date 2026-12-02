@@ -37,8 +37,8 @@ pr-test-tpu.yml: plan ─▶ image-build (PRs that change the TPU image) ─▶ 
    is `train`'s, or 1 if the engine dies first. On a PR it mounts sglang-torchtpu's bucket
    `gs://sglang-torchtpu-ci-compile-cache` at `/compile-cache` through gcsfuse, as sglang-torchtpu's CI does, and
    passes `--compile-cache-dir /compile-cache/miles/torch_tpu-<build>`, one directory per torch and torch_tpu build,
-   so the trainer (torch_tpu's tier-3 cache) and the engine (sglang-torchtpu's lowered-graph store, under `engine/`)
-   load the programs an earlier PR run compiled.
+   so the trainer (torch_tpu's tier-3 cache) and every engine but GLM's, which traces with dynamo (sglang-torchtpu's
+   lowered-graph store, under `engine/`), load the programs an earlier PR run compiled.
 4. **Runner.** `run_jobset.sh` creates the JobSet, fails if Kueue made no Workload for it, waits for admission with
    whatever the 6-hour runner budget leaves after the run, re-mints the one-hour cluster token every 40 minutes,
    streams the pod log and reports the JobSet's `Completed` / `Failed` condition. The JobSet is deleted when the

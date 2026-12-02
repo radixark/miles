@@ -38,10 +38,10 @@ two jobs share the slice.
 
 The first step of a run compiles the trainer's programs, about 20-30 minutes. The trainer's ranks share each compiled
 program, and `--compile-cache-dir <dir>` keeps them across runs, so a rerun with the same model and settings starts
-its first step in seconds. The engine keeps its warmup programs there too, under `<dir>/engine` (sglang-torchtpu's
-lowered-graph store), so a rerun's engine skips tracing and compiling them. Use a fresh directory for each torch_tpu
-build: the trainer's cache key covers the graph, shapes, compiler options, libtpu and kernel bodies, but not
-torch_tpu's own lowering code. The launcher also passes
+its first step in seconds. An engine on the direct tracer (every launcher's but GLM's) keeps its warmup programs there
+too, under `<dir>/engine` (sglang-torchtpu's lowered-graph store), so a rerun's engine skips tracing and compiling
+them. Use a fresh directory for each torch_tpu build: the trainer's cache key covers the graph, shapes, compiler
+options, libtpu and kernel bodies, but not torch_tpu's own lowering code. The launcher also passes
 `--compile-warmup` (`--no-compile-warmup` turns it off): the trainer compiles its passes on a synthetic batch at the
 end of its init, while the engine starts, so a cold run's first step no longer waits for them. Every packed microbatch
 is padded to `--seq-length`, so each pass compiles one program: packed microbatches are nearly full, and smaller
@@ -64,7 +64,8 @@ One launcher per model family, each with the same `prepare`, `sglang` and `train
 
 The MoE trainers keep every expert on each rank (EP 1); sglang serves them with EP 4. The Qwen3-30B-A3B and GLM-4.7-Flash launchers run the
 smoke recipe end to end on one v7x 2x2x1 host (cold compile caches; steps 1-2): Qwen3-30B-A3B at 266-313 s a step
-with 14 s weight syncs, GLM-4.7-Flash 4-layer at 80-82 s with 0.6-0.9 s syncs. Model and data
+with 14 s weight syncs, GLM-4.7-Flash 4-layer at 80-82 s with 0.6-0.9 s syncs. The GLM engine traces with dynamo:
+the direct tracer binds MLA's derived weights into its programs, so the engine refuses weight updates. Model and data
 default to `/root/models` and `/root/datasets` (`--model-dir`, `--data-dir`); `prepare` (and `train`, which runs
 it first) downloads the model, dapo-math-17k and aime-2024 there if missing, the GLM launcher's cuts the
 checkpoint it serves, and the Qwen3.5 launcher's adds dapo-math's "Answer:" instruction to AIME for its eval. The steps below use Qwen3-4B.
