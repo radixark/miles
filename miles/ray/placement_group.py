@@ -490,7 +490,9 @@ def create_training_loop_run_operations(args: Namespace) -> RunOperationStore:
     if not args.save:
         unavailable_reasons["checkpoint"] = "this run was started without --save, so it has no checkpoint directory"
     elif args.debug_rollout_only:
-        unavailable_reasons["checkpoint"] = "this run was started with --debug-rollout-only, so its trainers never save"
+        unavailable_reasons["checkpoint"] = (
+            "this run was started with --debug-rollout-only, so its trainers never save"
+        )
     if args.train_backend == "megatron":
         unavailable_reasons["profile"] = (
             "the megatron backend profiles only by its startup flags (--use-pytorch-profiler)"
