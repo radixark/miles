@@ -14,7 +14,7 @@ import time
 from abc import ABC, abstractmethod
 from argparse import ArgumentParser, Namespace
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
@@ -23,6 +23,7 @@ from miles.rollout.filter_hub.common_filters import (
     GroupWeightVersionStats,
     apply_aborted_filter,
     apply_missing_reward_filter,
+    drop_aborted_trajectories,
     group_staleness,
     group_weight_version_stats,
 )
@@ -45,7 +46,7 @@ NO_PROGRESS_WARN_SECS = 30.0
 class UnusedReason(str, Enum):
     ABORTED = "aborted"
     STALE = "stale"
-    # Restored from a checkpoint with output store refs, whose objects did not survive the restart.
+    # Restored from a checkpoint in a form this run cannot train (store refs, inline replay, or partial group).
     RESTORED = "restored"
 
 
@@ -88,6 +89,9 @@ class DataBufferConstructorInput:
 class DataBufferInput:
     prompt_group: list[Sample]  # resubmittable, for recycling
     group: Group  # finished samples
+    # Source indices and trajectory count of aborted trajectories split off on put; defaults stay safe for older checkpoints.
+    dropped_aborted_indices: tuple[int, ...] = ()
+    dropped_aborted_count: int = 0
 
 
 MULTI_POLICY_CHECKPOINT_UNSUPPORTED = "multi-policy rollout state is not checkpointed"
@@ -144,7 +148,8 @@ class DefaultDataBuffer(DataBuffer):
 
     Rejected on put, because the verdict is fixed once the group is generated:
 
-    - aborted groups (the generate function gave up, e.g. an agentic collect timeout)
+    - aborted groups (the generate function gave up, e.g. an agentic collect timeout); with
+      ``--use-partial-groups-on-abort`` a group at or above the ratio keeps its completed trajectories
     - groups with a missing reward
     - groups ``--dynamic-sampling-filter-path`` does not keep
 
@@ -196,6 +201,21 @@ class DefaultDataBuffer(DataBuffer):
         self._metric_selected_versioned_samples = 0
 
     async def put(self, input: DataBufferInput) -> None:
+        group, aborted = drop_aborted_trajectories(self._args, input.group)
+        if aborted:
+            self._metric_gatherer.on_aborted_trajectories_drop(aborted)
+            # Nothing reads them; their ownership drop waits for consumption, as a stale group still retries whole.
+            record_dropped_samples(aborted)
+            for sample in iter_samples(aborted):
+                # Handed over: the prompt group still holds them, and a later drop of it must not hand them over again.
+                sample.rollout_store_plan = None
+            dropped_indices = SampleOwnershipRecorder.source_sample_indices(aborted)
+            input = replace(
+                input,
+                group=group,
+                dropped_aborted_indices=dropped_indices,
+                dropped_aborted_count=len(aborted),
+            )
         if not self._preput_filter(input):
             return
 
@@ -269,6 +289,12 @@ class DefaultDataBuffer(DataBuffer):
                 del self._buffer[:num_groups]
             self._cond.notify_all()  # wake producers blocked on a full buffer
             for entry in entries:
+                if entry.dropped_aborted_indices:
+                    SampleOwnershipRecorder.log_dropped_source_sample_indices(
+                        args=self._args,
+                        source_sample_indices=list(entry.dropped_aborted_indices),
+                        reason="aborted",
+                    )
                 version_stats = group_weight_version_stats(entry.group)
                 if (staleness := version_stats.oldest_lag(current_version)) is not None:
                     self._metric_consumed_staleness.append(staleness)
@@ -315,10 +341,22 @@ class DefaultDataBuffer(DataBuffer):
     def state_dict(self) -> list[DataBufferInput]:
         return list(self._buffer)
 
+    def _is_disallowed_partial(self, entry: DataBufferInput) -> bool:
+        if not entry.dropped_aborted_count:
+            return False
+        if not self._args.use_partial_groups_on_abort:
+            return True
+        return (
+            len(entry.group) / (len(entry.group) + entry.dropped_aborted_count)
+            < self._args.partial_groups_on_abort_min_ratio
+        )
+
     def load_state_dict(self, state: list[DataBufferInput]) -> None:
         assert not self._buffer
         for entry in state:
-            if regenerated_on_restore(entry.group, use_output_store=self._args.use_output_store):
+            if regenerated_on_restore(
+                entry.group, use_output_store=self._args.use_output_store
+            ) or self._is_disallowed_partial(entry):
                 record_dropped_samples([entry.prompt_group, entry.group])
                 self._unused_handler_fn(entry.prompt_group, UnusedReason.RESTORED)
             else:

@@ -126,30 +126,43 @@ class TestLegacyRolloutSampleOwnership:
             assert event.source_sample_indices == [7]
             assert event.reason == "aborted"
 
-    async def test_oversampling_records_the_finished_group_not_selected(self, monkeypatch, tmp_path: Path) -> None:
-        """The legacy oversampling branch resolves a completed group beyond the target."""
-        groups = [[make_sample(index=0, reward=0.0)], [make_sample(index=1, reward=1.0)]]
+    async def _run_rollout(
+        self,
+        monkeypatch,
+        tmp_path: Path,
+        groups: list[list[Sample]],
+        *,
+        load_function: Any = None,
+        **arg_overrides: Any,
+    ):
         args = make_args(
-            enable_sample_ownership_checker=True,
-            rollout_batch_size=1,
-            over_sampling_batch_size=2,
-            n_samples_per_prompt=1,
-            dynamic_sampling_filter_path=None,
-            rollout_sample_filter_path=None,
-            rollout_all_samples_process_path=None,
-            partial_rollout=False,
-            reward_key=None,
-            rollout_global_dataset=True,
+            **{
+                "enable_sample_ownership_checker": True,
+                "rollout_batch_size": 1,
+                "over_sampling_batch_size": 1,
+                "n_samples_per_prompt": 1,
+                "dynamic_sampling_filter_path": None,
+                "rollout_sample_filter_path": None,
+                "rollout_all_samples_process_path": None,
+                "partial_rollout": False,
+                "reward_key": None,
+                "rollout_global_dataset": True,
+                **arg_overrides,
+            }
         )
         state = _GenerateState(groups)
         monkeypatch.setattr(sglang_rollout, "GenerateState", lambda _args: state)
-        monkeypatch.setattr(sglang_rollout, "load_function", lambda _path: None)
+        monkeypatch.setattr(sglang_rollout, "load_function", lambda _path: load_function)
         monkeypatch.setattr(sglang_rollout.dumper_utils, "configure_sglang", _no_op)
         monkeypatch.setattr(sglang_rollout, "abort", _empty_list)
         monkeypatch.setattr(sglang_rollout, "recompute_samples_rollout_logprobs_via_prefill", _no_op)
         set_event_logger(EventLogger(log_dir=tmp_path, source=SimpleProcessIdentity(component="rollout_executor")))
+        return await sglang_rollout.generate_rollout_async(args, 4, lambda count: [None] * count)
 
-        output, _ = await sglang_rollout.generate_rollout_async(args, 4, lambda count: [None] * count)
+    async def test_oversampling_records_the_finished_group_not_selected(self, monkeypatch, tmp_path: Path) -> None:
+        """The legacy oversampling branch resolves a completed group beyond the target."""
+        groups = [[make_sample(index=0, reward=0.0)], [make_sample(index=1, reward=1.0)]]
+        output, _ = await self._run_rollout(monkeypatch, tmp_path, groups, over_sampling_batch_size=2)
 
         [event] = _drop_events(tmp_path)
         assert event.reason == "oversampling"
@@ -158,60 +171,42 @@ class TestLegacyRolloutSampleOwnership:
     async def test_dynamic_filter_records_the_rejected_source(self, monkeypatch, tmp_path: Path) -> None:
         """The legacy dynamic-filter branch resolves the rejected source sample."""
         groups = [[make_sample(index=0, reward=0.0)], [make_sample(index=1, reward=1.0)]]
-        args = make_args(
-            enable_sample_ownership_checker=True,
-            rollout_batch_size=1,
-            over_sampling_batch_size=1,
-            n_samples_per_prompt=1,
+        await self._run_rollout(
+            monkeypatch,
+            tmp_path,
+            groups,
             dynamic_sampling_filter_path="filter",
-            rollout_sample_filter_path=None,
-            rollout_all_samples_process_path=None,
-            partial_rollout=False,
-            reward_key=None,
-            rollout_global_dataset=True,
+            load_function=lambda _args, group: DynamicFilterOutput(keep=group[0].index == 1, reason="low"),
         )
-        state = _GenerateState(groups)
-        monkeypatch.setattr(sglang_rollout, "GenerateState", lambda _args: state)
-        monkeypatch.setattr(
-            sglang_rollout,
-            "load_function",
-            lambda _path: lambda _args, group: DynamicFilterOutput(keep=group[0].index == 1, reason="low"),
-        )
-        monkeypatch.setattr(sglang_rollout.dumper_utils, "configure_sglang", _no_op)
-        monkeypatch.setattr(sglang_rollout, "abort", _empty_list)
-        monkeypatch.setattr(sglang_rollout, "recompute_samples_rollout_logprobs_via_prefill", _no_op)
-        set_event_logger(EventLogger(log_dir=tmp_path, source=SimpleProcessIdentity(component="rollout_executor")))
-
-        await sglang_rollout.generate_rollout_async(args, 4, lambda count: [None] * count)
 
         [event] = _drop_events(tmp_path)
         assert event.source_sample_indices == [0]
         assert event.reason == "dynamic_filter"
 
+    async def test_a_partial_group_records_the_aborted_source_it_leaves_out(self, monkeypatch, tmp_path: Path) -> None:
+        group = [make_sample(index=index, reward=1.0) for index in range(4)]
+        group[3].status = Sample.Status.ABORTED
+        output, _ = await self._run_rollout(
+            monkeypatch, tmp_path, [group], use_partial_groups_on_abort=True, n_samples_per_prompt=4
+        )
+
+        assert [sample.index for sample in output.samples[0]] == [0, 1, 2]
+        assert output.metrics["rollout/aborted_trajectories_dropped"] == 1
+        [event] = _drop_events(tmp_path)
+        assert (event.source_sample_indices, event.reason) == ([3], "aborted")
+
     async def test_sample_filter_records_removed_sources(self, monkeypatch, tmp_path: Path) -> None:
         """The legacy final sample filter resolves every group it removes in place."""
         groups = [[make_sample(index=0, reward=0.0)], [make_sample(index=1, reward=1.0)]]
-        args = make_args(
-            enable_sample_ownership_checker=True,
+        await self._run_rollout(
+            monkeypatch,
+            tmp_path,
+            groups,
             rollout_batch_size=2,
             over_sampling_batch_size=2,
-            n_samples_per_prompt=1,
-            dynamic_sampling_filter_path=None,
             rollout_sample_filter_path="filter",
-            rollout_all_samples_process_path=None,
-            partial_rollout=False,
-            reward_key=None,
-            rollout_global_dataset=True,
+            load_function=lambda _args, data: data.pop(),
         )
-        state = _GenerateState(groups)
-        monkeypatch.setattr(sglang_rollout, "GenerateState", lambda _args: state)
-        monkeypatch.setattr(sglang_rollout, "load_function", lambda _path: lambda _args, data: data.pop())
-        monkeypatch.setattr(sglang_rollout.dumper_utils, "configure_sglang", _no_op)
-        monkeypatch.setattr(sglang_rollout, "abort", _empty_list)
-        monkeypatch.setattr(sglang_rollout, "recompute_samples_rollout_logprobs_via_prefill", _no_op)
-        set_event_logger(EventLogger(log_dir=tmp_path, source=SimpleProcessIdentity(component="rollout_executor")))
-
-        await sglang_rollout.generate_rollout_async(args, 4, lambda count: [None] * count)
 
         [event] = _drop_events(tmp_path)
         assert event.source_sample_indices == [1]

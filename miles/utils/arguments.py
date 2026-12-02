@@ -351,6 +351,7 @@ def parse_args_and_get_parser(
         previous_arg_names = set(vars(args))
         megatron_validate_args(args)
         validate_lora_args_after_megatron(args)
+        _validate_partial_groups_on_abort_args(args)
 
         # always use varlen
         args.variable_seq_lengths = True
@@ -1530,6 +1531,8 @@ def miles_validate_args(args):
             "is data-dependent; this configuration is not supported."
         )
 
+    _validate_partial_groups_on_abort_args(args)
+
     if args.balance_by_flops:
         assert args.use_dynamic_batch_size, "--balance-by-flops requires --use-dynamic-batch-size"
 
@@ -2099,6 +2102,74 @@ def miles_validate_args(args):
         raise ValueError("--mini-ft-controller-enable requires --api-server-port to be set (non-zero)")
 
     _validate_deploy_component(args)
+
+
+def _validate_partial_groups_on_abort_args(args) -> None:
+    if not args.use_partial_groups_on_abort:
+        return
+    assert 0 < args.partial_groups_on_abort_min_ratio <= 1, "--partial-groups-on-abort-min-ratio must be in (0, 1]"
+    assert (
+        args.use_dynamic_global_batch_size
+    ), "--use-partial-groups-on-abort varies the sample count, so it requires --use-dynamic-global-batch-size"
+    if args.debug_rollout_only or args.megatron_config is not None:
+        return
+
+    total_gpus = args.actor_num_nodes * args.actor_num_gpus_per_node
+    if args.train_backend == "megatron":
+        model_parallel_size = compute_megatron_world_size_except_dp(args)
+        vpp_enabled = (
+            (vars(args).get("virtual_pipeline_model_parallel_size") or 1) > 1
+            or args.num_layers_per_virtual_pipeline_stage is not None
+            or (args.num_virtual_stages_per_pipeline_rank or 1) > 1
+        )
+        mb_group = args.pipeline_model_parallel_size if vpp_enabled else 1
+    elif args.train_backend == "torchtitan":
+        model_parallel_size = (
+            args.tensor_model_parallel_size * args.pipeline_model_parallel_size * args.context_parallel_size
+        )
+        mb_group = 1
+    else:
+        model_parallel_size = args.context_parallel_size
+        mb_group = 1
+
+    if total_gpus <= 0 or model_parallel_size <= 0 or total_gpus % model_parallel_size != 0:
+        return
+    dp_size = total_gpus // model_parallel_size
+    align_to = dp_size * mb_group
+
+    if dp_size > 1:
+        assert args.train_backend == "megatron", (
+            "--use-partial-groups-on-abort with dp_size > 1 requires the rollout-side DP schedule "
+            f"(--train-backend megatron); got --train-backend {args.train_backend}"
+        )
+        assert not args.multi_lora, (
+            "--use-partial-groups-on-abort with dp_size > 1 requires the rollout-side DP schedule, "
+            "which multi-LoRA does not use"
+        )
+        assert args.multimodal_keys is None and not args.multimodal_token_space_processing, (
+            "--use-partial-groups-on-abort with dp_size > 1 requires the rollout-side DP schedule, "
+            "which multimodal batches do not use"
+        )
+    if align_to > 1:
+        assert args.use_dynamic_batch_size, (
+            "--use-partial-groups-on-abort with "
+            f"align_to={align_to} (dp_size={dp_size}, mb_group={mb_group}) requires --use-dynamic-batch-size"
+        )
+
+    if args.rollout_batch_size is not None:
+        min_group_samples = next(
+            k
+            for k in range(1, args.n_samples_per_prompt + 1)
+            if k / args.n_samples_per_prompt >= args.partial_groups_on_abort_min_ratio
+        )
+        min_batch_samples = args.rollout_batch_size * min_group_samples
+        assert min_batch_samples >= align_to, (
+            f"--use-partial-groups-on-abort can retain as few as {min_batch_samples} samples per rollout "
+            f"(rollout_batch_size={args.rollout_batch_size} * min_group_samples={min_group_samples}), "
+            f"below the training schedule alignment threshold {align_to} (dp_size={dp_size}"
+            + (f", mb_group={mb_group}" if mb_group > 1 else "")
+            + ")"
+        )
 
 
 def validate_skip_actor_forward_only(args) -> None:

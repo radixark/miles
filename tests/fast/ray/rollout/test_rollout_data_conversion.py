@@ -179,6 +179,92 @@ class TestCompactDynamicGlobalBatchSize:
             split_train_data_by_dp(args, data, train_parallel_config=config)
 
 
+class TestPartialGroupsOnAbortConversion:
+    def _build_groups(self, *, num_groups: int, n_samples_per_prompt: int, token_len: int = 8) -> list[list]:
+        groups = []
+        idx = 0
+        for g in range(num_groups):
+            count = n_samples_per_prompt - 1 if g == 0 else n_samples_per_prompt
+            group = []
+            for i in range(count):
+                s = make_sample(
+                    index=idx,
+                    group_index=g,
+                    tokens=list(range(token_len)),
+                    response_length=token_len // 2,
+                    reward=1.0 if i == 0 else 0.0,
+                )
+                group.append(s)
+                idx += 1
+            groups.append(group)
+        return groups
+
+    def _run_pipeline(self, *, config, groups, max_tokens_per_gpu: int = 1024):
+        args = make_args(
+            rollout_batch_size=len(groups),
+            n_samples_per_prompt=4,
+            use_partial_groups_on_abort=True,
+            use_dynamic_global_batch_size=True,
+            use_dynamic_batch_size=True,
+            max_tokens_per_gpu=max_tokens_per_gpu,
+            advantage_estimator="grpo",
+            rewards_normalization=True,
+            grpo_std_normalization=False,
+        )
+        samples, metadata = postprocess_rollout_data(args=args, data=groups, train_parallel_config=config)
+        data = convert_samples_to_train_data(
+            args,
+            samples,
+            metadata=metadata,
+            custom_convert_samples_to_train_data_func=None,
+            custom_reward_post_process_func=None,
+        )
+        shards = split_train_data_by_dp(args, data, train_parallel_config=config)
+        return samples, data, shards
+
+    def test_non_compact_partial_group_keeps_trailing_healthy_groups_intact_on_multi_dp(self):
+        """dp_size=8 with 31 non-compact samples (1 partial + 7 healthy groups) must not tail-trim to 24
+        or split the trailing healthy group before GRPO normalization."""
+        config = make_train_parallel_config(dp_size=8, supports_precomputed_schedule=True)
+        groups = self._build_groups(num_groups=8, n_samples_per_prompt=4)
+
+        samples, data, shards = self._run_pipeline(config=config, groups=groups)
+
+        assert len(samples) == 31
+        assert data["dynamic_global_batch_size"] == 31
+        assert [shard["num_rollouts"] for shard in shards] == [[31]] * 8
+        assert sorted(idx for shard in shards for idx in shard["sample_indices"]) == list(range(31))
+        # Trailing healthy group (last 4 samples, rewards [1, 0, 0, 0]) kept intact with non-zero GRPO advantages.
+        assert data["rewards"][-4:] == pytest.approx([0.75, -0.25, -0.25, -0.25])
+
+    def test_vpp_partial_group_schedules_aligned_microbatches(self):
+        """Megatron VPP (dp_size=2, pp_size=4 -> align_to=8) with 15 samples schedules all 15 samples into
+        a multiple of mb_group=4 microbatches per DP rank."""
+        config = make_train_parallel_config(
+            dp_size=2,
+            vpp_size=2,
+            microbatch_group_size_per_vp_stage=4,
+            supports_precomputed_schedule=True,
+        )
+        groups = self._build_groups(num_groups=4, n_samples_per_prompt=4, token_len=16)
+
+        samples, data, shards = self._run_pipeline(config=config, groups=groups, max_tokens_per_gpu=1024)
+
+        assert len(samples) == 15
+        assert data["dynamic_global_batch_size"] == 15
+        assert [shard["num_rollouts"] for shard in shards] == [[15], [15]]
+        for shard in shards:
+            assert shard["num_microbatches"][0] % 4 == 0
+        assert sorted(idx for shard in shards for idx in shard["sample_indices"]) == list(range(15))
+
+    def test_training_side_schedule_rejects_unaligned_partial_group_on_multi_dp(self):
+        config = make_train_parallel_config(dp_size=4, supports_precomputed_schedule=False)
+        groups = self._build_groups(num_groups=2, n_samples_per_prompt=4)
+
+        with pytest.raises(ValueError, match="only the rollout-side DP schedule trains"):
+            self._run_pipeline(config=config, groups=groups)
+
+
 class TestValidateRolloutIdAnnotated:
     def test_compact_siblings_next_to_a_bare_sample_are_still_validated(self):
         """A bare sample first in a mixed-dataset group used to skip the check for the compact list after it."""

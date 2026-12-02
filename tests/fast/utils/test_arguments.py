@@ -3721,6 +3721,126 @@ class TestValidateSkipActorForwardOnly:
         )
 
 
+class TestPartialGroupsOnAbort:
+    _BASE = [
+        "--num-rollout",
+        "1",
+        "--use-partial-groups-on-abort",
+        "--use-dynamic-global-batch-size",
+        *DYNAMIC_BATCH_ARGS,
+    ]
+
+    @pytest.mark.parametrize(
+        ("extra", "message"),
+        [
+            (["--partial-groups-on-abort-min-ratio", "0"], r"must be in \(0, 1\]"),
+            ([], "requires --use-dynamic-global-batch-size"),
+        ],
+    )
+    def test_an_unusable_setting_is_rejected(self, extra, message):
+        parser = get_megatron_arg_parser()
+        args = parser.parse_args(["--num-rollout", "1", "--use-partial-groups-on-abort", *extra, *REQUIRED_ARGS])
+
+        with pytest.raises(AssertionError, match=message):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize(
+        ("extra", "message"),
+        [
+            (
+                # dp_size=4, rollout_batch_size=1, n_samples_per_prompt=4 -> min retained 3 < 4
+                ["--actor-num-gpus-per-node", "4", "--rollout-batch-size", "1", "--n-samples-per-prompt", "4"],
+                "below the training schedule alignment threshold 4",
+            ),
+            (
+                # VPP: dp_size=2, pp_size=4 -> align_to=8; rollout_batch_size=2, n_samples_per_prompt=4 -> min 6 < 8
+                [
+                    "--actor-num-gpus-per-node",
+                    "8",
+                    "--pipeline-model-parallel-size",
+                    "4",
+                    "--num-layers-per-virtual-pipeline-stage",
+                    "2",
+                    "--rollout-batch-size",
+                    "2",
+                    "--n-samples-per-prompt",
+                    "4",
+                ],
+                "below the training schedule alignment threshold 8",
+            ),
+            (
+                ["--actor-num-gpus-per-node", "4", "--multimodal-keys", '{"image": "images"}', *REQUIRED_ARGS],
+                "multimodal batches do not use",
+            ),
+        ],
+    )
+    def test_misaligned_or_unsupported_multi_dp_config_is_rejected(self, extra, message):
+        parser = get_megatron_arg_parser()
+        args = parser.parse_args([*self._BASE, *extra])
+
+        with pytest.raises(AssertionError, match=message):
+            miles_validate_args(args)
+
+    def test_static_batch_size_on_multi_dp_is_rejected(self):
+        parser = get_megatron_arg_parser()
+        args = parser.parse_args(
+            [
+                "--num-rollout",
+                "1",
+                "--use-partial-groups-on-abort",
+                "--use-dynamic-global-batch-size",
+                "--actor-num-gpus-per-node",
+                "4",
+                *REQUIRED_ARGS,
+            ]
+        )
+
+        with pytest.raises(AssertionError, match="requires --use-dynamic-batch-size"):
+            miles_validate_args(args)
+
+    def test_vpp_config_with_enough_min_samples_is_accepted(self):
+        parser = get_megatron_arg_parser()
+        args = parser.parse_args(
+            [
+                *self._BASE,
+                "--actor-num-gpus-per-node",
+                "8",
+                "--pipeline-model-parallel-size",
+                "4",
+                "--num-layers-per-virtual-pipeline-stage",
+                "2",
+                "--rollout-batch-size",
+                "3",
+                "--n-samples-per-prompt",
+                "4",
+            ]
+        )
+        miles_validate_args(args)
+
+    @pytest.mark.parametrize("gpus,should_pass", [(1, True), (4, False)])
+    def test_fsdp_backend_rejected_only_when_dp_size_exceeds_one(self, gpus: int, should_pass: bool):
+        parser = build_fsdp_parser()
+        get_miles_extra_args_provider()(parser)
+        args = parser.parse_args(
+            [
+                *self._BASE,
+                "--train-backend",
+                "fsdp",
+                "--actor-num-gpus-per-node",
+                str(gpus),
+                "--rollout-batch-size",
+                "4",
+                "--n-samples-per-prompt",
+                "4",
+            ]
+        )
+        if should_pass:
+            miles_validate_args(args)
+        else:
+            with pytest.raises(AssertionError, match="requires the rollout-side DP schedule"):
+                miles_validate_args(args)
+
+
 class TestRunUuidResolution:
     def _parse(self, extra: list[str]):
         parser = get_megatron_arg_parser()
