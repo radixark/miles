@@ -101,7 +101,8 @@ def gated_delta_rule(
     """attn_gym's `chunk_gdn` (gated delta rule on l2-normalized q, k; scale K^-0.5) with the state reset per segment.
 
     The chunked form of the recurrence, in fp32. Within a chunk, decays exp(G_i - G_j) are only taken for j <= i
-    of one segment, so they never exceed 1; the state crosses chunks in a scan.
+    of one segment, so they never exceed 1; the state crosses chunks in a scan. A chunk of 128 measured fastest for
+    training Qwen3.5-0.8B on tpu7x: 256 was 20 % slower, 512 63 % slower and 32 or 64 no faster.
     """
     seq_len, num_heads, key_dim = v_THV.shape[0], v_THV.shape[1], q_THK.shape[-1]
     # each query/key head serves a run of consecutive value heads
