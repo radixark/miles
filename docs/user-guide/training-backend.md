@@ -296,8 +296,8 @@ curl localhost:<port>/api/v1/operations/<id>                   # Pending -> Runn
 `Succeeded` means the checkpoint is on disk; its `result` names the step. A run without `--save`
 answers 409. `PATCH /api/v1/config` with `{"save_interval": N}` and / or `{"eval_interval": N}`
 changes the intervals from the next save and eval decision on, including the rollout now
-training; a value the startup checks would reject (for
-example one that breaks `--keep-checkpoint-every`) answers 409 and changes nothing.
+training. A patch must still pass the startup rules on these intervals (`--save`, a configured
+eval, `--keep-checkpoint-every`, snapshot eval); one that does not answers 409 and changes nothing.
 
 ### 6. Hooking into the loop
 
