@@ -273,6 +273,50 @@ class TestBasicMultiTurn:
         verify_samples(result.sample, expected)
 
 
+class TestRolloutSkipReturnLogprob:
+    """--rollout-skip-return-logprob: tool turns run with no rollout log-probs anywhere on the sample."""
+
+    @pytest.mark.parametrize(
+        "generation_env", [{"args_kwargs": {"extra_argv": ["--rollout-skip-return-logprob"]}}], indirect=True
+    )
+    def test_two_turns_with_tool_call_without_logprobs(self, variant, generation_env):
+        if variant != "multi_turn":
+            pytest.skip("the session server builds its own backend request, which always asks for logprobs")
+
+        S = TwoTurnStub
+
+        def process_fn(prompt: str) -> ProcessResult:
+            base_result = S.process_fn(prompt)
+            num_tokens = len(TOKENIZER.encode(base_result.text, add_special_tokens=False))
+            version = "7" if base_result.text == S.FIRST_RESPONSE else "8"
+            return replace(
+                base_result,
+                meta_info=ProcessResultMetaInfo(weight_versions=[{"version": version, "start": 0, "end": num_tokens}]),
+            )
+
+        generation_env.mock_server.process_fn = process_fn
+        result = _run_generate(variant, generation_env, make_sample(prompt=S.PROMPT))
+
+        assert [r["return_logprob"] for r in result.requests] == [False, False]
+        sample = result.sample
+        full_response = S.FIRST_RESPONSE + S.FIRST_TOOL_RESPONSE + S.SECOND_RESPONSE
+        assert sample.response == full_response
+        assert sample.response_length == token_len(full_response)
+        assert sample.rollout_log_probs is None
+        assert [(mask, len(list(group))) for mask, group in groupby(sample.loss_mask)] == [
+            (1, token_len(S.FIRST_RESPONSE)),
+            (0, token_len(S.FIRST_TOOL_RESPONSE)),
+            (1, token_len(S.SECOND_RESPONSE)),
+        ]
+        first, second = (call.spans[0] for call in sample.weight_versions)
+        assert (first.abs_start, first.abs_end) == (
+            len(S.FIRST_PROMPT_TOKEN_IDS),
+            len(S.FIRST_PROMPT_TOKEN_IDS) + token_len(S.FIRST_RESPONSE),
+        )
+        assert second.abs_end == len(sample.tokens)
+        sample.validate()
+
+
 class TestRadixCacheExtraKey:
     def test_every_turn_of_a_started_sample_carries_its_kv_cache_namespace(self, variant, generation_env):
         """Both turns of a multi-turn sample send the same namespace key and the sample keeps it."""

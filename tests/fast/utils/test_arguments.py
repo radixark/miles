@@ -429,6 +429,21 @@ class TestExternalRolloutValidation:
         assert args.rollout_external is False
 
 
+class TestRolloutSkipReturnLogprobValidation:
+    @staticmethod
+    def _parse(extra: list[str]) -> argparse.Namespace:
+        parser = get_megatron_arg_parser()
+        return parser.parse_args(["--num-rollout", "1", "--rollout-skip-return-logprob", *extra, *REQUIRED_ARGS])
+
+    def test_the_flag_alone_validates(self) -> None:
+        miles_validate_args(self._parse([]))
+
+    @pytest.mark.parametrize("extra", [["--use-rollout-logprobs"], ["--use-tis"], ["--rollout-top-logprobs-num", "4"]])
+    def test_a_rollout_logprob_consumer_is_refused(self, extra: list[str]) -> None:
+        with pytest.raises(AssertionError, match="--rollout-skip-return-logprob cannot be combined with"):
+            miles_validate_args(self._parse(extra))
+
+
 class TestEventDirectoryDefaults:
     @staticmethod
     def _parse(extra: list[str]) -> argparse.Namespace:

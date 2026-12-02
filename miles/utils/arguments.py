@@ -1503,6 +1503,22 @@ def miles_validate_args(args):
     if args.use_rollout_logprobs:
         assert not args.use_tis, "use_rollout_logprobs and use_tis cannot be set at the same time."
 
+    if args.rollout_skip_return_logprob:
+        consumers = {
+            "--use-rollout-logprobs": args.use_rollout_logprobs,
+            "--use-tis": args.use_tis,
+            "--get-mismatch-metrics": args.get_mismatch_metrics,
+            "--custom-tis-function-path": args.custom_tis_function_path is not None,
+            "--score-centering-is": args.score_centering_is != "none",
+            "--rollout-top-logprobs-num": bool(args.rollout_top_logprobs_num),
+            "--use-sampling-support-replay": args.use_sampling_support_replay,
+            "--true-on-policy-mode": args.true_on_policy_mode,
+        }
+        active = [flag for flag, on in consumers.items() if on]
+        assert (
+            not active
+        ), f"--rollout-skip-return-logprob cannot be combined with {', '.join(active)}: they read the rollout log-probs"
+
     if args.get_mismatch_metrics:
         assert (
             args.custom_tis_function_path is not None

@@ -94,13 +94,19 @@ class WeightVersionsPerCall:
         return max(compute_numeric_versions_of_spans(self.spans), default=None)
 
     @staticmethod
-    def from_meta_info(meta_info: dict, output_end: int) -> "WeightVersionsPerCall":
-        num_output_tokens = len(meta_info.get("output_token_logprobs") or [])
+    def from_meta_info(meta_info: dict, output_end: int, *, logprobs_requested: bool = True) -> "WeightVersionsPerCall":
+        # With return_logprob the per-token list is authoritative (it is what the caller appended). A request
+        # that deliberately asked for no log-probs (--rollout-skip-return-logprob) appends output_ids instead,
+        # whose length the engine reports as completion_tokens.
+        if logprobs_requested:
+            num_output_tokens = len(meta_info.get("output_token_logprobs") or [])
+        else:
+            num_output_tokens = int(meta_info.get("completion_tokens") or 0)
         if (raw_spans := meta_info.get("weight_versions")) is not None:
             output_relative = [(span["version"], span["start"], span["end"]) for span in raw_spans]
             assert all(end <= num_output_tokens for _, _, end in output_relative), (
-                f"weight version spans {raw_spans} extend past the {num_output_tokens} output tokens implied by "
-                f"output_token_logprobs; anchoring spans relies on return_logprob reporting every output token"
+                f"weight version spans {raw_spans} extend past the {num_output_tokens} output tokens the response "
+                f"reported (output_token_logprobs, or completion_tokens when log-probs were not requested)"
             )
         elif meta_info.get("weight_version") is not None:
             assert num_output_tokens > 0 or not meta_info.get("completion_tokens"), (
@@ -501,7 +507,7 @@ class Sample:
     def oldest_prefill_weight_version(self) -> int | None:
         return min(compute_numeric_versions_of_spans(self.all_prefill_weight_version_spans), default=None)
 
-    def update_from_meta_info(self, args, meta_info: dict):
+    def update_from_meta_info(self, args, meta_info: dict, *, logprobs_requested: bool = True):
         """
         Update the sample with new information from meta_info returned by the rollout engine.
         And extract
@@ -513,7 +519,11 @@ class Sample:
         # Collect prefix cache statistics
         self.prefix_cache_info.add(meta_info=meta_info)
 
-        self.weight_versions.append(WeightVersionsPerCall.from_meta_info(meta_info, output_end=len(self.tokens)))
+        self.weight_versions.append(
+            WeightVersionsPerCall.from_meta_info(
+                meta_info, output_end=len(self.tokens), logprobs_requested=logprobs_requested
+            )
+        )
 
         match meta_info["finish_reason"]["type"]:
             case "length":
