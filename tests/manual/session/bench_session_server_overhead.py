@@ -431,6 +431,7 @@ def _build_server_config(
         rollout_sampling_logprobs_mode="selected",
         rollout_temperature=1.0,
         output_store_backend_config=None,
+        resolve_external_inference_url=False,
     )
 
 
