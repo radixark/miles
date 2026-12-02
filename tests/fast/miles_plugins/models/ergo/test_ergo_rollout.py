@@ -1,13 +1,17 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
 import sentencepiece as spm
-from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
 
-from miles.rollout.rm_hub.deepscaler import get_deepscaler_rule_based_reward
-from miles.utils.types import Sample
-from miles_plugins.models.ergo import rollout
-from miles_plugins.models.ergo.tokenizer import ErgoTrainTokenizer
+# sglang ships Ergo's tokenizer only from the release that adds the model
+pytest.importorskip("sglang.srt.tokenizer.ergo_tokenizer")
+from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer  # noqa: E402
+
+from miles.rollout.rm_hub.deepscaler import get_deepscaler_rule_based_reward  # noqa: E402
+from miles.utils.types import Sample  # noqa: E402
+from miles_plugins.models.ergo import rollout  # noqa: E402
+from miles_plugins.models.ergo.tokenizer import ErgoTrainTokenizer  # noqa: E402
 
 _CONTROL_PIECES = ["<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>", "<ctrl100>"]
 

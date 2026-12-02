@@ -4,7 +4,8 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from miles_plugins.mbridge.ergo import _ErgoSafeTensorIO
+pytest.importorskip("mbridge")
+from miles_plugins.mbridge.ergo import _ErgoSafeTensorIO  # noqa: E402
 
 NUM_EXPERTS = 8
 STACKS = ("layers.1.feed_forward.up_proj", "layers.1.feed_forward.down_proj")
