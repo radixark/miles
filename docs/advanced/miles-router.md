@@ -51,7 +51,10 @@ hold yet (`routed_experts_start_len`), unless `--pause-generation-mode retract`
 can recompute the prefix on a weight update. The
 trainer pushes the arrays through `RoutingReplayManager`
 (`miles/utils/replay_base.py`), and `replay_utils.py` plugs them into the
-forward pass so recorded routes are used instead of recomputed ones.
+forward pass so recorded routes are used instead of recomputed ones. Each
+token's recorded experts go back in descending order of the trainer's scores,
+as its own top-k returns them, so the row order SGLang sends (sorted under
+`zstd`) does not change the routing probabilities.
 
 ## Memory cost
 
