@@ -213,6 +213,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "num_microbatches",
                 "micro_batch_indices",
                 "num_rollouts",
+                "num_score_only_microbatches",
                 "n_adapters",
                 "adapter_slots",
                 "prompt_group_sizes",
@@ -238,6 +239,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                         "entropy",
                         "topk_logprob_abs_diff",
                         "topk_set_mismatch",
+                        "train_rollout_logprob_abs_diff",
                     ]:
                         sum_of_sample_mean = get_sum_of_sample_mean(
                             total_lengths,

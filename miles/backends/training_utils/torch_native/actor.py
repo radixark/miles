@@ -249,12 +249,23 @@ class TorchNativeTrainRayActor(TrainRayActor):
         )
         data_iterator = data_iterators[0]
 
+        # Rows the schedule left out of training are scored after the trained ones (--score-untrained-samples).
+        num_score_only_microbatches = rollout_data.get("num_score_only_microbatches", 0)
+        scored_microbatches = num_microbatches + ([num_score_only_microbatches] if num_score_only_microbatches else [])
         if self.ref_runner is not None:
             with routing_replay.stage(routing_replay.FALLTHROUGH), self._ref_context():
-                rollout_data.update(self._log_probs(self.ref_runner, data_iterator, num_microbatches, "ref_"))
+                rollout_data.update(self._log_probs(self.ref_runner, data_iterator, scored_microbatches, "ref_"))
         with routing_replay.stage(routing_replay.log_prob_stage(self.args)):
-            rollout_data.update(self._log_probs(runner, data_iterator, num_microbatches))
+            rollout_data.update(self._log_probs(runner, data_iterator, scored_microbatches))
         routing_replay.rewind()
+        if num_score_only_microbatches:
+            # The loss reports this gap over the rows it trains on; this one covers every scored row.
+            rollout_data["train_rollout_logprob_abs_diff"] = [
+                (log_probs.float() - rollout_log_probs.float().to(log_probs.device)).abs()
+                for log_probs, rollout_log_probs in zip(
+                    rollout_data["log_probs"], rollout_data["rollout_log_probs"], strict=True
+                )
+            ]
 
         # PaddedRows keeps the per-sample tensors on the host, so their whitening reduces over the gloo group
         on_host = response_layout_type(self.args).sample_device is not None

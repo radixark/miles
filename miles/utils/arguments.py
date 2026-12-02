@@ -1561,6 +1561,16 @@ def miles_validate_args(args):
         )
 
     args.use_critic = args.advantage_estimator == "ppo"
+    args.zero_advantage_has_no_gradient = _zero_advantage_has_no_gradient(args)
+    if args.score_untrained_samples:
+        assert args.train_backend != "megatron", (
+            "--score-untrained-samples is untested with the megatron backend, whose scoring pass walks the "
+            "training micro-batch schedule"
+        )
+        assert not args.use_rollout_routing_replay and not args.use_rollout_indexer_replay, (
+            "--score-untrained-samples is untested with routing or indexer replay: the replayed decisions are "
+            "attached per training micro-batch"
+        )
     if args.use_critic:
         assert not args.indep_dp, (
             "Shared Actor/Critic PPO hands the critic outputs to a single trainer cell as external data; "
@@ -2416,3 +2426,27 @@ def _resolve_data_source_path(args: argparse.Namespace) -> None:
     if args.partial_rollout and args.data_source_path == _DEFAULT_DATA_SOURCE_PATH:
         args.data_source_path = "miles.rollout.data_source.LegacyRolloutDataSourceWithBuffer"
         logger.info("Partial rollout uses the legacy buffered data source by default")
+
+
+def _zero_advantage_has_no_gradient(args) -> bool:
+    """Whether a sample whose advantage is exactly zero contributes exactly nothing to the gradient, so the trainer
+    can leave it out. That holds only while the advantage is the per-sample reward itself and multiplies every
+    term of the loss; each condition below names a term or a rescaling that would break it."""
+    return (
+        args.loss_type == "policy_loss"
+        # the advantage of every token is the sample's normalized reward
+        and args.advantage_estimator in ("grpo", "gspo")
+        and args.kl_coef == 0
+        and not args.use_opd
+        and not args.normalize_advantages
+        # loss terms that do not carry the advantage
+        and args.entropy_coef == 0
+        and not args.use_kl_loss
+        # user functions may add such terms
+        and args.custom_tis_function_path is None
+        and args.custom_pg_loss_reducer_function_path is None
+        # the per-token loss is normalized by the tokens the trainer sees, which leaving samples out would change
+        and not args.calculate_per_token_loss
+        # megatron scales the loss by its micro-batch count; untested there
+        and args.train_backend != "megatron"
+    )

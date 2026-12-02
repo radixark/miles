@@ -67,6 +67,7 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "num_microbatches": ValueSpec(codec="auto"),
     "micro_batch_indices": ValueSpec(codec="auto"),
     "num_rollouts": ValueSpec(codec="auto"),
+    "num_score_only_microbatches": ValueSpec(codec="auto"),
 }
 
 
@@ -440,27 +441,54 @@ def split_train_data_by_dp_scheduled_raw(
     data["total_lengths"] = total_lengths
 
     global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
-    partitions, micro_batch_indices, num_microbatches, num_rollouts = build_dp_schedule(
+    rows_without_gradient = _rows_without_gradient(args, data)
+    schedule = build_dp_schedule(
         args,
         train_parallel_config,
         total_lengths,
         global_batch_size=global_batch_size,
         rollout_indices=data["rollout_ids"],
+        rows_without_gradient=rows_without_gradient,
+        score_rows_without_gradient=args.score_untrained_samples,
     )
+    partitions = schedule.partitions
 
     _log_dp_schedule_trim(args=args, data=data, partitions=partitions)
 
+    num_scheduled_rows = sum(len(partition) for partition in partitions)
+    num_trained_rows = sum(
+        len(micro_batch)
+        for rank_micro_batches in schedule.micro_batch_indices
+        for micro_batch in rank_micro_batches[: sum(schedule.num_microbatches)]
+    )
     logger.info(
         f"Rollout-side DP schedule: num_samples={len(total_lengths)}, "
-        f"num_rollouts={num_rollouts}, num_microbatches={num_microbatches}"
+        f"num_rollouts={schedule.num_rollouts}, num_microbatches={schedule.num_microbatches}, "
+        f"rows_without_gradient={len(rows_without_gradient)} "
+        f"({sum(total_lengths[row] for row in rows_without_gradient)} tokens), "
+        f"num_trained_rows={num_trained_rows}, num_trained_rollouts={schedule.num_trained_rollouts}, "
+        f"num_score_only_rows={num_scheduled_rows - num_trained_rows}"
     )
 
     shards = _package_shards(args, data, partitions)
     for rank, shard in enumerate(shards):
-        shard["num_microbatches"] = num_microbatches
-        shard["micro_batch_indices"] = micro_batch_indices[rank]
-        shard["num_rollouts"] = num_rollouts
+        shard["num_microbatches"] = schedule.num_microbatches
+        shard["micro_batch_indices"] = schedule.micro_batch_indices[rank]
+        shard["num_rollouts"] = schedule.num_rollouts
+        shard["num_score_only_microbatches"] = schedule.num_score_only_microbatches
     return shards
+
+
+def _rows_without_gradient(args: Any, data: dict[str, Any]) -> frozenset[int]:
+    """Rows whose loss is identically zero, so training on them cannot change the gradient."""
+    if args.train_backend == "megatron":
+        # megatron scales the loss by its micro-batch count; leaving rows out is untested there
+        return frozenset()
+    rows = {row for row, loss_mask in enumerate(data["loss_masks"]) if not any(loss_mask)}
+    # An "advantages" column replaces the reward as the advantage.
+    if args.zero_advantage_has_no_gradient and "advantages" not in data:
+        rows |= {row for row, reward in enumerate(data["rewards"]) if reward == 0}
+    return frozenset(rows)
 
 
 def _log_dp_schedule_trim(*, args, data: dict[str, Any], partitions: list[list[int]]) -> None:
