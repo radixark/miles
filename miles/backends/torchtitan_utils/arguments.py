@@ -10,6 +10,7 @@ from miles.utils.lora.utils import is_lora_enabled, lora_rollout_enabled
 
 _FSDP_REDUCE_DTYPES = ("float32", "bfloat16")
 TITAN_FP8_RECIPES = ("rowwise", "rowwise_with_gw_hp")
+_FLEX_BLOCK = 128
 
 
 @dataclass
@@ -33,6 +34,9 @@ class TorchtitanArgs(FSDPArgs):
     titan_fp8_recipe: str | None = None
     # module FQN substrings kept in BF16 when --titan-fp8-recipe is set
     titan_fp8_filter_fqns: list[str] = field(default_factory=list)
+    # optional padded token-length tiers for fixed-shape platforms (e.g. 4096 8192 16384); None pads every
+    # microbatch to --seq-length
+    titan_length_buckets: list[int] | None = None
 
 
 def build_torchtitan_parser(extra_args_provider=None):
@@ -76,6 +80,7 @@ def validate_torchtitan_args(args) -> None:
         raise ValueError(f"--titan-fp8-recipe {args.titan_fp8_recipe!r}: expected one of {TITAN_FP8_RECIPES}")
     if args.titan_fp8_filter_fqns and args.titan_fp8_recipe is None:
         raise ValueError("--titan-fp8-filter-fqns requires --titan-fp8-recipe")
+    _validate_length_buckets(args)
     _validate_platform_args(args)
     if args.update_weight_transfer_mode == "ici" and tpu_shared_slice.spec() is None:
         raise ValueError(
@@ -153,6 +158,45 @@ def _validate_lora_args(args) -> None:
             "--colocate-memory-peak-device gpu pauses the LoRA grad buffers of the megatron backend, "
             "which the torchtitan backend does not have; use the default cpu"
         )
+
+
+def _validate_length_buckets(args) -> None:
+    buckets = args.titan_length_buckets
+    if buckets is None:
+        return
+    if not buckets:
+        raise ValueError("--titan-length-buckets requires at least one positive bucket length")
+    if args.pipeline_model_parallel_size > 1:
+        raise ValueError(
+            "--titan-length-buckets is not supported under pipeline parallelism "
+            "(--pipeline-model-parallel-size > 1): PP stages exchange one fixed shape"
+        )
+    platform = current_platform
+    shard_divisor = args.context_parallel_size * args.tensor_model_parallel_size
+    for bucket in buckets:
+        if bucket <= 0:
+            raise ValueError(f"--titan-length-buckets entries must be positive integers, got {bucket}")
+        if bucket > args.seq_length:
+            raise ValueError(f"--titan-length-buckets entry {bucket} exceeds --seq-length {args.seq_length}")
+        if bucket % _FLEX_BLOCK != 0:
+            raise ValueError(f"--titan-length-buckets entry {bucket} must be a multiple of {_FLEX_BLOCK}")
+        if bucket % shard_divisor != 0:
+            raise ValueError(
+                f"--titan-length-buckets entry {bucket} must be divisible by cp * tp "
+                f"({args.context_parallel_size} * {args.tensor_model_parallel_size} = {shard_divisor})"
+            )
+        if not platform.dynamic_shapes:
+            if bucket % FLASH_ATTENTION_BLOCK != 0:
+                raise ValueError(
+                    f"--titan-length-buckets entry {bucket} must be a multiple of {FLASH_ATTENTION_BLOCK} on "
+                    f"{platform.device_type}: the splash attention kernel works in {FLASH_ATTENTION_BLOCK}-token blocks"
+                )
+            if args.titan_fp8_recipe is not None and (bucket // shard_divisor) % 16 != 0:
+                raise ValueError(
+                    f"--titan-fp8-recipe requires --titan-length-buckets entry / (cp * tp) "
+                    f"({bucket} / {shard_divisor} = {bucket // shard_divisor}) to be a multiple of 16 "
+                    "for torch._scaled_mm"
+                )
 
 
 def _validate_platform_args(args) -> None:

@@ -76,7 +76,11 @@ def build_model_config(
     model = builder(args.backend.titan_model_flavor, **kwargs)
     _disable_load_balancing(model)
     if not platforms.current_platform.grouped_mm:
-        _use_neuron_routed_experts(model, seq_len=args.backend.seq_length)
+        _use_neuron_routed_experts(
+            model,
+            seq_len=args.backend.seq_length,
+            length_buckets=_normalized_length_buckets(args),
+        )
     if not platforms.current_platform.flex_attention:
         _replace_inner_attention(model)
         _check_gated_delta_runs_without_tp(model, tp=parallelism.tensor_parallel_degree)
@@ -363,15 +367,26 @@ class NeuronRoutedExperts(RoutedExperts):
 _NEURON_MOE_TOKEN_MULTIPLE = 8192
 
 
-def _use_neuron_routed_experts(model: BaseModel.Config, *, seq_len: int) -> None:
+def _normalized_length_buckets(args: TrainerConfig) -> tuple[int, ...]:
+    buckets = args.backend.titan_length_buckets
+    return tuple(sorted(set(buckets))) if buckets else ()
+
+
+def _use_neuron_routed_experts(model: BaseModel.Config, *, seq_len: int, length_buckets: tuple[int, ...] = ()) -> None:
     for layer in model.layers:
         for _, experts, parent, field_name in layer.traverse(RoutedExperts.Config, recurse=True):
-            # every microbatch pads to --seq-length (static shapes)
+            # every microbatch pads to a configured length bucket or --seq-length (static shapes)
             if seq_len % _NEURON_MOE_TOKEN_MULTIPLE:
                 raise ValueError(
                     f"--seq-length {seq_len} must be a multiple of {_NEURON_MOE_TOKEN_MULTIPLE} for MoE on neuron: "
                     "its MoE kernels take that many tokens a call"
                 )
+            for bucket in length_buckets:
+                if bucket % _NEURON_MOE_TOKEN_MULTIPLE:
+                    raise ValueError(
+                        f"--titan-length-buckets entry {bucket} must be a multiple of {_NEURON_MOE_TOKEN_MULTIPLE} "
+                        "for MoE on neuron: its MoE kernels take that many tokens a call"
+                    )
             setattr(parent, field_name, NeuronRoutedExperts.Config.from_routed_experts(experts))
 
 
@@ -601,6 +616,7 @@ def build_trainer_config(
         hf_assets_path=hf_assets_path,
         compile_backend=compile_backend,
         true_on_policy=args.true_on_policy_mode,
+        length_buckets=_normalized_length_buckets(args),
         output_dir=os.path.join(
             args.backend.save or tempfile.mkdtemp(prefix="miles-torchtitan-"), "torchtitan", dump_subdir
         ),

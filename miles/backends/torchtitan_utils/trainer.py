@@ -14,10 +14,18 @@ from torchtitan.training_engine import TrainingEngine
 
 from miles import platforms
 from miles.backends.torchtitan_utils import routing_replay
+from miles.backends.torchtitan_utils.arguments import _FLEX_BLOCK
 from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 
-_FLEX_BLOCK = 128
 _CP_LENGTH_BUCKET = 1024
+
+
+def _active_length_buckets(config: "TitanTrainer.Config") -> tuple[int, ...]:
+    """Sorted padded microbatch lengths active on a fixed-shape platform."""
+    max_len = config.training.max_context_length
+    if platforms.current_platform.dynamic_shapes or not config.length_buckets:
+        return (max_len,)
+    return tuple(sorted(set(config.length_buckets) | {max_len}))
 
 
 def _force_sum_reduction(model_parts: list[torch.nn.Module]) -> None:
@@ -66,6 +74,8 @@ class TitanTrainer(Configurable):
         compile_backend: str | None = None
         # --true-on-policy-mode: the forward runs the rollout engine's batch-invariant ops (true_on_policy.py)
         true_on_policy: bool = False
+        # --titan-length-buckets: sorted token-length tiers for fixed-shape platforms; empty pads to max_context_length
+        length_buckets: tuple[int, ...] = ()
 
         def __post_init__(self) -> None:
             TrainingEngine.Config.__post_init__(self)
@@ -114,6 +124,11 @@ class TitanTrainer(Configurable):
     def step(self) -> int:
         return self.engine.num_completed_steps
 
+    def active_length_buckets(self) -> tuple[int, ...]:
+        if self.parallelism.pp_enabled:
+            return (self.config.training.max_context_length,)
+        return _active_length_buckets(self.config)
+
     def padded_length(self, n_tokens: int) -> int:
         if self.parallelism.pp_enabled or not platforms.current_platform.dynamic_shapes:
             # PP stages exchange one shape, and a fixed-shape platform compiles a program per shape
@@ -123,6 +138,10 @@ class TitanTrainer(Configurable):
                     f"packed microbatch of {n_tokens} tokens exceeds --seq-length {target}, the fixed shape every "
                     "microbatch pads to"
                 )
+            if not self.parallelism.pp_enabled and self.config.length_buckets:
+                for bucket in _active_length_buckets(self.config):
+                    if n_tokens <= bucket:
+                        return bucket
             return target
         if self.parallelism.cp_enabled:
             align = max(self.parallelism.cp * _FLEX_BLOCK, _CP_LENGTH_BUCKET)
@@ -280,16 +299,23 @@ class TitanTrainer(Configurable):
         self.loss_fn.set_context_parallel(self.parallelism.get_mesh("cp"))
 
     def configure_fixed_shape_compile(self, *, num_passes: int) -> None:
-        """Each pass compiles once for the fixed shape; fullgraph blocks fail past dynamo's recompile limit."""
+        """Each pass compiles once per fixed shape; fullgraph blocks fail past dynamo's recompile limit."""
         if platforms.current_platform.dynamic_shapes:
             return
         # a second length would otherwise make dynamo mark the dimension dynamic, which the backend rejects
         torch._dynamo.config.automatic_dynamic_shapes = False
         # blocks of one class share a forward, and a class can guard on a per-block flag (DeepSeek-V3-style dense
-        # first layers before MoE ones), so each class may hold two graphs per pass; true on-policy blocks share one
-        # forward over three graphs: the first block, and the later ones with a gated-delta-net or an attention
-        num_graphs = (3 if self.config.true_on_policy else 2) * num_passes
+        # first layers before MoE ones, or Qwen3.5 GDN vs full attention), so each class may hold two graphs per pass;
+        # true on-policy blocks share one forward over three graphs: the first block, and the later ones with a
+        # gated-delta-net or an attention. Under activation rematerialization, the training pass compiles both forward
+        # and recompute graphs on the shared checkpoint wrapper (+1 effective pass).
+        num_buckets = len(_active_length_buckets(self.config))
+        effective_passes = num_passes + int(self.config.activation_remat is not None)
+        num_graphs = (3 if self.config.true_on_policy else 2) * effective_passes * num_buckets
         torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, num_graphs)
+        torch._dynamo.config.accumulated_recompile_limit = max(
+            torch._dynamo.config.accumulated_recompile_limit, num_graphs
+        )
 
     def has_last_stage(self) -> bool:
         return (not self.parallelism.pp_enabled) or self.engine.pp_has_last_stage
