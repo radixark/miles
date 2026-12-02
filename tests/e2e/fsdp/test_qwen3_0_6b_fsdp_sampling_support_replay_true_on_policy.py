@@ -84,7 +84,7 @@ def execute() -> None:
         + true_on_policy_args
         + U.get_default_wandb_args(__file__)
         + "--ci-test --no-enable-sample-ownership-checker "
-        + "--actor-num-nodes 1 --actor-num-gpus-per-node 2 --colocate "
+        + f"--actor-num-nodes 1 --actor-num-gpus-per-node {NUM_GPUS} --colocate "
     )
 
     backend = U.default_config().create_backend()
