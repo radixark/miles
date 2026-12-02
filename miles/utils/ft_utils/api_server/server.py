@@ -68,7 +68,7 @@ def start_api_server(
     ft_components: list[str],
     cell_operations: BaseCellOperations,
     run_operations: RunOperationStore,
-    loop_settings: LoopSettingsHolder,
+    loop_settings: LoopSettingsHolder | None,
 ) -> ApiServerHandle:
     handlers: list[_CellHandler] = []
 
@@ -111,7 +111,7 @@ def _start_api_server_raw(
     *,
     registry: _CellRegistry,
     run_operations: RunOperationStore,
-    loop_settings: LoopSettingsHolder,
+    loop_settings: LoopSettingsHolder | None,
     port: int,
     host: str,
 ) -> ApiServerHandle:
@@ -131,7 +131,7 @@ def _start_api_server_raw(
 
 
 def _create_api_app(
-    registry: _CellRegistry, *, run_operations: RunOperationStore, loop_settings: LoopSettingsHolder
+    registry: _CellRegistry, *, run_operations: RunOperationStore, loop_settings: LoopSettingsHolder | None
 ) -> FastAPI:
     app = FastAPI()
 
@@ -223,16 +223,24 @@ def _create_api_app(
 
     @app.get("/api/v1/config")
     async def get_config() -> LoopSettings:
+        _require_loop_settings()
         return loop_settings.current()
 
     @app.patch("/api/v1/config")
     async def patch_config(body: LoopSettingsPatch) -> LoopSettings:
+        _require_loop_settings()
         try:
             return loop_settings.patch(body)
         except LoopSettingsConflictError as err:
             raise _K8sError(status_code=409, reason="Conflict", message=str(err)) from err
 
     # -------------------------- utils ------------------------------
+
+    def _require_loop_settings() -> None:
+        if loop_settings is None:
+            raise _K8sError(
+                status_code=409, reason="Conflict", message="this api server runs no training loop: ask the primary one"
+            )
 
     @contextmanager
     def _translate_fault_errors(name: str, *, action: str) -> Iterator[None]:

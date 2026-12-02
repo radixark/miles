@@ -385,6 +385,15 @@ class TestLoopSettings:
         assert resp.json()["message"] == "eval must follow a save"
         assert loop_settings.current() == LoopSettings(save_interval=10, eval_interval=20)
 
+    async def test_a_server_without_a_training_loop_has_no_settings_to_report(
+        self, registry: _CellRegistry, run_operations: RunOperationStore
+    ) -> None:
+        """Null intervals would read as "this run never saves" rather than "ask the primary deployment"."""
+        app = server._create_api_app(registry, run_operations=run_operations, loop_settings=None)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.get("/api/v1/config")).status_code == 409
+            assert (await client.patch("/api/v1/config", json={"save_interval": 5})).status_code == 409
+
     @pytest.mark.parametrize("body", [{"save_interval": 0}, {"lr": 1e-5}])
     async def test_only_positive_intervals_can_be_patched(self, async_client: httpx.AsyncClient, body: dict) -> None:
         """Anything outside the listed loop settings, such as a training hyperparameter, is not a field at all."""
