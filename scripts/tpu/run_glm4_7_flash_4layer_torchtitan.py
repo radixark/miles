@@ -44,8 +44,6 @@ MODEL = TitanTpuModel(
     titan_model_name="glm4_moe_lite",
     titan_model_flavor=f"{_NUM_LAYERS}layer",
     sglang_args="--ep-size 4 --attention-backend pallas_tpu_mla ",
-    # the direct tracer fails a torch_tpu argument check compiling the MLA backend and aborts the engine
-    compile_tracer="dynamo",
     # ICI sends each engine rank its own experts, so the trainer must know the engine runs one EP rank per device
     train_args="--sglang-ep-size 4 ",
 )
