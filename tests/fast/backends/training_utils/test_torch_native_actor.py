@@ -39,7 +39,7 @@ class _Profiler:
     def iterate_train_actor(self, it):
         return it
 
-    def iterate_train_log_probs(self, it):
+    def iterate_train_log_probs(self, it, *, is_ref):
         return it
 
     step = MagicMock()

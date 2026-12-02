@@ -66,7 +66,10 @@ class TrainProfiler:
     def iterate_train_actor(self, iterator):
         return self._iterate(iterator, name="train_actor")
 
-    def iterate_train_log_probs(self, iterator):
+    def iterate_train_log_probs(self, iterator, *, is_ref: bool):
+        # a request is for the actor's own pass, not the reference model's that runs before it
+        if is_ref:
+            return _profile_simple_loop(iterator, self.args, name="train_log_probs")
         return self._iterate(iterator, name="train_log_probs")
 
     def _iterate(self, iterator, *, name: str):

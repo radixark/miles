@@ -77,7 +77,7 @@ class TestBackendProfilerOwnership:
         profiler = profile_utils.TrainProfiler(args)
         values = [object(), object()]
         iterator = (
-            profiler.iterate_train_actor(values) if name == "train_actor" else profiler.iterate_train_log_probs(values)
+            profiler.iterate_train_actor(values) if name == "train_actor" else profiler.iterate_train_log_probs(values, is_ref=False)
         )
 
         assert list(iterator) == values
@@ -239,7 +239,7 @@ class TestRequestedProfile:
         profiler = self._profiler(monkeypatch)
         profiler.request(self._request(tmp_path, target="train_actor"))
 
-        list(profiler.iterate_train_log_probs(iter(range(3))))
+        list(profiler.iterate_train_log_probs(iter(range(3)), is_ref=False))
         assert list(tmp_path.iterdir()) == []
         list(profiler.iterate_train_actor(iter(range(3))))
         assert len(list(tmp_path.iterdir())) == 1
@@ -250,3 +250,13 @@ class TestRequestedProfile:
 
         assert list(profiler.iterate_train_actor(iter(range(3)))) == list(range(3))
         assert list(tmp_path.iterdir()) == []
+
+    def test_a_log_prob_request_skips_the_reference_pass(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """The reference model scores first; the requester asked for the actor's own log-prob pass."""
+        profiler = self._profiler(monkeypatch)
+        profiler.request(self._request(tmp_path, target="train_log_probs"))
+
+        list(profiler.iterate_train_log_probs(iter(range(3)), is_ref=True))
+        assert list(tmp_path.iterdir()) == []
+        list(profiler.iterate_train_log_probs(iter(range(3)), is_ref=False))
+        assert len(list(tmp_path.iterdir())) == 1

@@ -297,7 +297,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
         with timer(f"{store_prefix}log_probs"):
             for microbatches in num_microbatches:
                 progress = tqdm(range(microbatches), desc=f"{store_prefix}log_probs", disable=dist.get_rank() != 0)
-                batches = self._fetch_batches(self.prof.iterate_train_log_probs(progress), data_iterator, keys)
+                batches = self._fetch_batches(self.prof.iterate_train_log_probs(progress, is_ref=store_prefix != ""), data_iterator, keys)
                 forward_store.extend(runner.forward_only_step(batches, compute))
             # PaddedRows only started each microbatch's device-to-host copies; it waits for all of them once
             forward_store = layout_type.finish_forward_pass(forward_store)
