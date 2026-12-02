@@ -7,10 +7,6 @@ from typing import Any
 from miles.utils.ft_utils.api_server.models import RunOperation, RunOperationOp
 
 
-# Requests of these kinds carry parameters, so two of them cannot be folded into one execution.
-_ONE_AT_A_TIME_OPS: frozenset[RunOperationOp] = frozenset({"profile"})
-
-
 class OperationUnavailableError(Exception):
     pass
 
@@ -22,8 +18,10 @@ class RunOperationStore:
     def __init__(
         self, *, unavailable_reasons: dict[RunOperationOp, str], num_trainer_ranks: int | None = None
     ) -> None:
+        assert (
+            num_trainer_ranks is not None or "profile" in unavailable_reasons
+        ), "a store that takes profiles must know the trainer ranks"
         self._unavailable_reasons = unavailable_reasons
-        # None only where profiles are unavailable
         self._num_trainer_ranks = num_trainer_ranks
         self._lock = threading.Lock()
         self._operations: dict[str, RunOperation] = {}
@@ -37,7 +35,8 @@ class RunOperationStore:
             )
         operation = RunOperation(id=uuid.uuid4().hex, op=op, phase="Pending", spec=spec)
         with self._lock:
-            if op in _ONE_AT_A_TIME_OPS and (unfinished := self._unfinished(op)):
+            # a profile request carries parameters, so two of them cannot share one recording
+            if op == "profile" and (unfinished := self._unfinished(op)):
                 raise OperationUnavailableError(
                     f"{op} operation {unfinished[0].id} has not finished, and the run carries out one at a time"
                 )

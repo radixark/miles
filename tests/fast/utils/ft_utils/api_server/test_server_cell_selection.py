@@ -30,7 +30,7 @@ class TestCellSelection:
             port=0,
             ft_components=components,
             cell_operations=cell_api.operations,
-            run_operations=RunOperationStore(unavailable_reasons={}),
+            run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
             loop_settings=LoopSettingsHolder.refusing_changes(
                 initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
             ),
