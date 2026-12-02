@@ -58,7 +58,6 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         start_rollout_id=0,
         update_weights_interval=1,
         use_critic=False,
-        use_pytorch_profiler=False,
         use_rollout_logprobs=False,
         use_tis=False,
     )
@@ -390,11 +389,16 @@ class TestRequestedCheckpoint:
 
 
 class TestRequestedProfile:
-    _SPEC = {"target": "train_actor", "num_microbatches": 2, "output_dir": "/shared/profile", "ranks": []}
+    _SPEC = {"target": "train_actor", "num_microbatches": 2, "output_dir": "/shared/profile"}
 
     async def _run(self, monkeypatch: pytest.MonkeyPatch, *, refusals: list[str]):
         events: list[str] = []
-        args = _make_args(num_rollout=2, api_server_port=8123, train_backend="radixscale")
+        args = _make_args(
+            num_rollout=2,
+            api_server_port=8123,
+            train_backend="radixscale",
+            raw_radixscale=SimpleNamespace(use_pytorch_profiler=False),
+        )
         components = _install_driver_fakes(monkeypatch, args, events)
         components.actor_model.profile_refusals = refusals
         requested = []

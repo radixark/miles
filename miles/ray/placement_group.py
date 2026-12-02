@@ -31,7 +31,6 @@ from miles.ray.specs.train import (
 from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.ray.train_actor import WeightUpdateOutput
 from miles.utils.args.runtime import OrchestratorConfig
-from miles.utils.args.trainer_utils import compute_trainer_total_gpus
 from miles.utils.async_utils import Disposer, eager_create_task
 from miles.utils.audit_utils.checksum_utils import (
     ChecksumCollectionFailure,
@@ -501,13 +500,11 @@ def create_training_loop_run_operations(args: Namespace) -> RunOperationStore:
         )
     elif args.debug_rollout_only:
         unavailable_reasons["profile"] = "this run was started with --debug-rollout-only, so its trainers never train"
-    elif args.use_pytorch_profiler:
+    elif (args.raw_radixscale if args.train_backend == "radixscale" else args.raw_fsdp).use_pytorch_profiler:
         unavailable_reasons["profile"] = (
             "this run already profiles by --use-pytorch-profiler, and two torch profilers cannot record at once"
         )
-    return RunOperationStore(
-        unavailable_reasons=unavailable_reasons, num_trainer_ranks=compute_trainer_total_gpus(args, role=ACTOR_ROLE)
-    )
+    return RunOperationStore(unavailable_reasons=unavailable_reasons)
 
 
 @contextlib.asynccontextmanager

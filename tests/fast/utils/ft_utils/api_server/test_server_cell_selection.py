@@ -28,7 +28,7 @@ class TestCellSelection:
             port=0,
             ft_components=components,
             cell_operations=cell_api.operations,
-            run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
+            run_operations=RunOperationStore(unavailable_reasons={}),
             loop_settings=None,
         )
 

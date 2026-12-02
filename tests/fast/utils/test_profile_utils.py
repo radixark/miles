@@ -177,6 +177,7 @@ class TestRequestedProfile:
     @staticmethod
     def _profiler(monkeypatch: pytest.MonkeyPatch, *, rank: int = 0) -> TrainProfiler:
         monkeypatch.setattr(profile_utils.torch.distributed, "get_rank", lambda: rank)
+        monkeypatch.setattr(profile_utils.torch.distributed, "get_world_size", lambda: 4)
         return TrainProfiler(
             SimpleNamespace(
                 profile_target=[],
@@ -290,3 +291,13 @@ class TestRequestedProfile:
 
         assert "rank 2 cannot create" in profiler.request(self._request(tmp_path / "file" / "traces"))
         assert list(profiler.iterate_train_actor(iter(range(3)))) == list(range(3))
+
+    def test_a_request_naming_ranks_the_run_lacks_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """No trainer would record such a rank, so success would point at an empty directory."""
+        profiler = self._profiler(monkeypatch)
+
+        assert profiler.request(self._request(tmp_path, ranks=[0, 4])) == "ranks [4] are not among the 4 trainer ranks"
+        list(profiler.iterate_train_actor(iter(range(3))))
+        assert list(tmp_path.iterdir()) == []

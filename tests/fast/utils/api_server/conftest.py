@@ -309,7 +309,7 @@ def registry(actor_handler: MockHandler, rollout_handler: MockHandler) -> _CellR
 
 @pytest.fixture
 def run_operations() -> RunOperationStore:
-    return RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8)
+    return RunOperationStore(unavailable_reasons={})
 
 
 @pytest.fixture

@@ -60,8 +60,11 @@ class TrainProfiler:
             self._memory_profiler_overall.stop()
 
     def request(self, request: TrainProfileRequest) -> str | None:
-        """Take a profile for the next loop of its target. Returns why this rank cannot write its trace, if it
-        cannot: raised, the export would fail inside the training step and end the run."""
+        """Take a profile for the next loop of its target. Returns why this rank refuses it, if it does: raised, a
+        failure would end the run inside the training step."""
+        # only the trainers know their world size: the orchestrator's arguments carry no scaling
+        if missing_ranks := sorted(set(request.ranks) - set(range(torch.distributed.get_world_size()))):
+            return f"ranks {missing_ranks} are not among the {torch.distributed.get_world_size()} trainer ranks"
         if not request.ranks or torch.distributed.get_rank() in request.ranks:
             try:
                 Path(request.output_dir).mkdir(parents=True, exist_ok=True)

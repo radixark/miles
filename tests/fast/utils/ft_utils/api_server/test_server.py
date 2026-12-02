@@ -41,6 +41,6 @@ class TestStartApiServer:
                 port=1234,
                 ft_components=["rollout"],
                 cell_operations=FakeCellOperations(),
-                run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
+                run_operations=RunOperationStore(unavailable_reasons={}),
                 loop_settings=None,
             )

@@ -323,9 +323,7 @@ class TestRunOperations:
         """Without a checkpoint directory the request could never finish, so it conflicts with the run's config."""
         app = server._create_api_app(
             registry,
-            run_operations=RunOperationStore(
-                unavailable_reasons={"checkpoint": "started without --save"}, num_trainer_ranks=8
-            ),
+            run_operations=RunOperationStore(unavailable_reasons={"checkpoint": "started without --save"}),
             loop_settings=loop_settings,
         )
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -439,7 +437,7 @@ class TestStartApiServerRegistration:
             cell_operations=RayCellOperations(
                 worker_manager_handle=manager,
             ),
-            run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
+            run_operations=RunOperationStore(unavailable_reasons={}),
             loop_settings=None,
         )
 
@@ -538,7 +536,7 @@ class TestStartApiServerRegistration:
             cell_operations=RayCellOperations(
                 worker_manager_handle=manager,
             ),
-            run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
+            run_operations=RunOperationStore(unavailable_reasons={}),
             loop_settings=None,
         )
 
@@ -561,7 +559,7 @@ class TestStartApiServerRaw:
 
         running = server._start_api_server_raw(
             registry=_CellRegistry([]),
-            run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
+            run_operations=RunOperationStore(unavailable_reasons={}),
             loop_settings=None,
             port=port,
             host="127.0.0.1",
@@ -593,7 +591,7 @@ class TestStartApiServerRaw:
 
         running = server._start_api_server_raw(
             registry=_CellRegistry([]),
-            run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
+            run_operations=RunOperationStore(unavailable_reasons={}),
             loop_settings=None,
             port=port,
             host="0.0.0.0",
@@ -611,7 +609,7 @@ class TestStartApiServerRaw:
 
         running = server._start_api_server_raw(
             registry=_CellRegistry([]),
-            run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
+            run_operations=RunOperationStore(unavailable_reasons={}),
             loop_settings=None,
             port=port,
             host="127.0.0.1",
@@ -634,7 +632,7 @@ class TestStartApiServerRaw:
             with pytest.raises(RuntimeError, match=f"port {port} failed during startup"):
                 server._start_api_server_raw(
                     registry=_CellRegistry([]),
-                    run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
+                    run_operations=RunOperationStore(unavailable_reasons={}),
                     loop_settings=None,
                     port=port,
                     host="127.0.0.1",
@@ -873,7 +871,7 @@ class TestSeveralTrainers:
             port=1234,
             ft_components=["train"],
             cell_operations=object(),
-            run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
+            run_operations=RunOperationStore(unavailable_reasons={}),
             loop_settings=None,
         )
 
@@ -912,7 +910,7 @@ class TestOperationsSelection:
             port=1234,
             ft_components=["train", "rollout"],
             cell_operations=operations,
-            run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
+            run_operations=RunOperationStore(unavailable_reasons={}),
             loop_settings=None,
         )
 

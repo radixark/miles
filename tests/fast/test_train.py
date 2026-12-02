@@ -24,8 +24,6 @@ from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo
 
 def _make_args(**overrides: Any) -> SimpleNamespace:
     args = SimpleNamespace(
-        actor_num_gpus_per_node=4,
-        actor_num_nodes=1,
         api_server_host="127.0.0.1",
         api_server_port=None,
         check_weight_update_allow_quant_error=False,
@@ -53,7 +51,6 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         skip_eval_before_train=False,
         start_rollout_id=0,
         use_critic=False,
-        use_pytorch_profiler=False,
     )
     for key, value in overrides.items():
         setattr(args, key, value)
@@ -456,11 +453,16 @@ class TestRequestedCheckpoint:
 
 
 class TestRequestedProfile:
-    _SPEC = {"target": "train_actor", "num_microbatches": 2, "output_dir": "/shared/profile", "ranks": []}
+    _SPEC = {"target": "train_actor", "num_microbatches": 2, "output_dir": "/shared/profile"}
 
     async def _run(self, monkeypatch: pytest.MonkeyPatch, *, refusals: list[str]):
         events: list[str] = []
-        args = _make_args(num_rollout=2, api_server_port=8123, train_backend="radixscale")
+        args = _make_args(
+            num_rollout=2,
+            api_server_port=8123,
+            train_backend="radixscale",
+            raw_radixscale=SimpleNamespace(use_pytorch_profiler=False),
+        )
         components = _install_driver_fakes(monkeypatch, args, events)
         components.actor_model.profile_refusals = refusals
         requested = []
