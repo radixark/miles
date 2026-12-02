@@ -63,6 +63,9 @@ class TitanTpuModel:
     train_args: str = ""
     # MoE: replay the engine's expert routing (R3)
     routing_replay: bool = False
+    # direct traces the engine's programs without dynamo: faster decode, a shorter startup, and warmup programs kept
+    # across runs (--compile-cache-dir)
+    compile_tracer: Literal["direct", "dynamo"] = "direct"
 
 
 @dataclass(frozen=True)
@@ -170,9 +173,12 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
     U = args.create_backend()
     _clear_chip_masks()
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))
-    # the store hands back each warmup program it holds and traces, compiles and saves the rest
+    # the direct tracer's store hands back each warmup program it holds and traces, compiles and saves the rest;
+    # under dynamo the flag loads a bundle saved beforehand, keyed by nothing, so a dynamo engine compiles cold
     compile_cache = (
-        f"--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/engine " if args.compile_cache_dir else ""
+        f"--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/engine "
+        if args.compile_cache_dir and model.compile_tracer == "direct"
+        else ""
     )
     U.exec_command_cpu(
         f"source {args.sglang_env_script} && "
@@ -188,8 +194,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         "--grammar-backend none "
         # disables the piecewise prefill graph, which TPU does not implement
         "--enable-torch-compile "
-        # traces the engine's programs without dynamo: faster decode and a shorter startup
-        "--tpu-compile-tracer direct "
+        f"--tpu-compile-tracer {model.compile_tracer} "
         # pallas_tpu_rpa_batched needs pages of at least 256 tokens
         "--attention-backend pallas_tpu_rpa_batched "
         "--page-size 256 "
