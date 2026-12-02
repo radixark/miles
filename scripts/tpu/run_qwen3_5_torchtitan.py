@@ -7,8 +7,8 @@ Run `prepare` once, then `sglang` in its own shell (it stays in the foreground),
 scripts/tpu/README.md describes the environment both expect.
 
 Args:
-  --model-name: Qwen3.5-4B, Qwen3.5-27B, Qwen3.6-35B-A3B or Qwen3.8-27B; also the checkpoint's directory under
-    --model-dir.
+  --model-name: Qwen3.5-2B, Qwen3.5-4B, Qwen3.5-27B, Qwen3.6-35B-A3B or Qwen3.8-27B; also the checkpoint's
+    directory under --model-dir.
   --recipe: smoke (3 short rollouts), bench (4 full-shape rollouts, no eval), full, or two_step (2 rollouts and
     2 training steps).
   --model-dir / --data-dir: directories holding the model / dapo-math-17k, aime-2024 and the aime-2024-dapo
@@ -63,6 +63,17 @@ _EVAL_DATA = "aime-2024-dapo"
 _HOST_OPTIMIZER = "--optimizer-cpu-offload "
 
 _MODELS: dict[str, TitanTpuModel] = {
+    # the true on-policy CI model: trainer and engine each fit one core
+    "Qwen3.5-2B": TitanTpuModel(
+        name="Qwen3.5-2B",
+        titan_model_name="qwen3_5",
+        titan_model_flavor="2B",
+        sglang_args=_ENGINE_ARGS,
+        sglang_env=_ENGINE_ENV,
+        rollout_args=_ROLLOUT_ARGS,
+        eval_data=_EVAL_DATA,
+        train_args="--titan-fsdp-gather-once ",
+    ),
     # a dense 4B fits its fully gathered params and grads
     "Qwen3.5-4B": TitanTpuModel(
         name="Qwen3.5-4B",
@@ -116,7 +127,7 @@ _MODELS: dict[str, TitanTpuModel] = {
 
 @dataclass
 class Qwen35ScriptArgs(ScriptArgs):
-    model_name: Literal["Qwen3.5-4B", "Qwen3.5-27B", "Qwen3.6-35B-A3B", "Qwen3.8-27B"] = "Qwen3.5-4B"
+    model_name: Literal["Qwen3.5-2B", "Qwen3.5-4B", "Qwen3.5-27B", "Qwen3.6-35B-A3B", "Qwen3.8-27B"] = "Qwen3.5-4B"
 
     @property
     def model(self) -> TitanTpuModel:

@@ -19,6 +19,7 @@ def render(
     sha: str,
     launcher: str,
     model_name: str,
+    true_on_policy: bool,
     recipe: str,
     compile_cache_bucket: str,
     queue: str,
@@ -58,6 +59,7 @@ def render(
                     {"name": "MILES_SHA", "value": sha},
                     {"name": "LAUNCHER", "value": launcher},
                     {"name": "MODEL_NAME", "value": model_name},
+                    {"name": "TRUE_ON_POLICY", "value": str(true_on_policy).lower()},
                     {"name": "RECIPE", "value": recipe},
                     # gated checkpoints; optional so the pod still starts without the secret
                     {
@@ -138,6 +140,9 @@ def main() -> None:
     parser.add_argument("--sha", required=True, help="miles commit the pod checks out")
     parser.add_argument("--launcher", required=True, help="scripts/tpu/run_<launcher>_torchtitan.py")
     parser.add_argument("--model-name", default="", help="the launcher's --model-name, for a launcher with a table")
+    parser.add_argument(
+        "--true-on-policy", choices=["true", "false"], default="false", help="run the launcher with --true-on-policy"
+    )
     parser.add_argument("--recipe", default="smoke")
     parser.add_argument("--compile-cache-bucket", default="", help="GCS bucket for the trainer's compile cache")
     parser.add_argument("--queue", default="tpu-prgate-1h", help="Kueue LocalQueue in the tpu-ci namespace")
@@ -151,6 +156,7 @@ def main() -> None:
         sha=args.sha,
         launcher=args.launcher,
         model_name=args.model_name,
+        true_on_policy=args.true_on_policy == "true",
         recipe=args.recipe,
         compile_cache_bucket=args.compile_cache_bucket,
         queue=args.queue,

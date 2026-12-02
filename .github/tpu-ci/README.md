@@ -15,7 +15,7 @@ pr-test-tpu.yml: plan ─▶ image-build (PRs that change the TPU image) ─▶ 
 | When | Runs | Recipe |
 |---|---|---|
 | PR labelled `run-ci-tpu` (each push while labelled) | every launcher, as nightly | `two_step` (2 rollouts, 2 training steps), trainer and engine compile caches in GCS |
-| Nightly, 12:00 UTC, `main` | `qwen3_4b`, `qwen3_30b_a3b`, `glm4_7_flash_4layer`, `qwen3_5:Qwen3.8-27B`, `qwen3_5:Qwen3.6-35B-A3B` | `smoke` (3 rollouts), cold caches |
+| Nightly, 12:00 UTC, `main` | `qwen3_4b`, `qwen3_30b_a3b`, `glm4_7_flash_4layer`, `qwen3_5:Qwen3.8-27B`, `qwen3_5:Qwen3.6-35B-A3B`, `qwen3_4b+true_on_policy`, `qwen3_5:Qwen3.5-2B+true_on_policy` | `smoke` (3 rollouts), cold caches |
 | `gh workflow run pr-test-tpu.yml --ref <branch> -f launchers=qwen3_30b_a3b` | the listed launchers | `smoke`, cold caches |
 
 ## One run
@@ -45,6 +45,23 @@ pr-test-tpu.yml: plan ─▶ image-build (PRs that change the TPU image) ─▶ 
    step exits, and by label when the run is cancelled.
 
 Deadlines per launcher are in `pr-test-tpu.yml`'s `plan` step (download, both cold compiles and three steps).
+
+## True on-policy rows
+
+A `+true_on_policy` row runs its launcher with `--true-on-policy` (trainer on core 0, a TP1 engine on core 1 of one
+chip) and `--ci-test`, which fails the run on the first rollout whose summed trainer log-probs differ from the engine's
+(`miles/backends/training_utils/metrics/log_utils.py`). Every recipe runs at least two rollouts, so the second scores
+weights the trainer updated and sent over ICI: a parameter the engine holds in another dtype shows up there, not at
+step 0. Two rows cover the two forward paths of `miles/backends/torchtitan_utils/true_on_policy.py`:
+
+| Row | Covers |
+|---|---|
+| `qwen3_4b+true_on_policy` | Qwen3: plain RMSNorm over the fp32 residual sum, full attention |
+| `qwen3_5:Qwen3.5-2B+true_on_policy` | Qwen3.5 family: Gemma norms, gated delta net, gated attention with partial RoPE, the text-only VL launch |
+
+Each uses the smallest model of its path that both jobs fit on one core, and 1024-token responses: bitwise equality
+does not need long ones. MoE (`_moe`) has no row: no Qwen MoE fits one core whole, and a layer-truncated one needs a
+torchtitan flavor of its own.
 
 ## One-time setup (cluster admins)
 
