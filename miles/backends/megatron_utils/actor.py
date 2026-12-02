@@ -108,9 +108,28 @@ logging.getLogger("megatron").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
-def _is_nonzero(coeff: float | list[float] | None) -> bool:
-    # Megatron takes one coefficient per aux loss type as a list
-    return any(coeff) if isinstance(coeff, list) else bool(coeff)
+def _dp_ranks_need_equal_micro_batch_counts(args, model: list) -> bool:
+    """Whether a collective inside the micro-batch loop spans DP ranks, which hang unless all run the same count."""
+    config = get_model_config(model[0])
+    backend = args.backend
+    load_balancing_types = config.moe_router_load_balancing_type
+    if isinstance(load_balancing_types, str):
+        load_balancing_types = [load_balancing_types]
+    return (
+        # the loss scaling across independent replicas is not derived for unequal counts
+        args.indep_dp
+        # An EP group is `ep` consecutive ranks of the cp x dp grid under "tp-cp-ep-dp-pp" with the decoder's
+        # TP size: it stays inside one DP rank only if ep divides cp.
+        or get_parallel_state().cp.size % backend.expert_model_parallel_size != 0
+        or backend.use_tp_pp_dp_mapping
+        or backend.expert_tensor_parallel_size not in (None, backend.tensor_model_parallel_size)
+        # reduces tokens-per-expert over tp x dp x cp on every forward
+        or "global_aux_loss" in load_balancing_types
+        # all-gathers DP-sharded parameters on every forward
+        or model[0].ddp_config.use_megatron_fsdp
+        # CUDA graphs read the process-wide micro-batch count
+        or backend.cuda_graph_impl != "none"
+    )
 
 
 CRITIC_VALUES_VALUE_SPEC: dict[str, ValueSpec] = {"values": ValueSpec(codec="typed_ragged")}
@@ -237,6 +256,7 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         with ckpt_load_config.apply(args.backend):
             self.model, self.optimizer, self.opt_param_scheduler = build_model_and_optimizer(args, role=role)
+        self._dp_ranks_need_equal_micro_batch_counts = _dp_ranks_need_equal_micro_batch_counts(args, self.model)
         self.train_parallel_config = None if args.indep_dp else self._make_train_parallel_config()
         if routing_replay_manager.enabled and args.use_rollout_routing_replay:
             assign_routed_experts_streams(routing_replay_manager.replays, self.model)
@@ -315,18 +335,9 @@ class MegatronTrainRayActor(TrainRayActor):
         return load_output.start_rollout_id
 
     def _make_train_parallel_config(self) -> TrainParallelConfig:
-        config = get_model_config(self.model[0])
-        # Every loss term these leave out of loss_mask would also train on a padding micro-batch's clone
-        loss_outside_mask = (
-            _is_nonzero(config.moe_aux_loss_coeff)
-            or _is_nonzero(config.moe_z_loss_coeff)
-            or bool(config.mtp_num_layers)
-            # count_loss_tokens counts a zero-mask sample as one token
-            or self.args.backend.calculate_per_token_loss
-            or self.args.enable_witness
-        )
         return get_parallel_state().train_parallel_config(
-            supports_precomputed_schedule=True, supports_padding_micro_batches=not loss_outside_mask
+            supports_precomputed_schedule=True,
+            dp_ranks_need_equal_micro_batch_counts=self._dp_ranks_need_equal_micro_batch_counts,
         )
 
     def _init_training_state(self) -> None:
@@ -761,6 +772,7 @@ class MegatronTrainRayActor(TrainRayActor):
             data_iterator,
             num_microbatches,
             get_num_rollouts(self.args, rollout_data, len(num_microbatches)),
+            rollout_data.get("total_num_microbatches"),
             witness_info=None,
             attempt=0,
         )
@@ -898,6 +910,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     data_iterator,
                     num_microbatches,
                     num_rollouts,
+                    rollout_data.get("total_num_microbatches"),
                     witness_info=witness_info,
                     attempt=attempt,
                 )

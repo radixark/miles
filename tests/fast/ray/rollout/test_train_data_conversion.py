@@ -1207,8 +1207,24 @@ class TestSplitTrainDataByDpScheduled:
 
         assert shards[0]["num_rollouts"] == [2, 2]
         assert len(shards[0]["num_microbatches"]) == 2
+        assert shards[0]["total_num_microbatches"] == [2 * n for n in shards[0]["num_microbatches"]]
         seen = sorted(j for shard in shards for j in shard["partition"])
         assert seen == list(range(6))
+
+    def test_a_ragged_step_gives_each_shard_its_own_count_and_the_step_total(self):
+        """3 unpackable samples on dp 2 whose ranks share no micro-batch collective: one rank runs 2 micro-batches,
+        the other 1, and both carry the step's total for the loss scaling."""
+        args = make_args(balance_data=False, micro_batch_size=1, use_dynamic_batch_size=True, max_tokens_per_gpu=10)
+        data = _make_split_data(3, lengths=[9, 7, 8])
+        data["dynamic_global_batch_size"] = 3
+        config = FULL_SCHEDULE_CONFIG.model_copy(update={"dp_ranks_need_equal_micro_batch_counts": False})
+
+        shards = split_train_data_by_dp_scheduled_raw(args=args, data=data, train_parallel_config=config)
+
+        assert [shard["num_microbatches"] for shard in shards] == [[2], [1]]
+        assert [len(shard["micro_batch_indices"]) for shard in shards] == [2, 1]
+        assert [shard["total_num_microbatches"] for shard in shards] == [[3], [3]]
+        assert sorted(j for shard in shards for j in shard["partition"]) == [0, 1, 2]
 
     def test_dynamic_schedule_respects_token_cap(self):
         args = make_args(
@@ -1229,30 +1245,6 @@ class TestSplitTrainDataByDpScheduled:
             for mbs in shard["micro_batch_indices"]:
                 total = sum(lengths[partition[i]] for i in mbs)
                 assert total <= 6 or len(mbs) == 1
-
-    def test_a_padding_clone_trains_nothing_and_its_source_still_trains(self):
-        """3 unpackable samples on dp 2: rank 1 gets a clone of the shortest sample whose loss mask is all zero,
-        while the source row keeps its mask."""
-        args = make_args(balance_data=False, micro_batch_size=1, use_dynamic_batch_size=True, max_tokens_per_gpu=10)
-        data = _make_split_data(3, lengths=[9, 7, 8])
-        data["dynamic_global_batch_size"] = 3
-        config = FULL_SCHEDULE_CONFIG.model_copy(update={"supports_padding_micro_batches": True})
-
-        shards = split_train_data_by_dp_scheduled_raw(args=args, data=data, train_parallel_config=config)
-
-        assert [len(shard["micro_batch_indices"]) for shard in shards] == [2, 2]
-        padding = [(rank, row) for rank, shard in enumerate(shards) for row in shard["padding_rows"]]
-        assert len(padding) == 1
-        rank, row = padding[0]
-        assert shards[rank]["partition"][row] == 1
-        assert shards[rank]["loss_masks"][row] == [0] * 7
-        sources = [
-            shard["loss_masks"][i]
-            for shard in shards
-            for i, source in enumerate(shard["partition"])
-            if source == 1 and i not in shard["padding_rows"]
-        ]
-        assert sources == [[1] * 7]
 
     def test_dynamic_gbs_multi_step(self):
         """16 samples with dynamic_global_batch_size=8 -> 2 steps."""

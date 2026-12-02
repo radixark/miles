@@ -407,7 +407,7 @@ class TestOutputSnapshotReplay:
         monkeypatch.setattr(rollout_executor_module.object_store, "get_instance", Store)
         monkeypatch.setattr(
             "miles.ray.rollout.train_data_conversion.build_dp_schedule",
-            lambda *args, **kwargs: ([[0]], [[[0]]], 1, 1),
+            lambda *args, **kwargs: ([[0]], [[[0]]], [[1]], [1]),
         )
         event_logger = EventLogger(log_dir=event_dir, source=SimpleProcessIdentity(component="rollout_executor"))
         set_event_logger(event_logger)
@@ -453,7 +453,9 @@ class TestOutputSnapshotReplay:
         executor.custom_convert_samples_to_train_data_func = None
         executor.custom_reward_post_process_func = None
         executor._train_parallel_configs_of_model_id = {
-            None: make_train_parallel_config(supports_precomputed_schedule=True)
+            None: make_train_parallel_config(
+                supports_precomputed_schedule=True, dp_ranks_need_equal_micro_batch_counts=True
+            )
         }
 
     async def test_a_pending_sample_snapshot_is_replayed_after_a_checkpoint(

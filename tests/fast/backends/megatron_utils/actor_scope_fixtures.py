@@ -62,6 +62,7 @@ def _vocabulary_worker(*, actor_module: ModuleType, monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(actor_module.dist, "barrier", lambda **kwargs: None)
     monkeypatch.setattr(actor_module, "get_gloo_group", lambda: None)
     monkeypatch.setattr(actor_module, "build_model_and_optimizer", lambda *args, **kwargs: ([], None, None))
+    monkeypatch.setattr(actor_module, "_dp_ranks_need_equal_micro_batch_counts", lambda args, model: True)
     monkeypatch.setattr(actor_module, "RandomState", SimpleNamespace(capture=lambda: None))
     monkeypatch.setattr(actor_module, "verify_megatron_parallel_state", lambda model: None)
     monkeypatch.setattr(actor_module, "TensorBackuper", SimpleNamespace(create=lambda **kwargs: SimpleNamespace()))

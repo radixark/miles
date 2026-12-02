@@ -73,7 +73,7 @@ class ParallelState:
         }[self._dp_mode]
 
     def train_parallel_config(
-        self, *, supports_precomputed_schedule: bool, supports_padding_micro_batches: bool
+        self, *, supports_precomputed_schedule: bool, dp_ranks_need_equal_micro_batch_counts: bool
     ) -> TrainParallelConfig:
         return TrainParallelConfig(
             dp_size=self.effective_dp.size,
@@ -82,7 +82,7 @@ class ParallelState:
             microbatch_group_size_per_vp_stage=self.microbatch_group_size_per_vp_stage,
             independent_dp=self._dp_mode is _DPMode.INDEP,
             supports_precomputed_schedule=supports_precomputed_schedule,
-            supports_padding_micro_batches=supports_padding_micro_batches,
+            dp_ranks_need_equal_micro_batch_counts=dp_ranks_need_equal_micro_batch_counts,
         )
 
     @property

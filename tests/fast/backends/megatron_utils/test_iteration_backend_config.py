@@ -118,6 +118,7 @@ class TestBackendTrainLoopOptions:
             data_iterator=[DataIterator({}, micro_batch_size=1)],
             num_microbatches=[4],
             num_rollouts=[8],
+            total_num_microbatches=[4],
             witness_info=None,
             attempt=0,
         )
@@ -154,6 +155,7 @@ class TestBackendTrainLoopOptions:
                 data_iterator=[DataIterator({}, micro_batch_size=1)],
                 num_microbatches=[1],
                 num_rollouts=[1],
+                total_num_microbatches=[1],
                 witness_info=None,
                 attempt=0,
             )

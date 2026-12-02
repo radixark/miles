@@ -395,35 +395,61 @@ class TestUpdateWeightsFaultHookContext:
         assert log == []
 
 
+_UNCOUPLED = dict(
+    indep_dp=False,
+    cp_size=4,
+    expert_model_parallel_size=4,
+    use_tp_pp_dp_mapping=False,
+    expert_tensor_parallel_size=None,
+    moe_router_load_balancing_type="aux_loss",
+    use_megatron_fsdp=False,
+    cuda_graph_impl="none",
+)
+
+
 @pytest.mark.parametrize(
-    "model_config,backend,enable_witness,pads",
+    "override,need_equal",
     [
-        (dict(moe_aux_loss_coeff=0.0, moe_z_loss_coeff=None, mtp_num_layers=None), {}, False, True),
-        (dict(moe_aux_loss_coeff=1e-3, moe_z_loss_coeff=None, mtp_num_layers=None), {}, False, False),
-        (dict(moe_aux_loss_coeff=[0.0, 1e-3], moe_z_loss_coeff=None, mtp_num_layers=None), {}, False, False),
-        (dict(moe_aux_loss_coeff=0.0, moe_z_loss_coeff=1e-3, mtp_num_layers=None), {}, False, False),
-        (dict(moe_aux_loss_coeff=0.0, moe_z_loss_coeff=None, mtp_num_layers=1), {}, False, False),
-        (dict(moe_aux_loss_coeff=0.0, moe_z_loss_coeff=None, mtp_num_layers=None), {"per_token": True}, False, False),
-        (dict(moe_aux_loss_coeff=0.0, moe_z_loss_coeff=None, mtp_num_layers=None), {}, True, False),
+        ({}, False),
+        (dict(expert_model_parallel_size=1), False),
+        (dict(expert_model_parallel_size=2), False),
+        (dict(moe_router_load_balancing_type=["aux_loss", "seq_aux_loss"]), False),
+        (dict(expert_tensor_parallel_size=1), False),
+        (dict(indep_dp=True), True),
+        (dict(expert_model_parallel_size=8), True),
+        (dict(expert_model_parallel_size=3), True),
+        (dict(use_tp_pp_dp_mapping=True), True),
+        (dict(expert_tensor_parallel_size=2), True),
+        (dict(moe_router_load_balancing_type="global_aux_loss"), True),
+        (dict(moe_router_load_balancing_type=["aux_loss", "global_aux_loss"]), True),
+        (dict(use_megatron_fsdp=True), True),
+        (dict(cuda_graph_impl="local"), True),
     ],
 )
-def test_padding_micro_batches_only_when_no_loss_trains_outside_loss_mask(
-    actor_module, monkeypatch, model_config, backend, enable_witness, pads
+def test_dp_ranks_need_equal_micro_batch_counts_only_when_a_micro_batch_collective_spans_them(
+    actor_module, monkeypatch, override, need_equal
 ):
-    """A zero-mask clone is inert only if every loss term goes through loss_mask; the built model decides that."""
-    train_actor = object.__new__(actor_module.MegatronTrainRayActor)
-    train_actor.model = [object()]
-    train_actor.args = SimpleNamespace(
-        backend=SimpleNamespace(calculate_per_token_loss=backend.get("per_token", False)),
-        enable_witness=enable_witness,
+    """DP ranks may run different micro-batch counts unless a collective inside the micro-batch loop spans them:
+    an EP group that leaves its DP rank, the global aux loss, FSDP; or a path not derived for unequal counts."""
+    case = {**_UNCOUPLED, **override}
+    args = SimpleNamespace(
+        indep_dp=case["indep_dp"],
+        backend=SimpleNamespace(
+            expert_model_parallel_size=case["expert_model_parallel_size"],
+            use_tp_pp_dp_mapping=case["use_tp_pp_dp_mapping"],
+            expert_tensor_parallel_size=case["expert_tensor_parallel_size"],
+            tensor_model_parallel_size=1,
+            cuda_graph_impl=case["cuda_graph_impl"],
+        ),
     )
-    monkeypatch.setattr(actor_module, "get_model_config", lambda model: SimpleNamespace(**model_config))
+    model = [SimpleNamespace(ddp_config=SimpleNamespace(use_megatron_fsdp=case["use_megatron_fsdp"]))]
     monkeypatch.setattr(
         actor_module,
-        "get_parallel_state",
-        lambda: SimpleNamespace(train_parallel_config=lambda **flags: flags),
+        "get_model_config",
+        lambda model: SimpleNamespace(moe_router_load_balancing_type=case["moe_router_load_balancing_type"]),
+    )
+    monkeypatch.setattr(
+        actor_module, "get_parallel_state", lambda: SimpleNamespace(cp=SimpleNamespace(size=case["cp_size"]))
     )
 
-    assert train_actor._make_train_parallel_config() == dict(
-        supports_precomputed_schedule=True, supports_padding_micro_batches=pads
-    )
+    assert actor_module._dp_ranks_need_equal_micro_batch_counts(args, model) is need_equal

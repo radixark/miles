@@ -65,9 +65,9 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "total_lengths": ValueSpec(codec="auto"),
     "dynamic_global_batch_size": ValueSpec(codec="auto"),
     "num_microbatches": ValueSpec(codec="auto"),
+    "total_num_microbatches": ValueSpec(codec="auto"),
     "micro_batch_indices": ValueSpec(codec="auto"),
     "num_rollouts": ValueSpec(codec="auto"),
-    "padding_rows": ValueSpec(codec="auto"),
 }
 
 
@@ -441,7 +441,7 @@ def split_train_data_by_dp_scheduled_raw(
     data["total_lengths"] = total_lengths
 
     global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
-    partitions, micro_batch_indices, num_microbatches, num_rollouts, padding_rows = build_dp_schedule(
+    partitions, micro_batch_indices, num_microbatches, num_rollouts = build_dp_schedule(
         args,
         train_parallel_config,
         total_lengths,
@@ -456,15 +456,13 @@ def split_train_data_by_dp_scheduled_raw(
         f"num_rollouts={num_rollouts}, num_microbatches={num_microbatches}"
     )
 
+    total_num_microbatches = [sum(step_counts) for step_counts in zip(*num_microbatches, strict=True)]
     shards = _package_shards(args, data, partitions)
     for rank, shard in enumerate(shards):
-        shard["num_microbatches"] = num_microbatches
+        shard["num_microbatches"] = num_microbatches[rank]
+        shard["total_num_microbatches"] = total_num_microbatches
         shard["micro_batch_indices"] = micro_batch_indices[rank]
         shard["num_rollouts"] = num_rollouts
-        shard["padding_rows"] = padding_rows[rank]
-        for row in padding_rows[rank]:
-            # a fresh list: the clone's source row may sit in this or another shard
-            shard["loss_masks"][row] = [0] * len(shard["loss_masks"][row])
     return shards
 
 

@@ -90,7 +90,7 @@ class TestGetDataIteratorPrecomputedSchedule:
             args,
             raw,
             train_parallel_config=state.train_parallel_config(
-                supports_precomputed_schedule=True, supports_padding_micro_batches=False
+                supports_precomputed_schedule=True, dp_ranks_need_equal_micro_batch_counts=True
             ),
         )
 
@@ -150,7 +150,7 @@ class TestGetDataIteratorUnsupportedSchedule:
             args,
             raw,
             train_parallel_config=state.train_parallel_config(
-                supports_precomputed_schedule=False, supports_padding_micro_batches=False
+                supports_precomputed_schedule=False, dp_ranks_need_equal_micro_batch_counts=True
             ),
         )
 
@@ -176,7 +176,9 @@ class TestGetRolloutDataParallelWiring:
             etp=trivial,
             indep_dp=GroupInfo(rank=2, size=3, group=None),
         )
-        config = state.train_parallel_config(supports_precomputed_schedule=True, supports_padding_micro_batches=False)
+        config = state.train_parallel_config(
+            supports_precomputed_schedule=True, dp_ranks_need_equal_micro_batch_counts=True
+        )
         seen: list[tuple[int, TrainParallelConfig, object]] = []
         store_result = object()
 

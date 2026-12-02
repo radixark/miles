@@ -36,7 +36,7 @@ class TestBackendRolloutSizes:
             args=args,
             rollout_data_ref=[object()],
             train_parallel_config=state.train_parallel_config(
-                supports_precomputed_schedule=True, supports_padding_micro_batches=False
+                supports_precomputed_schedule=True, dp_ranks_need_equal_micro_batch_counts=True
             ),
         )
 

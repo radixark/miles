@@ -26,18 +26,16 @@ class TrainParallelConfig(FrozenStrictBaseModel):
     microbatch_group_size_per_vp_stage: int | None
     independent_dp: bool
     supports_precomputed_schedule: bool
-    # The trainer has no loss term outside loss_mask, so a zero-mask clone of a sample leaves training unchanged
-    supports_padding_micro_batches: bool
+    # A collective inside the trainer's micro-batch loop spans DP ranks, which hang unless all run the same count
+    dp_ranks_need_equal_micro_batch_counts: bool
 
 
 class DPSchedule(NamedTuple):
     partitions: list[list[int]]  # (num_ranks, num_local_samples): global sample indices
     # (num_ranks, num_local_microbatches, num_samples_in_microbatch): indices into partitions[rank]
     micro_batch_indices: list[list[list[int]]]
-    num_microbatches: list[int]  # (num_steps,): shared micro-batch counts for every rank
+    num_microbatches: list[list[int]]  # (num_ranks, num_steps): equal across ranks unless the step is ragged
     num_rollouts: list[int]  # (num_steps,): distinct rollout counts
-    # (num_ranks, num_padding_rows): indices into partitions[rank] of zero-loss clones that only fill a micro-batch
-    padding_rows: list[list[int]]
 
 
 @functools.cache
@@ -64,23 +62,32 @@ def _micro_batch_alignment(train_parallel_config: TrainParallelConfig) -> int:
     return train_parallel_config.dp_size * (mb_group if vpp_size > 1 else 1)
 
 
+def _can_run_unequal_micro_batch_counts(train_parallel_config: TrainParallelConfig) -> bool:
+    # untested with vpp: each rank's count would also have to be a multiple of mb_group
+    return (
+        not train_parallel_config.dp_ranks_need_equal_micro_batch_counts and (train_parallel_config.vpp_size or 1) == 1
+    )
+
+
 def check_dynamic_batch_alignment(args: RolloutConfig, train_parallel_config: TrainParallelConfig) -> None:
     """Reject at startup a step size that ``build_dp_schedule`` can only reject after a rollout.
 
-    Splitting yields at most one micro-batch per sample, so without padding micro-batches a step of samples too long
-    to share a micro-batch can be aligned only if its sample count is a multiple of the alignment.
+    Splitting yields at most one micro-batch per sample, so a step of samples too long to share a
+    micro-batch can be aligned only if its sample count is a multiple of the alignment. A trainer whose
+    DP ranks may run different micro-batch counts needs no alignment.
     """
     if not args.use_dynamic_batch_size or args.use_dynamic_global_batch_size:
         return
-    if train_parallel_config.supports_padding_micro_batches:
+    if _can_run_unequal_micro_batch_counts(train_parallel_config):
         return
     align_to = _micro_batch_alignment(train_parallel_config)
     assert args.global_batch_size % align_to == 0, (
         f"--global-batch-size {args.global_batch_size} is not a multiple of dp_size * mb_group ({align_to}); "
         f"a step whose samples each exceed max_tokens_per_gpu * cp_size / 2 "
         f"({args.max_tokens_per_gpu * train_parallel_config.cp_size // 2} tokens) cannot be split into an "
-        f"aligned micro-batch count and fails at its first train step. Use a multiple of {align_to}, or a trainer "
-        f"that can pad with zero-loss micro-batches (no MoE aux / z loss, no MTP, no per-token loss, no witness)."
+        f"aligned micro-batch count and fails at its first train step. Use a multiple of {align_to}. "
+        f"(DP ranks cannot run different micro-batch counts here: a collective inside the micro-batch loop "
+        f"spans them, or the trainer uses virtual pipeline stages.)"
     )
 
 
@@ -131,8 +138,7 @@ def build_dp_schedule(
 
     partitions: list[list[int]] = [[] for _ in range(dp_size)]
     micro_batch_indices: list[list[list[int]]] = [[] for _ in range(dp_size)]
-    padding_rows: list[list[int]] = [[] for _ in range(dp_size)]
-    num_microbatches: list[int] = []
+    num_microbatches: list[list[int]] = [[] for _ in range(dp_size)]
 
     step_start = 0
     for step_i, step_num_rollouts in enumerate(num_rollouts):
@@ -148,7 +154,6 @@ def build_dp_schedule(
         balance_by_flops = args.balance_by_flops
         # Shared by FLOPs-balanced packing and FLOPs-balanced distribution below.
         workloads = _calculate_workloads(step_lengths, args) if balance_by_flops else None
-        num_padding = 0
         if args.use_dynamic_batch_size:
             # Pack under the token budget: first-fit, or FLOPs-balanced partitions under
             # --balance-by-flops (which does not enforce the token cap per micro-batch).
@@ -161,20 +166,18 @@ def build_dp_schedule(
                     step_micro_batches = get_seqlen_balanced_partitions(workloads, micro_batch_count, equal_size=False)
             else:
                 step_micro_batches = first_fit_decreasing_pack(step_lengths, max_per_bin)
-            # Grow the micro-batch count to a multiple of align_to by splitting multi-sample micro-batches,
-            # then, once every sample has its own micro-batch, by zero-loss clones of the shortest sample.
+            # Grow the micro-batch count to a multiple of align_to by splitting multi-sample micro-batches.
+            # When one micro-batch per sample is still short of it, the step is ragged: ranks run different counts.
             target = max((len(step_micro_batches) + align_to - 1) // align_to * align_to, align_to)
             if target != len(step_micro_batches):
                 expand_bins_by_splitting(step_micro_batches, target, step_lengths)
-            num_padding = target - len(step_micro_batches)
-            if num_padding:
-                assert train_parallel_config.supports_padding_micro_batches, (
+                assert len(step_micro_batches) == target or _can_run_unequal_micro_batch_counts(
+                    train_parallel_config
+                ), (
                     f"dynamic path: could only produce {len(step_micro_batches)} micro-batches after maximal "
                     f"splitting; need {target}. step {step_i} has {len(sample_indices)} samples, below the "
-                    f"alignment threshold ({align_to}), and the trainer cannot pad with zero-loss micro-batches."
+                    f"alignment threshold ({align_to}), and the trainer's DP ranks must run equal counts."
                 )
-                shortest = min(range(len(step_lengths)), key=step_lengths.__getitem__)
-                step_micro_batches.extend([shortest] for _ in range(num_padding))
         else:
             # Fixed-size chunks of micro_batch_size samples.
             assert args.micro_batch_size is not None
@@ -192,34 +195,31 @@ def build_dp_schedule(
                     f"so step_size % (dp_size * micro_batch_size * mb_group) == 0."
                 )
 
-        num_microbatches.append(len(step_micro_batches) // dp_size)
-
-        # Distribute the micro-batches across DP ranks, len(step_micro_batches) / dp_size each: strided
-        # round-robin, or Karmarkar-Karp on micro-batch weights (tokens under --balance-data,
-        # FLOPs under --balance-by-flops).
+        # Distribute the micro-batches across DP ranks, len(step_micro_batches) / dp_size each unless the
+        # step is ragged: strided round-robin, or Karmarkar-Karp on micro-batch weights (tokens under
+        # --balance-data, FLOPs under --balance-by-flops).
         if args.balance_data or balance_by_flops:
             if balance_by_flops:
                 weights = [sum(workloads[i] for i in micro_batch) for micro_batch in step_micro_batches]
             else:
                 weights = [sum(step_lengths[i] for i in micro_batch) for micro_batch in step_micro_batches]
-            rank_micro_batch_ids = get_seqlen_balanced_partitions(weights, dp_size, equal_size=True)
+            rank_micro_batch_ids = get_seqlen_balanced_partitions(
+                weights, dp_size, equal_size=len(step_micro_batches) % dp_size == 0
+            )
         else:
             rank_micro_batch_ids = [list(range(rank, len(step_micro_batches), dp_size)) for rank in range(dp_size)]
 
-        first_padding = len(step_micro_batches) - num_padding
         for rank, micro_batch_ids in enumerate(rank_micro_batch_ids):
+            num_microbatches[rank].append(len(micro_batch_ids))
             for k in micro_batch_ids:
                 micro_batch = step_micro_batches[k]
                 local_start = len(partitions[rank])
                 partitions[rank].extend(sample_indices[i] for i in micro_batch)
                 micro_batch_indices[rank].append(list(range(local_start, local_start + len(micro_batch))))
-                if k >= first_padding:
-                    padding_rows[rank].append(local_start)
 
     return DPSchedule(
         partitions=partitions,
         micro_batch_indices=micro_batch_indices,
         num_microbatches=num_microbatches,
         num_rollouts=num_rollouts,
-        padding_rows=padding_rows,
     )
