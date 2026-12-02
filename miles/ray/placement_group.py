@@ -503,6 +503,10 @@ def create_training_loop_run_operations(args: Namespace) -> RunOperationStore:
         unavailable_reasons["profile"] = "untested with a critic, whose steps can leave the actor untrained"
     elif args.debug_rollout_only:
         unavailable_reasons["profile"] = "this run was started with --debug-rollout-only, so its trainers never train"
+    elif args.use_pytorch_profiler:
+        unavailable_reasons["profile"] = (
+            "this run already profiles by --use-pytorch-profiler, and two torch profilers cannot record at once"
+        )
     return RunOperationStore(unavailable_reasons=unavailable_reasons)
 
 
@@ -521,18 +525,13 @@ async def carrying_out_profile_requests(
 ) -> AsyncIterator[None]:
     """Wraps the actor's training of one rollout: the trainers record the profiles requested before it."""
     operations = run_operations.claim_pending("profile")
-    refusals_of_id = {
-        operation.id: await actor_model.request_profile(TrainProfileRequest(**operation.spec))
-        for operation in operations
-    }
+    for operation in operations:
+        await actor_model.request_profile(TrainProfileRequest(**operation.spec))
     yield
     for operation in operations:
-        if refusals := refusals_of_id[operation.id]:
-            run_operations.mark_failed([operation], message="; ".join(refusals))
-        else:
-            run_operations.mark_succeeded(
-                [operation], result={"rollout_id": rollout_id, "output_dir": operation.spec["output_dir"]}
-            )
+        run_operations.mark_succeeded(
+            [operation], result={"rollout_id": rollout_id, "output_dir": operation.spec["output_dir"]}
+        )
 
 
 # TODO: move (when reorganizing files)

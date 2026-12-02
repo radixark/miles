@@ -198,8 +198,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
         self._heartbeat.bump()
         return TrainStepOutput(outcome=TrainStepOutcome.NORMAL)
 
-    def request_profile(self, request: TrainProfileRequest) -> str | None:
-        return self.prof.request(request)
+    def request_profile(self, request: TrainProfileRequest) -> None:
+        self.prof.request(request)
 
     def _compile_warmup_passes(self, shard: dict[str, Any]) -> None:
         """Run the per-rollout passes on a synthetic shard (as the rollout side packages one), leaving the weights

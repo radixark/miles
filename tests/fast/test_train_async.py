@@ -59,6 +59,7 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         start_rollout_id=0,
         update_weights_interval=1,
         use_critic=False,
+        use_pytorch_profiler=False,
         use_rollout_logprobs=False,
         use_tis=False,
     )
@@ -392,11 +393,10 @@ class TestRequestedCheckpoint:
 class TestRequestedProfile:
     _SPEC = {"target": "train_actor", "num_microbatches": 2, "output_dir": "/shared/profile"}
 
-    async def _run(self, monkeypatch: pytest.MonkeyPatch, *, refusals: list[str]):
+    async def _run(self, monkeypatch: pytest.MonkeyPatch):
         events: list[str] = []
         args = _make_args(num_rollout=2, api_server_port=8123, train_backend="radixscale")
         components = _install_driver_fakes(monkeypatch, args, events)
-        components.actor_model.profile_refusals = refusals
         requested = []
         monkeypatch.setattr(
             placement_group_mod,
@@ -415,19 +415,13 @@ class TestRequestedProfile:
         self, monkeypatch: pytest.MonkeyPatch
     ):
         """The trainers must hold the request before training starts, and only one rollout is profiled."""
-        events, operation = await self._run(monkeypatch, refusals=[])
+        events, operation = await self._run(monkeypatch)
 
         assert [event for event in events if "request_profile" in event] == ["actor_request_profile:train_actor"]
         assert events.index("actor_request_profile:train_actor") < events.index("actor_train:0")
         assert operation.phase == "Succeeded"
         assert operation.result == {"rollout_id": 0, "output_dir": "/shared/profile"}
 
-    async def test_a_profile_the_trainers_refuse_fails_with_their_reason(self, monkeypatch: pytest.MonkeyPatch):
-        """A refused profile must not read as recorded: the requester would wait for traces that never come."""
-        events, operation = await self._run(monkeypatch, refusals=["already profiling"])
-
-        assert "actor_train:0" in events
-        assert (operation.phase, operation.message) == ("Failed", "already profiling")
 
 
 class TestPatchedLoopSettings:

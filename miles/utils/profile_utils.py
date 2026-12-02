@@ -59,13 +59,9 @@ class TrainProfiler:
         ):
             self._memory_profiler_overall.stop()
 
-    def request(self, request: TrainProfileRequest) -> str | None:
-        """Take a profile for the next loop of its target. Returns why this trainer refuses it, if it does: a
-        refusal travels as a value, since an exception here would cost the run a trainer cell."""
-        if self.args.backend.use_pytorch_profiler:
-            return "this run already profiles by --use-pytorch-profiler, and two torch profilers cannot record at once"
+    def request(self, request: TrainProfileRequest) -> None:
+        """Take a profile for the next loop of its target."""
         self._requested = request
-        return None
 
     def iterate_train_actor(self, iterator):
         return self._iterate(iterator, name="train_actor")

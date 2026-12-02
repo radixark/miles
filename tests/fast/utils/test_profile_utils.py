@@ -171,13 +171,13 @@ def test_trace_options_follow_the_megatron_flags(monkeypatch: pytest.MonkeyPatch
 
 class TestRequestedProfile:
     @staticmethod
-    def _profiler(monkeypatch: pytest.MonkeyPatch, *, rank: int = 0, startup_profiler: bool = False) -> TrainProfiler:
+    def _profiler(monkeypatch: pytest.MonkeyPatch, *, rank: int = 0) -> TrainProfiler:
         monkeypatch.setattr(profile_utils.torch.distributed, "get_rank", lambda: rank)
         return TrainProfiler(
             SimpleNamespace(
-                profile_target=["train_actor"] if startup_profiler else [],
+                profile_target=[],
                 backend=SimpleNamespace(
-                    use_pytorch_profiler=startup_profiler,
+                    use_pytorch_profiler=False,
                     profile_ranks=[],
                     record_memory_history=False,
                     profile_step_start=0,
@@ -200,7 +200,7 @@ class TestRequestedProfile:
     ) -> None:
         """The real torch profiler exports one trace for the requested loop; later loops cost nothing."""
         profiler = self._profiler(monkeypatch, rank=3)
-        assert profiler.request(self._request(tmp_path)) is None
+        profiler.request(self._request(tmp_path))
 
         assert list(profiler.iterate_train_actor(iter(range(6)))) == list(range(6))
         (trace,) = tmp_path.iterdir()
@@ -250,12 +250,3 @@ class TestRequestedProfile:
 
         assert list(profiler.iterate_train_actor(iter(range(3)))) == list(range(3))
         assert list(tmp_path.iterdir()) == []
-
-    def test_a_run_that_profiles_by_startup_flags_refuses_a_request(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        """Two torch profilers cannot record at once, and refusing by value keeps the trainer cell alive."""
-        monkeypatch.setattr(profile_utils.torch.profiler, "profile", Mock())
-        profiler = self._profiler(monkeypatch, startup_profiler=True)
-
-        assert "--use-pytorch-profiler" in profiler.request(self._request(tmp_path))

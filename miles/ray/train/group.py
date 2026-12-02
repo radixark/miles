@@ -545,12 +545,8 @@ class TrainerController:
         # Catch *without* retry: cells w/ exceptions are auto marked errored, and will not be used
         await self._execute_all_alive_and_catch("clear_memory")
 
-    async def request_profile(self, request: TrainProfileRequest) -> list[str]:
-        """Returns the reasons trainers refused the request; empty when every alive rank took it."""
-        _, outputs = await self._execute_all_alive_and_catch("request_profile", request=request)
-        return sorted(
-            {refusal for output in outputs if isinstance(output, list) for refusal in output if refusal is not None}
-        )
+    async def request_profile(self, request: TrainProfileRequest) -> None:
+        await self._execute_all_alive_and_catch("request_profile", request=request)
 
     async def offload_grad_buffer(self) -> None:
         # Catch *without* retry: cells w/ exceptions are auto marked errored, and will not be used
