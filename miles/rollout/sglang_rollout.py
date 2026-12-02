@@ -217,7 +217,7 @@ async def generate(
     # Prepare payload for sglang server
     payload = {
         "sampling_params": sampling_params,
-        "return_logprob": True,
+        "return_logprob": not args.rollout_skip_return_logprob,
     }
     if return_sampling_mask:
         payload["return_sampling_mask"] = True
@@ -280,6 +280,10 @@ async def generate(
     if "output_token_logprobs" in output["meta_info"]:
         new_response_tokens = [item[1] for item in output["meta_info"]["output_token_logprobs"]]
         new_response_log_probs = [item[0] for item in output["meta_info"]["output_token_logprobs"]]
+    elif not payload["return_logprob"]:
+        # Log-probs were not requested: the tokens come from output_ids and no log-probs are recorded.
+        new_response_tokens = list(output.get("output_ids") or [])
+        new_response_log_probs = None
     else:
         new_response_tokens, new_response_log_probs = [], []
 
@@ -308,9 +312,10 @@ async def generate(
         assert args.partial_rollout and args.mask_offpolicy_in_partial_rollout
         sample.loss_mask += [1] * len(new_response_tokens)
 
-    if sample.rollout_log_probs is None:
-        sample.rollout_log_probs = []
-    sample.rollout_log_probs += new_response_log_probs
+    if new_response_log_probs is not None:
+        if sample.rollout_log_probs is None:
+            sample.rollout_log_probs = []
+        sample.rollout_log_probs += new_response_log_probs
 
     if "routed_experts" in output["meta_info"]:
         sample.rollout_routed_experts = decode_routed_experts(
@@ -322,7 +327,7 @@ async def generate(
     if "indexer_topk" in output["meta_info"]:
         sample.rollout_indexer_topk = get_indexer_topk_from_response(args, output, sample)
 
-    sample.update_from_meta_info(args, output["meta_info"])
+    sample.update_from_meta_info(args, output["meta_info"], logprobs_requested=payload["return_logprob"])
     if token_space:
         # max_new_tokens was budgeted from the unexpanded prompt; the expansion can carry the sample past the limit.
         truncate_to_max_seq_len(args, sample, state.tokenizer)
