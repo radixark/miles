@@ -12,9 +12,9 @@ FROM lmsysorg/sglang:${SGLANG_TPU_IMAGE_TAG}
 # ======================================== Arguments =============================================
 
 ARG SGLANG_TPU_REPO=sgl-project/sglang-torchtpu
-# sglang-torchtpu main (2026-12-01, with sgl-project/sglang-torchtpu#2545); swap the commit for a release image tag
+# sglang-torchtpu main (2026-12-02, with sgl-project/sglang-torchtpu#2497); swap the commit for a release image tag
 # once one ships.
-ARG SGLANG_TPU_COMMIT=2039fe8bad8d2dfb8a8d23522a027c70bbe15dfa
+ARG SGLANG_TPU_COMMIT=1653c351bbd138e9cd92f972f3e7608078dc1ca1
 ARG TORCH_VERSION=2.14.1
 ARG TORCHVISION_VERSION=0.29.1
 # the triton torch 2.14 pairs with; torchtitan imports triton unconditionally
