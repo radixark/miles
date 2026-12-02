@@ -24,8 +24,8 @@ class TrainProfileRequest(FrozenStrictBaseModel):
     num_microbatches: int = Field(gt=0, le=64)
     # An empty list records every rank.
     ranks: list[int] = []
-    # Every trainer node writes its ranks' traces here, so it must be a directory they all reach.
-    output_dir: str
+    # Every trainer node writes its ranks' traces here, so it must be an absolute directory they all reach.
+    output_dir: str = Field(pattern=r"^/")
     record_shapes: bool = False
     with_stack: bool = False
 

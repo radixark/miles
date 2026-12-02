@@ -352,9 +352,14 @@ class TestRunOperations:
             "with_stack": False,
         }
 
-    async def test_a_profile_without_an_output_directory_is_rejected(self, async_client: httpx.AsyncClient) -> None:
-        """Trainer nodes write the traces, so only the requester knows a directory they all reach."""
-        resp = await async_client.post("/api/v1/profiles", json={"target": "train_actor", "num_microbatches": 2})
+    @pytest.mark.parametrize("output_dir", [{}, {"output_dir": "profiles"}])
+    async def test_a_profile_without_an_absolute_output_directory_is_rejected(
+        self, async_client: httpx.AsyncClient, output_dir: dict
+    ) -> None:
+        """Trainer nodes write the traces, and a relative path would land in each trainer's own working directory."""
+        resp = await async_client.post(
+            "/api/v1/profiles", json={"target": "train_actor", "num_microbatches": 2, **output_dir}
+        )
 
         assert resp.status_code == 422
 
