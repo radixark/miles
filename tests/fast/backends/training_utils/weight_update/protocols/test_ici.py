@@ -67,8 +67,12 @@ class _Backend:
 
 
 class _Engine:
-    def __init__(self) -> None:
+    def __init__(self, quantization: str | None = None) -> None:
         self.calls: list[tuple[str, dict]] = []
+        self.quantization = quantization
+
+    async def get_server_info(self) -> dict:
+        return {"quantization": self.quantization}
 
     async def init_weights_update_group(self, **kwargs) -> dict:
         self.calls.append(("init_weights_update_group", kwargs))
@@ -96,8 +100,16 @@ def membership():
         yield membership
 
 
-def _connected_protocol(engine: _Engine, *, rank: int, shared=_SHARED) -> UpdateWeightFromIci:
-    protocol = UpdateWeightFromIci(Namespace(update_weight_engine_request_timeout=10, ft_components=()))
+def _connected_protocol(
+    engine: _Engine, *, rank: int, shared=_SHARED, titan_fp8_recipe: str | None = None
+) -> UpdateWeightFromIci:
+    protocol = UpdateWeightFromIci(
+        Namespace(
+            update_weight_engine_request_timeout=10,
+            ft_components=(),
+            backend=SimpleNamespace(titan_fp8_recipe=titan_fp8_recipe),
+        )
+    )
     with (
         patch.object(tpu_shared_slice, "spec", return_value=shared),
         patch("torch.distributed.get_world_size", return_value=4),
@@ -175,6 +187,14 @@ def test_rank_0_opens_the_group_and_posts_each_bucket(membership, receiver_contr
         ["lm_head.weight"],
         "miles-ici",
     )
+
+
+def test_an_fp8_trainer_refuses_a_bf16_engine(membership):
+    """An FP8 trainer must not sample from a BF16 engine, whose forward differs from the one it trains."""
+    with pytest.raises(ValueError, match="serves --quantization None"):
+        _connected_protocol(_Engine(), rank=0, titan_fp8_recipe="rowwise")
+    _connected_protocol(_Engine(quantization="fp8"), rank=0, titan_fp8_recipe="rowwise")
+    _connected_protocol(_Engine(quantization="fp8"), rank=0)
 
 
 def test_an_engine_that_does_not_fill_the_slice_is_rejected():
