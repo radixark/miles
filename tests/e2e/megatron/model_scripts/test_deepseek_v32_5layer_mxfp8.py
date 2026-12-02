@@ -185,8 +185,7 @@ def execute():
         "--sglang-fp8-gemm-backend flashinfer_trtllm "
         "--sglang-moe-runner-backend flashinfer_trtllm_routed "
         f"--sglang-tp-size {ROLLOUT_GPUS_PER_ENGINE} "
-        f"--sglang-dp-size {ROLLOUT_GPUS_PER_ENGINE} "
-        "--sglang-enable-dp-attention "
+        f"--sglang-attn-dp-size {ROLLOUT_GPUS_PER_ENGINE} "
         "--sglang-enable-dp-lm-head "
         "--sglang-cuda-graph-max-bs-decode 256 "
     )

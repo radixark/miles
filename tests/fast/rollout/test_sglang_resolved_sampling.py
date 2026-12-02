@@ -32,7 +32,7 @@ class TestResolvedDeterministicSampling:
 
         args = _make_generate_args()
         vars(args).update(make_eval_args())
-        args.sglang = make_sglang_config(enable_deterministic_inference=enabled, dp_size=1)
+        args.sglang = make_sglang_config(enable_deterministic_inference=enabled, dp_size=1, attn_dp_size=1)
         vars(args).pop("sglang_enable_deterministic_inference", None)
         args.rollout_seed = 17
         args.inference_runtime_mut_state = InferenceRuntimeMutState(engine_count=1, gpu_count=1)
@@ -66,7 +66,7 @@ class TestResolvedDeterministicSampling:
     def test_legacy_state_sizes_dp_balancing_from_resolved_settings(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Legacy generation state derives its DP lanes and deterministic group seeds from resolved ownership."""
         args = _make_generate_args()
-        args.sglang = make_sglang_config(enable_deterministic_inference=True, dp_size=3)
+        args.sglang = make_sglang_config(enable_deterministic_inference=True, dp_size=1, attn_dp_size=3)
         args.rollout_seed = 17
         args.n_samples_per_prompt = 2
         vars(args).pop("sglang_dp_size", None)

@@ -100,9 +100,8 @@ Always-on flags:
 
 ```bash
 --sglang-mem-fraction-static 0.70
---sglang-enable-dp-attention
 --sglang-ep-size <world_size>
---sglang-dp-size <world_size>
+--sglang-attn-dp-size <world_size>
 --sglang-moe-dense-tp-size 1
 --sglang-enable-dp-lm-head
 

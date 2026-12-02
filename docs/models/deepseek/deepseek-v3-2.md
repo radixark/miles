@@ -168,8 +168,7 @@ The `--enable-mis` flag turns on truncated importance sampling to correct the tr
 --sglang-page-size 64  # the NSA KV cache requires 64 on CUDA
 --rollout-num-gpus-per-engine 8  # 2 with --use-single-node
 --sglang-tp-size 8
---sglang-dp-size 8
---sglang-enable-dp-attention
+--sglang-attn-dp-size 8
 --sglang-enable-dp-lm-head
 --sglang-cuda-graph-max-bs-decode 256
 --sglang-moe-runner-backend flashinfer_trtllm_routed  # triton on H100 / H200

@@ -205,7 +205,6 @@ def execute():
 
     sglang_args = (
         "--sglang-mem-fraction-static 0.7 "
-        "--sglang-enable-dp-attention "
         "--sglang-attention-backend nsa "
         "--sglang-dsa-decode-backend flashmla_kv "
         "--sglang-dsa-prefill-backend flashmla_sparse "
@@ -215,7 +214,7 @@ def execute():
         f"--rollout-num-gpus-per-engine {ROLLOUT_GPUS_PER_ENGINE} "
         "--sglang-moe-runner-backend flashinfer_trtllm_routed "
         f"--sglang-ep-size {ROLLOUT_GPUS_PER_ENGINE} "
-        f"--sglang-dp-size {ROLLOUT_GPUS_PER_ENGINE} "
+        f"--sglang-attn-dp-size {ROLLOUT_GPUS_PER_ENGINE} "
         "--sglang-moe-dense-tp-size 1 "
         "--sglang-enable-dp-lm-head "
         "--sglang-cuda-graph-max-bs-decode 256 "

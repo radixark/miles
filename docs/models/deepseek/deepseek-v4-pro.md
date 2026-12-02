@@ -76,9 +76,8 @@ Same as Flash — see [V4-Flash §5.2 Algorithm](/models/deepseek/deepseek-v4-fl
 SGLANG_ARGS=(
    --rollout-num-gpus-per-engine 32
    --sglang-tp-size 32
-   --sglang-dp-size 32
+   --sglang-attn-dp-size 32
    --sglang-ep-size 32
-   --sglang-enable-dp-attention
    --sglang-attention-backend compressed       # V4 sparse-MLA backend
    --sglang-page-size 256
    --sglang-max-running-requests 64

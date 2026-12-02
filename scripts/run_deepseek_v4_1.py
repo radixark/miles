@@ -273,7 +273,7 @@ def _train(args: ScriptArgs):
         f"--sglang-ep-size {engine_gpus} "
         "--sglang-attention-backend dsv4 "
         "--sglang-moe-runner-backend auto "
-        f"{f'--sglang-cuda-graph-max-bs-decode {args.sglang_cuda_graph_max_bs} ' if args.sglang_cuda_graph else '--sglang-disable-cuda-graph '}"
+        f"{f'--sglang-cuda-graph-max-bs-decode {args.sglang_cuda_graph_max_bs} ' if args.sglang_cuda_graph else '--sglang-disable-decode-cuda-graph --sglang-disable-prefill-cuda-graph '}"
         f"--sglang-max-running-requests {args.sglang_max_running_requests} "
         f"{'' if args.sglang_radix_cache else '--sglang-disable-radix-cache '}"
         f"--sglang-mem-fraction-static {args.sglang_mem_fraction_static} "

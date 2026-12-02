@@ -186,8 +186,7 @@ class TestServerArgsToArgv:
         server_args = _server_args(
             args=_args(
                 rollout_num_gpus_per_engine=2,
-                sglang_dp_size=2,
-                sglang_enable_dp_attention=True,
+                sglang_attn_dp_size=2,
                 sglang_chunked_prefill_size=4096,
                 sglang_schedule_conservativeness=1.0,
             ),
@@ -248,7 +247,6 @@ class TestSglangPrefixedPassthrough:
             pytest.param("fp4_gemm_runner_backend", "marlin", id="cli-name-renamed-field"),
             pytest.param("preferred_sampling_params", {"temperature": 0.7}, id="json-parsed-field"),
             pytest.param("dllm_fdfo", False, id="boolean-optional-action-set-to-false"),
-            pytest.param("disable_cuda_graph", True, id="field-reachable-only-by-a-legacy-alias"),
         ],
     )
     def test_a_prefixed_user_flag_reaches_the_engine_command(self, field_name: str, value: Any) -> None:

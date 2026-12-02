@@ -245,7 +245,7 @@ def _execute_train(args: ScriptArgs):
         # dp-attention implies dp-aware routing (set in sglang_utils.arguments):
         # min_load must see the dp ranks, or requests pile onto whichever rank
         # sglang picks internally while the others sit idle.
-        sglang_args += "--sglang-enable-dp-attention " "--sglang-dp-size 4 " "--sglang-moe-a2a-backend deepep "
+        sglang_args += "--sglang-attn-dp-size 4 " "--sglang-moe-a2a-backend deepep "
     if args.enable_mtp:
         steps, draft_tokens = (1, 2) if balanced else (5, 6)
         sglang_args += (

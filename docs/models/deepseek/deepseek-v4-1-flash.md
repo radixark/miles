@@ -189,7 +189,7 @@ For smaller-index top-k ties, merge these settings into the `scripts/run_deepsee
 --sglang-tp-size 8 --sglang-dp-size 1 --sglang-ep-size 8
 --sglang-attention-backend dsv4
 --sglang-moe-runner-backend auto
---sglang-cuda-graph-max-bs-decode 128   # with --sglang-cuda-graph; else --sglang-disable-cuda-graph
+--sglang-cuda-graph-max-bs-decode 128   # with --sglang-cuda-graph; else --sglang-disable-decode-cuda-graph --sglang-disable-prefill-cuda-graph
 --sglang-max-running-requests 128
 --sglang-mem-fraction-static 0.7
 --sglang-disable-radix-cache            # unless --sglang-radix-cache

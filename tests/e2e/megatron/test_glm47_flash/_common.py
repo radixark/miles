@@ -25,8 +25,7 @@ class CaseConfig:
     tp_size: int
     ep_size: int
     sglang_ep_size: int = None
-    sglang_dp_size: int = None
-    sglang_enable_dp_attention: bool = False
+    sglang_attn_dp_size: int = None
     use_deepep: bool = False
     sglang_deepep_mode: str = "auto"
     # None keeps "auto", which dispatches FP8 even for a BF16 model on the DeepGEMM runner.
@@ -78,12 +77,10 @@ class CaseConfig:
             assert self.update_weight_transfer_mode in ("broadcast", "p2p")
         if self.update_weight_transfer_mode == "p2p" and self.colocate:
             raise ValueError("p2p weight updates require colocate=False: the engines are written from other GPUs")
-        if self.sglang_enable_dp_attention and (
-            self.sglang_dp_size is None or self.rollout_num_gpus_per_engine % self.sglang_dp_size != 0
-        ):
+        if self.sglang_attn_dp_size is not None and self.rollout_num_gpus_per_engine % self.sglang_attn_dp_size != 0:
             raise ValueError(
-                "SGLang DP attention needs sglang_dp_size dividing the engine TP: "
-                f"{self.rollout_num_gpus_per_engine=} {self.sglang_dp_size=}"
+                "SGLang DP attention needs sglang_attn_dp_size dividing the engine TP: "
+                f"{self.rollout_num_gpus_per_engine=} {self.sglang_attn_dp_size=}"
             )
         # At attention TP 4 the checkpoint's kv_b_proj shard is 5 x (192 + 256) = 2240 rows, not a
         # multiple of its 128-row FP8 blocks, so SGLang cannot load it.
@@ -107,7 +104,7 @@ class CaseConfig:
 
     @property
     def sglang_attn_tp_size(self) -> int:
-        return self.rollout_num_gpus_per_engine // (self.sglang_dp_size if self.sglang_enable_dp_attention else 1)
+        return self.rollout_num_gpus_per_engine // (self.sglang_attn_dp_size or 1)
 
 
 def prepare(case: CaseConfig) -> None:
@@ -227,10 +224,8 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
             "--sglang-speculative-eagle-topk 1 "
             "--sglang-speculative-num-draft-tokens 3 "
         )
-    if case.sglang_dp_size is not None:
-        sglang_args += f"--sglang-dp-size {case.sglang_dp_size} "
-    if case.sglang_enable_dp_attention:
-        sglang_args += "--sglang-enable-dp-attention "
+    if case.sglang_attn_dp_size is not None:
+        sglang_args += f"--sglang-attn-dp-size {case.sglang_attn_dp_size} "
 
     if case.use_deepep:
         sglang_args += f"--sglang-moe-a2a-backend deepep --sglang-deepep-mode {case.sglang_deepep_mode} "
@@ -246,7 +241,7 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
             # by default on H200), and --max-running-requests is split over the DP ranks.
             tokens_per_request = 3 if case.use_spec else 1
             decode_bs = DEEPEP_LOW_LATENCY_MAX_TOKENS_PER_RANK // tokens_per_request
-            attn_dp_size = case.sglang_dp_size if case.sglang_enable_dp_attention else 1
+            attn_dp_size = case.sglang_attn_dp_size or 1
             sglang_args += (
                 f"--sglang-max-running-requests {decode_bs * attn_dp_size} "
                 f"--sglang-cuda-graph-max-bs-decode {decode_bs} "
