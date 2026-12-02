@@ -392,10 +392,11 @@ class TestRequestedCheckpoint:
 class TestRequestedProfile:
     _SPEC = {"target": "train_actor", "num_microbatches": 2, "output_dir": "/shared/profile", "ranks": []}
 
-    async def _run(self, monkeypatch: pytest.MonkeyPatch):
+    async def _run(self, monkeypatch: pytest.MonkeyPatch, *, refusals: list[str]):
         events: list[str] = []
         args = _make_args(num_rollout=2, api_server_port=8123, train_backend="radixscale")
-        _install_driver_fakes(monkeypatch, args, events)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        components.actor_model.profile_refusals = refusals
         requested = []
         monkeypatch.setattr(
             placement_group_mod,
@@ -414,12 +415,19 @@ class TestRequestedProfile:
         self, monkeypatch: pytest.MonkeyPatch
     ):
         """The trainers must hold the request before training starts, and only one rollout is profiled."""
-        events, operation = await self._run(monkeypatch)
+        events, operation = await self._run(monkeypatch, refusals=[])
 
         assert [event for event in events if "request_profile" in event] == ["actor_request_profile:train_actor"]
         assert events.index("actor_request_profile:train_actor") < events.index("actor_train:0")
         assert operation.phase == "Succeeded"
         assert operation.result == {"rollout_id": 0, "output_dir": "/shared/profile"}
+
+    async def test_a_profile_a_rank_refuses_fails_with_its_reason(self, monkeypatch: pytest.MonkeyPatch):
+        """A refused profile must not read as recorded: the requester would wait for traces that never come."""
+        events, operation = await self._run(monkeypatch, refusals=["rank 3 cannot create /shared/profile"])
+
+        assert "actor_train:0" in events
+        assert (operation.phase, operation.message) == ("Failed", "rank 3 cannot create /shared/profile")
 
 
 class TestPatchedLoopSettings:

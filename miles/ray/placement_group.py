@@ -526,13 +526,18 @@ async def profile_requests_context(
 ) -> AsyncIterator[None]:
     """Wraps the actor's training of one rollout: the trainers record the profiles requested before it."""
     operations = run_operations.claim_pending("profile")
-    for operation in operations:
-        await actor_model.request_profile(TrainProfileRequest(**operation.spec))
+    refusals_by_operation_id = {
+        operation.id: await actor_model.request_profile(TrainProfileRequest(**operation.spec))
+        for operation in operations
+    }
     yield
     for operation in operations:
-        run_operations.mark_succeeded(
-            [operation], result={"rollout_id": rollout_id, "output_dir": operation.spec["output_dir"]}
-        )
+        if refusals := refusals_by_operation_id[operation.id]:
+            run_operations.mark_failed([operation], message="; ".join(refusals))
+        else:
+            run_operations.mark_succeeded(
+                [operation], result={"rollout_id": rollout_id, "output_dir": operation.spec["output_dir"]}
+            )
 
 
 # TODO: move (when reorganizing files)

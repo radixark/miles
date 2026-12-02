@@ -280,3 +280,13 @@ class TestRequestedProfile:
         (trace,) = tmp_path.iterdir()
         with gzip.open(trace, "rt") as file:
             assert any(event.get("name") == "aten::matmul" for event in json.load(file)["traceEvents"])
+
+    def test_a_rank_that_cannot_write_its_trace_refuses_instead_of_failing_the_step(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The export runs inside the training step, so an unreachable directory would end the run."""
+        (tmp_path / "file").write_text("")
+        profiler = self._profiler(monkeypatch, rank=2)
+
+        assert "rank 2 cannot create" in profiler.request(self._request(tmp_path / "file" / "traces"))
+        assert list(profiler.iterate_train_actor(iter(range(3)))) == list(range(3))

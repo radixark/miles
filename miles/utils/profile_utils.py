@@ -59,9 +59,16 @@ class TrainProfiler:
         ):
             self._memory_profiler_overall.stop()
 
-    def request(self, request: TrainProfileRequest) -> None:
-        """Take a profile for the next loop of its target."""
+    def request(self, request: TrainProfileRequest) -> str | None:
+        """Take a profile for the next loop of its target. Returns why this rank cannot write its trace, if it
+        cannot: raised, the export would fail inside the training step and end the run."""
+        if not request.ranks or torch.distributed.get_rank() in request.ranks:
+            try:
+                Path(request.output_dir).mkdir(parents=True, exist_ok=True)
+            except OSError as err:
+                return f"rank {torch.distributed.get_rank()} cannot create {request.output_dir}: {err}"
         self._requested = request
+        return None
 
     def iterate_train_actor(self, iterator):
         return self._iterate(iterator, name="train_actor")
