@@ -29,8 +29,10 @@ if [ -n "${MODEL_NAME:-}" ]; then
 fi
 if [ "$TRUE_ON_POLICY" = true ]; then
   # --ci-test fails the rollout whose trainer log-probs differ from the engine's (log_utils.py); bitwise equality does
-  # not need long responses, and short ones keep the one-core engine's rollouts brief
-  args+=(--true-on-policy --extra-args "--ci-test --no-enable-sample-ownership-checker --rollout-max-response-len 1024")
+  # not need long responses, and short ones keep the one-core engine's rollouts brief. Equal log-probs after an update
+  # already prove the synced weights, and sglang's weight checker counts Qwen3.5's int64 rotary_emb.axis_map buffer
+  args+=(--true-on-policy --extra-args "--ci-test --ci-disable-weight-update-checker --no-enable-sample-ownership-checker \
+--rollout-max-response-len 1024")
 fi
 if [ -n "${COMPILE_CACHE_ROOT:-}" ]; then
   # one directory per torch and torch_tpu build: a patched torch_tpu rebuild keeps the wheel's version, not its RECORD
