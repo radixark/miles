@@ -138,6 +138,9 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     # matching dynamic rowwise W8A8 FP8 GEMMs on the torchtitan trainer (--titan-fp8-recipe)
     train_fp8: bool = False
     titan_fp8_recipe: TitanFp8Recipe | None = None
+    # score centering (--loss-type score_centering) on both commands: the engine serves an fp32 LM head and returns
+    # each token's top candidates, whose log-probs the trainer's loss scores
+    score_centering: bool = False
     # on-policy distillation from --opd-teacher (a checkpoint directory under --model-dir) in the _OPD layout; the
     # reward is the teacher's sampled-token reverse KL only
     opd: bool = False
@@ -157,6 +160,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             raise ValueError("--true-on-policy serves and trains unquantized; drop --rollout-fp8 / --train-fp8")
         if self.true_on_policy and self.opd:
             raise ValueError("--true-on-policy runs on one chip, which leaves no devices for the --opd teacher")
+        if self.score_centering and self.opd:
+            raise ValueError("--score-centering is incompatible with --opd")
         if self.async_train and self.fully_async:
             raise ValueError("pass only one of --async-train (one-step async) and --fully-async")
         if self.train_fp8 and not self.rollout_fp8:
@@ -305,6 +310,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         f"{model.sglang_args}"
         f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if args.rollout_fp8 else ''}"
         f"{'--enable-return-routed-experts ' if model.routing_replay else ''}"
+        f"{'--enable-fp32-lm-head ' if args.score_centering else ''}"
         f"{compile_cache_args}"
         f"--host 0.0.0.0 --port {args.sglang_port}"
     )
@@ -446,8 +452,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         "--micro-batch-size 1 "
         "--gradient-checkpointing "
         "--distributed-backend tpu_dist "
-        # the warmup's synthetic batch carries no teacher log-probs, so train.py refuses it with --use-opd
-        f"{'--compile-warmup ' if args.compile_warmup and not args.opd else ''}"
+        f"{'--compile-warmup ' if args.compile_warmup and not args.score_centering and not args.opd else ''}"
         f"{'--use-rollout-routing-replay ' if model.routing_replay else ''}"
         "--use-dynamic-batch-size "
         f"--max-tokens-per-gpu {SEQ_LEN} "
@@ -472,6 +477,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         f"{train_backend_args} "
         f"{misc_args} "
         f"{'--true-on-policy-mode ' if args.true_on_policy else ''}"
+        f"{'--loss-type score_centering --rollout-top-logprobs-num 128 ' if args.score_centering else ''}"
         f"{'--fully-async ' if args.fully_async else ''}"
         f"{args.extra_args} "
     )
