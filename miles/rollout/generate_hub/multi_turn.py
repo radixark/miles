@@ -58,6 +58,9 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             input.sampling_params,
             evaluation=input.evaluation,
             kv_cache_namespace=sample.kv_cache_namespace,
+            routed_experts_start_len=(
+                0 if sample.rollout_routed_experts is None else len(sample.rollout_routed_experts)
+            ),
         )
         if payload is None:
             sample.status = halt_status
