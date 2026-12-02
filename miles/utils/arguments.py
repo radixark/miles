@@ -1950,6 +1950,15 @@ def miles_validate_args(args):
             )
         args.global_batch_size = global_batch_size
 
+    assert args.max_weight_staleness_strategy in ("drop", "wait"), (
+        f"Unsupported --max-weight-staleness-strategy {args.max_weight_staleness_strategy!r}; "
+        "expected 'drop' or 'wait'"
+    )
+    if args.max_weight_staleness_strategy == "wait":
+        assert (
+            args.fully_async and args.max_weight_staleness is not None and args.max_weight_staleness >= 0
+        ), "--max-weight-staleness-strategy wait requires --fully-async and --max-weight-staleness >= 0"
+
     if args.async_submit_within_staleness:
         assert (
             args.fully_async and args.max_weight_staleness is not None and args.max_weight_staleness >= 0
@@ -2201,7 +2210,7 @@ def validate_compile_warmup(args) -> None:
 
 
 def validate_async_off_policy_correction(args) -> None:
-    """Require an explicit behavior-policy choice for async PPO training.
+    """Require an explicit behavior-policy choice for async PPO and warn for async critic-free RL.
 
     In the async train loop the next rollout is generated before the current
     weight update is published, so samples can come from a stale policy. With
@@ -2210,9 +2219,19 @@ def validate_async_off_policy_correction(args) -> None:
     advantages) to a policy that never generated the trajectory; the recorded
     ``weight_versions`` are a metric, not an enforcement mechanism.
     """
+    has_correction = bool(args.use_rollout_logprobs or args.use_tis or args.keep_old_actor)
     if not args.use_critic:
+        if not has_correction:
+            logger.warning(
+                "Async critic-free (e.g. GRPO/GSPO/REINFORCE++) training is running without an explicit "
+                "behavior-policy correction (--use-rollout-logprobs, --use-tis, or --keep-old-actor). "
+                "With default flags, old_log_probs is recomputed under the current actor instead of the "
+                "stale behavior policy that generated the rollouts, silently anchoring importance ratios "
+                "and clipping to the wrong policy. Pass --use-rollout-logprobs, --use-tis, or "
+                "--keep-old-actor to avoid uncorrected off-policy drift."
+            )
         return
-    assert args.use_rollout_logprobs or args.use_tis or args.keep_old_actor, (
+    assert has_correction, (
         "Async PPO training requires an explicit behavior-policy correction, because rollouts are "
         "generated before the current weight update while log probs are recomputed by the current "
         "actor by default. Pass one of: --use-rollout-logprobs (use the rollout engine's log probs "

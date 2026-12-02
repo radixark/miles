@@ -106,6 +106,7 @@ def make_args(**overrides) -> Namespace:
         rollout_seed=0,
         n_samples_per_prompt=N_SAMPLES_PER_PROMPT,
         max_weight_staleness=None,
+        max_weight_staleness_strategy="drop",
         async_submit_within_staleness=False,
         async_max_concurrent_samples=None,
         async_data_buffer_capacity_factor=1000.0,
@@ -1912,6 +1913,141 @@ class TestStalenessAdmission:
         )
         with pytest.raises(AssertionError, match="admits"):
             make_fn(monkeypatch, args, FakeDataSource())
+
+
+class TestStalenessBackpressureWaitRollout:
+    async def test_wait_strategy_retains_long_tail_straggler_instead_of_dropping(self, monkeypatch) -> None:
+        """Under strategy='wait', a slow v=0 straggler is awaited at v=max_weight_staleness instead of dropped."""
+        straggler_release = asyncio.Event()
+        current_version = 0
+
+        async def generate_with_straggler(
+            state, group, sampling_params=None, evaluation=False, sample_done_callback=None
+        ):
+            started_v = current_version
+            if group[0].group_index == 1:
+                await straggler_release.wait()
+            else:
+                await asyncio.sleep(0)
+            for sample in group:
+                sample.status = Sample.Status.COMPLETED
+                sample.reward = 1
+                sample.weight_versions = make_group(sample.group_index, weight_versions=[str(started_v)])[
+                    0
+                ].weight_versions
+            return group
+
+        args = make_args(
+            rollout_batch_size=2,
+            async_max_concurrent_samples=8,  # 4 groups in flight
+            async_data_buffer_capacity_factor=1.0,  # tight capacity = 2 to also exercise capacity safety
+            max_weight_staleness=1,
+            max_weight_staleness_strategy="wait",
+        )
+        source = FakeDataSource(scripted=[make_group(i) for i in range(1, 20)])
+        fn = make_fn(monkeypatch, args, source, generate=generate_with_straggler)
+        try:
+            # Step 0 (v=0): fast groups 2, 3 complete; straggler group 1 stays in flight at v=0.
+            out0 = await asyncio.wait_for(fn(train_input(rollout_id=0, weight_version=0)), timeout=5)
+            assert len(out0.samples) == 2
+            assert 1 not in [g[0].group_index for g in out0.samples]
+
+            # Step 1 (v=1): straggler lag == 1 == max_weight_staleness; drain waits for group 1.
+            current_version = 1
+            step1 = asyncio.create_task(fn(train_input(rollout_id=1, weight_version=1)))
+            await _settle()
+            assert not step1.done()
+
+            straggler_release.set()
+            out1 = await asyncio.wait_for(step1, timeout=5)
+            assert 1 in [g[0].group_index for g in out1.samples]
+            assert out1.metrics["rollout/fully_async/stale_groups_filtered"] == 0
+            assert out1.metrics["rollout/fully_async/max_staleness"] <= 1
+            assert out1.metrics["rollout/fully_async/backpressure_events"] >= 1
+        finally:
+            await fn.dispose()
+
+    async def test_wait_strategy_aborted_stale_inflight_does_not_deadlock(self, monkeypatch) -> None:
+        """If the awaited stale in-flight group aborts, consumer unblocks and completes with a replacement group."""
+        abort_release = asyncio.Event()
+        current_version = 0
+
+        async def generate_abort_first(
+            state, group, sampling_params=None, evaluation=False, sample_done_callback=None
+        ):
+            started_v = current_version
+            if group[0].group_index == 1:
+                await abort_release.wait()
+                for sample in group:
+                    sample.status = Sample.Status.ABORTED
+                return group
+            await asyncio.sleep(0)
+            for sample in group:
+                sample.status = Sample.Status.COMPLETED
+                sample.reward = 1
+                sample.weight_versions = make_group(sample.group_index, weight_versions=[str(started_v)])[
+                    0
+                ].weight_versions
+            return group
+
+        args = make_args(
+            rollout_batch_size=1,
+            async_max_concurrent_samples=4,
+            async_data_buffer_capacity_factor=1.0,
+            max_weight_staleness=1,
+            max_weight_staleness_strategy="wait",
+        )
+        source = FakeDataSource(scripted=[make_group(i) for i in range(1, 10)])
+        fn = make_fn(monkeypatch, args, source, generate=generate_abort_first)
+        try:
+            await asyncio.wait_for(fn(train_input(rollout_id=0, weight_version=0)), timeout=5)
+            current_version = 1
+            step1 = asyncio.create_task(fn(train_input(rollout_id=1, weight_version=1)))
+            await _settle()
+            assert not step1.done()
+
+            abort_release.set()
+            out1 = await asyncio.wait_for(step1, timeout=5)
+            assert len(out1.samples) == 1
+            assert out1.metrics["rollout/fully_async/aborted_groups_filtered"] == 1
+            assert out1.metrics["rollout/fully_async/stale_groups_filtered"] == 0
+        finally:
+            await fn.dispose()
+
+    @pytest.mark.parametrize("max_weight_staleness", [0, 1, 2])
+    async def test_wait_strategy_heavy_tail_stress_is_deadlock_free(
+        self, monkeypatch, max_weight_staleness: int
+    ) -> None:
+        """Stress test with 10x stragglers and tight buffer capacity: zero deadlocks, zero stale drops."""
+        current_version = 0
+
+        async def generate_heavy_tail(state, group, sampling_params=None, evaluation=False, sample_done_callback=None):
+            started_v = current_version
+            idx = group[0].group_index
+            delay = 0.015 if idx % 7 == 0 else 0.001
+            await asyncio.sleep(delay)
+            for sample in group:
+                sample.status = Sample.Status.COMPLETED
+                sample.reward = 1
+                sample.weight_versions = make_group(idx, weight_versions=[str(started_v)])[0].weight_versions
+            return group
+
+        args = make_args(
+            rollout_batch_size=3,
+            async_max_concurrent_samples=12,  # 6 groups in flight
+            async_data_buffer_capacity_factor=1.0,
+            max_weight_staleness=max_weight_staleness,
+            max_weight_staleness_strategy="wait",
+        )
+        fn = make_fn(monkeypatch, args, FakeDataSource(), generate=generate_heavy_tail)
+        try:
+            for step in range(10):
+                current_version = step
+                out = await asyncio.wait_for(fn(train_input(rollout_id=step, weight_version=step)), timeout=5)
+                assert len(out.samples) == 3
+                assert out.metrics["rollout/fully_async/stale_groups_filtered"] == 0
+        finally:
+            await fn.dispose()
 
 
 # ============================== unused handler ==============================

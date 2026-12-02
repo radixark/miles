@@ -3430,6 +3430,45 @@ class TestValidateAsyncOffPolicyCorrection:
     def test_non_ppo_estimators_are_unaffected(self):
         validate_async_off_policy_correction(_make_async_ppo_args(use_critic=False))
 
+    def test_critic_free_without_correction_warns_without_raising(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
+            validate_async_off_policy_correction(_make_async_ppo_args(use_critic=False))
+        assert "old_log_probs" in caplog.text
+        assert "--use-rollout-logprobs" in caplog.text
+        assert "--use-tis" in caplog.text
+        assert "--keep-old-actor" in caplog.text
+
+    @pytest.mark.parametrize("flag", ["use_rollout_logprobs", "use_tis", "keep_old_actor"])
+    def test_critic_free_with_any_correction_does_not_warn(self, caplog, flag):
+        with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
+            validate_async_off_policy_correction(_make_async_ppo_args(use_critic=False, **{flag: True}))
+        assert caplog.records == []
+
+
+class TestMaxWeightStalenessStrategyArgs:
+    def test_default_strategy_is_drop(self):
+        args = parse_megatron_test_config()
+        assert args.max_weight_staleness_strategy == "drop"
+
+    def test_wait_strategy_accepted_with_fully_async_and_nonnegative_staleness(self):
+        args = parse_megatron_test_config(
+            "--fully-async",
+            "--max-weight-staleness",
+            "2",
+            "--max-weight-staleness-strategy",
+            "wait",
+        )
+        assert args.max_weight_staleness_strategy == "wait"
+        assert args.max_weight_staleness == 2
+
+    def test_wait_strategy_rejected_without_fully_async(self):
+        with pytest.raises(AssertionError, match="--max-weight-staleness-strategy wait requires --fully-async"):
+            parse_megatron_test_config("--max-weight-staleness", "2", "--max-weight-staleness-strategy", "wait")
+
+    def test_wait_strategy_rejected_without_max_weight_staleness(self):
+        with pytest.raises(AssertionError, match="--max-weight-staleness-strategy wait requires --fully-async"):
+            parse_megatron_test_config("--fully-async", "--max-weight-staleness-strategy", "wait")
+
 
 class TestValidateRematerializeParamFromMasterWeight:
     def _make_args(self, **overrides) -> SimpleNamespace:
