@@ -20,7 +20,7 @@ class TrainProfileRequest(FrozenStrictBaseModel):
     """One torch profile of a running trainer: the first microbatches of the next loop of ``target``."""
 
     target: Literal["train_actor", "train_log_probs"]
-    # One more microbatch runs first as the profiler's warmup and is not recorded.
+    # Counted within the target's loop of the rollout's first optimizer step, which may hold fewer.
     num_microbatches: int = Field(gt=0, le=64)
     # An empty list records every rank.
     ranks: list[int] = []
@@ -103,7 +103,7 @@ def _profile_simple_loop(iterator, args: "TrainerConfig", name: str):
 
 def _profile_requested_loop(iterator, request: TrainProfileRequest):
     torch_profiler = torch.profiler.profile(
-        schedule=torch.profiler.schedule(wait=0, warmup=1, active=request.num_microbatches, repeat=1),
+        schedule=torch.profiler.schedule(wait=0, warmup=0, active=request.num_microbatches, repeat=1),
         on_trace_ready=torch.profiler.tensorboard_trace_handler(
             request.output_dir,
             worker_name=f"{request.target}_rank_{torch.distributed.get_rank()}",
@@ -112,7 +112,7 @@ def _profile_requested_loop(iterator, request: TrainProfileRequest):
         record_shapes=request.record_shapes,
         with_stack=request.with_stack,
     )
-    num_steps_left = request.num_microbatches + 1
+    num_steps_left = request.num_microbatches
     torch_profiler.start()
     try:
         for item in iterator:

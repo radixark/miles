@@ -1,3 +1,5 @@
+import gzip
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -214,7 +216,7 @@ class TestRequestedProfile:
     def test_the_profiler_stops_after_the_requested_microbatches(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """Recording covers one warmup microbatch plus the requested ones, not the whole rollout."""
+        """Recording covers the requested microbatches, not the whole rollout."""
         sdk = Mock()
         monkeypatch.setattr(profile_utils.torch.profiler, "profile", sdk)
         profiler = self._profiler(monkeypatch)
@@ -223,7 +225,7 @@ class TestRequestedProfile:
         list(profiler.iterate_train_actor(iter(range(10))))
 
         sdk.assert_called_once()
-        assert sdk.return_value.step.call_count == 3
+        assert sdk.return_value.step.call_count == 2
         sdk.return_value.stop.assert_called_once_with()
 
     def test_a_loop_shorter_than_the_request_still_exports(
@@ -264,3 +266,17 @@ class TestRequestedProfile:
         assert list(tmp_path.iterdir()) == []
         list(profiler.iterate_train_log_probs(iter(range(3)), is_ref=False))
         assert len(list(tmp_path.iterdir())) == 1
+
+    def test_a_step_of_one_microbatch_still_records_its_compute(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A step may hold a single microbatch; a warmup microbatch would leave its trace empty."""
+        profiler = self._profiler(monkeypatch)
+        profiler.request(self._request(tmp_path, num_microbatches=4))
+
+        for _ in profiler.iterate_train_actor(iter(range(1))):
+            torch.ones(8, 8) @ torch.ones(8, 8)
+
+        (trace,) = tmp_path.iterdir()
+        with gzip.open(trace, "rt") as file:
+            assert any(event.get("name") == "aten::matmul" for event in json.load(file)["traceEvents"])
