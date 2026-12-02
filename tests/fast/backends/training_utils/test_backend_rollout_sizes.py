@@ -1,8 +1,11 @@
 from argparse import Namespace
+from types import SimpleNamespace
 
 import pytest
+import torch
 from tests.fast.backends.training_utils.backend_owner_fixtures import cpu_rollout_store, native_backend_owner_state
 
+from miles.backends.training_utils.data import rollout as rollout_module
 from miles.backends.training_utils.data.rollout import get_data_iterator, get_num_rollouts, get_rollout_data
 from miles.backends.training_utils.parallel import GroupInfo, get_parallel_state
 
@@ -85,7 +88,7 @@ class TestBackendRolloutSizes:
             get_data_iterator(args=args, model=None, rollout_data={"total_lengths": [4] * 4, "adapter_slots": [0] * 4})
 
     def test_a_shard_with_rows_left_out_is_one_step_of_the_rows_it_holds(
-        self, native_backend_owner_state: None
+        self, native_backend_owner_state: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The rollout side left out the rows that cannot change the gradient, so the shard holds fewer rows than
         the global batch size gives a rank; they are still one optimizer step, normalized by the full count."""
@@ -98,6 +101,12 @@ class TestBackendRolloutSizes:
             multimodal_token_space_processing=False,
         )
         data = {"total_lengths": [6, 6, 4], "num_local_rows_per_step": 3}
+        monkeypatch.setattr(type(rollout_module.current_platform), "current_device", lambda self: torch.device("cpu"))
+        monkeypatch.setattr(
+            rollout_module.GeneralPGUtil,
+            "create",
+            staticmethod(lambda group: SimpleNamespace(all_reduce=lambda *args, **kwargs: None)),
+        )
 
         [iterator], counts = get_data_iterator(args=args, model=None, rollout_data=data)
 

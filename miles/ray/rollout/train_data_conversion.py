@@ -547,17 +547,16 @@ def _rows_of_training_side_schedule(args: Any, data: dict[str, Any], *, dp_size:
     optimizer step, and the shortest of them stay to keep the count a multiple of ``dp_size``."""
     num_rows = len(data["tokens"])
     every_row = list(range(num_rows))
-    global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
     if (
         # a fixed micro-batch size cannot repack a smaller step
         not args.use_dynamic_batch_size
         # Multi-LoRA batches keep their per-adapter shapes
         or "adapter_slots" in data
-        or num_rows != global_batch_size
         # the left-out rows are only scored through the rollout-side schedule
         or args.score_untrained_samples
         # a fixed-shape trainer compiled its programs for a full step
         or not platforms.current_platform.dynamic_shapes
+        or num_rows != data.get("dynamic_global_batch_size", args.global_batch_size)
     ):
         return every_row
     rows_without_gradient = _rows_without_gradient(args, data)
