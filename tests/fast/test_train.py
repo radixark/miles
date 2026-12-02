@@ -32,6 +32,7 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         check_weight_update_skip_list=None,
         colocate_memory_peak_device="cpu",
         debug_exit_after_rollout=None,
+        debug_rollout_only=False,
         eval_interval=None,
         eval_uses_snapshots=False,
         ft_components=[],

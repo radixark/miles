@@ -494,8 +494,15 @@ def create_training_loop_run_operations(args: Namespace) -> RunOperationStore:
         unavailable_reasons["profile"] = (
             "the megatron backend profiles only by its startup flags (--use-pytorch-profiler)"
         )
+    elif args.train_backend == "torchtitan":
+        unavailable_reasons["profile"] = (
+            "the torchtitan step runner fetches every microbatch before computing any, so a microbatch window "
+            "records no compute"
+        )
     elif args.use_critic:
         unavailable_reasons["profile"] = "untested with a critic, whose steps can leave the actor untrained"
+    elif args.debug_rollout_only:
+        unavailable_reasons["profile"] = "this run was started with --debug-rollout-only, so its trainers never train"
     return RunOperationStore(unavailable_reasons=unavailable_reasons)
 
 
