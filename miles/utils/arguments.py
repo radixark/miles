@@ -1470,7 +1470,7 @@ def miles_validate_args(args):
             not args.async_save or args.keep_recent_checkpoints >= 2
         ), "--async-save needs --keep-recent-checkpoints >= 2: the newest step is not final until the next save."
         assert (
-            conflict := _checkpoint_decay_interval_conflict(args, save_interval=args.save_interval)
+            conflict := _compute_checkpoint_decay_interval_conflict(args, save_interval=args.save_interval)
         ) is None, conflict
         assert args.train_backend == "megatron", "--keep-recent-checkpoints relies on megatron's iter_N layout."
         assert args.save_retain_interval is None, (
@@ -1933,7 +1933,7 @@ def miles_validate_args(args):
             if not any(field == "rollout_id" for _, field, _, _ in Formatter().parse(args.save_hf)):
                 args.save_hf = os.path.join(args.save_hf, "step_{rollout_id}")
                 logger.info(f"Using per-step checkpoints for snapshot eval: --save-hf={args.save_hf}")
-            conflict = _snapshot_eval_interval_conflict(
+            conflict = _compute_snapshot_eval_interval_conflict(
                 args, save_interval=args.save_interval, eval_interval=args.eval_interval
             )
             assert conflict is None, conflict
@@ -2416,7 +2416,7 @@ def _resolve_data_source_path(args: argparse.Namespace) -> None:
         logger.info("Partial rollout uses the legacy buffered data source by default")
 
 
-def _checkpoint_decay_interval_conflict(args, *, save_interval: int | None) -> str | None:
+def _compute_checkpoint_decay_interval_conflict(args, *, save_interval: int | None) -> str | None:
     if args.keep_recent_checkpoints is None:
         return None
     if save_interval is not None and args.keep_checkpoint_every % save_interval == 0:
@@ -2427,7 +2427,9 @@ def _checkpoint_decay_interval_conflict(args, *, save_interval: int | None) -> s
     )
 
 
-def _snapshot_eval_interval_conflict(args, *, save_interval: int | None, eval_interval: int | None) -> str | None:
+def _compute_snapshot_eval_interval_conflict(
+    args, *, save_interval: int | None, eval_interval: int | None
+) -> str | None:
     if not args.eval_uses_snapshots or args.eval_hf_dir is not None:
         return None
     if save_interval is not None and eval_interval % save_interval == 0:
@@ -2449,8 +2451,8 @@ def compute_loop_interval_conflicts(args, *, save_interval: int | None, eval_int
     conflicts += [
         conflict
         for conflict in (
-            _checkpoint_decay_interval_conflict(args, save_interval=save_interval),
-            _snapshot_eval_interval_conflict(args, save_interval=save_interval, eval_interval=eval_interval),
+            _compute_checkpoint_decay_interval_conflict(args, save_interval=save_interval),
+            _compute_snapshot_eval_interval_conflict(args, save_interval=save_interval, eval_interval=eval_interval),
         )
         if conflict is not None
     ]
