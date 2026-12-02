@@ -250,26 +250,32 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         # The dp schedule and a custom convert may leave rows out of the train data: collect from the samples.
         self._unreleased_store_refs[rollout_id] = store_refs_of(data) | take_dropped_refs()
 
+        # After generation the batch is still on this actor's critical path for two host phases, timed as the
+        # "rollout" timer's neighbours: the sample -> train-data conversion and the DP split + object-store put.
+        # Keyed by trainer model like "rollout": multi-policy runs call get() concurrently and the put awaits.
+        timer_prefix = "" if trainer_model_id is None else f"{trainer_model_id}/"
         with SampleOwnershipRecorder.suppress_drop_logging() if replay is not None else nullcontext():
-            train_data = convert_samples_to_train_data(
-                self.args,
-                data,
-                metadata=metadata,
-                custom_convert_samples_to_train_data_func=self.custom_convert_samples_to_train_data_func,
-                custom_reward_post_process_func=self.custom_reward_post_process_func,
-            )
+            with timer(f"{timer_prefix}convert_train_data"):
+                train_data = convert_samples_to_train_data(
+                    self.args,
+                    data,
+                    metadata=metadata,
+                    custom_convert_samples_to_train_data_func=self.custom_convert_samples_to_train_data_func,
+                    custom_reward_post_process_func=self.custom_reward_post_process_func,
+                )
             sample_indices = train_data.get("sample_indices")
             store = object_store.get_instance()
             # Off the loop: the fully-async producer keeps generating on it.
-            if self.args.delay_split_train_data_by_dp:
-                data_ref = await asyncio.to_thread(store.put, value=train_data, value_spec=ROLLOUT_DATA_VALUE_SPEC)
-            else:
-                shards = split_train_data_by_dp(
-                    self.args, train_data, self._train_parallel_configs_of_model_id[trainer_model_id]
-                )
-                data_ref = await asyncio.to_thread(
-                    lambda: [store.put(value=shard, value_spec=ROLLOUT_DATA_VALUE_SPEC) for shard in shards]
-                )
+            with timer(f"{timer_prefix}store_train_data"):
+                if self.args.delay_split_train_data_by_dp:
+                    data_ref = await asyncio.to_thread(store.put, value=train_data, value_spec=ROLLOUT_DATA_VALUE_SPEC)
+                else:
+                    shards = split_train_data_by_dp(
+                        self.args, train_data, self._train_parallel_configs_of_model_id[trainer_model_id]
+                    )
+                    data_ref = await asyncio.to_thread(
+                        lambda: [store.put(value=shard, value_spec=ROLLOUT_DATA_VALUE_SPEC) for shard in shards]
+                    )
             return RolloutDataPack(sample_indices=sample_indices, data_ref=data_ref)
 
     async def release(self, rollout_id: int) -> None:
