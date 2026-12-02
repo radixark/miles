@@ -32,7 +32,6 @@ from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.ray.train_actor import WeightUpdateOutput
 from miles.utils.args.runtime import OrchestratorConfig
 from miles.utils.args.trainer_utils import compute_trainer_total_gpus
-from miles.utils.arguments import compute_loop_interval_conflicts
 from miles.utils.async_utils import Disposer, eager_create_task
 from miles.utils.audit_utils.checksum_utils import (
     ChecksumCollectionFailure,
@@ -46,7 +45,7 @@ from miles.utils.audit_utils.event_logger.models import (
     InferenceEngineWeightChecksumEvent,
 )
 from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsHolder
-from miles.utils.ft_utils.api_server.models import LoopSettings, RunOperationOp
+from miles.utils.ft_utils.api_server.models import RunOperationOp
 from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.ft_utils.api_server.server import ApiServerHandle, start_api_server
 from miles.utils.hot_restart import (
@@ -508,15 +507,6 @@ def create_training_loop_run_operations(args: Namespace) -> RunOperationStore:
         )
     return RunOperationStore(
         unavailable_reasons=unavailable_reasons, num_trainer_ranks=compute_trainer_total_gpus(args, role=ACTOR_ROLE)
-    )
-
-
-def create_training_loop_settings(args: Namespace) -> LoopSettingsHolder:
-    return LoopSettingsHolder(
-        initial=LoopSettings(save_interval=args.save_interval, eval_interval=args.eval_interval),
-        compute_conflicts=lambda settings: compute_loop_interval_conflicts(
-            args, save_interval=settings.save_interval, eval_interval=settings.eval_interval
-        ),
     )
 
 

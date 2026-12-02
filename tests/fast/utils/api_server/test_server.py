@@ -389,7 +389,7 @@ class TestLoopSettings:
         resp = await async_client.patch("/api/v1/config", json={"save_interval": 7, "eval_interval": 30})
 
         assert resp.status_code == 409
-        assert resp.json()["message"] == "eval must follow a save"
+        assert "requires eval_interval to be a multiple of save_interval" in resp.json()["message"]
         assert loop_settings.current() == LoopSettings(save_interval=10, eval_interval=20)
 
     async def test_a_server_without_a_training_loop_has_no_settings_to_report(
@@ -440,9 +440,7 @@ class TestStartApiServerRegistration:
                 worker_manager_handle=manager,
             ),
             run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
-            loop_settings=LoopSettingsHolder.refusing_changes(
-                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
-            ),
+            loop_settings=None,
         )
 
         (registry,) = registries
@@ -541,9 +539,7 @@ class TestStartApiServerRegistration:
                 worker_manager_handle=manager,
             ),
             run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
-            loop_settings=LoopSettingsHolder.refusing_changes(
-                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
-            ),
+            loop_settings=None,
         )
 
         assert ports == [19137]
@@ -566,9 +562,7 @@ class TestStartApiServerRaw:
         running = server._start_api_server_raw(
             registry=_CellRegistry([]),
             run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
-            loop_settings=LoopSettingsHolder.refusing_changes(
-                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
-            ),
+            loop_settings=None,
             port=port,
             host="127.0.0.1",
         )
@@ -600,9 +594,7 @@ class TestStartApiServerRaw:
         running = server._start_api_server_raw(
             registry=_CellRegistry([]),
             run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
-            loop_settings=LoopSettingsHolder.refusing_changes(
-                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
-            ),
+            loop_settings=None,
             port=port,
             host="0.0.0.0",
         )
@@ -620,9 +612,7 @@ class TestStartApiServerRaw:
         running = server._start_api_server_raw(
             registry=_CellRegistry([]),
             run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
-            loop_settings=LoopSettingsHolder.refusing_changes(
-                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
-            ),
+            loop_settings=None,
             port=port,
             host="127.0.0.1",
         )
@@ -645,9 +635,7 @@ class TestStartApiServerRaw:
                 server._start_api_server_raw(
                     registry=_CellRegistry([]),
                     run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
-                    loop_settings=LoopSettingsHolder.refusing_changes(
-                        initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
-                    ),
+                    loop_settings=None,
                     port=port,
                     host="127.0.0.1",
                 )
@@ -886,9 +874,7 @@ class TestSeveralTrainers:
             ft_components=["train"],
             cell_operations=object(),
             run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
-            loop_settings=LoopSettingsHolder.refusing_changes(
-                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
-            ),
+            loop_settings=None,
         )
 
         [handler] = registries[0]._handlers
@@ -927,9 +913,7 @@ class TestOperationsSelection:
             ft_components=["train", "rollout"],
             cell_operations=operations,
             run_operations=RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8),
-            loop_settings=LoopSettingsHolder.refusing_changes(
-                initial=LoopSettings(save_interval=None, eval_interval=None), reason="fixed in this test"
-            ),
+            loop_settings=None,
         )
 
         handlers = registries[0]._handlers

@@ -16,7 +16,6 @@ from miles.ray.specs.train import compute_trainer_configs
 from miles.utils.async_utils import Disposer, wait_cancelling_pending_on_first_completion, with_disposer
 from miles.utils.data import remove_rollout_data_refs
 from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsHolder
-from miles.utils.ft_utils.api_server.models import LoopSettings
 from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.ft_utils.mini_ft_controller import maybe_start_mini_ft_controller
 from miles.utils.misc import should_run_periodic_action
@@ -74,9 +73,8 @@ async def train_multi_policy(startup_info: OrchestratorStartupInfo, *, disposer:
                 "profile": "a multi-policy run takes no profile requests",
             }
         ),
-        loop_settings=LoopSettingsHolder.refusing_changes(
-            initial=LoopSettings(save_interval=args.save_interval, eval_interval=args.eval_interval),
-            reason="a multi-policy run takes no setting changes over the api server",
+        loop_settings=LoopSettingsHolder(
+            args, refusal_reason="a multi-policy run takes no setting changes over the api server"
         ),
     )
     disposer.add(api_server)

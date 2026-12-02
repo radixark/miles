@@ -6,7 +6,6 @@ from miles.ray.placement_group import (
     create_components,
     create_trainer_handles,
     create_training_loop_run_operations,
-    create_training_loop_settings,
     maybe_start_api_server,
     profile_requests_context,
     update_weights,
@@ -17,6 +16,7 @@ from miles.utils import checkpoint_decay
 from miles.utils.arguments import validate_async_off_policy_correction
 from miles.utils.async_utils import Disposer, eager_create_task, with_disposer
 from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
+from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsHolder
 from miles.utils.ft_utils.mini_ft_controller import maybe_start_mini_ft_controller
 from miles.utils.misc import should_run_periodic_action
 from miles.utils.orchestration_utils import (
@@ -45,7 +45,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     inference_controller, rollout_executor, num_rollout_per_epoch = components
 
     run_operations = create_training_loop_run_operations(args)
-    loop_settings = create_training_loop_settings(args)
+    loop_settings = LoopSettingsHolder(args)
     disposer.add(
         maybe_start_api_server(
             args,
