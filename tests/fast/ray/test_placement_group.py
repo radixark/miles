@@ -36,8 +36,8 @@ from miles.rollout.session.types import SessionServerInstance
 from miles.utils.args.runtime import AllConfig, OrchestratorConfig
 from miles.utils.audit_utils.checksum_utils import ChecksumCollectionFailure
 from miles.utils.context_lock import ContextLock
-from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsHolder
-from miles.utils.ft_utils.api_server.models import LoopSettings
+from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsConflictError, LoopSettingsHolder
+from miles.utils.ft_utils.api_server.models import LoopSettings, LoopSettingsPatch
 from miles.utils.ft_utils.api_server.operations import OperationUnavailableError
 from miles.utils.init_once import InitState
 from miles.utils.test_utils.fault_injector.models import FaultHookName
@@ -1214,6 +1214,9 @@ class TestTrainingLoopRunOperations:
 
         with pytest.raises(OperationUnavailableError, match="--use-pytorch-profiler"):
             create_training_loop_run_operations(args).submit("profile")
-        assert LoopSettingsHolder(args).current() == LoopSettings(
+        loop_settings = LoopSettingsHolder(args)
+        assert loop_settings.current() == LoopSettings(
             save_interval=args.save_interval, eval_interval=args.eval_interval
         )
+        with pytest.raises(LoopSettingsConflictError, match="without --save"):
+            loop_settings.patch(LoopSettingsPatch(save_interval=1))
