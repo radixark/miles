@@ -239,7 +239,9 @@ def _create_api_app(
     def _require_loop_settings() -> None:
         if loop_settings is None:
             raise _K8sError(
-                status_code=409, reason="Conflict", message="this api server runs no training loop: ask the primary one"
+                status_code=409,
+                reason="Conflict",
+                message="this api server runs no training loop: ask the primary one",
             )
 
     @contextmanager

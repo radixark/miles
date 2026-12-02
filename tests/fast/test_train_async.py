@@ -395,7 +395,7 @@ class TestRequestedProfile:
     async def _run(self, monkeypatch: pytest.MonkeyPatch, *, spec: dict = _SPEC):
         events: list[str] = []
         args = _make_args(num_rollout=2, api_server_port=8123, train_backend="radixscale", actor_num_gpus_per_node=4)
-        components = _install_driver_fakes(monkeypatch, args, events)
+        _install_driver_fakes(monkeypatch, args, events)
         requested = []
         monkeypatch.setattr(
             placement_group_mod,

@@ -5,12 +5,12 @@ import os
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
 from miles.ray.placement_group import (
-    profile_requests_context,
     create_components,
     create_trainer_handles,
     create_training_loop_run_operations,
     create_training_loop_settings,
     maybe_start_api_server,
+    profile_requests_context,
     update_weights,
 )
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
