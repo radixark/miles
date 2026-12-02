@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       launchers:
-        description: 'Comma-separated launchers (qwen3_4b, qwen3_30b_a3b, glm4_7_flash_4layer, qwen3_5:Qwen3.8-27B, qwen3_5:Qwen3.6-35B-A3B, qwen3_4b+true_on_policy, qwen3_5:Qwen3.5-2B+true_on_policy); empty runs all'
+        description: 'Comma-separated rows of the plan step''s timeout map (e.g. qwen3_4b,qwen3_5:Qwen3.8-27B); empty runs all'
         required: false
         type: string
         default: ''
@@ -85,7 +85,8 @@ jobs:
           # <launcher>:<model-name> runs one row of a launcher's model table; a +true_on_policy suffix runs it with
           # --true-on-policy (one chip) and fails on the first rollout whose trainer log-probs differ from the engine's
           declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90)
-          all="qwen3_4b qwen3_30b_a3b glm4_7_flash_4layer qwen3_5:Qwen3.8-27B qwen3_5:Qwen3.6-35B-A3B qwen3_4b+true_on_policy qwen3_5:Qwen3.5-2B+true_on_policy"
+          # the map is the one row list: nightly and run-ci-tpu run every row it has
+          all="${!timeout[*]}"
           recipe=smoke
           compile_cache_bucket=""
           case "$EVENT_NAME" in

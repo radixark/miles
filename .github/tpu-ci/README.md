@@ -15,7 +15,7 @@ pr-test-tpu.yml: plan ─▶ image-build (PRs that change the TPU image) ─▶ 
 | When | Runs | Recipe |
 |---|---|---|
 | PR labelled `run-ci-tpu` (each push while labelled) | every launcher, as nightly | `two_step` (2 rollouts, 2 training steps), trainer and engine compile caches in GCS |
-| Nightly, 12:00 UTC, `main` | `qwen3_4b`, `qwen3_30b_a3b`, `glm4_7_flash_4layer`, `qwen3_5:Qwen3.8-27B`, `qwen3_5:Qwen3.6-35B-A3B`, `qwen3_4b+true_on_policy`, `qwen3_5:Qwen3.5-2B+true_on_policy` | `smoke` (3 rollouts), cold caches |
+| Nightly, 12:00 UTC, `main` | every row of the `plan` step's `timeout` map | `smoke` (3 rollouts), cold caches |
 | `gh workflow run pr-test-tpu.yml --ref <branch> -f launchers=qwen3_30b_a3b` | the listed launchers | `smoke`, cold caches |
 
 ## One run
