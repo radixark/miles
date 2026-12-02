@@ -31,6 +31,10 @@ Env vars (read on the rollout worker):
                          -- it decides whose quota a run spends)
   HARBOR_ENV_KWARGS      JSON object passed as ``EnvironmentConfig.kwargs``
                          (backend-specific, e.g. Daytona's auto_snapshot)
+  HARBOR_ENV_IMPORT_PATH ``module.path:ClassName`` of an environment class Harbor
+                         loads in place of the type's own (optional; the type
+                         still decides credentials and defaults; the preflight
+                         imports it)
   E2B_API_KEY_FILE / DAYTONA_API_KEY_FILE / ...
                          the launcher forwards the provider key by file PATH;
                          the worker resolves it into the SDK's env var here
@@ -305,6 +309,10 @@ def _harbor_env_type() -> str:
     return os.getenv("HARBOR_ENV_TYPE", "").strip().lower()
 
 
+def _harbor_env_import_path() -> str | None:
+    return os.getenv("HARBOR_ENV_IMPORT_PATH", "").strip() or None
+
+
 def _ensure_provider_key() -> None:
     """Resolve the key file the launcher forwarded (by PATH) into the env var the
     provider's SDK reads. Modal needs nothing here: its SDK reads the config file
@@ -368,7 +376,16 @@ def _environment_config():
     ):
         if value := os.getenv(var, "").strip():
             policies[field] = value
-    return EnvironmentConfig(type=env_type, delete=True, kwargs=kwargs, **overrides, **policies)
+    import_path = _harbor_env_import_path()
+    return EnvironmentConfig(
+        # Harbor's CLI clears the type the same way, so the import path cannot lose to it
+        type=None if import_path else env_type,
+        import_path=import_path,
+        delete=True,
+        kwargs=kwargs,
+        **overrides,
+        **policies,
+    )
 
 
 def build_trial_config(metadata: dict[str, Any], session_url: str, request_kwargs: dict[str, Any]):
@@ -522,6 +539,10 @@ def _check_trial_setup() -> None:
     stand_in_metadata = {"instance_id": _stand_in_task_id(_tasks_dir())}
     for agent_name in HARNESS_BINDINGS:
         build_trial_config({**stand_in_metadata, "agent_name": agent_name}, "http://preflight.invalid/v1", {})
+    if import_path := _harbor_env_import_path():
+        from harbor.utils.import_path import import_class
+
+        import_class(import_path, label="environment")
     if resolve_provider(env_type) == "e2b":
         _check_e2b_api()
 

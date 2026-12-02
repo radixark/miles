@@ -7,6 +7,7 @@ contract against the REAL package lives in test_harbor_contract.py.
 
 import asyncio
 import enum
+import importlib
 import os
 import sys
 import types
@@ -73,7 +74,10 @@ def fake_harbor(monkeypatch):
     trial_pkg = types.ModuleType("harbor.trial")
     trial_mod = types.ModuleType("harbor.trial.trial")
     trial_mod.Trial = FakeTrial
-    for mod in (harbor, models, env_type, trial_models, config, trial_pkg, trial_mod):
+    utils = types.ModuleType("harbor.utils")
+    import_path = types.ModuleType("harbor.utils.import_path")
+    import_path.import_class = lambda path, *, label: importlib.import_module(path.partition(":")[0])
+    for mod in (harbor, models, env_type, trial_models, config, trial_pkg, trial_mod, utils, import_path):
         monkeypatch.setitem(sys.modules, mod.__name__, mod)
     FakeTrial.created = []
     FakeTrial.result = None
@@ -122,6 +126,7 @@ def tasks_dir(tmp_path, monkeypatch):
     # so tests never read a real key file from the developer's machine
     monkeypatch.setenv("E2B_API_KEY", "test-key")
     monkeypatch.delenv("HARBOR_ENV_KWARGS", raising=False)
+    monkeypatch.delenv("HARBOR_ENV_IMPORT_PATH", raising=False)
     monkeypatch.delenv("HARBOR_CPU_ENFORCEMENT_POLICY", raising=False)
     monkeypatch.delenv("HARBOR_MEMORY_ENFORCEMENT_POLICY", raising=False)
     return tmp_path
@@ -159,6 +164,15 @@ def test_environment_type_is_passed_straight_through(tasks_dir, monkeypatch):
     assert cfg.environment.type.value == "modal"
     assert cfg.environment.kwargs == {"passthrough_probe": 1}
     assert cfg.environment.delete is True
+    assert cfg.environment.import_path is None
+
+
+def test_environment_import_path_reaches_harbor_in_place_of_the_type(tasks_dir, monkeypatch):
+    monkeypatch.setenv("HARBOR_ENV_IMPORT_PATH", " my_envs.e2b:PatchedE2B ")
+    cfg = haf.build_trial_config({"instance_id": "task-1"}, "http://s/v1", {})
+    assert cfg.environment.import_path == "my_envs.e2b:PatchedE2B"
+    assert cfg.environment.type is None
+    assert cfg.environment.kwargs["max_lifetime_secs"] > 0  # the type's defaults still apply
 
 
 def test_daytona_reclaim_timer_outlasts_the_trial_cap(tasks_dir, monkeypatch):
@@ -476,6 +490,7 @@ def test_preflight_sends_no_e2b_request_for_other_backends(tasks_dir, fake_e2b, 
         ({"E2B_API_KEY": None, "E2B_API_KEY_FILE": "/nonexistent/api_key"}, "no API key"),
         ({"HARBOR_ENV_TYPE": "no-such-backend"}, "no-such-backend"),
         ({"HARBOR_ENV_KWARGS": "{not json"}, "Expecting property name"),
+        ({"HARBOR_ENV_IMPORT_PATH": "no_such_module:Environment"}, "no_such_module"),
         # read only by the harnesses with a turn cap, so only a check under each harness catches it
         ({"HARBOR_AGENT_MAX_ITERATIONS": "ten"}, "invalid literal"),
     ],
