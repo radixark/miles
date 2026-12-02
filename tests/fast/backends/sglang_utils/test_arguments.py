@@ -13,7 +13,12 @@ pytest.importorskip("sglang")
 from sglang.srt.server_args import ServerArgs
 
 import miles.backends.sglang_utils.arguments as sglang_arguments
-from miles.backends.sglang_utils.arguments import add_sglang_arguments, collect_eval_sglang_overrides, validate_args
+from miles.backends.sglang_utils.arguments import (
+    add_sglang_arguments,
+    collect_eval_sglang_overrides,
+    default_managed_engine_admin_api_key,
+    validate_args,
+)
 from miles.utils.arguments import parse_args
 from miles.utils.workers.argv_utils import _record_field_names
 
@@ -90,6 +95,25 @@ def test_score_centering_enables_fp32_lm_head(loss_type: str | None, explicit_fp
     validate_args(args)
 
     assert args.sglang_enable_fp32_lm_head is (explicit_fp32 or loss_type == "score_centering")
+
+
+class TestManagedEngineAdminKey:
+    def test_an_engine_miles_launches_gets_a_key_and_a_given_one_is_kept(self) -> None:
+        """SGLang v1.0.0 refuses weight updates on a server without an admin key, so miles must not launch one."""
+        generated = SimpleNamespace(sglang_admin_api_key=None, rollout_external=False)
+        default_managed_engine_admin_api_key(generated)
+        assert generated.sglang_admin_api_key
+
+        for given in ("from-flag", ""):
+            args = SimpleNamespace(sglang_admin_api_key=given, rollout_external=False)
+            default_managed_engine_admin_api_key(args)
+            assert args.sglang_admin_api_key == given
+
+    def test_an_external_engine_keeps_the_key_it_was_started_with(self) -> None:
+        """An external server's key is the operator's; a generated one would be refused by it."""
+        args = SimpleNamespace(sglang_admin_api_key=None, rollout_external=True)
+        default_managed_engine_admin_api_key(args)
+        assert args.sglang_admin_api_key is None
 
 
 class TestParserMethodRestoration:

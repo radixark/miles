@@ -1,4 +1,5 @@
 import argparse
+import secrets
 
 from sglang.srt.server_args import ServerArgs
 
@@ -138,6 +139,17 @@ def add_sglang_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
 
     SglangConfig.add_arguments(parser)
     return parser
+
+
+def default_managed_engine_admin_api_key(args) -> None:
+    """Give the engines miles launches an admin key when none is set.
+
+    SGLang v1.0.0 answers 403 on its weight-update, memory-occupation, pause and LoRA routes unless the server
+    holds an admin key. Each cell publishes the key to its clients, so one per-run value reaches all of them.
+    External engines keep the key they were started with (--sglang-admin-api-key, else SGLANG_ADMIN_API_KEY).
+    """
+    if args.sglang_admin_api_key is None and not args.rollout_external:
+        args.sglang_admin_api_key = secrets.token_urlsafe(32)
 
 
 def validate_args(args):
