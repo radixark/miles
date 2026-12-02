@@ -504,7 +504,7 @@ def create_training_loop_run_operations(args: Namespace) -> RunOperationStore:
         )
     elif args.debug_rollout_only:
         unavailable_reasons["profile"] = "this run was started with --debug-rollout-only, so its trainers never train"
-    elif (args.raw_radixscale if args.train_backend == "radixscale" else args.raw_fsdp).use_pytorch_profiler:
+    elif args.raw_fsdp.use_pytorch_profiler:
         unavailable_reasons["profile"] = (
             "this run already profiles by --use-pytorch-profiler, and two torch profilers cannot record at once"
         )

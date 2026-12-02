@@ -551,7 +551,7 @@ the two backends on one model, `scripts/run_mcore_fsdp.py` takes `--train-backen
 
 For profiling: `--use-pytorch-profiler` with `--profile-step-start` / `--profile-step-end`,
 `--record-memory-history` with `--memory-snapshot-path`, and `--tensorboard-dir`. See
-[Monitoring & Logging](/user-guide/monitoring). On radixscale and fsdp, a running job started
+[Monitoring & Logging](/user-guide/monitoring). On fsdp, a running job started
 with `--api-server-port` also takes `POST /api/v1/profiles` with `target` (`train_actor` or
 `train_log_probs`), `num_microbatches`, an absolute `output_dir` every trainer node reaches, and
 optional `ranks`: the trainers record that many microbatches of the next rollout's first

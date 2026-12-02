@@ -460,8 +460,8 @@ class TestRequestedProfile:
         args = _make_args(
             num_rollout=2,
             api_server_port=8123,
-            train_backend="radixscale",
-            raw_radixscale=SimpleNamespace(use_pytorch_profiler=False),
+            train_backend="fsdp",
+            raw_fsdp=SimpleNamespace(use_pytorch_profiler=False),
         )
         components = _install_driver_fakes(monkeypatch, args, events)
         components.actor_model.profile_refusals = refusals
