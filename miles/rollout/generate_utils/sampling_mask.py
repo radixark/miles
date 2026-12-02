@@ -7,6 +7,7 @@ import pybase64
 import torch
 
 from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY, StorePlanError
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.sampling_mask import RolloutSamplingMask, validate_sampling_support
 from miles.utils.types import Sample
 
@@ -90,6 +91,14 @@ def configure_sampling_mask_request(request: dict[str, Any]) -> None:
             request.pop(key, None)
 
 
+class MissingSGLangOutputError(NonRetryableError, ValueError):
+    """The SGLang response lacks an output field a launch-time feature needs.
+
+    The engine or router build does not produce it, so every later request fails the same way; the rollout stops
+    instead of retrying.
+    """
+
+
 def decode_flat_sampling_mask(
     meta_info: Mapping[str, Any], *, sampling_logprobs_mode: str
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -97,7 +106,7 @@ def decode_flat_sampling_mask(
 
     def decode(key: str, dtype: type) -> np.ndarray:
         if f"{key}_b64" not in meta_info:
-            raise ValueError(
+            raise MissingSGLangOutputError(
                 f"SGLang response is missing {key}_b64; use an SGLang build with return_flat_raw_sampling_mask, "
                 "behind a router that forwards it"
             )

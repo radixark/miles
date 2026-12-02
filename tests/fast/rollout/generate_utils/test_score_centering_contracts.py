@@ -14,6 +14,7 @@ from miles.rollout.generate_utils.rollout_topk_logprobs import (
     validate_rollout_topk_logprobs_sample,
 )
 from miles.rollout.session.samples.codec import COMPUTED_FIELDS, decode_samples_and_merge_input_sample, encode_samples
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.sampling_mask import RolloutSamplingMask
 from miles.utils.score_centering import validate_score_centering_args
 from miles.utils.types import Sample
@@ -213,6 +214,14 @@ def test_nested_output_top_logprobs_are_rejected() -> None:
 
     with pytest.raises(ValueError, match="base64 flat output top logprobs"):
         append_rollout_topk_logprobs(Sample(), nested, 4)
+
+
+def test_an_engine_without_flat_output_top_logprobs_stops_the_rollout() -> None:
+    """Every later response lacks the field too, so the rollout loop must not retry the group forever."""
+    without_flat = {"output_token_logprobs": _FLAT_SELECTED}
+
+    with pytest.raises(NonRetryableError):
+        append_rollout_topk_logprobs(Sample(), without_flat, 4)
 
 
 @pytest.mark.parametrize(
