@@ -14,6 +14,7 @@ def _args(**overrides):
     defaults = dict(
         harbor_env_type="e2b",
         harbor_env_kwargs="",
+        harbor_env_import_path="",
         harbor_tasks_dir="/tasks",
         harbor_trials_dir="/trials",
         agent_model_name="model",
@@ -67,6 +68,7 @@ def test_known_provider_is_provisioned_by_key_path(monkeypatch, tmp_path, fake_a
     assert env["HARBOR_TASKS_DIR"] == "/tasks"
     assert env["E2B_API_KEY_FILE"] == str(key_file)
     assert env["E2B_API_URL"] == "http://agentenv.internal:8000"
+    assert "HARBOR_ENV_IMPORT_PATH" not in env
     assert "e2b_secret" not in str(env)
 
 
@@ -92,12 +94,15 @@ def test_env_kwargs_and_server_knobs_are_forwarded_when_set(monkeypatch):
     monkeypatch.setenv("HARBOR_CPU_ENFORCEMENT_POLICY", "request")
     monkeypatch.delenv("HARBOR_MAX_SEQ_LEN", raising=False)
 
-    env = launch_common.harbor_env_vars(_args(harbor_env_kwargs='{"auto_snapshot": true}'))
+    env = launch_common.harbor_env_vars(
+        _args(harbor_env_kwargs='{"auto_snapshot": true}', harbor_env_import_path="my_envs.e2b:PatchedE2B")
+    )
 
     assert env["HARBOR_ENV_KWARGS"] == '{"auto_snapshot": true}'
     assert env["HARBOR_RESPONSE_LENGTH_POLICY"] == "abort"
     assert env["HARBOR_OVERRIDE_CPUS"] == "2"
     assert env["HARBOR_CPU_ENFORCEMENT_POLICY"] == "request"
+    assert env["HARBOR_ENV_IMPORT_PATH"] == "my_envs.e2b:PatchedE2B"
     assert "HARBOR_MAX_SEQ_LEN" not in env
 
 
