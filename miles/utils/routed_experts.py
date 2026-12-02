@@ -27,16 +27,13 @@ def uses_addition_r3(pause_generation_mode: str) -> bool:
 
 
 def decode_routed_experts(
-    meta_info: dict, num_tokens: int, num_layers: int, *, allow_extra_tail_row: bool = False
-) -> np.ndarray | None:
-    """``[num_tokens, num_layers, topk]`` rows, or None if the response carries none.
+    payload: str, num_tokens: int, num_layers: int, *, allow_extra_tail_row: bool = False
+) -> np.ndarray:
+    """``[num_tokens, num_layers, topk]`` rows of a response's ``meta_info["routed_experts"]``.
 
     ``allow_extra_tail_row``: SGLang may also forward the final token at a stop edge;
     that row feeds no training position and is dropped.
     """
-    payload = meta_info.get("routed_experts")
-    if payload is None:
-        return None
     if pybase64.b64decode(payload[:8])[:4] == _ZSTD_MAGIC:
         from sglang.srt.state_capturer.routed_experts_codec import decode_routed_experts as decode_zstd
 
@@ -57,9 +54,6 @@ def decode_routed_experts(
 def _decode_int32(payload: str, num_tokens: int, num_layers: int) -> np.ndarray:
     """Raw int32 rows, whose topk is recovered from the payload length."""
     flat = np.frombuffer(pybase64.b64decode(payload, validate=True), dtype=np.int32)
-    if flat.size == 0:
+    if flat.size == 0:  # no rows, so no topk to recover
         return flat.reshape(0, num_layers, 0)
-    topk = flat.size // max(1, num_tokens * num_layers)
-    if topk == 0 or flat.size % (num_layers * topk):
-        raise ValueError(f"routed_experts payload of {flat.size} ids does not fit ({num_tokens}, {num_layers}, topk)")
-    return flat.reshape(-1, num_layers, topk)
+    return flat.reshape(-1, num_layers, flat.size // (num_tokens * num_layers))

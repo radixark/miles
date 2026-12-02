@@ -19,57 +19,58 @@ def _routing(num_tokens, num_layers=3, topk=4, num_experts=128, dtype=np.uint8, 
     return np.sort(rows, axis=-1).astype(dtype)
 
 
-def _meta(rows):
-    return {"routed_experts": _ENCODER.encode(rows)}
+def _payload(rows):
+    return _ENCODER.encode(rows)
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.int16, np.int32])
 def test_decode_keeps_the_captured_dtype(dtype):
     rows = _routing(9, dtype=dtype)
-    out = decode_routed_experts(_meta(rows), 9, 3)
+    out = decode_routed_experts(_payload(rows), 9, 3)
     assert out.dtype == dtype
     np.testing.assert_array_equal(out, rows)
 
 
-def _int32_meta(rows):
-    return {"routed_experts": pybase64.b64encode(rows.astype(np.int32).tobytes()).decode()}
+def _int32_payload(rows):
+    return pybase64.b64encode(rows.astype(np.int32).tobytes()).decode()
 
 
 def test_decode_reads_the_default_int32_payload():
     rows = _routing(9, dtype=np.int32)
-    out = decode_routed_experts(_int32_meta(rows), 9, 3)
+    out = decode_routed_experts(_int32_payload(rows), 9, 3)
     assert out.dtype == np.int32
     np.testing.assert_array_equal(out, rows)
-    np.testing.assert_array_equal(decode_routed_experts(_int32_meta(rows), 8, 3, allow_extra_tail_row=True), rows[:8])
+    np.testing.assert_array_equal(
+        decode_routed_experts(_int32_payload(rows), 8, 3, allow_extra_tail_row=True), rows[:8]
+    )
     with pytest.raises(ValueError):
-        decode_routed_experts(_int32_meta(rows[:, :2]), 9, 3)
-    assert decode_routed_experts(_int32_meta(rows[:0]), 0, 3).shape == (0, 3, 0)
+        decode_routed_experts(_int32_payload(rows[:, :2]), 9, 3)
+    assert decode_routed_experts(_int32_payload(rows[:0]), 0, 3).shape == (0, 3, 0)
 
 
 def test_decode_drops_only_an_allowed_stop_edge_tail_row():
     rows = _routing(6)
-    np.testing.assert_array_equal(decode_routed_experts(_meta(rows), 5, 3, allow_extra_tail_row=True), rows[:5])
+    np.testing.assert_array_equal(decode_routed_experts(_payload(rows), 5, 3, allow_extra_tail_row=True), rows[:5])
     with pytest.raises(ValueError, match="do not match"):
-        decode_routed_experts(_meta(rows), 5, 3)
+        decode_routed_experts(_payload(rows), 5, 3)
 
 
 def test_decode_rejects_wrong_layer_count():
     with pytest.raises(ValueError, match="do not match"):
-        decode_routed_experts(_meta(_routing(4, num_layers=2)), 4, 3)
+        decode_routed_experts(_payload(_routing(4, num_layers=2)), 4, 3)
 
 
 def test_dtypes_match_the_sglang_codec():
     assert ROUTED_EXPERTS_DTYPES == routed_experts_codec.ROUTED_EXPERTS_DTYPES
 
 
-def test_decode_missing_payload_and_empty():
-    assert decode_routed_experts({}, 4, 3) is None
-    assert decode_routed_experts(_meta(_routing(0)), 0, 3).shape == (0, 3, 4)
+def test_decode_empty_payload():
+    assert decode_routed_experts(_payload(_routing(0)), 0, 3).shape == (0, 3, 4)
 
 
 def test_decode_rejects_all_zero_payload():
     with pytest.raises(AssertionError, match="all zeros"):
-        decode_routed_experts(_meta(np.zeros((2, 3, 4), np.uint8)), 2, 3)
+        decode_routed_experts(_payload(np.zeros((2, 3, 4), np.uint8)), 2, 3)
 
 
 def _args(pause_generation_mode="in_place"):
@@ -84,7 +85,7 @@ def test_additional_r3_requests_and_appends_only_new_rows():
     assert payload["routed_experts_start_len"] == 6
 
     sample.tokens = list(range(11))  # input (8) + 3 generated tokens -> 10 rows
-    meta_info = {**_meta(rows[6:]), "prompt_tokens": 8, "completion_tokens": 3}
+    meta_info = {"routed_experts": _payload(rows[6:]), "prompt_tokens": 8, "completion_tokens": 3}
     merged = _merge_routed_experts(_args(), sample, payload, {"meta_info": meta_info})
     np.testing.assert_array_equal(merged, rows)
 

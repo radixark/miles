@@ -304,9 +304,8 @@ def _decode_topk_buffer(info: str, num_tokens: int, num_layers: int, topk: int) 
 
 
 def get_routed_experts_from_response(args, output, num_tokens: int):
-    if output["meta_info"].get("routed_experts") is None:
-        return None
-    return decode_routed_experts(output["meta_info"], num_tokens, args.num_layers)
+    payload = output["meta_info"].get("routed_experts")
+    return None if payload is None else decode_routed_experts(payload, num_tokens, args.num_layers)
 
 
 def request_routed_experts_patch(args, payload: dict, sample: Sample) -> None:
@@ -323,13 +322,12 @@ def request_routed_experts_patch(args, payload: dict, sample: Sample) -> None:
 
 def _merge_routed_experts(args, sample: Sample, payload: dict, output: dict):
     meta_info = output["meta_info"]
-    if meta_info.get("routed_experts") is None:
+    if (routed_experts := meta_info.get("routed_experts")) is None:
         return None
     start = payload.get("routed_experts_start_len", 0)
     # The engine's token count: it may expand multimodal prompts beyond sample.tokens.
-    patch = get_routed_experts_from_response(
-        args, output, meta_info["prompt_tokens"] + meta_info["completion_tokens"] - 1 - start
-    )
+    num_tokens = meta_info["prompt_tokens"] + meta_info["completion_tokens"] - 1 - start
+    patch = decode_routed_experts(routed_experts, num_tokens, args.num_layers)
     if start == 0:
         return patch
     retained = sample.rollout_routed_experts

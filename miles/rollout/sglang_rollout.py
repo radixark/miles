@@ -308,7 +308,7 @@ async def generate(
 
     if "routed_experts" in output["meta_info"]:
         sample.rollout_routed_experts = decode_routed_experts(
-            output["meta_info"],
+            output["meta_info"]["routed_experts"],
             num_tokens=int(output["meta_info"]["prompt_tokens"]) + len(new_response_tokens) - 1,
             num_layers=args.num_layers,
             allow_extra_tail_row=True,

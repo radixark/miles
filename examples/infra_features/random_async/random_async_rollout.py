@@ -70,13 +70,8 @@ def _decode_routed_experts(args, encoded: str, token_count: int, start_len: int 
     row_count = token_count - 1 - start_len
     if row_count < 0:
         raise ValueError(f"routed_experts_start_len={start_len} exceeds token_count - 1 ({token_count - 1})")
-    rows = decode_routed_experts({"routed_experts": encoded}, row_count, args.num_layers)
-    topk = args.raw_megatron.base_args["moe_router_topk"]
-    if rows.shape[0] == 0:
-        return rows.reshape(0, args.num_layers, topk)
-    if rows.shape[2] != topk:
-        raise ValueError(f"routed_experts rows {rows.shape} do not have topk {topk}")
-    return rows
+    rows = decode_routed_experts(encoded, row_count, args.num_layers)
+    return rows.reshape(row_count, args.num_layers, args.raw_megatron.base_args["moe_router_topk"])
 
 
 async def _generate_one_random_sample(args, sample: Sample) -> Sample:
