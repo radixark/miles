@@ -138,8 +138,8 @@ def attach_replay_data(
         if from_store:
             rows = _read_local_rows(manager.read_slot, samples, local_ranges, blocks=blocks)
         else:
-            # int16 holds every rollout id and the -1 padding at half int32's size; Replay widens on device
-            samples = [s.to(torch.int16) if s.dtype == torch.uint8 else s for s in samples]
+            # zstd rollout rows are uint8/int16; the -1 padding and torch.gather need at least int32
+            samples = [s.to(torch.promote_types(s.dtype, torch.int32)) for s in samples]
             rows = [
                 [r[:, start:end] for start, end in blocks]
                 for r in (take_ranges(s, ranges, pad_func) for s, ranges in zip(samples, local_ranges, strict=True))

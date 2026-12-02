@@ -784,7 +784,7 @@ def test_all_zero_routed_experts_fail_the_rank_that_reads_them(monkeypatch, fake
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.int16])
-def test_fill_replay_stores_narrow_rollout_ids_as_int16_with_padding(monkeypatch, dtype):
+def test_fill_replay_widens_narrow_rollout_ids_to_int32_with_padding(monkeypatch, dtype):
     args = SimpleNamespace(
         qkv_format="thd",
         allgather_cp=False,
@@ -812,5 +812,5 @@ def test_fill_replay_stores_narrow_rollout_ids_as_int16_with_padding(monkeypatch
         rollout_data=rollout_data,
     )
     recorded = replay.recorded[0][:, 0]
-    assert recorded.dtype == torch.int16
-    torch.testing.assert_close(recorded, torch.tensor([0, 255, -1, 7, 9, -1], dtype=torch.int16))
+    assert recorded.dtype == torch.int32
+    torch.testing.assert_close(recorded, torch.tensor([0, 255, -1, 7, 9, -1], dtype=torch.int32))

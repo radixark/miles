@@ -70,19 +70,6 @@ def test_get_topk_fn_preserves_partial_padding():
     torch.testing.assert_close(topk_fn(scores, 3), replayed_top_indices)
 
 
-@pytest.mark.parametrize(
-    "stored,expected", [(torch.int16, torch.int32), (torch.int32, torch.int32), (torch.int64, torch.int64)]
-)
-def test_replay_pop_hands_gather_an_int32_or_int64_index(monkeypatch, stored, expected):
-    """Rollout ids are stored int16 on the host; torch.gather rejects int16 indices."""
-    monkeypatch.setattr(replay_base.current_platform, "current_device", lambda: torch.device("cpu"))
-    replay = Replay()
-    replay.top_indices_list = [torch.tensor([[3, -1]], dtype=stored)] * 2
-    for popped in (replay.pop_forward(), replay.pop_backward()):
-        assert popped.dtype == expected
-        assert popped.tolist() == [[3, -1]]
-
-
 def _make_routing_replay_manager(top_indices):
     manager = RoutingReplayManager()
     manager.enabled = True

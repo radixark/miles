@@ -28,12 +28,6 @@ def _worker_device() -> dict:
     return {"initializer": torch.accelerator.set_device_index, "initargs": (torch.accelerator.current_device_index(),)}
 
 
-def _to_device_indices(top_indices: torch.Tensor) -> torch.Tensor:
-    # rollout ids stay int16 in host memory; gather takes int32/int64, so widen on device
-    top_indices = top_indices.to(current_platform.current_device())
-    return top_indices.to(torch.int32) if top_indices.dtype == torch.int16 else top_indices
-
-
 class Replay:
     def __init__(self, stream_idx: int | None = None):
         self.stream_idx = stream_idx
@@ -65,7 +59,7 @@ class Replay:
         if top_indices is None:
             raise IndexError(f"pop_forward: entry {self.forward_index} was already released by its backward pop")
         self.forward_index += 1
-        return _to_device_indices(top_indices)
+        return top_indices.to(current_platform.current_device())
 
     def pop_backward(self) -> torch.Tensor:
         # The train pass is the step's last pass that pops, and its backward (recompute) pop is the
@@ -76,7 +70,7 @@ class Replay:
             raise IndexError(f"pop_backward: entry {self.backward_index} was already released by its backward pop")
         self.top_indices_list[self.backward_index] = None
         self.backward_index += 1
-        return _to_device_indices(top_indices)
+        return top_indices.to(current_platform.current_device())
 
     def clear(self):
         self.forward_index = 0
