@@ -31,6 +31,7 @@ from miles.ray.specs.train import (
 from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.ray.train_actor import WeightUpdateOutput
 from miles.utils.args.runtime import OrchestratorConfig
+from miles.utils.args.trainer_utils import compute_trainer_total_gpus
 from miles.utils.arguments import compute_loop_interval_conflicts
 from miles.utils.async_utils import Disposer, eager_create_task
 from miles.utils.audit_utils.checksum_utils import (
@@ -521,12 +522,20 @@ def create_training_loop_settings(args: Namespace) -> LoopSettingsHolder:
 
 @contextlib.asynccontextmanager
 async def carrying_out_profile_requests(
-    run_operations: RunOperationStore, actor_model: BaseWorkerHandle, *, rollout_id: int
+    args: Namespace, run_operations: RunOperationStore, actor_model: BaseWorkerHandle, *, rollout_id: int
 ) -> AsyncIterator[None]:
     """Wraps the actor's training of one rollout: the trainers record the profiles requested before it."""
-    operations = run_operations.claim_pending("profile")
-    for operation in operations:
-        await actor_model.request_profile(TrainProfileRequest(**operation.spec))
+    num_ranks = compute_trainer_total_gpus(args, role=ACTOR_ROLE)
+    operations = []
+    for operation in run_operations.claim_pending("profile"):
+        request = TrainProfileRequest(**operation.spec)
+        if missing_ranks := sorted(set(request.ranks) - set(range(num_ranks))):
+            run_operations.mark_failed(
+                [operation], message=f"ranks {missing_ranks} are not among the {num_ranks} trainer ranks"
+            )
+            continue
+        await actor_model.request_profile(request)
+        operations.append(operation)
     yield
     for operation in operations:
         run_operations.mark_succeeded(

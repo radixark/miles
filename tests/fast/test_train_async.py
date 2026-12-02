@@ -38,7 +38,6 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         check_weight_update_skip_list=None,
         colocate=False,
         debug_exit_after_rollout=None,
-        debug_rollout_only=False,
         eval_hf_dir=None,
         eval_interval=None,
         eval_max_in_flight=2,
@@ -393,16 +392,16 @@ class TestRequestedCheckpoint:
 class TestRequestedProfile:
     _SPEC = {"target": "train_actor", "num_microbatches": 2, "output_dir": "/shared/profile"}
 
-    async def _run(self, monkeypatch: pytest.MonkeyPatch):
+    async def _run(self, monkeypatch: pytest.MonkeyPatch, *, spec: dict = _SPEC):
         events: list[str] = []
-        args = _make_args(num_rollout=2, api_server_port=8123, train_backend="radixscale")
+        args = _make_args(num_rollout=2, api_server_port=8123, train_backend="radixscale", actor_num_gpus_per_node=4)
         components = _install_driver_fakes(monkeypatch, args, events)
         requested = []
         monkeypatch.setattr(
             placement_group_mod,
             "start_api_server",
             lambda **kwargs: requested.append(
-                (kwargs["run_operations"], kwargs["run_operations"].submit("profile", spec=self._SPEC))
+                (kwargs["run_operations"], kwargs["run_operations"].submit("profile", spec=spec))
             ),
         )
 
@@ -422,6 +421,14 @@ class TestRequestedProfile:
         assert operation.phase == "Succeeded"
         assert operation.result == {"rollout_id": 0, "output_dir": "/shared/profile"}
 
+    async def test_a_profile_of_ranks_the_run_lacks_fails_without_reaching_the_trainers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """No trainer would record such a rank, so success would point at an empty directory."""
+        events, operation = await self._run(monkeypatch, spec={**self._SPEC, "ranks": [0, 4]})
+
+        assert not [event for event in events if "request_profile" in event]
+        assert (operation.phase, operation.message) == ("Failed", "ranks [4] are not among the 4 trainer ranks")
 
 
 class TestPatchedLoopSettings:
