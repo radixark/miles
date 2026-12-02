@@ -8,6 +8,8 @@ from typing import Annotated, Any, TypeVar, overload
 
 import typer
 
+from miles.utils.env_report.redaction import redact_arg, redact_command
+
 _F = TypeVar("_F", bound=Callable[..., object])
 
 SCRIPT_ENV_VAR_PREFIX = "MILES_SCRIPT_"
@@ -155,6 +157,10 @@ def _print_arguments(data: object) -> None:
     print(sep)
     for f in fields:
         val_raw = getattr(data, f.name)  # config-access-exempt: attribute selected at runtime from f.name
+        if val_raw:
+            val_raw = redact_arg(f.name, val_raw)
+        if isinstance(val_raw, str):
+            val_raw = redact_command(val_raw)
         val = str(val_raw.value if isinstance(val_raw, Enum) else val_raw)
         if len(val) > 50:
             val = val[:47] + "..."

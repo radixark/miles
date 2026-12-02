@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.config_snapshot.generated_value_registry import generated_value_registry
-from miles.utils.env_report.redaction import redact_arg
+from miles.utils.env_report.redaction import redact_arg, redact_command
 from miles.utils.external_utils.model_args_utils import load_model_args
 from miles.utils.file_arg_utils import PSEUDO_FILE_PREFIX
 from miles.utils.object_store_config import (
@@ -321,7 +321,7 @@ _PLACEHOLDERS = ("{{node_rank}}", "{{nnodes}}", "{{master_addr}}", "{{node_ip}}"
 
 
 def run_shell_command(cmd: str, capture_output: bool = False) -> str | None:
-    logger.info(f"EXEC: {cmd}")
+    logger.info(f"EXEC: {redact_command(cmd)}")
 
     try:
         result = subprocess.run(
@@ -334,6 +334,8 @@ def run_shell_command(cmd: str, capture_output: bool = False) -> str | None:
     except subprocess.CalledProcessError as e:
         if capture_output:
             logger.error(f"{e.stdout=} {e.stderr=}")
+        # the error prints the command it ran; e.cmd is the list e.args holds, so str and repr both change
+        e.cmd[-1] = redact_command(cmd)
         raise
 
     if capture_output:
