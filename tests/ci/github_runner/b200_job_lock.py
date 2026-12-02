@@ -9,6 +9,8 @@ from pathlib import Path
 
 
 GPU_COUNTS = tuple(range(1, 9))
+# An optional suffix names another repository's runner set that shares this host's GPU pool.
+RUNNER_SUFFIX = r"(?:-[a-z]+)?"
 
 
 def find_worker_pid():
@@ -29,7 +31,7 @@ def running_job_containers(root):
         container, _, mounts = line.partition(" ")
         for mount in mounts.split(","):
             path = Path(mount)
-            if path.parent == root and re.fullmatch(r"runner_b200-oma-[1-8]gpu-\d+", path.name):
+            if path.parent == root and re.fullmatch(rf"runner_b200-oma-[1-8]gpu-\d+{RUNNER_SUFFIX}", path.name):
                 runner = path.name.removeprefix("runner_")
                 assert runner not in containers, f"Multiple running job containers for {runner}"
                 containers[runner] = container
@@ -80,7 +82,7 @@ def allocate_gpus(root, gpu_count, runner_name, stack):
 
 def acquire(worker_pid, gpu_count, root, runner_name):
     assert gpu_count in GPU_COUNTS, gpu_count
-    assert re.fullmatch(rf"b200-oma-{gpu_count}gpu-\d+", runner_name), runner_name
+    assert re.fullmatch(rf"b200-oma-{gpu_count}gpu-\d+{RUNNER_SUFFIX}", runner_name), runner_name
     worker_fd = os.pidfd_open(worker_pid)
     ready_read, ready_write = os.pipe()
     if os.fork() == 0:
