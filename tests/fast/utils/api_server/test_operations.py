@@ -25,7 +25,7 @@ class TestRunOperationStore:
         assert store.get(operation.id).phase == "Succeeded"
         assert store.get(operation.id).result == {"rollout_id": 7}
 
-    def test_an_unavailable_kind_is_refused_at_submission(self) -> None:
+    def test_an_unavailable_op_is_refused_at_submission(self) -> None:
         """A request this run can never carry out is refused when made, not left pending forever."""
         store = RunOperationStore(unavailable_reasons={"checkpoint": "no --save"})
 

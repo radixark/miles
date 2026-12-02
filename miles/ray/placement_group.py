@@ -46,7 +46,7 @@ from miles.utils.audit_utils.event_logger.models import (
     InferenceEngineWeightChecksumEvent,
 )
 from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsHolder
-from miles.utils.ft_utils.api_server.models import LoopSettings, RunOperationKind
+from miles.utils.ft_utils.api_server.models import LoopSettings, RunOperationOp
 from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.ft_utils.api_server.server import ApiServerHandle, start_api_server
 from miles.utils.hot_restart import (
@@ -488,7 +488,7 @@ def _log_inference_engine_weight_checksums(
 
 
 def create_training_loop_run_operations(args: Namespace) -> RunOperationStore:
-    unavailable_reasons: dict[RunOperationKind, str] = {}
+    unavailable_reasons: dict[RunOperationOp, str] = {}
     if not args.save:
         unavailable_reasons["checkpoint"] = "this run was started without --save, so it has no checkpoint directory"
     if args.train_backend == "megatron":
@@ -521,7 +521,7 @@ def create_training_loop_settings(args: Namespace) -> LoopSettingsHolder:
 
 
 @contextlib.asynccontextmanager
-async def carrying_out_profile_requests(
+async def profile_requests_context(
     args: Namespace, run_operations: RunOperationStore, actor_model: BaseWorkerHandle, *, rollout_id: int
 ) -> AsyncIterator[None]:
     """Wraps the actor's training of one rollout: the trainers record the profiles requested before it."""

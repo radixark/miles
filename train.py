@@ -5,7 +5,7 @@ import os
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
 from miles.ray.placement_group import (
-    carrying_out_profile_requests,
+    profile_requests_context,
     create_components,
     create_trainer_handles,
     create_training_loop_run_operations,
@@ -148,7 +148,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                     await actor_model.offload()
             remove_train_output_refs(values)
         else:
-            async with carrying_out_profile_requests(args, run_operations, actor_model, rollout_id=rollout_id):
+            async with profile_requests_context(args, run_operations, actor_model, rollout_id=rollout_id):
                 await actor_model.train(rollout_id, rollout_data_pack)
         remove_rollout_data_refs(args, rollout_data_pack)
         await rollout_executor.release(rollout_id)

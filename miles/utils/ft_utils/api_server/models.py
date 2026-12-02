@@ -93,12 +93,13 @@ class CellPatch(StrictBaseModel):
     spec: CellPatchSpec | None = None
 
 
-RunOperationKind = Literal["checkpoint", "profile"]
+RunOperationOp = Literal["checkpoint", "profile"]
 
 
 class RunOperation(StrictBaseModel):
     apiVersion: Literal["miles.io/v1"] = "miles.io/v1"
-    kind: RunOperationKind
+    kind: Literal["RunOperation"] = "RunOperation"
+    op: RunOperationOp
     id: str
     phase: Literal["Pending", "Running", "Succeeded", "Failed"]
     spec: dict[str, Any] | None = None

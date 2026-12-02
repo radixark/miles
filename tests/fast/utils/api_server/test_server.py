@@ -308,7 +308,7 @@ class TestRunOperations:
 
         assert resp.status_code == 202
         operation = resp.json()
-        assert (operation["kind"], operation["phase"]) == ("checkpoint", "Pending")
+        assert (operation["kind"], operation["op"], operation["phase"]) == ("RunOperation", "checkpoint", "Pending")
 
         run_operations.mark_succeeded(run_operations.claim_pending("checkpoint"), result={"rollout_id": 3})
         followed = (await async_client.get(f"/api/v1/operations/{operation['id']}")).json()
