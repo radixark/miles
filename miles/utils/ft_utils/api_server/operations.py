@@ -19,14 +19,22 @@ class RunOperationStore:
     """Requests the api server takes for the orchestration script, which carries each one out at the point of its
     loop where the run's state allows it. The two sides run on different threads and event loops."""
 
-    def __init__(self, *, unavailable_reasons: dict[RunOperationOp, str]) -> None:
+    def __init__(
+        self, *, unavailable_reasons: dict[RunOperationOp, str], num_trainer_ranks: int | None = None
+    ) -> None:
         self._unavailable_reasons = unavailable_reasons
+        # None only where profiles are unavailable
+        self._num_trainer_ranks = num_trainer_ranks
         self._lock = threading.Lock()
         self._operations: dict[str, RunOperation] = {}
 
     def submit(self, op: RunOperationOp, *, spec: dict[str, Any] | None = None) -> RunOperation:
         if (reason := self._unavailable_reasons.get(op)) is not None:
             raise OperationUnavailableError(reason)
+        if op == "profile" and (missing_ranks := sorted(set(spec["ranks"]) - set(range(self._num_trainer_ranks)))):
+            raise OperationUnavailableError(
+                f"ranks {missing_ranks} are not among the {self._num_trainer_ranks} trainer ranks"
+            )
         operation = RunOperation(id=uuid.uuid4().hex, op=op, phase="Pending", spec=spec)
         with self._lock:
             if op in _ONE_AT_A_TIME_OPS and (unfinished := self._unfinished(op)):

@@ -42,12 +42,20 @@ class TestRunOperationStore:
 
     def test_a_second_profile_is_refused_while_one_is_unfinished(self) -> None:
         """Profile requests carry parameters, so the run cannot fold two of them into one recording."""
-        store = RunOperationStore(unavailable_reasons={})
-        first = store.submit("profile", spec={"num_microbatches": 1})
+        store = RunOperationStore(unavailable_reasons={}, num_trainer_ranks=8)
+        first = store.submit("profile", spec={"num_microbatches": 1, "ranks": []})
 
         with pytest.raises(OperationUnavailableError, match=first.id):
-            store.submit("profile", spec={"num_microbatches": 2})
+            store.submit("profile", spec={"num_microbatches": 2, "ranks": []})
 
         store.mark_failed(store.claim_pending("profile"), message="refused")
         assert store.get(first.id).message == "refused"
-        assert store.submit("profile", spec={"num_microbatches": 2}).phase == "Pending"
+        assert store.submit("profile", spec={"num_microbatches": 2, "ranks": []}).phase == "Pending"
+
+    def test_a_profile_of_ranks_the_run_lacks_is_refused_at_submission(self) -> None:
+        """No trainer would record such a rank, so success would point at an empty directory."""
+        store = RunOperationStore(unavailable_reasons={}, num_trainer_ranks=4)
+
+        with pytest.raises(OperationUnavailableError, match=r"ranks \[4\] are not among the 4 trainer ranks"):
+            store.submit("profile", spec={"ranks": [0, 4]})
+        assert store.list() == []

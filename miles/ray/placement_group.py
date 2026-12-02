@@ -506,7 +506,9 @@ def create_training_loop_run_operations(args: Namespace) -> RunOperationStore:
         unavailable_reasons["profile"] = (
             "this run already profiles by --use-pytorch-profiler, and two torch profilers cannot record at once"
         )
-    return RunOperationStore(unavailable_reasons=unavailable_reasons)
+    return RunOperationStore(
+        unavailable_reasons=unavailable_reasons, num_trainer_ranks=compute_trainer_total_gpus(args, role=ACTOR_ROLE)
+    )
 
 
 def create_training_loop_settings(args: Namespace) -> LoopSettingsHolder:
@@ -520,20 +522,12 @@ def create_training_loop_settings(args: Namespace) -> LoopSettingsHolder:
 
 @contextlib.asynccontextmanager
 async def profile_requests_context(
-    args: Namespace, run_operations: RunOperationStore, actor_model: BaseWorkerHandle, *, rollout_id: int
+    run_operations: RunOperationStore, actor_model: BaseWorkerHandle, *, rollout_id: int
 ) -> AsyncIterator[None]:
     """Wraps the actor's training of one rollout: the trainers record the profiles requested before it."""
-    num_ranks = compute_trainer_total_gpus(args, role=ACTOR_ROLE)
-    operations = []
-    for operation in run_operations.claim_pending("profile"):
-        request = TrainProfileRequest(**operation.spec)
-        if missing_ranks := sorted(set(request.ranks) - set(range(num_ranks))):
-            run_operations.mark_failed(
-                [operation], message=f"ranks {missing_ranks} are not among the {num_ranks} trainer ranks"
-            )
-            continue
-        await actor_model.request_profile(request)
-        operations.append(operation)
+    operations = run_operations.claim_pending("profile")
+    for operation in operations:
+        await actor_model.request_profile(TrainProfileRequest(**operation.spec))
     yield
     for operation in operations:
         run_operations.mark_succeeded(

@@ -148,7 +148,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                     await actor_model.offload()
             remove_train_output_refs(values)
         else:
-            async with profile_requests_context(args, run_operations, actor_model, rollout_id=rollout_id):
+            async with profile_requests_context(run_operations, actor_model, rollout_id=rollout_id):
                 await actor_model.train(rollout_id, rollout_data_pack)
         remove_rollout_data_refs(args, rollout_data_pack)
         await rollout_executor.release(rollout_id)
