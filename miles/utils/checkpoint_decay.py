@@ -30,7 +30,7 @@ def prune_checkpoints(
     run whose new checkpoint is already written. `iter_NNNNNNN` goes first, so a failure keeps `rollout/N`.
 
     A step with a sibling `iter_NNNNNNN.keep` marker is never removed. `pin_saved` writes that marker for
-    `saved_step` first (used for sentinel-triggered saves); a marker can also be created or deleted by hand.
+    `saved_step` first (used for saves made on request); a marker can also be created or deleted by hand.
     """
     root = pathlib.Path(save_dir)
     if pin_saved:
