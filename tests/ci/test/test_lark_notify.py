@@ -204,6 +204,7 @@ def args(**overrides):
     value = {
         "run_id": 123,
         "any_event": False,
+        "rerun_only": False,
         "webhook": "https://lark.invalid",
         "dry_run": False,
         "repo": "radixark/miles",
@@ -323,6 +324,17 @@ def test_a_rerun_attempt_is_reported_and_never_rerun_again(monkeypatch):
     gh = FakeGitHub(run(run_attempt=2), [job(20, "still")], [job(19, "still")])
     HANDLER.cmd_ci_status(args(), gh)
     assert gh.rerun_calls() == [] and len(posted) == 1
+
+
+def test_rerun_only_reruns_a_failed_first_attempt_and_never_posts(monkeypatch):
+    monkeypatch.setattr(HANDLER, "post_card", lambda *values: pytest.fail("posted a card"))
+    monkeypatch.setattr(HANDLER, "analyze_failures", lambda **kwargs: pytest.fail("analyzed failures"))
+    first = FakeGitHub(run(), [job()])
+    HANDLER.cmd_ci_status(args(rerun_only=True), first)
+    assert first.rerun_calls() == [("rerun_failed_jobs", 123)]
+    final = FakeGitHub(run(run_attempt=2), [job()], [job()])
+    HANDLER.cmd_ci_status(args(rerun_only=True), final)
+    assert final.rerun_calls() == []
 
 
 def test_cancelled_and_manually_dispatched_runs_are_not_rerun(monkeypatch):
