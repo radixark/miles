@@ -130,6 +130,7 @@ def compute_request_payload(
     evaluation: bool = False,
     kv_cache_namespace: str | None = None,
     mm_token_expansion_start_len: int = 0,
+    routed_experts_start_len: int = 0,
 ) -> tuple[dict[str, Any] | None, Sample.Status | None]:
     sampling_params = deepcopy(sampling_params)
     max_new_tokens = sampling_params.pop("max_new_tokens", args.rollout_max_response_len)
@@ -160,6 +161,9 @@ def compute_request_payload(
         payload["image_data"] = [encode_image_for_rollout_engine(image) for image in image_data]
     if kv_cache_namespace is not None:
         payload["extra_key"] = kv_cache_namespace
+    # The caller holds R3 rows for this causal prefix of input_ids: ask only for the rest (additional R3).
+    if routed_experts_start_len and uses_addition_r3(args.pause_generation_mode):
+        payload["routed_experts_start_len"] = routed_experts_start_len
 
     if not evaluation:
         configure_rollout_topk_logprobs_request(args, payload)
@@ -306,18 +310,6 @@ def _decode_topk_buffer(info: str, num_tokens: int, num_layers: int, topk: int) 
 def get_routed_experts_from_response(args, output, num_tokens: int):
     payload = output["meta_info"].get("routed_experts")
     return None if payload is None else decode_routed_experts(payload, num_tokens, args.num_layers)
-
-
-def request_routed_experts_patch(args, payload: dict, sample: Sample) -> None:
-    """Ask SGLang only for the R3 rows `sample` does not hold yet (additional R3).
-
-    The retained rows must be a causal prefix of `payload["input_ids"]`.
-    """
-    if not payload.get("return_routed_experts") or sample.rollout_routed_experts is None:
-        return
-    if not uses_addition_r3(args.pause_generation_mode):
-        return
-    payload["routed_experts_start_len"] = len(sample.rollout_routed_experts)
 
 
 def _merge_routed_experts(args, sample: Sample, payload: dict, output: dict):

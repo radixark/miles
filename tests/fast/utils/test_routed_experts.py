@@ -6,7 +6,7 @@ import pytest
 from sglang.srt.state_capturer import routed_experts_codec
 from sglang.srt.state_capturer.routed_experts_codec import RoutedExpertsEncoder
 
-from miles.rollout.generate_utils.generate_endpoint_utils import _merge_routed_experts, request_routed_experts_patch
+from miles.rollout.generate_utils.generate_endpoint_utils import _merge_routed_experts
 from miles.utils.routed_experts import ROUTED_EXPERTS_DTYPES, decode_routed_experts
 from miles.utils.types import Sample
 
@@ -73,34 +73,12 @@ def test_decode_rejects_all_zero_payload():
         decode_routed_experts(_payload(np.zeros((2, 3, 4), np.uint8)), 2, 3)
 
 
-def _args(pause_generation_mode="in_place"):
-    return SimpleNamespace(num_layers=3, pause_generation_mode=pause_generation_mode)
-
-
-def test_additional_r3_requests_and_appends_only_new_rows():
+def test_additional_r3_appends_only_new_rows():
     rows = _routing(10)
     sample = Sample(tokens=list(range(7)), rollout_routed_experts=rows[:6])
-    payload = {"input_ids": list(range(8)), "return_routed_experts": True}
-    request_routed_experts_patch(_args(), payload, sample)
-    assert payload["routed_experts_start_len"] == 6
+    payload = {"input_ids": list(range(8)), "return_routed_experts": True, "routed_experts_start_len": 6}
 
     sample.tokens = list(range(11))  # input (8) + 3 generated tokens -> 10 rows
     meta_info = {"routed_experts": _payload(rows[6:]), "prompt_tokens": 8, "completion_tokens": 3}
-    merged = _merge_routed_experts(_args(), sample, payload, {"meta_info": meta_info})
+    merged = _merge_routed_experts(SimpleNamespace(num_layers=3), sample, payload, {"meta_info": meta_info})
     np.testing.assert_array_equal(merged, rows)
-
-
-def test_additional_r3_off_when_a_retract_may_recompute_the_prefix():
-    sample = Sample(tokens=list(range(7)), rollout_routed_experts=_routing(6))
-    payload = {"input_ids": list(range(8)), "return_routed_experts": True}
-    request_routed_experts_patch(_args("retract"), payload, sample)
-    assert "routed_experts_start_len" not in payload
-
-
-def test_additional_r3_off_on_first_turn_and_without_replay():
-    payload = {"input_ids": [1, 2], "return_routed_experts": True}
-    request_routed_experts_patch(_args(), payload, Sample(tokens=[1, 2]))
-    assert "routed_experts_start_len" not in payload
-    payload = {"input_ids": [1, 2], "return_routed_experts": False}
-    request_routed_experts_patch(_args(), payload, Sample(tokens=[1, 2], rollout_routed_experts=_routing(1)))
-    assert "routed_experts_start_len" not in payload
