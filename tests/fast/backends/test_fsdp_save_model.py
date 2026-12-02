@@ -8,7 +8,9 @@ from miles.backends.fsdp_utils import actor as actor_module
 
 def test_save_model_delegates_to_checkpoint(monkeypatch, tmp_path):
     actor = object.__new__(actor_module.FSDPTrainRayActor)
-    actor.args = SimpleNamespace(debug_rollout_only=False, backend=SimpleNamespace(save=str(tmp_path), async_save=False))
+    actor.args = SimpleNamespace(
+        debug_rollout_only=False, backend=SimpleNamespace(save=str(tmp_path), async_save=False)
+    )
     actor._published_weight_version = 0
     save = Mock()
     monkeypatch.setattr(actor_module.checkpoint, "save", save)
