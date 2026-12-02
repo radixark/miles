@@ -762,6 +762,55 @@ class TestEnvVarNaming:
         assert "count=9" in runner.invoke(app, ["--count", "9"]).stdout
 
 
+@dataclasses.dataclass
+class _SecretArgs:
+    name: str = "run"
+    wandb_key: str = ""
+    extra_args: str = ""
+
+
+class TestArgumentTable:
+    def test_a_secret_argument_reaches_the_command_but_not_the_printed_table(self) -> None:
+        app = typer.Typer()
+        received: list[str] = []
+
+        @app.command()
+        @dataclass_cli
+        def cmd(args: _SecretArgs) -> None:
+            received.append(args.wandb_key)
+
+        result = runner.invoke(app, ["--name", "visible-run", "--wandb-key", "s3cret-value"])
+
+        assert received == ["s3cret-value"]
+        assert "s3cret-value" not in result.stdout
+        assert "visible-run" in result.stdout
+
+    def test_a_secret_flag_inside_a_free_form_argument_stays_out_of_the_printed_table(self) -> None:
+        app = typer.Typer()
+        received: list[str] = []
+
+        @app.command()
+        @dataclass_cli
+        def cmd(args: _SecretArgs) -> None:
+            received.append(args.extra_args)
+
+        result = runner.invoke(app, ["--extra-args=--lr 1 --wandb-key s3cret-value"])
+
+        assert received == ["--lr 1 --wandb-key s3cret-value"]
+        assert "s3cret-value" not in result.stdout
+        assert "--lr 1" in result.stdout
+
+    def test_an_unset_secret_argument_is_not_shown_as_redacted(self) -> None:
+        app = typer.Typer()
+
+        @app.command()
+        @dataclass_cli
+        def cmd(args: _SecretArgs) -> None:
+            pass
+
+        assert "redacted" not in runner.invoke(app, []).stdout
+
+
 # ---------------------------------------------------------------------------
 # import needed for signature inspection
 # ---------------------------------------------------------------------------
