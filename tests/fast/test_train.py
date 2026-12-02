@@ -498,17 +498,24 @@ class TestRequestedProfile:
 
 class TestPatchedLoopSettings:
     async def test_a_save_interval_patched_mid_run_decides_the_remaining_saves(self, monkeypatch: pytest.MonkeyPatch):
-        """The loop reads its settings each rollout, so a patch takes effect without a restart."""
+        """The loop reads its settings each rollout, so a patch during training takes effect without a restart."""
         events: list[str] = []
         args = _make_args(
-            num_rollout=6, save="/ckpt", save_interval=4, api_server_port=8123, eval_uses_snapshots=False
+            num_rollout=6, save="/ckpt", save_interval=6, api_server_port=8123, eval_uses_snapshots=False
         )
         components = _install_driver_fakes(monkeypatch, args, events)
+        loop_settings = []
         monkeypatch.setattr(
-            placement_group,
-            "start_api_server",
-            lambda **kwargs: kwargs["loop_settings"].patch(LoopSettingsPatch(save_interval=2)) and None,
+            placement_group, "start_api_server", lambda **kwargs: loop_settings.append(kwargs["loop_settings"])
         )
+        train = components.actor_model.train
+
+        async def train_patching_during_rollout_1(rollout_id: int, *args, **kwargs):
+            if rollout_id == 1:
+                loop_settings[0].patch(LoopSettingsPatch(save_interval=2))
+            return await train(rollout_id, *args, **kwargs)
+
+        monkeypatch.setattr(components.actor_model, "train", train_patching_during_rollout_1)
 
         await with_disposer(train_driver.train, _startup_info(args))
 
