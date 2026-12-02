@@ -173,13 +173,13 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
     U = args.create_backend()
     _clear_chip_masks()
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))
+    compile_cache_env, compile_cache_args = "", ""
     # the direct tracer's store hands back each warmup program it holds and traces, compiles and saves the rest;
     # under dynamo the flag loads a bundle saved beforehand, keyed by nothing, so a dynamo engine compiles cold
-    compile_cache = (
-        f"--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/engine "
-        if args.compile_cache_dir and model.compile_tracer == "direct"
-        else ""
-    )
+    if args.compile_cache_dir and model.compile_tracer == "direct":
+        # the store keys the environment; these two are new on every launch, so keyed, no run would find another's
+        compile_cache_env = "SGLANG_TPU_LOWERED_GRAPH_UNKEYED_ENV=SGLANG_ADMIN_API_KEY,TORCH_TPU_INTERNAL_TOPMOST_PID "
+        compile_cache_args = f"--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/engine "
     U.exec_command_cpu(
         f"source {args.sglang_env_script} && "
         f"SGLANG_TPU_SHARED_SLICE={_shared_slice(args, rank_offset=_layout(args).trainer_devices)} "
@@ -187,6 +187,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         # the batched ragged paged attention reads this KV layout fastest; the cache stays bf16
         "SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1 "
         f"{model.sglang_env}"
+        f"{compile_cache_env}"
         "python3 -m sglang.launch_server "
         f"--model-path {args.model_dir}/{model.name} "
         "--device tpu "
@@ -211,7 +212,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         "--torch-compile-max-bs 128 "
         f"{model.sglang_args}"
         f"{'--enable-return-routed-experts ' if model.routing_replay else ''}"
-        f"{compile_cache}"
+        f"{compile_cache_args}"
         f"--host 0.0.0.0 --port {args.sglang_port}"
     )
 
