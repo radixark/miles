@@ -4,8 +4,9 @@ from miles.utils.args.schema import A, Arg, BaseConfig
 
 class AlgoConfig(BaseConfig):
     use_critic: bool
-    # Derived in miles_validate_args: a sample whose advantage is exactly zero cannot change the gradient.
-    # False is the safe value: every sample is trained on.
+    # Derived in miles_validate_args: a sample whose loss is identically zero, or whose advantage is exactly
+    # zero, cannot change the update. False is the safe value: every sample is trained on.
+    sample_without_loss_has_no_gradient: bool = False
     zero_advantage_has_no_gradient: bool = False
 
     ref_load: A[

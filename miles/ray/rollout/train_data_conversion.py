@@ -485,6 +485,8 @@ def split_train_data_by_dp_scheduled_raw(
 
 def _rows_without_gradient(args: Any, data: dict[str, Any]) -> frozenset[int]:
     """Rows whose loss is identically zero, so training on them cannot change the gradient."""
+    if not args.sample_without_loss_has_no_gradient:
+        return frozenset()
     rows = {row for row, loss_mask in enumerate(data["loss_masks"]) if not any(loss_mask)}
     # An "advantages" column replaces the reward as the advantage.
     if args.zero_advantage_has_no_gradient and "advantages" not in data:

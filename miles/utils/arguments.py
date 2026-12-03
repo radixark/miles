@@ -1561,8 +1561,13 @@ def miles_validate_args(args):
         )
 
     args.use_critic = args.advantage_estimator == "ppo"
+    args.sample_without_loss_has_no_gradient = _sample_without_loss_has_no_gradient(args)
     args.zero_advantage_has_no_gradient = _zero_advantage_has_no_gradient(args)
     if args.score_untrained_samples:
+        assert args.pipeline_model_parallel_size == 1, (
+            "--score-untrained-samples is unsupported with pipeline parallelism: only the last stage holds the "
+            "log-probs its metrics read, and the forward-only micro-batches are not grouped per virtual stage"
+        )
         assert args.train_backend == "megatron" and not args.indep_dp, (
             "--score-untrained-samples needs the micro-batch schedule computed on the rollout side, which only "
             "the megatron backend without --indep-dp consumes"
@@ -2431,12 +2436,40 @@ def _resolve_data_source_path(args: argparse.Namespace) -> None:
         logger.info("Partial rollout uses the legacy buffered data source by default")
 
 
+def _sample_without_loss_has_no_gradient(args) -> bool:
+    """Whether a sample whose loss is identically zero contributes exactly nothing to the update, so the trainer
+    can leave it out. Each condition below names something outside the loss that the sample's forward feeds, or
+    a count that leaving it out would change."""
+    if (
+        # the MTP heads train on every forwarded token, whatever its advantage or loss mask
+        args.enable_mtp_training
+        # a custom model or loss may add such terms
+        or args.custom_model_provider_path is not None
+        or args.loss_type == "custom_loss"
+        # the per-token loss is normalized by the tokens the trainer sees, and a fully masked sample counts as one
+        or args.calculate_per_token_loss
+        # witness ids and sample ownership are allocated for every row before the delayed split
+        or (args.delay_split_train_data_by_dp and (args.enable_witness or args.enable_sample_ownership_checker))
+    ):
+        return False
+    if args.train_backend != "megatron":
+        return True
+    aux_loss_coeffs = args.moe_aux_loss_coeff if isinstance(args.moe_aux_loss_coeff, list) else [args.moe_aux_loss_coeff]
+    # the router's auxiliary losses and its expert-bias update count every forwarded token
+    return (
+        all(coeff == 0 for coeff in aux_loss_coeffs)
+        and not args.moe_z_loss_coeff
+        and not (args.moe_router_enable_expert_bias and args.moe_router_bias_update_rate != 0)
+    )
+
+
 def _zero_advantage_has_no_gradient(args) -> bool:
     """Whether a sample whose advantage is exactly zero contributes exactly nothing to the gradient, so the trainer
     can leave it out. That holds only while the advantage is the per-sample reward itself and multiplies every
     term of the loss; each condition below names a term or a rescaling that would break it."""
     return (
-        args.loss_type == "policy_loss"
+        _sample_without_loss_has_no_gradient(args)
+        and args.loss_type == "policy_loss"
         # the advantage of every token is the sample's normalized reward
         and args.advantage_estimator in ("grpo", "gspo")
         and args.kl_coef == 0
@@ -2448,6 +2481,4 @@ def _zero_advantage_has_no_gradient(args) -> bool:
         # user functions may add such terms
         and args.custom_tis_function_path is None
         and args.custom_pg_loss_reducer_function_path is None
-        # the per-token loss is normalized by the tokens the trainer sees, which leaving samples out would change
-        and not args.calculate_per_token_loss
     )

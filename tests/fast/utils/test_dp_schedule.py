@@ -559,3 +559,21 @@ def test_fixed_size_micro_batches_keep_every_row():
 
     assert schedule.num_trained_rollouts == [8]
     assert _rows_of(schedule, micro_batches=slice(None)) == set(range(8))
+
+
+def test_too_few_rows_with_gradient_to_fill_every_virtual_stage_group_keep_the_whole_step():
+    """Each rank needs mb_group micro-batches under VPP, so 3 rows cannot fill 2 ranks x 4 and every row stays."""
+    total_lengths = [10] * 16
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=40)
+
+    schedule = build_dp_schedule(
+        args,
+        make_tp(dp_size=2, vpp_size=2, microbatch_group_size_per_vp_stage=4),
+        total_lengths,
+        global_batch_size=16,
+        rollout_indices=list(range(16)),
+        rows_without_gradient=frozenset(range(3, 16)),
+    )
+
+    assert schedule.num_trained_rollouts == [16]
+    assert schedule.num_microbatches == [4]

@@ -47,6 +47,7 @@ def _scheduled_args() -> Namespace:
         allow_partial_train_step=False,
         multi_lora=False,
         enable_sample_ownership_checker=False,
+        sample_without_loss_has_no_gradient=False,
         zero_advantage_has_no_gradient=False,
         score_untrained_samples=False,
     )

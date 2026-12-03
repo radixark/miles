@@ -123,8 +123,9 @@ def build_dp_schedule(
         step_start += step_num_rollouts
         sample_indices = [pos for rid in picked_rollouts for pos in rollout_id_to_sample_index[rid]]
         trained_indices = [pos for pos in sample_indices if pos not in rows_without_gradient]
-        # Every rank needs a micro-batch, and the token cap is what lets a step be repacked after rows leave it.
-        if args.use_dynamic_batch_size and len(trained_indices) >= dp_size:
+        # Every rank needs its group of micro-batches, and the token cap is what lets a step be repacked after
+        # rows leave it.
+        if args.use_dynamic_batch_size and len(trained_indices) >= align_to:
             untrained_indices += [pos for pos in sample_indices if pos in rows_without_gradient]
             sample_indices = trained_indices
         num_trained_rollouts.append(len({rollout_indices[pos] for pos in sample_indices}))

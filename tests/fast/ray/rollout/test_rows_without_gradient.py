@@ -7,7 +7,7 @@ from miles.ray.rollout.train_data_conversion import (
     _rows_without_gradient,
     split_train_data_by_dp_raw,
 )
-from miles.utils.arguments import _zero_advantage_has_no_gradient
+from miles.utils.arguments import _sample_without_loss_has_no_gradient, _zero_advantage_has_no_gradient
 
 
 def _policy_gradient_args(**overrides) -> SimpleNamespace:
@@ -22,9 +22,59 @@ def _policy_gradient_args(**overrides) -> SimpleNamespace:
         custom_tis_function_path=None,
         custom_pg_loss_reducer_function_path=None,
         calculate_per_token_loss=False,
+        enable_mtp_training=False,
+        custom_model_provider_path=None,
+        delay_split_train_data_by_dp=False,
+        enable_witness=False,
+        enable_sample_ownership_checker=False,
         train_backend="fsdp",
     )
     return SimpleNamespace(**{**values, **overrides})
+
+
+_MEGATRON_ROUTER_ARGS = dict(
+    train_backend="megatron",
+    moe_aux_loss_coeff=0.0,
+    moe_z_loss_coeff=None,
+    moe_router_enable_expert_bias=False,
+    moe_router_bias_update_rate=1e-3,
+)
+
+
+class TestSampleWithoutLossHasNoGradient:
+    @pytest.mark.parametrize("override", [{}, _MEGATRON_ROUTER_ARGS, {"delay_split_train_data_by_dp": True}])
+    def test_a_sample_the_loss_ignores_gets_no_gradient_from_a_plain_forward(self, override: dict) -> None:
+        assert _sample_without_loss_has_no_gradient(_policy_gradient_args(**override))
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"enable_mtp_training": True},
+            {"custom_model_provider_path": "pkg.fn"},
+            {"loss_type": "custom_loss"},
+            {"calculate_per_token_loss": True},
+            {"delay_split_train_data_by_dp": True, "enable_witness": True},
+            {"delay_split_train_data_by_dp": True, "enable_sample_ownership_checker": True},
+            {**_MEGATRON_ROUTER_ARGS, "moe_aux_loss_coeff": 1e-3},
+            {**_MEGATRON_ROUTER_ARGS, "moe_aux_loss_coeff": [0.0, 1e-3]},
+            {**_MEGATRON_ROUTER_ARGS, "moe_z_loss_coeff": 1e-3},
+            {**_MEGATRON_ROUTER_ARGS, "moe_router_enable_expert_bias": True},
+        ],
+    )
+    def test_a_forward_that_feeds_anything_but_the_loss_keeps_the_sample_in_training(self, override: dict) -> None:
+        """Each of these trains or counts on every forwarded token, or allocates per-row state before the split,
+        and each also keeps a zero-advantage sample."""
+        args = _policy_gradient_args(**override)
+
+        assert not _sample_without_loss_has_no_gradient(args)
+        assert not _zero_advantage_has_no_gradient(args)
+
+    def test_an_expert_bias_that_never_updates_counts_no_tokens(self) -> None:
+        args = _policy_gradient_args(
+            **{**_MEGATRON_ROUTER_ARGS, "moe_router_enable_expert_bias": True, "moe_router_bias_update_rate": 0}
+        )
+
+        assert _sample_without_loss_has_no_gradient(args)
 
 
 class TestZeroAdvantageHasNoGradient:
@@ -43,7 +93,6 @@ class TestZeroAdvantageHasNoGradient:
             {"loss_type": "sft_loss"},
             {"custom_tis_function_path": "pkg.fn"},
             {"custom_pg_loss_reducer_function_path": "pkg.fn"},
-            {"calculate_per_token_loss": True},
         ],
     )
     def test_any_term_or_rescaling_outside_the_advantage_keeps_the_sample_in_training(self, override: dict) -> None:
@@ -59,18 +108,23 @@ class TestRowsWithoutGradient:
     }
 
     def test_rows_with_no_loss_token_or_a_zero_advantage_are_left_out(self) -> None:
-        args = SimpleNamespace(train_backend="fsdp", zero_advantage_has_no_gradient=True)
+        args = SimpleNamespace(sample_without_loss_has_no_gradient=True, zero_advantage_has_no_gradient=True)
 
         assert _rows_without_gradient(args, self._DATA) == {1, 2}
 
     def test_a_loss_with_other_terms_only_leaves_out_rows_with_no_loss_token(self) -> None:
-        args = SimpleNamespace(train_backend="fsdp", zero_advantage_has_no_gradient=False)
+        args = SimpleNamespace(sample_without_loss_has_no_gradient=True, zero_advantage_has_no_gradient=False)
 
         assert _rows_without_gradient(args, self._DATA) == {1}
 
+    def test_a_forward_with_other_gradient_sources_leaves_no_row_out(self) -> None:
+        args = SimpleNamespace(sample_without_loss_has_no_gradient=False, zero_advantage_has_no_gradient=False)
+
+        assert _rows_without_gradient(args, self._DATA) == frozenset()
+
     def test_a_precomputed_advantage_column_overrides_the_reward(self) -> None:
         """With an "advantages" column the reward is no longer the advantage, so a zero reward proves nothing."""
-        args = SimpleNamespace(train_backend="fsdp", zero_advantage_has_no_gradient=True)
+        args = SimpleNamespace(sample_without_loss_has_no_gradient=True, zero_advantage_has_no_gradient=True)
 
         assert _rows_without_gradient(args, {**self._DATA, "advantages": [[1.0]] * 4}) == {1}
 
@@ -79,6 +133,7 @@ def _training_side_args(**overrides) -> SimpleNamespace:
     values = dict(
         use_dynamic_batch_size=True,
         global_batch_size=8,
+        sample_without_loss_has_no_gradient=True,
         zero_advantage_has_no_gradient=True,
         score_untrained_samples=False,
         balance_data=False,

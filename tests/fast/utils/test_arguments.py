@@ -82,9 +82,20 @@ _MEGATRON_PARALLEL_SIZES: dict[str, int] = {
 }
 
 
+# Megatron's defaults for the router arguments miles_validate_args reads, for parsers without Megatron's own.
+_MEGATRON_ROUTER_DEFAULTS: dict[str, float | bool | None] = {
+    "moe_aux_loss_coeff": 0.0,
+    "moe_z_loss_coeff": None,
+    "moe_router_enable_expert_bias": False,
+    "moe_router_bias_update_rate": 1e-3,
+}
+
+
 def _set_megatron_parallel_sizes(args: argparse.Namespace) -> None:
     for name, size in _MEGATRON_PARALLEL_SIZES.items():
         setattr(args, name, size)
+    for name, value in _MEGATRON_ROUTER_DEFAULTS.items():
+        vars(args).setdefault(name, value)
 
 
 def _megatron_and_miles_parser() -> argparse.ArgumentParser:
@@ -2238,6 +2249,30 @@ def test_stream_optimizer_state_page_cache_mb_reaches_only_the_adam_store(extra,
 
     with pytest.raises(AssertionError, match=match):
         miles_validate_args(args)
+
+
+class TestScoreUntrainedSamplesValidation:
+    def _validate(self, extra):
+        args = get_megatron_arg_parser().parse_args(
+            ["--score-untrained-samples", "--num-rollout", "1"] + extra + REQUIRED_ARGS
+        )
+        _set_megatron_parallel_sizes(args)
+        miles_validate_args(args)
+        return args
+
+    def test_one_pipeline_stage_is_accepted(self):
+        assert self._validate([]).score_untrained_samples
+
+    def test_pipeline_parallelism_is_rejected(self):
+        """Only the last stage holds the log-probs the forward-only micro-batches are scored against."""
+        args = get_megatron_arg_parser().parse_args(
+            ["--score-untrained-samples", "--num-rollout", "1"] + REQUIRED_ARGS
+        )
+        _set_megatron_parallel_sizes(args)
+        args.pipeline_model_parallel_size = 2
+
+        with pytest.raises(AssertionError, match="unsupported with pipeline parallelism"):
+            miles_validate_args(args)
 
 
 class TestMtpTrainingValidation:
