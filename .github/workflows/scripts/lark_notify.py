@@ -565,6 +565,11 @@ def cmd_ci_status(args: argparse.Namespace, gh: GitHub) -> None:
                 f"rerun requested for {plural(len(failed), 'failed job')} of run {run['id']}; card follows attempt 2"
             )
             return
+    if args.rerun_only:
+        if rerun_error is not None:
+            raise rerun_error
+        print(f"run {run['id']} is final; --rerun-only posts no card")
+        return
     prev_failed = None
     if attempt > 1:
         try:
@@ -656,6 +661,7 @@ def main() -> int:
     p = sub.add_parser("ci-status", help="summarize a finished scheduled run")
     p.add_argument("--run-id", type=int, required=True)
     p.add_argument("--any-event", action="store_true", help="also report non-schedule runs")
+    p.add_argument("--rerun-only", action="store_true", help="rerun a failed first attempt but post no card")
 
     p = sub.add_parser("docker-build-failure", help="report a failed automatic Docker image build")
     p.add_argument("--run-id", type=int, required=True)

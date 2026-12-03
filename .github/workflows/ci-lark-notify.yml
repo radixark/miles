@@ -2,7 +2,8 @@ name: CI Lark Notify
 
 # Post scheduled PR Test results to the Miles CI bot in RL Dev. A first attempt
 # with failed jobs is rerun once instead of reported; the card follows the rerun
-# and lists the jobs it fixed as flaky.
+# and lists the jobs it fixed as flaky. Repository variable CI_STATUS_CARD=off
+# keeps the scheduled rerun but posts no card (another workflow reports the run).
 
 on:
   workflow_run:
@@ -101,4 +102,5 @@ jobs:
         run: |
           python .github/workflows/scripts/lark_notify.py $DRY_RUN_FLAG ci-status \
             --run-id "$RUN_ID" \
-            ${{ github.event_name == 'workflow_dispatch' && '--any-event' || '' }}
+            ${{ github.event_name == 'workflow_dispatch' && '--any-event' || '' }} \
+            ${{ github.event_name == 'workflow_run' && vars.CI_STATUS_CARD == 'off' && '--rerun-only' || '' }}
