@@ -136,8 +136,10 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         clear_memory()
         if args.offload_train:
             self.sleep()
+        start_rollout_id = args.start_rollout_id if args.start_rollout_id is not None else start_rollout_id
+        self._restore_published_weight_version(start_rollout_id)
         self.prof.on_init_end()
-        return args.start_rollout_id if args.start_rollout_id is not None else start_rollout_id
+        return start_rollout_id
 
     def _move_train_state(self, *, to_host: bool) -> None:
         if not self.args.backend.optimizer_cpu_offload:
