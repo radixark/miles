@@ -68,6 +68,7 @@ def _args(**overrides) -> Namespace:
         titan_fsdp_reduce_dtype="float32",
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
+        titan_params_on_device=False,
         # read by the padded-rows loss layout's startup check on a static-shape platform
         train_backend="torchtitan",
         loss_type="policy_loss",
@@ -448,6 +449,7 @@ def _config_args(**overrides: object) -> Namespace:
         titan_fsdp_reduce_dtype="float32",
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
+        titan_params_on_device=False,
         save=None,
         load=None,
     )
@@ -1206,6 +1208,18 @@ def test_titan_fp8_recipe_validates_choices_and_platform(monkeypatch, request):
         validate_torchtitan_args(
             _tpu_args(seq_length=1024, max_seq_len=1024, context_parallel_size=128, titan_fp8_recipe="rowwise")
         )
+
+
+def test_titan_params_on_device_needs_the_host_optimizer_alone(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="needs --optimizer-cpu-offload"):
+        validate_torchtitan_args(_args(titan_params_on_device=True, offload_train=False))
+    on = dict(titan_params_on_device=True, optimizer_cpu_offload=True, offload_train=False)
+    validate_torchtitan_args(_args(**on))
+    with pytest.raises(ValueError, match="--stream-optimizer-state-to-disk is unsupported"):
+        validate_torchtitan_args(_args(**{**on, "stream_optimizer_state_to_disk": True}))
+    with pytest.raises(ValueError, match="--offload-train is not implemented"):
+        validate_torchtitan_args(_args(**{**on, "offload_train": True}))
 
 
 def _make_tower_iterator(hf_checkpoint, *, gather_pp: bool):

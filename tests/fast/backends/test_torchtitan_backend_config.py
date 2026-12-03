@@ -92,3 +92,17 @@ def test_torchtitan_optimizer_cpu_offload_builds_a_trainer_config(
 
     assert config.training.enable_cpu_offload
     assert "dp_shard" in config.debug.distinct_seed_mesh_axes
+
+
+def test_titan_params_on_device_keeps_the_policy_on_device_and_the_reference_on_the_host(tmp_path, monkeypatch):
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.config import build_trainer_config
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 8)
+    args = _config_args(optimizer_cpu_offload=True, titan_params_on_device=True)
+    hf = _checkpoint_dir(tmp_path / "hf", tie_word_embeddings=False)
+    policy = build_trainer_config(args, hf_assets_path=hf, lr_total_steps=1, dump_subdir="actor")
+    reference = build_trainer_config(args, hf_assets_path=hf, lr_total_steps=1, dump_subdir="ref", reference=True)
+
+    assert policy.params_on_device and not policy.training.enable_cpu_offload
+    assert not reference.params_on_device and reference.training.enable_cpu_offload

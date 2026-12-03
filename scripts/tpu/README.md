@@ -56,7 +56,7 @@ One launcher per model family, each with the same `prepare`, `sglang` and `train
 | Launcher | Model | Trainer |
 |---|---|---|
 | `run_qwen3_4b_torchtitan.py` | Qwen3-4B | Adam on the device |
-| `run_qwen3_30b_a3b_torchtitan.py` | Qwen3-30B-A3B | params, grads and Adam on the host (`--optimizer-cpu-offload`), ~120 GB of host RAM per trainer process |
+| `run_qwen3_30b_a3b_torchtitan.py` | Qwen3-30B-A3B | params and grads on the device, Adam on the host (`--optimizer-cpu-offload --titan-params-on-device`), ~120 GB of host RAM per trainer process |
 | `run_glm4_7_flash_4layer_torchtitan.py` | GLM-4.7-Flash cut to its first 4 layers (`tools/prune_hf_layers.py`) | Adam on the device |
 | `run_qwen3_5_torchtitan.py --model-name Qwen3.5-4B` (or `Qwen3.5-2B`) | Qwen3.5-4B / Qwen3.5-2B | Adam on the device |
 | `run_qwen3_5_torchtitan.py --model-name Qwen3.5-27B` or `Qwen3.8-27B` | Qwen3.5-27B / Qwen3.8-27B | params, grads and Adam on the host (`--optimizer-cpu-offload`), ~110 GB of host RAM per trainer process |
