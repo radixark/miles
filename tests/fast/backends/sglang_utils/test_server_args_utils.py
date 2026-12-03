@@ -61,6 +61,20 @@ _FIELDS_WITHOUT_A_RENDERABLE_CLI: dict[str, str] = {
     "grpc_worker_threads": (
         "Env-only (SGLANG_GRPC_WORKER_THREADS) and declared Arg(no_cli=True); sglang registers no CLI option for it."
     ),
+    "disable_cuda_graph": (
+        "Declared Arg(no_cli=True); SGLang 1.0 registers --disable-cuda-graph only to reject it "
+        "(REMOVED_FLAGS: use --disable-decode-cuda-graph --disable-prefill-cuda-graph)."
+    ),
+    "_max_running_requests_explicitly_set": (
+        "Derived during resolution and declared Arg(no_cli=True); sglang registers no CLI option for it."
+    ),
+    "speculative_dflash_draft_kv_ring": (
+        "Resolved from SGLANG_ENABLE_DFLASH_DRAFT_KV_RING and declared Arg(no_cli=True); "
+        "sglang registers no CLI option for it."
+    ),
+    "decode_state_free_radix_default": (
+        "Set by model overrides and declared Arg(no_cli=True); sglang registers no CLI option for it."
+    ),
     "cuda_graph_config": (
         "The CLI parses a validated per-phase JSON object while ServerArgs holds a CudaGraphConfig "
         "instance, so no generically rendered token parses back to the same value."
