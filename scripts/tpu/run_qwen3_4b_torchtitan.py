@@ -5,14 +5,17 @@ Run `prepare` once, then `sglang` in its own shell (it stays in the foreground),
 has the setup.
 
 Args:
-  --recipe: smoke (3 small rollouts of 32 samples), bench (4 full-size rollouts, no eval) or full.
+  --recipe: smoke (3 small rollouts of 32 samples), bench (4 full-size rollouts, no eval), full, or two_step
+    (2 rollouts and 2 training steps).
   --model-dir / --data-dir: directories holding Qwen3-4B / dapo-math-17k and aime-2024.
   --sglang-port: port of the sglang server `train` connects to.
   --kv-cache-dtype: the engine's KV cache dtype; bfloat16 (default) or fp8_e4m3 for capacity.
   --sglang-env-script: sglang-torchtpu's environment script, sourced before the server starts.
   --slice-port-base: first of the 9 local ports the shared slice uses (8 slice builders, 1 store).
-  --compile-cache-dir: keeps the trainer's compiled programs across runs; one directory per torch_tpu build.
+  --compile-cache-dir: keeps the trainer's and the engine's compiled programs across runs; one directory per
+    torch_tpu build.
   --no-compile-warmup: compile the first step's programs in step 0 instead of while the engine starts.
+  --rollout-fp8 / --train-fp8 / --titan-fp8-recipe: channelwise W8A8 FP8 on sglang and/or the trainer.
   --extra-args: more train.py flags, appended last.
 
 Examples:

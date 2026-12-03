@@ -36,7 +36,7 @@ def sglang_server():
             "--reasoning-parser",
             "qwen3",
             "--tool-call-parser",
-            "qwen25",
+            "qwen",
             "--disable-radix-cache",
             "--mem-fraction-static",
             "0.5",

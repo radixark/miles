@@ -35,8 +35,7 @@ CASE = CaseConfig(
     ep_size=4,
     # One TP4 engine: attention TP1 x DP4, EP4.
     rollout_num_gpus_per_engine=4,
-    sglang_dp_size=4,
-    sglang_enable_dp_attention=True,
+    sglang_attn_dp_size=4,
     sglang_ep_size=4,
     enable_mtp_training=True,
     use_r3=True,

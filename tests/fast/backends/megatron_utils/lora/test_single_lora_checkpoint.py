@@ -13,6 +13,7 @@ import torch
 import torch.distributed as dist
 from megatron.core.optimizer import DistributedOptimizer
 from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import HybridDeviceOptimizer
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.dist_utils import init_gloo, run_multiprocess
 
 import miles.backends.megatron_utils.lora.checkpoint as lora_checkpoint
@@ -34,6 +35,8 @@ from miles.backends.training_utils.checkpoint.adapter.parametrization_conversion
 from miles.backends.training_utils.checkpoint.adapter.readers import AdapterSourceKind
 from miles.backends.training_utils.checkpoint.adapter.source_error import AdapterSourceError
 from miles.backends.training_utils.model_companion import ModelCompanion, ModelCompanionWeightVersionUtils
+
+register_cpu_ci(est_time=50, suite="stage-b-cpu", labels=["lora", "ckpt"])
 
 _MODULE = "miles.backends.megatron_utils.lora.checkpoint"
 
@@ -595,6 +598,12 @@ def test_an_export_of_masters_holding_nan_saves_them(monkeypatch):
     )
     state = members.export_adapter_state(0)
     assert torch.equal(state.weights[0].isnan(), master.isnan())
+
+
+def test_distributed_optimizers_skips_dense_stub():
+    dense_stub = SimpleNamespace(is_stub_optimizer=True)
+    expert = object.__new__(DistributedOptimizer)
+    assert lora_utils._distributed_optimizers(SimpleNamespace(chained_optimizers=[dense_stub, expert])) == [expert]
 
 
 def test_without_an_optimizer_an_adapter_path_loads_the_weights_and_starts_over(tmp_path, monkeypatch):

@@ -202,7 +202,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --expert-model-parallel-size 16
   --expert-tensor-parallel-size 1  
   --sglang-mem-fraction-static 0.8
-  --sglang-attention-backend nsa
+  --sglang-attention-backend dsa
   --sglang-dsa-decode-backend flashmla_sparse
   --sglang-dsa-prefill-backend flashmla_sparse
   --sglang-kv-cache-dtype bf16
@@ -210,8 +210,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --rollout-num-gpus-per-engine 8
   --sglang-moe-runner-backend flashinfer_trtllm_routed
   --sglang-tp-size 8
-  --sglang-dp-size 8
-  --sglang-enable-dp-attention
+  --sglang-attn-dp-size 8
   --sglang-enable-dp-lm-head
   --sglang-cuda-graph-max-bs-decode 256 
   --attention-dropout 0.0

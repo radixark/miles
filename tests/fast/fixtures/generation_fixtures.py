@@ -46,7 +46,7 @@ def extra_argv_for_variant(
     custom_generate_function_path: str | None = None,
     generate_max_turns: int = 16,
     generate_tool_specs_path: str = "miles.utils.test_utils.mock_tools.SAMPLE_TOOLS",
-    generate_tool_call_parser: str = "qwen25",
+    generate_tool_call_parser: str = "qwen",
     generate_execute_tool_function_path: str = "miles.utils.test_utils.mock_tools.execute_tool_call",
     custom_agent_function_path: str = "miles.utils.test_utils.mock_tools.run_agentic_tool_call",
 ) -> list[str]:
@@ -153,7 +153,7 @@ def make_args(
     custom_generate_function_path: str | None = None,
     generate_max_turns: int = 16,
     generate_tool_specs_path: str = "miles.utils.test_utils.mock_tools.SAMPLE_TOOLS",
-    generate_tool_call_parser: str = "qwen25",
+    generate_tool_call_parser: str = "qwen",
     generate_execute_tool_function_path: str = "miles.utils.test_utils.mock_tools.execute_tool_call",
     max_seq_len: int | None = None,
     chat_template_path: str | None = None,

@@ -68,7 +68,7 @@ def sidecar_overrides(config, *, sglang: SglangConfig, group: ServerGroupConfig,
         current = sglang.get_value(name, group=group)
         if current is not None and current != value:
             raise ValueError(f"SGLang {name} conflicts with the Dynamo launch contract")
-    if sglang.get_value("grpc_mode", group=group) or sglang.get_value("smg_grpc_mode", group=group):
+    if sglang.get_value("grpc_mode", group=group):
         raise ValueError("Dynamo needs native --grpc-port alongside HTTP, not legacy gRPC mode")
     return {**group.overrides, **managed}
 

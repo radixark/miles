@@ -8,8 +8,11 @@ from argparse import Namespace
 from typing import Any
 
 import pytest
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.backends.sglang_utils.conftest import make_engine_args as _args
 from tests.fast.backends.sglang_utils.conftest import tiny_model_path
+
+register_cpu_ci(est_time=40, suite="stage-b-cpu", labels=["sglang"])
 
 pytest.importorskip("sglang")
 
@@ -57,6 +60,20 @@ _FIELDS_WITHOUT_A_RENDERABLE_CLI: dict[str, str] = {
     ),
     "grpc_worker_threads": (
         "Env-only (SGLANG_GRPC_WORKER_THREADS) and declared Arg(no_cli=True); sglang registers no CLI option for it."
+    ),
+    "disable_cuda_graph": (
+        "Declared Arg(no_cli=True); SGLang 1.0 registers --disable-cuda-graph only to reject it "
+        "(REMOVED_FLAGS: use --disable-decode-cuda-graph --disable-prefill-cuda-graph)."
+    ),
+    "_max_running_requests_explicitly_set": (
+        "Derived during resolution and declared Arg(no_cli=True); sglang registers no CLI option for it."
+    ),
+    "speculative_dflash_draft_kv_ring": (
+        "Resolved from SGLANG_ENABLE_DFLASH_DRAFT_KV_RING and declared Arg(no_cli=True); "
+        "sglang registers no CLI option for it."
+    ),
+    "decode_state_free_radix_default": (
+        "Set by model overrides and declared Arg(no_cli=True); sglang registers no CLI option for it."
     ),
     "cuda_graph_config": (
         "The CLI parses a validated per-phase JSON object while ServerArgs holds a CudaGraphConfig "
@@ -183,8 +200,7 @@ class TestServerArgsToArgv:
         server_args = _server_args(
             args=_args(
                 rollout_num_gpus_per_engine=2,
-                sglang_dp_size=2,
-                sglang_enable_dp_attention=True,
+                sglang_attn_dp_size=2,
                 sglang_chunked_prefill_size=4096,
                 sglang_schedule_conservativeness=1.0,
             ),
@@ -245,7 +261,6 @@ class TestSglangPrefixedPassthrough:
             pytest.param("fp4_gemm_runner_backend", "marlin", id="cli-name-renamed-field"),
             pytest.param("preferred_sampling_params", {"temperature": 0.7}, id="json-parsed-field"),
             pytest.param("dllm_fdfo", False, id="boolean-optional-action-set-to-false"),
-            pytest.param("disable_cuda_graph", True, id="field-reachable-only-by-a-legacy-alias"),
         ],
     )
     def test_a_prefixed_user_flag_reaches_the_engine_command(self, field_name: str, value: Any) -> None:

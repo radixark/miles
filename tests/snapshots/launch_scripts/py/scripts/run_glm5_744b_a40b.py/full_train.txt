@@ -175,15 +175,14 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --log-probs-chunk-size 1024  
   --rollout-num-gpus-per-engine 8
   --sglang-mem-fraction-static 0.70
-  --sglang-enable-dp-attention
   --sglang-ep-size 8
-  --sglang-dp-size 8
+  --sglang-attn-dp-size 8
   --sglang-moe-dense-tp-size 1
   --sglang-enable-dp-lm-head
   --sglang-dsa-decode-backend flashmla_sparse
   --sglang-dsa-prefill-backend flashmla_sparse
   --sglang-kv-cache-dtype bf16
-  --sglang-attention-backend nsa
+  --sglang-attention-backend dsa
   --sglang-page-size 64
   --sglang-cuda-graph-max-bs-decode 256
   --sglang-max-running-requests 512
