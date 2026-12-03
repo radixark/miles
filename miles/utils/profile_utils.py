@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from miles.platforms import current_platform
 from miles.utils.memory_utils import print_memory
 
 if TYPE_CHECKING:
@@ -34,6 +35,9 @@ class TrainProfiler:
     def step(self, rollout_id: int):
         if self._torch_profiler_overall is not None:
             self._torch_profiler_overall.step()
+            if isinstance(self._torch_profiler_overall, _XprofProfiler) and _is_last_rollout(self.args, rollout_id):
+                # a run that ends inside the window still writes its trace
+                self._torch_profiler_overall.stop()
 
         if (
             self._memory_profiler_overall is not None
@@ -47,6 +51,34 @@ class TrainProfiler:
 
     def iterate_train_log_probs(self, iterator):
         return _profile_simple_loop(iterator, self.args, name="train_log_probs")
+
+
+def validate_profiler_args(args) -> None:
+    """Refuse --use-pytorch-profiler setups the XProf tracer cannot record (TPU); a no-op on torch.profiler."""
+    if not args.use_pytorch_profiler or current_platform.trace_backend != "xprof":
+        return
+    unsupported = sorted(set(args.profile_target) - {"train_overall"})
+    if unsupported:
+        # the torchtitan trainer drains the microbatch generator before computing, so a per-microbatch window would
+        # count batch fetches; libtpu also allows one trace session per process, so targets cannot overlap
+        raise ValueError(
+            f"--profile-target {' '.join(unsupported)} is not supported with --use-pytorch-profiler on "
+            f"{current_platform.device_type}; use --profile-target train_overall"
+        )
+    if args.tensorboard_dir is None:
+        raise ValueError(
+            f"--use-pytorch-profiler on {current_platform.device_type} writes its XProf trace under "
+            "--tensorboard-dir; set it"
+        )
+    if "://" in args.tensorboard_dir:
+        raise ValueError(
+            f"--tensorboard-dir {args.tensorboard_dir}: the XProf trace is written to a local directory; "
+            "use a local or mounted path and copy the trace afterwards"
+        )
+
+
+def _is_last_rollout(args: "TrainerConfig", rollout_id: int) -> bool:
+    return args.num_rollout is not None and rollout_id >= args.num_rollout - 1
 
 
 def _torch_profiler_enabled(args: "TrainerConfig", name: str) -> bool:
@@ -63,12 +95,19 @@ def _profile_simple_loop(iterator, args: "TrainerConfig", name: str):
 
     torch_profiler = _create_torch_profiler(args, name=name)
     torch_profiler.start()
-    for item in iterator:
-        yield item
-        torch_profiler.step()
+    try:
+        for item in iterator:
+            yield item
+            torch_profiler.step()
+    finally:
+        if isinstance(torch_profiler, _XprofProfiler):
+            # libtpu keeps one session per process: it must not outlive the loop, even one cut short by an error
+            torch_profiler.stop()
 
 
-def _create_torch_profiler(args: "TrainerConfig", name: str) -> torch.profiler.profile:
+def _create_torch_profiler(args: "TrainerConfig", name: str) -> "torch.profiler.profile | _XprofProfiler":
+    if current_platform.trace_backend == "xprof":
+        return _XprofProfiler(args, name=name)
     return torch.profiler.profile(
         schedule=torch.profiler.schedule(
             # TODO the train_actor and train_log_probs ones may need to have different args to control step
@@ -87,6 +126,59 @@ def _create_torch_profiler(args: "TrainerConfig", name: str) -> torch.profiler.p
         record_shapes=args.backend.pytorch_profiler_collect_shapes,
         with_stack=args.backend.pytorch_profiler_collect_callstack,
     )
+
+
+class _XprofProfiler:
+    """libtpu's tracer through torch_tpu, on torch.profiler's schedule: the trace covers steps
+    --profile-step-start .. --profile-step-end - 1 (a step is the work between two step() calls, counted from
+    start()) and is written under --tensorboard-dir/<name>_rank_<rank> as an XProf xplane, which TensorBoard's
+    profile plugin opens. The device plane is always on; --pytorch-profiler-collect-callstack turns on the Python
+    tracer (the expensive one); --pytorch-profiler-collect-shapes has no XProf equivalent.
+    """
+
+    def __init__(self, args: "TrainerConfig", name: str) -> None:
+        self._first_step = args.backend.profile_step_start
+        self._end_step = args.backend.profile_step_end
+        self._directory = Path(args.backend.tensorboard_dir) / f"{name}_rank_{torch.distributed.get_rank()}"
+        self._python_tracer = args.backend.pytorch_profiler_collect_callstack
+        self._steps = 0
+        self._active = False
+
+    def start(self) -> None:
+        self._steps = 0
+        self._on_step_boundary()
+
+    def step(self) -> None:
+        self._steps += 1
+        self._on_step_boundary()
+
+    def stop(self) -> None:
+        if not self._active:
+            return
+        from torch_tpu._internal.profiler import _impl as tpu_profiler
+
+        # the trace ends with the device's work of the last step, not with the host's dispatch of it
+        torch.accelerator.synchronize()
+        tpu_profiler.stop_trace()
+        self._active = False
+        logger.info(f"XProf trace of steps {self._first_step}..{self._steps - 1} written to {self._directory}")
+
+    def _on_step_boundary(self) -> None:
+        if self._steps == self._first_step and self._first_step < self._end_step:
+            self._start_trace()
+        elif self._steps == self._end_step:
+            self.stop()
+
+    def _start_trace(self) -> None:
+        # start_trace/stop_trace live in _impl; torch_tpu's own profile() context manager takes no options
+        from torch_tpu._internal.profiler import _impl as tpu_profiler
+
+        self._directory.mkdir(parents=True, exist_ok=True)
+        options = tpu_profiler.ProfileOptions(
+            device_tracer_level=1, host_tracer_level=2, python_tracer_level=1 if self._python_tracer else 0
+        )
+        tpu_profiler.start_trace(str(self._directory), options)
+        self._active = True
 
 
 class _BaseMemoryProfiler:

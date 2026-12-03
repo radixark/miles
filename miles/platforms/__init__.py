@@ -46,6 +46,8 @@ class Platform:
     true_on_policy_fp32_logprobs = False
     # torch_tpu lowers rowwise torch._scaled_mm and 2D x 3D torch._scaled_grouped_mm (--titan-fp8-recipe)
     titan_fp8_rowwise = False
+    # what --use-pytorch-profiler records with: torch.profiler here, "xprof" (libtpu's tracer through torch_tpu) on TPU
+    trace_backend = "torch"
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
         torch.cuda.set_device(f"cuda:{local_rank}")
