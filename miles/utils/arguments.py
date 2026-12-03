@@ -18,7 +18,7 @@ from miles.backends.megatron_utils.megatron_config import (
     resolve_megatron_config,
     resolve_mtp_num_layers,
 )
-from miles.backends.sglang_utils.arguments import collect_eval_sglang_overrides, default_managed_engine_admin_api_key
+from miles.backends.sglang_utils.arguments import collect_eval_sglang_overrides
 from miles.backends.sglang_utils.arguments import validate_args as sglang_validate_args
 from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
@@ -403,7 +403,6 @@ def parse_args_and_get_parser(
         )
 
     sglang_validate_args(args)
-    default_managed_engine_admin_api_key(args)
 
     if backend == "fsdp" and args.optimizer_cpu_offload:
         args.offload_train = False
