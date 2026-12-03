@@ -77,7 +77,35 @@ class TestPublishedWeightVersionResume:
     ) -> None:
         """No load, a step-0 start, or a checkpoint saved without the version keeps the counter at 0."""
         actor = _make_actor(load=str(tmp_path) if load_set else None)
+        actor._published_weight_version = 5
 
         actor._restore_published_weight_version(start_rollout_id=start_rollout_id)
 
         assert actor._published_weight_version == 0
+
+    def test_versioned_checkpoint_without_the_resumed_rollout_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A checkpoint that persisted versions but lacks the resumed rollout's must not restart the counter."""
+        monkeypatch.setattr(dist, "get_rank", lambda: 0)
+        saving = _make_actor(save=str(tmp_path))
+        saving.save_model(rollout_id=3)
+
+        with pytest.raises(AssertionError, match="published_weight_version"):
+            _make_actor(load=str(tmp_path))._restore_published_weight_version(start_rollout_id=10)
+
+    def test_version_is_on_disk_before_the_checkpoint_commits(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A save killed after the checkpoint commits must still leave the version that checkpoint resumes with."""
+        monkeypatch.setattr(dist, "get_rank", lambda: 0)
+        actor = _make_actor(save=str(tmp_path))
+        actor._published_weight_version = 4
+        seen: list[str] = []
+        actor._save_checkpoint = lambda rollout_id: seen.append(
+            (tmp_path / "published_weight_version" / str(rollout_id)).read_text()
+        )
+
+        actor.save_model(rollout_id=9)
+
+        assert seen == ["4"]

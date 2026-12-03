@@ -106,7 +106,6 @@ class TorchNativeTrainRayActor(TrainRayActor):
         return get_parallel_state().train_parallel_config(supports_precomputed_schedule=False)
 
     def _build_weight_updater(self, model, iterator_factory: Callable) -> WeightUpdater:
-        self._published_weight_version = 0
         model_name = self.args.model_name
         if model_name is None:
             model_name = type(self.hf_config).__name__.lower()
@@ -131,20 +130,25 @@ class TorchNativeTrainRayActor(TrainRayActor):
         if self.args.debug_rollout_only or self.args.backend.save is None:
             return
         assert not self.args.backend.async_save, f"{type(self).__name__} does not support async_save yet."
-        self._save_checkpoint(rollout_id)
         if dist.get_rank() == 0:
             _write_published_weight_version(
                 self.args.backend.save, rollout_id=rollout_id, weight_version=self._published_weight_version
             )
+        self._save_checkpoint(rollout_id)
 
     def _restore_published_weight_version(self, start_rollout_id: int) -> None:
         """Continue the version counter of the checkpoint the resumed rollout state was saved with."""
+        self._published_weight_version = 0
         if self.args.backend.load is None or start_rollout_id == 0:
             return
         path = _published_weight_version_path(self.args.backend.load, rollout_id=start_rollout_id - 1)
-        # checkpoints saved before the version was persisted lack the file
         if not path.exists():
-            logger.warning(f"{path} not found: the published weight version restarts at 0")
+            # only checkpoints saved before the version was persisted lack the whole directory
+            assert not path.parent.exists(), (
+                f"{path} is missing although {path.parent} exists: the checkpoint was saved with a published "
+                "weight version, and resuming without it would tag new weights below the restored samples"
+            )
+            logger.warning(f"{path.parent} not found: the published weight version restarts at 0")
             return
         self._published_weight_version = int(path.read_text())
         logger.info(f"Restored the published weight version {self._published_weight_version} from {path}")
