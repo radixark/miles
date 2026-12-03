@@ -394,7 +394,7 @@ def _execute_train(args: ScriptArgs):
             f"--sglang-speculative-num-steps {steps} "
             "--sglang-speculative-eagle-topk 1 "
             f"--sglang-speculative-num-draft-tokens {draft_tokens} "
-            "--sglang-speculative-draft-attention-backend nsa "
+            "--sglang-speculative-draft-attention-backend dsa "
         )
     if args.enable_pd:
         sglang_args += "--prefill-num-servers 1 "
@@ -403,7 +403,7 @@ def _execute_train(args: ScriptArgs):
         # flashmla_kv decode / flashmla_sparse prefill (GLM-5.2 recipe)
         "--sglang-dsa-decode-backend flashmla_kv "
         "--sglang-dsa-prefill-backend flashmla_sparse "
-        "--sglang-attention-backend nsa "
+        "--sglang-attention-backend dsa "
         "--sglang-page-size 64 "
         f"--sglang-cuda-graph-max-bs-decode {sglang_decode_max_bs} "
         # concurrency

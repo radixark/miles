@@ -109,7 +109,7 @@ Always-on flags:
 --sglang-page-size 64
 --sglang-dsa-decode-backend flashmla_sparse
 --sglang-dsa-prefill-backend flashmla_sparse
---sglang-attention-backend nsa
+--sglang-attention-backend dsa
 
 --sglang-max-running-requests 512
 --sglang-watchdog-timeout 3600

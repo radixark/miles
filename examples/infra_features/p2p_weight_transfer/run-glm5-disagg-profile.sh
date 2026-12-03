@@ -222,7 +222,7 @@ run_mode() {
         --sglang-page-size 64
         --sglang-dsa-decode-backend flashmla_sparse
         --sglang-dsa-prefill-backend flashmla_sparse
-        --sglang-attention-backend nsa
+        --sglang-attention-backend dsa
         --sglang-cuda-graph-max-bs-decode ${SGLANG_DECODE_MAX_BS}
         --sglang-max-running-requests 512
         --sglang-chunked-prefill-size $((2048 * ${SGLANG_WORLD_SIZE}))

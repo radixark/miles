@@ -207,7 +207,7 @@ def execute():
 
     sglang_args = (
         "--sglang-mem-fraction-static 0.7 "
-        "--sglang-attention-backend nsa "
+        "--sglang-attention-backend dsa "
         "--sglang-dsa-decode-backend flashmla_kv "
         "--sglang-dsa-prefill-backend flashmla_sparse "
         "--sglang-dsa-topk-backend flashinfer "

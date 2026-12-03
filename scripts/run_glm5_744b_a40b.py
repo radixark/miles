@@ -348,7 +348,7 @@ def _execute_train(args: ScriptArgs):
         "--sglang-dsa-decode-backend flashmla_sparse "
         "--sglang-dsa-prefill-backend flashmla_sparse "
         "--sglang-kv-cache-dtype bf16 "
-        "--sglang-attention-backend nsa "
+        "--sglang-attention-backend dsa "
         "--sglang-page-size 64 "
         f"--sglang-cuda-graph-max-bs-decode {sglang_decode_max_bs} "
         # concurrency

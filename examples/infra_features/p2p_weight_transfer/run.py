@@ -954,7 +954,7 @@ def cmd_run(
                 "--sglang-dsa-prefill-backend",
                 "flashmla_sparse",
                 "--sglang-attention-backend",
-                "nsa",
+                "dsa",
             ]
         )
         if cfg.sglang_cuda_graph_max_bs is not None:

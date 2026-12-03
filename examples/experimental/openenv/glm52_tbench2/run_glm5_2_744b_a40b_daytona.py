@@ -232,7 +232,7 @@ def _execute_train(args: ScriptArgs):
         "--sglang-kv-cache-dtype fp8_e4m3 "
         "--sglang-dsa-decode-backend flashmla_kv "
         "--sglang-dsa-prefill-backend flashmla_sparse "
-        "--sglang-attention-backend nsa "
+        "--sglang-attention-backend dsa "
         "--sglang-page-size 64 "
         "--sglang-cuda-graph-max-bs-decode 32 "
         f"--sglang-max-running-requests {256 if balanced else 512} "
@@ -253,7 +253,7 @@ def _execute_train(args: ScriptArgs):
             f"--sglang-speculative-num-steps {steps} "
             "--sglang-speculative-eagle-topk 1 "
             f"--sglang-speculative-num-draft-tokens {draft_tokens} "
-            "--sglang-speculative-draft-attention-backend nsa "
+            "--sglang-speculative-draft-attention-backend dsa "
         )
     if args.fp8_rollout and not balanced:
         sglang_args += "--sglang-moe-runner-backend flashinfer_trtllm_routed "

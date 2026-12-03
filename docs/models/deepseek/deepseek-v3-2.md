@@ -161,7 +161,7 @@ The `--enable-mis` flag turns on truncated importance sampling to correct the tr
 
 ```bash
 --sglang-mem-fraction-static 0.8
---sglang-attention-backend nsa
+--sglang-attention-backend dsa
 --sglang-dsa-decode-backend flashmla_sparse
 --sglang-dsa-prefill-backend flashmla_sparse
 --sglang-kv-cache-dtype bf16

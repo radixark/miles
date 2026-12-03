@@ -328,7 +328,7 @@ def _execute_train(args: ScriptArgs):
 
             sglang_args = (
                 "--sglang-mem-fraction-static 0.8 "
-                "--sglang-attention-backend nsa "
+                "--sglang-attention-backend dsa "
                 "--sglang-dsa-decode-backend flashmla_sparse "
                 "--sglang-dsa-prefill-backend flashmla_sparse "
                 "--sglang-kv-cache-dtype bf16 "
