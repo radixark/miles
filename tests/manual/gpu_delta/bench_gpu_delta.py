@@ -61,10 +61,9 @@ SERVER_ARGS = {
     "dtype": "bfloat16",
     "kv_cache_dtype": "fp8_e4m3",
     "tp_size": 8,
-    "dp_size": 8,
+    "attn_dp_size": 8,
     "ep_size": 8,
     "pp_size": 1,
-    "enable_dp_attention": True,
     "enable_dp_lm_head": True,
     "enable_fp32_lm_head": True,
     "attention_backend": "dsa",
@@ -746,7 +745,7 @@ async def _engines(args, model):
                 sock.bind(("127.0.0.1", port))
             config = SERVER_ARGS | {
                 "tp_size": spec["parallel_size"],
-                "dp_size": spec["parallel_size"],
+                "attn_dp_size": spec["parallel_size"],
                 "ep_size": spec["parallel_size"],
                 "model_path": str(model),
                 "speculative_draft_model_path": str(args.model),

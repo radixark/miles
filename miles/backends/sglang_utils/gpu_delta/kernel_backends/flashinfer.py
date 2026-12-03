@@ -81,7 +81,7 @@ _PAIRS = {
     ("trtllm", "mxfp8"): _Pair("weight_scale_inv", 1, True, "rows", "blocked", _UE8M0, _TRTLLM_GEMM1),
     # Block-128 projections use plain halves; their FP32 scales are complete values.
     ("trtllm", "fp8-block128-ue8m0"): _Pair("weight_scale_inv", 0, False, "rows", None, consumers=_TRTLLM_GEMM1),
-    # Standard W4A4/W4A16 (the companion tree; SGLang main without swap-AB): Up64, Gate64, Up64, Gate64, ...
+    # Standard W4A4/W4A16 without swap-AB: Up64, Gate64, Up64, Gate64, ...
     ("cutedsl", "nvfp4"): _Pair("weight_scale", 64, False, "rows", "cutedsl", _E4M3),
     # Gate16, Up16, Gate16, Up16, ...
     ("megamoe", "nvfp4"): _Pair("weight_scale", 16, False, "transposed", "blocked", _E4M3),
@@ -89,6 +89,8 @@ _PAIRS = {
     # Retain checkpoint scales separately; target the shuffled consumer.
     ("megamoe", "mxfp4"): _Pair("weight_scale_inv_shuffled", 8, False, "rows", "deepgemm", (torch.int32,)),
 }
+# Blackwell swap-AB CuTe DSL (SM100/SM103): Up16, Gate16, Up16, Gate16, ...
+_CUTEDSL_SWAP_AB = replace(_PAIRS["cutedsl", "nvfp4"], group=16)
 # Mxfp4MoEMethod's TRTLLM kernel (Kimi-K3's compressed-tensors MXFP4) reads the loader's scale name, typed
 # float8_e4m3fn over its shuffled, interleaved UE8M0 bytes in both SGLang trees, and owns no clamp tensor.
 _MXFP4_MOE_METHOD = replace(_PAIRS["trtllm", "mxfp4"], scale="weight_scale", scale_served=_E4M3_VIEW, consumers=())
@@ -140,17 +142,13 @@ def _mxfp4_scale_storage(layer, main_served, main):
         raise ValueError(f"unrecognized MXFP4 expert scale storage: w13_weight_scale_inv is {served}")
 
 
-def _require_cutedsl_without_swap_ab(layer):
-    """Admit the standard CuTe DSL layout only in its 64-row W13 interleave (the _PAIRS row), never SGLang main's
-    swap-AB 16-row groups, which the warmed wrapper records; the receiver README's FlashInfer section has the rule."""
+def _cutedsl_swap_ab_override(layer):
+    """Select the 16-row W13 interleave when the warmed CuTe DSL wrapper runs Blackwell swap-AB."""
     wrapper = layer._cutedsl_wrapper
-    if (
-        hasattr(wrapper, "swap_ab") and wrapper.swap_ab
-    ):  # config-access-exempt: Wrappers before FlashInfer 0.7.4 lack it.
-        raise ValueError(
-            "GPU delta does not yet admit SGLang main's swap-AB CuTe DSL expert layout (16-row W13 groups on "
-            "SM100 and SM103); serve W4A16 routed experts on flashinfer_megamoe (TRTLLM serves NVFP4 as W4A4)"
-        )
+    swap_ab = getattr(
+        wrapper, "swap_ab", False
+    )  # config-access-exempt: Wrappers before FlashInfer 0.7.4 lack swap_ab and use 64-row groups.
+    return _CUTEDSL_SWAP_AB if swap_ab else None
 
 
 def identify_layout(layer, backend):
@@ -186,8 +184,9 @@ def identify_layout(layer, backend):
             mode = layer._cutedsl_wrapper.quant_mode
             if mode not in {"w4a4", "w4a16"}:
                 raise ValueError(f"unsupported CuTe DSL quant mode: {mode}")
-            _require_cutedsl_without_swap_ab(layer)
-            layout = FlashInferLayout("nvfp4", backend, gated, mode, up_first=True)
+            layout = FlashInferLayout(
+                "nvfp4", backend, gated, mode, up_first=True, override=_cutedsl_swap_ab_override(layer)
+            )
         elif backend == "megamoe":
             mega = layer._flashinfer_megamoe_layer
             if mega is None:

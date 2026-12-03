@@ -96,7 +96,7 @@ def _admit_receiver(parallel, moe, spec, scheduler) -> None:
 def with_gpu_delta_controls(scheduler, dispatcher):
     """Register only delta requests; ordinary handlers remain unchanged."""
     from sglang.srt.runtime_context import get_parallel
-    from sglang.utils import TypeBasedDispatcher
+    from sglang.srt.utils.common import TypeBasedDispatcher
 
     parallel = get_parallel()
     reply_groups = []
@@ -142,7 +142,7 @@ class GpuDeltaSchedulerControl:
         from sglang.srt.managers.scheduler_components.output_sender import SenderWrapper
         from sglang.srt.utils.network import get_zmq_socket
 
-        receipt["generation_paused"] = self.scheduler._engine_paused
+        receipt["generation_paused"] = self.scheduler.pause_state.paused
         with get_zmq_socket(zmq.Context.instance(), zmq.PUSH, request.http_worker_ipc, False) as socket:
             SenderWrapper(socket).send_output(
                 delta_io.GpuDeltaReqOutput(
@@ -200,7 +200,7 @@ class GpuDeltaSchedulerControl:
     def _pause_and_fence(self):
         # DeltaSession.apply calls this only for its PREPARED transaction. The pause flag
         # precedes the reader fence, generation pause and flush; SGLang's flush_cache relies on it.
-        self.scheduler._engine_paused = True
+        self.scheduler.pause_state.pause()
         self.scheduler.device_module.synchronize()
 
     def _pause_generation(self, pause_mode):
@@ -276,9 +276,9 @@ class GpuDeltaSchedulerControl:
         except Exception as exc:
             receipt = self.session.status() if self.session is not None else {"identity": None, "state": "REJECTED"}
             if receipt["state"] == "POISONED":
-                self.scheduler._engine_paused = True
+                self.scheduler.pause_state.pause()
             success, message = False, f"{type(exc).__name__}: {exc}"
-        receipt["generation_paused"] = self.scheduler._engine_paused
+        receipt["generation_paused"] = self.scheduler.pause_state.paused
         if isinstance(request, delta_io.PrepareGpuDeltaReqInput):
             self._reply_prepare(request, receipt, success, message)
             return None

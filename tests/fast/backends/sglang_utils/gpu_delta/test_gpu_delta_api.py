@@ -10,8 +10,8 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from sglang.srt.managers.io_struct import msgpack_decode, msgpack_encode
-from sglang.srt.utils.auth import AuthLevel, add_api_key_middleware
-from sglang.utils import TypeBasedDispatcher
+from sglang.srt.utils.auth import AUTH_LEVELS, AuthLevel, add_api_key_middleware
+from sglang.srt.utils.common import TypeBasedDispatcher
 from miles.backends.sglang_utils.gpu_delta import integration
 from miles.backends.sglang_utils.gpu_delta import io as io
 from miles.backends.sglang_utils.gpu_delta import tokenizer as tokenizer
@@ -33,7 +33,7 @@ def http_delta():
     app.router.route_class = CustomRoute
     state = SimpleNamespace(tokenizer_manager=None)
     integration.register_gpu_delta_routes(app, lambda: state)
-    add_api_key_middleware(app, api_key="ordinary-key", admin_api_key="admin-key")
+    add_api_key_middleware(app, get_keys=lambda: ("ordinary-key", "admin-key"))
     calls = []
     reply = {"success": True, "message": "", "participants": []}
 
@@ -98,7 +98,7 @@ def test_delta_routes_preserve_typed_requests_auth_and_app_route_class(http_delt
         route = next(route for route in app.routes if route.path == f"/{name}")
         assert isinstance(route, route_class)
         assert route.methods == {"POST"}
-        assert route.endpoint._auth_level is AuthLevel.ADMIN_OPTIONAL
+        assert AUTH_LEVELS[route.path] is AuthLevel.ADMIN_OPTIONAL
         rejected = client.post(
             route.path,
             json=payload,

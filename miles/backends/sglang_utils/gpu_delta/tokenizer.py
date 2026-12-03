@@ -86,7 +86,7 @@ class GpuDeltaCommunicator:
 
 class GpuDeltaTokenizerControl:
     def __init__(self, manager, fan_out: int):
-        from sglang.utils import TypeBasedDispatcher
+        from sglang.srt.utils.common import TypeBasedDispatcher
 
         self.manager = manager
         self._control_lock = asyncio.Lock()
