@@ -10,7 +10,7 @@ from collections.abc import Callable
 from fnmatch import fnmatchcase
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -4378,24 +4378,24 @@ class TestMilesExtKernels:
         with pytest.raises(ValueError, match=f"--{name.replace('_', '-')} cake requires --use-miles-ext-kernels"):
             validate_miles_ext_kernels_args(args)
 
-    def test_the_flag_registers_and_validates_the_ext_arguments(self) -> None:
-        import miles_ext_kernels
+    @pytest.fixture
+    def ext_kernels(self):
+        # The submodule is only importable when checked out and on PYTHONPATH (as in CI).
+        ext_kernels = MagicMock()
+        with patch.dict(sys.modules, {"miles_ext_kernels": ext_kernels}):
+            yield ext_kernels
 
-        with patch.object(miles_ext_kernels, "add_arguments") as add_arguments:
-            args = self._parse(["--use-miles-ext-kernels"])
-        add_arguments.assert_called_once()
+    def test_the_flag_registers_and_validates_the_ext_arguments(self, ext_kernels: MagicMock) -> None:
+        args = self._parse(["--use-miles-ext-kernels"])
+        ext_kernels.add_arguments.assert_called_once()
 
         args.linear_attention_backend = "cake"
-        with patch.object(miles_ext_kernels, "validate_args") as validate_args:
-            validate_miles_ext_kernels_args(args)
-        validate_args.assert_called_once_with(args)
+        validate_miles_ext_kernels_args(args)
+        ext_kernels.validate_args.assert_called_once_with(args)
 
-    def test_without_the_flag_the_ext_arguments_are_not_registered(self) -> None:
-        import miles_ext_kernels
-
-        with patch.object(miles_ext_kernels, "add_arguments") as add_arguments:
-            args = self._parse([])
-        add_arguments.assert_not_called()
+    def test_without_the_flag_the_ext_arguments_are_not_registered(self, ext_kernels: MagicMock) -> None:
+        args = self._parse([])
+        ext_kernels.add_arguments.assert_not_called()
         assert args.use_miles_ext_kernels is False
 
 
