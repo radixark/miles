@@ -110,11 +110,18 @@ class SessionServer:
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             logger.warning("Proxy transport error for %s %s: %s", request.method, path, exc)
             error_body = json.dumps({"error": f"backend transport error: {type(exc).__name__}: {exc}"}).encode()
+            if isinstance(exc, aiohttp.ClientConnectorError):
+                transport_error = "connect"
+            elif isinstance(exc, aiohttp.ClientError) and not isinstance(exc, TimeoutError):
+                transport_error = "other"
+            else:
+                transport_error = None
             return {
                 "request_body": body,
                 "response_body": error_body,
                 "status_code": 502,
                 "headers": {"content-type": "application/json"},
+                "transport_error": transport_error,
             }
         return {
             "request_body": body,
