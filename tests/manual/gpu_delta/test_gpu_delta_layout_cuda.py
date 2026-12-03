@@ -3,8 +3,6 @@
 Run with CUDA and the serving image's FlashInfer. These checks are outside the
 update timing path and deliberately use the normal value-layout implementation
 as an independent oracle for the feature-owned byte-mask implementation.
-test_expert_delta_matches_full_loader_layout_and_scale_refresh, the CuTe DSL
-W4A16 expert-delta test, needs the companion SGLang tree (interleave_w13_halves).
 """
 
 import math
@@ -14,7 +12,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from miles.backends.sglang_utils.gpu_delta.kernel_backends.flashinfer import FlashInferLayout, nvfp4_derived_update
+from miles.backends.sglang_utils.gpu_delta.kernel_backends.flashinfer import (
+    _CUTEDSL_SWAP_AB,
+    FlashInferLayout,
+    nvfp4_derived_update,
+)
 from miles.utils.gpu_delta.publication import canonical_encoding
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -172,12 +174,10 @@ def test_converted_small_xor_uses_prebound_kernel_and_is_exactly_reversible(kind
         assert target.flatten().view(torch.int32)[0].item() == 0x00400000
 
 
-def _reference_layer(values, independent_mma=False, tp_rank=0, tp_size=1):
+def _reference_layer(values, independent_mma=False, tp_rank=0, tp_size=1, swap_ab=False):
     from flashinfer.cute_dsl.utils import convert_sf_to_mma_layout
-    from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
-        interleave_w13_halves,
-        resolve_cutedsl_standard_scales,
-    )
+    from flashinfer.fused_moe import interleave_cute_dsl_moe_weights
+    from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import resolve_cutedsl_standard_scales
     from sglang.srt.layers.quantization.modelopt_quant import _compute_gemm1_alphas
     from sglang.srt.layers.quantization.utils import swizzle_blockscale
     from sglang.srt.layers.utils import alias_or_bind_derived_param, copy_or_rebind_param
@@ -194,7 +194,8 @@ def _reference_layer(values, independent_mma=False, tp_rank=0, tp_size=1):
     )
     layer.quant_config = SimpleNamespace(use_per_token_activation=False)
     layer._map_global_expert_id_to_local_expert_id = lambda expert: (expert - 2 if 2 <= expert < 4 else -1)
-    layer._cutedsl_wrapper = SimpleNamespace(quant_mode="w4a16")
+    layer._cutedsl_wrapper = SimpleNamespace(quant_mode="w4a16", swap_ab=swap_ab)
+    fused_w13 = {}
     for suffix in ("weight", "weight_scale"):
         gate, up, down = (values[projection, suffix] for projection in ("gate", "up", "down"))
         rows, cols = gate.shape[1] // tp_size, down.shape[2] // tp_size
@@ -202,9 +203,15 @@ def _reference_layer(values, independent_mma=False, tp_rank=0, tp_size=1):
         up = up[:, tp_rank * rows : (tp_rank + 1) * rows]
         down = down[:, :, tp_rank * cols : (tp_rank + 1) * cols]
         # The actual checkpoint loader puts Up before Gate for CuTe DSL.
-        fused = torch.cat([up, gate], dim=1)
-        copy_or_rebind_param(layer, "w13_" + suffix, interleave_w13_halves(fused))
+        fused_w13[suffix] = torch.cat([up, gate], dim=1)
         copy_or_rebind_param(layer, "w2_" + suffix, down.clone())
+    w13_weight, w13_weight_scale = interleave_cute_dsl_moe_weights(
+        fused_w13["weight"].view(torch.uint8),
+        fused_w13["weight_scale"],
+        swap_ab=swap_ab,
+    )
+    copy_or_rebind_param(layer, "w13_weight", w13_weight.contiguous())
+    copy_or_rebind_param(layer, "w13_weight_scale", w13_weight_scale.contiguous())
     for stem in ("w13", "w2"):
         scale = getattr(layer, stem + "_weight_scale")
         alias_or_bind_derived_param(
@@ -274,22 +281,25 @@ def _canonical(seed):
     return values
 
 
+@pytest.mark.parametrize("swap_ab", [False, True])
 @pytest.mark.parametrize("independent_mma", [False, True])
 @pytest.mark.parametrize("tp_size,tp_rank", [(1, 0), (2, 1)])
-def test_expert_delta_matches_full_loader_layout_and_scale_refresh(independent_mma, tp_size, tp_rank):
+def test_expert_delta_matches_full_loader_layout_and_scale_refresh(swap_ab, independent_mma, tp_size, tp_rank):
     from miles.backends.sglang_utils.gpu_delta.bindings import _moe_binding, prepare_raw_xor
     from miles.backends.sglang_utils.gpu_delta.derived import plan_updates, prepare_updates
     from miles.backends.sglang_utils.gpu_delta.receiver import PreparedDelta
 
     old, new = _canonical(13), _canonical(29)
     live, expected = (
-        _reference_layer(old, independent_mma, tp_rank, tp_size),
-        _reference_layer(new, tp_rank=tp_rank, tp_size=tp_size),
+        _reference_layer(old, independent_mma, tp_rank, tp_size, swap_ab=swap_ab),
+        _reference_layer(new, tp_rank=tp_rank, tp_size=tp_size, swap_ab=swap_ab),
     )
     images = {name: parameter for name, parameter in live.named_parameters(remove_duplicate=False)}
     images.update({f"wrapper.{i}": tensor for i, tensor in enumerate(live._cutedsl_scales)})
     pointers = {name: tensor.data_ptr() for name, tensor in images.items()}
-    layout = FlashInferLayout("nvfp4", "cutedsl", True, "w4a16", up_first=True)
+    layout = FlashInferLayout(
+        "nvfp4", "cutedsl", True, "w4a16", up_first=True, override=_CUTEDSL_SWAP_AB if swap_ab else None
+    )
     bindings, masks, raw_items = [], [], []
     for (projection, suffix), before in old.items():
         after = new[projection, suffix]

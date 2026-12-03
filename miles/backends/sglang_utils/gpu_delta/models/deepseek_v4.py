@@ -11,8 +11,8 @@ A best-effort placeholder until end-to-end tests cover it. The admitted checkpoi
 experts (the receiver README's contract), as an RL run's checkpoint does: BF16 attention, shared-expert,
 indexer and Engram projections bind like any unquantized linear (``wo_a`` too, which SGLang keeps as the
 checkpoint's BF16 weight), and ModelOpt NVFP4 routed experts bind through the layout ``kernel_backends``
-identifies for their runner: FlashInfer's TRTLLM (W4A4) or MegaMoE (W4A16); SGLang main's swap-AB CuTe DSL
-layout on SM100 and SM103 is rejected. DeepSeek-V4.1's released checkpoint is not admitted: SGLang renames
+identifies for their runner: FlashInfer's TRTLLM (W4A4), CuTe DSL (W4A4/W4A16, including Blackwell swap-AB
+16-row groups), or MegaMoE (W4A16). DeepSeek-V4.1's released checkpoint is not admitted: SGLang renames
 its block-FP8 dense and MXFP4 expert ``.scale`` tensors to ``weight_scale_inv``, which ``route`` leaves
 unclassified, and generic binding rejects any quantized dense module. At attention TP above one, a copy
 image refreshes the attention-sink TP cache. MegaAttention (``flashmla_mega``'s MXFP8 ``mega_wo_a`` image)
