@@ -3,6 +3,8 @@ from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 from tests.fast.rollout.inference_rollout.conftest import make_eval_args, make_eval_prompt_dataset_cache, make_state
 from tests.fast.rollout.test_sglang_rollout import _make_generate_args
 
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig
 from miles.rollout import sglang_rollout
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.inference_rollout.inference_rollout_common import generate_and_rm_group
@@ -79,3 +81,33 @@ class TestResolvedDeterministicSampling:
 
         assert state.dp_counts == [0, 0, 0]
         assert state.group_sampling_seeds == [17, 18]
+
+    def test_dp_lanes_ignore_a_frozen_model_with_its_own_attention_dp(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An eval or reward model sized apart from the actor engines must not stop the rollout from starting."""
+        args = _make_generate_args()
+        args.sglang = make_sglang_config(enable_deterministic_inference=False, dp_size=1, attn_dp_size=3)
+        args.sglang.models.append(
+            ModelConfig(
+                name="eval",
+                model_path=None,
+                server_groups=[
+                    ServerGroupConfig(
+                        worker_type=WorkerType.REGULAR,
+                        num_gpus_per_engine=1,
+                        pp_size=1,
+                        needs_offload=False,
+                        overrides={"model_path": "/ckpt", "attn_dp_size": 1},
+                    )
+                ],
+                update_weights=False,
+            )
+        )
+        vars(args).pop("sglang_dp_size", None)
+        vars(args).pop("sglang_enable_deterministic_inference", None)
+        monkeypatch.setattr(sglang_rollout.SingletonMeta, "_instances", {})
+        monkeypatch.setattr(sglang_rollout, "load_tokenizer", lambda *args, **kwargs: object())
+        monkeypatch.setattr(sglang_rollout, "load_processor", lambda *args, **kwargs: None)
+
+        state = sglang_rollout.GenerateState(args)
+
+        assert state.dp_counts == [0, 0, 0]

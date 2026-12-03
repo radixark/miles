@@ -117,8 +117,8 @@ class GenerateState(metaclass=SingletonMeta):
 
         # dp rank balancing
         self.dp_counts = [0] * sglang_num_dp_ranks(
-            dp_size=args.sglang.common_value("dp_size") or 1,
-            attn_dp_size=args.sglang.common_value("attn_dp_size") or 1,
+            dp_size=args.sglang.actor_value("dp_size") or 1,
+            attn_dp_size=args.sglang.actor_value("attn_dp_size") or 1,
         )
         self.dp_rank = 0
 
