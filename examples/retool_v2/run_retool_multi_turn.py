@@ -93,7 +93,7 @@ def execute(args: ScriptArgs):
         "--custom-generate-function-path miles.rollout.generate_hub.multi_turn.generate "
         "--generate-tool-specs-path examples.retool_v2.tool_sandbox.tool_specs "
         "--generate-execute-tool-function-path examples.retool_v2.tool_sandbox.execute_tool "
-        "--generate-tool-call-parser qwen25 "
+        "--generate-tool-call-parser qwen "
         f"--generate-max-turns {args.generate_max_turns} "
         "--log-multi-turn "
     )

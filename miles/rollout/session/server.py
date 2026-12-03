@@ -22,6 +22,7 @@ from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.core import ProxyRequest
 from miles.rollout.session.sessions import setup_session_routes
 from miles.utils.logging_utils import configure_logger_raw
+from miles.utils.routed_experts import uses_addition_r3
 from miles.utils.workers.argv_utils import parse_config_argv
 
 logger = logging.getLogger(__name__)
@@ -65,9 +66,7 @@ class SessionServer:
         except LookupError:
             self.proxy, self.proxy_auth = None, None
 
-        # `retract` may recompute earlier rows and must return full R3; all other
-        # pause modes preserve prior rows and can request only the appended R3.
-        self.use_addition_r3 = config.pause_generation_mode != "retract"
+        self.use_addition_r3 = uses_addition_r3(config.pause_generation_mode)
         self._core = setup_session_routes(self.app, self, config, use_addition_r3=self.use_addition_r3)
 
     @asynccontextmanager

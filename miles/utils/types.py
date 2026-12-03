@@ -188,9 +188,9 @@ class Sample:
     rollout_topk_token_ids: numpy.ndarray | None = None  # [response_length, k], int32; -1 pads unused slots
     rollout_topk_log_probs: numpy.ndarray | None = None  # [response_length, k], float32; -inf pads unused slots
     rollout_sampling_mask: RolloutSamplingMask | None = None
-    rollout_routed_experts: numpy.ndarray | None = (
-        None  # Routed experts from rollout engine. shape: (num_tokens-1, num_layers, moe_router_topk), dtype=int32
-    )
+    # Routed experts from rollout engine. shape: (num_tokens-1, num_layers, moe_router_topk),
+    # dtype: one of miles.utils.routed_experts.ROUTED_EXPERTS_DTYPES
+    rollout_routed_experts: numpy.ndarray | None = None
     rollout_indexer_topk: numpy.ndarray | None = (
         None  # Indexer topk from rollout engine. shape: (num_tokens-1, num_indexer_layers, index_topk), dtype=int32
     )

@@ -781,3 +781,36 @@ def test_all_zero_routed_experts_fail_the_rank_that_reads_them(monkeypatch, fake
     attach([], [])
     with pytest.raises(StorePlanError, match="all zeros"):
         attach([(0, 1)], [_Replay(stream_idx=0)])
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int16])
+def test_fill_replay_widens_narrow_rollout_ids_to_int32_with_padding(monkeypatch, dtype):
+    args = SimpleNamespace(
+        qkv_format="thd",
+        allgather_cp=False,
+        train_backend="megatron",
+        backend=SimpleNamespace(sequence_parallel=False),
+        data_pad_size_multiplier=1,
+        save_debug_train_data=None,
+    )
+    state = SimpleNamespace(cp=SimpleNamespace(size=1, rank=0), tp=SimpleNamespace(size=1, rank=0))
+    monkeypatch.setattr(parallel, "_parallel_state", state)
+    rollout_data = {
+        "routes": [
+            torch.tensor([0, 255], dtype=dtype).reshape(2, 1, 1),
+            torch.tensor([7, 9], dtype=dtype).reshape(2, 1, 1),
+        ],
+        "tokens": [torch.arange(3), torch.arange(3)],
+        "max_seq_lens": None,
+    }
+    replay = _Replay()
+    _attach(
+        _manager([replay]),
+        args=args,
+        data_iterator=[DataIterator(rollout_data, micro_batch_size=2)],
+        num_microbatches=[1],
+        rollout_data=rollout_data,
+    )
+    recorded = replay.recorded[0][:, 0]
+    assert recorded.dtype == torch.int32
+    torch.testing.assert_close(recorded, torch.tensor([0, 255, -1, 7, 9, -1], dtype=torch.int32))

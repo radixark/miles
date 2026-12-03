@@ -1350,12 +1350,12 @@ class TestParserBinding:
     @pytest.mark.parametrize(
         "tito_model, expected_reasoning, expected_tool_call",
         [
-            (TITOTokenizerType.QWEN3, "qwen3", "qwen25"),
+            (TITOTokenizerType.QWEN3, "qwen3", "qwen"),
             (TITOTokenizerType.QWEN35, "qwen3", "qwen3_coder"),
             (TITOTokenizerType.QWEN36, "qwen3", "qwen3_coder"),
             (TITOTokenizerType.QWEN38_SMALL, "qwen3", "qwen3_coder"),
             (TITOTokenizerType.QWEN4_EXP, "qwen3", "qwen3_coder"),
-            (TITOTokenizerType.QWENNEXT, "qwen3", "qwen25"),
+            (TITOTokenizerType.QWENNEXT, "qwen3", "qwen"),
             (TITOTokenizerType.GLM47, "glm45", "glm47"),
             (TITOTokenizerType.NEMOTRON3, "nemotron_3", "qwen3_coder"),
             (TITOTokenizerType.KIMI25, None, None),
@@ -1377,7 +1377,7 @@ class TestParserBinding:
     def test_resolve_returns_binding_when_user_omits(self):
         from miles.utils.chat_template_utils import resolve_reasoning_and_tool_call_parser
 
-        assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.QWEN3) == ("qwen3", "qwen25")
+        assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.QWEN3) == ("qwen3", "qwen")
         assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.QWEN35) == ("qwen3", "qwen3_coder")
         assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.QWEN36) == ("qwen3", "qwen3_coder")
         assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.QWEN38_SMALL) == ("qwen3", "qwen3_coder")
@@ -1391,7 +1391,7 @@ class TestParserBinding:
     def test_resolve_accepts_matching_user_value(self):
         from miles.utils.chat_template_utils import resolve_reasoning_and_tool_call_parser
 
-        assert resolve_reasoning_and_tool_call_parser("qwen3", "qwen3", "qwen25") == ("qwen3", "qwen25")
+        assert resolve_reasoning_and_tool_call_parser("qwen3", "qwen3", "qwen") == ("qwen3", "qwen")
         assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.QWEN35, "qwen3", "qwen3_coder") == (
             "qwen3",
             "qwen3_coder",
@@ -1426,7 +1426,7 @@ class TestParserBinding:
         # User passes reasoning only — tool_call comes from binding.
         assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.QWEN3, user_reasoning_parser="qwen3") == (
             "qwen3",
-            "qwen25",
+            "qwen",
         )
         # User passes tool_call only — reasoning comes from binding.
         assert resolve_reasoning_and_tool_call_parser(TITOTokenizerType.GLM47, user_tool_call_parser="glm47") == (

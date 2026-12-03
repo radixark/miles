@@ -116,7 +116,7 @@ Any flag accepted by `python -m sglang.launch_server` is accepted by Miles with 
 --sglang-mem-fraction-static 0.8
 --sglang-ep-size 8
 --sglang-moe-a2a-backend deepep
---sglang-enable-dp-attention
+--sglang-attn-dp-size 8
 ```
 
 See [SGLang docs](https://docs.sglang.io) for the full list.
@@ -220,7 +220,7 @@ Sections mirror the launch-script argument groups.
 | `--eval-max-in-flight` | int | `2` | Snapshots the trainer may export ahead of the eval backend. Evals are serialized, so this buys lead time, not concurrency — and one more staged snapshot. |
 | `--eval-overflow-policy` | str | `backpressure` | At the cap: await the oldest eval, or `skip` the new point (logged as `eval/skipped_busy`). |
 | `--eval-keep-snapshots` | int | `2` | Retired snapshots kept under `--eval-hf-dir`; with `--eval-max-in-flight` this bounds the staging dir. `--save-hf` output is never deleted. |
-| `--eval-sglang-*` | – | – | Per-field override of any `--sglang-*` setting for the eval fleet only. Unset = inherit the rollout engines' value. Booleans take a `--no-` form (`--no-eval-sglang-enable-dp-attention`) so an inherited `True` can be turned off. `tp_size` is not exposed — use `--eval-num-gpus-per-engine`. |
+| `--eval-sglang-*` | – | – | Per-field override of any `--sglang-*` setting for the eval fleet only. Unset = inherit the rollout engines' value. Booleans take a `--no-` form (`--no-eval-sglang-enable-torch-compile`) so an inherited `True` can be turned off. `tp_size` is not exposed — use `--eval-num-gpus-per-engine`. |
 
 ### Performance
 
@@ -309,7 +309,7 @@ Common `--sglang-*` flags:
 --sglang-context-length 32768
 --sglang-log-level INFO
 --sglang-ep-size 8
---sglang-enable-dp-attention
+--sglang-attn-dp-size 8
 --sglang-moe-a2a-backend deepep
 --sglang-moe-runner-backend triton
 --sglang-deepep-mode auto

@@ -67,7 +67,7 @@ def session_threshold_inputs(
             "--sglang-reasoning-parser",
             "qwen3",
             "--sglang-tool-call-parser",
-            "qwen25",
+            "qwen",
             "--ci-tito-special-token-count-threshold",
             str(threshold),
         ]

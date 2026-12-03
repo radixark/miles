@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 
 from miles.backends.megatron_utils.lora.native.modules.linear import NativeLoRAAdapter
+from miles.backends.megatron_utils.optimizer_utils import non_stub_optimizers
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.lora.utils import (  # noqa: F401  (re-exported)
     build_lora_config,
@@ -247,7 +248,8 @@ def _distributed_optimizers(optimizer) -> list:
     # Megatron is imported on use: this module is also imported where Megatron is not
     from megatron.core.optimizer import DistributedOptimizer
 
-    subs = optimizer.chained_optimizers
+    # an expert-only adapter leaves a dense stub with no buffers or data_parallel_group_gloo
+    subs = list(non_stub_optimizers(optimizer))
     # another optimizer's state would be silently left out of the checkpoint
     assert all(
         isinstance(sub, DistributedOptimizer) for sub in subs

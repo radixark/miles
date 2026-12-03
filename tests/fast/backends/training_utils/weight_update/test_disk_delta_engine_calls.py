@@ -138,7 +138,6 @@ def _capture_baseline(protocol: UpdateWeightFromDiskDelta, tmp_path) -> None:
     with (
         patch(f"{_MODULE}.dist") as dist_mock,
         patch(f"{_MODULE}.get_gloo_group", return_value=MagicMock()),
-        patch(f"{_MODULE}.make_tensor_reader", return_value=lambda name, **kwargs: None),
     ):
         dist_mock.get_rank.return_value = 0
         dist_mock.get_world_size.return_value = 1
@@ -173,7 +172,6 @@ def test_non_source_rank_waits_for_baseline_materialization(tmp_path):
     with (
         patch(f"{_MODULE}.dist") as dist_mock,
         patch(f"{_MODULE}.get_gloo_group", return_value=MagicMock()),
-        patch(f"{_MODULE}.make_tensor_reader", return_value=lambda name, **kwargs: None),
     ):
         dist_mock.get_rank.return_value = 1
         dist_mock.get_world_size.return_value = 1

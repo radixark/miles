@@ -259,8 +259,7 @@ as GLM-4's `gate_up_proj`, gets one), which is `--lora-type canonical_lora`; `--
 | Colocated | Local tensor serialization / CUDA IPC | Add `--colocate`; large-model recipes generally also use `--lora-base-cpu-backup`. Pipeline parallel adapter shards are assembled before the load. |
 | Disaggregated, including multi-node | NCCL broadcast to remote SGLang engines | Use `--update-weight-transfer-mode broadcast`. |
 
-On SGLang attention DP (`--sglang-attn-dp-size N`, or the deprecated
-`--sglang-enable-dp-attention --sglang-dp-size N`), SGLang serves LoRA only from
+On SGLang attention DP (`--sglang-attn-dp-size N`), SGLang serves LoRA only from
 pinned adapters and requires the attention DP size to equal the engine's TP size
 (sgl-project/sglang#36389). miles pins the rollout adapter there and gives the engine
 a second LoRA slot, which SGLang keeps for the base model. Multi-LoRA cannot run on
