@@ -101,9 +101,15 @@ def test_chunked_delta_rule_matches_the_recurrence_run_on_each_document(num_key_
     _assert_matches_the_recurrence(inputs, _CHUNKED_DOC_LENGTHS, chunk_size=chunk_size)
 
 
-def test_chunk128_matches_recurrence_across_multiple_chunks():
-    doc_lengths = [1, 127, 128, 129, 3, 260]
-    _assert_matches_the_recurrence(_inputs(doc_lengths), doc_lengths, chunk_size=128)
+# documents that end on, straddle and fall inside 64-, 128- and 256-token chunk boundaries, and one (520) that
+# carries its state across two consecutive boundaries at every size; 1680 tokens
+_LONG_DOC_LENGTHS = [1, 127, 128, 129, 3, 260, 256, 256, 520]
+
+
+@pytest.mark.parametrize("chunk_size", [64, 128, 256])
+def test_chunked_delta_rule_matches_recurrence_across_multiple_chunks(chunk_size):
+    """The chunk size changes how the recurrence is batched, not its result."""
+    _assert_matches_the_recurrence(_inputs(_LONG_DOC_LENGTHS), _LONG_DOC_LENGTHS, chunk_size=chunk_size)
 
 
 @pytest.mark.parametrize("decay", [-0.01, -150.0], ids=["weak_decay", "strong_decay"])
