@@ -8,15 +8,25 @@ import numpy as np
 _MIN_SAMPLE_LENGTH = 2
 
 
-def warmup_shard(num_samples: int, routed_experts_shape: tuple[int, int] | None = None) -> dict[str, Any]:
-    """One optimizer step's worth of the shortest samples, keyed as the rollout side ships a shard: zero tokens,
+def warmup_shard(
+    num_samples: int,
+    routed_experts_shape: tuple[int, int] | None = None,
+    *,
+    target_tokens: int | None = None,
+) -> dict[str, Any]:
+    """One optimizer step's worth of synthetic samples, keyed as the rollout side ships a shard: zero tokens,
     a one-token prompt, the rest response.
 
-    Every fixed-shape microbatch pads to --seq-length, so any batch compiles the step's programs.
+    Without `--titan-length-buckets`, every fixed-shape microbatch pads to --seq-length, so minimal samples
+    (`target_tokens=None`) compile the step's programs. With multi-tier buckets, passing `target_tokens` sizes the
+    first sample so a microbatch lands in each higher bucket.
     `routed_experts_shape` is `(num_layers, top_k)` under rollout routing replay, whose steps compile the replay
     programs: each sample then carries the engine's routing rows.
     """
-    lengths = [_MIN_SAMPLE_LENGTH] * num_samples
+    if target_tokens is not None and num_samples > 0:
+        lengths = [max(_MIN_SAMPLE_LENGTH, target_tokens)] + [_MIN_SAMPLE_LENGTH] * (num_samples - 1)
+    else:
+        lengths = [_MIN_SAMPLE_LENGTH] * num_samples
     response_lengths = [length - 1 for length in lengths]
     sample_ids = list(range(len(lengths)))
     zeros = [0.0] * len(lengths)
