@@ -812,6 +812,45 @@ async def test_distributed_post_decodes_stream_in_poster_actor(monkeypatch):
     assert requests[0].content == b'{"prompt":"hello"}'
 
 
+@pytest.mark.asyncio
+async def test_cancelling_a_distributed_post_cancels_the_remote_actor_task(monkeypatch):
+    """Cancelling the local await must forward cancellation to the poster actor so the HTTP request aborts."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cancelled: list[object] = []
+
+    class _PendingRef:
+        def __await__(self):
+            async def _wait():
+                started.set()
+                await release.wait()
+
+            return _wait().__await__()
+
+    pending_ref = _PendingRef()
+
+    def refuse_local_fallback():
+        pytest.fail("cancelled distributed post unexpectedly fell back to the local client")
+
+    monkeypatch.setattr(ray, "cancel", cancelled.append)
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(
+        http_utils,
+        "_post_actors",
+        [SimpleNamespace(do_post=SimpleNamespace(remote=lambda *_args, **_kwargs: pending_ref))],
+    )
+    monkeypatch.setattr(http_utils, "_rollout_client", refuse_local_fallback)
+
+    task = asyncio.create_task(http_utils.post("http://engine/generate", {"prompt": "hello"}))
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cancelled == [pending_ref]
+
+
 class TestPosterActorKeywordOnlyConstruction:
     def test_the_poster_actor_refuses_a_positional_concurrency(self, monkeypatch):
         """Constructing the poster actor positionally must fail so a later parameter cannot silently steal the slot."""
