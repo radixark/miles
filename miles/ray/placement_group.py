@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import os
+import re
 import socket
 from argparse import Namespace
 from typing import NamedTuple
@@ -58,10 +60,53 @@ from miles.utils.workers.worker_provider.static import wait_static_addrs_ready
 logger = logging.getLogger(__name__)
 
 
+# Launcher contract: a launcher that needs the nodes in a fixed order (the hosts of one TPU slice take trainer ranks
+# in the slice builders' host order, which is not their IP order) exports this on every node before `ray start`, set
+# to that node's position (0, 1, ...); the raylet's workers inherit it. It is read from the node's environment, not
+# from the arguments, because it differs per node and Ray must see it before any job starts. Unset on every node, the
+# nodes sort by IP as before.
+NODE_RANK_ENV_VAR = "MILES_RAY_NODE_RANK"
+
+
 @ray.remote(num_gpus=1)
 class InfoActor:
     def get_ip_and_gpu_id(self):
-        return ray.util.get_node_ip_address(), ray.get_gpu_ids()[0]
+        """(this node's IP, its MILES_RAY_NODE_RANK or None, this bundle's GPU id)."""
+        return ray.util.get_node_ip_address(), os.environ.get(NODE_RANK_ENV_VAR), ray.get_gpu_ids()[0]
+
+
+def _node_order(nodes) -> dict[str, str]:
+    """IP -> the identifier its bundles sort by: the node rank where MILES_RAY_NODE_RANK is set, else the IP.
+
+    The variable must be set on every node or on none (a mix would sort ranks and IPs against each other), be a
+    non-negative integer, and name each node once: two nodes with one rank would interleave their devices.
+    """
+    ranks_of_ip: dict[str, set] = {}
+    for ip, rank in nodes:
+        ranks_of_ip.setdefault(ip, set()).add(rank)
+    unset = sorted(ip for ip, ranks in ranks_of_ip.items() if None in ranks)
+    ranked = {ip: ranks - {None} for ip, ranks in ranks_of_ip.items() if ranks - {None}}
+    if not ranked:
+        return {ip: ip for ip in ranks_of_ip}
+    if unset:
+        raise RuntimeError(
+            f"{NODE_RANK_ENV_VAR} is set on Ray nodes {sorted(ranked)} but not on {unset}; set it on every node or none"
+        )
+    bad = {
+        ip: sorted(ranks)
+        for ip, ranks in ranked.items()
+        if len(ranks) != 1 or not re.fullmatch("[0-9]+", next(iter(ranks)))
+    }
+    if bad:
+        raise RuntimeError(f"{NODE_RANK_ENV_VAR} must be one non-negative integer per Ray node, got {bad}")
+    order = {ip: str(int(next(iter(ranks)))) for ip, ranks in ranked.items()}
+    ips_of_rank: dict[str, list[str]] = {}
+    for ip, rank in order.items():
+        ips_of_rank.setdefault(rank, []).append(ip)
+    duplicates = {rank: sorted(ips) for rank, ips in ips_of_rank.items() if len(ips) > 1}
+    if duplicates:
+        raise RuntimeError(f"{NODE_RANK_ENV_VAR} names several Ray nodes with one rank: {duplicates}")
+    return order
 
 
 def sort_key(x):
@@ -112,10 +157,13 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
                 )
             ).remote()
         )
-    gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors])
+    node_infos = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors])
     for actor in info_actors:
         ray.kill(actor)
 
+    # sort_key reads a bare integer as a one-field address, so a node rank orders the nodes as given
+    order = _node_order((ip, rank) for ip, rank, _ in node_infos)
+    gpu_ids = [(order[ip], gpu_id) for ip, _, gpu_id in node_infos]
     bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
     sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
