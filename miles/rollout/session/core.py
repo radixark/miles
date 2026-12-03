@@ -42,7 +42,7 @@ from miles.rollout.session.samples.merge import (
 )
 from miles.rollout.session.store_refs import response_store_ref
 from miles.rollout.session.types import GetSessionResponse, SessionRecord
-from miles.utils.output_store.plan import StorePlanError
+from miles.utils.output_store.plan import OUTPUT_STORE_REF_KEY, StorePlanError
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +174,18 @@ _ROUTED_EXPERTS_FORCING_REFUSALS = (
 )
 
 
+def _is_refused_for_missing_routes(result: dict) -> bool:
+    """Whether the engine refused the turn because it holds no routed experts for the session."""
+    # A refusal is a short body; the scan spares parsing every forced turn's multi-MB reply twice.
+    if result["status_code"] != 200 or b"routed_experts_missing" not in result["response_body"]:
+        return False
+    choice = orjson.loads(result["response_body"]).get("choices", [{}])[0]
+    if choice.get("finish_reason") != "abort":
+        return False
+    message = ((choice.get("meta_info") or {}).get("finish_reason") or {}).get("message") or ""
+    return message.split(":", 1)[0] == "routed_experts_missing"
+
+
 def extract_completion(result: dict) -> tuple:
     """Decode and validate the backend chat response — shared verbatim by the
     v1 and v2 cores. Returns ``(response, choice, assistant_message,
@@ -213,6 +225,31 @@ def extract_completion(result: dict) -> tuple:
 
     completion_token_ids = [t[1] for t in output_token_logprobs]
     return response, choice, assistant_message, completion_token_ids
+
+
+def _routed_experts_input(records: list[SessionRecord], *, num_rows: int) -> list[dict] | None:
+    """SGLang's ``routed_experts_input`` for rows ``[0, num_rows)``, from the R3 each record's response
+    carries (a payload, or its output store ref); None when the records do not cover those rows.
+
+    Each record holds the rows from its ``routed_experts_start_len`` on, as addition R3 requested them.
+    """
+    segments, covered = [], 0
+    for record in records:
+        if covered >= num_rows:
+            break
+        meta_info = record.response["choices"][0]["meta_info"]
+        if record.request.get("routed_experts_start_len") != covered:
+            return None
+        end = len(record.request["input_ids"]) + len(meta_info["output_token_logprobs"]) - 1
+        rows = {"start": 0, "end": min(end, num_rows) - covered}
+        if (ref := meta_info.get(OUTPUT_STORE_REF_KEY)) is not None:
+            segments.append({"output_store_ref": ref, **rows})
+        elif (payload := meta_info.get("routed_experts")) is not None:
+            segments.append({"rows": payload, **rows})
+        else:
+            return None
+        covered = end
+    return segments if covered >= num_rows else None
 
 
 def _check_routed_experts_forcing_honored(meta_info: dict) -> None:
@@ -464,8 +501,13 @@ class SessionCore:
             # prepare_token_ids_and_request_args applied any retry rollback, so token_ids is
             # the checkpoint this request builds on.
             self._maybe_request_addition_r3(request_body, session.token_ids, prompt_token_ids)
+            routed_experts_input = None
             if self.config.use_rollout_routing_replay_forcing and "routed_experts_start_len" in request_body:
                 request_body["routed_experts_session_key"] = session_id
+                # What the engine is sent again if it no longer holds this session's rows.
+                routed_experts_input = _routed_experts_input(
+                    session.records, num_rows=request_body["routed_experts_start_len"]
+                )
 
             # orjson: the body carries the whole prompt's input_ids on every turn.
             proxy_body = orjson.dumps(request_body)
@@ -477,6 +519,14 @@ class SessionCore:
         result = await self.backend.do_proxy(
             ProxyRequest(method=method, query=query), "v1/chat/completions", body=proxy_body, headers=headers
         )
+        if routed_experts_input and _is_refused_for_missing_routes(result):
+            # The engine evicted the session, restarted, or is not the one that served it: it takes the
+            # rows from the request instead. The record keeps the request without them.
+            logger.info(f"Session {session_id}: the engine holds no routed experts; resending the turn with them")
+            proxy_body = orjson.dumps({**request_body, "routed_experts_input": routed_experts_input})
+            result = await self.backend.do_proxy(
+                ProxyRequest(method=method, query=query), "v1/chat/completions", body=proxy_body, headers=headers
+            )
         await self._take_store_ref(session, request_body, result)
 
         # Non-200 (e.g. 400 context too long) passes through unrecorded so the
