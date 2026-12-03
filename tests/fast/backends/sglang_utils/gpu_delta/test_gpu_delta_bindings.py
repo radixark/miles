@@ -257,22 +257,23 @@ def _interleave_linear_and_gate(x: torch.Tensor, group_size: int = 64, dim: int 
 @pytest.mark.parametrize(
     "swap_ab,tp_size",
     [
-        # The companion tree's FlashInfer 0.7.2 wrapper records no swap-AB; interleave_w13_halves takes 64-row groups.
+        # Wrappers before FlashInfer 0.7.4 record no swap_ab and use 64-row groups.
         (None, 1),
-        # SGLang main without swap-AB (off SM100/SM103), on MoE TP rank 1 of 2: CuTe DSL splits the canonical rows
-        # without padding, so the rank's layer holds the interleave of its own row slice.
+        # Off SM100/SM103 (swap_ab=False), on MoE TP rank 1 of 2: CuTe DSL splits the canonical rows
+        # without padding, so the rank's layer holds the 64-row interleave of its own row slice.
         (False, 2),
+        # On SM100/SM103 (swap_ab=True), FlashInfer interleaves 16-row [up, gate] groups.
+        (True, 2),
     ],
-    ids=["companion-tp1", "main-tp2"],
+    ids=["legacy-tp1", "standard-tp2", "swap-ab-tp2"],
 )
 def test_cutedsl_w13_bindings_follow_flashinfers_gated_interleave(swap_ab, tp_size):
-    # SGLang main's standard CuTe DSL loader stores [up; gate] W13 halves and interleaves the weights and row-major
-    # block scales with interleave_cute_dsl_moe_weights under the swap-AB decision its CuteDslMoEWrapper records;
-    # without swap-AB that interleave takes 64-row groups, as the companion tree's interleave_w13_halves does. It then
-    # swizzles the scales into the image w13_weight_scale aliases and serves that image's MMA layout as
-    # w13_blockscale_mma, a strided view in SGLang main; here the MMA layout has storage of its own, so each image
-    # must receive the XOR.
-    group = 64
+    # SGLang's standard CuTe DSL loader stores [up; gate] W13 halves and interleaves the weights and row-major
+    # block scales with interleave_cute_dsl_moe_weights under the swap-AB decision its CuteDslMoEWrapper records:
+    # 16-row groups under swap-AB (SM100/SM103) and 64-row groups otherwise. It then swizzles the scales into the
+    # image w13_weight_scale aliases and serves that image's MMA layout as w13_blockscale_mma, a strided view in
+    # SGLang; here the MMA layout has storage of its own, so each image must receive the XOR.
+    group = 16 if swap_ab else 64
     # Two local experts, each canonical half 384 rows: three 64-row groups per rank at MoE TP2; 7 scale columns pad
     # to 8.
     experts, rows, cols = (3, 7), 384, 112
@@ -332,7 +333,8 @@ def test_cutedsl_w13_bindings_follow_flashinfers_gated_interleave(swap_ab, tp_si
     layer.w2_weight = down("weight")
     layer.w2_blockscale_swizzled = layer.w2_weight_scale = down("weight_scale").view(torch.float8_e4m3fn)
     layout = identify_expert_layout(layer, "flashinfer_cutedsl")
-    assert layout == FlashInferLayout("nvfp4", "cutedsl", True, "w4a16", True)
+    expected_override = fi._CUTEDSL_SWAP_AB if swap_ab else None
+    assert layout == FlashInferLayout("nvfp4", "cutedsl", True, "w4a16", True, override=expected_override)
     assert layout.pair.group == group
     for expert in experts:
         for projection in ("gate", "up", "down"):
@@ -468,11 +470,12 @@ def test_layout_admission_rejects_conversion_and_unsupported_pairs():
     nv._flashinfer_megamoe_layer._megakernel_config = object()
     with pytest.raises(ValueError, match="unsupported FlashInfer NVFP4 MegaMoE"):
         identify_expert_layout(nv, "flashinfer_megamoe")
-    # On SM100 and SM103 SGLang main interleaves 16-row groups (swap-AB), a layout no CUDA check has compared yet;
-    # the warmed wrapper records the decision. The TRTLLM layout of the same method is unaffected.
+    # On SM100 and SM103 SGLang interleaves 16-row groups (swap-AB); the warmed wrapper records the decision
+    # and admission selects the 16-row override while TRTLLM stays unaffected.
     nv._cutedsl_wrapper.swap_ab = True
-    with pytest.raises(ValueError, match="does not yet admit SGLang main's swap-AB CuTe DSL expert layout"):
-        identify_expert_layout(nv, "flashinfer_cutedsl")
+    swap_ab_layout = identify_expert_layout(nv, "flashinfer_cutedsl")
+    assert swap_ab_layout == FlashInferLayout("nvfp4", "cutedsl", True, "w4a16", True, override=fi._CUTEDSL_SWAP_AB)
+    assert swap_ab_layout.pair.group == 16
     assert identify_expert_layout(nv, "flashinfer_trtllm").backend == "trtllm"
     # CuTe DSL admits only the standard layout of a warmed wrapper in a known mode.
     nv._cutedsl_wrapper.quant_mode = "fp8"

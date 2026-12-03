@@ -143,12 +143,10 @@ layout: the 32-row shuffle and 128-byte K blocks apply, without a gate/up interl
 and a gate projection is rejected.
 
 CuTe DSL serves gated W13 weights and block scales as interleaved up/gate row groups:
-64 rows on the companion tree (`interleave_w13_halves`) and on SGLang main without
-swap-AB. On SM100 and SM103 SGLang main selects FlashInfer's swap-AB layout
-(`use_cutedsl_moe_swap_ab`, FlashInfer 0.7.4 or later), whose
-`interleave_cute_dsl_moe_weights` writes 16-row groups. Admission reads the decision the
-warmed `CuteDslMoEWrapper` records (`swap_ab`; earlier wrappers have only the 64-row
-layout) and rejects that layout, which no CUDA check has compared yet.
+64 rows without swap-AB, and 16 rows under FlashInfer's Blackwell swap-AB layout
+(`use_cutedsl_moe_swap_ab` on SM100/SM103, `interleave_cute_dsl_moe_weights`).
+Admission reads the decision the warmed `CuteDslMoEWrapper` records (`swap_ab`;
+earlier wrappers lack it and use 64-row groups) and binds the matching group size.
 
 Block128 FP8 accepts exact UE8M0 scale values in compact U8 wire storage and expands
 them losslessly into the consumer's FP32 API image; arbitrary FP32 scale factors

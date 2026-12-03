@@ -142,12 +142,21 @@ def block_release(backend, check=lambda: None):
     return entered, release
 
 
+def _pause_state(paused: bool = False):
+    from sglang.srt.managers.scheduler_components.pause_state import PauseState
+
+    state = PauseState()
+    if paused:
+        state.pause()
+    return state
+
+
 def test_prepare_completion_uses_request_route_without_scheduler_socket(make_session):
     import zmq
     from sglang.srt.managers.io_struct import sock_recv
 
     session, backend = make_session()
-    control = GpuDeltaSchedulerControl(SimpleNamespace(_engine_paused=False))
+    control = GpuDeltaSchedulerControl(SimpleNamespace(pause_state=_pause_state()))
     control.session = session
     with zmq.Context.instance().socket(zmq.PULL) as receiver:
         endpoint = f"inproc://gpu-delta-{session.identity['rank_id']}"
@@ -174,7 +183,7 @@ def test_prepare_completion_uses_request_route_without_scheduler_socket(make_ses
 def test_prepare_and_status_do_not_wait_for_file_io(make_session, abort_state, drain_failure):
     session, backend = make_session()
     req = request([session.identity])
-    control = GpuDeltaSchedulerControl(SimpleNamespace(_engine_paused=False))
+    control = GpuDeltaSchedulerControl(SimpleNamespace(pause_state=_pause_state()))
     control.session = session
     replies, replied = [], threading.Event()
 
@@ -618,7 +627,7 @@ def test_cp_tp_replies_preserve_follower_failure_and_original_identity(monkeypat
         for index in range(count)
     ]
     values = [(r["state"] == "APPLIED", r["message"], r) for r in receipts]
-    control = GpuDeltaSchedulerControl(SimpleNamespace(_engine_paused=True), groups)
+    control = GpuDeltaSchedulerControl(SimpleNamespace(pause_state=_pause_state(True)), groups)
     control.session = SimpleNamespace(
         abort=lambda session_id: receipts[rank].copy(),
         status=lambda: receipts[rank].copy(),
@@ -703,7 +712,7 @@ def test_clear_drains_release_before_private_close_and_shared_unlink(make_sessio
     assert not directory.exists() and source.read_bytes() == b"retained"
     assert session.clear()["version"] == 7
     session.release_cache()
-    scheduler = SimpleNamespace(_engine_paused=False)
+    scheduler = SimpleNamespace(pause_state=_pause_state())
     control = GpuDeltaSchedulerControl(scheduler)
     control.session = session
     replies = []
@@ -787,17 +796,17 @@ def test_failed_async_release_prevents_resource_reuse(make_session, next_operati
 def test_update_owns_pause_fence_cache_and_resume_order(
     make_session, monkeypatch, pause_mode, keep_pause, weight_version
 ):
-    from sglang.utils import TypeBasedDispatcher
+    from sglang.srt.utils.common import TypeBasedDispatcher
 
     events = []
-    scheduler = SimpleNamespace(_engine_paused=False)
+    scheduler = SimpleNamespace(pause_state=_pause_state())
 
     def fence():
-        assert scheduler._engine_paused
+        assert scheduler.pause_state.paused
         events.append("fence")
 
     def pause(obj):
-        assert scheduler._engine_paused and obj.mode == pause_mode
+        assert scheduler.pause_state.paused and obj.mode == pause_mode
         events.append(pause_mode)
 
     def flush(empty_cache):
@@ -808,7 +817,7 @@ def test_update_owns_pause_fence_cache_and_resume_order(
     def resume(obj):
         assert not obj.torch_empty_cache
         events.append("resume")
-        scheduler._engine_paused = False
+        scheduler.pause_state.resume()
 
     scheduler.device_module = SimpleNamespace(synchronize=fence)
     scheduler.pause_generation = pause
@@ -846,7 +855,7 @@ def test_update_owns_pause_fence_cache_and_resume_order(
     result = wrapped(
         delta_io.ApplyGpuDeltaReqInput(session_id="publication-1", rid="apply-rid", pause_mode=pause_mode)
     )
-    assert result.rid == "apply-rid" and scheduler._engine_paused
+    assert result.rid == "apply-rid" and scheduler.pause_state.paused
     expected = ["fence", pause_mode] + (["flush"] if pause_mode == "retract" else []) + ["apply"]
     assert result.success and events == expected
     assert result.participants[0]["generation_paused"]
@@ -860,7 +869,7 @@ def test_update_owns_pause_fence_cache_and_resume_order(
     assert result.participants[0]["result"]["timings"] == {"host_prepare_s": 0.25}
     expected += [("version", "1" if weight_version is None else weight_version)] + ([] if keep_pause else ["resume"])
     assert events[: len(expected)] == expected
-    assert scheduler._engine_paused is keep_pause
+    assert scheduler.pause_state.paused is keep_pause
     assert result.participants[0]["generation_paused"] is keep_pause
     timing = result.participants[0]["scheduler_timing"]
     assert (timing["resumed_ns"] is None) is keep_pause
@@ -871,13 +880,13 @@ def test_update_owns_pause_fence_cache_and_resume_order(
     assert not repeated.success and "requires an applied session" in repeated.message
     assert events[: len(expected)] == expected
     assert not any(event == ("version", "conflicting-version") for event in events)
-    assert scheduler._engine_paused is keep_pause
+    assert scheduler.pause_state.paused is keep_pause
     cleared = wrapped(delta_io.ClearGpuDeltaStateReqInput())
     assert cleared.success and cleared.participants[0]["version"] == 1
     assert events[len(expected) :] == ["release", "close"]
     released = wrapped(delta_io.ReleaseGpuDeltaCacheReqInput())
     assert released.success and released.participants[0]["state"] == "CLEARED"
-    assert scheduler._engine_paused is keep_pause
+    assert scheduler.pause_state.paused is keep_pause
     assert released.participants[0]["generation_paused"] is keep_pause
 
 
@@ -899,7 +908,7 @@ def test_update_owns_pause_fence_cache_and_resume_order(
 def test_describe_binds_published_scheduler_ranks(
     monkeypatch, tp_size, dp_size, attn_dp_size, dcp_size, world_rank, dp_rank
 ):
-    from sglang.srt.disaggregation.utils import DisaggregationMode
+    from sglang.srt.disaggregation.mode import DisaggregationMode
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
     from sglang.srt.server_args import ServerArgs
