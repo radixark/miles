@@ -600,6 +600,12 @@ def test_an_export_of_masters_holding_nan_saves_them(monkeypatch):
     assert torch.equal(state.weights[0].isnan(), master.isnan())
 
 
+def test_distributed_optimizers_skips_dense_stub():
+    dense_stub = SimpleNamespace(is_stub_optimizer=True)
+    expert = object.__new__(DistributedOptimizer)
+    assert lora_utils._distributed_optimizers(SimpleNamespace(chained_optimizers=[dense_stub, expert])) == [expert]
+
+
 def test_without_an_optimizer_an_adapter_path_loads_the_weights_and_starts_over(tmp_path, monkeypatch):
     param = torch.nn.Parameter(torch.zeros(2, 2, dtype=torch.bfloat16))
     slots = SimpleNamespace(
