@@ -137,11 +137,12 @@ The [shared CUDA/ROCm rules](#shared-by-cuda-and-rocm) apply. This section conta
 ## TPU smoke runs
 
 `pr-test-tpu.yml` is outside the stage inventory: it runs whole `scripts/tpu` launchers rather than registered
-test files. Each run is the launcher's `smoke` recipe (3 rollouts; the sglang-torchtpu engine and the torchtitan
-trainer share one TPU v7x 2x2x1 host and sync weights over ICI) in a JobSet on sglang-torchtpu's GKE CI cluster,
-queued through its Kueue PR-gate queue alongside sglang-torchtpu's PR jobs. A PR runs the Qwen3-4B smoke only while
-it carries `run-ci-tpu`, again on every push; the nightly runs every launcher on `main`, and `workflow_dispatch` takes
-a launcher list and any branch.
+test files. Each run is one launcher's recipe (the sglang-torchtpu engine and the torchtitan trainer share one TPU v7x
+2x2x1 host and sync weights over ICI) in a JobSet on sglang-torchtpu's GKE CI cluster, queued through its Kueue
+PR-gate queue alongside sglang-torchtpu's PR jobs. A PR runs every launcher only while it carries `run-ci-tpu`, again
+on every push; the nightly runs every launcher on `main`, and `workflow_dispatch` takes a launcher list and any branch.
+A nightly with a failed or timed-out row posts one card naming those rows to the Miles CI Lark group
+(`lark_notify.py tpu-nightly-failure`).
 It runs only in `radixark/miles`, on every trigger: the cluster and the `dev-tpu` / `pr-<number>-tpu` images belong to that
 repository. Fork PRs cannot run it either: the cluster's credentials come from GitHub's OIDC token through Workload
 Identity Federation.
@@ -149,7 +150,8 @@ Identity Federation.
 The image is the rolling `radixark/miles:dev-tpu`, or `radixark/miles:pr-<number>-tpu` for a PR that changes the TPU
 image's inputs, chosen the way the CUDA suites choose theirs; the pod checks out the commit under test over the
 image's `/root/miles`.
-[`.github/tpu-ci/README.md`](../../../.github/tpu-ci/README.md) covers the cluster side.
+[`.github/tpu-ci/README.md`](../../../.github/tpu-ci/README.md) has each trigger's recipe and compile cache, and the
+cluster side.
 
 ## Assumptions
 

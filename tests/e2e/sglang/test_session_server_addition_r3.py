@@ -1,4 +1,3 @@
-import base64
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -18,6 +17,7 @@ from miles.rollout.session.config import compute_session_server_config
 from miles.rollout.session.samples.codec import decode_samples_and_merge_input_sample
 from miles.rollout.session.server import SessionServer
 from miles.utils.http_utils import find_available_port
+from miles.utils.routed_experts import decode_routed_experts
 from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
 from miles.utils.types import Sample
 
@@ -33,7 +33,6 @@ _MODEL_PATH = _MODEL_PATH_OVERRIDE or _DEFAULT_MODEL_PATH
 _NUM_TURNS = 10
 _NUM_LAYERS = 48
 _ROUTED_EXPERTS_TOPK = 8
-_ROW_BYTES = _NUM_LAYERS * _ROUTED_EXPERTS_TOPK * np.dtype(np.int32).itemsize
 _SEED = 1234
 _MAX_COMPLETION_TOKENS = 64
 _HTTP_TIMEOUT_SECS = 120.0
@@ -57,6 +56,9 @@ def sglang_server():
             "--enable-return-routed-experts",
             "--mem-fraction-static",
             "0.7",
+            # 128 experts: rows arrive as zstd-compressed uint8.
+            "--routed-experts-encoding",
+            "zstd",
         ],
     )
     try:
@@ -117,11 +119,6 @@ def _serve_session(backend_url: str) -> Iterator[str]:
         yield server.url
     finally:
         server.stop()
-
-
-def _decode_r3(payload: str) -> bytes:
-    assert isinstance(payload, str)
-    return base64.b64decode(payload, validate=True)
 
 
 def test_tito_session_addition_r3_matches_full_r3(sglang_server):
@@ -189,8 +186,9 @@ def test_tito_session_addition_r3_matches_full_r3(sglang_server):
         oracle_meta = oracle_response.json()["meta_info"]
         oracle_output_ids = [item[1] for item in oracle_meta["output_token_logprobs"]]
         assert oracle_output_ids == [final_token_ids[-1]]
-        full_r3 = _decode_r3(oracle_meta["routed_experts"])
-        assert len(full_r3) == (len(final_token_ids) - 1) * _ROW_BYTES
+        full_r3 = decode_routed_experts(oracle_meta["routed_experts"], len(final_token_ids) - 1, _NUM_LAYERS)
+        assert full_r3.dtype == np.uint8
+        assert full_r3.shape == (len(final_token_ids) - 1, _NUM_LAYERS, _ROUTED_EXPERTS_TOPK)
 
         covered_rows = 0
         for index, (record, checkpoint) in enumerate(zip(records, checkpoints, strict=True)):
@@ -208,9 +206,8 @@ def test_tito_session_addition_r3_matches_full_r3(sglang_server):
                 assert start > 0
             assert end == len(checkpoint) - 1
 
-            patch = _decode_r3(choice["meta_info"]["routed_experts"])
-            assert len(patch) == (end - start) * _ROW_BYTES
-            assert patch == full_r3[start * _ROW_BYTES : end * _ROW_BYTES]
+            patch = decode_routed_experts(choice["meta_info"]["routed_experts"], end - start, _NUM_LAYERS)
+            np.testing.assert_array_equal(patch, full_r3[start:end], strict=True)
             covered_rows = end
 
         assert covered_rows == len(final_token_ids) - 1
@@ -227,13 +224,7 @@ def test_tito_session_addition_r3_matches_full_r3(sglang_server):
         sample = samples_reply.samples[0]
         assert sample.tokens == final_token_ids
         assert sample.rollout_routed_experts is not None
-        assert sample.rollout_routed_experts.dtype == np.int32
-        assert sample.rollout_routed_experts.shape == (
-            len(final_token_ids) - 1,
-            _NUM_LAYERS,
-            _ROUTED_EXPERTS_TOPK,
-        )
-        assert sample.rollout_routed_experts.tobytes(order="C") == full_r3
+        np.testing.assert_array_equal(sample.rollout_routed_experts, full_r3, strict=True)
 
 
 if __name__ == "__main__":
