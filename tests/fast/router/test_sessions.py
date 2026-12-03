@@ -16,9 +16,11 @@ import requests
 from fastapi.responses import JSONResponse
 from tests.fast.fixtures.session_fixtures import make_session_server_config
 
+from miles.rollout.session.core import _routed_experts_input
 from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.rollout.session.samples.codec import decode_samples_and_merge_input_sample
 from miles.rollout.session.server import SessionServer
+from miles.rollout.session.types import SessionRecord
 from miles.utils.chat_template_utils import strict_message_matches
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer
 from miles.utils.http_utils import find_available_port
@@ -811,6 +813,70 @@ class TestRoutingReplayForcing:
             assert reply.samples == []
             assert (reply.empty_reason == "routing_replay_forcing_refused") is refused
             assert reply.session_metadata.get(FORCING_REFUSED_TURNS_KEY) == (1 if refused else None)
+
+
+    def test_a_turn_refused_for_missing_routes_is_resent_with_the_session_rows(self):
+        """An engine that lost the session's rows takes them from the request, so the session still yields a sample."""
+        original_reply = MockSGLangServer._compute_chat_completions_response
+
+        def forgetful_reply(self, payload: dict) -> dict:
+            response = original_reply(self, payload)
+            held = payload.get("routed_experts_start_len", 0)
+            if held and "routed_experts_input" not in payload:
+                message = f"routed_experts_missing: held=0 requested={held}"
+                response["choices"][0].update(
+                    finish_reason="abort", meta_info={"finish_reason": {"message": message}}
+                )
+            return response
+
+        def process_fn_with_r3(prompt: str) -> ProcessResult:
+            return ProcessResult(text="ok", meta_info=ProcessResultMetaInfo(routed_experts="turn-rows"))
+
+        with (
+            patch.object(MockSGLangServer, "_compute_chat_completions_response", new=forgetful_reply),
+            _serve_router(self.FORCING) as env,
+            patch.object(env.backend, "process_fn", new=process_fn_with_r3),
+        ):
+            session_id = _create_session(env.url)
+            first = _post_chat(env.url, session_id, {"messages": self.MESSAGES})
+            tool_turn = {"role": "tool", "content": "ok", "tool_call_id": "t0"}
+            messages = [*self.MESSAGES, first.json()["choices"][0]["message"], tool_turn]
+            assert _post_chat(env.url, session_id, {"messages": messages}).status_code == 200
+
+            refused, resent = env.backend.request_log[-2:]
+            assert "routed_experts_input" not in refused
+            held_tokens = resent["routed_experts_start_len"]
+            assert held_tokens > 0
+            assert resent["routed_experts_input"] == [{"rows": "turn-rows", "start": 0, "end": held_tokens}]
+
+            session = requests.get(f"{env.url}/sessions/{session_id}", timeout=5.0).json()
+            assert len(session["records"]) == 2
+            assert all("routed_experts_input" not in record["request"] for record in session["records"])
+            assert FORCING_REFUSED_TURNS_KEY not in session["metadata"]
+
+    def test_routed_experts_input_covers_the_rows_from_the_records_that_hold_them(self):
+        def record(start, num_prompt, num_output, **meta_info):
+            choice = {"meta_info": {"output_token_logprobs": [None] * num_output, **meta_info}}
+            request = {"routed_experts_start_len": start, "input_ids": [0] * num_prompt}
+            return SessionRecord(
+                timestamp=0.0, method="POST", path="/", request=request, response={"choices": [choice]}, status_code=200
+            )
+
+        ref = {"backend": "mooncake", "key": "k", "fields": []}
+        records = [
+            record(0, 4, 3, routed_experts="first"),  # rows [0, 6)
+            record(6, 9, 2, output_store_ref=ref),  # rows [6, 10)
+            record(10, 12, 3, routed_experts="third"),  # rows [10, 14)
+        ]
+        assert _routed_experts_input(records, num_rows=8) == [
+            {"rows": "first", "start": 0, "end": 6},
+            {"output_store_ref": ref, "start": 0, "end": 2},
+        ]
+        assert len(_routed_experts_input(records, num_rows=14)) == 3
+        # Rows the records do not hold, a record without R3, and a gap between two records.
+        assert _routed_experts_input(records, num_rows=15) is None
+        assert _routed_experts_input([record(0, 4, 3)], num_rows=6) is None
+        assert _routed_experts_input([records[0], records[2]], num_rows=14) is None
 
 
 class TestSessionExtraKey:
