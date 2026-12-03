@@ -256,6 +256,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     checkpointing_context=checkpointing_context,
                     overrider_for_loading=heal_load_overrides,
                     resume_from_ckpt=ckpt_load_config.resume_from_ckpt,
+                    adapter_no_load_optim=ckpt_load_config.adapter_no_load_optim,
                 )
             if self.args.offload_train:
                 self.sleep()
@@ -291,6 +292,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 checkpointing_context=checkpointing_context,
                 overrider_for_loading=heal_load_overrides,
                 resume_from_ckpt=ckpt_load_config.resume_from_ckpt,
+                adapter_no_load_optim=ckpt_load_config.adapter_no_load_optim,
             )
 
         self._init_training_state()
@@ -444,6 +446,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 checkpointing_context=None,
                 overrider_for_loading=overrider_for_loading,
                 resume_from_ckpt=resume_from_ckpt,
+                adapter_no_load_optim=ckpt_load_config.adapter_no_load_optim,
             )
         self._last_rollout_id = None
 
@@ -452,7 +455,12 @@ class MegatronTrainRayActor(TrainRayActor):
         return load_output.start_rollout_id
 
     def _load_state_core(
-        self, *, checkpointing_context: dict | None, overrider_for_loading: dict[str, object], resume_from_ckpt: bool
+        self,
+        *,
+        checkpointing_context: dict | None,
+        overrider_for_loading: dict[str, object],
+        resume_from_ckpt: bool,
+        adapter_no_load_optim: bool,
     ) -> LoadCheckpointOutput:
         with self.args.backend.mutable(), inplace_modify_args(self.args.backend, overrider_for_loading):
             load_output = load_model_state(
@@ -464,6 +472,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 checkpointing_context=checkpointing_context,
                 resume_from_ckpt=resume_from_ckpt,
                 adapter_slots=self.adapter_slots,
+                adapter_no_load_optim=adapter_no_load_optim,
             )
 
         if self.role != "critic":

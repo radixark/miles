@@ -691,7 +691,13 @@ class AdapterRestore(NamedTuple):
 
 
 def restore_single_lora(
-    model, args, *, adapter_slots: BridgeAdapterSlots | NativeAdapterSlots, optimizer, opt_param_scheduler
+    model,
+    args,
+    *,
+    adapter_slots: BridgeAdapterSlots | NativeAdapterSlots,
+    optimizer,
+    opt_param_scheduler,
+    adapter_no_load_optim: bool,
 ) -> AdapterRestore:
     """``--lora-adapter-path`` from any recognized source; returns the saved iteration when the source has one,
     whether it restored the scheduler, and the rollout the saving run's schedule started at.
@@ -700,8 +706,9 @@ def restore_single_lora(
     """
     assert adapter_slots is not None, "the actor builds the adapter slots before restoring --lora-adapter-path"
     slots, targets = adapter_slots, adapter_slots.targets
-    # without an optimizer (--debug-disable-optimizer) only the weights load, as on main
-    load_optimizer = optimizer is not None and not args.backend.no_load_optim
+    # without an optimizer (--debug-disable-optimizer) only the weights load;
+    # raw-mode --ref-load fallback forces args.backend.no_load_optim=True for the base weights
+    load_optimizer = optimizer is not None and not adapter_no_load_optim
     # a convert-save writes moments only when they were loaded
     members = (
         ModelWeightMembers(slots)
@@ -759,8 +766,9 @@ def restore_single_lora(
         )
     if training_state is None:
         return AdapterRestore(None, False, 0)
-    # a torchtitan run's training state has its own scheduler state, not Megatron's
-    scheduler_state = training_state.get("opt_param_scheduler")
+    # a torchtitan run's training state has its own scheduler state, not Megatron's;
+    # --no-load-optim skips restoring it so the caller steps the fresh schedule to `iteration`
+    scheduler_state = training_state.get("opt_param_scheduler") if load_optimizer else None
     if opt_param_scheduler is not None and scheduler_state is not None:
         opt_param_scheduler.load_state_dict(scheduler_state)
     # older adapter dirs and torchtitan's do not record it; they keep the version --load restored

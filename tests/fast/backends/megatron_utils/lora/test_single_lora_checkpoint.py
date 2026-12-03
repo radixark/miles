@@ -41,7 +41,7 @@ register_cpu_ci(est_time=50, suite="stage-b-cpu", labels=["lora", "ckpt"])
 _MODULE = "miles.backends.megatron_utils.lora.checkpoint"
 
 
-def _restore(path, *, convert_save=None, model=()):
+def _restore(path, *, convert_save=None, model=(), adapter_no_load_optim=True):
     """``restore_single_lora`` with the model-facing pieces mocked; returns (its result, scheduler, mocks)."""
     args = SimpleNamespace(
         hf_checkpoint="/hf",
@@ -69,29 +69,47 @@ def _restore(path, *, convert_save=None, model=()):
     ) as mocks:
         mocks["load_adapter_source"].return_value = SimpleNamespace(lora_alpha=16.0)
         restored = restore_single_lora(
-            model, args, adapter_slots=slots, optimizer=MagicMock(), opt_param_scheduler=scheduler
+            model,
+            args,
+            adapter_slots=slots,
+            optimizer=MagicMock(),
+            opt_param_scheduler=scheduler,
+            adapter_no_load_optim=adapter_no_load_optim,
         )
     return restored, scheduler, mocks
 
 
 def test_an_old_format_save_resumes_its_iteration_whichever_reader_loads_the_weights(tmp_path):
-    # --no-load-optim reads an old-format save's PEFT pair, not its rank shards
+    # --no-load-optim reads an old-format save's PEFT pair, not its rank shards, and skips the saved scheduler
     torch.save(
         {"iteration": 7, "optimizer": None, "parameter_state": None, "opt_param_scheduler": {"num_steps": 56}},
         tmp_path / "training_state_rank0.pt",
     )
     restored, scheduler, mocks = _restore(tmp_path, convert_save=str(tmp_path / "converted"))
     # it predates first_rollout: its schedule is taken to count from rollout 0, and a convert-save records that
-    assert restored == (7, True, 0)
+    assert restored == (7, False, 0)
     assert mocks["save_and_commit_adapter_dir"].call_args.kwargs["training_state"]["first_rollout"] == 0
-    scheduler.load_state_dict.assert_called_once_with({"num_steps": 56})
+    scheduler.load_state_dict.assert_not_called()
+
+
+@pytest.mark.parametrize("adapter_no_load_optim", [False, True])
+def test_adapter_no_load_optim_controls_optimizer_and_scheduler_restore(tmp_path, adapter_no_load_optim):
+    training_state = {"iteration": 7, "first_rollout": 0, "opt_param_scheduler": {"num_steps": 56}}
+    with patch(f"{_MODULE}.read_training_state", return_value=training_state):
+        restored, scheduler, mocks = _restore(tmp_path, adapter_no_load_optim=adapter_no_load_optim)
+    assert mocks["load_adapter_source"].call_args.kwargs["load_optimizer"] is (not adapter_no_load_optim)
+    assert restored == (7, not adapter_no_load_optim, 0)
+    if adapter_no_load_optim:
+        scheduler.load_state_dict.assert_not_called()
+    else:
+        scheduler.load_state_dict.assert_called_once_with({"num_steps": 56})
 
 
 def test_a_torchtitan_dir_reports_the_rollout_its_schedule_started_at(tmp_path):
     """Saved by a run from --start-rollout-id 5: Megatron's scheduler catch-up counts only rollouts 5..6."""
     training_state = {"iteration": 6, "step": 8, "first_rollout": 5, "lr_scheduler": {"last_epoch": 8}}
     with patch(f"{_MODULE}.read_training_state", return_value=training_state):
-        restored, scheduler, _ = _restore(tmp_path)
+        restored, scheduler, _ = _restore(tmp_path, adapter_no_load_optim=False)
     assert restored == (6, False, 5)
     scheduler.load_state_dict.assert_not_called()
 
@@ -643,7 +661,9 @@ def test_without_an_optimizer_an_adapter_path_loads_the_weights_and_starts_over(
         megatron_to_hf_mode="bridge",
         backend=SimpleNamespace(no_load_optim=False, no_save_optim=True, use_precision_aware_optimizer=False),
     )
-    restored = restore_single_lora([], args, adapter_slots=slots, optimizer=None, opt_param_scheduler=None)
+    restored = restore_single_lora(
+        [], args, adapter_slots=slots, optimizer=None, opt_param_scheduler=None, adapter_no_load_optim=False
+    )
     assert restored == (None, False, 0)
     assert loaded_with["load_optimizer"] is False
     assert torch.equal(param, torch.tensor([[7.0, 0.0], [0.0, 5.0]], dtype=torch.bfloat16))
