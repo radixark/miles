@@ -53,6 +53,7 @@ def _serve_router(extra_args: dict | None = None):
             "allow_stop_token_replace": False,
             "allow_truncated_continuation": False,
             "use_rollout_routing_replay": False,
+            "use_rollout_routing_replay_forcing": False,
             "use_rollout_indexer_replay": False,
             "rollout_indexer_topk_num_streams": None,
             "replay_layer_splits": [],

@@ -66,7 +66,10 @@ class SessionServer:
         except LookupError:
             self.proxy, self.proxy_auth = None, None
 
-        self.use_addition_r3 = uses_addition_r3(config.pause_generation_mode)
+        # Forcing keeps earlier rows exact under retract too.
+        self.use_addition_r3 = (
+            uses_addition_r3(config.pause_generation_mode) or config.use_rollout_routing_replay_forcing
+        )
         self._core = setup_session_routes(self.app, self, config, use_addition_r3=self.use_addition_r3)
 
     @asynccontextmanager

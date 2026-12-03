@@ -170,6 +170,7 @@ class LinearTrajectory:
     sampling_defaults: dict[str, Any] = field(default_factory=dict)
     sampling_support_replay: bool = False
     priority: int | None = None
+    forcing_refused_turns: int = 0
 
     def snapshot(self) -> "LinearTrajectory":
         """Copy the mutable containers, sharing committed payloads read-only. Caller holds the lock."""
