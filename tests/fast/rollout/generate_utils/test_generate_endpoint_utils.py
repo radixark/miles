@@ -4,6 +4,7 @@
         token space + media  ──▶ + {"mm_token_expansion_start_len": n, "return_prompt_token_ids": True}
         output store         ──▶ + {store request} for a training request with a replay field;
                                  none in evaluation or with the switch off; StorePlanError for media
+        R3 rows already held ──▶ + {"routed_experts_start_len": n}, except under --pause-generation-mode retract
 
     adopt_expanded_prompt_ids(sample, payload, output)
         sample.tokens   [prompt ... | response ... | new turn <img> ...]
@@ -54,6 +55,20 @@ def _make_args() -> SimpleNamespace:
         multimodal_token_space_processing=False,
         replay_layer_splits=[],
     )
+
+
+@pytest.mark.parametrize(
+    "pause_generation_mode,held_rows,expected",
+    [("in_place", 6, 6), ("retract", 6, None), ("in_place", 0, None)],
+    ids=["held rows", "retract refetches", "first turn"],
+)
+def test_routed_experts_start_len_asks_only_for_rows_not_held(pause_generation_mode, held_rows, expected):
+    args = _make_args()
+    args.pause_generation_mode = pause_generation_mode
+    payload, _ = compute_request_payload(
+        args, input_ids=list(range(8)), sampling_params={}, routed_experts_start_len=held_rows
+    )
+    assert payload.get("routed_experts_start_len") == expected
 
 
 class TestComputeRequestPayloadExtraKey:

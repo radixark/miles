@@ -1,13 +1,13 @@
 from tests.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=220, suite="stage-b-cpu", labels=["rollout"])
+register_cpu_ci(est_time=130, suite="stage-b-cpu", labels=["rollout"])
 
 from dataclasses import replace
 import numpy as np
-import pybase64
 import pytest
 import torch
 from PIL import Image
+from sglang.srt.state_capturer.routed_experts_codec import BASE64_INT32, ZSTD, RoutedExpertsEncoder
 from tests.fast.fixtures.generation_fixtures import GenerateEnv, generation_env, listify, make_sample, run_generate
 from transformers import AutoProcessor
 
@@ -301,14 +301,15 @@ class TestRoutedExperts:
         ],
         indirect=True,
     )
-    def test_routed_experts_enabled_and_parsed(self, variant, generation_env):
+    @pytest.mark.parametrize("encoding", [BASE64_INT32, ZSTD])
+    def test_routed_experts_enabled_and_parsed(self, variant, generation_env, encoding):
         num_layers, moe_router_topk = generation_env.args.num_layers, 4
         num_tokens = len(PROMPT_TOKENS) + len(RESPONSE_TOKENS)
         routed_experts_array = np.arange((num_tokens - 1) * num_layers * moe_router_topk, dtype=np.int32).reshape(
             num_tokens - 1, num_layers, moe_router_topk
         )
 
-        routed_experts_str = pybase64.b64encode(routed_experts_array.tobytes()).decode("ascii")
+        routed_experts_str = RoutedExpertsEncoder(encoding).encode(routed_experts_array)
         generation_env.mock_server.process_fn = lambda _: ProcessResult(
             text=RESPONSE_TEXT,
             finish_reason="stop",

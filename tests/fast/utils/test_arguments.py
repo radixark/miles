@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.fixtures.args_fixtures import parse_megatron_test_config, parser_defaults
 from tests.fast.fixtures.megatron_config_fixtures import encode_megatron_config, write_megatron_config_trainers
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
@@ -47,6 +48,7 @@ from miles.utils.arguments import (
     _validate_fused_lm_head_lora_targets,
     _validate_rematerialize_param_from_master_weight,
     get_miles_extra_args_provider,
+    hf_validate_args,
     miles_validate_args,
     parse_args_and_get_parser,
     resolve_rollout_function_paths,
@@ -64,6 +66,8 @@ from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.object_store_config import compute_mooncake_init_kwargs_vanilla
 from miles.utils.run_uuid import RUN_UUID_LENGTH, validate_run_uuid
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH
+
+register_cpu_ci(est_time=30, suite="stage-a-cpu", labels=[])
 
 PATH_ARGS = ["--rollout-function-path", "--custom-generate-function-path", "--custom-inference-engine-provider-path"]
 REQUIRED_ARGS = ["--rollout-batch-size", "64"]
@@ -4454,6 +4458,39 @@ def test_native_backends_own_the_mtp_detach_heads_argument(
     assert native_args is not None
     assert native_args.mtp_detach_heads is detach_heads
     assert "mtp_detach_heads" not in args.model_fields
+
+
+def _dsv41_thd_args(**overrides) -> SimpleNamespace:
+    args = dict(
+        model_name="deepseekv41",
+        context_parallel_size=1,
+        allgather_cp=True,
+        qkv_format="thd",
+        use_dynamic_batch_size=False,
+        micro_batch_size=1,
+        use_indexer_replay=False,
+        use_rollout_indexer_replay=False,
+    )
+    return SimpleNamespace(**(args | overrides))
+
+
+@pytest.mark.parametrize("flag", ["use_indexer_replay", "use_rollout_indexer_replay"])
+@pytest.mark.parametrize("use_dynamic_batch_size,micro_batch_size", [(True, 1), (False, 2)])
+def test_hf_validate_args_rejects_indexer_replay_on_packed_thd_for_deepseek_v41(
+    flag, use_dynamic_batch_size, micro_batch_size
+) -> None:
+    # One replay entry covers a micro-batch's rows, while the DeepSeek-V4.1 attention selects each packed sample on
+    # its own.
+    hf_config = SimpleNamespace(model_type="deepseek_v41")
+    args = _dsv41_thd_args(use_dynamic_batch_size=use_dynamic_batch_size, micro_batch_size=micro_batch_size)
+    hf_validate_args(args, hf_config)
+    setattr(args, flag, True)
+    with pytest.raises(AssertionError, match="indexer replay cannot run on packed samples"):
+        hf_validate_args(args, hf_config)
+    args.use_dynamic_batch_size, args.micro_batch_size = False, 1
+    hf_validate_args(args, hf_config)
+    args.qkv_format, args.use_dynamic_batch_size = "bshd", True
+    hf_validate_args(args, hf_config)
 
 
 class TestLoRATypeResolution:

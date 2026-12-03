@@ -1,7 +1,7 @@
 # doc-dev: docs/developer/ci/00-stage.md
 name: PR Test (TPU)
 
-# scripts/tpu launchers' smoke recipe on TPU v7x; .github/tpu-ci/README.md has the triggers and the cluster side.
+# scripts/tpu launchers on TPU v7x; .github/tpu-ci/README.md has the triggers, their recipes and the cluster side.
 
 on:
   pull_request:
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       launchers:
-        description: 'Comma-separated launchers (qwen3_4b, qwen3_30b_a3b, glm4_7_flash_4layer, qwen3_5:Qwen3.8-27B, qwen3_5:Qwen3.6-35B-A3B); empty runs all'
+        description: 'Comma-separated rows of the plan step''s timeout map (e.g. qwen3_4b,qwen3_5:Qwen3.8-27B); empty runs all'
         required: false
         type: string
         default: ''
@@ -40,6 +40,8 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       ref: ${{ steps.plan.outputs.ref }}
+      recipe: ${{ steps.plan.outputs.recipe }}
+      compile_cache_bucket: ${{ steps.plan.outputs.compile_cache_bucket }}
       image: ${{ steps.image.outputs.image }}
       build_image: ${{ steps.image.outputs.build }}
     steps:
@@ -80,9 +82,13 @@ jobs:
         run: |
           set -euo pipefail
           # launcher -> JobSet deadline in minutes: download, both cold compiles and three steps;
-          # <launcher>:<model-name> runs one row of a launcher's model table
-          declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180)
-          all="qwen3_4b qwen3_30b_a3b glm4_7_flash_4layer qwen3_5:Qwen3.8-27B qwen3_5:Qwen3.6-35B-A3B"
+          # <launcher>:<model-name> runs one row of a launcher's model table; a +true_on_policy suffix runs it with
+          # --true-on-policy (one chip) and fails on the first rollout whose trainer log-probs differ from the engine's
+          declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90)
+          # the map is the one row list: nightly and run-ci-tpu run every row it has
+          all="${!timeout[*]}"
+          recipe=smoke
+          compile_cache_bucket=""
           case "$EVENT_NAME" in
             pull_request)
               selected=""
@@ -91,7 +97,10 @@ jobs:
                   echo "::error::TPU CI cannot run on a fork PR (no cluster credentials); push the branch to radixark/miles"
                   exit 1
                 fi
-                selected="qwen3_4b"
+                selected="$all"
+                recipe=two_step
+                # sglang-torchtpu's CI bucket, writable by every tpu-ci pod; objects expire after 7 days
+                compile_cache_bucket=sglang-torchtpu-ci-compile-cache
               fi
               ;;
             schedule) selected="$all" ;;
@@ -100,15 +109,21 @@ jobs:
           entries=()
           for entry in $selected; do
             [ -n "${timeout[$entry]:-}" ] || { echo "::error::unknown launcher '$entry' (known: $all)"; exit 1; }
-            launcher="${entry%%:*}"
+            row="${entry%+true_on_policy}"
+            true_on_policy=false
+            [ "$row" != "$entry" ] && true_on_policy=true
+            launcher="${row%%:*}"
             model_name=""
-            [[ "$entry" == *:* ]] && model_name="${entry#*:}"
-            entries+=("{\"launcher\":\"${launcher}\",\"model_name\":\"${model_name}\",\"timeout_minutes\":${timeout[$entry]}}")
+            [[ "$row" == *:* ]] && model_name="${row#*:}"
+            entries+=("{\"launcher\":\"${launcher}\",\"model_name\":\"${model_name}\",\"true_on_policy\":${true_on_policy},\"timeout_minutes\":${timeout[$entry]}}")
           done
           matrix="[$(IFS=,; echo "${entries[*]}")]"
           echo "TPU launchers: ${matrix}"
+          echo "TPU recipe: ${recipe}, compile cache: ${compile_cache_bucket:-none}"
           echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
           echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "recipe=${recipe}" >> "$GITHUB_OUTPUT"
+          echo "compile_cache_bucket=${compile_cache_bucket}" >> "$GITHUB_OUTPUT"
 
   # the PR's own image, built and pushed the way _build-pr-ci-image.yml builds pr-<number>
   image-build:
@@ -146,14 +161,14 @@ jobs:
           BUILD_GITHUB_TOKEN: ${{ github.token }}
         run: python3 docker/build.py --variant tpu --image-tag custom --custom-tag "pr-${PR_NUMBER}" --push
 
-  # one launcher's smoke recipe on a v7x 2x2x1 host of sglang-torchtpu's CI cluster, gated on the pod's exit code
+  # one launcher's recipe on a v7x 2x2x1 host of sglang-torchtpu's CI cluster, gated on the pod's exit code
   smoke:
     needs: [plan, image-build]
     # image-build is skipped when the released image serves
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' &&
       needs.image-build.result != 'failure'
-    name: smoke (${{ matrix.launcher }}${{ matrix.model_name && format(' {0}', matrix.model_name) || '' }})
+    name: smoke (${{ matrix.launcher }}${{ matrix.model_name && format(' {0}', matrix.model_name) || '' }}${{ matrix.true_on_policy && ' true on-policy' || '' }})
     strategy:
       fail-fast: false
       matrix:
@@ -204,7 +219,10 @@ jobs:
           IMAGE: ${{ steps.digest.outputs.image }}
           LAUNCHER: ${{ matrix.launcher }}
           MODEL_NAME: ${{ matrix.model_name }}
+          TRUE_ON_POLICY: ${{ matrix.true_on_policy }}
           TIMEOUT_MINUTES: ${{ matrix.timeout_minutes }}
+          RECIPE: ${{ needs.plan.outputs.recipe }}
+          COMPILE_CACHE_BUCKET: ${{ needs.plan.outputs.compile_cache_bucket }}
         run: |
           set -euo pipefail
           deadline_s=$((TIMEOUT_MINUTES * 60))
@@ -213,11 +231,13 @@ jobs:
             --sha "$(git rev-parse HEAD)" \
             --launcher "$LAUNCHER" \
             --model-name "$MODEL_NAME" \
-            --recipe smoke \
+            --true-on-policy "$TRUE_ON_POLICY" \
+            --recipe "$RECIPE" \
+            --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
             --deadline-s "$deadline_s" \
             --run-label "$RUN_LABEL" > "$RUNNER_TEMP/jobset.json"
           # outlast the JobSet's deadline, which restarts when a scale-up outlasts Kueue's 5-minute PodsReady wait
-          bash .github/tpu-ci/run_jobset.sh "$RUNNER_TEMP/jobset.json" "${LAUNCHER} ${MODEL_NAME} (smoke)" \
+          bash .github/tpu-ci/run_jobset.sh "$RUNNER_TEMP/jobset.json" "${LAUNCHER} ${MODEL_NAME} (${RECIPE})" \
             $((deadline_s + 1800))
 
       # a cancelled step may die before its trap deletes the JobSet, and the kubeconfig token may be past its hour
@@ -247,3 +267,35 @@ jobs:
             echo "TPU CI failed: ${failed//$'\n'/, }"
             exit 1
           fi
+
+  # GitHub emails a failed scheduled run only to whoever last edited its cron line
+  notify-nightly:
+    needs: pr-test-tpu-finish
+    if: "!cancelled() && github.repository == 'radixark/miles' && github.event_name == 'schedule'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check out the notifier
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/scripts/lark_notify.py
+            .github/workflows/scripts/ci_failure_analysis.py
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+
+      - name: Post the nightly result card
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LARK_WEBHOOK: ${{ secrets.LARK_WEBHOOK }}
+          RUN_ID: ${{ github.run_id }}
+          OUTCOME: ${{ needs.pr-test-tpu-finish.result == 'success' && 'success' || 'failure' }}
+        run: python .github/workflows/scripts/lark_notify.py "tpu-nightly-$OUTCOME" --run-id "$RUN_ID"
