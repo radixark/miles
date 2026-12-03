@@ -20,6 +20,44 @@ from miles.utils.orchestration_utils import (
 logger = logging.getLogger(__name__)
 
 
+def _weight_version_delta_for_update(args) -> int | None:
+    """Weight versions published by one upcoming ``update_weights`` call, or None when it cannot be predicted."""
+    if args.train_backend != "megatron":
+        # TorchNativeTrainActor advances its published version by 1 per update_weights call.
+        return 1
+    if args.use_dynamic_global_batch_size:
+        steps_per_rollout = 1
+    elif args.num_steps_per_rollout is not None:
+        steps_per_rollout = args.num_steps_per_rollout
+    elif args.rollout_batch_size is not None and args.global_batch_size:
+        samples_per_rollout = args.rollout_batch_size * args.n_samples_per_prompt
+        if samples_per_rollout < args.global_batch_size or samples_per_rollout % args.global_batch_size != 0:
+            return None
+        steps_per_rollout = samples_per_rollout // args.global_batch_size
+    else:
+        steps_per_rollout = 1
+    return args.update_weights_interval * steps_per_rollout
+
+
+def _early_drain_version_delta(args, *, rollout_id: int) -> int | None:
+    """Version bump the next batch will train after, or None when the drain must wait for ``update_weights``.
+
+    The buffer's staleness filter checks each group against the version passed to the drain. When a fully-async step
+    is about to publish weights, draining early passes the upcoming training weight version so ``--max-weight-staleness
+    N`` keeps its exact meaning against the weights the batch trains with, while still overlapping the drain (buffer
+    wait, sample conversion, DP split, store put) with training and the update. A strictly on-policy run (bound 0 or
+    none), or one whose update advances more versions than ``N``, keeps the drain after the update.
+    """
+    if args.max_weight_staleness is None or args.max_weight_staleness < 1:
+        return None
+    if args.use_critic and rollout_id < args.num_critic_only_steps:
+        return None
+    delta = _weight_version_delta_for_update(args)
+    if delta is None or delta > args.max_weight_staleness:
+        return None
+    return delta
+
+
 # The framework supports other asynchronous approaches such as fully async (see miles/rollout/fully_async_rollout.py).
 async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     args = startup_info.args
@@ -48,7 +86,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     maybe_start_mini_ft_controller(args)
 
     # always update weight first so that sglang has the loaded weights from training.
-    await update_weights(args, actor_model, rollout_executor, inference_controller)
+    published_weight_version = await update_weights(args, actor_model, rollout_executor, inference_controller)
 
     if args.check_weight_update_equal:
         await inference_controller.check_weights(
@@ -83,8 +121,10 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         else:
             await actor_model.clear_memory()
 
-    async def prepare_and_generate(rollout_id):
+    async def prepare_and_generate(rollout_id, *, target_weight_version: int | None = None):
         await inference_controller.prepare_rollout(rollout_id)
+        if target_weight_version is not None:
+            return await rollout_executor.get(rollout_id, target_weight_version=target_weight_version)
         return await rollout_executor.get(rollout_id)
 
     # async train loop.
@@ -97,9 +137,15 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         has_next_rollout = rollout_id + 1 < args.num_rollout
         weight_update_due = (rollout_id + 1) % args.update_weights_interval == 0
 
-        # A fully-async producer keeps generating without a pending get(). When
-        # weights will change, defer the next drain so it uses the new version.
-        defer_next_drain = args.fully_async and has_next_rollout and weight_update_due
+        # A fully-async producer keeps generating without a pending get(). When weights will change, defer the
+        # next drain unless the run tolerates the upcoming weight update: then drain early while passing the
+        # weight version the batch will train with so --max-weight-staleness N keeps its bound.
+        early_drain_delta = (
+            _early_drain_version_delta(args, rollout_id=rollout_id)
+            if args.fully_async and has_next_rollout and weight_update_due
+            else None
+        )
+        defer_next_drain = args.fully_async and has_next_rollout and weight_update_due and early_drain_delta is None
         if args.colocate:
             await inference_controller.pause_generation(mode=args.pause_generation_mode)
             await inference_controller.flush_cache()
@@ -109,7 +155,14 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         else:
             # Start the next rollout early.
             if has_next_rollout and not defer_next_drain:
-                rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
+                target_weight_version = (
+                    published_weight_version + early_drain_delta
+                    if early_drain_delta is not None and published_weight_version is not None
+                    else None
+                )
+                rollout_data_next_future = await eager_create_task(
+                    prepare_and_generate(rollout_id + 1, target_weight_version=target_weight_version)
+                )
 
         if args.use_critic:
             values = await critic_model.train(rollout_id, rollout_data_curr_ref)
@@ -155,7 +208,9 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 # sync generate before update weights to prevent update weight in the middle of generation
                 rollout_data_curr_ref = (await x) if (x := rollout_data_next_future) is not None else None
                 rollout_data_next_future = None
-            await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
+            published_weight_version = await update_weights(
+                args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id
+            )
             if defer_next_drain and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
         if args.colocate:

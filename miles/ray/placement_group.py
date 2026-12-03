@@ -387,7 +387,7 @@ async def update_weights(
     *,
     rollout_id: int | None = None,
     trainer_model_id: str | None = None,
-) -> None:
+) -> int | None:
     if rollout_id is not None:
         await reach_fault_hook_async(
             FaultHookName.ORCHESTRATOR_STEP_END, rollout_id=rollout_id, trainer_model_id=trainer_model_id
@@ -422,6 +422,7 @@ async def update_weights(
 
     if output.weight_version is not None:
         await rollout_executor.set_weight_version(output.weight_version, trainer_model_id=trainer_model_id)
+    return output.weight_version
 
 
 def _log_inference_engine_weight_checksums(

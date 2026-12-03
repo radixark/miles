@@ -127,9 +127,14 @@ class DataBuffer(ABC):
     def admits(self, *, in_flight: int) -> bool:
         """Whether the producer may submit one more group while ``in_flight`` groups are generating.
 
-        Asked again whenever a group finishes, a get() starts, or a group goes to the unused handler.
+        Asked again whenever a group finishes, a get() starts, a weight version is published, or a group goes to the
+        unused handler.
         """
         return True
+
+    def on_weight_version_updated(self, weight_version: int, *, trainer_model_id: str | None = None) -> None:
+        """Record that the inference engines now serve ``weight_version``."""
+        return None
 
     def drop_saved_state(self, state: Any, *, reason: str) -> None:
         """Instead of ``load_state_dict``: record the saved groups as dropped, e.g. after a data source reset."""
@@ -182,6 +187,7 @@ class DefaultDataBuffer(DataBuffer):
         self._cond = asyncio.Condition()
         self._rng = random.Random(args.rollout_seed)
         self._current_version: int | None = None
+        self._engine_version: int | None = None
         self._get_pending = False
 
         self._metric_gatherer = MetricGatherer()
@@ -324,13 +330,23 @@ class DefaultDataBuffer(DataBuffer):
             else:
                 self._buffer.append(entry)
 
+    def on_weight_version_updated(self, weight_version: int, *, trainer_model_id: str | None = None) -> None:
+        self._engine_version = weight_version
+
     def admits(self, *, in_flight: int) -> bool:
         if not self._args.async_submit_within_staleness:
             return True
         # With fifo selection get() hands out groups in completion order, one weight version per call, so a group
         # that enters the buffer is trained at most max_weight_staleness versions later; random selection can keep
-        # a group longer, until the staleness filter drops it.
-        window = self._args.max_weight_staleness + int(self._get_pending)
+        # a group longer, until the staleness filter drops it. When an early drain has already targeted an upcoming
+        # weight version (current_version > engine_version), subtract that head start until the update lands so the
+        # pending get does not permanently widen the admission window ahead of the engines.
+        ahead = (
+            max(0, self._current_version - self._engine_version)
+            if self._current_version is not None and self._engine_version is not None
+            else 0
+        )
+        window = max(0, self._args.max_weight_staleness + int(self._get_pending) - ahead)
         return len(self._buffer) + in_flight < window * self._args.rollout_batch_size
 
     def drop_saved_state(self, state: list[DataBufferInput], *, reason: str) -> None:
@@ -413,6 +429,9 @@ class DefaultMultiDataBuffer(DataBuffer):
 
     def get_metrics(self, trainer_model_id: str | None = None) -> dict[str, float]:
         return self._inner_of(trainer_model_id).get_metrics(trainer_model_id=trainer_model_id)
+
+    def on_weight_version_updated(self, weight_version: int, *, trainer_model_id: str | None = None) -> None:
+        self._inner_of(trainer_model_id).on_weight_version_updated(weight_version, trainer_model_id=trainer_model_id)
 
     def state_dict(self) -> Any:
         logger.warning(MULTI_POLICY_CHECKPOINT_UNSUPPORTED)

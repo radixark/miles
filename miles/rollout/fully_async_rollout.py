@@ -119,6 +119,10 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
             logger.info("Started fully-async rollout worker")
         return await self._drain(input)
 
+    def on_weight_version_updated(self, weight_version: int, *, trainer_model_id: str | None = None) -> None:
+        self._output.on_weight_version_updated(weight_version, trainer_model_id=trainer_model_id)
+        self._admission_changed.set()
+
     async def dispose(self) -> None:
         if (worker := self._worker) is None:
             return

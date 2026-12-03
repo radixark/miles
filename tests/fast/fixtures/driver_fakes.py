@@ -45,6 +45,7 @@ class FakeRolloutExecutor:
         self.generation_gates: dict[int, asyncio.Event] = {}
         self.generation_errors: list[BaseException | None] = []
         self.generation_packs: list[RolloutDataPack] = []
+        self.get_target_weight_versions: list[tuple[int, int | None]] = []
         self.get = FakeRemoteMethod(self._get)
         self.eval = FakeRemoteMethod(self._eval)
         self.save = FakeRemoteMethod(self._save)
@@ -52,7 +53,8 @@ class FakeRolloutExecutor:
         self.released: list[int] = []
         self.release = FakeRemoteMethod(self._release)
 
-    async def _get(self, rollout_id: int) -> RolloutDataPack:
+    async def _get(self, rollout_id: int, *, target_weight_version: int | None = None) -> RolloutDataPack:
+        self.get_target_weight_versions.append((rollout_id, target_weight_version))
         self.events.append(f"generate_start:{rollout_id}")
         if (gate := self.generation_gates.get(rollout_id)) is not None:
             await gate.wait()

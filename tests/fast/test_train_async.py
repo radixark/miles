@@ -210,6 +210,71 @@ class TestPipelinedGeneration:
         assert "generate_start:2" not in events
         assert components.actor_model.trained == [0, 1]
 
+    @pytest.mark.parametrize("max_weight_staleness", [None, 0])
+    async def test_a_strictly_on_policy_fully_async_run_still_defers_the_drain(
+        self, monkeypatch: pytest.MonkeyPatch, max_weight_staleness: int | None
+    ):
+        """Without a tolerated staleness, a batch drained before the update would train one version behind."""
+        events: list[str] = []
+        args = _make_args(
+            fully_async=True, num_rollout=2, update_weights_interval=1, max_weight_staleness=max_weight_staleness
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert events.index("update_weights:0") < events.index("generate_start:1")
+        assert components.actor_model.trained == [0, 1]
+
+    async def test_fully_async_drains_the_next_batch_before_a_weight_update_it_tolerates(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """With --max-weight-staleness >= 1 the early drain overlaps the step and targets the next training version."""
+        events: list[str] = []
+        args = _make_args(fully_async=True, num_rollout=3, update_weights_interval=1, max_weight_staleness=1)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        published_version = -1
+
+        async def publish_weights(
+            _args: Any, _model: Any, _executor: Any, _inference_controller: Any, *, rollout_id: int | None = None
+        ) -> int:
+            nonlocal published_version
+            published_version += 1
+            events.append(f"update_weights:{rollout_id}")
+            return published_version
+
+        monkeypatch.setattr(train_async_driver, "update_weights", publish_weights)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert events.index("generate_start:1") < events.index("actor_train:0")
+        assert events.index("actor_train:0") < events.index("update_weights:0")
+        assert events.index("generate_start:2") < events.index("actor_train:1") < events.index("update_weights:1")
+        assert components.rollout_executor.get_target_weight_versions == [(0, None), (1, 1), (2, 2)]
+        assert "generate_start:3" not in events
+        assert components.actor_model.trained == [0, 1, 2]
+
+    async def test_fully_async_defers_drain_when_update_advances_past_max_weight_staleness(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """When an update advances more weight versions than --max-weight-staleness, pre-update groups cannot pass."""
+        events: list[str] = []
+        args = _make_args(
+            fully_async=True,
+            num_rollout=3,
+            update_weights_interval=2,
+            max_weight_staleness=1,
+            train_backend="megatron",
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert events.index("generate_start:1") < events.index("actor_train:0")
+        assert events.index("actor_train:1") < events.index("update_weights:1")
+        assert events.index("update_weights:1") < events.index("generate_start:2")
+        assert components.actor_model.trained == [0, 1, 2]
+
     async def test_fully_async_keeps_lookahead_between_weight_updates(self, monkeypatch: pytest.MonkeyPatch):
         """A drain may still overlap training when that step cannot change the current weight version."""
         events: list[str] = []
