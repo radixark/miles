@@ -231,6 +231,17 @@ hands out groups in completion order:
 The flag counts staleness in training steps, so it requires `--update-weights-interval 1`
 and one optimizer step per rollout.
 
+The bound also decides when the driver drains the next batch. A strictly on-policy run
+(`N = 0`, or no bound) drains only after each weight update, so the drain (the wait for
+`rollout_batch_size` groups, the sample conversion, the split over data-parallel ranks and
+the object-store put) sits between the update and the next training step. With `N >= 1`
+(and at least the upcoming update's version increment), the driver issues the next drain at
+the start of the step so it overlaps training and the update, and passes the upcoming
+training weight version to the buffer so every drained group still stays within `N`
+versions of the weights it trains with. Under `--async-submit-within-staleness`, the
+admission window subtracts that pre-update head start until the weight update publishes
+the new version.
+
 When those knobs are not enough, `--custom-async-data-buffer-path` replaces the buffer
 itself. This is a larger step than setting any flag above: your `DataBuffer` subclass
 takes over the full interface and therefore every group-level decision, and the flags in

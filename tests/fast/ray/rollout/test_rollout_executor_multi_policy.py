@@ -12,7 +12,7 @@ from tests.fast.train_parallel_config_utils import make_train_parallel_config
 from miles.ray.rollout import rollout_executor as rollout_executor_module
 from miles.ray.rollout.output_snapshotter import _RolloutExecutorOutputSnapshotter
 from miles.ray.rollout.rollout_executor import RolloutExecutor
-from miles.rollout.base_types import RolloutFnEvalOutput, RolloutFnTrainInput
+from miles.rollout.base_types import BaseRolloutFn, RolloutFnEvalOutput, RolloutFnTrainInput
 from miles.utils.args.component_rollout import InferenceRuntimeImmutState, InferenceRuntimeMutState
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.timer import Timer
@@ -198,6 +198,42 @@ class TestPerPolicyKeying:
 
         [rollout_input] = received
         assert (rollout_input.weight_version, rollout_input.trainer_model_id) == (7, "b")
+
+    async def test_an_early_drain_targets_at_least_the_upcoming_training_weight_version(self, monkeypatch):
+        """An early drain filters against the version it will train with, never dropping below the live engine."""
+        executor = _make_executor()
+        executor.set_weight_version(3)
+        executor.set_train_parallel_config(config=make_train_parallel_config(dp_size=4))
+        received = _record_generate_inputs(executor, monkeypatch)
+        _record_postprocess_configs(monkeypatch)
+        _record_logged_model_ids(monkeypatch)
+
+        await executor.get(0, target_weight_version=4)
+        executor.set_weight_version(5)
+        await executor.get(1, target_weight_version=4)
+
+        assert [item.weight_version for item in received] == [4, 5]
+
+    def test_set_weight_version_notifies_the_rollout_function(self):
+        """Publishing a weight version informs a stateful rollout function so admission can resume."""
+        seen: list[tuple[int, str | None]] = []
+
+        class _RecordingRolloutFn(BaseRolloutFn):
+            def __init__(self) -> None:
+                pass
+
+            def __call__(self, input):
+                raise NotImplementedError
+
+            def on_weight_version_updated(self, weight_version: int, *, trainer_model_id: str | None = None) -> None:
+                seen.append((weight_version, trainer_model_id))
+
+        executor = _make_executor()
+        executor.generate_rollout = _RecordingRolloutFn()
+
+        executor.set_weight_version(4, trainer_model_id="a")
+
+        assert seen == [(4, "a")]
 
     async def test_the_postprocess_step_uses_the_same_parallel_config_as_the_split(self, monkeypatch):
         """Postprocessing and splitting disagreeing on dp size would group samples one way and shard them another."""

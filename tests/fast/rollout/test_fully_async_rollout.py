@@ -1913,6 +1913,79 @@ class TestStalenessAdmission:
         with pytest.raises(AssertionError, match="admits"):
             make_fn(monkeypatch, args, FakeDataSource())
 
+    async def test_early_drain_enforces_staleness_against_the_upcoming_training_version(self, monkeypatch) -> None:
+        """A group within N of the pre-update engine version is still rejected when it exceeds N at training time."""
+        calls = 0
+
+        async def generate(state, group, sampling_params=None, evaluation=False, sample_done_callback=None):
+            nonlocal calls
+            calls += 1
+            version = "0" if calls == 1 else "1"
+            for sample in group:
+                sample.status = Sample.Status.COMPLETED
+                sample.reward = 1
+                sample.weight_versions = make_group(0, weight_versions=[version])[0].weight_versions
+            return group
+
+        args = make_args(rollout_batch_size=1, max_weight_staleness=1)
+        fn = make_fn(monkeypatch, args, FakeDataSource(), generate=generate)
+        fn.on_weight_version_updated(1)
+        try:
+            # Engine is at v1, next training step runs at v2: v0 has lag 2 (> 1) and must be dropped; v1 is kept.
+            output = await asyncio.wait_for(fn(train_input(rollout_id=1, weight_version=2)), timeout=5)
+        finally:
+            await fn.dispose()
+
+        assert output.metrics["rollout/fully_async/stale_groups_filtered"] == 1
+        assert [sample.weight_versions[0].spans[0].version for sample in output.samples[0]] == ["1", "1"]
+
+    async def test_early_drain_holds_admission_window_until_the_weight_update_lands(self, monkeypatch) -> None:
+        """An early drain before update_weights must not open an extra pre-update batch until the update publishes."""
+        gate = asyncio.Event()
+        calls = 0
+        source = FakeDataSource()
+
+        async def gated_generate(state, group, sampling_params=None, evaluation=False, sample_done_callback=None):
+            nonlocal calls
+            calls += 1
+            if calls > 2:
+                await gate.wait()
+            for sample in group:
+                sample.status = Sample.Status.COMPLETED
+                sample.reward = 1
+            return group
+
+        args = make_args(
+            rollout_batch_size=2,
+            async_max_concurrent_samples=64,
+            max_weight_staleness=1,
+            async_submit_within_staleness=True,
+        )
+        fn = make_fn(monkeypatch, args, source, generate=gated_generate)
+        fn.on_weight_version_updated(0)
+        try:
+            await asyncio.wait_for(fn(train_input(rollout_id=0, weight_version=0)), timeout=5)
+            await _settle()
+            assert source.num_get_calls == 4
+
+            # Early drain for v1 while the engines are still at v0: the pending get must not widen past v0's N.
+            early_drain = asyncio.create_task(fn(train_input(rollout_id=1, weight_version=1)))
+            await _settle()
+            assert not early_drain.done()
+            assert source.num_get_calls == 4
+
+            # Once the early drain completes, no second v0 batch is submitted until v1 is published.
+            gate.set()
+            await asyncio.wait_for(early_drain, timeout=5)
+            await _settle()
+            assert source.num_get_calls == 4
+
+            fn.on_weight_version_updated(1)
+            await _settle()
+            assert source.num_get_calls == 6
+        finally:
+            await fn.dispose()
+
 
 # ============================== unused handler ==============================
 

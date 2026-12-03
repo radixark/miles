@@ -33,7 +33,7 @@ class RolloutFnBaseInput:
 # subclassing for different data in the future
 @dataclass(frozen=True)
 class RolloutFnTrainInput(RolloutFnBaseInput):
-    # engine weight version, None before the first weight update
+    # weight version the drained batch will train with, None before the first weight update
     weight_version: int | None = None
     # which policy model asked for this rollout; None when the run trains one policy
     trainer_model_id: str | None = None
@@ -108,6 +108,10 @@ class BaseRolloutFn(abc.ABC):
 
     def drop_saved_in_flight(self, directory: Path) -> None:
         """Instead of ``load``: record the saved in-flight prompt groups as dropped, as their data source was reset."""
+        return None
+
+    def on_weight_version_updated(self, weight_version: int, *, trainer_model_id: str | None = None) -> None:
+        """Called once the inference engines have switched to ``weight_version``."""
         return None
 
     async def dispose(self) -> None:
