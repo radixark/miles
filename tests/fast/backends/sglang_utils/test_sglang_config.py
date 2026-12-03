@@ -882,3 +882,13 @@ def test_a_differently_sized_eval_engine_does_not_inherit_the_attention_dp_width
     args = Namespace(rollout_num_gpus_per_engine=8, eval_num_gpus_per_engine=2, **eval_overrides)
 
     assert _eval_sglang_overrides(args)["attn_dp_size"] == expected
+
+
+def test_eval_engines_turn_off_the_routed_experts_replay_with_the_routed_experts():
+    """SGLang rejects the routed-experts replay without --enable-return-routed-experts, which eval turns off."""
+    args = Namespace(rollout_num_gpus_per_engine=1, eval_num_gpus_per_engine=1)
+
+    overrides = _eval_sglang_overrides(args)
+
+    assert overrides["enable_return_routed_experts"] is False
+    assert overrides["enable_replay_routed_experts_on_retraction"] is False
