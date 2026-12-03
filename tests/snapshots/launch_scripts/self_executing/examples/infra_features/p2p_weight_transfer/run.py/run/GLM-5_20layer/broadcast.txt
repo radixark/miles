@@ -98,7 +98,7 @@ MODEL_ARGS_LINE="$(python3 "<REPO_ROOT>/miles/utils/external_utils/model_args_ut
   --sglang-page-size 64
   --sglang-dsa-decode-backend flashmla_sparse
   --sglang-dsa-prefill-backend flashmla_sparse
-  --sglang-attention-backend nsa
+  --sglang-attention-backend dsa
   --sglang-cuda-graph-max-bs-decode 8
   --sglang-max-running-requests 512
   --sglang-chunked-prefill-size 32768

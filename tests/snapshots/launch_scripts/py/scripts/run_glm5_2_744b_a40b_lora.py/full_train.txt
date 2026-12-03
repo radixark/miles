@@ -125,7 +125,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --sglang-attn-dp-size 2
   --sglang-moe-dense-tp-size 1
   --sglang-enable-dp-lm-head
-  --sglang-attention-backend nsa
+  --sglang-attention-backend dsa
   --sglang-dsa-decode-backend flashmla_sparse
   --sglang-dsa-prefill-backend flashmla_sparse
   --sglang-page-size 64

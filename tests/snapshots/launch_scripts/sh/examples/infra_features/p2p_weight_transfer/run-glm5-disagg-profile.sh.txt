@@ -251,7 +251,7 @@
 "--sglang-dsa-prefill-backend"
 "flashmla_sparse"
 "--sglang-attention-backend"
-"nsa"
+"dsa"
 "--sglang-cuda-graph-max-bs-decode"
 "8"
 "--sglang-max-running-requests"

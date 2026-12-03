@@ -117,7 +117,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --sglang-dsa-decode-backend flashmla_sparse
   --sglang-dsa-prefill-backend flashmla_sparse
   --sglang-kv-cache-dtype bf16
-  --sglang-attention-backend nsa
+  --sglang-attention-backend dsa
   --sglang-page-size 64
   --sglang-cuda-graph-max-bs-decode 256
   --sglang-max-running-requests 512
