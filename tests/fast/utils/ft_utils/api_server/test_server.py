@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from miles.utils.ft_utils.api_server import server
+from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.test_utils.fault_injector.controller import FaultHookCommand
 from miles.utils.test_utils.fault_injector.models import FaultHookRecord, ObservedFaultHookTarget
 from miles.utils.workers.worker_provider.base import CellInfo
@@ -40,4 +41,6 @@ class TestStartApiServer:
                 port=1234,
                 ft_components=["rollout"],
                 cell_operations=FakeCellOperations(),
+                run_operations=RunOperationStore(unavailable_reasons={}),
+                loop_settings=None,
             )

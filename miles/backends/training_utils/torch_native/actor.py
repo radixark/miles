@@ -49,7 +49,7 @@ from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.lora.utils import build_lora_config, lora_rollout_enabled
 from miles.utils.memory_utils import clear_memory, print_memory
 from miles.utils.object_store import StoreObjectRef
-from miles.utils.profile_utils import TrainProfiler
+from miles.utils.profile_utils import TrainProfiler, TrainProfileRequest
 from miles.utils.timer import Timer, inverse_timer, timer
 
 logger = logging.getLogger(__name__)
@@ -220,6 +220,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
         self._heartbeat.bump()
         return TrainStepOutput(outcome=TrainStepOutcome.NORMAL)
 
+    def request_profile(self, request: TrainProfileRequest) -> str | None:
+        return self.prof.request(request)
+
     def _compile_warmup_passes(self, shard: dict[str, Any]) -> None:
         """Run the per-rollout passes on a synthetic shard (as the rollout side packages one), leaving the weights
         alone, so their programs are compiled before rollout 0 arrives (--compile-warmup)."""
@@ -316,7 +319,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
         with timer(f"{store_prefix}log_probs"):
             for microbatches in num_microbatches:
                 progress = tqdm(range(microbatches), desc=f"{store_prefix}log_probs", disable=dist.get_rank() != 0)
-                batches = self._fetch_batches(self.prof.iterate_train_log_probs(progress), data_iterator, keys)
+                batches = self._fetch_batches(
+                    self.prof.iterate_train_log_probs(progress, is_ref=store_prefix != ""), data_iterator, keys
+                )
                 forward_store.extend(runner.forward_only_step(batches, compute))
             # PaddedRows only started each microbatch's device-to-host copies; it waits for all of them once
             forward_store = layout_type.finish_forward_pass(forward_store)

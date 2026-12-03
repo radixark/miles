@@ -22,6 +22,7 @@ from miles.ray import wiring
 from miles.utils import object_store
 from miles.utils.async_utils import with_disposer
 from miles.utils.data import RolloutDataPack
+from miles.utils.ft_utils.api_server.models import LoopSettingsPatch
 from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo
 
 
@@ -47,6 +48,7 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         ft_components=[],
         hf_checkpoint=None,
         keep_old_actor=False,
+        load=None,
         num_critic_only_steps=0,
         num_rollout=0,
         offload_train=False,
@@ -230,7 +232,7 @@ class TestCheckpointPublication:
         args = _make_args(num_rollout=1, save_interval=20)
         components = _install_driver_fakes(monkeypatch, args, [])
 
-        async def fail_rollout_save(rollout_id):
+        async def fail_rollout_save(rollout_id, *, loop_settings):
             raise OSError("rollout state write failed")
 
         components.rollout_executor.save = fail_rollout_save
@@ -460,3 +462,134 @@ class TestOutputStoreRelease:
         await with_disposer(train_async_driver.train, _startup_info(args))
 
         assert trained_at_release == [(0, [0]), (1, [0, 1]), (2, [0, 1, 2])]
+
+
+class TestRequestedCheckpoint:
+    async def test_a_checkpoint_requested_over_the_api_is_saved_at_the_next_step_boundary(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A request saves once, off the periodic schedule, and reports the step it saved."""
+        events: list[str] = []
+        args = _make_args(num_rollout=2, save="/ckpt", save_interval=None, api_server_port=8123)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        requested = []
+        monkeypatch.setattr(
+            placement_group_mod,
+            "start_api_server",
+            lambda **kwargs: requested.append(
+                (kwargs["run_operations"], kwargs["run_operations"].submit("checkpoint"))
+            ),
+        )
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        ((run_operations, operation),) = requested
+        assert components.actor_model.saved == [0]
+        assert run_operations.get(operation.id).phase == "Succeeded"
+        assert run_operations.get(operation.id).result == {"rollout_id": 0, "save": "/ckpt"}
+
+
+class TestRequestedProfile:
+    _SPEC = {"target": "train_actor", "num_microbatches": 2, "output_dir": "/shared/profile"}
+
+    async def _run(self, monkeypatch: pytest.MonkeyPatch, *, refusals: list[str]):
+        events: list[str] = []
+        args = _make_args(
+            num_rollout=2,
+            api_server_port=8123,
+            train_backend="fsdp",
+            raw_fsdp=SimpleNamespace(use_pytorch_profiler=False),
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+        components.actor_model.profile_refusals = refusals
+        requested = []
+        monkeypatch.setattr(
+            placement_group_mod,
+            "start_api_server",
+            lambda **kwargs: requested.append(
+                (kwargs["run_operations"], kwargs["run_operations"].submit("profile", spec=self._SPEC))
+            ),
+        )
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        ((run_operations, operation),) = requested
+        return events, run_operations.get(operation.id)
+
+    async def test_a_requested_profile_reaches_the_trainers_before_the_rollout_they_record(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The trainers must hold the request before training starts, and only one rollout is profiled."""
+        events, operation = await self._run(monkeypatch, refusals=[])
+
+        assert [event for event in events if "request_profile" in event] == ["actor_request_profile:train_actor"]
+        assert events.index("actor_request_profile:train_actor") < events.index("actor_train:0")
+        assert operation.phase == "Succeeded"
+        assert operation.result == {"rollout_id": 0, "output_dir": "/shared/profile"}
+
+    async def test_a_profile_a_rank_refuses_fails_with_its_reason(self, monkeypatch: pytest.MonkeyPatch):
+        """A refused profile must not read as recorded: the requester would wait for traces that never come."""
+        events, operation = await self._run(monkeypatch, refusals=["rank 3 cannot create /shared/profile"])
+
+        assert "actor_train:0" in events
+        assert (operation.phase, operation.message) == ("Failed", "rank 3 cannot create /shared/profile")
+
+
+class TestPatchedLoopSettings:
+    async def test_a_save_interval_patched_mid_run_decides_the_remaining_saves(self, monkeypatch: pytest.MonkeyPatch):
+        """The loop reads its settings each rollout, so a patch during training takes effect without a restart."""
+        events: list[str] = []
+        args = _make_args(
+            num_rollout=6, save="/ckpt", save_interval=6, api_server_port=8123, eval_uses_snapshots=False
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+        loop_settings = []
+        monkeypatch.setattr(
+            placement_group_mod, "start_api_server", lambda **kwargs: loop_settings.append(kwargs["loop_settings"])
+        )
+        train = components.actor_model.train
+
+        async def train_patching_during_rollout_1(rollout_id: int, *args, **kwargs):
+            if rollout_id == 1:
+                loop_settings[0].patch(LoopSettingsPatch(save_interval=2))
+            return await train(rollout_id, *args, **kwargs)
+
+        monkeypatch.setattr(components.actor_model, "train", train_patching_during_rollout_1)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        # the loop reads its settings when a rollout starts, so the patch decides from rollout 2 on
+        assert components.actor_model.saved == [3, 5]
+
+    async def test_a_relaunch_keeps_the_save_interval_patched_before_its_checkpoint(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A breakpoint or crash relaunch with unchanged arguments must not fall back to the launch interval."""
+        launch = dict(save="/ckpt", save_interval=6, api_server_port=8123, eval_uses_snapshots=False)
+        first_args = _make_args(num_rollout=4, **launch)
+        first = _install_driver_fakes(monkeypatch, first_args, [])
+        loop_settings = []
+        monkeypatch.setattr(
+            placement_group_mod, "start_api_server", lambda **kwargs: loop_settings.append(kwargs["loop_settings"])
+        )
+        loop_settings_patched = False
+        train = first.actor_model.train
+
+        async def train_patching_first(rollout_id: int, *args, **kwargs):
+            nonlocal loop_settings_patched
+            if not loop_settings_patched:
+                loop_settings[0].patch(LoopSettingsPatch(save_interval=3))
+                loop_settings_patched = True
+            return await train(rollout_id, *args, **kwargs)
+
+        monkeypatch.setattr(first.actor_model, "train", train_patching_first)
+        await with_disposer(train_async_driver.train, _startup_info(first_args))
+        assert first.actor_model.saved == [2, 3]
+
+        relaunch_args = _make_args(num_rollout=10, start_rollout_id=4, load="/ckpt", **launch)
+        second = _install_driver_fakes(monkeypatch, relaunch_args, [])
+        second.rollout_executor.saved_loop_settings = first.rollout_executor.saved_loop_settings
+        await with_disposer(train_async_driver.train, _startup_info(relaunch_args))
+
+        # every 3rd rollout plus the epoch ends and the last one; the launch interval would skip rollout 8
+        assert second.actor_model.saved == [5, 7, 8, 9]

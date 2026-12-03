@@ -5,9 +5,11 @@ try:
 except ImportError:
     from backports.strenum import StrEnum
 
-from typing import Literal
+from typing import Any, Literal
 
-from miles.utils.pydantic_utils import StrictBaseModel
+from pydantic import Field
+
+from miles.utils.pydantic_utils import FrozenStrictBaseModel, StrictBaseModel
 
 CELL_TYPE_LABEL: str = "miles.io/cell-type"
 
@@ -89,6 +91,46 @@ class CellPatchSpec(StrictBaseModel):
 
 class CellPatch(StrictBaseModel):
     spec: CellPatchSpec | None = None
+
+
+RunOperationOp = Literal["checkpoint", "profile"]
+
+
+class RunOperation(StrictBaseModel):
+    apiVersion: Literal["miles.io/v1"] = "miles.io/v1"
+    kind: Literal["RunOperation"] = "RunOperation"
+    op: RunOperationOp
+    id: str
+    phase: Literal["Pending", "Running", "Succeeded", "Failed"]
+    spec: dict[str, Any] | None = None
+    result: dict[str, Any] | None = None
+    message: str | None = None
+
+
+class RunOperationList(StrictBaseModel):
+    apiVersion: Literal["miles.io/v1"] = "miles.io/v1"
+    kind: Literal["RunOperationList"] = "RunOperationList"
+    items: list[RunOperation]
+
+
+class LoopSettings(FrozenStrictBaseModel):
+    save_interval: int | None
+    eval_interval: int | None
+
+
+class SavedLoopSettings(FrozenStrictBaseModel):
+    """What a checkpoint keeps of the loop settings: the run's launch values beside the ones in force, so a relaunch
+    can tell a patch it should keep from a value its own arguments change."""
+
+    launch: LoopSettings
+    current: LoopSettings
+
+
+class LoopSettingsPatch(StrictBaseModel):
+    """A field left out keeps its value; an interval cannot be switched off here."""
+
+    save_interval: int | None = Field(default=None, gt=0)
+    eval_interval: int | None = Field(default=None, gt=0)
 
 
 class K8sStatus(StrictBaseModel):

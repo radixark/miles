@@ -61,7 +61,7 @@ def test_only_the_actor_pass_scores_replay_rollout_sampling_support(
         data_pad_size_multiplier=1,
         qkv_format="thd",
     )
-    actor.prof = SimpleNamespace(iterate_train_log_probs=lambda values: values)
+    actor.prof = SimpleNamespace(iterate_train_log_probs=lambda values, is_ref: values)
     runner = SimpleNamespace(
         forward_only_step=lambda batches, compute: [compute(torch.zeros(1, 1, 4), batch) for batch in batches]
     )

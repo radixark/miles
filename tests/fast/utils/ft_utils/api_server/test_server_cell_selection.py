@@ -5,6 +5,7 @@ import pytest
 from tests.fast.utils.ft_utils.api_server.conftest import _CellApi
 
 from miles.utils.ft_utils.api_server import server
+from miles.utils.ft_utils.api_server.operations import RunOperationStore
 
 
 class TestCellSelection:
@@ -27,6 +28,8 @@ class TestCellSelection:
             port=0,
             ft_components=components,
             cell_operations=cell_api.operations,
+            run_operations=RunOperationStore(unavailable_reasons={}),
+            loop_settings=None,
         )
 
         try:

@@ -7,6 +7,7 @@ from miles.ray.specs.train import compute_trainer_ids, create_trainer_controller
 from miles.ray.wiring import compute_backend_capability, launch_worker_manager
 from miles.utils.arguments import parse_args
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
+from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.ft_utils.api_server.server import start_api_server
 from miles.utils.ft_utils.mini_ft_controller import maybe_start_mini_ft_controller
 from miles.utils.logging_utils import configure_logger
@@ -53,6 +54,13 @@ def _maybe_serve_fault_tolerance(args, *, component: DeployComponent) -> None:
         port=args.api_server_port,
         ft_components=args.ft_components,
         cell_operations=capability.cell_operations(),
+        run_operations=RunOperationStore(
+            unavailable_reasons=dict.fromkeys(
+                ("checkpoint", "profile"),
+                "this deployment carries no orchestration script: ask the primary deployment",
+            )
+        ),
+        loop_settings=None,
     )
     maybe_start_mini_ft_controller(args)
     logger.info(f"Serving the fault tolerance of this deployment's own cells on port {args.api_server_port}")

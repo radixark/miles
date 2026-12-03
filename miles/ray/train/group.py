@@ -38,6 +38,7 @@ from miles.utils.ft_utils.indep_dp import IndepDPInfo, create_tcp_store
 from miles.utils.init_once import InitOnce, init_once
 from miles.utils.logging_utils import configure_logger
 from miles.utils.misc import split_evenly
+from miles.utils.profile_utils import TrainProfileRequest
 from miles.utils.retry_utils import NonRetryableError, retry, retry_until_deadline
 from miles.utils.test_utils.fault_injector.actions.base import FaultHookResources
 from miles.utils.test_utils.fault_injector.controller import fault_hook_controller, reach_fault_hook_async
@@ -543,6 +544,13 @@ class TrainerController:
     async def clear_memory(self) -> None:
         # Catch *without* retry: cells w/ exceptions are auto marked errored, and will not be used
         await self._execute_all_alive_and_catch("clear_memory")
+
+    async def request_profile(self, request: TrainProfileRequest) -> list[str]:
+        """Returns why ranks refused the request; empty when every alive rank took it."""
+        _, outputs = await self._execute_all_alive_and_catch("request_profile", request=request)
+        return sorted(
+            {refusal for output in outputs if isinstance(output, list) for refusal in output if refusal is not None}
+        )
 
     async def offload_grad_buffer(self) -> None:
         # Catch *without* retry: cells w/ exceptions are auto marked errored, and will not be used

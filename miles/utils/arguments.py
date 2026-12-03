@@ -1469,10 +1469,9 @@ def miles_validate_args(args):
         assert (
             not args.async_save or args.keep_recent_checkpoints >= 2
         ), "--async-save needs --keep-recent-checkpoints >= 2: the newest step is not final until the next save."
-        assert args.save_interval is not None and args.keep_checkpoint_every % args.save_interval == 0, (
-            f"--keep-checkpoint-every {args.keep_checkpoint_every} must be a multiple of --save-interval "
-            f"{args.save_interval}, or decay keeps fewer steps than asked."
-        )
+        assert (
+            conflict := _compute_checkpoint_decay_interval_conflict(args, save_interval=args.save_interval)
+        ) is None, conflict
         assert args.train_backend == "megatron", "--keep-recent-checkpoints relies on megatron's iter_N layout."
         assert args.save_retain_interval is None, (
             "--keep-recent-checkpoints cannot be combined with --save-retain-interval, which deletes checkpoints "
@@ -1934,11 +1933,10 @@ def miles_validate_args(args):
             if not any(field == "rollout_id" for _, field, _, _ in Formatter().parse(args.save_hf)):
                 args.save_hf = os.path.join(args.save_hf, "step_{rollout_id}")
                 logger.info(f"Using per-step checkpoints for snapshot eval: --save-hf={args.save_hf}")
-            assert args.save_interval is not None and args.eval_interval % args.save_interval == 0, (
-                "Reusing --save-hf checkpoints for eval requires eval_interval to be a "
-                f"multiple of save_interval (got eval_interval={args.eval_interval}, "
-                f"save_interval={args.save_interval}). Set --eval-hf-dir for independent snapshots."
+            conflict = _compute_snapshot_eval_interval_conflict(
+                args, save_interval=args.save_interval, eval_interval=args.eval_interval
             )
+            assert conflict is None, conflict
 
     if args.num_steps_per_rollout is not None:
         global_batch_size = args.rollout_batch_size * args.n_samples_per_prompt // args.num_steps_per_rollout
@@ -2416,3 +2414,46 @@ def _resolve_data_source_path(args: argparse.Namespace) -> None:
     if args.partial_rollout and args.data_source_path == _DEFAULT_DATA_SOURCE_PATH:
         args.data_source_path = "miles.rollout.data_source.LegacyRolloutDataSourceWithBuffer"
         logger.info("Partial rollout uses the legacy buffered data source by default")
+
+
+def _compute_checkpoint_decay_interval_conflict(args, *, save_interval: int | None) -> str | None:
+    if args.keep_recent_checkpoints is None:
+        return None
+    if save_interval is not None and args.keep_checkpoint_every % save_interval == 0:
+        return None
+    return (
+        f"--keep-checkpoint-every {args.keep_checkpoint_every} must be a multiple of --save-interval "
+        f"{save_interval}, or decay keeps fewer steps than asked."
+    )
+
+
+def _compute_snapshot_eval_interval_conflict(
+    args, *, save_interval: int | None, eval_interval: int | None
+) -> str | None:
+    if not args.eval_uses_snapshots or args.eval_hf_dir is not None:
+        return None
+    if save_interval is not None and eval_interval % save_interval == 0:
+        return None
+    return (
+        "Reusing --save-hf checkpoints for eval requires eval_interval to be a "
+        f"multiple of save_interval (got eval_interval={eval_interval}, "
+        f"save_interval={save_interval}). Set --eval-hf-dir for independent snapshots."
+    )
+
+
+def compute_loop_interval_conflicts(args, *, save_interval: int | None, eval_interval: int | None) -> list[str]:
+    """Why a running loop cannot switch to these intervals; the same rules its startup arguments passed."""
+    conflicts = []
+    if save_interval != args.save_interval and args.save is None:
+        conflicts.append("this run was started without --save, so it has no checkpoint directory")
+    if eval_interval != args.eval_interval and args.eval_interval is None:
+        conflicts.append("this run was started without --eval-interval, so it set up no evaluation")
+    conflicts += [
+        conflict
+        for conflict in (
+            _compute_checkpoint_decay_interval_conflict(args, save_interval=save_interval),
+            _compute_snapshot_eval_interval_conflict(args, save_interval=save_interval, eval_interval=eval_interval),
+        )
+        if conflict is not None
+    ]
+    return conflicts

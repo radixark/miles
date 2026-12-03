@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from miles.utils.ft_utils.api_server.handles import _CellHandler
+from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsHolder
 from miles.utils.ft_utils.api_server.models import Cell, CellCondition, CellSpec, CellStatus
+from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.ft_utils.api_server.registry import _CellRegistry
 from miles.utils.ft_utils.api_server.server import _create_api_app
 from miles.utils.test_utils.fault_injector.actions.process import KillProcessAction
@@ -305,7 +308,28 @@ def registry(actor_handler: MockHandler, rollout_handler: MockHandler) -> _CellR
 
 
 @pytest.fixture
-def async_client(registry: _CellRegistry) -> httpx.AsyncClient:
-    app = _create_api_app(registry)
+def run_operations() -> RunOperationStore:
+    return RunOperationStore(unavailable_reasons={})
+
+
+@pytest.fixture
+def loop_settings() -> LoopSettingsHolder:
+    return LoopSettingsHolder(
+        SimpleNamespace(
+            save="/ckpt",
+            save_interval=10,
+            eval_interval=20,
+            keep_recent_checkpoints=None,
+            eval_uses_snapshots=True,
+            eval_hf_dir=None,
+        )
+    )
+
+
+@pytest.fixture
+def async_client(
+    registry: _CellRegistry, run_operations: RunOperationStore, loop_settings: LoopSettingsHolder
+) -> httpx.AsyncClient:
+    app = _create_api_app(registry, run_operations=run_operations, loop_settings=loop_settings)
     transport = httpx.ASGITransport(app=app)
     return httpx.AsyncClient(transport=transport, base_url="http://test")

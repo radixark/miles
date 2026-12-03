@@ -35,8 +35,8 @@ class FaultToleranceConfig(BaseConfig):
         str,
         Arg(
             help=(
-                "Host the HTTP api server binds to. The default only serves the local mini "
-                "fault-tolerance controller; set 0.0.0.0 to accept remote controllers."
+                "Host the HTTP api server binds to. The default only serves local clients, such as the mini "
+                "fault-tolerance controller; set 0.0.0.0 to accept remote controllers and requests."
             )
         ),
     ] = "127.0.0.1"
@@ -44,7 +44,8 @@ class FaultToleranceConfig(BaseConfig):
         int | None,
         Arg(
             help=(
-                f"Port for HTTP api server. 0 = disabled. Left unset it is "
+                f"Port for HTTP api server, which also takes checkpoint, profile and loop settings requests "
+                f"(/api/v1/checkpoints, /api/v1/profiles, /api/v1/config). 0 = disabled. Left unset it is "
                 f"{_DEFAULT_FT_API_SERVER_PORT} under --use-fault-tolerance and 0 otherwise, "
                 f"because the mini fault-tolerance controller drives cells over this port."
             )

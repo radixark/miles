@@ -16,8 +16,21 @@ from starlette.responses import JSONResponse
 from miles.ray.specs.inference import POOL_CATEGORY_INFERENCE_ENGINE
 from miles.ray.specs.train import compute_trainer_pool_id
 from miles.utils.ft_utils.api_server.handles import _CellHandler
-from miles.utils.ft_utils.api_server.models import Cell, CellList, CellPatch, K8sStatus, _OkResponse
+from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsConflictError, LoopSettingsHolder
+from miles.utils.ft_utils.api_server.models import (
+    Cell,
+    CellList,
+    CellPatch,
+    K8sStatus,
+    LoopSettings,
+    LoopSettingsPatch,
+    RunOperation,
+    RunOperationList,
+    _OkResponse,
+)
+from miles.utils.ft_utils.api_server.operations import OperationUnavailableError, RunOperationStore
 from miles.utils.ft_utils.api_server.registry import _CellRegistry
+from miles.utils.profile_utils import TrainProfileRequest
 from miles.utils.test_utils.fault_injector.controller import FaultHookCommand, FaultHookConflictError
 from miles.utils.test_utils.fault_injector.models import FaultHookRecord, ObservedFaultHookTarget
 from miles.utils.workers.cell_operations.base import BaseCellOperations, StaleFaultTargetError
@@ -54,6 +67,8 @@ def start_api_server(
     port: int,
     ft_components: list[str],
     cell_operations: BaseCellOperations,
+    run_operations: RunOperationStore,
+    loop_settings: LoopSettingsHolder | None,
 ) -> ApiServerHandle:
     handlers: list[_CellHandler] = []
 
@@ -83,11 +98,24 @@ def start_api_server(
             )
         )
 
-    return _start_api_server_raw(registry=_CellRegistry(handlers), host=host, port=port)
+    return _start_api_server_raw(
+        registry=_CellRegistry(handlers),
+        run_operations=run_operations,
+        loop_settings=loop_settings,
+        host=host,
+        port=port,
+    )
 
 
-def _start_api_server_raw(*, registry: _CellRegistry, port: int, host: str) -> ApiServerHandle:
-    app = _create_api_app(registry)
+def _start_api_server_raw(
+    *,
+    registry: _CellRegistry,
+    run_operations: RunOperationStore,
+    loop_settings: LoopSettingsHolder | None,
+    port: int,
+    host: str,
+) -> ApiServerHandle:
+    app = _create_api_app(registry, run_operations=run_operations, loop_settings=loop_settings)
 
     server = uvicorn.Server(uvicorn.Config(app, host=host, port=port))
     thread = _start_and_wait_thread(
@@ -102,7 +130,9 @@ def _start_api_server_raw(*, registry: _CellRegistry, port: int, host: str) -> A
 # -------------------------- main app ------------------------------
 
 
-def _create_api_app(registry: _CellRegistry) -> FastAPI:
+def _create_api_app(
+    registry: _CellRegistry, *, run_operations: RunOperationStore, loop_settings: LoopSettingsHolder | None
+) -> FastAPI:
     app = FastAPI()
 
     # -------------------------- exceptions ------------------------------
@@ -164,7 +194,55 @@ def _create_api_app(registry: _CellRegistry) -> FastAPI:
         with _translate_fault_errors(name, action="Fault hook"):
             return await handler.control_fault_hook(body)
 
+    @app.post("/api/v1/checkpoints", status_code=202)
+    async def request_checkpoint() -> RunOperation:
+        try:
+            return run_operations.submit("checkpoint")
+        except OperationUnavailableError as err:
+            raise _K8sError(status_code=409, reason="Conflict", message=str(err)) from err
+
+    @app.post("/api/v1/profiles", status_code=202)
+    async def request_profile(body: TrainProfileRequest) -> RunOperation:
+        try:
+            return run_operations.submit("profile", spec=body.model_dump())
+        except OperationUnavailableError as err:
+            raise _K8sError(status_code=409, reason="Conflict", message=str(err)) from err
+
+    @app.get("/api/v1/operations")
+    async def get_operations() -> RunOperationList:
+        return RunOperationList(items=run_operations.list())
+
+    @app.get("/api/v1/operations/{operation_id}")
+    async def get_operation(operation_id: str) -> RunOperation:
+        try:
+            return run_operations.get(operation_id)
+        except KeyError:
+            raise _K8sError(
+                status_code=404, reason="NotFound", message=f"Operation '{operation_id}' not found"
+            ) from None
+
+    @app.get("/api/v1/config")
+    async def get_config() -> LoopSettings:
+        _require_loop_settings()
+        return loop_settings.current()
+
+    @app.patch("/api/v1/config")
+    async def patch_config(body: LoopSettingsPatch) -> LoopSettings:
+        _require_loop_settings()
+        try:
+            return loop_settings.patch(body)
+        except LoopSettingsConflictError as err:
+            raise _K8sError(status_code=409, reason="Conflict", message=str(err)) from err
+
     # -------------------------- utils ------------------------------
+
+    def _require_loop_settings() -> None:
+        if loop_settings is None:
+            raise _K8sError(
+                status_code=409,
+                reason="Conflict",
+                message="this api server runs no training loop: ask the primary one",
+            )
 
     @contextmanager
     def _translate_fault_errors(name: str, *, action: str) -> Iterator[None]:

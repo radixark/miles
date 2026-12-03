@@ -1,7 +1,9 @@
 import asyncio
+import contextlib
 import logging
 import socket
 from argparse import Namespace
+from collections.abc import AsyncIterator
 from typing import NamedTuple
 
 import ray
@@ -41,6 +43,9 @@ from miles.utils.audit_utils.event_logger.models import (
     InferenceEngineChecksumCollectionFailedEvent,
     InferenceEngineWeightChecksumEvent,
 )
+from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsHolder
+from miles.utils.ft_utils.api_server.models import RunOperationOp
+from miles.utils.ft_utils.api_server.operations import RunOperationStore
 from miles.utils.ft_utils.api_server.server import ApiServerHandle, start_api_server
 from miles.utils.hot_restart import (
     init_or_reset_inference_controller,
@@ -48,6 +53,7 @@ from miles.utils.hot_restart import (
     wait_trainers_idle,
     wait_until_worker_not_initialized,
 )
+from miles.utils.profile_utils import TrainProfileRequest
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook_async
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.workers.backend_capability.base import BackendCapability
@@ -479,6 +485,52 @@ def _log_inference_engine_weight_checksums(
         logger.exception("Could not record inference engine checksum observation")
 
 
+def create_training_loop_run_operations(args: Namespace) -> RunOperationStore:
+    unavailable_reasons: dict[RunOperationOp, str] = {}
+    if not args.save:
+        unavailable_reasons["checkpoint"] = "this run was started without --save, so it has no checkpoint directory"
+    elif args.debug_rollout_only:
+        unavailable_reasons["checkpoint"] = (
+            "this run was started with --debug-rollout-only, so its trainers never save"
+        )
+    if args.train_backend == "megatron":
+        unavailable_reasons["profile"] = (
+            "the megatron backend profiles only by its startup flags (--use-pytorch-profiler)"
+        )
+    elif args.train_backend == "torchtitan":
+        unavailable_reasons["profile"] = (
+            "the torchtitan step runner fetches every microbatch before computing any, so a microbatch window "
+            "records no compute"
+        )
+    elif args.debug_rollout_only:
+        unavailable_reasons["profile"] = "this run was started with --debug-rollout-only, so its trainers never train"
+    elif args.raw_fsdp.use_pytorch_profiler:
+        unavailable_reasons["profile"] = (
+            "this run already profiles by --use-pytorch-profiler, and two torch profilers cannot record at once"
+        )
+    return RunOperationStore(unavailable_reasons=unavailable_reasons)
+
+
+@contextlib.asynccontextmanager
+async def profile_requests_context(
+    run_operations: RunOperationStore, actor_model: BaseWorkerHandle, *, rollout_id: int
+) -> AsyncIterator[None]:
+    """Wraps the actor's training of one rollout: the trainers record the profiles requested before it."""
+    operations = run_operations.claim_pending("profile")
+    refusals_by_operation_id = {
+        operation.id: await actor_model.request_profile(TrainProfileRequest(**operation.spec))
+        for operation in operations
+    }
+    yield
+    for operation in operations:
+        if refusals := refusals_by_operation_id[operation.id]:
+            run_operations.mark_failed([operation], message="; ".join(refusals))
+        else:
+            run_operations.mark_succeeded(
+                [operation], result={"rollout_id": rollout_id, "output_dir": operation.spec["output_dir"]}
+            )
+
+
 # TODO: move (when reorganizing files)
 def maybe_start_api_server(
     args: Namespace,
@@ -486,6 +538,8 @@ def maybe_start_api_server(
     trainer_models: dict[str, BaseWorkerHandle],
     inference_controller: BaseWorkerHandle,
     capability: BackendCapability,
+    run_operations: RunOperationStore,
+    loop_settings: LoopSettingsHolder,
 ) -> ApiServerHandle | None:
     if not args.api_server_port:
         return
@@ -498,6 +552,8 @@ def maybe_start_api_server(
         port=args.api_server_port,
         ft_components=args.ft_components,
         cell_operations=capability.cell_operations(),
+        run_operations=run_operations,
+        loop_settings=loop_settings,
     )
 
 

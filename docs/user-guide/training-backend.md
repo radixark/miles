@@ -285,6 +285,20 @@ only then is the sentinel deleted, which is why "file gone" means "checkpoint du
 disk". If the job crashes mid-save the sentinel survives, so the request stays pending for
 the next run. Requires `--save`.
 
+With `--api-server-port`, the same save can be requested over HTTP; it is consumed at the same
+save point and pinned like a sentinel save:
+
+```bash
+curl -X POST localhost:<port>/api/v1/checkpoints               # 202, returns the operation
+curl localhost:<port>/api/v1/operations/<id>                   # Pending -> Running -> Succeeded
+```
+
+`Succeeded` means the checkpoint is on disk; its `result` names the step. A run without `--save`
+answers 409. `PATCH /api/v1/config` with `{"save_interval": N}` and / or `{"eval_interval": N}`
+changes the intervals from the next save and eval decision on, including the rollout now
+training. A patch must still pass the startup rules on these intervals (`--save`, a configured
+eval, `--keep-checkpoint-every`, snapshot eval); one that does not answers 409 and changes nothing.
+
 ### 6. Hooking into the loop
 
 Three extension points override Megatron behavior without forking it:
@@ -537,7 +551,11 @@ the two backends on one model, `scripts/run_mcore_fsdp.py` takes `--train-backen
 
 For profiling: `--use-pytorch-profiler` with `--profile-step-start` / `--profile-step-end`,
 `--record-memory-history` with `--memory-snapshot-path`, and `--tensorboard-dir`. See
-[Monitoring & Logging](/user-guide/monitoring).
+[Monitoring & Logging](/user-guide/monitoring). On fsdp, a running job started
+with `--api-server-port` also takes `POST /api/v1/profiles` with `target` (`train_actor` or
+`train_log_probs`), `num_microbatches`, an absolute `output_dir` every trainer node reaches, and
+optional `ranks`: the trainers record that many microbatches of the next rollout's first
+optimizer step, and the operation reports the trace directory.
 
 ---
 

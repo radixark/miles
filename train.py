@@ -4,12 +4,20 @@ import os
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
-from miles.ray.placement_group import create_components, create_trainer_handles, maybe_start_api_server, update_weights
+from miles.ray.placement_group import (
+    create_components,
+    create_trainer_handles,
+    create_training_loop_run_operations,
+    maybe_start_api_server,
+    profile_requests_context,
+    update_weights,
+)
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
 from miles.ray.specs.train import compute_trainer_configs
 from miles.utils import checkpoint_decay
 from miles.utils.async_utils import Disposer, with_disposer
 from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
+from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsHolder
 from miles.utils.ft_utils.mini_ft_controller import maybe_start_mini_ft_controller
 from miles.utils.lora.utils import lora_rollout_enabled
 from miles.utils.misc import should_run_periodic_action
@@ -42,12 +50,23 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     )
     inference_controller, rollout_executor, num_rollout_per_epoch = components
 
+    run_operations = create_training_loop_run_operations(args)
+    loop_settings = LoopSettingsHolder(
+        args,
+        restored=(
+            await rollout_executor.read_loop_settings(args.start_rollout_id - 1, load=args.load)
+            if args.start_rollout_id > 0
+            else None
+        ),
+    )
     disposer.add(
         maybe_start_api_server(
             args,
             trainer_models={"actor": actor_model},
             inference_controller=inference_controller,
             capability=capability,
+            run_operations=run_operations,
+            loop_settings=loop_settings,
         )
     )
     disposer.add(rollout_executor)
@@ -94,7 +113,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 await model.offload()
 
         # Persist data progress before model saving publishes the latest checkpoint.
-        await rollout_executor.save(rollout_id)
+        await rollout_executor.save(rollout_id, loop_settings=loop_settings.saved())
         if (not args.use_critic) or (rollout_id >= args.num_critic_only_steps):
             await save_training_model(actor_model)
         if args.use_critic:
@@ -136,13 +155,18 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                     await actor_model.offload()
             remove_train_output_refs(values)
         else:
-            await actor_model.train(rollout_id, rollout_data_pack)
+            async with profile_requests_context(run_operations, actor_model, rollout_id=rollout_id):
+                await actor_model.train(rollout_id, rollout_data_pack)
         remove_rollout_data_refs(args, rollout_data_pack)
         await rollout_executor.release(rollout_id)
 
-        external_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
+        # read once per rollout, so a change over the api server never splits one rollout's save and eval decisions
+        settings = loop_settings.current()
+        sentinel_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
+        checkpoint_requests = run_operations.claim_pending("checkpoint")
+        external_save = sentinel_save or bool(checkpoint_requests)
         if external_save or should_run_periodic_action(
-            rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
+            rollout_id, settings.save_interval, num_rollout_per_epoch, args.num_rollout
         ):
             await save(rollout_id, force_sync=external_save)
             if args.keep_recent_checkpoints is not None:
@@ -154,11 +178,14 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                     keep_every=args.keep_checkpoint_every,
                     pin_saved=external_save,
                 )
-            if external_save:
+            if sentinel_save:
                 os.remove(args.save_trigger_sentinel)
+            run_operations.mark_succeeded(checkpoint_requests, result={"rollout_id": rollout_id, "save": args.save})
 
         # One predicate for both blocks: the handoff below exists to feed this eval on the last rollout.
-        eval_due = should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout)
+        eval_due = should_run_periodic_action(
+            rollout_id, settings.eval_interval, num_rollout_per_epoch, args.num_rollout
+        )
         if rollout_id + 1 < args.num_rollout or eval_due:
             if args.colocate_memory_peak_device == "gpu":
                 await actor_model.clear_memory()

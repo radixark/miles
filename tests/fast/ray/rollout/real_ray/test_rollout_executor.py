@@ -347,7 +347,7 @@ class TestCheckpointing:
         executor.eval_generate_rollout = _RecordingRolloutFn("eval", calls)
         executor.data_source = MagicMock()
 
-        await executor.save(rollout_id=7)
+        await executor.save(rollout_id=7, loop_settings=None)
         await executor.load(rollout_id=7, load=str(tmp_path))
 
         assert calls == [
@@ -377,7 +377,7 @@ class TestCheckpointing:
         executor.eval_generate_rollout = _RecordingRolloutFn("eval", calls)
         executor.data_source = MagicMock()
 
-        await executor.save(rollout_id=5)
+        await executor.save(rollout_id=5, loop_settings=None)
 
         executor.data_source.save.assert_called_once()
         assert ("train", "save") in calls
@@ -402,7 +402,7 @@ class TestCheckpointing:
         executor.eval_generate_rollout = _RecordingRolloutFn("eval", calls)
         executor.data_source = MagicMock()
 
-        await executor.save(rollout_id=3)
+        await executor.save(rollout_id=3, loop_settings=None)
         await executor.load(rollout_id=3, load=str(tmp_path))
 
         executor.data_source.save.assert_called_once()
@@ -428,7 +428,7 @@ class TestCheckpointing:
         executor.eval_generate_rollout = lambda *a, **kw: None
         executor.data_source = MagicMock()
 
-        await executor.save(rollout_id=1)
+        await executor.save(rollout_id=1, loop_settings=None)
         await executor.load(rollout_id=1, load=str(tmp_path))
 
         executor.data_source.load.assert_called_once()
@@ -453,7 +453,7 @@ class TestCheckpointing:
         executor.eval_generate_rollout = None
         executor.data_source = MagicMock()
 
-        await executor.save(rollout_id=9)
+        await executor.save(rollout_id=9, loop_settings=None)
 
         assert [one for one, _ in recorder.snapshots] == [args]
 
@@ -901,7 +901,7 @@ class TestCheckpointWithoutARolloutFunction:
         )
         executor.data_source = MagicMock()
 
-        await executor.save(3)
+        await executor.save(3, loop_settings=None)
         await executor.load(3, load=str(tmp_path))
 
         assert executor.generate_rollout is None
@@ -944,7 +944,7 @@ class TestCheckpointWithoutARolloutFunction:
         executor = await _make_executor(args)
         executor.data_source = MagicMock()
 
-        await executor.save(6)
+        await executor.save(6, loop_settings=None)
 
         executor.data_source.save.assert_called_once()
         assert [one for one, _ in recorder.snapshots] == [args]
@@ -968,7 +968,7 @@ class TestCheckpointWithoutARolloutFunction:
         executor.eval_generate_rollout = _RecordingRolloutFn("eval", calls)
         executor.data_source = MagicMock()
 
-        await executor.save(rollout_id=2)
+        await executor.save(rollout_id=2, loop_settings=None)
         await executor.load(rollout_id=2, load=str(tmp_path))
 
         assert calls == [("eval", "save"), ("eval", "load")]
@@ -995,7 +995,7 @@ class TestCheckpointOfADistinctEvalRolloutFunction:
         executor.generate_rollout = MagicMock()
         executor.eval_generate_rollout = MagicMock()
 
-        await executor.save(7)
+        await executor.save(7, loop_settings=None)
         await executor.load(7, load=str(tmp_path))
 
         executor.generate_rollout.save.assert_called_once()
@@ -1011,7 +1011,7 @@ class TestCheckpointOfADistinctEvalRolloutFunction:
         executor.generate_rollout = shared
         executor.eval_generate_rollout = shared
 
-        await executor.save(7)
+        await executor.save(7, loop_settings=None)
         await executor.load(7, load=str(tmp_path))
 
         shared.save.assert_called_once()
@@ -1027,7 +1027,7 @@ class TestCheckpointOfADistinctEvalRolloutFunction:
         executor.generate_rollout = _AlwaysEqualRolloutFn("train", calls)
         executor.eval_generate_rollout = _AlwaysEqualRolloutFn("eval", calls)
 
-        await executor.save(4)
+        await executor.save(4, loop_settings=None)
         await executor.load(4, load=str(tmp_path))
 
         assert calls == [
@@ -1062,7 +1062,7 @@ class TestCheckpointOfADistinctEvalRolloutFunction:
         executor.generate_rollout = _RecordingRolloutFn("train", calls)
         executor.eval_generate_rollout = _RecordingRolloutFn("eval", calls)
 
-        await executor.save(2)
+        await executor.save(2, loop_settings=None)
         await executor.load(2, load=str(tmp_path))
 
         assert calls == []

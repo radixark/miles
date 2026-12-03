@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from tests.fast.fixtures.args_fixtures import (
+    parse_fsdp_test_config,
     parse_megatron_test_config,
     parser_defaults,
     resolve_parse_boundary_configs,
@@ -21,6 +22,7 @@ from miles.ray.placement_group import (
     attach_trainers_to_rollout,
     create_rollout_components,
     create_trainer_handles,
+    create_training_loop_run_operations,
     create_training_model,
     init_training_models,
     take_over_trainers,
@@ -31,9 +33,12 @@ from miles.ray.rollout.server_cell import ServerCellMetadata
 from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.ray.train_actor import WeightUpdateOutput
 from miles.rollout.session.types import SessionServerInstance
-from miles.utils.args.runtime import AllConfig
+from miles.utils.args.runtime import AllConfig, OrchestratorConfig
 from miles.utils.audit_utils.checksum_utils import ChecksumCollectionFailure
 from miles.utils.context_lock import ContextLock
+from miles.utils.ft_utils.api_server.loop_settings import LoopSettingsConflictError, LoopSettingsHolder
+from miles.utils.ft_utils.api_server.models import LoopSettings, LoopSettingsPatch
+from miles.utils.ft_utils.api_server.operations import OperationUnavailableError
 from miles.utils.init_once import InitState
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.workers.types import DeployComponent, DeploymentIdentity
@@ -1200,3 +1205,18 @@ class TestCreateComponents:
             await driver
 
         assert sorted(cancelled) == ["rollout", "trainers"]
+
+
+class TestTrainingLoopRunOperations:
+    def test_the_orchestrator_config_carries_what_the_refusals_read(self) -> None:
+        """The loop builds its store from the orchestrator's slice of the arguments, not the full parse."""
+        args = OrchestratorConfig.slice_from(parse_fsdp_test_config("--use-pytorch-profiler"))
+
+        with pytest.raises(OperationUnavailableError, match="--use-pytorch-profiler"):
+            create_training_loop_run_operations(args).submit("profile")
+        loop_settings = LoopSettingsHolder(args)
+        assert loop_settings.current() == LoopSettings(
+            save_interval=args.save_interval, eval_interval=args.eval_interval
+        )
+        with pytest.raises(LoopSettingsConflictError, match="without --save"):
+            loop_settings.patch(LoopSettingsPatch(save_interval=1))
