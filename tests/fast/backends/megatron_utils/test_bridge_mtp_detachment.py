@@ -43,3 +43,15 @@ def test_bridge_mtp_runtime_depth(apply_bridge_runtime_config, runtime_args, mtp
     apply_bridge_runtime_config(provider, runtime_args)
 
     assert provider.mtp_num_layers == expected_layers
+
+
+@pytest.mark.parametrize("repeated", [True, False])
+def test_bridge_mtp_repeated_layer(apply_bridge_runtime_config, runtime_args, repeated: bool) -> None:
+    """The provider takes --mtp-use-repeated-layer from args, so one MTP layer can run at several depths."""
+    runtime_args.backend.mtp_num_layers = 3
+    runtime_args.backend.mtp_use_repeated_layer = repeated
+    provider = SimpleNamespace(mtp_num_layers=1, mtp_use_repeated_layer=not repeated)
+
+    apply_bridge_runtime_config(provider, runtime_args)
+
+    assert (provider.mtp_num_layers, provider.mtp_use_repeated_layer) == (3, repeated)
