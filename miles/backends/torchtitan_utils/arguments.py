@@ -33,8 +33,8 @@ class TorchtitanArgs(FSDPArgs):
     titan_fp8_recipe: str | None = None
     # module FQN substrings kept in BF16 when --titan-fp8-recipe is set
     titan_fp8_filter_fqns: list[str] = field(default_factory=list)
-    # with --optimizer-cpu-offload: fp32 params and grads stay on the device and only AdamW steps on the host, one
-    # grad copy down and one param copy up per step (host_adamw.py); without it they live on the host too
+    # with --optimizer-cpu-offload: fp32 params and grads stay on the device and only the AdamW update runs on the host,
+    # one grad copy down and one param copy up per step (host_adamw.py); without it they live on the host too
     titan_params_on_device: bool = False
 
 

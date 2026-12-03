@@ -1,11 +1,11 @@
 """Qwen3-30B-A3B GRPO on one TPU v7x 2x2x1 host: torchtitan trainer + sglang-torchtpu rollout.
 
 sglang serves the policy with TP 4 + EP 4 on devices 4-7 and the trainer runs on devices 0-3
-(scripts/tpu/torchtitan_launch.py). Its fp32 params and grads stay on the device (~61 GB of each device's 96 GB) and
-AdamW steps on the host (`--optimizer-cpu-offload --titan-params-on-device`), so each trainer process holds ~120 GB of
-host RAM (fp32 masters, their grads and the moments). The trainer
-keeps every expert on each rank (EP 1): torchtitan's all-to-all dispatcher syncs its splits to the host, which a
-compiled TPU program cannot.
+(scripts/tpu/torchtitan_launch.py). Its fp32 params and grads stay on the device (~61 GB; the trainer peaks at
+~90.5 of 94.7 GB HBM at --seq-length 8192) and the AdamW update runs on the host (`--optimizer-cpu-offload
+--titan-params-on-device`), so each trainer process holds ~120 GB of host RAM (fp32 masters, their grads and the
+moments). The trainer keeps every expert on each rank (EP 1): torchtitan's all-to-all dispatcher syncs its splits to
+the host, which a compiled TPU program cannot.
 Run `prepare` once, then `sglang` in its own shell (it stays in the foreground), then `train`: sglang reports
 healthy only once `train` joins.
 scripts/tpu/README.md describes the environment both expect.

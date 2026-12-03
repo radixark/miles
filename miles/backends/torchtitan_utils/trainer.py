@@ -67,7 +67,8 @@ class TitanTrainer(Configurable):
         compile_backend: str | None = None
         # --true-on-policy-mode: the forward runs the rollout engine's batch-invariant ops (true_on_policy.py)
         true_on_policy: bool = False
-        # --titan-params-on-device: fp32 params and grads stay on the device and AdamW steps on the host (host_adamw.py)
+        # --titan-params-on-device: fp32 params and grads stay on the device; the AdamW update runs on the host
+        # (host_adamw.py)
         params_on_device: bool = False
 
         def __post_init__(self) -> None:
