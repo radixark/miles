@@ -658,7 +658,7 @@ def cmd_tpu_nightly_success(args: argparse.Namespace, gh: GitHub) -> None:
         if job["name"].startswith("smoke (") and job.get("conclusion") == "success"
     ]
     elements = run_header(run) + [md(f"**Passed rows ({len(rows)})**\n" + "\n".join(rows))]
-    card = build_card(f"{run['name']}: PASSED", "green", elements, [("View run on GitHub", run["html_url"])])
+    card = build_card("miles (TPU) Nightly Test: PASS", "green", elements, [("View run on GitHub", run["html_url"])])
     post_card(card, args.webhook, args.dry_run)
 
 

@@ -733,7 +733,7 @@ def test_tpu_nightly_success_card_lists_passed_rows_with_durations(monkeypatch, 
 
     assert HANDLER.main() == 0
     card = json.loads(capsys.readouterr().out)
-    assert card["card"]["header"]["title"]["content"] == "PR Test (TPU): PASSED"
+    assert card["card"]["header"]["title"]["content"] == "miles (TPU) Nightly Test: PASS"
     assert card["card"]["header"]["template"] == "green"
     content = markdown(card)
     assert "**Passed rows (1)**\n- [smoke (qwen3_4b)](https://example/jobs/20) 42m30s" in content
