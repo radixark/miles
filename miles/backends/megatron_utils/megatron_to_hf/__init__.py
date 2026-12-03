@@ -1,6 +1,7 @@
 from .deepseekv3 import convert_deepseekv3_to_hf
 from .deepseekv4 import convert_deepseekv4_to_hf
 from .deepseekv4_1 import convert_deepseekv4_1_to_hf
+from .ergo import convert_ergo_to_hf
 from .glm4 import convert_glm4_to_hf
 from .glm4moe import convert_glm4moe_to_hf
 from .glm5_next import convert_glm5_next_to_hf
@@ -87,6 +88,8 @@ def _convert_to_hf_core(args, model_name, name, param):
         converted_named_tensors = convert_mimo_to_hf(args.backend, name, param)
     elif "kimi_k3" in model_name:
         converted_named_tensors = convert_kimi_k3_to_hf(args, name, param)
+    elif "ergo" in model_name:
+        converted_named_tensors = convert_ergo_to_hf(args, name, param)
     elif "kimivl" in model_name:
         converted_named_tensors = convert_kimivl_to_hf(args.backend, name, param)
     elif "kimi_k25" in model_name or "kimik25" in model_name:

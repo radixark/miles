@@ -5,7 +5,9 @@ from sglang.srt.utils import get_device
 
 from miles.utils.workers.argv_utils import render_cli_argv
 
-_ALWAYS_RENDER_FIELDS = ("trust_remote_code", "model_path", "host", "port", "device")
+# moe_a2a_backend: models may replace an unset backend (e.g. with DeepEP when EP > 1), so an explicit
+# `--moe-a2a-backend none` must reach the argv even though it equals the default
+_ALWAYS_RENDER_FIELDS = ("trust_remote_code", "model_path", "host", "port", "device", "moe_a2a_backend")
 
 
 def server_args_to_argv(server_args_dict: dict) -> list[str]:

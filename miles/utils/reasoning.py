@@ -18,6 +18,8 @@ REASONING_DELIMITERS: dict[str, tuple[str | None, str]] = {
     "gemma4": ("<|channel>", "<channel|>"),
     "kimi_vl": ("◁think▷", "◁/think▷"),
     "think": ("<think>", "</think>"),
+    # Ergo's CONTROL pieces, spelled out by its training tokenizer (the engine decodes them to nothing)
+    "ergo": ("<ctrl1>", "<ctrl2>"),
     "legacy_response": (None, "###Response"),
 }
 
@@ -48,6 +50,7 @@ _TRAILING_END_TOKENS: dict[str, tuple[str, ...]] = {
     "muse_spark": ("<|eot|>", "<|eom|>"),
     "gemma4": ("<turn|>",),
     "think": ("<|im_end|>", "<｜end▁of▁sentence｜>", "[e~["),
+    "ergo": ("<ctrl100>",),
 }
 
 

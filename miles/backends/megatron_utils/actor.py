@@ -577,6 +577,8 @@ class MegatronTrainRayActor(TrainRayActor):
         return (
             self.args.colocate
             and is_lora_enabled(self.args)
+            # without --offload-train the trainer runs without the memory saver, so there is no backup
+            and self.args.offload_train
             and self.args.offload_train_target == "cpu"
             and not self._switches_models
         )
