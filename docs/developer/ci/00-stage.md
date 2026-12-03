@@ -141,8 +141,8 @@ test files. Each run is one launcher's recipe (the sglang-torchtpu engine and th
 2x2x1 host and sync weights over ICI) in a JobSet on sglang-torchtpu's GKE CI cluster, queued through its Kueue
 PR-gate queue alongside sglang-torchtpu's PR jobs. A PR runs every launcher only while it carries `run-ci-tpu`, again
 on every push; the nightly runs every launcher on `main`, and `workflow_dispatch` takes a launcher list and any branch.
-A nightly with a failed or timed-out row posts one card naming those rows to the Miles CI Lark group
-(`lark_notify.py tpu-nightly-failure`).
+Every nightly posts one card to the Miles CI Lark group: a red one naming its failed or timed-out rows
+(`lark_notify.py tpu-nightly-failure`), or a green one listing the passed rows (`lark_notify.py tpu-nightly-success`).
 It runs only in `radixark/miles`, on every trigger: the cluster and the `dev-tpu` / `pr-<number>-tpu` images belong to that
 repository. Fork PRs cannot run it either: the cluster's credentials come from GitHub's OIDC token through Workload
 Identity Federation.
