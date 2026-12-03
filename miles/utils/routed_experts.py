@@ -26,6 +26,18 @@ def uses_addition_r3(pause_generation_mode: str) -> bool:
     return pause_generation_mode != "retract"
 
 
+def num_forwarded_rows(rows: np.ndarray | None) -> int:
+    """Rows a forward produced, leaving out the trailing -1 rows of tokens no forward ran yet.
+
+    ``append_observation_tokens`` pads a tool observation with -1 rows; an incremental fetch starts
+    at the first of them, so the next forward's rows replace them.
+    """
+    if rows is None or len(rows) == 0:
+        return 0
+    forwarded = np.flatnonzero(~(rows.reshape(len(rows), -1) == -1).all(axis=1))
+    return int(forwarded[-1]) + 1 if forwarded.size else 0
+
+
 def decode_routed_experts(
     payload: str, num_tokens: int, num_layers: int, *, allow_extra_tail_row: bool = False
 ) -> np.ndarray:

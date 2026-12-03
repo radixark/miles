@@ -31,7 +31,7 @@ from miles.utils.output_store.plan import (
     store_ref_from_dict,
 )
 from miles.utils.processing_utils import encode_image_for_rollout_engine, extract_multimodal_train_inputs
-from miles.utils.routed_experts import decode_routed_experts, uses_addition_r3
+from miles.utils.routed_experts import decode_routed_experts, num_forwarded_rows, uses_addition_r3
 from miles.utils.types import Sample
 
 
@@ -323,11 +323,11 @@ def _merge_routed_experts(args, sample: Sample, payload: dict, output: dict):
     if start == 0:
         return patch
     retained = sample.rollout_routed_experts
-    assert retained is not None and len(retained) == start, (
-        f"additional R3 asked for rows from {start} but the sample retains "
-        f"{0 if retained is None else len(retained)}"
-    )
-    return np.concatenate([retained, patch])
+    assert (
+        retained is not None and num_forwarded_rows(retained) == start
+    ), f"additional R3 asked for rows from {start} but the sample retains {num_forwarded_rows(retained)}"
+    # rows past start pad a tool observation no forward ran; this response's rows replace them
+    return np.concatenate([retained[:start], patch])
 
 
 def get_indexer_topk_from_response(args, output, sample):
