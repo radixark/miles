@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 from tqdm import tqdm
 
+from miles.backends.sglang_utils.arguments import sglang_num_dp_ranks
 from miles.rollout.base_types import GenerateFnInput, RolloutFnEvalOutput, RolloutFnTrainOutput
 from miles.rollout.filter_hub.base_types import MetricGatherer
 from miles.rollout.filter_hub.common_filters import apply_preput_filters
@@ -115,7 +116,10 @@ class GenerateState(metaclass=SingletonMeta):
             self.group_sampling_seeds = [sampling_seed_base + i for i in range(args.n_samples_per_prompt)]
 
         # dp rank balancing
-        self.dp_counts = [0] * (args.sglang.common_value("dp_size") or 1)
+        self.dp_counts = [0] * sglang_num_dp_ranks(
+            dp_size=args.sglang.actor_value("dp_size") or 1,
+            attn_dp_size=args.sglang.actor_value("attn_dp_size") or 1,
+        )
         self.dp_rank = 0
 
         self.reset()

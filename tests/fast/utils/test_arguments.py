@@ -1384,7 +1384,7 @@ def test_sglang_parallel_sizes_keep_server_args_destinations():
         [
             "--sglang-tp-size",
             "6",
-            "--sglang-data-parallel-size",
+            "--sglang-attention-data-parallel-size",
             "2",
             "--sglang-pipeline-parallel-size",
             "3",
@@ -1396,7 +1396,6 @@ def test_sglang_parallel_sizes_keep_server_args_destinations():
     )
     args.rollout_num_gpus_per_engine = 8 * args.sglang_pp_size
     args.true_on_policy_mode = False
-    args.sglang_enable_dp_attention = True
     args.loss_type = "policy_loss"
     args.use_session_server = False
     args.recompute_logprobs_via_prefill = False
@@ -1404,7 +1403,7 @@ def test_sglang_parallel_sizes_keep_server_args_destinations():
     validate_sglang_args(args)
 
     assert args.sglang_tp_size == 8
-    assert args.sglang_dp_size == 2
+    assert args.sglang_attn_dp_size == 2
     assert args.sglang_pp_size == 3
     assert args.sglang_ep_size == 4
     assert args.sglang_attn_cp_size == 5
@@ -3213,8 +3212,8 @@ class TestMultiLoRAValidation:
 
     @pytest.mark.parametrize(
         "attention_dp",
-        [["--sglang-attn-dp-size", "2"], ["--sglang-enable-dp-attention", "--sglang-dp-size", "2"]],
-        ids=["attn-dp-size", "deprecated-enable-dp-attention"],
+        [["--sglang-attn-dp-size", "2"], ["--sglang-attention-data-parallel-size", "2"]],
+        ids=["attn-dp-size", "attention-data-parallel-size"],
     )
     def test_rejects_sglang_attention_dp(self, attention_dp):
         """Attention DP serves only pinned adapters, which multi-LoRA could never swap out of its slots."""
@@ -3347,13 +3346,12 @@ class TestDebugUnifiedGradFusedLogprobArgument:
             [
                 "--sglang-tensor-parallel-size",
                 "2",
-                "--sglang-data-parallel-size",
+                "--sglang-attention-data-parallel-size",
                 "3",
                 "--sglang-pipeline-parallel-size",
                 "4",
                 "--sglang-expert-parallel-size",
                 "5",
-                "--sglang-enable-dp-attention",
             ],
             (2, 3, 4, 5),
         ),
@@ -3361,13 +3359,12 @@ class TestDebugUnifiedGradFusedLogprobArgument:
             [
                 "--sglang-tp-size",
                 "2",
-                "--sglang-dp-size",
+                "--sglang-attn-dp-size",
                 "3",
                 "--sglang-pp-size",
                 "4",
                 "--sglang-ep-size",
                 "5",
-                "--sglang-enable-dp-attention",
             ],
             (2, 3, 4, 5),
         ),
@@ -3379,8 +3376,9 @@ def test_sglang_parallel_sizes_use_short_namespace_fields(parallel_args, expecte
     RouterConfig.add_arguments(parser)
     args = parser.parse_args(parallel_args)
 
-    assert (args.sglang_tp_size, args.sglang_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected
+    assert (args.sglang_tp_size, args.sglang_attn_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected
     assert not hasattr(args, "sglang_tensor_parallel_size")
+    assert not hasattr(args, "sglang_attention_data_parallel_size")
     assert not hasattr(args, "sglang_data_parallel_size")
     assert not hasattr(args, "sglang_pipeline_parallel_size")
     assert not hasattr(args, "sglang_expert_parallel_size")
@@ -3395,7 +3393,7 @@ def test_sglang_parallel_sizes_use_short_namespace_fields(parallel_args, expecte
     validate_sglang_args(args)
 
     assert args.sglang_tp_size == 8
-    assert (args.sglang_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected[1:]
+    assert (args.sglang_attn_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected[1:]
 
 
 def test_sglang_parallel_size_aliases_keep_last_value():
@@ -4588,7 +4586,6 @@ class TestMultimodalTokenSpaceProcessingArgs:
         "model_config_parser": "auto",
         "json_model_override_args": "{}",
         "image_processor_backend": "auto",
-        "disable_fast_image_processor": False,
         "mm_process_config": None,
         "token_space_preprocess_cache_dir": None,
         "mm_attention_backend": None,

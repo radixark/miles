@@ -273,7 +273,7 @@ def _train(args: ScriptArgs):
         f"--sglang-ep-size {engine_gpus} "
         "--sglang-attention-backend dsv4 "
         "--sglang-moe-runner-backend auto "
-        f"{f'--sglang-cuda-graph-max-bs-decode {args.sglang_cuda_graph_max_bs} ' if args.sglang_cuda_graph else '--sglang-disable-cuda-graph '}"
+        f"{f'--sglang-cuda-graph-max-bs-decode {args.sglang_cuda_graph_max_bs} ' if args.sglang_cuda_graph else '--sglang-disable-decode-cuda-graph --sglang-disable-prefill-cuda-graph '}"
         f"--sglang-max-running-requests {args.sglang_max_running_requests} "
         f"{'' if args.sglang_radix_cache else '--sglang-disable-radix-cache '}"
         f"--sglang-mem-fraction-static {args.sglang_mem_fraction_static} "
@@ -283,6 +283,11 @@ def _train(args: ScriptArgs):
     )
     if is_lora:
         sglang_args += f"--sglang-lora-backend triton --sglang-max-lora-rank {args.lora_rank} "
+    if args.sglang_engram_host_table:
+        # the per-node copy passes a memfd through /proc, which cannot cross a
+        # node boundary; engines wider than a node keep per-rank slices
+        replication = "none" if engine_gpus > args.num_gpus_per_node else "per_node"
+        sglang_args += f'--sglang-engram-config \'{{"placement": "cpu", "replication": "{replication}"}}\' '
     extra_env_vars = {
         "SGLANG_SKIP_CHECKPOINT_LOAD_CHECK": "1",
         "NCCL_CUMEM_ENABLE": "1",
@@ -300,10 +305,6 @@ def _train(args: ScriptArgs):
         "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "0",
         "SGLANG_OPT_FUSE_WQA_WKV": "0",
         "SGLANG_DISABLE_MULTIMEM_AG": "1",
-        "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "1" if args.sglang_engram_host_table else "0",
-        # the shared layout passes a memfd through /proc, which cannot cross a
-        # node boundary; engines wider than a node need the per-rank slices
-        "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT": ("per_rank" if engine_gpus > args.num_gpus_per_node else "shared"),
         "TORCHINDUCTOR_COMPILE_THREADS": "1",
         "PYTHONFAULTHANDLER": "1",
         "CUDA_DEVICE_MAX_CONNECTIONS": "1",

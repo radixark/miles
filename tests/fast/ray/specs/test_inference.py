@@ -877,7 +877,7 @@ class TestInferenceEnginePortSchema:
                 server_groups=[{"worker_type": "regular", "num_gpus": 4, "num_gpus_per_engine": 2}]
             )
         )
-        args = make_args(sglang_config=str(config_path), rollout_num_gpus=4, sglang_dp_size=3)
+        args = make_args(sglang_config=str(config_path), rollout_num_gpus=4, sglang_attn_dp_size=3)
 
         ports = {info.name: info for info in specs_inference_engine(args)[0].port_infos}
 
@@ -1701,12 +1701,12 @@ class TestGroupDpPortReservation:
             "        num_gpus: 4\n"
             "        num_gpus_per_engine: 2\n"
             "        overrides:\n"
-            "          dp_size: 5\n"
+            "          attn_dp_size: 5\n"
             "      - worker_type: regular\n"
             "        num_gpus: 4\n"
             "        num_gpus_per_engine: 2\n"
         )
-        args = make_args(sglang_config=str(config_path), rollout_num_gpus=8, sglang_dp_size=3)
+        args = make_args(sglang_config=str(config_path), rollout_num_gpus=8, sglang_attn_dp_size=3)
 
         specs = specs_inference_engine(args)
 
