@@ -5,7 +5,7 @@ Post Miles CI health cards to a Lark group via an incoming webhook.
 Used by .github/workflows/ci-lark-notify.yml (scheduled PR Test results),
 .github/workflows/docker-build.yml (failed automatic image builds),
 .github/workflows/build-wheels.yml (failed wheel builds and publication), and
-.github/workflows/pr-test-tpu.yml (failed or timed-out rows of the TPU nightly). Needs
+.github/workflows/pr-test-tpu.yml (the TPU nightly's result). Needs
 GITHUB_TOKEN and LARK_WEBHOOK, or --dry-run to print the card JSON instead of posting.
 """
 
@@ -609,24 +609,27 @@ def failed_steps(job: dict) -> list[str]:
     return [step["name"] for step in job.get("steps") or [] if step.get("conclusion") in FAILED_CONCLUSIONS]
 
 
-def render_build_failure(run: dict, failed: list) -> dict:
+def run_header(run: dict) -> list:
     repo_url = run["html_url"].split("/actions/")[0]
     sha = run["head_sha"]
     subject = ((run.get("head_commit") or {}).get("message") or "").splitlines()
     commit_md = f"[`{sha[:9]}`]({repo_url}/commit/{sha}) {subject[0] if subject else ''}"
     trigger = "Scheduled run" if run["event"] == "schedule" else f"{run['event']} to {run['head_branch']}"
+    return [
+        md(f"{grey('Miles commit')}  {commit_md}"),
+        kv_columns([("Trigger", trigger), ("Started", fmt_local(parse_time(run.get("run_started_at"))))]),
+        HR,
+    ]
+
+
+def render_build_failure(run: dict, failed: list) -> dict:
     rows = []
     for job in failed[:MAX_LISTED_JOBS]:
         steps = ", ".join(f"`{name}`" for name in failed_steps(job))
         rows.append(f"- [{job['name']}]({job['html_url']})" + (f" at {steps}" if steps else f" ({job['conclusion']})"))
     if len(failed) > MAX_LISTED_JOBS:
         rows.append(f"- ... and {len(failed) - MAX_LISTED_JOBS} more")
-    elements = [
-        md(f"{grey('Miles commit')}  {commit_md}"),
-        kv_columns([("Trigger", trigger), ("Started", fmt_local(parse_time(run.get("run_started_at"))))]),
-        HR,
-        md(f"**Failed jobs ({len(failed)})**\n" + "\n".join(rows)),
-    ]
+    elements = run_header(run) + [md(f"**Failed jobs ({len(failed)})**\n" + "\n".join(rows))]
     return build_card(f"{run['name']}: FAILED", "red", elements, [("View run on GitHub", run["html_url"])])
 
 
@@ -643,6 +646,20 @@ def cmd_build_failure(args: argparse.Namespace, gh: GitHub, conclusions: set[str
 def cmd_tpu_nightly_failure(args: argparse.Namespace, gh: GitHub) -> None:
     # a row that outruns its job's timeout-minutes ends cancelled, not failed
     cmd_build_failure(args, gh, FAILED_CONCLUSIONS | {"cancelled"})
+
+
+def cmd_tpu_nightly_success(args: argparse.Namespace, gh: GitHub) -> None:
+    # runs after pr-test-tpu-finish passed, so every smoke row that ran succeeded
+    run = gh.run(args.run_id)
+    rows = [
+        f"- [{job['name']}]({job['html_url']}) "
+        + fmt_duration((parse_time(job["completed_at"]) - parse_time(job["started_at"])).total_seconds())
+        for job in gh.run_jobs(run["id"])
+        if job["name"].startswith("smoke (") and job.get("conclusion") == "success"
+    ]
+    elements = run_header(run) + [md(f"**Passed rows ({len(rows)})**\n" + "\n".join(rows))]
+    card = build_card(f"{run['name']}: PASSED", "green", elements, [("View run on GitHub", run["html_url"])])
+    post_card(card, args.webhook, args.dry_run)
 
 
 # --------------------------------------------------------------------------
@@ -672,6 +689,9 @@ def main() -> int:
     p = sub.add_parser("tpu-nightly-failure", help="report failed or timed-out rows of the scheduled TPU smoke run")
     p.add_argument("--run-id", type=int, required=True)
 
+    p = sub.add_parser("tpu-nightly-success", help="report a scheduled TPU smoke run whose rows all passed")
+    p.add_argument("--run-id", type=int, required=True)
+
     args = parser.parse_args()
     if not args.token:
         print("GITHUB_TOKEN (or --token) is required", file=sys.stderr)
@@ -686,6 +706,7 @@ def main() -> int:
         "docker-build-failure": cmd_build_failure,
         "wheels-build-failure": cmd_build_failure,
         "tpu-nightly-failure": cmd_tpu_nightly_failure,
+        "tpu-nightly-success": cmd_tpu_nightly_success,
     }
     commands[args.command](args, gh)
     return 0
