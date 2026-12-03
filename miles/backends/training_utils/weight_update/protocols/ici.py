@@ -45,17 +45,20 @@ class UpdateWeightFromIci(WeightTransferProtocol):
     ) -> None:
         shared = tpu_shared_slice.spec()
         trainer_size = dist.get_world_size()
-        engine_devices = sum(engine_gpu_counts or ())
+        # offsets count from the first engine device, so an errored engine leaves a gap rather than shifting the rest
+        engine_slice_ranks = [
+            trainer_size + offset + rank
+            for offset, count in zip(engine_gpu_offsets or (), engine_gpu_counts or (), strict=True)
+            for rank in range(count)
+        ]
         # the engines find the store at slice rank 0; slice ranks past theirs (an OPD teacher) receive nothing
-        if shared.rank_offset != 0 or engine_devices == 0 or shared.size < trainer_size + engine_devices:
+        if shared.rank_offset != 0 or not engine_slice_ranks or max(engine_slice_ranks) >= shared.size:
             raise ValueError(
                 "--update-weight-transfer-mode ici puts the trainer at slice ranks 0.. and its engines right after: "
                 f"slice rank offset {shared.rank_offset} (must be 0), trainer ranks {trainer_size}, engine devices "
-                f"{engine_gpu_counts}, slice size {shared.size}"
+                f"{engine_gpu_counts} at offsets {engine_gpu_offsets}, slice size {shared.size}"
             )
-        source_of = {
-            dst: (dst - trainer_size) % trainer_size for dst in range(trainer_size, trainer_size + engine_devices)
-        }
+        source_of = {dst: (dst - trainer_size) % trainer_size for dst in engine_slice_ranks}
         self.rollout_engines = rollout_engines
         self.cell_updaters_of_cell_id = create_rollout_cell_updaters(self.args, rollout_engines, engine_cell_ids)
         self.is_sender = True
