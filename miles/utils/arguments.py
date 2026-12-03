@@ -427,9 +427,7 @@ def parse_args_and_get_parser(
         "sglang": sglang,
         "sglang_scaling": sglang_scaling,
         "sglang_model_routers": None,
-        "init_expected_num_cells": _compute_init_expected_num_cells(
-            args, sglang=sglang, sglang_scaling=sglang_scaling
-        ),
+        "init_expected_num_cells": _compute_init_expected_num_cells(args, sglang=sglang, sglang_scaling=sglang_scaling),
     }
     values.update(RouterConfig.from_args(args))
     return AllConfig.model_validate(values), parser
@@ -1683,11 +1681,12 @@ def miles_validate_args(args):
             )
 
     if args.update_weight_transfer_mode == "ici":
-        assert (
-            args.train_backend == "torchtitan"
-        ), "ICI weight transfer is implemented for the torchtitan trainer only."
+        assert args.train_backend == "torchtitan", "ICI weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "ICI weight transfer needs the engine on its own devices of the shared slice."
-        assert args.prefill_num_servers is None, "ICI weight transfer pairs the trainer with one engine; PD runs two."
+        assert args.prefill_num_servers is None, (
+            "ICI weight transfer pairs every trainer rank with a TP rank of an equal-sized decode engine; "
+            "PD's prefill and decode servers are not such engines."
+        )
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for ICI weight transfer."
         assert (
             not args.use_critic
@@ -1779,9 +1778,7 @@ def miles_validate_args(args):
 
     if args.offload_train_target == "disk":
         assert args.offload_train, "--offload-train-target=disk requires --offload-train"
-        assert (
-            args.train_backend == "megatron"
-        ), "--offload-train-target=disk is only supported on the megatron backend"
+        assert args.train_backend == "megatron", "--offload-train-target=disk is only supported on the megatron backend"
         assert args.offload_train_disk_chunk_mb > 0, "--offload-train-disk-chunk-mb must be positive"
         logger.info(
             f"Train offload target=disk, dir={args.offload_train_disk_dir}, "
@@ -1826,9 +1823,7 @@ def miles_validate_args(args):
             assert (
                 args.stream_optimizer_state_page_cache_mb is None or args.stream_optimizer_state_page_cache_mb >= 0
             ), "--stream-optimizer-state-page-cache-mb must be >= 0"
-            assert (
-                args.use_distributed_optimizer
-            ), "--stream-optimizer-state-to-disk requires the distributed optimizer"
+            assert args.use_distributed_optimizer, "--stream-optimizer-state-to-disk requires the distributed optimizer"
             assert (
                 args.optimizer == "adam"
             ), f"--stream-optimizer-state-to-disk requires --optimizer adam, got {args.optimizer}"
