@@ -712,7 +712,7 @@ def test_tpu_nightly_card_names_failed_and_timed_out_rows_but_not_the_finish_job
 
     assert HANDLER.main() == 0
     card = json.loads(capsys.readouterr().out)
-    assert card["card"]["header"]["title"]["content"] == "PR Test (TPU): FAILED"
+    assert card["card"]["header"]["title"]["content"] == "miles (TPU) Nightly Test: FAIL"
     content = markdown(card)
     assert "- [smoke (qwen3_5 Qwen3.6-35B-A3B)](https://example/jobs/10) at `Run on TPU`" in content
     assert "- [smoke (qwen3_30b_a3b)](https://example/jobs/40) (cancelled)" in content
