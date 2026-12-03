@@ -109,6 +109,7 @@ def _connected_protocol(
     titan_fp8_recipe: str | None = None,
     trainer_size: int = 4,
     engine_gpu_counts: tuple[int, ...] = (4,),
+    engine_gpu_offsets: tuple[int, ...] | None = None,
 ) -> UpdateWeightFromIci:
     protocol = UpdateWeightFromIci(
         Namespace(
@@ -124,7 +125,9 @@ def _connected_protocol(
     ):
         engines = [engine] * len(engine_gpu_counts)
         cell_ids = [f"cell-{index}" for index in range(len(engine_gpu_counts))]
-        protocol.connect(engines, list(engine_gpu_counts), None, cell_ids, None, None, "all")
+        if engine_gpu_offsets is None:
+            engine_gpu_offsets = tuple(sum(engine_gpu_counts[:index]) for index in range(len(engine_gpu_counts)))
+        protocol.connect(engines, list(engine_gpu_counts), list(engine_gpu_offsets), cell_ids, None, None, "all")
     return protocol
 
 
@@ -253,6 +256,15 @@ def test_one_rank_sends_each_bucket_to_all_its_engine_ranks(membership):
         protocol.send_bucket(bucket)
         protocol.send_bucket(bucket)
     assert [(dst, tag) for _, dst, tag in membership.backend.sends] == [(3, 1), (5, 1), (3, 2), (5, 2)]
+
+
+def test_an_errored_engine_leaves_the_live_engines_on_their_slice_ranks(membership, receiver_contract):
+    """Four TP1 engines behind a 2-rank trainer lose the one at slice rank 3; the rest keep their senders."""
+    shared = tpu_shared_slice.SharedSlice(0, 6, "localhost", 29600)
+    live = dict(trainer_size=2, engine_gpu_counts=(1, 1, 1), engine_gpu_offsets=(0, 2, 3))
+    assert _connected_protocol(_Engine(), rank=0, shared=shared, **live)._dst_slice_ranks == [2, 4]
+    assert _connected_protocol(_Engine(), rank=1, shared=shared, **live)._dst_slice_ranks == [5]
+    assert receiver_contract.source_rank_key(3) not in membership.store.values
 
 
 def test_slice_ranks_past_the_engines_receive_nothing(membership):
