@@ -197,11 +197,11 @@ def build_trainer_processor(
     device: torch.device,
 ) -> TrainerProcessor:
     # Deferred: only SGLang builds with the token-space processor provide these modules.
+    from sglang.srt.hf_transformers import get_config, get_processor
     from sglang.srt.multimodal.cache import DiskPreprocessCache
     from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
     from sglang.srt.multimodal.token_space_mm_process.processor import TokenSpaceProcessor
     from sglang.srt.multimodal.token_space_mm_process.registry import register_token_space_models, strategy_for
-    from sglang.srt.hf_transformers import get_config, get_processor
 
     # Miles launches every rollout engine with trust_remote_code.
     trust_remote_code = True
