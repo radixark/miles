@@ -74,10 +74,10 @@ def init_orchestration_script(startup_info: OrchestratorStartupInfo, *, disposer
     disposer.add(finish_tracking)
     init_tracking(args)
     worker_env = observers.start_run(run_uuid=args.run_uuid, args=args)
-    if worker_env and ClusterBackend(args.cluster_backend) == ClusterBackend.KUBERNETES:
+    if worker_env and not ClusterBackend(args.cluster_backend).launches_workers_from_driver():
         logger.warning(
-            f"run observers set {sorted(worker_env)} for the workers, but the launcher starts a Kubernetes "
-            "run's workers, so they will not see these variables"
+            f"run observers set {sorted(worker_env)} for the workers, but under --cluster-backend "
+            f"{args.cluster_backend} the launcher starts the workers, so they will not see these variables"
         )
     observers.start_process("driver")
     # registered before the worker manager, so it runs after the workers are gone
