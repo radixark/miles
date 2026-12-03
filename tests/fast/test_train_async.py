@@ -47,6 +47,7 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         ft_components=[],
         hf_checkpoint=None,
         keep_old_actor=False,
+        load=None,
         num_critic_only_steps=0,
         num_rollout=0,
         offload_train=False,
@@ -458,3 +459,36 @@ class TestPatchedLoopSettings:
         await with_disposer(train_async_driver.train, _startup_info(args))
 
         assert components.actor_model.saved == [1, 3, 5]
+
+    async def test_a_relaunch_keeps_the_save_interval_patched_before_its_checkpoint(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A breakpoint or crash relaunch with unchanged arguments must not fall back to the launch interval."""
+        launch = dict(save="/ckpt", save_interval=6, api_server_port=8123, eval_uses_snapshots=False)
+        first_args = _make_args(num_rollout=4, **launch)
+        first = _install_driver_fakes(monkeypatch, first_args, [])
+        loop_settings = []
+        monkeypatch.setattr(
+            placement_group_mod, "start_api_server", lambda **kwargs: loop_settings.append(kwargs["loop_settings"])
+        )
+        loop_settings_patched = False
+        train = first.actor_model.train
+
+        async def train_patching_first(rollout_id: int, *args, **kwargs):
+            nonlocal loop_settings_patched
+            if not loop_settings_patched:
+                loop_settings[0].patch(LoopSettingsPatch(save_interval=3))
+                loop_settings_patched = True
+            return await train(rollout_id, *args, **kwargs)
+
+        monkeypatch.setattr(first.actor_model, "train", train_patching_first)
+        await with_disposer(train_async_driver.train, _startup_info(first_args))
+        assert first.actor_model.saved == [2, 3]
+
+        relaunch_args = _make_args(num_rollout=10, start_rollout_id=4, load="/ckpt", **launch)
+        second = _install_driver_fakes(monkeypatch, relaunch_args, [])
+        second.rollout_executor.saved_loop_settings = first.rollout_executor.saved_loop_settings
+        await with_disposer(train_async_driver.train, _startup_info(relaunch_args))
+
+        # every 3rd rollout plus the epoch ends and the last one; the launch interval would skip rollout 8
+        assert second.actor_model.saved == [5, 7, 8, 9]

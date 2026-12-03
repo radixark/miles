@@ -39,6 +39,7 @@ from miles.utils.audit_utils.event_logger.models import (
 )
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
+from miles.utils.ft_utils.api_server.models import LoopSettings, SavedLoopSettings
 from miles.utils.init_once import InitOnce
 from miles.utils.object_store import _MooncakeStoreObjectRef
 from miles.utils.output_store import dropped
@@ -421,7 +422,7 @@ class TestOutputSnapshotReplay:
             executor.data_source = data_source
             self._configure_async_executor(executor, args=args, rollout_fn=rollout_fn)
             await executor.get(rollout_id=1)
-            await executor.save(0)
+            await executor.save(0, loop_settings=None)
             (tmp_path / "latest_checkpointed_iteration.txt").write_text("0")
 
             resumed_fn = FailingRolloutFn(RolloutFnConstructorInput(args=args, data_source=_FakeDataSource(tmp_path)))
@@ -462,7 +463,7 @@ class TestOutputSnapshotReplay:
         """Checkpoint replay hands a batch the trainer never received to the resumed run."""
         executor = _make_executor(tmp_path, _CountingRolloutFn())
         executor._output_snapshotter.capture(trainer_model_id=None, rollout_id=3, data=[Sample(index=7)], metadata={})
-        await executor.save(2)
+        await executor.save(2, loop_settings=None)
         restored = _make_executor(tmp_path, _CountingRolloutFn())
         await restored.load(2, load=str(tmp_path))
 
@@ -476,7 +477,7 @@ class TestOutputSnapshotReplay:
         monkeypatch.setattr(rollout_executor_module, "split_train_data_by_dp", lambda *_args: [])
         monkeypatch.setattr(rollout_executor_module.object_store, "get_instance", _FakeObjectStore)
         assert (await restored.get(rollout_id=3)).sample_indices == [7]
-        await restored.save(2)
+        await restored.save(2, loop_settings=None)
         resumed_again = _make_executor(tmp_path, _CountingRolloutFn())
         await resumed_again.load(2, load=str(tmp_path))
         assert (await resumed_again.get(rollout_id=3)).sample_indices == [7]
@@ -494,7 +495,7 @@ class TestOutputSnapshotReplay:
 
         async def save_once_generated() -> None:
             await generated.wait()
-            await executor.save(2)
+            await executor.save(2, loop_settings=None)
 
         monkeypatch.setattr(executor, "_generate_rollout_data", generate_rollout_data)
         monkeypatch.setattr(rollout_executor_module, "convert_samples_to_train_data", lambda *_args, **_kw: {})
@@ -529,11 +530,11 @@ class TestOutputSnapshotReplay:
         monkeypatch.setattr(rollout_executor_module.object_store, "get_instance", _FakeObjectStore)
         fetching = asyncio.create_task(executor.get(rollout_id=3))
         await entered.wait()
-        await executor.save(2)
+        await executor.save(2, loop_settings=None)
         assert _load_executor_state(tmp_path, rollout_id=2) == {}
         release.set()
         await fetching
-        await executor.save(2)
+        await executor.save(2, loop_settings=None)
         data, _metadata = _load_executor_state(tmp_path, rollout_id=2)[None, 3]
         assert [sample.index for sample in data] == [7]
 
@@ -622,7 +623,7 @@ class TestOneDirectoryPerRolloutCheckpoint:
             executor._output_snapshotter.capture(
                 trainer_model_id=model_id, rollout_id=4, data=[Sample(index=4)], metadata={}
             )
-        await executor.save(4, completed_rollout_ids={"solver": 4, "verifier": 2})
+        await executor.save(4, completed_rollout_ids={"solver": 4, "verifier": 2}, loop_settings=None)
         assert set(_load_executor_state(tmp_path, rollout_id=4)) == {("verifier", 4)}
 
         restored = _make_executor(tmp_path, _CountingRolloutFn())
@@ -643,9 +644,22 @@ class TestOneDirectoryPerRolloutCheckpoint:
 
         monkeypatch.setattr(executor._output_snapshotter, "save", save)
 
-        await executor.save(2)
+        await executor.save(2, loop_settings=None)
 
         assert sorted(one.name for one in published.iterdir()) == ["data_source", "executor"]
+
+    async def test_the_loop_settings_in_force_are_saved_and_read_back(self, tmp_path: Path) -> None:
+        """A relaunch restores the intervals patched over the api server from the checkpoint it resumes."""
+        executor = _make_executor(tmp_path, _CountingRolloutFn())
+        saved = SavedLoopSettings(
+            launch=LoopSettings(save_interval=6, eval_interval=None),
+            current=LoopSettings(save_interval=2, eval_interval=None),
+        )
+
+        await executor.save(2, loop_settings=saved)
+
+        assert await executor.read_loop_settings(2, load=str(tmp_path)) == saved
+        assert await executor.read_loop_settings(2, load=None) is None
 
     async def test_an_interrupted_save_publishes_nothing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -658,7 +672,7 @@ class TestOneDirectoryPerRolloutCheckpoint:
 
         monkeypatch.setattr(executor._output_snapshotter, "save", fail)
         with pytest.raises(RuntimeError, match="save interrupted"):
-            await executor.save(2)
+            await executor.save(2, loop_settings=None)
 
         assert not compute_rollout_checkpoint_dir(tmp_path, rollout_id=2).exists()
         assert list((tmp_path / "rollout").glob(".tmp-*")) == []
@@ -666,10 +680,10 @@ class TestOneDirectoryPerRolloutCheckpoint:
     async def test_saving_the_same_rollout_again_replaces_the_published_directory(self, tmp_path: Path) -> None:
         """A re-save of one rollout id has to land whole, so the old directory is swapped out, not written into."""
         executor = _make_executor(tmp_path, _CountingRolloutFn())
-        await executor.save(2)
+        await executor.save(2, loop_settings=None)
         executor._output_snapshotter.capture(trainer_model_id=None, rollout_id=3, data=[Sample(index=7)], metadata={})
 
-        await executor.save(2)
+        await executor.save(2, loop_settings=None)
 
         data, _metadata = _load_executor_state(tmp_path, rollout_id=2)[None, 3]
         assert [sample.index for sample in data] == [7]
@@ -693,7 +707,7 @@ class TestOneDirectoryPerRolloutCheckpoint:
     async def test_a_file_missing_from_the_directory_is_refused(self, tmp_path: Path) -> None:
         """The directory is published whole, so a file missing inside it is corruption, not a fresh start."""
         executor = _make_executor(tmp_path, _CountingRolloutFn())
-        await executor.save(5)
+        await executor.save(5, loop_settings=None)
         (compute_rollout_checkpoint_dir(tmp_path, rollout_id=5) / "executor" / "state.pt").unlink()
 
         with pytest.raises(AssertionError, match="executor/state.pt"):
@@ -704,7 +718,7 @@ class TestOneDirectoryPerRolloutCheckpoint:
         executor = _make_executor(tmp_path, _CountingRolloutFn())
         executor.data_source = _CustomDataSource()
 
-        await executor.save(5)
+        await executor.save(5, loop_settings=None)
         await executor.load(5, load=str(tmp_path))
 
         assert not (compute_rollout_checkpoint_dir(tmp_path, rollout_id=5) / "data_source").exists()
@@ -732,7 +746,7 @@ class TestOneDirectoryPerRolloutCheckpoint:
         saved._output_snapshotter.capture(
             trainer_model_id=None, rollout_id=6, data=[sample_owning("stored")], metadata={}
         )
-        await saved.save(5)
+        await saved.save(5, loop_settings=None)
 
         deleted: list[list[str]] = []
 
@@ -755,7 +769,7 @@ class TestOneDirectoryPerRolloutCheckpoint:
         executor.args.save = None
 
         with pytest.raises(AssertionError, match="only saves when --save"):
-            await executor.save(2)
+            await executor.save(2, loop_settings=None)
 
         assert not (tmp_path / "rollout").exists()
 
@@ -765,7 +779,7 @@ class TestOneDirectoryPerRolloutCheckpoint:
         executor.args.save_debug_event_data = str(tmp_path / "absent-events")
 
         with pytest.raises(AssertionError, match="absent-events"):
-            await executor.save(5)
+            await executor.save(5, loop_settings=None)
 
         assert not compute_rollout_checkpoint_dir(tmp_path, rollout_id=5).exists()
 

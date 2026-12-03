@@ -50,6 +50,7 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         save_trigger_sentinel=None,
         skip_eval_before_train=False,
         start_rollout_id=0,
+        load=None,
         use_critic=False,
     )
     for key, value in overrides.items():
@@ -308,7 +309,7 @@ class TestCheckpointPublication:
         args = _make_args(num_rollout=1, save_interval=20)
         components = _install_driver_fakes(monkeypatch, args, events)
 
-        async def fail_rollout_save(rollout_id):
+        async def fail_rollout_save(rollout_id, *, loop_settings):
             raise OSError("rollout state write failed")
 
         components.rollout_executor.save = fail_rollout_save

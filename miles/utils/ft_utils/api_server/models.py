@@ -118,6 +118,14 @@ class LoopSettings(FrozenStrictBaseModel):
     eval_interval: int | None
 
 
+class SavedLoopSettings(FrozenStrictBaseModel):
+    """What a checkpoint keeps of the loop settings: the run's launch values beside the ones in force, so a relaunch
+    can tell a patch it should keep from a value its own arguments change."""
+
+    launch: LoopSettings
+    current: LoopSettings
+
+
 class LoopSettingsPatch(StrictBaseModel):
     """A field left out keeps its value; an interval cannot be switched off here."""
 

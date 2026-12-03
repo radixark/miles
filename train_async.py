@@ -45,7 +45,14 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     inference_controller, rollout_executor, num_rollout_per_epoch = components
 
     run_operations = create_training_loop_run_operations(args)
-    loop_settings = LoopSettingsHolder(args)
+    loop_settings = LoopSettingsHolder(
+        args,
+        restored=(
+            await rollout_executor.read_loop_settings(args.start_rollout_id - 1, load=args.load)
+            if args.start_rollout_id > 0
+            else None
+        ),
+    )
     disposer.add(
         maybe_start_api_server(
             args,
@@ -150,7 +157,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             await save_training_model(actor_model, rollout_id, force_sync)
             if args.use_critic:
                 await save_training_model(critic_model, rollout_id, force_sync)
-            await rollout_executor.save(rollout_id)
+            await rollout_executor.save(rollout_id, loop_settings=loop_settings.saved())
             if args.keep_recent_checkpoints is not None:
                 await asyncio.to_thread(
                     checkpoint_decay.prune_checkpoints,

@@ -226,7 +226,12 @@ async def _maybe_save_globally(
                 for trainer_model_id, trainer in trainers.items()
             )
         )
-        await rollout_executor.save(rollout_id, completed_rollout_ids=dict(rollout_ids))
+        await rollout_executor.save(
+            rollout_id,
+            completed_rollout_ids=dict(rollout_ids),
+            # its loop settings take no changes, so its launch arguments are all they would hold
+            loop_settings=None,
+        )
         if args.save is not None:
             MultiPolicyCheckpointState(leader_model_id=model_id, rollout_ids=dict(rollout_ids)).save(Path(args.save))
 

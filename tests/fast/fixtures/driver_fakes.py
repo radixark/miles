@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from miles.utils.data import RolloutDataPack
+from miles.utils.ft_utils.api_server.models import SavedLoopSettings
 from miles.utils.object_store import (
     BaseObjectStore,
     ObjectStoreGetResult,
@@ -48,6 +49,8 @@ class FakeRolloutExecutor:
         self.get = FakeRemoteMethod(self._get)
         self.eval = FakeRemoteMethod(self._eval)
         self.save = FakeRemoteMethod(self._save)
+        self.saved_loop_settings: dict[int, SavedLoopSettings | None] = {}
+        self.read_loop_settings = FakeRemoteMethod(self._read_loop_settings)
         self.report_eval_skip = FakeRemoteMethod(self._report_eval_skip)
         self.released: list[int] = []
         self.release = FakeRemoteMethod(self._release)
@@ -66,8 +69,18 @@ class FakeRolloutExecutor:
     async def _eval(self, rollout_id: int, **_kwargs: Any) -> None:
         self.events.append(f"eval:{rollout_id}")
 
-    async def _save(self, rollout_id: int) -> None:
+    async def _save(
+        self,
+        rollout_id: int,
+        completed_rollout_ids: dict[str, int] | None = None,
+        *,
+        loop_settings: SavedLoopSettings | None,
+    ) -> None:
         self.events.append(f"executor_save:{rollout_id}")
+        self.saved_loop_settings[rollout_id] = loop_settings
+
+    async def _read_loop_settings(self, rollout_id: int, *, load: str | None) -> SavedLoopSettings | None:
+        return self.saved_loop_settings.get(rollout_id) if load is not None else None
 
     async def _release(self, rollout_id: int) -> None:
         self.released.append(rollout_id)

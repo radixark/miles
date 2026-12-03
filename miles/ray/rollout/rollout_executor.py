@@ -48,6 +48,8 @@ from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRec
 from miles.utils.data import RolloutDataPack
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.environ import use_legacy_rollout_v1
+from miles.utils.ft_utils.api_server.loop_settings import read_saved_loop_settings, write_saved_loop_settings
+from miles.utils.ft_utils.api_server.models import SavedLoopSettings
 from miles.utils.function_registry import load_function
 from miles.utils.hf_utils.config import is_complete_hf_export
 from miles.utils.http_utils import init_http_client
@@ -453,7 +455,13 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
     # TODO the train and eval rollout functions will become one object, so one save/load is enough here
     # async but never awaits: the RPC layer runs sync methods on a thread, and an await-free coroutine is atomic against the rollout coroutines on this loop
-    async def save(self, rollout_id: int, completed_rollout_ids: dict[str, int] | None = None) -> None:
+    async def save(
+        self,
+        rollout_id: int,
+        completed_rollout_ids: dict[str, int] | None = None,
+        *,
+        loop_settings: SavedLoopSettings | None,
+    ) -> None:
         assert self.args.save is not None, "the orchestration only saves when --save is set"
 
         self._output_snapshotter.discard_completed(
@@ -469,6 +477,15 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                     eval_fn.save(dir_temp / _EVAL_GENERATE_ROLLOUT_DIRNAME)
             event_logger_checkpoint.snapshot(self.args, directory=dir_temp / event_logger_checkpoint.SNAPSHOT_DIRNAME)
             self._output_snapshotter.save(dir_temp / _EXECUTOR_DIRNAME)
+            if loop_settings is not None:
+                write_saved_loop_settings(dir_temp, loop_settings)
+
+    # async but never awaits, for the same reason as save
+    async def read_loop_settings(self, rollout_id: int, *, load: str | None) -> SavedLoopSettings | None:
+        """The loop settings the checkpoint of rollout_id kept, read where save wrote them."""
+        if load is None:
+            return None
+        return read_saved_loop_settings(compute_rollout_checkpoint_dir(load, rollout_id=rollout_id))
 
     # async but never awaits, for the same reason as save
     async def load(

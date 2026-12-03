@@ -18,13 +18,13 @@ class TestResponsiveCheckpointRpc:
             source = rpc.worker.data_source
             if method == "load":
                 source.release.set()
-                await rpc.handle.save(rollout_id=2)
+                await rpc.handle.save(rollout_id=2, loop_settings=None)
                 source.release.clear()
                 source.entered.clear()
 
             try:
                 async with asyncio.timeout(3.0):
-                    kwargs = {"load": str(tmp_path)} if method == "load" else {}
+                    kwargs = {"load": str(tmp_path)} if method == "load" else {"loop_settings": None}
                     await rpc.handle.submit_without_result(method, rollout_id=2, **kwargs)
                     assert await asyncio.to_thread(source.entered.wait, 2.0)
                     rpc.worker.loop.call_soon_threadsafe(rpc.worker.produce.set)
