@@ -2454,7 +2454,9 @@ def _sample_without_loss_has_no_gradient(args) -> bool:
         return False
     if args.train_backend != "megatron":
         return True
-    aux_loss_coeffs = args.moe_aux_loss_coeff if isinstance(args.moe_aux_loss_coeff, list) else [args.moe_aux_loss_coeff]
+    aux_loss_coeffs = (
+        args.moe_aux_loss_coeff if isinstance(args.moe_aux_loss_coeff, list) else [args.moe_aux_loss_coeff]
+    )
     # the router's auxiliary losses and its expert-bias update count every forwarded token
     return (
         all(coeff == 0 for coeff in aux_loss_coeffs)
