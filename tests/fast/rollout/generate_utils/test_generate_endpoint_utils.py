@@ -88,6 +88,15 @@ class TestComputeRequestPayloadExtraKey:
         assert halt_status is None
         assert payload["extra_key"] == "train:-:7"
 
+    @pytest.mark.parametrize("priority", [None, 0])
+    def test_request_priority_reaches_the_payload_only_when_set(self, priority: int | None):
+        payload, halt_status = compute_request_payload(
+            _make_args(), input_ids=[1, 2], sampling_params={}, request_priority=priority
+        )
+
+        assert halt_status is None
+        assert payload.get("priority") == priority and ("priority" in payload) == (priority is not None)
+
 
 class TestComputeRequestPayloadOutputStore:
     def make_args(self, **overrides) -> SimpleNamespace:

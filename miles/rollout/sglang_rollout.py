@@ -231,6 +231,8 @@ async def generate(
 
     if (extra_key := sample.kv_cache_namespace) is not None:
         payload["extra_key"] = extra_key
+    if sample.request_priority is not None:
+        payload["priority"] = sample.request_priority
     if lora_rollout_enabled(args):
         payload["lora_path"] = LORA_ADAPTER_NAME
 

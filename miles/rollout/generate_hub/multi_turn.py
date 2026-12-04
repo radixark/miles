@@ -59,6 +59,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             input.sampling_params,
             evaluation=input.evaluation,
             kv_cache_namespace=sample.kv_cache_namespace,
+            request_priority=sample.request_priority,
             # padded tool-observation rows are left for this forward to fill
             routed_experts_start_len=num_forwarded_rows(sample.rollout_routed_experts),
         )

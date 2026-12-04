@@ -125,6 +125,7 @@
         "group": "Qwen",
         "pages": [
          "models/qwen/index",
+         "models/qwen/qwen4",
          {
           "group": "Qwen3.8",
           "pages": [

@@ -287,6 +287,7 @@ def _load_model_state_with(
             role="actor",
             checkpointing_context=None,
             resume_from_ckpt=resume_from_ckpt,
+            adapter_no_load_optim=False,
         )
 
 
@@ -482,6 +483,7 @@ class TestCheckpointSourceRequirement:
                 role="actor",
                 checkpointing_context=context,
                 resume_from_ckpt=True,
+                adapter_no_load_optim=False,
             )
 
         assert (result.loaded_rollout_id, result.start_rollout_id) == (7, 8)
@@ -505,6 +507,7 @@ class TestCheckpointSourceRequirement:
                     role="actor",
                     checkpointing_context=context,
                     resume_from_ckpt=False,
+                    adapter_no_load_optim=False,
                 )
 
         load.assert_not_called()

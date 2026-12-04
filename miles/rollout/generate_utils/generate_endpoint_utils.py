@@ -129,6 +129,7 @@ def compute_request_payload(
     *,
     evaluation: bool = False,
     kv_cache_namespace: str | None = None,
+    request_priority: int | None = None,
     mm_token_expansion_start_len: int = 0,
     routed_experts_start_len: int = 0,
 ) -> tuple[dict[str, Any] | None, Sample.Status | None]:
@@ -161,6 +162,8 @@ def compute_request_payload(
         payload["image_data"] = [encode_image_for_rollout_engine(image) for image in image_data]
     if kv_cache_namespace is not None:
         payload["extra_key"] = kv_cache_namespace
+    if request_priority is not None:
+        payload["priority"] = request_priority
     # The caller holds R3 rows for this causal prefix of input_ids: ask only for the rest (additional R3).
     if routed_experts_start_len and uses_addition_r3(args.pause_generation_mode):
         payload["routed_experts_start_len"] = routed_experts_start_len
