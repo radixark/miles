@@ -124,6 +124,8 @@ def _setup_disk_offload_reclaim(disk_dir: str) -> None:
 
 
 class MegatronTrainRayActor(TrainRayActor):
+    _actor_params_dropped: bool = False
+
     @property
     def _trains_indexers(self) -> bool:
         # Megatron leaves --dsa-indexer-loss-coeff None unless set, which like 0 means no indexer loss
@@ -249,6 +251,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self._asleep = False
         self._grad_buffer_paused = False
+        self._actor_params_dropped = False
 
         if role == "critic":
             with ckpt_load_config.apply(args.backend):
@@ -536,6 +539,8 @@ class MegatronTrainRayActor(TrainRayActor):
             torch_memory_saver.pause(tag="default")
         else:
             torch_memory_saver.pause(tag=None)
+            if self.args.backend.disable_param_buffers_cpu_backup and self.role != "critic":
+                self._actor_params_dropped = True
 
         self._asleep = True
         print_memory("after offload model")
@@ -637,6 +642,22 @@ class MegatronTrainRayActor(TrainRayActor):
             raise ValueError(f"Cannot switch to unknown model tag: {target_tag}")
         self.weights_backuper.restore(target_tag)
         self._active_model_tag = target_tag
+        if target_tag == "actor":
+            self._actor_params_dropped = False
+
+    def _restore_actor_params_if_dropped(self) -> None:
+        """Restore live actor param buffers when offload dropped their unbacked storage.
+
+        ``save()`` and ``save_hf_model()`` read the live DDP tensors rather than
+        ``weights_backuper``. Callers must wake the actor up first.
+        """
+        if not self._actor_params_dropped:
+            return
+        assert not self._asleep, "callers must wake_up() before reading live actor weights"
+        assert (
+            self._enable_weight_backup
+        ), "actor param buffers were dropped across offload without a host backup to restore from"
+        self._switch_model("actor")
 
     def _set_replay_stage(self, stage: str) -> None:
         for m in all_replay_managers:
@@ -875,6 +896,7 @@ class MegatronTrainRayActor(TrainRayActor):
             log_rollout_data(rollout_id, self.args, rollout_data)
 
             # Train
+            self._restore_actor_params_if_dropped()
             num_rollouts = get_num_rollouts(self.args, rollout_data, num_optimizer_steps)
             self._set_replay_stage("replay_backward")
             with timer("actor_train"):
@@ -950,11 +972,13 @@ class MegatronTrainRayActor(TrainRayActor):
 
     @timer
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
+        """Save checkpoint (and optional HF export); callers must wake_up() an offloaded actor first."""
         self._heartbeat.bump()
         if self.args.debug_rollout_only:
             return
 
         self._finalize_pending_async_save()
+        self._restore_actor_params_if_dropped()
 
         save(
             self.args,
@@ -1008,6 +1032,7 @@ class MegatronTrainRayActor(TrainRayActor):
         """
         self._heartbeat.bump()
         assert self.snapshot_publisher is not None, "HF export requires a snapshot publisher"
+        self._restore_actor_params_if_dropped()
         save_hf_model(
             self.args,
             rollout_id,
@@ -1033,7 +1058,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 self._named_actor_weights(translate_gpu_to_cpu=True, include_model_companion=include_model_companion)
             )
         # use cpu backup only when weight is not live on gpu
-        if self.args.colocate or self._asleep or self._active_model_tag != "actor":
+        if self.args.colocate or self._asleep or self._active_model_tag != "actor" or self._actor_params_dropped:
             return {
                 name: tensor
                 for name, tensor in self.weights_backuper.get("actor").items()
@@ -1080,6 +1105,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 logger.warning("Skipping actor-to-rollout weight update because " "--debug-skip-weight-update is set.")
             if self.args.rematerialize_param_from_master_weight:
                 torch_memory_saver.pause(tag="param_buffer")
+                self._actor_params_dropped = True
             if process_groups_are_temporary:
                 destroy_process_groups()
             return WeightUpdateOutput(weight_version=None, failed_cell_ids=())
@@ -1122,6 +1148,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
         if self.args.rematerialize_param_from_master_weight:
             torch_memory_saver.pause(tag="param_buffer")
+            self._actor_params_dropped = True
         if process_groups_are_temporary:
             destroy_process_groups()
 
