@@ -56,10 +56,19 @@ class GroupedExpertsSpec:
         fc1_ref, fc2_ref = fc1.weight0, fc2.weight0
         fc1_width = fc1_ref.shape[1]
         if fc1_ref.dtype == torch.uint8:
-            # The MXFP4 bytes occupy fewer columns than the logical BF16 input.
+            # The MXFP4 bytes occupy fewer columns than the logical BF16 input; copy .allreduce
+            # so Megatron DDP and checkpoint export treat the expert LoRA params like the host weights.
             fc1_width = fc1.in_features
             fc1_ref = fc1_ref.new_empty((), dtype=fc1.params_dtype)
             fc2_ref = fc2_ref.new_empty((), dtype=fc2.params_dtype)
+            if hasattr(
+                fc1.weight0, "allreduce"
+            ):  # config-access-exempt: Megatron DDP marks expert weights with .allreduce
+                fc1_ref.allreduce = fc1.weight0.allreduce
+            if hasattr(
+                fc2.weight0, "allreduce"
+            ):  # config-access-exempt: Megatron DDP marks expert weights with .allreduce
+                fc2_ref.allreduce = fc2.weight0.allreduce
         fc1_prefix = context.naming.block_prefix(layer, fc1.weight0, list(self.gate_up_hf_leaves))
         # a selector names one expert ("experts.*.w1") or the packed module; shared-outer adapters cover them all
         if self.packed_targets:
