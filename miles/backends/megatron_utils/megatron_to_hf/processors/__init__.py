@@ -29,13 +29,19 @@ def quantize_params(args, megatron_name, converted_named_params, quantization_co
         and quantization_config.get("format") == "mxfp4-pack-quantized"
     )
     if not is_mxfp4_compressed_target and any(
-        name.endswith(".weight") and param.dtype == torch.uint8 and ".experts." in name
+        isinstance(param, torch.Tensor)
+        and name.endswith(".weight")
+        and param.dtype == torch.uint8
+        and ".experts." in name
         for name, param in converted_named_params
     ):
         converted_named_params = [
             (
                 (name, dequantize_mxfp4_rows(param, MXFP4_GROUP_SIZE))
-                if name.endswith(".weight") and param.dtype == torch.uint8 and ".experts." in name
+                if isinstance(param, torch.Tensor)
+                and name.endswith(".weight")
+                and param.dtype == torch.uint8
+                and ".experts." in name
                 else (name, param)
             )
             for name, param in converted_named_params
