@@ -1,8 +1,37 @@
 import json
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.schema import A, Arg, BaseConfig
+
+
+def parse_train_env_vars(train_env_vars: Mapping[str, Any] | str) -> Mapping[str, Any]:
+    if isinstance(train_env_vars, str):
+        parsed = json.loads(train_env_vars)
+        if not isinstance(parsed, Mapping):
+            raise ValueError(f"--train-env-vars must decode to a JSON object, got {type(parsed).__name__}")
+        return parsed
+    if not isinstance(train_env_vars, Mapping):
+        raise ValueError(
+            f"--train-env-vars must be a mapping or JSON object string, got {type(train_env_vars).__name__}"
+        )
+    return train_env_vars
+
+
+def validate_trainer_cpu_threads_args(args) -> None:
+    if args.trainer_cpu_threads is None:
+        return
+    if args.trainer_cpu_threads < 1:
+        raise ValueError(f"--trainer-cpu-threads must be >= 1, got {args.trainer_cpu_threads}")
+    env_vars = parse_train_env_vars(args.train_env_vars)
+    if "OMP_NUM_THREADS" in env_vars:
+        raise ValueError(
+            "Cannot set both --trainer-cpu-threads and OMP_NUM_THREADS in --train-env-vars: "
+            "--trainer-cpu-threads configures PyTorch intra-op threads and exports OMP_NUM_THREADS, "
+            "while OMP_NUM_THREADS in --train-env-vars also governs OpenMP/MKL/child processes. "
+            "Pass one or the other."
+        )
 
 
 class TrainConfig(BaseConfig):
@@ -44,6 +73,18 @@ class TrainConfig(BaseConfig):
             help="Extra environment variables for training process, e.g. PyTorch memory management ones.",
         ),
     ] = "{}"
+    trainer_cpu_threads: A[
+        int | None,
+        Arg(
+            help=(
+                "Number of PyTorch intra-op CPU threads (and exported OMP_NUM_THREADS) per trainer worker. "
+                "Cannot be combined with OMP_NUM_THREADS in --train-env-vars. "
+                "When unset, defaults to auto-sizing from available host/cgroup CPUs divided by --num-gpus-per-node "
+                "(capped at 48, without lowering single-worker non-Ray pools) if --optimizer-cpu-offload is enabled, "
+                "and leaves the process default unchanged otherwise."
+            ),
+        ),
+    ] = None
     train_memory_margin_bytes: A[
         int,
         Arg(help="Add margin for train memory allocation. By default we will reserve 1GB as margin."),

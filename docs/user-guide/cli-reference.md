@@ -239,7 +239,8 @@ Sections mirror the launch-script argument groups.
 | `--recompute-method` | enum | Megatron default | `uniform` or `block`. |
 | `--recompute-num-layers` | int | Megatron default | Recompute chunk size. |
 | `--gradient-checkpointing` | flag | off | FSDP equivalent of recompute flags. |
-| `--optimizer-cpu-offload` | flag | off | FSDP / torchtitan: offload params, grads, optimizer state to CPU (Megatron: its own HybridDeviceOptimizer). `--fsdp-cpu-offload` is the deprecated spelling. |
+| `--optimizer-cpu-offload` | flag | off | FSDP / torchtitan: offload params, grads, optimizer state to CPU (Megatron: its own HybridDeviceOptimizer). Also auto-sizes each trainer rank's PyTorch intra-op CPU thread pool from available host/cgroup CPUs divided by `--num-gpus-per-node` (capped at 48; override with `--trainer-cpu-threads` or `OMP_NUM_THREADS` in `--train-env-vars`). `--fsdp-cpu-offload` is the deprecated spelling. |
+| `--trainer-cpu-threads` | int | – | PyTorch intra-op CPU threads (and exported `OMP_NUM_THREADS`) per trainer worker (`>= 1`). Cannot be combined with `OMP_NUM_THREADS` in `--train-env-vars`. Unset auto-sizes under `--optimizer-cpu-offload` and leaves the default unchanged otherwise. |
 | `--fsdp-cpu-backend` | str | `gloo` | FSDP: CPU backend for hybrid offload. |
 | `--dp-replicate-size` | int | `1` | FSDP2 hybrid-shard replica count. |
 | `--attn-implementation` | str | `flash_attention_2` | FSDP only: passed to `transformers`, e.g. `flash_attention_2`, `flash_attention_3`, `sdpa`, `eager`. |
@@ -276,7 +277,7 @@ Sections mirror the launch-script argument groups.
 | `--adam-beta1` | float | `0.9` | |
 | `--adam-beta2` | float | `0.98` | |
 | `--clip-grad` | float | `1.0` | Grad clipping (Megatron flag). |
-| `--optimizer-cpu-offload` | flag | off | Megatron CPU Adam (Megatron flag). |
+| `--optimizer-cpu-offload` | flag | off | Megatron CPU Adam (Megatron flag); also enables automatic trainer CPU thread-pool sizing (see `--trainer-cpu-threads`). |
 | `--overlap-cpu-optimizer-d2h-h2d` | flag | off | Overlap D2H/H2D with compute (Megatron flag). |
 | `--use-precision-aware-optimizer` | flag | off | Precision-aware optimizer path (Megatron flag). |
 
