@@ -220,7 +220,7 @@ for each selected tree leaf. Both versions reject `--partial-rollout`. With R3
 replay, every pause mode except `retract` requests only additional R3 rows.
 `retract` returns full R3 data on every turn and emits a warning because the
 payloads can become very large, unless v1 runs with
-[routing replay forcing](/advanced/miles-router#routing-replay-forcing-for-multi-turn-sessions),
+[routing replay forcing](/advanced/miles-router#experimental-routing-replay-forcing),
 which keeps first-computed routes across retract and requests only new rows.
 
 The session server leaves the harness's control flow alone. It never lowers a turn's

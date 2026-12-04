@@ -57,48 +57,6 @@ token's recorded experts go back in descending order of the trainer's scores,
 as its own top-k returns them, so the row order SGLang sends (sorted under
 `zstd`) does not change the routing probabilities.
 
-## Routing replay forcing for multi-turn sessions
-
-In a multi-turn session, a `retract` weight sync, a cache flush or a radix-cache
-miss makes SGLang re-prefill tokens it has already served. Under newer weights
-the recomputed routes can differ from the first ones, so R3 can train those
-tokens with routes that did not sample them.
-
-`--use-rollout-routing-replay-forcing` makes each engine keep, per session, the
-expert ids it first computed for every token and reuse them on every recompute;
-gate weights and KV are still recomputed under the current weights. With forcing
-on, the session server requests only new R3 rows even under `retract`.
-
-```bash
---use-rollout-routing-replay --use-session-server --use-rollout-routing-replay-forcing \
---sglang-moe-runner-backend triton
-```
-
-- A session's turns must reach one engine: use the session-server default router
-  policy (`manual`) or `consistent_hashing`, with `--router sglang`.
-- Only the trained model's engines run forcing; the first weight sync fails if
-  one of them does not report `routed_experts_forcing` in `/server_info`. SGLang
-  refuses to start forcing with options it cannot support, such as a MoE runner
-  other than `triton`, `flashinfer_cutlass` or `flashinfer_trtllm_routed`, data
-  or pipeline parallelism, or speculative decoding.
-- The engine fails closed: a turn whose routes it no longer holds is refused
-  before it runs, the session returns no sample, and the rollout drops the group
-  like any group with an aborted sample. `rollout/r3/forcing_refused_turns`
-  counts refusals; `rollout/r3/forced_turn_frac` and
-  `rollout/r3/retracted_turn_frac` show how often turns were forced and retracted.
-- A keyed turn that shows forcing never reached a forcing engine (no forcing
-  counters in the reply, as behind a router that drops `routed_experts_session_key`,
-  or an engine started without forcing) stops the rollout with an error instead,
-  since every session would be refused the same way.
-- Held routes live in host memory on every TP rank, capped by
-  `--sglang-routed-experts-forcing-max-tokens` with LRU eviction (the default is
-  4M tokens, about 1.5 GiB per rank for Qwen3-30B-A3B). Size it for an engine's
-  live sessions: an evicted session is refused on its next turn.
-- Each session gets its own radix-cache namespace, so sessions no longer share
-  prompt KV.
-- Every current limit of forcing, and the work that removes it, is tracked in
-  [radixark/miles#5150](https://github.com/radixark/miles/issues/5150).
-
 ## Memory cost
 
 `(num_tokens - 1) × num_layers × top_k × 4` bytes in rollout with the default
@@ -115,6 +73,33 @@ trainer widens the rows to `int32` before padding them with `-1`.
 
 For MoE training with `--advantage-estimator grpo`, current recipes turn R3
 on (for example `scripts/run_glm47_flash.py`).
+
+## Experimental: routing replay forcing
+
+In a multi-turn session SGLang sometimes recomputes tokens it has already served
+(a `retract` weight sync, a cache flush, a radix-cache miss). Under newer weights
+it can pick other experts, and R3 then replays routes that did not sample those
+tokens. `--use-rollout-routing-replay-forcing` makes each engine remember a
+session's first-computed expert ids and reuse them on every recompute; gate
+weights and KV still follow the current weights.
+
+```bash
+--use-rollout-routing-replay --use-session-server --use-rollout-routing-replay-forcing \
+--sglang-moe-runner-backend triton
+```
+
+* A session must stay on one engine: `--router sglang` with the `manual`
+  (session-server default) or `consistent_hashing` policy.
+* A turn whose routes the engine no longer holds is refused and its group is
+  dropped (`rollout/r3/forcing_refused_turns`). If forcing is not wired at all,
+  as with a router or an engine that lacks it, the rollout stops.
+* Routes are held in host memory on every TP rank, capped by
+  `--sglang-routed-experts-forcing-max-tokens` with LRU eviction; an evicted
+  session is refused on its next turn.
+* `rollout/r3/forced_turn_frac` shows how often turns were forced.
+
+Every limit is tracked in
+[radixark/miles#5150](https://github.com/radixark/miles/issues/5150).
 
 ## References
 
