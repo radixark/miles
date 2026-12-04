@@ -130,7 +130,14 @@ class TrainRayActor(NodeProbeMixin):
         # TODO: currently this doesn't work as ray has already set torch.cuda.device_count().
         # os.environ.pop("CUDA_VISIBLE_DEVICES", None)
         # os.environ["LOCAL_RANK"] = str(ray.get_gpu_ids()[0])
-        os.environ["LOCAL_RANK"] = str(get_local_gpu_id())
+        local_rank = (
+            self._rank
+            if current_platform.ray_accelerator_resource != "GPU"
+            and CELL_INDEX_ENV_VAR not in os.environ
+            and not ray.get_gpu_ids()
+            else get_local_gpu_id()
+        )
+        os.environ["LOCAL_RANK"] = str(local_rank)
         if args.update_weight_transfer_mode == "ici":
             # at construction, not in init(): the engine sharing the slice cannot finish starting (and be
             # discovered) until the trainer joins it, and init() runs after discovery

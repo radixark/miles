@@ -48,6 +48,8 @@ class Platform:
     titan_fp8_rowwise = False
     # --titan-params-on-device (host AdamW over device-resident params) is validated on this platform
     titan_params_on_device = False
+    # Ray cluster resource key advertising accelerator devices on worker nodes
+    ray_accelerator_resource = "GPU"
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
         torch.cuda.set_device(f"cuda:{local_rank}")
