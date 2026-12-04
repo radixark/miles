@@ -171,6 +171,11 @@ def _validate_platform_args(args) -> None:
             f"--tensor-model-parallel-size {args.tensor_model_parallel_size} is not supported on "
             f"{platform.device_type} yet; train with FSDP alone"
         )
+    if args.expert_model_parallel_size != 1 and not platform.grouped_mm:
+        raise NotImplementedError(
+            f"--expert-model-parallel-size {args.expert_model_parallel_size} is not supported on "
+            f"{platform.device_type}: its routed experts run on the platform's own MoE kernels, which hold every expert"
+        )
     if args.titan_fp8_recipe is not None and not platform.titan_fp8_rowwise:
         raise ValueError(
             f"--titan-fp8-recipe is not supported on {platform.device_type}; "
@@ -231,6 +236,7 @@ def _validate_true_on_policy_args(args) -> None:
         "--tensor-model-parallel-size": args.tensor_model_parallel_size,
         "--context-parallel-size": args.context_parallel_size,
         "--pipeline-model-parallel-size": args.pipeline_model_parallel_size,
+        "--expert-model-parallel-size": args.expert_model_parallel_size,
     }
     if bad := [f"{name} {size}" for name, size in splits.items() if size != 1]:
         raise ValueError(f"--true-on-policy-mode needs every parallel split at 1, got {', '.join(bad)}")

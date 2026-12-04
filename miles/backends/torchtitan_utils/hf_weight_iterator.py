@@ -199,6 +199,7 @@ def _grouped_experts_by_id(
     Rank r must hold the engine EP rank r's experts, whole: FSDP alone (trainer EP = 1) or trainer EP over every
     rank both put them there."""
     for name, grouped in converted.items():
+        assert isinstance(grouped, DTensor), f"{name} is not a DTensor sharded over the {world} ranks"
         num_experts = grouped.shape[0]
         local_shape, global_offset = compute_local_shape_and_global_offset(
             grouped.shape, grouped.device_mesh, grouped.placements

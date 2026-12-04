@@ -80,9 +80,6 @@ def build_model_config(
         _use_neuron_routed_experts(model, seq_len=args.backend.seq_length)
     if parallelism.expert_parallel_degree > 1 and not platforms.current_platform.dynamic_shapes:
         model = transform_model_config_(model, [TokenDispatcherTransform(dispatcher=AllGatherTokenDispatcher)])
-        # RoutedExperts.forward pushes and pops the EP mesh on a Python list inside the compiled checkpointed block;
-        # a compiled checkpoint refuses that write unless its recompute skips it
-        torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
     if not platforms.current_platform.flex_attention:
         _replace_inner_attention(model)
         _check_gated_delta_runs_without_tp(model, tp=parallelism.tensor_parallel_degree)
