@@ -19,8 +19,8 @@ class TpuPlatform(Platform):
     rooted_reduce = False
     # tpu_dist has no PREMUL_SUM
     premul_sum_reduce = False
-    # device to device over the slice's ICI links; a TPU engine shares neither NCCL nor CUDA IPC with the trainer
-    weight_transfer_modes = frozenset({"ici"})
+    # device to device over shared-slice ICI links, or disk-delta across independent single-host slices
+    weight_transfer_modes = frozenset({"ici", "disk-delta"})
     # sglang-torchtpu has no --enable-prefill-weight-versions, so its server args lack the key
     prefill_weight_versions = False
     # the tpu compile backend takes static shapes only
@@ -32,6 +32,7 @@ class TpuPlatform(Platform):
     # bf16 trainer; fp8 stays available through --sglang-kv-cache-dtype fp8_e4m3
     rollout_kv_cache_dtype = "bfloat16"
     titan_fp8_rowwise = True
+    ray_accelerator_resource = "TPU"
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
         # touching the device before init_process_group breaks the multi-process rendezvous

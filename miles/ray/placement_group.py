@@ -5,11 +5,12 @@ from argparse import Namespace
 from typing import NamedTuple
 
 import ray
-from ray.util.placement_group import PlacementGroup, placement_group
+from ray.util.placement_group import PlacementGroup, placement_group, placement_group_table
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from miles.backends.megatron_utils.megatron_config import MegatronTrainerConfig
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
+from miles.platforms import current_platform
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.rollout.router_manager import resolve_router_addrs, wait_session_server_ready
 from miles.ray.specs.inference import (
@@ -132,6 +133,60 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
     return PlacementGroupInfo(pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids)
 
 
+def _resolve_non_gpu_resource() -> str | None:
+    """Return the platform's non-GPU Ray resource key, or None to use the GPU path.
+
+    Falls back to None when the cluster advertises GPUs and zero platform accelerators
+    (legacy single-host launchers that pass ``ray start --num-gpus``). When both are zero
+    (e.g., spot nodes scaling up), keep the platform key so placement groups wait for it.
+    """
+    key = current_platform.ray_accelerator_resource
+    if key == "GPU":
+        return None
+    if not ray.is_initialized():
+        ray.init()
+    resources = ray.cluster_resources()
+    if resources.get(key, 0) <= 0 and resources.get("GPU", 0) > 0:
+        return None
+    return key
+
+
+def _create_non_gpu_placement_group(
+    num_devices: int,
+    *,
+    resource_key: str,
+    bundle_size: int,
+) -> PlacementGroupInfo:
+    """Create a placement group with whole-slice non-GPU accelerator bundles."""
+    step = bundle_size if (bundle_size > 0 and num_devices % bundle_size == 0) else 1
+    bundles = [{resource_key: step, "CPU": step} for _ in range(num_devices // step)]
+    pg = placement_group(bundles, strategy="PACK")
+    ray.get(pg.ready())
+
+    bundles_to_node_id = placement_group_table(pg)["bundles_to_node_id"]
+    node_ip_by_id = {node["NodeID"]: node["NodeManagerAddress"] for node in ray.nodes()}
+    per_node_count: dict[str, int] = {}
+    bundle_infos = []
+    for i in range(len(bundles)):
+        node_id = bundles_to_node_id[i]
+        node_ip = node_ip_by_id.get(node_id, node_id)
+        base = per_node_count.get(node_ip, 0)
+        per_node_count[node_ip] = base + step
+        bundle_infos.extend((i, node_ip, base + offset) for offset in range(step))
+
+    sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
+    pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
+    pg_reordered_gpu_ids = [info[2] for info in sorted_bundle_infos]
+
+    for i, (actual_bundle_index, node_ip, dev_id) in enumerate(sorted_bundle_infos):
+        logger.info(
+            f"  bundle {i:4}, actual_bundle_index: {actual_bundle_index:4}, "
+            f"node: {node_ip}, {resource_key.lower()}: {dev_id}"
+        )
+
+    return PlacementGroupInfo(pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids)
+
+
 def _get_placement_group_layout(args) -> tuple[int, int]:
     selector = DeployComponent(args.deploy_component)
     trainer_num_gpus = _compute_trainer_num_gpus(args) if selector.selects(DeployComponent.TRAINER) else 0
@@ -161,8 +216,14 @@ def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
 
     num_gpus, rollout_offset = _get_placement_group_layout(args)
 
-    logger.info(f"Creating placement group with {num_gpus} GPUs...")
-    pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_placement_group(num_gpus)
+    if num_gpus > 0 and (resource_key := _resolve_non_gpu_resource()) is not None:
+        logger.info(f"Creating placement group with {num_gpus} {resource_key}s...")
+        pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_non_gpu_placement_group(
+            num_gpus, resource_key=resource_key, bundle_size=args.num_gpus_per_node
+        )
+    else:
+        logger.info(f"Creating placement group with {num_gpus} GPUs...")
+        pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_placement_group(num_gpus)
 
     rollout_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[rollout_offset:]
     rollout_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[rollout_offset:]

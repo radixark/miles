@@ -419,6 +419,139 @@ class TestCreatePlacementGroups:
         assert pgs["rollout"].pg_reordered_bundle_indices == []
 
 
+class TestNonGpuPlacementGroups:
+    @pytest.mark.parametrize(
+        ("platform_key", "cluster_resources", "expected"),
+        [
+            ("GPU", {"GPU": 8}, None),
+            ("TPU", {"TPU": 16, "CPU": 108}, "TPU"),
+            # Spot TPU nodes temporarily scaled to 0: wait for TPU rather than requesting nonexistent GPUs.
+            ("TPU", {"CPU": 12}, "TPU"),
+            # Legacy single-host TPU launcher (`ray start --head --num-gpus 4`) advertises GPUs only.
+            ("TPU", {"GPU": 4, "CPU": 48}, None),
+        ],
+    )
+    def test_resolve_non_gpu_resource(self, monkeypatch, platform_key, cluster_resources, expected):
+        monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", platform_key)
+        monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: True)
+        monkeypatch.setattr(placement_group_module.ray, "cluster_resources", lambda: cluster_resources)
+
+        assert placement_group_module._resolve_non_gpu_resource() == expected
+
+    def test_resolve_non_gpu_resource_auto_inits_ray_when_needed(self, monkeypatch):
+        """ray.cluster_resources() does not auto-init Ray, so resolving non-GPU resources initializes it first."""
+        events: list[str] = []
+        monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: bool(events))
+        monkeypatch.setattr(placement_group_module.ray, "init", lambda: events.append("init"))
+        monkeypatch.setattr(
+            placement_group_module.ray,
+            "cluster_resources",
+            lambda: (events.append("cluster_resources"), {"TPU": 16})[1],
+        )
+
+        assert placement_group_module._resolve_non_gpu_resource() == "TPU"
+        assert events == ["init", "cluster_resources"]
+
+    def test_create_non_gpu_placement_group_packs_whole_slices_and_assigns_local_ids(self, monkeypatch):
+        """Non-GPU placement groups pack whole-slice bundles, map bundle nodes from GCS, and sort by node IP."""
+        created_bundles: list[tuple[list[dict], str]] = []
+
+        class _FakePG:
+            def ready(self):
+                return "ready-ref"
+
+        fake_pg = _FakePG()
+        monkeypatch.setattr(
+            placement_group_module,
+            "placement_group",
+            lambda bundles, strategy="PACK": (created_bundles.append((bundles, strategy)), fake_pg)[1],
+        )
+        monkeypatch.setattr(placement_group_module.ray, "get", lambda x: x)
+        monkeypatch.setattr(
+            placement_group_module,
+            "placement_group_table",
+            lambda pg: {"bundles_to_node_id": {0: "node-b", 1: "node-a"}},
+        )
+        monkeypatch.setattr(
+            placement_group_module.ray,
+            "nodes",
+            lambda: [
+                {"NodeID": "node-b", "NodeManagerAddress": "10.4.9.8"},
+                {"NodeID": "node-a", "NodeManagerAddress": "10.4.0.8"},
+            ],
+        )
+
+        info = placement_group_module._create_non_gpu_placement_group(16, resource_key="TPU", bundle_size=8)
+
+        assert created_bundles == [([{"TPU": 8, "CPU": 8}, {"TPU": 8, "CPU": 8}], "PACK")]
+        assert info.pg is fake_pg
+        assert info.pg_reordered_bundle_indices == [1] * 8 + [0] * 8
+        assert info.pg_reordered_gpu_ids == list(range(8)) + list(range(8))
+
+    def test_create_placement_groups_routes_tpu_and_legacy_gpu_resources(self, monkeypatch):
+        """TPU clusters route to whole-slice non-GPU PG creation; legacy --num-gpus clusters keep the GPU path."""
+        gpu_calls: list[int] = []
+        non_gpu_calls: list[tuple[int, str, int]] = []
+
+        def _fake_gpu_create(num_gpus):
+            gpu_calls.append(num_gpus)
+            return placement_group_module.PlacementGroupInfo(
+                pg="pg-gpu",
+                pg_reordered_bundle_indices=list(range(num_gpus)),
+                pg_reordered_gpu_ids=list(range(num_gpus)),
+            )
+
+        def _fake_non_gpu_create(num_devices, *, resource_key, bundle_size):
+            non_gpu_calls.append((num_devices, resource_key, bundle_size))
+            return placement_group_module.PlacementGroupInfo(
+                pg="pg-tpu",
+                pg_reordered_bundle_indices=[i // bundle_size for i in range(num_devices)],
+                pg_reordered_gpu_ids=[i % bundle_size for i in range(num_devices)],
+            )
+
+        monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: True)
+        monkeypatch.setattr(placement_group_module, "_create_placement_group", _fake_gpu_create)
+        monkeypatch.setattr(placement_group_module, "_create_non_gpu_placement_group", _fake_non_gpu_create)
+
+        monkeypatch.setattr(placement_group_module.ray, "cluster_resources", lambda: {"TPU": 24})
+        args = TestCreatePlacementGroups._args(
+            use_critic=False,
+            actor_num_nodes=1,
+            actor_num_gpus_per_node=8,
+            rollout_num_gpus=16,
+            rollout_num_gpus_per_engine=8,
+            num_gpus_per_node=8,
+            eval_num_gpus=0,
+        )
+        pgs = placement_group_module.create_placement_groups(args)
+
+        assert non_gpu_calls == [(24, "TPU", 8)]
+        assert gpu_calls == []
+        assert pgs["actor"].pg == "pg-tpu"
+        assert pgs["actor"].pg_reordered_bundle_indices[:8] == [0] * 8
+        assert pgs["rollout"].pg_reordered_bundle_indices == [1] * 8 + [2] * 8
+        assert pgs["rollout"].pg_reordered_gpu_ids == list(range(8)) + list(range(8))
+
+        non_gpu_calls.clear()
+        monkeypatch.setattr(placement_group_module.ray, "cluster_resources", lambda: {"GPU": 4})
+        legacy_args = TestCreatePlacementGroups._args(
+            use_critic=False,
+            rollout_external=True,
+            actor_num_nodes=1,
+            actor_num_gpus_per_node=4,
+            num_gpus_per_node=4,
+            rollout_num_gpus=0,
+            eval_num_gpus=0,
+        )
+        legacy_pgs = placement_group_module.create_placement_groups(legacy_args)
+        assert gpu_calls == [4]
+        assert non_gpu_calls == []
+        assert legacy_pgs["actor"].pg == "pg-gpu"
+        assert legacy_pgs["rollout"].pg_reordered_bundle_indices == []
+
+
 class TestUpdateWeights:
     def _fakes(self, *, weight_version: int | None):
         actor_model = MagicMock()
