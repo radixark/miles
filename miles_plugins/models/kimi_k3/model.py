@@ -91,11 +91,8 @@ def frozen_experts_are_mxfp4(args) -> bool:
         load_path = getattr(args, "ref_load", None)  # config-access-exempt: conversion configs omit ref_load
     if not hf_checkpoint_has_mxfp4_experts(load_path):
         return False
-    lora_enabled = (
-        hasattr(args, "lora_rank")  # config-access-exempt: conversion configs omit LoRA fields
-        and is_lora_enabled(args)
-    )
-    assert lora_enabled, (
+    has_lora_rank = hasattr(args, "lora_rank")  # config-access-exempt: conversion configs omit LoRA fields
+    assert has_lora_rank and is_lora_enabled(args), (
         f"{load_path} keeps its routed experts as MXFP4, which only a LoRA run (frozen experts) trains from; "
         "convert it with tools/convert_mxfp4_to_bf16.py for full-parameter training"
     )
