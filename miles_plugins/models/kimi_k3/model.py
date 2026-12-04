@@ -62,6 +62,9 @@ def build_kimi_k3_spec(config, vp_stage=None, mla_attention=KimiK3Attention, *, 
             # The dense MLP spec is partial(MLP.as_mlp_submodule, submodules=...).
             layer_spec.submodules.mlp.keywords["submodules"].linear_fc1 = TEColumnParallelLinear
         elif mxfp4_experts:
+            assert (
+                MXFP4ColumnParallelGroupedLinear is not None and MXFP4RowParallelGroupedLinear is not None
+            ), "MXFP4 frozen experts require TransformerEngine grouped linear support"
             # partial(MoELayer, submodules=MoESubmodules(experts=partial(TEGroupedMLP, submodules=...)))
             experts = layer_spec.submodules.mlp.keywords["submodules"].experts.keywords["submodules"]
             experts.linear_fc1 = MXFP4ColumnParallelGroupedLinear
