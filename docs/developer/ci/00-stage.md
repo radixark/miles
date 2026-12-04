@@ -12,7 +12,7 @@ The mapping is kept in sync by hand on both sides:
 - A `suite=` with no matching job never runs.
 - A stage job whose suite no test uses runs zero tests and exits 0 (intended during incremental migration).
 
-Stage names follow `stage-<tier>-<gpus>-<hw>` (or `stage-<tier>-<hw>` for CPU, e.g. `stage-a-cpu`): `tier ∈ {a, b, c}` classifies cost/role, `gpus` is the stage capacity (B200 allocates each test's `num_gpus` instead), `hw ∈ {cpu, h100, h200, b200, mi350}` is the hardware class.
+Stage names follow `stage-<tier>-<gpus>-<hw>` (or `stage-<tier>-<hw>` for CPU, e.g. `stage-a-cpu`): `tier ∈ {a, b, c}` classifies cost/role, `gpus` is the stage capacity (B200 allocates each test's `num_gpus` instead), `hw ∈ {cpu, h100, h200, b200, mi350}` is the hardware class. A `-k8s` suffix marks a stage whose tests run with `--cluster-backend kubernetes`.
 
 ## Stage roster
 
@@ -25,6 +25,7 @@ Stage names follow `stage-<tier>-<gpus>-<hw>` (or `stage-<tier>-<hw>` for CPU, e
 | `stage-c-4-gpu-h200` | 4× H200 | `["h200","4gpu"]` | 9 | both resolvers, `stage-a-cpu` |
 | `stage-c-8-gpu-h100` | 8× H100 | `["h100","8gpu"]` | 2 regular / 3 otherwise | both resolvers, `stage-a-cpu` |
 | `stage-c-8-gpu-h200` | 8× H200 | `["h200","8gpu"]` | 4 regular / 5 otherwise | both resolvers, `stage-a-cpu` |
+| `stage-c-8-gpu-h200-k8s` | 8× H200, one Kubernetes node | `["k8s"]` | 1 | both resolvers, `stage-a-cpu` |
 | `stage-c-8-gpu-b200` | B200 pool | `["b200","<num_gpus>gpu"]` | one job per file | both resolvers, `stage-a-cpu` |
 | `stage-c-4-gpu-b200` | same B200 pool | `["b200","<num_gpus>gpu"]` | one job per file | same plan, no 8-GPU stage barrier |
 | `stage-c-2-gpu-mi350` | 2× MI355X | `["linux-miles-mi35x-spur"]` | 2 regular / 4 otherwise | both resolvers |
@@ -101,6 +102,18 @@ Shard sizing and concurrency policy live in [CI Maintenance](../../../.claude/ru
 
 **Runner selection and launch.** CUDA executes tests through `_run-ci.yml` on runners matching every label in `runs_on`. CPU uses `_run-cpu-ci.yml` on GitHub-hosted `ubuntu-latest`, with planning and execution in one job; when `plan_already_resolved` is false, it runs `--list-only --github-output` before freeing disk space, checking out dependencies, or installing packages, skipping empty shards without environment setup, and only frees preinstalled runner toolchains when root free space is below 40 GB.
 
+**Kubernetes stage.** `stage-c-8-gpu-h200-k8s` runs through `_run-ci-k8s.yml`, and `/rerun-test` routes a file homed there to the same workflow. Its runner is a pod in the namespace the tests run in: it holds no GPU and starts no container, so one runner with the single label `k8s` serves the whole node and takes one job at a time. `runs-on` matches label subsets, so that runner must not also carry `h200` or `8gpu`. The job copies the tested Miles tree and the resolved Megatron-LM and SGLang trees to fixed directories on the storage every pod mounts, installs `charts/miles-workbench` from the CI image as its driver, and runs `execute_command` in it with `MILES_SCRIPT_CI_RUN=true`. Its last step removes the driver and every release that carries the launcher's CI label, so a cancelled job returns its GPUs.
+
+The runner pod supplies what is specific to the cluster: `kubectl` and `helm` on `PATH`, and
+
+| Variable | Meaning |
+|---|---|
+| `MILES_K8S_CI_SOURCE_ROOT` | writable directory on the shared storage that receives `miles/`, `Megatron-LM/`, and `sglang/` |
+| `MILES_K8S_CI_INFRA_VALUES` | Helm values file with the `infra` block of the namespace; its volumes mount the three staged trees at `/root/miles`, `/root/Megatron-LM`, and `/sgl-workspace/sglang` in every pod |
+| `MILES_K8S_CI_SERVICE_ACCOUNT` | existing ServiceAccount with the workbench role, which the driver runs as |
+
+Pods use the packages baked into the CI image: the dependency reconciliation, the `radix_transfer_plugins` reinstall, and the Megatron Bridge override of the other CUDA stages do not run here.
+
 **B200 allocation.** B200 jobs declare their minimum allocation with `register_cuda_ci(..., num_gpus=N)` for an integer N from 1 to 8. The existing B200 suite names select tests; they do not reserve a fixed partition. `_run-ci-b200.yml` plans all selected files at an exact commit and makes their jobs independently runnable. The host allocates any free GPU set, allowing `4+2+1+1`, `2+2+2+2`, or other fitting combinations. An 8-GPU job requires the whole host. Weekly uses the same scheduling rules. Jobs wait for GPUs after the runner accepts them, so their timeout includes admission waiting. The planner splits large selections into sequential batches whose summed file-timeout plus setup/cleanup allowances stay at or below 23 hours, below the 24-hour `GITHUB_TOKEN` lifetime and 5-day self-hosted job limit. Every job gets its batch's serial budget, covering even the last job to acquire GPUs; per-file execution timeouts remain unchanged. Files within each batch have no matrix parallelism cap.
 
 The repository-wide `b200-oma` workflow queue keeps PRs and B200 file reruns in order. Host device locks remain necessary for old workflow revisions and hold through container cleanup. See `tests/ci/README.md` for deployment, cancellation, and orphan-container handling.
@@ -157,4 +170,5 @@ cluster side.
 
 - Suite-to-stage mappings are maintained manually across `run_suite.py`, the Miles workflows, and the external MI350 nightly workflow.
 - Runner placement assumes the live fleet actually carries the requested `runs_on` labels for each GPU class and count.
+- The Kubernetes stage assumes one runner and one node: its staged source directories and its leftover cleanup are not safe for two concurrent jobs.
 - `est_time` controls shard balancing, CPU [registration eligibility](01-label.md#registration-and-scan-scope), and timeouts for per-file runs.

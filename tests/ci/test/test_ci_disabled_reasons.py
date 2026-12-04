@@ -32,7 +32,6 @@ _UNLINKED_BEFORE_THE_RULE: frozenset[tuple[str, str]] = frozenset(
         ("tests/e2e/deploy/test_hot_restart_checkpointed.py", "stage-c-8-gpu-h200"),
         ("tests/e2e/deploy/test_hot_restart_no_checkpoint.py", "stage-c-8-gpu-h200"),
         ("tests/e2e/deploy/test_hot_restart_realistic_gsm8k.py", "stage-c-8-gpu-h200"),
-        ("tests/e2e/deploy/test_split_deterministic.py", "stage-c-8-gpu-h200"),
         ("tests/e2e/deploy/test_split_multi_policy.py", "stage-c-4-gpu-h200"),
         ("tests/e2e/ft/test_random_crash__kill_train__dp2_cp2__moe_5layer.py", "stage-c-8-gpu-h200"),
         (

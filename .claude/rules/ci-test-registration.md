@@ -57,6 +57,7 @@ run the test; copying a neighbouring test's `suite=` is not a reason.
 | 6 | `stage-c-8-gpu-h200` or `stage-c-8-gpu-h100` | 8× H200 / 8× H100 | 8-GPU tests |
 | — | `stage-c-4-gpu-b200` | 4× B200 | Blackwell tests needing up to 4 GPUs |
 | — | `stage-c-8-gpu-b200` | 8× B200 | Blackwell tests needing 8 GPUs |
+| — | `stage-c-8-gpu-h200-k8s` | 8× H200, Kubernetes | tests that need a Kubernetes cluster backend; declare `hardware=["hopper"]` only |
 
 CPU registrations with `est_time > 30` seconds must use `stage-b-cpu` and at least one existing domain tag in `labels`; the registration parser rejects either violation, and `stage-a-cpu` emits a CI warning when a file's actual whole-file runtime exceeds 30 seconds. Apply the budget to the whole file, including setup and teardown, not to each test case separately:
 
