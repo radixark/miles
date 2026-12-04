@@ -106,3 +106,36 @@ def test_local_only_k31_partial_rejects_default_hub_download():
     assert args.model_org == ""
     with pytest.raises(ValueError, match="not hosted on HuggingFace"):
         run_kimi_k3._prepare_download(args)
+
+
+def test_attn_dp_decode_graph_bs_stays_non_empty_for_small_concurrency(monkeypatch):
+    """Low --rollout-max-concurrency under attn DP must still capture at least the single attn_tp batch size."""
+    from types import SimpleNamespace
+
+    captured = {}
+
+    def _capture_execute_train(**kwargs):
+        captured["train_args"] = kwargs["train_args"]
+
+    monkeypatch.setattr(
+        run_kimi_k3.ScriptArgs,
+        "create_backend",
+        lambda self: SimpleNamespace(execute_train=_capture_execute_train),
+    )
+    args = run_kimi_k3.ScriptArgs(
+        model_name="Kimi-K3.1",
+        hardware="H200",
+        num_nodes=4,
+        num_gpus_per_node=8,
+        pipeline_parallel_size=8,
+        context_parallel_size=2,
+        tp_size_override=2,
+        ep_size_override=4,
+        rollout_tp_size=32,
+        rollout_ep_size=32,
+        rollout_attn_dp_size=4,
+        rollout_max_concurrency=16,
+        skip_saving=True,
+    )
+    run_kimi_k3._train(args)
+    assert "--sglang-cuda-graph-bs-decode 8 " in captured["train_args"]

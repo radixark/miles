@@ -462,9 +462,8 @@ def _train(args: ScriptArgs) -> None:
         # a DP group's decode batch is padded to a multiple of its attention TP width, and holds at most its
         # share of the engine's running requests
         attn_tp = args.rollout_tp_size // args.rollout_attn_dp_size
-        graph_bs = " ".join(
-            str(b) for b in range(attn_tp, sglang_request_capacity // args.rollout_attn_dp_size + 1, attn_tp)
-        )
+        per_group_cap = max(attn_tp, sglang_request_capacity // args.rollout_attn_dp_size)
+        graph_bs = " ".join(str(b) for b in range(attn_tp, per_group_cap + 1, attn_tp))
 
     sglang_args = (
         f"--rollout-num-gpus-per-engine {args.rollout_tp_size} "
