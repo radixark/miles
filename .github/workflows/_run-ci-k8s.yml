@@ -76,7 +76,8 @@ jobs:
       contents: read
     env:
       DRIVER_LABEL: miles.radixark.io/ci-driver=true
-      STEP_SUMMARY_FILE: .ci-step-summary.md
+      # In the staged Miles tree: the one directory this job owns that the runner and every pod mount.
+      SCRATCH_DIR: .ci-scratch
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -185,6 +186,8 @@ jobs:
           set -euo pipefail
           # The driver is not a job container, so it gets the Actions variables the tests read from
           # here. The script travels on stdin: the secrets stay out of the pod spec and process list.
+          # TMPDIR is shared for the driver alone: tests hand tempfile paths to run pods, while pods
+          # sharing one would collide on the files libraries name after their process ids.
           status=0
           {
             printf 'export %s=%q\n' \
@@ -198,7 +201,8 @@ jobs:
               GITHUB_RUN_ATTEMPT "$GITHUB_RUN_ATTEMPT" \
               GITHUB_COMMIT_NAME "$GITHUB_COMMIT_NAME" \
               GITHUB_WORKSPACE /root/miles \
-              GITHUB_STEP_SUMMARY "/root/miles/$STEP_SUMMARY_FILE" \
+              GITHUB_STEP_SUMMARY "/root/miles/$SCRATCH_DIR/step-summary.md" \
+              TMPDIR "/root/miles/$SCRATCH_DIR/tmp" \
               WANDB_API_KEY "$WANDB_API_KEY" \
               NEON_DATABASE_URL "$NEON_DATABASE_URL" \
               SGLANG_SOURCE_ROOT /sgl-workspace/sglang/python \
@@ -206,13 +210,13 @@ jobs:
               MILES_SCRIPT_CI_RUN true
             printf '%s\n' \
               'export PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT"' \
+              'mkdir -p "$TMPDIR"' \
               'cd "$GITHUB_WORKSPACE"' \
               'python tests/ci/verify_source_resolution.py' \
               "$EXECUTE_COMMAND"
           } | kubectl exec --stdin --namespace "$K8S_NAMESPACE" "statefulset/$DRIVER_RELEASE" -- bash -euo pipefail -s \
             || status=$?
-          # The driver wrote its step summary into the staged tree, which this runner also mounts.
-          cat "$MILES_K8S_CI_SOURCE_ROOT/miles/$STEP_SUMMARY_FILE" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          cat "$MILES_K8S_CI_SOURCE_ROOT/miles/$SCRATCH_DIR/step-summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
           exit "$status"
 
       - name: Remove the driver and its runs
