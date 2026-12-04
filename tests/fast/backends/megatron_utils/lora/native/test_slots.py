@@ -121,7 +121,7 @@ class _Chunk(nn.Module):
 
 def _attached(build, context, base_weight):
     host = _Host(base_weight)
-    adapter = build_adapter(lambda: build(host, context), context)
+    adapter = build_adapter(lambda slot_context: build(host, slot_context), context)
     attach_adapter_forward(host, adapter)
     return _Chunk(host, adapter)
 
@@ -243,7 +243,7 @@ def test_a_cleared_slot_adds_nothing():
     multi.adapter.init_slot(1, MAX_RANK, 8.0)
     with torch.no_grad():
         multi.adapter.adapters[1].up_B.normal_()
-    multi.adapter.clear_slot(1)
+    multi.adapter.clear_slot(1, seed=11)
     multi.adapter.token_counts_by_slot = (0, 5, 0)
     x = _tokens(5)
 
@@ -260,7 +260,7 @@ def test_a_cleared_slot_is_a_newly_built_adapter_for_the_next_claim():
         multi.adapter.adapters[1].up_A.zero_()
         multi.adapter.adapters[1].up_B.normal_()
 
-    multi.adapter.clear_slot(1)
+    multi.adapter.clear_slot(1, seed=11)
     multi.adapter.init_slot(1, 2, 4.0)
 
     adapter = multi.adapter.adapters[1]
@@ -317,7 +317,7 @@ def test_a_sequence_parallel_row_adapter_reduces_once_and_scales_each_slots_wind
 
     monkeypatch.setattr(linear_module, "reduce_row_parallel", reduce_scatter)
     context = _context(rank=MAX_RANK, num_slots=NUM_SLOTS, tp_size=2, tp_rank=1)
-    adapter = build_adapter(lambda: _row(_Host(_base_weight()), context), context)
+    adapter = build_adapter(lambda slot_context: _row(_Host(_base_weight()), slot_context), context)
     alphas = (8.0, 2.0, 3.0)
     for slot, alpha in enumerate(alphas):
         adapter.init_slot(slot, MAX_RANK, alpha)
@@ -346,7 +346,7 @@ def test_a_sequence_parallel_row_adapter_reduces_once_and_scales_each_slots_wind
 def test_a_sequence_parallel_replicated_adapter_runs_on_its_shard():
     """Input and host output are both TP rank 1's half of the routed tokens; no collective."""
     context = _context(rank=MAX_RANK, num_slots=NUM_SLOTS, tp_size=2, tp_rank=1)
-    adapter = build_adapter(lambda: _replicated(_Host(_base_weight()), context), context)
+    adapter = build_adapter(lambda slot_context: _replicated(_Host(_base_weight()), slot_context), context)
     alphas = (8.0, 2.0, 3.0)
     for slot, alpha in enumerate(alphas):
         adapter.init_slot(slot, MAX_RANK, alpha)
@@ -368,20 +368,12 @@ def test_a_sequence_parallel_replicated_adapter_runs_on_its_shard():
 
 
 def _routed(monkeypatch):
-    """``NativeAdapterSlots`` without its collective probe; its slot draws need the CUDA RNG tracker."""
+    """``NativeAdapterSlots`` without its collective probe."""
     multi = _attached(_column, _context(rank=MAX_RANK, num_slots=NUM_SLOTS), _base_weight())
     monkeypatch.setattr(
         native_checkpoint,
         "probe_bridge_row_mapping",
         lambda *args, **kwargs: RowMapping(pieces=[], shared_lora_a_groups=(), target_modules=()),
-    )
-    monkeypatch.setattr(
-        native_checkpoint.NativeAdapterSlots,
-        "_init_slot",
-        lambda self, slot, lora_rank, lora_alpha, seed: multi.adapter.init_slot(slot, lora_rank, lora_alpha),
-    )
-    monkeypatch.setattr(
-        native_checkpoint.NativeAdapterSlots, "_clear_slot", lambda self, slot: multi.adapter.clear_slot(slot)
     )
     return multi, native_checkpoint.NativeAdapterSlots([multi], None, None, multi_lora=True)
 
@@ -480,3 +472,16 @@ def test_a_claimed_slot_reports_its_rank_and_alpha(monkeypatch):
     assert slots.slot_spec(1) == AdapterSpec(slot=1, rank=2, alpha=4.0)
     slots.clear(1)
     assert slots.slot_spec(1) == AdapterSpec(slot=1, rank=MAX_RANK, alpha=0.0)
+
+
+def test_slots_start_distinct_and_repeated_clears_draw_fresh_a_matrices(monkeypatch):
+    multi, slots = _routed(monkeypatch)
+    initial = [adapter.up_A.detach().clone() for adapter in multi.adapter.adapters]
+    assert len({tensor.numpy().tobytes() for tensor in initial}) == NUM_SLOTS
+
+    draws = [initial[1]]
+    for _ in range(3):
+        slots.clear(1)
+        draws.append(multi.adapter.adapters[1].up_A.detach().clone())
+        assert torch.count_nonzero(multi.adapter.adapters[1].up_B) == 0
+    assert len({tensor.numpy().tobytes() for tensor in draws}) == len(draws)

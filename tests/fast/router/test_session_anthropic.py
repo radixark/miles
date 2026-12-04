@@ -28,7 +28,7 @@ import miles.rollout.session.v2.core as v2_core_module
 from miles.rollout.session import sessions as sessions_module
 from miles.rollout.session.server import SessionServer
 from miles.utils.chat_template_utils.message_matcher_hub import resolve_session_message_matcher, strict_message_matches
-from miles.utils.http_utils import find_available_port
+from miles.utils.http_utils import NO_RETRY_HEADER, find_available_port
 from miles.utils.processing_utils import load_tokenizer
 from miles.utils.test_utils.mock_sglang_server import MockSGLangServer, ProcessResult, with_mock_server
 from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
@@ -165,6 +165,24 @@ class TestAnthropicRoute:
             },
         }
         assert _records(anthropic_env.url, session_id) == []
+
+    def test_non_retryable_502_preserves_no_retry_header(self, anthropic_env):
+        async def respond_502(self, request, path, *, body, headers):
+            return {
+                "request_body": body,
+                "response_body": b'{"error": "backend transport error: TimeoutError"}',
+                "status_code": 502,
+                "headers": {"content-type": "application/json"},
+                "transport_error": None,
+            }
+
+        session_id = _create_session(anthropic_env.url)
+        with patch.object(SessionServer, "do_proxy", respond_502):
+            resp = _post_messages(anthropic_env.url, session_id, _payload([{"role": "user", "content": "hello"}]))
+
+        assert resp.status_code == 502
+        assert resp.headers.get(NO_RETRY_HEADER) == "false"
+        assert resp.json()["type"] == "error"
 
     def test_health_reports_live_intermediate_system_capability(self, anthropic_env):
         body = requests.get(f"{anthropic_env.url}/health", timeout=5.0).json()

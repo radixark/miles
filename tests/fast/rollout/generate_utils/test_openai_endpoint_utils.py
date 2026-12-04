@@ -197,14 +197,18 @@ class TestOpenAIEndpointTracerCreate:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("extra_key", "expected_body"),
-        [(None, {"evaluation": False}), ("train:-:7", {"evaluation": False, "extra_key": "train:-:7"})],
-        ids=["unkeyed", "keyed"],
+        ("extra_key", "priority", "expected_body"),
+        [
+            (None, None, {"evaluation": False}),
+            ("train:-:7", None, {"evaluation": False, "extra_key": "train:-:7"}),
+            (None, 0, {"evaluation": False, "priority": 0}),
+        ],
+        ids=["defaults", "extra_key", "priority"],
     )
     async def test_create_posts_the_extra_key_for_the_server_to_lock_on_the_session(
-        self, monkeypatch, extra_key, expected_body
+        self, monkeypatch, extra_key, priority, expected_body
     ):
-        """The extra key travels in the POST /sessions body, and no key posts {} so the server stores none."""
+        """Optional extra_key and priority travel in POST /sessions only when set."""
         bodies = self._capture_session_posts(monkeypatch)
 
         await OpenAIEndpointTracer.create(
@@ -215,6 +219,7 @@ class TestOpenAIEndpointTracerCreate:
                 rollout_temperature=1.0,
             ),
             extra_key=extra_key,
+            priority=priority,
         )
 
         assert bodies == [expected_body]

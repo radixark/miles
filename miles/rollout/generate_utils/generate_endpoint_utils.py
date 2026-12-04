@@ -31,7 +31,7 @@ from miles.utils.output_store.plan import (
     store_ref_from_dict,
 )
 from miles.utils.processing_utils import encode_image_for_rollout_engine, extract_multimodal_train_inputs
-from miles.utils.routed_experts import decode_routed_experts, uses_addition_r3
+from miles.utils.routed_experts import decode_routed_experts
 from miles.utils.types import Sample
 
 
@@ -129,6 +129,7 @@ def compute_request_payload(
     *,
     evaluation: bool = False,
     kv_cache_namespace: str | None = None,
+    request_priority: int | None = None,
     mm_token_expansion_start_len: int = 0,
     routed_experts_start_len: int = 0,
 ) -> tuple[dict[str, Any] | None, Sample.Status | None]:
@@ -161,8 +162,11 @@ def compute_request_payload(
         payload["image_data"] = [encode_image_for_rollout_engine(image) for image in image_data]
     if kv_cache_namespace is not None:
         payload["extra_key"] = kv_cache_namespace
-    # The caller holds R3 rows for this causal prefix of input_ids: ask only for the rest (additional R3).
-    if routed_experts_start_len and uses_addition_r3(args.pause_generation_mode):
+    if request_priority is not None:
+        payload["priority"] = request_priority
+    # The caller holds R3 rows for this causal prefix of input_ids: ask only for the rest (additional R3). The held
+    # rows are the routes the prefix was decoded with, which a re-prefill after a retract may not reproduce.
+    if routed_experts_start_len:
         payload["routed_experts_start_len"] = routed_experts_start_len
 
     if not evaluation:

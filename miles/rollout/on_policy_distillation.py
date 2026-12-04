@@ -98,6 +98,7 @@ def _score_payload(
     token_ids: list[int] | None = None,
     token_ids_positions: list[list[int]] | None = None,
     extra_key: str | None = None,
+    priority: int | None = None,
 ) -> dict[str, Any]:
     payload = {
         "input_ids": input_ids,
@@ -120,6 +121,8 @@ def _score_payload(
         payload["token_ids_logprob"] = token_ids
     if extra_key is not None:
         payload["extra_key"] = extra_key
+    if priority is not None:
+        payload["priority"] = priority
     return payload
 
 
@@ -396,10 +399,14 @@ async def reward_func(args: Namespace, sample: Sample, **kwargs: Any) -> dict[st
                 sample.tokens,
                 token_ids_positions=_per_position_ids(teacher_top, prompt_len),
                 extra_key=student_extra_key,
+                priority=sample.request_priority,
             )
         else:
             student_payload = _score_payload(
-                sample.tokens, token_ids=_unique_ids(teacher_top), extra_key=student_extra_key
+                sample.tokens,
+                token_ids=_unique_ids(teacher_top),
+                extra_key=student_extra_key,
+                priority=sample.request_priority,
             )
         reward_payload["student_on_teacher"] = await _post_json(
             _student_score_url(args), student_payload, timeout_secs=request_timeout
