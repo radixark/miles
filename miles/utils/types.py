@@ -233,6 +233,8 @@ class Sample:
 
     kv_cache_namespace: str | None = None
 
+    request_priority: int | None = None
+
     non_generation_time: float = 0.0  # time spent in non-generation steps
 
     @dataclass
@@ -459,7 +461,7 @@ class Sample:
 
         Keeps identity / prompt fields (group_index, index, prompt, label,
         multimodal_inputs, metadata, generate_function_path, max_response_len,
-        agent_function_path, max_seq_len, routing_key) and restores everything else to dataclass defaults.
+        agent_function_path, max_seq_len, routing_key, request_priority) and restores everything else to dataclass defaults.
         """
         self.tokens = []
         self.multimodal_train_inputs = None
