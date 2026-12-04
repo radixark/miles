@@ -76,6 +76,7 @@ jobs:
       contents: read
     env:
       DRIVER_LABEL: miles.radixark.io/ci-driver=true
+      STEP_SUMMARY_FILE: .ci-step-summary.md
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -165,13 +166,24 @@ jobs:
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
         run: |
           set -euo pipefail
-          # The script travels on stdin so the secrets stay out of the pod spec and the process list.
+          # The driver is not a job container, so it gets the Actions variables the tests read from
+          # here. The script travels on stdin: the secrets stay out of the pod spec and process list.
+          status=0
           {
             printf 'export %s=%q\n' \
-              WANDB_API_KEY "$WANDB_API_KEY" \
-              NEON_DATABASE_URL "$NEON_DATABASE_URL" \
+              CI true \
+              GITHUB_ACTIONS true \
+              GITHUB_REPOSITORY "$GITHUB_REPOSITORY" \
+              GITHUB_SHA "$GITHUB_SHA" \
+              GITHUB_REF "$GITHUB_REF" \
+              GITHUB_EVENT_NAME "$GITHUB_EVENT_NAME" \
+              GITHUB_RUN_ID "$GITHUB_RUN_ID" \
+              GITHUB_RUN_ATTEMPT "$GITHUB_RUN_ATTEMPT" \
               GITHUB_COMMIT_NAME "$GITHUB_COMMIT_NAME" \
               GITHUB_WORKSPACE /root/miles \
+              GITHUB_STEP_SUMMARY "/root/miles/$STEP_SUMMARY_FILE" \
+              WANDB_API_KEY "$WANDB_API_KEY" \
+              NEON_DATABASE_URL "$NEON_DATABASE_URL" \
               SGLANG_SOURCE_ROOT /sgl-workspace/sglang/python \
               MEGATRON_SOURCE_ROOT /root/Megatron-LM \
               MILES_SCRIPT_CI_RUN true
@@ -180,7 +192,11 @@ jobs:
               'cd "$GITHUB_WORKSPACE"' \
               'python tests/ci/verify_source_resolution.py' \
               "$EXECUTE_COMMAND"
-          } | kubectl exec --stdin --namespace "$K8S_NAMESPACE" "statefulset/$DRIVER_RELEASE" -- bash -euo pipefail -s
+          } | kubectl exec --stdin --namespace "$K8S_NAMESPACE" "statefulset/$DRIVER_RELEASE" -- bash -euo pipefail -s \
+            || status=$?
+          # The driver wrote its step summary into the staged tree, which this runner also mounts.
+          cat "$MILES_K8S_CI_SOURCE_ROOT/miles/$STEP_SUMMARY_FILE" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          exit "$status"
 
       - name: Remove the driver and its runs
         if: always()
