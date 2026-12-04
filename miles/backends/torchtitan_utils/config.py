@@ -16,7 +16,7 @@ from torchtitan.components.optim import AdamW, LRSchedulersContainer, Optim, Opt
 from torchtitan.config import TrainingConfig
 from torchtitan.config.configs import DebugConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.transform import ContextParallelTransform
+from torchtitan.config.transform import ContextParallelTransform, TokenDispatcherTransform
 from torchtitan.config.transform.apply import transform_model_config_
 from torchtitan.distributed.activation_remat import FullActivationRematConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName
@@ -32,6 +32,7 @@ from torchtitan.models.common.multimodal import MultimodalModel
 
 from miles import platforms
 from miles.backends.torchtitan_utils import float8, lora
+from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
 from miles.backends.torchtitan_utils.components import TiedCheckpointManager
 from miles.backends.torchtitan_utils.loss import RLLossAdapter
 from miles.backends.torchtitan_utils.trainer import TitanTrainer
@@ -77,6 +78,11 @@ def build_model_config(
     _disable_load_balancing(model)
     if not platforms.current_platform.grouped_mm:
         _use_neuron_routed_experts(model, seq_len=args.backend.seq_length)
+    if parallelism.expert_parallel_degree > 1 and not platforms.current_platform.dynamic_shapes:
+        model = transform_model_config_(model, [TokenDispatcherTransform(dispatcher=AllGatherTokenDispatcher)])
+        # RoutedExperts.forward pushes and pops the EP mesh on a Python list inside the compiled checkpointed block;
+        # a compiled checkpoint refuses that write unless its recompute skips it
+        torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
     if not platforms.current_platform.flex_attention:
         _replace_inner_attention(model)
         _check_gated_delta_runs_without_tp(model, tp=parallelism.tensor_parallel_degree)

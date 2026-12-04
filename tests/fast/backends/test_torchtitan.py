@@ -44,6 +44,8 @@ def _args(**overrides) -> Namespace:
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
         expert_model_parallel_size=1,
+        actor_num_nodes=1,
+        actor_num_gpus_per_node=4,
         max_seq_len=8192,
         rollout_max_response_len=4096,
         ref_update_interval=None,
@@ -192,9 +194,10 @@ def test_true_on_policy_refuses_lora_fp8_routing_replay_and_losses_off_the_padde
         validate_torchtitan_args(_tpu_args(**mode, use_routing_replay=True))
 
 
-def test_tpu_refuses_expert_parallelism(monkeypatch, on_tpu):
+def test_tpu_expert_parallelism_spans_every_trainer_rank(monkeypatch, on_tpu):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
-    with pytest.raises(ValueError, match="expert-model-parallel-size 2"):
+    validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4))
+    with pytest.raises(ValueError, match="expert-model-parallel-size 2 must be 1 or the trainer's 4 ranks"):
         validate_torchtitan_args(_tpu_args(expert_model_parallel_size=2))
 
 
@@ -1081,10 +1084,11 @@ def test_grouped_experts_go_out_only_under_an_even_split_in_torchtitans_layout(m
     key = "layers.1.feed_forward.routed_experts.w13.weight"
     local = torch.zeros(2, 2, 2, 3)  # 2 local experts of w13 [2, F=2, D=3]
 
-    def export(placement, num_experts, *, gpt_oss=False):
+    def export(placement, num_experts, *, gpt_oss=False, mesh=rank_1_of_4_mesh):
         shape = (num_experts, 2, 2, 3)
+        placements = [placement] * mesh.ndim
         w13 = DTensor.from_local(
-            local, rank_1_of_4_mesh, [placement], shape=shape, stride=torch.empty(shape).stride(), run_check=False
+            local, mesh, placements, shape=shape, stride=torch.empty(shape).stride(), run_check=False
         )
         return list(hf_weight_iterator._local_experts(_GroupedExpertAdapter(gpt_oss=gpt_oss), {key: w13}, [key]))
 
@@ -1095,9 +1099,12 @@ def test_grouped_experts_go_out_only_under_an_even_split_in_torchtitans_layout(m
         f"{prefix}.3.gate_proj.weight",
         f"{prefix}.3.up_proj.weight",
     ]
-    with pytest.raises(AssertionError, match="grouped experts need trainer EP = 1"):
+    # trainer EP over every rank: experts sharded over (edp_shard = 1, ep = 4)
+    edp_ep_mesh = init_device_mesh("cpu", (1, 4), mesh_dim_names=("edp_shard", "ep"))
+    assert [name for name, _ in export(Shard(0), num_experts=8, mesh=edp_ep_mesh)][0] == f"{prefix}.2.gate_proj.weight"
+    with pytest.raises(AssertionError, match="not whole experts of an even split"):
         export(Replicate(), num_experts=2)
-    with pytest.raises(AssertionError, match="do not split evenly"):
+    with pytest.raises(AssertionError, match="not whole experts of an even split"):
         export(Shard(0), num_experts=6)
     with pytest.raises(AssertionError, match="projections stacked as rows"):
         export(Shard(0), num_experts=8, gpt_oss=True)
