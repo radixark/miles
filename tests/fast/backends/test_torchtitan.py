@@ -127,6 +127,7 @@ _TPU_FACTS = (
     "premul_sum_reduce",
     "weight_transfer_modes",
     "titan_fp8_rowwise",
+    "titan_params_on_device",
 )
 
 
@@ -1210,16 +1211,26 @@ def test_titan_fp8_recipe_validates_choices_and_platform(monkeypatch, request):
         )
 
 
-def test_titan_params_on_device_needs_the_host_optimizer_alone(monkeypatch):
+def test_torchtitan_parser_exposes_params_on_device():
+    parser = arguments.build_torchtitan_parser()
+    assert parser.parse_args(["--titan-params-on-device"]).titan_params_on_device is True
+    assert parser.parse_args([]).titan_params_on_device is False
+
+
+def test_titan_params_on_device_is_tpu_only_and_needs_the_host_optimizer_alone(monkeypatch, request):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
-    with pytest.raises(ValueError, match="needs --optimizer-cpu-offload"):
-        validate_torchtitan_args(_args(titan_params_on_device=True, offload_train=False))
     on = dict(titan_params_on_device=True, optimizer_cpu_offload=True, offload_train=False)
-    validate_torchtitan_args(_args(**on))
+    with pytest.raises(ValueError, match="validated on TPU only; on cuda"):
+        validate_torchtitan_args(_args(**on))
+
+    request.getfixturevalue("on_tpu")
+    validate_torchtitan_args(_tpu_args(**on))
+    with pytest.raises(ValueError, match="needs --optimizer-cpu-offload"):
+        validate_torchtitan_args(_tpu_args(**{**on, "optimizer_cpu_offload": False}))
     with pytest.raises(ValueError, match="--stream-optimizer-state-to-disk is unsupported"):
-        validate_torchtitan_args(_args(**{**on, "stream_optimizer_state_to_disk": True}))
+        validate_torchtitan_args(_tpu_args(**{**on, "stream_optimizer_state_to_disk": True}))
     with pytest.raises(ValueError, match="--offload-train is not implemented"):
-        validate_torchtitan_args(_args(**{**on, "offload_train": True}))
+        validate_torchtitan_args(_tpu_args(**{**on, "offload_train": True}))
 
 
 def _make_tower_iterator(hf_checkpoint, *, gather_pp: bool):

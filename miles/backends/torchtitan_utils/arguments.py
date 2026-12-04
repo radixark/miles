@@ -136,6 +136,11 @@ def validate_torchtitan_args(args) -> None:
 
 
 def _validate_params_on_device(args) -> None:
+    if not current_platform.titan_params_on_device:
+        raise ValueError(
+            f"--titan-params-on-device is validated on TPU only; on {current_platform.device_type} use "
+            "--optimizer-cpu-offload alone"
+        )
     if not args.optimizer_cpu_offload:
         raise ValueError("--titan-params-on-device keeps AdamW on the host; it needs --optimizer-cpu-offload")
     if args.stream_optimizer_state_to_disk:

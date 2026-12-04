@@ -43,6 +43,11 @@ Pass `--rollout-fp8` to both `sglang` and `train` to serve rollouts in channelwi
 checkpoint, and add `--train-fp8` (`--titan-fp8-recipe rowwise_with_gw_hp` or `rowwise`) to run matching rowwise W8A8
 FP8 GEMMs in the TorchTitan trainer; see [Low Precision RL](/advanced/low-precision#6-channelwise-w8a8-fp8-on-tpu-v7x).
 
+The larger models train with the AdamW state on the host (`--optimizer-cpu-offload`). The Qwen3-30B-A3B launcher
+also passes `--titan-params-on-device`, which keeps the fp32 weights and gradients in HBM and moves them to the host
+once per step for the AdamW update, instead of every microbatch. That halves its training phase; see
+[Training Backend](/user-guide/training-backend) for the HBM it needs.
+
 The first step of a cold run compiles the trainer's programs, and sglang has to be restarted with
 every training run. The
 [README](https://github.com/radixark/miles/blob/main/scripts/tpu/README.md) covers both, along with

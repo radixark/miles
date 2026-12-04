@@ -2,6 +2,7 @@
 
 import copy
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -91,6 +92,31 @@ def test_resume_keeps_moments_on_the_host():
     _train(resumed_optimizer, resumed, seed=2)
     for expected, actual in zip(params, resumed, strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_install_takes_over_the_step_and_clips_per_tensor():
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.host_adamw import HostAdamW, install_host_adamw
+
+    params = _make_params()
+    optimizer = torch.optim.AdamW(params, lr=1e-2, fused=True)
+    optim = SimpleNamespace(optimizers=[optimizer], gradient_clipper=SimpleNamespace(clip_grad_norm_=None))
+    install_host_adamw(optim)
+    assert isinstance(optimizer.step.__self__, HostAdamW)
+    assert isinstance(optimizer.load_state_dict.__self__, HostAdamW)
+
+    reference = [torch.nn.Parameter(p.detach().clone()) for p in params]
+    generator = torch.Generator().manual_seed(3)
+    for param, ref in zip(params, reference, strict=True):
+        param.grad = torch.randn(param.shape, generator=generator)
+        ref.grad = param.grad.clone()
+    context = SimpleNamespace(get_optional_mesh=lambda name: None)
+    norm = optim.gradient_clipper.clip_grad_norm_(params, 0.5, parallelism_context=context)
+    expected = torch.nn.utils.clip_grad_norm_(reference, 0.5, foreach=True)
+
+    torch.testing.assert_close(norm, expected)
+    for param, ref in zip(params, reference, strict=True):
+        torch.testing.assert_close(param.grad, ref.grad)
 
 
 if __name__ == "__main__":
