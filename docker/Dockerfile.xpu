@@ -5,14 +5,14 @@
 # The base already contains the Intel GPU runtime, torch-xpu, sglang-kernel-xpu and xgrammar; this adds
 # sglang-miles and miles. No Megatron: XPU runs the FSDP backend only.
 
-ARG SGLANG_IMAGE_TAG=v0.5.23-xpu
+ARG SGLANG_IMAGE_TAG=v1.0.0-xpu
 FROM lmsysorg/sglang:${SGLANG_IMAGE_TAG}
 
 ARG TARGETARCH
 
 ARG SGLANG_REPO=sgl-project/sglang
 # sglang-miles commit; needs the base image's torch, kernel and transformers. Bump with SGLANG_IMAGE_TAG.
-ARG SGLANG_COMMIT=3f7c4f02a164ef999a6db7c55d9f8b559224e3f5
+ARG SGLANG_COMMIT=63bd4357654ba7478d93ff1450f7d677c30f293c
 ARG MILES_COMMIT=main
 # WHEELS_TAG equals docker/Dockerfile's WHEELS_TAG_X86 (tests/fast/test_training_images.py checks it)
 ARG WHEELS_REPO=radixark/miles-wheels
