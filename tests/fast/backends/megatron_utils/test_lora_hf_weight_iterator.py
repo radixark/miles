@@ -124,3 +124,51 @@ class TestPpLocalAdapterUnits:
     def test_an_adapter_empty_on_every_stage_raises(self):
         with pytest.raises(RuntimeError, match="zero tensors"):
             self._iter_stage([], peer_counts=[0, 0])
+
+    def test_bridge_export_does_not_repeat_pp_gather(self):
+        """Bridge's export_adapter_weights already broadcasts across PP; re-running _stream_pp_full_adapter would duplicate."""
+        from miles.backends.megatron_utils.update_weight import hf_weight_iterator as module
+        from miles.backends.megatron_utils.update_weight.hf_weight_iterator_bridge import HfWeightIteratorBridge
+
+        iterator = object.__new__(HfWeightIteratorBridge)
+        iterator.placement = WeightUpdatePlacement(gather_pp=True)
+        tensors = [("model.layers.0.self_attn.q_proj.lora_A.weight", torch.ones(2, 4))]
+
+        def _fail_stream(*_args, **_kwargs):
+            raise AssertionError("Bridge export must not re-stream over PP")
+
+        pp = Namespace(size=2, rank=0, group=None)
+        with (
+            patch.object(iterator, "_iter_pp_local_lora", return_value=[tensors]),
+            patch.object(module, "_stream_pp_full_adapter", _fail_stream),
+            patch.object(module, "get_parallel_state", return_value=Namespace(pp=pp)),
+        ):
+            out = list(iterator.iter_adapter_tensors(None, materialize=True))
+        assert [name for name, _ in out] == ["model.layers.0.self_attn.q_proj.lora_A.weight"]
+
+    def test_iter_adapter_tensors_streams_lazily(self):
+        """Checkpoint export moves each yielded tensor to CPU before the next chunk is produced."""
+        from miles.backends.megatron_utils.update_weight import hf_weight_iterator as module
+
+        produced = []
+
+        class _Streaming(module.MegatronHfWeightIteratorBase):
+            def _iter_hf_param_units(self, weights, *, materialize):
+                yield from ()
+
+            def _iter_pp_local_lora(self, adapter):
+                for idx in range(2):
+                    produced.append(idx)
+                    yield [(f"model.layers.{idx}.mlp.down_proj.lora_A.weight", torch.zeros(2, 4))]
+
+        iterator = object.__new__(_Streaming)
+        iterator.placement = WeightUpdatePlacement(gather_pp=False)
+        pp = Namespace(size=1, rank=0, group=None)
+        with patch.object(module, "get_parallel_state", return_value=Namespace(pp=pp)):
+            stream = iterator.iter_adapter_tensors(None, materialize=True)
+            first_name, _ = next(stream)
+            assert first_name == "model.layers.0.mlp.down_proj.lora_A.weight"
+            assert produced == [0]
+            rest = list(stream)
+            assert [name for name, _ in rest] == ["model.layers.1.mlp.down_proj.lora_A.weight"]
+            assert produced == [0, 1]
