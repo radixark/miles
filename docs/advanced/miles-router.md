@@ -48,8 +48,8 @@ Rollout sends `return_routed_experts=true` in each request and stores the
 results in `sample.rollout_routed_experts` (`miles/utils/types.py`) in the
 dtype SGLang sent. In multi-turn
 rollouts, each turn after the first asks only for the rows the sample does not
-hold yet (`routed_experts_start_len`), unless `--pause-generation-mode retract`
-can recompute the prefix on a weight update. The
+hold yet (`routed_experts_start_len`), in every pause mode: earlier turns keep
+the routes they were decoded with even when a retract re-prefills them. The
 trainer pushes the arrays through `RoutingReplayManager`
 (`miles/utils/replay_base.py`), and `replay_utils.py` plugs them into the
 forward pass so recorded routes are used instead of recomputed ones. Each
@@ -78,10 +78,11 @@ on (for example `scripts/run_glm47_flash.py`).
 
 In a multi-turn session SGLang sometimes recomputes tokens it has already served
 (a `retract` weight sync, a cache flush, a radix-cache miss). Under newer weights
-it can pick other experts, and R3 then replays routes that did not sample those
-tokens. `--use-rollout-routing-replay-forcing` makes each engine remember a
-session's first-computed expert ids and reuse them on every recompute; gate
-weights and KV still follow the current weights.
+it can pick other experts than the ones R3 recorded: later tokens then attend KV
+built with routes the trainer does not replay, and a turn retracted while
+decoding replays the recomputed routes. `--use-rollout-routing-replay-forcing`
+makes each engine remember a session's first-computed expert ids and reuse them
+on every recompute; gate weights and KV still follow the current weights.
 
 ```bash
 --use-rollout-routing-replay --use-session-server --use-rollout-routing-replay-forcing \
