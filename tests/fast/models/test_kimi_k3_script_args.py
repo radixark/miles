@@ -139,3 +139,15 @@ def test_attn_dp_decode_graph_bs_stays_non_empty_for_small_concurrency(monkeypat
     )
     run_kimi_k3._train(args)
     assert "--sglang-cuda-graph-bs-decode 8 " in captured["train_args"]
+
+
+def test_w4a16_lora_launchers_handle_concurrency_1_and_reject_rollout_bf16():
+    """Both W4A16 launchers must reserve >=1 request of KV at concurrency 1 and reject --rollout-bf16."""
+    from scripts.run_kimi_k31_w4a16_lora_16xb300 import ScriptArgs as B300Args
+    from scripts.run_kimi_k31_w4a16_lora_32xh200 import ScriptArgs as H200Args
+
+    for cls in (H200Args, B300Args):
+        args = cls(rollout_max_concurrency=1, skip_saving=True)
+        assert args.sglang_max_total_tokens > 0
+        with pytest.raises(ValueError, match="--rollout-bf16"):
+            cls(rollout_bf16=True, skip_saving=True)
