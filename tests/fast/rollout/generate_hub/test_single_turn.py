@@ -172,6 +172,31 @@ class TestBasicGeneration:
         assert listify(result.sample) == [expected_sample(variant)]
 
 
+class TestRolloutSkipReturnLogprob:
+    @pytest.mark.parametrize(
+        "generation_env",
+        [
+            {
+                "args_kwargs": {"extra_argv": ["--rollout-skip-return-logprob"]},
+                "process_fn_kwargs": {"weight_version": "3"},
+            }
+        ],
+        indirect=True,
+    )
+    def test_no_logprobs_requested_tokens_from_output_ids(self, variant, generation_env):
+        result = _run_generate(variant, generation_env)
+        assert [r["return_logprob"] for r in result.requests] == [False]
+        sample = listify(result.sample)[0]
+        assert sample.tokens == PROMPT_TOKENS + RESPONSE_TOKENS
+        assert sample.response == RESPONSE_TEXT
+        assert sample.response_length == len(RESPONSE_TOKENS)
+        assert sample.rollout_log_probs is None
+        spans = sample.weight_versions[-1].spans
+        assert [(span.version, span.abs_start, span.abs_end) for span in spans] == [
+            ("3", PROMPT_TOKEN_LEN, PROMPT_TOKEN_LEN + len(RESPONSE_TOKENS))
+        ]
+
+
 class TestRadixCacheExtraKey:
     def test_a_started_sample_partitions_the_cache_by_its_kv_cache_namespace(self, variant, generation_env):
         """A sample with a kv_cache_namespace sends extra_key the namespace itself and keeps it."""

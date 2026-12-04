@@ -114,7 +114,7 @@ class MockSGLangServer:
         return JSONResponse(content=response)
 
     def _compute_generate_response(self, payload: dict) -> dict:
-        assert payload.get("return_logprob", True) is True, "MockSGLangServer requires return_logprob=True"
+        return_logprob = payload.get("return_logprob", True)
         input_ids = payload.get("input_ids", [])
 
         prompt_str = self.tokenizer.decode(input_ids, skip_special_tokens=False)
@@ -135,11 +135,14 @@ class MockSGLangServer:
             "prompt_tokens": prompt_tokens,
             "cached_tokens": process_result.cached_tokens,
             "completion_tokens": completion_tokens,
-            "output_token_logprobs": output_token_logprobs,
             **process_result.meta_info.to_dict(),
         }
-
         response = {"text": process_result.text, "meta_info": meta_info}
+        if return_logprob:
+            meta_info["output_token_logprobs"] = output_token_logprobs
+        else:
+            # SGLang always returns output_ids; the mock adds them only when they are the sole token source.
+            response["output_ids"] = output_ids
         if payload.get("return_prompt_token_ids"):
             # The mock expands nothing, so the prompt comes back as sent.
             response["prompt_token_ids"] = list(input_ids)

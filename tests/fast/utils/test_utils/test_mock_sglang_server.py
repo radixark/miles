@@ -184,6 +184,18 @@ class TestGenerateEndpoint:
             },
         }
 
+    def test_without_return_logprob_returns_output_ids(self, mock_server):
+        input_ids = [3838, 374, 220, 16, 10, 22, 30]
+        response = requests.post(
+            f"{mock_server.url}/generate",
+            json={"input_ids": input_ids, "sampling_params": {}, "return_logprob": False},
+            timeout=5.0,
+        )
+        body = response.json()
+        assert body["output_ids"] == [59, 79075, 90, 23, 92]
+        assert body["meta_info"]["completion_tokens"] == 5
+        assert "output_token_logprobs" not in body["meta_info"]
+
     def test_with_meta_info(self):
         def process_fn(_: str) -> ProcessResult:
             return ProcessResult(

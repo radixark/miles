@@ -72,7 +72,8 @@ def append_observation_tokens(sample: Sample, token_ids: list[int], *, tokenizer
     sample.response_length += len(token_ids)
     sample.tokens += token_ids
     sample.loss_mask += [0] * len(token_ids)
-    sample.rollout_log_probs += [0.0] * len(token_ids)
+    if sample.rollout_log_probs is not None:  # None under --rollout-skip-return-logprob
+        sample.rollout_log_probs += [0.0] * len(token_ids)
 
 
 # TODO: very naive implementation, need the to-be-implemented e2e test to validate.
