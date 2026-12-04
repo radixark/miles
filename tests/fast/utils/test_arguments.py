@@ -34,6 +34,7 @@ from miles.utils.arguments import (
     CAKE_BACKEND_ARGS,
     FULLY_ASYNC_ROLLOUT_PATH,
     _check_multimodal_token_space_processing_args,
+    _check_singleton_group_dynamic_filter,
     _check_stop_token_replace_streaming_session,
     _compute_custom_inference_engine_provider_path,
     _compute_rollout_external,
@@ -4691,3 +4692,43 @@ class TestMultimodalTokenSpaceProcessingArgs:
             _check_multimodal_token_space_processing_args(
                 args, sglang=SglangConfig(models=[actor], base_args=self._SUPPORTED)
             )
+
+
+class TestSingletonGroupDynamicFilter:
+    """A variance-based dynamic sampling filter cannot accept a one-sample group.
+
+    ``apply_reward_nonzero_std_filter`` keeps a group when its reward std exceeds 1e-8,
+    and torch's std applies Bessel's correction, so a single-element tensor is ``nan``.
+    Every singleton group is therefore rejected, the rollout loop never reaches
+    ``--rollout-batch-size`` accepted groups, and the run spins instead of failing.
+    """
+
+    _NONZERO_STD = "miles.rollout.filter_hub.common_filters.apply_reward_nonzero_std_filter"
+    _DEPRECATED_ALIAS = "miles.rollout.filter_hub.dynamic_sampling_filters.check_reward_nonzero_std"
+    _ABORTED = "miles.rollout.filter_hub.common_filters.apply_aborted_filter"
+
+    @staticmethod
+    def _args(n_samples_per_prompt: int, dynamic_sampling_filter_path: str | None):
+        return SimpleNamespace(
+            n_samples_per_prompt=n_samples_per_prompt,
+            dynamic_sampling_filter_path=dynamic_sampling_filter_path,
+        )
+
+    def test_nan_std_is_why_a_singleton_group_can_never_be_kept(self):
+        """The premise: torch gives nan for one element, and nan > 1e-8 is False."""
+        assert torch.isnan(torch.tensor([1.0], dtype=torch.float64).std())
+        assert not bool(torch.tensor([1.0], dtype=torch.float64).std() > 1e-8)
+
+    @pytest.mark.parametrize("path", [_NONZERO_STD, _DEPRECATED_ALIAS])
+    def test_one_sample_with_a_variance_filter_is_rejected(self, path: str):
+        with pytest.raises(ValueError, match="std of a single reward is nan"):
+            _check_singleton_group_dynamic_filter(self._args(1, path))
+
+    @pytest.mark.parametrize("n_samples_per_prompt", [2, 4, 8])
+    def test_a_group_that_can_have_variance_is_accepted(self, n_samples_per_prompt: int):
+        _check_singleton_group_dynamic_filter(self._args(n_samples_per_prompt, self._NONZERO_STD))
+
+    @pytest.mark.parametrize("path", [None, "", _ABORTED])
+    def test_one_sample_without_a_variance_filter_is_untouched(self, path: str | None):
+        """Only variance-based filters are unsatisfiable; the aborted filter is fine with n=1."""
+        _check_singleton_group_dynamic_filter(self._args(1, path))
