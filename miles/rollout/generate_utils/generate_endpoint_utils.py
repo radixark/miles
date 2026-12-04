@@ -31,6 +31,7 @@ from miles.utils.output_store.plan import (
     store_ref_from_dict,
 )
 from miles.utils.processing_utils import encode_image_for_rollout_engine, extract_multimodal_train_inputs
+from miles.utils.routed_experts import decode_routed_experts, uses_addition_r3
 from miles.utils.types import Sample
 
 
@@ -129,6 +130,7 @@ def compute_request_payload(
     evaluation: bool = False,
     kv_cache_namespace: str | None = None,
     mm_token_expansion_start_len: int = 0,
+    routed_experts_start_len: int = 0,
 ) -> tuple[dict[str, Any] | None, Sample.Status | None]:
     sampling_params = deepcopy(sampling_params)
     max_new_tokens = sampling_params.pop("max_new_tokens", args.rollout_max_response_len)
@@ -159,6 +161,9 @@ def compute_request_payload(
         payload["image_data"] = [encode_image_for_rollout_engine(image) for image in image_data]
     if kv_cache_namespace is not None:
         payload["extra_key"] = kv_cache_namespace
+    # The caller holds R3 rows for this causal prefix of input_ids: ask only for the rest (additional R3).
+    if routed_experts_start_len and uses_addition_r3(args.pause_generation_mode):
+        payload["routed_experts_start_len"] = routed_experts_start_len
 
     if not evaluation:
         configure_rollout_topk_logprobs_request(args, payload)
@@ -257,13 +262,7 @@ async def update_sample_from_response(
             sample.loss_mask = []
         sample.loss_mask += [1] * len(new_response_tokens)
 
-    # TODO handle multi-turn cases (may need concat instead of assignment)
-    meta_info = output["meta_info"]
-    sample.rollout_routed_experts = None
-    if "routed_experts" in meta_info:
-        sample.rollout_routed_experts = get_routed_experts_from_response(
-            args, output, meta_info["prompt_tokens"] + meta_info["completion_tokens"] - 1
-        )
+    sample.rollout_routed_experts = _merge_routed_experts(args, sample, payload, output)
     sample.rollout_indexer_topk = get_indexer_topk_from_response(args, output, sample)
     if via_store:
         # This response's routed experts, indexer top-k and mask are in the output store: record its rows.
@@ -309,15 +308,26 @@ def _decode_topk_buffer(info: str, num_tokens: int, num_layers: int, topk: int) 
 
 
 def get_routed_experts_from_response(args, output, num_tokens: int):
-    info = output["meta_info"].get("routed_experts")
-    if info is None:
+    payload = output["meta_info"].get("routed_experts")
+    return None if payload is None else decode_routed_experts(payload, num_tokens, args.num_layers)
+
+
+def _merge_routed_experts(args, sample: Sample, payload: dict, output: dict):
+    meta_info = output["meta_info"]
+    if (routed_experts := meta_info.get("routed_experts")) is None:
         return None
-    routed_experts = _decode_topk_buffer(info, num_tokens, args.num_layers, -1)
-    assert routed_experts.size == 0 or routed_experts.any(), (
-        "routed_experts payload is all zeros: the sglang engine did not capture routed experts "
-        "(topk-bypassing --moe-runner-backend such as flashinfer_trtllm?)."
+    start = payload.get("routed_experts_start_len", 0)
+    # The engine's token count: it may expand multimodal prompts beyond sample.tokens.
+    num_tokens = meta_info["prompt_tokens"] + meta_info["completion_tokens"] - 1 - start
+    patch = decode_routed_experts(routed_experts, num_tokens, args.num_layers)
+    if start == 0:
+        return patch
+    retained = sample.rollout_routed_experts
+    assert retained is not None and len(retained) == start, (
+        f"additional R3 asked for rows from {start} but the sample retains "
+        f"{0 if retained is None else len(retained)}"
     )
-    return routed_experts
+    return np.concatenate([retained, patch])
 
 
 def get_indexer_topk_from_response(args, output, sample):

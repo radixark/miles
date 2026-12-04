@@ -93,13 +93,20 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         # Sync the last generation
         if rollout_data_next_future is not None:
             rollout_data_curr_ref = await rollout_data_next_future
+            rollout_data_next_future = None
 
         has_next_rollout = rollout_id + 1 < args.num_rollout
         weight_update_due = (rollout_id + 1) % args.update_weights_interval == 0
+        scheduled_save_due = should_run_periodic_action(
+            rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
+        )
 
         # A fully-async producer keeps generating without a pending get(). When
         # weights will change, defer the next drain so it uses the new version.
         defer_next_drain = args.fully_async and has_next_rollout and weight_update_due
+        # In non-fully-async mode, defer prefetching N+1 across a scheduled save so
+        # step N saves cleanly without waiting on or failing inside N+1.
+        defer_next_for_save = not args.fully_async and has_next_rollout and scheduled_save_due
         if args.colocate:
             await inference_controller.pause_generation(mode=args.pause_generation_mode)
             await inference_controller.flush_cache()
@@ -108,7 +115,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 await inference_controller.offload_weights()
         else:
             # Start the next rollout early.
-            if has_next_rollout and not defer_next_drain:
+            if has_next_rollout and not defer_next_drain and not defer_next_for_save:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
         if args.use_critic:
@@ -126,14 +133,18 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         await rollout_executor.release(rollout_id)
 
         external_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
-        if external_save or should_run_periodic_action(
-            rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
-        ):
+        if external_save or scheduled_save_due:
             force_sync = external_save or rollout_id == args.num_rollout - 1
+            if not args.fully_async and rollout_data_next_future is not None:
+                # InferenceRolloutFn does not checkpoint in-flight prompts; settle the prefetched rollout so
+                # _output_snapshotter captures it alongside the data_source cursor that already drew it.
+                rollout_data_curr_ref = await rollout_data_next_future
+                rollout_data_next_future = None
+            # Persist data progress before model saving publishes the latest checkpoint.
+            await rollout_executor.save(rollout_id)
             await save_training_model(actor_model, rollout_id, force_sync)
             if args.use_critic:
                 await save_training_model(critic_model, rollout_id, force_sync)
-            await rollout_executor.save(rollout_id)
             if args.keep_recent_checkpoints is not None:
                 await asyncio.to_thread(
                     checkpoint_decay.prune_checkpoints,
@@ -146,14 +157,17 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             if external_save:
                 os.remove(args.save_trigger_sentinel)
 
+        if defer_next_for_save and not args.colocate:
+            rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
+
         if args.colocate:
             await offload_train()
             if args.offload_rollout:
                 await inference_controller.onload_weights()
         if weight_update_due:
-            if not args.fully_async:
+            if not args.fully_async and rollout_data_next_future is not None:
                 # sync generate before update weights to prevent update weight in the middle of generation
-                rollout_data_curr_ref = (await x) if (x := rollout_data_next_future) is not None else None
+                rollout_data_curr_ref = await rollout_data_next_future
                 rollout_data_next_future = None
             await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
             if defer_next_drain and not args.colocate:

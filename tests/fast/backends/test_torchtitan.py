@@ -8,6 +8,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import safetensors.torch
 import torch
 import torch.distributed as dist
 from tests.ci.ci_register import register_cpu_ci
@@ -17,9 +18,11 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from miles import platforms
 from miles.backends.torchtitan_utils import arguments
+from miles.backends.torchtitan_utils import hf_weight_iterator as titan_weight_iterator
 from miles.backends.torchtitan_utils import parallel as tp
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
 from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement, checkpoint_towers
 from miles.utils.arguments import parse_args_and_get_parser
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.lora import arguments as lora_arguments
@@ -63,6 +66,8 @@ def _args(**overrides) -> Namespace:
         lora_train_only=False,
         colocate_memory_peak_device="cpu",
         titan_fsdp_reduce_dtype="float32",
+        titan_fp8_recipe=None,
+        titan_fp8_filter_fqns=[],
         # read by the padded-rows loss layout's startup check on a static-shape platform
         train_backend="torchtitan",
         loss_type="policy_loss",
@@ -120,6 +125,7 @@ _TPU_FACTS = (
     "rooted_reduce",
     "premul_sum_reduce",
     "weight_transfer_modes",
+    "titan_fp8_rowwise",
 )
 
 
@@ -165,6 +171,25 @@ def test_tpu_context_parallelism_needs_a_sequence_length_that_shards_evenly(monk
     validate_torchtitan_args(_tpu_args(context_parallel_size=3, seq_length=3072, max_seq_len=3072))
     with pytest.raises(ValueError, match="context-parallel-size 3 does not divide --seq-length 4096"):
         validate_torchtitan_args(_tpu_args(context_parallel_size=3, seq_length=4096, max_seq_len=4096))
+
+
+def test_true_on_policy_refuses_lora_fp8_routing_replay_and_losses_off_the_padded_rows(monkeypatch, on_tpu):
+    """Only the padded-row losses score with the engine's log-prob kernel, the installed forward skips adapters and
+    FP8, and the MoE value routes on current weights, never replayed ids."""
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setattr(platforms.current_platform, "device_type", "tpu")
+    mode = dict(true_on_policy_mode=True, rollout_num_gpus_per_engine=1, rollout_top_p=1.0, rollout_top_k=-1)
+    validate_torchtitan_args(_tpu_args(**mode))
+    with pytest.raises(ValueError, match="padded-row losses"):
+        validate_torchtitan_args(_tpu_args(**mode, loss_type="sft_loss"))
+    with pytest.raises(ValueError, match="LoRA"):
+        validate_torchtitan_args(_tpu_args(**mode, lora_rank=8))
+    with pytest.raises(ValueError, match="titan-fp8-recipe"):
+        validate_torchtitan_args(_tpu_args(**mode, titan_fp8_recipe="rowwise_with_gw_hp"))
+    with pytest.raises(ValueError, match="routing replay"):
+        validate_torchtitan_args(_tpu_args(**mode, use_routing_replay=True, use_rollout_routing_replay=True))
+    with pytest.raises(ValueError, match="routing replay"):
+        validate_torchtitan_args(_tpu_args(**mode, use_routing_replay=True))
 
 
 def test_tpu_refuses_expert_parallelism(monkeypatch, on_tpu):
@@ -239,7 +264,9 @@ def test_a_static_shape_platform_compiles_static_graphs_for_every_pass_and_bucke
     pytest.importorskip("torchtitan")
     from miles.backends.torchtitan_utils.trainer import TitanTrainer
 
-    trainer = SimpleNamespace(config=SimpleNamespace(training=SimpleNamespace(max_context_length=8192)))
+    trainer = SimpleNamespace(
+        config=SimpleNamespace(training=SimpleNamespace(max_context_length=8192), true_on_policy=False)
+    )
 
     def configure_fixed_shape_compile(*, num_passes):
         TitanTrainer.configure_fixed_shape_compile(trainer, num_passes=num_passes)
@@ -257,6 +284,10 @@ def test_a_static_shape_platform_compiles_static_graphs_for_every_pass_and_bucke
         assert not torch._dynamo.config.automatic_dynamic_shapes
         configure_fixed_shape_compile(num_passes=3)
         assert torch._dynamo.config.recompile_limit == 2 * 3
+        # true on-policy blocks share one forward over three graphs: the first block, gated delta net, attention
+        trainer.config.true_on_policy = True
+        configure_fixed_shape_compile(num_passes=3)
+        assert torch._dynamo.config.recompile_limit == 3 * 3
 
 
 def test_context_parallelism_is_rejected_for_qwen3_5(monkeypatch):
@@ -415,10 +446,12 @@ def _config_args(**overrides: object) -> Namespace:
         optimizer_cpu_offload=False,
         titan_fsdp_gather_once=False,
         titan_fsdp_reduce_dtype="float32",
+        titan_fp8_recipe=None,
+        titan_fp8_filter_fqns=[],
         save=None,
         load=None,
     )
-    return Namespace(backend=TorchtitanArgsNamespace(**{**base, **overrides}))
+    return Namespace(backend=TorchtitanArgsNamespace(**{**base, **overrides}), true_on_policy_mode=False)
 
 
 def _checkpoint_dir(tmp_path, **config) -> str:
@@ -1155,3 +1188,77 @@ def test_the_fsdp_reduce_dtype_reaches_torchtitans_training_config(monkeypatch, 
         dump_subdir="x",
     )
     assert config.training.mixed_precision_reduce == "bfloat16"
+
+
+def test_titan_fp8_recipe_validates_choices_and_platform(monkeypatch, request):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="expected one of"):
+        validate_torchtitan_args(_args(titan_fp8_recipe="blockwise"))
+    with pytest.raises(ValueError, match="--titan-fp8-filter-fqns requires --titan-fp8-recipe"):
+        validate_torchtitan_args(_args(titan_fp8_filter_fqns=["attention.wo"]))
+    with pytest.raises(ValueError, match="not supported on cuda"):
+        validate_torchtitan_args(_args(titan_fp8_recipe="rowwise"))
+
+    request.getfixturevalue("on_tpu")
+    validate_torchtitan_args(_tpu_args(titan_fp8_recipe="rowwise"))
+    validate_torchtitan_args(_tpu_args(titan_fp8_recipe="rowwise_with_gw_hp", titan_fp8_filter_fqns=["attention.wo"]))
+    with pytest.raises(ValueError, match="multiple of 16"):
+        validate_torchtitan_args(
+            _tpu_args(seq_length=1024, max_seq_len=1024, context_parallel_size=128, titan_fp8_recipe="rowwise")
+        )
+
+
+def _make_tower_iterator(hf_checkpoint, *, gather_pp: bool):
+    iterator = titan_weight_iterator.TitanHfWeightIterator.__new__(titan_weight_iterator.TitanHfWeightIterator)
+    iterator.args = Namespace(hf_checkpoint=str(hf_checkpoint), update_weight_transfer_mode="disk_delta")
+    iterator.model = object()
+    iterator.placement = WeightUpdatePlacement(gather_pp=gather_pp)
+    iterator._engine_dtypes = {}
+    iterator._owned_towers = None
+    return iterator
+
+
+def test_titan_iterator_skips_locally_owned_checkpoint_towers(tmp_path):
+    safetensors.torch.save_file(
+        {"model.visual.merger.bias": torch.full((1,), 3.0), "audio.encoder.weight": torch.full((2,), 4.0)},
+        tmp_path / "model.safetensors",
+    )
+    iterator = _make_tower_iterator(tmp_path, gather_pp=True)
+    trained_visual = torch.full((1,), 9.0)
+
+    with (
+        patch.object(
+            titan_weight_iterator, "hf_weights", return_value=iter([("model.visual.merger.bias", trained_visual)])
+        ),
+        patch.object(checkpoint_towers.current_platform, "current_device", return_value=torch.device("cpu")),
+    ):
+        emitted = [pair for unit in iterator._iter_hf_param_units(None, materialize=True) for pair in unit]
+
+    assert [name for name, _ in emitted] == ["model.visual.merger.bias", "audio.encoder.weight"]
+    assert torch.equal(dict(emitted)["model.visual.merger.bias"], trained_visual)
+
+
+def test_titan_iterator_skips_checkpoint_towers_owned_by_other_pp_rank(tmp_path):
+    safetensors.torch.save_file(
+        {"model.visual.merger.bias": torch.full((1,), 3.0), "audio.encoder.weight": torch.full((2,), 4.0)},
+        tmp_path / "model.safetensors",
+    )
+    iterator = _make_tower_iterator(tmp_path, gather_pp=False)
+
+    with (
+        patch.object(titan_weight_iterator, "hf_weights", side_effect=lambda *args, **kwargs: iter([])),
+        patch.object(checkpoint_towers.current_platform, "current_device", return_value=torch.device("cpu")),
+        patch.object(titan_weight_iterator.dist, "is_initialized", return_value=True),
+        patch.object(titan_weight_iterator.dist, "get_world_size", return_value=2),
+        patch.object(
+            titan_weight_iterator.dist,
+            "all_gather_object",
+            side_effect=lambda out, local: out.__setitem__(slice(None), [local, {"model.visual.merger.bias"}]),
+        ) as mock_all_gather,
+    ):
+        emitted_first = [pair for unit in iterator._iter_hf_param_units(None, materialize=True) for pair in unit]
+        emitted_second = [pair for unit in iterator._iter_hf_param_units(None, materialize=True) for pair in unit]
+
+    assert [name for name, _ in emitted_first] == ["audio.encoder.weight"]
+    assert [name for name, _ in emitted_second] == ["audio.encoder.weight"]
+    assert mock_all_gather.call_count == 1

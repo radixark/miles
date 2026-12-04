@@ -257,8 +257,7 @@ def _execute_train(args: ScriptArgs):
         sglang_attn_dp_size = sglang_world_size // sglang_attn_tp_size
         sglang_args += (
             f"--sglang-ep-size {sglang_world_size} "
-            "--sglang-enable-dp-attention "
-            f"--sglang-dp-size {sglang_attn_dp_size} "
+            f"--sglang-attn-dp-size {sglang_attn_dp_size} "
             "--sglang-moe-dense-tp-size 1 "
             "--sglang-enable-dp-lm-head "
             "--sglang-moe-runner-backend deep_gemm "

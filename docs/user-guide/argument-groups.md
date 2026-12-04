@@ -166,7 +166,7 @@ Common entries:
 | Engine size and pipeline stages | `--rollout-num-gpus-per-engine`, `--sglang-pp-size`, `--sglang-pp-layer-partition` |
 | Engine memory | `--sglang-mem-fraction-static` |
 | Context length | `--sglang-context-length` |
-| MoE serving | `--sglang-ep-size`, `--sglang-moe-a2a-backend`, `--sglang-enable-dp-attention` |
+| MoE serving | `--sglang-ep-size`, `--sglang-moe-a2a-backend`, `--sglang-attn-dp-size` |
 | Debugging | `--sglang-log-level` |
 
 SGLang parallelism is separate from trainer parallelism. For example,

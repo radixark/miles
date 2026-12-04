@@ -649,7 +649,7 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
     monkeypatch.setattr(titan_actor.TorchtitanTrainRayActor, "_build_weight_updater", lambda *a: None)
     monkeypatch.setattr(titan_actor, "TorchtitanArgsNamespace", SimpleNamespace)
     args = SimpleNamespace(
-        backend=SimpleNamespace(save=save),
+        backend=SimpleNamespace(load=None, save=save),
         hf_checkpoint="/hf",
         num_rollout=10,
         rollout_batch_size=4,
@@ -657,6 +657,7 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
         global_batch_size=8,
         use_dynamic_global_batch_size=False,
         debug_rollout_only=False,
+        true_on_policy_mode=False,
         lora_rank=8,
         lora_adapter_path=lora_adapter_path,
         start_rollout_id=start_rollout_id,
@@ -665,13 +666,14 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
         offload_train=False,
     )
     actor = titan_actor.TorchtitanTrainRayActor.__new__(titan_actor.TorchtitanTrainRayActor)
+    # the stubbed _init_common would have set it
+    actor.args = args
 
     start = actor.init(args, "actor", indep_dp_info=SimpleNamespace(quorum_id=0), indep_dp_store_addr=None)
 
     assert start == expected
     assert built == ([4] if save or lora_adapter_path else [])
     if built:
-        actor.args = args
         actor._save_checkpoint(7)
         assert actor._lora_checkpoint.saved == [7]
         trainer.engine.save_checkpoint.assert_not_called()

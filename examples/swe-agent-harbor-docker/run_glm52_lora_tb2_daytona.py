@@ -212,7 +212,7 @@ def _sglang_args(args: ScriptArgs) -> str:
         # broadcast, resume barriers with local-control-broadcast) desync them and
         # deadlock the engines. Plain TP + EP MoE has no such collectives.
         f"--sglang-ep-size {engine} "
-        "--sglang-attention-backend nsa "
+        "--sglang-attention-backend dsa "
         "--sglang-dsa-decode-backend flashmla_kv "
         "--sglang-dsa-prefill-backend flashmla_sparse "
         "--sglang-page-size 64 "

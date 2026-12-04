@@ -7,15 +7,17 @@ Run `prepare` once, then `sglang` in its own shell (it stays in the foreground),
 scripts/tpu/README.md describes the environment both expect.
 
 Args:
-  --model-name: Qwen3.5-4B, Qwen3.5-27B, Qwen3.6-35B-A3B or Qwen3.8-27B; also the checkpoint's directory under
-    --model-dir.
-  --recipe: smoke (3 short rollouts), bench (4 full-shape rollouts, no eval) or full.
+  --model-name: Qwen3.5-2B, Qwen3.5-4B, Qwen3.5-27B, Qwen3.6-35B-A3B or Qwen3.8-27B; also the checkpoint's
+    directory under --model-dir.
+  --recipe: smoke (3 short rollouts), bench (4 full-shape rollouts, no eval), full, or two_step (2 rollouts and
+    2 training steps).
   --model-dir / --data-dir: directories holding the model / dapo-math-17k, aime-2024 and the aime-2024-dapo
     copy `prepare` derives from it.
   --sglang-port: port of the sglang server `train` connects to.
   --kv-cache-dtype: the engine's KV cache dtype; bfloat16 (default) or fp8_e4m3 for capacity.
   --sglang-env-script: sglang-torchtpu's environment script, sourced before the server starts.
   --slice-port-base: first of the 9 local ports the shared slice uses (8 slice builders, 1 store).
+  --rollout-fp8 / --train-fp8 / --titan-fp8-recipe: channelwise W8A8 FP8 on sglang and/or the trainer.
   --extra-args: more train.py flags, appended last.
 
 Examples:
@@ -24,7 +26,7 @@ Examples:
   python scripts/tpu/run_qwen3_5_torchtitan.py train --model-name Qwen3.8-27B --recipe smoke
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import typer
@@ -43,6 +45,15 @@ from miles.utils.external_utils import command_utils
 _ENGINE_ARGS = "--tpu-compile-tokens 128 256 512 1024 2048 "
 # an empty ladder skips the vision tower's precompile (~14 of ~17 startup minutes); rollouts are text only
 _ENGINE_ENV = "SGLANG_TPU_VIT_PRECOMPILE_SIZES='' "
+# 27B has 48 linear-attention value heads, so GDN in_proj_ba has 2 * 48 / 4 = 24 rows per TP4 rank (% 16 != 0)
+_27B_FP8_ENGINE_ENV = "SGLANG_FP8_IGNORED_LAYERS=in_proj_ba,in_proj_b,in_proj_a "
+# the trainer keeps the same GDN gate projections in BF16 (torchtitan's layers.N.attention.in_proj_a / in_proj_b)
+_27B_TITAN_FP8_FILTER = "in_proj_a in_proj_b"
+# true on-policy serves the language model alone: the vision tower's linears have a bias, which the engine's
+# batch-invariant matmul does not take. The engine then compiles token-id extend programs only, and its warmup
+# request, which carries an image, is skipped.
+_TRUE_ON_POLICY_ENGINE_ARGS = """--json-model-override-args '{"language_model_only": true}' --skip-server-warmup """
+_TRUE_ON_POLICY_ENGINE_ENV = "SGLANG_TPU_VL_TEXT_ONLY_EXTEND=1 "
 # dapo grades the "Answer:" line the dapo-math prompts ask for
 _ROLLOUT_ARGS = "--rm-type dapo --reward-key score --eval-reward-key acc "
 # AIME with the dapo-math prompts' "Answer:" instruction (tools/add_dapo_answer_instruction.py): thinking-off
@@ -52,6 +63,17 @@ _EVAL_DATA = "aime-2024-dapo"
 _HOST_OPTIMIZER = "--optimizer-cpu-offload "
 
 _MODELS: dict[str, TitanTpuModel] = {
+    # the true on-policy CI model: trainer and engine each fit one core
+    "Qwen3.5-2B": TitanTpuModel(
+        name="Qwen3.5-2B",
+        titan_model_name="qwen3_5",
+        titan_model_flavor="2B",
+        sglang_args=_ENGINE_ARGS,
+        sglang_env=_ENGINE_ENV,
+        rollout_args=_ROLLOUT_ARGS,
+        eval_data=_EVAL_DATA,
+        train_args="--titan-fsdp-gather-once ",
+    ),
     # a dense 4B fits its fully gathered params and grads
     "Qwen3.5-4B": TitanTpuModel(
         name="Qwen3.5-4B",
@@ -69,6 +91,8 @@ _MODELS: dict[str, TitanTpuModel] = {
         titan_model_flavor="27B",
         sglang_args=_ENGINE_ARGS,
         sglang_env=_ENGINE_ENV,
+        sglang_fp8_env=_27B_FP8_ENGINE_ENV,
+        titan_fp8_filter_fqns=_27B_TITAN_FP8_FILTER,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
         train_args=_HOST_OPTIMIZER,
@@ -92,6 +116,8 @@ _MODELS: dict[str, TitanTpuModel] = {
         titan_model_flavor="27B",
         sglang_args=_ENGINE_ARGS,
         sglang_env=_ENGINE_ENV,
+        sglang_fp8_env=_27B_FP8_ENGINE_ENV,
+        titan_fp8_filter_fqns=_27B_TITAN_FP8_FILTER,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
         train_args=_HOST_OPTIMIZER,
@@ -101,11 +127,18 @@ _MODELS: dict[str, TitanTpuModel] = {
 
 @dataclass
 class Qwen35ScriptArgs(ScriptArgs):
-    model_name: Literal["Qwen3.5-4B", "Qwen3.5-27B", "Qwen3.6-35B-A3B", "Qwen3.8-27B"] = "Qwen3.5-4B"
+    model_name: Literal["Qwen3.5-2B", "Qwen3.5-4B", "Qwen3.5-27B", "Qwen3.6-35B-A3B", "Qwen3.8-27B"] = "Qwen3.5-4B"
 
     @property
     def model(self) -> TitanTpuModel:
-        return _MODELS[self.model_name]
+        model = _MODELS[self.model_name]
+        if not self.true_on_policy:
+            return model
+        return replace(
+            model,
+            sglang_args=model.sglang_args + _TRUE_ON_POLICY_ENGINE_ARGS,
+            sglang_env=model.sglang_env + _TRUE_ON_POLICY_ENGINE_ENV,
+        )
 
 
 app = typer.Typer()
