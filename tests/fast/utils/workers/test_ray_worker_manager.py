@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from unittest.mock import patch
 
@@ -1356,6 +1357,30 @@ class TestCellStop:
         assert cell.actors is None
 
 
+@contextmanager
+def _capture_worker_manager_logs(level: int = logging.INFO) -> Iterator[list[str]]:
+    """Attach a handler directly to ``ray_worker_manager.logger`` after ``_launch``.
+
+    ``RayWorkerManager.__init__`` calls ``configure_logger`` -> ``logging.basicConfig(force=True)``,
+    which removes pytest's ``caplog`` handler from the root logger.
+    """
+    messages: list[str] = []
+
+    class _Recorder(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            messages.append(record.getMessage())
+
+    handler = _Recorder(level=level)
+    previous_level = ray_worker_manager.logger.level
+    ray_worker_manager.logger.addHandler(handler)
+    ray_worker_manager.logger.setLevel(level)
+    try:
+        yield messages
+    finally:
+        ray_worker_manager.logger.removeHandler(handler)
+        ray_worker_manager.logger.setLevel(previous_level)
+
+
 class TestStopDetails:
     async def test_each_worker_is_asked_to_shut_down_before_it_is_killed(self, fake_ray_cluster: FakeRayCluster):
         """Graceful shutdown first gives the subprocess a chance to exit cleanly."""
@@ -1483,7 +1508,6 @@ class TestStopDetails:
         self,
         fake_ray_cluster: FakeRayCluster,
         monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
     ):
         """Shutdown logs must format ``self.name`` rather than recursively dumping dataclass ``repr(self)``."""
         manager = await _launch([_make_spec("engine")], report_process_ends=True)
@@ -1496,22 +1520,21 @@ class TestStopDetails:
         monkeypatch.setattr(_BaseActorManager, "__repr__", _forbid_repr)
         monkeypatch.setattr(_CommandActorManager, "__repr__", _forbid_repr)
 
-        with caplog.at_level(logging.INFO, logger=ray_worker_manager.__name__):
+        with _capture_worker_manager_logs(logging.INFO) as messages:
             await manager.shutdown()
 
-        assert "Graceful shutdown of engine-00000-00000 failed (shutdown boom)" in caplog.messages
+        assert "Graceful shutdown of engine-00000-00000 failed (shutdown boom)" in messages
         expected_observer_log = (
             "Reporting the end of engine-00000-00000 to its run observers failed "
             "(RuntimeError('observer boom')); killing it anyway"
         )
-        assert expected_observer_log in caplog.messages
-        assert "Killed actor engine-00000-00000" in caplog.messages
+        assert expected_observer_log in messages
+        assert "Killed actor engine-00000-00000" in messages
 
     async def test_failed_kill_logs_worker_name_without_calling_repr(
         self,
         fake_ray_cluster: FakeRayCluster,
         monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
     ):
         """A failing ``ray.kill`` logs ``self.name`` and the exception without calling ``repr(self)``."""
         manager = await _launch([_make_spec("engine")])
@@ -1526,10 +1549,10 @@ class TestStopDetails:
         monkeypatch.setattr(_CommandActorManager, "__repr__", _forbid_repr)
         monkeypatch.setattr(ray_worker_manager.ray, "kill", _failing_kill)
 
-        with caplog.at_level(logging.WARNING, logger=ray_worker_manager.__name__):
+        with _capture_worker_manager_logs(logging.WARNING) as messages:
             await manager._pools["engine"].cells[0].stop()
 
-        assert "Failed to kill actor engine-00000-00000 (kill boom)" in caplog.messages
+        assert "Failed to kill actor engine-00000-00000 (kill boom)" in messages
 
 
 class TestGetWorkerInfos:
