@@ -94,11 +94,16 @@ def test_delta_routes_preserve_typed_requests_auth_and_app_route_class(http_delt
         "/clear_gpu_delta_state",
         "/get_gpu_delta_info",
     }
+    expected_auth_levels = {
+        "/update_weights_from_gpu_delta": AuthLevel.ADMIN_FORCE,
+        "/clear_gpu_delta_state": AuthLevel.ADMIN_FORCE,
+        "/get_gpu_delta_info": AuthLevel.ADMIN_OPTIONAL,
+    }
     for name, request_type, payload in cases:
         route = next(route for route in app.routes if route.path == f"/{name}")
         assert isinstance(route, route_class)
         assert route.methods == {"POST"}
-        assert AUTH_LEVELS[route.path] is AuthLevel.ADMIN_OPTIONAL
+        assert AUTH_LEVELS[route.path] is expected_auth_levels[route.path]
         rejected = client.post(
             route.path,
             json=payload,
