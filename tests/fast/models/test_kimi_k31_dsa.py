@@ -5,7 +5,8 @@ import torch
 
 pytest.importorskip("megatron")
 from miles.utils.replay_base import indexer_replay_manager  # noqa: E402
-from miles_plugins.models.kimi_k3.model import _check_cp_layout  # noqa: E402
+from miles_plugins.models.kimi_k3 import model as kimi_k3_model  # noqa: E402
+from miles_plugins.models.kimi_k3.model import _check_cp_layout, frozen_experts_are_mxfp4  # noqa: E402
 from miles_plugins.models.kimi_k31.model import KimiK31DSAAttention, configure_kimi_k31_dsa  # noqa: E402
 
 _FULL_DSA_LAYERS = [
@@ -99,3 +100,36 @@ def test_select_topk_short_circuits_indexer_on_pure_replay(monkeypatch: pytest.M
     out = layer._select_topk(torch.zeros(2, 8), torch.zeros(2, 8), None, cp_layout=None, num_kv=6)
     assert out[0].tolist() == [0, 1, -1, -1]
     assert out[1].tolist() == [0, 1, 2, 3]
+
+
+def test_frozen_experts_are_mxfp4_guards_conversion_peer_recovery_critic_and_snapshots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(kimi_k3_model, "hf_checkpoint_has_mxfp4_experts", lambda path: path == "/mxfp4")
+
+    # Conversion configs lack load, ref_load, and lora_rank -> keep BF16 experts without AttributeError.
+    assert frozen_experts_are_mxfp4(SimpleNamespace(backend=SimpleNamespace())) is False
+
+    def _actor_args(**overrides):
+        base = dict(
+            backend=SimpleNamespace(load="/mxfp4"),
+            ref_load="/mxfp4",
+            lora_rank=16,
+            lora_adapter_path=None,
+            trainer_role="actor",
+            save_hf=None,
+            eval_uses_snapshots=False,
+            eval_hf_dir=None,
+        )
+        return SimpleNamespace(**(base | overrides))
+
+    assert frozen_experts_are_mxfp4(_actor_args()) is True
+    # Peer recovery clears args.backend.load; fallback to ref_load keeps MXFP4 layout aligned with peer state.
+    assert frozen_experts_are_mxfp4(_actor_args(backend=SimpleNamespace(load=None))) is True
+
+    with pytest.raises(AssertionError, match="only a LoRA run"):
+        frozen_experts_are_mxfp4(_actor_args(lora_rank=0))
+    with pytest.raises(AssertionError, match="actor LoRA runs"):
+        frozen_experts_are_mxfp4(_actor_args(trainer_role="critic"))
+    with pytest.raises(AssertionError, match="cannot merge LoRA weights into HF snapshots"):
+        frozen_experts_are_mxfp4(_actor_args(save_hf="/tmp/hf"))

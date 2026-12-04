@@ -5,7 +5,7 @@ from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 
-from miles.utils.lora.utils import is_lora_enabled
+from miles.utils.lora.utils import exports_hf_snapshots, is_lora_enabled
 
 from .layers import KimiK3Attention, KimiK3KDAAttention, KimiK3TransformerLayer
 from .mxfp4_experts import (
@@ -81,13 +81,33 @@ def _check_cp_layout(args, config) -> None:
 
 def frozen_experts_are_mxfp4(args) -> bool:
     """The trainer keeps the routed experts as the checkpoint's MXFP4 bytes when it loads a compressed-tensors
-    MXFP4 checkpoint. Only a LoRA run can: the frozen experts have no BF16 master to update."""
-    mxfp4 = hf_checkpoint_has_mxfp4_experts(args.backend.load)
-    assert not mxfp4 or is_lora_enabled(args), (
-        f"{args.backend.load} keeps its routed experts as MXFP4, which only a LoRA run (frozen experts) trains from; "
+    MXFP4 checkpoint. Only a LoRA actor run without HF snapshot export can: the frozen experts have no BF16
+    master to update or merge into."""
+    load_path = getattr(
+        args.backend, "load", None
+    )  # config-access-exempt: conversion configs omit runtime load; peer recovery clears load
+    if load_path is None:
+        # Peer recovery clears args.backend.load (MegatronCkptLoadConfig.for_peer_recovery); fall back to ref_load.
+        load_path = getattr(args, "ref_load", None)  # config-access-exempt: conversion configs omit ref_load
+    if not hf_checkpoint_has_mxfp4_experts(load_path):
+        return False
+    lora_enabled = (
+        hasattr(args, "lora_rank")  # config-access-exempt: conversion configs omit LoRA fields
+        and is_lora_enabled(args)
+    )
+    assert lora_enabled, (
+        f"{load_path} keeps its routed experts as MXFP4, which only a LoRA run (frozen experts) trains from; "
         "convert it with tools/convert_mxfp4_to_bf16.py for full-parameter training"
     )
-    return mxfp4
+    assert args.trainer_role == "actor", (
+        f"{load_path} keeps its routed experts as MXFP4, which is only supported for actor LoRA runs "
+        f"(got trainer_role={args.trainer_role!r})"
+    )
+    assert not exports_hf_snapshots(args), (
+        f"{load_path} keeps its routed experts as MXFP4, which cannot merge LoRA weights into HF snapshots "
+        "(--save-hf or snapshot-based eval)"
+    )
+    return True
 
 
 def get_kimi_k3_spec(args, config, vp_stage, mla_attention=KimiK3Attention):

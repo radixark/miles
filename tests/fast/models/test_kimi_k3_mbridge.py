@@ -25,3 +25,30 @@ def test_kda_state_stays_fp32_against_the_bridge_dtype(name):
         bridge._weight_to_mcore_format("decoder.layers.0.self_attention.linear_attn.q_proj.weight", [weight]).dtype
         == torch.bfloat16
     )
+
+
+def test_mxfp4_checkpoint_refuses_bf16_expert_target(monkeypatch: pytest.MonkeyPatch):
+    """Loading an MXFP4 checkpoint into BF16 expert weights must fail explicitly instead of shape/dtype mismatching."""
+    import torch.nn as nn
+
+    from miles_plugins.mbridge import kimi_k3 as kimi_k3_bridge
+
+    class _FakeSafeTensorIO:
+        def __init__(self, _path):
+            self.index = {"language_model.model.layers.1.block_sparse_moe.experts.0.w1.weight_packed": "shard-0"}
+
+    monkeypatch.setattr(kimi_k3_bridge, "SafeTensorIO", _FakeSafeTensorIO)
+    bridge = object.__new__(KimiK3Bridge)
+    bridge._get_actual_hf_path = lambda p: p
+
+    model = nn.Module()
+    model.decoder = nn.Module()
+    layer = nn.Module()
+    layer.mlp = nn.Module()
+    layer.mlp.experts = nn.Module()
+    layer.mlp.experts.linear_fc1 = nn.Module()
+    layer.mlp.experts.linear_fc1.register_parameter("weight0", nn.Parameter(torch.zeros(4, 8, dtype=torch.bfloat16)))
+    model.decoder.layers = nn.ModuleList([layer])
+
+    with pytest.raises(ValueError, match="convert_mxfp4_to_bf16.py"):
+        bridge.load_weights([model], "/mxfp4")

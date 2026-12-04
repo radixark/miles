@@ -219,6 +219,20 @@ class KimiK3Bridge(LinearAttentionBridgeMixin, DeepseekV3Bridge):
         self.has_vp_stage = True
         return build_kimi_k3_spec(self.config, vp_stage=vp_stage)
 
+    def load_weights(self, models, weights_path, *args, **kwargs):
+        safetensor_io = SafeTensorIO(self._get_actual_hf_path(weights_path))
+        if any(name.endswith(".weight_packed") for name in safetensor_io.index):
+            model_list = [models] if isinstance(models, torch.nn.Module) else models
+            for model in model_list:
+                for name, param in model.named_parameters():
+                    if ".mlp.experts.linear_fc" in name and param.dtype != torch.uint8:
+                        raise ValueError(
+                            f"{weights_path} stores routed experts as compressed-tensors MXFP4, "
+                            f"but target parameter {name} has dtype {param.dtype}; "
+                            "convert it with tools/convert_mxfp4_to_bf16.py before loading BF16 experts"
+                        )
+        return super().load_weights(models, weights_path, *args, **kwargs)
+
     def _get_safetensor_io(self, weights_path: str):
         safetensor_io = SafeTensorIO(self._get_actual_hf_path(weights_path))
         self._experts_packed = any(name.endswith(".weight_packed") for name in safetensor_io.index)
