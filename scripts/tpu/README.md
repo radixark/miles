@@ -59,7 +59,7 @@ One launcher per model family, each with the same `prepare`, `sglang` and `train
 | `run_qwen3_30b_a3b_torchtitan.py` | Qwen3-30B-A3B | params and grads on the device, Adam on the host (`--optimizer-cpu-offload --titan-params-on-device`), ~120 GB of host RAM per trainer process |
 | `run_glm4_7_flash_4layer_torchtitan.py` | GLM-4.7-Flash cut to its first 4 layers (`tools/prune_hf_layers.py`) | Adam on the device |
 | `run_qwen3_5_torchtitan.py --model-name Qwen3.5-4B` (or `Qwen3.5-2B`) | Qwen3.5-4B / Qwen3.5-2B | Adam on the device |
-| `run_qwen3_5_torchtitan.py --model-name Qwen3.5-27B` or `Qwen3.8-27B` | Qwen3.5-27B / Qwen3.8-27B | params, grads and Adam on the host (`--optimizer-cpu-offload`), ~110 GB of host RAM per trainer process |
+| `run_qwen3_5_torchtitan.py --model-name Qwen3.5-27B` or `Qwen3.8-27B` | Qwen3.5-27B / Qwen3.8-27B | params, grads and Adam on the host (`--optimizer-cpu-offload`), ~110 GB of host RAM per trainer process; Qwen3.8-27B keeps params and grads on the device (`--titan-params-on-device`, ~95 of 103 GB HBM) |
 | `run_qwen3_5_torchtitan.py --model-name Qwen3.6-35B-A3B` | Qwen3.6-35B-A3B | params, grads and Adam on the host (`--optimizer-cpu-offload`); sglang serves EP 4; the trainer replays the engine's expert routing (`--use-rollout-routing-replay`) |
 
 The MoE trainers keep every expert on each rank (EP 1); sglang serves them with EP 4. The Qwen3-30B-A3B and GLM-4.7-Flash launchers run the
