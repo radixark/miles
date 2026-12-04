@@ -14,19 +14,17 @@ from miles.backends.sglang_utils.gpu_delta.io import (
     UpdateWeightsFromGpuDeltaReqInput,
 )
 
-_GPU_DELTA_ROUTE_PATHS = (
-    "/update_weights_from_gpu_delta",
-    "/clear_gpu_delta_state",
-    "/get_gpu_delta_info",
+_GPU_DELTA_AUTH_LEVELS = (
+    ("/update_weights_from_gpu_delta", AuthLevel.ADMIN_FORCE),
+    ("/clear_gpu_delta_state", AuthLevel.ADMIN_FORCE),
+    ("/get_gpu_delta_info", AuthLevel.ADMIN_OPTIONAL),
 )
 
 
 def register_gpu_delta_routes(app: FastAPI, get_global_state: Callable):
     """Use the app's route class and resolve its tokenizer manager per request."""
-    # Paired SGLang v1.0+ declares these routes in auth_levels.json; populate
-    # AUTH_LEVELS when absent so standalone Miles tests enforce the same level.
-    for path in _GPU_DELTA_ROUTE_PATHS:
-        AUTH_LEVELS.setdefault(path, AuthLevel.ADMIN_OPTIONAL)
+    for path, level in _GPU_DELTA_AUTH_LEVELS:
+        AUTH_LEVELS.setdefault(path, level)
 
     async def dispatch(obj):
         content = await get_global_state().tokenizer_manager.gpu_delta.request(obj)
