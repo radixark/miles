@@ -137,7 +137,8 @@ class HfWeightIteratorBase(ABC):
 
     def iter_adapter_tensors(self, adapter, *, materialize: bool = True) -> Iterator[tuple[str, torch.Tensor]]:
         """Stream one adapter as ``(hf_key, tensor)`` pairs without buffering the full adapter on GPU.
-        Collective: ``materialize=False`` joins the gathers and yields nothing."""
+        Collective: every rank must exhaust the iterator in lockstep; ``materialize=False`` joins the gathers and
+        yields nothing."""
         for unit in self._iter_hf_adapter_units(adapter, materialize=materialize):
             yield from unit
 

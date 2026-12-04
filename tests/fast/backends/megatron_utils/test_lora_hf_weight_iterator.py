@@ -172,3 +172,68 @@ class TestPpLocalAdapterUnits:
             rest = list(stream)
             assert [name for name, _ in rest] == ["model.layers.1.mlp.down_proj.lora_A.weight"]
             assert produced == [0, 1]
+
+    def test_bridge_iter_adapter_tensors_streams_lazily_and_drains_non_writer(self):
+        """Real HfWeightIteratorBridge streams tensors lazily and joins collectives when materialize=False."""
+        from miles.backends.megatron_utils.update_weight import hf_weight_iterator as module
+        from miles.backends.megatron_utils.update_weight.hf_weight_iterator_bridge import HfWeightIteratorBridge
+
+        produced = []
+
+        def _fake_iter_current_adapter():
+            for idx in range(3):
+                produced.append(idx)
+                yield (f"model.layers.{idx}.self_attn.q_proj.lora_A.weight", torch.ones(2, 4))
+
+        iterator = object.__new__(HfWeightIteratorBridge)
+        iterator.placement = WeightUpdatePlacement(gather_pp=True)
+        pp = Namespace(size=2, rank=0, group=None)
+        with (
+            patch.object(iterator, "iter_current_adapter", side_effect=_fake_iter_current_adapter),
+            patch.object(module, "get_parallel_state", return_value=Namespace(pp=pp)),
+        ):
+            stream = iterator.iter_adapter_tensors(None, materialize=True)
+            first_name, _ = next(stream)
+            assert first_name == "model.layers.0.self_attn.q_proj.lora_A.weight"
+            assert produced == [0]
+            assert len(list(stream)) == 2
+            assert produced == [0, 1, 2]
+
+        produced.clear()
+        with (
+            patch.object(iterator, "iter_current_adapter", side_effect=_fake_iter_current_adapter),
+            patch.object(module, "get_parallel_state", return_value=Namespace(pp=pp)),
+        ):
+            assert list(iterator.iter_adapter_tensors(None, materialize=False)) == []
+            assert produced == [0, 1, 2]
+
+    def test_write_bf16_export_drains_stream_on_rank0_cpu_copy_error(self, tmp_path):
+        """If rank 0 fails while copying a chunk to CPU, remaining collective chunks still drain before raising."""
+        from contextlib import nullcontext
+
+        from miles.backends.training_utils.checkpoint.adapter import adapter_dir as module
+
+        drained = []
+
+        class _ExplodingTensor:
+            def __init__(self, idx):
+                self.idx = idx
+
+            def cpu(self):
+                if self.idx == 0:
+                    raise MemoryError("simulated host OOM on chunk 0")
+                return torch.zeros(1)
+
+        def _collective_stream(_slot):
+            for idx in range(3):
+                drained.append(idx)
+                yield (f"k{idx}", _ExplodingTensor(idx))
+
+        members = Namespace(export_bf16_adapter=_collective_stream)
+        with (
+            patch.object(module, "agree_on_failure_context", nullcontext),
+            patch.object(module, "is_rank0", return_value=True),
+        ):
+            with pytest.raises(MemoryError, match="simulated host OOM"):
+                module._write_bf16_export(tmp_path, members, 0, None, None, lambda *_a, **_kw: None)
+        assert drained == [0, 1, 2]
