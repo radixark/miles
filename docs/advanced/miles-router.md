@@ -96,6 +96,8 @@ on, the session server requests only new R3 rows even under `retract`.
   live sessions: an evicted session is refused on its next turn.
 - Each session gets its own radix-cache namespace, so sessions no longer share
   prompt KV.
+- Every current limit of forcing, and the work that removes it, is tracked in
+  [radixark/miles#5150](https://github.com/radixark/miles/issues/5150).
 
 ## Memory cost
 
