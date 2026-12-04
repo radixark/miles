@@ -119,7 +119,10 @@ def main():
     _setup(cp=world)
     rank, cp_group = parallel_state.get_context_parallel_rank(), parallel_state.get_context_parallel_group()
     errors = {}
-    for case, topk_fn in (("replayed", lambda logits, topk, *args: _zigzag(recorded[0], rank, world)), ("native", None)):
+    for case, topk_fn in (
+        ("replayed", lambda logits, topk, *args: _zigzag(recorded[0], rank, world)),
+        ("native", None),
+    ):
         layer = KimiK31DSAAttention(_config(cp=world), layer_number=4, cp_comm_type="p2p").cuda()
         layer.load_state_dict(state)
         if topk_fn is not None:
