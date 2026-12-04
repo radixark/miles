@@ -31,7 +31,7 @@ def truncated_importance_sampling(
     metrics = {
         "tis": tis.clone().detach(),
         "tis_clipfrac": (tis_weights != tis).float(),
-        "tis_abs": (tis - 1).abs(),
+        "tis_abs": (tis - 1).abs().detach(),
     }
     return pg_loss * tis_weights, metrics
 

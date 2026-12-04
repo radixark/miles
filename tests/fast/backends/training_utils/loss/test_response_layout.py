@@ -375,7 +375,7 @@ def test_a_static_shape_platform_pads_the_losses_written_on_the_layout(static_sh
 @pytest.mark.parametrize(
     "overrides,refused",
     [
-        (dict(use_tis=True, custom_tis_function_path="pkg.tis"), "--custom-tis-function-path"),
+        (dict(use_tis=True, custom_tis_function_path="pkg.tis"), "--use-tis with --custom-tis-function-path"),
         (dict(loss_type="score_centering", use_sampling_support_replay=True), "--use-sampling-support-replay"),
         (dict(advantage_estimator="gspo"), "--advantage-estimator"),
         (dict(log_probs_backend="fused"), "--log-probs-backend fused"),
@@ -392,6 +392,8 @@ def test_a_supported_run_and_every_dynamic_shape_run_pass_startup(static_shapes,
         validate_response_layout_args(_startup_args())
         validate_response_layout_args(_startup_args(context_parallel_size=2))  # the loss sees all-gathered logits
         validate_response_layout_args(_startup_args(use_tis=True))
+        # the custom TIS function is never called without --use-tis
+        validate_response_layout_args(_startup_args(custom_tis_function_path="pkg.tis"))
         assert not caplog.records
         validate_response_layout_args(_startup_args(loss_type="sft_loss", use_tis=True))  # not on the layout
         assert "per-sample loss path" in caplog.text
