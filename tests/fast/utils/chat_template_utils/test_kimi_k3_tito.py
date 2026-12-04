@@ -450,3 +450,28 @@ def test_truncation_closer_handles_partial_attributes_whitespace_and_interrupted
     interrupted = prompt_ids + tokenizer.encode("done<|close|>think<|sep|><|open|>foo<|open|>response<|sep|>hi")
     closer_int = tito.close_truncated_turn(interrupted, start)
     assert tokenizer.decode(closer_int) == "<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>"
+
+    # Leading-whitespace bare tag (<|open|> response) and whitespace-only <|close|> close cleanly.
+    ws_open = prompt_ids + tokenizer.encode("done<|close|>think<|sep|><|open|> response")
+    closer_ws_open = tito.close_truncated_turn(ws_open, start)
+    assert tito.check_turn_structure(ws_open + closer_ws_open, (start, len(ws_open) + len(closer_ws_open))) == []
+
+    ws_only_close = prompt_ids + tokenizer.encode("done<|close|> ")
+    closer_ws_only = tito.close_truncated_turn(ws_only_close, start)
+    assert (
+        tito.check_turn_structure(ws_only_close + closer_ws_only, (start, len(ws_only_close) + len(closer_ws_only)))
+        == []
+    )
+
+    # Plain-text tokenization of <|sep|> at end of tool-call stop still receives the message closer.
+    plain_stop = tokenizer.encode("<|close|>tools") + tokenizer.encode("<|sep|>", allow_special_tokens=False)
+    assert tito._close_tool_call_stop(plain_stop) == [*plain_stop, *tito._message_closer_ids]
+
+    # Continuation resolve_tools rejects omitting vs explicitly setting description=None (different K3 prefix).
+    req_args: dict = {}
+    with pytest.raises(ValueError, match="tools changed"):
+        tito.resolve_tools(
+            req_args,
+            request_source={"tools": [{"type": "function", "function": {"name": "ping", "description": None}}]},
+            turn_args={"tools": [{"type": "function", "function": {"name": "ping"}}]},
+        )

@@ -45,3 +45,13 @@ def test_bridge_megatron_dsa_backend_rejects_indexer_replay(replay_flag: str) ->
 
     with pytest.raises(ValueError, match="--dsa-attention-backend megatron does not support"):
         apply_dsa_backend_args(provider, args)
+
+    kernel_only = SimpleNamespace(dsa_kernel_backend="original")
+    explicit_none = SimpleNamespace(
+        backend=SimpleNamespace(dsa_kernel_backend="none"),
+        dsa_attention_backend="tilelang",
+        use_indexer_replay=(replay_flag == "use_indexer_replay"),
+        use_rollout_indexer_replay=(replay_flag == "use_rollout_indexer_replay"),
+    )
+    with pytest.raises(ValueError, match="--dsa-kernel-backend none"):
+        apply_dsa_backend_args(kernel_only, explicit_none)

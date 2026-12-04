@@ -206,6 +206,10 @@ class TITOTokenizer:
         kwargs.pop("tools", None)
         request_args["chat_template_kwargs"] = deepcopy(kwargs)
 
+    def _normalize_tools(self, tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+        """Canonicalize tools for both template rendering and continuation consistency checks."""
+        return template.extract_tool_dicts(tools)
+
     def resolve_tools(
         self,
         request_args: dict[str, Any],
@@ -221,7 +225,7 @@ class TITOTokenizer:
             recorded = turn_args.get("tools")
             if tools is None:
                 tools = recorded
-            elif template.extract_tool_dicts(tools) != template.extract_tool_dicts(recorded):
+            elif self._normalize_tools(tools) != self._normalize_tools(recorded):
                 raise ValueError(
                     "tools changed on a continued turn: the turn being continued was rendered with different tools, "
                     "and this model family renders tools in the prompt prefix"
