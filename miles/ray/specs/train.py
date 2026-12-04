@@ -203,6 +203,7 @@ class TrainerSpec(BaseServeSpec):
             rank=ctx.worker_in_cell_index,
             role=ctx.args.trainer_role,
             cell_index=ctx.cell_index,
+            local_rank=ctx.gpu_ids[0] if ctx.gpu_ids else None,
         )
 
 

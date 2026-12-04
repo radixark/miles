@@ -115,6 +115,7 @@ class TrainRayActor(NodeProbeMixin):
         rank: int,
         role: Literal["actor", "critic"],
         cell_index: int,
+        local_rank: int | None = None,
     ):
         self._init_once = InitOnce(type(self).__name__)
 
@@ -130,14 +131,15 @@ class TrainRayActor(NodeProbeMixin):
         # TODO: currently this doesn't work as ray has already set torch.cuda.device_count().
         # os.environ.pop("CUDA_VISIBLE_DEVICES", None)
         # os.environ["LOCAL_RANK"] = str(ray.get_gpu_ids()[0])
-        local_rank = (
-            self._rank
-            if current_platform.ray_accelerator_resource != "GPU"
+        use_non_gpu_local_rank = (
+            current_platform.ray_accelerator_resource != "GPU"
             and CELL_INDEX_ENV_VAR not in os.environ
             and not ray.get_gpu_ids()
-            else get_local_gpu_id()
         )
-        os.environ["LOCAL_RANK"] = str(local_rank)
+        resolved_local_rank = (
+            (self._rank if local_rank is None else local_rank) if use_non_gpu_local_rank else get_local_gpu_id()
+        )
+        os.environ["LOCAL_RANK"] = str(resolved_local_rank)
         if args.update_weight_transfer_mode == "ici":
             # at construction, not in init(): the engine sharing the slice cannot finish starting (and be
             # discovered) until the trainer joins it, and init() runs after discovery
@@ -155,7 +157,11 @@ class TrainRayActor(NodeProbeMixin):
 
         object_store.init_instance(args)
         self.output_store = trainer_output_store(args)
-        observers.start_process("train", rank=rank, gpus=_held_gpu_ids)
+        observers.start_process(
+            "train",
+            rank=rank,
+            gpus=(lambda: [resolved_local_rank]) if use_non_gpu_local_rank else _held_gpu_ids,
+        )
 
     @functools.cached_property
     def _model_flops(self) -> ModelFlops | None:
