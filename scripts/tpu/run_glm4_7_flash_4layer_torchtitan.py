@@ -27,6 +27,7 @@ Examples:
 
 import typer
 from scripts.tpu.torchtitan_launch import (
+    MOE_FP8_ENGINE_ENV,
     ScriptArgs,
     TitanTpuModel,
     execute_train,
@@ -44,6 +45,7 @@ MODEL = TitanTpuModel(
     titan_model_name="glm4_moe_lite",
     titan_model_flavor=f"{_NUM_LAYERS}layer",
     sglang_args="--ep-size 4 --attention-backend pallas_tpu_mla ",
+    sglang_fp8_env=MOE_FP8_ENGINE_ENV,
     # under the direct tracer the engine refuses weight updates: its programs bind MLA's w_kc and w_vc
     compile_tracer="dynamo",
     # ICI sends each engine rank its own experts, so the trainer must know the engine runs one EP rank per device

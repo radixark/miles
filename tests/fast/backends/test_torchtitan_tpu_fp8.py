@@ -91,6 +91,77 @@ def test_tpu_launcher_fp8_flags_wire_engine_and_trainer_and_reject_mismatched_tr
     assert captured_train_envs[-1]["SGLANG_ADMIN_API_KEY"] == "tpu-admin-secret"
 
 
+def test_tpu_moe_launchers_enable_fp32_moe_scales_under_rollout_fp8_only(monkeypatch):
+    import os
+
+    from scripts.tpu import (
+        run_glm4_7_flash_4layer_torchtitan,
+        run_qwen3_4b_torchtitan,
+        run_qwen3_5_torchtitan,
+        run_qwen3_30b_a3b_torchtitan,
+    )
+
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    captured_cpu_cmds: list[str] = []
+    captured_train_args: list[str] = []
+
+    fake_backend = MagicMock()
+    fake_backend.exec_command_cpu.side_effect = captured_cpu_cmds.append
+    fake_backend.execute_train.side_effect = lambda **kwargs: captured_train_args.append(kwargs["train_args"])
+    monkeypatch.setattr(ScriptArgs, "create_backend", lambda self: fake_backend)
+
+    moe_cases = [
+        (
+            Qwen35ScriptArgs(model_name="Qwen3.5-35B-A3B", rollout_fp8=False),
+            Qwen35ScriptArgs(model_name="Qwen3.5-35B-A3B", rollout_fp8=True),
+        ),
+        (
+            Qwen35ScriptArgs(model_name="Qwen3.6-35B-A3B", rollout_fp8=False),
+            Qwen35ScriptArgs(model_name="Qwen3.6-35B-A3B", rollout_fp8=True),
+        ),
+        (ScriptArgs(rollout_fp8=False), ScriptArgs(rollout_fp8=True), run_qwen3_30b_a3b_torchtitan.MODEL),
+        (ScriptArgs(rollout_fp8=False), ScriptArgs(rollout_fp8=True), run_glm4_7_flash_4layer_torchtitan.MODEL),
+    ]
+    for case in moe_cases:
+        if len(case) == 2:
+            args_off, args_on = case
+            model = args_on.model
+        else:
+            args_off, args_on, model = case
+
+        serve_sglang(args_off, model)
+        assert "SGLANG_TPU_FP8_MOE_FP32_SCALES" not in captured_cpu_cmds[-1]
+
+        serve_sglang(args_on, model)
+        assert "SGLANG_TPU_FP8_MOE_FP32_SCALES=1 " in captured_cpu_cmds[-1]
+        assert "--quantization fp8 --tpu-fp8-runtime channelwise" in captured_cpu_cmds[-1]
+
+    dense_cases = [
+        (ScriptArgs(rollout_fp8=True), run_qwen3_4b_torchtitan.MODEL),
+        (Qwen35ScriptArgs(model_name="Qwen3.5-4B", rollout_fp8=True), None),
+        (Qwen35ScriptArgs(model_name="Qwen3.5-27B", rollout_fp8=True), None),
+        (Qwen35ScriptArgs(model_name="Qwen3.8-27B", rollout_fp8=True), None),
+    ]
+    for args_on, explicit_model in dense_cases:
+        serve_sglang(args_on, explicit_model if explicit_model is not None else args_on.model)
+        assert "SGLANG_TPU_FP8_MOE_FP32_SCALES" not in captured_cpu_cmds[-1]
+
+    # Qwen3.5-35B-A3B launcher wiring matches Qwen3.6-35B-A3B on qwen3_5 / 35B-A3B
+    qwen35_moe_train = Qwen35ScriptArgs(model_name="Qwen3.5-35B-A3B", rollout_fp8=True, train_fp8=True)
+    run_qwen3_5_torchtitan._prepare(qwen35_moe_train)
+    assert any("hf download Qwen/Qwen3.5-35B-A3B" in cmd for cmd in captured_cpu_cmds)
+
+    execute_train(qwen35_moe_train, qwen35_moe_train.model, launcher_file="run_qwen3_5_torchtitan.py")
+    train_cmd = captured_train_args[-1]
+    assert "--titan-model-name qwen3_5 " in train_cmd
+    assert "--titan-model-flavor 35B-A3B " in train_cmd
+    assert "--use-rollout-routing-replay " in train_cmd
+    assert "--optimizer-cpu-offload " in train_cmd
+    assert "--sglang-ep-size 4 " in train_cmd
+    assert "--titan-fp8-recipe rowwise_with_gw_hp " in train_cmd
+    assert "--titan-fp8-filter-fqns" not in train_cmd
+
+
 def test_tp_unaligned_linear_and_grouped_projections_stay_in_high_precision():
     pytest.importorskip("torchtitan")
     from dataclasses import dataclass
