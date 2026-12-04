@@ -56,6 +56,7 @@ from miles.backends.training_utils.checkpoint.adapter.readers import AdapterSour
 from miles.backends.training_utils.checkpoint.adapter.source_error import AdapterSourceError, require_fields
 from miles.backends.training_utils.model_companion import ModelCompanionWeightVersionUtils
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.bf16_stochastic_rounding import matches_master
 from miles.utils.hf_utils.config import load_hf_config
 
 _WEIGHTS_KEY = "adapter_weights"
@@ -250,8 +251,8 @@ class DistributedOptimizerMembers:
         for weight, (index, offsets) in zip(weights, sources, strict=True):
             bf16 = cut(params[index], offsets)
             # NaN-safe: a slot that diverged still saves what it holds
-            assert torch.allclose(
-                weight.to(bf16), bf16.reshape(weight.shape), rtol=0, atol=0, equal_nan=True
+            assert matches_master(
+                param=bf16.reshape(weight.shape), master=weight
             ), "a bf16 adapter parameter is not its master"
         if not self._save_moments:
             return AdapterState(specs, weights, [], [], step=step, has_optimizer_state=False)
@@ -376,6 +377,8 @@ def _set_distributed_optimizer_step(sub, step: int) -> None:
             for state in optimizer.state.values():
                 state["step"] = torch.tensor(float(step))
             continue
+        for state in optimizer.state.values():
+            state.pop("step", None)
         for group in optimizer.param_groups:
             if group["params"]:
                 group["step"] = step
