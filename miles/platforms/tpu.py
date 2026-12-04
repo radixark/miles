@@ -19,8 +19,8 @@ class TpuPlatform(Platform):
     rooted_reduce = False
     # tpu_dist has no PREMUL_SUM
     premul_sum_reduce = False
-    # ICI within a shared slice or tpu-sync over DCN across independent slices; TPU engines use neither NCCL nor CUDA IPC
-    weight_transfer_modes = frozenset({"ici", "tpu-sync"})
+    # ICI within a shared slice, or tpu-sync / disk-delta across independent slices; no NCCL or CUDA IPC
+    weight_transfer_modes = frozenset({"ici", "tpu-sync", "disk-delta"})
     # sglang-torchtpu has no --enable-prefill-weight-versions, so its server args lack the key
     prefill_weight_versions = False
     # the tpu compile backend takes static shapes only
@@ -33,6 +33,7 @@ class TpuPlatform(Platform):
     rollout_kv_cache_dtype = "bfloat16"
     titan_fp8_rowwise = True
     titan_params_on_device = True
+    ray_accelerator_resource = "TPU"
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
         # touching the device before init_process_group breaks the multi-process rendezvous
