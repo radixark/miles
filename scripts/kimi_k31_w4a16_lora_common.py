@@ -52,6 +52,8 @@ class W4A16LoraArgs(ScriptArgs):
     save_interval: int = 5
 
     def __post_init__(self):
+        if self.rollout_bf16:
+            raise ValueError("W4A16 LoRA recipes serve the native MXFP4 checkpoint; drop --rollout-bf16")
         if self.hf_checkpoint is None:
             self.hf_checkpoint = f"{self.model_dir}/{self.model_name}"
         if self.ref_load is None:
@@ -60,7 +62,7 @@ class W4A16LoraArgs(ScriptArgs):
         if self.sglang_max_total_tokens is None:
             # per attention-DP group (the flag's unit there): its share of the running requests, each with a full
             # response, admitted at once without retraction
-            requests_per_group = self.rollout_max_concurrency // self.rollout_attn_dp_size
+            requests_per_group = max(1, self.rollout_max_concurrency // self.rollout_attn_dp_size)
             self.sglang_max_total_tokens = requests_per_group * (self.rollout_max_response_len + _PROMPT_TOKEN_BUDGET)
         super().__post_init__()
 

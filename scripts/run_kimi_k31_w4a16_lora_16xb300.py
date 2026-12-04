@@ -18,7 +18,7 @@ Args:
     --rollout-max-response-len: response token cap (3072); each DP group's KV budget (--sglang-max-total-tokens)
         follows it.
     --dynamic-sampling-filter / --no-dynamic-sampling-filter: drop all-equal-reward groups and resample (on);
-        rollout/raw_reward_unfiltered keeps the mean reward before the filter.
+        rollout/raw_reward keeps the mean reward before the filter (rollout/raw_reward_filtered keeps kept groups).
     --over-sampling-batch-size: groups submitted per refill (4).
     --save-dir / --run-id: adapter checkpoints go to <save-dir>/<run-id>; --skip-saving turns them off.
     --extra-args / --extra-env-vars: appended train.py flags and space-separated K=V env vars, e.g. the NIC names.
