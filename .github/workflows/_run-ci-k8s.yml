@@ -148,14 +148,31 @@ jobs:
             | xargs -r -n1 helm uninstall --namespace "$namespace" --wait
           helm dependency build charts/miles-workbench
           # The driver reuses the account of the namespace's own workbench instead of creating one.
-          helm install "$release" charts/miles-workbench --namespace "$namespace" --labels "$DRIVER_LABEL" \
-            --values "${MILES_K8S_CI_INFRA_VALUES:?the runner pod sets it}" \
-            --set-string objectName="$release" \
-            --set rbac.create=false \
-            --set-string serviceAccount.name="${MILES_K8S_CI_SERVICE_ACCOUNT:?the runner pod sets it}" \
-            --set-string infra.image.repository="${CONTAINER_IMAGE%:*}" \
-            --set-string infra.image.tag="${CONTAINER_IMAGE##*:}" \
-            --wait --timeout 30m
+          install_driver() {
+            helm upgrade --install "$release" charts/miles-workbench --namespace "$namespace" --labels "$DRIVER_LABEL" \
+              --values "${MILES_K8S_CI_INFRA_VALUES:?the runner pod sets it}" \
+              --set-string objectName="$release" \
+              --set rbac.create=false \
+              --set-string serviceAccount.name="${MILES_K8S_CI_SERVICE_ACCOUNT:?the runner pod sets it}" \
+              --set-string infra.image.repository="${CONTAINER_IMAGE%:*}" \
+              --set-string infra.image.tag="${CONTAINER_IMAGE##*:}" \
+              "$@" --wait --timeout 30m
+            kubectl rollout status "statefulset/$release" --namespace "$namespace" --timeout 30m
+          }
+          # The image built extensions into its own SGLang and Megatron-LM trees. Git ignores them, so
+          # the staged checkouts lack them; a driver without the volumes still sees the image's trees.
+          install_driver --set-json 'infra.volumes=[]'
+          while read -r name image_tree; do
+            kubectl exec --namespace "$namespace" "statefulset/$release" -- bash -euo pipefail -c '
+              cd "$1"
+              git ls-files -z --others --ignored --exclude-standard -- ":(exclude)*.pyc" ":(exclude,glob)**/target/**" \
+                | tar --null --files-from=- --create --file=-' bash "$image_tree" < /dev/null \
+              | tar --directory "$MILES_K8S_CI_SOURCE_ROOT/$name" --extract --file=-
+          done <<'TREES'
+          sglang /sgl-workspace/sglang
+          Megatron-LM /root/Megatron-LM
+          TREES
+          install_driver
 
       - name: Run tests
         shell: bash
