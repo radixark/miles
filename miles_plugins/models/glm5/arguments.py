@@ -45,14 +45,10 @@ def normalize_dsa_args(args: Namespace, hf_config) -> None:
         raise ValueError("--dsa-impl megatron requires the shared DeepSeek-V3.2/GLM DSA spec")
     if hf_config.model_type not in ("deepseek_v32", "glm_moe_dsa"):
         raise ValueError(f"--dsa-impl megatron does not support model_type={hf_config.model_type!r}")
-    if getattr(
-        args, "use_indexer_replay", False
-    ) or getattr(
+    if getattr(args, "use_indexer_replay", False) or getattr(
         args, "use_rollout_indexer_replay", False
     ):  # config-access-exempt: conversion CLI configs omit replay flags
-        raise ValueError(
-            "--dsa-impl megatron does not support --use-indexer-replay or --use-rollout-indexer-replay"
-        )
+        raise ValueError("--dsa-impl megatron does not support --use-indexer-replay or --use-rollout-indexer-replay")
     if args.context_parallel_size > 1 and args.allgather_cp:
         raise ValueError(
             "--dsa-impl megatron uses zigzag CP token partitioning; remove --allgather-cp. "
