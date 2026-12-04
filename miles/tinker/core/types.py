@@ -29,11 +29,17 @@ class CommandOp(str, Enum):
 
 
 # wire loss_fn_inputs key -> internal datum key
-LOSS_INPUT_KEYS = {"weights": "weights", "advantages": "advantages", "logprobs": "sampling_logprobs"}
+LOSS_INPUT_KEYS = {
+    "weights": "weights",
+    "advantages": "advantages",
+    "logprobs": "sampling_logprobs",
+    "answer_position": "answer_position",
+}
 
 # reject missing loss inputs before they enter a shared batch
 LOSS_FN_INPUTS = {
     "cross_entropy": ("weights",),
+    "restricted_cross_entropy": ("weights", "answer_position"),
     "importance_sampling": ("logprobs", "advantages"),
     "ppo": ("logprobs", "advantages"),
     "cispo": ("logprobs", "advantages"),
