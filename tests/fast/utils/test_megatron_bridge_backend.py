@@ -30,3 +30,18 @@ def test_attention_capable_bridge_provider_preserves_separate_attention_selectio
 
     assert provider.dsa_attention_backend == "tilelang"
     assert provider.dsa_kernel_backend == "original"
+
+
+@pytest.mark.parametrize("replay_flag", ["use_indexer_replay", "use_rollout_indexer_replay"])
+def test_bridge_megatron_dsa_backend_rejects_indexer_replay(replay_flag: str) -> None:
+    """Native Megatron DSA on bridge providers does not register replay streams."""
+    provider = SimpleNamespace(dsa_kernel_backend="original", dsa_attention_backend="original")
+    args = SimpleNamespace(
+        backend=SimpleNamespace(dsa_kernel_backend=None),
+        dsa_attention_backend="megatron",
+        use_indexer_replay=(replay_flag == "use_indexer_replay"),
+        use_rollout_indexer_replay=(replay_flag == "use_rollout_indexer_replay"),
+    )
+
+    with pytest.raises(ValueError, match="--dsa-attention-backend megatron does not support"):
+        apply_dsa_backend_args(provider, args)

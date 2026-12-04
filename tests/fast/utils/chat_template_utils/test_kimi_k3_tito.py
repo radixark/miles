@@ -344,3 +344,109 @@ def test_apply_chat_template_preserves_raw_and_malformed_tool_call_arguments(tok
     )
     assert '<|open|>argument key="qty" type="number"<|sep|>1e2<|close|>argument<|sep|>' in rendered
     assert '<|open|>json type="object"<|sep|>{not valid json<|close|>json<|sep|>' in rendered
+
+
+def test_tool_call_stop_matches_alternate_tokenization_of_tools(tokenizer):
+    """SGLang stops on decoded '<|close|>tools<|sep|>'; non-canonical BPE splits must still get the message closer."""
+    tito = get_tito_tokenizer(tokenizer, tokenizer_type=TITOTokenizerType.KIMI_K3)
+    template_args = tito.default_template_args(_TOOLS)
+    prefix = [{"role": "user", "content": "Check #W1."}]
+    assistant = {
+        "role": "assistant",
+        "content": None,
+        "reasoning_content": "Look up order.",
+        "tool_calls": [
+            {
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "get_order_details", "arguments": '{"order_id": "#W1"}'},
+            }
+        ],
+    }
+    tool_reply = {"role": "tool", "tool_call_id": "c1", "name": "get_order_details", "content": '{"status":"ok"}'}
+
+    full_turn = _render(tito, prefix + [assistant], add_generation_prompt=False, template_args=template_args)
+    close_id, sep_id = tokenizer.convert_tokens_to_ids(["<|close|>", "<|sep|>"])
+    canon_stop = tokenizer.encode("<|close|>tools<|sep|>")
+    stop_pos = len(full_turn) - len(tito._message_closer_ids) - len(canon_stop)
+    assert full_turn[stop_pos : stop_pos + len(canon_stop)] == canon_stop
+
+    # Non-canonical split of "tools" between <|close|> and <|sep|>.
+    alt_tools = tokenizer.encode("to", allow_special_tokens=False) + tokenizer.encode(
+        "ols", allow_special_tokens=False
+    )
+    alt_stop = [close_id, *alt_tools, sep_id]
+    assert tokenizer.decode(alt_stop) == "<|close|>tools<|sep|>"
+    assert alt_stop != canon_stop
+
+    pretokenized = full_turn[:stop_pos] + alt_stop
+    old_messages = prefix + [assistant]
+    new_messages = old_messages + [tool_reply]
+    merged = tito.merge_tokens(old_messages, new_messages, pretokenized, template_args=template_args)
+    assert merged[: len(pretokenized)] == pretokenized
+    assert merged[len(pretokenized) : len(pretokenized) + len(tito._message_closer_ids)] == tito._message_closer_ids
+
+    expected = _render(tito, new_messages, add_generation_prompt=True, template_args=template_args)
+    comparator = tito.create_comparator()
+    hard = [m for m in comparator.compare_sequences(expected, merged) if m.type in _HARD_MISMATCHES]
+    assert not hard, [m.to_dict() for m in hard]
+
+
+def test_apply_chat_template_matches_native_k3_for_minimal_tools_and_developer_role(tokenizer):
+    """Minimal tool schemas omit unset optional fields and developer maps to system, matching SGLang's K3 adapter."""
+    tito = get_tito_tokenizer(tokenizer, tokenizer_type=TITOTokenizerType.KIMI_K3)
+    minimal_tools = [{"type": "function", "function": {"name": "ping"}}]
+    user_only = [{"role": "user", "content": "Ping."}]
+
+    native_ids = tokenizer.apply_chat_template(
+        user_only, tools=minimal_tools, tokenize=True, return_dict=False, add_generation_prompt=True
+    )
+    tito_ids = tito.apply_chat_template(
+        user_only, template_args={"tools": minimal_tools}, tokenize=True, add_generation_prompt=True
+    )
+    assert tito_ids == native_ids
+
+    dev_messages = [{"role": "developer", "content": "Be brief."}, {"role": "user", "content": "Hi."}]
+    sys_messages = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi."}]
+    assert tito.apply_chat_template(
+        dev_messages, tokenize=True, add_generation_prompt=True
+    ) == tito.apply_chat_template(sys_messages, tokenize=True, add_generation_prompt=True)
+
+
+def test_truncation_closer_handles_partial_attributes_whitespace_and_interrupted_tags(tokenizer):
+    """Open-tag attribute cuts, close-tag whitespace/ancestors, and interrupted tags close cleanly."""
+    import re
+
+    tito = get_tito_tokenizer(tokenizer, tokenizer_type=TITOTokenizerType.KIMI_K3)
+    template_args = tito.default_template_args(_TOOLS)
+    prompt_ids = _render(
+        tito, [{"role": "user", "content": "Run ping."}], add_generation_prompt=True, template_args=template_args
+    )
+    start = len(prompt_ids)
+
+    # Cut mid-attribute value: closer closes the quote so XTML attribute parser still reads tool="ping".
+    cut_attr = prompt_ids + tokenizer.encode('done<|close|>think<|sep|><|open|>tools<|sep|><|open|>call tool="ping')
+    closer = tito.close_truncated_turn(cut_attr, start)
+    closed = cut_attr + closer
+    assert tito.check_turn_structure(closed, (start, len(closed))) == []
+    decoded = tokenizer.decode(closed[start:])
+    assert (
+        '<|open|>call tool="ping"<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>'
+        in decoded
+    )
+    assert re.findall(r'(\w+)="([^"]*)"', decoded.split("<|open|>call ")[1].split("<|sep|>")[0]) == [("tool", "ping")]
+
+    # Close-tag whitespace & ancestor unwind align with _scan_k3_turn without adding duplicate closers.
+    ws_close = prompt_ids + tokenizer.encode("done<|close|>think ")
+    closer_ws = tito.close_truncated_turn(ws_close, start)
+    assert tokenizer.decode(closer_ws) == "<|sep|><|close|>message<|sep|><|end_of_msg|>"
+    assert tito.check_turn_structure(ws_close + closer_ws, (start, len(ws_close) + len(closer_ws))) == []
+
+    ancestor_close = prompt_ids + tokenizer.encode("done<|close|>message")
+    closer_anc = tito.close_truncated_turn(ancestor_close, start)
+    assert tokenizer.decode(closer_anc) == "<|sep|><|end_of_msg|>"
+
+    # Interrupted open_tag followed by <|open|>response<|sep|> still tracks 'response' on the stack.
+    interrupted = prompt_ids + tokenizer.encode("done<|close|>think<|sep|><|open|>foo<|open|>response<|sep|>hi")
+    closer_int = tito.close_truncated_turn(interrupted, start)
+    assert tokenizer.decode(closer_int) == "<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>"

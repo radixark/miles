@@ -237,10 +237,10 @@ class MegatronTrainRayActor(TrainRayActor):
         self._post_init_random_state = RandomState.capture()
 
         parallel_state = get_parallel_state()
-        if indexer_replay_manager.enabled and parallel_state.cp.size > 1:
+        if indexer_replay_manager.enabled and args.use_rollout_indexer_replay and parallel_state.cp.size > 1:
             assert all(
                 r.supports_zigzag_cp for r in indexer_replay_manager.replays
-            ), "indexer replay under context parallelism requires a DSA layer that supports zigzag CP"
+            ), "rollout indexer replay under context parallelism requires a DSA layer that supports zigzag CP"
         if parallel_state.cp.size > 1:
             from miles_plugins.models.hf_attention import detect_and_setup_hybrid_cp
 
