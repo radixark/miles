@@ -297,7 +297,7 @@ def test_check_turn_structure_and_cut_kind_report_xtml_state(tokenizer):
     assert any("unclosed:" in p for p in tito.check_turn_structure(in_think, (start, len(in_think))))
 
     in_tool = prompt_ids + tokenizer.encode(
-        'done<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|>'
+        "done<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|>"
         '<|open|>tools<|sep|><|open|>call tool="get_order_details" index="1"<|sep|>'
         '<|open|>argument key="order_id" type="string"<|sep|>#W1'
     )
@@ -326,7 +326,11 @@ def test_apply_chat_template_preserves_raw_and_malformed_tool_call_arguments(tok
             "content": None,
             "reasoning_content": "Try call.",
             "tool_calls": [
-                {"id": "c1", "type": "function", "function": {"name": "get_order_details", "arguments": '{"qty": 1e2}'}},
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "get_order_details", "arguments": '{"qty": 1e2}'},
+                },
                 {
                     "id": "c2",
                     "type": "function",
@@ -335,6 +339,8 @@ def test_apply_chat_template_preserves_raw_and_malformed_tool_call_arguments(tok
             ],
         },
     ]
-    rendered = tito.apply_chat_template(messages, add_generation_prompt=False, tokenize=False, template_args=template_args)
+    rendered = tito.apply_chat_template(
+        messages, add_generation_prompt=False, tokenize=False, template_args=template_args
+    )
     assert '<|open|>argument key="qty" type="number"<|sep|>1e2<|close|>argument<|sep|>' in rendered
     assert '<|open|>json type="object"<|sep|>{not valid json<|close|>json<|sep|>' in rendered
