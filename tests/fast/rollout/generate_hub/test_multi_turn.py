@@ -749,20 +749,13 @@ class TestRoutedExpertsMultiTurn:
 
     @pytest.mark.parametrize("variant", ["multi_turn"])
     @pytest.mark.parametrize(
-        "generation_env",
-        [
-            {
-                "args_kwargs": {
-                    "use_rollout_routing_replay": True,
-                    "num_layers": 2,
-                    "extra_argv": ["--pause-generation-mode", "in_place"],
-                }
-            }
-        ],
-        indirect=True,
+        "generation_env", [{"args_kwargs": {"use_rollout_routing_replay": True, "num_layers": 2}}], indirect=True
     )
     def test_second_turn_fills_the_padded_observation_rows(self, variant, generation_env):
-        """The rows padded for the first turn's tool observation come from the second turn's forward."""
+        """The second turn's forward fills the rows padded for the first turn's tool observation.
+
+        The rows end in the engine's narrow dtype again, not the padding's signed one.
+        """
         S = TwoTurnStub
         num_layers, moe_router_topk = generation_env.args.num_layers, 4
         num_rows = len(S.SECOND_PROMPT_TOKEN_IDS) + token_len(S.SECOND_RESPONSE) - 1
@@ -787,6 +780,7 @@ class TestRoutedExpertsMultiTurn:
         assert result.requests[1]["routed_experts_start_len"] == first_rows
         sample = result.sample[-1] if isinstance(result.sample, list) else result.sample
         np.testing.assert_array_equal(sample.rollout_routed_experts, rows)
+        assert sample.rollout_routed_experts.dtype == np.uint8
         sample.validate()
 
 

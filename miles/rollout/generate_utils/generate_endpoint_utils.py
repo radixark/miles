@@ -330,8 +330,9 @@ def _merge_routed_experts(args, sample: Sample, payload: dict, output: dict):
     assert (
         retained is not None and num_forwarded_rows(retained) == start
     ), f"additional R3 asked for rows from {start} but the sample retains {num_forwarded_rows(retained)}"
-    # rows past start pad a tool observation no forward ran; this response's rows replace them
-    return np.concatenate([retained[:start], patch])
+    # Rows past start pad a tool observation no forward ran; this response's rows replace them. The rows
+    # kept are all forwarded, so they go back to the engine's dtype from the padding's signed one.
+    return np.concatenate([retained[:start].astype(patch.dtype, copy=False), patch])
 
 
 def get_indexer_topk_from_response(args, output, sample):

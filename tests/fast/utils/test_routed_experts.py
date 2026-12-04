@@ -96,6 +96,7 @@ def test_additional_r3_replaces_the_padded_rows_of_a_tool_observation():
     meta_info = {"routed_experts": _payload(rows[6:]), "prompt_tokens": 8, "completion_tokens": 3}
     merged = _merge_routed_experts(SimpleNamespace(num_layers=3), sample, payload, {"meta_info": meta_info})
     np.testing.assert_array_equal(merged, rows)
+    assert merged.dtype == rows.dtype  # the padding's signed dtype does not outlive the padding
 
 
 def test_num_forwarded_rows_leaves_out_only_trailing_padding():
