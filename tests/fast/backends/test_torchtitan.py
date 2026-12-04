@@ -126,6 +126,7 @@ _TPU_FACTS = (
     "premul_sum_reduce",
     "weight_transfer_modes",
     "titan_fp8_rowwise",
+    "local_grad_clip",
 )
 
 

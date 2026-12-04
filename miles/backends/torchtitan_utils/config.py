@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 import torch.nn.functional as F
-from torchtitan.components.optim import AdamW, LRSchedulersContainer, Optim, OptimizersContainer
+from torchtitan.components.optim import AdamW, GradientClipper, LRSchedulersContainer, Optim, OptimizersContainer
 from torchtitan.config import TrainingConfig
 from torchtitan.config.configs import DebugConfig
 from torchtitan.config.parallelism import ParallelismConfig
@@ -33,6 +33,7 @@ from torchtitan.models.common.multimodal import MultimodalModel
 from miles import platforms
 from miles.backends.torchtitan_utils import float8, lora
 from miles.backends.torchtitan_utils.components import TiedCheckpointManager
+from miles.backends.torchtitan_utils.gradient_clipper import LocalGradientClipper
 from miles.backends.torchtitan_utils.loss import RLLossAdapter
 from miles.backends.torchtitan_utils.trainer import TitanTrainer
 from miles.utils.args.runtime import TrainerConfig
@@ -477,10 +478,14 @@ def _optim_config(args: TrainerConfig) -> Optim.Config:
         eps=args.backend.adam_eps,
         weight_decay=args.backend.weight_decay,
     )
+    gradient_clipper = (
+        LocalGradientClipper.Config() if platforms.current_platform.local_grad_clip else GradientClipper.Config()
+    )
     return Optim.Config(
         optimizer=OptimizersContainer.Config(optimizers=[adamw]),
         lr_scheduler=lr_scheduler,
         max_norm=args.backend.clip_grad,
+        gradient_clipper=gradient_clipper,
     )
 
 
