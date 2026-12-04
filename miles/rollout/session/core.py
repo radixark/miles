@@ -25,6 +25,7 @@ from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.errors import (
     FORCING_REFUSED_TURNS_KEY,
     OutputStoreContractError,
+    RoutingReplayForcingContractError,
     RoutingReplayForcingRefusedError,
     SessionNotFoundError,
     TokenizationError,
@@ -174,10 +175,11 @@ def proxy_result_to_response(result: dict) -> Response:
 
 
 # SGLang's routed-experts forcing refusals: the finish_reason message of each is "<code>: <detail>".
-_ROUTED_EXPERTS_FORCING_REFUSALS = (
+# A missing route refuses one session; the others mean forcing is not wired for any session.
+_ROUTED_EXPERTS_FORCING_REFUSAL = "routed_experts_missing"
+_ROUTED_EXPERTS_FORCING_UNWIRED = (
     "routed_experts_forcing_disabled",
     "routed_experts_forcing_requires_return_routed_experts",
-    "routed_experts_missing",
 )
 
 
@@ -192,8 +194,11 @@ def extract_completion(result: dict) -> tuple:
     choice = response.get("choices", [{}])[0]
     if choice.get("finish_reason") == "abort":
         message = ((choice.get("meta_info") or {}).get("finish_reason") or {}).get("message") or ""
-        if message.split(":", 1)[0] in _ROUTED_EXPERTS_FORCING_REFUSALS:
+        code = message.split(":", 1)[0]
+        if code == _ROUTED_EXPERTS_FORCING_REFUSAL:
             raise RoutingReplayForcingRefusedError(f"routed-experts forcing refused the turn: {message}")
+        if code in _ROUTED_EXPERTS_FORCING_UNWIRED:
+            raise RoutingReplayForcingContractError(f"the engine does not run routed-experts forcing: {message}")
         raise UpstreamGenerationAbortedError("upstream generation aborted before completion")
 
     meta_info = choice.get("meta_info")
@@ -227,7 +232,8 @@ def _check_routed_experts_forcing_honored(meta_info: dict) -> None:
     forcing = meta_info.get("routed_experts_forcing")
     unforced = forcing.get("unforced_tokens") if isinstance(forcing, dict) else None
     if unforced is None:
-        raise RoutingReplayForcingRefusedError(
+        # The key never reached a forcing engine, e.g. a router without routed_experts_session_key support.
+        raise RoutingReplayForcingContractError(
             f"the engine reported no unforced_tokens for a routed_experts_session_key turn (got {forcing!r})"
         )
     if unforced:
@@ -373,6 +379,8 @@ class SessionCore:
                 raise SessionNotFoundError(f"session not found: session_id={session_id}")
             if session.store_refs.contract_error is not None:
                 raise OutputStoreContractError(session.store_refs.contract_error)
+            if session.forcing_contract_error is not None:
+                raise RoutingReplayForcingContractError(session.forcing_contract_error)
             snapshot = session.snapshot()
         return await asyncio.get_running_loop().run_in_executor(
             self._sample_executor, partial(self._collect_samples, session_id, snapshot, max_seq_len=max_seq_len)
@@ -457,6 +465,8 @@ class SessionCore:
         async with session.lock:
             if session.closing:
                 raise SessionNotFoundError(f"session not found: session_id={session_id}")
+            if session.forcing_contract_error is not None:
+                raise RoutingReplayForcingContractError(session.forcing_contract_error)
             if session.forcing_refused_turns:
                 # A refused session cannot yield a sample, so later turns fail fast without reaching the engine.
                 raise RoutingReplayForcingRefusedError(
@@ -513,6 +523,11 @@ class SessionCore:
             logger.error(f"Session {session_id}: {exc}; its sample will be aborted")
             async with session.lock:
                 session.forcing_refused_turns += 1
+            raise
+        except RoutingReplayForcingContractError as exc:
+            # The agent may swallow this turn's error, so the session's /samples fails with it too.
+            async with session.lock:
+                session.forcing_contract_error = str(exc)
             raise
         assistant_message = tito_tokenizer.postprocess_completion(
             choice=choice,

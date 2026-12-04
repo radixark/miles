@@ -86,6 +86,10 @@ on, the session server requests only new R3 rows even under `retract`.
   like any group with an aborted sample. `rollout/r3/forcing_refused_turns`
   counts refusals; `rollout/r3/forced_turn_frac` and
   `rollout/r3/retracted_turn_frac` show how often turns were forced and retracted.
+- A keyed turn that shows forcing never reached a forcing engine (no forcing
+  counters in the reply, as behind a router that drops `routed_experts_session_key`,
+  or an engine started without forcing) stops the rollout with an error instead,
+  since every session would be refused the same way.
 - Held routes live in host memory on every TP rank, capped by
   `--sglang-routed-experts-forcing-max-tokens` with LRU eviction (the default is
   4M tokens, about 1.5 GiB per rank for Qwen3-30B-A3B). Size it for an engine's

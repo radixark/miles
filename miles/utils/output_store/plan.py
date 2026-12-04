@@ -61,7 +61,7 @@ class StorePlanError(NonRetryableError, ValueError):
     """A plan edit, a response's ref or inline sampled log-probs, or an object breaks the output store contract.
 
     Retrying cannot fix it. The session server answers it with ``OutputStoreContractError`` (424), which
-    the session client raises as this error again.
+    the session client raises again as a ``NonRetryableError``.
     """
 
 

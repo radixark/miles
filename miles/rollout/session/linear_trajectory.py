@@ -171,6 +171,8 @@ class LinearTrajectory:
     sampling_support_replay: bool = False
     priority: int | None = None
     forcing_refused_turns: int = 0
+    # Why a turn showed routing replay forcing is not wired; /samples fails with it too.
+    forcing_contract_error: str | None = None
 
     def snapshot(self) -> "LinearTrajectory":
         """Copy the mutable containers, sharing committed payloads read-only. Caller holds the lock."""

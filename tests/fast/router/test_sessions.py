@@ -787,18 +787,8 @@ class TestRoutingReplayForcing:
             assert [segment["routed_experts_forcing"]["held_tokens"] for segment in segments] == [0, held_tokens]
             assert [segment["num_retractions"] for segment in segments] == [1, 1]
 
-    @pytest.mark.parametrize(
-        ("abort_message", "counters", "refused"),
-        [
-            ("routed_experts_missing: held=0 requested=5", None, True),
-            ("routed_experts_forcing_disabled: start the server with forcing", None, True),
-            (None, None, True),  # an engine that ignored the key
-            (None, {"held_tokens": 0, "forced_tokens": 0}, True),
-            (None, {"held_tokens": 4, "forced_tokens": 2, "unforced_tokens": 2}, True),
-            ("Abort by the scheduler", None, False),
-        ],
-    )
-    def test_an_unforced_or_refused_turn_fails_closed(self, abort_message, counters, refused):
+    @staticmethod
+    def _engine_reply(abort_message, counters):
         original_reply = MockSGLangServer._compute_chat_completions_response
 
         def broken_reply(self, payload: dict) -> dict:
@@ -812,10 +802,39 @@ class TestRoutingReplayForcing:
                 choice["meta_info"]["routed_experts_forcing"] = counters
             return response
 
-        with (
-            patch.object(MockSGLangServer, "_compute_chat_completions_response", new=broken_reply),
-            _serve_router(self.FORCING) as env,
-        ):
+        return patch.object(MockSGLangServer, "_compute_chat_completions_response", new=broken_reply)
+
+    @pytest.mark.parametrize(
+        ("abort_message", "counters"),
+        [
+            ("routed_experts_forcing_disabled: start the server with forcing", None),
+            ("routed_experts_forcing_requires_return_routed_experts: set return_routed_experts", None),
+            (None, None),  # the key never reached a forcing engine, e.g. a router that drops it
+            (None, {"held_tokens": 0, "forced_tokens": 0}),
+        ],
+    )
+    def test_forcing_that_never_reached_the_engine_stops_the_rollout(self, abort_message, counters):
+        """Every session would be refused the same way, so the turn and /samples answer 424 and the rollout stops."""
+        with self._engine_reply(abort_message, counters), _serve_router(self.FORCING) as env:
+            session_id = _create_session(env.url)
+            assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 424
+            num_engine_requests = len(env.backend.request_log)
+            assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 424
+            assert len(env.backend.request_log) == num_engine_requests
+            response = requests.post(f"{env.url}/sessions/{session_id}/samples", json={}, timeout=10.0)
+            assert response.status_code == 424
+            assert "routed_experts" in response.text
+
+    @pytest.mark.parametrize(
+        ("abort_message", "counters", "refused"),
+        [
+            ("routed_experts_missing: held=0 requested=5", None, True),
+            (None, {"held_tokens": 4, "forced_tokens": 2, "unforced_tokens": 2}, True),
+            ("Abort by the scheduler", None, False),
+        ],
+    )
+    def test_an_unforced_or_refused_turn_fails_closed(self, abort_message, counters, refused):
+        with self._engine_reply(abort_message, counters), _serve_router(self.FORCING) as env:
             session_id = _create_session(env.url)
             assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 503
             # A retry cannot revive a refused session, so it is answered without reaching the engine.
