@@ -86,3 +86,23 @@ def test_checkpoint_paths_derive_from_the_model_name():
     assert args.hf_checkpoint == "/m/Kimi-K3-4layer"
     assert args.bf16_checkpoint == "/m/Kimi-K3-4layer-bf16"
     assert args.ref_load == "/m/Kimi-K3-4layer-bf16_torch_dist"
+
+
+def test_four_layer_pp_times_cp_above_eight_floors_tp_at_one():
+    """PP*CP > 8 must derive TP=1 rather than 0 (which would raise ZeroDivisionError)."""
+    args = _four_layer(num_nodes=2, num_gpus_per_node=8, pipeline_parallel_size=2, context_parallel_size=8)
+    assert args.tensor_parallel_size == 1
+    assert args.expert_parallel_size == 1
+
+    with pytest.raises(ValueError, match="must divide the 8 training GPUs"):
+        _four_layer(num_nodes=1, num_gpus_per_node=8, pipeline_parallel_size=2, context_parallel_size=8)
+
+
+def test_local_only_k31_partial_rejects_default_hub_download():
+    """Kimi-K3.1-4layer-64experts is exported locally and must fail cleanly on prepare-download without a repo."""
+    args = run_kimi_k3.ScriptArgs(
+        model_name="Kimi-K3.1-4layer-64experts", hardware="H200", num_nodes=1, num_gpus_per_node=8
+    )
+    assert args.model_org == ""
+    with pytest.raises(ValueError, match="not hosted on HuggingFace"):
+        run_kimi_k3._prepare_download(args)
