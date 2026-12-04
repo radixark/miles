@@ -232,17 +232,22 @@ class KimiK3Truncation:
 
         if scan.state == "open_tag":
             header = tokenizer.decode(list(scan.tag_ids))
-            tag_name = header.split(None, 1)[0] if header.strip() else ""
+            parts = header.split(None, 1)
+            tag_name = parts[0] if parts else ""
+            has_attrs = len(parts) > 1
+            suffix = ""
             if not tag_name:
-                tag_name = _K3_FALLBACK_OPEN_TAG.get(stack[-1], "text") if stack else "message"
-                closer.extend(_encode_k3_plain(tokenizer, tag_name))
+                suffix = _K3_FALLBACK_OPEN_TAG.get(stack[-1], "text") if stack else "message"
             elif header.count('"') % 2 == 1:
                 # Cut mid-attribute value (e.g. `call tool="ping`): close the open quote before `<|sep|>`.
-                closer.extend(_encode_k3_plain(tokenizer, '"'))
-            elif header.rstrip().endswith("="):
-                closer.extend(_encode_k3_plain(tokenizer, '""'))
-            elif header != tag_name and re.search(r"\s\w+$", header):
-                closer.extend(_encode_k3_plain(tokenizer, '=""'))
+                suffix = '"'
+            elif has_attrs and header.rstrip().endswith("="):
+                suffix = '""'
+            elif has_attrs and re.search(r"\s\w+$", header):
+                suffix = '=""'
+            if suffix:
+                closer.extend(_encode_k3_plain(tokenizer, suffix))
+                tag_name = (header + suffix).split(None, 1)[0]
             closer.append(sep_id)
             stack.append(tag_name)
         elif scan.state == "close_tag":
@@ -251,7 +256,7 @@ class KimiK3Truncation:
             if stack and stripped == stack[-1]:
                 closer.append(sep_id)
                 stack.pop()
-            elif stack and not (partial and partial[-1].isspace()) and stack[-1].startswith(stripped):
+            elif stack and not (stripped and partial[-1].isspace()) and stack[-1].startswith(stripped):
                 closer.extend(_encode_k3_plain(tokenizer, stack[-1][len(stripped) :]))
                 closer.append(sep_id)
                 stack.pop()
@@ -346,11 +351,10 @@ class KimiK3TITOTokenizer(TITOTokenizer):
             chat_template_kwargs,
             assistant_start_str or self._default_assistant_start_str,
         )
-        open_id, close_id, sep_id, end_id = tokenizer.convert_tokens_to_ids([_K3_OPEN, _K3_CLOSE, _K3_SEP, _K3_END])
-        self._control_ids: frozenset[int] = frozenset({open_id, close_id, sep_id, end_id})
-        self._close_id: int = close_id
-        self._sep_id: int = sep_id
         self._message_closer_ids: list[int] = tokenizer.encode("<|close|>message<|sep|><|end_of_msg|>")
+
+    def _normalize_tools(self, tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+        return template.extract_tool_dicts(tools, exclude_unset=True, by_alias=True)
 
     def apply_chat_template(
         self,
@@ -370,7 +374,7 @@ class KimiK3TITOTokenizer(TITOTokenizer):
         return self.tokenizer.apply_chat_template(
             normalized,
             tokenize=tokenize,
-            tools=template.extract_tool_dicts(tools, exclude_unset=True, by_alias=True),
+            tools=self._normalize_tools(tools),
             return_dict=False,
             add_generation_prompt=add_generation_prompt,
             **args,
@@ -401,17 +405,12 @@ class KimiK3TITOTokenizer(TITOTokenizer):
     def _close_tool_call_stop(self, token_ids: list[int]) -> list[int]:
         """Append the message closer when *token_ids* end at the text stop ``<|close|>tools<|sep|>``.
 
-        SGLang matches the stop string on decoded text, so the sampled tokens between
-        ``<|close|>`` and ``<|sep|>`` may be any tokenization of ``"tools"``; keep the
-        sampled IDs verbatim and append the message closer.
+        SGLang matches the stop string on decoded text, so any tokenization that decodes
+        to a ``<|close|>tools<|sep|>`` suffix (21 ASCII bytes) must keep the sampled IDs
+        verbatim and append the message closer.
         """
-        if len(token_ids) >= 3 and token_ids[-1] == self._sep_id:
-            for idx in range(len(token_ids) - 2, -1, -1):
-                tok_id = token_ids[idx]
-                if tok_id in self._control_ids:
-                    if tok_id == self._close_id and self.tokenizer.decode(token_ids[idx + 1 : -1]) == "tools":
-                        return [*token_ids, *self._message_closer_ids]
-                    break
+        if token_ids and self.tokenizer.decode(token_ids[-24:]).endswith(f"{_K3_CLOSE}tools{_K3_SEP}"):
+            return [*token_ids, *self._message_closer_ids]
         return list(token_ids)
 
     def merge_tokens(
