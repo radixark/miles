@@ -614,7 +614,10 @@ def _offloaded_optimizer():
 
     param = torch.nn.Parameter(torch.zeros(2))
     hdo = HybridDeviceOptimizer.__new__(HybridDeviceOptimizer)
-    hdo.state, hdo.param_groups, hdo.param_to_inner_param = {}, [{"params": [param]}], {param: torch.ones(2)}
+    master = torch.ones(2)
+    hdo.state, hdo.param_groups, hdo.param_to_inner_param = {}, [{"params": [param]}], {param: master}
+    hdo.inner_param_to_orig_param = {master: param}
+    hdo.gpu_optimizer, hdo.cpu_optimizers = None, [torch.optim.AdamW([master])]
     stepped = []
     hdo.dummy_step = lambda: stepped.append(True)
     sub = DistributedOptimizer.__new__(DistributedOptimizer)
