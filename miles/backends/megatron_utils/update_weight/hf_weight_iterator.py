@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 class MegatronHfWeightIteratorBase(HfWeightIteratorBase):
     forced_placement = WeightUpdatePlacement(gather_pp=True)
+    # True when _iter_pp_local_lora already broadcasts every PP stage's adapter weights (Bridge).
+    lora_export_gathers_pp: bool = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -39,10 +41,9 @@ class MegatronHfWeightIteratorBase(HfWeightIteratorBase):
         return get_hf_atomic_update_groups(self.model_name, q_lora_rank=self.args.backend.q_lora_rank)
 
     def _iter_hf_adapter_units(self, adapter, *, materialize):
-        """Both megatron exporters are PP-local after gathering TP/EP; the PP
-        gather runs only where the resolved placement asks for it."""
+        """Stream adapter weights; run the PP gather only when placement asks for it and the backend has not gathered PP."""
         chunks = self._iter_pp_local_lora(adapter)
-        if self.placement.gather_pp:
+        if self.placement.gather_pp and not self.lora_export_gathers_pp:
             chunks = _stream_pp_full_adapter(chunks)
         num_tensors = num_lora_weights = 0
         # every rank drains the chunks: exporting and gathering them are collectives
@@ -52,7 +53,9 @@ class MegatronHfWeightIteratorBase(HfWeightIteratorBase):
             if materialize:
                 yield from ([(hf_name, tensor)] for hf_name, tensor in chunk)
         num_tensors, num_lora_weights = _count_full_adapter_tensors(
-            num_tensors, num_lora_weights, is_pp_local=not self.placement.gather_pp
+            num_tensors,
+            num_lora_weights,
+            is_pp_local=not self.placement.gather_pp and not self.lora_export_gathers_pp,
         )
         if not materialize:
             return

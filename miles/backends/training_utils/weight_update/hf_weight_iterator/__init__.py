@@ -135,14 +135,16 @@ class HfWeightIteratorBase(ABC):
         """Backend hook: HF-namespace atomic groups for this model. Default none."""
         return []
 
+    def iter_adapter_tensors(self, adapter, *, materialize: bool = True) -> Iterator[tuple[str, torch.Tensor]]:
+        """Stream one adapter as ``(hf_key, tensor)`` pairs without buffering the full adapter on GPU.
+        Collective: ``materialize=False`` joins the gathers and yields nothing."""
+        for unit in self._iter_hf_adapter_units(adapter, materialize=materialize):
+            yield from unit
+
     def materialize_adapter(self, adapter, *, materialize: bool = True) -> dict[str, torch.Tensor]:
         """One adapter as ``{hf_key: tensor}``, skipping the transport bucketing.
         Collective: ``materialize=False`` joins the gathers, returns {}."""
-        return {
-            name: tensor
-            for unit in self._iter_hf_adapter_units(adapter, materialize=materialize)
-            for name, tensor in unit
-        }
+        return dict(self.iter_adapter_tensors(adapter, materialize=materialize))
 
     @abstractmethod
     def _iter_hf_adapter_units(self, adapter, *, materialize: bool) -> Iterator[list[tuple[str, torch.Tensor]]]:
