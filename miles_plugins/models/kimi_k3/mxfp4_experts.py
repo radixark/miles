@@ -94,9 +94,15 @@ class _MXFP4FrozenExperts:
         ]
 
 
-class MXFP4ColumnParallelGroupedLinear(_MXFP4FrozenExperts, TEColumnParallelGroupedLinear):
-    """Expert fc1 whose frozen weights stay MXFP4."""
+if TEColumnParallelGroupedLinear is not None and TERowParallelGroupedLinear is not None:
 
+    class MXFP4ColumnParallelGroupedLinear(_MXFP4FrozenExperts, TEColumnParallelGroupedLinear):
+        """Expert fc1 whose frozen weights stay MXFP4."""
 
-class MXFP4RowParallelGroupedLinear(_MXFP4FrozenExperts, TERowParallelGroupedLinear):
-    """Expert fc2 whose frozen weights stay MXFP4."""
+    class MXFP4RowParallelGroupedLinear(_MXFP4FrozenExperts, TERowParallelGroupedLinear):
+        """Expert fc2 whose frozen weights stay MXFP4."""
+
+else:
+    # Megatron exposes TE grouped-linear classes as None on CPU-only environments without TransformerEngine.
+    MXFP4ColumnParallelGroupedLinear = None
+    MXFP4RowParallelGroupedLinear = None
