@@ -60,7 +60,7 @@ One launcher per model family, each with the same `prepare`, `sglang` and `train
 | `run_glm4_7_flash_4layer_torchtitan.py` | GLM-4.7-Flash cut to its first 4 layers (`tools/prune_hf_layers.py`) | Adam on the device |
 | `run_qwen3_5_torchtitan.py --model-name Qwen3.5-4B` (or `Qwen3.5-2B`) | Qwen3.5-4B / Qwen3.5-2B | Adam on the device |
 | `run_qwen3_5_torchtitan.py --model-name Qwen3.5-27B` or `Qwen3.8-27B` | Qwen3.5-27B / Qwen3.8-27B | params, grads and Adam on the host (`--optimizer-cpu-offload`), ~110 GB of host RAM per trainer process |
-| `run_qwen3_5_torchtitan.py --model-name Qwen3.6-35B-A3B` | Qwen3.6-35B-A3B | params, grads and Adam on the host (`--optimizer-cpu-offload`); sglang serves EP 4; the trainer replays the engine's expert routing (`--use-rollout-routing-replay`) |
+| `run_qwen3_5_torchtitan.py --model-name Qwen3.5-35B-A3B` or `Qwen3.6-35B-A3B` | Qwen3.5-35B-A3B / Qwen3.6-35B-A3B | params, grads and Adam on the host (`--optimizer-cpu-offload`); sglang serves EP 4; the trainer replays the engine's expert routing (`--use-rollout-routing-replay`) |
 
 The MoE trainers keep every expert on each rank (EP 1); sglang serves them with EP 4. The Qwen3-30B-A3B and GLM-4.7-Flash launchers run the
 smoke recipe end to end on one v7x 2x2x1 host (cold compile caches; steps 1-2): Qwen3-30B-A3B at 266-313 s a step
@@ -130,7 +130,8 @@ python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --rollout-fp8 --train-fp8 -
 
 - `--rollout-fp8` passes `--quantization fp8 --tpu-fp8-runtime channelwise` to `sglang-torchtpu`, which quantizes
   the BF16 checkpoint online per output channel (`amax / 448.0`) and re-quantizes each ICI weight update in place
-  without reallocating `direct_compile` parameter wrappers.
+  without reallocating `direct_compile` parameter wrappers. MoE launchers also export
+  `SGLANG_TPU_FP8_MOE_FP32_SCALES=1` so the engine stores MoE expert weight scales in FP32 to match the trainer.
 - `--train-fp8` passes `--titan-fp8-recipe rowwise_with_gw_hp` (default; `--titan-fp8-recipe rowwise` is also
   available for dense models) to `train.py`. Forward projections quantize activations per token row and weights per
   output channel via `torch._scaled_mm` (dense) and `torch._scaled_grouped_mm` (MoE routed experts), the rollout

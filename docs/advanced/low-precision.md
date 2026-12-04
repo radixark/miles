@@ -410,7 +410,8 @@ share a **channelwise / rowwise W8A8** forward contract from a single
   BF16. At engine TP > 1, row-parallel projections (`o_proj`, `down_proj`, GDN
   `out_proj`) shard `K`, so the engine computes each scale over `K / TP` values
   while the trainer uses the full row. The engine stores MoE weight scales in
-  BF16 unless `SGLANG_TPU_FP8_MOE_FP32_SCALES=1`; the trainer keeps them in FP32.
+  BF16 unless `SGLANG_TPU_FP8_MOE_FP32_SCALES=1` (the TPU MoE launchers set this
+  automatically under `--rollout-fp8`); the trainer keeps them in FP32.
   Layers a launcher keeps in BF16 on the engine (`SGLANG_FP8_IGNORED_LAYERS`) are
   kept in BF16 on the trainer through `--titan-fp8-filter-fqns`.
 

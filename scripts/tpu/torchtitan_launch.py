@@ -44,6 +44,9 @@ _WHOLE_HOST = _Layout(trainer_devices=4, engine_devices=4, topology="2,2,1,2")
 _ONE_CHIP = _Layout(trainer_devices=1, engine_devices=1, topology="1,1,1,2")
 # TpuPlatform.weight_transfer_modes; the launcher does not import torch_tpu to read it
 WEIGHT_TRANSFER_MODE = "ici"
+# sglang-torchtpu stores channelwise MoE weight scales in BF16 unless this is set; the TorchTitan FP8 trainer
+# computes them in FP32 (docs/advanced/low-precision.md)
+MOE_FP8_ENGINE_ENV = "SGLANG_TPU_FP8_MOE_FP32_SCALES=1 "
 
 
 @dataclass(frozen=True)

@@ -28,6 +28,7 @@ Examples:
 
 import typer
 from scripts.tpu.torchtitan_launch import (
+    MOE_FP8_ENGINE_ENV,
     ScriptArgs,
     TitanTpuModel,
     execute_train,
@@ -43,6 +44,7 @@ MODEL = TitanTpuModel(
     titan_model_name="qwen3",
     titan_model_flavor="30B-A3B",
     sglang_args="--ep-size 4 ",
+    sglang_fp8_env=MOE_FP8_ENGINE_ENV,
     # ICI sends each engine rank its own experts, so the trainer must know the engine runs one EP rank per device
     train_args="--optimizer-cpu-offload --sglang-ep-size 4 ",
 )
