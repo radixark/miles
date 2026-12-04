@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
+from miles.utils.chat_template_utils import template
 from miles.utils.chat_template_utils.tito_tokenizer.base import FixedTemplate, TITOTokenizer
 from miles.utils.chat_template_utils.token_seq_comparator import Mismatch, TokenSeqComparator
 from miles.utils.chat_template_utils.truncation import MarkerPair, TruncationGrammar
@@ -103,6 +105,178 @@ class Kimi26TITOTokenizer(TITOTokenizer):
         )
 
 
+_K3_OPEN, _K3_CLOSE, _K3_SEP, _K3_END = "<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"
+_K3_TOOL_TAGS = frozenset({"tools", "call", "argument", "json"})
+_K3_FALLBACK_OPEN_TAG = {"message": "response", "tools": "call", "call": "argument"}
+
+
+@dataclass(frozen=True)
+class _K3TurnScan:
+    state: str  # "body", "open_tag", "close_tag", "ended"
+    stack: tuple[str, ...]
+    tag_ids: tuple[int, ...]
+    problems: tuple[str, ...]
+
+
+def _k3_turn_ids(token_ids: list[int], completion_start: int, message_boundary_ids: set[int]) -> list[int]:
+    """Slice *token_ids* from the start of the current assistant message (after the prior ``<|end_of_msg|>``)."""
+    boundary = (
+        next(
+            (i for i in range(completion_start - 1, -1, -1) if token_ids[i] in message_boundary_ids),
+            -1,
+        )
+        + 1
+    )
+    return token_ids[boundary:]
+
+
+def _scan_k3_turn(tokenizer: Any, turn_ids: list[int]) -> _K3TurnScan:
+    """Scan a Kimi K3 XTML assistant turn at its atomic control tokens."""
+    open_id, close_id, sep_id, end_id = tokenizer.convert_tokens_to_ids([_K3_OPEN, _K3_CLOSE, _K3_SEP, _K3_END])
+    state = "body"
+    stack: list[str] = []
+    tag_ids: list[int] = []
+    problems: list[str] = []
+
+    for offset, token_id in enumerate(turn_ids):
+        if state == "body":
+            if token_id == open_id:
+                state, tag_ids = "open_tag", []
+            elif token_id == close_id:
+                state, tag_ids = "close_tag", []
+            elif token_id == end_id:
+                if stack:
+                    problems.append("unclosed: " + ", ".join(repr(tag) for tag in reversed(stack)))
+                state = "ended"
+            elif token_id == sep_id:
+                problems.append(f"unexpected {_K3_SEP!r} in body at token {offset}")
+        elif state == "open_tag":
+            if token_id == sep_id:
+                header = tokenizer.decode(tag_ids)
+                tag_name = header.split(None, 1)[0] if header.strip() else ""
+                if not tag_name:
+                    problems.append(f"empty opening tag at token {offset}")
+                else:
+                    stack.append(tag_name)
+                state, tag_ids = "body", []
+            elif token_id in (open_id, close_id, end_id):
+                problems.append(f"unterminated opening tag at token {offset}")
+                state, tag_ids = ("ended" if token_id == end_id else "body"), []
+            else:
+                tag_ids.append(token_id)
+        elif state == "close_tag":
+            if token_id == sep_id:
+                tag_name = tokenizer.decode(tag_ids).strip()
+                if stack and stack[-1] == tag_name:
+                    stack.pop()
+                else:
+                    problems.append(f"{tag_name!r} at token {offset} does not close the innermost tag")
+                    if tag_name in stack:
+                        del stack[len(stack) - 1 - stack[::-1].index(tag_name) :]
+                state, tag_ids = "body", []
+            elif token_id in (open_id, close_id, end_id):
+                problems.append(f"unterminated closing tag at token {offset}")
+                state, tag_ids = ("ended" if token_id == end_id else "body"), []
+            else:
+                tag_ids.append(token_id)
+        else:
+            problems.append(f"unexpected token after {_K3_END!r} at token {offset}")
+            break
+
+    return _K3TurnScan(state=state, stack=tuple(stack), tag_ids=tuple(tag_ids), problems=tuple(problems))
+
+
+def _encode_k3_plain(tokenizer: Any, text: str) -> list[int]:
+    if not text:
+        return []
+    return tokenizer.encode(text, allow_special_tokens=False)
+
+
+@dataclass(frozen=True)
+class KimiK3Truncation:
+    """Closes a Kimi K3 / K3.1 XTML assistant turn cut by ``finish_reason='length'`` (``TruncationCloser``).
+
+    Every assistant turn is one XTML ``message`` element containing ``think`` (when
+    thinking is on), ``response``, and optional ``tools``/``call``/``argument`` or
+    ``json`` blocks, terminated by ``<|close|>message<|sep|><|end_of_msg|>``.
+    """
+
+    @property
+    def reasoning_answer_delimiter(self) -> str:
+        return REASONING_DELIMITERS["kimi_k3"][1]
+
+    def close_truncated_turn(
+        self, token_ids: list[int], completion_start: int, *, tokenizer: Any, message_boundary_ids: set[int]
+    ) -> list[int]:
+        turn_ids = _k3_turn_ids(token_ids, completion_start, message_boundary_ids)
+        scan = _scan_k3_turn(tokenizer, turn_ids)
+        if scan.state == "ended":
+            return []
+
+        close_id, sep_id, end_id = tokenizer.convert_tokens_to_ids([_K3_CLOSE, _K3_SEP, _K3_END])
+        stack = list(scan.stack)
+        closer: list[int] = []
+
+        if scan.state == "open_tag":
+            header = tokenizer.decode(list(scan.tag_ids))
+            tag_name = header.split(None, 1)[0] if header.strip() else ""
+            if not tag_name:
+                tag_name = _K3_FALLBACK_OPEN_TAG.get(stack[-1], "text") if stack else "message"
+                closer.extend(_encode_k3_plain(tokenizer, tag_name))
+            closer.append(sep_id)
+            stack.append(tag_name)
+        elif scan.state == "close_tag":
+            partial = tokenizer.decode(list(scan.tag_ids))
+            if stack and stack[-1].startswith(partial):
+                closer.extend(_encode_k3_plain(tokenizer, stack[-1][len(partial) :]))
+                closer.append(sep_id)
+                stack.pop()
+            else:
+                closer.append(sep_id)
+
+        for tag in reversed(stack):
+            closer.append(close_id)
+            closer.extend(_encode_k3_plain(tokenizer, tag))
+            closer.append(sep_id)
+        closer.append(end_id)
+        return closer
+
+    def check_turn_structure(
+        self, token_ids: list[int], span: tuple[int, int], *, tokenizer: Any, message_boundary_ids: set[int]
+    ) -> list[str]:
+        start, end = span
+        turn_ids = _k3_turn_ids(token_ids[:end], start, message_boundary_ids)
+        scan = _scan_k3_turn(tokenizer, turn_ids)
+        problems = list(scan.problems)
+        if scan.state == "open_tag":
+            problems.append("unclosed: opening tag header")
+        elif scan.state == "close_tag":
+            problems.append("unclosed: closing tag header")
+        if scan.state != "ended":
+            if scan.stack:
+                problems.append("unclosed: " + ", ".join(repr(tag) for tag in reversed(scan.stack)))
+            problems.append(f"turn does not end with {_K3_END!r}")
+        return problems
+
+    def cut_kind(
+        self, token_ids: list[int], completion_start: int, *, tokenizer: Any, message_boundary_ids: set[int]
+    ) -> str:
+        turn_ids = _k3_turn_ids(token_ids, completion_start, message_boundary_ids)
+        scan = _scan_k3_turn(tokenizer, turn_ids)
+        if any(tag in _K3_TOOL_TAGS for tag in scan.stack):
+            return "tool_call"
+        if scan.state == "open_tag":
+            header = tokenizer.decode(list(scan.tag_ids))
+            tag = header.split(None, 1)[0] if header.strip() else ""
+            if tag and any(tool_tag.startswith(tag) for tool_tag in _K3_TOOL_TAGS):
+                return "tool_call"
+            if tag and "think".startswith(tag):
+                return "reasoning"
+        if "think" in scan.stack:
+            return "reasoning"
+        return "answer"
+
+
 class KimiK3TITOTokenizer(TITOTokenizer):
     """Moonshot Kimi K3 / K3.1: XTML messages from the checkpoint's own encoder.
 
@@ -128,6 +302,8 @@ class KimiK3TITOTokenizer(TITOTokenizer):
     FIXED_TEMPLATE = FixedTemplate(
         template=None,
         consistant_kwargs=["thinking", "thinking_effort"],
+        roles_after_no_tool_call=frozenset({"user", "system", "assistant"}),
+        truncation_closer=KimiK3Truncation(),
     )
 
     # A message segment starts after the previous message's <|end_of_msg|>.
@@ -146,6 +322,28 @@ class KimiK3TITOTokenizer(TITOTokenizer):
         )
         self._tool_call_stop_ids: list[int] = tokenizer.encode("<|close|>tools<|sep|>")
         self._message_closer_ids: list[int] = tokenizer.encode("<|close|>message<|sep|><|end_of_msg|>")
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        add_generation_prompt: bool,
+        tokenize: bool = False,
+        template_args: dict[str, Any] | None = None,
+    ) -> str | list[int]:
+        args = dict(self.chat_template_kwargs if template_args is None else template_args)
+        tools = args.pop("tools", None)
+        # Keep string tool-call arguments verbatim (matching SGLang's history_tool_call_arguments="as_sent")
+        # so K3's native XTML encoder preserves literal JSON bytes and malformed-JSON fallbacks.
+        normalized = template.normalize_tool_arguments(messages, "json")
+        return self.tokenizer.apply_chat_template(
+            normalized,
+            tokenize=tokenize,
+            tools=template.extract_tool_dicts(tools),
+            return_dict=False,
+            add_generation_prompt=add_generation_prompt,
+            **args,
+        )
 
     def _tokenize_rendered_suffix(
         self,

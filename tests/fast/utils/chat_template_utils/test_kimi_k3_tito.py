@@ -18,6 +18,7 @@ from copy import deepcopy
 import pytest
 
 from miles.utils.chat_template_utils import TITOTokenizerType, get_tito_tokenizer
+from miles.utils.chat_template_utils.token_seq_comparator import MismatchType
 from miles.utils.processing_utils import load_tokenizer
 
 _MODEL = "moonshotai/Kimi-K3"
@@ -221,3 +222,119 @@ def test_merge_closes_the_message_only_after_a_tool_call_stop(tokenizer):
 
     assert tito.merge_tokens(old, new, [7] + stop, template_args=template_args) == [7] + stop + closer + incremental
     assert tito.merge_tokens(old, new, [7, eos], template_args=template_args) == [7, eos] + incremental
+
+
+_HARD_MISMATCHES = {MismatchType.SPECIAL_TOKEN_COUNT, MismatchType.SPECIAL_TOKEN_TYPE, MismatchType.NON_ASSISTANT_TEXT}
+_TRUNCATION_FIXTURES = {
+    "answer": (
+        {"thinking_effort": "max"},
+        [{"role": "user", "content": "Where is #W1?"}],
+        _assistant("#W1 was delivered.", "Checking status."),
+    ),
+    "two_calls": (
+        {"thinking_effort": "max"},
+        [{"role": "user", "content": "Check #W1 and #W2."}],
+        _assistant(
+            "Checking both.",
+            "Need two tool calls.",
+            _call("c1", "get_order_details", {"order_id": "#W1", "qty": 2}),
+            _call("c2", "get_order_details", {"order_id": "#W2"}),
+        ),
+    ),
+    "answer_thinking_off": (
+        {"thinking": False},
+        [{"role": "user", "content": "Where is #W1?"}],
+        _assistant("#W1 was delivered.", ""),
+    ),
+    "calls_thinking_off": (
+        {"thinking": False},
+        [{"role": "user", "content": "Find a@b.com"}],
+        _assistant("", "", _call("c1", "find_user_id_by_email", {"email": "a@b.com"})),
+    ),
+}
+
+
+@pytest.mark.parametrize("fixture", list(_TRUNCATION_FIXTURES))
+def test_close_truncated_turn_at_every_cut(tokenizer, fixture):
+    """Cutting at any token before <|end_of_msg|> closes all open XTML tags and merges cleanly."""
+    kwargs, prefix, assistant = _TRUNCATION_FIXTURES[fixture]
+    tito = get_tito_tokenizer(tokenizer, tokenizer_type=TITOTokenizerType.KIMI_K3, chat_template_kwargs=kwargs)
+    template_args = tito.default_template_args(_TOOLS)
+    prompt_ids = _render(tito, prefix, add_generation_prompt=True, template_args=template_args)
+    full_ids = _render(tito, prefix + [assistant], add_generation_prompt=False, template_args=template_args)
+    assert full_ids[: len(prompt_ids)] == prompt_ids
+    sampled = full_ids[len(prompt_ids) :]
+    start = len(prompt_ids)
+    comparator = tito.create_comparator()
+
+    next_msg = {"role": "user", "content": "Continue please."}
+    old_messages = prefix + [assistant]
+    new_messages = old_messages + [next_msg]
+    expected = _render(tito, new_messages, add_generation_prompt=True, template_args=template_args)
+
+    for cut in range(len(sampled)):
+        cut_turn = prompt_ids + sampled[:cut]
+        closer = tito.close_truncated_turn(cut_turn, start)
+        closed = cut_turn + closer
+        assert tito.check_turn_structure(closed, (start, len(closed))) == [], f"cut={cut}"
+        assert tito.cut_kind(cut_turn, start) in ("reasoning", "tool_call", "answer")
+
+        merged = tito.merge_tokens(old_messages, new_messages, closed, template_args=template_args)
+        assert merged[: len(closed)] == closed
+        hard = [m for m in comparator.compare_sequences(expected, merged) if m.type in _HARD_MISMATCHES]
+        assert not hard, [m.to_dict() for m in hard]
+
+
+def test_check_turn_structure_and_cut_kind_report_xtml_state(tokenizer):
+    tito = get_tito_tokenizer(tokenizer, tokenizer_type=TITOTokenizerType.KIMI_K3)
+    template_args = tito.default_template_args(_TOOLS)
+    prefix = [{"role": "user", "content": "Check #W1."}]
+    prompt_ids = _render(tito, prefix, add_generation_prompt=True, template_args=template_args)
+    start = len(prompt_ids)
+
+    in_think = prompt_ids + tokenizer.encode("still thinking")
+    assert tito.cut_kind(in_think, start) == "reasoning"
+    assert any("unclosed:" in p for p in tito.check_turn_structure(in_think, (start, len(in_think))))
+
+    in_tool = prompt_ids + tokenizer.encode(
+        'done<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|>'
+        '<|open|>tools<|sep|><|open|>call tool="get_order_details" index="1"<|sep|>'
+        '<|open|>argument key="order_id" type="string"<|sep|>#W1'
+    )
+    assert tito.cut_kind(in_tool, start) == "tool_call"
+    closer = tito.close_truncated_turn(in_tool, start)
+    assert tokenizer.decode(closer) == (
+        "<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>"
+    )
+    assert tito.check_turn_structure(in_tool + closer, (start, len(in_tool) + len(closer))) == []
+
+    # Cut partway inside a closing tag completes it rather than duplicating.
+    half_close = prompt_ids + tokenizer.encode("done<|close|>think")
+    closer = tito.close_truncated_turn(half_close, start)
+    assert tokenizer.decode(closer) == "<|sep|><|close|>message<|sep|><|end_of_msg|>"
+    assert tito.check_turn_structure(half_close + closer, (start, len(half_close) + len(closer))) == []
+
+
+def test_apply_chat_template_preserves_raw_and_malformed_tool_call_arguments(tokenizer):
+    """K3's native XTML encoder handles string arguments as sent without json.loads re-serialization."""
+    tito = get_tito_tokenizer(tokenizer, tokenizer_type=TITOTokenizerType.KIMI_K3)
+    template_args = tito.default_template_args(_TOOLS)
+    messages = [
+        {"role": "user", "content": "Check order."},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "Try call.",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "get_order_details", "arguments": '{"qty": 1e2}'}},
+                {
+                    "id": "c2",
+                    "type": "function",
+                    "function": {"name": "get_order_details", "arguments": "{not valid json"},
+                },
+            ],
+        },
+    ]
+    rendered = tito.apply_chat_template(messages, add_generation_prompt=False, tokenize=False, template_args=template_args)
+    assert '<|open|>argument key="qty" type="number"<|sep|>1e2<|close|>argument<|sep|>' in rendered
+    assert '<|open|>json type="object"<|sep|>{not valid json<|close|>json<|sep|>' in rendered
