@@ -43,15 +43,20 @@ def converter_model_name(args, hf_config) -> str:
 
 def convert_to_hf_names(args, model_name, name, param) -> list[str]:
     """HF weight names the converter gives a Megatron param; ``param`` may be a meta tensor of its global shape."""
-    return [hf_name for hf_name, _ in _convert_to_hf_core(args, model_name, name, param)]
+    return [hf_name for hf_name, _ in _convert_to_hf_core(args, model_name, name, param, names_only=True)]
 
 
-def _convert_to_hf_core(args, model_name, name, param):
+def _convert_to_hf_core(args, model_name, name, param, *, names_only: bool = False):
     model_name = model_name.lower()
     if model_name in {"musesparkconfig", "muse_spark"}:
         converted_named_tensors = convert_muse_spark_1x_to_hf(args, name, param)
     elif "glm5_next" in model_name or "glm5next" in model_name:
-        converted_named_tensors = convert_glm5_next_to_hf(args.backend, name, param)
+        hf_checkpoint = None
+        if not names_only:
+            hf_checkpoint = getattr(
+                args, "hf_checkpoint", None
+            )  # config-access-exempt: offline checkpoint converters pass namespaces without rollout fields
+        converted_named_tensors = convert_glm5_next_to_hf(args.backend, name, param, hf_checkpoint=hf_checkpoint)
     elif (
         "glm4moelite" in model_name
         or "deepseekv3" in model_name

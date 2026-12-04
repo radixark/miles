@@ -6,6 +6,8 @@ can be emitted as one `hc_*_scale` tensor. Names are the checkpoint's: the text 
 """
 
 import re
+from functools import lru_cache
+from pathlib import Path
 
 import torch
 
@@ -70,10 +72,67 @@ def _convert_hc_scale(layer_idx: str, site: str, alpha_name: str, param: torch.T
     return [(f"model.layers.{layer_idx}.{_HC_SITE_TO_SCALE[site]}", scale)]
 
 
-def convert_glm5_next_to_hf(args, name, param):
-    return [
+# Megatron keeps these projections in FP32 for training; the serving checkpoint
+# determines their serialized dtype independently of training precision.
+_TRAINING_FP32_PROJECTIONS = frozenset(
+    {
+        "hc_attn_fn",
+        "hc_ffn_fn",
+        "self_attn.indexer.index_kpool_compress_ape",
+    }
+)
+_TRAINING_FP32_PROJECTION_SUFFIXES = tuple(f".{suffix}" for suffix in _TRAINING_FP32_PROJECTIONS)
+_FLOATING_DTYPES = {
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+}
+
+
+@lru_cache(maxsize=4)
+def _hf_weight_map(checkpoint: Path) -> dict[str, str]:
+    from miles.utils.hf_utils.weight_mapping import get_checkpoint_weight_map
+
+    return get_checkpoint_weight_map(checkpoint)
+
+
+@lru_cache(maxsize=64)
+def _shard_dtypes(shard: Path) -> dict[str, str]:
+    from safetensors import safe_open
+
+    with safe_open(shard, framework="pt", device="cpu") as weights:
+        return {name: weights.get_slice(name).get_dtype() for name in weights.keys()}
+
+
+def _as_serving_projection(location: str | Path | None, name: str, tensor: torch.Tensor) -> torch.Tensor:
+    if not location or tensor.is_meta:
+        return tensor
+    checkpoint = Path(location)
+    shard_name = _hf_weight_map(checkpoint)[name]
+    dtype = _shard_dtypes(checkpoint / shard_name)[name]
+    if dtype not in _FLOATING_DTYPES:
+        raise ValueError(f"Unsupported GLM projection storage dtype {dtype} for {name}")
+    return tensor.to(dtype=_FLOATING_DTYPES[dtype])
+
+
+def convert_glm5_next_to_hf(args, name, param, *, hf_checkpoint=None):
+    converted = [
         (hf_name.replace("model.", "model.language_model.", 1) if hf_name.startswith("model.") else hf_name, tensor)
         for hf_name, tensor in _convert_text_stack(args, name, param)
+    ]
+    if not hf_checkpoint:
+        return converted
+    return [
+        (
+            hf_name,
+            (
+                _as_serving_projection(hf_checkpoint, hf_name, tensor)
+                if hf_name.endswith(_TRAINING_FP32_PROJECTION_SUFFIXES)
+                else tensor
+            ),
+        )
+        for hf_name, tensor in converted
     ]
 
 
