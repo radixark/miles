@@ -215,7 +215,12 @@ Whether a replayed message counts as "the same" as the stored one is decided by
 `--session-message-matcher` (default `strict`); see
 [Choose replay matching](#choose-replay-matching).
 
-The v1 wrapper returns one `Sample`. The v2 wrapper returns a `list[Sample]`, one for each selected tree leaf. Both versions reject `--partial-rollout`. With R3 replay, all pause modes, including `retract`, request only additional R3 rows. Samples retain the decode-time routing recorded for earlier turns instead of overwriting it with routing recomputed by a later prefill.
+The v1 wrapper returns one `Sample`. The v2 wrapper returns a `list[Sample]`, one
+for each selected tree leaf. Both versions reject `--partial-rollout`. With R3
+replay, every pause mode requests only additional R3 rows, so earlier turns keep
+the routes they were decoded with even when a `retract` weight sync makes a later
+turn re-prefill them. A turn retracted while it is decoding still re-prefills with
+recomputed routes, and R3 replays those for the tokens it decoded before the retract.
 
 The session server leaves the harness's control flow alone. It never lowers a turn's
 `max_tokens`, refuses a turn for its length, or cuts a turn short: how long an episode runs

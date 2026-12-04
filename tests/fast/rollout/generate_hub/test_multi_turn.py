@@ -671,8 +671,8 @@ class TestRoutedExpertsMultiTurn:
 
         first_routed_experts = make_routed_experts(first_prompt_token_ids, S.FIRST_RESPONSE)
         second_routed_experts = make_routed_experts(second_prompt_token_ids, S.SECOND_RESPONSE)
-        # The session server asks the second turn only for the rows after the first turn's (additional R3).
-        second_turn_start = len(first_routed_experts) if is_agentic_variant(variant) else 0
+        # Under the default retract too, the second turn asks only for the rows after the first turn's (additional R3).
+        second_turn_start = len(first_routed_experts)
 
         def process_fn(prompt: str) -> ProcessResult:
             if prompt == S.FIRST_PROMPT:
@@ -704,7 +704,10 @@ class TestRoutedExpertsMultiTurn:
         else:
             assert result.requests == [
                 expected_request(S.FIRST_PROMPT_TOKEN_IDS, return_routed_experts=True),
-                expected_request(S.SECOND_PROMPT_TOKEN_IDS, return_routed_experts=True),
+                {
+                    **expected_request(S.SECOND_PROMPT_TOKEN_IDS, return_routed_experts=True),
+                    "routed_experts_start_len": second_turn_start,
+                },
             ]
 
         sample = result.sample[-1] if isinstance(result.sample, list) else result.sample
@@ -715,54 +718,6 @@ class TestRoutedExpertsMultiTurn:
         assert sample.rollout_routed_experts.shape == second_routed_experts.shape
         np.testing.assert_array_equal(sample.rollout_routed_experts, second_routed_experts)
         assert len(sample.tokens) - 1 == second_routed_experts.shape[0]
-
-    @pytest.mark.parametrize("variant", ["multi_turn"])
-    @pytest.mark.parametrize(
-        "generation_env",
-        [
-            {
-                "args_kwargs": {
-                    "use_rollout_routing_replay": True,
-                    "num_layers": 2,
-                    "extra_argv": ["--pause-generation-mode", "in_place"],
-                }
-            }
-        ],
-        indirect=True,
-    )
-    def test_second_turn_requests_only_new_rows(self, variant, generation_env):
-        """Outside `retract`, the second turn asks only for the rows the sample does not hold."""
-        S = TwoTurnStub
-        num_layers, moe_router_topk = generation_env.args.num_layers, 4
-        num_rows = len(S.SECOND_PROMPT_TOKEN_IDS) + token_len(S.SECOND_RESPONSE) - 1
-        rows = np.arange(num_rows * num_layers * moe_router_topk, dtype=np.int32).reshape(
-            num_rows, num_layers, moe_router_topk
-        )
-        first_rows = len(S.FIRST_PROMPT_TOKEN_IDS) + token_len(S.FIRST_RESPONSE) - 1
-
-        def process_fn(prompt: str) -> ProcessResult:
-            text, routed = {
-                S.FIRST_PROMPT: (S.FIRST_RESPONSE, rows[:first_rows]),
-                S.SECOND_PROMPT: (S.SECOND_RESPONSE, rows[first_rows:]),
-            }[prompt]
-            return ProcessResult(
-                text=text,
-                finish_reason="stop",
-                meta_info=ProcessResultMetaInfo(routed_experts=RoutedExpertsEncoder().encode(routed)),
-            )
-
-        generation_env.mock_server.process_fn = process_fn
-        result = _run_generate(variant, generation_env, make_sample(prompt=S.PROMPT), DEFAULT_SAMPLING_PARAMS)
-
-        assert result.requests == [
-            expected_request(S.FIRST_PROMPT_TOKEN_IDS, return_routed_experts=True),
-            {
-                **expected_request(S.SECOND_PROMPT_TOKEN_IDS, return_routed_experts=True),
-                "routed_experts_start_len": first_rows,
-            },
-        ]
-        sample = result.sample[-1] if isinstance(result.sample, list) else result.sample
-        np.testing.assert_array_equal(sample.rollout_routed_experts, rows)
 
 
 _AGENTIC_VARIANTS = ["agentic_tool_call"]

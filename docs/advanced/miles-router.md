@@ -48,8 +48,8 @@ Rollout sends `return_routed_experts=true` in each request and stores the
 results in `sample.rollout_routed_experts` (`miles/utils/types.py`) in the
 dtype SGLang sent. In multi-turn
 rollouts, each turn after the first asks only for the rows the sample does not
-hold yet (`routed_experts_start_len`), unless `--pause-generation-mode retract`
-can recompute the prefix on a weight update. The
+hold yet (`routed_experts_start_len`), in every pause mode: earlier turns keep
+the routes they were decoded with even when a retract re-prefills them. The
 trainer pushes the arrays through `RoutingReplayManager`
 (`miles/utils/replay_base.py`), and `replay_utils.py` plugs them into the
 forward pass so recorded routes are used instead of recomputed ones. Each

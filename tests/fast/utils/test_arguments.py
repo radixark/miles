@@ -2451,7 +2451,7 @@ class TestSessionServerPauseGenerationMode:
 
     @pytest.mark.parametrize("version", ["v1", "v2"])
     @pytest.mark.parametrize("mode", ["abort", "in_place", "retract"])
-    def test_r3_does_not_warn_about_full_payloads(self, caplog, version, mode):
+    def test_r3_warns_only_retract_about_retracted_turns(self, caplog, version, mode):
         args = self._parse(
             ["--use-session-server", version, "--use-rollout-routing-replay", "--pause-generation-mode", mode]
         )
@@ -2459,7 +2459,9 @@ class TestSessionServerPauseGenerationMode:
         with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
             miles_validate_args(args)
 
-        assert not any("R3" in record.message for record in caplog.records)
+        warned = any("a turn retracted while decoding" in record.message for record in caplog.records)
+        assert warned is (mode == "retract")
+        assert not any("R3 payloads can become very large" in record.message for record in caplog.records)
 
 
 class TestSnapshotEvalValidation:
