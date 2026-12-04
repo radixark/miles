@@ -380,6 +380,10 @@ targets are Megatron-only: both `--offload-train-target disk` and
   you do not need that guarantee.
 - `--attn-implementation` picks the `transformers` attention backend: `flash_attention_2` by
   default, with `flash_attention_3`, `sdpa` and `eager` passed straight through.
+  `flash_attention_4` uses the FlashAttention-4 that SGLang installs, so it trains without a
+  `flash-attn` build. It needs the packed-document boundaries from the architecture's adapter:
+  Qwen3, Qwen3-MoE, Qwen3-VL, GLM-4.7-Flash, Qwen3.5, Qwen3.5-MoE and Qwen3-Next pass them; other
+  architectures (no adapter, or remote code) do not and cannot use it yet.
 - An architecture with fussier numerics can register its own policy, see
   [when an HF model needs help](#going-deeper-when-an-hf-model-needs-help).
 
@@ -608,6 +612,15 @@ memory is set by the shard, pipeline and tensor degrees together; MoE dispatch b
 *not* shrink with sharding, so adding nodes only helps if it raises the shard degree —
 replication alone does not.
 
+On TPU each transformer block is compiled with `torch.compile(fullgraph=True)`, microbatches are
+padded to `--seq-length`, and `--max-tokens-per-gpu` may not exceed
+`--seq-length` (`miles/backends/torchtitan_utils/arguments.py`). `scripts/tpu/README.md` runs it.
+
+`--titan-fsdp-gather-once` sets torchtitan's `fsdp_reshard_after_forward="never"` and
+`fsdp_defer_gradient_reduction`: FSDP all-gathers the parameters once per pass and
+reduce-scatters the gradients once per step instead of once per microbatch, at the cost of
+holding the full parameters and gradients on every rank. Pipeline parallelism refuses it.
+
 ### 4. Getting weights in and out
 
 Nothing to configure: weights are streamed to SGLang under HF names through the model's own
@@ -758,8 +771,7 @@ Any flag `python -m sglang.launch_server` accepts, Miles accepts with a `--sglan
 
 ```bash
 --sglang-ep-size 8
---sglang-enable-dp-attention
---sglang-dp-size 8
+--sglang-attn-dp-size 8
 --sglang-mem-fraction-static 0.7
 --sglang-log-level INFO
 ```

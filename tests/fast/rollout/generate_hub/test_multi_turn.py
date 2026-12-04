@@ -6,19 +6,21 @@ from itertools import groupby
 
 import httpx
 import numpy as np
-import pybase64
 import pytest
+from sglang.srt.state_capturer.routed_experts_codec import BASE64_INT32, ZSTD, RoutedExpertsEncoder
 from tests.ci.ci_register import register_cpu_ci
 from tests.fast.fixtures.generation_fixtures import GenerateEnv, generation_env, listify, make_sample, run_generate
 
 from miles.rollout.session.types import SessionServerInstance
 from miles.utils.chat_template_utils import TITOTokenizerType, get_tito_tokenizer
+from miles.utils.function_registry import function_registry
 from miles.utils.processing_utils import load_tokenizer
+from miles.utils.test_utils import mock_tools
 from miles.utils.test_utils.mock_sglang_server import ProcessResult, ProcessResultMetaInfo
 from miles.utils.test_utils.mock_tools import SAMPLE_TOOLS, ThreeTurnStub, TwoTurnStub
 from miles.utils.types import Sample, WeightVersionSpan
 
-register_cpu_ci(est_time=130, suite="stage-b-cpu", labels=["rollout"])
+register_cpu_ci(est_time=70, suite="stage-b-cpu", labels=["rollout"])
 
 _ = generation_env, SAMPLE_TOOLS, TwoTurnStub, ThreeTurnStub
 
@@ -129,6 +131,7 @@ def verify_samples(actual: Sample | list[Sample], expected: list[ExpectedSampleI
         # template kwargs the last turn recorded) that varies with mock setup.
         # Strip these before comparing structure.
         for key in (
+            "session_id",
             "tito_session_mismatch",
             "accumulated_token_ids",
             "max_trim_tokens",
@@ -153,6 +156,7 @@ def expected_request(
     return_routed_experts: bool = False,
     return_indexer_topk: bool = False,
     extra_key: str | None = None,
+    priority: int | None = None,
 ) -> dict:
     result = {
         "input_ids": input_ids,
@@ -163,6 +167,8 @@ def expected_request(
     }
     if extra_key is not None:
         result["extra_key"] = extra_key
+    if priority is not None:
+        result["priority"] = priority
     return result
 
 
@@ -292,6 +298,30 @@ class TestRadixCacheExtraKey:
                 expected_request(S.SECOND_PROMPT_TOKEN_IDS, extra_key=extra_key),
             ]
         assert [s.kv_cache_namespace for s in listify(result.sample)] == ["train:-:7"]
+
+
+class TestRequestPriority:
+    @pytest.mark.parametrize("priority", [0, 5])
+    def test_every_turn_of_a_sample_carries_its_request_priority(self, variant, generation_env, priority):
+        """Both turns of a multi-turn sample send the same priority and the sample keeps it."""
+        generation_env.mock_server.process_fn = TwoTurnStub.process_fn
+
+        S = TwoTurnStub
+        sample = make_sample(prompt=S.PROMPT)
+        sample.request_priority = priority
+        result = _run_generate(variant, generation_env, sample)
+
+        if is_agentic_variant(variant):
+            assert _strip_pretokenized(result.requests) == [
+                expected_openai_request(S.OPENAI_MESSAGES_FIRST_TURN, priority=priority),
+                expected_openai_request(S.OPENAI_MESSAGES_SECOND_TURN_FROM_CLIENT, priority=priority),
+            ]
+        else:
+            assert result.requests == [
+                expected_request(S.FIRST_PROMPT_TOKEN_IDS, priority=priority),
+                expected_request(S.SECOND_PROMPT_TOKEN_IDS, priority=priority),
+            ]
+        assert [s.request_priority for s in listify(result.sample)] == [priority]
 
 
 class TestExitConditions:
@@ -463,11 +493,11 @@ class TestExitConditions:
         verify_samples(result.sample, expected)
 
 
-class TestRespectMaxContextLen:
+class TestRespectMaxSeqLen:
     @pytest.mark.parametrize(
-        "generation_env", [{"args_kwargs": {"rollout_max_context_len": SINGLE_TURN_PROMPT_TOKEN_LEN}}], indirect=True
+        "generation_env", [{"args_kwargs": {"max_seq_len": SINGLE_TURN_PROMPT_TOKEN_LEN}}], indirect=True
     )
-    def test_prompt_exceeds_max_context_len_returns_truncated(self, variant, generation_env):
+    def test_prompt_exceeds_max_seq_len_returns_truncated(self, variant, generation_env):
         if is_agentic_variant(variant):
             pytest.skip("TODO: implement")
         result = _run_generate(variant, generation_env, make_sample(prompt=SINGLE_TURN_PROMPT))
@@ -487,7 +517,7 @@ class TestRespectMaxContextLen:
         [
             {
                 "args_kwargs": {
-                    "rollout_max_context_len": len(TwoTurnStub.FIRST_PROMPT_TOKEN_IDS)
+                    "max_seq_len": len(TwoTurnStub.FIRST_PROMPT_TOKEN_IDS)
                     + token_len(TwoTurnStub.FIRST_RESPONSE)
                     + token_len(TwoTurnStub.FIRST_TOOL_RESPONSE)
                 }
@@ -495,7 +525,7 @@ class TestRespectMaxContextLen:
         ],
         indirect=True,
     )
-    def test_second_turn_exceeds_max_context_len_returns_truncated(self, variant, generation_env):
+    def test_second_turn_exceeds_max_seq_len_returns_truncated(self, variant, generation_env):
         if is_agentic_variant(variant):
             pytest.skip("TODO: implement")
         S = TwoTurnStub
@@ -525,11 +555,11 @@ class TestRespectMaxContextLen:
         "generation_env,expected_max_new_tokens",
         [
             (
-                {"args_kwargs": {"rollout_max_context_len": len(TwoTurnStub.SECOND_PROMPT_TOKEN_IDS) + 10}},
+                {"args_kwargs": {"max_seq_len": len(TwoTurnStub.SECOND_PROMPT_TOKEN_IDS) + 10}},
                 10,
             ),
             (
-                {"args_kwargs": {"rollout_max_context_len": len(TwoTurnStub.SECOND_PROMPT_TOKEN_IDS) + 100}},
+                {"args_kwargs": {"max_seq_len": len(TwoTurnStub.SECOND_PROMPT_TOKEN_IDS) + 100}},
                 64,
             ),
         ],
@@ -606,7 +636,8 @@ class TestRoutedExpertsMultiTurn:
         ],
         indirect=True,
     )
-    def test_two_turns_routed_experts(self, variant, generation_env):
+    @pytest.mark.parametrize("encoding", [BASE64_INT32, ZSTD])
+    def test_two_turns_routed_experts(self, variant, generation_env, encoding):
         S = TwoTurnStub
         num_layers, moe_router_topk = generation_env.args.num_layers, 4
         if is_agentic_variant(variant):
@@ -651,9 +682,7 @@ class TestRoutedExpertsMultiTurn:
             return ProcessResult(
                 text=text,
                 finish_reason="stop",
-                meta_info=ProcessResultMetaInfo(
-                    routed_experts=pybase64.b64encode(routed_experts.tobytes()).decode("ascii")
-                ),
+                meta_info=ProcessResultMetaInfo(routed_experts=RoutedExpertsEncoder(encoding).encode(routed_experts)),
             )
 
         generation_env.mock_server.process_fn = process_fn
@@ -683,6 +712,54 @@ class TestRoutedExpertsMultiTurn:
         assert sample.rollout_routed_experts.shape == second_routed_experts.shape
         np.testing.assert_array_equal(sample.rollout_routed_experts, second_routed_experts)
         assert len(sample.tokens) - 1 == second_routed_experts.shape[0]
+
+    @pytest.mark.parametrize("variant", ["multi_turn"])
+    @pytest.mark.parametrize(
+        "generation_env",
+        [
+            {
+                "args_kwargs": {
+                    "use_rollout_routing_replay": True,
+                    "num_layers": 2,
+                    "extra_argv": ["--pause-generation-mode", "in_place"],
+                }
+            }
+        ],
+        indirect=True,
+    )
+    def test_second_turn_requests_only_new_rows(self, variant, generation_env):
+        """Outside `retract`, the second turn asks only for the rows the sample does not hold."""
+        S = TwoTurnStub
+        num_layers, moe_router_topk = generation_env.args.num_layers, 4
+        num_rows = len(S.SECOND_PROMPT_TOKEN_IDS) + token_len(S.SECOND_RESPONSE) - 1
+        rows = np.arange(num_rows * num_layers * moe_router_topk, dtype=np.int32).reshape(
+            num_rows, num_layers, moe_router_topk
+        )
+        first_rows = len(S.FIRST_PROMPT_TOKEN_IDS) + token_len(S.FIRST_RESPONSE) - 1
+
+        def process_fn(prompt: str) -> ProcessResult:
+            text, routed = {
+                S.FIRST_PROMPT: (S.FIRST_RESPONSE, rows[:first_rows]),
+                S.SECOND_PROMPT: (S.SECOND_RESPONSE, rows[first_rows:]),
+            }[prompt]
+            return ProcessResult(
+                text=text,
+                finish_reason="stop",
+                meta_info=ProcessResultMetaInfo(routed_experts=RoutedExpertsEncoder().encode(routed)),
+            )
+
+        generation_env.mock_server.process_fn = process_fn
+        result = _run_generate(variant, generation_env, make_sample(prompt=S.PROMPT), DEFAULT_SAMPLING_PARAMS)
+
+        assert result.requests == [
+            expected_request(S.FIRST_PROMPT_TOKEN_IDS, return_routed_experts=True),
+            {
+                **expected_request(S.SECOND_PROMPT_TOKEN_IDS, return_routed_experts=True),
+                "routed_experts_start_len": first_rows,
+            },
+        ]
+        sample = result.sample[-1] if isinstance(result.sample, list) else result.sample
+        np.testing.assert_array_equal(sample.rollout_routed_experts, rows)
 
 
 _AGENTIC_VARIANTS = ["agentic_tool_call"]
@@ -723,6 +800,24 @@ class TestAgentMetadata:
         assert isinstance(mismatches, list)
         for m in mismatches:
             assert {"type", "segment_index", "expected_text", "actual_text", "detail"} == set(m.keys())
+
+    def test_a_sample_runs_its_own_agent_with_the_lower_seq_len(self, variant, generation_env):
+        """A mixed dataset's custom_agent_function_path and max_seq_len win over the run-wide ones, but only downward."""
+        generation_env.mock_server.process_fn = TwoTurnStub.process_fn
+        seen_seq_lens = []
+
+        async def dataset_agent(**kwargs):
+            seen_seq_lens.append(kwargs["metadata"].get("max_seq_len"))
+            return await mock_tools.run_agentic_tool_call(**kwargs)
+
+        sample = make_sample(prompt=TwoTurnStub.PROMPT)
+        sample.agent_function_path = "test3947.dataset_agent"
+        sample.max_seq_len = 100
+        run_limit = generation_env.args.max_seq_len
+        with function_registry.temporary("test3947.dataset_agent", dataset_agent):
+            _run_generate(variant, generation_env, sample)
+
+        assert seen_seq_lens == [100 if run_limit is None else min(run_limit, 100)]
 
     def test_agent_returns_none_metadata_unchanged(self, variant, generation_env):
         generation_env.mock_server.process_fn = TwoTurnStub.process_fn

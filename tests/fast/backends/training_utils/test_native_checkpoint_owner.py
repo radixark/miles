@@ -1,19 +1,37 @@
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
+import torch.distributed as dist
 
+from miles.backends.training_utils.torch_native import actor as base_module
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
 
 
+def _make_actor(*, save: str | None = None, load: str | None = None) -> TorchNativeTrainRayActor:
+    actor = object.__new__(TorchNativeTrainRayActor)
+    actor.args = SimpleNamespace(
+        debug_rollout_only=False,
+        debug_train_only=False,
+        ci_test=False,
+        backend=SimpleNamespace(save=save, load=load, async_save=False),
+    )
+    actor._published_weight_version = 0
+    actor._save_checkpoint = lambda rollout_id: None
+    return actor
+
+
 class TestNativeCheckpointOwner:
-    @pytest.mark.parametrize("debug,save,expected", [(False, "/ckpt", [7]), (False, None, []), (True, "/ckpt", [])])
+    @pytest.mark.parametrize("debug,save_set,expected", [(False, True, [7]), (False, False, []), (True, True, [])])
     def test_save_uses_backend_options_without_flat_duplicates(
-        self, debug: bool, save: str | None, expected: list[int]
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, debug: bool, save_set: bool, expected: list[int]
     ) -> None:
         """Only enabled native checkpoint saves reach the backend writer with the rollout identifier."""
+        monkeypatch.setattr(dist, "get_rank", lambda: 0)
         saved: list[int] = []
-        actor = object.__new__(TorchNativeTrainRayActor)
-        actor.args = SimpleNamespace(debug_rollout_only=debug, backend=SimpleNamespace(save=save, async_save=False))
+        actor = _make_actor(save=str(tmp_path) if save_set else None)
+        actor.args.debug_rollout_only = debug
         actor._save_checkpoint = saved.append
 
         actor.save_model(rollout_id=7)
@@ -30,3 +48,64 @@ class TestNativeCheckpointOwner:
         with pytest.raises(AssertionError, match="does not support async_save"):
             actor.save_model(rollout_id=7)
         assert saved == []
+
+
+class TestPublishedWeightVersionResume:
+    def test_resumed_actor_continues_the_saved_version(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """The rollout side resumes samples tagged with the saved versions, so the next publish must exceed them."""
+        monkeypatch.setattr(dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(base_module, "print_memory", lambda message: None)
+        monkeypatch.setattr(base_module, "clear_memory", lambda: None)
+        saving = _make_actor(save=str(tmp_path))
+        saving._published_weight_version = 10
+        saving.save_model(rollout_id=9)
+
+        resumed = _make_actor(load=str(tmp_path))
+        resumed._restore_published_weight_version(start_rollout_id=10)
+        resumed.weight_updater = MagicMock()
+        resumed.weight_updater.update_weights.return_value = True
+        output = TorchNativeTrainRayActor.update_weights.__wrapped__(
+            resumed, SimpleNamespace(rollout_engines=[]), debug_weight_update_id="update-1", rollout_id=None
+        )
+
+        assert output.weight_version == 11
+        resumed.weight_updater.update_weights.assert_called_once_with(weight_version=11)
+
+    @pytest.mark.parametrize("load_set,start_rollout_id", [(False, 10), (True, 0), (True, 10)])
+    def test_fresh_start_or_unversioned_checkpoint_starts_at_zero(
+        self, tmp_path: Path, load_set: bool, start_rollout_id: int
+    ) -> None:
+        """No load, a step-0 start, or a checkpoint saved without the version keeps the counter at 0."""
+        actor = _make_actor(load=str(tmp_path) if load_set else None)
+        actor._published_weight_version = 5
+
+        actor._restore_published_weight_version(start_rollout_id=start_rollout_id)
+
+        assert actor._published_weight_version == 0
+
+    def test_versioned_checkpoint_without_the_resumed_rollout_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A checkpoint that persisted versions but lacks the resumed rollout's must not restart the counter."""
+        monkeypatch.setattr(dist, "get_rank", lambda: 0)
+        saving = _make_actor(save=str(tmp_path))
+        saving.save_model(rollout_id=3)
+
+        with pytest.raises(AssertionError, match="published_weight_version"):
+            _make_actor(load=str(tmp_path))._restore_published_weight_version(start_rollout_id=10)
+
+    def test_version_is_on_disk_before_the_checkpoint_commits(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A save killed after the checkpoint commits must still leave the version that checkpoint resumes with."""
+        monkeypatch.setattr(dist, "get_rank", lambda: 0)
+        actor = _make_actor(save=str(tmp_path))
+        actor._published_weight_version = 4
+        seen: list[str] = []
+        actor._save_checkpoint = lambda rollout_id: seen.append(
+            (tmp_path / "published_weight_version" / str(rollout_id)).read_text()
+        )
+
+        actor.save_model(rollout_id=9)
+
+        assert seen == ["4"]

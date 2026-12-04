@@ -51,12 +51,16 @@ class TestExplicitPeerCheckpointConfig:
         peer.model = [model]
         peer.optimizer = object()
         peer.opt_param_scheduler = None
+        peer.adapter_slots = None
         context = {"local_checkpoint_manager": manager}
         request = MegatronCkptLoadConfig.for_peer_recovery()
 
         with request.apply(peer.args.backend):
             output = peer._load_state_core(
-                checkpointing_context=context, overrider_for_loading={}, resume_from_ckpt=request.resume_from_ckpt
+                checkpointing_context=context,
+                overrider_for_loading={},
+                resume_from_ckpt=request.resume_from_ckpt,
+                adapter_no_load_optim=request.adapter_no_load_optim,
             )
 
         [saved] = boundary.save_calls
@@ -103,6 +107,7 @@ class TestExplicitPeerCheckpointConfig:
             finetune=False,
             ckpt_step=3,
             resume_from_ckpt=True,
+            adapter_no_load_optim=False,
         )
 
         with request.apply(actor.args.backend):

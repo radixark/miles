@@ -9,6 +9,7 @@ from miles.ray.rollout.rollout_data_conversion import (
     postprocess_rollout_data,
     validate_compact_rollout_ids,
 )
+from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data, split_train_data_by_dp
 
 
 class TestComputeDynamicGlobalBatchSize:
@@ -96,8 +97,95 @@ class TestPostprocessRolloutData:
         )
         assert len(out) == 3
 
+    @pytest.mark.parametrize("compact_first", [False, True])
+    def test_flattens_groups_that_mix_single_turn_and_compact_rollouts(self, compact_first):
+        """A mixed-dataset batch holds bare samples next to compact `list[Sample]` rollouts; every
+        sample must come out flat, whichever kind the first group is."""
+        args = make_args(global_batch_size=4, disable_rollout_trim_samples=False, use_dynamic_global_batch_size=False)
+        single_turn_group = [make_sample(index=0), make_sample(index=1)]
+        compact_group = [
+            [make_sample(index=2, rollout_id=2), make_sample(index=3, rollout_id=2)],
+            [make_sample(index=4, rollout_id=4)],
+        ]
+        groups = [compact_group, single_turn_group] if compact_first else [single_turn_group, compact_group]
+
+        out, _meta = postprocess_rollout_data(
+            args=args, data=groups, train_parallel_config=make_train_parallel_config(dp_size=1)
+        )
+
+        assert all(not isinstance(sample, list) for sample in out)
+        # one compact rollout makes the batch rollout-scheduled, so 5 rows are not trimmed to 4
+        assert sorted(sample.index for sample in out) == [0, 1, 2, 3, 4]
+
+
+class TestCompactDynamicGlobalBatchSize:
+    def _train_data(self, train_parallel_config, groups=None):
+        args = make_args(
+            use_dynamic_global_batch_size=True,
+            use_dynamic_batch_size=True,
+            max_tokens_per_gpu=1024,
+            rewards_normalization=False,
+        )
+        if groups is None:
+            groups = [
+                [
+                    [make_sample(index=0, rollout_id=0), make_sample(index=1, rollout_id=0)],
+                    [make_sample(index=2, rollout_id=2)],
+                ],
+                [make_sample(index=3), make_sample(index=4)],
+            ]
+        samples, metadata = postprocess_rollout_data(
+            args=args, data=groups, train_parallel_config=train_parallel_config
+        )
+        data = convert_samples_to_train_data(
+            args,
+            samples,
+            metadata=metadata,
+            custom_convert_samples_to_train_data_func=None,
+            custom_reward_post_process_func=None,
+        )
+        return args, data
+
+    def test_a_compact_batch_trains_every_rollout_in_one_step(self):
+        config = make_train_parallel_config(dp_size=2, supports_precomputed_schedule=True)
+        args, data = self._train_data(config)
+
+        shards = split_train_data_by_dp(args, data, train_parallel_config=config)
+
+        assert data["dynamic_global_batch_size"] == 4
+        assert [shard["num_rollouts"] for shard in shards] == [[4], [4]]
+        assert sorted(index for shard in shards for index in shard["sample_indices"]) == [0, 1, 2, 3, 4]
+
+    @pytest.mark.parametrize(
+        "groups",
+        [
+            None,
+            [
+                [
+                    [make_sample(index=0, rollout_id=0)],
+                    [make_sample(index=1, rollout_id=1)],
+                    [make_sample(index=2, rollout_id=2)],
+                ]
+            ],
+        ],
+        ids=["multi_sample_rollout", "unaligned_single_sample_rollouts"],
+    )
+    def test_the_training_side_schedule_refuses_a_compact_batch(self, groups):
+        """It counts samples, so it would split the batch's rollouts across steps."""
+        config = make_train_parallel_config(dp_size=2)
+        args, data = self._train_data(config, groups=groups)
+
+        with pytest.raises(ValueError, match="only the rollout-side DP schedule trains"):
+            split_train_data_by_dp(args, data, train_parallel_config=config)
+
 
 class TestValidateRolloutIdAnnotated:
+    def test_compact_siblings_next_to_a_bare_sample_are_still_validated(self):
+        """A bare sample first in a mixed-dataset group used to skip the check for the compact list after it."""
+        group = [make_sample(index=0), [make_sample(index=1), make_sample(index=2)]]
+        with pytest.raises(AssertionError, match="rollout_id is unset"):
+            validate_compact_rollout_ids([group])
+
     def test_flat_list_skips_validation(self):
         """Depth-1 leaf (flat list[Sample]) is the default rollout shape — no rollout_id required."""
         validate_compact_rollout_ids([make_sample(index=i) for i in range(4)])

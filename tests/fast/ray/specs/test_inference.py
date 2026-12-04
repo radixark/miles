@@ -54,7 +54,13 @@ from miles.utils.workers.registration.hub import RegistrationHub
 from miles.utils.workers.serving.utils import parse_serve_worker_config
 from miles.utils.workers.types import PlatformAccess
 from miles.utils.workers.worker_provider.static import StaticWorkerProvider
-from miles.utils.workers.worker_spec import RPC_PORT_NAME, HostAndPort, LaunchCommandContext, WorkerCtorContext
+from miles.utils.workers.worker_spec import (
+    RPC_PORT_NAME,
+    HostAndPort,
+    LaunchCommandContext,
+    WorkerCtorContext,
+    WorkerLaunchContext,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -75,7 +81,7 @@ def _controller_layout() -> LaunchPlan:
 
 def _make_model_cfg(*worker_types: str) -> ModelConfig:
     groups = [
-        ServerGroupConfig(worker_type=worker_type, num_gpus_per_engine=4, needs_offload=False)
+        ServerGroupConfig(worker_type=worker_type, num_gpus_per_engine=4, pp_size=1, needs_offload=False)
         for worker_type in worker_types
     ]
     return ModelConfig(name="default", model_path=None, server_groups=groups, update_weights=True)
@@ -168,9 +174,35 @@ class TestRouterPortPinning:
 
 
 class TestComputeSpecRouterLaunchCommand:
+    @pytest.mark.parametrize("use_miles_router", [False, True])
+    def test_existing_router_backends_have_no_worker_environment(self, use_miles_router):
+        args = make_args(use_miles_router=use_miles_router)
+        spec = _compute_spec_router(args, model_idx=0, model_cfg=_make_model_cfg("regular"))
+        context = WorkerLaunchContext(
+            args=args, cell_index=0, worker_in_cell_index=0, num_workers_per_cell=1, gpu_ids=[]
+        )
+
+        assert spec.env_var(context) == {}
+
+    def test_backend_environment_is_available_before_listener_allocation(self, monkeypatch):
+        args = make_args()
+        spec = _compute_spec_router(args, model_idx=0, model_cfg=_make_model_cfg("regular"))
+        context = WorkerLaunchContext(
+            args=args, cell_index=0, worker_in_cell_index=0, num_workers_per_cell=1, gpu_ids=[]
+        )
+
+        class RecordingBackend:
+            def env_var(self, ctx):
+                assert ctx is context
+                return {"ROUTER_WORKER_ENV": "configured"}
+
+        monkeypatch.setattr(inference_specs, "make_router_backend", lambda current_args: RecordingBackend())
+
+        assert spec.env_var(context) == {"ROUTER_WORKER_ENV": "configured"}
+
     def test_pd_disagg_with_miles_router_asserts(self):
         """Rendering a miles-router launch command for a PD-disaggregated model must fail fast."""
-        args = make_args(use_miles_router=True, sglang_router_ip=None, sglang_router_port=None)
+        args = make_args(router="miles", sglang_router_ip=None, sglang_router_port=None)
         spec = _compute_spec_router(args, model_idx=0, model_cfg=_make_model_cfg("prefill", "decode"))
         with pytest.raises(AssertionError, match="miles router does not support PD"):
             spec.launch_command(_make_router_ctx(spec.args))
@@ -180,7 +212,7 @@ class TestComputeSpecRouterLaunchCommand:
         that can put the router in PD mode; a router built without it misroutes every request while
         discovery still reports a healthy prefill/decode fleet."""
         args = make_args(
-            use_miles_router=False,
+            router="sglang",
             sglang_router_ip=None,
             sglang_router_port=None,
             rollout_external=True,
@@ -194,7 +226,7 @@ class TestComputeSpecRouterLaunchCommand:
 
     def test_without_the_external_pd_flag_a_regular_model_keeps_a_regular_router(self):
         """Every internal run takes this path, and the new flag defaults to off."""
-        args = make_args(use_miles_router=False, sglang_router_ip=None, sglang_router_port=None)
+        args = make_args(router="sglang", sglang_router_ip=None, sglang_router_port=None)
         spec = _compute_spec_router(args, model_idx=0, model_cfg=_make_model_cfg("regular"))
 
         argv = shlex.split(spec.launch_command(_make_router_ctx(spec.args)))
@@ -204,7 +236,7 @@ class TestComputeSpecRouterLaunchCommand:
     def test_the_external_pd_flag_is_rejected_by_the_miles_router(self):
         """The miles router cannot serve PD at all, so the external flag must hit the same guard."""
         args = make_args(
-            use_miles_router=True,
+            router="miles",
             sglang_router_ip=None,
             sglang_router_port=None,
             rollout_external=True,
@@ -217,7 +249,7 @@ class TestComputeSpecRouterLaunchCommand:
 
     def test_sgl_router_launches_the_native_cli(self):
         """The sgl router runs as the upstream CLI with the addresses from the launch context."""
-        args = make_args(use_miles_router=False, sglang_router_ip=None, sglang_router_port=None)
+        args = make_args(router="sglang", sglang_router_ip=None, sglang_router_port=None)
         spec = _compute_spec_router(args, model_idx=0, model_cfg=_make_model_cfg("regular"))
         argv = shlex.split(spec.launch_command(_make_router_ctx(spec.args)))
         assert argv[0] == sys.executable
@@ -232,7 +264,7 @@ class TestComputeSpecRouterLaunchCommand:
             "getaddrinfo",
             lambda host, *_a, **_k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.7", 0))],
         )
-        args = make_args(use_miles_router=False, sglang_router_ip=None, sglang_router_port=None)
+        args = make_args(router="sglang", sglang_router_ip=None, sglang_router_port=None)
         spec = _compute_spec_router(args, model_idx=0, model_cfg=_make_model_cfg("regular"))
 
         argv = shlex.split(spec.launch_command(_make_router_ctx(spec.args, host="node1234")))
@@ -242,7 +274,7 @@ class TestComputeSpecRouterLaunchCommand:
     def test_sgl_router_keeps_a_wildcard_bind_host(self, monkeypatch):
         """Kubernetes places every command worker on 0.0.0.0, which must pass through without a lookup."""
         monkeypatch.setattr(socket, "getaddrinfo", _refuse_lookup)
-        args = make_args(use_miles_router=False, sglang_router_ip=None, sglang_router_port=None)
+        args = make_args(router="sglang", sglang_router_ip=None, sglang_router_port=None)
         spec = _compute_spec_router(args, model_idx=0, model_cfg=_make_model_cfg("regular"))
 
         argv = shlex.split(spec.launch_command(_make_router_ctx(spec.args, host="0.0.0.0")))
@@ -252,7 +284,7 @@ class TestComputeSpecRouterLaunchCommand:
     def test_miles_router_keeps_the_placed_hostname(self, monkeypatch):
         """The miles router binds through uvicorn, which resolves names itself, so its host is left alone."""
         monkeypatch.setattr(socket, "getaddrinfo", _refuse_lookup)
-        args = make_args(use_miles_router=True, sglang_router_ip=None, sglang_router_port=None)
+        args = make_args(router="miles", sglang_router_ip=None, sglang_router_port=None)
         spec = _compute_spec_router(args, model_idx=0, model_cfg=_make_model_cfg("regular"))
 
         argv = shlex.split(spec.launch_command(_make_router_ctx(spec.args, host="node1234")))
@@ -262,7 +294,7 @@ class TestComputeSpecRouterLaunchCommand:
     def test_sgl_router_launch_preserves_prefixed_raw_inputs(self):
         """Raw --router-* aliases and collections survive the full launch-command path."""
         args = make_args(
-            use_miles_router=False,
+            router="sglang",
             sglang_router_ip=None,
             sglang_router_port=None,
             router_tls_cert_path="/certs/server.pem",
@@ -281,7 +313,7 @@ class TestComputeSpecRouterLaunchCommand:
     def test_miles_router_launches_with_a_parseable_config(self):
         """The miles router command's config payload parses back losslessly."""
         args = make_args(
-            use_miles_router=True,
+            router="miles",
             sglang_router_ip=None,
             sglang_router_port=None,
             miles_router_max_connections=100,
@@ -312,6 +344,8 @@ class TestComputeSpecSessionServer:
             miles_router_timeout=None,
             chat_template_path=None,
             tito_model="default",
+            allow_stop_token_replace=False,
+            allow_truncated_continuation=False,
             apply_chat_template_kwargs=None,
             use_rollout_indexer_replay=False,
             sglang_speculative_algorithm=None,
@@ -380,6 +414,8 @@ def _make_session_server_args(**overrides) -> Namespace:
         miles_router_timeout=None,
         chat_template_path=None,
         tito_model="default",
+        allow_stop_token_replace=False,
+        allow_truncated_continuation=False,
         apply_chat_template_kwargs=None,
         lora_adapter_path=None,
         **overrides,
@@ -546,7 +582,7 @@ class TestInferenceEngineEnvVars:
             fake_dumper_utils,
         )
 
-        envs = compute_inference_engine_env_vars(args)
+        envs = compute_inference_engine_env_vars(args, tp_size=1, pp_size=1, health_check_timeout_seconds=20)
 
         assert get_sglang_env_calls == [args]
         assert envs["DUMPER_SERVER_PORT"] == "reuse"
@@ -556,7 +592,9 @@ class TestInferenceEngineEnvVars:
     @pytest.mark.parametrize("loss_type", ["policy_loss", "score_centering"])
     def test_training_enforces_sampler_logprobs_on_workers(self, monkeypatch, loss_type):
         monkeypatch.setenv("SGLANG_RETURN_ORIGINAL_LOGPROB", "1")
-        envs = compute_inference_engine_env_vars(make_args(loss_type=loss_type))
+        envs = compute_inference_engine_env_vars(
+            make_args(loss_type=loss_type), tp_size=1, pp_size=1, health_check_timeout_seconds=20
+        )
         assert envs["SGLANG_RETURN_ORIGINAL_LOGPROB"] == "0"
 
     def test_a_process_level_override_wins_over_the_built_in_default(self, monkeypatch):
@@ -564,10 +602,27 @@ class TestInferenceEngineEnvVars:
         monkeypatch.setenv("SGLANG_JIT_DEEPGEMM_PRECOMPILE", "true")
         monkeypatch.setenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", "false")
 
-        envs = compute_inference_engine_env_vars(make_args())
+        envs = compute_inference_engine_env_vars(make_args(), tp_size=1, pp_size=1, health_check_timeout_seconds=20)
 
         assert envs["SGLANG_JIT_DEEPGEMM_PRECOMPILE"] == "true"
         assert envs["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "false"
+
+    @pytest.mark.parametrize("pp_size, expected", [(4, "10,8,12,8"), (1, None)])
+    def test_the_pipeline_layer_partition_reaches_only_pipelined_engines(self, pp_size, expected):
+        """SGLang reads the per-stage layer split only from its environment."""
+        args = make_args()
+        args.sglang_pp_layer_partition = "10,8,12,8"
+
+        envs = compute_inference_engine_env_vars(args, tp_size=1, pp_size=pp_size, health_check_timeout_seconds=20)
+
+        assert envs.get("SGLANG_PP_LAYER_PARTITION") == expected
+
+    def test_the_engine_gets_the_health_check_budget_its_cell_probes_with(self, monkeypatch):
+        monkeypatch.setenv("SGLANG_HEALTH_CHECK_TIMEOUT", "600")
+
+        envs = compute_inference_engine_env_vars(make_args(), tp_size=1, pp_size=8, health_check_timeout_seconds=160)
+
+        assert envs["SGLANG_HEALTH_CHECK_TIMEOUT"] == "160"
 
     def test_the_built_in_defaults_apply_without_a_process_override(self, monkeypatch):
         """Without an override the engine must still get miles' own safety values rather than sglang's."""
@@ -575,7 +630,7 @@ class TestInferenceEngineEnvVars:
         monkeypatch.delenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", raising=False)
         monkeypatch.delenv("SGLANG_TIMEOUT_KEEP_ALIVE", raising=False)
 
-        envs = compute_inference_engine_env_vars(make_args())
+        envs = compute_inference_engine_env_vars(make_args(), tp_size=1, pp_size=1, health_check_timeout_seconds=20)
 
         assert envs["SGLANG_JIT_DEEPGEMM_PRECOMPILE"] == "false"
         assert envs["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"
@@ -586,13 +641,16 @@ class TestInferenceEngineEnvVars:
         silently gives up throughput."""
         monkeypatch.delenv("SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2", raising=False)
 
-        def _value_for(*, colocate: bool, num_gpus_per_engine: int) -> str:
-            args = make_args(colocate=colocate, rollout_num_gpus_per_engine=num_gpus_per_engine)
-            return compute_inference_engine_env_vars(args)["SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2"]
+        def _value_for(*, colocate: bool, tp_size: int, pp_size: int = 1) -> str:
+            envs = compute_inference_engine_env_vars(
+                make_args(colocate=colocate), tp_size=tp_size, pp_size=pp_size, health_check_timeout_seconds=20
+            )
+            return envs["SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2"]
 
-        assert _value_for(colocate=True, num_gpus_per_engine=2) == "0"
-        assert _value_for(colocate=True, num_gpus_per_engine=1) == "1"
-        assert _value_for(colocate=False, num_gpus_per_engine=2) == "1"
+        assert _value_for(colocate=True, tp_size=2) == "0"
+        assert _value_for(colocate=True, tp_size=1) == "1"
+        assert _value_for(colocate=True, tp_size=1, pp_size=2) == "1"
+        assert _value_for(colocate=False, tp_size=2) == "1"
 
 
 class TestSpecsInferenceEngine:
@@ -709,7 +767,7 @@ class TestSpecsRouter:
         args = _make_router_args(
             tmp_path,
             debug_train_only=True,
-            use_miles_router=True,
+            router="miles",
             sglang_router_port=31000,
             use_session_server="v1",
         )
@@ -790,12 +848,14 @@ class TestInferenceSpecPinToHead:
 def _make_pin_args(*, pinned: bool):
     return make_args(
         pin_rollout_manager_to_head=pinned,
-        use_miles_router=False,
+        router="sglang",
         use_session_server=True,
         hf_checkpoint="/fake/model",
         session_server_workers=1,
         chat_template_path=None,
         tito_model="default",
+        allow_stop_token_replace=False,
+        allow_truncated_continuation=False,
         apply_chat_template_kwargs=None,
         use_rollout_indexer_replay=False,
         sglang_speculative_algorithm=None,
@@ -817,7 +877,7 @@ class TestInferenceEnginePortSchema:
                 server_groups=[{"worker_type": "regular", "num_gpus": 4, "num_gpus_per_engine": 2}]
             )
         )
-        args = make_args(sglang_config=str(config_path), rollout_num_gpus=4, sglang_dp_size=3)
+        args = make_args(sglang_config=str(config_path), rollout_num_gpus=4, sglang_attn_dp_size=3)
 
         ports = {info.name: info for info in specs_inference_engine(args)[0].port_infos}
 
@@ -1083,7 +1143,7 @@ class TestEngineBaseGpuId:
 
 
 class TestEngineMetaApiKey:
-    def _meta_for(self, tmp_path, *, overrides_yaml: str = "", **args_overrides):
+    def _meta_for(self, tmp_path, *, overrides_yaml: str = "", num_gpus_per_engine: int = 1, **args_overrides):
         config_path = tmp_path / "sglang.yaml"
         config_path.write_text(
             "sglang:\n"
@@ -1091,7 +1151,7 @@ class TestEngineMetaApiKey:
             "    server_groups:\n"
             "      - worker_type: regular\n"
             "        num_gpus: 8\n"
-            "        num_gpus_per_engine: 1\n" + overrides_yaml
+            f"        num_gpus_per_engine: {num_gpus_per_engine}\n" + overrides_yaml
         )
         args = make_args(sglang_config=str(config_path), rollout_num_gpus=8, **args_overrides)
         (spec,) = specs_inference_engine(args)
@@ -1119,6 +1179,32 @@ class TestEngineMetaApiKey:
             sglang_api_key="from-args",
         )
         assert meta["sglang_api_key"] == ""
+
+    def test_the_metadata_carries_the_admin_key_flag_only(self, tmp_path, monkeypatch):
+        """An engine miles launches may not read SGLANG_ADMIN_API_KEY (sglang-miles never does), so its cells use the flag."""
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "from-miles-env")
+        assert self._meta_for(tmp_path)["sglang_admin_api_key"] is None
+        assert self._meta_for(tmp_path, sglang_admin_api_key="from-args")["sglang_admin_api_key"] == "from-args"
+        meta = self._meta_for(
+            tmp_path,
+            overrides_yaml="        overrides:\n          admin_api_key: from-override\n",
+            sglang_admin_api_key="from-args",
+        )
+        assert meta["sglang_admin_api_key"] == "from-override"
+
+    def test_a_group_pipeline_override_sets_its_cells_health_check_budget(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("SGLANG_HEALTH_CHECK_TIMEOUT", raising=False)
+        meta = self._meta_for(
+            tmp_path, num_gpus_per_engine=8, overrides_yaml="        overrides:\n          pp_size: 8\n"
+        )
+        assert meta["health_check_timeout_seconds"] == 160
+
+    def test_a_launcher_health_check_budget_is_scaled_per_pipeline_stage(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("SGLANG_HEALTH_CHECK_TIMEOUT", "120")
+        meta = self._meta_for(
+            tmp_path, num_gpus_per_engine=8, overrides_yaml="        overrides:\n          pp_size: 2\n"
+        )
+        assert meta["health_check_timeout_seconds"] == 240
 
 
 class TestTrailingPartialEngineRejection:
@@ -1318,12 +1404,12 @@ class TestEngineCellChunking:
 
 class TestRouterInterpreterFlags:
     @pytest.mark.parametrize(
-        ("use_miles_router", "module"),
-        [(True, "miles.router.router"), (False, "sglang_router.launch_router")],
+        ("router", "module"),
+        [("miles", "miles.router.router"), ("sglang", "sglang_router.launch_router")],
         ids=["miles_router", "sglang_router"],
     )
     def test_the_router_launch_command_carries_the_parent_interpreter_flags(
-        self, monkeypatch: pytest.MonkeyPatch, use_miles_router: bool, module: str
+        self, monkeypatch: pytest.MonkeyPatch, router: str, module: str
     ):
         """A router launched by a bare interpreter runs with different semantics than the job that spawned it."""
         monkeypatch.setattr(
@@ -1331,7 +1417,7 @@ class TestRouterInterpreterFlags:
             "orig_argv",
             [sys.executable, "-O", "-X", "faulthandler", "-m", "miles.train", "--config", "x.yaml"],
         )
-        args = make_args(use_miles_router=use_miles_router, sglang_router_ip=None, sglang_router_port=None)
+        args = make_args(router=router, sglang_router_ip=None, sglang_router_port=None)
         spec = _compute_spec_router(args, model_idx=0, model_cfg=_make_model_cfg("regular"))
 
         argv = shlex.split(spec.launch_command(_make_router_ctx(spec.args)))
@@ -1513,7 +1599,12 @@ def _fake_engine_provider_factory(args, *, capability):
 class TestTheEngineEnvironment:
     def test_every_engine_is_told_to_report_its_own_env_vars(self) -> None:
         """Without the gate the engine answers /server_info with no env_vars, and the audit is empty."""
-        assert compute_inference_engine_env_vars(make_args())["SGLANG_EXPOSE_OWN_ENV_VARS"] == "1"
+        assert (
+            compute_inference_engine_env_vars(make_args(), tp_size=1, pp_size=1, health_check_timeout_seconds=20)[
+                "SGLANG_EXPOSE_OWN_ENV_VARS"
+            ]
+            == "1"
+        )
 
 
 class TestRegistrationWiring:
@@ -1610,12 +1701,12 @@ class TestGroupDpPortReservation:
             "        num_gpus: 4\n"
             "        num_gpus_per_engine: 2\n"
             "        overrides:\n"
-            "          dp_size: 5\n"
+            "          attn_dp_size: 5\n"
             "      - worker_type: regular\n"
             "        num_gpus: 4\n"
             "        num_gpus_per_engine: 2\n"
         )
-        args = make_args(sglang_config=str(config_path), rollout_num_gpus=8, sglang_dp_size=3)
+        args = make_args(sglang_config=str(config_path), rollout_num_gpus=8, sglang_attn_dp_size=3)
 
         specs = specs_inference_engine(args)
 

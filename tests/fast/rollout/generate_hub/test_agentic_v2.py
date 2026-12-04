@@ -1,3 +1,5 @@
+import functools
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -74,9 +76,10 @@ def _session_metadata(spec_info=None):
 def _patch_agent(monkeypatch, tracer) -> list[str | None]:
     extra_keys: list[str | None] = []
 
-    async def fake_create(args, *, evaluation=False, sampling_params=None, extra_key=None):
+    async def fake_create(args, *, evaluation=False, sampling_params=None, extra_key=None, priority=None):
         tracer.evaluation = evaluation
         tracer.sampling_params = sampling_params
+        tracer.priority = priority
         extra_keys.append(extra_key)
         return tracer
 
@@ -101,6 +104,32 @@ async def test_success_returns_list_and_forwards_agent_metadata(monkeypatch, eva
     assert output.samples == [sample]
     assert output.samples[0].rollout_id is None
     assert tracer.agent_metadata == {"agent_result": "done"}
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+async def test_session_identity_for_penalty_logs_is_owned_by_tracer(monkeypatch, version: str) -> None:
+    sample = Sample(status=Sample.Status.COMPLETED, response_length=1, tokens=[1], metadata={"session_id": "spoofed"})
+    tracer = _Tracer(SamplesReply(samples=[sample], session_metadata={}, empty_reason=None))
+    _patch_agent(monkeypatch, tracer)
+    await agentic_tool_call.generate(_generate_input(use_session_server=version))
+    assert sample.metadata["session_id"] == "sid-1"
+
+
+@pytest.mark.asyncio
+async def test_a_max_seq_len_warns_once_that_miles_does_not_stop_the_agent(monkeypatch, caplog):
+    """The limit only reaches the agent as metadata and truncates collected samples; the warning says so once."""
+    # a cache of its own, so neither earlier nor later tests share the once-per-process state
+    warn = agentic_tool_call._warn_max_seq_len_does_not_stop_the_agent
+    monkeypatch.setattr(agentic_tool_call, warn.__name__, functools.cache(warn.__wrapped__))
+    sample = Sample(status=Sample.Status.COMPLETED, response_length=1, tokens=[1])
+    tracer = _Tracer(SamplesReply(samples=[sample], session_metadata={}, empty_reason=None))
+    _patch_agent(monkeypatch, tracer)
+
+    with caplog.at_level(logging.WARNING, logger=agentic_tool_call.__name__):
+        for _ in range(2):
+            await agentic_tool_call.generate(_generate_input(max_seq_len=4096))
+
+    assert caplog.text.count("does not stop the agent") == 1
 
 
 @pytest.mark.asyncio
@@ -231,7 +260,7 @@ class TestSessionServerInstancesValidation:
         """generate() raises the documented AssertionError when session_server_instances is null or empty, without creating a tracer."""
         created_for: list[object] = []
 
-        async def fake_create(args, *, evaluation=False, sampling_params=None, extra_key=None):
+        async def fake_create(args, *, evaluation=False, sampling_params=None, extra_key=None, priority=None):
             created_for.append(args)
             return _empty_tracer()
 
@@ -267,6 +296,29 @@ class TestRadixCacheExtraKey:
         await agentic_tool_call.generate(_generate_input())
 
         assert extra_keys == [None]
+
+
+class TestRequestPriority:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("priority", [0, 5])
+    async def test_generate_forwards_sample_request_priority_to_session(self, monkeypatch, priority):
+        tracer = _empty_tracer()
+        _patch_agent(monkeypatch, tracer)
+        generate_input = _generate_input()
+        generate_input.sample.request_priority = priority
+
+        await agentic_tool_call.generate(generate_input)
+
+        assert tracer.priority == priority
+
+    @pytest.mark.asyncio
+    async def test_unset_request_priority_forwards_none_to_session(self, monkeypatch):
+        tracer = _empty_tracer()
+        _patch_agent(monkeypatch, tracer)
+
+        await agentic_tool_call.generate(_generate_input())
+
+        assert tracer.priority is None
 
 
 @pytest.mark.asyncio

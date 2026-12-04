@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import math
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn as nn
@@ -35,26 +37,98 @@ _LORA_A_INITS = {
 }
 
 
-def new_lora_parameter(
-    reference: torch.Tensor,
-    shape,
+@dataclass(frozen=True)
+class LoRADraw:
+    """Where an A parameter sits in its logical ``[r, K]`` matrices, which are drawn whole and cut to this rank.
+
+    ``key`` is the canonical HF projection name; a stack's matrices add their index, starting at ``first_index`` on
+    this rank. ``shard`` of ``shards`` is this rank's block of K. With ``column_blocks`` a stack is instead one
+    matrix whose consecutive column blocks are its entries, each sharded alike (shared sub-experts).
+    """
+
+    key: str
+    first_index: int = 0
+    shard: int = 0
+    shards: int = 1
+    column_blocks: bool = False
+
+
+def derive_lora_seed(*parts: object) -> int:
+    digest = hashlib.sha256("/".join(map(str, parts)).encode()).digest()
+    return int.from_bytes(digest[:8], "little") >> 1
+
+
+@torch.no_grad()
+def draw_lora_a(parameter: nn.Parameter, *, init: str, seed: int) -> None:
+    """Draw each logical matrix of ``parameter`` from a generator keyed by ``seed``, its key and its index,
+    so its start does not depend on how TP and EP split it."""
+    draw: LoRADraw = parameter.lora_draw
+    rows, cols = parameter.shape[-2:]
+    stack = parameter.view(-1, rows, cols)
+    block = cols * draw.shards
+
+    def whole(index: int, width: int) -> torch.Tensor:
+        generator = torch.Generator(device=parameter.device).manual_seed(derive_lora_seed(seed, draw.key, index))
+        matrix = torch.empty(rows, width, dtype=torch.float32, device=parameter.device)
+        _LORA_A_INITS[init](matrix, generator=generator)
+        return matrix
+
+    if draw.column_blocks:
+        matrix = whole(draw.first_index, block * len(stack))
+        for offset, local in enumerate(stack):
+            start = offset * block + draw.shard * cols
+            local.copy_(matrix[:, start : start + cols])
+        return
+    for offset, local in enumerate(stack):
+        local.copy_(whole(draw.first_index + offset, block)[:, draw.shard * cols : (draw.shard + 1) * cols])
+
+
+def _make_lora_parameter(
+    tensor: torch.Tensor,
     *,
-    init: str,
     grad_sum_group: str | None = None,
     partition_dim: int | None = None,
 ) -> nn.Parameter:
-    """Create an adapter parameter matching the base weight's dtype and device."""
-    tensor = torch.empty(*shape, dtype=reference.dtype, device=reference.device)
-    if init == "zero":
-        tensor.zero_()
-    else:
-        _LORA_A_INITS[init](tensor)
     parameter = nn.Parameter(tensor)
     parameter.tensor_model_parallel = partition_dim is not None
     parameter.partition_dim = partition_dim if partition_dim is not None else -1
     parameter.partition_stride = 1
     if grad_sum_group is not None:
         parameter._lora_grad_sum_group = grad_sum_group
+    return parameter
+
+
+def new_lora_b_parameter(
+    reference: torch.Tensor,
+    shape,
+    *,
+    grad_sum_group: str | None = None,
+    partition_dim: int | None = None,
+) -> nn.Parameter:
+    return _make_lora_parameter(
+        torch.zeros(*shape, dtype=reference.dtype, device=reference.device),
+        grad_sum_group=grad_sum_group,
+        partition_dim=partition_dim,
+    )
+
+
+def new_lora_a_parameter(
+    reference: torch.Tensor,
+    shape,
+    *,
+    init: str,
+    draw: LoRADraw,
+    seed: int,
+    grad_sum_group: str | None = None,
+    partition_dim: int | None = None,
+) -> nn.Parameter:
+    parameter = _make_lora_parameter(
+        torch.empty(*shape, dtype=reference.dtype, device=reference.device),
+        grad_sum_group=grad_sum_group,
+        partition_dim=partition_dim,
+    )
+    parameter.lora_draw = draw
+    draw_lora_a(parameter, init=init, seed=seed)
     return parameter
 
 
@@ -103,6 +177,9 @@ class NativeLoRAAdapter(nn.Module):
             ) and hasattr(  # config-access-exempt: validate the A and B attributes named by each projection descriptor
                 self, f"{projection.param_prefix}_B"
             ), f"native LoRA projection {projection.hf_leaf!r} has no complete A/B parameter pair"
+
+    def add_delta(self, out: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+        return torch.add(out, delta, alpha=self.context.lora.scale)
 
     def exports(self) -> Iterator[ProjectionExport]:
         """Yield one public descriptor per logical projection; adapters owning an ``export_plan`` have none."""
@@ -156,7 +233,30 @@ class NativeLoRAAdapter(nn.Module):
         return {}
 
 
-class LoRALinear(NativeLoRAAdapter):
+class PhasedLoRAAdapter(NativeLoRAAdapter):
+    """A delta in phases, so multi-LoRA slots (``NativeMultiLoRAAdapter``) share the input mapping and the one
+    TP collective after A."""
+
+    def forward(self, x: torch.Tensor, base_module: nn.Module, *_host_args) -> torch.Tensor:
+        down = self.project_down(self.prepare_input(x, base_module))
+        return self.project_up(self.reduce_down(down))
+
+    def prepare_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:
+        """The input A reads: dropout and any TP / SP input mapping."""
+        raise NotImplementedError
+
+    def project_down(self, x: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+    def reduce_down(self, down: torch.Tensor) -> torch.Tensor:
+        """The TP collective between A and B, if the layout has one."""
+        return down
+
+    def project_up(self, down: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+
+class LoRALinear(PhasedLoRAAdapter):
     """One logical column-parallel, row-parallel, or replicated LoRA projection."""
 
     def __init__(
@@ -180,45 +280,52 @@ class LoRALinear(NativeLoRAAdapter):
         )
         if self.layout == ShardLayout.REPLICATED and context.sequence_parallel:
             a_grad_group = "tp"
+        draw_key = f"{hf_prefix}{projection.hf_leaf}"
         self.register_parameter(
             f"{self.param_prefix}_A",
-            new_lora_parameter(
+            new_lora_a_parameter(
                 reference,
                 (context.lora.rank, in_features),
                 init=context.lora.a_init_method,
+                draw=(
+                    LoRADraw(draw_key, shard=context.tp_rank, shards=context.tp_size)
+                    if self.layout == ShardLayout.ROW
+                    else LoRADraw(draw_key)
+                ),
+                seed=context.lora.seed,
                 grad_sum_group=a_grad_group,
                 partition_dim=1 if self.layout == ShardLayout.ROW else None,
             ),
         )
         self.register_parameter(
             f"{self.param_prefix}_B",
-            new_lora_parameter(
+            new_lora_b_parameter(
                 reference,
                 (out_features, context.lora.rank),
-                init="zero",
                 grad_sum_group=b_grad_group,
                 partition_dim=0 if self.layout == ShardLayout.COLUMN else None,
             ),
         )
         self._validate_projection_parameters()
 
-    def forward(self, x: torch.Tensor, base_module: nn.Module, *_host_args) -> torch.Tensor:
-        a = getattr(
-            self, f"{self.param_prefix}_A"
-        )  # config-access-exempt: the projection prefix selects its registered A parameter
-        b = getattr(
-            self, f"{self.param_prefix}_B"
-        )  # config-access-exempt: the projection prefix selects its registered B parameter
+    def prepare_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:
         if self.layout == ShardLayout.COLUMN:
-            x = branch_input(x, base_module, self.context)
-            return F.linear(F.linear(x, a), b)
-        if self.layout == ShardLayout.ROW:
-            x = apply_lora_dropout(x, self.context, base_module.training)
-            partial = F.linear(x, a)
-            return F.linear(reduce_row_parallel(partial, self.context), b)
-        assert self.layout == ShardLayout.REPLICATED, f"unknown LoRA linear layout {self.layout}"
-        x = apply_lora_dropout(x, self.context, base_module.training)
-        return F.linear(F.linear(x, a), b)
+            return branch_input(x, base_module, self.context)
+        assert self.layout in (ShardLayout.ROW, ShardLayout.REPLICATED), f"unknown LoRA linear layout {self.layout}"
+        return apply_lora_dropout(x, self.context, base_module.training)
+
+    def project_down(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(
+            x, getattr(self, f"{self.param_prefix}_A")
+        )  # config-access-exempt: the projection prefix selects its registered A parameter
+
+    def reduce_down(self, down: torch.Tensor) -> torch.Tensor:
+        return reduce_row_parallel(down, self.context) if self.layout == ShardLayout.ROW else down
+
+    def project_up(self, down: torch.Tensor) -> torch.Tensor:
+        return F.linear(
+            down, getattr(self, f"{self.param_prefix}_B")
+        )  # config-access-exempt: the projection prefix selects its registered B parameter
 
     def exports(self) -> Iterator[ProjectionExport]:
         yield from self._export_projections()
@@ -250,11 +357,8 @@ class LoRAUnreducedRowLinear(LoRALinear):
             "tp"  # config-access-exempt: the projection prefix selects its registered B parameter
         )
 
-    def forward(self, x: torch.Tensor, base_module: nn.Module, *_host_args) -> torch.Tensor:
-        x = apply_lora_dropout(x, self.context, base_module.training)
-        return F.linear(
-            F.linear(x, getattr(self, f"{self.param_prefix}_A")), getattr(self, f"{self.param_prefix}_B")
-        )  # config-access-exempt: the projection prefix selects its registered A and B parameters
+    def reduce_down(self, down: torch.Tensor) -> torch.Tensor:
+        return down
 
 
 class LoRAReplicatedPlainLinear(LoRALinear):
@@ -283,11 +387,10 @@ class LoRAGroupedColumnLinear(LoRALinear):
         # the host weight lives on the attention block; a list keeps it out of this adapter's parameters
         self._host_weight = [kwargs["reference"]]
 
-    def forward(self, x: torch.Tensor, base_module: nn.Module, *_host_args) -> torch.Tensor:
-        x = apply_lora_dropout(x, self.context, base_module.training)
-        down = F.linear(
-            x, getattr(self, f"{self.param_prefix}_A")
-        )  # config-access-exempt: the projection prefix selects its registered A parameter
+    def prepare_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:
+        return apply_lora_dropout(x, self.context, base_module.training)
+
+    def project_up(self, down: torch.Tensor) -> torch.Tensor:
         return grouped_matmul(
             down, getattr(self, f"{self.param_prefix}_B")
         )  # config-access-exempt: the projection prefix selects its registered B parameter
@@ -303,7 +406,7 @@ class LoRAGroupedColumnLinear(LoRALinear):
         yield weight, lambda: self.context.lora.scale * (b.float() @ a.float())
 
 
-class LoRASplitAdapter(NativeLoRAAdapter):
+class LoRASplitAdapter(PhasedLoRAAdapter):
     """Independent per-projection adapters whose deltas pack into one fused output.
 
     Shared machinery for every fused physical linear: parameter layout, the
@@ -341,22 +444,24 @@ class LoRASplitAdapter(NativeLoRAAdapter):
         self.context = context
         self._rows_by_param_prefix = rows_by_param_prefix
         self._active = tuple(projection.param_prefix for projection in ordered)
-        for name in self._active:
+        for projection in ordered:
+            name = projection.param_prefix
             self.register_parameter(
                 f"{name}_A",
-                new_lora_parameter(
+                new_lora_a_parameter(
                     reference,
                     (context.lora.rank, context.transformer_config.hidden_size),
                     init=context.lora.a_init_method,
+                    draw=LoRADraw(f"{hf_prefix}{projection.hf_leaf}"),
+                    seed=context.lora.seed,
                     grad_sum_group="tp",
                 ),
             )
             self.register_parameter(
                 f"{name}_B",
-                new_lora_parameter(
+                new_lora_b_parameter(
                     reference,
                     (rows_by_param_prefix[name], context.lora.rank),
-                    init="zero",
                     partition_dim=0,
                 ),
             )
@@ -368,31 +473,39 @@ class LoRASplitAdapter(NativeLoRAAdapter):
     def _pack_rows(self, delta: torch.Tensor) -> torch.Tensor:
         return self._pack(delta.t()).t()
 
+    def _packed_weight_delta(self, reference: torch.Tensor) -> torch.Tensor:
+        """The scaled delta of the whole fused output, rows laid out like the fused host's local shard."""
+        slots = [self._slot_weight_delta(name, reference) for name in self._rows_by_param_prefix]
+        return self.context.lora.scale * self._pack_rows(torch.cat(slots, dim=0))
+
+    def _slot_weight_delta(self, name: str, reference: torch.Tensor) -> torch.Tensor:
+        """One slot's unscaled fp32 ``B @ A``, zeros when its projection is not selected."""
+        if name not in self._active:
+            return reference.new_zeros(self._rows_by_param_prefix[name], reference.shape[1], dtype=torch.float32)
+        return (
+            getattr(self, f"{name}_B").float()
+            @ getattr(
+                self, f"{name}_A"
+            ).float()  # config-access-exempt: the registered projection name selects its A and B parameters
+        )
+
     def weight_deltas(self):
         (host,) = self._hosts
+        yield host.weight, lambda: self._packed_weight_delta(host.weight)
 
-        def delta() -> torch.Tensor:
-            slots = [
-                (
-                    getattr(self, f"{name}_B").float()
-                    @ getattr(
-                        self, f"{name}_A"
-                    ).float()  # config-access-exempt: the registered projection name selects its A and B parameters
-                    if name in self._active
-                    else host.weight.new_zeros(rows, host.weight.shape[1], dtype=torch.float32)
-                )
-                for name, rows in self._rows_by_param_prefix.items()
-            ]
-            return self.context.lora.scale * self._pack_rows(torch.cat(slots, dim=0))
+    def _branch_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:
+        return branch_input(x, base_module, self.context)
 
-        yield host.weight, delta
+    def prepare_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:
+        return self._branch_input(x, base_module)
 
-    def forward(self, x: torch.Tensor, base_module: nn.Module, *_host_args) -> torch.Tensor:
-        x = branch_input(x, base_module, self.context)
-        rank = self.context.lora.rank
-        down = F.linear(
+    def project_down(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(
             x, torch.cat([getattr(self, f"{name}_A") for name in self._active], dim=0)
         )  # config-access-exempt: the registered projection name selects its A parameter
+
+    def project_up(self, down: torch.Tensor) -> torch.Tensor:
+        rank = self.context.lora.rank
         active_delta = {
             name: F.linear(
                 down[..., index * rank : (index + 1) * rank], getattr(self, f"{name}_B")
@@ -400,7 +513,7 @@ class LoRASplitAdapter(NativeLoRAAdapter):
             for index, name in enumerate(self._active)
         }
         full_delta = [
-            active_delta[name] if name in active_delta else x.new_zeros(*x.shape[:-1], rows)
+            active_delta[name] if name in active_delta else down.new_zeros(*down.shape[:-1], rows)
             for name, rows in self._rows_by_param_prefix.items()
         ]
         return self._pack(torch.cat(full_delta, dim=-1))
@@ -464,9 +577,13 @@ class LoRASplitFC1(LoRASplitAdapter):
 
 
 def attach_delta_forward(
-    module: nn.Module, delta: Callable[..., torch.Tensor], scale: float, *, host_returns_bias: bool = True
+    module: nn.Module,
+    delta: Callable[..., torch.Tensor],
+    add_delta: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    *,
+    host_returns_bias: bool = True,
 ) -> None:
-    """Add ``scale * delta(x, module, *host_args)`` to a host linear while preserving ``(out, bias)``.
+    """Add ``delta(x, module, *host_args)`` to a host linear by ``add_delta(out, delta)``, preserving ``(out, bias)``.
 
     Extra host-forward positionals (e.g. grouped GEMM's ``tokens_per_expert``)
     are forwarded to the delta, which may ignore them. A TE ``LayerNormLinear`` host
@@ -486,26 +603,166 @@ def attach_delta_forward(
                 out, bias, normed = original(x, *args, **kwargs)
             else:
                 (out, normed), bias = original(x, *args, **kwargs)
-            return torch.add(out, delta(normed, module, *args), alpha=scale), bias
+            return add_delta(out, delta(normed, module, *args)), bias
 
     elif host_returns_bias:
 
         def forward(x, *args, **kwargs):
             out, bias = original(x, *args, **kwargs)
-            return torch.add(out, delta(x, module, *args), alpha=scale), bias
+            return add_delta(out, delta(x, module, *args)), bias
 
     else:
 
         def forward(x, *args, **kwargs):
-            return torch.add(original(x, *args, **kwargs), delta(x, module, *args), alpha=scale)
+            return add_delta(original(x, *args, **kwargs), delta(x, module, *args))
 
     module.forward = forward
 
 
-def attach_adapter_forward(module: nn.Module, adapter: NativeLoRAAdapter, scale: float) -> None:
-    """Make a single-host adapter's forward the delta of ``module``."""
-    attach_delta_forward(module, adapter, scale, host_returns_bias=adapter.host_returns_bias)
+def attach_adapter_forward(module: nn.Module, adapter: NativeLoRAAdapter | NativeMultiLoRAAdapter) -> None:
+    """Make a one-host adapter's forward the delta of ``module``."""
+    attach_delta_forward(module, adapter, adapter.add_delta, host_returns_bias=adapter.host_returns_bias)
     adapter.bind_host(module)
+
+
+def build_adapter(
+    build: Callable[[AttachContext], PhasedLoRAAdapter], context: AttachContext
+) -> PhasedLoRAAdapter | NativeMultiLoRAAdapter:
+    """One adapter for single LoRA; for multi-LoRA, ``context.lora.num_slots`` of them behind token routing."""
+    if context.lora.num_slots is None:
+        return build(context)
+    adapters = [
+        build(replace(context, lora=replace(context.lora, seed=context.lora.seed + slot)))
+        for slot in range(context.lora.num_slots)
+    ]
+    return NativeMultiLoRAAdapter(adapters, context)
+
+
+class NativeMultiLoRAAdapter(nn.Module):
+    """The multi-LoRA slots of one host: one adapter per slot, each running on its slot's token range.
+
+    Tokens arrive sorted by slot, identical across the TP group. A slot claimed below the max rank keeps A's
+    rows and B's columns past its rank at zero, and with them their gradients.
+    """
+
+    def __init__(self, adapters: Sequence[PhasedLoRAAdapter], context: AttachContext):
+        super().__init__()
+        assert all(
+            isinstance(adapter, PhasedLoRAAdapter) for adapter in adapters
+        ), f"{type(adapters[0]).__name__} has no per-phase forward to route slots through"
+        self.adapters = nn.ModuleList(adapters)
+        self.context = context
+        self.host_returns_bias = adapters[0].host_returns_bias
+        self.max_lora_rank = context.lora.rank
+        self.lora_ranks_by_slot = [self.max_lora_rank] * len(adapters)
+        # a free slot adds nothing to its tokens
+        self.lora_alphas_by_slot = [0.0] * len(adapters)
+        self.token_counts_by_slot: tuple[int, ...] | None = None
+
+    def bind_host(self, host: nn.Module) -> None:
+        for adapter in self.adapters:
+            adapter.bind_host(host)
+
+    def forward(self, x: torch.Tensor, base_module: nn.Module, *_host_args) -> torch.Tensor:
+        """The unscaled delta, one row per token; ``add_delta`` applies each slot's scale."""
+        rows = _as_token_rows(self.adapters[0].prepare_input(x, base_module))
+        down = torch.cat(
+            [
+                adapter.project_down(slot_rows)
+                for adapter, slot_rows in zip(
+                    self.adapters, rows.split(self._local_token_counts(len(rows))), strict=True
+                )
+            ]
+        )
+        down = self.adapters[0].reduce_down(down)
+        return torch.cat(
+            [
+                adapter.project_up(slot_down)
+                for adapter, slot_down in zip(
+                    self.adapters, down.split(self._local_token_counts(len(down))), strict=True
+                )
+            ]
+        )
+
+    def add_delta(self, out: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+        out_rows = _as_token_rows(out)
+        counts = self._local_token_counts(len(out_rows))
+        summed = [
+            torch.add(slot_out, slot_delta, alpha=alpha / rank)
+            for slot_out, slot_delta, alpha, rank in zip(
+                out_rows.split(counts),
+                delta.split(counts),
+                self.lora_alphas_by_slot,
+                self.lora_ranks_by_slot,
+                strict=True,
+            )
+        ]
+        return torch.cat(summed).view(out.shape)
+
+    def _local_token_counts(self, num_rows: int) -> list[int]:
+        """Each slot's rows among ``num_rows``: all routed tokens, or this rank's sequence-parallel shard of them."""
+        counts = self.token_counts_by_slot
+        assert counts is not None, "multi-LoRA slots need AdapterSlots.route_tokens before a forward"
+        total = sum(counts)
+        if num_rows == total:
+            return list(counts)
+        assert self.context.sequence_parallel and num_rows * self.context.tp_size == total, (
+            f"{num_rows} rows are neither the {total} routed tokens nor a 1/{self.context.tp_size} "
+            "sequence-parallel shard of them"
+        )
+        start, stop = self.context.tp_rank * num_rows, (self.context.tp_rank + 1) * num_rows
+        local_counts, offset = [], 0
+        for count in counts:
+            local_counts.append(max(0, min(offset + count, stop) - max(offset, start)))
+            offset += count
+        return local_counts
+
+    @torch.no_grad()
+    def init_slot(self, slot: int, lora_rank: int, lora_alpha: float) -> None:
+        """Bind ``lora_rank`` / ``lora_alpha`` and zero A's rows and B's columns past ``lora_rank``."""
+        self.assert_slot(slot)
+        assert 0 < lora_rank <= self.max_lora_rank, f"LoRA rank {lora_rank} is not in (0, {self.max_lora_rank}]"
+        # alpha 0 marks a free slot
+        assert lora_alpha > 0, f"LoRA alpha {lora_alpha} must be positive"
+        for name, param in self.adapters[slot].named_parameters():
+            if name.endswith("_A"):
+                param[lora_rank:].zero_()
+            else:
+                assert name.endswith("_B"), f"{name} is neither a LoRA A nor a LoRA B"
+                param[:, lora_rank:].zero_()
+        self.lora_ranks_by_slot[slot], self.lora_alphas_by_slot[slot] = lora_rank, float(lora_alpha)
+
+    @torch.no_grad()
+    def redraw_slot(self, slot: int, *, seed: int) -> None:
+        """A drawn from ``seed`` at the max rank like a newly built adapter, B zero."""
+        self.assert_slot(slot)
+        for name, param in self.adapters[slot].named_parameters():
+            if name.endswith("_A"):
+                draw_lora_a(param, init=self.context.lora.a_init_method, seed=seed)
+            else:
+                assert name.endswith("_B"), f"{name} is neither a LoRA A nor a LoRA B"
+                param.zero_()
+
+    def clear_slot(self, slot: int, *, seed: int) -> None:
+        """Free ``slot``; the redraw makes it a newly built adapter for the next claim."""
+        self.redraw_slot(slot, seed=seed)
+        self.lora_ranks_by_slot[slot], self.lora_alphas_by_slot[slot] = self.max_lora_rank, 0.0
+
+    def assert_slot(self, slot: int) -> None:
+        assert 0 <= slot < len(self.adapters), f"slot {slot} is not in [0, {len(self.adapters)})"
+
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        """Invisible to Megatron dist-checkpointing, like each slot's adapter."""
+        del prefix, sharded_offsets, metadata
+        return {}
+
+
+def _as_token_rows(tensor: torch.Tensor) -> torch.Tensor:
+    """A ``[s, 1, h]`` / ``[1, s, h]`` activation as ``[s, h]`` rows in token order."""
+    assert (
+        sum(dim != 1 for dim in tensor.shape[:-1]) <= 1
+    ), f"multi-LoRA slots route packed (thd) tokens; got an activation of shape {tuple(tensor.shape)}"
+    return tensor.reshape(-1, tensor.shape[-1])
 
 
 def build_qkv_permutation(
@@ -531,11 +788,72 @@ def build_qkv_permutation(
     return torch.tensor(index, dtype=torch.long, device=device)
 
 
-def iter_adapters(model_chunks: Sequence[nn.Module]):
+def _iter_modules(model_chunks: Sequence[nn.Module]) -> Iterator[nn.Module]:
     for chunk in model_chunks:
         module = chunk
         while hasattr(module, "module"):  # config-access-exempt: wrapper modules may expose an inner module
             module = module.module
-        for child in module.modules():
-            if isinstance(child, NativeLoRAAdapter):
-                yield child
+        yield from module.modules()
+
+
+def iter_adapters(model_chunks: Sequence[nn.Module]) -> Iterator[NativeLoRAAdapter]:
+    """Single LoRA's adapters."""
+    for child in _iter_modules(model_chunks):
+        assert not isinstance(
+            child, NativeMultiLoRAAdapter
+        ), "a multi-LoRA model is read per slot (iter_slot_adapters)"
+        if isinstance(child, NativeLoRAAdapter):
+            yield child
+
+
+def iter_slot_adapters(model_chunks: Sequence[nn.Module], slot: int) -> Iterator[NativeLoRAAdapter]:
+    for multi_adapter in iter_multi_lora_adapters(model_chunks):
+        multi_adapter.assert_slot(slot)
+        yield multi_adapter.adapters[slot]
+
+
+def iter_multi_lora_adapters(model_chunks: Sequence[nn.Module]) -> Iterator[NativeMultiLoRAAdapter]:
+    for child in _iter_modules(model_chunks):
+        if isinstance(child, NativeMultiLoRAAdapter):
+            yield child
+
+
+def _slotted_adapter_ids(model_chunks: Sequence[nn.Module]) -> set[int]:
+    return {
+        id(adapter) for multi_adapter in iter_multi_lora_adapters(model_chunks) for adapter in multi_adapter.adapters
+    }
+
+
+def assert_every_adapter_slotted(model_chunks: Sequence[nn.Module]) -> None:
+    """Under multi-LoRA an adapter outside the slots would add one tenant-blind delta to every tenant's tokens."""
+    slotted = _slotted_adapter_ids(model_chunks)
+    unslotted = [
+        child.hf_prefix
+        for child in _iter_modules(model_chunks)
+        if isinstance(child, NativeLoRAAdapter) and id(child) not in slotted
+    ]
+    assert not unslotted, (
+        f"multi-LoRA slots cover dense projections and lm_head; {len(unslotted)} adapters sit outside the slots, e.g. {unslotted[:4]}. "
+        "Drop their targets, or use --megatron-to-hf-mode bridge"
+    )
+
+
+@contextmanager
+def adapters_hidden_context(model_chunks: Sequence[nn.Module]) -> Iterator[None]:
+    """Detaches every adapter from the model: a base load that maps each parameter to a checkpoint tensor finds none
+    for them."""
+    slotted = _slotted_adapter_ids(model_chunks)
+    adapters = [
+        (parent, name, child)
+        for parent in list(_iter_modules(model_chunks))
+        for name, child in list(parent.named_children())
+        if isinstance(child, NativeMultiLoRAAdapter)
+        or (isinstance(child, NativeLoRAAdapter) and id(child) not in slotted)
+    ]
+    for parent, name, _ in adapters:
+        delattr(parent, name)
+    try:
+        yield
+    finally:
+        for parent, name, child in adapters:
+            parent.add_module(name, child)

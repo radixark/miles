@@ -175,7 +175,7 @@ class Sample:
     # prompt
     prompt: str | list[dict[str, str]] = ""
     tokens: list[int] = field(default_factory=list)
-    multimodal_inputs: dict[str, Any] = None  # raw multimodal data, e.g. images, videos, etc.
+    multimodal_inputs: dict[str, Any] = None  # raw media; in token space the shared paths (media_refs.py)
     multimodal_train_inputs: dict[str, Any] = None  # processed multimodal data, e.g. pixel_values, etc.
     # response
     response: str = ""
@@ -188,9 +188,9 @@ class Sample:
     rollout_topk_token_ids: numpy.ndarray | None = None  # [response_length, k], int32; -1 pads unused slots
     rollout_topk_log_probs: numpy.ndarray | None = None  # [response_length, k], float32; -inf pads unused slots
     rollout_sampling_mask: RolloutSamplingMask | None = None
-    rollout_routed_experts: numpy.ndarray | None = (
-        None  # Routed experts from rollout engine. shape: (num_tokens-1, num_layers, moe_router_topk), dtype=int32
-    )
+    # Routed experts from rollout engine. shape: (num_tokens-1, num_layers, moe_router_topk),
+    # dtype: one of miles.utils.routed_experts.ROUTED_EXPERTS_DTYPES
+    rollout_routed_experts: numpy.ndarray | None = None
     rollout_indexer_topk: numpy.ndarray | None = (
         None  # Indexer topk from rollout engine. shape: (num_tokens-1, num_indexer_layers, index_topk), dtype=int32
     )
@@ -213,6 +213,12 @@ class Sample:
 
     metadata: dict = field(default_factory=dict)
     generate_function_path: str | None = None
+    # may only lower the run's max_new_tokens
+    max_response_len: int | None = None
+    # a mixed dataset's agent for agentic_tool_call, else --custom-agent-function-path
+    agent_function_path: str | None = None
+    # a mixed dataset's agentic sequence limit; it may only lower --max-seq-len
+    max_seq_len: int | None = None
     # metadata used during training, e.g., what loss to use for this sample.
     train_metadata: dict | None = None
 
@@ -226,6 +232,8 @@ class Sample:
     trainer_model_id: str | None = None
 
     kv_cache_namespace: str | None = None
+
+    request_priority: int | None = None
 
     non_generation_time: float = 0.0  # time spent in non-generation steps
 
@@ -452,8 +460,8 @@ class Sample:
         """Reset generated outputs so the original prompt can be re-sampled.
 
         Keeps identity / prompt fields (group_index, index, prompt, label,
-        multimodal_inputs, metadata, generate_function_path, routing_key) and
-        restores everything else to dataclass defaults.
+        multimodal_inputs, metadata, generate_function_path, max_response_len,
+        agent_function_path, max_seq_len, routing_key, request_priority) and restores everything else to dataclass defaults.
         """
         self.tokens = []
         self.multimodal_train_inputs = None

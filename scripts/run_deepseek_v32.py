@@ -328,7 +328,7 @@ def _execute_train(args: ScriptArgs):
 
             sglang_args = (
                 "--sglang-mem-fraction-static 0.8 "
-                "--sglang-attention-backend nsa "
+                "--sglang-attention-backend dsa "
                 "--sglang-dsa-decode-backend flashmla_sparse "
                 "--sglang-dsa-prefill-backend flashmla_sparse "
                 "--sglang-kv-cache-dtype bf16 "
@@ -347,8 +347,7 @@ def _execute_train(args: ScriptArgs):
                     "--sglang-fp8-gemm-backend flashinfer_trtllm "
                     "--sglang-moe-runner-backend flashinfer_trtllm_routed "
                     f"--sglang-tp-size {sglang_world_size} "
-                    f"--sglang-dp-size {sglang_world_size} "
-                    "--sglang-enable-dp-attention "
+                    f"--sglang-attn-dp-size {sglang_world_size} "
                     "--sglang-enable-dp-lm-head "
                     # f"--sglang-max-running-requests {sglang_world_size * sglang_decode_max_bs // sglang_attn_tp_size} "
                     # f"--sglang-chunked-prefill-size {sglang_world_size * sglang_decode_max_bs} "
@@ -402,8 +401,7 @@ matchers:
                     f"--rollout-num-gpus-per-engine {sglang_world_size} "
                     f"--sglang-moe-runner-backend {sglang_moe_runner_backend} "
                     f"--sglang-tp-size {sglang_world_size} "
-                    f"--sglang-dp-size {sglang_world_size} "
-                    "--sglang-enable-dp-attention "
+                    f"--sglang-attn-dp-size {sglang_world_size} "
                     "--sglang-enable-dp-lm-head "
                     # f"--sglang-max-running-requests {sglang_world_size * sglang_decode_max_bs // sglang_attn_tp_size} "
                     # f"--sglang-chunked-prefill-size {sglang_world_size * sglang_decode_max_bs} "
