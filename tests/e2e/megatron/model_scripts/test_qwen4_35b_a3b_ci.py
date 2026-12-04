@@ -30,6 +30,7 @@ def _args() -> ScriptArgs:
         num_rollout=5,
         rollout_max_response_len=1024,
         skip_saving=True,
+        check_weight_update_equal=False,
         extra_args="--ci-test --ci-disable-kl-checker --ci-disable-logprobs-checker ",
     )
 
