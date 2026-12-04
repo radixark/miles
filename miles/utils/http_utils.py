@@ -14,6 +14,7 @@ import urllib.parse
 import aiohttp
 import httpx
 import numpy as np
+import orjson
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +24,7 @@ NO_RETRY_HEADER = "x-should-retry"
 
 _CONNECT_ATTEMPT_TIMEOUT_SECONDS = 1.0
 _CONNECT_RETRY_INTERVAL_SECONDS = 0.5
+_LARGE_JSON_DECODE_THRESHOLD_BYTES = 65536
 
 
 class ResponseDecodeError(ValueError):
@@ -260,6 +262,23 @@ def _next_actor():
     return actor
 
 
+def _decode_response_json(response):
+    # orjson: multi-MB /generate replies (per-token logprobs, routed_experts) parse faster inline
+    # without stdlib json's slower scanner or GIL-bound thread hops.
+    content = response.content
+    if len(content) >= _LARGE_JSON_DECODE_THRESHOLD_BYTES:
+        try:
+            return orjson.loads(content)
+        except orjson.JSONDecodeError:
+            # Fall through to response.json() so invalid UTF-8 still raises UnicodeDecodeError (retried by _post),
+            # invalid JSON falls back to response.text, and non-strict JSON (e.g. BOM) stays backward compatible.
+            pass
+    try:
+        return response.json()
+    except json.JSONDecodeError:
+        return response.text
+
+
 async def _post(
     client, url, payload, max_retries=60, action="post", headers=None, response_decoder=None, response_timeout=None
 ):
@@ -286,10 +305,7 @@ async def _post(
                     url, json=payload or {}, headers=headers
                 )  # config-access-exempt: attribute selected at runtime from action
             response.raise_for_status()
-            try:
-                output = response.json()
-            except json.JSONDecodeError:
-                output = response.text
+            output = _decode_response_json(response)
         except Exception as e:
             if isinstance(e, ResponseDecodeError) and not e.retryable:
                 raise
