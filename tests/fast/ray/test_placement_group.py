@@ -453,8 +453,8 @@ class TestNonGpuPlacementGroups:
         assert placement_group_module._resolve_non_gpu_resource() == "TPU"
         assert events == ["init", "cluster_resources"]
 
-    def test_create_non_gpu_placement_group_packs_whole_slices_and_assigns_local_ids(self, monkeypatch):
-        """Non-GPU placement groups pack whole-slice bundles, map bundle nodes from GCS, and sort by node IP."""
+    def test_create_non_gpu_placement_group_spreads_whole_slices_and_assigns_local_ids(self, monkeypatch):
+        """Non-GPU placement groups strictly spread whole-slice bundles, map nodes from GCS, and sort by node IP."""
         created_bundles: list[tuple[list[dict], str]] = []
 
         class _FakePG:
@@ -484,10 +484,26 @@ class TestNonGpuPlacementGroups:
 
         info = placement_group_module._create_non_gpu_placement_group(16, resource_key="TPU", bundle_size=8)
 
-        assert created_bundles == [([{"TPU": 8, "CPU": 8}, {"TPU": 8, "CPU": 8}], "PACK")]
+        assert created_bundles == [([{"TPU": 8, "CPU": 8}, {"TPU": 8, "CPU": 8}], "STRICT_SPREAD")]
         assert info.pg is fake_pg
         assert info.pg_reordered_bundle_indices == [1] * 8 + [0] * 8
         assert info.pg_reordered_gpu_ids == list(range(8)) + list(range(8))
+
+    @pytest.mark.parametrize(("num_devices", "bundle_size"), [(12, 8), (8, 0), (0, 8)])
+    def test_create_non_gpu_placement_group_rejects_misaligned_device_counts(
+        self, monkeypatch, num_devices, bundle_size
+    ):
+        """Whole-slice non-GPU placement fails fast rather than silently falling back to 1-device PACK bundles."""
+        monkeypatch.setattr(
+            placement_group_module,
+            "placement_group",
+            lambda *a, **kw: pytest.fail("placement_group should not be called for invalid bundle sizes"),
+        )
+
+        with pytest.raises(ValueError, match="positive multiple"):
+            placement_group_module._create_non_gpu_placement_group(
+                num_devices, resource_key="TPU", bundle_size=bundle_size
+            )
 
     def test_create_placement_groups_routes_tpu_and_legacy_gpu_resources(self, monkeypatch):
         """TPU clusters route to whole-slice non-GPU PG creation; legacy --num-gpus clusters keep the GPU path."""
@@ -550,6 +566,96 @@ class TestNonGpuPlacementGroups:
         assert non_gpu_calls == []
         assert legacy_pgs["actor"].pg == "pg-gpu"
         assert legacy_pgs["rollout"].pg_reordered_bundle_indices == []
+
+    @pytest.mark.parametrize(
+        ("overrides", "layout_override", "error_match"),
+        [
+            # Multi-host training is out of scope for single-host slices.
+            (
+                dict(actor_num_nodes=2, actor_num_gpus_per_node=8, rollout_num_gpus=8, num_gpus_per_node=8),
+                None,
+                "Multi-host TPU training",
+            ),
+            # Mismatched trainer vs rollout host sizes cannot share one uniform bundle_size.
+            (
+                dict(actor_num_nodes=1, actor_num_gpus_per_node=4, rollout_num_gpus=4, num_gpus_per_node=8),
+                None,
+                "--actor-num-gpus-per-node",
+            ),
+            # Misaligned total device count (8 trainer + 4 rollout on 8-TPU hosts).
+            (
+                dict(actor_num_nodes=1, actor_num_gpus_per_node=8, rollout_num_gpus=4, num_gpus_per_node=8),
+                None,
+                "positive multiple",
+            ),
+            # Misaligned rollout_offset splitting a single TPU bundle across trainer and rollout.
+            (
+                dict(actor_num_nodes=1, actor_num_gpus_per_node=8, rollout_num_gpus=8, num_gpus_per_node=8),
+                (16, 4),
+                "trainer slots",
+            ),
+        ],
+    )
+    def test_create_placement_groups_rejects_invalid_non_gpu_layouts(
+        self, monkeypatch, overrides, layout_override, error_match
+    ):
+        """Non-GPU placement groups fail fast on multi-host trainers, mismatched host sizes, or unaligned offsets."""
+        monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: True)
+        monkeypatch.setattr(placement_group_module.ray, "cluster_resources", lambda: {"TPU": 16})
+        monkeypatch.setattr(
+            placement_group_module,
+            "placement_group",
+            lambda *a, **kw: pytest.fail("placement_group should not be called for invalid layouts"),
+        )
+        if layout_override is not None:
+            monkeypatch.setattr(placement_group_module, "_get_placement_group_layout", lambda _args: layout_override)
+
+        args = TestCreatePlacementGroups._args(use_critic=False, eval_num_gpus=0, **overrides)
+        with pytest.raises(ValueError, match=error_match):
+            placement_group_module.create_placement_groups(args)
+
+    @pytest.mark.parametrize(
+        ("overrides", "expected_call"),
+        [
+            # Trainer-only via --rollout-external uses --actor-num-gpus-per-node even when --num-gpus-per-node differs.
+            (
+                dict(rollout_external=True, actor_num_gpus_per_node=4, num_gpus_per_node=8, rollout_num_gpus=0),
+                (4, "TPU", 4),
+            ),
+            # Trainer-only via --deploy-component trainer uses --actor-num-gpus-per-node.
+            (
+                dict(deploy_component="trainer", actor_num_gpus_per_node=4, num_gpus_per_node=8, rollout_num_gpus=8),
+                (4, "TPU", 4),
+            ),
+            # Rollout-only uses --num-gpus-per-node even when --actor-num-gpus-per-node differs.
+            (
+                dict(deploy_component="inference", actor_num_gpus_per_node=4, num_gpus_per_node=8, rollout_num_gpus=8),
+                (8, "TPU", 8),
+            ),
+        ],
+    )
+    def test_create_placement_groups_derives_bundle_size_from_active_role(self, monkeypatch, overrides, expected_call):
+        """Single-role TPU deployments derive bundle_size from that role's own per-host device count."""
+        non_gpu_calls: list[tuple[int, str, int]] = []
+
+        def _fake_non_gpu_create(num_devices, *, resource_key, bundle_size):
+            non_gpu_calls.append((num_devices, resource_key, bundle_size))
+            return placement_group_module.PlacementGroupInfo(
+                pg="pg-tpu",
+                pg_reordered_bundle_indices=[i // bundle_size for i in range(num_devices)],
+                pg_reordered_gpu_ids=[i % bundle_size for i in range(num_devices)],
+            )
+
+        monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: True)
+        monkeypatch.setattr(placement_group_module.ray, "cluster_resources", lambda: {"TPU": 8})
+        monkeypatch.setattr(placement_group_module, "_create_non_gpu_placement_group", _fake_non_gpu_create)
+
+        args = TestCreatePlacementGroups._args(use_critic=False, actor_num_nodes=1, eval_num_gpus=0, **overrides)
+        placement_group_module.create_placement_groups(args)
+
+        assert non_gpu_calls == [expected_call]
 
 
 class TestUpdateWeights:
