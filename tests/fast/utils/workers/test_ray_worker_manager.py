@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from unittest.mock import patch
@@ -1477,6 +1478,58 @@ class TestStopDetails:
 
         assert fake_ray_cluster.events.count(EVENT_KILL) == 3
         assert all(handle.killed for handle in fake_ray_cluster.handles)
+
+    async def test_shutdown_logs_worker_name_without_calling_repr(
+        self,
+        fake_ray_cluster: FakeRayCluster,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """Shutdown logs must format ``self.name`` rather than recursively dumping dataclass ``repr(self)``."""
+        manager = await _launch([_make_spec("engine")], report_process_ends=True)
+        fake_ray_cluster.handles[0].failing_methods["shutdown"] = RuntimeError("shutdown boom")
+        fake_ray_cluster.handles[0].failing_methods["report_process_end"] = RuntimeError("observer boom")
+
+        def _forbid_repr(self: object) -> str:
+            raise AssertionError("repr(self) must not be called during shutdown logging")
+
+        monkeypatch.setattr(_BaseActorManager, "__repr__", _forbid_repr)
+        monkeypatch.setattr(_CommandActorManager, "__repr__", _forbid_repr)
+
+        with caplog.at_level(logging.INFO, logger=ray_worker_manager.__name__):
+            await manager.shutdown()
+
+        assert "Graceful shutdown of engine-00000-00000 failed (shutdown boom)" in caplog.messages
+        expected_observer_log = (
+            "Reporting the end of engine-00000-00000 to its run observers failed "
+            "(RuntimeError('observer boom')); killing it anyway"
+        )
+        assert expected_observer_log in caplog.messages
+        assert "Killed actor engine-00000-00000" in caplog.messages
+
+    async def test_failed_kill_logs_worker_name_without_calling_repr(
+        self,
+        fake_ray_cluster: FakeRayCluster,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """A failing ``ray.kill`` logs ``self.name`` and the exception without calling ``repr(self)``."""
+        manager = await _launch([_make_spec("engine")])
+
+        def _forbid_repr(self: object) -> str:
+            raise AssertionError("repr(self) must not be called during shutdown logging")
+
+        def _failing_kill(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("kill boom")
+
+        monkeypatch.setattr(_BaseActorManager, "__repr__", _forbid_repr)
+        monkeypatch.setattr(_CommandActorManager, "__repr__", _forbid_repr)
+        monkeypatch.setattr(ray_worker_manager.ray, "kill", _failing_kill)
+
+        with caplog.at_level(logging.WARNING, logger=ray_worker_manager.__name__):
+            await manager._pools["engine"].cells[0].stop()
+
+        assert "Failed to kill actor engine-00000-00000 (kill boom)" in caplog.messages
 
 
 class TestGetWorkerInfos:
