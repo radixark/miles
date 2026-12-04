@@ -671,12 +671,14 @@ class TestRoutedExpertsMultiTurn:
 
         first_routed_experts = make_routed_experts(first_prompt_token_ids, S.FIRST_RESPONSE)
         second_routed_experts = make_routed_experts(second_prompt_token_ids, S.SECOND_RESPONSE)
+        # The session server asks the second turn only for the rows after the first turn's (additional R3).
+        second_turn_start = len(first_routed_experts) if is_agentic_variant(variant) else 0
 
         def process_fn(prompt: str) -> ProcessResult:
             if prompt == S.FIRST_PROMPT:
                 text, routed_experts = S.FIRST_RESPONSE, first_routed_experts
             elif prompt == S.SECOND_PROMPT:
-                text, routed_experts = S.SECOND_RESPONSE, second_routed_experts
+                text, routed_experts = S.SECOND_RESPONSE, second_routed_experts[second_turn_start:]
             else:
                 raise ValueError(f"Unexpected prompt: {prompt}")
             return ProcessResult(
@@ -698,6 +700,7 @@ class TestRoutedExpertsMultiTurn:
                 assert req["no_stop_trim"] is False
                 assert req["return_routed_experts"] is True
                 assert "input_ids" in req
+            assert result.requests[1]["routed_experts_start_len"] == second_turn_start
         else:
             assert result.requests == [
                 expected_request(S.FIRST_PROMPT_TOKEN_IDS, return_routed_experts=True),
