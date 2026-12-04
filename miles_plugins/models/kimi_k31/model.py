@@ -68,7 +68,11 @@ class KimiK31DSAAttention(KimiK3Attention):
             self, "indexer_replay", stream_idx=config.kimi_dsa_layers.index(layer_number), supports_zigzag_cp=True
         )
 
-    def _select_topk(self, q_lora, hidden, cu_seqlens, cp_layout) -> torch.Tensor:
+    def _select_topk(self, q_lora, hidden, cu_seqlens, cp_layout, num_kv: int) -> torch.Tensor:
+        if not indexer_replay_manager.enable_check_replay_result:
+            replay_indices = indexer_replay_manager.get_replay_indices(q_lora.shape[0], self.index_topk)
+            if replay_indices is not None:
+                return indexer_replay_manager.fill_replay_padding(replay_indices, num_kv)
         index_q, index_k, weights = self.indexer(q_lora.detach(), hidden.detach())
         positions = None
         if cp_layout is not None:
@@ -118,7 +122,7 @@ class KimiK31DSAAttention(KimiK3Attention):
         )
         query = torch.cat((torch.einsum("thd,hdm->thm", query_nope, w_kc), query_extra), dim=-1)
 
-        topk_indices = self._select_topk(q_lora, x, packed_seq_params.cu_seqlens_q, cp_layout)
+        topk_indices = self._select_topk(q_lora, x, packed_seq_params.cu_seqlens_q, cp_layout, kv.shape[0])
         latent = sparse_attention(
             query.unsqueeze(0),
             kv.unsqueeze(0).unsqueeze(2),
@@ -133,10 +137,20 @@ class KimiK31DSAAttention(KimiK3Attention):
 
 def configure_kimi_k31_dsa(config, dsa_config: dict, topk_backend: str) -> None:
     """K3.1 adds a NoPE, LayerNorm-key indexer on every MLA layer; SGLang rejects other variants."""
-    assert sorted(dsa_config["dsa_layers"]) == [n for n in range(1, 94) if n not in KIMI_K3_KDA_LAYERS]
+    all_mla_layers = [n for n in range(1, 94) if n not in KIMI_K3_KDA_LAYERS]
+    dsa_layers = sorted(dsa_config["dsa_layers"])
+    assert len(dsa_layers) == len(set(dsa_layers)) and set(dsa_layers).issubset(
+        all_mla_layers
+    ), f"Unexpected Kimi-K3.1 DSA layers: {dsa_layers}"
+    active_dsa_layers = [n for n in dsa_layers if n <= config.num_layers]
+    expected_mla_layers = [n for n in all_mla_layers if n <= config.num_layers]
+    assert active_dsa_layers == expected_mla_layers, (
+        f"Kimi-K3.1 expects DSA on every MLA layer up to {config.num_layers} "
+        f"({expected_mla_layers}), got {active_dsa_layers}"
+    )
     assert dsa_config.get("index_topk_freq", 1) == 1 and dsa_config.get("index_rope_dim", 0) == 0
     assert dsa_config.get("index_k_norm_type", "layernorm") == "layernorm"
-    config.kimi_dsa_layers = sorted(dsa_config["dsa_layers"])
+    config.kimi_dsa_layers = active_dsa_layers
     config.kimi_dsa_index_topk = dsa_config["index_topk"]
     config.kimi_dsa_index_num_heads = dsa_config["index_num_heads"]
     config.kimi_dsa_index_head_dim = dsa_config["index_head_dim"]
