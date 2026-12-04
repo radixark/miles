@@ -1,4 +1,4 @@
-"""Share one TPU slice with a rollout engine so weights move to it over ICI.
+"""Share one TPU slice with the rollout engines so weights move to them over ICI.
 
 Enabled by MILES_TPU_SHARED_SLICE="<slice rank offset>,<slice size>,<store host>:<store port>", with the engine
 given the matching SGLANG_TPU_SHARED_SLICE. libtpu builds the slice from the slice-wide RANK / WORLD_SIZE, while

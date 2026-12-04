@@ -110,12 +110,14 @@ def _connected_protocol(
     trainer_size: int = 4,
     engine_gpu_counts: tuple[int, ...] = (4,),
     engine_gpu_offsets: tuple[int, ...] | None = None,
+    sglang_ep_size: int = 1,
 ) -> UpdateWeightFromIci:
     protocol = UpdateWeightFromIci(
         Namespace(
             update_weight_engine_request_timeout=10,
             ft_components=(),
             backend=SimpleNamespace(titan_fp8_recipe=titan_fp8_recipe),
+            sglang_ep_size=sglang_ep_size,
         )
     )
     with (
@@ -258,6 +260,31 @@ def test_one_rank_sends_each_bucket_to_all_its_engine_ranks(membership):
     assert [(dst, tag) for _, dst, tag in membership.backend.sends] == [(3, 1), (5, 1), (3, 2), (5, 2)]
 
 
+def test_a_rank_with_no_engine_rank_packs_nothing(membership):
+    """Ranks 2-3 of a 4-rank trainer feeding a TP2 engine have nothing to send; rank 0 packs to vet the dtypes."""
+    shared = tpu_shared_slice.SharedSlice(0, 6, "localhost", 29600)
+    bucket = [("lm_head.weight", torch.randn(2, 3, dtype=torch.bfloat16))]
+    gloo, all_reduce = _no_gloo()
+    for rank, packs in [(0, 1), (2, 0)]:
+        protocol = _connected_protocol(_Engine(), rank=rank, shared=shared, engine_gpu_counts=(2,))
+        with (
+            patch("torch.distributed.get_rank", return_value=rank),
+            patch.object(tpu_shared_slice, "pack", wraps=tpu_shared_slice.pack) as pack,
+            gloo,
+            all_reduce,
+        ):
+            protocol.send_bucket(bucket)
+        assert pack.call_count == packs
+
+
+def test_a_moe_engine_not_as_large_as_the_trainer_is_refused(membership):
+    """Each trainer rank sends only its own experts, so a smaller or larger engine would keep stale ones."""
+    shared = tpu_shared_slice.SharedSlice(0, 12, "localhost", 29600)
+    with pytest.raises(ValueError, match="every engine to have 4 devices"):
+        _connected_protocol(_Engine(), rank=0, shared=shared, engine_gpu_counts=(4, 2), sglang_ep_size=4)
+    _connected_protocol(_Engine(), rank=0, shared=shared, engine_gpu_counts=(4, 4), sglang_ep_size=4)
+
+
 def test_an_errored_engine_leaves_the_live_engines_on_their_slice_ranks(membership, receiver_contract):
     """Four TP1 engines behind a 2-rank trainer lose the one at slice rank 3; the rest keep their senders."""
     shared = tpu_shared_slice.SharedSlice(0, 6, "localhost", 29600)
@@ -276,7 +303,7 @@ def test_slice_ranks_past_the_engines_receive_nothing(membership):
 
 
 def test_a_trainer_not_at_slice_rank_0_is_rejected():
-    """The engine pairs TP rank i with slice rank i and finds the store at slice rank 0."""
+    """The engines find the store at slice rank 0, so the trainer must hold it."""
     shifted = tpu_shared_slice.SharedSlice(rank_offset=4, size=12, store_host="localhost", store_port=29600)
     with pytest.raises(ValueError, match="slice rank offset 4"):
         _connected_protocol(_Engine(), rank=0, shared=shifted)
