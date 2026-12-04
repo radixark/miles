@@ -88,19 +88,23 @@ def normalize_tool_arguments(messages: list[dict], format: Literal["dict", "json
 _TOOLS_ADAPTER = TypeAdapter(list[Tool])
 
 
-def extract_tool_dicts(tools: list[dict] | None) -> list[dict] | None:
+def extract_tool_dicts(
+    tools: list[dict] | None, *, exclude_unset: bool = False, by_alias: bool = False
+) -> list[dict] | None:
     """Canonicalize tools via Pydantic, returning full Tool model dumps.
 
     Matches SGLang's ``_process_messages`` (``serving_chat.py`` lines 343-344):
     ``tools = [item.model_dump() for item in request.tools]`` — each tool is
     a full ``Tool`` model dump (``{"type": "function", "function": {...}}``).
+    Pass ``exclude_unset=True, by_alias=True`` for chat encoders such as Kimi K3
+    whose serving adapter omits unset optional fields.
     """
     if not tools:
         return None
 
     wrapped = [t if isinstance(t, dict) and "function" in t else {"type": "function", "function": t} for t in tools]
     validated = _TOOLS_ADAPTER.validate_python(wrapped)
-    return [tool.model_dump() for tool in validated]
+    return [tool.model_dump(exclude_unset=exclude_unset, by_alias=by_alias) for tool in validated]
 
 
 def apply_chat_template_from_str(
