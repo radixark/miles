@@ -59,8 +59,7 @@ class CaseConfig:
     use_output_store: bool = False
     # None omits --sglang-ep-size, so SGLang shards the experts by TP alone (EP 1).
     sglang_ep_size: int = None
-    sglang_dp_size: int = None
-    sglang_enable_dp_attention: bool = False
+    sglang_attn_dp_size: int = None
     megatron_dispatcher: str = "flex"
     rollout_max_response_len: int = 8192
     colocate: bool = True
@@ -205,10 +204,8 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
             # (see scripts/run_qwen3_5_35b_a3b_mtp.py); also needs SGLANG_ENABLE_SPEC_V2=1.
             "--sglang-mamba-radix-cache-strategy extra_buffer "
         )
-    if case.sglang_dp_size is not None:
-        sglang_args += f"--sglang-data-parallel-size {case.sglang_dp_size} "
-    if case.sglang_enable_dp_attention:
-        sglang_args += "--sglang-enable-dp-attention "
+    if case.sglang_attn_dp_size is not None:
+        sglang_args += f"--sglang-attn-dp-size {case.sglang_attn_dp_size} "
     if case.use_r3:
         sglang_args += "--use-rollout-routing-replay "
     if case.update_weight_transfer_mode == "p2p":
@@ -217,7 +214,7 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
     if case.use_deepep:
         sglang_args += "--sglang-moe-a2a-backend deepep --sglang-deepep-mode auto "
         # The decode CUDA-graph batch is per DP rank: capture at most one DP rank's requests.
-        sglang_args += f"--sglang-cuda-graph-max-bs-decode {max_running // (case.sglang_dp_size or 1)} "
+        sglang_args += f"--sglang-cuda-graph-max-bs-decode {max_running // (case.sglang_attn_dp_size or 1)} "
         if not case.use_fp8_rollout:
             # BF16 experts have SGLang DeepEP kernels only on the DeepGEMM runner.
             sglang_args += "--sglang-moe-runner-backend deep_gemm "

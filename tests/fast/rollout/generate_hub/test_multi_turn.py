@@ -6,8 +6,8 @@ from itertools import groupby
 
 import httpx
 import numpy as np
-import pybase64
 import pytest
+from sglang.srt.state_capturer.routed_experts_codec import BASE64_INT32, ZSTD, RoutedExpertsEncoder
 from tests.ci.ci_register import register_cpu_ci
 from tests.fast.fixtures.generation_fixtures import GenerateEnv, generation_env, listify, make_sample, run_generate
 
@@ -20,7 +20,7 @@ from miles.utils.test_utils.mock_sglang_server import ProcessResult, ProcessResu
 from miles.utils.test_utils.mock_tools import SAMPLE_TOOLS, ThreeTurnStub, TwoTurnStub
 from miles.utils.types import Sample, WeightVersionSpan
 
-register_cpu_ci(est_time=130, suite="stage-b-cpu", labels=["rollout"])
+register_cpu_ci(est_time=70, suite="stage-b-cpu", labels=["rollout"])
 
 _ = generation_env, SAMPLE_TOOLS, TwoTurnStub, ThreeTurnStub
 
@@ -156,6 +156,7 @@ def expected_request(
     return_routed_experts: bool = False,
     return_indexer_topk: bool = False,
     extra_key: str | None = None,
+    priority: int | None = None,
 ) -> dict:
     result = {
         "input_ids": input_ids,
@@ -166,6 +167,8 @@ def expected_request(
     }
     if extra_key is not None:
         result["extra_key"] = extra_key
+    if priority is not None:
+        result["priority"] = priority
     return result
 
 
@@ -295,6 +298,30 @@ class TestRadixCacheExtraKey:
                 expected_request(S.SECOND_PROMPT_TOKEN_IDS, extra_key=extra_key),
             ]
         assert [s.kv_cache_namespace for s in listify(result.sample)] == ["train:-:7"]
+
+
+class TestRequestPriority:
+    @pytest.mark.parametrize("priority", [0, 5])
+    def test_every_turn_of_a_sample_carries_its_request_priority(self, variant, generation_env, priority):
+        """Both turns of a multi-turn sample send the same priority and the sample keeps it."""
+        generation_env.mock_server.process_fn = TwoTurnStub.process_fn
+
+        S = TwoTurnStub
+        sample = make_sample(prompt=S.PROMPT)
+        sample.request_priority = priority
+        result = _run_generate(variant, generation_env, sample)
+
+        if is_agentic_variant(variant):
+            assert _strip_pretokenized(result.requests) == [
+                expected_openai_request(S.OPENAI_MESSAGES_FIRST_TURN, priority=priority),
+                expected_openai_request(S.OPENAI_MESSAGES_SECOND_TURN_FROM_CLIENT, priority=priority),
+            ]
+        else:
+            assert result.requests == [
+                expected_request(S.FIRST_PROMPT_TOKEN_IDS, priority=priority),
+                expected_request(S.SECOND_PROMPT_TOKEN_IDS, priority=priority),
+            ]
+        assert [s.request_priority for s in listify(result.sample)] == [priority]
 
 
 class TestExitConditions:
@@ -609,7 +636,8 @@ class TestRoutedExpertsMultiTurn:
         ],
         indirect=True,
     )
-    def test_two_turns_routed_experts(self, variant, generation_env):
+    @pytest.mark.parametrize("encoding", [BASE64_INT32, ZSTD])
+    def test_two_turns_routed_experts(self, variant, generation_env, encoding):
         S = TwoTurnStub
         num_layers, moe_router_topk = generation_env.args.num_layers, 4
         if is_agentic_variant(variant):
@@ -643,20 +671,20 @@ class TestRoutedExpertsMultiTurn:
 
         first_routed_experts = make_routed_experts(first_prompt_token_ids, S.FIRST_RESPONSE)
         second_routed_experts = make_routed_experts(second_prompt_token_ids, S.SECOND_RESPONSE)
+        # Under the default retract too, the second turn asks only for the rows after the first turn's (additional R3).
+        second_turn_start = len(first_routed_experts)
 
         def process_fn(prompt: str) -> ProcessResult:
             if prompt == S.FIRST_PROMPT:
                 text, routed_experts = S.FIRST_RESPONSE, first_routed_experts
             elif prompt == S.SECOND_PROMPT:
-                text, routed_experts = S.SECOND_RESPONSE, second_routed_experts
+                text, routed_experts = S.SECOND_RESPONSE, second_routed_experts[second_turn_start:]
             else:
                 raise ValueError(f"Unexpected prompt: {prompt}")
             return ProcessResult(
                 text=text,
                 finish_reason="stop",
-                meta_info=ProcessResultMetaInfo(
-                    routed_experts=pybase64.b64encode(routed_experts.tobytes()).decode("ascii")
-                ),
+                meta_info=ProcessResultMetaInfo(routed_experts=RoutedExpertsEncoder(encoding).encode(routed_experts)),
             )
 
         generation_env.mock_server.process_fn = process_fn
@@ -672,10 +700,14 @@ class TestRoutedExpertsMultiTurn:
                 assert req["no_stop_trim"] is False
                 assert req["return_routed_experts"] is True
                 assert "input_ids" in req
+            assert result.requests[1]["routed_experts_start_len"] == second_turn_start
         else:
             assert result.requests == [
                 expected_request(S.FIRST_PROMPT_TOKEN_IDS, return_routed_experts=True),
-                expected_request(S.SECOND_PROMPT_TOKEN_IDS, return_routed_experts=True),
+                {
+                    **expected_request(S.SECOND_PROMPT_TOKEN_IDS, return_routed_experts=True),
+                    "routed_experts_start_len": second_turn_start,
+                },
             ]
 
         sample = result.sample[-1] if isinstance(result.sample, list) else result.sample

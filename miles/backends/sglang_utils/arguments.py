@@ -95,9 +95,19 @@ def _add_prefixed_server_args(parser, *, flag_prefix: str, dest_prefix: str, ski
                     final_kwargs["dest"] = f"{dest_prefix}{canonical_dest}"
                     break
 
-        if inherit:
+        action = final_kwargs.get("action")
+        # SGLang's DeprecatedChoiceToFlagAction (matched by name: sglang-miles lacks it) sets the dests named in
+        # `flags` and passes its own default=SUPPRESS, so prefix those dests and flags and add no default.
+        is_deprecated_choice_map = isinstance(action, type) and action.__name__ == "DeprecatedChoiceToFlagAction"
+        if is_deprecated_choice_map:
+            final_kwargs["flags"] = {
+                choice: (f"{dest_prefix}{target_dest}", f"--{flag_prefix}-{new_flag.lstrip('-')}")
+                for choice, (target_dest, new_flag) in final_kwargs["flags"].items()
+            }
+
+        if inherit and not is_deprecated_choice_map:
             final_kwargs["default"] = argparse.SUPPRESS
-            if final_kwargs.get("action") in ("store_true", "store_false"):
+            if action in ("store_true", "store_false"):
                 # store_true can only turn a field on; an override must also turn one off.
                 final_kwargs["action"] = argparse.BooleanOptionalAction
                 final_kwargs.pop("const", None)
@@ -119,8 +129,13 @@ def collect_eval_sglang_overrides(args) -> dict:
     }
 
 
-def sglang_attention_dp_enabled(*, attn_dp_size: int, enable_dp_attention: bool, dp_size: int) -> bool:
-    return attn_dp_size > 1 or (enable_dp_attention and dp_size > 1)
+def sglang_attention_dp_enabled(*, attn_dp_size: int) -> bool:
+    return attn_dp_size > 1
+
+
+def sglang_num_dp_ranks(*, dp_size: int, attn_dp_size: int) -> int:
+    """Schedulers per engine, one per data-parallel rank: SGLang's ``num_dp_ranks``."""
+    return dp_size * attn_dp_size
 
 
 def add_sglang_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -152,14 +167,14 @@ def validate_args(args):
         args.sglang_enable_prefill_only_deterministic_inference = True
         args.sglang_enable_deterministic_inference = True
 
-    if args.sglang_dp_size > 1:
-        assert args.sglang_enable_dp_attention
+    # SGLang runs dp_size replicas of tp_size * pp_size GPUs each, but an engine holds only
+    # --rollout-num-gpus-per-engine GPUs.
+    assert args.sglang_dp_size == 1, (
+        f"--sglang-dp-size {args.sglang_dp_size} asks SGLang for data-parallel replicas inside one engine, "
+        "which miles does not launch; use --sglang-attn-dp-size for attention DP"
+    )
 
-    if sglang_attention_dp_enabled(
-        attn_dp_size=args.sglang_attn_dp_size,
-        enable_dp_attention=args.sglang_enable_dp_attention,
-        dp_size=args.sglang_dp_size,
-    ):
+    if sglang_attention_dp_enabled(attn_dp_size=args.sglang_attn_dp_size):
         args.router_dp_aware = True
 
     if args.sglang_router_policy is None and args.use_session_server:

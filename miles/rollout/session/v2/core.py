@@ -9,8 +9,8 @@ from starlette.responses import Response
 
 from miles.rollout.session.core import (
     JSON_MEDIA_TYPE,
-    ProxyRequest,
     SessionCore,
+    _add_session_priority,
     _chat_client_response,
     _render_json,
     _samples_response,
@@ -239,6 +239,7 @@ class SessionCoreV2(SessionCore):
                 request_body["input_ids"],
             )
             _add_session_extra_key(request_body, session)
+            _add_session_priority(request_body, session)
 
             # orjson: the body carries the whole prompt's input_ids on every turn.
             proxy_body = orjson.dumps(request_body)
@@ -246,8 +247,13 @@ class SessionCoreV2(SessionCore):
 
         # --- Phase 2: proxy to backend (NO lock held) ---
         headers = self._with_routing_key(headers, session_id)
-        result = await self.backend.do_proxy(
-            ProxyRequest(method=method, query=query), "v1/chat/completions", body=proxy_body, headers=headers
+        result = await self._proxy_turn(
+            session,
+            method=method,
+            query=query,
+            body=proxy_body,
+            headers=headers,
+            request_body=request_body,
         )
         await self._take_store_ref(session, request_body, result)
 

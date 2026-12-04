@@ -179,7 +179,7 @@ class MockSGLangServer:
         if tools and payload.get("tool_choice") != "none" and finish_reason == "stop":
             parser = FunctionCallParser(
                 tools=TypeAdapter(list[Tool]).validate_python(tools),
-                tool_call_parser="qwen25",
+                tool_call_parser="qwen",
             )
             message_content, parsed_calls = parser.parse_non_stream(process_result.text)
             if parsed_calls:

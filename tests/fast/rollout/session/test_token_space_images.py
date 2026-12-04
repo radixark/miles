@@ -85,7 +85,6 @@ def _engine_args(model_path: str):
         model_config_parser="auto",
         model_override_args_json="{}",
         image_processor_backend="pil",
-        disable_fast_image_processor=False,
         mm_process_config_json="{}",
         token_space_preprocess_cache_dir=None,
     )

@@ -1281,10 +1281,9 @@ def miles_validate_args(args):
 
     if args.use_session_server and args.use_rollout_routing_replay and args.pause_generation_mode == "retract":
         logger.warning(
-            "--use-session-server with --use-rollout-routing-replay and "
-            "--pause-generation-mode=retract returns full R3 data on every turn; "
-            "R3 payloads can become very large. TODO: Retract-mode weight updates R3 "
-            "have known issues in SGLang and need to be fixed."
+            "--use-session-server with --use-rollout-routing-replay and --pause-generation-mode=retract: "
+            "earlier turns keep the routes they were decoded with, but a turn retracted while decoding "
+            "re-prefills with recomputed routes, so R3 replays those for the tokens it decoded before the retract."
         )
 
     if not 0.0 < args.rollout_top_p <= 1.0:
@@ -1662,6 +1661,10 @@ def miles_validate_args(args):
         assert args.update_weight_local_checkpoint_dir, (
             "--update-weight-transfer-mode=disk-delta requires --update-weight-local-checkpoint-dir "
             "(a rollout-host-local directory, e.g. NVMe)."
+        )
+        assert args.update_weight_disk_reload_wave is None or args.update_weight_disk_reload_wave >= 1, (
+            f"--update-weight-disk-reload-wave {args.update_weight_disk_reload_wave} must be at least 1 "
+            "(leave it unset to reload every engine at once)"
         )
         assert os.path.isdir(args.hf_checkpoint), (
             "--update-weight-transfer-mode=disk-delta requires --hf-checkpoint to be a local directory: "
@@ -2355,6 +2358,14 @@ def hf_validate_args(args, hf_config):
     model_name = (args.model_name or "").lower().replace("-", "").replace("_", "")
     if (hf_config.model_type == "deepseek_v4" or "deepseekv4" in model_name) and args.context_parallel_size > 1:
         assert args.allgather_cp, "zigzag CP is not supported for DeepSeek V4."
+    if ("deepseek_v41" in hf_config.model_type or "deepseekv41" in model_name) and args.qkv_format == "thd":
+        # One indexer replay entry covers a micro-batch's rows, while the attention selects each sample packed into
+        # a THD micro-batch on its own.
+        packs = args.use_dynamic_batch_size or args.micro_batch_size > 1
+        assert not (packs and (args.use_indexer_replay or args.use_rollout_indexer_replay)), (
+            "DeepSeek-V4.1 indexer replay cannot run on packed samples under --qkv-format thd: use "
+            "--micro-batch-size 1 without --use-dynamic-batch-size, or --qkv-format bshd."
+        )
 
     # MiniMax-M3 names the dense width dense_intermediate_size and the expert width intermediate_size
     if hasattr(hf_config, "dense_intermediate_size"):  # config-access-exempt: model-specific key

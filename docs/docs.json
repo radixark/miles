@@ -125,6 +125,7 @@
         "group": "Qwen",
         "pages": [
          "models/qwen/index",
+         "models/qwen/qwen4",
          {
           "group": "Qwen3.8",
           "pages": [
@@ -216,7 +217,8 @@
        "models/minimax/minimax-m3-1-flash",
        "models/stepfun/step5",
        "models/muse-spark/muse-spark-open",
-       "models/reflection/beam"
+       "models/reflection/beam",
+       "models/amazon/ergo"
       ]
      }
     ]

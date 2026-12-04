@@ -38,8 +38,10 @@ two jobs share the slice.
 
 The first step of a run compiles the trainer's programs, about 20-30 minutes. The trainer's ranks share each compiled
 program, and `--compile-cache-dir <dir>` keeps them across runs, so a rerun with the same model and settings starts
-its first step in seconds. Use a fresh directory for each torch_tpu build: the cache key covers the graph, shapes,
-compiler options, libtpu and kernel bodies, but not torch_tpu's own lowering code. The launcher also passes
+its first step in seconds. An engine on the direct tracer (every launcher's but GLM's) keeps its warmup programs there
+too, under `<dir>/engine` (sglang-torchtpu's lowered-graph store), so a rerun's engine skips tracing and compiling
+them. Use a fresh directory for each torch_tpu build: the trainer's cache key covers the graph, shapes, compiler
+options, libtpu and kernel bodies, but not torch_tpu's own lowering code. The launcher also passes
 `--compile-warmup` (`--no-compile-warmup` turns it off): the trainer compiles its passes on a synthetic batch at the
 end of its init, while the engine starts, so a cold run's first step no longer waits for them. Every packed microbatch
 is padded to `--seq-length`, so each pass compiles one program: packed microbatches are nearly full, and smaller
@@ -56,14 +58,14 @@ One launcher per model family, each with the same `prepare`, `sglang` and `train
 | `run_qwen3_4b_torchtitan.py` | Qwen3-4B | Adam on the device |
 | `run_qwen3_30b_a3b_torchtitan.py` | Qwen3-30B-A3B | params, grads and Adam on the host (`--optimizer-cpu-offload`), ~120 GB of host RAM per trainer process |
 | `run_glm4_7_flash_4layer_torchtitan.py` | GLM-4.7-Flash cut to its first 4 layers (`tools/prune_hf_layers.py`) | Adam on the device |
-| `run_qwen3_5_torchtitan.py --model-name Qwen3.5-4B` | Qwen3.5-4B | Adam on the device |
+| `run_qwen3_5_torchtitan.py --model-name Qwen3.5-4B` (or `Qwen3.5-2B`) | Qwen3.5-4B / Qwen3.5-2B | Adam on the device |
 | `run_qwen3_5_torchtitan.py --model-name Qwen3.5-27B` or `Qwen3.8-27B` | Qwen3.5-27B / Qwen3.8-27B | params, grads and Adam on the host (`--optimizer-cpu-offload`), ~110 GB of host RAM per trainer process |
 | `run_qwen3_5_torchtitan.py --model-name Qwen3.6-35B-A3B` | Qwen3.6-35B-A3B | params, grads and Adam on the host (`--optimizer-cpu-offload`); sglang serves EP 4; the trainer replays the engine's expert routing (`--use-rollout-routing-replay`) |
 
 The MoE trainers keep every expert on each rank (EP 1); sglang serves them with EP 4. The Qwen3-30B-A3B and GLM-4.7-Flash launchers run the
 smoke recipe end to end on one v7x 2x2x1 host (cold compile caches; steps 1-2): Qwen3-30B-A3B at 266-313 s a step
 with 14 s weight syncs, GLM-4.7-Flash 4-layer at 80-82 s with 0.6-0.9 s syncs. The GLM engine traces with dynamo:
-the direct tracer aborts the MLA backend at startup. Model and data
+the direct tracer binds MLA's derived weights into its programs, so the engine refuses weight updates. Model and data
 default to `/root/models` and `/root/datasets` (`--model-dir`, `--data-dir`); `prepare` (and `train`, which runs
 it first) downloads the model, dapo-math-17k and aime-2024 there if missing, the GLM launcher's cuts the
 checkpoint it serves, and the Qwen3.5 launcher's adds dapo-math's "Answer:" instruction to AIME for its eval. The steps below use Qwen3-4B.
@@ -74,7 +76,13 @@ checkpoint it serves, and the Qwen3.5 launcher's adds dapo-math's "Answer:" inst
    python3 scripts/tpu/run_qwen3_4b_torchtitan.py prepare
    ```
 
-2. Start sglang on devices 4-7, in its own shell. It waits for the trainer to join the slice before it
+2. Export one admin key in both shells below; the engine refuses weight updates without it:
+
+   ```bash
+   export SGLANG_ADMIN_API_KEY=<the same random string in both shells>
+   ```
+
+3. Start sglang on devices 4-7, in its own shell. It waits for the trainer to join the slice before it
    compiles, so `/health` returns 200 only after `train` has started; start `train` a minute or two after
    sglang, without waiting for it:
 
@@ -82,25 +90,57 @@ checkpoint it serves, and the Qwen3.5 launcher's adds dapo-math's "Answer:" inst
    python3 scripts/tpu/run_qwen3_4b_torchtitan.py sglang
    ```
 
-3. Train on devices 0-3:
+4. Train on devices 0-3:
 
    ```bash
    python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --recipe full
    ```
 
-   `--recipe smoke` runs 3 small rollouts (32 samples each) to check the setup; `--recipe bench` runs 4 rollouts
-   at full shapes without eval, for timing. `--compile-cache-dir <dir>` reuses compiled programs across runs.
+   `--recipe smoke` runs 3 small rollouts (32 samples each) to check the setup, `--recipe two_step` the same with 2
+   rollouts, the fewest that send trained weights to the engine; `--recipe bench` runs 4 rollouts at full shapes
+   without eval, for timing. `--compile-cache-dir <dir>` reuses compiled programs across runs.
    Pass extra `train.py` flags through `--extra-args`.
 
-wandb is on when `WANDB_API_KEY` is set.
+wandb is on when `WANDB_API_KEY` is set. On `sglang-torchtpu` builds that include upstream SGLang's admin-endpoint
+gate (`sgl-project/sglang#49896`), export a shared `SGLANG_ADMIN_API_KEY` in both the `sglang` and `train` shells so
+weight-update endpoints (`/init_weights_update_group`, `/update_weights_from_distributed`) are enabled.
 
-CI runs each launcher's smoke recipe this way on a v7x host (`.github/workflows/pr-test-tpu.yml`, label
-`run-ci-tpu`; `.github/tpu-ci/README.md`).
+CI runs each launcher this way on a v7x host (`.github/workflows/pr-test-tpu.yml`, label `run-ci-tpu`;
+`.github/tpu-ci/README.md` has the recipe each trigger runs).
 
 `--extra-args "--titan-fsdp-reduce-dtype bfloat16 --no-titan-fsdp-gather-once"` reduce-scatters FSDP's
 gradients in bfloat16, halving the reduce buffers and the bytes over ICI. The Qwen3-4B launcher passes
 `--titan-fsdp-gather-once`, which reduces once per step and would accumulate microbatch gradients in the
 reduce dtype, so the two are refused together.
+
+## FP8 rollout and training
+
+Every TPU launcher supports channelwise W8A8 FP8 (`float8_e4m3fn` forward GEMMs, `float8_e5m2` backward
+activation gradients, BF16 parameters and FP32 Adam master states) from the same BF16 Hugging Face checkpoint:
+
+```bash
+# Mode 1: BF16 trainer + channelwise FP8 rollout
+python3 scripts/tpu/run_qwen3_4b_torchtitan.py sglang --rollout-fp8
+python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --rollout-fp8 --recipe full
+
+# Mode 2: Unified channelwise W8A8 FP8 across rollout and training
+python3 scripts/tpu/run_qwen3_4b_torchtitan.py sglang --rollout-fp8
+python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --rollout-fp8 --train-fp8 --recipe full
+```
+
+- `--rollout-fp8` passes `--quantization fp8 --tpu-fp8-runtime channelwise` to `sglang-torchtpu`, which quantizes
+  the BF16 checkpoint online per output channel (`amax / 448.0`) and re-quantizes each ICI weight update in place
+  without reallocating `direct_compile` parameter wrappers.
+- `--train-fp8` passes `--titan-fp8-recipe rowwise_with_gw_hp` (default; `--titan-fp8-recipe rowwise` is also
+  available for dense models) to `train.py`. Forward projections quantize activations per token row and weights per
+  output channel via `torch._scaled_mm` (dense) and `torch._scaled_grouped_mm` (MoE routed experts), the rollout
+  engine's recipe (where the scales still differ: `docs/advanced/low-precision.md`). Embeddings, `lm_head`, and MoE
+  `router.gate` (`HiMidLoLinear`) stay in high precision; `--titan-fp8-filter-fqns <substr> ...` excludes additional
+  module FQNs.
+- On one v7x 2x2x1 host (`Qwen3-4B`, `--rollout-fp8 --train-fp8`, sequence length 8192, 10 GRPO steps), `sglang`
+  serves rollouts at ~5,500 decode tokens/s, steady-state actor updates run in 3.32 s/step (21,485 tok/s vs 3.60 s/step
+  in BF16) with 0.163 s ICI engine weight reloads (zero `direct_compile` recompiles), and `train/train_rollout_kl`
+  stays at 0.0027-0.0042 (`abs_diff` 0.025-0.036).
 
 ## Notes
 

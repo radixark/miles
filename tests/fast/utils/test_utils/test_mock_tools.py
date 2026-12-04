@@ -107,5 +107,5 @@ class TestSGLangFunctionCallParser:
     )
     def test_parse_non_stream(self, model_output, expected):
         tools = TypeAdapter(list[Tool]).validate_python(SAMPLE_TOOLS)
-        parser = FunctionCallParser(tools=tools, tool_call_parser="qwen25")
+        parser = FunctionCallParser(tools=tools, tool_call_parser="qwen")
         assert parser.parse_non_stream(model_output) == expected

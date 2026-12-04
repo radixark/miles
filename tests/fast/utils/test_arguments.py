@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.fixtures.args_fixtures import parse_megatron_test_config, parser_defaults
 from tests.fast.fixtures.megatron_config_fixtures import encode_megatron_config, write_megatron_config_trainers
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
@@ -47,6 +48,7 @@ from miles.utils.arguments import (
     _validate_fused_lm_head_lora_targets,
     _validate_rematerialize_param_from_master_weight,
     get_miles_extra_args_provider,
+    hf_validate_args,
     miles_validate_args,
     parse_args_and_get_parser,
     resolve_rollout_function_paths,
@@ -64,6 +66,8 @@ from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.object_store_config import compute_mooncake_init_kwargs_vanilla
 from miles.utils.run_uuid import RUN_UUID_LENGTH, validate_run_uuid
 from miles.utils.workers.naming import DEPLOY_INSTANCE_ID_MAX_LENGTH
+
+register_cpu_ci(est_time=30, suite="stage-a-cpu", labels=[])
 
 PATH_ARGS = ["--rollout-function-path", "--custom-generate-function-path", "--custom-inference-engine-provider-path"]
 REQUIRED_ARGS = ["--rollout-batch-size", "64"]
@@ -1380,7 +1384,7 @@ def test_sglang_parallel_sizes_keep_server_args_destinations():
         [
             "--sglang-tp-size",
             "6",
-            "--sglang-data-parallel-size",
+            "--sglang-attention-data-parallel-size",
             "2",
             "--sglang-pipeline-parallel-size",
             "3",
@@ -1392,7 +1396,6 @@ def test_sglang_parallel_sizes_keep_server_args_destinations():
     )
     args.rollout_num_gpus_per_engine = 8 * args.sglang_pp_size
     args.true_on_policy_mode = False
-    args.sglang_enable_dp_attention = True
     args.loss_type = "policy_loss"
     args.use_session_server = False
     args.recompute_logprobs_via_prefill = False
@@ -1400,7 +1403,7 @@ def test_sglang_parallel_sizes_keep_server_args_destinations():
     validate_sglang_args(args)
 
     assert args.sglang_tp_size == 8
-    assert args.sglang_dp_size == 2
+    assert args.sglang_attn_dp_size == 2
     assert args.sglang_pp_size == 3
     assert args.sglang_ep_size == 4
     assert args.sglang_attn_cp_size == 5
@@ -2446,39 +2449,19 @@ class TestSessionServerPauseGenerationMode:
         with pytest.raises(AssertionError, match="does not support --partial-rollout"):
             miles_validate_args(args)
 
-    @pytest.mark.parametrize(
-        ("extra", "expect_warning"),
-        [
-            (
-                ["--use-session-server", "--use-rollout-routing-replay", "--pause-generation-mode", "retract"],
-                True,
-            ),
-            (["--use-session-server", "--pause-generation-mode", "retract"], False),
-            (["--use-rollout-routing-replay", "--pause-generation-mode", "retract"], False),
-            (
-                [
-                    "--use-session-server",
-                    "--use-rollout-routing-replay",
-                    "--colocate",
-                    "--pause-generation-mode",
-                    "abort",
-                ],
-                False,
-            ),
-            (
-                ["--use-session-server", "--use-rollout-routing-replay", "--pause-generation-mode", "in_place"],
-                False,
-            ),
-        ],
-    )
-    def test_retract_r3_warning(self, caplog, extra, expect_warning):
-        args = self._parse(extra)
+    @pytest.mark.parametrize("version", ["v1", "v2"])
+    @pytest.mark.parametrize("mode", ["abort", "in_place", "retract"])
+    def test_r3_warns_only_retract_about_retracted_turns(self, caplog, version, mode):
+        args = self._parse(
+            ["--use-session-server", version, "--use-rollout-routing-replay", "--pause-generation-mode", mode]
+        )
 
         with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
             miles_validate_args(args)
 
-        warned = any("R3 payloads can become very large" in record.message for record in caplog.records)
-        assert warned is expect_warning
+        warned = any("a turn retracted while decoding" in record.message for record in caplog.records)
+        assert warned is (mode == "retract")
+        assert not any("R3 payloads can become very large" in record.message for record in caplog.records)
 
 
 class TestSnapshotEvalValidation:
@@ -3209,8 +3192,8 @@ class TestMultiLoRAValidation:
 
     @pytest.mark.parametrize(
         "attention_dp",
-        [["--sglang-attn-dp-size", "2"], ["--sglang-enable-dp-attention", "--sglang-dp-size", "2"]],
-        ids=["attn-dp-size", "deprecated-enable-dp-attention"],
+        [["--sglang-attn-dp-size", "2"], ["--sglang-attention-data-parallel-size", "2"]],
+        ids=["attn-dp-size", "attention-data-parallel-size"],
     )
     def test_rejects_sglang_attention_dp(self, attention_dp):
         """Attention DP serves only pinned adapters, which multi-LoRA could never swap out of its slots."""
@@ -3343,13 +3326,12 @@ class TestDebugUnifiedGradFusedLogprobArgument:
             [
                 "--sglang-tensor-parallel-size",
                 "2",
-                "--sglang-data-parallel-size",
+                "--sglang-attention-data-parallel-size",
                 "3",
                 "--sglang-pipeline-parallel-size",
                 "4",
                 "--sglang-expert-parallel-size",
                 "5",
-                "--sglang-enable-dp-attention",
             ],
             (2, 3, 4, 5),
         ),
@@ -3357,13 +3339,12 @@ class TestDebugUnifiedGradFusedLogprobArgument:
             [
                 "--sglang-tp-size",
                 "2",
-                "--sglang-dp-size",
+                "--sglang-attn-dp-size",
                 "3",
                 "--sglang-pp-size",
                 "4",
                 "--sglang-ep-size",
                 "5",
-                "--sglang-enable-dp-attention",
             ],
             (2, 3, 4, 5),
         ),
@@ -3375,8 +3356,9 @@ def test_sglang_parallel_sizes_use_short_namespace_fields(parallel_args, expecte
     RouterConfig.add_arguments(parser)
     args = parser.parse_args(parallel_args)
 
-    assert (args.sglang_tp_size, args.sglang_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected
+    assert (args.sglang_tp_size, args.sglang_attn_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected
     assert not hasattr(args, "sglang_tensor_parallel_size")
+    assert not hasattr(args, "sglang_attention_data_parallel_size")
     assert not hasattr(args, "sglang_data_parallel_size")
     assert not hasattr(args, "sglang_pipeline_parallel_size")
     assert not hasattr(args, "sglang_expert_parallel_size")
@@ -3391,7 +3373,7 @@ def test_sglang_parallel_sizes_use_short_namespace_fields(parallel_args, expecte
     validate_sglang_args(args)
 
     assert args.sglang_tp_size == 8
-    assert (args.sglang_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected[1:]
+    assert (args.sglang_attn_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected[1:]
 
 
 def test_sglang_parallel_size_aliases_keep_last_value():
@@ -4456,6 +4438,39 @@ def test_native_backends_own_the_mtp_detach_heads_argument(
     assert "mtp_detach_heads" not in args.model_fields
 
 
+def _dsv41_thd_args(**overrides) -> SimpleNamespace:
+    args = dict(
+        model_name="deepseekv41",
+        context_parallel_size=1,
+        allgather_cp=True,
+        qkv_format="thd",
+        use_dynamic_batch_size=False,
+        micro_batch_size=1,
+        use_indexer_replay=False,
+        use_rollout_indexer_replay=False,
+    )
+    return SimpleNamespace(**(args | overrides))
+
+
+@pytest.mark.parametrize("flag", ["use_indexer_replay", "use_rollout_indexer_replay"])
+@pytest.mark.parametrize("use_dynamic_batch_size,micro_batch_size", [(True, 1), (False, 2)])
+def test_hf_validate_args_rejects_indexer_replay_on_packed_thd_for_deepseek_v41(
+    flag, use_dynamic_batch_size, micro_batch_size
+) -> None:
+    # One replay entry covers a micro-batch's rows, while the DeepSeek-V4.1 attention selects each packed sample on
+    # its own.
+    hf_config = SimpleNamespace(model_type="deepseek_v41")
+    args = _dsv41_thd_args(use_dynamic_batch_size=use_dynamic_batch_size, micro_batch_size=micro_batch_size)
+    hf_validate_args(args, hf_config)
+    setattr(args, flag, True)
+    with pytest.raises(AssertionError, match="indexer replay cannot run on packed samples"):
+        hf_validate_args(args, hf_config)
+    args.use_dynamic_batch_size, args.micro_batch_size = False, 1
+    hf_validate_args(args, hf_config)
+    args.qkv_format, args.use_dynamic_batch_size = "bshd", True
+    hf_validate_args(args, hf_config)
+
+
 class TestLoRATypeResolution:
     """--lora-type defaults to what each backend trains: native gives every HF projection its own lora_A."""
 
@@ -4551,7 +4566,6 @@ class TestMultimodalTokenSpaceProcessingArgs:
         "model_config_parser": "auto",
         "json_model_override_args": "{}",
         "image_processor_backend": "auto",
-        "disable_fast_image_processor": False,
         "mm_process_config": None,
         "token_space_preprocess_cache_dir": None,
         "mm_attention_backend": None,
