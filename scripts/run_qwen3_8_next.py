@@ -2,6 +2,7 @@
 
 python scripts/run_qwen3_8_next.py train --num-nodes 8 --num-gpus-per-node 4
 python scripts/run_qwen3_8_next.py train --model-name Qwen3.8-Flash-Next-4layer --num-nodes 1 --num-gpus-per-node 8
+python scripts/run_qwen3_8_next.py train --model-name Qwen4-35B-A3B --num-nodes 1 --num-gpus-per-node 4
 """
 
 import os
@@ -17,12 +18,13 @@ app = typer.Typer()
 _MODEL_REGISTRY = {
     "Qwen3.8-Flash-Next": "qwen3.8-flash-next",
     "Qwen3.8-Flash-Next-4layer": "qwen3.8-flash-next-4layer",
+    "Qwen4-35B-A3B": "qwen4-35B-A3B",
 }
 
 
 @dataclass
 class ScriptArgs(U.ExecuteTrainConfig):
-    model_name: Literal["Qwen3.8-Flash-Next", "Qwen3.8-Flash-Next-4layer"] = "Qwen3.8-Flash-Next"
+    model_name: Literal["Qwen3.8-Flash-Next", "Qwen3.8-Flash-Next-4layer", "Qwen4-35B-A3B"] = "Qwen3.8-Flash-Next"
     num_nodes: int = 8
     num_gpus_per_node: int = 4
     run_id: str = U.create_run_id()
@@ -72,18 +74,25 @@ def _train(args: ScriptArgs):
         f"--prompt-data {args.data_dir}/dapo-math-17k/dapo-math-17k.jsonl "
         "--input-key prompt "
         f"--rollout-max-response-len {args.rollout_max_response_len} "
-        '--apply-chat-template-kwargs \'{"thinking_mode":"thinking"}\' '
     )
+    if args.model_name == "Qwen4-35B-A3B":
+        rollout_args += "--apply-chat-template-kwargs '{\"enable_thinking\":true}' "
+    else:
+        rollout_args += '--apply-chat-template-kwargs \'{"thinking_mode":"thinking"}\' '
 
     num_gpus = args.num_nodes * args.num_gpus_per_node
     if args.model_name == "Qwen3.8-Flash-Next":
         assert num_gpus == 32, f"the full-model layout is validated on 32 GPUs, got {num_gpus}"
         pipeline_parallel_size, engine_gpus = 8, 8
+    elif args.model_name == "Qwen4-35B-A3B":
+        assert num_gpus == 4, f"the Qwen4-35B-A3B layout is validated on 4 GPUs, got {num_gpus}"
+        pipeline_parallel_size, engine_gpus = 1, 2
     else:
         assert num_gpus in (4, 8), f"the 4-layer layout is validated on 4 or 8 GPUs, got {num_gpus}"
         pipeline_parallel_size, engine_gpus = 2, 4
+    tensor_parallel_size = 1 if args.model_name == "Qwen4-35B-A3B" else 2
     parallel_args = (
-        "--tensor-model-parallel-size 2 "
+        f"--tensor-model-parallel-size {tensor_parallel_size} "
         "--sequence-parallel "
         f"--pipeline-model-parallel-size {pipeline_parallel_size} "
         "--context-parallel-size 1 "
@@ -155,9 +164,11 @@ def _train(args: ScriptArgs):
         "--distributed-timeout-minutes 60 "
         "--rollout-health-check-timeout 300 "
     )
+    if args.model_name == "Qwen4-35B-A3B":
+        misc_args += "--optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer "
     if args.check_weight_update_equal:
         misc_args += "--check-weight-update-equal " "--check-weight-update-skip-list visual. ple_embedding. "
-    if args.enable_r3:
+    if args.enable_r3 or args.model_name == "Qwen4-35B-A3B":
         misc_args += "--use-rollout-routing-replay "
 
     train_args = (
