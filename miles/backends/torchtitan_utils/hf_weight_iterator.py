@@ -3,7 +3,7 @@ import glob
 import json
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 
 import safetensors
@@ -30,6 +30,8 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._engine_dtypes = _checkpoint_dtypes(self.args.hf_checkpoint)
+        self._native_target_dtypes_cache: dict[str, torch.dtype | None] = {}
+        self._cast_buffer = _PinnedCastBuffer()
         hf_config = load_hf_config(self.args.hf_checkpoint)
         text_config = (
             getattr(hf_config, "text_config", None)
@@ -46,7 +48,12 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
         local_experts = self.args.update_weight_transfer_mode == "ici"
         owned_towers: set[str] | None = set() if self._owned_towers is None else None
         for name, tensor in hf_weights(
-            self.model, complete_across_pp=self.placement.gather_pp, local_experts=local_experts
+            self.model,
+            complete_across_pp=self.placement.gather_pp,
+            local_experts=local_experts,
+            engine_dtypes=self._engine_dtypes,
+            target_dtype_cache=self._native_target_dtypes_cache,
+            cast_buffer=self._cast_buffer,
         ):
             if owned_towers is not None and is_tower_key(name):
                 owned_towers.add(name)
@@ -66,7 +73,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
 
     def _to_engine_dtype(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
         # experts split out of a grouped checkpoint tensor take its dtype
-        target = self._engine_dtypes.get(name) or self._engine_dtypes.get(_grouped_expert_name(name))
+        target = _resolve_target_dtype(name, self._engine_dtypes)
         if target is None or tensor.dtype == target or not tensor.is_floating_point():
             return tensor
         return tensor.to(target)
@@ -85,7 +92,13 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
 
 
 def hf_weights(
-    trainer, *, complete_across_pp: bool = True, local_experts: bool = False
+    trainer,
+    *,
+    complete_across_pp: bool = True,
+    local_experts: bool = False,
+    engine_dtypes: Mapping[str, torch.dtype] | None = None,
+    target_dtype_cache: dict[str, torch.dtype | None] | None = None,
+    cast_buffer: "_PinnedCastBuffer | None" = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     # FSDP2 CPU offload keeps the shards on the host; gather_full_param moves one tensor at a time
     offloaded = (
@@ -96,7 +109,14 @@ def hf_weights(
         for part in trainer.model_parts:
             part.to(current_platform.current_device())
     try:
-        yield from _hf_weights_on_device(trainer, complete_across_pp=complete_across_pp, local_experts=local_experts)
+        yield from _hf_weights_on_device(
+            trainer,
+            complete_across_pp=complete_across_pp,
+            local_experts=local_experts,
+            engine_dtypes=engine_dtypes,
+            target_dtype_cache=target_dtype_cache,
+            cast_buffer=cast_buffer,
+        )
     finally:
         if offloaded:
             for part in trainer.model_parts:
@@ -131,34 +151,74 @@ _GROUPED_EXPERTS = ".routed_experts."
 
 
 def _hf_weights_on_device(
-    trainer, *, complete_across_pp: bool, local_experts: bool
+    trainer,
+    *,
+    complete_across_pp: bool,
+    local_experts: bool,
+    engine_dtypes: Mapping[str, torch.dtype] | None = None,
+    target_dtype_cache: dict[str, torch.dtype | None] | None = None,
+    cast_buffer: "_PinnedCastBuffer | None" = None,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     sd_adapter = _state_dict_adapter(trainer)
     state = {
         k: v for part in trainer.model_parts for k, v in part.state_dict().items() if not lora_names.is_adapter_key(k)
     }
     layout = _StageLayout.from_trainer(trainer, complete_across_pp=complete_across_pp)
+    if target_dtype_cache is None:
+        target_dtype_cache = {}
+    if cast_buffer is None and layout.device.type != "cpu":
+        cast_buffer = _PinnedCastBuffer()
+    active_buffer = cast_buffer if layout.device.type != "cpu" else None
 
-    dense = {k: v for k, v in state.items() if _GROUPED_EXPERTS not in k}
-    yield from layout.stream(sd_adapter.to_hf(dense))
+    dense = _precast_cpu_state(
+        sd_adapter,
+        {k: v for k, v in state.items() if _GROUPED_EXPERTS not in k},
+        engine_dtypes,
+        cache=target_dtype_cache,
+    )
+    yield from layout.stream(sd_adapter.to_hf(dense), engine_dtypes=engine_dtypes, cast_buffer=active_buffer)
 
     mine = sorted(k for k in state if _GROUPED_EXPERTS in k)
     if local_experts:
-        yield from _local_experts(sd_adapter, state, mine)
+        yield from _local_experts(
+            sd_adapter,
+            state,
+            mine,
+            engine_dtypes=engine_dtypes,
+            target_dtype_cache=target_dtype_cache,
+            cast_buffer=active_buffer,
+        )
         return
     everyone: list = [None] * layout.world
     dist.all_gather_object(everyone, mine)
     for key in sorted(set().union(*everyone)):
-        yield from layout.stream(sd_adapter.to_hf({key: gather_full_param(state[key])}) if key in state else {})
+        if key in state:
+            target = _single_key_target_dtype(sd_adapter, key, state[key], engine_dtypes, cache=target_dtype_cache)
+            shard = _precast_cpu_shard(state[key], target, buffer=active_buffer)
+            converted = sd_adapter.to_hf({key: gather_full_param(shard)})
+        else:
+            converted = {}
+        yield from layout.stream(converted, engine_dtypes=engine_dtypes, cast_buffer=active_buffer)
 
 
-def _local_experts(sd_adapter, state, keys: list[str]) -> Iterator[tuple[str, torch.Tensor]]:
+def _local_experts(
+    sd_adapter,
+    state,
+    keys: list[str],
+    *,
+    engine_dtypes: Mapping[str, torch.dtype] | None = None,
+    target_dtype_cache: dict[str, torch.dtype | None] | None = None,
+    cast_buffer: "_PinnedCastBuffer | None" = None,
+) -> Iterator[tuple[str, torch.Tensor]]:
     """This rank's experts as whole HF tensors on its device, named by their global expert ids."""
     rank, world = dist.get_rank(), dist.get_world_size()
     device = current_platform.current_device()
+    active_buffer = cast_buffer if device.type != "cpu" else None
     for key in keys:
-        # under FSDP CPU offload the shards live on the host; the bucket goes out from the device
-        converted = sd_adapter.to_hf({key: _on_device(state[key], device)})
+        # under FSDP CPU offload the shards live on the host; cast to narrower checkpoint dtype on host before H2D
+        target = _single_key_target_dtype(sd_adapter, key, state[key], engine_dtypes, cache=target_dtype_cache)
+        shard = _precast_cpu_shard(state[key], target, buffer=active_buffer)
+        converted = sd_adapter.to_hf({key: _on_device(shard, device)})
         if any(_GROUPED_EXPERT_NAME.search(name) for name in converted):
             yield from _grouped_experts_by_id(converted, titan_shape=state[key].shape, rank=rank, world=world)
             continue
@@ -229,15 +289,305 @@ def _grouped_expert_name(name: str) -> str:
     return f"{name[: match.start()]}.experts.{_GROUPED_LAYOUT[match.group(1)]}"
 
 
+def _resolve_target_dtype(name: str, engine_dtypes: Mapping[str, torch.dtype] | None) -> torch.dtype | None:
+    if not engine_dtypes:
+        return None
+    return engine_dtypes.get(name) or engine_dtypes.get(_grouped_expert_name(name))
+
+
+def _local_shard(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+
+def _rewrap_dtensor(template: DTensor, local: torch.Tensor) -> DTensor:
+    return DTensor.from_local(
+        local,
+        template.device_mesh,
+        template.placements,
+        shape=template.shape,
+        stride=template.stride(),
+        run_check=False,
+    )
+
+
+class _PinnedCastBuffer:
+    """Reusable host buffer (pinned when the accelerator supports it) for pre-H2D dtype casts."""
+
+    def __init__(self, *, pin_memory: bool = True) -> None:
+        self._pin_memory = pin_memory
+        self._storage: torch.Tensor | None = None
+
+    @property
+    def pin_memory(self) -> bool:
+        return self._pin_memory
+
+    def cast(self, local: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+        nbytes = local.numel() * target_dtype.itemsize
+        if nbytes == 0:
+            return local.detach().to(dtype=target_dtype)
+        if self._storage is None or self._storage.numel() < nbytes:
+            self._storage = self._alloc(nbytes)
+        buf = self._storage[:nbytes].view(target_dtype).view(local.shape)
+        buf.copy_(local.detach())
+        return buf
+
+    def _alloc(self, nbytes: int) -> torch.Tensor:
+        if self._pin_memory:
+            try:
+                return torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+            except RuntimeError:
+                self._pin_memory = False
+        return torch.empty(nbytes, dtype=torch.uint8)
+
+
+def _precast_target_dtype(tensor: torch.Tensor, target_dtype: torch.dtype | None) -> torch.dtype | None:
+    """Return ``target_dtype`` when ``tensor`` is a CPU float shard that narrows to ``target_dtype``."""
+    if target_dtype is None or not target_dtype.is_floating_point:
+        return None
+    local = _local_shard(tensor)
+    if local.device.type != "cpu" or not local.is_floating_point() or target_dtype.itemsize >= local.dtype.itemsize:
+        return None
+    return target_dtype
+
+
+def _precast_cpu_shard(
+    tensor: torch.Tensor,
+    target_dtype: torch.dtype | None,
+    *,
+    buffer: _PinnedCastBuffer | None = None,
+) -> torch.Tensor:
+    """Cast a host-resident float shard to a narrower checkpoint dtype before H2D transfer."""
+    narrow = _precast_target_dtype(tensor, target_dtype)
+    if narrow is None:
+        return tensor
+    local = _local_shard(tensor)
+    if buffer is not None and local.is_contiguous():
+        cast_local = buffer.cast(local, narrow)
+    else:
+        cast_local = local.detach().to(dtype=narrow)
+    if not isinstance(tensor, DTensor):
+        return cast_local
+    return _rewrap_dtensor(tensor, cast_local)
+
+
+_STRUCTURAL_TENSOR_OPS = frozenset(
+    {
+        torch.Tensor.view,
+        torch.Tensor.reshape,
+        torch.Tensor.flatten,
+        torch.Tensor.unflatten,
+        torch.Tensor.transpose,
+        torch.Tensor.permute,
+        torch.Tensor.movedim,
+        torch.Tensor.swapaxes,
+        torch.Tensor.swapdims,
+        torch.Tensor.squeeze,
+        torch.Tensor.unsqueeze,
+        torch.Tensor.expand,
+        torch.Tensor.contiguous,
+        torch.Tensor.detach,
+        torch.Tensor.clone,
+        torch.Tensor.unbind,
+        torch.Tensor.chunk,
+        torch.Tensor.split,
+        torch.Tensor.tensor_split,
+        torch.Tensor.narrow,
+        torch.Tensor.select,
+        torch.Tensor.t,
+        torch.Tensor.T.__get__,
+        torch.Tensor.__getitem__,
+        torch.reshape,
+        torch.flatten,
+        torch.unflatten,
+        torch.transpose,
+        torch.permute,
+        torch.movedim,
+        torch.swapaxes,
+        torch.swapdims,
+        torch.squeeze,
+        torch.unsqueeze,
+        torch.unbind,
+        torch.chunk,
+        torch.split,
+        torch.tensor_split,
+        torch.narrow,
+        torch.select,
+        torch.cat,
+        torch.concat,
+        torch.concatenate,
+        torch.stack,
+        torch.vstack,
+        torch.hstack,
+    }
+)
+
+
+def _is_inplace_op(func) -> bool:
+    name = getattr(
+        func, "__name__", ""
+    )  # config-access-exempt: torch function dispatch targets can be callable objects without __name__
+    return (
+        (name.endswith("_") and not name.endswith("__"))
+        or name == "__setitem__"
+        or (name.startswith("__i") and name.endswith("__"))
+    )
+
+
+class _KeyTracker(torch.Tensor):
+    """Zero-storage meta tensor tracking which native keys structurally feed each HF output."""
+
+    _sources: frozenset[str]
+    _non_structural: bool
+    _tainted: set[str] | None
+
+    @staticmethod
+    def make(
+        key: str,
+        shape: torch.Size,
+        dtype: torch.dtype,
+        *,
+        tainted: set[str] | None = None,
+    ) -> "_KeyTracker":
+        tracked = torch.empty(shape, dtype=dtype, device="meta").as_subclass(_KeyTracker)
+        tracked._sources = frozenset({key})
+        tracked._non_structural = False
+        tracked._tainted = tainted
+        return tracked
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        if kwargs is None:
+            kwargs = {}
+        sources: set[str] = set()
+        tainted_sets: list[set[str]] = []
+        non_structural = func not in _STRUCTURAL_TENSOR_OPS
+        mutated: list[_KeyTracker] = []
+        if _is_inplace_op(func) and args and isinstance(args[0], _KeyTracker):
+            mutated.append(args[0])
+        out_kw = kwargs.get("out")
+        if isinstance(out_kw, _KeyTracker):
+            mutated.append(out_kw)
+        elif isinstance(out_kw, (list, tuple)):
+            mutated.extend(item for item in out_kw if isinstance(item, _KeyTracker))
+        if mutated:
+            non_structural = True
+
+        def _unwrap(value):
+            nonlocal non_structural
+            if isinstance(value, _KeyTracker):
+                sources.update(value._sources)
+                non_structural = non_structural or value._non_structural
+                if value._tainted is not None:
+                    tainted_sets.append(value._tainted)
+                return value.as_subclass(torch.Tensor)
+            if isinstance(value, (list, tuple)):
+                return type(value)(_unwrap(item) for item in value)
+            return value
+
+        result = func(*_unwrap(args), **{k: _unwrap(v) for k, v in kwargs.items()})
+        frozen_sources = frozenset(sources)
+        tainted = tainted_sets[0] if tainted_sets else None
+        if mutated:
+            for target in mutated:
+                target._sources = frozen_sources
+                target._non_structural = True
+            for tainted_set in tainted_sets:
+                tainted_set.update(frozen_sources)
+
+        def _wrap(value):
+            if isinstance(value, torch.Tensor):
+                wrapped = value.as_subclass(_KeyTracker)
+                wrapped._sources = frozen_sources
+                wrapped._non_structural = non_structural
+                wrapped._tainted = tainted
+                return wrapped
+            if isinstance(value, (list, tuple)):
+                return type(value)(_wrap(item) for item in value)
+            return value
+
+        return _wrap(result)
+
+
+def _infer_native_target_dtypes(
+    sd_adapter,
+    native_state: Mapping[str, torch.Tensor],
+    engine_dtypes: Mapping[str, torch.dtype] | None,
+) -> dict[str, torch.dtype]:
+    if not engine_dtypes or not native_state:
+        return {}
+    tainted: set[str] = set()
+    try:
+        probe = {k: _KeyTracker.make(k, v.shape, v.dtype, tainted=tainted) for k, v in native_state.items()}
+        converted = sd_adapter.to_hf(probe)
+    except Exception:
+        return {}
+
+    candidates: dict[str, set[torch.dtype]] = {}
+    ineligible: set[str] = set(tainted)
+    for hf_name, out in converted.items():
+        if not isinstance(out, _KeyTracker):
+            continue
+        target = _resolve_target_dtype(hf_name, engine_dtypes)
+        for src_key in out._sources:
+            if out._non_structural or target is None:
+                ineligible.add(src_key)
+            else:
+                candidates.setdefault(src_key, set()).add(target)
+
+    return {
+        key: next(iter(dtypes)) for key, dtypes in candidates.items() if key not in ineligible and len(dtypes) == 1
+    }
+
+
+def _precast_cpu_state(
+    sd_adapter,
+    native_state: dict[str, torch.Tensor],
+    engine_dtypes: Mapping[str, torch.dtype] | None,
+    *,
+    cache: dict[str, torch.dtype | None] | None = None,
+) -> dict[str, torch.Tensor]:
+    if not engine_dtypes or not any(_local_shard(v).device.type == "cpu" for v in native_state.values()):
+        return native_state
+    if cache is not None and all(k in cache for k in native_state):
+        targets = {k: cache[k] for k in native_state if cache[k] is not None}
+    else:
+        targets = _infer_native_target_dtypes(sd_adapter, native_state, engine_dtypes)
+        if cache is not None:
+            for k in native_state:
+                cache[k] = targets.get(k)
+    if not targets:
+        return native_state
+    return {k: _precast_cpu_shard(v, targets.get(k)) for k, v in native_state.items()}
+
+
+def _single_key_target_dtype(
+    sd_adapter,
+    key: str,
+    tensor: torch.Tensor,
+    engine_dtypes: Mapping[str, torch.dtype] | None,
+    *,
+    cache: dict[str, torch.dtype | None] | None = None,
+) -> torch.dtype | None:
+    if not engine_dtypes or _local_shard(tensor).device.type != "cpu":
+        return None
+    if cache is not None and key in cache:
+        return cache[key]
+    inferred = _infer_native_target_dtypes(sd_adapter, {key: tensor}, engine_dtypes)
+    target = inferred.get(key)
+    if cache is not None:
+        cache[key] = target
+    return target
+
+
 def _on_device(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
     """``tensor`` with its local shard on ``device``; a DTensor keeps its mesh and placements."""
-    local = tensor.to_local() if isinstance(tensor, DTensor) else tensor
-    local = local.detach().to(device)
+    local = _local_shard(tensor)
+    if local.device == device:
+        return tensor if isinstance(tensor, DTensor) else local.detach()
+    moved = local.detach().to(device)
     if not isinstance(tensor, DTensor):
-        return local
-    return DTensor.from_local(
-        local, tensor.device_mesh, tensor.placements, shape=tensor.shape, stride=tensor.stride(), run_check=False
-    )
+        return moved
+    return _rewrap_dtensor(tensor, moved)
 
 
 @dataclass(frozen=True)
@@ -273,14 +623,27 @@ class _StageLayout:
             broadcast_group=broadcast_group,
         )
 
-    def stream(self, local: dict[str, torch.Tensor]) -> Iterator[tuple[str, torch.Tensor]]:
-        local_meta = {name: (tuple(t.shape), str(t.dtype)) for name, t in local.items()}
+    def stream(
+        self,
+        local: dict[str, torch.Tensor],
+        *,
+        engine_dtypes: Mapping[str, torch.dtype] | None = None,
+        cast_buffer: _PinnedCastBuffer | None = None,
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        local_targets = (
+            {name: _precast_target_dtype(t, _resolve_target_dtype(name, engine_dtypes)) for name, t in local.items()}
+            if engine_dtypes
+            else {}
+        )
+        local_meta = {name: (tuple(t.shape), str(local_targets.get(name) or t.dtype)) for name, t in local.items()}
         gathered: list = [None] * self.world
         dist.all_gather_object(gathered, local_meta)
+        active_buffer = cast_buffer if self.device.type != "cpu" else None
 
         if all(meta.keys() == local_meta.keys() for meta in gathered):
             for name in sorted(local):
-                yield name, gather_full_param(local[name])
+                shard = _precast_cpu_shard(local[name], local_targets.get(name), buffer=active_buffer)
+                yield name, gather_full_param(shard)
             return
 
         owners: dict[str, list[int]] = {}
@@ -296,7 +659,8 @@ class _StageLayout:
             shape, dtype = specs[name]
             holders = [rank for rank in owners[name] if rank in self.audience]
             if self.my_rank in holders:
-                tensor = gather_full_param(local[name]).contiguous()
+                shard = _precast_cpu_shard(local[name], local_targets.get(name), buffer=active_buffer)
+                tensor = gather_full_param(shard).contiguous()
             else:
                 tensor = torch.empty(
                     shape,
