@@ -26,3 +26,12 @@ CPU stages gate every PR and every CUDA stage, so they carry tighter budgets tha
 - **`stage-b-cpu` (regular `run-ci-image` and nightly):** apply `auto_partition` and sum registered `est_time` values per shard, targeting at most 30 minutes per shard.
 
 When a CPU stage exceeds its budget, resolve causes in order: first fix test bugs (real sleeps, unstubbed network timeouts, retry loops), next move heavy domain suites to `stage-b-cpu` with domain labels and calibrate `est_time`, and only expand shard count last because each extra nonempty shard adds runner setup and pytest collection overhead.
+
+## CI documentation structure
+
+`docs/developer/ci/` is split by pipeline phase, with one page per platform and per executor; `07-execution.md` defines the slots those pages answer.
+
+- A phase document (`00`-`07`) states rules that hold for every platform. A fact about one platform or one executor goes on its page; phase documents name platforms and executors only in tables and links.
+- A platform or executor page has exactly the sections `07-execution.md` lists, in that order. A difference that fits no section means a slot or a named strategy is missing: add it to `07-execution.md` first, then answer it on the page.
+- A mechanism or convention with one user stays on that user's page. When a second platform or executor adopts it, move it to `07-execution.md` as a named strategy and make both pages reference it.
+- Values that code owns (runner labels, default image tags, the stage list) are linked to their owner, not copied.

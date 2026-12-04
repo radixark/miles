@@ -1,4 +1,5 @@
-# doc-dev: docs/developer/ci/00-stage.md
+# doc-dev: docs/developer/ci/platforms/tpu.md
+# doc-dev: docs/developer/ci/executors/kueue-jobset.md
 name: PR Test (TPU)
 
 # scripts/tpu launchers on TPU v7x; .github/tpu-ci/README.md has the triggers, their recipes and the cluster side.
