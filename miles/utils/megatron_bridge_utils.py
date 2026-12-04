@@ -101,29 +101,24 @@ def apply_dsa_backend_args(provider, args) -> None:
         return
 
     backend = args.dsa_attention_backend
-    has_dsa_backend = hasattr(
-        provider, "dsa_attention_backend"
-    ) or hasattr(  # config-access-exempt: third-party providers differ in dsa_attention_backend/dsa_kernel_backend support
-        provider, "dsa_kernel_backend"
-    )
-    if (
-        has_dsa_backend
-        and backend == "megatron"
-        and (
-            getattr(args, "use_indexer_replay", False)
-            or getattr(
-                args, "use_rollout_indexer_replay", False
-            )  # config-access-exempt: minimal test namespaces omit replay flags
-        )
-    ):
-        raise ValueError(
-            "--dsa-attention-backend megatron does not support --use-indexer-replay or --use-rollout-indexer-replay"
-        )
+    replay_enabled = getattr(args, "use_indexer_replay", False) or getattr(
+        args, "use_rollout_indexer_replay", False
+    )  # config-access-exempt: minimal test namespaces omit replay flags
     if hasattr(
         provider, "dsa_attention_backend"
     ):  # config-access-exempt: third-party providers differ in dsa_attention_backend support
+        if backend == "megatron" and replay_enabled:
+            raise ValueError(
+                "--dsa-attention-backend megatron does not support --use-indexer-replay or --use-rollout-indexer-replay"
+            )
         provider.dsa_attention_backend = backend
     elif hasattr(
         provider, "dsa_kernel_backend"
     ):  # config-access-exempt: third-party providers differ in dsa_kernel_backend support
-        provider.dsa_kernel_backend = explicit or {"tilelang": "tilelang", "megatron": "none"}[backend]
+        resolved_kernel = explicit or {"tilelang": "tilelang", "megatron": "none"}[backend]
+        if resolved_kernel == "none" and replay_enabled:
+            raise ValueError(
+                "--dsa-attention-backend megatron (--dsa-kernel-backend none) does not support "
+                "--use-indexer-replay or --use-rollout-indexer-replay"
+            )
+        provider.dsa_kernel_backend = resolved_kernel
