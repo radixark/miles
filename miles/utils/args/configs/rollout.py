@@ -270,7 +270,7 @@ class RolloutRelatedConfig(BaseConfig):
                 "only the changed bytes to --update-weight-disk-dir; each engine's /pull_weights applies "
                 "them into a host-local checkpoint that the engine reloads from. "
                 "'ici' sends each bucket device to device over the ICI links of a TPU slice the trainer "
-                "shares with one engine (MILES_TPU_SHARED_SLICE on the trainer, SGLANG_TPU_SHARED_SLICE "
+                "shares with its engines (MILES_TPU_SHARED_SLICE on the trainer, SGLANG_TPU_SHARED_SLICE "
                 "on the engine). "
                 "'http-lora' is LoRA-only: rank 0 hands the adapter to each engine's LoRA load route over "
                 "HTTP (see --http-lora-ship), so the trainer and the engines need not share a vendor, an "

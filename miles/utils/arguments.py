@@ -1706,7 +1706,7 @@ def miles_validate_args(args):
             args.train_backend == "torchtitan"
         ), "ICI weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "ICI weight transfer needs the engine on its own devices of the shared slice."
-        assert args.prefill_num_servers is None, "ICI weight transfer pairs the trainer with one engine; PD runs two."
+        assert args.prefill_num_servers is None, "ICI weight transfer does not support prefill-decode disaggregation."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for ICI weight transfer."
         assert (
             not args.use_critic

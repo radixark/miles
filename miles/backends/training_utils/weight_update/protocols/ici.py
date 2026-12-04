@@ -58,6 +58,12 @@ class UpdateWeightFromIci(WeightTransferProtocol):
                 f"slice rank offset {shared.rank_offset} (must be 0), trainer ranks {trainer_size}, engine devices "
                 f"{engine_gpu_counts} at offsets {engine_gpu_offsets}, slice size {shared.size}"
             )
+        # startup checked the flags; an external engine's real size can still differ, and then experts go stale
+        if self.args.sglang_ep_size > 1 and set(engine_gpu_counts) != {trainer_size}:
+            raise ValueError(
+                f"ICI weight transfer of a MoE model needs every engine to have {trainer_size} devices (one per "
+                f"trainer rank), got {engine_gpu_counts}"
+            )
         source_of = {dst: (dst - trainer_size) % trainer_size for dst in engine_slice_ranks}
         self.rollout_engines = rollout_engines
         self.cell_updaters_of_cell_id = create_rollout_cell_updaters(self.args, rollout_engines, engine_cell_ids)
@@ -85,8 +91,13 @@ class UpdateWeightFromIci(WeightTransferProtocol):
 
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
         names = [name for name, _ in bucket]
-        # pack before asking the engine to enter its receives, so a refused dtype cannot strand it there
-        packed = tpu_shared_slice.pack([tensor for _, tensor in bucket])
+        # pack before asking the engine to enter its receives, so a refused dtype cannot strand it there; rank 0 packs
+        # even with no engine rank of its own, since only it posts the receives
+        packed = (
+            tpu_shared_slice.pack([tensor for _, tensor in bucket])
+            if self._dst_slice_ranks or dist.get_rank() == 0
+            else None
+        )
         futures = []
         if dist.get_rank() == 0:
             # posts the engine's receives; each engine rank reads its paired trainer rank's names from the store
