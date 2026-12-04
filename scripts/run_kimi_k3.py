@@ -24,7 +24,7 @@ _DEFAULT_MODEL_ORG = {
     "Kimi-K3-4layer": "Pinaster",
     "Kimi-K3-4layer-64experts": "Pinaster",
     # exported locally from moonshotai/Kimi-K3.1 with the 64-expert cut above; not on the Hub
-    "Kimi-K3.1-4layer-64experts": "moonshotai",
+    "Kimi-K3.1-4layer-64experts": "",
     "Kimi-K3.1": "moonshotai",
 }
 _MEGATRON_MODEL_TYPE = {
@@ -210,7 +210,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
         if self.tp_size_override is not None:
             return self.tp_size_override
         if self.is_4layer:
-            return min(8, self.num_gpus) // (self.pipeline_parallel_size * self.context_parallel_size)
+            return max(1, min(8, self.num_gpus) // (self.pipeline_parallel_size * self.context_parallel_size))
         if self.pipeline_parallel_size == 1:
             return 32
         return self.num_gpus // (self.pipeline_parallel_size * self.context_parallel_size)
@@ -252,6 +252,11 @@ def prepare_data(args: ScriptArgs) -> None:
 
 def _prepare_download(args: ScriptArgs) -> None:
     """Native MXFP4 checkpoint + task dataset. Idempotent: hf skips existing blobs."""
+    if args.hf_checkpoint == f"{args.model_dir}/{args.model_name}" and not args.model_org:
+        raise ValueError(
+            f"{args.model_name} is not hosted on HuggingFace by default; "
+            "pass --hf-checkpoint to a local export or --model-org to download from a custom repo"
+        )
     backend = args.create_backend()
     backend.exec_command_cpu(f"mkdir -p {args.model_dir} {args.data_dir}")
     if args.hf_checkpoint == f"{args.model_dir}/{args.model_name}":

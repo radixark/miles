@@ -427,9 +427,9 @@ def test_markers_in_turn_are_declared(family_tito, fixture):
 
 def test_registered_families_declare_a_closer():
     without_closer = {TITOTokenizerType.DEFAULT}
-    # Families whose turn is a run of messages have a closer and a test file of their own
-    # (test_inkling_truncation.py, test_muse_spark_truncation.py).
-    own_closer = {TITOTokenizerType.INKLING, TITOTokenizerType.MUSE_SPARK}
+    # Families with custom closers (multi-message turns or XTML tags) have test files of their own
+    # (test_inkling_truncation.py, test_muse_spark_truncation.py, test_kimi_k3_tito.py).
+    own_closer = {TITOTokenizerType.INKLING, TITOTokenizerType.MUSE_SPARK, TITOTokenizerType.KIMI_K3}
     for tito_type in TITOTokenizerType:
         cls = TITOTokenizerType.get_tokenizer_class(tito_type)
         closer = cls.FIXED_TEMPLATE.truncation_closer
@@ -547,4 +547,11 @@ def test_every_tito_closer_delimiter_is_registered_in_reasoning_ssot():
     )
     assert (
         extract_after_reasoning(" to=self<|message|>work<|eom|><|start|>assistant to=user<|message|>A<|eot|>") == "A"
+    )
+    assert (
+        extract_after_reasoning(
+            "<|open|>think<|sep|>work<|close|>think<|sep|><|open|>response<|sep|>A"
+            "<|close|>response<|sep|><|close|>message<|sep|>"
+        )
+        == "A"
     )

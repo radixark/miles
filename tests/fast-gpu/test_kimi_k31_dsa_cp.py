@@ -111,13 +111,15 @@ def main():
     reference = KimiK31DSAAttention(_config(cp=1), layer_number=4).cuda()
     state = {name: tensor.clone() for name, tensor in reference.state_dict().items()}
     native_topk_fn, recorded = reference.topk_fn, []
-    reference.topk_fn = lambda logits, topk: recorded.append(native_topk_fn(logits, topk)) or recorded[-1]
+    reference.topk_fn = (
+        lambda logits, topk, *args: recorded.append(native_topk_fn(logits, topk, *args)) or recorded[-1]
+    )
     out_ref, dx_ref, grads_ref = _run(reference, x, grad, params)
 
     _setup(cp=world)
     rank, cp_group = parallel_state.get_context_parallel_rank(), parallel_state.get_context_parallel_group()
     errors = {}
-    for case, topk_fn in (("replayed", lambda logits, topk: _zigzag(recorded[0], rank, world)), ("native", None)):
+    for case, topk_fn in (("replayed", lambda logits, topk, *args: _zigzag(recorded[0], rank, world)), ("native", None)):
         layer = KimiK31DSAAttention(_config(cp=world), layer_number=4, cp_comm_type="p2p").cuda()
         layer.load_state_dict(state)
         if topk_fn is not None:
@@ -131,7 +133,7 @@ def main():
     parallel_state.destroy_model_parallel()
     if rank == 0:
         print("  ".join(f"{k}={v:.2e}" for k, v in errors.items()))
-    bad = {k: v for k, v in errors.items() if v > TOLERANCE}
+    bad = {k: v for k, v in errors.items() if not (v <= TOLERANCE)}
     dist.destroy_process_group()
     if bad:
         print(f"FAILED: {bad}")
