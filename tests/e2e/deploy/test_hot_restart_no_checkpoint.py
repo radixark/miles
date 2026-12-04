@@ -4,10 +4,11 @@ from tests.e2e.deploy.conftest_deploy.hot_restart.scenario_hot_restart_determini
 
 register_cuda_ci(
     est_time=6000,
-    suite="stage-c-8-gpu-h200",
+    suite="stage-c-8-gpu-h200-k8s",
     labels=["deploy"],
-    hardware=["hopper", "blackwell"],
-    disabled="needs a Kubernetes cluster backend",
+    # Only the hopper Kubernetes stage has a cluster: a blackwell dispatch would run it on a Ray stage.
+    hardware=["hopper"],
+    nightly=True,
     num_gpus=8,
 )
 

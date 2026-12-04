@@ -4,10 +4,10 @@ from tests.e2e.deploy.conftest_deploy.split.scenario_split_multi_policy import r
 
 register_cuda_ci(
     est_time=2400,
-    suite="stage-c-4-gpu-h200",
+    suite="stage-c-8-gpu-h200-k8s",
     labels=["deploy", "multi-policy", "fully-async"],
-    hardware=["hopper", "blackwell"],
-    disabled="needs a Kubernetes cluster backend",
+    # Only the hopper Kubernetes stage has a cluster: a blackwell dispatch would run it on a Ray stage.
+    hardware=["hopper"],
     num_gpus=4,
 )
 
