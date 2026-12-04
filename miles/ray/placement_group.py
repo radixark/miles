@@ -158,9 +158,14 @@ def _create_non_gpu_placement_group(
     bundle_size: int,
 ) -> PlacementGroupInfo:
     """Create a placement group with whole-slice non-GPU accelerator bundles."""
-    step = bundle_size if (bundle_size > 0 and num_devices % bundle_size == 0) else 1
+    if num_devices <= 0 or bundle_size <= 0 or num_devices % bundle_size != 0:
+        raise ValueError(
+            f"Whole-slice {resource_key} placement requires num_devices ({num_devices}) "
+            f"to be a positive multiple of bundle_size ({bundle_size})."
+        )
+    step = bundle_size
     bundles = [{resource_key: step, "CPU": step} for _ in range(num_devices // step)]
-    pg = placement_group(bundles, strategy="PACK")
+    pg = placement_group(bundles, strategy="STRICT_SPREAD")
     ray.get(pg.ready())
 
     bundles_to_node_id = placement_group_table(pg)["bundles_to_node_id"]
@@ -211,15 +216,40 @@ def _compute_trainer_num_gpus(args) -> int:
     return args.actor_num_nodes * args.actor_num_gpus_per_node * num_policies
 
 
+def _resolve_non_gpu_bundle_size(args, *, num_devices: int, rollout_offset: int, resource_key: str) -> int:
+    has_trainer = rollout_offset > 0
+    has_rollout = rollout_offset < num_devices
+    if has_trainer and args.actor_num_nodes > 1:
+        raise ValueError(
+            f"Multi-host {resource_key} training (--actor-num-nodes={args.actor_num_nodes}) "
+            "is not supported yet; use single-host slices."
+        )
+    if has_trainer and has_rollout and args.actor_num_gpus_per_node != args.num_gpus_per_node:
+        raise ValueError(
+            f"Non-colocated {resource_key} placement requires --actor-num-gpus-per-node "
+            f"({args.actor_num_gpus_per_node}) == --num-gpus-per-node ({args.num_gpus_per_node})."
+        )
+    bundle_size = args.actor_num_gpus_per_node if has_trainer else args.num_gpus_per_node
+    if bundle_size <= 0 or rollout_offset % bundle_size != 0:
+        raise ValueError(
+            f"Whole-slice {resource_key} placement requires trainer slots ({rollout_offset}) "
+            f"to be a multiple of the per-host device count ({bundle_size})."
+        )
+    return bundle_size
+
+
 def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
     """Create placement groups for actor and rollout engines."""
 
     num_gpus, rollout_offset = _get_placement_group_layout(args)
 
     if num_gpus > 0 and (resource_key := _resolve_non_gpu_resource()) is not None:
+        bundle_size = _resolve_non_gpu_bundle_size(
+            args, num_devices=num_gpus, rollout_offset=rollout_offset, resource_key=resource_key
+        )
         logger.info(f"Creating placement group with {num_gpus} {resource_key}s...")
         pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_non_gpu_placement_group(
-            num_gpus, resource_key=resource_key, bundle_size=args.num_gpus_per_node
+            num_gpus, resource_key=resource_key, bundle_size=bundle_size
         )
     else:
         logger.info(f"Creating placement group with {num_gpus} GPUs...")
