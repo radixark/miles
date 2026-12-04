@@ -8,20 +8,23 @@ import pytest
 import torch
 from tests.ci.ci_register import register_cuda_ci
 
-# Needs a GPU only for pinned host memory; the params stand in for device params on the CPU.
+# The host AdamW params sit on the GPU, as on the TPU; the references step on the CPU, where the host math runs.
 register_cuda_ci(est_time=300, suite="stage-b-2-gpu-h200", labels=["torchtitan"], hardware=["hopper"], num_gpus=1)
 
 _MOMENTS = ("exp_avg", "exp_avg_sq")
 
 
-def _make_params() -> list[torch.nn.Parameter]:
+_DEVICE = torch.accelerator.current_accelerator()
+
+
+def _make_params(device: torch.device | str = "cpu") -> list[torch.nn.Parameter]:
     torch.manual_seed(0)
-    return [torch.nn.Parameter(torch.randn(shape)) for shape in ((16, 8), (5,), (3,))]
+    return [torch.nn.Parameter(torch.randn(shape).to(device)) for shape in ((16, 8), (5,), (3,))]
 
 
 def _step(optimizer: torch.optim.Optimizer, params, *, generator: torch.Generator, skip: int | None = None) -> None:
     for index, param in enumerate(params):
-        param.grad = None if index == skip else torch.randn(param.shape, generator=generator) * 1e-2
+        param.grad = None if index == skip else (torch.randn(param.shape, generator=generator) * 1e-2).to(param.device)
     optimizer.step()
 
 
@@ -43,7 +46,7 @@ def _host_adamw(params):
 
 def test_host_adamw_steps_like_fused_adamw():
     pytest.importorskip("torchtitan")
-    reference_params, params = _make_params(), _make_params()
+    reference_params, params = _make_params(), _make_params(_DEVICE)
     reference = torch.optim.AdamW(reference_params, lr=1e-2, weight_decay=0.1, fused=True)
     optimizer, _ = _host_adamw(params)
 
@@ -51,9 +54,10 @@ def test_host_adamw_steps_like_fused_adamw():
     _train(optimizer, params, seed=1)
 
     for expected, actual in zip(reference_params, params, strict=True):
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
     for expected, actual in zip(reference_params, params, strict=True):
         for name in (*_MOMENTS, "step"):
+            assert optimizer.state[actual][name].device.type == "cpu"
             torch.testing.assert_close(optimizer.state[actual][name], reference.state[expected][name], rtol=0, atol=0)
 
 
@@ -61,19 +65,21 @@ def test_zero_lr_init_step_is_a_noop():
     pytest.importorskip("torchtitan")
     from torchtitan.components.optim.utils import init_optim_state
 
-    params = _make_params()
-    optimizer, _ = _host_adamw(params)
+    params = _make_params(_DEVICE)
+    optimizer, host = _host_adamw(params)
     before = [param.detach().clone() for param in params]
     init_optim_state(optimizer)
 
     for param, value in zip(params, before, strict=True):
         torch.testing.assert_close(param, value, rtol=0, atol=0)
         assert optimizer.state[param]["step"].item() == 0
+    # the masters wait for the first real step, after the weights are loaded
+    assert host.host is None and not host.masters
 
 
 def test_resume_keeps_moments_on_the_host():
     pytest.importorskip("torchtitan")
-    params = _make_params()
+    params = _make_params(_DEVICE)
     optimizer, _ = _host_adamw(params)
     _train(optimizer, params, seed=1)
     saved_params, saved_state = copy.deepcopy([p.detach() for p in params]), copy.deepcopy(optimizer.state_dict())
@@ -91,6 +97,26 @@ def test_resume_keeps_moments_on_the_host():
     _train(optimizer, params, seed=2)
     _train(resumed_optimizer, resumed, seed=2)
     for expected, actual in zip(params, resumed, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_a_load_after_a_step_steps_from_the_loaded_weights():
+    pytest.importorskip("torchtitan")
+    params = _make_params(_DEVICE)
+    optimizer, _ = _host_adamw(params)
+    _train(optimizer, params, seed=1)
+    state = copy.deepcopy(optimizer.state_dict())
+    with torch.no_grad():
+        for param in params:
+            param.add_(1.0)
+    optimizer.load_state_dict(state)
+
+    fresh = [torch.nn.Parameter(p.detach().clone()) for p in params]
+    fresh_optimizer, _ = _host_adamw(fresh)
+    fresh_optimizer.load_state_dict(copy.deepcopy(state))
+    _train(optimizer, params, seed=2)
+    _train(fresh_optimizer, fresh, seed=2)
+    for expected, actual in zip(fresh, params, strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 

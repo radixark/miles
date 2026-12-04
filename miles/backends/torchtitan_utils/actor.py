@@ -171,9 +171,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
     def _build_ref_runner(self, args: TrainerConfig) -> StepRunner:
         if not args.ref_load:
             raise ValueError("--ref-load is required to build a torchtitan reference model")
-        ref_config = build_trainer_config(
-            args, hf_assets_path=args.ref_load, lr_total_steps=1, dump_subdir="ref", reference=True
-        )
+        ref_config = build_trainer_config(args, hf_assets_path=args.ref_load, lr_total_steps=1, dump_subdir="ref")
         ref_trainer = TitanTrainer(ref_config, parallelism=self.trainer.parallelism)
         ref_trainer.configure_loss_reduction()
         ref_trainer.engine.load_checkpoint()

@@ -549,13 +549,11 @@ def build_trainer_config(
     lr_total_steps: int,
     dump_subdir: str,
     with_lora: bool = False,
-    reference: bool = False,
 ) -> TitanTrainer.Config:
     if args.backend.optimizer != "adam":
         raise ValueError(f"torchtitan backend supports --optimizer adam, got {args.backend.optimizer!r}")
 
-    # a reference model never steps, so it keeps its params on the host under --optimizer-cpu-offload
-    params_on_device = args.backend.titan_params_on_device and not reference
+    params_on_device = args.backend.titan_params_on_device
     hf_config = load_hf_config(hf_assets_path)
     ties_embeddings = hf_config.tie_word_embeddings
     if ties_embeddings and args.backend.pipeline_model_parallel_size > 1:

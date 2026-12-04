@@ -58,7 +58,7 @@ class HostAdamW:
             local = _local(p).detach()
             master = torch.empty(local.shape, dtype=torch.float32, pin_memory=True)
             master.copy_(local)
-            master.grad = torch.empty_like(master).pin_memory()
+            master.grad = torch.empty(local.shape, dtype=torch.float32, pin_memory=True)
             self.masters[p] = master
         self.host = torch.optim.AdamW(
             [
@@ -111,6 +111,9 @@ class HostAdamW:
                 self.state[param][name].copy_(_local(value))
         for group, loaded in zip(self.optimizer.param_groups, state_dict["param_groups"], strict=True):
             group.update({k: v for k, v in loaded.items() if k not in ("params", "param_names")})
+        # the masters are re-read from the device params at the next step, which then hold the loaded weights
+        self.masters.clear()
+        self.host = None
 
 
 def _clip_per_tensor(parameters, max_norm, *, parallelism_context):

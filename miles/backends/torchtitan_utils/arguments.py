@@ -153,6 +153,11 @@ def _validate_params_on_device(args) -> None:
             "--titan-params-on-device keeps the params and grads on the device, and moving them to the host for "
             "--offload-train is not implemented"
         )
+    if args.kl_coef != 0 or args.use_kl_loss:
+        raise ValueError(
+            "--titan-params-on-device leaves no HBM for the reference model, which moves onto the device for each "
+            "pass; drop --kl-coef / --use-kl-loss or the flag"
+        )
 
 
 def _validate_lora_args(args) -> None:
