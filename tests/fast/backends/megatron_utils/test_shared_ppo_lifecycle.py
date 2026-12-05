@@ -1279,3 +1279,392 @@ def test_actor_weight_getter_forwards_companion_selection_to_live_source(
     if use_tms_backup:
         expected["translate_gpu_to_cpu"] = True
     worker._named_actor_weights.assert_called_once_with(**expected)
+
+
+class TestSaveAndExportRestoreDroppedActorParams:
+    """Verify save_model() and export_hf() restore actor params dropped across offload."""
+
+    def _make_offload_actor(
+        self,
+        actor_module: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        rematerialize: bool = False,
+        offload_target: str = "cpu",
+        async_save: bool = False,
+        disable_param_buffers_cpu_backup: bool = True,
+    ):
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+        worker, saver, _ = _lifecycle_worker(actor_module, monkeypatch, asleep=False)
+        worker.role = "actor"
+        worker.with_ref = False
+        worker.with_opd_teacher = False
+        worker.args = make_trainer_args(
+            async_save=async_save,
+            ci_test=False,
+            clear_quantized_weight_workspaces_on_offload=False,
+            colocate=True,
+            custom_megatron_post_save_hook_path=None,
+            debug_rollout_only=False,
+            debug_skip_weight_update=True,
+            debug_train_only=False,
+            disable_param_buffers_cpu_backup=disable_param_buffers_cpu_backup,
+            keep_old_actor=False,
+            offload_train=True,
+            offload_train_target=offload_target,
+            rematerialize_param_from_master_weight=rematerialize,
+            save_hf="/checkpoints/hf/{rollout_id}",
+        )
+        worker.model = [object()]
+        worker.optimizer = object()
+        worker.opt_param_scheduler = object()
+        worker.snapshot_publisher = object()
+        worker.adapter_slots = None
+        worker._schedule_first_rollout = 0
+        worker._heartbeat = Mock()
+        worker._active_model_tag = "actor"
+        worker._actor_params_dropped = False
+        monkeypatch.setattr(actor_module, "lora_rollout_enabled", lambda _args: False)
+        return worker, saver
+
+    @pytest.mark.parametrize("reclaimed_fill", [0.0, 999.0])
+    @pytest.mark.parametrize("offload_target", ["cpu", "disk"])
+    def test_save_model_restores_dropped_actor_params_before_save_and_hf_export(
+        self,
+        actor_module: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        reclaimed_fill: float,
+        offload_target: str,
+    ) -> None:
+        """Colocated PPO offloads the actor before save_model(); wake_up() returns empty/stale storage,
+        so save_model() must restore from weights_backuper after finalizing async save and before save()."""
+        worker, _ = self._make_offload_actor(actor_module, monkeypatch, offload_target=offload_target, async_save=True)
+        expected = torch.arange(4, dtype=torch.float32)
+        live = {"w": expected.clone()}
+        backuper = TensorBackuper.create(lambda: iter(live.items()))
+        backuper._backups["actor"] = {"w": expected.clone()}
+        worker.weights_backuper = backuper
+
+        worker.sleep()
+        assert worker._actor_params_dropped is True
+        live["w"].fill_(reclaimed_fill)
+        worker.wake_up()
+        assert worker._actor_params_dropped is True
+
+        events: list[str] = []
+        observed: dict[str, torch.Tensor] = {}
+
+        monkeypatch.setattr(
+            actor_module,
+            "maybe_finalize_async_save",
+            lambda **_kwargs: events.append("finalize"),
+        )
+
+        def record_save(*_args, **_kwargs):
+            events.append("save")
+            observed["save"] = live["w"].clone()
+
+        def record_save_hf(*_args, **_kwargs):
+            events.append("save_hf")
+            observed["save_hf"] = live["w"].clone()
+
+        monkeypatch.setattr(actor_module, "save", record_save)
+        monkeypatch.setattr(actor_module, "save_hf_model", record_save_hf)
+
+        worker.save_model(rollout_id=1, force_sync=True)
+
+        assert events == ["finalize", "save", "save_hf", "finalize"]
+        assert torch.equal(observed["save"], expected)
+        assert torch.equal(observed["save_hf"], expected)
+        assert worker._actor_params_dropped is False
+
+    def test_save_model_skips_restore_when_actor_params_stay_resident(
+        self, actor_module: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Resident saves (e.g. GRPO right after train()) must not pay a redundant host-to-device restore."""
+        worker, _ = self._make_offload_actor(actor_module, monkeypatch)
+        worker.weights_backuper = Mock(backup_tags={"actor"})
+        monkeypatch.setattr(actor_module, "save", Mock())
+        monkeypatch.setattr(actor_module, "save_hf_model", Mock())
+
+        worker.save_model(rollout_id=1)
+
+        worker.weights_backuper.restore.assert_not_called()
+
+    def test_critic_sleep_and_save_never_touches_actor_weight_backup(
+        self, actor_module: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Critic keeps TMS param backup (disable_param_buffers_cpu_backup=False) and has no weights_backuper."""
+        worker, _ = self._make_offload_actor(actor_module, monkeypatch, disable_param_buffers_cpu_backup=False)
+        worker.role = "critic"
+        save = Mock()
+        monkeypatch.setattr(actor_module, "save", save)
+
+        worker.sleep()
+        assert worker._actor_params_dropped is False
+        worker.wake_up()
+        worker.save_model(rollout_id=1)
+
+        save.assert_called_once()
+
+    def test_lora_rollout_sleep_leaves_param_buffers_resident(
+        self, actor_module: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """LoRA rollout sleep pauses only grad_buffer and default, so adapter param_buffer is not dropped."""
+        worker, _ = self._make_offload_actor(actor_module, monkeypatch)
+        monkeypatch.setattr(actor_module, "lora_rollout_enabled", lambda _args: True)
+
+        worker.sleep()
+
+        assert worker._actor_params_dropped is False
+
+    def test_export_hf_restores_dropped_actor_params_after_sleep(
+        self, actor_module: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """EvalDispatcher._export() calls onload() -> export_hf() after offload_train() (even on GRPO)."""
+        worker, _ = self._make_offload_actor(actor_module, monkeypatch)
+        expected = torch.tensor([1.5, 2.5, 3.5, 4.5])
+        live = {"w": expected.clone()}
+        backuper = TensorBackuper.create(lambda: iter(live.items()))
+        backuper._backups["actor"] = {"w": expected.clone()}
+        worker.weights_backuper = backuper
+
+        worker.sleep()
+        live["w"].zero_()
+        worker.wake_up()
+
+        exported: list[torch.Tensor] = []
+        monkeypatch.setattr(
+            actor_module, "save_hf_model", lambda *_args, **_kwargs: exported.append(live["w"].clone())
+        )
+
+        worker.export_hf(rollout_id=2, path="/tmp/eval_step_2")
+
+        assert len(exported) == 1
+        assert torch.equal(exported[0], expected)
+        assert worker._actor_params_dropped is False
+
+    def test_export_hf_restores_params_paused_by_update_weights_under_rematerialize(
+        self, actor_module: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Under --rematerialize-param-from-master-weight, sleep() leaves param_buffer resident and
+        update_weights() pauses it afterwards; export_hf() after wake_up() must rebuild via main-cast."""
+        from miles.ray.rollout.inference_controller import UpdatableEngines
+
+        worker, _ = self._make_offload_actor(actor_module, monkeypatch, rematerialize=True)
+        expected = torch.tensor([10.0, 20.0, 30.0])
+        live = {"w": expected.clone()}
+
+        def cast_main_to_params() -> None:
+            live["w"].copy_(expected)
+
+        backuper = TensorBackuper.create(
+            lambda: iter(live.items()),
+            MainCastContext(
+                cast_main_to_params=cast_main_to_params,
+                model_chunks=[],
+                extras_getter=lambda: iter(()),
+                rematerializable_ids={id(live["w"])},
+                check=False,
+            ),
+        )
+        worker.weights_backuper = backuper
+        worker.weight_updater = Mock()
+        worker.weight_updater.receiver_pool.side_effect = lambda _pool: nullcontext()
+        worker.weight_updater.conn_status = Mock(spec=ConnStatusManager)
+        worker.weight_updater.conn_status.needs_reconnect.return_value = False
+        monkeypatch.setattr(actor_module.dist, "get_rank", lambda: 1)
+
+        worker.sleep()
+        assert worker._actor_params_dropped is False
+
+        info = UpdatableEngines(
+            rollout_engines=[],
+            engine_gpu_counts=[],
+            engine_gpu_offsets=[],
+            engine_cell_ids=[],
+            snapshot_cell_id_to_hashes={},
+        )
+        worker.update_weights(info, debug_weight_update_id="update-0", rollout_id=0)
+        assert worker._actor_params_dropped is True
+
+        live["w"].zero_()
+        worker.wake_up()
+
+        exported: list[torch.Tensor] = []
+        monkeypatch.setattr(
+            actor_module, "save_hf_model", lambda *_args, **_kwargs: exported.append(live["w"].clone())
+        )
+
+        worker.export_hf(rollout_id=0, path="/tmp/eval_step_0")
+
+        assert len(exported) == 1
+        assert torch.equal(exported[0], expected)
+        assert worker._actor_params_dropped is False
+
+    @pytest.mark.parametrize("entrypoint", ["save_model", "export_hf"])
+    def test_save_and_export_reject_dropped_asleep_actor(
+        self, actor_module: Any, monkeypatch: pytest.MonkeyPatch, entrypoint: str
+    ) -> None:
+        worker, _ = self._make_offload_actor(actor_module, monkeypatch)
+        worker.weights_backuper = Mock(backup_tags={"actor"})
+        worker.sleep()
+
+        with pytest.raises(AssertionError, match="must wake_up"):
+            if entrypoint == "save_model":
+                worker.save_model(rollout_id=1)
+            else:
+                worker.export_hf(rollout_id=1, path="/tmp/eval_step_1")
+
+    def test_update_weights_non_skip_rematerialize_path_marks_params_dropped(
+        self, actor_module: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The real (non-debug-skip) update_weights() path pauses param_buffer under rematerialize."""
+        from miles.backends.training_utils.model_companion import ModelCompanion
+
+        worker, saver = self._make_offload_actor(actor_module, monkeypatch, rematerialize=True)
+        saver.disable.side_effect = lambda: nullcontext()
+        worker.args = make_trainer_args(
+            ci_test=False,
+            clear_quantized_weight_workspaces_on_offload=False,
+            colocate=True,
+            debug_rollout_only=False,
+            debug_skip_weight_update=False,
+            debug_train_only=False,
+            disable_param_buffers_cpu_backup=True,
+            keep_old_actor=False,
+            megatron_to_hf_mode="bridge",
+            offload_train=True,
+            offload_train_target="cpu",
+            rematerialize_param_from_master_weight=True,
+        )
+        worker.model = [torch.nn.Module()]
+        worker.model[0].add_module(
+            "model_companion", ModelCompanion(pipeline_rank=0, chunk_index=0, replica_id=(0, 0, 0))
+        )
+        worker.model[0].model_companion.weight_version.fill_(5)
+        worker.weight_updater = _RecordingWeightUpdater()
+        worker.weights_backuper = Mock()
+        worker.weights_backuper.get.return_value = dict(worker.model[0].named_parameters())
+
+        worker.sleep()
+        assert worker._actor_params_dropped is False
+
+        info = _updatable_engines([object()], {"cell-0": "hash-a"}, gpu_count=4)
+        worker.update_weights(info, debug_weight_update_id="u-real", rollout_id=1)
+
+        assert worker.weight_updater.update_weights_calls == 1
+        assert worker._actor_params_dropped is True
+
+    def test_rearm_cycle_restores_across_multiple_offload_save_rounds(
+        self, actor_module: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """sleep -> wake -> save restores once; a second sleep -> wake -> save must re-arm and restore again."""
+        worker, _ = self._make_offload_actor(actor_module, monkeypatch)
+        expected = torch.tensor([3.0, 4.0, 5.0])
+        live = {"w": expected.clone()}
+        backuper = TensorBackuper.create(lambda: iter(live.items()))
+        backuper._backups["actor"] = {"w": expected.clone()}
+        worker.weights_backuper = backuper
+
+        snapshots: list[torch.Tensor] = []
+        monkeypatch.setattr(actor_module, "save", lambda *_a, **_kw: snapshots.append(live["w"].clone()))
+        monkeypatch.setattr(actor_module, "save_hf_model", Mock())
+
+        for fill in (0.0, -42.0):
+            worker.sleep()
+            live["w"].fill_(fill)
+            worker.wake_up()
+            worker.save_model(rollout_id=1)
+
+        assert len(snapshots) == 2
+        assert all(torch.equal(s, expected) for s in snapshots)
+        assert worker._actor_params_dropped is False
+
+    def test_switch_model_clears_dropped_flag_so_subsequent_save_skips_restore(
+        self, actor_module: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """If _switch_model('actor') already restored after wake_up(), save_model() must not restore again."""
+        worker, _ = self._make_offload_actor(actor_module, monkeypatch)
+        worker.weights_backuper = Mock(backup_tags={"actor"})
+        monkeypatch.setattr(actor_module, "save", Mock())
+        monkeypatch.setattr(actor_module, "save_hf_model", Mock())
+
+        worker.sleep()
+        worker.wake_up()
+        worker._switch_model("actor")
+        assert worker._actor_params_dropped is False
+        assert worker.weights_backuper.restore.call_count == 1
+
+        worker.save_model(rollout_id=1)
+        assert worker.weights_backuper.restore.call_count == 1
+
+    def test_restore_rejects_dropped_actor_without_weight_backup(
+        self, actor_module: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Dropping param buffers without a host backup must fail loudly instead of silently saving zeros."""
+        worker, _ = self._make_offload_actor(actor_module, monkeypatch)
+        monkeypatch.setattr(type(worker), "_enable_weight_backup", property(lambda _self: False))
+        worker.sleep()
+        worker.wake_up()
+
+        with pytest.raises(AssertionError, match="without a host backup"):
+            worker.save_model(rollout_id=1)
+
+    def test_get_actor_weights_uses_host_backup_when_params_dropped_even_if_disaggregated_awake(
+        self, actor_module: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        worker, _ = self._make_offload_actor(actor_module, monkeypatch)
+        worker.args = make_trainer_args(colocate=False, offload_train=True, offload_train_target="cpu")
+        monkeypatch.setattr(type(worker), "_weight_sync_reads_tms_backup", property(lambda _self: False))
+        host_weights = {"w": torch.tensor([1.0])}
+        worker.weights_backuper = Mock()
+        worker.weights_backuper.get.return_value = host_weights
+        worker._named_actor_weights = Mock(side_effect=AssertionError("must not read dropped GPU params"))
+        worker._actor_params_dropped = True
+        worker._asleep = False
+
+        assert worker._get_actor_weights() == host_weights
+
+    def test_train_actor_without_car_restores_dropped_params_before_train(
+        self, actor_module: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Non-CAR --offload-train runs skip the advantage block and must still restore dropped params before train()."""
+        worker, _ = self._make_offload_actor(actor_module, monkeypatch)
+        worker.args = _actor_train_args(
+            use_critic=False,
+            colocate=True,
+            offload_train=True,
+            offload_train_target="cpu",
+            disable_param_buffers_cpu_backup=True,
+            compute_advantages_and_returns=False,
+            clear_quantized_weight_workspaces_on_offload=False,
+            rematerialize_param_from_master_weight=False,
+        )
+        worker.rollout_data_postprocess = None
+        worker.prof = Mock()
+        worker.weight_updater = Mock()
+        worker.weight_updater.pop_metrics.return_value = {}
+        expected = torch.tensor([6.0, 7.0, 8.0])
+        live = {"w": expected.clone()}
+        backuper = TensorBackuper.create(lambda: iter(live.items()))
+        backuper._backups["actor"] = {"w": expected.clone()}
+        worker.weights_backuper = backuper
+        _patch_actor_reuse_dependencies(actor_module, monkeypatch, num_microbatches=[1])
+
+        observed: list[torch.Tensor] = []
+
+        def record_train(*_args, **_kwargs):
+            observed.append(live["w"].clone())
+            return actor_module.TrainStepOutcome.DISCARDED_SHOULD_RETRY
+
+        monkeypatch.setattr(actor_module, "train", record_train)
+
+        worker.sleep()
+        live["w"].zero_()
+        worker.wake_up()
+        worker._train_actor(1, {"num_rollouts": [1], "total_lengths": [1]}, witness_info=None, attempt=0)
+
+        assert len(observed) == 1
+        assert torch.equal(observed[0], expected)
+        assert worker._actor_params_dropped is False
