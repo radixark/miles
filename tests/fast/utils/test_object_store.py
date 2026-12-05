@@ -370,7 +370,7 @@ class TestMooncakeReplicaFailover:
     ) -> None:
         """A permanently unavailable write target fails within the retry budget."""
         monkeypatch.setattr(object_store, "ReplicateConfig", Namespace)
-        ticks = iter([0.0, 0.0, 31.0])
+        ticks = iter([0.0, 0.0, object_store._PUT_RETRY_SECONDS + 1])
         monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
         monkeypatch.setattr(time, "sleep", lambda seconds: None)
         error = RuntimeError("put failed for key: -800")
@@ -384,10 +384,23 @@ class TestMooncakeReplicaFailover:
         assert caught.value is error
         assert mooncake_reader.put.call_count == 2
 
+    def test_a_single_replica_write_retries_after_its_target_dies(
+        self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A put to the segment of a client that just died fails, and the next one is placed elsewhere."""
+        monkeypatch.setattr(time, "sleep", lambda seconds: None)
+        monkeypatch.setattr(object_store, "export_ref", lambda ref: ref, raising=False)
+        mooncake_reader.put.side_effect = [RuntimeError("put failed for key: -800"), "published"]
+        store = object_store.MooncakeObjectStore(
+            Namespace(mooncake_store_init_kwargs={}, mooncake_replica_num=1), contribute_segment=False
+        )
+
+        assert store.put(value={"tokens": [1]}).payload == "published"
+        assert mooncake_reader.put.call_count == 2
+
     @pytest.mark.parametrize(
         ("replicas", "message"),
         [
-            (1, "put failed for key: -800"),
             (2, "put failed for key: -100"),
             (2, "unsupported structured field encoding"),
         ],
@@ -395,7 +408,7 @@ class TestMooncakeReplicaFailover:
     def test_non_failover_write_errors_are_not_retried(
         self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch, replicas: int, message: str
     ) -> None:
-        """Single-replica writes and unrelated errors retain their failure semantics."""
+        """Errors other than a failed transfer retain their failure semantics."""
         monkeypatch.setattr(object_store, "ReplicateConfig", Namespace)
         error = RuntimeError(message)
         mooncake_reader.put.side_effect = error
