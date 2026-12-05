@@ -1560,10 +1560,12 @@ def miles_validate_args(args):
         )
 
     args.use_critic = args.advantage_estimator == "ppo"
-    args.sample_without_loss_has_no_gradient = _sample_without_loss_has_no_gradient(args)
-    args.zero_advantage_has_no_gradient = _zero_advantage_has_no_gradient(args)
+    # the rollout side splits every policy's data with these, so they must hold under each policy's overrides
+    policy_args = _policy_args(args)
+    args.sample_without_loss_has_no_gradient = all(map(_sample_without_loss_has_no_gradient, policy_args))
+    args.zero_advantage_has_no_gradient = all(map(_zero_advantage_has_no_gradient, policy_args))
     if args.score_untrained_samples:
-        assert args.pipeline_model_parallel_size == 1, (
+        assert all(policy.pipeline_model_parallel_size == 1 for policy in policy_args), (
             "--score-untrained-samples is unsupported with pipeline parallelism: only the last stage holds the "
             "log-probs its metrics read, and the forward-only micro-batches are not grouped per virtual stage"
         )
@@ -2433,6 +2435,15 @@ def _resolve_data_source_path(args: argparse.Namespace) -> None:
     if args.partial_rollout and args.data_source_path == _DEFAULT_DATA_SOURCE_PATH:
         args.data_source_path = "miles.rollout.data_source.LegacyRolloutDataSourceWithBuffer"
         logger.info("Partial rollout uses the legacy buffered data source by default")
+
+
+def _policy_args(args) -> list[argparse.Namespace]:
+    if args.train_backend != "megatron" or args.megatron_config is None:
+        return [args]
+    return [
+        argparse.Namespace(**{**vars(args), **trainer.overrides})
+        for trainer in resolve_megatron_config(args, base_args={}).trainers
+    ]
 
 
 def _sample_without_loss_has_no_gradient(args) -> bool:

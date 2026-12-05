@@ -7,7 +7,7 @@ from miles.ray.rollout.train_data_conversion import (
     _rows_without_gradient,
     split_train_data_by_dp_raw,
 )
-from miles.utils.arguments import _sample_without_loss_has_no_gradient, _zero_advantage_has_no_gradient
+from miles.utils.arguments import _policy_args, _sample_without_loss_has_no_gradient, _zero_advantage_has_no_gradient
 
 
 def _policy_gradient_args(**overrides) -> SimpleNamespace:
@@ -101,6 +101,16 @@ class TestZeroAdvantageHasNoGradient:
         """Each of these gives a zero-advantage sample a gradient, changes what its advantage is, or changes
         the loss normalizer when the sample is left out."""
         assert not _zero_advantage_has_no_gradient(_policy_gradient_args(**override))
+
+    def test_each_policy_is_judged_with_its_own_overrides(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The rollout side splits every policy's data the same way, so one policy's KL loss keeps the rows."""
+        trainers = [SimpleNamespace(overrides={}), SimpleNamespace(overrides={"use_kl_loss": True})]
+        monkeypatch.setattr(
+            "miles.utils.arguments.resolve_megatron_config", lambda args, base_args: SimpleNamespace(trainers=trainers)
+        )
+        args = _policy_gradient_args(**_MEGATRON_ROUTER_ARGS, megatron_config="config")
+
+        assert [_zero_advantage_has_no_gradient(policy) for policy in _policy_args(args)] == [True, False]
 
 
 class TestRowsWithoutGradient:
