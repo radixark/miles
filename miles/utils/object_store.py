@@ -177,11 +177,10 @@ class _MooncakeStoreObjectRef(_BaseStoreObjectRef):
     payload: Any
 
 
-# A segment whose client died stays allocatable until Mooncake marks the client offline (10 s active
-# plus 20 s suspected, the master's defaults), and a transfer to it waits out the 60 s transfer
-# timeout; a put retries past both.
-_PUT_RETRY_SECONDS = 120.0
-_GET_RETRY_SECONDS = 30.0
+# A segment whose client died stays allocatable and readable until Mooncake marks the client offline
+# (10 s active plus 20 s suspected, the master's defaults), and a transfer to it waits out the 60 s
+# transfer timeout; a put or a replicated read retries past both.
+_TRANSFER_RETRY_SECONDS = 120.0
 
 
 class MooncakeObjectStore(BaseObjectStore):
@@ -213,7 +212,7 @@ class MooncakeObjectStore(BaseObjectStore):
                 config=self._replicate_config(),
                 field_schemas=_field_schemas_for_value(value, value_spec),
             ),
-            total_seconds=_PUT_RETRY_SECONDS,
+            total_seconds=_TRANSFER_RETRY_SECONDS,
             retry_if=_is_mooncake_transfer_error,
         )
         return _MooncakeStoreObjectRef(payload=export_ref(ref))
@@ -223,7 +222,7 @@ class MooncakeObjectStore(BaseObjectStore):
         # A read retries only where another replica can serve it: a sole replica that is lost stays lost.
         value = retry_until_deadline_sync(
             lambda: self._transfer.get(remote_ref, type="dict"),
-            total_seconds=_GET_RETRY_SECONDS,
+            total_seconds=_TRANSFER_RETRY_SECONDS,
             retry_if=lambda error: self._replica_num > 1 and _is_mooncake_transfer_error(error),
         )
         return ObjectStoreGetResult(value=value, release_fn=MooncakeBundleTransfer.release_result)
