@@ -418,8 +418,8 @@ def split_train_data_by_dp(
             or data["dynamic_global_batch_size"] % train_parallel_config.dp_size != 0
         ):
             raise ValueError(
-                "--use-dynamic-global-batch-size counts a compact batch in rollouts, which only the rollout-side "
-                "DP schedule trains; this batch is scheduled on the training side"
+                "--use-dynamic-global-batch-size counts an unaligned or compact batch in rollouts, "
+                "which only the rollout-side DP schedule trains; this batch is scheduled on the training side"
             )
         shards = split_train_data_by_dp_raw(args, data, dp_size=train_parallel_config.dp_size)
     return shards

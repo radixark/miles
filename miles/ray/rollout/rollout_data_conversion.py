@@ -19,17 +19,18 @@ def postprocess_rollout_data(
     # groups can mix depths: a compact rollout is a list of samples, a single-turn one is a bare sample
     data = list(_iter_samples(data))
 
-    # Compact rollouts must not be trimmed by sample count; the schedule drops
-    # whole trailing rollouts instead.
+    # Compact rollouts and partial-group batches must not be trimmed by sample count:
+    # trimming would cut across a compact rollout or split a healthy prompt group before reward normalization.
     is_compact = any(s.rollout_id is not None for s in data)
+    keep_all_rollouts = is_compact or (args.use_dynamic_global_batch_size and args.use_partial_groups_on_abort)
 
-    if is_compact and args.use_dynamic_global_batch_size:
-        # The DP schedule counts a compact batch in rollouts, so this is one step over all of them.
+    if keep_all_rollouts and args.use_dynamic_global_batch_size:
+        # The DP schedule counts the batch in rollouts, so this is one step over all of them.
         metadata["dynamic_global_batch_size"] = len(
             {s.rollout_id if s.rollout_id is not None else s.index for s in data}
         )
 
-    if not args.disable_rollout_trim_samples and not is_compact:
+    if not args.disable_rollout_trim_samples and not keep_all_rollouts:
         global_batch_size = args.global_batch_size
         if args.use_dynamic_global_batch_size:
             logger.info(f"Collected {len(data)} samples from rollout to train with dynamic global batch size")

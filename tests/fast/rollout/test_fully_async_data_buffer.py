@@ -108,6 +108,7 @@ def _make_args() -> Namespace:
             rollout_batch_size=1,
             rollout_seed=0,
             use_output_store=False,
+            use_partial_groups_on_abort=False,
         )
     )
 
@@ -167,6 +168,8 @@ def _make_single_policy_args(**overrides) -> Namespace:
         rollout_batch_size=1,
         rollout_seed=0,
         use_output_store=False,
+        use_partial_groups_on_abort=False,
+        partial_groups_on_abort_min_ratio=0.75,
     )
     defaults.update(overrides)
     return Namespace(**defaults)
@@ -178,6 +181,7 @@ def _make_finished_group(
     status: Sample.Status = Sample.Status.COMPLETED,
     weight_version: int | None = None,
     reward: float = 1.0,
+    size: int = GROUP_SIZE,
 ) -> list[Sample]:
     spans = (
         [WeightVersionSpan(version=str(weight_version), abs_start=0, abs_end=1)] if weight_version is not None else []
@@ -193,7 +197,7 @@ def _make_finished_group(
             status=status,
             weight_versions=[WeightVersionsPerCall(spans=list(spans))] if spans else [],
         )
-        for i in range(GROUP_SIZE)
+        for i in range(size)
     ]
 
 
@@ -675,6 +679,38 @@ class TestCheckpointQueueOrder:
 
         assert caplog.text.count("not checkpointed") == 2
 
+    @pytest.mark.parametrize(
+        ("use_partial_groups_on_abort", "min_ratio", "keep_partial"),
+        [
+            (False, 0.5, False),
+            (True, 0.75, True),
+            (True, 0.8, False),
+        ],
+    )
+    async def test_restored_partial_groups_follow_the_current_abort_policy(
+        self, use_partial_groups_on_abort: bool, min_ratio: float, keep_partial: bool
+    ) -> None:
+        saved = _make_buffer(use_partial_groups_on_abort=True, partial_groups_on_abort_min_ratio=0.5)
+        partial = _make_finished_group(1, size=4)
+        partial[-1].status = Sample.Status.ABORTED
+        full = _make_finished_group(2, size=4)
+        await _put(saved.buffer, partial)
+        await _put(saved.buffer, full)
+        saved_partial = saved.buffer.state_dict()[0]
+        assert saved_partial.dropped_aborted_indices == (partial[-1].index,)
+        assert saved_partial.dropped_aborted_count == 1
+
+        restored = _make_buffer(
+            use_partial_groups_on_abort=use_partial_groups_on_abort,
+            partial_groups_on_abort_min_ratio=min_ratio,
+        )
+        restored.buffer.load_state_dict(saved.buffer.state_dict())
+
+        assert restored.unused == ([] if keep_partial else [(partial, UnusedReason.RESTORED)])
+        assert [entry.group for entry in restored.buffer.state_dict()] == (
+            [partial[:-1], full] if keep_partial else [full]
+        )
+
 
 # ============================ output store refs =============================
 
@@ -733,6 +769,20 @@ class TestDroppedGroupsHandOverTheirOutputStoreRefs:
 
         assert (await _get_one(under_test.buffer, current_version=10)).group is fresh
         assert sorted(take_dropped_refs()) == ["key-10", "key-11"]
+
+    async def test_a_partial_groups_aborted_refs_are_handed_over_once(self) -> None:
+        under_test = _recycling_buffer(
+            max_weight_staleness=2, use_partial_groups_on_abort=True, partial_groups_on_abort_min_ratio=0.5
+        )
+        group = _with_store_refs(_make_finished_group(1, weight_version=7))
+        group[1].status = Sample.Status.ABORTED
+
+        await _put(under_test.buffer, group)
+        assert sorted(take_dropped_refs()) == ["key-11"]
+
+        await _put(under_test.buffer, fresh := _make_finished_group(2, weight_version=10))
+        assert (await _get_one(under_test.buffer, current_version=10)).group == fresh
+        assert sorted(take_dropped_refs()) == ["key-10"]
 
     async def test_a_filtered_group_hands_its_refs_over(self) -> None:
         under_test = _make_buffer(dynamic_sampling_filter_path=f"{__name__}._reject_group_1")
