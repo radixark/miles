@@ -28,7 +28,7 @@ _FROZEN_TOWERS = "visual. audio_tokenizer. input_local_transformer. speech_embed
 
 
 def _args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         mode="rl",
         model_name="mimo26-p4-bf16",
         num_rollout=2,

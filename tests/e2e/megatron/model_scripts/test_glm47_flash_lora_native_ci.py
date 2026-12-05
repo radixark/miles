@@ -16,7 +16,7 @@ register_rocm_ci(est_time=1000, suite="stage-c-8-gpu-mi350", labels=["megatron",
 
 
 def _args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         model_name="GLM-4.7-Flash",
         model_dir="/root/models",
         num_nodes=1,
