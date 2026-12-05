@@ -2851,6 +2851,20 @@ class TestTitoFixedTemplateConfiguration:
         miles_validate_args(args)
         assert args.apply_chat_template_kwargs == {"clear_thinking": False, "enable_thinking": True}
 
+    def test_kimi_k3_uses_native_encoder_and_keeps_launch_kwargs(self):
+        args = self._parse(
+            [
+                "--use-session-server",
+                "--tito-model",
+                "kimi_k3",
+                "--apply-chat-template-kwargs",
+                '{"thinking_effort": "max"}',
+            ]
+        )
+        miles_validate_args(args)
+        assert args.chat_template_path is None
+        assert args.apply_chat_template_kwargs == {"thinking_effort": "max"}
+
     def test_named_family_rejects_custom_template(self):
         args = self._parse(
             [
@@ -4469,6 +4483,35 @@ def test_hf_validate_args_rejects_indexer_replay_on_packed_thd_for_deepseek_v41(
     hf_validate_args(args, hf_config)
     args.qkv_format, args.use_dynamic_batch_size = "bshd", True
     hf_validate_args(args, hf_config)
+
+
+@pytest.mark.parametrize(
+    ("num_layers", "dsa_layers", "expected_streams"),
+    [
+        (4, [4], 1),
+        (4, [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 93], 1),
+        (93, [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 93], 24),
+    ],
+)
+def test_resolve_dsa_indexer_args_sizes_kimi_k31_streams(num_layers, dsa_layers, expected_streams) -> None:
+    from miles.utils.arguments import _resolve_dsa_indexer_args
+
+    hf_config = SimpleNamespace(
+        model_type="kimi_k31",
+        text_config=SimpleNamespace(
+            num_hidden_layers=num_layers,
+            dsa_config={"dsa_layers": dsa_layers, "index_topk": 2048},
+        ),
+    )
+    args = SimpleNamespace(
+        indexer_rope_interleave=True,
+        rollout_indexer_topk_num_streams=None,
+        rollout_indexer_topk_width=None,
+    )
+    _resolve_dsa_indexer_args(args, hf_config)
+    assert args.indexer_rope_interleave is False
+    assert args.rollout_indexer_topk_num_streams == expected_streams
+    assert args.rollout_indexer_topk_width == 2048
 
 
 class TestLoRATypeResolution:
