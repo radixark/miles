@@ -18,6 +18,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     model_name: Literal["DeepSeek-V4.1", "DeepSeek-V4.1-4layer"] = "DeepSeek-V4.1"
     task: Literal["dapo_aime", "gsm8k"] = "gsm8k"
     enable_eval: bool = False
+    reward_model: Literal["math", "deterministic_random"] = "math"
     train_mode: Literal["full", "lora"] = "full"
     lora_rank: int = 16
     lora_alpha: int = 32
@@ -192,7 +193,7 @@ def _train(args: ScriptArgs):
         "--label-key label "
         "--apply-chat-template "
         "--rollout-shuffle "
-        "--rm-type math "
+        f"--rm-type {args.reward_model} "
         f"--num-rollout {args.num_rollout} "
         f"--rollout-batch-size {args.rollout_batch_size} "
         f"--n-samples-per-prompt {args.n_samples_per_prompt} "
