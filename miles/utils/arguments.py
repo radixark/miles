@@ -1144,10 +1144,10 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
     """Reject launch settings under which the trainer cannot rebuild the rollout engines' media features."""
     if not args.multimodal_token_space_processing:
         return
-    if args.train_backend != "megatron":
+    if args.train_backend not in ("megatron", "fsdp"):
         raise ValueError(
-            f"--multimodal-token-space-processing supports the Megatron backend only, not {args.train_backend}: "
-            "the other trainers never consume the rebuilt media features."
+            f"--multimodal-token-space-processing supports the Megatron and FSDP backends only, not "
+            f"{args.train_backend}: the other trainers never consume the rebuilt media features."
         )
     if not sglang.actor_value("enable_token_space_processor"):
         raise ValueError(
@@ -2200,8 +2200,11 @@ def validate_trie_packing_args(args) -> None:
             f"{option} keeps a prompt's samples on one rank, where they share its prompt; --balance-data's "
             "length-balanced DP split scatters them across ranks"
         )
-    if args.multimodal_keys is not None:
-        raise ValueError(f"{option} is incompatible with: --multimodal-keys")
+    if args.multimodal_keys is not None and not args.multimodal_token_space_processing:
+        raise ValueError(
+            f"{option} takes each sample's images and videos from the trainer's token-space processor, one item at "
+            "a time: with --multimodal-keys it requires --multimodal-token-space-processing"
+        )
     if args.use_rollout_routing_replay and args.use_output_store:
         logger.warning(
             f"{option} with --use-output-store packs samples on token ids alone: replay reads the routing per "
