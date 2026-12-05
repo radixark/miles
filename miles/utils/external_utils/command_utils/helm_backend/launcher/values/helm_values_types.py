@@ -63,6 +63,10 @@ _AbsolutePath = Annotated[str, Field(pattern="^/", json_schema_extra=_NO_PARENT_
 _OptionalAbsolutePath = Annotated[str, Field(pattern="^(/.*)?$", json_schema_extra=_NO_PARENT_TRAVERSAL)]
 _RelativePath = Annotated[str, Field(pattern="^([^/].*)?$", json_schema_extra=_NO_PARENT_TRAVERSAL)]
 _EnvVars = Annotated[dict[str, str], Field(json_schema_extra=_ENV_KEYS)]
+# A Kubernetes extended resource name (`<domain>/<name>`), or empty for a cluster that exposes none.
+_OptionalExtendedResource = Annotated[
+    str, Field(pattern=rf"^({DNS_SUBDOMAIN_PATTERN}/[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$")
+]
 
 _Resources = dict[str, Any]
 
@@ -248,6 +252,7 @@ class InfraValues(ValuesModel):
     volumes: list[VolumeEntry]
     paths: Paths | None = None
     dev_shm: DevShm | None = None
+    rdma_resource: _OptionalExtendedResource | None = None
     scheduling: Scheduling | None = None
     env: _EnvVars | None = None
 
