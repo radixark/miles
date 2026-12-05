@@ -95,11 +95,11 @@ Shard sizing and concurrency policy live in [CI Maintenance](../../../.claude/ru
 
 **PR admission.** In `pr-test.yml`, a PR event starts jobs only when the PR's base is the default branch or the PR carries a `run-ci*` label. Otherwise `resolve-ci-policy` is skipped, and because every other job needs it, the run starts nothing. A stacked PR therefore runs `PR Test` only while labeled; retargeting a PR to `main` is an `edited` event, which does not start a run.
 
-**Dependencies / gating.** In `pr-test.yml`, `stage-a-cpu` requires only `resolve-ci-policy`; all four `stage-b-cpu` shards additionally wait for every `stage-a-cpu` shard to succeed. PR-image preparation requires the `stage-a-cpu` success/bypass gate and selected CUDA tests. Each CUDA stage declares its `image_arch` in `tests/ci/hardware.py::CUDA_STAGES` and requires `resolve-ci-image-<image_arch>`, which requires `docker-build-<image_arch>`. `stage-b-cpu` does not gate that chain and is skipped if `stage-a-cpu` fails, including with `bypass-fastfail` or broad cadences. Resolved nightly, weekly, or release cadence and the `bypass-fastfail` PR label admit the chain after an actual `stage-a-cpu` failure and make each suite continue after a test failure. This fast-fail exception does not itself select GPU tests or bypass policy or Docker/image failure; cadence and labels determine selection as described above. GPU tiers `b` and `c` describe cost/role and can run concurrently after these gates, subject to runner and GPU capacity. Scheduled, manual, and called release runs retain their existing image preparation.
+**Dependencies / gating.** In `pr-test.yml`, `stage-a-cpu` requires only `resolve-ci-policy`; `stage-b-cpu` additionally waits for every `stage-a-cpu` shard to succeed and is skipped when `resolve-ci-policy` selects no `stage-b-cpu` tests (for example on an unlabeled PR). PR-image preparation requires the `stage-a-cpu` success/bypass gate and selected CUDA tests. Each CUDA stage declares its `image_arch` in `tests/ci/hardware.py::CUDA_STAGES` and requires `resolve-ci-image-<image_arch>`, which requires `docker-build-<image_arch>`. `stage-b-cpu` does not gate that chain and is skipped if `stage-a-cpu` fails, including with `bypass-fastfail` or broad cadences. Resolved nightly, weekly, or release cadence and the `bypass-fastfail` PR label admit the chain after an actual `stage-a-cpu` failure and make each suite continue after a test failure. This fast-fail exception does not itself select GPU tests or bypass policy or Docker/image failure; cadence and labels determine selection as described above. GPU tiers `b` and `c` describe cost/role and can run concurrently after these gates, subject to runner and GPU capacity. Scheduled, manual, and called release runs retain their existing image preparation.
 
 **Release CI.** `release-branch-cut.yml` calls `pr-test.yml` for CPU and CUDA coverage and passes the prune-exempt `release-vX.Y.Z-ci` image tag recorded in `release-lock.json`.
 
-**Runner selection and launch.** CUDA executes tests through `_run-ci.yml` on runners matching every label in `runs_on`. CPU uses `_run-cpu-ci.yml` on GitHub-hosted `ubuntu-latest`, with planning and execution in one job.
+**Runner selection and launch.** CUDA executes tests through `_run-ci.yml` on runners matching every label in `runs_on`. CPU uses `_run-cpu-ci.yml` on GitHub-hosted `ubuntu-latest`, with planning and execution in one job; when `plan_already_resolved` is false, it runs `--list-only --github-output` before freeing disk space, checking out dependencies, or installing packages, skipping empty shards without environment setup, and only frees preinstalled runner toolchains when root free space is below 40 GB.
 
 **B200 allocation.** B200 jobs declare their minimum allocation with `register_cuda_ci(..., num_gpus=N)` for an integer N from 1 to 8. The existing B200 suite names select tests; they do not reserve a fixed partition. `_run-ci-b200.yml` plans all selected files at an exact commit and makes their jobs independently runnable. The host allocates any free GPU set, allowing `4+2+1+1`, `2+2+2+2`, or other fitting combinations. An 8-GPU job requires the whole host. Weekly uses the same scheduling rules. Jobs wait for GPUs after the runner accepts them, so their timeout includes admission waiting. The planner splits large selections into sequential batches whose summed file-timeout plus setup/cleanup allowances stay at or below 23 hours, below the 24-hour `GITHUB_TOKEN` lifetime and 5-day self-hosted job limit. Every job gets its batch's serial budget, covering even the last job to acquire GPUs; per-file execution timeouts remain unchanged. Files within each batch have no matrix parallelism cap.
 
@@ -127,26 +127,22 @@ The [shared CUDA/ROCm rules](#shared-by-cuda-and-rocm) apply. This section conta
 
 - **Repository.** `pr-test-rocm.yml` runs only in `radixark/miles`, whose MI350 runners it uses: `resolve-ci-policy`, which every other job needs, requires that repository.
 - **Spur execution.** `pr-test-rocm.yml` runs GPU suites through `_run-ci-rocm.yml`; see the [stage roster](#stage-roster) for suites and shard counts. `num_gpus` sets each Spur job's allocation on Miles' two 8-GPU MI355X nodes. A 1-, 2-, or 4-GPU job sees only its allocated GPUs and can share a node; an 8-GPU job reserves the whole node. Login-node runner processes limit concurrency. There are no CPU jobs, and ROCm is outside the `release-ci` gate.
+- **No schedule for now.** `pr-test-rocm.yml` has no cron, so Spur's two runners stay with PRs. The external nightly below runs the nightly scope every day. The `long` ROCm registrations are `nightly=True`, so they run only on a PR labelled both `nightly` and `run-ci-long`, which runs the full weekly-sized scope, or one file at a time with `/rerun-test <file> --hw rocm`. Only PRs with the `nightly` label write the ROCm [metric baseline](03-metric-history-gate.md#rollout). Restore the cron when Spur gains runners or the external nightly stops covering that scope.
 - **Dependencies.** ROCm installs the selected SGLang and Megatron-LM checkouts editable with `--no-deps` and prepares SGLang's pinned Rust toolchain.
 - **Secrets.** ROCm explicitly passes `AMD_WANDB_API_KEY` and `AMD_NEON_DATABASE_URL`. The workflow maps the former to `WANDB_API_KEY` for W&B, and Spur forwards both into the container.
 - **Test registration.** Tests opt in through `register_rocm_ci`; CUDA registrations do not select ROCm tests. Hardware-specific layouts belong in separate `test_amd_<name>.py` files.
 - **Changed-file jobs.** PRs with `run-ci-amd`, `run-ci-all`, or `nightly` also run eligible changed ROCm files not covered by the selected suites, using the [single-file plan](01-label.md#manage-ci-from-pr-comments). `long` and `ft-long` require explicit `run-ci-long` and `run-ci-ft-long` labels. The planner reports skips and, if more than four files are eligible, lists them without launching file jobs. They use the suite's resolved image and share the ROCm `/rerun-test` queue. Without a usable diff, only suite selection applies.
 - **External nightly.** SGLang's [ROCm 10 nightly](https://github.com/sgl-project/sglang/blob/main/.github/workflows/nightly-test-amd-miles-rocm10.yml) runs the same MI350 suites with `--cadence nightly`, still under their former `nightly-` names, which `run_suite.py` maps to them until that workflow moves, on its own MI35X runners and the newest Miles image.
 
-## TPU contract job
-
-`tpu-contract.yml` is outside the stage inventory: it runs `tests/fast/backends/tpu` on a hosted CPU runner
-against the sglang-torchtpu commit `docker/Dockerfile.tpu` pins, on PRs only. Those files skip in
-`stage-a-cpu`, which has the CUDA sglang instead.
-
 ## TPU smoke runs
 
-`pr-test-tpu.yml` is also outside the stage inventory: it runs whole `scripts/tpu` launchers rather than registered
-test files. Each run is the launcher's `smoke` recipe (3 rollouts; the sglang-torchtpu engine and the torchtitan
-trainer share one TPU v7x 2x2x1 host and sync weights over ICI) in a JobSet on sglang-torchtpu's GKE CI cluster,
-queued through its Kueue PR-gate queue alongside sglang-torchtpu's PR jobs. A PR runs the Qwen3-4B smoke only while
-it carries `run-ci-tpu`, again on every push; the nightly runs every launcher on `main`, and `workflow_dispatch` takes
-a launcher list and any branch.
+`pr-test-tpu.yml` is outside the stage inventory: it runs whole `scripts/tpu` launchers rather than registered
+test files. Each run is one launcher's recipe (the sglang-torchtpu engine and the torchtitan trainer share one TPU v7x
+2x2x1 host and sync weights over ICI) in a JobSet on sglang-torchtpu's GKE CI cluster, queued through its Kueue
+PR-gate queue alongside sglang-torchtpu's PR jobs. A PR runs every launcher only while it carries `run-ci-tpu`, again
+on every push; the nightly runs every launcher on `main`, and `workflow_dispatch` takes a launcher list and any branch.
+Every nightly posts one card to the Miles CI Lark group: a red one naming its failed or timed-out rows
+(`lark_notify.py tpu-nightly-failure`), or a green one listing the passed rows (`lark_notify.py tpu-nightly-success`).
 It runs only in `radixark/miles`, on every trigger: the cluster and the `dev-tpu` / `pr-<number>-tpu` images belong to that
 repository. Fork PRs cannot run it either: the cluster's credentials come from GitHub's OIDC token through Workload
 Identity Federation.
@@ -154,7 +150,8 @@ Identity Federation.
 The image is the rolling `radixark/miles:dev-tpu`, or `radixark/miles:pr-<number>-tpu` for a PR that changes the TPU
 image's inputs, chosen the way the CUDA suites choose theirs; the pod checks out the commit under test over the
 image's `/root/miles`.
-[`.github/tpu-ci/README.md`](../../../.github/tpu-ci/README.md) covers the cluster side.
+[`.github/tpu-ci/README.md`](../../../.github/tpu-ci/README.md) has each trigger's recipe and compile cache, and the
+cluster side.
 
 ## Assumptions
 

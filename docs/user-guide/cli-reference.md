@@ -116,7 +116,7 @@ Any flag accepted by `python -m sglang.launch_server` is accepted by Miles with 
 --sglang-mem-fraction-static 0.8
 --sglang-ep-size 8
 --sglang-moe-a2a-backend deepep
---sglang-enable-dp-attention
+--sglang-attn-dp-size 8
 ```
 
 See [SGLang docs](https://docs.sglang.io) for the full list.
@@ -220,7 +220,7 @@ Sections mirror the launch-script argument groups.
 | `--eval-max-in-flight` | int | `2` | Snapshots the trainer may export ahead of the eval backend. Evals are serialized, so this buys lead time, not concurrency — and one more staged snapshot. |
 | `--eval-overflow-policy` | str | `backpressure` | At the cap: await the oldest eval, or `skip` the new point (logged as `eval/skipped_busy`). |
 | `--eval-keep-snapshots` | int | `2` | Retired snapshots kept under `--eval-hf-dir`; with `--eval-max-in-flight` this bounds the staging dir. `--save-hf` output is never deleted. |
-| `--eval-sglang-*` | – | – | Per-field override of any `--sglang-*` setting for the eval fleet only. Unset = inherit the rollout engines' value. Booleans take a `--no-` form (`--no-eval-sglang-enable-dp-attention`) so an inherited `True` can be turned off. `tp_size` is not exposed — use `--eval-num-gpus-per-engine`. |
+| `--eval-sglang-*` | – | – | Per-field override of any `--sglang-*` setting for the eval fleet only. Unset = inherit the rollout engines' value. Booleans take a `--no-` form (`--no-eval-sglang-enable-torch-compile`) so an inherited `True` can be turned off. `tp_size` is not exposed — use `--eval-num-gpus-per-engine`. |
 
 ### Performance
 
@@ -309,7 +309,7 @@ Common `--sglang-*` flags:
 --sglang-context-length 32768
 --sglang-log-level INFO
 --sglang-ep-size 8
---sglang-enable-dp-attention
+--sglang-attn-dp-size 8
 --sglang-moe-a2a-backend deepep
 --sglang-moe-runner-backend triton
 --sglang-deepep-mode auto
@@ -330,7 +330,7 @@ contract, session behavior, and model-family selection.
 | `--use-session-server` | optional `v1` / `v2` | off | Bare flag (or `v1`) selects the linear append-only server; `v2` selects tree serving. Requires `--hf-checkpoint`. |
 | `--tito-model` | enum | `default` | TITO model family. Named families load their registered fixed template; `default` is best-effort with a checkpoint-native or custom template. |
 | `--allow-stop-token-replace` / `--no-allow-stop-token-replace` | bool | family default | Whether the session server may replace the sampled stop token with the first token of the appended render (GLM stopping at `<\|observation\|>` before a non-tool message). Allowed replacements log a warning; otherwise the request gets HTTP 400. Allowed by default only for `glm47` and `glm53`. Allowing it cannot be combined with `--sglang-enable-streaming-session`. |
-| `--allow-truncated-continuation` / `--no-allow-truncated-continuation` | bool | family default | Whether the session server continues a turn that ended with `finish_reason=length` by first closing its open reasoning and tool-call blocks; otherwise the request gets HTTP 409. Allowed by default for every family that declares a closer; `default`, `inkling` and `muse_spark` declare none and cannot allow it. |
+| `--allow-truncated-continuation` / `--no-allow-truncated-continuation` | bool | family default | Whether the session server continues a turn that ended with `finish_reason=length` by first closing its open reasoning and tool-call blocks; otherwise the request gets HTTP 409. Allowed by default for every family that declares a closer; `default` declares none and cannot allow it. |
 | `--session-server-ip` | str | router IP | Session-server bind address. |
 | `--session-server-external-host` | str | – | Host that peers outside the cluster reach every session server on. Keeps the session servers on the head node. Leave unset when each node sets `MILES_NODE_EXTERNAL_IP`. |
 | `--session-server-port` | int | auto | First port for standalone session-server instances. When unset, each worker port is auto-allocated. |

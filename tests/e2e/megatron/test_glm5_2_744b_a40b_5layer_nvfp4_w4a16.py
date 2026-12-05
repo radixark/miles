@@ -166,8 +166,6 @@ def execute():
 
     perf_args = (
         "--tensor-model-parallel-size 1 "
-        # Let the STE propagate gradients to the original expert parameters.
-        "--no-gradient-accumulation-fusion "
         "--pipeline-model-parallel-size 1 "
         f"--context-parallel-size {ACTOR_NUM_GPUS} "
         f"--expert-model-parallel-size {ACTOR_NUM_GPUS} "
@@ -209,8 +207,7 @@ def execute():
 
     sglang_args = (
         "--sglang-mem-fraction-static 0.7 "
-        "--sglang-enable-dp-attention "
-        "--sglang-attention-backend nsa "
+        "--sglang-attention-backend dsa "
         "--sglang-dsa-decode-backend flashmla_kv "
         "--sglang-dsa-prefill-backend flashmla_sparse "
         "--sglang-dsa-topk-backend flashinfer "
@@ -220,7 +217,7 @@ def execute():
         "--sglang-moe-runner-backend flashinfer_cutedsl "
         "--sglang-moe-a2a-backend none "
         f"--sglang-ep-size {ROLLOUT_GPUS_PER_ENGINE} "
-        f"--sglang-dp-size {ROLLOUT_GPUS_PER_ENGINE} "
+        f"--sglang-attn-dp-size {ROLLOUT_GPUS_PER_ENGINE} "
         "--sglang-moe-dense-tp-size 1 "
         "--sglang-enable-dp-lm-head "
         "--sglang-enable-fp32-lm-head "

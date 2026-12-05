@@ -877,7 +877,7 @@ class TestInferenceEnginePortSchema:
                 server_groups=[{"worker_type": "regular", "num_gpus": 4, "num_gpus_per_engine": 2}]
             )
         )
-        args = make_args(sglang_config=str(config_path), rollout_num_gpus=4, sglang_dp_size=3)
+        args = make_args(sglang_config=str(config_path), rollout_num_gpus=4, sglang_attn_dp_size=3)
 
         ports = {info.name: info for info in specs_inference_engine(args)[0].port_infos}
 
@@ -1179,6 +1179,18 @@ class TestEngineMetaApiKey:
             sglang_api_key="from-args",
         )
         assert meta["sglang_api_key"] == ""
+
+    def test_the_metadata_carries_the_admin_key_flag_only(self, tmp_path, monkeypatch):
+        """An engine miles launches may not read SGLANG_ADMIN_API_KEY (sglang-miles never does), so its cells use the flag."""
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "from-miles-env")
+        assert self._meta_for(tmp_path)["sglang_admin_api_key"] is None
+        assert self._meta_for(tmp_path, sglang_admin_api_key="from-args")["sglang_admin_api_key"] == "from-args"
+        meta = self._meta_for(
+            tmp_path,
+            overrides_yaml="        overrides:\n          admin_api_key: from-override\n",
+            sglang_admin_api_key="from-args",
+        )
+        assert meta["sglang_admin_api_key"] == "from-override"
 
     def test_a_group_pipeline_override_sets_its_cells_health_check_budget(self, tmp_path, monkeypatch):
         monkeypatch.delenv("SGLANG_HEALTH_CHECK_TIMEOUT", raising=False)
@@ -1689,12 +1701,12 @@ class TestGroupDpPortReservation:
             "        num_gpus: 4\n"
             "        num_gpus_per_engine: 2\n"
             "        overrides:\n"
-            "          dp_size: 5\n"
+            "          attn_dp_size: 5\n"
             "      - worker_type: regular\n"
             "        num_gpus: 4\n"
             "        num_gpus_per_engine: 2\n"
         )
-        args = make_args(sglang_config=str(config_path), rollout_num_gpus=8, sglang_dp_size=3)
+        args = make_args(sglang_config=str(config_path), rollout_num_gpus=8, sglang_attn_dp_size=3)
 
         specs = specs_inference_engine(args)
 

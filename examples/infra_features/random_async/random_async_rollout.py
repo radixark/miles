@@ -34,12 +34,12 @@ import threading
 import time
 
 import numpy as np
-import pybase64
 from random_async_sglang_metrics import SGLangMetricsReporter, record_agent_request
 
 from miles.rollout.data_source import DataSource
 from miles.utils.async_utils import run
 from miles.utils.http_utils import post as http_post
+from miles.utils.routed_experts import decode_routed_experts
 from miles.utils.types import Sample, WeightVersionsPerCall
 
 logger = logging.getLogger(__name__)
@@ -70,11 +70,8 @@ def _decode_routed_experts(args, encoded: str, token_count: int, start_len: int 
     row_count = token_count - 1 - start_len
     if row_count < 0:
         raise ValueError(f"routed_experts_start_len={start_len} exceeds token_count - 1 ({token_count - 1})")
-    return np.frombuffer(pybase64.b64decode(encoded.encode("ascii")), dtype=np.int32).reshape(
-        row_count,
-        args.num_layers,
-        args.raw_megatron.base_args["moe_router_topk"],
-    )
+    rows = decode_routed_experts(encoded, row_count, args.num_layers)
+    return rows.reshape(row_count, args.num_layers, args.raw_megatron.base_args["moe_router_topk"])
 
 
 async def _generate_one_random_sample(args, sample: Sample) -> Sample:

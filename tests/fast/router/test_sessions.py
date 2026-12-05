@@ -1,6 +1,7 @@
 """Integration tests for session HTTP routes (create / get / delete / proxy)."""
 
 import asyncio
+import base64
 import json
 import socket
 import uuid
@@ -9,25 +10,34 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
+import numpy as np
 import pytest
 import requests
 from fastapi.responses import JSONResponse
 from tests.fast.fixtures.session_fixtures import make_session_server_config
 
+from miles.rollout.session import core as session_core
+from miles.rollout.session.core import SessionCore
+from miles.rollout.session.samples.codec import decode_samples_and_merge_input_sample
 from miles.rollout.session.server import SessionServer
 from miles.utils.chat_template_utils import strict_message_matches
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer
-from miles.utils.http_utils import find_available_port
+from miles.utils.http_utils import NO_RETRY_HEADER, find_available_port
+from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY
 from miles.utils.test_utils.mock_sglang_server import MockSGLangServer, ProcessResult, with_mock_server
 from miles.utils.test_utils.openai_stream_client import stream_chat_completions
 from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
-
+from miles.utils.types import Sample
 
 _INSTANCE_ID = "0123456789abcdef-0"
 
 
-def _create_session(url: str, *, extra_key: str | None = None) -> str:
-    body = {} if extra_key is None else {"extra_key": extra_key}
+def _create_session(url: str, *, extra_key: str | None = None, priority: int | None = None) -> str:
+    body = {}
+    if extra_key is not None:
+        body["extra_key"] = extra_key
+    if priority is not None:
+        body["priority"] = priority
     return requests.post(f"{url}/sessions", json=body, timeout=5.0).json()["session_id"]
 
 
@@ -631,7 +641,7 @@ class TestChatFakeStreaming:
         assert finish_reason == "stop"
 
 
-# ── additional R3 (non-retract pause modes): derivation and request offsets ──
+# ── additional R3: request offsets and retained routing ──
 
 
 @contextmanager
@@ -667,14 +677,11 @@ def _serve_router(extra_args: dict | None = None):
             server.stop()
 
 
-class TestUseAdditionR3Derivation:
-    """use_addition_r3 is derived once at server bootstrap from
-    pause_generation_mode; it is not independently configurable."""
-
-    @pytest.mark.parametrize(("mode", "expected"), [("abort", True), ("in_place", True), ("retract", False)])
-    def test_mode_mapping(self, mode, expected):
+class TestUseAdditionR3:
+    @pytest.mark.parametrize("mode", ["abort", "in_place", "retract"])
+    def test_all_pause_modes_use_addition_r3(self, mode):
         config = make_session_server_config(hf_checkpoint=None, pause_generation_mode=mode)
-        assert SessionServer(config).use_addition_r3 is expected
+        assert SessionServer(config).use_addition_r3 is True
 
 
 class TestAdditionR3RequestOffset:
@@ -691,7 +698,7 @@ class TestAdditionR3RequestOffset:
             {"role": "tool", "content": tool_content, "tool_call_id": "t0"},
         ]
 
-    @pytest.mark.parametrize("mode", ["abort", "in_place"])
+    @pytest.mark.parametrize("mode", ["abort", "in_place", "retract"])
     def test_incremental_offsets_across_turns_and_rollback(self, mode):
         with _serve_router({"use_rollout_routing_replay": True, "pause_generation_mode": mode}) as env:
             session_id = _create_session(env.url)
@@ -722,16 +729,9 @@ class TestAdditionR3RequestOffset:
             records = requests.get(f"{env.url}/sessions/{session_id}", timeout=5.0).json()["records"]
             assert [r["request"]["routed_experts_start_len"] for r in records] == [0, len(checkpoint1) - 1]
 
-    def test_retract_request_has_no_start_len(self):
-        with _serve_router({"use_rollout_routing_replay": True, "pause_generation_mode": "retract"}) as env:
-            session_id = _create_session(env.url)
-            assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 200
-            body = env.backend.request_log[-1]
-            assert body["return_routed_experts"] is True
-            assert "routed_experts_start_len" not in body
-
-    def test_in_place_without_replay_sends_false_flag_and_no_start_len(self):
-        with _serve_router({"pause_generation_mode": "in_place"}) as env:
+    @pytest.mark.parametrize("mode", ["abort", "in_place", "retract"])
+    def test_without_replay_sends_false_flag_and_no_start_len(self, mode):
+        with _serve_router({"pause_generation_mode": mode}) as env:
             session_id = _create_session(env.url)
             assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 200
             body = env.backend.request_log[-1]
@@ -770,3 +770,235 @@ class TestSessionExtraKey:
 
         assert response.status_code == 200
         assert len(response.json()["session_id"]) == 32
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_retract_samples_preserve_decode_time_routing(version, monkeypatch):
+    original_response = MockSGLangServer._compute_chat_completions_response
+    turn = 0
+
+    def response_with_routing(self, payload):
+        nonlocal turn
+        turn += 1
+        response = original_response(self, payload)
+        meta = response["choices"][0]["meta_info"]
+        rows = len(payload["input_ids"]) + len(meta["output_token_logprobs"]) - 1
+        # Later prefills route the same prefix differently; retained decode rows must win.
+        routing = np.full((rows, 2, 2), turn, dtype=np.int32)
+        patch_rows = routing[payload.get("routed_experts_start_len", 0) :]
+        meta["routed_experts"] = base64.b64encode(patch_rows.tobytes()).decode("ascii")
+        return response
+
+    monkeypatch.setattr(MockSGLangServer, "_compute_chat_completions_response", response_with_routing)
+    with _serve_router(
+        {
+            "use_session_server": version,
+            "use_rollout_routing_replay": True,
+            "pause_generation_mode": "retract",
+            "num_layers": 2,
+            "moe_router_topk": 2,
+            "session_sample_picker_path": "miles.rollout.session.v2.picker_hub.drop_same_prompt_retries",
+            "session_sample_postprocessor_path": "miles.rollout.session.v2.postprocessor_hub.default_postprocess",
+        }
+    ) as env:
+        env.backend.process_fn = lambda prompt: ProcessResult(text="one two three", finish_reason="stop")
+        session_id = _create_session(env.url)
+        endpoint = f"{env.url}/sessions/{session_id}"
+        messages = [{"role": "user", "content": "hi"}]
+        first = _post_chat(env.url, session_id, {"messages": messages})
+        assert first.status_code == 200, first.text
+        checkpoint = requests.get(endpoint, timeout=5.0).json()["metadata"]["accumulated_token_ids"]
+        first_rows = len(checkpoint) - 1
+
+        messages.extend([first.json()["choices"][0]["message"], {"role": "user", "content": "continue"}])
+        second = _post_chat(env.url, session_id, {"messages": messages})
+        assert second.status_code == 200, second.text
+        final_tokens = requests.get(endpoint, timeout=5.0).json()["metadata"]["accumulated_token_ids"]
+        response = requests.post(f"{endpoint}/samples", json={"max_seq_len": None}, timeout=5.0)
+        assert response.status_code == 200, response.text
+        (sample,) = decode_samples_and_merge_input_sample(response.content, Sample()).samples
+
+        expected = np.full((len(final_tokens) - 1, 2, 2), 2, dtype=np.int32)
+        expected[:first_rows] = 1
+        assert sample.tokens == final_tokens
+        np.testing.assert_array_equal(sample.rollout_routed_experts, expected)
+
+
+def _fake_502(body: bytes, *, transport_error: str | None = "other", error: str = "lost") -> dict:
+    return {
+        "request_body": body,
+        "response_body": json.dumps({"error": error}).encode(),
+        "status_code": 502,
+        "headers": {"content-type": "application/json"},
+        "transport_error": transport_error,
+    }
+
+
+def test_a_turn_lost_in_transport_is_retried_and_recorded_once(router_env):
+    proxy, lost = SessionServer.do_proxy, []
+
+    async def lose_the_first_turn(self, request, path, *, body, headers):
+        if path == "v1/chat/completions" and not lost:
+            lost.append(path)
+            return _fake_502(body)
+        return await proxy(self, request, path, body=body, headers=headers)
+
+    session_id = _create_session(router_env.url)
+    with (
+        patch.object(SessionServer, "do_proxy", lose_the_first_turn),
+        patch.object(session_core, "_PROXY_TURN_RETRY_DELAY", 0),
+    ):
+        response = _post_chat(router_env.url, session_id, {"messages": [{"role": "user", "content": "hi"}]})
+
+    records = requests.get(f"{router_env.url}/sessions/{session_id}", timeout=5.0).json()["records"]
+    assert (response.status_code, len(lost), len(records)) == (200, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("result_extra", "expected_no_retry"),
+    [({"transport_error": None}, "false"), ({}, None)],
+    ids=["local_timeout_marks_no_retry", "upstream_502_stays_retryable"],
+)
+def test_non_retryable_502_sets_no_retry_only_for_local_transport_errors(router_env, result_extra, expected_no_retry):
+    calls = []
+
+    async def respond_502(self, request, path, *, body, headers):
+        calls.append(path)
+        return {
+            "request_body": body,
+            "response_body": b'{"error": "bad gateway"}',
+            "status_code": 502,
+            "headers": {"content-type": "application/json"},
+            **result_extra,
+        }
+
+    session_id = _create_session(router_env.url)
+    with patch.object(SessionServer, "do_proxy", respond_502):
+        failed = _post_chat(router_env.url, session_id, {"messages": [{"role": "user", "content": "hi"}]})
+    assert (failed.status_code, len(calls), failed.headers.get(NO_RETRY_HEADER)) == (502, 1, expected_no_retry)
+
+
+@pytest.mark.asyncio
+async def test_openai_sdk_does_not_retry_502_with_no_retry_header(router_env):
+    openai = pytest.importorskip("openai")
+    calls = []
+
+    async def respond_502(self, request, path, *, body, headers):
+        calls.append(path)
+        return _fake_502(body, transport_error=None, error="timed out")
+
+    session_id = _create_session(router_env.url)
+    client = openai.AsyncOpenAI(base_url=f"{router_env.url}/sessions/{session_id}/v1", api_key="test")
+    assert client.max_retries > 0
+    try:
+        with patch.object(SessionServer, "do_proxy", respond_502):
+            with pytest.raises(openai.InternalServerError):
+                await client.chat.completions.create(model="mock-model", messages=[{"role": "user", "content": "hi"}])
+    finally:
+        await client.close()
+
+    assert len(calls) == 1
+
+
+def test_exhausted_transport_retries_sets_no_retry_header(router_env):
+    calls = []
+
+    async def always_lost(self, request, path, *, body, headers):
+        calls.append(path)
+        return _fake_502(body, error="backend lost")
+
+    session_id = _create_session(router_env.url)
+    with (
+        patch.object(SessionServer, "do_proxy", always_lost),
+        patch.object(session_core, "_PROXY_TURN_RETRY_DELAY", 0),
+    ):
+        failed = _post_chat(router_env.url, session_id, {"messages": [{"role": "user", "content": "hi"}]})
+    assert (failed.status_code, len(calls), failed.headers.get(NO_RETRY_HEADER)) == (502, 60, "false")
+
+
+@pytest.mark.asyncio
+async def test_proxy_turn_stops_retrying_when_session_closes_during_sleep():
+    calls = 0
+
+    async def always_lost(request, path, *, body, headers):
+        nonlocal calls
+        calls += 1
+        return _fake_502(body)
+
+    core = SessionCore(SimpleNamespace(do_proxy=always_lost), registry=None, config=None)
+    session = SimpleNamespace(closing=False)
+
+    async def close_on_sleep(_delay):
+        session.closing = True
+
+    try:
+        with patch.object(session_core.asyncio, "sleep", close_on_sleep):
+            result = await core._proxy_turn(
+                session, method="POST", query="", body=b"{}", headers={}, request_body={}, max_retries=5
+            )
+    finally:
+        await core.close()
+
+    assert (result["status_code"], calls, result["headers"].get(NO_RETRY_HEADER)) == (502, 1, "false")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transport_error", "expected_status", "expected_calls", "expected_no_retry"),
+    [("other", 502, 1, "false"), ("connect", 200, 2, None)],
+    ids=["post_dispatch_not_retried", "connect_error_retried"],
+)
+async def test_store_backed_turn_retries_only_connect_errors(
+    transport_error, expected_status, expected_calls, expected_no_retry
+):
+    calls = 0
+
+    async def fake_proxy(request, path, *, body, headers):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _fake_502(body, transport_error=transport_error)
+        return {"status_code": 200, "headers": {}, "response_body": b"{}"}
+
+    core = SessionCore(SimpleNamespace(do_proxy=fake_proxy), registry=None, config=None)
+    try:
+        with patch.object(session_core, "_PROXY_TURN_RETRY_DELAY", 0):
+            result = await core._proxy_turn(
+                SimpleNamespace(closing=False),
+                method="POST",
+                query="",
+                body=b"{}",
+                headers={},
+                request_body={OUTPUT_STORE_REQUEST_KEY: True},
+            )
+    finally:
+        await core.close()
+
+    assert (result["status_code"], calls, result["headers"].get(NO_RETRY_HEADER)) == (
+        expected_status,
+        expected_calls,
+        expected_no_retry,
+    )
+
+
+class TestSessionPriority:
+    MESSAGES = [{"role": "user", "content": "prioritize me"}]
+
+    @pytest.mark.parametrize(
+        ("session_priority", "client_body", "expected"),
+        [
+            (0, {}, 0),
+            (3, {"priority": 99}, 3),
+            (None, {"priority": 99}, 99),
+        ],
+        ids=["absent", "overrides_client", "session_unset"],
+    )
+    def test_session_priority_is_forwarded_and_overrides_client_priority(
+        self, router_env, session_priority, client_body, expected
+    ):
+        session_id = _create_session(router_env.url, priority=session_priority)
+
+        response = _post_chat(router_env.url, session_id, {"messages": self.MESSAGES, **client_body})
+
+        assert response.status_code == 200
+        assert router_env.backend.request_log[-1]["priority"] == expected
