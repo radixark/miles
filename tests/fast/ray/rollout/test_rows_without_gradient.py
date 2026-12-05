@@ -120,12 +120,33 @@ class TestRowsWithoutGradient:
     }
 
     def test_rows_with_no_loss_token_or_a_zero_advantage_are_left_out(self) -> None:
-        args = SimpleNamespace(sample_without_loss_has_no_gradient=True, zero_advantage_has_no_gradient=True)
+        args = SimpleNamespace(
+            sample_without_loss_has_no_gradient=True,
+            zero_advantage_has_no_gradient=True,
+            enable_sample_ownership_checker=False,
+        )
 
         assert _rows_without_gradient(args, self._DATA) == {1, 2}
 
+    @pytest.mark.parametrize("output_counts, expected", [([1, 1, 1, 1], {1, 2}), ([1, 2, 2, 1], frozenset())])
+    def test_the_ownership_checker_keeps_every_row_when_a_source_has_several_outputs(
+        self, output_counts: list[int], expected: set[int]
+    ) -> None:
+        """The checker needs each source's outputs all trained or all dropped, which a row-wise cut can break."""
+        args = SimpleNamespace(
+            sample_without_loss_has_no_gradient=True,
+            zero_advantage_has_no_gradient=True,
+            enable_sample_ownership_checker=True,
+        )
+
+        assert _rows_without_gradient(args, {**self._DATA, "lineage_output_counts": output_counts}) == expected
+
     def test_a_loss_with_other_terms_only_leaves_out_rows_with_no_loss_token(self) -> None:
-        args = SimpleNamespace(sample_without_loss_has_no_gradient=True, zero_advantage_has_no_gradient=False)
+        args = SimpleNamespace(
+            sample_without_loss_has_no_gradient=True,
+            zero_advantage_has_no_gradient=False,
+            enable_sample_ownership_checker=False,
+        )
 
         assert _rows_without_gradient(args, self._DATA) == {1}
 
@@ -136,7 +157,11 @@ class TestRowsWithoutGradient:
 
     def test_a_precomputed_advantage_column_overrides_the_reward(self) -> None:
         """With an "advantages" column the reward is no longer the advantage, so a zero reward proves nothing."""
-        args = SimpleNamespace(sample_without_loss_has_no_gradient=True, zero_advantage_has_no_gradient=True)
+        args = SimpleNamespace(
+            sample_without_loss_has_no_gradient=True,
+            zero_advantage_has_no_gradient=True,
+            enable_sample_ownership_checker=False,
+        )
 
         assert _rows_without_gradient(args, {**self._DATA, "advantages": [[1.0]] * 4}) == {1}
 

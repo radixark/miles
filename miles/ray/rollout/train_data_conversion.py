@@ -506,6 +506,9 @@ def _rows_without_gradient(args: Any, data: dict[str, Any]) -> frozenset[int]:
     """Rows whose loss is identically zero, so training on them cannot change the gradient."""
     if not args.sample_without_loss_has_no_gradient:
         return frozenset()
+    # the ownership checker needs every output of a source trained, or every one dropped
+    if args.enable_sample_ownership_checker and any(count > 1 for count in data["lineage_output_counts"]):
+        return frozenset()
     rows = {row for row, loss_mask in enumerate(data["loss_masks"]) if not any(loss_mask)}
     # An "advantages" column replaces the reward as the advantage.
     if args.zero_advantage_has_no_gradient and "advantages" not in data:
