@@ -100,6 +100,9 @@ def _apply_bridge_runtime_config(provider, args: TrainerConfig) -> None:
     # The HF checkpoint can contain an MTP module even when this run trains only
     # the target model. An explicit runtime value, including None, overrides it.
     provider.mtp_num_layers = args.backend.mtp_num_layers
+    # One MTP layer applied at every depth; without this the bridge builds one layer per depth, which a
+    # one-layer checkpoint cannot load.
+    provider.mtp_use_repeated_layer = args.backend.mtp_use_repeated_layer
 
     # TEGroupedLinear rounds the routed-expert weights onto this format's grid once per forward-backward pass.
     provider.moe_expert_fake_quant = args.routed_expert_qat

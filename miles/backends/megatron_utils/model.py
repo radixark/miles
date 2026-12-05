@@ -879,17 +879,19 @@ def train(
                 pre_hook_enabled = True
 
         mtp_losses = None
+        mtp_depth_losses: list[float] = []
         if args.enable_mtp_training:
             from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 
             mtp_loss_scale = 1.0 if args.backend.calculate_per_token_loss else 1 / num_microbatches[step_id]
             MTPLossLoggingHelper.reduce_loss_in_tracker()
             tracker = MTPLossLoggingHelper.tracker
-            # here we assume only one mtp layer
-            if "values" in tracker:
-                mtp_losses = (tracker["values"] * mtp_loss_scale).item()
-            elif "loss_values" in tracker:
-                mtp_losses = (tracker["loss_values"] * mtp_loss_scale).item()
+            # One value per MTP depth; `mtp_loss` is their mean.
+            for key in ("values", "loss_values"):
+                if key in tracker:
+                    mtp_depth_losses = (tracker[key] * mtp_loss_scale).reshape(-1).tolist()
+                    mtp_losses = sum(mtp_depth_losses) / len(mtp_depth_losses)
+                    break
 
             if mtp_losses is not None:
                 MTPLossLoggingHelper.clean_loss_in_tracker()
@@ -911,6 +913,9 @@ def train(
             extra_metrics = {}
             if args.enable_mtp_training and mtp_losses is not None:
                 extra_metrics["mtp_loss"] = mtp_losses
+                if len(mtp_depth_losses) > 1:
+                    for depth, depth_loss in enumerate(mtp_depth_losses, start=1):
+                        extra_metrics[f"mtp_loss_depth_{depth}"] = depth_loss
 
             if not disable_optimizer:
                 for param_group_id, param_group in enumerate(optimizer.param_groups):
