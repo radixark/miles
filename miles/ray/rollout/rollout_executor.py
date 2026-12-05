@@ -60,7 +60,7 @@ from miles.utils.output_store.dropped import store_refs_of, take_dropped_refs
 from miles.utils.output_store.plan import StorePlanError
 from miles.utils.simple_checkpointer import atomic_save_folder
 from miles.utils.timer import timer
-from miles.utils.tracking_utils.tracking import init_tracking
+from miles.utils.tracking_utils.tracking import finish_tracking, init_tracking
 from miles.utils.weight_version import assert_samples_weight_version_sane, assert_weight_version_is_published
 from miles.utils.workers.rpc.common.metadata import DedicatedRpcLoopWorker
 from miles.utils.workers.worker_provider.base import BaseWorkerProvider
@@ -189,6 +189,9 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         if self._disposed or self._init_once.state is InitState.NOT_INITED:
             return
         self._disposed = True
+        # This actor is a secondary W&B writer, which uploads its rows in the background and never marks the run
+        # finished. Finish it before the driver kills the actor, or its last rows, the final eval's among them, are lost.
+        finish_tracking()
 
         if self.generate_rollout is not None and not self.use_legacy_rollout_v1:
             await maybe_await(self.generate_rollout.dispose())
