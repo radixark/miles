@@ -71,6 +71,7 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "num_trained_rollouts": ValueSpec(codec="auto"),
     "num_score_only_microbatches": ValueSpec(codec="auto"),
     "num_scored_rollouts": ValueSpec(codec="auto"),
+    "trained_seq_lens": ValueSpec(codec="auto"),
     "num_local_rows_per_step": ValueSpec(codec="auto"),
 }
 
@@ -496,6 +497,8 @@ def split_train_data_by_dp_scheduled_raw(
         shard["num_trained_rollouts"] = schedule.num_trained_rollouts
         shard["num_score_only_microbatches"] = schedule.num_score_only_microbatches
         shard["num_scored_rollouts"] = schedule.num_scored_rollouts
+        if num_trained_rows < len(total_lengths):
+            shard["trained_seq_lens"] = [total_lengths[row] for partition in trained_partitions for row in partition]
     return shards
 
 
@@ -555,6 +558,7 @@ def split_train_data_by_dp_raw(args, data: dict[str, Any], *, dp_size: int) -> l
         for shard in shards:
             shard["num_local_rows_per_step"] = len(rows) // dp_size
             shard["num_trained_rollouts"] = [len(rows)]
+            shard["trained_seq_lens"] = [total_lengths[row] for row in rows]
     return shards
 
 
@@ -657,8 +661,8 @@ def process_rollout_data_shard(args, rollout_data):
     partition = rollout_data.pop("partition")
     total_lengths = rollout_data["total_lengths"]
 
-    # save the seqlen of the whole rollout batch
-    Timer().seq_lens = total_lengths
+    # the perf metrics count the tokens trained on; present only when the split left rows out
+    Timer().seq_lens = rollout_data.pop("trained_seq_lens", total_lengths)
     rollout_data["total_lengths"] = [total_lengths[i] for i in partition]
 
     return rollout_data

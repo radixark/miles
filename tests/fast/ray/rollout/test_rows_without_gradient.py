@@ -204,17 +204,19 @@ class TestRowsOfTrainingSideSchedule:
         assert _rows_of_training_side_schedule(_training_side_args(), data, dp_size=2) == list(range(8))
 
     def test_the_shards_tell_the_trainer_how_many_rows_a_step_holds(self) -> None:
-        data = _training_side_data([1.0, 0.0, -1.0, 0.0, 0.0, 0.5, 0.0, -0.5])
+        data = _training_side_data([1.0, 0.0, -1.0, 0.0, 0.0, 0.5, 0.0, -0.5], lengths=[1, 2, 3, 4, 5, 6, 7, 8])
 
         shards = split_train_data_by_dp_raw(_training_side_args(), data, dp_size=2)
 
         assert [list(shard["partition"]) for shard in shards] == [[0, 5], [2, 7]]
         assert all(shard["num_local_rows_per_step"] == 2 for shard in shards)
         assert all(shard["num_trained_rollouts"] == [4] for shard in shards)
+        # the perf metrics count only the tokens trained on
+        assert all(shard["trained_seq_lens"] == [1, 3, 6, 8] for shard in shards)
 
     def test_shards_of_a_rollout_trained_in_full_carry_no_row_count(self) -> None:
         data = _training_side_data([1.0, 0.5, -1.0, 0.25, -0.25, 0.5, 2.0, -0.5])
 
         shards = split_train_data_by_dp_raw(_training_side_args(), data, dp_size=2)
 
-        assert all("num_local_rows_per_step" not in shard for shard in shards)
+        assert all("num_local_rows_per_step" not in shard and "trained_seq_lens" not in shard for shard in shards)
