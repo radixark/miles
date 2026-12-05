@@ -106,3 +106,48 @@ def test_local_only_k31_partial_rejects_default_hub_download():
     assert args.model_org == ""
     with pytest.raises(ValueError, match="not hosted on HuggingFace"):
         run_kimi_k3._prepare_download(args)
+
+
+def test_attn_dp_decode_graph_bs_stays_non_empty_for_small_concurrency(monkeypatch):
+    """Low --rollout-max-concurrency under attn DP must still capture at least the single attn_tp batch size."""
+    from types import SimpleNamespace
+
+    captured = {}
+
+    def _capture_execute_train(**kwargs):
+        captured["train_args"] = kwargs["train_args"]
+
+    monkeypatch.setattr(
+        run_kimi_k3.ScriptArgs,
+        "create_backend",
+        lambda self: SimpleNamespace(execute_train=_capture_execute_train),
+    )
+    args = run_kimi_k3.ScriptArgs(
+        model_name="Kimi-K3.1",
+        hardware="H200",
+        num_nodes=4,
+        num_gpus_per_node=8,
+        pipeline_parallel_size=8,
+        context_parallel_size=2,
+        tp_size_override=2,
+        ep_size_override=4,
+        rollout_tp_size=32,
+        rollout_ep_size=32,
+        rollout_attn_dp_size=4,
+        rollout_max_concurrency=16,
+        skip_saving=True,
+    )
+    run_kimi_k3._train(args)
+    assert "--sglang-cuda-graph-bs-decode 8 " in captured["train_args"]
+
+
+def test_w4a16_lora_launchers_handle_concurrency_1_and_reject_rollout_bf16():
+    """Both W4A16 launchers must reserve >=1 request of KV at concurrency 1 and reject --rollout-bf16."""
+    from scripts.run_kimi_k31_w4a16_lora_16xb300 import ScriptArgs as B300Args
+    from scripts.run_kimi_k31_w4a16_lora_32xh200 import ScriptArgs as H200Args
+
+    for cls in (H200Args, B300Args):
+        args = cls(rollout_max_concurrency=1, skip_saving=True)
+        assert args.sglang_max_total_tokens > 0
+        with pytest.raises(ValueError, match="--rollout-bf16"):
+            cls(rollout_bf16=True, skip_saving=True)

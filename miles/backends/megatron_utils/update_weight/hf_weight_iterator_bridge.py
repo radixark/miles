@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 
 class HfWeightIteratorBridge(MegatronHfWeightIteratorBase):
+    lora_export_gathers_pp = True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -90,17 +92,19 @@ class HfWeightIteratorBridge(MegatronHfWeightIteratorBase):
             param.data = original_data
         yield from _iter_mm_tower_units(self.args, materialize=materialize)
 
-    def _export_pp_local_lora(self, adapter):
+    def _iter_pp_local_lora(self, adapter):
         if adapter is None:
-            return self._export_current_adapter()
+            for name, weight in self.iter_current_adapter():
+                yield [(name, weight)]
+            return
 
         from megatron.bridge.peft.multi_lora_layers import expose_adapter_slot
 
         from ..lora.slots import slice_lora_to_rank
 
         with expose_adapter_slot(self.model, adapter.slot):
-            named_tensors = self._export_current_adapter()
-        return [(h, slice_lora_to_rank(h, w, adapter.rank)) for h, w in named_tensors]
+            for name, weight in self.iter_current_adapter():
+                yield [(name, slice_lora_to_rank(name, weight, adapter.rank))]
 
     def _export_current_adapter(self) -> list:
         return list(self.iter_current_adapter())

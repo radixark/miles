@@ -174,7 +174,11 @@ def validate_args(args):
         "which miles does not launch; use --sglang-attn-dp-size for attention DP"
     )
 
-    if sglang_attention_dp_enabled(attn_dp_size=args.sglang_attn_dp_size):
+    # An explicit engine load-balancing policy must receive requests without a router-selected DP rank.
+    if (
+        sglang_attention_dp_enabled(attn_dp_size=args.sglang_attn_dp_size)
+        and args.sglang_load_balance_method == "auto"
+    ):
         args.router_dp_aware = True
 
     if args.sglang_router_policy is None and args.use_session_server:

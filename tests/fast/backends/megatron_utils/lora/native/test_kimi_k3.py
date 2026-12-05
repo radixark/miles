@@ -382,6 +382,34 @@ def test_expert_grad_flags():
     assert experts.lora_fc1_adapter.w1_B.allreduce is False
 
 
+def test_mxfp4_uint8_expert_hosts_preserve_allreduce_flag():
+    """Synthetic BF16 refs built for uint8 MXFP4 hosts must inherit .allreduce=False for DDP and checkpointing."""
+    moe = nn.Module()
+    moe.config = SimpleNamespace(moe_latent_size=LATENT, moe_ffn_hidden_size=5, expert_tensor_parallel_size=1)
+    moe.experts = nn.Module()
+    moe.experts.num_local_experts = 3
+    for attr, out_features, in_features, packed_cols in (
+        ("linear_fc1", 10, LATENT, 4),
+        ("linear_fc2", LATENT, 5, 3),
+    ):
+        host = nn.Module()
+        host.in_features = in_features
+        host.params_dtype = torch.bfloat16
+        for idx in range(3):
+            weight = nn.Parameter(torch.zeros(out_features, packed_cols, dtype=torch.uint8), requires_grad=False)
+            weight.allreduce = False
+            host.register_parameter(f"weight{idx}", weight)
+        setattr(moe.experts, attr, host)
+
+    targets = tuple(f"{PREFIX}*.block_sparse_moe.experts.*.{leaf}" for leaf in ("w1", "w3", "w2"))
+    K3.experts.attach(moe, None, named(_context(targets), f"{PREFIX}4.block_sparse_moe.experts."))
+    fc1_params = list(moe.experts.lora_fc1_adapter.parameters())
+    fc2_params = list(moe.experts.lora_fc2_adapter.parameters())
+    assert fc1_params and fc2_params
+    assert all(p.dtype == torch.bfloat16 and p.allreduce is False for p in (*fc1_params, *fc2_params))
+    assert moe.experts.lora_fc1_adapter.w1_A.shape == (RANK, LATENT)
+
+
 def test_expert_adapters_reduce_like_their_expert_weights_without_ep(monkeypatch):
     """At EP 1 the TP ranks' experts see different sequence-parallel tokens; MCore reduces the expert weights over
     expert DP, which spans them, and the adapters must follow."""
