@@ -32,7 +32,15 @@ from tests.e2e.conftest_dumper import (
 from miles.utils.external_utils import command_utils
 
 # Only the hopper Kubernetes stage has a cluster: a blackwell dispatch would run it on a Ray stage.
-register_cuda_ci(est_time=2300, suite="stage-c-8-gpu-h200-k8s", labels=["short"], hardware=["hopper"], num_gpus=8)
+# Its Kubernetes run outgrows the regular per-test budget, so it runs nightly there.
+register_cuda_ci(
+    est_time=2800,
+    suite="stage-c-8-gpu-h200-k8s",
+    labels=["short"],
+    hardware=["hopper"],
+    nightly=True,
+    num_gpus=8,
+)
 register_rocm_ci(est_time=1800, suite="stage-c-8-gpu-mi350", labels=["short"])
 
 

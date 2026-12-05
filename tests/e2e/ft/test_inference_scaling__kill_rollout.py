@@ -7,7 +7,7 @@ from tests.ci.ci_register import register_cuda_ci
 from tests.e2e.ft.conftest_ft.scenario_inference_scaling import run_ci
 
 register_cuda_ci(
-    est_time=3600,
+    est_time=800,
     suite="stage-c-8-gpu-h200-k8s",
     labels=["ft-long"],
     # Only the hopper Kubernetes stage has a cluster: a blackwell dispatch would run it on a Ray stage.
