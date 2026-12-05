@@ -35,7 +35,7 @@ environment variables too; an unset one keeps its default in `CollectorConfig`
 | `MILES_DASHBOARD_FORWARD_PROMETHEUS` | `1` also pushes dashboard gauges to the `--use-prometheus` collector for external Grafana |
 
 `MILES_DASHBOARD=1` turns on the dashboard's run observer (`observer.py`). It starts a named collector actor on the
-driver node, which runs one NVML sampler per GPU node and an sglang
+driver node, which runs one NVML sampler per GPU node the run's placement groups hold and an sglang
 engine-metric scraper, and forwards what every process of the run reports
 (timer phases, sample lifecycles, metrics, engine topology, sandbox health)
 to it. Everything is appended under `{dump-details}/dashboard/` (append-only
