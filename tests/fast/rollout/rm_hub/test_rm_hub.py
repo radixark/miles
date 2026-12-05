@@ -31,6 +31,7 @@ class TestAsyncRm:
             ("math", r"so the answer is $\fbox{42}$.", "42", 1),
             ("f1", "hello world", "hello world", 1.0),
             ("dapo", "Answer: 42", "42", {"score": 1.0}),
+            ("dapo", "**Final Answer:** 42", "42", {"score": 1.0, "acc": True}),
             ("deepscaler", r"</think>\boxed{42}", "42", 1),
             ("gpqa", "Answer: A", "A", 1.0),
             ("boxed_f1", r"Final answer is \boxed{hello world}", "hello world", 1.0),
@@ -40,6 +41,8 @@ class TestAsyncRm:
             ("boxed_gemma_math", r"thinking<channel|>So the result is \boxed{\frac{1}{2}}.", "0.5", 1),
             ("boxed_dapo", r"<think>2+3=5</think> So the result is \boxed{5}.", "5", {"score": 1.0}),
             ("boxed_dapo", r"<think>2+3=5</think> So the result is \boxed{6}.", "5", {"score": -1.0}),
+            # boxed_dapo re-wraps the box as `Answer: ...`; the boxed answer keeps its own `*`.
+            ("boxed_dapo", r"So the result is \boxed{x^*}.", "5", {"score": -1.0, "pred": "x^*"}),
             ("boxed_math", "no box here", "5", 0),
             # A box only inside unfinished reasoning must not count for graders that need a closer.
             ("boxed_deepscaler", r"<think>so \boxed{5} maybe", "5", 0),
