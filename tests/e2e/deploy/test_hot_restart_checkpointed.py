@@ -10,7 +10,6 @@ register_cuda_ci(
     hardware=["hopper"],
     nightly=True,
     num_gpus=8,
-    disabled="on the Kubernetes stage the hot restart changes the engine and trainer pod templates, which takeover_scope rejects (#5151)",
 )
 
 if __name__ == "__main__":
