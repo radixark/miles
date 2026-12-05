@@ -857,7 +857,8 @@ class MegatronTrainRayActor(TrainRayActor):
                     for m in all_replay_managers:
                         if self._use_rollout_replay(m):
                             m.clear_all_forward()
-                    if num_score_only_microbatches:
+                    # rollout log-probs are optional (a custom generate may return none)
+                    if num_score_only_microbatches and "rollout_log_probs" in rollout_data:
                         rollout_data["train_rollout_logprob_abs_diff"] = train_rollout_logprob_abs_diffs(rollout_data)
 
                 if self.args.use_critic:
