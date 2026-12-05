@@ -31,7 +31,7 @@ class TestPoolPodsAskForTheRdmaDevices:
         """Without the device plugin's resource a pod has no /dev/infiniband, and an RDMA weight transfer cannot start."""
         limits = _limits_of_pools("--set", f"infra.rdmaResource={RDMA_RESOURCE}")
 
-        assert limits["engine"] == {"nvidia.com/gpu": 4, RDMA_RESOURCE: 1}
+        assert limits["engine"] == {"nvidia.com/gpu": "4", RDMA_RESOURCE: "1"}
 
     def test_a_pod_without_gpus_does_not(self):
         """Only the pods that load weights transfer them."""
@@ -41,4 +41,4 @@ class TestPoolPodsAskForTheRdmaDevices:
 
     def test_a_cluster_that_names_no_resource_gets_the_limits_it_had(self):
         """An empty name is the default, and it has to leave every pod as it was."""
-        assert _limits_of_pools()["engine"] == {"nvidia.com/gpu": 4}
+        assert _limits_of_pools()["engine"] == {"nvidia.com/gpu": "4"}
