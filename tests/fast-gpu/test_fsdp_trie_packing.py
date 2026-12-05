@@ -6,6 +6,7 @@ builder and logits path on tiny models with the real kernels:
 
 - Qwen3 with and without a sliding-window layer: full attention on FA4's masked kernel, sliding windows
   on flash-attn
+- Qwen3-VL with images and a video, its vision tower on flash-attn
 """
 
 from tests.ci.ci_register import register_cuda_ci
@@ -23,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from tests.fast.backends.fsdp_utils.test_trie_attention import random_trie_layout
+from tests.fast.backends.fsdp_utils.test_trie_packing_hf import _tiny_vl_model, _vl_samples
 from tests.fast.backends.training_utils.reference_trie_attention import reference_trie_attention
 from transformers import Qwen3Config
 from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
@@ -42,6 +44,8 @@ from miles.backends.fsdp_utils.adaptations.trie_attention import (
 from miles.backends.fsdp_utils.adaptations.trie_gather import gather_rows, trie_chains
 from miles.backends.training_utils.data import context_parallel
 from miles.backends.training_utils.data import rollout as data_utils
+from miles.backends.training_utils.data.token_space_media_process import resolved_multimodal_train_inputs
+from miles.backends.training_utils.data.trie_batch import trie_sample_fields
 from miles.backends.training_utils.data.trie_packing import build_trie_layout, pack_trie_bins
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -140,10 +144,18 @@ def _solo_log_probs(model, samples) -> list[torch.Tensor]:
     for index, total in enumerate(samples["total_lengths"]):
         tokens, response = samples["tokens"][index].cuda(), samples["response_lengths"][index]
         positions = torch.arange(total, device="cuda")[None]
+        media = (
+            resolved_multimodal_train_inputs(samples["multimodal_train_inputs"])[index]
+            if "multimodal_train_inputs" in samples
+            else {}
+        )
+        inputs = {name: value.cuda() for name, value in media.items()}
         logits = model(
             input_ids=tokens[None],
+            # a VL model would otherwise derive positions of its own from the media
             position_ids=positions,
             use_cache=False,
+            **inputs,
         ).logits
         out.append(_response_log_probs(logits[0, total - response - 1 : total - 1], tokens[-response:]))
     return out
@@ -153,6 +165,7 @@ def _trie_log_probs(model, samples) -> list[torch.Tensor]:
     """The micro-batch as one trie row, through the actor's input builder and response-only logits."""
     register_trie_attention("flash_attention_2")
     model.set_attn_implementation(trie_attn_implementation(model.config, "flash_attention_2"))
+    samples.update(trie_sample_fields(samples))  # as get_data_iterator does
     iterator = data_utils.DataIterator(samples, micro_batch_indices=[list(range(len(samples["tokens"])))])
     batch = data_utils.get_batch(iterator, list(samples), pad_multiplier=128, qkv_format="thd", trie_packing=True)
     layout = batch["trie_layout"]
@@ -332,6 +345,33 @@ def test_trie_row_gradients_are_as_accurate_as_standard_packing(nccl_world, sing
         ratios.append(errors[1] / errors[0])
 
     assert geometric_mean(ratios) <= _ACCURACY_RATIO, f"trie / standard packing error per batch: {ratios}"
+
+
+def test_images_merge_on_content_and_each_is_fed_once(single_rank):
+    """Prompts differing only in their image stay apart, a shared image is fed to the vision tower once, and
+    images and a video in responses land at their placeholders."""
+    model = _tiny_vl_model().to("cuda", torch.bfloat16)
+    # on the GPU ahead of the micro-batches, as prepare_rollout_data rebuilds them
+    samples = _vl_samples(device="cuda")
+
+    model.zero_grad()
+    solo = torch.cat(_solo_log_probs(model, samples))
+    solo.sum().backward()
+    solo_grads = {
+        name: parameter.grad.float().clone()
+        for name, parameter in model.named_parameters()
+        if parameter.grad is not None
+    }
+    model.zero_grad()
+    trie = torch.cat(_trie_log_probs(model, samples))
+    trie.sum().backward()
+
+    torch.testing.assert_close(trie, solo, rtol=0, atol=_LOG_PROB_ATOL)
+    assert {name for name, parameter in model.named_parameters() if parameter.grad is not None} == set(solo_grads)
+    for name, parameter in model.named_parameters():
+        if name in solo_grads:
+            error = (parameter.grad.float() - solo_grads[name]).norm() / solo_grads[name].norm().clamp(min=1e-12)
+            assert error <= _GRAD_RTOL, f"{name}: relative gradient error {error:.3g}"
 
 
 def test_gather_rows_sums_a_shared_rows_copies_in_fp32():

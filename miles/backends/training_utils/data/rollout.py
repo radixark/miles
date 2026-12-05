@@ -122,6 +122,8 @@ def prepare_rollout_data(
             mm_processor_worker_num=args.trainer_mm_processor_worker_num,
             # Megatron-Bridge and torch-native models place their media rows and rotate by themselves.
             with_sglang_placement=args.train_backend == "megatron" and args.megatron_to_hf_mode == "raw",
+            # trie packing shares and feeds media one item at a time, as the processor cut them
+            with_media_items=args.trie_packing,
             device=current_platform.current_device(),
         )
         rollout_data["multimodal_train_inputs"] = token_space_train_inputs.multimodal_train_inputs

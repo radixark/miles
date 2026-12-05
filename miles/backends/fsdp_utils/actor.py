@@ -453,6 +453,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
                 "miles_trie_attn_args": TrieAttentionArgs(batch["trie_layout"], batch["tokens"].device),
                 # only the rows that predict a response, back to back (response_only_logits)
                 "logits_to_keep": batch["logits_to_keep"],
+                **(batch.get("multimodal_train_inputs") or {}),
             }
         model_args = {
             "input_ids": batch["tokens"],

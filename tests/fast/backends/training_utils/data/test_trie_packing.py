@@ -7,8 +7,10 @@ import torch
 from tests.fast.backends.training_utils.reference_trie_attention import reference_attention, reference_trie_attention
 
 from miles.backends.training_utils.data.trie_packing import (
+    MediaItem,
     build_trie_layout,
     pack_trie_bins,
+    trie_media_inputs,
     trie_packing_keys,
     trie_replay_rows,
 )
@@ -177,6 +179,81 @@ def test_rows_packed_routing_aware_replay_each_sample_its_own_routing():
         for sample, path in _sample_paths(layout).items():
             assert layout.tokens[path].tolist() == tokens[sample]
             assert torch.equal(replayed[path[:-1]], rows[sample])
+
+
+def test_packing_keys_part_placeholders_of_different_images_with_or_without_routing():
+    """Placeholders of different images part, with the routing in the keys or not."""
+    tokens = [torch.tensor([3, 99, 99, 4])] * 2
+    routed_experts = [torch.zeros(3, 1, 2, dtype=torch.long)] * 2
+    rows = {"pixel_values": (0, 2), "image_grid_thw": (0, 1)}
+    media = [
+        [
+            MediaItem.from_rows(
+                99,
+                ((1, 3),),
+                rows,
+                {"pixel_values": torch.full((2, 3), float(sample)), "image_grid_thw": torch.tensor([[1, 1, 2]])},
+            )
+        ]
+        for sample in range(2)
+    ]
+    for packing_keys in (
+        trie_packing_keys(tokens, media=media),
+        trie_packing_keys(tokens, media=media, routed_experts=routed_experts),
+    ):
+        assert packing_keys[0][0] == packing_keys[1][0] and packing_keys[0][1] != packing_keys[1][1]
+        (packed,) = pack_trie_bins([sample.tolist() for sample in tokens], 100, packing_keys=packing_keys)
+        assert sorted(token for segment in packed.trie.segments for token in segment.token_ids) == sorted(
+            [3, 99, 99, 4, 99, 99, 4]
+        )
+
+
+_VIDEO = 98
+
+
+def _video_inputs() -> dict[str, torch.Tensor]:
+    """The processor tensors of a sample whose one video has two frames."""
+    return {"pixel_values_videos": torch.arange(12.0).reshape(4, 3), "video_grid_thw": torch.tensor([[2, 1, 2]])}
+
+
+def _video_item() -> MediaItem:
+    """The video, two placeholders per frame, at positions 1-2 and 4-5 of its sample."""
+    rows = {"pixel_values_videos": (0, 4), "video_grid_thw": (0, 1)}
+    return MediaItem.from_rows(_VIDEO, ((1, 3), (4, 6)), rows, _video_inputs())
+
+
+def _assert_each_item_is_fed_whole(layout, media) -> None:
+    inputs = trie_media_inputs(layout, media, [_video_inputs() for _ in media])
+    held = int((layout.tokens == _VIDEO).sum())
+    assert inputs["pixel_values_videos"].size(0) == held and held % 4 == 0
+
+
+def test_a_video_whose_frames_are_parted_by_different_text_is_not_shared():
+    """Samples sharing the start of a video share all of it or none: the trie row holds each item as one run."""
+    tokens = [[7, _VIDEO, _VIDEO, 8, _VIDEO, _VIDEO, 9], [7, _VIDEO, _VIDEO, 6, _VIDEO, _VIDEO, 9]]
+    media = [[_video_item()], [_video_item()]]
+    packing_keys = trie_packing_keys([torch.tensor(sample) for sample in tokens], media=media)
+    (trie,) = pack_trie_bins(tokens, 100, packing_keys)
+    layout = build_trie_layout(trie)
+    assert int((layout.tokens == 7).sum()) == 1 and int((layout.tokens == _VIDEO).sum()) == 8
+    _assert_each_item_is_fed_whole(layout, media)
+
+
+def test_a_video_routed_apart_inside_it_is_not_shared():
+    """Under rollout routing replay too: routing that differs at one frame parts the samples before the video."""
+    tokens = [torch.tensor([7, _VIDEO, _VIDEO, 8, _VIDEO, _VIDEO, 9])] * 2
+    apart = torch.zeros(6, 1, 1, dtype=torch.long)
+    apart[4, 0, 0] = 1
+    media = [[_video_item()], [_video_item()]]
+    packing_keys = trie_packing_keys(tokens, media=media, routed_experts=[torch.zeros_like(apart), apart])
+    (trie,) = pack_trie_bins([sample.tolist() for sample in tokens], 100, packing_keys)
+    layout = build_trie_layout(trie)
+    assert int((layout.tokens == 7).sum()) == 1 and int((layout.tokens == _VIDEO).sum()) == 8
+    _assert_each_item_is_fed_whole(layout, media)
+
+    alike = trie_packing_keys(tokens, media=media, routed_experts=[torch.zeros_like(apart)] * 2)
+    (shared,) = pack_trie_bins([sample.tolist() for sample in tokens], 100, alike)
+    assert int((build_trie_layout(shared).tokens == _VIDEO).sum()) == 4
 
 
 def test_a_sample_ending_inside_a_segment_gives_its_rows_only_to_its_own_tokens():
