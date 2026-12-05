@@ -281,8 +281,8 @@ class AlgoConfig(BaseConfig):
             help=(
                 "Samples that cannot change the gradient (no loss tokens, or a zero advantage under a pure "
                 "policy-gradient loss) are left out of training. With this flag the trainer still scores them, "
-                "forward only, so the rollout/* log-prob metrics keep covering every sample, and "
-                "rollout/train_rollout_logprob_abs_diff reports the train-rollout gap over all of them. "
+                "forward only, so the rollout/* log-prob metrics and rollout/train_rollout_logprob_abs_diff keep "
+                "covering every sample but at most dp_size - 1, which cannot give every rank the same count. "
                 "Megatron backend without --indep-dp only."
             )
         ),

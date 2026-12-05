@@ -577,3 +577,43 @@ def test_too_few_rows_with_gradient_to_fill_every_virtual_stage_group_keep_the_w
 
     assert schedule.num_trained_rollouts == [16]
     assert schedule.num_microbatches == [4]
+
+
+def test_rows_left_out_keep_a_multiple_of_the_alignment_when_every_row_fills_its_micro_batch():
+    """5 rows that each fill a micro-batch cannot be split into 6, so the shortest left-out row stays."""
+    total_lengths = [10, 10, 10, 9, 10, 10, 10, 10]
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
+
+    schedule = build_dp_schedule(
+        args,
+        make_tp(dp_size=2),
+        total_lengths,
+        global_batch_size=8,
+        rollout_indices=list(range(8)),
+        rows_without_gradient=frozenset({2, 3, 4}),
+    )
+
+    assert schedule.num_rollouts == [8]
+    assert schedule.num_trained_rollouts == [6]
+    assert _rows_of(schedule, micro_batches=slice(None)) == {0, 1, 3, 5, 6, 7}
+
+
+def test_score_only_rows_that_cannot_fill_every_rank_stay_unscored():
+    """3 rows that each fill a micro-batch cannot give 2 ranks the same count, so one is not scored."""
+    total_lengths = [10] * 9
+    args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
+
+    schedule = build_dp_schedule(
+        args,
+        make_tp(dp_size=2),
+        total_lengths,
+        global_batch_size=9,
+        rollout_indices=list(range(9)),
+        rows_without_gradient=frozenset({1, 2, 3}),
+        score_rows_without_gradient=True,
+    )
+
+    num_trained = sum(schedule.num_microbatches)
+    assert len(_rows_of(schedule, micro_batches=slice(None, num_trained))) == 6
+    assert len(_rows_of(schedule, micro_batches=slice(num_trained, None))) == 2
+    assert schedule.num_score_only_microbatches == 1

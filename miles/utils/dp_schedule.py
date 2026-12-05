@@ -122,12 +122,19 @@ def build_dp_schedule(
         picked_rollouts = rollout_ids[step_start : step_start + step_num_rollouts]
         step_start += step_num_rollouts
         sample_indices = [pos for rid in picked_rollouts for pos in rollout_id_to_sample_index[rid]]
-        trained_indices = [pos for pos in sample_indices if pos not in rows_without_gradient]
-        # Every rank needs its group of micro-batches, and the token cap is what lets a step be repacked after
-        # rows leave it.
-        if args.use_dynamic_batch_size and len(trained_indices) >= align_to:
-            untrained_indices += [pos for pos in sample_indices if pos in rows_without_gradient]
-            sample_indices = trained_indices
+        # The token cap is what lets a step be repacked after rows leave it. Rows that each fill a micro-batch
+        # can only be split into as many micro-batches as there are rows, so the shortest left-out rows stay
+        # to keep the count a multiple of align_to.
+        without_gradient = [pos for pos in sample_indices if pos in rows_without_gradient]
+        num_trained = len(sample_indices) - len(without_gradient)
+        num_kept = -(-num_trained // align_to) * align_to
+        # every rank needs its group of micro-batches
+        if args.use_dynamic_batch_size and num_trained >= align_to and num_kept < len(sample_indices):
+            left_out = set(
+                sorted(without_gradient, key=lambda pos: (total_lengths[pos], pos))[num_kept - num_trained :]
+            )
+            untrained_indices += [pos for pos in sample_indices if pos in left_out]
+            sample_indices = [pos for pos in sample_indices if pos not in left_out]
         num_trained_rollouts.append(len({rollout_indices[pos] for pos in sample_indices}))
         step_lengths = [total_lengths[i] for i in sample_indices]
         assert len(sample_indices) >= dp_size, (
@@ -199,6 +206,8 @@ def build_dp_schedule(
 
     num_score_only_microbatches = 0
     if score_rows_without_gradient and len(untrained_indices) >= dp_size:
+        # rows that each fill a micro-batch give every rank the same count only in multiples of dp_size
+        untrained_indices = untrained_indices[: len(untrained_indices) // dp_size * dp_size]
         lengths = [total_lengths[i] for i in untrained_indices]
         score_micro_batches = first_fit_decreasing_pack(lengths, max_per_bin)
         target = max((len(score_micro_batches) + dp_size - 1) // dp_size * dp_size, dp_size)
