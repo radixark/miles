@@ -38,7 +38,7 @@ from miles.rollout.session.samples.merge import (
     truncate_samples_by_total_tokens,
 )
 from miles.rollout.session.store_refs import response_store_ref
-from miles.rollout.session.types import GetSessionResponse, SessionRecord
+from miles.rollout.session.types import GetSessionResponse, SessionRecord, is_aborted_choice
 from miles.utils.http_utils import NO_RETRY_HEADER
 from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY, StorePlanError
 
@@ -179,7 +179,7 @@ def extract_completion(result: dict) -> tuple:
     # orjson: every turn parses a multi-MB body (per-token logprobs, R3); SGLang writes it with orjson too.
     response = orjson.loads(result["response_body"])
     choice = response.get("choices", [{}])[0]
-    if choice.get("finish_reason") == "abort":
+    if is_aborted_choice(choice):
         raise UpstreamGenerationAbortedError("upstream generation aborted before completion")
 
     meta_info = choice.get("meta_info")
