@@ -216,6 +216,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "n_adapters",
                 "adapter_slots",
                 "prompt_group_sizes",
+                "trie_packing_keys",
             ]:
                 continue
             if isinstance(val, (list, tuple)):

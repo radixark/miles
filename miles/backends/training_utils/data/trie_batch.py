@@ -15,16 +15,19 @@ from miles.backends.training_utils.data.trie_packing import (
     pack_trie_bins,
     pack_trie_row,
     trie_logits_to_keep,
+    trie_packing_keys,
 )
 from miles.platforms import current_platform
 from miles.utils.ft_utils.process_group_utils import GeneralPGUtil
+from miles.utils.output_store.plan import is_segments_column
 from miles.utils.seqlen_balancing import expand_bins_by_splitting
 from miles.utils.types import RolloutBatch
 
 logger = logging.getLogger(__name__)
 
-# The per-sample fields a micro-batch's trie row is laid out from
-TRIE_ROW_KEYS = ("tokens", "response_lengths")
+# The per-sample fields a micro-batch's trie row is laid out from; trie_packing_keys only under rollout routing
+# replay (trie_sample_fields)
+TRIE_ROW_KEYS = ("tokens", "response_lengths", "trie_packing_keys")
 
 
 def trie_row_layout(samples: Mapping[str, Sequence], *, pad_multiple: int) -> TriePackedLayout:
@@ -34,6 +37,7 @@ def trie_row_layout(samples: Mapping[str, Sequence], *, pad_multiple: int) -> Tr
         [tokens.tolist() for tokens in samples["tokens"]],
         samples["response_lengths"],
         pad_multiple=pad_multiple,
+        packing_keys=samples.get("trie_packing_keys"),
     )
 
 
@@ -67,6 +71,8 @@ def schedule_trie_micro_batches(
     """Per step, this rank's samples as prefix tries of at most ``max_tokens_per_gpu`` distinct tokens, split until
     every DP rank runs the same number of micro-batches: each micro-batch's samples, and the number of micro-batches
     per step."""
+    # the schedule packs as the trie rows will (trie_sample_fields), so their budget holds
+    packing_keys = rollout_data.get("trie_packing_keys")
     tokens, total_lengths = rollout_data["tokens"], rollout_data["total_lengths"]
     steps, logical, physical = [], 0, 0
     for step in range(num_steps):
@@ -74,6 +80,7 @@ def schedule_trie_micro_batches(
         tries = pack_trie_bins(
             [tokens[i].tolist() for i in range(start, end)],
             max_tokens_per_gpu,
+            None if packing_keys is None else packing_keys[start:end],
         )
         steps.append([list(packed.tags) for packed in tries])
         logical += sum(total_lengths[start:end])
@@ -93,3 +100,16 @@ def schedule_trie_micro_batches(
         assert len(bins) == target, f"step {step}: {num_local_gbs} samples cannot fill {target} trie micro-batches"
         micro_batch_indices.extend([[start + i for i in sorted(trie_bin)] for trie_bin in bins])
     return micro_batch_indices, num_microbatches
+
+
+def trie_sample_fields(rollout_data: RolloutBatch) -> dict[str, list]:
+    """The per-sample fields trie rows pack on beyond tokens, computed once per rollout for the schedule and every
+    pass's rows (``TRIE_ROW_KEYS``): under rollout routing replay, each sample's packing keys as
+    ``trie_packing_keys``.
+
+    Rows held in the output store are read per micro-batch, after the schedule, so their samples pack on tokens.
+    """
+    routed_experts = rollout_data.get("rollout_routed_experts")
+    if routed_experts is None or is_segments_column(routed_experts):
+        return {}
+    return {"trie_packing_keys": trie_packing_keys(rollout_data["tokens"], routed_experts=routed_experts)}

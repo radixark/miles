@@ -21,7 +21,12 @@ from miles.backends.training_utils.data.token_space_media_process import (
     resolved_mrope_position_ids,
     resolved_multimodal_train_inputs,
 )
-from miles.backends.training_utils.data.trie_batch import TRIE_ROW_KEYS, fill_trie_batch, schedule_trie_micro_batches
+from miles.backends.training_utils.data.trie_batch import (
+    TRIE_ROW_KEYS,
+    fill_trie_batch,
+    schedule_trie_micro_batches,
+    trie_sample_fields,
+)
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.platforms import current_platform
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
@@ -662,6 +667,7 @@ def get_data_iterator(
         data_iterator = _generate_data_iterator(rollout_data, args.backend.micro_batch_size)
     elif args.trie_packing:
         assert vpp_size == 1, "trie packing does not support virtual pipeline parallelism"
+        rollout_data.update(trie_sample_fields(rollout_data))
         micro_batch_indices, num_microbatches = schedule_trie_micro_batches(
             rollout_data,
             num_steps=num_steps_per_rollout,
