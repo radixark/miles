@@ -18,6 +18,7 @@ PR_GPU_STAGES = frozenset(
         "stage-c-4-gpu-h200",
         "stage-c-8-gpu-h100",
         "stage-c-8-gpu-h200",
+        "stage-c-8-gpu-h200-k8s",
         "stage-c-4-gpu-b200",
         "stage-c-8-gpu-b200",
         "stage-c-2-gpu-mi350",
