@@ -58,6 +58,8 @@ def make_args(**overrides: Any) -> Namespace:
         wandb_always_use_train_step=False,
         disable_rollout_trim_samples=False,
         balance_data=False,
+        sample_without_loss_has_no_gradient=False,
+        zero_advantage_has_no_gradient=False,
         delay_split_train_data_by_dp=False,
         # object store
         object_store_backend="ray",
