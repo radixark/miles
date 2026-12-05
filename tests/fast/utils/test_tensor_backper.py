@@ -297,3 +297,14 @@ def test_copy_rejects_unmarked_shape_changes() -> None:
 
     with pytest.raises(AssertionError, match="does not allow dynamic shape"):
         backuper.copy(src_tag="ref", dst_tag="actor")
+
+
+@pytest.mark.parametrize(("src_tag", "dst_tag"), [("missing", "actor"), ("actor", "missing")])
+def test_copy_rejects_unbacked_tags(src_tag: str, dst_tag: str) -> None:
+    """copy() must fail loudly instead of silently skipping when a tag was never backed up."""
+    tensor = torch.arange(4)
+    backuper = TensorBackuper.create(source_getter=lambda: iter([("w", tensor)]))
+    backuper.backup("actor")
+
+    with pytest.raises(AssertionError, match="tag 'missing' was never backed up"):
+        backuper.copy(src_tag=src_tag, dst_tag=dst_tag)
