@@ -6,9 +6,10 @@ from tests.ci.ci_register import register_cuda_ci
 from tests.ci.metric_history import register_ci_gate
 from tests.e2e.megatron.test_glm47_flash._common import CaseConfig, execute, prepare
 
+# The Kubernetes stage covers RDMA through this test: its P2P weight updates go through Mooncake's RDMA transport.
 register_cuda_ci(
-    est_time=1000,
-    suite="stage-c-8-gpu-h200",
+    est_time=1800,
+    suite="stage-c-8-gpu-h200-k8s",
     num_gpus=8,
     labels=["megatron", "weight-update"],
     hardware=["hopper"],
