@@ -10,7 +10,7 @@ description: How the TPU workflow smoke-tests the scripts/tpu launchers - what i
 
 ## Environment
 
-Image family `tpu`; see [image selection](/developer/ci/02-docker-build#image-selection). `pr-test-tpu.yml` selects the rolling `dev-tpu` image, or builds `pr-<number>-tpu` when a PR's TPU inputs differ from `HEAD^1` in `docker/image_inputs.py` (without tag overrides, label-based reuse, or `rebuild-ci-image`). On PRs, `smoke` checks out `pull_request.head.sha` (not the merge commit) over the image's `/root/miles`, while sglang-torchtpu and torchtitan stay baked in the image. [`.github/tpu-ci/README.md`](https://github.com/radixark/miles/blob/main/.github/tpu-ci/README.md) has each trigger's recipe and compile cache.
+Image family `tpu`; see [image selection](/developer/ci/02-docker-build#image-selection). `pr-test-tpu.yml` selects the rolling `dev-tpu` image, or builds `pr-<number>-tpu` when TPU rows are selected (i.e. `run-ci-tpu` on a PR) and the PR's TPU inputs differ from `HEAD^1` in `docker/image_inputs.py` (rebuilding on each such run, without tag overrides, label-based reuse, or `rebuild-ci-image`). On PRs, `smoke` checks out `pull_request.head.sha` (not the merge commit) over the image's `/root/miles`, while sglang-torchtpu and torchtitan stay baked in the image. [`.github/tpu-ci/README.md`](https://github.com/radixark/miles/blob/main/.github/tpu-ci/README.md) has each trigger's recipe and compile cache.
 
 ## Triggers and admission
 

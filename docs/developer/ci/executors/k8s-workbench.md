@@ -2,7 +2,7 @@
 title: k8s-workbench
 description: The executor for the Kubernetes stage - a GPU-less runner pod that stages sources and drives each job from a workbench release.
 ---
-`_run-ci-k8s.yml` runs a stage with `--cluster-backend kubernetes`. Its runner is a pod without GPUs or a container runtime: it stages the sources on the storage every pod mounts, installs a workbench from the CI image as the job's driver, and runs `execute_command` in it. This page answers the [executor slots](/developer/ci/07-execution#executor-slots) for it.
+`_run-ci-k8s.yml` runs a stage with `--cluster-backend kubernetes`. Its runner is a pod without GPUs or a container runtime: it stages the sources on the storage every pod mounts, installs a workbench running the CI image as the job's driver, and runs `execute_command` in it. This page answers the [executor slots](/developer/ci/07-execution#executor-slots) for it.
 
 ## Planning unit
 
@@ -16,7 +16,7 @@ The Kubernetes stage assumes one runner and one node: its staged source director
 
 ## Launch and time budget
 
-The job copies the tested Miles tree and the resolved Megatron-LM and SGLang trees to fixed directories on the storage every pod mounts, adds the extensions the CI image built into its own SGLang and Megatron-LM trees (git ignores them), installs `charts/miles-workbench` from the CI image as its driver, and runs `execute_command` in it with `MILES_SCRIPT_CI_RUN=true`.
+The job copies the tested Miles tree and the resolved Megatron-LM and SGLang trees to fixed directories on the storage every pod mounts, adds the extensions the CI image built into its own SGLang and Megatron-LM trees (git ignores them), installs `charts/miles-workbench` from the tested checkout running the resolved CI image as its driver, and runs `execute_command` in it with `MILES_SCRIPT_CI_RUN=true`.
 
 The driver is not a job container, so the job forwards the Actions variables the tests read and copies the step summary back from the staged tree. The driver's `TMPDIR` is in that tree too, because tests hand `tempfile` paths to run pods; the pods keep their own, since libraries name files there after process ids that repeat across pods. Its last step removes the driver and every release that carries the launcher's CI label, so a cancelled job returns its GPUs. `_run-ci-k8s.yml`'s `timeout_minutes` covers staging, driver start, GPU admission waiting, execution, and cleanup.
 

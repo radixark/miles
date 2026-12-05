@@ -33,13 +33,13 @@ An executor names one of these in its **Planning unit** slot.
 - **`per-file`.** The executor plans one job per selected test file. Its page specifies batching and limits.
 - **`per-launcher`.** The executor plans one job per matrix row (a launcher, optionally with model or mode flags) of a [`launcher`](#test-unit-strategies) platform.
 
-`/rerun-test` does not use these plans: it uses its trusted resolver, which requires one enabled registration at the exact requested SHA.
+Single-file callers (`/rerun-test`, ROCm's `changed-rocm-file`, and B200 batches) pass `plan_already_resolved: true` to skip the `sharded` workflow's `plan` job; `/rerun-test` uses its trusted resolver, which requires one enabled registration at the exact requested SHA.
 
 ### Dependency refs
 
 On [`registered`](#test-unit-strategies) platforms (CUDA/CPU and ROCm), dependency refs resolve in this order: explicit dispatch input or PR-body directive, committed `release-lock.json`, then the moving `sglang-miles` / `miles-main` branch heads. A called release run therefore checks out its requested Miles `ref` and consumes the lockfile on that ref unless an explicit override exists.
 
-During dependency setup, those platforms use the selected checkouts and install `radix_transfer_plugins` editable with `--no-deps` — except [k8s-workbench](/developer/ci/executors/k8s-workbench), which uses the packages baked into the CI image. How SGLang and Megatron-LM are loaded differs by platform and is answered in its **Environment** slot. `launcher` platforms such as [TPU](/developer/ci/platforms/tpu) bake their engine and trainer in the image and do not use this resolver.
+During dependency setup, those platforms use the selected checkouts and install `radix_transfer_plugins` editable with `--no-deps` ([k8s-workbench](/developer/ci/executors/k8s-workbench) stages the selected checkouts but skips this reinstall and uses the packages baked into the CI image). How SGLang and Megatron-LM are loaded differs by platform and is answered in its **Environment** slot. `launcher` platforms such as [TPU](/developer/ci/platforms/tpu) bake their engine and trainer in the image and do not use this resolver.
 
 ### Fork credentials
 
@@ -62,7 +62,7 @@ A platform page has exactly these sections, in this order.
 
 ### Test-unit strategies
 
-- **`registered`.** A test file declares itself with `register_<backend>_ci(...)` (or implicit registration under `tests/fast/`) and runs through `tests/ci/run_suite.py`. Policy, registration, and stage-based execution apply; PR GPU stage selection, generation dispatch, and the metric gate apply to the backends that implement them (see each phase doc and platform page).
+- **`registered`.** A test file declares itself with `register_<backend>_ci(...)` (or implicit registration under `tests/fast/`); stage runs execute through `tests/ci/run_suite.py` (CPU `/rerun-test` runs bounded `pytest`). Policy, registration, and stage-based execution apply; PR GPU stage selection, generation dispatch, and the metric gate apply to the backends that implement them (see each phase doc and platform page).
 - **`launcher`.** The platform runs whole launch scripts (or parameterized launcher rows) instead of registered test files. It is outside the stage inventory: policy cadences, stage selection, and sharding do not apply, and the platform page lists what it runs and when.
 
 A platform may use both, and moving from `launcher` to `registered` adds roster rows without changing the page structure.

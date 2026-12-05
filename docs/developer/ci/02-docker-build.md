@@ -92,7 +92,7 @@ Specify a tag without a repository prefix. The image families (code-owned in `do
 | ROCm | `pr-<num>-rocm10-mi35x` | `ci-rocm-image-tag:` | `miles-rocm10-mi35x` | `radixark/miles` for PR tags; `rocm/sgl-dev` otherwise |
 | TPU | `pr-<num>-tpu` | — | `dev-tpu` | `radixark/miles` |
 
-TPU (`pr-test-tpu.yml`) does not use the five-level resolver priority above: it selects `pr-<num>-tpu` whenever a PR's TPU inputs differ from `HEAD^1` (rebuilding on each such run, without tag overrides, label-based reuse, or `rebuild-ci-image`) and `dev-tpu` otherwise.
+TPU does not use this priority; see [TPU](/developer/ci/platforms/tpu#environment).
 
 **Image builds.** Each registered GPU platform checks for image changes only when the run selects its GPU tests or the PR carries `rebuild-ci-image`. If a PR changes an image's inputs relative to the base, CI reuses a matching PR image or builds a new one. Any required build must succeed before image selection and GPU execution. The sections below specify the build check and the [input mapping](#repository-input-mapping).
 

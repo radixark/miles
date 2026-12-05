@@ -18,7 +18,7 @@ The runner on the login node submits the job through the launcher under `.github
 
 ## Trust boundary
 
-[Fork credentials](/developer/ci/07-execution#fork-credentials) applies to repository secrets, while `HF_TOKEN` and the Docker Hub login come from the login runner's `.env`. `_run-ci-rocm.yml`'s `withhold_runner_secrets` input unsets `HF_TOKEN`, `WANDB_API_KEY`, and `AMD_NEON_DATABASE_URL` before launch as a credential boundary for `/rerun-test` (whose launcher comes from `main`); on `pull_request` runs the launcher scripts come from the PR merge commit (see [Command Identity](/developer/ci/05-command-identity)).
+[Fork credentials](/developer/ci/07-execution#fork-credentials) applies to repository secrets, while `HF_TOKEN` and the Docker Hub login come from the login runner's `.env`. `_run-ci-rocm.yml`'s `withhold_runner_secrets` input unsets `HF_TOKEN`, `WANDB_API_KEY`, and `AMD_NEON_DATABASE_URL` before launch as a credential boundary for `/rerun-test` (whose launcher comes from `main`; see [Command Identity](/developer/ci/05-command-identity)); on `pull_request` runs `_run-ci-rocm.yml` checks out the launcher scripts from the PR merge commit.
 
 ## Single-file runs
 
