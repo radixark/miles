@@ -601,9 +601,13 @@ def get_reinforce_plus_plus_returns(
         # Step 3: Compute returns on full response kl tensor.
         token_level_rewards = -kl_coef * full_kl_response
         full_mask = loss_masks[i]
-        assert full_mask.sum().item() > 0, f"Sequence at index {i} is fully masked."
-        last_idx = full_mask.nonzero(as_tuple=True)[0][-1]
-        token_level_rewards[last_idx] += rewards[i]
+        if full_mask.any():
+            last_idx = full_mask.nonzero(as_tuple=True)[0][-1]
+            token_level_rewards[last_idx] += rewards[i]
+        else:
+            # A sample left out of the loss (all-zero mask) gets zero returns, as in GAE, so its unused
+            # KL cannot overflow the advantage whitening of the other samples.
+            token_level_rewards = torch.zeros_like(token_level_rewards)
 
         returns_for_seq = torch.zeros_like(token_level_rewards)
         running_return = 0.0
