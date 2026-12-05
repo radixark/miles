@@ -487,6 +487,7 @@ def test_rows_without_gradient_leave_the_micro_batches_but_stay_in_the_rollout_c
 
     assert schedule.num_rollouts == [4]
     assert schedule.num_trained_rollouts == [2]
+    assert schedule.num_scored_rollouts == 2
     assert schedule.num_microbatches == [2]
     assert schedule.num_score_only_microbatches == 0
     assert_invariants(
@@ -519,6 +520,7 @@ def test_untrained_rows_come_back_as_score_only_micro_batches_after_the_trained_
     assert _rows_of(schedule, micro_batches=slice(None, num_trained)) == {0, 1, 6, 7}
     assert _rows_of(schedule, micro_batches=slice(num_trained, None)) == {2, 3, 4, 5}
     assert schedule.num_score_only_microbatches == 1
+    assert schedule.num_scored_rollouts == 4
     assert all(
         len(rank_micro_batches) == num_trained + schedule.num_score_only_microbatches
         for rank_micro_batches in schedule.micro_batch_indices

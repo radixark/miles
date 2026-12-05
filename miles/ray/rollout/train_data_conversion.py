@@ -70,6 +70,7 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "num_rollouts": ValueSpec(codec="auto"),
     "num_trained_rollouts": ValueSpec(codec="auto"),
     "num_score_only_microbatches": ValueSpec(codec="auto"),
+    "num_scored_rollouts": ValueSpec(codec="auto"),
     "num_local_rows_per_step": ValueSpec(codec="auto"),
 }
 
@@ -494,6 +495,7 @@ def split_train_data_by_dp_scheduled_raw(
         shard["num_rollouts"] = schedule.num_rollouts
         shard["num_trained_rollouts"] = schedule.num_trained_rollouts
         shard["num_score_only_microbatches"] = schedule.num_score_only_microbatches
+        shard["num_scored_rollouts"] = schedule.num_scored_rollouts
     return shards
 
 

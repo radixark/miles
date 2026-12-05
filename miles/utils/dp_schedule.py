@@ -39,6 +39,8 @@ class DPSchedule(NamedTuple):
     num_trained_rollouts: list[int]
     # Micro-batches at the end of every rank's micro_batch_indices that are scored but never trained on.
     num_score_only_microbatches: int
+    # rollouts with at least one row in any micro-batch, which the per-rollout rollout/* means average over
+    num_scored_rollouts: int
 
 
 @functools.cache
@@ -228,4 +230,5 @@ def build_dp_schedule(
         num_rollouts=num_rollouts,
         num_trained_rollouts=num_trained_rollouts,
         num_score_only_microbatches=num_score_only_microbatches,
+        num_scored_rollouts=len({rollout_indices[pos] for partition in partitions for pos in partition}),
     )

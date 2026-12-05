@@ -197,10 +197,10 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
         loss_masks = rollout_data["loss_masks"]
         total_lengths = rollout_data["total_lengths"]
         max_seq_lens = rollout_data.get("max_seq_lens", None)
-        # per-rollout-mean count share: num_rollouts / dp (None = legacy local count)
+        # per-rollout-mean count share: scored rollouts / dp (None = legacy local count)
         rollout_count_share = None
-        if (num_rollouts := rollout_data.get("num_rollouts")) is not None:
-            rollout_count_share = sum(num_rollouts) / parallel_state.effective_dp.size
+        if (num_scored_rollouts := rollout_data.get("num_scored_rollouts")) is not None:
+            rollout_count_share = num_scored_rollouts / parallel_state.effective_dp.size
 
         for key, val in rollout_data.items():
             if key in [
@@ -226,6 +226,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "num_rollouts",
                 "num_trained_rollouts",
                 "num_score_only_microbatches",
+                "num_scored_rollouts",
                 "num_local_rows_per_step",
                 "n_adapters",
                 "adapter_slots",
