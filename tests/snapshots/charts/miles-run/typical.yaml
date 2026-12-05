@@ -1380,7 +1380,7 @@ spec:
                 containerPort: 13000
             resources:
               limits:
-                nvidia.com/gpu: 0
+                nvidia.com/gpu: "0"
         volumes:
           - name: "cluster-storage"
             persistentVolumeClaim:
@@ -1597,7 +1597,7 @@ spec:
                 containerPort: 13000
             resources:
               limits:
-                nvidia.com/gpu: 0
+                nvidia.com/gpu: "0"
         volumes:
           - name: "cluster-storage"
             persistentVolumeClaim:
@@ -1724,7 +1724,7 @@ spec:
                 containerPort: 8000
             resources:
               limits:
-                nvidia.com/gpu: 8
+                nvidia.com/gpu: "8"
         volumes:
           - name: "cluster-storage"
             persistentVolumeClaim:
