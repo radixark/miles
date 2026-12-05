@@ -2456,11 +2456,13 @@ def _sample_without_loss_has_no_gradient(args) -> bool:
     aux_loss_coeffs = (
         args.moe_aux_loss_coeff if isinstance(args.moe_aux_loss_coeff, list) else [args.moe_aux_loss_coeff]
     )
-    # the router's auxiliary losses and its expert-bias update count every forwarded token
+    # the router's auxiliary losses, its expert-bias update and the DSA indexer's KL loss count every
+    # forwarded token
     return (
         all(coeff == 0 for coeff in aux_loss_coeffs)
         and not args.moe_z_loss_coeff
         and not (args.moe_router_enable_expert_bias and args.moe_router_bias_update_rate != 0)
+        and not args.dsa_indexer_loss_coeff
     )
 
 

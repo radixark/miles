@@ -38,6 +38,7 @@ _MEGATRON_ROUTER_ARGS = dict(
     moe_z_loss_coeff=None,
     moe_router_enable_expert_bias=False,
     moe_router_bias_update_rate=1e-3,
+    dsa_indexer_loss_coeff=None,
 )
 
 
@@ -59,6 +60,7 @@ class TestSampleWithoutLossHasNoGradient:
             {**_MEGATRON_ROUTER_ARGS, "moe_aux_loss_coeff": [0.0, 1e-3]},
             {**_MEGATRON_ROUTER_ARGS, "moe_z_loss_coeff": 1e-3},
             {**_MEGATRON_ROUTER_ARGS, "moe_router_enable_expert_bias": True},
+            {**_MEGATRON_ROUTER_ARGS, "dsa_indexer_loss_coeff": 1e-2},
         ],
     )
     def test_a_forward_that_feeds_anything_but_the_loss_keeps_the_sample_in_training(self, override: dict) -> None:

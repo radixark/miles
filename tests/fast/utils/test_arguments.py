@@ -88,6 +88,7 @@ _MEGATRON_ROUTER_DEFAULTS: dict[str, float | bool | None] = {
     "moe_z_loss_coeff": None,
     "moe_router_enable_expert_bias": False,
     "moe_router_bias_update_rate": 1e-3,
+    "dsa_indexer_loss_coeff": None,
 }
 
 
