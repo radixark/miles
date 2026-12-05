@@ -18,6 +18,7 @@ from miles.backends.megatron_utils.lora.utils import is_lora_enabled, lora_rollo
 from miles.backends.megatron_utils.megatron_config import has_megatron_checkpoint
 from miles.backends.megatron_utils.megatron_to_hf import converter_model_name
 from miles.backends.megatron_utils.rematerialize_utils import build_main_cast_context
+from miles.backends.megatron_utils.update_weight.gpu_delta import lifecycle as gpu_delta_lifecycle
 from miles.backends.megatron_utils.update_weight.hf_weight_iterator import get_hf_weight_iterator
 from miles.backends.training_utils.data.rollout import (
     DataIterator,
@@ -296,6 +297,7 @@ class MegatronTrainRayActor(TrainRayActor):
             )
 
         self._init_training_state()
+        gpu_delta_lifecycle.restore_checkpoint(self, ckpt_load_config, load_output, indep_dp_info)
 
         self.rollout_data_postprocess = None
         if (x := self.args.rollout_data_postprocess_path) is not None:
@@ -314,7 +316,7 @@ class MegatronTrainRayActor(TrainRayActor):
         args = self.args
         self._init_weight_updater_and_publisher(
             update_weights=not args.debug_train_only,
-            publish_snapshots=exports_hf_snapshots(args),
+            publish_snapshots=exports_hf_snapshots(args) and gpu_delta_lifecycle.needs_hf_snapshot_publisher(args),
         )
 
     def _init_weight_updater_and_publisher(self, *, update_weights: bool, publish_snapshots: bool) -> None:
@@ -504,10 +506,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 self.weights_backuper.backup("rollout_actor")
 
     def _finalize_pending_async_save(self) -> None:
-        if not self.args.backend.async_save:
-            return
-
-        maybe_finalize_async_save(blocking=True)
+        if self.args.backend.async_save:
+            maybe_finalize_async_save(blocking=True)
+        gpu_delta_lifecycle.finalize_checkpoint(self)
 
     @with_logs
     @timer
@@ -965,6 +966,7 @@ class MegatronTrainRayActor(TrainRayActor):
             adapter_slots=self.adapter_slots,
             schedule_first_rollout=self._schedule_first_rollout,
         )
+        gpu_delta_lifecycle.prepare_checkpoint(self, rollout_id)
 
         if self.args.save_hf is not None and self.role == "actor":
             assert self.snapshot_publisher is not None, "HF export requires a snapshot publisher"
@@ -975,13 +977,13 @@ class MegatronTrainRayActor(TrainRayActor):
                 publisher=self.snapshot_publisher,
                 adapter_slots=self.adapter_slots,
             )
+            gpu_delta_lifecycle.export_hf_eval_snapshot(self, rollout_id)
 
-        if force_sync:
+        # A collective finalize publishes the companion's READY once Megatron's writer has drained.
+        if force_sync or not self.args.backend.async_save or self.args.custom_megatron_post_save_hook_path is not None:
             self._finalize_pending_async_save()
 
         if (x := self.args.custom_megatron_post_save_hook_path) is not None and dist.get_rank() == 0:
-            self._finalize_pending_async_save()
-
             from megatron.training.checkpointing import get_checkpoint_name
 
             from miles.utils.function_registry import load_function
@@ -1007,6 +1009,8 @@ class MegatronTrainRayActor(TrainRayActor):
         that failed to export can be skipped loudly.
         """
         self._heartbeat.bump()
+        if gpu_delta_lifecycle.export_eval_snapshot(self, rollout_id, path):
+            return
         assert self.snapshot_publisher is not None, "HF export requires a snapshot publisher"
         save_hf_model(
             self.args,
@@ -1095,7 +1099,9 @@ class MegatronTrainRayActor(TrainRayActor):
                     snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
                 )
             ):
-                self.weight_updater.update_weights(weight_version=weight_version)
+                self.weight_updater.update_weights(
+                    weight_version=weight_version, **gpu_delta_lifecycle.update_weights_kwargs(self)
+                )
             print_memory("after update_weights")
 
             cell_updaters = self.weight_updater.protocol.cell_updaters_of_cell_id
