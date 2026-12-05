@@ -114,6 +114,14 @@ whatever is there.
 Backend-specific settings go in `HARBOR_ENV_KWARGS` as a JSON object (Harbor's
 `EnvironmentConfig.kwargs`), e.g. `'{"auto_snapshot": true}'` for Daytona.
 
+To run trials on an environment class of your own, for example one that
+carries a fix Harbor has not merged, pass `--harbor-env-import-path` (or set
+`HARBOR_ENV_IMPORT_PATH`) as `module.path:ClassName`, the form Harbor's own
+`--env` takes for a class. `HARBOR_ENV_TYPE` stays set to the backend the
+class runs on, so credentials, the `aenv` check and the lifetime defaults
+still follow it. The module must be importable where the trials run: the
+preflight imports the class in that process and stops the run if it cannot.
+
 `HARBOR_OVERRIDE_CPUS`, `HARBOR_OVERRIDE_MEMORY_MB`, and
 `HARBOR_OVERRIDE_STORAGE_MB` replace a task's declared resource values. They do
 not change how Harbor enforces CPU or memory. Set

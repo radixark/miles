@@ -98,6 +98,7 @@ def harbor_worker_env() -> dict[str, str]:
     args = SimpleNamespace(
         harbor_env_type=os.environ.get("HARBOR_ENV_TYPE", ""),
         harbor_env_kwargs=os.environ.get("HARBOR_ENV_KWARGS", ""),
+        harbor_env_import_path=os.environ.get("HARBOR_ENV_IMPORT_PATH", ""),
         harbor_tasks_dir=TASKS_DIR,
         harbor_trials_dir=TRIALS_DIR,
         agent_model_name="model",
