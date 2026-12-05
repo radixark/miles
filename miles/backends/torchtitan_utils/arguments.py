@@ -33,6 +33,8 @@ class TorchtitanArgs(FSDPArgs):
     titan_fp8_recipe: str | None = None
     # module FQN substrings kept in BF16 when --titan-fp8-recipe is set
     titan_fp8_filter_fqns: list[str] = field(default_factory=list)
+    # select AdamW(foreach=True, fused=False) instead of torchtitan's fused=True default (device-resident AdamW only)
+    titan_adamw_foreach: bool = False
 
 
 def build_torchtitan_parser(extra_args_provider=None):
@@ -76,6 +78,10 @@ def validate_torchtitan_args(args) -> None:
         raise ValueError(f"--titan-fp8-recipe {args.titan_fp8_recipe!r}: expected one of {TITAN_FP8_RECIPES}")
     if args.titan_fp8_filter_fqns and args.titan_fp8_recipe is None:
         raise ValueError("--titan-fp8-filter-fqns requires --titan-fp8-recipe")
+    if args.titan_adamw_foreach and args.optimizer_cpu_offload:
+        raise ValueError(
+            "--titan-adamw-foreach selects device-resident foreach AdamW; drop it with --optimizer-cpu-offload"
+        )
     _validate_platform_args(args)
     if args.update_weight_transfer_mode == "ici" and tpu_shared_slice.spec() is None:
         raise ValueError(

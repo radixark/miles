@@ -85,7 +85,7 @@ jobs:
           # <launcher>:<model-name> runs one row of a launcher's model table; a +true_on_policy suffix runs it with
           # --true-on-policy (one chip) and fails on the first rollout whose trainer log-probs differ from the engine's;
           # a +fp8 suffix runs it with --rollout-fp8 --train-fp8 (channelwise W8A8 FP8 on engine and trainer)
-          declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90 [qwen3_4b+fp8]=120)
+          declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.5-0.8B]=90 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90 [qwen3_4b+fp8]=120)
           # the map is the one row list: nightly and run-ci-tpu run every row it has
           all="${!timeout[*]}"
           recipe=smoke

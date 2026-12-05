@@ -621,6 +621,10 @@ padded to `--seq-length`, and `--max-tokens-per-gpu` may not exceed
 reduce-scatters the gradients once per step instead of once per microbatch, at the cost of
 holding the full parameters and gradients on every rank. Pipeline parallelism refuses it.
 
+`--titan-adamw-foreach` switches torchtitan's `AdamW` from its default `fused=True` to
+`foreach=True, fused=False` for device-resident optimizer runs that hit compiler buffer-donation
+errors with fused AdamW (such as `Qwen3.5-0.8B` on TPU). `--optimizer-cpu-offload` refuses it.
+
 ### 4. Getting weights in and out
 
 Nothing to configure: weights are streamed to SGLang under HF names through the model's own
