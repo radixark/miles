@@ -1686,7 +1686,7 @@ def miles_validate_args(args):
             args.train_backend == "torchtitan"
         ), "ICI weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "ICI weight transfer needs the engine on its own devices of the shared slice."
-        assert args.prefill_num_servers is None, "ICI weight transfer pairs the trainer with one engine; PD runs two."
+        assert args.prefill_num_servers is None, "ICI weight transfer does not support prefill-decode disaggregation."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for ICI weight transfer."
         assert (
             not args.use_critic
@@ -1697,10 +1697,12 @@ def miles_validate_args(args):
             getattr(hf_config, name, None)  # config-access-exempt: model families name the expert count differently
             for name in ("n_routed_experts", "num_experts", "num_local_experts")
         )
-        # trainer rank i sends only its own experts, so engine rank i must own exactly those
-        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine, (
-            f"ICI weight transfer of a MoE model needs --sglang-ep-size {args.rollout_num_gpus_per_engine} (one EP "
-            f"rank per engine device), got {args.sglang_ep_size}; other expert splits would keep stale experts."
+        # trainer rank i sends only its own experts, so engine rank i of every engine must own exactly those
+        trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
+        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine == trainer_ranks, (
+            f"ICI weight transfer of a MoE model needs engines of {trainer_ranks} devices (one per trainer rank) "
+            f"with --sglang-ep-size {trainer_ranks}, got {args.rollout_num_gpus_per_engine} devices per engine and "
+            f"--sglang-ep-size {args.sglang_ep_size}; other expert splits would keep stale experts."
         )
 
     if args.update_weight_transfer_mode == "http-lora":
