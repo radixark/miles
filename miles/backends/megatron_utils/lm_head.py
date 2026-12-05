@@ -3,7 +3,7 @@
 ``GPTModel``'s ``output_processor`` hook runs in place of the vocab-parallel output layer. The processor
 gathers the layer's input over the tensor-parallel group and returns it as ``[b, s, h]``; the loss then runs
 the output layer itself on the rows it scores, a tile at a time (``fused_lm_head_log_probs_and_entropy``),
-through ``LMHeadContext.project``.
+through ``LMHeadContext.project``. Filtered score centering uses ``project_selected`` for the recorded token IDs.
 """
 
 import inspect
@@ -13,7 +13,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
+from megatron.core.tensor_parallel.mappings import (
+    copy_to_tensor_model_parallel_region,
+    gather_from_sequence_parallel_region,
+    reduce_from_tensor_model_parallel_region,
+)
 from megatron.core.utils import unwrap_model
 
 from miles.backends.megatron_utils.megatron_config import ACTOR_ROLE
@@ -41,6 +45,26 @@ class LMHeadContext:
         if self.scale_logits is not None:
             logits = self.scale_logits(logits)
         return logits.squeeze(1)
+
+    def project_selected(self, hidden_rows: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        """Replicated [rows, candidates] logits. Each TP rank owns different vocabulary rows."""
+        from miles.kernels.embedding.selected_linear import selected_linear  # CUDA-only backend
+
+        layer = self.output_layer
+        weight = self.output_weight if self.output_weight is not None else layer.weight
+        group = layer.tp_group
+        sharded = group is not None and group.size() > 1
+        local_ids = ids
+        if sharded:
+            local_ids = ids - group.rank() * weight.size(0)
+            hidden_rows = copy_to_tensor_model_parallel_region(hidden_rows, group)
+        scores = selected_linear(hidden_rows, weight, local_ids)
+        if layer.bias is not None:
+            local = (local_ids >= 0) & (local_ids < weight.size(0))
+            scores = scores + torch.where(local, layer.bias[local_ids.clamp(0, weight.size(0) - 1)], 0)
+        if sharded:
+            scores = reduce_from_tensor_model_parallel_region(scores, group)
+        return self.scale_logits(scores) if self.scale_logits is not None else scores
 
 
 @contextmanager

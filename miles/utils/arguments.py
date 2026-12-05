@@ -930,7 +930,7 @@ def validate_log_probs_backend_args(args) -> None:
             f"--log-probs-backend {backend} does not support --true-on-policy-mode, which needs bitwise "
             "parity with the rollout engine's own log-softmax; use --log-probs-backend torch."
         )
-    if args.use_sampling_support_replay:
+    if args.use_sampling_support_replay and not (backend == "fused_lm_head" and args.loss_type == "score_centering"):
         raise ValueError(
             f"--log-probs-backend {backend} does not support sampling-support replay "
             f"(--rollout-top-p {args.rollout_top_p}, --rollout-top-k {args.rollout_top_k}); "
@@ -952,9 +952,13 @@ def _validate_fused_lm_head_args(args) -> None:
         raise ValueError(
             "--log-probs-backend fused_lm_head needs --train-backend megatron (GPTModel's output_processor)"
         )
-    if args.loss_type not in ("policy_loss", "sft_loss"):
+    if args.loss_type == "score_centering" and not args.use_sampling_support_replay:
         raise ValueError(
-            f"--log-probs-backend fused_lm_head supports --loss-type policy_loss and sft_loss, got {args.loss_type}"
+            "--log-probs-backend fused_lm_head with score_centering requires complete sampling-support replay"
+        )
+    if args.loss_type not in ("policy_loss", "sft_loss", "score_centering"):
+        raise ValueError(
+            f"--log-probs-backend fused_lm_head supports --loss-type policy_loss and sft_loss, or score_centering with support replay, got {args.loss_type}"
         )
     # the raw flag: args.multi_lora is derived from it later, in validate_lora_args
     if args.multi_lora_n_adapters > 0:

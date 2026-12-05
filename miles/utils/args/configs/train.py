@@ -180,7 +180,8 @@ class TrainConfig(BaseConfig):
                 " different log-probs, ratios and KL. 'fused' does not support --true-on-policy-mode or "
                 "sampling-support replay (--rollout-top-p below 1 or a positive --rollout-top-k). 'fused_lm_head' is"
                 " 'fused' without the logits buffer: the output layer runs --log-probs-chunk-size rows at a time"
-                " (default 4096). On TPU, losses on padded rows with --entropy-coef 0 and TP 1 score with a "
+                " (default 4096). With score_centering and filtered sampling it projects only the recorded support."
+                " On TPU, losses on padded rows with --entropy-coef 0 and TP 1 score with a "
                 "compiled op that keeps no softmax for backward (loss/hub/row_log_prob.py) instead."
             ),
         ),

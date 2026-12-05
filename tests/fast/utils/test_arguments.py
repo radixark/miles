@@ -1293,7 +1293,7 @@ def _fused_lm_head_args(extra):
         (["--true-on-policy-mode"], "fused_lm_head does not support --true-on-policy-mode"),
         (["--train-backend", "fsdp"], "needs --train-backend megatron"),
         (["--loss-type", "custom_loss"], "supports --loss-type policy_loss and sft_loss"),
-        (["--loss-type", "score_centering"], "supports --loss-type policy_loss and sft_loss"),
+        (["--loss-type", "score_centering"], "requires complete sampling-support replay"),
         (["--multi-lora-n-adapters", "2"], "does not support multi-LoRA"),
     ],
     ids=["true_on_policy", "fsdp", "custom_loss", "score_centering", "multi_lora"],
@@ -1301,6 +1301,14 @@ def _fused_lm_head_args(extra):
 def test_fused_lm_head_backend_rejects_what_it_does_not_cover(extra, message):
     with pytest.raises(ValueError, match=message):
         validate_log_probs_backend_args(_fused_lm_head_args(extra))
+
+
+def test_fused_lm_head_accepts_score_centering_with_complete_support():
+    args = _fused_lm_head_args(
+        ["--train-backend", "megatron", "--loss-type", "score_centering", "--rollout-top-k", "64"]
+    )
+    args.use_sampling_support_replay = True
+    validate_log_probs_backend_args(args)
 
 
 @pytest.mark.parametrize(

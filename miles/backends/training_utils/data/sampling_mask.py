@@ -84,8 +84,17 @@ def rollout_topk_candidate_ids(batch: RolloutBatch, sample: int, indices: torch.
     offsets = torch.as_tensor(batch["rollout_sampling_mask_offsets"][sample])[indices]
     support = torch.as_tensor(batch["rollout_sampling_mask_ids"][sample])
     width = batch["rollout_topk_log_probs"][sample].shape[-1]
+    return padded_support_ids(support, offsets, lengths, width)
+
+
+def padded_support_ids(
+    support: torch.Tensor, offsets: torch.Tensor, lengths: torch.Tensor, width: int
+) -> torch.Tensor:
+    """Gather selected CSR rows into a rectangular candidate array with -1 padding."""
+    if (lengths > width).any():
+        raise ValueError("The recorded sampling support exceeds the candidate width")
     columns = torch.arange(width)
     valid = columns < lengths[:, None]
-    ids = torch.full((len(indices), width), -1, dtype=torch.long)
+    ids = torch.full((len(lengths), width), -1, dtype=torch.long)
     ids[valid] = support[(offsets[:, None] + columns)[valid]].long()
     return ids

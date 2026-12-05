@@ -13,6 +13,7 @@ from miles.backends.training_utils.data.context_parallel import (
 from miles.backends.training_utils.data.sampling_mask import (
     build_local_sampling_mask,
     get_rollout_sampling_masks,
+    padded_support_ids,
     rollout_topk_candidate_ids,
 )
 from miles.backends.training_utils.loss.hub.math_utils import (
@@ -20,6 +21,7 @@ from miles.backends.training_utils.loss.hub.math_utils import (
     true_on_policy_full_log_probs,
 )
 from miles.backends.training_utils.loss.hub.score_centering import selected_log_probs_and_entropy
+from miles.backends.training_utils.loss.hub.score_centering.selected_log_probs import project_support_scores
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.sampling_mask import RolloutSamplingMask
 from miles.utils.types import RolloutBatch
@@ -33,6 +35,8 @@ class LMHead(Protocol):
 
     def project(self, hidden_rows: torch.Tensor) -> torch.Tensor:  # [n, H] -> this rank's [n, V / TP] logits
         ...
+
+    def project_selected(self, hidden_rows: torch.Tensor, ids: torch.Tensor) -> torch.Tensor: ...
 
 
 def _flatten_logits(logits: torch.Tensor, qkv_format: str, max_seq_lens: list[int] | None) -> torch.Tensor:
@@ -218,7 +222,20 @@ def get_log_probs_and_entropy(
                     f"sampling-mask length {len(sampling_mask)} != response length "
                     f"{response_length} for sample {sample_index}"
                 )
-    if args.log_probs_backend in ("fused", "fused_lm_head"):
+    if lm_head is not None and rollout_sampling_mask is not None:
+        chunks = _iter_response_chunks(
+            logits,
+            args=args,
+            unconcat_tokens=unconcat_tokens,
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            max_seq_lens=max_seq_lens,
+            include_response_indices=True,
+        )
+        res = _projected_support_responses(
+            args, lm_head, chunks, rollout_sampling_mask, with_entropy, entropy_requires_grad
+        )
+    elif args.log_probs_backend in ("fused", "fused_lm_head"):
         assert (
             rollout_sampling_mask is None
         ), f"--log-probs-backend {args.log_probs_backend} does not take a sampling mask"
@@ -259,6 +276,31 @@ def get_log_probs_and_entropy(
         )
 
     return res
+
+
+def _projected_support_responses(args, lm_head, chunks, masks, with_entropy, entropy_requires_grad):
+    """Forward-only actor scoring from the recorded CSR supports."""
+    result = {"log_probs": []}
+    if with_entropy:
+        result["entropy"] = []
+    for mask, (hidden, tokens, positions) in zip(masks, chunks, strict=True):
+        support, offsets = mask._as_tensors()
+        positions = torch.as_tensor(list(positions), dtype=torch.long)
+        starts = offsets[positions]
+        ids = padded_support_ids(support, starts, offsets[positions + 1] - starts, args.rollout_top_logprobs_num)
+        ids = torch.cat((tokens.to(hidden.device).unsqueeze(-1), ids.to(hidden.device)), dim=-1)
+        logp, entropy = project_support_scores(
+            lm_head.project_selected,
+            hidden,
+            ids,
+            temperature=args.rollout_temperature,
+            vocab_size=args.backend.vocab_size,
+            with_entropy=with_entropy,
+        )
+        result["log_probs"].append(logp[:, 0])
+        if with_entropy:
+            result["entropy"].append(entropy if entropy_requires_grad else entropy.detach())
+    return result
 
 
 def get_rollout_topk_mismatch(

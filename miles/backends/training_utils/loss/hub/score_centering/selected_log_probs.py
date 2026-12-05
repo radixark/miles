@@ -1,5 +1,6 @@
 """Selected-token log-probabilities from vocabulary-sharded logits."""
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -119,6 +120,28 @@ class _SupportLogProbs(torch.autograd.Function):
         grad_logits.scatter_add_(-1, local_ids[:, 1:], head_grad.masked_fill(~local[:, 1:], 0.0))
         grad_logits.div_(ctx.temperature)
         return grad_logits, None, None, None, None
+
+
+def project_support_scores(
+    project: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    hidden: torch.Tensor,
+    ids: torch.Tensor,
+    *,
+    temperature: float,
+    with_entropy: bool,
+    vocab_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Use compact column IDs so a sampled token and its copy in the support share one logit gradient."""
+    torch._assert_async(
+        ((ids >= -1) & (ids < vocab_size)).all(), "Score-centering token ID is outside the model vocabulary"
+    )
+    logits = project(hidden, ids)
+    columns = torch.arange(ids.size(1), device=ids.device).expand_as(ids)
+    # Column zero is the sampled token. It may be outside the support on a masked observation row.
+    matches = ids[:, 1:] == ids[:, :1]
+    primary = torch.where(matches.any(-1), matches.int().argmax(-1) + 1, 0)
+    compact_ids = torch.cat((primary[:, None], columns[:, 1:]), dim=1).masked_fill(ids < 0, -1)
+    return _SupportLogProbs.apply(logits, compact_ids, None, temperature, with_entropy)
 
 
 def selected_log_probs(

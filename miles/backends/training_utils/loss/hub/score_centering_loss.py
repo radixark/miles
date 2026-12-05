@@ -6,6 +6,7 @@ from collections.abc import Callable
 import torch
 
 from miles.backends.training_utils.data.sampling_mask import rollout_topk_candidate_ids
+from miles.backends.training_utils.loss.hub.logit_processors import LMHead
 from miles.backends.training_utils.loss.hub.math_utils import compute_approx_kl
 from miles.backends.training_utils.loss.hub.response_layout import response_layout
 from miles.backends.training_utils.loss.hub.score_centering import (
@@ -13,21 +14,34 @@ from miles.backends.training_utils.loss.hub.score_centering import (
     score_centering_loss,
     selected_log_probs_and_entropy,
 )
+from miles.backends.training_utils.loss.hub.score_centering.selected_log_probs import project_support_scores
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.types import RolloutBatch
 
 
 def score_candidates(
-    args: Namespace, logits: torch.Tensor, ids: torch.Tensor, *, chunk_size: int
+    args: Namespace, logits: torch.Tensor, ids: torch.Tensor, *, chunk_size: int, lm_head: LMHead | None = None
 ) -> dict[str, torch.Tensor]:
     """Score ``ids`` ``[N, 1 + K]`` (sampled token, then rollout candidates) against ``logits`` ``[N, V/TP]``.
 
+    With a deferred LM head, the input holds hidden rows [N, H] and the candidates are the full sampling support.
     Returns ``selected`` ``[N, 1 + K]``, plus ``entropy`` and ``kl_log_probs`` ``[N]`` when the args need them.
     """
     parallel = get_parallel_state()
     with_entropy = args.entropy_coef != 0 or args.observe_training_entropy
     replay = args.use_sampling_support_replay
     support_only = replay and not args.use_kl_loss
+    if lm_head is not None:
+        assert support_only, "selected LM-head projection needs the complete sampling support"
+        selected, entropy = project_support_scores(
+            lm_head.project_selected,
+            logits,
+            ids,
+            temperature=args.rollout_temperature,
+            with_entropy=with_entropy,
+            vocab_size=args.backend.vocab_size,
+        )
+        return {"selected": selected, "entropy": entropy} if with_entropy else {"selected": selected}
     selected, entropy = selected_log_probs_and_entropy(
         logits,
         ids,
@@ -120,7 +134,7 @@ def score_centering_loss_function(
 
     def score(chunk: torch.Tensor, tokens: torch.Tensor, candidate_ids: torch.Tensor) -> dict[str, torch.Tensor]:
         ids = torch.cat((tokens.unsqueeze(-1), candidate_ids), dim=-1)
-        return score_candidates(args, chunk, ids, chunk_size=layout.chunk_size)
+        return score_candidates(args, chunk, ids, chunk_size=layout.chunk_size, lm_head=batch.get("lm_head"))
 
     return score_centering_objective(
         args,
