@@ -1112,13 +1112,13 @@ class MegatronTrainRayActor(TrainRayActor):
             if info.receiver_pool == "rollout" and self.args.keep_old_actor:
                 if self.args.update_weights_interval == 1:
                     logger.info("updating model queue: rollout_actor -> old_actor, actor -> rollout_actor")
-                    # Queue-style update: rollout_actor params -> old_actor, actor params -> rollout_actor
-                    # First copy rollout_actor to old_actor
+                    # Queue-style update: rollout_actor params -> old_actor, actor params -> rollout_actor.
+                    # Copy from the host "actor" backup rather than live GPU tensors, which are unmapped
+                    # by torch_memory_saver.pause() when --offload-train is enabled.
                     self.weights_backuper.copy(src_tag="rollout_actor", dst_tag="old_actor")
-                    # Then copy current actor to rollout_actor
-                    self.weights_backuper.backup("rollout_actor")
+                    self.weights_backuper.copy(src_tag="actor", dst_tag="rollout_actor")
                 else:
-                    self.weights_backuper.backup("old_actor")
+                    self.weights_backuper.copy(src_tag="actor", dst_tag="old_actor")
 
         if self.args.rematerialize_param_from_master_weight:
             torch_memory_saver.pause(tag="param_buffer")
