@@ -619,9 +619,7 @@ def train_one_step(
     if args.enable_sample_ownership_checker:
         sample_consumption_start = data_iterator[0].offset
     chunked_offload = not disable_optimizer and is_chunked_optimizer_state_offload_enabled(args)
-    pre_forward_param_sync = (
-        chunked_offload and optimizer.optimizer_state_offload_requires_pre_forward_param_sync()
-    )
+    pre_forward_param_sync = chunked_offload and optimizer.optimizer_state_offload_requires_pre_forward_param_sync()
     if chunked_offload and not pre_forward_param_sync:
         optimizer.offload_optimizer_state_for_forward()
     _zero_grads(model, optimizer, disable_optimizer)
@@ -790,13 +788,12 @@ def setup_train_iteration_config(args, model, optimizer, disable_optimizer):
     if is_lora_enabled(args) and args.megatron_to_hf_mode == "bridge":
         # Bridge expert adapters sum their EP-replicated grads in finalize; other runs need no Bridge
         from megatron.bridge.peft.utils import finalize_model_grads_with_expert_adapter_sync as finalize
-    chunked_offload_optimizer = (
-        optimizer if (not disable_optimizer and is_chunked_optimizer_state_offload_enabled(args)) else None
-    )
+    finalize_kwargs = {"finalize": finalize}
+    if not disable_optimizer and is_chunked_optimizer_state_offload_enabled(args):
+        finalize_kwargs["chunked_offload_optimizer"] = optimizer
     config.finalize_model_grads_func = partial(
         finalize_model_grads_with_empty_cache,
-        finalize=finalize,
-        chunked_offload_optimizer=chunked_offload_optimizer,
+        **finalize_kwargs,
     )
     return config
 

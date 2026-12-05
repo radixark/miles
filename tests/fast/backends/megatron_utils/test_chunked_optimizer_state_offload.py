@@ -261,13 +261,21 @@ class TestTrainStepChunkedOffloadWiring:
             train_one_step_env.args,
             chunked_optimizer_state_offload=True,
             optimizer_state_offload_fraction=1.0,
+            use_distributed_optimizer=False,
+            overlap_grad_reduce=False,
+            overlap_param_gather=False,
+            align_param_gather=False,
+            manual_gc=False,
+            calculate_per_token_loss=False,
         )
         args.reset_optimizer_states = True
         args.enable_sample_ownership_checker = False
 
         monkeypatch.setattr(model_module, "get_model_config", lambda _chunk: model_config)
         monkeypatch.setattr(model_module, "is_first_replica_megatron_main_rank", lambda: False)
-        monkeypatch.setattr(model_module, "reset_optimizer_states", lambda _opt: events.append("reset_optimizer_states"))
+        monkeypatch.setattr(
+            model_module, "reset_optimizer_states", lambda _opt: events.append("reset_optimizer_states")
+        )
         monkeypatch.setattr(
             model_module,
             "train_one_step",
@@ -310,9 +318,7 @@ class TestTrainStepChunkedOffloadWiring:
 
         monkeypatch.setattr(model_module, "should_disable_forward_pre_hook", lambda _args: False)
         monkeypatch.setattr(model_module, "is_lora_model", lambda _model: False)
-        monkeypatch.setattr(
-            model_module, "save_checkpoint", lambda *_a, **_kw: events.append("save_checkpoint")
-        )
+        monkeypatch.setattr(model_module, "save_checkpoint", lambda *_a, **_kw: events.append("save_checkpoint"))
 
         model_module.save(
             args,

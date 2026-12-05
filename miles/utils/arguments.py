@@ -1916,13 +1916,10 @@ def miles_validate_args(args):
             "--stream-optimizer-state-to-disk and is not supported on other backends"
         )
 
-    if (
-        args.train_backend == "megatron"
-        and (args.chunked_optimizer_state_offload or args.offload_optimizer_states)
-        and args.optimizer_state_offload_fraction > 0.0
-    ):
-        assert (
-            not args.enable_witness
+    if args.enable_witness and args.train_backend == "megatron":
+        assert not (
+            (args.chunked_optimizer_state_offload or args.offload_optimizer_states)
+            and args.optimizer_state_offload_fraction > 0.0
         ), "--enable-witness does not support --chunked-optimizer-state-offload (offloaded optimizer state lives on CPU)"
 
     if args.async_max_concurrent_samples is not None:
