@@ -77,6 +77,36 @@ def test_nonexistent_exclusion_does_not_change_selection():
     assert exclude_hf_lora_targets(["q_proj", "k_proj"], ["nonexistent"]) == ["q_proj", "k_proj"]
 
 
+@pytest.mark.parametrize(
+    "exclusion",
+    [
+        "*.ffn.experts.0.*",
+        "layers.0.ffn.experts.*",
+        "layers.[01].ffn.experts.*",
+        "layers.[!0].attn.wq_a",
+        "layers.?.attn.wq_a",
+        "layers.0.attn.wq_a",
+    ],
+)
+def test_reject_partial_refuses_exclusions_narrower_than_wildcard_targets(exclusion):
+    targets = ["layers.*.attn.wq_a", "layers.*.ffn.experts.*.w1", "layers.*.ffn.shared_experts.w1"]
+    with pytest.raises(AssertionError, match="partially matches wildcard targets"):
+        exclude_hf_lora_targets(targets, [exclusion], reject_partial=True)
+
+
+def test_reject_partial_allows_whole_template_and_disjoint_exclusions():
+    targets = ["layers.*.attn.wq_a", "layers.*.ffn.experts.*.w1", "layers.*.ffn.shared_experts.w1"]
+    assert exclude_hf_lora_targets(targets, ["*.ffn.experts.*"], reject_partial=True) == [
+        "layers.*.attn.wq_a",
+        "layers.*.ffn.shared_experts.w1",
+    ]
+    assert exclude_hf_lora_targets(targets, ["*.ffn.experts.*", "layers.0.ffn.experts.*"], reject_partial=True) == [
+        "layers.*.attn.wq_a",
+        "layers.*.ffn.shared_experts.w1",
+    ]
+    assert exclude_hf_lora_targets(targets, ["*.mlp.experts.*", "nonexistent"], reject_partial=True) == targets
+
+
 def test_empty_selector_is_rejected():
     with pytest.raises(AssertionError, match="empty entries"):
         parse_lora_targets("q_proj,,k_proj")

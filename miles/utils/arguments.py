@@ -1281,10 +1281,9 @@ def miles_validate_args(args):
 
     if args.use_session_server and args.use_rollout_routing_replay and args.pause_generation_mode == "retract":
         logger.warning(
-            "--use-session-server with --use-rollout-routing-replay and "
-            "--pause-generation-mode=retract returns full R3 data on every turn; "
-            "R3 payloads can become very large. TODO: Retract-mode weight updates R3 "
-            "have known issues in SGLang and need to be fixed."
+            "--use-session-server with --use-rollout-routing-replay and --pause-generation-mode=retract: "
+            "earlier turns keep the routes they were decoded with, but a turn retracted while decoding "
+            "re-prefills with recomputed routes, so R3 replays those for the tokens it decoded before the retract."
         )
 
     if not 0.0 < args.rollout_top_p <= 1.0:
