@@ -10,7 +10,7 @@ description: The executor for the Kubernetes stage - a GPU-less runner pod that 
 
 ## Allocation and queue
 
-Its runner is a pod in the namespace the tests run in: it holds no GPU and starts no container, so one runner carrying the stage's label from `tests/ci/hardware.py::CUDA_STAGES` serves the whole node and takes one job at a time. `runs-on` matches label subsets, so that runner must not also carry the Hopper GPU-class or GPU-count labels.
+Its runner is a pod in the namespace the tests run in: it holds no GPU and starts no container, so one runner carrying the stage's `runs_on` label (set on the stage job in `pr-test.yml`, matching `tests/ci/hardware.py::CUDA_STAGES`, which `/rerun-test` reads) serves the whole node and takes one job at a time. `runs-on` matches label subsets, so that runner must not also carry the Hopper GPU-class or GPU-count labels.
 
 The Kubernetes stage assumes one runner and one node: its staged source directories and its leftover cleanup are not safe for two concurrent jobs.
 

@@ -8,7 +8,7 @@ This page owns the stage inventory and stage selection. What happens before sele
 
 ## Suite → stage mapping
 
-The canonical suite list is `CI_SUITES` in `tests/ci/run_suite.py`, grouped by registration backend. Cadence does not change this inventory: regular, nightly, weekly, and release runs use the same stages. Every suite has one matching job in its [platform's](/developer/ci/07-execution#pages) workflow (except the two B200 suites, which share `stage-c-b200` in `pr-test.yml` and plan per-file jobs through `_run-ci-b200.yml`). A test picks its home stage by `suite=`; the stage job runs `run_suite.py --suite <name>`, which collects the tests resolved to that stage (home tests, plus any redirected by [generation dispatch](#generation-dispatch)).
+The canonical suite list is `CI_SUITES` in `tests/ci/run_suite.py`, grouped by registration backend. Cadence does not change this inventory: regular, nightly, weekly, and release runs use the same stages. Every suite has one matching job in its [platform's](/developer/ci/07-execution#pages) workflow (except the two B200 suites, which share `stage-c-b200` in `pr-test.yml` and plan per-file jobs through `_run-ci-b200.yml`). A test picks its home stage by `suite=`; the stage job runs `run_suite.py --suite <name>`, which collects the tests resolved to that stage (home tests unless dispatch sends them elsewhere, plus any redirected in by [generation dispatch](#generation-dispatch)).
 
 The mapping is kept in sync by hand on both sides:
 - A `suite=` with no matching job never runs.
@@ -18,7 +18,7 @@ Stage names follow `stage-<tier>-<gpus>-<hw>` (or `stage-<tier>-<hw>` for CPU, e
 
 ## Stage roster
 
-Every stage, the platform whose workflow runs it, and the executor that launches it. Runner labels live in `tests/ci/hardware.py::CUDA_STAGES` and `tests/ci/rocm.py::ROCM_STAGES` (matched by the sharded jobs in `pr-test.yml` and `pr-test-rocm.yml`, with B200 per-file labels built from `num_gpus` in `tests/ci/b200_plan.py`); what a stage waits for is in its platform's **Gates** section.
+Every stage, the platform whose workflow runs it, and the executor that launches it. Runner labels live in `tests/ci/hardware.py::CUDA_STAGES` and `tests/ci/rocm.py::ROCM_STAGES` (matched by the sharded jobs in `pr-test.yml` and `pr-test-rocm.yml`, with B200 per-file labels built from `required_gpus` in `tests/ci/b200_plan.py`); what a stage waits for is in its platform's **Gates** section.
 
 | Stage / suite | Hardware | Platform | Executor | Shards |
 |---|---|---|---|---|
@@ -50,7 +50,7 @@ Shard sizing and concurrency policy live in [CI Maintenance](https://github.com/
 
 ## Generation dispatch
 
-`tests/ci/hardware.py::CUDA_STAGES` is the single source of truth for the CUDA taxonomy: each stage's GPU generation, GPU count, and runner labels. `CI_SUITES` and the default `/rerun-test` runner map derive from it. B200 builds each job's runner labels from the registration's `num_gpus` (`tests/ci/b200_plan.py`, `tests/ci/file_run.py`); a stage's `--suite` still names its generation.
+`tests/ci/hardware.py::CUDA_STAGES` is the single source of truth for the CUDA taxonomy: each stage's GPU generation, GPU count, and runner labels. `CI_SUITES` and the default `/rerun-test` runner map derive from it. B200 builds each job's runner labels from the registration's `required_gpus` (`num_gpus`, defaulting to the home suite's GPU count; `tests/ci/b200_plan.py`, `tests/ci/file_run.py`); a stage's `--suite` still names its generation.
 
 A test normally runs at its home stage. A [dispatch label](/developer/ci/01-label) can send it to another generation instead, in which case the destination is the smallest stage on that generation with enough GPUs — a test declares its own GPU budget through `ray start --num-gpus` / `torchrun --nproc-per-node` rather than reading the devices it can see, so a wider stage simply leaves the surplus idle. Blackwell dispatch sends 2/4-GPU registrations to `stage-c-4-gpu-b200` and 8-GPU registrations to `stage-c-8-gpu-b200`.
 

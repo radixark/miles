@@ -49,4 +49,4 @@ CPU and CUDA stages call their reusable workflows with `secrets: inherit`.
 
 ## Results and notifications
 
-CUDA stage runs apply the enforced [metric-history gate](/developer/ci/03-metric-history-gate) when `NEON_DATABASE_URL` is configured (skipped on forks); the baseline is keyed on the executing stage, as [generation dispatch](/developer/ci/00-stage#generation-dispatch) specifies. Scheduled nightly and weekly `PR Test` runs on `main` retry once on first-attempt failure and post result cards through `ci-lark-notify.yml` unless `CI_STATUS_CARD=off`.
+CUDA stage runs apply the enforced [metric-history gate](/developer/ci/03-metric-history-gate) when `NEON_DATABASE_URL` is configured (skipped on forks); the baseline is keyed on the executing stage, as [generation dispatch](/developer/ci/00-stage#generation-dispatch) specifies. Scheduled nightly and weekly `PR Test` runs on `main` retry once on first-attempt failure and post normal result cards through `ci-lark-notify.yml` unless `CI_STATUS_CARD=off`.

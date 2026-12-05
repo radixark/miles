@@ -33,7 +33,7 @@ An executor names one of these in its **Planning unit** slot.
 - **`per-file`.** The executor plans one job per selected test file. Its page specifies batching and limits.
 - **`per-launcher`.** The executor plans one job per matrix row (a launcher, optionally with model or mode flags) of a [`launcher`](#test-unit-strategies) platform.
 
-Single-file callers (`/rerun-test`, ROCm's `changed-rocm-file`, and B200 batches) pass `plan_already_resolved: true` to skip the `sharded` workflow's `plan` job; `/rerun-test` uses its trusted resolver, which requires one enabled registration at the exact requested SHA.
+Single-file callers (`/rerun-test`, ROCm's `changed-rocm-file`, and B200 batches) pass `plan_already_resolved: true` to skip hosted planning (the `plan` job on GPU workflows, or the `plan` step on [hosted-cpu](/developer/ci/executors/hosted-cpu)); `/rerun-test` uses its trusted resolver, which requires one enabled registration at the exact requested SHA.
 
 ### Dependency refs
 

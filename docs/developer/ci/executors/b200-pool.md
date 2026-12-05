@@ -10,7 +10,7 @@ description: The executor for B200 stages - one job per test file, each allocate
 
 ## Allocation and queue
 
-B200 jobs declare their minimum allocation with `register_cuda_ci(..., num_gpus=N)` for an integer N from 1 to 8; `tests/ci/b200_plan.py` (and `tests/ci/file_run.py` for `/rerun-test`) builds each job's B200 runner labels directly from `num_gpus`. The B200 suite names select tests; they do not reserve a fixed partition. The host allocates any free GPU set, allowing `4+2+1+1`, `2+2+2+2`, or other fitting combinations. An 8-GPU job requires the whole host. Weekly uses the same scheduling rules.
+B200 jobs declare their minimum allocation with `register_cuda_ci(..., num_gpus=N)` for an integer N from 1 to 8; `tests/ci/b200_plan.py` (and `tests/ci/file_run.py` for `/rerun-test`) builds each job's B200 runner labels from `required_gpus` (`num_gpus`, or the home suite's GPU count when omitted, in `tests/ci/ci_register.py`). The B200 suite names select tests; they do not reserve a fixed partition. The host allocates any free GPU set, allowing `4+2+1+1`, `2+2+2+2`, or other fitting combinations. An 8-GPU job requires the whole host. Weekly uses the same scheduling rules.
 
 The repository-wide `b200-oma` workflow queue keeps PRs and B200 file reruns in order. Host device locks remain necessary for old workflow revisions and hold through container cleanup.
 
@@ -20,7 +20,7 @@ Each job runs through `_run-ci.yml`, as on [runner-partition](/developer/ci/exec
 
 ## Trust boundary
 
-No executor-specific rule; [fork credentials](/developer/ci/07-execution#fork-credentials) applies.
+[Fork credentials](/developer/ci/07-execution#fork-credentials) applies, together with `_run-ci.yml`'s `/var/run/docker.sock` refusal check (see [runner-partition](/developer/ci/executors/runner-partition#trust-boundary)).
 
 ## Single-file runs
 
@@ -28,4 +28,4 @@ A B200 file rerun joins the same `b200-oma` whole-host queue as PR, scheduled, a
 
 ## Operations
 
-See `tests/ci/README.md` for deployment, cancellation, and orphan-container handling.
+See `tests/ci/README.md` for deployment, cancellation, and orphan-container handling, and [runner-partition](/developer/ci/executors/runner-partition#operations) for `_run-ci.yml`'s RoCE NVSHMEM handling.
