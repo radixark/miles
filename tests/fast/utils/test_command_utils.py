@@ -2,7 +2,9 @@ import json
 import os
 import platform
 import shlex
+import subprocess
 import sys
+import traceback
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -1227,3 +1229,23 @@ class TestFromEnv:
                     self.hf_checkpoint = f"/root/models/{self.model_name}"
 
         assert _Config.from_env(model_name="Inkling-Small-4layer").hf_checkpoint == "/root/models/Inkling-Small-4layer"
+
+
+def test_run_shell_command_runs_the_secret_it_keeps_out_of_the_log(tmp_path, caplog):
+    received = tmp_path / "argv"
+    with caplog.at_level("INFO"):
+        common.run_shell_command(f"printf %s --wandb-key s3cret-value > {received}")
+
+    assert received.read_text() == "--wandb-keys3cret-value"
+    assert "s3cret-value" not in caplog.text
+    assert "--wandb-key" in caplog.text
+
+
+def test_run_shell_command_keeps_the_secret_out_of_the_error_a_failing_command_raises():
+    command = "false --wandb-key s3cret-value"
+
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        common.run_shell_command(command)
+
+    assert raised.value.returncode == 1
+    assert "s3cret-value" not in "".join(traceback.format_exception(raised.value)) + repr(raised.value)
