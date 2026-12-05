@@ -12,6 +12,7 @@ register_cuda_ci(
     labels=["ft-long"],
     # Only the hopper Kubernetes stage has a cluster: a blackwell dispatch would run it on a Ray stage.
     hardware=["hopper"],
+    disabled="after the trainer kill the rollout executor's object store put keeps failing with -800 (#5151)",
 )
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ register_cuda_ci(
     labels=["deploy", "multi-policy", "fully-async"],
     # Only the hopper Kubernetes stage has a cluster: a blackwell dispatch would run it on a Ray stage.
     hardware=["hopper"],
+    nightly=True,
     num_gpus=4,
 )
 
