@@ -2200,16 +2200,8 @@ def validate_trie_packing_args(args) -> None:
             f"{option} keeps a prompt's samples on one rank, where they share its prompt; --balance-data's "
             "length-balanced DP split scatters them across ranks"
         )
-    incompatible_options = [
-        name
-        for name, enabled in (
-            ("--use-rollout-routing-replay", args.use_rollout_routing_replay),
-            ("--multimodal-keys", args.multimodal_keys is not None),
-        )
-        if enabled
-    ]
-    if incompatible_options:
-        raise ValueError(f"{option} is incompatible with: {', '.join(incompatible_options)}")
+    if args.multimodal_keys is not None:
+        raise ValueError(f"{option} is incompatible with: --multimodal-keys")
 
 
 def validate_compile_warmup(args) -> None:
