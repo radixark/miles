@@ -529,12 +529,13 @@ Architecture (external fault injection, not inside the training loop):
   2. SoakRunner (tests/utils/soak/core/) iterates every 2s on one asyncio loop:
      a. Observe the targeted cells and append the snapshot to the event log
      b. Admit nothing until every earlier action has recovered
-     c. Collect kinds with an uncovered fault form or an expired random schedule; stop here if none
+     c. Collect the kinds with an uncovered fault form; if none, those whose random schedule expired;
+        stop here if none
      d. A due kind is ready only at a quiescent point: every expected replica present, Running and
         not failing its health check for 60 consecutive polls (~120s); a checker paused by a
         weight update reads Unknown, which is not a failure; every request resets its kind's streak
-     e. Prefer ready kinds with uncovered forms, then draw one of their unproven forms; once all
-        forms worked, draw from all ready kinds and forms. Choose a cell that form may hit:
+     e. Draw a ready kind, then one of its unproven forms; once all its forms worked, any of its
+        forms. Choose a cell that form may hit:
         all replicas ready, >= 2 of them when the form harms its target
      f. Record the request, apply it as its own task, and draw that kind's next injection
         time once the fault is applied
@@ -548,6 +549,8 @@ Architecture (external fault injection, not inside the training loop):
 Per-kind schedules: exponential, mean that kind's --*-crash-interval-seconds.
 Uncovered kinds bypass this random delay, but retain every recovery and quiescence gate;
 once their forms have all worked, their random schedule applies to further injections.
+Covered kinds wait while any kind is uncovered: a trainer fault restarts the engines it feeds,
+so repeated trainer faults could otherwise keep an uncovered rollout form from ever becoming ready.
 
 Witnesses, counted per kind:
   forms   -> every form the enabled components make available applied at least once
