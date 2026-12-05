@@ -33,7 +33,6 @@ from miles.backends.training_utils.metrics.log_utils import (
     aggregate_train_losses,
     log_rollout_data,
     log_train_step,
-    train_rollout_logprob_abs_diffs,
 )
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.backends.training_utils.replay import routing_replay
@@ -272,17 +271,12 @@ class TorchNativeTrainRayActor(TrainRayActor):
         )
         data_iterator = data_iterators[0]
 
-        # Rows the schedule left out of training are scored after the trained ones (--score-untrained-samples).
-        num_score_only_microbatches = rollout_data.get("num_score_only_microbatches", 0)
-        scored_microbatches = num_microbatches + ([num_score_only_microbatches] if num_score_only_microbatches else [])
         if self.ref_runner is not None:
             with routing_replay.stage(routing_replay.FALLTHROUGH), self._ref_context():
-                rollout_data.update(self._log_probs(self.ref_runner, data_iterator, scored_microbatches, "ref_"))
+                rollout_data.update(self._log_probs(self.ref_runner, data_iterator, num_microbatches, "ref_"))
         with routing_replay.stage(routing_replay.log_prob_stage(self.args)):
-            rollout_data.update(self._log_probs(runner, data_iterator, scored_microbatches))
+            rollout_data.update(self._log_probs(runner, data_iterator, num_microbatches))
         routing_replay.rewind()
-        if num_score_only_microbatches:
-            rollout_data["train_rollout_logprob_abs_diff"] = train_rollout_logprob_abs_diffs(rollout_data)
 
         # PaddedRows keeps the per-sample tensors on the host, so their whitening reduces over the gloo group
         on_host = response_layout_type(self.args).sample_device is not None
