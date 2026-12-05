@@ -277,6 +277,7 @@ class ModelConfig(FrozenStrictBaseModel):
                 update_weights = True
         if not update_weights:
             # Only the trained model's sessions are forced, and a frozen model need not be MoE.
+            # The group's own overrides still win over this default.
             server_groups = [
                 group.model_copy(update=dict(overrides={"enable_routed_experts_forcing": False} | group.overrides))
                 for group in server_groups

@@ -93,7 +93,7 @@ class RoutingReplayForcingContractError(SessionContractError):
 
 
 class RoutingReplayForcingRefusedError(UpstreamGenerationAbortedError):
-    """Raised when routing replay forcing refused or did not confirm a turn; the session yields no sample."""
+    """Raised when routing replay forcing refused a turn or left some of it unforced; the session yields no sample."""
 
 
 # Session metadata key: how many of a session's turns routing replay forcing refused.

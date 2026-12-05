@@ -5,8 +5,8 @@ HTTP-agnostic: the FastAPI adapter (``sessions.py`` + ``server.py``) turns each 
 - `chat_completions` omits choice `meta_info` from client replies, and choice `logprobs` unless the client's request asked for them, without modifying the stored response; `SessionRecord` retains both for sample collection and `GET /sessions/{id}`.
 - ``chat_completions`` holds the per-session lock for prep and state update but not across the proxy call; ``closing`` re-checks and the ``num_assistant`` check gate concurrent DELETE/chat.
 - ``stream: true`` is served as fake streaming: the backend call stays non-streaming (TITO needs the complete message + meta_info) and the full response is re-rendered as a single SSE chunk plus ``data: [DONE]``. Errors all happen before the SSE body is built, so they keep their real status codes as JSON.
-- ``collect_samples`` captures committed session state, then assembles and encodes it off the event loop; deterministic assembly failures return 422 with the assertion text, and a broken output store contract raises ``OutputStoreContractError`` (424).
-- Routing replay forcing fails closed: a turn the engine refused or did not confirm as forced returns 503 and marks the session; its later turns get 503 without reaching the engine and its collect returns no samples.
+- ``collect_samples`` captures committed session state, then assembles and encodes it off the event loop; deterministic assembly failures return 422 with the assertion text, and a broken output store or routing replay forcing contract raises a ``SessionContractError`` (424).
+- Routing replay forcing fails closed: a turn the engine refused or recomputed with unforced tokens returns 503 and marks the session; its later turns get 503 without reaching the engine and its collect returns no samples. A turn that shows forcing never reached a forcing engine returns 424, and so do the session's later turns and its collect.
 """
 
 import asyncio
@@ -368,8 +368,8 @@ class SessionCore:
     async def collect_samples(self, session_id: str, *, max_seq_len: int | None) -> Response:
         """Assemble training Samples from this session's records.
 
-        Validation failures return 422; a broken output store contract raises ``OutputStoreContractError``;
-        unexpected errors propagate.
+        Validation failures return 422; a broken output store or routing replay forcing contract raises a
+        ``SessionContractError`` (424); unexpected errors propagate.
         """
         session = self.registry.get_session(session_id)
         async with session.lock:

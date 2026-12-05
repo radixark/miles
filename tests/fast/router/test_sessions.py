@@ -747,7 +747,7 @@ class TestAdditionR3RequestOffset:
 
 
 class TestRoutingReplayForcing:
-    """Routing replay forcing keys each turn by its session and fails closed on a refused or unconfirmed turn."""
+    """Routing replay forcing keys each turn by its session and fails closed on a refused or unforced turn."""
 
     MESSAGES = [{"role": "user", "content": "hi"}]
     FORCING = {"use_rollout_routing_replay": True, "use_rollout_routing_replay_forcing": True}
@@ -771,7 +771,7 @@ class TestRoutingReplayForcing:
 
             bodies = env.backend.request_log[-2:]
             assert [body["routed_experts_session_key"] for body in bodies] == [session_id, session_id]
-            # Under retract (the router's default here) forcing keeps addition R3: turn 2 asks only for new rows.
+            # Turn 2 asks only for new rows (addition R3), and the held prefix is what forcing keys on.
             held_tokens = bodies[1]["routed_experts_start_len"]
             assert held_tokens > 0
             [sample] = self._collect(env.url, session_id).samples
