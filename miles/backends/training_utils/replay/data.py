@@ -156,7 +156,9 @@ def attach_replay_data(
 
         trie_layout = None
         if trie_packing:
-            micro_batch = {key: [rollout_data[key][j] for j in order[index]] for key in TRIE_ROW_KEYS}
+            micro_batch = {
+                key: [rollout_data[key][j] for j in order[index]] for key in TRIE_ROW_KEYS if key in rollout_data
+            }
             trie_layout = trie_row_layout(micro_batch, pad_multiple=pad_size)
         replay_data = [
             pack([r[i] for r in rows], layout, pad_size, trie_layout=trie_layout) for i in range(len(blocks))
