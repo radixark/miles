@@ -527,7 +527,7 @@ def test_untrained_rows_come_back_as_score_only_micro_batches_after_the_trained_
     )
 
 
-def test_a_step_that_would_leave_a_rank_without_rows_trains_every_row():
+def test_a_step_that_would_leave_a_rank_without_rows_keeps_the_shortest_rows_without_gradient():
     """Every rank needs a micro-batch per step; a row without gradient costs time there, not correctness."""
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10)
 
@@ -541,9 +541,9 @@ def test_a_step_that_would_leave_a_rank_without_rows_trains_every_row():
         score_rows_without_gradient=True,
     )
 
-    assert schedule.num_trained_rollouts == [4]
-    assert schedule.num_score_only_microbatches == 0
-    assert _rows_of(schedule, micro_batches=slice(None)) == {0, 1, 2, 3}
+    assert schedule.num_trained_rollouts == [2]
+    assert _rows_of(schedule, micro_batches=slice(None, 1)) == {0, 3}
+    assert schedule.num_score_only_microbatches == 1
 
 
 def test_fixed_size_micro_batches_keep_every_row():
@@ -563,8 +563,8 @@ def test_fixed_size_micro_batches_keep_every_row():
     assert _rows_of(schedule, micro_batches=slice(None)) == set(range(8))
 
 
-def test_too_few_rows_with_gradient_to_fill_every_virtual_stage_group_keep_the_whole_step():
-    """Each rank needs mb_group micro-batches under VPP, so 3 rows cannot fill 2 ranks x 4 and every row stays."""
+def test_too_few_rows_with_gradient_to_fill_every_virtual_stage_group_keep_the_shortest_rows_without_gradient():
+    """Each rank needs mb_group micro-batches under VPP, so 3 rows cannot fill 2 ranks x 4 and 5 more stay."""
     total_lengths = [10] * 16
     args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=40)
 
@@ -577,7 +577,7 @@ def test_too_few_rows_with_gradient_to_fill_every_virtual_stage_group_keep_the_w
         rows_without_gradient=frozenset(range(3, 16)),
     )
 
-    assert schedule.num_trained_rollouts == [16]
+    assert schedule.num_trained_rollouts == [8]
     assert schedule.num_microbatches == [4]
 
 

@@ -129,9 +129,9 @@ def build_dp_schedule(
         # to keep the count a multiple of align_to.
         without_gradient = [pos for pos in sample_indices if pos in rows_without_gradient]
         num_trained = len(sample_indices) - len(without_gradient)
-        num_kept = -(-num_trained // align_to) * align_to
-        # every rank needs its group of micro-batches
-        if args.use_dynamic_batch_size and num_trained >= align_to and num_kept < len(sample_indices):
+        # every rank needs its group of micro-batches, even in a step without any gradient
+        num_kept = max(-(-num_trained // align_to), 1) * align_to
+        if args.use_dynamic_batch_size and num_kept < len(sample_indices):
             left_out = set(
                 sorted(without_gradient, key=lambda pos: (total_lengths[pos], pos))[num_kept - num_trained :]
             )
