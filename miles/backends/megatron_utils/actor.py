@@ -97,7 +97,7 @@ from .model import (
     train,
 )
 from .named_weights import named_params_and_buffers
-from .optimizer_utils import reset_optimizer_state
+from .optimizer_utils import is_chunked_optimizer_state_offload_enabled, reset_optimizer_state
 from .parallel import verify_megatron_parallel_state
 from .replay_utils import assign_routed_experts_streams
 
@@ -518,6 +518,8 @@ class MegatronTrainRayActor(TrainRayActor):
             return
 
         self._clear_quantized_weight_workspaces()
+        if is_chunked_optimizer_state_offload_enabled(self.args) and self.optimizer is not None:
+            self.optimizer.synchronize_optimizer_state_for_checkpoint()
         clear_memory(clear_host_memory=True)
         print_memory("before offload model")
         should_log_cpu_memory = is_first_replica_megatron_main_rank() and self._last_rollout_id is not None
