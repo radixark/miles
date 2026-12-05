@@ -65,6 +65,7 @@ def make_args(**overrides: Any) -> Namespace:
         mooncake_store_init_kwargs=None,
         mooncake_replica_num=1,
         # advantage / reward
+        loss_type="policy_loss",
         advantage_estimator="grpo",
         rewards_normalization=True,
         grpo_std_normalization=False,

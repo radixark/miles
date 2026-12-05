@@ -457,6 +457,7 @@ def _engine(*, url: str, num_gpus: int) -> _ExternalEngineInfo:
         num_gpus=num_gpus,
         pp_size=1,
         disaggregation_bootstrap_port=None,
+        fp32_lm_head=False,
     )
 
 
@@ -510,9 +511,32 @@ class TestAPdFleetRoles:
                 num_gpus=1,
                 pp_size=1,
                 disaggregation_bootstrap_port=12090 if worker_type == WorkerType.PREFILL else None,
+                fp32_lm_head=False,
             )
             for index, worker_type in enumerate(worker_types)
         ]
 
         with pytest.raises(AssertionError, match="needs prefill and decode engines"):
             _assert_engines_match_args(args, engines=engines)
+
+
+class TestScoreCenteringNeedsAnFp32LmHead:
+    async def test_an_engine_without_an_fp32_lm_head_is_refused(self, monkeypatch):
+        """miles turns the fp32 LM head on only for engines it launches; an external one must already serve it."""
+        args = _make_args(["host1:8000", "host2:8000"], rollout_num_gpus=2, loss_type="score_centering")
+        _install_payloads(
+            monkeypatch,
+            {
+                "http://host1:8000": {**_regular_payload(), "enable_fp32_lm_head": True},
+                "http://host2:8000": _regular_payload(),
+            },
+        )
+
+        with pytest.raises(AssertionError, match=r"\['http://host2:8000'\] serve without one"):
+            await StaticInferenceEngineWorkerProvider(args=args).init()
+
+    async def test_engines_serving_an_fp32_lm_head_pass(self, monkeypatch):
+        args = _make_args(["host1:8000"], loss_type="score_centering")
+        _install_payloads(monkeypatch, {"http://host1:8000": {**_regular_payload(), "enable_fp32_lm_head": True}})
+
+        await StaticInferenceEngineWorkerProvider(args=args).init()
