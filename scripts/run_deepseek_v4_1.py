@@ -22,8 +22,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
     lora_rank: int = 16
     lora_alpha: int = 32
     target_modules: str = "attn,mlp"
-    # native LoRA has no routed-expert adapter
-    exclude_modules: str = "*.ffn.experts.*"
+    # routed experts take shared-outer adapters only with --experts-shared-outer-loras
+    experts_shared_outer_loras: bool = False
+    exclude_modules: str | None = None
 
     hf_checkpoint: str | None = None
     data_dir: str = "/root/datasets"
@@ -95,6 +96,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
             self.rollout_num_gpus = self.rollout_num_nodes * self.num_gpus_per_node
         if self.rollout_max_response_len is None:
             self.rollout_max_response_len = 256 if self.task == "gsm8k" else 4096
+        if self.exclude_modules is None and not self.experts_shared_outer_loras:
+            self.exclude_modules = "*.ffn.experts.*"
 
     @property
     def megatron_model_type(self):
@@ -238,11 +241,14 @@ def _train(args: ScriptArgs):
     )
     lora_args = ""
     if is_lora:
+        exclude_arg = f'--exclude-modules "{args.exclude_modules}" ' if args.exclude_modules else ""
+        experts_arg = "--experts-shared-outer-loras " if args.experts_shared_outer_loras else ""
         lora_args = (
             f"--lora-rank {args.lora_rank} "
             f"--lora-alpha {args.lora_alpha} "
             f'--target-modules "{args.target_modules}" '
-            f'--exclude-modules "{args.exclude_modules}" '
+            f"{exclude_arg}"
+            f"{experts_arg}"
             "--no-gradient-accumulation-fusion "
             # host mirror of the rollout base, so releasing it does not re-ship the base every step
             "--lora-base-cpu-backup "
@@ -273,7 +279,7 @@ def _train(args: ScriptArgs):
         f"--sglang-ep-size {engine_gpus} "
         "--sglang-attention-backend dsv4 "
         "--sglang-moe-runner-backend auto "
-        f"{f'--sglang-cuda-graph-max-bs-decode {args.sglang_cuda_graph_max_bs} ' if args.sglang_cuda_graph else '--sglang-disable-cuda-graph '}"
+        f"{f'--sglang-cuda-graph-max-bs-decode {args.sglang_cuda_graph_max_bs} ' if args.sglang_cuda_graph else '--sglang-disable-decode-cuda-graph --sglang-disable-prefill-cuda-graph '}"
         f"--sglang-max-running-requests {args.sglang_max_running_requests} "
         f"{'' if args.sglang_radix_cache else '--sglang-disable-radix-cache '}"
         f"--sglang-mem-fraction-static {args.sglang_mem_fraction_static} "
@@ -283,6 +289,11 @@ def _train(args: ScriptArgs):
     )
     if is_lora:
         sglang_args += f"--sglang-lora-backend triton --sglang-max-lora-rank {args.lora_rank} "
+    if args.sglang_engram_host_table:
+        # the per-node copy passes a memfd through /proc, which cannot cross a
+        # node boundary; engines wider than a node keep per-rank slices
+        replication = "none" if engine_gpus > args.num_gpus_per_node else "per_node"
+        sglang_args += f'--sglang-engram-config \'{{"placement": "cpu", "replication": "{replication}"}}\' '
     extra_env_vars = {
         "SGLANG_SKIP_CHECKPOINT_LOAD_CHECK": "1",
         "NCCL_CUMEM_ENABLE": "1",
@@ -300,10 +311,6 @@ def _train(args: ScriptArgs):
         "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "0",
         "SGLANG_OPT_FUSE_WQA_WKV": "0",
         "SGLANG_DISABLE_MULTIMEM_AG": "1",
-        "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "1" if args.sglang_engram_host_table else "0",
-        # the shared layout passes a memfd through /proc, which cannot cross a
-        # node boundary; engines wider than a node need the per-rank slices
-        "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT": ("per_rank" if engine_gpus > args.num_gpus_per_node else "shared"),
         "TORCHINDUCTOR_COMPILE_THREADS": "1",
         "PYTHONFAULTHANDLER": "1",
         "CUDA_DEVICE_MAX_CONNECTIONS": "1",

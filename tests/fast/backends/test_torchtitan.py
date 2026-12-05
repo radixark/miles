@@ -8,6 +8,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import safetensors.torch
 import torch
 import torch.distributed as dist
 from tests.ci.ci_register import register_cpu_ci
@@ -17,9 +18,11 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from miles import platforms
 from miles.backends.torchtitan_utils import arguments
+from miles.backends.torchtitan_utils import hf_weight_iterator as titan_weight_iterator
 from miles.backends.torchtitan_utils import parallel as tp
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
 from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement, checkpoint_towers
 from miles.utils.arguments import parse_args_and_get_parser
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.lora import arguments as lora_arguments
@@ -1203,3 +1206,59 @@ def test_titan_fp8_recipe_validates_choices_and_platform(monkeypatch, request):
         validate_torchtitan_args(
             _tpu_args(seq_length=1024, max_seq_len=1024, context_parallel_size=128, titan_fp8_recipe="rowwise")
         )
+
+
+def _make_tower_iterator(hf_checkpoint, *, gather_pp: bool):
+    iterator = titan_weight_iterator.TitanHfWeightIterator.__new__(titan_weight_iterator.TitanHfWeightIterator)
+    iterator.args = Namespace(hf_checkpoint=str(hf_checkpoint), update_weight_transfer_mode="disk_delta")
+    iterator.model = object()
+    iterator.placement = WeightUpdatePlacement(gather_pp=gather_pp)
+    iterator._engine_dtypes = {}
+    iterator._owned_towers = None
+    return iterator
+
+
+def test_titan_iterator_skips_locally_owned_checkpoint_towers(tmp_path):
+    safetensors.torch.save_file(
+        {"model.visual.merger.bias": torch.full((1,), 3.0), "audio.encoder.weight": torch.full((2,), 4.0)},
+        tmp_path / "model.safetensors",
+    )
+    iterator = _make_tower_iterator(tmp_path, gather_pp=True)
+    trained_visual = torch.full((1,), 9.0)
+
+    with (
+        patch.object(
+            titan_weight_iterator, "hf_weights", return_value=iter([("model.visual.merger.bias", trained_visual)])
+        ),
+        patch.object(checkpoint_towers.current_platform, "current_device", return_value=torch.device("cpu")),
+    ):
+        emitted = [pair for unit in iterator._iter_hf_param_units(None, materialize=True) for pair in unit]
+
+    assert [name for name, _ in emitted] == ["model.visual.merger.bias", "audio.encoder.weight"]
+    assert torch.equal(dict(emitted)["model.visual.merger.bias"], trained_visual)
+
+
+def test_titan_iterator_skips_checkpoint_towers_owned_by_other_pp_rank(tmp_path):
+    safetensors.torch.save_file(
+        {"model.visual.merger.bias": torch.full((1,), 3.0), "audio.encoder.weight": torch.full((2,), 4.0)},
+        tmp_path / "model.safetensors",
+    )
+    iterator = _make_tower_iterator(tmp_path, gather_pp=False)
+
+    with (
+        patch.object(titan_weight_iterator, "hf_weights", side_effect=lambda *args, **kwargs: iter([])),
+        patch.object(checkpoint_towers.current_platform, "current_device", return_value=torch.device("cpu")),
+        patch.object(titan_weight_iterator.dist, "is_initialized", return_value=True),
+        patch.object(titan_weight_iterator.dist, "get_world_size", return_value=2),
+        patch.object(
+            titan_weight_iterator.dist,
+            "all_gather_object",
+            side_effect=lambda out, local: out.__setitem__(slice(None), [local, {"model.visual.merger.bias"}]),
+        ) as mock_all_gather,
+    ):
+        emitted_first = [pair for unit in iterator._iter_hf_param_units(None, materialize=True) for pair in unit]
+        emitted_second = [pair for unit in iterator._iter_hf_param_units(None, materialize=True) for pair in unit]
+
+    assert [name for name, _ in emitted_first] == ["audio.encoder.weight"]
+    assert [name for name, _ in emitted_second] == ["audio.encoder.weight"]
+    assert mock_all_gather.call_count == 1

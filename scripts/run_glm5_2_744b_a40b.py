@@ -374,16 +374,13 @@ def _execute_train(args: ScriptArgs):
     if args.enable_pd:
         # slime native config
         sglang_args += (
-            "--sglang-enable-dp-attention "
-            f"--sglang-dp-size {sglang_world_size} "
-            "--sglang-moe-dense-tp-size 1 "
-            "--sglang-enable-dp-lm-head "
+            f"--sglang-attn-dp-size {sglang_world_size} " "--sglang-moe-dense-tp-size 1 " "--sglang-enable-dp-lm-head "
         )
     elif balanced:
         # dp-attention implies dp-aware routing (set in sglang_utils.arguments):
         # min_load must see the dp ranks, or requests pile onto whichever rank
         # sglang picks internally while the others sit idle.
-        sglang_args += "--sglang-enable-dp-attention " f"--sglang-dp-size {sglang_world_size} "
+        sglang_args += f"--sglang-attn-dp-size {sglang_world_size} "
     if balanced or (args.fp8_rollout and args.use_deepep):
         sglang_args += "--sglang-moe-a2a-backend deepep "
     if args.fp8_rollout and args.use_deepep:
@@ -397,7 +394,7 @@ def _execute_train(args: ScriptArgs):
             f"--sglang-speculative-num-steps {steps} "
             "--sglang-speculative-eagle-topk 1 "
             f"--sglang-speculative-num-draft-tokens {draft_tokens} "
-            "--sglang-speculative-draft-attention-backend nsa "
+            "--sglang-speculative-draft-attention-backend dsa "
         )
     if args.enable_pd:
         sglang_args += "--prefill-num-servers 1 "
@@ -406,7 +403,7 @@ def _execute_train(args: ScriptArgs):
         # flashmla_kv decode / flashmla_sparse prefill (GLM-5.2 recipe)
         "--sglang-dsa-decode-backend flashmla_kv "
         "--sglang-dsa-prefill-backend flashmla_sparse "
-        "--sglang-attention-backend nsa "
+        "--sglang-attention-backend dsa "
         "--sglang-page-size 64 "
         f"--sglang-cuda-graph-max-bs-decode {sglang_decode_max_bs} "
         # concurrency

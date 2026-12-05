@@ -4,6 +4,7 @@ from typing import Any, ClassVar
 
 from typing_extensions import Self
 
+from miles.backends.sglang_utils.arguments import sglang_num_dp_ranks
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig
 from miles.backends.sglang_utils.sglang_engine import compute_engine_launch_cmd, compute_health_check_timeout_seconds
@@ -424,7 +425,11 @@ def _compute_spec_inference_engine(
                 static_port=9000,
                 mode="master",
                 allow_dynamic=True,
-                num_consecutive=30 + args.sglang.get_value("dp_size", group=server_group_config),
+                num_consecutive=30
+                + sglang_num_dp_ranks(
+                    dp_size=args.sglang.get_value("dp_size", group=server_group_config),
+                    attn_dp_size=args.sglang.get_value("attn_dp_size", group=server_group_config),
+                ),
             ),
             PortInfo(name="nccl", static_port=10000, allow_dynamic=True),
             *(

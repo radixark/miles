@@ -771,8 +771,7 @@ Any flag `python -m sglang.launch_server` accepts, Miles accepts with a `--sglan
 
 ```bash
 --sglang-ep-size 8
---sglang-enable-dp-attention
---sglang-dp-size 8
+--sglang-attn-dp-size 8
 --sglang-mem-fraction-static 0.7
 --sglang-log-level INFO
 ```

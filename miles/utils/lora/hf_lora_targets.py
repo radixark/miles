@@ -1,6 +1,7 @@
 """LoRA projection groups in the HF model namespace; backend layouts are resolved separately."""
 
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -439,10 +440,37 @@ def parse_lora_targets(value: str | list[str] | None) -> list[str] | None:
     return list(dict.fromkeys(targets))
 
 
-def exclude_hf_lora_targets(targets: list[str], exclusions: list[str]) -> list[str]:
-    selected = [
-        target for target in targets if not any(matches_lora_target(target, pattern) for pattern in exclusions)
-    ]
+_INDEX_SEGMENT_PATTERN = re.compile(r"(?<=\.)(?:\d|\?|\[!?\]?[^\]]*\]|\*)+(?=\.|$)")
+
+
+def _covers_wildcard_template(template: str, pattern: str) -> bool:
+    if "." not in pattern:
+        return matches_lora_target(template, pattern)
+    # Two-char NUL sentinel ensures single-char globs (?, [...]) cannot match a multi-digit index segment.
+    return all(matches_lora_target(template.replace("*", sample), pattern) for sample in ("0", "1", "\x00\x00"))
+
+
+def exclude_hf_lora_targets(targets: list[str], exclusions: list[str], *, reject_partial: bool = False) -> list[str]:
+    selected: list[str] = []
+    partial: list[tuple[str, str]] = []
+    for target in targets:
+        if "*" not in target:
+            if not any(matches_lora_target(target, pattern) for pattern in exclusions):
+                selected.append(target)
+            continue
+        if any(_covers_wildcard_template(target, pattern) for pattern in exclusions):
+            continue
+        selected.append(target)
+        if reject_partial:
+            for pattern in exclusions:
+                if "." in pattern and matches_lora_target(target, _INDEX_SEGMENT_PATTERN.sub("*", pattern)):
+                    partial.append((pattern, target))
+
+    assert not partial, (
+        f"--exclude-modules {sorted({pattern for pattern, _ in partial})} partially matches wildcard targets "
+        f"{sorted({target for _, target in partial})[:4]}, which cannot be excluded per layer or per expert "
+        "without a concrete HF module list; exclude the whole wildcard target instead"
+    )
     assert selected, "LoRA target selection is empty after --exclude-modules"
     return selected
 

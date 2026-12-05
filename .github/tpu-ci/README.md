@@ -63,6 +63,12 @@ Each uses the smallest model of its path that both jobs fit on one core, and 102
 does not need long ones. MoE (`_moe`) has no row: no Qwen MoE fits one core whole, and a layer-truncated one needs a
 torchtitan flavor of its own.
 
+## FP8 row
+
+`qwen3_4b+fp8` runs Qwen3-4B with `--rollout-fp8 --train-fp8`: the engine serves channelwise W8A8 FP8 and the trainer
+runs the default `--titan-fp8-recipe` (`scripts/tpu/README.md` has the modes). It covers the FP8 GEMMs in the
+trainer's forward and backward and the in-place re-quantization of each ICI weight update on the engine.
+
 ## One-time setup (cluster admins)
 
 - **Workload Identity Federation.** The provider

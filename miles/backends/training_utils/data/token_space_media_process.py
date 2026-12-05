@@ -78,7 +78,6 @@ class RolloutEngineProcessorArgs:
     model_config_parser: str
     model_override_args_json: str
     image_processor_backend: str
-    disable_fast_image_processor: bool
     mm_process_config_json: str
     token_space_preprocess_cache_dir: str | None
 
@@ -106,7 +105,6 @@ class RolloutEngineProcessorArgs:
             model_config_parser=sglang.actor_value("model_config_parser"),
             model_override_args_json=sglang.actor_value("json_model_override_args") or "{}",
             image_processor_backend=sglang.actor_value("image_processor_backend"),
-            disable_fast_image_processor=sglang.actor_value("disable_fast_image_processor"),
             mm_process_config_json=mm_process_config_json,
             token_space_preprocess_cache_dir=sglang.actor_value("token_space_preprocess_cache_dir"),
         )
@@ -199,11 +197,11 @@ def build_trainer_processor(
     device: torch.device,
 ) -> TrainerProcessor:
     # Deferred: only SGLang builds with the token-space processor provide these modules.
+    from sglang.srt.hf_transformers import get_config, get_processor
     from sglang.srt.multimodal.cache import DiskPreprocessCache
     from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
     from sglang.srt.multimodal.token_space_mm_process.processor import TokenSpaceProcessor
     from sglang.srt.multimodal.token_space_mm_process.registry import register_token_space_models, strategy_for
-    from sglang.srt.utils.hf_transformers import get_config, get_processor
 
     # Miles launches every rollout engine with trust_remote_code.
     trust_remote_code = True
@@ -218,15 +216,12 @@ def build_trainer_processor(
     strategy_class = strategy_for(hf_config)
     if strategy_class is None:
         raise ValueError(f"--multimodal-token-space-processing does not support {hf_config.architectures}")
-    image_processor_backend = (
-        "pil" if rollout_engine_args.disable_fast_image_processor else rollout_engine_args.image_processor_backend
-    )
     hf_processor = get_processor(
         rollout_engine_args.tokenizer_path,
         tokenizer_mode=rollout_engine_args.tokenizer_mode,
         trust_remote_code=trust_remote_code,
         revision=rollout_engine_args.revision,
-        image_processor_backend=image_processor_backend,
+        image_processor_backend=rollout_engine_args.image_processor_backend,
         tokenizer_backend=rollout_engine_args.tokenizer_backend,
         model_name=rollout_engine_args.model_path,
     )
@@ -243,7 +238,6 @@ def build_trainer_processor(
         hf_processor,
         processor_config=MultimodalProcessorConfig(
             image_processor_backend=rollout_engine_args.image_processor_backend,
-            disable_fast_image_processor=rollout_engine_args.disable_fast_image_processor,
             mm_process_config=json.loads(rollout_engine_args.mm_process_config_json),
             # SGLang runs the HF processor on that many isolated clones; 0 I/O threads lets it pick its own count.
             mm_processor_worker_num=mm_processor_worker_num,
@@ -252,7 +246,9 @@ def build_trainer_processor(
         worker_thread_device=worker_thread_device,
         item_feature_cache=item_feature_cache,
     )
-    image_device = _image_device(hf_processor, image_processor_backend=image_processor_backend, device=device)
+    image_device = _image_device(
+        hf_processor, image_processor_backend=rollout_engine_args.image_processor_backend, device=device
+    )
     return TrainerProcessor(core=core, image_device=image_device)
 
 
