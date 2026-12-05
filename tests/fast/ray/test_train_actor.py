@@ -46,6 +46,44 @@ class TestConstructorSignature:
         with pytest.raises(TypeError):
             TrainRayActor(SimpleNamespace(), 2, 1, "10.0.0.1:1234", "actor", 0)
 
+    def test_local_rank_falls_back_to_rank_only_on_non_gpu_platforms(self, monkeypatch: pytest.MonkeyPatch):
+        """Non-GPU Ray actors derive LOCAL_RANK and observer GPUs from local_rank/rank; GPU still fails fast."""
+        for env_var in ("WORLD_SIZE", "RANK", "LOCAL_RANK"):
+            monkeypatch.setenv(env_var, "")
+            monkeypatch.delenv(env_var)
+        monkeypatch.delenv(CELL_INDEX_ENV_VAR, raising=False)
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+        monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+        monkeypatch.setattr(train_actor.current_platform, "ray_accelerator_resource", "GPU")
+        monkeypatch.setattr(train_actor.ray, "get_gpu_ids", lambda: [])
+        monkeypatch.setattr(train_actor, "configure_logger", lambda *a, **kw: None)
+        monkeypatch.setattr(train_actor.object_store, "init_instance", lambda *a, **kw: None)
+        monkeypatch.setattr(train_actor, "trainer_output_store", lambda *a, **kw: None)
+        observed_gpus: list[list[int]] = []
+        monkeypatch.setattr(
+            train_actor.observers, "start_process", lambda *a, gpus, **kw: observed_gpus.append(list(gpus()))
+        )
+
+        args = SimpleNamespace(update_weight_transfer_mode="disk-delta", trainer_model_id="actor")
+        with pytest.raises(IndexError):
+            _ActorWithoutReloadSupport(args=args, world_size=8, rank=5, role="actor", cell_index=0, local_rank=5)
+
+        monkeypatch.setattr(train_actor.current_platform, "ray_accelerator_resource", "TPU")
+        _ActorWithoutReloadSupport(args=args, world_size=8, rank=5, role="actor", cell_index=0)
+        assert os.environ["LOCAL_RANK"] == "5"
+        assert observed_gpus[-1] == [5]
+
+        # Explicit per-node local_rank (including falsy 0) takes precedence over cell-wide global rank.
+        _ActorWithoutReloadSupport(args=args, world_size=16, rank=8, role="actor", cell_index=0, local_rank=0)
+        assert os.environ["LOCAL_RANK"] == "0"
+        assert observed_gpus[-1] == [0]
+
+        # Legacy single-host TPU launchers that pass `ray start --num-gpus` still use Ray's GPU ID.
+        monkeypatch.setattr(train_actor.ray, "get_gpu_ids", lambda: [1])
+        _ActorWithoutReloadSupport(args=args, world_size=4, rank=3, role="actor", cell_index=0, local_rank=0)
+        assert os.environ["LOCAL_RANK"] == "1"
+        assert observed_gpus[-1] == [1]
+
 
 class TestProposeMasterAddrAndPort:
     def test_the_proposal_steps_past_a_port_that_is_already_taken(self, monkeypatch: pytest.MonkeyPatch):
