@@ -1561,7 +1561,7 @@ def miles_validate_args(args):
 
     args.use_critic = args.advantage_estimator == "ppo"
     if args.score_untrained_samples:
-        assert all(policy.pipeline_model_parallel_size == 1 for policy in _policy_args(args)), (
+        assert all(trainer.pipeline_model_parallel_size == 1 for trainer in _trainer_args(args)), (
             "--score-untrained-samples is unsupported with pipeline parallelism: only the last stage holds the "
             "log-probs its metrics read, and the forward-only micro-batches are not grouped per virtual stage"
         )
@@ -2065,11 +2065,11 @@ def miles_validate_args(args):
 
     _resolve_event_logging(args)
     _resolve_sample_ownership_check(args)
-    # after the ownership checker is resolved, which they read; the rollout side splits every policy's data with
-    # these, so they must hold under each policy's overrides
-    policy_args = _policy_args(args)
-    args.sample_without_loss_has_no_gradient = all(map(_sample_without_loss_has_no_gradient, policy_args))
-    args.zero_advantage_has_no_gradient = all(map(_zero_advantage_has_no_gradient, policy_args))
+    # after the ownership checker is resolved, which they read; the rollout side splits every trainer's data with
+    # these, so they must hold under each trainer's overrides
+    trainer_args = _trainer_args(args)
+    args.sample_without_loss_has_no_gradient = all(map(_sample_without_loss_has_no_gradient, trainer_args))
+    args.zero_advantage_has_no_gradient = all(map(_zero_advantage_has_no_gradient, trainer_args))
 
     if args.use_rollout_indexer_replay:
         args.use_indexer_replay = True
@@ -2445,7 +2445,7 @@ def _resolve_data_source_path(args: argparse.Namespace) -> None:
         logger.info("Partial rollout uses the legacy buffered data source by default")
 
 
-def _policy_args(args) -> list[argparse.Namespace]:
+def _trainer_args(args) -> list[argparse.Namespace]:
     if args.train_backend != "megatron" or args.megatron_config is None:
         return [args]
     return [
