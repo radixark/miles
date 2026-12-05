@@ -2261,7 +2261,18 @@ class TestScoreUntrainedSamplesValidation:
         return args
 
     def test_one_pipeline_stage_is_accepted(self):
-        assert self._validate([]).score_untrained_samples
+        assert self._validate(DYNAMIC_BATCH_ARGS).score_untrained_samples
+
+    @pytest.mark.parametrize(
+        "extra, match",
+        [
+            ([], "without --use-dynamic-batch-size"),
+            (DYNAMIC_BATCH_ARGS + ["--use-rollout-logprobs"], "forward-only pass is skipped"),
+        ],
+    )
+    def test_a_run_where_the_flag_does_nothing_is_rejected(self, extra, match):
+        with pytest.raises(AssertionError, match=match):
+            self._validate(extra)
 
     def test_pipeline_parallelism_is_rejected(self):
         """Only the last stage holds the log-probs the forward-only micro-batches are scored against."""
