@@ -8,7 +8,7 @@ This page owns the stage inventory and stage selection. What happens before sele
 
 ## Suite → stage mapping
 
-The canonical suite list is `CI_SUITES` in `tests/ci/run_suite.py`, grouped by registration backend. Cadence does not change this inventory: regular, nightly, weekly, and release runs use the same stages. Every suite has one matching job in its [platform's](/developer/ci/07-execution#pages) workflow. A test picks its stage purely by `suite=`; the stage job runs `run_suite.py --suite <name>`, which collects exactly the tests carrying that suite.
+The canonical suite list is `CI_SUITES` in `tests/ci/run_suite.py`, grouped by registration backend. Cadence does not change this inventory: regular, nightly, weekly, and release runs use the same stages. Every suite has one matching job in its [platform's](/developer/ci/07-execution#pages) workflow (except the two B200 suites, which share `stage-c-b200` in `pr-test.yml` and plan per-file jobs through `_run-ci-b200.yml`). A test picks its stage purely by `suite=`; the stage job runs `run_suite.py --suite <name>`, which collects exactly the tests carrying that suite.
 
 The mapping is kept in sync by hand on both sides:
 - A `suite=` with no matching job never runs.
@@ -46,7 +46,7 @@ Before runner allocation, PR GPU stages are filtered by `runnable ∩ affected`:
 
 A stage with a `partition_id` matrix splits its tests across N shards; `run_suite.py` balances the shards by each test's `est_time`. Each shard is an independent job instance running the same `execute_command` with a different `--auto-partition-id`.
 
-Shard sizing and concurrency policy live in [CI Maintenance](../../../.claude/rules/ci-maintenance.md).
+Shard sizing and concurrency policy live in [CI Maintenance](https://github.com/radixark/miles/blob/main/.claude/rules/ci-maintenance.md).
 
 ## Generation dispatch
 

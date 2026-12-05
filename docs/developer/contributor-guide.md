@@ -131,7 +131,8 @@ Current sentinels, so you know when you have walked into one:
 
 | File | Governing document |
 |---|---|
-| `.github/workflows/pr-test.yml`, `pr-test-rocm.yml`, `pr-test-tpu.yml` | `docs/developer/ci/00-stage.md`, `docs/developer/ci/01-label.md`, and the workflow's page under `docs/developer/ci/platforms/` |
+| `.github/workflows/pr-test.yml`, `pr-test-rocm.yml` | `docs/developer/ci/00-stage.md`, `docs/developer/ci/01-label.md`, and the workflow's page under `docs/developer/ci/platforms/` |
+| `.github/workflows/pr-test-tpu.yml` | `docs/developer/ci/platforms/tpu.md`, `docs/developer/ci/executors/kueue-jobset.md` |
 | `.github/workflows/_run-*.yml` | the executor's page under `docs/developer/ci/executors/` |
 | `.github/workflows/bot-bump-miles-version.yml`, `bot-cherry-pick.yml`, `release-*.yml` | `docs/developer/ci/04-release.md` |
 | `docker/build.py` | `docs/developer/ci/02-docker-build.md` |

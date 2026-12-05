@@ -14,7 +14,7 @@ GitHub-hosted `ubuntu-latest`; no self-hosted runner and no queue of its own.
 
 ## Launch and time budget
 
-The shard runs directly on the hosted runner. The job frees preinstalled runner toolchains only when root free space is below 40 GB.
+The shard runs directly on the hosted runner. The job frees preinstalled runner toolchains only when root free space is below 40 GB. The `run-cpu` job timeout in `_run-cpu-ci.yml` covers checkout, dependency setup, and the shard's `pytest` run.
 
 ## Trust boundary
 

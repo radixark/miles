@@ -14,7 +14,7 @@ A job runs on a runner matching every label in the stage's `runs_on` (`[<sku>, <
 
 ## Launch and time budget
 
-The test command runs in the job container started from the resolved CI image. Each file's timeout comes from its registration's `est_time`.
+The test command runs in the job container started from the resolved CI image. `_run-ci.yml`'s `timeout_minutes` covers GPU wait, setup, execution, and cleanup; within a shard, each file's timeout comes from its registration's `est_time`.
 
 ## Trust boundary
 

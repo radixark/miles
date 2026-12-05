@@ -10,7 +10,7 @@ description: The executor for B200 stages - one job per test file, each allocate
 
 ## Allocation and queue
 
-B200 jobs declare their minimum allocation with `register_cuda_ci(..., num_gpus=N)` for an integer N from 1 to 8, and run on `["b200", "<num_gpus>gpu"]`. The B200 suite names select tests; they do not reserve a fixed partition. The host allocates any free GPU set, allowing `4+2+1+1`, `2+2+2+2`, or other fitting combinations. An 8-GPU job requires the whole host. Weekly uses the same scheduling rules.
+B200 jobs declare their minimum allocation with `register_cuda_ci(..., num_gpus=N)` for an integer N from 1 to 8, and match the B200 runner labels derived from `tests/ci/hardware.py::CUDA_STAGES` with the width overridden by `num_gpus` (`tests/ci/b200_plan.py`). The B200 suite names select tests; they do not reserve a fixed partition. The host allocates any free GPU set, allowing `4+2+1+1`, `2+2+2+2`, or other fitting combinations. An 8-GPU job requires the whole host. Weekly uses the same scheduling rules.
 
 The repository-wide `b200-oma` workflow queue keeps PRs and B200 file reruns in order. Host device locks remain necessary for old workflow revisions and hold through container cleanup.
 

@@ -10,15 +10,15 @@ description: The executor for MI350 stages - jobs submitted from a login node to
 
 ## Allocation and queue
 
-Jobs are accepted by the `["linux-miles-mi35x-spur"]` runners (`tests/ci/rocm.py::ROCM_STAGES`). `num_gpus` sets each Spur job's allocation on Miles' two 8-GPU MI355X nodes. A 1-, 2-, or 4-GPU job sees only its allocated GPUs and can share a node; an 8-GPU job reserves the whole node. Login-node runner processes limit concurrency.
+Jobs are accepted by the Spur login-node runners whose labels `tests/ci/rocm.py::ROCM_STAGES` owns. `num_gpus` sets each Spur job's allocation on Miles' two 8-GPU MI355X nodes. A 1-, 2-, or 4-GPU job sees only its allocated GPUs and can share a node; an 8-GPU job reserves the whole node. Login-node runner processes limit concurrency.
 
 ## Launch and time budget
 
-The runner on the login node submits the job through the launcher under `.github/workflows/scripts/spur/`, and the test command runs inside the container Spur starts.
+The runner on the login node submits the job through the launcher under `.github/workflows/scripts/spur/`, and the test command runs inside the container Spur starts. `_run-ci-rocm.yml`'s `timeout_minutes` covers Slurm queueing, setup, execution, and cleanup (the run step caps below the job timeout so the cancel step still runs), and `launch.sh` enforces its own cluster `TIME_LIMIT`.
 
 ## Trust boundary
 
-No executor-specific rule; [fork credentials](/developer/ci/07-execution#fork-credentials) applies.
+[Fork credentials](/developer/ci/07-execution#fork-credentials) applies to repository secrets, while `HF_TOKEN` and the Docker Hub login come from the login runner's `.env`. `_run-ci-rocm.yml`'s `withhold_runner_secrets` input unsets `HF_TOKEN`, `WANDB_API_KEY`, and `AMD_NEON_DATABASE_URL` before launch as a credential boundary for `/rerun-test` (whose launcher comes from `main`); on `pull_request` runs the launcher scripts come from the PR merge commit (see [Command Identity](/developer/ci/05-command-identity)).
 
 ## Single-file runs
 

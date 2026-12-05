@@ -12,7 +12,9 @@ description: How the PR Test workflow tests CUDA GPUs and hosted CPU stages - re
 
 Image family `cuda`; see [image selection](/developer/ci/02-docker-build#image-selection). Each CUDA stage declares its `image_arch` in `tests/ci/hardware.py::CUDA_STAGES`.
 
-CUDA stages start from dependencies baked into `radixark/miles` and install `examples/multi_lora/requirements.txt` before `requirements.txt` through `tests/ci/reconcile_dependencies.py`. Installed CUDA 12/13 cuDNN versions are preserved with uv overrides; images without cuDNN use pip. Before each install, a dry-run gate rejects replacement of installed GPU runtimes or packages with at least 100 MiB of recorded installed files, including same-version reinstalls. These packages must be updated in the image. The [k8s-workbench](/developer/ci/executors/k8s-workbench) executor skips this reconciliation and uses the packages baked into the image.
+CUDA stages start from dependencies baked into `radixark/miles` and install `examples/multi_lora/requirements.txt` before `requirements.txt` through `tests/ci/reconcile_dependencies.py`. Installed CUDA 12/13 cuDNN versions are preserved with uv overrides; images without cuDNN use pip.
+
+Before each install, a dry-run gate rejects replacement of installed GPU runtimes or packages with at least 100 MiB of recorded installed files, including same-version reinstalls — these packages must be updated in the image. The [k8s-workbench](/developer/ci/executors/k8s-workbench) executor skips this reconciliation and uses the packages baked into the image.
 
 CUDA and CPU load the selected SGLang/Megatron-LM sources through `PYTHONPATH` and verify import paths. Hosted CPU stages also install `requirements.txt` and the fully pinned `tests/ci/requirements-ci-cpu.txt`.
 
@@ -26,7 +28,7 @@ A PR event starts jobs only when the PR's base is the default branch or the PR c
 
 ## Gates
 
-`stage-a-cpu` requires only `resolve-ci-policy`; `stage-b-cpu` additionally waits for every `stage-a-cpu` shard to succeed and is skipped when `resolve-ci-policy` selects no `stage-b-cpu` tests (for example on an unlabeled PR). PR-image preparation requires the `stage-a-cpu` success/bypass gate and selected CUDA tests. Each CUDA stage requires `resolve-ci-image-<image_arch>`, which requires `docker-build-<image_arch>`, so every CUDA stage depends on both resolvers and on `stage-a-cpu`.
+`stage-a-cpu` requires only `resolve-ci-policy`; `stage-b-cpu` additionally waits for every `stage-a-cpu` shard to succeed and is skipped when `resolve-ci-policy` selects no `stage-b-cpu` tests (for example on an unlabeled PR). PR-image build checks (`docker-build-<image_arch>`) require the `stage-a-cpu` success/bypass gate and either selected CUDA tests or `rebuild-ci-image`; image resolution (`resolve-ci-image-<image_arch>`) requires a successful build and selected CUDA tests. Each CUDA stage requires `resolve-ci-image-<image_arch>`, so every CUDA stage depends on both resolvers and on `stage-a-cpu`.
 
 `stage-b-cpu` does not gate that chain and is skipped if `stage-a-cpu` fails, including with `bypass-fastfail` or broad cadences. Resolved nightly, weekly, or release cadence and the `bypass-fastfail` PR label admit the chain after an actual `stage-a-cpu` failure and make each suite continue after a test failure. This fast-fail exception does not itself select GPU tests or bypass policy or Docker/image failure; cadence and labels determine selection. GPU tiers `b` and `c` describe cost/role and can run concurrently after these gates, subject to runner and GPU capacity.
 
@@ -39,7 +41,7 @@ A PR event starts jobs only when the PR's base is the default branch or the PR c
 | `stage-c-8-gpu-h200-k8s` | [k8s-workbench](/developer/ci/executors/k8s-workbench) |
 | `stage-c-4-gpu-b200`, `stage-c-8-gpu-b200` | [b200-pool](/developer/ci/executors/b200-pool) |
 
-The [stage roster](/developer/ci/00-stage#stage-roster) lists every stage. Each has one matching job in `pr-test.yml` or its B200 child `_run-ci-b200.yml`.
+The [stage roster](/developer/ci/00-stage#stage-roster) lists every stage. Each has one matching job in `pr-test.yml`, except the two B200 suites, which share `stage-c-b200` and plan per-file jobs through `_run-ci-b200.yml`.
 
 ## Secrets
 
@@ -47,4 +49,4 @@ CPU and CUDA stages call their reusable workflows with `secrets: inherit`.
 
 ## Results and notifications
 
-CUDA stage runs apply the [metric-history gate](/developer/ci/03-metric-history-gate); the baseline is keyed on the executing stage, as [generation dispatch](/developer/ci/00-stage#generation-dispatch) specifies.
+CUDA stage runs apply the enforced [metric-history gate](/developer/ci/03-metric-history-gate); the baseline is keyed on the executing stage, as [generation dispatch](/developer/ci/00-stage#generation-dispatch) specifies. Scheduled nightly and weekly `PR Test` runs on `main` also post result cards (and retry once on first-attempt failure) through `ci-lark-notify.yml`.

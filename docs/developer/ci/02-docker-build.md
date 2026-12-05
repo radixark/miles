@@ -70,11 +70,11 @@ A multi-arch build (`cu13`) needs Buildx's `docker-container` driver. Use `--pus
 
 The `rubin` variant uses the existing `docker-build` runner and targets `linux/arm64`, like `cu13-aarch64`. It is not included in scheduled builds, automatic tag promotion/pruning, regular CUDA PR images or versioned releases.
 
-The `tpu` variant builds from sglang-torchtpu's release image (`SGLANG_TPU_IMAGE_TAG`): it swaps in sglang-torchtpu at `SGLANG_TPU_COMMIT` (with the dependencies its `python/pyproject_tpu.toml` lists, except the TPU stack, so libtpu and tpu-sync-torch stay the release's), replaces torch_tpu with the wheel from the `TORCH_TPU_WHEELS_TAG` release of `WHEELS_REPO` (torch_tpu main plus the `docker/tpu_patch/` patches that the comment above `TORCH_TPU_WHEELS_TAG` in `docker/Dockerfile.tpu` lists), moves the one Python environment to `TORCH_VERSION` (the CUDA image's torch; the torchtitan backend needs >= 2.14), and adds torchtitan at `TORCHTITAN_COMMIT` with `docker/tpu_patch/torchtitan_torch_tpu.patch` and miles. `docker/tpu_patch/` belongs only to the TPU input group in `docker/image_inputs.py`. The automatic `docker-build.yml` runs build it next to `cu13` as `radixark/miles:dev-tpu` (see Rolling Docker build); it has no versioned release. A PR that changes its inputs gets `radixark/miles:pr-<number>-tpu` from `pr-test-tpu.yml` ([`.github/tpu-ci/README.md`](../../../.github/tpu-ci/README.md)), deleted with `pr-<number>` when the PR closes. `scripts/tpu/README.md` runs it.
+The `tpu` variant builds from sglang-torchtpu's release image (`SGLANG_TPU_IMAGE_TAG`): it swaps in sglang-torchtpu at `SGLANG_TPU_COMMIT` (with the dependencies its `python/pyproject_tpu.toml` lists, except the TPU stack, so libtpu and tpu-sync-torch stay the release's), replaces torch_tpu with the wheel from the `TORCH_TPU_WHEELS_TAG` release of `WHEELS_REPO` (torch_tpu main plus the `docker/tpu_patch/` patches that the comment above `TORCH_TPU_WHEELS_TAG` in `docker/Dockerfile.tpu` lists), moves the one Python environment to `TORCH_VERSION` (the CUDA image's torch; the torchtitan backend needs >= 2.14), and adds torchtitan at `TORCHTITAN_COMMIT` with `docker/tpu_patch/torchtitan_torch_tpu.patch` and miles. `docker/tpu_patch/` belongs only to the TPU input group in `docker/image_inputs.py`. The automatic `docker-build.yml` runs build it next to `cu13` as `radixark/miles:dev-tpu` (see Rolling Docker build); it has no versioned release. A PR that changes its inputs gets `radixark/miles:pr-<number>-tpu` from `pr-test-tpu.yml` ([`.github/tpu-ci/README.md`](https://github.com/radixark/miles/blob/main/.github/tpu-ci/README.md)), deleted with `pr-<number>` when the PR closes. `scripts/tpu/README.md` runs it.
 
 ## Image selection
 
-A platform's image resolver (`resolve-ci-image-<arch>` for CUDA, `resolve-ci-image` for ROCm) selects a test image only when GPU tests are selected. Every platform uses the same priority:
+For [`registered`](/developer/ci/07-execution#test-unit-strategies) GPU platforms, the image resolver (`resolve-ci-image-<arch>` for CUDA, `resolve-ci-image` for ROCm) selects a test image only when GPU tests are selected, using the same priority:
 
 | Priority | Source |
 |---|---|
@@ -84,14 +84,17 @@ A platform's image resolver (`resolve-ci-image-<arch>` for CUDA, `resolve-ci-ima
 | 4 | The platform's image-tag directive in the PR description |
 | 5 | The platform's default image |
 
-Specify a tag without a repository prefix. The names per image family are:
+Specify a tag without a repository prefix. The image families (code-owned in `docker/image_inputs.py`, `pr-test.yml`, `tests/ci/rocm.py`, and `pr-test-tpu.yml`) are:
 
 | Image family | PR tag | PR-body directive | Default tag | Repository |
 |---|---|---|---|---|
-| CUDA | `pr-<num>` | `ci-image-tag:` | `dev` | The running repository (`$GITHUB_REPOSITORY`; `radixark/miles` here) |
+| CUDA | `pr-<num>` (`pr-<num>-arm64` for arm64) | `ci-image-tag:` | `dev` | The running repository (`$GITHUB_REPOSITORY`; `radixark/miles` here) |
 | ROCm | `pr-<num>-rocm10-mi35x` | `ci-rocm-image-tag:` | `miles-rocm10-mi35x` | `radixark/miles` for PR tags; `rocm/sgl-dev` otherwise |
+| TPU | `pr-<num>-tpu` | — | `dev-tpu` | `radixark/miles` |
 
-**Image builds.** Each platform checks for image changes only when the run selects its GPU tests or the PR carries `rebuild-ci-image`. If a PR changes an image's inputs relative to the base, CI reuses a matching PR image or builds a new one. Any required build must succeed before image selection and GPU execution. The sections below specify the build check and the [input mapping](#repository-input-mapping).
+TPU (`pr-test-tpu.yml`) does not use the five-level resolver priority above: it selects `pr-<num>-tpu` whenever a PR's TPU inputs differ from `HEAD^1` (rebuilding on each such run, without tag overrides, label-based reuse, or `rebuild-ci-image`) and `dev-tpu` otherwise.
+
+**Image builds.** Each registered GPU platform checks for image changes only when the run selects its GPU tests or the PR carries `rebuild-ci-image`. If a PR changes an image's inputs relative to the base, CI reuses a matching PR image or builds a new one. Any required build must succeed before image selection and GPU execution. The sections below specify the build check and the [input mapping](#repository-input-mapping).
 
 ## PR build check (in `pr-test.yml`)
 

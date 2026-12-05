@@ -10,19 +10,21 @@ description: The executor for the Kubernetes stage - a GPU-less runner pod that 
 
 ## Allocation and queue
 
-Its runner is a pod in the namespace the tests run in: it holds no GPU and starts no container, so one runner with the single label `k8s` serves the whole node and takes one job at a time. `runs-on` matches label subsets, so that runner must not also carry `h200` or `8gpu`.
+Its runner is a pod in the namespace the tests run in: it holds no GPU and starts no container, so one runner carrying the stage's label from `tests/ci/hardware.py::CUDA_STAGES` serves the whole node and takes one job at a time. `runs-on` matches label subsets, so that runner must not also carry the Hopper GPU-class or GPU-count labels.
 
 The Kubernetes stage assumes one runner and one node: its staged source directories and its leftover cleanup are not safe for two concurrent jobs.
 
 ## Launch and time budget
 
-The job copies the tested Miles tree and the resolved Megatron-LM and SGLang trees to fixed directories on the storage every pod mounts, adds the extensions the CI image built into its own SGLang and Megatron-LM trees (git ignores them), installs `charts/miles-workbench` from the CI image as its driver, and runs `execute_command` in it with `MILES_SCRIPT_CI_RUN=true`. The driver is not a job container, so the job forwards the Actions variables the tests read and copies the step summary back from the staged tree. The driver's `TMPDIR` is in that tree too, because tests hand `tempfile` paths to run pods; the pods keep their own, since libraries name files there after process ids that repeat across pods. Its last step removes the driver and every release that carries the launcher's CI label, so a cancelled job returns its GPUs.
+The job copies the tested Miles tree and the resolved Megatron-LM and SGLang trees to fixed directories on the storage every pod mounts, adds the extensions the CI image built into its own SGLang and Megatron-LM trees (git ignores them), installs `charts/miles-workbench` from the CI image as its driver, and runs `execute_command` in it with `MILES_SCRIPT_CI_RUN=true`.
+
+The driver is not a job container, so the job forwards the Actions variables the tests read and copies the step summary back from the staged tree. The driver's `TMPDIR` is in that tree too, because tests hand `tempfile` paths to run pods; the pods keep their own, since libraries name files there after process ids that repeat across pods. Its last step removes the driver and every release that carries the launcher's CI label, so a cancelled job returns its GPUs. `_run-ci-k8s.yml`'s `timeout_minutes` covers staging, driver start, GPU admission waiting, execution, and cleanup.
 
 Pods use the packages baked into the CI image: the dependency reconciliation, the `radix_transfer_plugins` reinstall, and the Megatron Bridge override of the other CUDA stages do not run here.
 
 ## Trust boundary
 
-No executor-specific rule; [fork credentials](/developer/ci/07-execution#fork-credentials) applies.
+GitHub withholds repository secrets (`WANDB_API_KEY`, `NEON_DATABASE_URL`) on fork runs per [fork credentials](/developer/ci/07-execution#fork-credentials). The runner pod itself holds namespace-scoped `kubectl` and `helm` access, installs the PR's `charts/miles-workbench` running as `MILES_K8S_CI_SERVICE_ACCOUNT`, and writes staged trees under `MILES_K8S_CI_SOURCE_ROOT` as root.
 
 ## Single-file runs
 

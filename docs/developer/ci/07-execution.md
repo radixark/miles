@@ -7,7 +7,7 @@ Miles CI is one pipeline that several hardware platforms run. This page owns the
 - A **platform** is one top-level PR workflow and the hardware backend it tests. It decides what is tested, in which environment, when, and for whom. Each has a page under [Platforms](#pages).
 - An **executor** is one way of turning a selected stage into running jobs: how it plans jobs, gets machines, and launches. A platform uses one or more executors, and an executor can serve more than one platform. Each has a page under [Executors](#pages).
 
-Rules that hold for every platform live in the phase documents below. A platform or executor page answers its slots and nothing else.
+Rules that hold across platforms (or across [`registered`](#test-unit-strategies) platforms where noted) live in the phase documents below. A platform or executor page answers its slots and nothing else.
 
 ## Pipeline phases
 
@@ -23,27 +23,27 @@ Rules that hold for every platform live in the phase documents below. A platform
 
 ## Execution contract
 
-Reusable GPU workflows own planning, checkout, environment setup, and test execution. Callers supply `execute_command`, `ref`, `runs_on`, and `container_image`. Planning uses only Python's standard library and runs before GPU container startup or dependency installation.
+Reusable sharded GPU workflows (`_run-ci.yml`, `_run-ci-k8s.yml`, `_run-ci-rocm.yml`) own planning, checkout, environment setup, and test execution; callers supply `execute_command`, `ref`, `runs_on`, and `container_image` (plus `num_gpus` for ROCm). Per-file workflows (`_run-ci-b200.yml`) instead take policy inputs and generate per-file commands and `runs_on`. Planning uses only Python's standard library and runs before GPU container startup or dependency installation.
 
 ### Planning strategies
 
 An executor names one of these in its **Planning unit** slot.
 
-- **`sharded`.** The suite job first runs its exact `--list-only` command on `ubuntu-latest`, including cadence, labels, disabled tests, partition arguments, and generation dispatch. `--github-output` publishes `has_tests` after partitioning. Only a successful plan with `has_tests=true` can allocate a GPU runner, which checks out the planned commit. Empty suites and shards skip GPU execution; planning errors fail the workflow. Shards are balanced as described under [Sharding](/developer/ci/00-stage#sharding).
+- **`sharded`.** The suite job runs its exact `--list-only` command on `ubuntu-latest`, including cadence, labels, disabled tests, partition arguments, and (for CUDA) generation dispatch, and publishes `has_tests` via `--github-output`. For GPU executors, only a successful plan with `has_tests=true` allocates a GPU runner, which checks out the planned commit; empty suites and shards skip GPU execution. Hosted CPU runs planning and execution in one job and skips environment setup on empty shards. Planning errors fail the workflow. Shards are balanced as described under [Sharding](/developer/ci/00-stage#sharding).
 - **`per-file`.** The executor plans one job per selected test file. Its page specifies batching and limits.
-- **`per-launcher`.** The executor plans one job per launcher of a [`launcher`](#test-unit-strategies) platform.
+- **`per-launcher`.** The executor plans one job per matrix row (a launcher, optionally with model or mode flags) of a [`launcher`](#test-unit-strategies) platform.
 
 `/rerun-test` does not use these plans: it uses its trusted resolver, which requires one enabled registration at the exact requested SHA.
 
 ### Dependency refs
 
-On every platform, dependency refs resolve in this order: explicit dispatch input or PR-body directive, committed `release-lock.json`, then the moving `sglang-miles` / `miles-main` branch heads. A called release run therefore checks out its requested Miles `ref` and consumes the lockfile on that ref unless an explicit override exists.
+On [`registered`](#test-unit-strategies) platforms (CUDA/CPU and ROCm), dependency refs resolve in this order: explicit dispatch input or PR-body directive, committed `release-lock.json`, then the moving `sglang-miles` / `miles-main` branch heads. A called release run therefore checks out its requested Miles `ref` and consumes the lockfile on that ref unless an explicit override exists.
 
-During dependency setup, every platform uses the selected checkouts and installs `radix_transfer_plugins` editable with `--no-deps`. How SGLang and Megatron-LM are loaded differs by platform and is answered in its **Environment** slot.
+During dependency setup, those platforms use the selected checkouts and install `radix_transfer_plugins` editable with `--no-deps` — except [k8s-workbench](/developer/ci/executors/k8s-workbench), which uses the packages baked into the CI image. How SGLang and Megatron-LM are loaded differs by platform and is answered in its **Environment** slot. `launcher` platforms such as [TPU](/developer/ci/platforms/tpu) bake their engine and trainer in the image and do not use this resolver.
 
 ### Fork credentials
 
-PR runs test the merge commit, and GitHub withholds repository secrets from fork `pull_request` runs. Fork-head single-file reruns also withhold repository credentials; see [command identity](/developer/ci/05-command-identity) for that boundary.
+On [`registered`](#test-unit-strategies) platforms, PR runs test the merge commit ([TPU](/developer/ci/platforms/tpu) `smoke` jobs instead test `pull_request.head.sha` and fail closed on forks). GitHub withholds repository secrets from fork `pull_request` runs; fork-head single-file reruns also withhold repository credentials (see [command identity](/developer/ci/05-command-identity)), while executor-held credentials and cluster access live in each executor's **Trust boundary** slot.
 
 ## Platform slots
 
@@ -62,8 +62,8 @@ A platform page has exactly these sections, in this order.
 
 ### Test-unit strategies
 
-- **`registered`.** A test file declares itself with `register_<backend>_ci(...)` and runs through `tests/ci/run_suite.py`. Policy, registration, stage selection, sharding, dispatch, and the metric gate all apply.
-- **`launcher`.** The platform runs whole launch scripts instead of registered test files. It is outside the stage inventory: policy cadences, stage selection, and sharding do not apply, and the platform page lists what it runs and when.
+- **`registered`.** A test file declares itself with `register_<backend>_ci(...)` (or implicit registration under `tests/fast/`) and runs through `tests/ci/run_suite.py`. Policy, registration, and stage-based execution apply; PR GPU stage selection, generation dispatch, and the metric gate apply to the backends that implement them (see each phase doc and platform page).
+- **`launcher`.** The platform runs whole launch scripts (or parameterized launcher rows) instead of registered test files. It is outside the stage inventory: policy cadences, stage selection, and sharding do not apply, and the platform page lists what it runs and when.
 
 A platform may use both, and moving from `launcher` to `registered` adds roster rows without changing the page structure.
 
@@ -91,10 +91,10 @@ An executor page has exactly these sections, in this order.
 ## Adding a platform
 
 1. Choose the [test-unit strategy](#test-unit-strategies). A `registered` platform adds a `register_<backend>_ci` function and its stages; a `launcher` platform adds its launch scripts.
-2. Add `platforms/<name>.md` with the eight platform slots, and bind the platform's top-level workflow to it with a `# doc-dev:` line.
+2. Add `platforms/<name>.md` with the eight platform slots, and bind the platform's top-level workflow to it (and to `00-stage.md` / `01-label.md` for a `registered` platform) with `# doc-dev:` lines.
 3. For a `registered` platform, add one [roster](/developer/ci/00-stage#stage-roster) row per stage.
 4. Add the image family to the [image-name table](/developer/ci/02-docker-build#image-selection) and its Dockerfile to [Dockerfiles](/developer/ci/02-docker-build#dockerfiles).
 5. Reuse an executor when the way jobs get machines and launch is the same; link its page from **Stages and executors**. Add `executors/<name>.md` with the six executor slots only when that mechanism is new.
 6. Add both pages to the `CI` group in `docs/docs.json`, and the platform to [Pages](#pages).
 
-When a difference fits no slot, the contract is missing a slot or a named strategy. Add it here first, then answer it on the page; [CI Maintenance](../../../.claude/rules/ci-maintenance.md) has the rules these pages follow.
+When a difference fits no slot, the contract is missing a slot or a named strategy. Add it here first, then answer it on the page; [CI Maintenance](https://github.com/radixark/miles/blob/main/.claude/rules/ci-maintenance.md) has the rules these pages follow.

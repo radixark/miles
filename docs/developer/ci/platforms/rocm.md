@@ -40,4 +40,4 @@ ROCm explicitly passes `AMD_WANDB_API_KEY` and `AMD_NEON_DATABASE_URL`. The work
 
 ## Results and notifications
 
-ROCm stage runs apply the [metric-history gate](/developer/ci/03-metric-history-gate). Only PRs with the `nightly` label write the ROCm [metric baseline](/developer/ci/03-metric-history-gate#rollout).
+ROCm stage runs apply the [metric-history gate](/developer/ci/03-metric-history-gate) in shadow mode (`enforce=False`: regressions and store errors do not fail the job). Only PRs with the `nightly` label write the ROCm [metric baseline](/developer/ci/03-metric-history-gate#rollout).

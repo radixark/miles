@@ -6,31 +6,31 @@ description: How the TPU workflow smoke-tests the scripts/tpu launchers - what i
 
 ## Test unit
 
-[`launcher`](/developer/ci/07-execution#test-unit-strategies). `pr-test-tpu.yml` is outside the stage inventory: it runs whole `scripts/tpu` launchers rather than registered test files. Each run is one launcher's recipe: the sglang-torchtpu engine and the torchtitan trainer share one TPU v7x 2x2x1 host and sync weights over ICI.
+[`launcher`](/developer/ci/07-execution#test-unit-strategies). `pr-test-tpu.yml` is outside the stage inventory: it runs whole `scripts/tpu` launchers rather than registered test files. Each matrix row in `plan`'s timeout map runs one launcher recipe (optionally narrowed to a model or mode such as `+true_on_policy` or `+fp8`): the sglang-torchtpu engine and the torchtitan trainer share one TPU v7x 2x2x1 host and sync weights over ICI.
 
 ## Environment
 
-Image family `tpu`. The image is the rolling `radixark/miles:dev-tpu`, or `radixark/miles:pr-<number>-tpu` for a PR that changes the TPU image's inputs, chosen the way the CUDA suites choose theirs; see [Docker build](/developer/ci/02-docker-build). The pod checks out the commit under test over the image's `/root/miles`. [`.github/tpu-ci/README.md`](../../../../.github/tpu-ci/README.md) has each trigger's recipe and compile cache.
+Image family `tpu`; see [image selection](/developer/ci/02-docker-build#image-selection). `pr-test-tpu.yml` selects the rolling `dev-tpu` image, or builds `pr-<number>-tpu` when a PR's TPU inputs differ from `HEAD^1` in `docker/image_inputs.py` (without tag overrides, label-based reuse, or `rebuild-ci-image`). On PRs, `smoke` checks out `pull_request.head.sha` (not the merge commit) over the image's `/root/miles`, while sglang-torchtpu and torchtitan stay baked in the image. [`.github/tpu-ci/README.md`](https://github.com/radixark/miles/blob/main/.github/tpu-ci/README.md) has each trigger's recipe and compile cache.
 
 ## Triggers and admission
 
-A PR runs every launcher only while it carries `run-ci-tpu`, again on every push; `workflow_dispatch` takes a launcher list and any branch. The workflow runs only in `radixark/miles`, on every trigger: the cluster and the `dev-tpu` / `pr-<number>-tpu` images belong to that repository.
+A PR runs every matrix row only while it carries `run-ci-tpu`, again on every push (other labels do not cancel an in-flight TPU run); `workflow_dispatch` takes a comma-separated row list and any branch. The workflow runs only in `radixark/miles`, on every trigger: the cluster and the TPU images belong to that repository.
 
 ## Cadence coverage
 
-The nightly runs every launcher on `main`. TPU is outside the policy cadences and the release gate.
+The nightly runs every matrix row on `main`. TPU is outside the policy cadences and the release gate.
 
 ## Gates
 
-None.
+No CPU gate. `smoke` requires `plan` to succeed (fork PRs carrying `run-ci-tpu` fail in `plan`), a non-empty matrix, and `image-build` not to fail when the PR changes TPU image inputs.
 
 ## Stages and executors
 
-No stages. Each launcher runs through the [kueue-jobset](/developer/ci/executors/kueue-jobset) executor.
+No stages. Each matrix row runs through the [kueue-jobset](/developer/ci/executors/kueue-jobset) executor.
 
 ## Secrets
 
-The cluster's credentials come from GitHub's OIDC token through Workload Identity Federation.
+Cluster credentials come from GitHub's OIDC token through Workload Identity Federation. `image-build` uses `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`, `notify-nightly` uses `LARK_WEBHOOK`, and pods read the optional namespace `hf-token` secret.
 
 ## Results and notifications
 

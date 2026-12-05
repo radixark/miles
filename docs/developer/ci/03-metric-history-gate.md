@@ -230,7 +230,7 @@ Every `register_ci_gate(...)` declaration defaults to `enforce=True`; tests and 
 - ROCm runs record metrics and write `backend=rocm` baselines under the same cadence rules as CUDA. While ROCm has [no scheduled run](/developer/ci/platforms/rocm#cadence-coverage), only PRs with the `nightly` label write them. Every ROCm declaration stays shadow: under `run_gate_hook(enforce=False)` a store error or a regression does not fail a ROCm test; only an invalid declaration, which fails CUDA too, does. Enforcing ROCm is a later switch, once its series have ten trusted values and the Spur jobs reach the store reliably.
 - The AMD credential is provisioned separately, so it can be revoked and rotated independently of the CUDA credential. History is selected by exact `(test_path, backend, executing suite, metric_key, step)` coordinates; physical GPU model and node are not additional keys. Database role permissions are provisioned separately from this query scoping.
 
-CUDA [`/rerun-test`](01-label.md#manage-ci-from-pr-comments) runs use the same harness and gate, with baseline writes disabled. The default-branch command workflow must include that wiring; a PR-only workflow edit does not change the dispatched command.
+CUDA [`/rerun-test`](/developer/ci/01-label#manage-ci-from-pr-comments) runs use the same harness and gate, with baseline writes disabled. The default-branch command workflow must include that wiring; a PR-only workflow edit does not change the dispatched command.
 
 The gate controls executed CI job results. Test selection and repository required-status-check settings separately determine which jobs run and whether their failure blocks merging.
 
