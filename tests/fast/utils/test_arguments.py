@@ -2268,6 +2268,7 @@ class TestScoreUntrainedSamplesValidation:
         [
             ([], "without --use-dynamic-batch-size"),
             (DYNAMIC_BATCH_ARGS + ["--use-rollout-logprobs"], "forward-only pass is skipped"),
+            (DYNAMIC_BATCH_ARGS + ["--skip-actor-forward-only"], "forward-only pass is skipped"),
         ],
     )
     def test_a_run_where_the_flag_does_nothing_is_rejected(self, extra, match):
