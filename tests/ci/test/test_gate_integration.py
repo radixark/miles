@@ -66,6 +66,10 @@ def _clear_github_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each test starts from a clean GitHub environment so leftovers from the
     real CI runner (or a prior test) cannot leak in."""
     for var in _GITHUB_ENV_VARS:
+        # Register an undo entry even when `var` is initially unset so direct
+        # `os.environ[var] = ...` mutations inside tests (e.g. `run_suite.main`)
+        # do not leak across test modules in the same pytest shard.
+        monkeypatch.setenv(var, "")
         monkeypatch.delenv(var, raising=False)
 
 
