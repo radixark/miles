@@ -618,7 +618,8 @@ def train_one_step(
     if args.enable_sample_ownership_checker:
         sample_consumption_start = data_iterator[0].offset
     _zero_grads(model, optimizer, disable_optimizer)
-    # Absent when the step trains on every rollout; per-rollout metric means are taken over the trained ones.
+    # Absent only from a training-side split that left no row out; per-rollout metric means are taken over the
+    # trained rollouts.
     num_trained_rollouts = data_iterator[0].rollout_data.get("num_trained_rollouts")
     metric_num_rollouts = (
         None
