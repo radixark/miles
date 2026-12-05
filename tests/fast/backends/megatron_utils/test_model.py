@@ -162,6 +162,7 @@ class TestTrainOneStepStructuredLog:
                 opt_param_scheduler=None,
                 num_microbatches=1,
                 num_rollouts=1,
+                total_num_microbatches=1,
                 witness_info=None,
                 attempt=2,
             )
@@ -199,9 +200,64 @@ class TestMtpGradientGate:
                 opt_param_scheduler=None,
                 num_microbatches=1,
                 num_rollouts=1,
+                total_num_microbatches=1,
                 witness_info=None,
                 attempt=0,
             )
+
+
+class TestRaggedStepLossScale:
+    @pytest.mark.parametrize(
+        "calculate_per_token_loss,total_num_microbatches,expected_scale",
+        [(False, 5, 2 / (5 / 3)), (False, 6, None), (True, 5, None)],
+    )
+    def test_megatron_averages_over_the_steps_mean_count_only_on_a_ragged_step(
+        self,
+        train_one_step_env: TrainOneStepEnv,
+        monkeypatch: pytest.MonkeyPatch,
+        calculate_per_token_loss: bool,
+        total_num_microbatches: int,
+        expected_scale: float | None,
+    ) -> None:
+        """This rank runs 2 micro-batches on dp 3. When the step totals 5, Megatron's 1/2 becomes 1/(5/3) for the
+        forward/backward only; an equal step (6) and a per-token loss leave Megatron's scale untouched."""
+        from miles.backends.megatron_utils import model as model_module
+
+        env = train_one_step_env
+        env.parallel_state.effective_dp.size = 3
+        config = SimpleNamespace(grad_scale_func=None, moe_grad_scale_func=None, mtp_grad_scale_func=None)
+        monkeypatch.setattr(model_module, "get_model_config", lambda model: config)
+        scale_during_forward_backward: list[Any] = []
+
+        def forward_backward(**kwargs: Any) -> list[dict[str, Any]]:
+            scale_during_forward_backward.append(config.grad_scale_func)
+            return []
+
+        monkeypatch.setattr(model_module, "get_forward_backward_func", lambda: forward_backward)
+
+        model_module.train_one_step(
+            args=make_train_one_step_args(
+                calculate_per_token_loss=calculate_per_token_loss, enable_sample_ownership_checker=False
+            ),
+            rollout_id=7,
+            step_id=0,
+            data_iterator=env.data_iterator,
+            model=env.model,
+            optimizer=None,
+            opt_param_scheduler=None,
+            num_microbatches=2,
+            num_rollouts=1,
+            total_num_microbatches=total_num_microbatches,
+            witness_info=None,
+            attempt=0,
+        )
+
+        (scale,) = scale_during_forward_backward
+        if expected_scale is None:
+            assert scale is None
+        else:
+            assert scale(1.0) == pytest.approx(expected_scale)
+        assert config.grad_scale_func is None
 
 
 class TestTrainOneStepFaultHook:
@@ -233,6 +289,7 @@ class TestTrainOneStepFaultHook:
             opt_param_scheduler=None,
             num_microbatches=1,
             num_rollouts=1,
+            total_num_microbatches=1,
             witness_info=None,
             attempt=2,
         )
@@ -413,6 +470,7 @@ class TestTrainOneStepModelCompanion:
             opt_param_scheduler=FakeScheduler(),
             num_microbatches=1,
             num_rollouts=1,
+            total_num_microbatches=1,
             witness_info=None,
             attempt=2,
         )
@@ -448,6 +506,7 @@ class TestTrainOneStepModelCompanion:
             opt_param_scheduler=FakeScheduler(),
             num_microbatches=1,
             num_rollouts=1,
+            total_num_microbatches=1,
             witness_info=None,
             attempt=2,
         )
@@ -488,6 +547,7 @@ class TestTrainOneStepModelCompanion:
             opt_param_scheduler=None,
             num_microbatches=1,
             num_rollouts=1,
+            total_num_microbatches=1,
             witness_info=None,
             attempt=2,
         )
@@ -534,6 +594,7 @@ class TestTrainOneStepModelCompanion:
             opt_param_scheduler=None,
             num_microbatches=1,
             num_rollouts=1,
+            total_num_microbatches=1,
             witness_info=None,
             attempt=2,
         )
@@ -580,6 +641,7 @@ def test_ft_discard_stays_invalid_with_finite_gradient_norm(
         opt_param_scheduler=None,
         num_microbatches=1,
         num_rollouts=1,
+        total_num_microbatches=1,
         witness_info=None,
         attempt=2,
     )

@@ -129,3 +129,31 @@ class TestActorVocabularyMutationScope:
         assert CHECKPOINT_LOAD_FIELDS.isdisjoint(vars(worker.args.backend))
         with pytest.raises(AttributeError, match="immutable"):
             worker.args.backend.vocab_size = 99
+
+    def test_a_rollout_only_trainer_still_hands_the_rollout_side_its_parallel_config(
+        self, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """--debug-rollout-only returns before building a model, but the rollout side still schedules on the
+        trainer's parallel config; with no model to read, DP ranks keep equal micro-batch counts."""
+        worker = _vocabulary_worker(
+            actor_module=actor_module,
+            monkeypatch=monkeypatch,
+            vocab_size=None,
+            debug_mode_argv=("--debug-rollout-only", "--rollout-num-gpus", "1"),
+        )
+        body = actor_module.MegatronTrainRayActor.init.__wrapped__.__wrapped__
+
+        assert (
+            body(
+                worker,
+                args=worker.args,
+                role="actor",
+                ckpt_load_config=MegatronCkptLoadConfig.for_peer_recovery(),
+                indep_dp_info=IndepDPInfo.create_trivial(),
+                indep_dp_store_addr=None,
+            )
+            == 0
+        )
+        assert worker.get_train_parallel_config() == dict(
+            supports_precomputed_schedule=True, dp_ranks_need_equal_micro_batch_counts=True
+        )

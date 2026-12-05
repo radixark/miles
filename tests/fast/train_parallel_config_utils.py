@@ -9,6 +9,7 @@ def make_train_parallel_config(
     microbatch_group_size_per_vp_stage: int | None = None,
     independent_dp: bool = False,
     supports_precomputed_schedule: bool = False,
+    dp_ranks_need_equal_micro_batch_counts: bool = True,
 ) -> TrainParallelConfig:
     return TrainParallelConfig(
         dp_size=dp_size,
@@ -17,4 +18,5 @@ def make_train_parallel_config(
         microbatch_group_size_per_vp_stage=microbatch_group_size_per_vp_stage,
         independent_dp=independent_dp,
         supports_precomputed_schedule=supports_precomputed_schedule,
+        dp_ranks_need_equal_micro_batch_counts=dp_ranks_need_equal_micro_batch_counts,
     )

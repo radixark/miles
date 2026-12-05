@@ -173,6 +173,7 @@ class TestBackendTrainingDimensions:
                 opt_param_scheduler=None,
                 num_microbatches=4,
                 num_rollouts=8,
+                total_num_microbatches=4,
                 witness_info=None,
                 attempt=0,
             )
@@ -219,6 +220,7 @@ class TestBackendTrainingDimensions:
             opt_param_scheduler=None,
             num_microbatches=1,
             num_rollouts=4,
+            total_num_microbatches=1,
             witness_info=None,
             attempt=0,
         )
@@ -273,6 +275,7 @@ class TestBackendTrainingValidation:
             opt_param_scheduler=scheduler,
             num_microbatches=1,
             num_rollouts=4,
+            total_num_microbatches=1,
             witness_info=None,
             attempt=0,
         )

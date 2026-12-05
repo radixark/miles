@@ -211,6 +211,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "weight_versions",
                 "metadata",
                 "num_microbatches",
+                "total_num_microbatches",
                 "micro_batch_indices",
                 "num_rollouts",
                 "n_adapters",

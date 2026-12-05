@@ -407,7 +407,7 @@ class TestOutputSnapshotReplay:
         monkeypatch.setattr(rollout_executor_module.object_store, "get_instance", Store)
         monkeypatch.setattr(
             "miles.ray.rollout.train_data_conversion.build_dp_schedule",
-            lambda *args, **kwargs: ([[0]], [[[0]]], 1, 1),
+            lambda *args, **kwargs: ([[0]], [[[0]]], [[1]], [1]),
         )
         event_logger = EventLogger(log_dir=event_dir, source=SimpleProcessIdentity(component="rollout_executor"))
         set_event_logger(event_logger)
@@ -453,7 +453,9 @@ class TestOutputSnapshotReplay:
         executor.custom_convert_samples_to_train_data_func = None
         executor.custom_reward_post_process_func = None
         executor._train_parallel_configs_of_model_id = {
-            None: make_train_parallel_config(supports_precomputed_schedule=True)
+            None: make_train_parallel_config(
+                supports_precomputed_schedule=True, dp_ranks_need_equal_micro_batch_counts=True
+            )
         }
 
     async def test_a_pending_sample_snapshot_is_replayed_after_a_checkpoint(
@@ -774,3 +776,18 @@ class TestRolloutCheckpointDir:
     def test_every_rollout_gets_its_own_directory(self, tmp_path: Path) -> None:
         """The rollout id names the directory, so two checkpoints never share one."""
         assert compute_rollout_checkpoint_dir(tmp_path, rollout_id=3) == tmp_path / "rollout" / "3"
+
+
+def test_set_train_parallel_config_rejects_misaligned_dynamic_batch():
+    executor = RolloutExecutor.__new__(RolloutExecutor)
+    executor.args = make_args(
+        global_batch_size=256, use_dynamic_batch_size=True, max_tokens_per_gpu=32768, multi_lora=False
+    )
+    executor._train_parallel_configs_of_model_id = {}
+    with pytest.raises(AssertionError, match="not a multiple of dp_size"):
+        executor.set_train_parallel_config(
+            make_train_parallel_config(dp_size=6, cp_size=4, supports_precomputed_schedule=True)
+        )
+    executor.set_train_parallel_config(
+        make_train_parallel_config(dp_size=8, cp_size=4, supports_precomputed_schedule=True)
+    )

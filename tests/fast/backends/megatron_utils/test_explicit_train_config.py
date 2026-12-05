@@ -29,6 +29,7 @@ class TestExplicitTrainConfig:
                 data_iterator=env.data_iterator,
                 num_microbatches=[1],
                 num_rollouts=[],
+                total_num_microbatches=[1],
                 witness_info=None,
                 attempt=0,
             )
@@ -50,6 +51,7 @@ class TestExplicitTrainConfig:
             data_iterator=env.data_iterator,
             num_microbatches=1,
             num_rollouts=1,
+            total_num_microbatches=1,
             witness_info=None,
             attempt=0,
         )

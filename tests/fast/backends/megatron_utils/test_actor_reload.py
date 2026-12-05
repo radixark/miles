@@ -272,6 +272,7 @@ def test_peer_recovery_does_not_inherit_startup_checkpoint_selection(actor_modul
     monkeypatch.setattr(actor_module, "get_parallel_state", lambda: parallel_state)
     monkeypatch.setattr(actor_module, "recv_ckpt", Mock(return_value=manager))
     monkeypatch.setattr(actor_module, "build_model_and_optimizer", Mock(return_value=([], None, None)))
+    monkeypatch.setattr(actor_module, "_dp_ranks_need_equal_micro_batch_counts", lambda args, model: True)
     monkeypatch.setattr(actor_module.RandomState, "capture", Mock())
     monkeypatch.setattr(actor, "load_hf_assets", Mock())
     monkeypatch.setattr(actor, "_init_training_state", Mock())

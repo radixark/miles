@@ -111,6 +111,7 @@ def _init_worker(
     sdk = _InitSdk(args=args, iteration=iteration, failure=failure)
     _install_process_environment(actor_module=actor_module, args=args, monkeypatch=monkeypatch)
     monkeypatch.setattr(actor_module, "print_memory", lambda *args, **kwargs: None)
+    monkeypatch.setattr(actor_module, "_dp_ranks_need_equal_micro_batch_counts", lambda args, model: True)
     monkeypatch.setattr(actor_module, "clear_memory", lambda *args, **kwargs: None)
     monkeypatch.setattr(model, "get_model", sdk.get_model)
     monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", sdk.load_checkpoint)
