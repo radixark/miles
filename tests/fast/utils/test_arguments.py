@@ -2286,6 +2286,20 @@ class TestScoreUntrainedSamplesValidation:
             miles_validate_args(args)
 
 
+class TestRowsWithoutGradientValidation:
+    def test_the_checker_that_ci_test_turns_on_keeps_every_row_under_the_delayed_split(self):
+        """The delayed split may not drop rows the checker owns, and --ci-test turns the checker on by default."""
+        args = get_megatron_arg_parser().parse_args(
+            ["--ci-test", "--delay-split-train-data-by-dp", "--num-rollout", "1"] + DYNAMIC_BATCH_ARGS + REQUIRED_ARGS
+        )
+        _set_megatron_parallel_sizes(args)
+
+        miles_validate_args(args)
+
+        assert args.enable_sample_ownership_checker
+        assert not args.sample_without_loss_has_no_gradient
+
+
 class TestMtpTrainingValidation:
     """--mtp-num-layers describes the model; only --enable-mtp-training builds and trains the MTP layers."""
 
