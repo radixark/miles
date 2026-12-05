@@ -34,8 +34,17 @@ from miles_dashboard.sandbox_health import SNAPSHOT_FILENAME, read_snapshot, san
 from miles_dashboard.store import MetricStore, Stream
 
 DUMP_METRIC_PREFIX = "dump/"
+# the longest a sandbox lives, which bounds a trajectory from its first attempt to its consumption
+TRAJECTORY_LOOKBACK_S = 24 * 3600.0
 
 _STATIC_DIR = Path(__file__).parent / "static"
+
+
+def _attempt_starts_covered(lanes: list[dict], indices: set[int]) -> bool:
+    """Every requested sample has a lane whose first attempt started inside the scanned window."""
+    return {lane["sample_index"] for lane in lanes} >= indices and all(
+        lane["attempts"] and lane["attempts"][0]["t0"] is not None for lane in lanes
+    )
 
 
 @contextmanager
@@ -130,8 +139,9 @@ def make_app(
     @app.get("/api/rollout/{rollout_id}/trajectories")
     def rollout_trajectories(rollout_id: int, sample_index: int | None = None):
         """Batch anatomy: the consuming step's samples resolved to their
-        lifecycle lanes. The event scan is capped at one viewport (4 h) before
-        the consume anchor (design §18.5); empty lanes = run predates the
+        lifecycle lanes. The event scan starts one viewport (4 h) before the
+        consume anchor and steps back until every sample's first attempt is in
+        it, at most TRAJECTORY_LOOKBACK_S; empty lanes = run predates the
         trajectory probes. ``sample_index`` narrows to one sample (the L2
         page's own lane) without touching the step summary."""
         with _translate_errors():
@@ -146,6 +156,16 @@ def make_app(
                 consume = window[1] if window else None
             t0 = consume - MetricStore.MAX_WINDOW_S if consume is not None else None
             lanes = store.trajectory_lanes(t0=t0, t1=consume, sample_indices=indices)
+            # a sample runs up to its trial timeout and may then wait in the buffer for hours, so
+            # one viewport before the consume anchor can cut off where it started: scan back a
+            # viewport at a time until every sample's first attempt starts inside the scan
+            while (
+                consume is not None
+                and consume - t0 < TRAJECTORY_LOOKBACK_S
+                and not _attempt_starts_covered(lanes, indices)
+            ):
+                t0 -= MetricStore.MAX_WINDOW_S
+                lanes = store.trajectory_lanes(t0=t0, t1=consume, sample_indices=indices)
             return _json_safe(dict(lanes=lanes, consume_ts=consume, t0=t0))
 
     @app.get("/api/timeline/topology")

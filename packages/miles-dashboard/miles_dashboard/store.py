@@ -25,6 +25,7 @@ flush time so it never needs a stream scan.
 from __future__ import annotations
 
 import calendar
+import collections
 import io
 import json
 import logging
@@ -635,6 +636,19 @@ def _concat_blocks_by_metric(blocks: list[dict[str, pl.DataFrame]]) -> dict[str,
     return {metric: _concat_frames(frames) for metric, frames in frames_by_metric.items()}
 
 
+def _dedupe_events(events: list[TrajectoryEvent]) -> list[TrajectoryEvent]:
+    """Drop repeats of one lifecycle event. A trajectory split into several training samples
+    (one per compacted segment) reports the turns they share once per sample."""
+    seen: set[tuple] = set()
+    unique = []
+    for event in events:
+        key = (event.ts, event.kind, event.turn, event.detail)
+        if key not in seen:
+            seen.add(key)
+            unique.append(event)
+    return unique
+
+
 class MetricStore:
     COLUMNAR_STREAMS: ClassVar[tuple[Stream, ...]] = (Stream.GPU_UTIL, Stream.ENGINE_SERIES, Stream.GPU_PROCESSES)
     PARTITIONED_STREAMS: ClassVar[tuple[Stream, ...]] = (
@@ -969,9 +983,14 @@ class MetricStore:
         }
         lanes = []
         for index, events in grouped.items():
-            events.sort(key=lambda e: e.ts)
+            events = _dedupe_events(sorted(events, key=lambda e: e.ts))
             segments: list[dict] = []
-            open_spans: dict[tuple[str, int], dict] = {}
+            # a (kind, turn) key repeats once a compacted trajectory restarts its turn count, so
+            # spans open per key in a FIFO and an end closes the oldest one still open
+            open_spans: dict[tuple[str, int], collections.deque[dict]] = collections.defaultdict(collections.deque)
+            # branches forked from one session node share the start their split samples report
+            # once; an end left without an open start belongs to such a branch
+            last_start_ts: dict[tuple[str, int], float] = {}
             attempts: list[dict] = []
             attempt_t0: float | None = None
             status = ""
@@ -979,6 +998,7 @@ class MetricStore:
             for event in events:
                 if event.kind == TrajectoryEventKind.ATTEMPT_START:
                     attempt_t0 = event.ts
+                    last_start_ts.clear()
                 elif event.kind == TrajectoryEventKind.ATTEMPT_END:
                     attempts.append(dict(t0=attempt_t0, t1=event.ts))
                     attempt_t0 = None
@@ -987,7 +1007,7 @@ class MetricStore:
                     # single-turn path emits no gen_end (generation ends WITH
                     # the attempt), and an abort mid-turn stops right here —
                     # dangling spans must not render to the consume line
-                    for segment in open_spans.values():
+                    for segment in (segment for queue in open_spans.values() for segment in queue):
                         segment["t1"] = event.ts
                         # coarse gen spans open before the first turn finished,
                         # so their start event predates any weight_version; the
@@ -1001,15 +1021,17 @@ class MetricStore:
                         segment = dict(
                             kind=base, t0=event.ts, t1=None, turn=event.turn, weight_version=event.weight_version
                         )
-                        open_spans[(base, event.turn)] = segment
+                        open_spans[(base, event.turn)].append(segment)
+                        last_start_ts[(base, event.turn)] = event.ts
                         segments.append(segment)
                     else:
-                        segment = open_spans.pop((base, event.turn), None)
+                        queue = open_spans[(base, event.turn)]
+                        segment = queue.popleft() if queue else None
                         if segment is None:
                             segments.append(
                                 dict(
                                     kind=base,
-                                    t0=None,
+                                    t0=last_start_ts.get((base, event.turn)),
                                     t1=event.ts,
                                     turn=event.turn,
                                     weight_version=event.weight_version,
