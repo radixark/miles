@@ -60,6 +60,17 @@ def _calculate_workloads(step_lengths: list[int], args: TrainerConfig | RolloutC
     return [model_flops.fwd_flops([sl]) for sl in step_lengths]
 
 
+def rows_left_out(
+    rows: list[int], rows_without_gradient: Collection[int], *, lengths: list[int], multiple_of: int
+) -> set[int]:
+    """The rows without gradient that leave training: the shortest of them stay to keep the row count a multiple
+    of ``multiple_of``, at least one multiple, since every rank needs its micro-batches even without gradient."""
+    without_gradient = [row for row in rows if row in rows_without_gradient]
+    num_trained = len(rows) - len(without_gradient)
+    num_kept = max(-(-num_trained // multiple_of), 1) * multiple_of
+    return set(sorted(without_gradient, key=lambda row: (lengths[row], row))[num_kept - num_trained :])
+
+
 def build_dp_schedule(
     args: TrainerConfig | RolloutConfig,
     train_parallel_config: TrainParallelConfig,
@@ -125,15 +136,10 @@ def build_dp_schedule(
         step_start += step_num_rollouts
         sample_indices = [pos for rid in picked_rollouts for pos in rollout_id_to_sample_index[rid]]
         # The token cap is what lets a step be repacked after rows leave it. Rows that each fill a micro-batch
-        # can only be split into as many micro-batches as there are rows, so the shortest left-out rows stay
-        # to keep the count a multiple of align_to.
-        without_gradient = [pos for pos in sample_indices if pos in rows_without_gradient]
-        num_trained = len(sample_indices) - len(without_gradient)
-        # every rank needs its group of micro-batches, even in a step without any gradient
-        num_kept = max(-(-num_trained // align_to), 1) * align_to
-        if args.use_dynamic_batch_size and num_kept < len(sample_indices):
-            left_out = set(
-                sorted(without_gradient, key=lambda pos: (total_lengths[pos], pos))[num_kept - num_trained :]
+        # can only be split into as many micro-batches as there are rows, so the count stays a multiple of align_to.
+        if args.use_dynamic_batch_size:
+            left_out = rows_left_out(
+                sample_indices, rows_without_gradient, lengths=total_lengths, multiple_of=align_to
             )
             untrained_indices += [pos for pos in sample_indices if pos in left_out]
             sample_indices = [pos for pos in sample_indices if pos not in left_out]

@@ -13,7 +13,7 @@ from miles.rollout.reward_shaping import (
 )
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
-from miles.utils.dp_schedule import TrainParallelConfig, build_dp_schedule
+from miles.utils.dp_schedule import TrainParallelConfig, build_dp_schedule, rows_left_out
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.media_refs import has_media
 from miles.utils.object_store import ValueSpec
@@ -584,13 +584,9 @@ def _rows_of_training_side_schedule(args: Any, data: dict[str, Any], *, dp_size:
         or num_rows != data.get("dynamic_global_batch_size", args.global_batch_size)
     ):
         return every_row
-    rows_without_gradient = _rows_without_gradient(args, data)
-    num_kept = max(-(-(num_rows - len(rows_without_gradient)) // dp_size), 1) * dp_size
-    if num_kept >= num_rows:
-        return every_row
-    num_kept_without_gradient = num_kept - (num_rows - len(rows_without_gradient))
-    kept_without_gradient = sorted(rows_without_gradient, key=lambda row: (len(data["tokens"][row]), row))
-    left_out = set(kept_without_gradient[num_kept_without_gradient:])
+    left_out = rows_left_out(
+        every_row, _rows_without_gradient(args, data), lengths=[len(t) for t in data["tokens"]], multiple_of=dp_size
+    )
     return [row for row in every_row if row not in left_out]
 
 
