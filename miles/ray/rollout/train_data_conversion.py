@@ -464,15 +464,20 @@ def split_train_data_by_dp_scheduled_raw(
         score_rows_without_gradient=args.score_untrained_samples,
     )
     partitions = schedule.partitions
+    trained_partitions = [
+        [
+            partitions[rank][i]
+            for micro_batch in rank_micro_batches[: sum(schedule.num_microbatches)]
+            for i in micro_batch
+        ]
+        for rank, rank_micro_batches in enumerate(schedule.micro_batch_indices)
+    ]
 
-    _log_dp_schedule_trim(args=args, data=data, partitions=partitions)
+    # score-only rows are never consumed by a training step, so they count as dropped
+    _log_dp_schedule_trim(args=args, data=data, partitions=trained_partitions)
 
     num_scheduled_rows = sum(len(partition) for partition in partitions)
-    num_trained_rows = sum(
-        len(micro_batch)
-        for rank_micro_batches in schedule.micro_batch_indices
-        for micro_batch in rank_micro_batches[: sum(schedule.num_microbatches)]
-    )
+    num_trained_rows = sum(len(partition) for partition in trained_partitions)
     logger.info(
         f"Rollout-side DP schedule: num_samples={len(total_lengths)}, "
         f"num_rollouts={schedule.num_rollouts}, num_microbatches={schedule.num_microbatches}, "
