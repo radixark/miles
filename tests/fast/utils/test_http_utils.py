@@ -963,3 +963,24 @@ assert wrap_ipv6("::1") == "[::1]"
 assert wrap_ipv6("127.0.0.1") == "127.0.0.1"
 """,
     )
+
+
+def test_rollout_external_headers_reads_api_key_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MILES_ROLLOUT_EXTERNAL_API_KEY", raising=False)
+    assert http_utils.rollout_external_headers() == {}
+
+    monkeypatch.setenv("MILES_ROLLOUT_EXTERNAL_API_KEY", "secret-token")
+    assert http_utils.rollout_external_headers() == {"Authorization": "Bearer secret-token"}
+
+
+def test_tcp_keepalive_socket_sets_keepalive_options() -> None:
+    sock = http_utils.tcp_keepalive_socket(
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", 0))
+    )
+    try:
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == 60
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == 30
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT) == 5
+    finally:
+        sock.close()

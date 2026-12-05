@@ -24,6 +24,24 @@ NO_RETRY_HEADER = "x-should-retry"
 _CONNECT_ATTEMPT_TIMEOUT_SECONDS = 1.0
 _CONNECT_RETRY_INTERVAL_SECONDS = 0.5
 
+# A load balancer drops a connection that stays silent past its idle timeout, and a non-streaming
+# generation is silent until it ends: keepalive probes keep a long request's connection active.
+TCP_KEEPALIVE = (
+    (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+    (socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60),
+    (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 30),
+    (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 5),
+)
+
+
+def tcp_keepalive_socket(addr_info) -> socket.socket:
+    """aiohttp's socket_factory for TCP_KEEPALIVE."""
+    family, kind, proto, _, _ = addr_info
+    sock = socket.socket(family, kind, proto)
+    for option in TCP_KEEPALIVE:
+        sock.setsockopt(*option)
+    return sock
+
 
 class ResponseDecodeError(ValueError):
     """Decoder failures are permanent unless the decoder explicitly allows retry."""
@@ -234,7 +252,10 @@ class GeneralHttpClientProvider:
         loop = asyncio.get_running_loop()
         client = cls._clients.get(loop)
         if client is None:
-            client = httpx.AsyncClient(timeout=cls._TIMEOUT, limits=cls._LIMITS)
+            client = httpx.AsyncClient(
+                timeout=cls._TIMEOUT,
+                transport=httpx.AsyncHTTPTransport(limits=cls._LIMITS, socket_options=TCP_KEEPALIVE),
+            )
             cls._clients[loop] = client
         return client
 
@@ -408,6 +429,11 @@ async def _post_buffer(url: str, payload: dict) -> np.ndarray:
         raise httpx.ConnectError(str(exc)) from exc
     except aiohttp.ClientError as exc:
         raise httpx.ReadError(str(exc)) from exc
+
+
+def rollout_external_headers() -> dict[str, str]:
+    api_key = os.environ.get("MILES_ROLLOUT_EXTERNAL_API_KEY")
+    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
 
 def init_http_client(args):

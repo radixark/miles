@@ -47,6 +47,8 @@ class SessionServerConfig(FrozenStrictBaseModel):
     output_store_backend_config: dict[str, Any] | None
     # Sent with each output store request; see pp_layer_splits.
     replay_layer_splits: list[int]
+    # True when backend_url is an external rollout service URL whose inference URL is discovered via GET /info.
+    resolve_external_inference_url: bool
 
 
 def compute_session_server_config(
@@ -88,6 +90,7 @@ def compute_session_server_config(
         ),  # config-access-exempt: legacy session inputs omit rollout_temperature
         output_store_backend_config=(output_store_backend_config(args) if args.use_output_store else None),
         replay_layer_splits=args.replay_layer_splits,
+        resolve_external_inference_url=args.rollout_external_url is not None,
     )
 
 

@@ -72,8 +72,11 @@ async def _proxy(server: SessionServer, path: str, *, body: bytes = b"{}", heade
         return await server.do_proxy(ProxyRequest(method="POST"), path, body=body, headers=headers or {})
 
 
-def _proxy_to(backend_url: str, path: str, **kwargs) -> dict:
-    return asyncio.run(_proxy(SessionServer(make_session_server_config(backend_url=backend_url)), path, **kwargs))
+def _proxy_to(backend_url: str, path: str, *, resolve_external_inference_url: bool = False, **kwargs) -> dict:
+    config = make_session_server_config(
+        backend_url=backend_url, resolve_external_inference_url=resolve_external_inference_url
+    )
+    return asyncio.run(_proxy(SessionServer(config), path, **kwargs))
 
 
 class TestDoProxy:
@@ -101,6 +104,17 @@ class TestDoProxy:
         assert result["status_code"] == 201
         assert result["headers"]["x-upstream"] == "yes"
         assert result["headers"]["content-type"] == "application/json"
+
+    def test_an_external_rollouts_api_key_replaces_the_agents_credentials(self, echo_backend, monkeypatch):
+        monkeypatch.setenv("MILES_ROLLOUT_EXTERNAL_API_KEY", "endpoint-key")
+
+        external = _proxy_to(
+            echo_backend, "echo", resolve_external_inference_url=True, headers={"Authorization": "Bearer agent-key"}
+        )
+        internal = _proxy_to(echo_backend, "echo", headers={"Authorization": "Bearer agent-key"})
+
+        assert json.loads(external["response_body"])["headers"]["authorization"] == "Bearer endpoint-key"
+        assert json.loads(internal["response_body"])["headers"]["authorization"] == "Bearer agent-key"
 
     def test_does_not_follow_redirects(self, echo_backend):
         assert _proxy_to(echo_backend, "moved")["status_code"] == 307

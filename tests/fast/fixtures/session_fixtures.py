@@ -40,6 +40,7 @@ def make_session_server_config(**overrides: Any) -> SessionServerConfig:
         rollout_sampling_logprobs_mode="selected",
         rollout_temperature=1.0,
         output_store_backend_config=None,
+        resolve_external_inference_url=False,
     )
     defaults.update(overrides)
     return SessionServerConfig(**defaults)

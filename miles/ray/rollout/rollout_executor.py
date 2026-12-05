@@ -14,6 +14,7 @@ from miles.ray.rollout.debug_data import (
     save_debug_rollout_data,
 )
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, RolloutExecutorEvalFleet
+from miles.ray.rollout.external_rollout import resolve_external_inference_url
 from miles.ray.rollout.metrics import log_eval_rollout_data, log_eval_skip, log_rollout_data
 from miles.ray.rollout.output_snapshotter import _RolloutExecutorOutputSnapshotter
 from miles.ray.rollout.rollout_data_conversion import postprocess_rollout_data
@@ -123,11 +124,22 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         observers.start_process("rollout_manager")
         if args.starts_inference_engines:
             await resolve_router_addrs(args, router_providers=self._router_providers)
+        if args.rollout_external_url is not None:
+            await resolve_external_inference_url(args)
+        if args.starts_inference_engines or args.rollout_external_url is not None:
             await wait_session_server_ready(args, provider=self._session_server_provider)
         await self._refresh_inference_runtime_mut_state()
 
         # TODO make args immutable
-        init_tracking(args, primary=False, router_addr=f"http://{args.sglang_router_ip}:{args.sglang_router_port}")
+        init_tracking(
+            args,
+            primary=False,
+            router_addr=(
+                None
+                if args.rollout_external_url is not None
+                else f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+            ),
+        )
         object_store.init_instance(args, contribute_segment=False)
         if args.use_output_store:
             store = connect_output_store(output_store_backend_config(args))

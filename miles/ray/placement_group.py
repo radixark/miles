@@ -50,8 +50,10 @@ from miles.utils.hot_restart import (
     wait_trainers_idle,
     wait_until_worker_not_initialized,
 )
+from miles.utils.metric_utils import compute_rollout_step
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook_async
 from miles.utils.test_utils.fault_injector.models import FaultHookName
+from miles.utils.tracking_utils import tracking
 from miles.utils.workers.backend_capability.base import BackendCapability
 from miles.utils.workers.types import DeployComponent, DeploymentIdentity
 from miles.utils.workers.worker_handle import BaseWorkerHandle
@@ -412,7 +414,10 @@ async def update_weights(
     *,
     rollout_id: int | None = None,
     trainer_model_id: str | None = None,
-) -> None:
+    serve_in_background: bool = False,
+) -> asyncio.Task[None] | None:
+    """Returns once the engines serve the trainer's new weights. With ``serve_in_background``, returns once the
+    trainer has published them, with the task that waits for an external rollout to serve them."""
     if rollout_id is not None:
         await reach_fault_hook_async(
             FaultHookName.ORCHESTRATOR_STEP_END, rollout_id=rollout_id, trainer_model_id=trainer_model_id
@@ -445,8 +450,25 @@ async def update_weights(
         snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
     )
 
-    if output.weight_version is not None:
-        await rollout_executor.set_weight_version(output.weight_version, trainer_model_id=trainer_model_id)
+    if output.weight_version is None:
+        return None
+    await rollout_executor.set_weight_version(output.weight_version, trainer_model_id=trainer_model_id)
+    if args.rollout_external_url is None:
+        return None
+    serving = _serve_external_rollout(args, inference_controller, output.weight_version, rollout_id=rollout_id)
+    if serve_in_background:
+        return await eager_create_task(serving)
+    await serving
+    return None
+
+
+async def _serve_external_rollout(
+    args, inference_controller: BaseWorkerHandle, weight_version: int, *, rollout_id: int | None
+) -> None:
+    metrics = await inference_controller.update_external_rollout(weight_version)
+    if rollout_id is not None:
+        metrics["rollout/step"] = compute_rollout_step(args, rollout_id)
+        tracking.log(args, metrics, step_key="rollout/step")
 
 
 def _log_inference_engine_weight_checksums(
@@ -538,7 +560,7 @@ async def create_rollout_components(
 ) -> RolloutComponents:
     if args.starts_inference_engines:
         await resolve_router_addrs(args, router_providers=compute_router_providers(args, capability=capability))
-
+    if args.starts_inference_engines or args.rollout_external_url is not None:
         session_server_provider = (
             capability.static_worker_provider(pool_id=SESSION_SERVER_POOL_ID) if args.use_session_server else None
         )
