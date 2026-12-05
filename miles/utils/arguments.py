@@ -1561,13 +1561,13 @@ def miles_validate_args(args):
 
     args.use_critic = args.advantage_estimator == "ppo"
     if args.score_untrained_samples:
-        assert all(trainer.pipeline_model_parallel_size == 1 for trainer in _trainer_args(args)), (
-            "--score-untrained-samples is unsupported with pipeline parallelism: only the last stage holds the "
-            "log-probs its metrics read, and the forward-only micro-batches are not grouped per virtual stage"
-        )
         assert args.train_backend == "megatron" and not args.indep_dp, (
             "--score-untrained-samples needs the micro-batch schedule computed on the rollout side, which only "
             "the megatron backend without --indep-dp consumes"
+        )
+        assert all(trainer.pipeline_model_parallel_size == 1 for trainer in _trainer_args(args)), (
+            "--score-untrained-samples is unsupported with pipeline parallelism: only the last stage holds the "
+            "log-probs its metrics read, and the forward-only micro-batches are not grouped per virtual stage"
         )
         assert (
             args.use_dynamic_batch_size
