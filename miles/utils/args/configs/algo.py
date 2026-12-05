@@ -1,3 +1,5 @@
+import argparse
+
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.schema import A, Arg, BaseConfig
 
@@ -212,17 +214,21 @@ class AlgoConfig(BaseConfig):
         ),
     ] = False
     skip_actor_forward_only: A[
-        bool,
+        bool | None,
         Arg(
+            action=argparse.BooleanOptionalAction,
             help=(
                 "Skip the standalone Megatron actor forward-only pass. With --use-rollout-logprobs, those log-"
                 "probs remain the old-policy baseline; otherwise detached training log-probs are reused and the"
                 " actor importance log-ratio is exactly 0. This requires a single optimizer step. The skipped "
                 "pass's rollout/log_probs metric is not emitted. Custom model providers and the before-train-"
-                "step hook must not make the training forward differ from the skipped forward."
-            )
+                "step hook must not make the training forward differ from the skipped forward. Left unset, the "
+                "pass is skipped exactly when the arguments show it is redundant (one optimizer step per rollout "
+                "and no option that reads the pass or makes the two forwards differ); "
+                "--no-skip-actor-forward-only always runs it."
+            ),
         ),
-    ] = False
+    ] = None
     # Off-Policy Correction using Importance Sampling: https://fengyao.notion.site/off-policy-rl
     use_tis: A[
         bool,

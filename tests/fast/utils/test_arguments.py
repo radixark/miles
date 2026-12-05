@@ -44,6 +44,7 @@ from miles.utils.arguments import (
     _resolve_rollout_functions,
     _resolve_run_uuid,
     _resolve_sample_ownership_check,
+    _resolve_skip_actor_forward_only,
     _validate_deploy_component,
     _validate_fused_lm_head_lora_targets,
     _validate_rematerialize_param_from_master_weight,
@@ -3521,8 +3522,9 @@ class TestValidateRematerializeParamFromMasterWeight:
 @pytest.mark.parametrize(
     ("extra_args", "expected"),
     [
-        ([], False),
+        ([], None),
         (["--skip-actor-forward-only"], True),
+        (["--no-skip-actor-forward-only"], False),
     ],
 )
 def test_skip_actor_forward_only_flag_is_parsed(extra_args, expected):
@@ -3593,6 +3595,68 @@ def _make_skip_actor_forward_only_args(**overrides) -> SimpleNamespace:
     )
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
+
+
+class TestResolveSkipActorForwardOnly:
+    @staticmethod
+    def _args(**overrides) -> SimpleNamespace:
+        return _make_skip_actor_forward_only_args(
+            **{
+                "skip_actor_forward_only": None,
+                "ci_test": False,
+                "ci_disable_logprobs_checker": False,
+                "debug_rollout_only": False,
+                **overrides,
+            }
+        )
+
+    def test_an_unset_flag_skips_the_pass_when_it_is_redundant(self):
+        """One optimizer step with nothing reading the pass: the training forward already yields its log-probs."""
+        assert _resolve_skip_actor_forward_only(self._args()) is True
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"num_steps_per_rollout": 2},
+            {"global_batch_size": 32},
+            {"kl_coef": 0.1},
+            {"hidden_dropout": 0.1},
+            {"use_rollout_entropy": True},
+            {"loss_type": "custom_loss"},
+            {"train_backend": "fsdp"},
+        ],
+    )
+    def test_an_unset_flag_keeps_the_pass_wherever_a_requested_skip_is_rejected(self, overrides):
+        """What rejects --skip-actor-forward-only must never be skipped silently."""
+        args = self._args(**overrides)
+
+        assert _resolve_skip_actor_forward_only(args) is False
+        with pytest.raises(AssertionError, match="--skip-actor-forward-only"):
+            validate_skip_actor_forward_only(args)
+
+    @pytest.mark.parametrize("overrides", [{"use_dynamic_global_batch_size": True}, {"multi_lora": True}])
+    def test_an_unset_flag_keeps_the_pass_when_one_optimizer_step_is_not_fixed_by_the_arguments(self, overrides):
+        """An explicit request may rely on the trainer's runtime assert; an unrequested skip must not risk it."""
+        args = self._args(**overrides)
+
+        validate_skip_actor_forward_only(args)
+        assert _resolve_skip_actor_forward_only(args) is False
+
+    def test_an_unset_flag_keeps_the_pass_the_ci_log_prob_checker_reads(self):
+        """The checker compares rollout/log_probs and says nothing when that metric is missing."""
+        assert _resolve_skip_actor_forward_only(self._args(ci_test=True)) is False
+        assert _resolve_skip_actor_forward_only(self._args(ci_test=True, ci_disable_logprobs_checker=True)) is True
+
+    def test_an_unset_flag_resolves_to_no_skip_in_a_run_without_a_trainer(self):
+        assert _resolve_skip_actor_forward_only(self._args(debug_rollout_only=True)) is False
+
+    def test_an_explicit_choice_is_kept(self):
+        assert _resolve_skip_actor_forward_only(self._args(skip_actor_forward_only=False)) is False
+        assert _resolve_skip_actor_forward_only(self._args(skip_actor_forward_only=True, ci_test=True)) is True
+
+    def test_a_requested_skip_is_still_validated(self):
+        with pytest.raises(AssertionError, match="--num-steps-per-rollout 2"):
+            _resolve_skip_actor_forward_only(self._args(skip_actor_forward_only=True, num_steps_per_rollout=2))
 
 
 class TestValidateSkipActorForwardOnly:
