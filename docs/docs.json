@@ -346,6 +346,7 @@
         "pages": [
          "developer/ci/executors/hosted-cpu",
          "developer/ci/executors/runner-partition",
+         "developer/ci/executors/k8s-workbench",
          "developer/ci/executors/b200-pool",
          "developer/ci/executors/spur",
          "developer/ci/executors/kueue-jobset"

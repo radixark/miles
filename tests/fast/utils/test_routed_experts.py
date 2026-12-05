@@ -7,7 +7,7 @@ from sglang.srt.state_capturer import routed_experts_codec
 from sglang.srt.state_capturer.routed_experts_codec import RoutedExpertsEncoder
 
 from miles.rollout.generate_utils.generate_endpoint_utils import _merge_routed_experts
-from miles.utils.routed_experts import ROUTED_EXPERTS_DTYPES, decode_routed_experts
+from miles.utils.routed_experts import ROUTED_EXPERTS_DTYPES, decode_routed_experts, num_forwarded_rows
 from miles.utils.types import Sample
 
 _ENCODER = RoutedExpertsEncoder()
@@ -82,3 +82,28 @@ def test_additional_r3_appends_only_new_rows():
     meta_info = {"routed_experts": _payload(rows[6:]), "prompt_tokens": 8, "completion_tokens": 3}
     merged = _merge_routed_experts(SimpleNamespace(num_layers=3), sample, payload, {"meta_info": meta_info})
     np.testing.assert_array_equal(merged, rows)
+
+
+def test_additional_r3_replaces_the_padded_rows_of_a_tool_observation():
+    rows = _routing(10)
+    # rows 6-7 pad a tool observation no forward ran (signed, as append_observation_tokens leaves them)
+    padded = np.concatenate((rows[:6], np.full((2, *rows.shape[1:]), -1))).astype(np.int16)
+    assert num_forwarded_rows(padded) == 6
+    sample = Sample(tokens=list(range(9)), rollout_routed_experts=padded)
+    payload = {"input_ids": list(range(8)), "return_routed_experts": True, "routed_experts_start_len": 6}
+
+    sample.tokens = list(range(11))  # input (8) + 3 generated tokens -> 10 rows
+    meta_info = {"routed_experts": _payload(rows[6:]), "prompt_tokens": 8, "completion_tokens": 3}
+    merged = _merge_routed_experts(SimpleNamespace(num_layers=3), sample, payload, {"meta_info": meta_info})
+    np.testing.assert_array_equal(merged, rows)
+    assert merged.dtype == rows.dtype  # the padding's signed dtype does not outlive the padding
+
+
+def test_num_forwarded_rows_leaves_out_only_trailing_padding():
+    rows = _routing(4, dtype=np.int16)
+    pad = np.full((2, *rows.shape[1:]), -1, dtype=np.int16)
+    assert num_forwarded_rows(None) == 0
+    assert num_forwarded_rows(rows) == 4
+    assert num_forwarded_rows(rows.astype(np.uint8)) == 4
+    assert num_forwarded_rows(np.concatenate((rows, pad))) == 4
+    assert num_forwarded_rows(pad) == 0

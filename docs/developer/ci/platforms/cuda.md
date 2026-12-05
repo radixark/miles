@@ -12,7 +12,7 @@ description: How the PR Test workflow tests CUDA GPUs and hosted CPU stages - re
 
 Image family `cuda`; see [image selection](/developer/ci/02-docker-build#image-selection). Each CUDA stage declares its `image_arch` in `tests/ci/hardware.py::CUDA_STAGES`.
 
-CUDA stages start from dependencies baked into `radixark/miles` and install `examples/multi_lora/requirements.txt` before `requirements.txt` through `tests/ci/reconcile_dependencies.py`. Installed CUDA 12/13 cuDNN versions are preserved with uv overrides; images without cuDNN use pip. Before each install, a dry-run gate rejects replacement of installed GPU runtimes or packages with at least 100 MiB of recorded installed files, including same-version reinstalls. These packages must be updated in the image.
+CUDA stages start from dependencies baked into `radixark/miles` and install `examples/multi_lora/requirements.txt` before `requirements.txt` through `tests/ci/reconcile_dependencies.py`. Installed CUDA 12/13 cuDNN versions are preserved with uv overrides; images without cuDNN use pip. Before each install, a dry-run gate rejects replacement of installed GPU runtimes or packages with at least 100 MiB of recorded installed files, including same-version reinstalls. These packages must be updated in the image. The [k8s-workbench](/developer/ci/executors/k8s-workbench) executor skips this reconciliation and uses the packages baked into the image.
 
 CUDA and CPU load the selected SGLang/Megatron-LM sources through `PYTHONPATH` and verify import paths. Hosted CPU stages also install `requirements.txt` and the fully pinned `tests/ci/requirements-ci-cpu.txt`.
 
@@ -35,7 +35,8 @@ A PR event starts jobs only when the PR's base is the default branch or the PR c
 | Stages | Executor |
 |---|---|
 | `stage-a-cpu`, `stage-b-cpu` | [hosted-cpu](/developer/ci/executors/hosted-cpu) |
-| the H100 and H200 stages | [runner-partition](/developer/ci/executors/runner-partition) |
+| the H100 and H200 stages, except the one below | [runner-partition](/developer/ci/executors/runner-partition) |
+| `stage-c-8-gpu-h200-k8s` | [k8s-workbench](/developer/ci/executors/k8s-workbench) |
 | `stage-c-4-gpu-b200`, `stage-c-8-gpu-b200` | [b200-pool](/developer/ci/executors/b200-pool) |
 
 The [stage roster](/developer/ci/00-stage#stage-roster) lists every stage. Each has one matching job in `pr-test.yml` or its B200 child `_run-ci-b200.yml`.

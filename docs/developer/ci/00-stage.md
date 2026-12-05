@@ -14,7 +14,7 @@ The mapping is kept in sync by hand on both sides:
 - A `suite=` with no matching job never runs.
 - A stage job whose suite no test uses runs zero tests and exits 0 (intended during incremental migration).
 
-Stage names follow `stage-<tier>-<gpus>-<hw>` (or `stage-<tier>-<hw>` for CPU, e.g. `stage-a-cpu`): `tier ∈ {a, b, c}` classifies cost/role, `gpus` is the stage capacity (an executor that allocates per test uses each test's `num_gpus` instead), and `hw` is the hardware class in the roster below.
+Stage names follow `stage-<tier>-<gpus>-<hw>` (or `stage-<tier>-<hw>` for CPU, e.g. `stage-a-cpu`): `tier ∈ {a, b, c}` classifies cost/role, `gpus` is the stage capacity (an executor that allocates per test uses each test's `num_gpus` instead), and `hw` is the hardware class in the roster below. A `-k8s` suffix marks a stage whose tests run with `--cluster-backend kubernetes`.
 
 ## Stage roster
 
@@ -29,6 +29,7 @@ Every stage, the platform whose workflow runs it, and the executor that launches
 | `stage-c-4-gpu-h200` | 4× H200 | [CUDA and CPU](/developer/ci/platforms/cuda) | [runner-partition](/developer/ci/executors/runner-partition) | 9 |
 | `stage-c-8-gpu-h100` | 8× H100 | [CUDA and CPU](/developer/ci/platforms/cuda) | [runner-partition](/developer/ci/executors/runner-partition) | 2 regular / 3 otherwise |
 | `stage-c-8-gpu-h200` | 8× H200 | [CUDA and CPU](/developer/ci/platforms/cuda) | [runner-partition](/developer/ci/executors/runner-partition) | 4 regular / 5 otherwise |
+| `stage-c-8-gpu-h200-k8s` | 8× H200, one Kubernetes node | [CUDA and CPU](/developer/ci/platforms/cuda) | [k8s-workbench](/developer/ci/executors/k8s-workbench) | 1 regular / 2 otherwise |
 | `stage-c-8-gpu-b200` | B200 pool | [CUDA and CPU](/developer/ci/platforms/cuda) | [b200-pool](/developer/ci/executors/b200-pool) | one job per file |
 | `stage-c-4-gpu-b200` | same B200 pool | [CUDA and CPU](/developer/ci/platforms/cuda) | [b200-pool](/developer/ci/executors/b200-pool) | one job per file |
 | `stage-c-2-gpu-mi350` | 2× MI355X | [ROCm](/developer/ci/platforms/rocm) | [spur](/developer/ci/executors/spur) | 2 regular / 4 otherwise |

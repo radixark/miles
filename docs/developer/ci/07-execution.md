@@ -84,7 +84,7 @@ An executor page has exactly these sections, in this order.
 
 | Platform | Workflow | Executors |
 |---|---|---|
-| [CUDA and CPU](/developer/ci/platforms/cuda) | `pr-test.yml` | [hosted-cpu](/developer/ci/executors/hosted-cpu), [runner-partition](/developer/ci/executors/runner-partition), [b200-pool](/developer/ci/executors/b200-pool) |
+| [CUDA and CPU](/developer/ci/platforms/cuda) | `pr-test.yml` | [hosted-cpu](/developer/ci/executors/hosted-cpu), [runner-partition](/developer/ci/executors/runner-partition), [k8s-workbench](/developer/ci/executors/k8s-workbench), [b200-pool](/developer/ci/executors/b200-pool) |
 | [ROCm](/developer/ci/platforms/rocm) | `pr-test-rocm.yml` | [spur](/developer/ci/executors/spur) |
 | [TPU](/developer/ci/platforms/tpu) | `pr-test-tpu.yml` | [kueue-jobset](/developer/ci/executors/kueue-jobset) |
 
