@@ -217,9 +217,10 @@ Whether a replayed message counts as "the same" as the stored one is decided by
 
 The v1 wrapper returns one `Sample`. The v2 wrapper returns a `list[Sample]`, one
 for each selected tree leaf. Both versions reject `--partial-rollout`. With R3
-replay, every pause mode except `retract` requests only additional R3 rows.
-`retract` returns full R3 data on every turn and emits a warning because the
-payloads can become very large.
+replay, every pause mode requests only additional R3 rows, so earlier turns keep
+the routes they were decoded with even when a `retract` weight sync makes a later
+turn re-prefill them. A turn retracted while it is decoding still re-prefills with
+recomputed routes, and R3 replays those for the tokens it decoded before the retract.
 
 The session server leaves the harness's control flow alone. It never lowers a turn's
 `max_tokens`, refuses a turn for its length, or cuts a turn short: how long an episode runs
