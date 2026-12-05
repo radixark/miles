@@ -183,3 +183,21 @@ def trie_logits_to_keep(layout: TriePackedLayout, response_lengths: Sequence[int
     """
     rows = [path[-response - 1 : -1] for path, response in zip(layout.sample_paths, response_lengths, strict=True)]
     return torch.cat(rows) if rows else torch.empty(0, dtype=torch.long)
+
+
+def trie_replay_rows(layout: TriePackedLayout, rows: Sequence[torch.Tensor]) -> torch.Tensor:
+    """A trie row's per-token replay rows, from each sample's per-token rows in micro-batch (pool) order.
+
+    ``rows[i]`` holds one row per token of sample ``i`` (``-1`` rows where the rollout recorded none, as for
+    its final token). A token takes the row of a sample that holds it, at the token's logical
+    position; padding tokens take ``-1`` rows. A token several samples share replays that one sample's
+    rollout routing, so it is exact when the rollout routed those samples' shared prefix alike, as it does
+    when they hit one radix-cache entry.
+    """
+    missing = rows[0].new_full((1, *rows[0].shape[1:]), -1)
+    offsets = torch.tensor([0] + [sample_rows.size(0) for sample_rows in rows]).cumsum(0)
+    flat = torch.cat([*rows, missing])
+    index = torch.full((layout.num_tokens,), flat.size(0) - 1)
+    for sample, path in zip(layout.sample_indices, layout.sample_paths, strict=True):
+        index[path] = offsets[sample] + torch.arange(path.numel())
+    return flat.index_select(0, index.to(flat.device))
