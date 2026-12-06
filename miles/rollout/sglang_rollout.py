@@ -39,7 +39,7 @@ from miles.utils.processing_utils import (
     load_tokenizer,
 )
 from miles.utils.routed_experts import decode_routed_experts
-from miles.utils.types import Sample
+from miles.utils.types import Sample, select_reward_value
 
 from .generate_utils.generate_endpoint_utils import (
     adopt_expanded_prompt_ids,
@@ -732,7 +732,7 @@ async def eval_rollout_single_dataset(
     reward_key = args.eval_reward_key or args.reward_key
     return {
         dataset_cfg.name: {
-            "rewards": [sample.reward if not reward_key else sample.reward[reward_key] for sample in data],
+            "rewards": [select_reward_value(sample.reward, reward_key) for sample in data],
             "truncated": [sample.status == Sample.Status.TRUNCATED for sample in data],
             "samples": data,
         }

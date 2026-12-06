@@ -17,7 +17,7 @@ from miles.utils.data import Dataset
 from miles.utils.eval_config import EvalDatasetConfig
 from miles.utils.misc import as_completed_async
 from miles.utils.processing_utils import load_processor, load_tokenizer
-from miles.utils.types import Sample
+from miles.utils.types import Sample, select_reward_value
 
 logger = logging.getLogger(__name__)
 
@@ -142,7 +142,7 @@ async def eval_rollout_single_dataset(
     reward_key = args.eval_reward_key or args.reward_key
     return {
         dataset_cfg.name: {
-            "rewards": [sample.reward if not reward_key else sample.reward[reward_key] for sample in data],
+            "rewards": [select_reward_value(sample.reward, reward_key) for sample in data],
             "truncated": [sample.status == Sample.Status.TRUNCATED for sample in data],
             "samples": data,
         }
