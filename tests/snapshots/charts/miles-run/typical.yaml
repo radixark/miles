@@ -675,6 +675,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: MILES_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           ports:
             - name: "rpc"
               containerPort: 8000
@@ -792,6 +796,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: MILES_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           ports:
             - name: "rpc"
               containerPort: 8000
@@ -919,6 +927,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: MILES_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           ports:
             - name: "primary"
               containerPort: 8000
@@ -1037,6 +1049,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: MILES_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           ports:
             - name: "primary"
               containerPort: 8000
@@ -1154,6 +1170,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: MILES_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           ports:
             - name: "rpc"
               containerPort: 8000
@@ -1365,6 +1385,10 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: metadata.uid
+              - name: MILES_POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
             ports:
               - name: "primary"
                 containerPort: 8000
@@ -1584,6 +1608,10 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: metadata.uid
+              - name: MILES_POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
             ports:
               - name: "primary"
                 containerPort: 8000
@@ -1717,6 +1745,10 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: metadata.uid
+              - name: MILES_POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
             ports:
               - name: "master"
                 containerPort: 9000

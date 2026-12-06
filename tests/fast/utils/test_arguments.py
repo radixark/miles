@@ -1131,12 +1131,13 @@ class TestClusterBackend:
         with pytest.raises(AssertionError, match="--use-distributed-post"):
             miles_validate_args(args)
 
-    def test_refuses_a_kubernetes_run_that_uses_the_output_store(self):
-        """Its launcher renders engine commands before it points Mooncake at the in-cluster master."""
+    def test_a_kubernetes_run_may_use_the_output_store(self):
+        """Its engines name the store their pod address and the in-cluster master, so it has nothing to refuse."""
         args = self._parse(["--cluster-backend", "kubernetes", "--num-rollout", "1", "--use-output-store"])
 
-        with pytest.raises(AssertionError, match="--use-output-store"):
-            miles_validate_args(args)
+        miles_validate_args(args)
+
+        assert args.use_output_store
 
     def test_refuses_a_kubernetes_run_that_drives_multi_lora(self, tmp_path: Path, monkeypatch) -> None:
         """The multi-LoRA controller calls into RayWorkerManager, which this backend never instantiates."""

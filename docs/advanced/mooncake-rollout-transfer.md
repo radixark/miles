@@ -307,11 +307,11 @@ removal failed or found any object, unless it is fully async or uses `--partial-
 end with groups still buffered. A fully-async run ends with requests in flight, and an engine
 can still store an object for one after that. A periodic sweep during the run is planned (TODO).
 
-Rejected at launch: no replay array enabled, `--cluster-backend kubernetes`, PD
-disaggregation, external rollout engines, the legacy rollout, a custom convert function,
-a custom `DataBuffer` (`--custom-async-data-buffer-path`), multi-policy training, split
-deployments, `--debug-rollout-only`, `--multimodal-keys`, and saving (including
-`--dump-details`), loading or injecting debug rollout data.
+Rejected at launch: no replay array enabled, PD disaggregation, external rollout engines,
+the legacy rollout, a custom convert function, a custom `DataBuffer`
+(`--custom-async-data-buffer-path`), multi-policy training, split deployments,
+`--debug-rollout-only`, `--multimodal-keys`, and saving (including `--dump-details`),
+loading or injecting debug rollout data.
 
 Stored objects may not survive a restart, so on resume Miles does not replay untrained
 rollout batches that carry refs, or inline replay arrays saved without the option. It
