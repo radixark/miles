@@ -279,10 +279,12 @@ ARG SGL_ROUTER_USE_WHEELS=1
 ARG SGL_ROUTER_REPO=https://github.com/radixark/sgl-router-for-miles.git
 ARG SGL_ROUTER_BRANCH=main
 
+# --no-deps: the wheel's dependencies are installed already, and reinstalling them (fastapi -> opentelemetry-api,
+# unbounded) moved past requirements.txt's pins: api 1.46 beside sdk 1.45 broke `ray start` in every image of 2026-12-04/05.
 RUN --mount=type=cache,target=/root/.cache/pip \
     set -eux; \
     if [ "${SGL_ROUTER_USE_WHEELS}" = "1" ]; then \
-      pip install --force-reinstall /tmp/wheels/sglang_router-*.whl && \
+      pip install --force-reinstall --no-deps /tmp/wheels/sglang_router-*.whl && \
       tar xzf /tmp/wheels/sgl-model-gateway-linux-*.tar.gz -C /usr/local/bin/ && \
       chmod +x /usr/local/bin/sgl-model-gateway; \
     elif [ "${SGL_ROUTER_USE_WHEELS}" = "0" ]; then \
@@ -297,7 +299,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
       cargo build --release --bin sgl-model-gateway --features vendored-openssl && \
       cp target/release/sgl-model-gateway /usr/local/bin/sgl-model-gateway && \
       chmod +x /usr/local/bin/sgl-model-gateway && \
-      pip install --force-reinstall /build/gateway_wheels/sglang_router-*.whl && \
+      pip install --force-reinstall --no-deps /build/gateway_wheels/sglang_router-*.whl && \
       rm -rf /root/.cargo /root/.rustup /build/sgl-model-gateway /build/gateway_wheels; \
     fi
 
@@ -331,6 +333,13 @@ assert 'map_dataclass_to_tuple' in p, \
   'apache-tvm-ffi resolves to a build too old for nvidia-cutlass-dsl 4.6.0: %s' % list(p)"
 
 RUN rm -rf /tmp/wheels
+
+# ==================== Image smoke check ====================
+# The image must import its OpenTelemetry SDK and boot Ray as built: the dev images of 2026-12-04/05 shipped
+# opentelemetry-api 1.46 with sdk 1.45, which fails Ray's dashboard and with it `ray start`, and nothing caught it.
+RUN python3 -c "import opentelemetry.sdk.metrics, opentelemetry.sdk.trace" && \
+    ray start --head --num-cpus 1 --num-gpus 0 --disable-usage-stats && \
+    ray stop --force
 
 # The cu130 sglang base ships its baked Rust toolchain outside the default PATH.
 ENV PATH="/root/.cargo/bin:${PATH}"
