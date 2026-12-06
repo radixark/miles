@@ -176,6 +176,9 @@ NamedHostAndPorts = dict[str, HostAndPort]
 class LaunchCommandContext(WorkerLaunchContext):
     scaling: ScalingConfig
     self_addrs: NamedHostAndPorts
+    # The bare address the run's other workers reach this worker at. A self_addrs host is what the
+    # worker binds, which may be a wildcard no peer can connect to.
+    reachable_host: str
     pool_addrs: dict[str, list[NamedHostAndPorts]]
     local_gpu_ids: list[int]
 

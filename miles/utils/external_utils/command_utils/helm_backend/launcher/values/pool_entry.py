@@ -18,6 +18,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc 
 )
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.placeholders import (
     LEADER_ADDRESS_PLACEHOLDER,
+    POD_IP_PLACEHOLDER,
     RENDERED_CELL_INDEX,
     WORKER_INDEX_SENTINEL,
     real_or_sentinel_gpu_ids,
@@ -184,6 +185,7 @@ def _launch_context(
         gpu_ids=pod_gpu_ids,
         local_gpu_ids=pod_gpu_ids,
         self_addrs=self_addrs,
+        reachable_host=POD_IP_PLACEHOLDER,
         pool_addrs={pool_id: list(cells.values()) for pool_id, cells in addresses.items()},
     )
 
