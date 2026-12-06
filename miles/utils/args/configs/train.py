@@ -186,6 +186,18 @@ class TrainConfig(BaseConfig):
         ),
     ] = "torch"
     log_probs_chunk_size: A[int, Arg(help="Chunk size to compute log probs to save memory")] = -1
+    response_only_logits: A[
+        bool,
+        Arg(
+            help=(
+                "Compute logits only at the rows that predict a response token (the model's logits_to_keep), "
+                "instead of at every token of the packed micro-batch: the logits and their gradient shrink by the "
+                "prompts' share, which pays off with long prompts and short responses. FSDP backend with "
+                "--qkv-format thd; refused with --true-on-policy-mode, --multi-lora-n-adapters, --enable-witness "
+                "and --loss-type custom_loss."
+            )
+        ),
+    ] = False
     indep_dp: A[
         bool,
         Arg(

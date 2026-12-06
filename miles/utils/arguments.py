@@ -2083,6 +2083,11 @@ def miles_validate_args(args):
     if args.compile_warmup:
         validate_compile_warmup(args)
 
+    if args.trie_packing:
+        validate_trie_packing_args(args)
+    elif args.response_only_logits:
+        validate_response_only_logits_args(args)
+
     validate_score_centering_args(args)
 
     _maybe_apply_dumper_overrides(args)
@@ -2153,6 +2158,58 @@ def validate_skip_actor_forward_only(args) -> None:
             f"{option} requires exactly one optimizer step for {samples_per_rollout} rollout samples; "
             f"got --global-batch-size {args.global_batch_size}"
         )
+
+
+def validate_response_only_logits_args(args, option: str = "--response-only-logits") -> None:
+    """Response-only logits: the rows of one thd micro-batch that predict a response, which FSDP's HF models compute
+    alone (logits_to_keep); FSDP runs no context parallelism, so each sample's rows are all on one rank."""
+    if args.train_backend != "fsdp":
+        raise ValueError(f"{option} only supports --train-backend fsdp")
+    if args.qkv_format != "thd":
+        raise ValueError(f"{option} keeps rows of a micro-batch packed as one row: it requires --qkv-format thd")
+    incompatible_options = [
+        name
+        for name, enabled in (
+            # the training forward must match the rollout bitwise, and an output layer over fewer rows may round apart
+            ("--true-on-policy-mode", args.true_on_policy_mode),
+            ("--multi-lora-n-adapters", args.multi_lora),
+            ("--enable-witness", args.enable_witness),
+            # a user loss cannot be assumed to read response-only logits
+            ("--loss-type custom_loss", args.loss_type == "custom_loss"),
+        )
+        if enabled
+    ]
+    if incompatible_options:
+        raise ValueError(f"{option} is incompatible with: {', '.join(incompatible_options)}")
+
+
+def validate_trie_packing_args(args) -> None:
+    """Trie rows are FSDP thd micro-batches; the FSDP actor checks the model once its HF config is loaded."""
+    option = "--trie-packing"
+    # a trie row holds only the rows that predict a response for the model to score: --trie-packing turns on
+    # --response-only-logits, whose checks apply under its name
+    args.response_only_logits = True
+    validate_response_only_logits_args(args, option)
+    if not args.use_dynamic_batch_size or args.max_tokens_per_gpu is None:
+        raise ValueError(
+            f"{option} bounds each trie by --max-tokens-per-gpu: it requires --use-dynamic-batch-size and "
+            "--max-tokens-per-gpu"
+        )
+    if args.balance_data:
+        raise ValueError(
+            f"{option} keeps a prompt's samples on one rank, where they share its prompt; --balance-data's "
+            "length-balanced DP split scatters them across ranks"
+        )
+    incompatible_options = [
+        name
+        for name, enabled in (
+            ("--use-rollout-routing-replay", args.use_rollout_routing_replay),
+            ("--multimodal-keys", args.multimodal_keys is not None),
+        )
+        if enabled
+    ]
+    if incompatible_options:
+        raise ValueError(f"{option} is incompatible with: {', '.join(incompatible_options)}")
 
 
 def validate_compile_warmup(args) -> None:
