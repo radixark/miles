@@ -176,10 +176,12 @@ def _execute(perf_args: str, dump_subdir: str, dump_dir: str) -> None:
         ]
     )
 
+    # Profiling A/B: the first mode keeps the pod default, the second caps torch's CPU threads as Ray does.
     U.execute_train(
         train_args=train_args,
         num_gpus_per_node=NUM_GPUS,
         megatron_model_type=MODEL_TYPE,
+        extra_env_vars={"OMP_NUM_THREADS": "1"} if dump_subdir.endswith("_bshd") else None,
     )
 
 

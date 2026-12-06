@@ -68,6 +68,7 @@ from .ci_utils import (
     compute_model_hashes_by_layer,
     save_model_hashes,
 )
+from .cpu_thread_profile import install_hybrid_optimizer_timers, log_cpu_thread_config, timed
 from .initialize import is_first_replica_megatron_main_rank
 from .lora.bridge_adapter_slots import BridgeAdapterSlots
 from .lora.checkpoint import restore_single_lora, save_single_lora
@@ -77,6 +78,8 @@ from .model_provider import get_model_provider_func
 from .parallel import get_packed_seq_params
 
 logger = logging.getLogger(__name__)
+
+install_hybrid_optimizer_timers()
 
 
 def _has_loadable_ckpt(load_dir: str | None) -> bool:
@@ -184,7 +187,8 @@ def setup_model_and_optimizer(
             provider_func = wrap_model_provider_with_lora(provider_func, args)
             if args.offload_train:
                 patch_param_grad_buffer_for_colocate_mode_lora()
-        with args.backend.mutable():
+        log_cpu_thread_config("setup_model_and_optimizer")
+        with args.backend.mutable(), timed("get_model"):
             model = get_model(provider_func, ModelType.encoder_or_decoder)
     for model_chunk in model:
         model_chunk.lora_attached = lora_attached
@@ -237,11 +241,12 @@ def setup_model_and_optimizer(
         validate_multi_lora_optimizer_args(args)
         return model, None, None
     else:
-        optimizer = get_megatron_optimizer(
-            config=config,
-            model_chunks=model,
-            use_gloo_process_groups=args.backend.use_gloo_process_groups,
-        )
+        with timed("get_megatron_optimizer"):
+            optimizer = get_megatron_optimizer(
+                config=config,
+                model_chunks=model,
+                use_gloo_process_groups=args.backend.use_gloo_process_groups,
+            )
 
     if is_bf16_stochastic_rounding_enabled():
         # The flag acts at Megatron's master-to-BF16 cast sites; refuse an optimizer that casts elsewhere.
@@ -1087,7 +1092,7 @@ def load_model_state(
     )
     explicit_selection = args.backend.ckpt_step is not None or args.backend.exit_on_missing_checkpoint
     if load_dir is None or explicit_selection or _has_loadable_ckpt(load_dir):
-        with load_ctx:
+        with load_ctx, timed("load_checkpoint"):
             iteration, restored_trained_iteration = load_checkpoint(
                 model,
                 optimizer,

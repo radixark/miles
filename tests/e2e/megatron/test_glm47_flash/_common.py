@@ -318,5 +318,9 @@ def execute(case: CaseConfig, *, wandb_file: str) -> None:
         megatron_model_type=MODEL_TYPE,
         train_script="train_async.py" if case.fully_async else "train.py",
         # CI hosts lack nvidia_peermem; use dmabuf
-        extra_env_vars={"WITH_NVIDIA_PEERMEM": "0"} if case.update_weight_transfer_mode == "p2p" else {},
+        # Profiling only: cap torch's CPU threads as Ray does for its actors.
+        extra_env_vars={
+            "OMP_NUM_THREADS": "1",
+            **({"WITH_NVIDIA_PEERMEM": "0"} if case.update_weight_transfer_mode == "p2p" else {}),
+        },
     )
