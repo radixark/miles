@@ -87,7 +87,7 @@ MILES_SCRIPT_MODEL_NAME=Qwen3-VL-4B-Instruct ./examples/geo3k_vlm/run_geo3k_vlm.
 Models whose SGLang build has a token-space strategy can run on the token-space processor instead of the Miles-side
 HF processor: SGLang expands one placeholder token per image and computes the vision features, and every trainer
 rank rebuilds the same tensors from the files under `--shared-media-dir` (`--multimodal-token-space-processing` with
-`--sglang-enable-token-space-processor`; Megatron backend only; on multi-node runs that directory must be a shared filesystem).
+`--sglang-enable-token-space-processor`; Megatron and FSDP backends; on multi-node runs that directory must be a shared filesystem).
 One processor on both sides (zero train/rollout diff), one shared custom preprocessing cache, token-in/token-out (TITO) engines.
 
 ```bash

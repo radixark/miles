@@ -134,7 +134,7 @@ def test_a_failed_rebuild_raises_where_the_sample_is_resolved(monkeypatch):
     monkeypatch.setattr(
         token_space_media_process,
         "_sample_train_inputs",
-        lambda *args, **kwargs: ({"pixel_values": torch.zeros(1)}, _PositionsThatFailToCopy()),
+        lambda *args, **kwargs: ({"pixel_values": torch.zeros(1)}, _PositionsThatFailToCopy(), None),
     )
 
     pending = token_space_media_process.compute_multimodal_train_inputs(

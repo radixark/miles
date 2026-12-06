@@ -119,7 +119,7 @@ class DataConfig(BaseConfig):
         Arg(
             help=(
                 "SGLang expands media placeholders and the trainer builds the processor inputs "
-                "(models with an SGLang token-space strategy); Megatron backend only for now. Engines that serve "
+                "(models with an SGLang token-space strategy); Megatron and FSDP backends. Engines that serve "
                 "Miles's multimodal prompts need --sglang-enable-token-space-processor; a frozen reward or reference "
                 "engine group that serves its own requests may override it off."
             )
@@ -233,3 +233,16 @@ class DataConfig(BaseConfig):
             )
         ),
     ] = None
+    trie_packing: A[
+        bool,
+        Arg(
+            help=(
+                "Pack each micro-batch's samples into one prefix trie, so tokens that samples share (a GRPO "
+                "group's prompt, a common system prompt) are stored and trained once. Micro-batches hold at most "
+                "--max-tokens-per-gpu distinct tokens. FSDP backend with --qkv-format thd, --use-dynamic-batch-size and "
+                "--attn-implementation flash_attention_2, flash_attention_3 or flash_attention_4, which sliding-window "
+                "layers and a vision tower run on; full attention runs on FlashAttention 4 (flash_attn.cute). A model "
+                "with a layer it cannot pack is refused at startup."
+            )
+        ),
+    ] = False

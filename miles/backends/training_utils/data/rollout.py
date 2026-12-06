@@ -21,6 +21,12 @@ from miles.backends.training_utils.data.token_space_media_process import (
     resolved_mrope_position_ids,
     resolved_multimodal_train_inputs,
 )
+from miles.backends.training_utils.data.trie_batch import (
+    TRIE_ROW_KEYS,
+    fill_trie_batch,
+    schedule_trie_micro_batches,
+    trie_sample_fields,
+)
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.platforms import current_platform
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
@@ -116,6 +122,8 @@ def prepare_rollout_data(
             mm_processor_worker_num=args.trainer_mm_processor_worker_num,
             # Megatron-Bridge and torch-native models place their media rows and rotate by themselves.
             with_sglang_placement=args.train_backend == "megatron" and args.megatron_to_hf_mode == "raw",
+            # trie packing shares and feeds media one item at a time, as the processor cut them
+            with_media_items=args.trie_packing,
             device=current_platform.current_device(),
         )
         rollout_data["multimodal_train_inputs"] = token_space_train_inputs.multimodal_train_inputs
@@ -224,6 +232,19 @@ def _prepare_loss_masks(
     return loss_mask.unsqueeze(0)
 
 
+def _packed_logits_to_keep(lengths: Sequence[int], response_lengths: Sequence[int]) -> torch.Tensor:
+    """The rows of samples packed back to back that predict each response's tokens, responses back to back: row
+    ``i`` of a sample predicts its token ``i + 1``, so a response of ``R`` tokens ending a sample of ``T`` tokens at
+    offset ``o`` is predicted by rows ``o + T - R - 1 .. o + T - 2``."""
+    rows, offset = [], 0
+    for length, response in zip(lengths, response_lengths, strict=True):
+        if response and length - response < 1:
+            raise ValueError("response-only logits need at least one prompt token per sample")
+        rows.append(torch.arange(offset + length - response - 1, offset + length - 1))
+        offset += length
+    return torch.cat(rows) if rows else torch.empty(0, dtype=torch.long)
+
+
 def get_batch(
     data_iterator: "DataIterator",
     keys: Sequence[str],
@@ -231,6 +252,8 @@ def get_batch(
     qkv_format: str = "thd",
     get_position_ids: bool = False,
     allgather_cp: bool = False,
+    response_only_logits: bool = False,
+    trie_packing: bool = False,
 ) -> dict[str, torch.Tensor | list[torch.Tensor] | None]:
     """
     Generate a CP-ready micro-batch with packed sequence parameters.
@@ -245,6 +268,9 @@ def get_batch(
         data_iterator: Iterator providing micro-batch data.
         keys: List of keys to fetch from the iterator.
         pad_multiplier: Multiplier for padding size calculation (default: 128).
+        response_only_logits: Have the model compute logits only at the rows that predict a response, recorded as
+            "logits_to_keep" (--response-only-logits); the batch says so as "response_only_logits".
+        trie_packing: Lay the micro-batch out as one trie row instead (--trie-packing, `fill_trie_batch`).
 
     Returns a dict including:
     - "tokens": torch.LongTensor of shape [1, T_padded] on the current CUDA device
@@ -262,6 +288,8 @@ def get_batch(
     # fetch it here so callers don't have to know. None for non-multi-LoRA runs.
     if "adapter_slots" not in keys:
         keys = [*keys, "adapter_slots"]
+    if trie_packing:  # the fields its trie row is laid out from, likewise (a repeated key is one entry)
+        keys = [*keys, *TRIE_ROW_KEYS]
     batch = data_iterator.get_next(keys)
 
     if "dynamic_global_batch_size" in data_iterator.rollout_data:
@@ -280,6 +308,10 @@ def get_batch(
     pad_token_id = 0
     pad_size = parallel_state.tp.size * pad_multiplier
     pad = 0
+
+    if trie_packing:
+        assert qkv_format == "thd" and not allgather_cp and parallel_state.cp.size == 1, "trie rows are thd, no CP"
+        return fill_trie_batch(batch, pad_multiple=pad_size)
 
     # for cp, we need all tokens to calculate logprob
     batch["unconcat_tokens"] = tokens
@@ -375,6 +407,12 @@ def get_batch(
         batch["adapter_token_counts"] = counts
 
     batch["tokens"] = tokens
+    if response_only_logits:
+        assert qkv_format == "thd" and not allgather_cp and cp_size == 1, "response-only logits are thd, no CP"
+        batch["logits_to_keep"] = _packed_logits_to_keep(sample_token_lengths, batch["response_lengths"]).to(
+            current_platform.current_device()
+        )
+        batch["response_only_logits"] = True
 
     def _compute_transform_like_token_ids(ids_list: list):
         assert not allgather_cp, "allgather CP is not supported for FSDP"
@@ -629,6 +667,17 @@ def get_data_iterator(
             )
         num_microbatches = [num_local_gbs // args.backend.micro_batch_size for _ in range(num_steps_per_rollout)]
         data_iterator = _generate_data_iterator(rollout_data, args.backend.micro_batch_size)
+    elif args.trie_packing:
+        assert vpp_size == 1, "trie packing does not support virtual pipeline parallelism"
+        rollout_data.update(trie_sample_fields(rollout_data))
+        micro_batch_indices, num_microbatches = schedule_trie_micro_batches(
+            rollout_data,
+            num_steps=num_steps_per_rollout,
+            num_local_gbs=num_local_gbs,
+            max_tokens_per_gpu=args.max_tokens_per_gpu,
+            dp_group=dp_group,
+        )
+        data_iterator = _generate_data_iterator(rollout_data, None, micro_batch_indices)
     else:
         assert args.max_tokens_per_gpu is not None
         # calculate the number of mirobatches for each step
