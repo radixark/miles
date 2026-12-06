@@ -10,7 +10,7 @@ description: The executor for Hopper CUDA stages - self-hosted runners that each
 
 ## Allocation and queue
 
-A job runs on a runner matching every label in the stage's `runs_on` (set on each sharded stage job in `pr-test.yml`, matching `tests/ci/hardware.py::CUDA_STAGES`, which `/rerun-test` reads). A test holds its stage's whole allocation for its run, so the stage's GPU count is the allocation. Runner placement assumes the live fleet actually carries the requested `runs_on` labels for each GPU class and count; available runners are the only concurrency limit.
+A job runs on a runner matching every label in the stage's `runs_on` (set on each sharded stage job in `pr-test.yml`, matching `tests/ci/hardware.py::CUDA_STAGES`, which `/rerun-test` reads). A test holds its stage's whole allocation for its run, so the stage's GPU count is the allocation. Runner placement assumes the live fleet actually carries the requested `runs_on` labels for each GPU class and count. The shard matrix has no `max-parallel` cap. When runner sets share GPUs, an accepted job can wait for another worker to release its device locks.
 
 ## Launch and time budget
 

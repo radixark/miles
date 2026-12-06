@@ -135,7 +135,7 @@ Current sentinels, so you know when you have walked into one:
 | `.github/workflows/pr-test-tpu.yml` | `docs/developer/ci/platforms/tpu.md`, `docs/developer/ci/executors/kueue-jobset.md` |
 | `.github/workflows/_run-*.yml` | the executor's page under `docs/developer/ci/executors/` |
 | `.github/workflows/bot-bump-miles-version.yml`, `bot-cherry-pick.yml`, `release-*.yml` | `docs/developer/ci/04-release.md` |
-| `docker/build.py` | `docs/developer/ci/02-docker-build.md` |
+| `docker/build.py`, `.github/workflows/pr-test.yml` | `docs/developer/ci/02-docker-build.md` |
 | `tests/ci/metric_history/**` | `docs/developer/ci/03-metric-history-gate.md` |
 
 Grep for `doc-dev:` before editing anything under `.github/workflows/` or `docker/`. A
