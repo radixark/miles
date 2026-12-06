@@ -64,9 +64,14 @@ _GITHUB_ENV_VARS = (
 @pytest.fixture(autouse=True)
 def _clear_github_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each test starts from a clean GitHub environment so leftovers from the
-    real CI runner (or a prior test) cannot leak in."""
+    real CI runner (or a prior test) cannot leak in, and ends with these
+    variables as it found them, even one the code under test sets directly
+    (run_suite.main() sets MILES_CI_GATE_RECORD_DIR) so it cannot leak out
+    into later tests of the same pytest run."""
     for var in _GITHUB_ENV_VARS:
-        monkeypatch.delenv(var, raising=False)
+        # setenv first: monkeypatch records only a variable it changes, and delenv of an unset one changes nothing
+        monkeypatch.setenv(var, "")
+        monkeypatch.delenv(var)
 
 
 @pytest.fixture
