@@ -156,9 +156,20 @@ class SampleOwnershipRecorder:
                 yield from cls._iter_samples(item)
 
     @classmethod
+    def source_sample_index(cls, sample: Sample) -> int | None:
+        return sample.lineage.source_sample_index if sample.lineage is not None else sample.index
+
+    @classmethod
+    def source_sample_indices(cls, data: list[Any]) -> tuple[int, ...]:
+        return tuple(
+            dict.fromkeys(
+                index for sample in cls._iter_samples(data) if (index := cls.source_sample_index(sample)) is not None
+            )
+        )
+
+    @classmethod
     def _source_sample_index(cls, sample: Sample) -> int:
-        index = sample.lineage.source_sample_index if sample.lineage is not None else sample.index
-        return cls._require_identity(index, "source sample index")
+        return cls._require_identity(cls.source_sample_index(sample), "source sample index")
 
     @classmethod
     def _require_identity(cls, value: int | None, name: str) -> int:
