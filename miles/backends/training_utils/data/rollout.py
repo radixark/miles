@@ -224,6 +224,19 @@ def _prepare_loss_masks(
     return loss_mask.unsqueeze(0)
 
 
+def _packed_logits_to_keep(lengths: Sequence[int], response_lengths: Sequence[int]) -> torch.Tensor:
+    """The rows of samples packed back to back that predict each response's tokens, responses back to back: row
+    ``i`` of a sample predicts its token ``i + 1``, so a response of ``R`` tokens ending a sample of ``T`` tokens at
+    offset ``o`` is predicted by rows ``o + T - R - 1 .. o + T - 2``."""
+    rows, offset = [], 0
+    for length, response in zip(lengths, response_lengths, strict=True):
+        if response and length - response < 1:
+            raise ValueError("response-only logits need at least one prompt token per sample")
+        rows.append(torch.arange(offset + length - response - 1, offset + length - 1))
+        offset += length
+    return torch.cat(rows) if rows else torch.empty(0, dtype=torch.long)
+
+
 def get_batch(
     data_iterator: "DataIterator",
     keys: Sequence[str],
@@ -231,6 +244,7 @@ def get_batch(
     qkv_format: str = "thd",
     get_position_ids: bool = False,
     allgather_cp: bool = False,
+    response_only_logits: bool = False,
 ) -> dict[str, torch.Tensor | list[torch.Tensor] | None]:
     """
     Generate a CP-ready micro-batch with packed sequence parameters.
@@ -245,6 +259,8 @@ def get_batch(
         data_iterator: Iterator providing micro-batch data.
         keys: List of keys to fetch from the iterator.
         pad_multiplier: Multiplier for padding size calculation (default: 128).
+        response_only_logits: Have the model compute logits only at the rows that predict a response, recorded as
+            "logits_to_keep" (--response-only-logits); the batch says so as "response_only_logits".
 
     Returns a dict including:
     - "tokens": torch.LongTensor of shape [1, T_padded] on the current CUDA device
@@ -375,6 +391,12 @@ def get_batch(
         batch["adapter_token_counts"] = counts
 
     batch["tokens"] = tokens
+    if response_only_logits:
+        assert qkv_format == "thd" and not allgather_cp and cp_size == 1, "response-only logits are thd, no CP"
+        batch["logits_to_keep"] = _packed_logits_to_keep(sample_token_lengths, batch["response_lengths"]).to(
+            current_platform.current_device()
+        )
+        batch["response_only_logits"] = True
 
     def _compute_transform_like_token_ids(ids_list: list):
         assert not allgather_cp, "allgather CP is not supported for FSDP"

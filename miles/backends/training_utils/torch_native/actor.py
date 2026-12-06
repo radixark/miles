@@ -386,6 +386,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
                 self.args.data_pad_size_multiplier,
                 self.args.qkv_format,
                 get_position_ids=True,
+                response_only_logits=self.args.response_only_logits,
             )
 
     @timer
