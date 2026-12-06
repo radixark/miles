@@ -59,7 +59,9 @@ def test_only_the_actor_pass_scores_replay_rollout_sampling_support(
         ci_test=False,
         use_sampling_support_replay=use_sampling_support_replay,
         data_pad_size_multiplier=1,
+        response_only_logits=False,
         qkv_format="thd",
+        trie_packing=False,
     )
     actor.prof = SimpleNamespace(iterate_train_log_probs=lambda values: values)
     runner = SimpleNamespace(

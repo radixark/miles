@@ -6,6 +6,8 @@ import numpy as np
 import torch
 
 from miles.backends.training_utils.data.context_parallel import CPLayout, take_ranges
+from miles.backends.training_utils.data.trie_batch import TRIE_ROW_KEYS, trie_row_layout
+from miles.backends.training_utils.data.trie_packing import trie_replay_rows
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.output_store.plan import ForwardSegments, RowRead, StorePlanError, is_segments_column
 from miles.utils.replay_base import BaseReplayManager
@@ -57,6 +59,7 @@ def attach_replay_data(
     sequence_first=False,
     align=None,
     blocks=None,
+    trie_packing=False,
 ):
     """Load rollout replay tensors into `manager`'s replay queues, one micro batch per `fill(index)`.
 
@@ -76,6 +79,9 @@ def attach_replay_data(
     For `bshd`, `sequence_first` selects Megatron MoE's `[S, B]` token order;
     indexer replay consumes the default `[B, S]` order. `align`, if given, is
     applied to each micro batch's rows before they are registered.
+
+    With `trie_packing` (--trie-packing), each micro batch is one trie row, laid out as `get_batch` lays it
+    out (`trie_row_layout`), and its rows are the row's tokens (`trie_replay_rows`).
     """
     data_key = manager.data_key
     if data_key not in rollout_data:
@@ -148,12 +154,22 @@ def attach_replay_data(
             # A copy: store rows are views of a slot the next micro batch overwrites.
             kept_rows.update((j, torch.cat(r, dim=1)) for j, r in zip(order[index], rows, strict=True) if r)
 
-        replay_data = [pack([r[i] for r in rows], layout, pad_size) for i in range(len(blocks))]
+        trie_layout = None
+        if trie_packing:
+            micro_batch = {
+                key: [rollout_data[key][j] for j in order[index]] for key in TRIE_ROW_KEYS if key in rollout_data
+            }
+            trie_layout = trie_row_layout(micro_batch, pad_multiple=pad_size)
+        replay_data = [
+            pack([r[i] for r in rows], layout, pad_size, trie_layout=trie_layout) for i in range(len(blocks))
+        ]
         manager.register_replay_list_func(manager.replays, replay_data, blocks=blocks)
 
-    def pack(replay_data, layout, pad_size):
+    def pack(replay_data, layout, pad_size, *, trie_layout):
         """One block's rows of the micro batch's samples, in the token layout its forward consumes."""
-        if qkv_format == "bshd":
+        if trie_layout is not None:
+            replay_data = trie_replay_rows(trie_layout, replay_data)
+        elif qkv_format == "bshd":
             replay_data = torch.stack(replay_data, dim=0)
             batch_size, seqlen, num_layers, topk = replay_data.shape
             if sequence_first:

@@ -1,0 +1,487 @@
+"""A trie-packed micro-batch must score every sample as if it ran alone, on the real flash-attn kernels, and train
+on gradients as accurate as standard packing's.
+
+The CPU tests check the layout against a plain-PyTorch reference; this runs the FSDP actor's own input
+builder and logits path on tiny models with the real kernels:
+
+- Qwen3 with and without a sliding-window layer: full attention on FA4's masked kernel, sliding windows
+  on flash-attn
+- Qwen3-VL with images and a video, its vision tower on flash-attn
+"""
+
+from tests.ci.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=300, suite="stage-b-2-gpu-h200", labels=["fsdp"], hardware=["hopper"], num_gpus=1)
+
+import contextlib
+import functools
+import inspect
+import random
+import sys
+from statistics import geometric_mean
+from types import SimpleNamespace
+
+import pytest
+import torch
+from tests.fast.backends.fsdp_utils.test_trie_attention import random_trie_layout
+from tests.fast.backends.fsdp_utils.test_trie_packing_hf import _tiny_vl_model, _vl_samples
+from tests.fast.backends.training_utils.reference_trie_attention import reference_trie_attention
+from transformers import Qwen3Config
+from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
+
+from miles.backends.fsdp_utils import actor as fsdp_actor
+from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
+from miles.backends.fsdp_utils.adaptations.specs import resolve_arch_adapter
+from miles.backends.fsdp_utils.adaptations.trie_attention import (
+    _KEY_TILES,
+    FLASH_ATTN_MODULES,
+    SLIDING_WINDOW_START_MULTIPLE,
+    TrieAttentionArgs,
+    register_trie_attention,
+    trie_attention_forward,
+    trie_attn_implementation,
+)
+from miles.backends.fsdp_utils.adaptations.trie_gather import gather_rows, trie_chains
+from miles.backends.training_utils.data import context_parallel
+from miles.backends.training_utils.data import rollout as data_utils
+from miles.backends.training_utils.data.token_space_media_process import resolved_multimodal_train_inputs
+from miles.backends.training_utils.data.trie_batch import trie_sample_fields
+from miles.backends.training_utils.data.trie_packing import build_trie_layout, pack_trie_bins
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+_VOCAB = 512
+_WINDOW = 24
+# Trie and solo runs differ only by bf16 rounding (kernel launch shapes); a leak between samples or a wrong
+# position moves the response log-probs by orders of magnitude more.
+_LOG_PROB_ATOL = 2e-2
+_GRAD_RTOL = 3e-2
+# Trie and standard packing round differently, so on one batch either can land a few percent nearer fp64; over the
+# eight batches trie's error is 1.01x standard packing's (geometric mean), and 1.12x when a shared row's gradient
+# copies are summed in bf16.
+_ACCURACY_RATIO = 1.05
+
+
+def _actor_for(model, *, trie_packing: bool):
+    actor = object.__new__(FSDPTrainRayActor)
+    actor.args = SimpleNamespace(trie_packing=trie_packing)
+    actor.arch_adapter = resolve_arch_adapter(model.config)
+    return actor
+
+
+def _samples(seed: int) -> dict:
+    """Two prompts of three samples, a shared system prompt; prompts longer than the window plus flash-attn's
+    128-key tile, so window gathers drop ancestors."""
+    rng = random.Random(seed)
+    system = [rng.randrange(1, _VOCAB) for _ in range(180)]
+    tokens, total_lengths, response_lengths = [], [], []
+    for _ in range(2):
+        prompt = system + [rng.randrange(1, _VOCAB) for _ in range(rng.randrange(10, 30))]
+        for _ in range(3):
+            response = [rng.randrange(1, _VOCAB) for _ in range(rng.randrange(5, 20))]
+            tokens.append(torch.tensor(prompt + response))
+            total_lengths.append(len(prompt) + len(response))
+            response_lengths.append(len(response))
+    return {
+        "tokens": tokens,
+        # on the GPU, as the actor's rollout data is
+        "loss_masks": [torch.ones(length, dtype=torch.int, device="cuda") for length in response_lengths],
+        "total_lengths": total_lengths,
+        "response_lengths": response_lengths,
+    }
+
+
+_MODELS = pytest.mark.parametrize(
+    "kind",
+    [
+        "full",
+        "sliding",
+    ],
+)
+
+
+def _tiny_model(kind: str):
+    """A tiny model of each ``_MODELS`` kind, in bf16 on the GPU:
+
+    - full, sliding: Qwen3, with sliding-window attention on every other layer for ``sliding``
+    """
+    torch.manual_seed(0)
+    common = dict(
+        vocab_size=_VOCAB,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+    )
+    sliding = kind == "sliding"
+    config = Qwen3Config(
+        sliding_window=_WINDOW if sliding else None,
+        use_sliding_window=sliding,
+        layer_types=["sliding_attention", "full_attention"] * 2 if sliding else ["full_attention"] * 4,
+        **common,
+    )
+    model = Qwen3ForCausalLM._from_config(config, attn_implementation="flash_attention_2", dtype=torch.bfloat16)
+    return model.cuda()
+
+
+@pytest.fixture
+def single_rank(monkeypatch):
+    state = SimpleNamespace(cp=SimpleNamespace(rank=0, size=1), tp=SimpleNamespace(rank=0, size=1))
+    monkeypatch.setattr(data_utils, "get_parallel_state", lambda: state)
+    monkeypatch.setattr(context_parallel, "get_parallel_state", lambda: state)
+
+
+def _response_log_probs(logits: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
+    return torch.log_softmax(logits.float(), dim=-1).gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
+
+
+def _solo_log_probs(model, samples) -> list[torch.Tensor]:
+    """Each sample alone, as standard (unpacked) training scores it, on the logical 1D positions FSDP passes."""
+    model.set_attn_implementation("flash_attention_2")
+    out = []
+    for index, total in enumerate(samples["total_lengths"]):
+        tokens, response = samples["tokens"][index].cuda(), samples["response_lengths"][index]
+        positions = torch.arange(total, device="cuda")[None]
+        media = (
+            resolved_multimodal_train_inputs(samples["multimodal_train_inputs"])[index]
+            if "multimodal_train_inputs" in samples
+            else {}
+        )
+        inputs = {name: value.cuda() for name, value in media.items()}
+        logits = model(
+            input_ids=tokens[None],
+            # a VL model would otherwise derive positions of its own from the media
+            position_ids=positions,
+            use_cache=False,
+            **inputs,
+        ).logits
+        out.append(_response_log_probs(logits[0, total - response - 1 : total - 1], tokens[-response:]))
+    return out
+
+
+def _trie_log_probs(model, samples) -> list[torch.Tensor]:
+    """The micro-batch as one trie row, through the actor's input builder and response-only logits."""
+    register_trie_attention("flash_attention_2")
+    model.set_attn_implementation(trie_attn_implementation(model.config, "flash_attention_2"))
+    samples.update(trie_sample_fields(samples))  # as get_data_iterator does
+    iterator = data_utils.DataIterator(samples, micro_batch_indices=[list(range(len(samples["tokens"])))])
+    batch = data_utils.get_batch(iterator, list(samples), pad_multiplier=128, qkv_format="thd", trie_packing=True)
+    layout = batch["trie_layout"]
+    model_args = _actor_for(model, trie_packing=True)._get_model_inputs_args(batch)
+    text_config = model.config.get_text_config()
+    if "sliding_attention" in (getattr(text_config, "layer_types", None) or ()):
+        window = model_args["miles_trie_attn_args"].window(text_config.sliding_window - 1)
+        all_keys = trie_chains(layout.positions).key_index.numel()
+        assert window.key_index.numel() < all_keys, "no window gather dropped an ancestor"
+    logits = model(**model_args).logits[0]
+    targets = torch.cat(
+        [sample[-length:] for sample, length in zip(samples["tokens"], samples["response_lengths"], strict=True)]
+    ).cuda()
+    return list(_response_log_probs(logits, targets).split(samples["response_lengths"]))
+
+
+@_MODELS
+def test_trie_row_scores_each_sample_as_if_alone(single_rank, kind):
+    model = _tiny_model(kind).eval()
+    samples = _samples(0)
+    with torch.no_grad():
+        solo = _solo_log_probs(model, samples)
+        trie = _trie_log_probs(model, samples)
+
+    for got, want in zip(trie, solo, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=_LOG_PROB_ATOL)
+
+
+@_MODELS
+def test_fully_sharded_trie_row_scores_each_sample_as_if_alone(nccl_world, single_rank, kind):
+    """Under FSDP2, as the actor trains: its input casting hands each wrapped layer a rebuilt copy of the trie
+    row."""
+    fsdp_args = SimpleNamespace(backend=SimpleNamespace(fp16=False))
+    model = fsdp_actor.apply_fsdp2(_tiny_model(kind).eval(), args=fsdp_args)
+    samples = _samples(0)
+    with torch.no_grad():
+        solo = _solo_log_probs(model, samples)
+        trie = _trie_log_probs(model, samples)
+
+    for got, want in zip(trie, solo, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=_LOG_PROB_ATOL)
+
+
+@_MODELS
+def test_trie_row_gradients_match_the_solo_sum(single_rank, kind):
+    """A shared token's gradient sums over every sample that reads it, once."""
+    model = _tiny_model(kind)
+    samples = _samples(1)
+
+    model.zero_grad()
+    torch.stack([log_probs.sum() for log_probs in _solo_log_probs(model, samples)]).sum().backward()
+    solo = {name: parameter.grad.float().clone() for name, parameter in model.named_parameters()}
+    model.zero_grad()
+    torch.stack([log_probs.sum() for log_probs in _trie_log_probs(model, samples)]).sum().backward()
+
+    for name, parameter in model.named_parameters():
+        error = (parameter.grad.float() - solo[name]).norm() / solo[name].norm().clamp(min=1e-12)
+        bound = _GRAD_RTOL
+        assert error <= bound, f"{name}: relative gradient error {error:.3g}"
+
+
+def _grpo_samples(seed: int) -> tuple[dict, list[float]]:
+    """Four prompts of eight samples under a shared system prompt, short responses, and advantages that are
+    zero-mean per prompt, as GRPO's are: a shared token's gradient is then a sum that nearly cancels."""
+    rng = random.Random(seed)
+    system = [rng.randrange(1, _VOCAB) for _ in range(200)]
+    tokens, response_lengths, advantages = [], [], []
+    for _ in range(4):
+        prompt = system + [rng.randrange(1, _VOCAB) for _ in range(300)]
+        group = torch.tensor([rng.gauss(0, 1) for _ in range(8)], dtype=torch.float64)
+        advantages += ((group - group.mean()) / group.std()).tolist()
+        for _ in range(8):
+            response = [rng.randrange(1, _VOCAB) for _ in range(rng.randrange(10, 40))]
+            tokens.append(torch.tensor(prompt + response))
+            response_lengths.append(len(response))
+    samples = {
+        "tokens": tokens,
+        # on the GPU, as the actor's rollout data is
+        "loss_masks": [torch.ones(length, dtype=torch.int, device="cuda") for length in response_lengths],
+        "total_lengths": [len(sample) for sample in tokens],
+        "response_lengths": response_lengths,
+    }
+    return samples, advantages
+
+
+def _grpo_loss(log_probs: list[torch.Tensor], advantages: list[float]) -> torch.Tensor:
+    """GRPO's policy loss at ratio 1."""
+    return sum(
+        advantage * sample_log_probs.double().mean()
+        for advantage, sample_log_probs in zip(advantages, log_probs, strict=True)
+    ) / len(advantages)
+
+
+@contextlib.contextmanager
+def _plain_pytorch_kernels(model):
+    """The model's modeling module on its plain-PyTorch functions, in place of any wrapper bound over them."""
+    modeling = sys.modules[type(model).__module__]
+    bound = {
+        name: function
+        for name, function in vars(modeling).items()
+        if callable(function) and hasattr(function, "__wrapped__")
+    }
+    for name, function in bound.items():
+        setattr(modeling, name, inspect.unwrap(function))
+    try:
+        yield
+    finally:
+        for name, function in bound.items():
+            setattr(modeling, name, function)
+
+
+def _fp64_gradients(model, samples, advantages) -> dict[str, torch.Tensor]:
+    """The GRPO loss's gradient in fp64, each sample alone, from the model's weights: on eager attention and the
+    modeling module's plain-PyTorch functions.
+    """
+    reference = type(model)._from_config(model.config, attn_implementation="eager", dtype=torch.float64).cuda()
+    reference.load_state_dict({name: value.double() for name, value in model.state_dict().items()})
+    log_probs = []
+    with _plain_pytorch_kernels(reference):
+        for tokens, total, response in zip(
+            samples["tokens"], samples["total_lengths"], samples["response_lengths"], strict=True
+        ):
+            tokens = tokens.cuda()
+            logits = reference(input_ids=tokens[None], use_cache=False).logits[0, total - response - 1 : total - 1]
+            log_probs.append(torch.log_softmax(logits, dim=-1).gather(-1, tokens[-response:, None]).squeeze(-1))
+        _grpo_loss(log_probs, advantages).backward()
+    return {name: parameter.grad for name, parameter in reference.named_parameters()}
+
+
+def _packed_log_probs(model, samples) -> list[torch.Tensor]:
+    """Standard packing: the micro-batch's samples back to back in one varlen row, response-only logits."""
+    model.set_attn_implementation("flash_attention_2")
+    iterator = data_utils.DataIterator(samples, micro_batch_indices=[list(range(len(samples["tokens"])))])
+    batch = data_utils.get_batch(iterator, list(samples), pad_multiplier=128, qkv_format="thd", get_position_ids=True)
+    starts = batch["cu_seqlens_host"][: len(samples["tokens"])]  # the row's padding follows as one more segment
+    rows = torch.cat(
+        [
+            torch.arange(start + total - response - 1, start + total - 1)
+            for start, total, response in zip(
+                starts, samples["total_lengths"], samples["response_lengths"], strict=True
+            )
+        ]
+    )
+    model_args = _actor_for(model, trie_packing=False)._get_model_inputs_args(batch)
+    logits = model(**model_args, logits_to_keep=rows.cuda()).logits[0]
+    targets = torch.cat(
+        [sample[-length:] for sample, length in zip(samples["tokens"], samples["response_lengths"], strict=True)]
+    ).cuda()
+    return list(_response_log_probs(logits, targets).split(samples["response_lengths"]))
+
+
+def _relative_error(grads: dict[str, torch.Tensor], reference: dict[str, torch.Tensor]) -> float:
+    difference = sum((grads[name].double() - want).square().sum() for name, want in reference.items())
+    return (difference / sum(want.square().sum() for want in reference.values())).sqrt().item()
+
+
+@_MODELS
+def test_trie_row_gradients_are_as_accurate_as_standard_packing(nccl_world, single_rank, kind):
+    """With fp32 master weights and bf16 compute, as the actor trains, a trie row's gradient is no further from an
+    fp64 reference than standard packing's, over GRPO batches where shared tokens are read by many segments."""
+    weights = _tiny_model(kind)
+    fsdp_args = SimpleNamespace(backend=SimpleNamespace(fp16=False))
+    model = fsdp_actor.apply_fsdp2(_tiny_model(kind).float(), args=fsdp_args)
+    ratios = []
+    for seed in range(8):
+        samples, advantages = _grpo_samples(seed)
+        reference = _fp64_gradients(weights, samples, advantages)
+        errors = []
+        for log_probs in (_packed_log_probs, _trie_log_probs):
+            model.zero_grad(set_to_none=True)
+            _grpo_loss(log_probs(model, samples), advantages).backward()
+            errors.append(
+                _relative_error(
+                    {name: parameter.grad.full_tensor() for name, parameter in model.named_parameters()}, reference
+                )
+            )
+        ratios.append(errors[1] / errors[0])
+
+    assert geometric_mean(ratios) <= _ACCURACY_RATIO, f"trie / standard packing error per batch: {ratios}"
+
+
+def test_images_merge_on_content_and_each_is_fed_once(single_rank):
+    """Prompts differing only in their image stay apart, a shared image is fed to the vision tower once, and
+    images and a video in responses land at their placeholders."""
+    model = _tiny_vl_model().to("cuda", torch.bfloat16)
+    # on the GPU ahead of the micro-batches, as prepare_rollout_data rebuilds them
+    samples = _vl_samples(device="cuda")
+
+    model.zero_grad()
+    solo = torch.cat(_solo_log_probs(model, samples))
+    solo.sum().backward()
+    solo_grads = {
+        name: parameter.grad.float().clone()
+        for name, parameter in model.named_parameters()
+        if parameter.grad is not None
+    }
+    model.zero_grad()
+    trie = torch.cat(_trie_log_probs(model, samples))
+    trie.sum().backward()
+
+    torch.testing.assert_close(trie, solo, rtol=0, atol=_LOG_PROB_ATOL)
+    assert {name for name, parameter in model.named_parameters() if parameter.grad is not None} == set(solo_grads)
+    for name, parameter in model.named_parameters():
+        if name in solo_grads:
+            error = (parameter.grad.float() - solo_grads[name]).norm() / solo_grads[name].norm().clamp(min=1e-12)
+            assert error <= _GRAD_RTOL, f"{name}: relative gradient error {error:.3g}"
+
+
+def test_gather_rows_sums_a_shared_rows_copies_in_fp32():
+    """A row gathered by many segments gets one fp32 sum of its copies' gradients, rounded to bf16 once, where
+    index_select's own backward rounds after every copy (CUDA's atomic bf16 adds) and lands far from the sum."""
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    source = torch.randn(4, 2, 64, device="cuda", generator=generator).bfloat16()
+    rows = torch.tensor([0] * 2000 + [1, 2, 3], device="cuda")
+    grad = torch.randn(len(rows), 2, 64, device="cuda", generator=generator).bfloat16()
+    exact = torch.zeros(source.shape, dtype=torch.float64, device="cuda").index_add_(0, rows, grad.double())
+
+    assert torch.equal(gather_rows(source, rows), source.index_select(0, rows))
+    errors = {}
+    for name, gather in (
+        ("gather_rows", gather_rows),
+        ("index_select", lambda leaf, rows: leaf.index_select(0, rows)),
+    ):
+        leaf = source.clone().requires_grad_()
+        gather(leaf, rows).backward(grad)
+        assert leaf.grad.dtype == torch.bfloat16
+        errors[name] = ((leaf.grad.double() - exact).norm() / exact.norm()).item()
+    # measured: gather_rows about 1.7e-3 (one bf16 rounding), index_select 28-40 times that
+    assert errors["gather_rows"] < 2**-8, errors
+    assert errors["index_select"] > 10 * errors["gather_rows"], errors
+
+
+def _two_prompt_row():
+    """Two prompts of three samples sharing a 180-token system prompt, padded to 128."""
+    tokens = [sample.tolist() for sample in _samples(2)["tokens"]]
+    (bin_trie,) = pack_trie_bins(tokens, max_bin_width=sum(len(sample) for sample in tokens))
+    return build_trie_layout(bin_trie, pad_multiple=128)
+
+
+# Rows for the kernels: GRPO-shaped ones, rows of random shape, and rows of unusual shape (one token, a fork at every
+# token, many roots, samples sharing nothing) that put segment ends and tile edges everywhere.
+_ROWS = {
+    "two_prompts": _two_prompt_row,
+    "grpo_large": lambda: random_trie_layout("grpo_large", pad_multiple=128),
+    **{f"random_{seed}": functools.partial(random_trie_layout, seed) for seed in (3, 8, 17)},
+    **{
+        name: functools.partial(random_trie_layout, name)
+        for name in ("one_token", "fork_at_every_token", "many_roots", "no_sharing")
+    },
+}
+
+
+def _check_trie_attention(row, window, head_dim, value_head_dim, flash_attn_module, heads=4, kv_heads=2):
+    """Outputs and gradients of trie attention over ``_ROWS[row]`` against the fp64 reference."""
+    layout = _ROWS[row]()
+    trie = TrieAttentionArgs(layout, torch.device("cuda"))
+    if window is not None and int(layout.positions.max()) >= window + SLIDING_WINDOW_START_MULTIPLE:
+        all_keys = trie_chains(layout.positions).key_index.numel()
+        assert trie.window(window - 1).key_index.numel() < all_keys, "no window gather dropped an ancestor"
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    q, k = (
+        torch.randn(1, count, layout.num_tokens, head_dim, device="cuda", generator=generator)
+        for count in (heads, kv_heads)
+    )
+    v = torch.randn(1, kv_heads, layout.num_tokens, value_head_dim, device="cuda", generator=generator)
+    weight = torch.randn(layout.num_tokens, heads, value_head_dim, device="cuda", generator=generator)
+    leaves = [tensor.bfloat16().requires_grad_() for tensor in (q, k, v)]
+
+    got, _ = trie_attention_forward(
+        None, *leaves, None, sliding_window=window, flash_attn_module=flash_attn_module, miles_trie_attn_args=trie
+    )
+    (got[0].float() * weight).sum().backward()
+
+    exact = [leaf.detach()[0].transpose(0, 1).double().requires_grad_() for leaf in leaves]
+    want = reference_trie_attention(*exact, layout, window_left=None if window is None else window - 1)
+    (want * weight.double()).sum().backward()
+    torch.testing.assert_close(got[0].double(), want.detach(), rtol=0, atol=2e-2)
+    # each gradient's error relative to its fp64 norm, floored at 0.1% of the largest: a query that sees only itself
+    # has no dq or dk in fp64 (its one weight is 1), where the kernel leaves rounding noise about 1e-7 of dv
+    floor = 1e-3 * max(reference.grad.norm() for reference in exact)
+    errors = [
+        ((leaf.grad[0].transpose(0, 1).double() - reference.grad).norm() / max(reference.grad.norm(), floor)).item()
+        for leaf, reference in zip(leaves, exact, strict=True)
+    ]
+    # measured: about 3e-3 for dq, dk and dv alike (bf16 rounding)
+    assert max(errors) < 1e-2, errors
+
+
+@pytest.mark.parametrize("head_dim", sorted(_KEY_TILES))
+@pytest.mark.parametrize("row", sorted(_ROWS))
+def test_full_trie_attention_matches_the_reference(row, head_dim):
+    """Full attention runs on FA4's masked kernel, whichever flash-attn the sliding layers use, at every head dim it
+    accepts."""
+    pytest.importorskip("flash_attn.cute")
+    _check_trie_attention(row, None, head_dim, head_dim, FLASH_ATTN_MODULES["flash_attention_2"])
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "value_head_dim", "heads", "kv_heads"),
+    [(64, 32, 4, 2), (128, 128, 8, 1), (256, 256, 2, 2)],
+    ids=["narrower_values", "eight_queries_per_key", "one_query_per_key"],
+)
+def test_full_trie_attention_matches_the_reference_with_other_head_shapes(head_dim, value_head_dim, heads, kv_heads):
+    pytest.importorskip("flash_attn.cute")
+    _check_trie_attention(
+        "two_prompts", None, head_dim, value_head_dim, FLASH_ATTN_MODULES["flash_attention_2"], heads, kv_heads
+    )
+
+
+@pytest.mark.parametrize("window", [8, _WINDOW, 200])
+@pytest.mark.parametrize("row", ["two_prompts", "grpo_large", "random_8", "fork_at_every_token", "many_roots"])
+@pytest.mark.parametrize("attn_implementation", sorted(FLASH_ATTN_MODULES))
+def test_sliding_trie_attention_matches_the_reference(attn_implementation, row, window):
+    pytest.importorskip(FLASH_ATTN_MODULES[attn_implementation])
+    _check_trie_attention(row, window, 64, 64, FLASH_ATTN_MODULES[attn_implementation])
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

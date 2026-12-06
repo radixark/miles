@@ -8,6 +8,13 @@ import torch.distributed as dist
 
 from miles.backends.fsdp_utils import checkpoint
 from miles.backends.fsdp_utils.adaptations import routing_replay
+from miles.backends.fsdp_utils.adaptations.trie_attention import (
+    FLASH_ATTN_MODULES,
+    TrieAttentionArgs,
+    register_trie_attention,
+    trie_attn_implementation,
+    validate_trie_model,
+)
 from miles.backends.fsdp_utils.config import FsdpArgsNamespace
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.training_utils.metrics import train_token_reporter
@@ -90,6 +97,8 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
         self.arch_adapter = resolve_arch_adapter(self.hf_config)
         validate_hf_config(self.hf_config, verified=self.arch_adapter.verified, rank=dist.get_rank())
+        if args.trie_packing:
+            self._prepare_trie_packing(args)
         self.precision_policy = self.arch_adapter.resolve_precision(default_precision_policy(args), args)
 
         routing_replay.enable(args)
@@ -182,6 +191,20 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         )  # config-access-exempt: HF configurations without custom auto classes omit auto_map
         return not auto_map or "AutoModelForImageTextToText" in auto_map
 
+    def _prepare_trie_packing(self, args) -> None:
+        """Register trie attention for --trie-packing, refusing a model or setup it cannot run."""
+        # trie attention takes the place of the configured attention implementation and calls flash-attn's kernels
+        # itself: sliding windows on the flash-attn the configured one names, full attention on FlashAttention 4. So
+        # refuse an implementation that names no flash-attn rather than silently override it
+        if args.backend.attn_implementation not in FLASH_ATTN_MODULES:
+            raise ValueError(
+                "--trie-packing calls flash-attn's kernels for attention (sliding windows on the flash-attn that "
+                "attn_implementation names, full attention on FlashAttention 4), so attn_implementation must be one "
+                f"of {sorted(FLASH_ATTN_MODULES)}; got {args.backend.attn_implementation!r}"
+            )
+        register_trie_attention(args.backend.attn_implementation)
+        validate_trie_model(self.hf_config.get_text_config())
+
     def _get_model_cls(self):
         if self._has_image_text_to_text_impl():
             from transformers import AutoModelForImageTextToText
@@ -228,6 +251,8 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         # it exactly as it did before this path existed.
         use_triton_bridge = self.args.backend.attn_implementation == "triton" and torch.version.hip is not None
         effective_attn = "eager" if use_triton_bridge else self.args.backend.attn_implementation
+        if self.args.trie_packing:
+            effective_attn = trie_attn_implementation(self.hf_config, effective_attn)
 
         with init_context():
             model = self._get_model_cls().from_pretrained(
@@ -418,6 +443,18 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
             raise NotImplementedError(f"Loading from checkpoint file {ref_load_path} not yet implemented")
 
     def _get_model_inputs_args(self, batch: dict) -> dict:
+        if self.args.trie_packing:
+            return {
+                "input_ids": batch["tokens"],
+                "position_ids": batch["position_ids"],
+                # trie attention masks itself; its registered mask function builds none
+                "attention_mask": None,
+                "use_cache": False,
+                "miles_trie_attn_args": TrieAttentionArgs(batch["trie_layout"], batch["tokens"].device),
+                # only the rows that predict a response, back to back (response_only_logits)
+                "logits_to_keep": batch["logits_to_keep"],
+                **(batch.get("multimodal_train_inputs") or {}),
+            }
         model_args = {
             "input_ids": batch["tokens"],
             "position_ids": batch["position_ids"],
@@ -434,6 +471,10 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
                 num_documents=len(batch["unconcat_tokens"]),
             )
         )
+
+        if batch.get("response_only_logits"):
+            # only the rows that predict a response, back to back (--response-only-logits)
+            model_args["logits_to_keep"] = batch["logits_to_keep"]
 
         if batch.get("multimodal_train_inputs"):
             model_args.update(batch["multimodal_train_inputs"])
