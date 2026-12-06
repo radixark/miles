@@ -14,7 +14,7 @@ from miles.backends.megatron_utils.hf_export import save_hf_model
 from miles.backends.megatron_utils.lora.bridge_adapter_slots import BridgeAdapterSlots
 from miles.backends.megatron_utils.lora.checkpoint import build_adapter_slots
 from miles.backends.megatron_utils.lora.native.checkpoint import NativeAdapterSlots
-from miles.backends.megatron_utils.lora.utils import is_lora_enabled, lora_rollout_enabled
+from miles.backends.megatron_utils.lora.utils import is_lora_enabled, is_lora_model, lora_rollout_enabled
 from miles.backends.megatron_utils.megatron_config import has_megatron_checkpoint
 from miles.backends.megatron_utils.megatron_to_hf import converter_model_name
 from miles.backends.megatron_utils.rematerialize_utils import build_main_cast_context
@@ -249,6 +249,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self._asleep = False
         self._grad_buffer_paused = False
+        self._lora_attached = bool(self.model) and is_lora_model(self.model)
 
         if role == "critic":
             with ckpt_load_config.apply(args.backend):
@@ -528,8 +529,10 @@ class MegatronTrainRayActor(TrainRayActor):
             # Params stay resident for update_weights, which pauses them afterwards.
             torch_memory_saver.pause(tag="grad_buffer")
             torch_memory_saver.pause(tag="default")
-        elif lora_rollout_enabled(self.args):
-            # adapter params keep their host backup in "default"; the grad buffers have none
+        elif self._lora_attached:
+            # The frozen base keeps its host backup in "default"; the LoRA adapter params
+            # ("param_buffer") and their grads ("grad_buffer") have none. Keep the small
+            # adapters resident and pause only "grad_buffer" and "default".
             if not self._grad_buffer_paused:
                 torch_memory_saver.pause(tag="grad_buffer")
                 self._grad_buffer_paused = True
@@ -548,7 +551,7 @@ class MegatronTrainRayActor(TrainRayActor):
     def offload_grad_buffer(self) -> None:
         """Free the LoRA grad buffers ahead of sleep(), so the engine can resume its weights first."""
         assert self.args.offload_train
-        assert lora_rollout_enabled(self.args), "only LoRA keeps its grad buffers in a no-backup region"
+        assert self._lora_attached, "only LoRA keeps its grad buffers in a no-backup region"
         if self._asleep or self._grad_buffer_paused:
             return
         print_memory("before offload grad buffer")
@@ -566,7 +569,7 @@ class MegatronTrainRayActor(TrainRayActor):
             return
         print_memory("before wake_up model")
 
-        if lora_rollout_enabled(self.args):
+        if self._lora_attached:
             torch_memory_saver.resume(tag="default")
             torch_memory_saver.resume(tag="grad_buffer")
             self._grad_buffer_paused = False
