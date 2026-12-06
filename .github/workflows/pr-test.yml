@@ -1,5 +1,7 @@
 # doc-dev: docs/developer/ci/00-stage.md
 # doc-dev: docs/developer/ci/01-label.md
+# doc-dev: docs/developer/ci/02-docker-build.md
+# doc-dev: docs/developer/ci/platforms/cuda.md
 name: PR Test
 
 on:

@@ -1,4 +1,4 @@
-# doc-dev: docs/developer/ci/00-stage.md
+# doc-dev: docs/developer/ci/executors/k8s-workbench.md
 name: CI Job (Kubernetes)
 
 # One CI job run with --cluster-backend kubernetes. Its runner is a pod without GPUs or a container
@@ -126,7 +126,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          root="${MILES_K8S_CI_SOURCE_ROOT:?the runner pod sets it; see docs/developer/ci/00-stage.md}"
+          root="${MILES_K8S_CI_SOURCE_ROOT:?the runner pod sets it; see docs/developer/ci/executors/k8s-workbench.md}"
           rm -rf "$root/miles" "$root/Megatron-LM" "$root/sglang"
           mkdir -p "$root"
           mv .ci-megatron "$root/Megatron-LM"
