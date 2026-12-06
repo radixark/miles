@@ -80,6 +80,7 @@ def _args(**overrides) -> Namespace:
         use_sampling_support_replay=False,
         use_opsm=False,
         use_tis=False,
+        custom_tis_function_path=None,
         get_mismatch_metrics=False,
         use_opd=False,
         custom_pg_loss_reducer_function_path=None,

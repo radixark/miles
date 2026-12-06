@@ -12,8 +12,8 @@ from tests.ci.metric_history import register_ci_gate
 from tests.e2e.megatron.test_glm47_flash._common import CaseConfig, execute, prepare
 
 register_cuda_ci(
-    est_time=1500,
-    suite="stage-c-8-gpu-h200",
+    est_time=1800,
+    suite="stage-c-8-gpu-h200-k8s",
     labels=["megatron", "weight-update", "fully-async"],
     hardware=["hopper"],
     num_gpus=8,
