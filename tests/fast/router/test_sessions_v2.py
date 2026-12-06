@@ -73,6 +73,7 @@ def _serve_router(extra_args: dict | None = None):
             "pause_generation_mode": "retract",
             "session_sample_picker_path": "miles.rollout.session.v2.picker_hub.drop_same_prompt_retries",
             "session_sample_postprocessor_path": "miles.rollout.session.v2.postprocessor_hub.default_postprocess",
+            "rollout_external_url": None,
             **sglang_router_args("manual"),
         }
         args_values.update(extra_args or {})

@@ -22,9 +22,12 @@ class InferenceRuntimeImmutState(InferenceRuntimeMutState):
 
 
 class RolloutOnlyConfig(BaseConfig):
-    _mutable_fields: ClassVar[frozenset[str]] = frozenset({"inference_runtime_mut_state"})
+    _mutable_fields: ClassVar[frozenset[str]] = frozenset(
+        {"inference_runtime_mut_state", "rollout_external_inference_url"}
+    )
 
     inference_runtime_mut_state: InferenceRuntimeMutState = Field(default_factory=InferenceRuntimeMutState)
+    rollout_external_inference_url: str | None = None
 
 
 class InferenceControllerOnlyConfig(BaseConfig):

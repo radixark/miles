@@ -1,5 +1,7 @@
+import ast
 import asyncio
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -20,6 +22,7 @@ from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutpu
 from miles.ray import placement_group as placement_group_mod
 from miles.ray import wiring
 from miles.utils import object_store
+from miles.utils.args.runtime import OrchestratorConfig
 from miles.utils.async_utils import with_disposer
 from miles.utils.data import RolloutDataPack
 from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo
@@ -80,6 +83,7 @@ def _install_driver_fakes(
         critic_model=FakeTrainingModel(events, "critic") if args.use_critic else None,
         api_server_calls=[],
         cell_operations=object(),
+        serve_gates={},
     )
     capability = SimpleNamespace(cell_operations=lambda: components.cell_operations)
 
@@ -106,9 +110,27 @@ def _install_driver_fakes(
         return rollout, components.actor_model, components.critic_model
 
     async def update_weights(
-        _args: Any, _model: Any, _executor: Any, _inference_controller: Any, *, rollout_id: int | None = None
-    ) -> None:
+        _args: Any,
+        _model: Any,
+        _executor: Any,
+        _inference_controller: Any,
+        *,
+        rollout_id: int | None = None,
+        serve_in_background: bool = False,
+    ) -> asyncio.Task[None] | None:
         events.append(f"update_weights:{rollout_id}")
+        if args.rollout_external_url is None:
+            return None
+
+        async def serve() -> None:
+            if (applied := components.serve_gates.get(rollout_id)) is not None:
+                await applied.wait()
+            events.append(f"served:{rollout_id}")
+
+        if serve_in_background:
+            return asyncio.create_task(serve())
+        await serve()
+        return None
 
     monkeypatch.setattr(train_async_driver, "init_orchestration_script", lambda _startup_info, *, disposer: capability)
     monkeypatch.setattr(train_async_driver, "create_trainer_handles", create_trainer_handles)
@@ -175,6 +197,18 @@ class TestWeightEqualityCheck:
         ]
 
 
+def test_the_driver_reads_only_fields_its_orchestrator_config_carries():
+    """The driver's args are OrchestratorConfig, sliced from every argument; the fakes here carry every field."""
+    tree = ast.parse(Path(train_async_driver.__file__).read_text())
+    read = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "args"
+    }
+
+    assert read - set(OrchestratorConfig.model_fields) == set()
+
+
 class TestPipelinedGeneration:
     async def test_inflight_next_rollout_finishes_before_weight_publication(self, monkeypatch: pytest.MonkeyPatch):
         """Generation for the next rollout starts while this one trains, but must settle before new weights ship."""
@@ -223,6 +257,50 @@ class TestPipelinedGeneration:
         assert events.index("actor_train:1") < events.index("update_weights:1")
         assert events.index("update_weights:1") < events.index("generate_start:2")
         assert components.actor_model.trained == [0, 1, 2]
+
+    async def test_fully_async_trains_while_the_external_rollout_serves_the_last_version(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """One version in flight: the next step trains meanwhile and publishes only once that version is served."""
+        events: list[str] = []
+        args = _make_args(
+            fully_async=True, num_rollout=2, update_weights_interval=1, rollout_external_url="https://rollout"
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+        applied = asyncio.Event()
+        components.serve_gates[0] = applied
+
+        driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
+        await asyncio.wait_for(components.actor_model.train_started[1].wait(), timeout=10)
+
+        assert "served:0" not in events
+        assert "update_weights:1" not in events
+
+        applied.set()
+        await asyncio.wait_for(driver, timeout=10)
+
+        assert events.index("served:0") < events.index("update_weights:1")
+        assert events.index("served:1") < events.index("inference_dispose")
+        assert components.actor_model.trained == [0, 1]
+
+    async def test_a_staleness_bound_drains_only_once_the_external_rollout_serves_the_version(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The bound admits and drops groups by the served version: one generated meanwhile would be counted stale."""
+        events: list[str] = []
+        args = _make_args(
+            fully_async=True,
+            num_rollout=2,
+            update_weights_interval=1,
+            rollout_external_url="https://rollout",
+            max_weight_staleness=1,
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert events.index("served:0") < events.index("generate_start:1")
+        assert components.actor_model.trained == [0, 1]
 
 
 class TestCheckpointPublication:

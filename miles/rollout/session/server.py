@@ -18,9 +18,11 @@ from aiohttp.helpers import get_env_proxy_for_url
 from fastapi import FastAPI
 from yarl import URL
 
+from miles.ray.rollout.external_rollout import ExternalRollout
 from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.core import ProxyRequest
 from miles.rollout.session.sessions import setup_session_routes
+from miles.utils.http_utils import rollout_external_headers, tcp_keepalive_socket
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.workers.argv_utils import parse_config_argv
 
@@ -45,12 +47,21 @@ class _TimedBytesPayload(aiohttp.BytesPayload):
         await asyncio.wait_for(writer.write(body), timeout=self._write_timeout)
 
 
+def _env_proxy(url: str):
+    try:
+        return get_env_proxy_for_url(URL(url))
+    except LookupError:
+        return None, None
+
+
 class SessionServer:
     """Lightweight FastAPI server that manages sessions and proxies inference
     requests through the inference router (sglang or miles)."""
 
     def __init__(self, config: SessionServerConfig):
         self.backend_url = config.backend_url
+        self._resolve_external_inference_url = config.resolve_external_inference_url
+        self.backend_headers = rollout_external_headers() if config.resolve_external_inference_url else {}
         self.app = FastAPI(lifespan=self._lifespan)
 
         # Every turn's backend reply is megabytes (per-token logprobs, R3). aiohttp parses it in C;
@@ -60,10 +71,7 @@ class SessionServer:
         self.client: aiohttp.ClientSession
         # Read the proxy environment once, as httpx did: aiohttp's trust_env re-reads it, and ~/.netrc,
         # on a worker thread for every request.
-        try:
-            self.proxy, self.proxy_auth = get_env_proxy_for_url(URL(self.backend_url))
-        except LookupError:
-            self.proxy, self.proxy_auth = None, None
+        self.proxy, self.proxy_auth = _env_proxy(self.backend_url)
 
         # Preserve decode-time routing from earlier turns, even when retract
         # recomputes their prefix with updated weights.
@@ -72,9 +80,12 @@ class SessionServer:
 
     @asynccontextmanager
     async def _lifespan(self, app: FastAPI):
+        if self._resolve_external_inference_url:
+            self.backend_url = await ExternalRollout(self.backend_url).inference_url()
+            self.proxy, self.proxy_auth = _env_proxy(self.backend_url)
         # Bind the client to uvicorn's running loop before accepting requests.
         async with aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(limit=1024, keepalive_timeout=5),
+            connector=aiohttp.TCPConnector(limit=1024, keepalive_timeout=5, socket_factory=tcp_keepalive_socket),
             timeout=self.timeout,
         ) as client:
             self.client = client
@@ -90,6 +101,8 @@ class SessionServer:
             url = f"{url}?{request.query}"
 
         headers = {k: v for k, v in headers.items() if k.lower() not in _DROP_REQUEST_HEADERS}
+        if self.backend_headers:
+            headers = {k: v for k, v in headers.items() if k.lower() != "authorization"} | self.backend_headers
 
         try:
             # The body is read inside the try: a reply cut off mid-body is a transport error (502), as with httpx.
