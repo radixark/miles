@@ -295,6 +295,11 @@ Requirements:
   host memory when it starts.
 - For RDMA engines, `device_name` in `--mooncake-store-init-kwargs`: SGLang reads no
   `MOONCAKE_*` variable.
+- Under `--cluster-backend kubernetes`, `protocol` and `metadata_server` in
+  `--mooncake-store-init-kwargs` when they differ from the launcher's environment: the
+  launcher renders each engine's store config before the pod exists, so a value set only in
+  the pods' environment (`infra.env`) reaches the trainers and the rollout executor but not
+  the engines.
 - Store capacity for max staleness + 1 batches of these arrays, times
   `--mooncake-replica-num`, next to Miles' own rollout data. Mooncake never evicts them,
   so puts fail once only they are left.
