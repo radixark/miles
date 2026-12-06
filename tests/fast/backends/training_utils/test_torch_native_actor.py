@@ -61,6 +61,7 @@ class _Provider(TorchNativeTrainRayActor):
             micro_batch_size=1,
             offload_train=False,
             debug_rollout_only=False,
+            debug_skip_weight_update=False,
             data_pad_size_multiplier=1,
             qkv_format="thd",
             ci_test=False,
@@ -333,19 +334,23 @@ def test_moving_optimizer_state_does_not_grow_state_for_parameters_that_have_non
 
 
 class TestPublishedWeightVersion:
-    @pytest.mark.parametrize("completed", [False, True])
+    @pytest.mark.parametrize(
+        "completed,debug_skip", [(False, False), (True, False), pytest.param(True, True, id="debug-skip")]
+    )
     @pytest.mark.parametrize("previous_version", [0, 3])
     def test_only_completed_transfers_advance_the_published_version(
-        self, monkeypatch: pytest.MonkeyPatch, completed: bool, previous_version: int
+        self, monkeypatch: pytest.MonkeyPatch, completed: bool, previous_version: int, debug_skip: bool
     ) -> None:
-        """A skipped transfer preserves the last published ordinal and its verification target."""
+        """Debug skips preserve the last published version and report no publication."""
         actor = _Provider()
         actor.args.debug_train_only = False
+        actor.args.debug_skip_weight_update = debug_skip
         actor.args.ci_test = True
         actor._published_weight_version = previous_version
         actor.weight_updater = MagicMock()
         actor.weight_updater.update_weights.return_value = completed
         info = SimpleNamespace(rollout_engines=[object()])
+        monkeypatch.setattr(dist, "get_rank", lambda: 0)
         monkeypatch.setattr(base_module, "print_memory", lambda message: None)
         monkeypatch.setattr(base_module, "clear_memory", lambda: None)
 
@@ -353,9 +358,16 @@ class TestPublishedWeightVersion:
             actor, info, debug_weight_update_id="update-1", rollout_id=1
         )
 
+        assert result.failed_cell_ids == ()
+        actor.weight_updater.reconnect_if_needed.assert_called_once_with(info)
+        if debug_skip:
+            actor.weight_updater.update_weights.assert_not_called()
+            assert result.weight_version is None
+            assert actor._published_weight_version == previous_version
+            return
+
         expected_version = previous_version + int(completed)
         assert result.weight_version == expected_version
-        assert result.failed_cell_ids == ()
         assert actor._published_weight_version == expected_version
         actor.weight_updater.update_weights.assert_called_once_with(weight_version=previous_version + 1)
         if expected_version:

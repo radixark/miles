@@ -395,6 +395,10 @@ class TorchNativeTrainRayActor(TrainRayActor):
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return WeightUpdateOutput(weight_version=None, failed_cell_ids=())
         self.weight_updater.reconnect_if_needed(info)
+        if self.args.debug_skip_weight_update:
+            if dist.get_rank() == 0:
+                logger.warning("Skipping actor-to-rollout weight update because --debug-skip-weight-update is set.")
+            return WeightUpdateOutput(weight_version=None, failed_cell_ids=())
         print_memory("before update_weights")
         next_version = self._published_weight_version + 1
         if self.weight_updater.update_weights(weight_version=next_version):
