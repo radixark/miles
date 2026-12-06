@@ -147,6 +147,17 @@ class TestGradeAnswerVerl:
             ("", "42", False),
             (r"\boxed{42}", "", False),
             (r"\boxed{42}", None, False),
+            # A JSONL label keeps its JSON type, so a zero answer arrives as int or float 0.
+            (r"\boxed{0}", 0, True),
+            (r"\boxed{0}", 0.0, True),
+            (r"\boxed{0}", "0", True),
+            (r"\boxed{1}", 0, False),
+            (r"\boxed{7}", 7, True),
+            # A missing label still scores 0, even against a box holding its string form.
+            (r"\boxed{}", "", False),
+            (r"\boxed{None}", None, False),
+            (r"\boxed{False}", False, False),
+            (r"\boxed{[]}", [], False),
         ],
     )
     def test_grade_answer_verl(self, solution, ground_truth, expected):
