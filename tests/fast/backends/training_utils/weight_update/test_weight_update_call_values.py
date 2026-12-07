@@ -45,7 +45,7 @@ def test_distributed_update_does_not_flush():
     assert kwargs.get("flush_cache", False) is False
 
 
-def test_colocated_base_update_does_not_flush(allocator_settings: list[str]):
+def test_colocated_base_update_does_not_flush():
     """Same explicit no-flush decision on the colocated IPC path."""
     pytest.importorskip("sglang")
 

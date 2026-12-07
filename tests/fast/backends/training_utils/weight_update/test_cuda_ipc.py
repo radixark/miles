@@ -1,5 +1,6 @@
 import asyncio
 from argparse import Namespace
+from collections.abc import Iterator
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -168,7 +169,7 @@ class TestColocatedBaseSend:
         check.assert_called_once_with([{"success": True}], is_lora=False)
         barrier.assert_called_once_with(group=protocol._ipc_gather_group)
 
-    def test_multiple_colocated_buckets_are_sent_serially_in_source_order(self, allocator_settings: list[str]) -> None:
+    def test_multiple_colocated_buckets_are_sent_serially_in_source_order(self) -> None:
         """Two dtype buckets reach the engine one at a time and in the order they were built."""
         engine = _SerialProbeEngine()
         named_tensors = [
@@ -199,6 +200,34 @@ class TestColocatedBaseSend:
         assert engine.max_active == 1
 
 
+@pytest.fixture
+def allocator_settings() -> Iterator[list[str]]:
+    """Every allocator settings string the process is given, the last one current. Stands in for torch's
+    binding, which the older torch of CPU CI lacks, and keeps a test off this process's real allocator."""
+    applied = [""]
+    with (
+        patch.object(torch._C, "_accelerator_getAllocatorSettings", lambda: applied[-1], create=True),
+        patch.object(torch._C, "_accelerator_setAllocatorSettings", applied.append, create=True),
+    ):
+        yield applied
+
+
+def _send_one_bucket_from_a_non_source_rank(bucket_class: type) -> None:
+    with (
+        patch(f"{_TENSOR_MODULE}.dist") as dist_mock,
+        patch(f"{_TENSOR_MODULE}.FlattenedTensorBucket", bucket_class),
+        patch(f"{_TENSOR_MODULE}.MultiprocessingSerializer", _FakeMultiprocessingSerializer),
+    ):
+        dist_mock.get_rank.return_value = 1
+        dist_mock.get_world_size.return_value = 2
+        _send_to_colocated_engine(
+            [("weight", torch.zeros(1))],
+            ipc_engine=MagicMock(),
+            ipc_gather_src=0,
+            ipc_gather_group=MagicMock(name="gather_group"),
+        )
+
+
 class TestIpcShareableBucket:
     def test_the_bucket_is_allocated_outside_expandable_segments(self, allocator_settings: list[str]) -> None:
         """An engine in another pod cannot open an expandable segment, so the shared bucket must avoid one."""
@@ -211,22 +240,20 @@ class TestIpcShareableBucket:
                 super().__init__(named_tensors)
                 seen.append(torch._C._accelerator_getAllocatorSettings())
 
-        with (
-            patch(f"{_TENSOR_MODULE}.dist") as dist_mock,
-            patch(f"{_TENSOR_MODULE}.FlattenedTensorBucket", _RecordingBucket),
-            patch(f"{_TENSOR_MODULE}.MultiprocessingSerializer", _FakeMultiprocessingSerializer),
-        ):
-            dist_mock.get_rank.return_value = 1
-            dist_mock.get_world_size.return_value = 2
-            _send_to_colocated_engine(
-                [("weight", torch.zeros(1))],
-                ipc_engine=MagicMock(),
-                ipc_gather_src=0,
-                ipc_gather_group=MagicMock(name="gather_group"),
-            )
+        _send_one_bucket_from_a_non_source_rank(_RecordingBucket)
 
         assert seen == ["expandable_segments:False,garbage_collection_threshold:0.6"]
         assert allocator_settings[-1] == original
+
+    def test_a_torch_without_the_settings_getter_keeps_the_allocator(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """torch before 2.12, as in the ROCm image, has only the setter, and the bucket is built as before."""
+        monkeypatch.delattr(torch._C, "_accelerator_getAllocatorSettings", raising=False)
+        set_settings = MagicMock()
+        monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", set_settings, raising=False)
+
+        _send_one_bucket_from_a_non_source_rank(_FakeFlattenedTensorBucket)
+
+        set_settings.assert_not_called()
 
 
 class TestObservedWorldSize:

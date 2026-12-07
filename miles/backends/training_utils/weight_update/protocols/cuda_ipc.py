@@ -260,11 +260,13 @@ def _ipc_shareable_allocations() -> Iterator[None]:
     """Allocate from ordinary segments inside: torch shares an expandable segment through `pidfd_open` on
     this process's pid, which an engine in another PID namespace (another Kubernetes pod) cannot resolve,
     while an ordinary segment shares through a CUDA IPC handle that names no process."""
-    settings = torch._C._accelerator_getAllocatorSettings()
+    # torch before 2.12, as in the ROCm image, has no settings getter, so the bucket keeps the process's settings
+    get_settings = getattr(torch._C, "_accelerator_getAllocatorSettings", None)  # config-access-exempt: older torch
+    settings = get_settings() if get_settings is not None else ""
     if _EXPANDABLE_SEGMENTS_ON not in settings:
         yield
         return
-    # Setting the allocator resets every option the string leaves out, so both calls send all of them
+    # Setting the allocator resets some options the string leaves out, so both calls send all of them
     torch._C._accelerator_setAllocatorSettings(settings.replace(_EXPANDABLE_SEGMENTS_ON, "expandable_segments:False"))
     try:
         yield
