@@ -1,5 +1,6 @@
 import argparse
 import logging
+import math
 import os
 import re
 import tempfile
@@ -827,17 +828,81 @@ def _validate_shared_object_store(args: argparse.Namespace, *, component: Deploy
     )
 
 
+def _count_multiples_in_range(start: int, end: int, step: int) -> int:
+    if start >= end:
+        return 0
+    return ((end - 1) // step) - ((start - 1) // step)
+
+
+def _mooncake_trainer_segment_bounds(args: argparse.Namespace) -> tuple[int, int]:
+    """Return `(total_segments, max_segments_per_cell)` for the trainers this launch deploys.
+
+    Only `LOCAL_RANK == 0` trainer processes contribute Mooncake segments: one per pod on
+    Kubernetes, one per node on Ray.
+    """
+    trainers = resolve_megatron_config(args, base_args={}).trainers
+    total_gpus_per_trainer = args.actor_num_nodes * args.actor_num_gpus_per_node
+    gpus_per_cell_of_trainer = [
+        trainer.overrides.get("tensor_model_parallel_size", args.tensor_model_parallel_size)
+        * trainer.overrides.get("pipeline_model_parallel_size", args.pipeline_model_parallel_size)
+        * trainer.overrides.get("context_parallel_size", args.context_parallel_size)
+        for trainer in trainers
+    ]
+    if ClusterBackend(args.cluster_backend) is ClusterBackend.KUBERNETES:
+        total_segments = 0
+        max_segments_per_cell = 0
+        for gpus_per_cell in gpus_per_cell_of_trainer:
+            num_cells = total_gpus_per_trainer // gpus_per_cell
+            pods_per_cell = math.ceil(gpus_per_cell / args.actor_num_gpus_per_node)
+            total_segments += num_cells * pods_per_cell
+            max_segments_per_cell = max(max_segments_per_cell, pods_per_cell)
+        return total_segments, max_segments_per_cell
+
+    # ray PACK fills physical nodes before spilling to the next
+    node_gpus = max(args.num_gpus_per_node, args.actor_num_gpus_per_node)
+    total_segments = 0
+    max_segments_per_cell = 0
+    for index, gpus_per_cell in enumerate(gpus_per_cell_of_trainer):
+        num_cells = total_gpus_per_trainer // gpus_per_cell
+        offset = index * total_gpus_per_trainer
+        total_segments += _count_multiples_in_range(offset, offset + num_cells * gpus_per_cell, node_gpus)
+        for cell_index in range(num_cells):
+            cell_start = offset + cell_index * gpus_per_cell
+            cell_segments = _count_multiples_in_range(cell_start, cell_start + gpus_per_cell, node_gpus)
+            max_segments_per_cell = max(max_segments_per_cell, cell_segments)
+    return total_segments, max_segments_per_cell
+
+
 def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
     if (
         "train" not in args.ft_components
         or ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE
     ):
         return
-    assert args.mooncake_replica_num >= 2, (
+    if not DeployComponent(args.deploy_component).selects(DeployComponent.TRAINER):
+        assert args.mooncake_replica_num >= 2, (
+            f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} needs "
+            f"--mooncake-replica-num 2 or more: trainers contribute the store's segments, so a single replica "
+            f"can be lost with a trainer (got {args.mooncake_replica_num})"
+        )
+        return
+
+    total_segments, max_segments_per_cell = _mooncake_trainer_segment_bounds(args)
+    assert total_segments > max_segments_per_cell, (
+        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} on "
+        f"--cluster-backend {args.cluster_backend} leaves no store segment outside a lost trainer cell "
+        f"({total_segments} segment(s) total, up to {max_segments_per_cell} per cell): only LOCAL_RANK=0 "
+        f"trainer processes contribute segments, so losing that cell drops every stored object "
+        f"(add trainer cells or nodes, set --num-gpus-per-node to match node size on Ray, or use "
+        f"--object-store-backend {ObjectStoreBackend.RAY.value} on Ray)"
+    )
+    required_replicas = max_segments_per_cell + 1
+    assert args.mooncake_replica_num >= required_replicas, (
         f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} (which "
-        f"--cluster-backend {ClusterBackend.KUBERNETES.value} always uses) needs --mooncake-replica-num 2 or more: "
-        f"trainers contribute the store's segments, so a lost trainer takes the only copy of every object it held "
-        f"(got {args.mooncake_replica_num})"
+        f"--cluster-backend {ClusterBackend.KUBERNETES.value} always uses) needs --mooncake-replica-num "
+        f"{required_replicas} or more: a trainer cell holds up to {max_segments_per_cell} store segment(s) "
+        f"and Mooncake spreads replicas across segments without cell awareness, so fewer replicas can all land "
+        f"in one lost cell (got {args.mooncake_replica_num})"
     )
 
 
