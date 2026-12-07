@@ -117,7 +117,7 @@ def _connected_protocol(
             update_weight_engine_request_timeout=10,
             ft_components=(),
             backend=SimpleNamespace(titan_fp8_recipe=titan_fp8_recipe),
-            sglang_ep_size=sglang_ep_size,
+            sglang=SimpleNamespace(actor_value={"ep_size": sglang_ep_size}.__getitem__),
         )
     )
     with (

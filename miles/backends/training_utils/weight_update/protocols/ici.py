@@ -59,7 +59,7 @@ class UpdateWeightFromIci(WeightTransferProtocol):
                 f"{engine_gpu_counts} at offsets {engine_gpu_offsets}, slice size {shared.size}"
             )
         # startup checked the flags; an external engine's real size can still differ, and then experts go stale
-        if self.args.sglang_ep_size > 1 and set(engine_gpu_counts) != {trainer_size}:
+        if self.args.sglang.actor_value("ep_size") > 1 and set(engine_gpu_counts) != {trainer_size}:
             raise ValueError(
                 f"ICI weight transfer of a MoE model needs every engine to have {trainer_size} devices (one per "
                 f"trainer rank), got {engine_gpu_counts}"
