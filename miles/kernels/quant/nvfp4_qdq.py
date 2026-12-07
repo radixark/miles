@@ -180,11 +180,11 @@ def _ld_global_i64(base_ptr: Int64, *, loc=None, ip=None) -> Int64:
 
 
 @dsl_user_op
-def _load_v4_u32_evict_first(base_ptr: Int64, *, loc=None, ip=None) -> tuple[Uint32, Uint32, Uint32, Uint32]:
+def _load_v4_u32_cs(base_ptr: Int64, *, loc=None, ip=None) -> tuple[Uint32, Uint32, Uint32, Uint32]:
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
-        "ld.global.L2::evict_first.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "ld.global.cs.v4.u32 {$0, $1, $2, $3}, [$4];",
         "=r,=r,=r,=r,l",
         has_side_effects=False,
         is_align_stack=False,
@@ -687,7 +687,7 @@ def _warp_reduce_max_u32(val: Uint32, *, loc=None, ip=None) -> Uint32:
             }
             """,
             "=r,r",
-            has_side_effects=False,
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -939,9 +939,7 @@ def _decode_e2m1x8_with_scale_pair_to_f32x8(
 ) -> tuple[Float32, ...]:
     """Decode 8 packed E2M1 values multiplied by one half of an FP16x2 scale pair."""
     broadcast = (
-        "mov.b32 {_, sh}, $9; mov.b32 sc, {sh, sh};"
-        if use_hi_scale
-        else "mov.b32 {sh, _}, $9; mov.b32 sc, {sh, sh};"
+        "mov.b32 {_, sh}, $9; mov.b32 sc, {sh, sh};" if use_hi_scale else "mov.b32 {sh, _}, $9; mov.b32 sc, {sh, sh};"
     )
     asm = f"""
     {{
@@ -1101,8 +1099,8 @@ def _normal_block_scale(block_amax: Float32, global_encode_scale: Float32, *, lo
 def _load_block(ptr: Int64, align32: bool) -> tuple:
     if cutlass.const_expr(align32):
         return _load_v8_u32_evict_first(ptr)
-    w0, w1, w2, w3 = _load_v4_u32_evict_first(ptr)
-    w4, w5, w6, w7 = _load_v4_u32_evict_first(ptr + Int64(16))
+    w0, w1, w2, w3 = _load_v4_u32_cs(ptr)
+    w4, w5, w6, w7 = _load_v4_u32_cs(ptr + Int64(16))
     return (w0, w1, w2, w3, w4, w5, w6, w7)
 
 
@@ -1125,12 +1123,8 @@ def _word_to_f32x2(word: Uint32, is_bfloat16: bool) -> tuple[Float32, Float32]:
 @cute.jit
 def _block_amax(words: tuple, is_bfloat16: bool) -> Float32:
     if cutlass.const_expr(is_bfloat16):
-        return _block_amax_bf16x16(
-            words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]
-        )
-    return _block_amax_fp16x16(
-        words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]
-    )
+        return _block_amax_bf16x16(words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7])
+    return _block_amax_fp16x16(words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7])
 
 
 @cute.jit
@@ -1963,19 +1957,15 @@ def _launch_fused_nvfp4_qdq(
     return output
 
 
-def _launch_batched_inline(
+def _launch_batched_inline_chunk(
+    launch: Any,
     output_buf: torch.Tensor,
     in_ptrs: Sequence[int],
     amax_ptrs: Sequence[int],
     blocks_per_weight: int,
-    capability: tuple[int, int],
-    config: NVFP4QDQConfig,
-    align32: bool,
+    ctas_per_weight: int,
 ) -> None:
     count = len(in_ptrs)
-    specialization = _get_specialization("batched_inline", capability, output_buf.dtype, config, align32)
-    blocks_per_cta = specialization.blocks_per_cta
-    ctas_per_weight = (blocks_per_weight + blocks_per_cta - 1) // blocks_per_cta
     pad = _INLINE_BATCH_MAX - count
     if pad:
         in_args = (*in_ptrs, *(0,) * pad)
@@ -1983,67 +1973,17 @@ def _launch_batched_inline(
     else:
         in_args = tuple(in_ptrs)
         am_args = tuple(amax_ptrs)
-    specialization.launch(output_buf, count, blocks_per_weight, ctas_per_weight, *in_args, *am_args)
-
-
-def _launch_batched_meta(
-    output_buf: torch.Tensor,
-    meta_dev: torch.Tensor,
-    num_weights: int,
-    blocks_per_weight: int,
-    capability: tuple[int, int],
-    config: NVFP4QDQConfig,
-    align32: bool,
-) -> None:
-    specialization = _get_specialization("batched_meta", capability, output_buf.dtype, config, align32)
-    blocks_per_cta = specialization.blocks_per_cta
-    ctas_per_weight = (blocks_per_weight + blocks_per_cta - 1) // blocks_per_cta
-    specialization.launch(output_buf, meta_dev.data_ptr(), num_weights, blocks_per_weight, ctas_per_weight)
-
-
-def _launch_batched_qdq_equal_shape(
-    num_weights: int,
-    shape: tuple[int, int],
-    dtype: torch.dtype,
-    device: torch.device,
-    capability: tuple[int, int],
-    in_ptrs: Sequence[int],
-    amax_ptrs: Sequence[int],
-    align32_inputs: bool,
-    config: NVFP4QDQConfig,
-    meta_dev: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, ...]:
-    """Launch batched QDQ on the current CUDA device into one stacked output buffer."""
-    m, k = shape
-    output_buf = torch.empty((num_weights, m, k), dtype=dtype, device=device)
-    align32 = align32_inputs and ((output_buf.data_ptr() & 31) == 0)
-    blocks_per_weight = (m * k) // _FP4_BLOCK_SIZE
-
-    if num_weights <= _INLINE_BATCH_MAX:
-        _launch_batched_inline(output_buf, in_ptrs, amax_ptrs, blocks_per_weight, capability, config, align32)
-    elif meta_dev is not None:
-        _launch_batched_meta(output_buf, meta_dev, num_weights, blocks_per_weight, capability, config, align32)
-    else:
-        for start in range(0, num_weights, _INLINE_BATCH_MAX):
-            end = min(start + _INLINE_BATCH_MAX, num_weights)
-            _launch_batched_inline(
-                output_buf[start:end],
-                in_ptrs[start:end],
-                amax_ptrs[start:end],
-                blocks_per_weight,
-                capability,
-                config,
-                align32,
-            )
-
-    return output_buf.unbind(0)
+    launch(output_buf, count, blocks_per_weight, ctas_per_weight, *in_args, *am_args)
 
 
 @dataclass(slots=True)
 class _NVFP4QDQBatchPlan:
     """Validated homogeneous batch metadata reused across immutable-weight forwards."""
 
+    num_weights: int
     shape: tuple[int, int]
+    out_shape: tuple[int, int, int]
+    blocks_per_weight: int
     dtype: torch.dtype
     device: torch.device
     device_index: int
@@ -2052,7 +1992,14 @@ class _NVFP4QDQBatchPlan:
     amax_ptrs: tuple[int, ...]
     amaxes: tuple[torch.Tensor, ...]
     align32_inputs: bool
+    inline_args: tuple[int, ...] | None
     meta_dev: torch.Tensor | None
+    meta_ptr: int
+    bound_config: NVFP4QDQConfig | None = None
+    bound_align32: bool = False
+    bound_kind: str = ""
+    bound_launch: Any = None
+    bound_ctas_per_weight: int = 0
 
 
 def _try_build_batch_plan(
@@ -2068,12 +2015,14 @@ def _try_build_batch_plan(
     first = xs[0]
     if not first.is_cuda or first.dtype not in (torch.bfloat16, torch.float16) or first.ndim != 2:
         return None
-    shape = (first.shape[0], first.shape[1])
-    if shape[1] % _FP4_BLOCK_SIZE != 0:
+    m, k = first.shape
+    if k % _FP4_BLOCK_SIZE != 0:
         return None
-    num_elements = shape[0] * shape[1]
+    num_elements = m * k
     if num_elements == 0 or num_elements > _INT32_MAX:
         return None
+    shape = (m, k)
+    size_obj = first.shape
     device = first.device
     device_index = device.index
     if device_index is None:
@@ -2089,67 +2038,140 @@ def _try_build_batch_plan(
     for x, amax in zip(xs, amaxes, strict=True):
         if (
             not x.is_cuda
-            or x.device != device
-            or x.dtype != dtype
-            or x.ndim != 2
-            or x.shape != shape
+            or x.get_device() != device_index
+            or x.dtype is not dtype
+            or x.shape != size_obj
             or not x.is_contiguous()
         ):
             return None
         x_ptr = x.data_ptr()
         if x_ptr & 15:
             return None
-        if not amax.is_cuda or amax.device != device or amax.dtype != torch.float32 or amax.numel() != 1:
+        if (
+            not amax.is_cuda
+            or amax.get_device() != device_index
+            or amax.dtype is not torch.float32
+            or amax.numel() != 1
+        ):
             return None
         in_ptrs.append(x_ptr)
         amax_ptrs.append(amax.data_ptr())
         ptr_or |= x_ptr
 
+    in_ptrs_tuple = tuple(in_ptrs)
+    amax_ptrs_tuple = tuple(amax_ptrs)
+    inline_args: tuple[int, ...] | None = None
+    if num_weights <= _INLINE_BATCH_MAX:
+        pad = _INLINE_BATCH_MAX - num_weights
+        if pad:
+            inline_args = (*in_ptrs_tuple, *(0,) * pad, *amax_ptrs_tuple, *(0,) * pad)
+        else:
+            inline_args = (*in_ptrs_tuple, *amax_ptrs_tuple)
+
     meta_dev: torch.Tensor | None = None
-    if build_meta_dev and num_weights > _INLINE_BATCH_MAX and not torch.cuda.is_current_stream_capturing():
-        meta_dev = torch.tensor([*in_ptrs, *amax_ptrs], dtype=torch.int64, device=device)
+    meta_ptr = 0
+    if build_meta_dev and num_weights > _INLINE_BATCH_MAX:
+        if torch.cuda.current_device() == device_index:
+            if not torch.cuda.is_current_stream_capturing():
+                meta_dev = torch.tensor([*in_ptrs_tuple, *amax_ptrs_tuple], dtype=torch.int64, device=device)
+                meta_ptr = meta_dev.data_ptr()
+        else:
+            with torch.cuda.device(device_index):
+                if not torch.cuda.is_current_stream_capturing():
+                    meta_dev = torch.tensor([*in_ptrs_tuple, *amax_ptrs_tuple], dtype=torch.int64, device=device)
+                    meta_ptr = meta_dev.data_ptr()
 
     return _NVFP4QDQBatchPlan(
+        num_weights=num_weights,
         shape=shape,
+        out_shape=(num_weights, m, k),
+        blocks_per_weight=num_elements // _FP4_BLOCK_SIZE,
         dtype=dtype,
         device=device,
         device_index=device_index,
         capability=capability,
-        in_ptrs=tuple(in_ptrs),
-        amax_ptrs=tuple(amax_ptrs),
+        in_ptrs=in_ptrs_tuple,
+        amax_ptrs=amax_ptrs_tuple,
         amaxes=tuple(amaxes),
         align32_inputs=(ptr_or & 31) == 0,
+        inline_args=inline_args,
         meta_dev=meta_dev,
+        meta_ptr=meta_ptr,
     )
 
 
-def _launch_plan_on_device(plan: _NVFP4QDQBatchPlan, config: NVFP4QDQConfig) -> tuple[torch.Tensor, ...]:
+def _launch_plan_current_device(
+    plan: _NVFP4QDQBatchPlan,
+    config: NVFP4QDQConfig,
+    *,
+    materialize_meta: bool = False,
+) -> tuple[torch.Tensor, ...]:
+    """Launch batched QDQ on the already-active CUDA device using cached specialization state."""
+    if materialize_meta and plan.meta_ptr == 0 and plan.num_weights > _INLINE_BATCH_MAX:
+        if not torch.cuda.is_current_stream_capturing():
+            meta_dev = torch.tensor([*plan.in_ptrs, *plan.amax_ptrs], dtype=torch.int64, device=plan.device)
+            plan.meta_dev = meta_dev
+            plan.meta_ptr = meta_dev.data_ptr()
+            plan.bound_config = None
+
+    output_buf = torch.empty(plan.out_shape, dtype=plan.dtype, device=plan.device)
+    align32 = plan.align32_inputs and ((output_buf.data_ptr() & 31) == 0)
+
+    if plan.bound_config == config and plan.bound_align32 == align32:
+        kind = plan.bound_kind
+        launch = plan.bound_launch
+        ctas_per_weight = plan.bound_ctas_per_weight
+    else:
+        if plan.inline_args is not None:
+            kind = "batched_inline"
+        elif plan.meta_ptr != 0:
+            kind = "batched_meta"
+        else:
+            kind = "batched_chunked"
+        spec_kind = "batched_inline" if kind == "batched_chunked" else kind
+        specialization = _get_specialization(spec_kind, plan.capability, plan.dtype, config, align32)
+        launch = specialization.launch
+        blocks_per_cta = specialization.blocks_per_cta
+        ctas_per_weight = (plan.blocks_per_weight + blocks_per_cta - 1) // blocks_per_cta
+        plan.bound_config = config
+        plan.bound_align32 = align32
+        plan.bound_kind = kind
+        plan.bound_launch = launch
+        plan.bound_ctas_per_weight = ctas_per_weight
+
+    if kind == "batched_inline":
+        launch(output_buf, plan.num_weights, plan.blocks_per_weight, ctas_per_weight, *plan.inline_args)
+    elif kind == "batched_meta":
+        launch(output_buf, plan.meta_ptr, plan.num_weights, plan.blocks_per_weight, ctas_per_weight)
+    else:
+        in_ptrs = plan.in_ptrs
+        amax_ptrs = plan.amax_ptrs
+        num_weights = plan.num_weights
+        blocks_per_weight = plan.blocks_per_weight
+        for start in range(0, num_weights, _INLINE_BATCH_MAX):
+            end = min(start + _INLINE_BATCH_MAX, num_weights)
+            _launch_batched_inline_chunk(
+                launch,
+                output_buf[start:end],
+                in_ptrs[start:end],
+                amax_ptrs[start:end],
+                blocks_per_weight,
+                ctas_per_weight,
+            )
+
+    return output_buf.unbind(0)
+
+
+def _launch_plan_on_device(
+    plan: _NVFP4QDQBatchPlan,
+    config: NVFP4QDQConfig,
+    *,
+    materialize_meta: bool = False,
+) -> tuple[torch.Tensor, ...]:
     if torch.cuda.current_device() == plan.device_index:
-        return _launch_batched_qdq_equal_shape(
-            len(plan.in_ptrs),
-            plan.shape,
-            plan.dtype,
-            plan.device,
-            plan.capability,
-            plan.in_ptrs,
-            plan.amax_ptrs,
-            plan.align32_inputs,
-            config,
-            meta_dev=plan.meta_dev,
-        )
+        return _launch_plan_current_device(plan, config, materialize_meta=materialize_meta)
     with torch.cuda.device(plan.device_index):
-        return _launch_batched_qdq_equal_shape(
-            len(plan.in_ptrs),
-            plan.shape,
-            plan.dtype,
-            plan.device,
-            plan.capability,
-            plan.in_ptrs,
-            plan.amax_ptrs,
-            plan.align32_inputs,
-            config,
-            meta_dev=plan.meta_dev,
-        )
+        return _launch_plan_current_device(plan, config, materialize_meta=materialize_meta)
 
 
 def _compute_amaxes_cute_dsl(xs: Sequence[torch.Tensor]) -> list[torch.Tensor] | None:
@@ -2176,8 +2198,8 @@ def _compute_amaxes_cute_dsl(xs: Sequence[torch.Tensor]) -> list[torch.Tensor] |
     for x in xs:
         if (
             not x.is_cuda
-            or x.device != device
-            or x.dtype != dtype
+            or x.get_device() != device_index
+            or x.dtype is not dtype
             or x.numel() != num_elements
             or not x.is_contiguous()
         ):
@@ -2305,21 +2327,23 @@ class _FusedNVFP4QDQListSTE(torch.autograd.Function):
         ctx: Any,
         config: NVFP4QDQConfig,
         plan: _NVFP4QDQBatchPlan,
+        all_require_grad: bool,
+        materialize_meta: bool,
         *weights: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         """Apply batched fused QDQ in one kernel launch and one autograd node."""
-        ctx.set_materialize_grads(False)
-        outputs = _launch_plan_on_device(plan, config)
-        non_diff = tuple(out for weight, out in zip(weights, outputs, strict=True) if not weight.requires_grad)
-        if non_diff:
-            ctx.mark_non_differentiable(*non_diff)
+        outputs = _launch_plan_on_device(plan, config, materialize_meta=materialize_meta)
+        if not all_require_grad:
+            non_diff = tuple(out for weight, out in zip(weights, outputs, strict=True) if not weight.requires_grad)
+            if non_diff:
+                ctx.mark_non_differentiable(*non_diff)
         return outputs
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: torch.Tensor | None) -> tuple[Any, ...]:
         """Propagate all expert weight gradients through fake quantization unchanged."""
         del ctx
-        return (None, None, *grad_outputs)
+        return (None, None, None, None, *grad_outputs)
 
 
 def _attach_main_grads(xs: Sequence[torch.Tensor], outputs: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -2333,12 +2357,22 @@ def _fake_nvfp4_quantization_ste_from_plan(
     xs: Sequence[torch.Tensor],
     config: NVFP4QDQConfig,
     plan: _NVFP4QDQBatchPlan,
+    *,
+    is_cache_hit: bool = False,
 ) -> list[torch.Tensor]:
     """Execute batched STE/no_grad QDQ from a pre-validated ``_NVFP4QDQBatchPlan``."""
-    if torch.is_grad_enabled() and any(x.requires_grad for x in xs):
-        outputs = list(_FusedNVFP4QDQListSTE.apply(config, plan, *xs))
-    else:
-        outputs = list(_launch_plan_on_device(plan, config))
+    if torch.is_grad_enabled():
+        any_grad = False
+        all_grad = True
+        for x in xs:
+            if x.requires_grad:
+                any_grad = True
+            else:
+                all_grad = False
+        if any_grad:
+            outputs = list(_FusedNVFP4QDQListSTE.apply(config, plan, all_grad, is_cache_hit, *xs))
+            return _attach_main_grads(xs, outputs)
+    outputs = list(_launch_plan_on_device(plan, config, materialize_meta=is_cache_hit))
     return _attach_main_grads(xs, outputs)
 
 
