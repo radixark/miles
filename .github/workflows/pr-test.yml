@@ -1,5 +1,7 @@
 # doc-dev: docs/developer/ci/00-stage.md
 # doc-dev: docs/developer/ci/01-label.md
+# doc-dev: docs/developer/ci/02-docker-build.md
+# doc-dev: docs/developer/ci/platforms/cuda.md
 name: PR Test
 
 on:
@@ -97,6 +99,7 @@ jobs:
       bypass_fastfail: ${{ steps.resolve.outputs.bypass_fastfail }}
       skipped_stages: ${{ steps.resolve.outputs.skipped_stages }}
       needs_cuda_image: ${{ steps.resolve.outputs.needs_cuda_image }}
+      needs_stage_b_cpu: ${{ steps.resolve.outputs.needs_stage_b_cpu }}
     steps:
       - name: Checkout repository
         # Deliberately not inputs.ref: this job executes ci_policy.py, so it
@@ -231,9 +234,11 @@ jobs:
     secrets: inherit
 
   # Stage B: CPU-only bucket for slower CPU tests that don't fit stage-a-cpu's
-  # fast budget. Waits for Stage A; an empty suite still exits 0 in run_suite.py.
+  # fast budget. Waits for Stage A; skipped when resolve-ci-policy selects no
+  # Stage B CPU tests (e.g. an unlabeled PR).
   stage-b-cpu:
     needs: [resolve-ci-policy, stage-a-cpu]
+    if: needs.resolve-ci-policy.outputs.needs_stage_b_cpu == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -320,6 +325,33 @@ jobs:
       ref: ${{ inputs.ref || '' }}
       execute_command: >-
         python tests/ci/run_suite.py --hw cuda --suite stage-c-8-gpu-h200
+        --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
+        --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
+        --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
+        ${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}
+    secrets: inherit
+
+  # One runner on one node: every shard queues behind the previous one.
+  stage-c-8-gpu-h200-k8s:
+    needs: [resolve-ci-policy, resolve-ci-image-amd64, stage-a-cpu]
+    if: |
+      always() && !cancelled() &&
+      needs.resolve-ci-policy.result == 'success' &&
+      needs.resolve-ci-image-amd64.result == 'success' &&
+      !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-8-gpu-h200-k8s') &&
+      (needs.stage-a-cpu.result == 'success' ||
+        needs.resolve-ci-policy.outputs.bypass_fastfail == 'true')
+    strategy:
+      fail-fast: false
+      matrix:
+        partition_id: ${{ fromJSON(needs.resolve-ci-policy.outputs.cadence == 'regular' && '[0,1]' || '[0,1,2]') }}
+    uses: ./.github/workflows/_run-ci-k8s.yml
+    with:
+      runs_on: '["k8s"]'
+      container_image: ${{ needs.resolve-ci-image-amd64.outputs.container_image }}
+      ref: ${{ inputs.ref || '' }}
+      execute_command: >-
+        python tests/ci/run_suite.py --hw cuda --suite stage-c-8-gpu-h200-k8s
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}

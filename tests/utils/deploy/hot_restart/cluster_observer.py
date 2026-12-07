@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 POD_KIND: str = "pods"
 STATEFUL_SET_KIND: str = "statefulsets"
 WORKLOAD_KINDS: tuple[str, ...] = (STATEFUL_SET_KIND, LEADER_WORKER_SET_KIND)
+# The leaderworkerset controller labels the statefulsets it runs a set's cells with by the set's name.
+LEADER_WORKER_SET_NAME_LABEL: str = "leaderworkerset.sigs.k8s.io/name"
 BOOT_UUID_TIMEOUT_SECONDS: float = 10.0
 
 
@@ -256,6 +258,9 @@ def parse_workload_facts(payload: dict, *, kind: str) -> tuple[WorkloadFact, ...
             restart_at=_read_restart_at(item),
         )
         for item in payload["items"]
+        # Those statefulsets carry the set's labels, release included, and the leader's takes the set's own
+        # name: they are how a leaderworkerset runs, and the release declares the set.
+        if LEADER_WORKER_SET_NAME_LABEL not in item["metadata"].get("labels", {})
     ]
     return tuple(sorted(facts, key=lambda one: one.name))
 

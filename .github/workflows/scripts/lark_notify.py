@@ -3,13 +3,15 @@
 Post Miles CI health cards to a Lark group via an incoming webhook.
 
 Used by .github/workflows/ci-lark-notify.yml (scheduled PR Test results),
-.github/workflows/docker-build.yml (failed automatic image builds), and
-.github/workflows/build-wheels.yml (failed wheel builds and publication). Needs
+.github/workflows/docker-build.yml (failed automatic image builds),
+.github/workflows/build-wheels.yml (failed wheel builds and publication), and
+.github/workflows/pr-test-tpu.yml (the TPU nightly's result). Needs
 GITHUB_TOKEN and LARK_WEBHOOK, or --dry-run to print the card JSON instead of posting.
 """
 
 import argparse
 import base64
+import http.client
 import json
 import os
 import re
@@ -37,7 +39,7 @@ SAFE_GITHUB_DOWNLOAD_HOSTS = (
 
 FAILED_CONCLUSIONS = {"failure", "timed_out", "startup_failure", "action_required"}
 # Aggregator jobs fail whenever any other job fails; listing them is noise.
-AGGREGATOR_JOB_RE = re.compile(r"^(check-all-jobs|pr-test-finish)$")
+AGGREGATOR_JOB_RE = re.compile(r"^(check-all-jobs|pr-test-finish|pr-test-tpu-finish)$")
 MAX_LISTED_JOBS = 15
 # Bounds the transfer when the storage backend reports no length and ignores the range.
 MAX_LOG_STREAM_BYTES = 64 * 1024 * 1024
@@ -69,19 +71,24 @@ class GitHub:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
-                body = e.read().decode("utf-8", errors="replace")
+                try:
+                    body = e.read()
+                except http.client.IncompleteRead as exc:
+                    body = exc.partial
+                body = body.decode("utf-8", errors="replace")
                 transient = e.code in (429, 502, 503, 504) or (e.code == 403 and "rate limit" in body.lower())
                 if not transient or attempt == retries - 1:
                     raise RuntimeError(f"GET {url} -> {e.code}: {body[:300]}") from e
-            except urllib.error.URLError as e:
+            except (urllib.error.URLError, http.client.IncompleteRead, TimeoutError, ConnectionError) as e:
                 if attempt == retries - 1:
                     raise RuntimeError(f"GET {url} failed: {e}") from e
             time.sleep(2**attempt)
         raise RuntimeError("unreachable")
 
-    def paginate(self, path: str, key: str, params: dict | None = None, max_pages: int = 30) -> list:
+    def paginate(self, path: str, key: str, params: dict | None = None, max_pages: int = 100) -> list:
         params = dict(params or {})
-        params.setdefault("per_page", 100)
+        # Large jobs pages intermittently return truncated bodies or 502s on reruns.
+        params.setdefault("per_page", 30)
         items: list = []
         for page in range(1, max_pages + 1):
             params["page"] = page
@@ -480,8 +487,9 @@ def render_ci_status(
     ]
 
     sections = []
-    # None: first attempt, nothing to compare against
     if diff is None:
+        if attempt > 1:
+            sections.append(grey("Previous attempt unavailable. Flaky jobs could not be identified."))
         if failed:
             sections.append(
                 f"**Failed jobs ({len(failed)})**\n"
@@ -522,7 +530,23 @@ def cmd_ci_status(args: argparse.Namespace, gh: GitHub) -> None:
     if run.get("status") != "completed":
         print(f"run {args.run_id} status={run.get('status')} is not completed; skipping")
         return
-    jobs = gh.run_jobs(run["id"])
+    try:
+        jobs = gh.run_jobs(run["id"])
+    except RuntimeError:
+        conclusion = run.get("conclusion") or "unknown"
+        color = "grey"
+        if conclusion in FAILED_CONCLUSIONS:
+            color = "red"
+        elif conclusion == "success":
+            color = "green"
+        card = build_card(
+            f"{ci_display_name(run)}: {conclusion.upper()}",
+            color,
+            [md("Job details unavailable.")],
+            [("View run on GitHub", run["html_url"])],
+        )
+        post_card(card, args.webhook, args.dry_run)
+        raise
     attempt = run.get("run_attempt", 1)
     failed = failed_job_names(jobs)
     # failed nightly jobs get one automatic rerun; the card follows that attempt, so failed means failed twice
@@ -541,9 +565,17 @@ def cmd_ci_status(args: argparse.Namespace, gh: GitHub) -> None:
                 f"rerun requested for {plural(len(failed), 'failed job')} of run {run['id']}; card follows attempt 2"
             )
             return
+    if args.rerun_only:
+        if rerun_error is not None:
+            raise rerun_error
+        print(f"run {run['id']} is final; --rerun-only posts no card")
+        return
     prev_failed = None
     if attempt > 1:
-        prev_failed = failed_job_names(gh.run_attempt_jobs(run["id"], attempt - 1))
+        try:
+            prev_failed = failed_job_names(gh.run_attempt_jobs(run["id"], attempt - 1))
+        except RuntimeError as exc:
+            print(f"Previous attempt unavailable: {exc}", file=sys.stderr)
     current_failed = list(failed.values())
     if prev_failed is not None:
         diff = diff_attempts(failed, prev_failed)
@@ -577,35 +609,62 @@ def failed_steps(job: dict) -> list[str]:
     return [step["name"] for step in job.get("steps") or [] if step.get("conclusion") in FAILED_CONCLUSIONS]
 
 
-def render_build_failure(run: dict, failed: list) -> dict:
+def run_header(run: dict) -> list:
     repo_url = run["html_url"].split("/actions/")[0]
     sha = run["head_sha"]
     subject = ((run.get("head_commit") or {}).get("message") or "").splitlines()
     commit_md = f"[`{sha[:9]}`]({repo_url}/commit/{sha}) {subject[0] if subject else ''}"
-    trigger = "Scheduled rebuild" if run["event"] == "schedule" else f"{run['event']} to {run['head_branch']}"
-    rows = []
-    for job in failed[:MAX_LISTED_JOBS]:
-        steps = ", ".join(f"`{name}`" for name in failed_steps(job))
-        rows.append(f"- [{job['name']}]({job['html_url']})" + (f" at {steps}" if steps else ""))
-    if len(failed) > MAX_LISTED_JOBS:
-        rows.append(f"- ... and {len(failed) - MAX_LISTED_JOBS} more")
-    elements = [
+    trigger = "Scheduled run" if run["event"] == "schedule" else f"{run['event']} to {run['head_branch']}"
+    return [
         md(f"{grey('Miles commit')}  {commit_md}"),
         kv_columns([("Trigger", trigger), ("Started", fmt_local(parse_time(run.get("run_started_at"))))]),
         HR,
-        md(f"**Failed jobs ({len(failed)})**\n" + "\n".join(rows)),
     ]
-    return build_card(f"{run['name']}: FAILED", "red", elements, [("View run on GitHub", run["html_url"])])
 
 
-def cmd_build_failure(args: argparse.Namespace, gh: GitHub) -> None:
+def render_build_failure(run: dict, failed: list, title: str | None = None) -> dict:
+    rows = []
+    for job in failed[:MAX_LISTED_JOBS]:
+        steps = ", ".join(f"`{name}`" for name in failed_steps(job))
+        rows.append(f"- [{job['name']}]({job['html_url']})" + (f" at {steps}" if steps else f" ({job['conclusion']})"))
+    if len(failed) > MAX_LISTED_JOBS:
+        rows.append(f"- ... and {len(failed) - MAX_LISTED_JOBS} more")
+    elements = run_header(run) + [md(f"**Failed jobs ({len(failed)})**\n" + "\n".join(rows))]
+    return build_card(title or f"{run['name']}: FAILED", "red", elements, [("View run on GitHub", run["html_url"])])
+
+
+def cmd_build_failure(
+    args: argparse.Namespace, gh: GitHub, conclusions: set[str] = FAILED_CONCLUSIONS, title: str | None = None
+) -> None:
     # Runs as a job of the build's own workflow run, so the run is still in progress.
     run = gh.run(args.run_id)
-    failed = [job for job in gh.run_jobs(run["id"]) if job.get("conclusion") in FAILED_CONCLUSIONS]
+    failed = [job for job in gh.run_jobs(run["id"]) if is_reportable_job(job) and job.get("conclusion") in conclusions]
     if not failed:
         print(f"run {args.run_id} has no failed job; skipping")
         return
-    post_card(render_build_failure(run, failed), args.webhook, args.dry_run)
+    post_card(render_build_failure(run, failed, title), args.webhook, args.dry_run)
+
+
+TPU_NIGHTLY_TITLE = "miles (TPU) Nightly Test"
+
+
+def cmd_tpu_nightly_failure(args: argparse.Namespace, gh: GitHub) -> None:
+    # a row that outruns its job's timeout-minutes ends cancelled, not failed
+    cmd_build_failure(args, gh, FAILED_CONCLUSIONS | {"cancelled"}, f"{TPU_NIGHTLY_TITLE}: FAIL")
+
+
+def cmd_tpu_nightly_success(args: argparse.Namespace, gh: GitHub) -> None:
+    # runs after pr-test-tpu-finish passed, so every smoke row that ran succeeded
+    run = gh.run(args.run_id)
+    rows = [
+        f"- [{job['name']}]({job['html_url']}) "
+        + fmt_duration((parse_time(job["completed_at"]) - parse_time(job["started_at"])).total_seconds())
+        for job in gh.run_jobs(run["id"])
+        if job["name"].startswith("smoke (") and job.get("conclusion") == "success"
+    ]
+    elements = run_header(run) + [md(f"**Passed rows ({len(rows)})**\n" + "\n".join(rows))]
+    card = build_card(f"{TPU_NIGHTLY_TITLE}: PASS", "green", elements, [("View run on GitHub", run["html_url"])])
+    post_card(card, args.webhook, args.dry_run)
 
 
 # --------------------------------------------------------------------------
@@ -624,11 +683,18 @@ def main() -> int:
     p = sub.add_parser("ci-status", help="summarize a finished scheduled run")
     p.add_argument("--run-id", type=int, required=True)
     p.add_argument("--any-event", action="store_true", help="also report non-schedule runs")
+    p.add_argument("--rerun-only", action="store_true", help="rerun a failed first attempt but post no card")
 
     p = sub.add_parser("docker-build-failure", help="report a failed automatic Docker image build")
     p.add_argument("--run-id", type=int, required=True)
 
     p = sub.add_parser("wheels-build-failure", help="report a failed wheel build or publication")
+    p.add_argument("--run-id", type=int, required=True)
+
+    p = sub.add_parser("tpu-nightly-failure", help="report failed or timed-out rows of the scheduled TPU smoke run")
+    p.add_argument("--run-id", type=int, required=True)
+
+    p = sub.add_parser("tpu-nightly-success", help="report a scheduled TPU smoke run whose rows all passed")
     p.add_argument("--run-id", type=int, required=True)
 
     args = parser.parse_args()
@@ -644,6 +710,8 @@ def main() -> int:
         "ci-status": cmd_ci_status,
         "docker-build-failure": cmd_build_failure,
         "wheels-build-failure": cmd_build_failure,
+        "tpu-nightly-failure": cmd_tpu_nightly_failure,
+        "tpu-nightly-success": cmd_tpu_nightly_success,
     }
     commands[args.command](args, gh)
     return 0

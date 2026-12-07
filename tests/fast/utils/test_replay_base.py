@@ -1,6 +1,6 @@
 from tests.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=60, suite="stage-b-cpu", labels=["replay"])
+register_cpu_ci(est_time=10, suite="stage-b-cpu", labels=["replay"])
 
 import threading
 
@@ -40,15 +40,23 @@ def _make_replay_manager(top_indices):
     return manager
 
 
-def test_get_topk_fn_fills_all_invalid_rows_with_arange():
-    # an all-(-1) row is a masked/pad token; fill it with arange to avoid reading
-    # invalid (-1) positions downstream
-    scores = torch.arange(5, dtype=torch.float32).unsqueeze(0)
-    manager = _make_replay_manager(torch.tensor([[-1, -1, -1]], dtype=torch.int32))
+def test_get_topk_fn_strides_across_noncontiguous_invalid_rows():
+    # BSHD padding can recur at the same position in each sample. Stride by
+    # invalid-row ordinal so those rows do not alias to the same expert block.
+    scores = torch.arange(8, dtype=torch.float32).repeat(8, 1)
+    replayed_top_indices = torch.tensor(
+        [[6, 7], [6, 7], [6, 7], [-1, -1], [6, 7], [6, 7], [6, 7], [-1, -1]],
+        dtype=torch.int32,
+    )
+    manager = _make_replay_manager(replayed_top_indices)
 
     topk_fn = manager.get_topk_fn(_topk, return_probs=False)
 
-    torch.testing.assert_close(topk_fn(scores, 3), torch.tensor([[0, 1, 2]], dtype=torch.int32))
+    expected = torch.tensor(
+        [[6, 7], [6, 7], [6, 7], [0, 1], [6, 7], [6, 7], [6, 7], [2, 3]],
+        dtype=torch.int32,
+    )
+    torch.testing.assert_close(topk_fn(scores, 2), expected)
 
 
 def test_get_topk_fn_preserves_partial_padding():
@@ -76,7 +84,21 @@ def test_the_padding_fill_traces_without_a_graph_break():
     manager = _make_routing_replay_manager(torch.tensor([[-1, -1], [2, 0]], dtype=torch.int32))
     topk_fn = torch.compile(manager.get_topk_fn(_topk, return_probs=False), backend="eager", fullgraph=True)
 
-    torch.testing.assert_close(topk_fn(scores, 2), torch.tensor([[0, 1], [2, 0]], dtype=torch.int32))
+    torch.testing.assert_close(topk_fn(scores, 2), torch.tensor([[1, 0], [2, 0]], dtype=torch.int32))
+
+
+@pytest.mark.parametrize("replayed", [[[1, 3, 4]], [[4, 1, 3]]], ids=["sorted ids", "router order"])
+def test_routing_replay_returns_picks_in_score_order_whatever_the_rollout_row_order(replayed):
+    # SGLang's zstd payload sorts each row's ids; the softmax over the picks must still sum
+    # them in the order the trainer's own top-k would
+    scores = torch.tensor([[0.1, 0.3, 0.0, 0.2, 0.4]])
+    manager = _make_routing_replay_manager(torch.tensor(replayed, dtype=torch.int32))
+
+    probs, top_indices = manager.get_topk_fn(lambda s, k: torch.topk(s, k, dim=1), return_probs=True)(scores, 3)
+
+    expected_probs, expected_indices = torch.topk(scores, 3, dim=1)
+    torch.testing.assert_close(top_indices, expected_indices.to(torch.int32))
+    torch.testing.assert_close(probs, expected_probs, rtol=0, atol=0)
 
 
 def test_a_staged_forward_replays_without_popping(monkeypatch):
@@ -138,7 +160,8 @@ def test_staged_ids_compile_once_across_microbatches(monkeypatch):
     for microbatch_ids in ids:
         with routing_replay._stage_forward_ids(replays):
             for router, layer_ids in zip(compiled, microbatch_ids, strict=True):
-                torch.testing.assert_close(router(scores), layer_ids)
+                # replay returns each row's ids in score order
+                torch.testing.assert_close(router(scores).sort(dim=1).values, layer_ids.sort(dim=1).values)
 
     assert counter.frame_count == 1, f"{counter.frame_count} compiles for {len(ids)} microbatches"
 

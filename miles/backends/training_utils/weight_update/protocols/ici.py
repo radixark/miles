@@ -61,6 +61,8 @@ class UpdateWeightFromIci(WeightTransferProtocol):
         self._engine_slice_rank = trainer_size + dist.get_rank()
         tpu_shared_slice.reset_tags()
         if dist.get_rank() == 0:
+            if self.args.backend.titan_fp8_recipe is not None:
+                _assert_engines_serve_fp8(self.cell_updaters_of_cell_id)
             futures = [
                 updater.submit_client_call(
                     "init_weights_update_group",
@@ -109,3 +111,15 @@ class UpdateWeightFromIci(WeightTransferProtocol):
             raise engine_error
         if not loaded.item():
             raise RuntimeError("the engine failed to load an ICI weight bucket (see trainer rank 0)")
+
+
+def _assert_engines_serve_fp8(cell_updaters_of_cell_id: dict) -> None:
+    # --titan-fp8-recipe trains the W8A8 FP8 forward the engine serves; a BF16 engine samples from another policy
+    for cell_id, updater in cell_updaters_of_cell_id.items():
+        server_info = updater.submit_client_call("get_server_info").result()
+        quantization = None if server_info is None else server_info.get("quantization")
+        if quantization != "fp8":
+            raise ValueError(
+                f"--titan-fp8-recipe trains with W8A8 FP8 linears, but rollout engine {cell_id} serves "
+                f"--quantization {quantization}; launch it with --quantization fp8 --tpu-fp8-runtime channelwise"
+            )
