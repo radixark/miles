@@ -70,6 +70,7 @@ def _args(**overrides) -> Namespace:
         titan_fsdp_reduce_dtype="float32",
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
+        titan_params_on_device=False,
         # read by the padded-rows loss layout's startup check on a static-shape platform
         train_backend="torchtitan",
         loss_type="policy_loss",
@@ -129,6 +130,7 @@ _TPU_FACTS = (
     "premul_sum_reduce",
     "weight_transfer_modes",
     "titan_fp8_rowwise",
+    "titan_params_on_device",
 )
 
 
@@ -467,6 +469,7 @@ def _config_args(**overrides: object) -> Namespace:
         titan_fsdp_reduce_dtype="float32",
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
+        titan_params_on_device=False,
         save=None,
         load=None,
     )
@@ -1238,6 +1241,33 @@ def test_titan_fp8_recipe_validates_choices_and_platform(monkeypatch, request):
         validate_torchtitan_args(
             _tpu_args(seq_length=1024, max_seq_len=1024, context_parallel_size=128, titan_fp8_recipe="rowwise")
         )
+
+
+def test_torchtitan_parser_exposes_params_on_device():
+    parser = arguments.build_torchtitan_parser()
+    assert parser.parse_args(["--titan-params-on-device"]).titan_params_on_device is True
+    assert parser.parse_args([]).titan_params_on_device is False
+
+
+def test_titan_params_on_device_is_tpu_only_and_needs_the_host_optimizer_alone(monkeypatch, request):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    on = dict(
+        titan_params_on_device=True, optimizer_cpu_offload=True, offload_train=False, kl_coef=0.0, use_kl_loss=False
+    )
+    with pytest.raises(ValueError, match="validated on TPU only; on cuda"):
+        validate_torchtitan_args(_args(**on))
+
+    request.getfixturevalue("on_tpu")
+    validate_torchtitan_args(_tpu_args(**on))
+    with pytest.raises(ValueError, match="needs --optimizer-cpu-offload"):
+        validate_torchtitan_args(_tpu_args(**{**on, "optimizer_cpu_offload": False}))
+    with pytest.raises(ValueError, match="--stream-optimizer-state-to-disk is unsupported"):
+        validate_torchtitan_args(_tpu_args(**{**on, "stream_optimizer_state_to_disk": True}))
+    with pytest.raises(ValueError, match="--offload-train is not implemented"):
+        validate_torchtitan_args(_tpu_args(**{**on, "offload_train": True}))
+    for kl in ({"kl_coef": 0.1}, {"use_kl_loss": True}):
+        with pytest.raises(ValueError, match="no HBM for the reference model"):
+            validate_torchtitan_args(_tpu_args(**{**on, **kl}))
 
 
 def _make_tower_iterator(hf_checkpoint, *, gather_pp: bool):

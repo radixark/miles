@@ -33,6 +33,9 @@ class TorchtitanArgs(FSDPArgs):
     titan_fp8_recipe: str | None = None
     # module FQN substrings kept in BF16 when --titan-fp8-recipe is set
     titan_fp8_filter_fqns: list[str] = field(default_factory=list)
+    # with --optimizer-cpu-offload: fp32 params and grads stay on the device and only the AdamW update runs on the host,
+    # one grad copy down and one param copy up per step (host_adamw.py); without it they live on the host too
+    titan_params_on_device: bool = False
 
 
 def build_torchtitan_parser(extra_args_provider=None):
@@ -114,6 +117,8 @@ def validate_torchtitan_args(args) -> None:
             "--ci-test with --use-routing-replay: the replay checker syncs to the host from inside a block, which a "
             "static-shape platform compiles fullgraph. Drop --ci-test or run the check on a dynamic-shape platform."
         )
+    if args.titan_params_on_device:
+        _validate_params_on_device(args)
     if args.stream_optimizer_state_to_disk:
         if not args.optimizer_cpu_offload:
             raise ValueError(
@@ -128,6 +133,31 @@ def validate_torchtitan_args(args) -> None:
     if is_lora_enabled(args):
         _validate_lora_args(args)
     validate_response_layout_args(args)
+
+
+def _validate_params_on_device(args) -> None:
+    if not current_platform.titan_params_on_device:
+        raise ValueError(
+            f"--titan-params-on-device is validated on TPU only; on {current_platform.device_type} use "
+            "--optimizer-cpu-offload alone"
+        )
+    if not args.optimizer_cpu_offload:
+        raise ValueError("--titan-params-on-device keeps AdamW on the host; it needs --optimizer-cpu-offload")
+    if args.stream_optimizer_state_to_disk:
+        raise ValueError(
+            "--titan-params-on-device holds the Adam moments in host memory; --stream-optimizer-state-to-disk is "
+            "unsupported with it"
+        )
+    if args.offload_train:
+        raise ValueError(
+            "--titan-params-on-device keeps the params and grads on the device, and moving them to the host for "
+            "--offload-train is not implemented"
+        )
+    if args.kl_coef != 0 or args.use_kl_loss:
+        raise ValueError(
+            "--titan-params-on-device leaves no HBM for the reference model, which moves onto the device for each "
+            "pass; drop --kl-coef / --use-kl-loss or the flag"
+        )
 
 
 def _validate_lora_args(args) -> None:
