@@ -249,7 +249,10 @@ class BaseCommandBackend(ABC):
         dir_dst: str = "/root/models",
         hf_checkpoint: str | None = None,
         megatron_path: str = "/root/Megatron-LM",
+        env_vars: dict[str, str] | None = None,
     ):
+        """`env_vars` go into the converter's command line: it may run on other nodes or in a Kubernetes Job,
+        which never see this process's `os.environ`."""
         hf_checkpoint = hf_checkpoint or f"/root/models/{model_name}"
 
         path_dst = f"{dir_dst}/{model_name}_torch_dist"
@@ -277,7 +280,9 @@ class BaseCommandBackend(ABC):
             else:
                 fn = partial(self.exec_command_gpu, num_gpus_per_node=num_gpus_per_node)
             pythonpath = shlex.quote(_pythonpath_with_sources(megatron_path))
+            env_assignments = "".join(f"{name}={shlex.quote(value)} " for name, value in (env_vars or {}).items())
             fn(
+                f"{env_assignments}"
                 f"PYTHONPATH={pythonpath} "
                 f"torchrun "
                 f"--nproc-per-node {num_gpus_per_node} "

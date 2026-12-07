@@ -157,6 +157,25 @@ class TestConvertCheckpoint:
         expected = os.pathsep.join([str(command_utils.repo_base_dir), "/megatron", "/sglang", "/existing"])
         assert f"PYTHONPATH={shlex.quote(expected)} " in commands[0]
 
+    def test_env_vars_travel_in_the_command(self, monkeypatch, tmp_path):
+        """A Kubernetes Job or another node runs the converter and never sees this process's os.environ."""
+        commands = []
+        patch_helper(
+            monkeypatch,
+            "exec_command_gpu",
+            lambda self, cmd, capture_output=False, **kwargs: commands.append(cmd),
+        )
+
+        _backend().convert_checkpoint(
+            model_name="model",
+            megatron_model_type="qwen3-4B",
+            num_gpus_per_node=1,
+            dir_dst=str(tmp_path),
+            env_vars={"CONVERT_KEEP_PP1": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1"},
+        )
+
+        assert commands[0].startswith("CONVERT_KEEP_PP1=1 CUDA_DEVICE_MAX_CONNECTIONS=1 PYTHONPATH=")
+
     def test_defaults_the_hf_checkpoint_to_the_model_name(self, commands, tmp_path):
         """Callers that only pass a model name get /root/models/<model_name> as the source."""
         _backend().convert_checkpoint(
