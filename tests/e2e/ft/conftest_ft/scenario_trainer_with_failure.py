@@ -6,7 +6,7 @@ from pathlib import Path
 from tests.e2e.ft.conftest_ft.app import BASELINE_SIDE, TARGET_SIDE, create_comparison_app_and_run_ci
 from tests.e2e.ft.conftest_ft.execution import get_common_train_args, get_ft_args, get_train_env_vars_arg
 from tests.e2e.ft.conftest_ft.modes import FTTestMode
-from tests.utils.soak.ft.checkers.reconfigure import ReconfigureInfo, assert_reconfigure_events
+from tests.utils.soak.ft.checkers.reconfigure import ReconfigureInfo, load_reconfigure_events
 
 from miles.ray.specs.train import compute_trainer_pool_id
 from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME
@@ -94,22 +94,12 @@ def _build_fault_hooks(num_cells: int, *, cluster_backend: ClusterBackend) -> li
     ]
 
 
-def _expected_reconfigures(
+def _accepted_reconfigure_sequences(
     *, is_target: bool, phase: str, num_cells: int, cluster_backend: ClusterBackend
-) -> list[ReconfigureInfo]:
+) -> list[list[ReconfigureInfo]]:
     if not (is_target and phase == "phase_b"):
-        return []
-    if cluster_backend is ClusterBackend.KUBERNETES:
-        # The restarted cell is back before the faulted rollout's retry, which heals it instead of shrinking
-        return [
-            ReconfigureInfo(
-                rollout_id=NUM_PHASE_A_STEPS + 1,
-                src_cell_index=0,
-                healed_cell_indices=[num_cells - 1],
-                alive_cell_indices_after=list(range(num_cells)),
-            ),
-        ]
-    return [
+        return [[]]
+    shrink_then_heal = [
         ReconfigureInfo(
             rollout_id=NUM_PHASE_A_STEPS + 1,
             src_cell_index=None,
@@ -123,6 +113,19 @@ def _expected_reconfigures(
             alive_cell_indices_after=list(range(num_cells)),
         ),
     ]
+    if cluster_backend is ClusterBackend.KUBERNETES:
+        # The faulted rollout's retry snapshots cell states once: a pod restart that beats it heals there,
+        # a slower one leaves the retry to shrink and the next rollout to heal
+        heal_in_retry = [
+            ReconfigureInfo(
+                rollout_id=NUM_PHASE_A_STEPS + 1,
+                src_cell_index=0,
+                healed_cell_indices=[num_cells - 1],
+                alive_cell_indices_after=list(range(num_cells)),
+            ),
+        ]
+        return [heal_in_retry, shrink_then_heal]
+    return [shrink_then_heal]
 
 
 def _build_phase_args(mode: FTTestMode, dump_dir: str, *, is_target: bool, enable_dumper: bool = True) -> str:
@@ -176,14 +179,16 @@ def _compare(dump_dir: str, mode: FTTestMode) -> None:
     cluster_backend = command_utils.default_config().cluster_backend
     for side in [BASELINE_SIDE, TARGET_SIDE]:
         for phase in PHASES:
-            assert_reconfigure_events(
-                Path(f"{dump_dir}/{side}/{phase}/{EVENTS_DIRNAME}"),
-                expected=_expected_reconfigures(
-                    is_target=side == TARGET_SIDE,
-                    phase=phase,
-                    num_cells=mode.num_cells,
-                    cluster_backend=cluster_backend,
-                ),
+            event_dir = Path(f"{dump_dir}/{side}/{phase}/{EVENTS_DIRNAME}")
+            accepted = _accepted_reconfigure_sequences(
+                is_target=side == TARGET_SIDE, phase=phase, num_cells=mode.num_cells, cluster_backend=cluster_backend
+            )
+            assert event_dir.is_dir(), f"Event directory {event_dir} does not exist or is not a directory"
+            actual = [ReconfigureInfo.from_event(event) for event in load_reconfigure_events(event_dir)]
+            assert actual in accepted, (
+                f"CellReconfigureEvent sequence mismatch in {event_dir}:\n"
+                f"  accepted: {accepted}\n"
+                f"  actual:   {actual}"
             )
 
     compare_metrics(

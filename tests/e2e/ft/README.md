@@ -225,8 +225,9 @@ Phase B - target:
   4. Rollout 2, attempt 1: reconfigure to N-1 cells, commit on the degraded quorum
   5. After rollout 2: stop_cell(last) + start_cell(last) at trainer_controller_step_end
   6. Rollout 3: heal back to N cells, train with the healed cell
-  On kubernetes, steps 4-6 are instead: the pod restarts the exited process itself, and rollout 2,
-  attempt 1 heals the last cell and commits on N cells; no stop_cell / start_cell is set
+  On kubernetes, no stop_cell / start_cell is set: the pod restarts the exited process itself. If it is
+  back before rollout 2, attempt 1 snapshots the cells, that attempt heals the last cell and commits on
+  N cells; otherwise steps 4 and 6 run as above
 
 Fault injection: --ci-fault-hooks, JSON list of FaultHookRequest {request_id, hook_name, action, target {cell_id, rank},
   rollout_id, attempt, weight_version, delay_ms}; the same requests can be set at runtime through the api server
@@ -240,13 +241,13 @@ Fault injection: --ci-fault-hooks, JSON list of FaultHookRequest {request_id, ho
 Healing witness: target phase_b event dir, exactly two CellReconfigureEvents
   rollout 2: shrink, alive N -> N-1
   rollout 3: heal, healed = last cell, ckpt src = cell 0, alive back to N
-  on kubernetes exactly one: rollout 2: heal, healed = last cell, ckpt src = cell 0, alive N
+  on kubernetes either the two above or exactly one: rollout 2: heal, healed = last cell, ckpt src = cell 0, alive N
   baseline and phase_a dirs: zero
 Dump-leaf witness: {fwd_bwd/rollout_<id> leaf dirs} == {rollouts the comparison loop walks}
 ```
 
 - **Why the healing witness**: without it the comparison degenerates into two fault-free runs that trivially agree; the shrink proves the injection fired.
-- **Why kubernetes heals in the retry**: the pod restarts the exited process within about a minute, while the faulted attempt fails only once the surviving cells' allreduce times out, so the cell is back when rollout 2 retries; the heal of a replaced last cell proves the injection fired there. Its cell operations cannot resume a cell, so the ray restart hooks would fail.
+- **Why kubernetes accepts two sequences**: the pod restarts the exited process within about a minute, while the faulted attempt fails only once the surviving cells' allreduce times out, so the cell is usually back when rollout 2 retries and heals there. The retry snapshots cell states once, so a slower restart shrinks rollout 2 and heals at rollout 3. Either sequence heals the last cell from cell 0, which proves the injection fired there. Its cell operations cannot resume a cell, so the ray restart hooks would fail.
 - **Why the dump-leaf witness**: a newly added leaf dir would otherwise skip comparison unnoticed.
 
 Grad families with a `max_abs` floor (cancellation-dominated near-zero grads; real grads sit around `1e-2`):
