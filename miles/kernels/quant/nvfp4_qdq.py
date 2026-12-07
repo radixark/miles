@@ -36,20 +36,32 @@ from cutlass import Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+try:
+    from cutlass.memory import SmemAllocator as _SmemAllocator
+except ImportError:  # pragma: no cover - older CUTLASS fallback
+    from cutlass.utils import SmemAllocator as _SmemAllocator
+
 _FP32_MAX = 3.4028234663852886e38
 _FP4_BLOCK_SIZE = 16
 _FP4_BLOCK_BYTES = _FP4_BLOCK_SIZE * 2
 # Standard NVFP4 and FP16-error 4over6 fit within 32 registers/thread with zero
 # local spills, enabling 100% occupancy (2048 threads/SM = 8x256). Single-tensor
-# launches use 1 block/thread so single GLM-5 expert shapes fill all SMs cleanly.
+# launches and standard NVFP4 use 1 block/thread for wave balance; batched
+# FP16-error 4over6 uses 4 unrolled blocks/thread to amortize per-expert scale setup.
 _FAST_THREADS = 256
 _FAST_MIN_BLOCKS_PER_SM = 8
-_FAST_BLOCKS_PER_THREAD = 1
+_SINGLE_FAST_BLOCKS_PER_THREAD = 1
+_BATCHED_4OVER6_BLOCKS_PER_THREAD = 4
 # Exact-error 4over6 performs 32 per-block FP32 divisions and needs >32 regs;
 # keep 1024 threads/SM (8x128, 64-reg budget) to avoid spills.
 _EXACT_4OVER6_THREADS = 128
 _EXACT_4OVER6_MIN_BLOCKS_PER_SM = 8
 _EXACT_4OVER6_BLOCKS_PER_THREAD = 1
+_AMAX_THREADS = 256
+_AMAX_MIN_BLOCKS_PER_SM = 8
+_AMAX_UNROLL = 4
+_INLINE_BATCH_MAX = 8
+_CUDA_GRID_Y_MAX = 65_535
 _INT32_MAX = 2**31 - 1
 
 _HAS_DIRECT_FP4_TO_BF16_CVT = cutlass.CUDA_VERSION.major > 13 or (
@@ -151,6 +163,23 @@ def _ld_global_f32(base_ptr: Int64, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def _ld_global_i64(base_ptr: Int64, *, loc=None, ip=None) -> Int64:
+    return Int64(
+        llvm.inline_asm(
+            T.i64(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.s64 $0, [$1];",
+            "=l,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _load_v4_u32_evict_first(base_ptr: Int64, *, loc=None, ip=None) -> tuple[Uint32, Uint32, Uint32, Uint32]:
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
@@ -179,6 +208,24 @@ def _load_v8_u32_evict_first(
         llvm.StructType.get_literal([T.i32()] * 8),
         [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
         "ld.global.L2::evict_first.v8.u32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(8))
+
+
+@dsl_user_op
+def _load_v8_u32_nc(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.v8.u32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
         "=r,=r,=r,=r,=r,=r,=r,=r,l",
         has_side_effects=False,
         is_align_stack=False,
@@ -505,6 +552,171 @@ def _block_amax_fp16x16(
             loc=loc,
             ip=ip,
         )
+    )
+
+
+@dsl_user_op
+def _block_amax_nan_pair_u32(
+    w0: Uint32,
+    w1: Uint32,
+    w2: Uint32,
+    w3: Uint32,
+    w4: Uint32,
+    w5: Uint32,
+    w6: Uint32,
+    w7: Uint32,
+    is_bfloat16: bool,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """NaN-propagating packed max-abs of 16 BF16/FP16 elements."""
+    op = "max.NaN.bf16x2" if is_bfloat16 else "max.NaN.f16x2"
+    asm = f"""
+    {{
+        .reg .b32 a0, a1, a2, a3, a4, a5, a6, a7;
+        .reg .b32 m01, m23, m45, m67, m03, m47;
+        and.b32 a0, $1, 0x7FFF7FFF;
+        and.b32 a1, $2, 0x7FFF7FFF;
+        and.b32 a2, $3, 0x7FFF7FFF;
+        and.b32 a3, $4, 0x7FFF7FFF;
+        and.b32 a4, $5, 0x7FFF7FFF;
+        and.b32 a5, $6, 0x7FFF7FFF;
+        and.b32 a6, $7, 0x7FFF7FFF;
+        and.b32 a7, $8, 0x7FFF7FFF;
+        {op} m01, a0, a1;
+        {op} m23, a2, a3;
+        {op} m45, a4, a5;
+        {op} m67, a6, a7;
+        {op} m03, m01, m23;
+        {op} m47, m45, m67;
+        {op} $0, m03, m47;
+    }}
+    """
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(w).ir_value(loc=loc, ip=ip) for w in (w0, w1, w2, w3, w4, w5, w6, w7)],
+            asm,
+            "=r,r,r,r,r,r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _max_nan_pair_u32(a: Uint32, b: Uint32, is_bfloat16: bool, *, loc=None, ip=None) -> Uint32:
+    op = "max.NaN.bf16x2" if is_bfloat16 else "max.NaN.f16x2"
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
+            f"{op} $0, $1, $2;",
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _pair_max_nan_to_f32_u32(x: Uint32, is_bfloat16: bool, *, loc=None, ip=None) -> Uint32:
+    """Reduce a non-negative BF16x2/FP16x2 pair to a non-negative FP32 bit pattern (u32)."""
+    if is_bfloat16:
+        asm = """
+        {
+            .reg .b32 lo, hi;
+            .reg .f32 f0, f1, fm;
+            shl.b32 lo, $1, 16;
+            and.b32 hi, $1, 0xFFFF0000;
+            mov.b32 f0, lo;
+            mov.b32 f1, hi;
+            max.NaN.f32 fm, f0, f1;
+            mov.b32 $0, fm;
+        }
+        """
+    else:
+        asm = """
+        {
+            .reg .b16 h0, h1;
+            .reg .f32 f0, f1, fm;
+            mov.b32 {h0, h1}, $1;
+            cvt.f32.f16 f0, h0;
+            cvt.f32.f16 f1, h1;
+            max.NaN.f32 fm, f0, f1;
+            mov.b32 $0, fm;
+        }
+        """
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(x).ir_value(loc=loc, ip=ip)],
+            asm,
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _warp_reduce_max_u32(val: Uint32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(val).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .u32 v, s;
+                mov.u32 v, $1;
+                shfl.sync.bfly.b32 s, v, 16, 0x1f, 0xffffffff; max.u32 v, v, s;
+                shfl.sync.bfly.b32 s, v, 8,  0x1f, 0xffffffff; max.u32 v, v, s;
+                shfl.sync.bfly.b32 s, v, 4,  0x1f, 0xffffffff; max.u32 v, v, s;
+                shfl.sync.bfly.b32 s, v, 2,  0x1f, 0xffffffff; max.u32 v, v, s;
+                shfl.sync.bfly.b32 s, v, 1,  0x1f, 0xffffffff; max.u32 $0, v, s;
+            }
+            """,
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _atomic_max_f32_u32(ptr: Int64, val: Uint32, *, loc=None, ip=None) -> None:
+    """Atomic max of non-negative FP32 bit patterns, canonicalizing NaN payloads to 0x7FC00000."""
+    llvm.inline_asm(
+        None,
+        [Int64(ptr).ir_value(loc=loc, ip=ip), Uint32(val).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .pred is_nan;
+            .reg .u32 canon, old;
+            setp.gt.u32 is_nan, $1, 0x7F800000;
+            selp.u32 canon, 0x7FC00000, $1, is_nan;
+            atom.global.max.u32 old, [$0], canon;
+        }
+        """,
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -1160,21 +1372,89 @@ def _process_and_store_block(
     _store_block(out_ptr, (out0, out1, out2, out3, out4, out5, out6, out7), align32)
 
 
+@cute.jit
+def _run_qdq_cta(
+    in_base: Int64,
+    out_base: Int64,
+    amax_ptr: Int64,
+    total_blocks: Int32,
+    block_idx: Int32,
+    thread_idx: Int32,
+    threads: int,
+    blocks_per_thread: int,
+    config: NVFP4QDQConfig,
+    is_bfloat16: bool,
+    align32: bool,
+) -> None:
+    amax = _ld_global_f32(amax_ptr)
+    global_encode_scale = _global_encode_scale(amax, config.e4m3_max)
+    global_decode_scale = _frcp_rn(global_encode_scale)
+    neg_global_encode_scale = Float32(0.0) - global_encode_scale
+
+    base_block = (block_idx * Int32(blocks_per_thread)) * Int32(threads) + thread_idx
+    for unroll_idx in cutlass.range_constexpr(blocks_per_thread):
+        block = base_block + Int32(unroll_idx * threads)
+        if block < total_blocks:
+            byte_offset = Int64(block) * Int64(_FP4_BLOCK_BYTES)
+            _process_and_store_block(
+                in_base + byte_offset,
+                out_base + byte_offset,
+                amax,
+                global_encode_scale,
+                neg_global_encode_scale,
+                global_decode_scale,
+                config,
+                is_bfloat16,
+                align32,
+            )
+
+
+@cute.jit
+def _select_inline_ptr(
+    idx: Int32,
+    p0: Int64,
+    p1: Int64,
+    p2: Int64,
+    p3: Int64,
+    p4: Int64,
+    p5: Int64,
+    p6: Int64,
+    p7: Int64,
+) -> Int64:
+    val = p0
+    if idx == Int32(1):
+        val = p1
+    elif idx == Int32(2):
+        val = p2
+    elif idx == Int32(3):
+        val = p3
+    elif idx == Int32(4):
+        val = p4
+    elif idx == Int32(5):
+        val = p5
+    elif idx == Int32(6):
+        val = p6
+    elif idx == Int32(7):
+        val = p7
+    return val
+
+
+def _qdq_launch_params(config: NVFP4QDQConfig, batched: bool) -> tuple[int, int, int]:
+    if config.use_4over6 and not config.error_use_fast_math:
+        return _EXACT_4OVER6_THREADS, _EXACT_4OVER6_MIN_BLOCKS_PER_SM, _EXACT_4OVER6_BLOCKS_PER_THREAD
+    if batched and config.use_4over6:
+        return _FAST_THREADS, _FAST_MIN_BLOCKS_PER_SM, _BATCHED_4OVER6_BLOCKS_PER_THREAD
+    return _FAST_THREADS, _FAST_MIN_BLOCKS_PER_SM, _SINGLE_FAST_BLOCKS_PER_THREAD
+
+
 class _NVFP4QDQKernel:
-    """One thread processes ``blocks_per_thread`` contiguous 1x16 quantization blocks."""
+    """Single-tensor kernel processing contiguous 1x16 quantization blocks."""
 
     def __init__(self, is_bfloat16: bool, config: NVFP4QDQConfig, align32: bool) -> None:
         self.is_bfloat16 = is_bfloat16
         self.config = config
         self.align32 = align32
-        if config.use_4over6 and not config.error_use_fast_math:
-            self.threads = _EXACT_4OVER6_THREADS
-            self.min_blocks_per_sm = _EXACT_4OVER6_MIN_BLOCKS_PER_SM
-            self.blocks_per_thread = _EXACT_4OVER6_BLOCKS_PER_THREAD
-        else:
-            self.threads = _FAST_THREADS
-            self.min_blocks_per_sm = _FAST_MIN_BLOCKS_PER_SM
-            self.blocks_per_thread = _FAST_BLOCKS_PER_THREAD
+        self.threads, self.min_blocks_per_sm, self.blocks_per_thread = _qdq_launch_params(config, batched=False)
 
     @cute.jit
     def __call__(
@@ -1203,32 +1483,293 @@ class _NVFP4QDQKernel:
         amax_ptr: Int64,
         total_blocks: Int32,
     ) -> None:
-        """Quantize and immediately dequantize contiguous 1x16 blocks."""
         thread_idx, _, _ = cute.arch.thread_idx()
         block_idx, _, _ = cute.arch.block_idx()
+        _run_qdq_cta(
+            input_ptr,
+            _get_base_ptr(output_tensor),
+            amax_ptr,
+            total_blocks,
+            block_idx,
+            thread_idx,
+            self.threads,
+            self.blocks_per_thread,
+            self.config,
+            self.is_bfloat16,
+            self.align32,
+        )
 
-        amax = _ld_global_f32(amax_ptr)
-        global_encode_scale = _global_encode_scale(amax, self.config.e4m3_max)
-        global_decode_scale = _frcp_rn(global_encode_scale)
-        neg_global_encode_scale = Float32(0.0) - global_encode_scale
-        out_base = _get_base_ptr(output_tensor)
 
-        base_block = (block_idx * Int32(self.blocks_per_thread)) * Int32(self.threads) + thread_idx
-        for unroll_idx in cutlass.range_constexpr(self.blocks_per_thread):
-            block = base_block + Int32(unroll_idx * self.threads)
-            if block < total_blocks:
-                byte_offset = Int64(block) * Int64(_FP4_BLOCK_BYTES)
-                _process_and_store_block(
-                    input_ptr + byte_offset,
-                    out_base + byte_offset,
-                    amax,
-                    global_encode_scale,
-                    neg_global_encode_scale,
-                    global_decode_scale,
-                    self.config,
-                    self.is_bfloat16,
-                    self.align32,
-                )
+class _BatchedInlineNVFP4QDQKernel:
+    """Batched 2D-grid QDQ for 2..8 equal-shape weights with zero H2D metadata copies."""
+
+    def __init__(self, is_bfloat16: bool, config: NVFP4QDQConfig, align32: bool) -> None:
+        self.is_bfloat16 = is_bfloat16
+        self.config = config
+        self.align32 = align32
+        self.threads, self.min_blocks_per_sm, self.blocks_per_thread = _qdq_launch_params(config, batched=True)
+
+    @cute.jit
+    def __call__(
+        self,
+        output_buf: cute.Tensor,
+        num_weights: Int32,
+        blocks_per_weight: Int32,
+        ctas_per_weight: Int32,
+        in0: Int64,
+        in1: Int64,
+        in2: Int64,
+        in3: Int64,
+        in4: Int64,
+        in5: Int64,
+        in6: Int64,
+        in7: Int64,
+        am0: Int64,
+        am1: Int64,
+        am2: Int64,
+        am3: Int64,
+        am4: Int64,
+        am5: Int64,
+        am6: Int64,
+        am7: Int64,
+        stream,
+    ) -> None:
+        self.kernel(
+            output_buf,
+            blocks_per_weight,
+            in0,
+            in1,
+            in2,
+            in3,
+            in4,
+            in5,
+            in6,
+            in7,
+            am0,
+            am1,
+            am2,
+            am3,
+            am4,
+            am5,
+            am6,
+            am7,
+        ).launch(
+            grid=[ctas_per_weight, num_weights, 1],
+            block=[self.threads, 1, 1],
+            max_number_threads=[self.threads, 1, 1],
+            min_blocks_per_mp=self.min_blocks_per_sm,
+            smem=0,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        output_buf: cute.Tensor,
+        blocks_per_weight: Int32,
+        in0: Int64,
+        in1: Int64,
+        in2: Int64,
+        in3: Int64,
+        in4: Int64,
+        in5: Int64,
+        in6: Int64,
+        in7: Int64,
+        am0: Int64,
+        am1: Int64,
+        am2: Int64,
+        am3: Int64,
+        am4: Int64,
+        am5: Int64,
+        am6: Int64,
+        am7: Int64,
+    ) -> None:
+        thread_idx, _, _ = cute.arch.thread_idx()
+        block_idx, expert_idx, _ = cute.arch.block_idx()
+        in_base = _select_inline_ptr(expert_idx, in0, in1, in2, in3, in4, in5, in6, in7)
+        amax_ptr = _select_inline_ptr(expert_idx, am0, am1, am2, am3, am4, am5, am6, am7)
+        out_base = _get_base_ptr(output_buf) + Int64(expert_idx) * Int64(blocks_per_weight) * Int64(_FP4_BLOCK_BYTES)
+        _run_qdq_cta(
+            in_base,
+            out_base,
+            amax_ptr,
+            blocks_per_weight,
+            block_idx,
+            thread_idx,
+            self.threads,
+            self.blocks_per_thread,
+            self.config,
+            self.is_bfloat16,
+            self.align32,
+        )
+
+
+class _BatchedMetaNVFP4QDQKernel:
+    """Batched 2D-grid QDQ for arbitrary expert counts using a device pointer table."""
+
+    def __init__(self, is_bfloat16: bool, config: NVFP4QDQConfig, align32: bool) -> None:
+        self.is_bfloat16 = is_bfloat16
+        self.config = config
+        self.align32 = align32
+        self.threads, self.min_blocks_per_sm, self.blocks_per_thread = _qdq_launch_params(config, batched=True)
+
+    @cute.jit
+    def __call__(
+        self,
+        output_buf: cute.Tensor,
+        meta_ptr: Int64,
+        num_weights: Int32,
+        blocks_per_weight: Int32,
+        ctas_per_weight: Int32,
+        stream,
+    ) -> None:
+        self.kernel(output_buf, meta_ptr, num_weights, blocks_per_weight).launch(
+            grid=[ctas_per_weight, num_weights, 1],
+            block=[self.threads, 1, 1],
+            max_number_threads=[self.threads, 1, 1],
+            min_blocks_per_mp=self.min_blocks_per_sm,
+            smem=0,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        output_buf: cute.Tensor,
+        meta_ptr: Int64,
+        num_weights: Int32,
+        blocks_per_weight: Int32,
+    ) -> None:
+        thread_idx, _, _ = cute.arch.thread_idx()
+        block_idx, expert_idx, _ = cute.arch.block_idx()
+        in_base = _ld_global_i64(meta_ptr + Int64(expert_idx) * Int64(8))
+        amax_ptr = _ld_global_i64(meta_ptr + Int64(num_weights + expert_idx) * Int64(8))
+        out_base = _get_base_ptr(output_buf) + Int64(expert_idx) * Int64(blocks_per_weight) * Int64(_FP4_BLOCK_BYTES)
+        _run_qdq_cta(
+            in_base,
+            out_base,
+            amax_ptr,
+            blocks_per_weight,
+            block_idx,
+            thread_idx,
+            self.threads,
+            self.blocks_per_thread,
+            self.config,
+            self.is_bfloat16,
+            self.align32,
+        )
+
+
+@cute.jit
+def _run_amax_cta(
+    in_base: Int64,
+    out_base: Int64,
+    expert_idx: Int32,
+    blocks_per_weight: Int32,
+    block_idx: Int32,
+    grid_dim_x: Int32,
+    thread_idx: Int32,
+    is_bfloat16: bool,
+) -> None:
+    stride = grid_dim_x * Int32(_AMAX_THREADS)
+    block = block_idx * Int32(_AMAX_THREADS) + thread_idx
+    step = stride * Int32(_AMAX_UNROLL)
+    limit = blocks_per_weight - stride * Int32(_AMAX_UNROLL - 1)
+    acc = Uint32(0)
+    while block < limit:
+        w0 = _load_v8_u32_nc(in_base + Int64(block) * Int64(_FP4_BLOCK_BYTES))
+        w1 = _load_v8_u32_nc(in_base + Int64(block + stride) * Int64(_FP4_BLOCK_BYTES))
+        w2 = _load_v8_u32_nc(in_base + Int64(block + stride * Int32(2)) * Int64(_FP4_BLOCK_BYTES))
+        w3 = _load_v8_u32_nc(in_base + Int64(block + stride * Int32(3)) * Int64(_FP4_BLOCK_BYTES))
+        acc = _max_nan_pair_u32(acc, _block_amax_nan_pair_u32(*w0, is_bfloat16), is_bfloat16)
+        acc = _max_nan_pair_u32(acc, _block_amax_nan_pair_u32(*w1, is_bfloat16), is_bfloat16)
+        acc = _max_nan_pair_u32(acc, _block_amax_nan_pair_u32(*w2, is_bfloat16), is_bfloat16)
+        acc = _max_nan_pair_u32(acc, _block_amax_nan_pair_u32(*w3, is_bfloat16), is_bfloat16)
+        block = block + step
+    while block < blocks_per_weight:
+        w = _load_v8_u32_nc(in_base + Int64(block) * Int64(_FP4_BLOCK_BYTES))
+        acc = _max_nan_pair_u32(acc, _block_amax_nan_pair_u32(*w, is_bfloat16), is_bfloat16)
+        block = block + stride
+
+    u32_val = _pair_max_nan_to_f32_u32(acc, is_bfloat16)
+    warp_max = _warp_reduce_max_u32(u32_val)
+    smem = _SmemAllocator()
+    s_warp = smem.allocate_tensor(cutlass.Uint32, cute.make_layout((8,)), byte_alignment=16)
+    warp_id = thread_idx >> Int32(5)
+    lane_id = thread_idx & Int32(31)
+    if lane_id == Int32(0):
+        s_warp[warp_id] = warp_max
+    cute.arch.sync_threads()
+    if thread_idx == Int32(0):
+        cta_max = s_warp[Int32(0)]
+        for wi in cutlass.range_constexpr(1, 8):
+            val = s_warp[Int32(wi)]
+            if val > cta_max:
+                cta_max = val
+        if cta_max != Uint32(0):
+            _atomic_max_f32_u32(out_base + Int64(expert_idx) * Int64(4), cta_max)
+
+
+class _BatchedInlineNVFP4AmaxKernel:
+    """256-bit NaN-propagating amax reduction for 1..8 equal-shape BF16/FP16 weights."""
+
+    def __init__(self, is_bfloat16: bool) -> None:
+        self.is_bfloat16 = is_bfloat16
+
+    @cute.jit
+    def __call__(
+        self,
+        amaxes_out: cute.Tensor,
+        num_weights: Int32,
+        blocks_per_weight: Int32,
+        ctas_per_weight: Int32,
+        in0: Int64,
+        in1: Int64,
+        in2: Int64,
+        in3: Int64,
+        in4: Int64,
+        in5: Int64,
+        in6: Int64,
+        in7: Int64,
+        stream,
+    ) -> None:
+        self.kernel(amaxes_out, blocks_per_weight, in0, in1, in2, in3, in4, in5, in6, in7).launch(
+            grid=[ctas_per_weight, num_weights, 1],
+            block=[_AMAX_THREADS, 1, 1],
+            max_number_threads=[_AMAX_THREADS, 1, 1],
+            min_blocks_per_mp=_AMAX_MIN_BLOCKS_PER_SM,
+            smem=32,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        amaxes_out: cute.Tensor,
+        blocks_per_weight: Int32,
+        in0: Int64,
+        in1: Int64,
+        in2: Int64,
+        in3: Int64,
+        in4: Int64,
+        in5: Int64,
+        in6: Int64,
+        in7: Int64,
+    ) -> None:
+        thread_idx, _, _ = cute.arch.thread_idx()
+        block_idx, expert_idx, _ = cute.arch.block_idx()
+        grid_dim_x, _, _ = cute.arch.grid_dim()
+        in_base = _select_inline_ptr(expert_idx, in0, in1, in2, in3, in4, in5, in6, in7)
+        _run_amax_cta(
+            in_base,
+            _get_base_ptr(amaxes_out),
+            expert_idx,
+            blocks_per_weight,
+            block_idx,
+            grid_dim_x,
+            thread_idx,
+            self.is_bfloat16,
+        )
 
 
 @dataclass(frozen=True)
@@ -1240,6 +1781,7 @@ class _NVFP4QDQSpecialization:
 
 
 _KERNEL_CACHE: dict[tuple[Any, ...], _NVFP4QDQSpecialization] = {}
+_AMAX_KERNEL_CACHE: dict[tuple[Any, ...], Any] = {}
 
 
 @functools.cache
@@ -1283,35 +1825,123 @@ def _validate_input(x: torch.Tensor, amax: torch.Tensor) -> tuple[int, tuple[int
     return device_index, capability, num_elements, x_ptr, amax.data_ptr()
 
 
-def _compile_specialization(dtype: torch.dtype, config: NVFP4QDQConfig, align32: bool) -> _NVFP4QDQSpecialization:
-    """Compile one dtype/config/alignment specialization outside the steady-state path."""
+def _compile_specialization(
+    kind: str, dtype: torch.dtype, config: NVFP4QDQConfig, align32: bool
+) -> _NVFP4QDQSpecialization:
+    """Compile one single/batched specialization outside the steady-state path."""
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Warm up fused NVFP4 QDQ before CUDA graph capture.")
-    kernel = _NVFP4QDQKernel(dtype == torch.bfloat16, config, align32)
-    element_type = cutlass.BFloat16 if dtype == torch.bfloat16 else cutlass.Float16
-    dynamic_m = cute.sym_int()
-    dynamic_k = cute.sym_int()
-    output_fake = cute.runtime.make_fake_compact_tensor(
-        element_type,
-        (dynamic_m, dynamic_k),
-        stride_order=(1, 0),
-        assumed_align=32 if align32 else 16,
-    )
+    is_bfloat16 = dtype == torch.bfloat16
+    element_type = cutlass.BFloat16 if is_bfloat16 else cutlass.Float16
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-    compiled = cute.compile(
-        kernel,
-        output_fake,
-        Int64(0),
-        Int64(0),
-        Int32(1),
-        Int32(1),
-        stream_fake,
-        options="--enable-tvm-ffi",
-    )
+    align = 32 if align32 else 16
+
+    if kind == "single":
+        kernel = _NVFP4QDQKernel(is_bfloat16, config, align32)
+        output_fake = cute.runtime.make_fake_compact_tensor(
+            element_type, (cute.sym_int(), cute.sym_int()), stride_order=(1, 0), assumed_align=align
+        )
+        compiled = cute.compile(
+            kernel, output_fake, Int64(0), Int64(0), Int32(1), Int32(1), stream_fake, options="--enable-tvm-ffi"
+        )
+    elif kind == "batched_inline":
+        kernel = _BatchedInlineNVFP4QDQKernel(is_bfloat16, config, align32)
+        output_fake = cute.runtime.make_fake_compact_tensor(
+            element_type,
+            (cute.sym_int(), cute.sym_int(), cute.sym_int()),
+            stride_order=(2, 1, 0),
+            assumed_align=align,
+        )
+        compiled = cute.compile(
+            kernel,
+            output_fake,
+            Int32(1),
+            Int32(1),
+            Int32(1),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            stream_fake,
+            options="--enable-tvm-ffi",
+        )
+    else:
+        kernel = _BatchedMetaNVFP4QDQKernel(is_bfloat16, config, align32)
+        output_fake = cute.runtime.make_fake_compact_tensor(
+            element_type,
+            (cute.sym_int(), cute.sym_int(), cute.sym_int()),
+            stride_order=(2, 1, 0),
+            assumed_align=align,
+        )
+        compiled = cute.compile(
+            kernel,
+            output_fake,
+            Int64(0),
+            Int32(1),
+            Int32(1),
+            Int32(1),
+            stream_fake,
+            options="--enable-tvm-ffi",
+        )
+
     return _NVFP4QDQSpecialization(
         launch=compiled,
         blocks_per_cta=kernel.threads * kernel.blocks_per_thread,
     )
+
+
+def _get_specialization(
+    kind: str, capability: tuple[int, int], dtype: torch.dtype, config: NVFP4QDQConfig, align32: bool
+) -> _NVFP4QDQSpecialization:
+    key = (kind, capability, dtype, config, align32)
+    specialization = _KERNEL_CACHE.get(key)
+    if specialization is None:
+        specialization = _compile_specialization(kind, dtype, config, align32)
+        _KERNEL_CACHE[key] = specialization
+    return specialization
+
+
+def _get_amax_kernel(capability: tuple[int, int], dtype: torch.dtype) -> Any:
+    key = (capability, dtype)
+    compiled = _AMAX_KERNEL_CACHE.get(key)
+    if compiled is not None:
+        return compiled
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Warm up fused NVFP4 amax before CUDA graph capture.")
+    is_bfloat16 = dtype == torch.bfloat16
+    amaxes_fake = cute.runtime.make_fake_compact_tensor(cutlass.Float32, (cute.sym_int(),), assumed_align=4)
+    stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    compiled = cute.compile(
+        _BatchedInlineNVFP4AmaxKernel(is_bfloat16),
+        amaxes_fake,
+        Int32(1),
+        Int32(1),
+        Int32(1),
+        Int64(0),
+        Int64(0),
+        Int64(0),
+        Int64(0),
+        Int64(0),
+        Int64(0),
+        Int64(0),
+        Int64(0),
+        stream_fake,
+        options="--enable-tvm-ffi",
+    )
+    _AMAX_KERNEL_CACHE[key] = compiled
+    return compiled
 
 
 def _launch_fused_nvfp4_qdq(
@@ -1325,12 +1955,7 @@ def _launch_fused_nvfp4_qdq(
     """Launch on the current CUDA device with cached static dispatch."""
     output = torch.empty_like(x)
     align32 = ((x_ptr | output.data_ptr()) & 31) == 0
-    key = (capability, x.dtype, config, align32)
-    specialization = _KERNEL_CACHE.get(key)
-    if specialization is None:
-        specialization = _compile_specialization(x.dtype, config, align32)
-        _KERNEL_CACHE[key] = specialization
-
+    specialization = _get_specialization("single", capability, x.dtype, config, align32)
     total_blocks = num_elements // _FP4_BLOCK_SIZE
     blocks_per_cta = specialization.blocks_per_cta
     num_ctas = (total_blocks + blocks_per_cta - 1) // blocks_per_cta
@@ -1338,10 +1963,265 @@ def _launch_fused_nvfp4_qdq(
     return output
 
 
+def _launch_batched_inline(
+    output_buf: torch.Tensor,
+    in_ptrs: Sequence[int],
+    amax_ptrs: Sequence[int],
+    blocks_per_weight: int,
+    capability: tuple[int, int],
+    config: NVFP4QDQConfig,
+    align32: bool,
+) -> None:
+    count = len(in_ptrs)
+    specialization = _get_specialization("batched_inline", capability, output_buf.dtype, config, align32)
+    blocks_per_cta = specialization.blocks_per_cta
+    ctas_per_weight = (blocks_per_weight + blocks_per_cta - 1) // blocks_per_cta
+    pad = _INLINE_BATCH_MAX - count
+    if pad:
+        in_args = (*in_ptrs, *(0,) * pad)
+        am_args = (*amax_ptrs, *(0,) * pad)
+    else:
+        in_args = tuple(in_ptrs)
+        am_args = tuple(amax_ptrs)
+    specialization.launch(output_buf, count, blocks_per_weight, ctas_per_weight, *in_args, *am_args)
+
+
+def _launch_batched_meta(
+    output_buf: torch.Tensor,
+    meta_dev: torch.Tensor,
+    num_weights: int,
+    blocks_per_weight: int,
+    capability: tuple[int, int],
+    config: NVFP4QDQConfig,
+    align32: bool,
+) -> None:
+    specialization = _get_specialization("batched_meta", capability, output_buf.dtype, config, align32)
+    blocks_per_cta = specialization.blocks_per_cta
+    ctas_per_weight = (blocks_per_weight + blocks_per_cta - 1) // blocks_per_cta
+    specialization.launch(output_buf, meta_dev.data_ptr(), num_weights, blocks_per_weight, ctas_per_weight)
+
+
+def _launch_batched_qdq_equal_shape(
+    num_weights: int,
+    shape: tuple[int, int],
+    dtype: torch.dtype,
+    device: torch.device,
+    capability: tuple[int, int],
+    in_ptrs: Sequence[int],
+    amax_ptrs: Sequence[int],
+    align32_inputs: bool,
+    config: NVFP4QDQConfig,
+    meta_dev: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """Launch batched QDQ on the current CUDA device into one stacked output buffer."""
+    m, k = shape
+    output_buf = torch.empty((num_weights, m, k), dtype=dtype, device=device)
+    align32 = align32_inputs and ((output_buf.data_ptr() & 31) == 0)
+    blocks_per_weight = (m * k) // _FP4_BLOCK_SIZE
+
+    if num_weights <= _INLINE_BATCH_MAX:
+        _launch_batched_inline(output_buf, in_ptrs, amax_ptrs, blocks_per_weight, capability, config, align32)
+    elif meta_dev is not None:
+        _launch_batched_meta(output_buf, meta_dev, num_weights, blocks_per_weight, capability, config, align32)
+    else:
+        for start in range(0, num_weights, _INLINE_BATCH_MAX):
+            end = min(start + _INLINE_BATCH_MAX, num_weights)
+            _launch_batched_inline(
+                output_buf[start:end],
+                in_ptrs[start:end],
+                amax_ptrs[start:end],
+                blocks_per_weight,
+                capability,
+                config,
+                align32,
+            )
+
+    return output_buf.unbind(0)
+
+
+@dataclass(slots=True)
+class _NVFP4QDQBatchPlan:
+    """Validated homogeneous batch metadata reused across immutable-weight forwards."""
+
+    shape: tuple[int, int]
+    dtype: torch.dtype
+    device: torch.device
+    device_index: int
+    capability: tuple[int, int]
+    in_ptrs: tuple[int, ...]
+    amax_ptrs: tuple[int, ...]
+    amaxes: tuple[torch.Tensor, ...]
+    align32_inputs: bool
+    meta_dev: torch.Tensor | None
+
+
+def _try_build_batch_plan(
+    xs: Sequence[torch.Tensor],
+    amaxes: Sequence[torch.Tensor],
+    *,
+    build_meta_dev: bool = False,
+) -> _NVFP4QDQBatchPlan | None:
+    """Validate whether ``xs`` and ``amaxes`` qualify for the single-launch batched kernel."""
+    num_weights = len(xs)
+    if num_weights < 2 or num_weights > _CUDA_GRID_Y_MAX or len(amaxes) != num_weights:
+        return None
+    first = xs[0]
+    if not first.is_cuda or first.dtype not in (torch.bfloat16, torch.float16) or first.ndim != 2:
+        return None
+    shape = (first.shape[0], first.shape[1])
+    if shape[1] % _FP4_BLOCK_SIZE != 0:
+        return None
+    num_elements = shape[0] * shape[1]
+    if num_elements == 0 or num_elements > _INT32_MAX:
+        return None
+    device = first.device
+    device_index = device.index
+    if device_index is None:
+        return None
+    capability, _ = _device_info(device_index)
+    if capability[0] != 10:
+        return None
+    dtype = first.dtype
+
+    in_ptrs: list[int] = []
+    amax_ptrs: list[int] = []
+    ptr_or = 0
+    for x, amax in zip(xs, amaxes, strict=True):
+        if (
+            not x.is_cuda
+            or x.device != device
+            or x.dtype != dtype
+            or x.ndim != 2
+            or x.shape != shape
+            or not x.is_contiguous()
+        ):
+            return None
+        x_ptr = x.data_ptr()
+        if x_ptr & 15:
+            return None
+        if not amax.is_cuda or amax.device != device or amax.dtype != torch.float32 or amax.numel() != 1:
+            return None
+        in_ptrs.append(x_ptr)
+        amax_ptrs.append(amax.data_ptr())
+        ptr_or |= x_ptr
+
+    meta_dev: torch.Tensor | None = None
+    if build_meta_dev and num_weights > _INLINE_BATCH_MAX and not torch.cuda.is_current_stream_capturing():
+        meta_dev = torch.tensor([*in_ptrs, *amax_ptrs], dtype=torch.int64, device=device)
+
+    return _NVFP4QDQBatchPlan(
+        shape=shape,
+        dtype=dtype,
+        device=device,
+        device_index=device_index,
+        capability=capability,
+        in_ptrs=tuple(in_ptrs),
+        amax_ptrs=tuple(amax_ptrs),
+        amaxes=tuple(amaxes),
+        align32_inputs=(ptr_or & 31) == 0,
+        meta_dev=meta_dev,
+    )
+
+
+def _launch_plan_on_device(plan: _NVFP4QDQBatchPlan, config: NVFP4QDQConfig) -> tuple[torch.Tensor, ...]:
+    if torch.cuda.current_device() == plan.device_index:
+        return _launch_batched_qdq_equal_shape(
+            len(plan.in_ptrs),
+            plan.shape,
+            plan.dtype,
+            plan.device,
+            plan.capability,
+            plan.in_ptrs,
+            plan.amax_ptrs,
+            plan.align32_inputs,
+            config,
+            meta_dev=plan.meta_dev,
+        )
+    with torch.cuda.device(plan.device_index):
+        return _launch_batched_qdq_equal_shape(
+            len(plan.in_ptrs),
+            plan.shape,
+            plan.dtype,
+            plan.device,
+            plan.capability,
+            plan.in_ptrs,
+            plan.amax_ptrs,
+            plan.align32_inputs,
+            config,
+            meta_dev=plan.meta_dev,
+        )
+
+
+def _compute_amaxes_cute_dsl(xs: Sequence[torch.Tensor]) -> list[torch.Tensor] | None:
+    """Fast 256-bit batched amax for homogeneous 32-byte-aligned SM10x BF16/FP16 tensors."""
+    num_weights = len(xs)
+    if num_weights == 0 or num_weights > _CUDA_GRID_Y_MAX:
+        return None
+    first = xs[0]
+    if not first.is_cuda or first.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    num_elements = first.numel()
+    if num_elements == 0 or num_elements % _FP4_BLOCK_SIZE != 0 or num_elements > _INT32_MAX:
+        return None
+    device = first.device
+    device_index = device.index
+    if device_index is None:
+        return None
+    capability, multiprocessors = _device_info(device_index)
+    if capability[0] != 10:
+        return None
+    dtype = first.dtype
+
+    in_ptrs: list[int] = []
+    for x in xs:
+        if (
+            not x.is_cuda
+            or x.device != device
+            or x.dtype != dtype
+            or x.numel() != num_elements
+            or not x.is_contiguous()
+        ):
+            return None
+        ptr = x.data_ptr()
+        if ptr & 31:
+            return None
+        in_ptrs.append(ptr)
+
+    blocks_per_weight = num_elements // _FP4_BLOCK_SIZE
+
+    def _run() -> list[torch.Tensor]:
+        amaxes_out = torch.zeros(num_weights, dtype=torch.float32, device=device)
+        kernel_fn = _get_amax_kernel(capability, dtype)
+        for start in range(0, num_weights, _INLINE_BATCH_MAX):
+            end = min(start + _INLINE_BATCH_MAX, num_weights)
+            chunk = in_ptrs[start:end]
+            chunk_len = len(chunk)
+            ctas_per_weight = max(
+                1,
+                min(
+                    (blocks_per_weight + _AMAX_THREADS - 1) // _AMAX_THREADS,
+                    (multiprocessors * _AMAX_MIN_BLOCKS_PER_SM + chunk_len - 1) // chunk_len,
+                ),
+            )
+            pad = _INLINE_BATCH_MAX - chunk_len
+            ptr_args = (*chunk, *(0,) * pad) if pad else tuple(chunk)
+            target = amaxes_out if chunk_len == num_weights else amaxes_out[start:end]
+            kernel_fn(target, chunk_len, blocks_per_weight, ctas_per_weight, *ptr_args)
+        return list(amaxes_out.unbind(0))
+
+    if torch.cuda.current_device() == device_index:
+        return _run()
+    with torch.cuda.device(device_index):
+        return _run()
+
+
 def compute_nvfp4_amax(x: torch.Tensor) -> torch.Tensor:
-    """Compute the TE-compatible FP32 per-tensor amax with PyTorch."""
+    """Compute the TE-compatible FP32 per-tensor amax with PyTorch or fast SM10x kernel."""
     if x.numel() == 0:
         raise ValueError("Cannot compute NVFP4 amax for an empty tensor.")
+    fast = _compute_amaxes_cute_dsl((x,))
+    if fast is not None:
+        return fast[0]
     return torch.linalg.vector_norm(x.detach(), ord=float("inf"), dtype=torch.float32)
 
 
@@ -1352,8 +2232,11 @@ def compute_nvfp4_amaxes(xs: Sequence[torch.Tensor]) -> list[torch.Tensor]:
     for x in xs:
         if x.numel() == 0:
             raise ValueError("Cannot compute NVFP4 amax for an empty tensor.")
+    fast = _compute_amaxes_cute_dsl(xs)
+    if fast is not None:
+        return fast
     if len(xs) == 1:
-        return [compute_nvfp4_amax(xs[0])]
+        return [torch.linalg.vector_norm(xs[0].detach(), ord=float("inf"), dtype=torch.float32)]
     first = xs[0]
     if first.is_cuda and all(x.is_cuda and x.device == first.device and x.dtype == first.dtype for x in xs[1:]):
         return list(
@@ -1363,7 +2246,7 @@ def compute_nvfp4_amaxes(xs: Sequence[torch.Tensor]) -> list[torch.Tensor]:
                 dtype=torch.float32,
             )
         )
-    return [compute_nvfp4_amax(x) for x in xs]
+    return [torch.linalg.vector_norm(x.detach(), ord=float("inf"), dtype=torch.float32) for x in xs]
 
 
 def fused_nvfp4_qdq(x: torch.Tensor, amax: torch.Tensor, config: NVFP4QDQConfig | None = None) -> torch.Tensor:
@@ -1376,6 +2259,26 @@ def fused_nvfp4_qdq(x: torch.Tensor, amax: torch.Tensor, config: NVFP4QDQConfig 
         return _launch_fused_nvfp4_qdq(x, x_ptr, amax_ptr, config, capability, num_elements)
     with torch.cuda.device(device_index):
         return _launch_fused_nvfp4_qdq(x, x_ptr, amax_ptr, config, capability, num_elements)
+
+
+def fused_nvfp4_qdq_list(
+    xs: Sequence[torch.Tensor],
+    amaxes: Sequence[torch.Tensor],
+    config: NVFP4QDQConfig | None = None,
+) -> list[torch.Tensor]:
+    """Run register-resident NVFP4 QDQ across a sequence of rank-2 weights in one batched launch."""
+    if len(xs) != len(amaxes):
+        raise ValueError(f"Expected equal counts of weights and amaxes, got {len(xs)} and {len(amaxes)}.")
+    if not xs:
+        return []
+    if config is None:
+        config = current_nvfp4_qdq_config()
+    if len(xs) == 1:
+        return [fused_nvfp4_qdq(xs[0], amaxes[0], config)]
+    plan = _try_build_batch_plan(xs, amaxes, build_meta_dev=False)
+    if plan is not None:
+        return list(_launch_plan_on_device(plan, config))
+    return [fused_nvfp4_qdq(x, amax, config) for x, amax in zip(xs, amaxes, strict=True)]
 
 
 class _FusedNVFP4QDQSTE(torch.autograd.Function):
@@ -1392,6 +2295,51 @@ class _FusedNVFP4QDQSTE(torch.autograd.Function):
         """Propagate the weight gradient through fake quantization unchanged."""
         del ctx
         return grad_output, None, None
+
+
+class _FusedNVFP4QDQListSTE(torch.autograd.Function):
+    """Single identity-STE autograd node for a batch of discrete weights."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        config: NVFP4QDQConfig,
+        plan: _NVFP4QDQBatchPlan,
+        *weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """Apply batched fused QDQ in one kernel launch and one autograd node."""
+        ctx.set_materialize_grads(False)
+        outputs = _launch_plan_on_device(plan, config)
+        non_diff = tuple(out for weight, out in zip(weights, outputs, strict=True) if not weight.requires_grad)
+        if non_diff:
+            ctx.mark_non_differentiable(*non_diff)
+        return outputs
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: torch.Tensor | None) -> tuple[Any, ...]:
+        """Propagate all expert weight gradients through fake quantization unchanged."""
+        del ctx
+        return (None, None, *grad_outputs)
+
+
+def _attach_main_grads(xs: Sequence[torch.Tensor], outputs: list[torch.Tensor]) -> list[torch.Tensor]:
+    for x, output in zip(xs, outputs, strict=True):
+        if hasattr(x, "main_grad"):  # config-access-exempt: main_grad is optional backend-attached tensor metadata
+            output.main_grad = x.main_grad
+    return outputs
+
+
+def _fake_nvfp4_quantization_ste_from_plan(
+    xs: Sequence[torch.Tensor],
+    config: NVFP4QDQConfig,
+    plan: _NVFP4QDQBatchPlan,
+) -> list[torch.Tensor]:
+    """Execute batched STE/no_grad QDQ from a pre-validated ``_NVFP4QDQBatchPlan``."""
+    if torch.is_grad_enabled() and any(x.requires_grad for x in xs):
+        outputs = list(_FusedNVFP4QDQListSTE.apply(config, plan, *xs))
+    else:
+        outputs = list(_launch_plan_on_device(plan, config))
+    return _attach_main_grads(xs, outputs)
 
 
 def fake_nvfp4_quantization_ste(
@@ -1414,6 +2362,29 @@ def fake_nvfp4_quantization_ste(
     return output
 
 
+def fake_nvfp4_quantization_ste_list(
+    xs: Sequence[torch.Tensor],
+    config: NVFP4QDQConfig | None = None,
+    *,
+    amaxes: Sequence[torch.Tensor] | None = None,
+) -> list[torch.Tensor]:
+    """Apply batched fused NVFP4 QDQ with a single STE autograd node over a weight list."""
+    if not xs:
+        return []
+    if config is None:
+        config = current_nvfp4_qdq_config()
+    if amaxes is None:
+        amaxes = compute_nvfp4_amaxes(xs)
+    elif len(amaxes) != len(xs):
+        raise ValueError(f"Expected equal counts of weights and amaxes, got {len(xs)} and {len(amaxes)}.")
+    if len(xs) == 1:
+        return [fake_nvfp4_quantization_ste(xs[0], config, amax=amaxes[0])]
+    plan = _try_build_batch_plan(xs, amaxes, build_meta_dev=False)
+    if plan is not None:
+        return _fake_nvfp4_quantization_ste_from_plan(xs, config, plan)
+    return [fake_nvfp4_quantization_ste(x, config, amax=amax) for x, amax in zip(xs, amaxes, strict=True)]
+
+
 __all__ = [
     "NVFP4QDQConfig",
     "NVFP4QDQErrorMode",
@@ -1421,5 +2392,7 @@ __all__ = [
     "compute_nvfp4_amaxes",
     "current_nvfp4_qdq_config",
     "fake_nvfp4_quantization_ste",
+    "fake_nvfp4_quantization_ste_list",
     "fused_nvfp4_qdq",
+    "fused_nvfp4_qdq_list",
 ]
