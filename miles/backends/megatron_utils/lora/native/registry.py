@@ -19,7 +19,7 @@ from miles.backends.megatron_utils.lora.native.spec.attention import (
     MLAAttentionSpec,
 )
 from miles.backends.megatron_utils.lora.native.spec.base import FixedTargets, LoRAArchSpec
-from miles.backends.megatron_utils.lora.native.spec.gdn import Qwen35GDNSpec
+from miles.backends.megatron_utils.lora.native.spec.gdn import Qwen35GDNSpec, ReplicatedGDNSpec
 from miles.backends.megatron_utils.lora.native.spec.layout import AttentionSpecBase
 from miles.backends.megatron_utils.lora.native.spec.lm_head import InklingLMHeadSpec, LMHeadSpec
 from miles.backends.megatron_utils.lora.native.spec.mlp import (
@@ -137,6 +137,13 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         linear_attention=Qwen35GDNSpec(),
         experts=PackedGroupedExpertsSpec(),
     )
+    # the Qwen3.8-Next plugin: Qwen3.5-MoE's projections, but a TP-replicated GDN and a QSA indexer left unadapted
+    qwen4_moe = _arch_spec(
+        HybridGQAGDNAttentionSpec(),
+        has_linear_attention_layers=True,
+        linear_attention=ReplicatedGDNSpec(),
+        experts=PackedGroupedExpertsSpec(),
+    )
     inkling = _inkling_arch_spec()
     return {
         "llama": gqa,
@@ -151,6 +158,7 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "qwen3_6": qwen3_5,
         "qwen3_6_moe": qwen3_5_moe,
         "qwen3_next": hybrid,
+        "qwen4_moe": qwen4_moe,
         "deepseek_v3": mla,
         "deepseek_v32": mla,
         # its converter names the output head `head`, which no adapter here has been validated on

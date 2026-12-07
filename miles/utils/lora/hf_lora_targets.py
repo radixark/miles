@@ -318,6 +318,14 @@ _HF_LORA_MODELS = {
         tinker_name_renames=_TINKER_RENAMES,
         component_rows_by_fused_module=_gdn_35_component_rows,
     ),
+    # Qwen4 keeps Qwen3.5-MoE's projection names; the QSA indexer runs without grad and is never a target
+    "qwen4_moe": _HfLoraModelSpec(
+        _qwen3_5_moe_targets,
+        layer_prefix="model.language_model.layers.*",
+        unwrap_text_config=True,
+        build_whole_fused_attention=_qwen3_5_whole_fused_attention,
+        component_rows_by_fused_module=_gdn_35_component_rows,
+    ),
     "gpt_oss": _HfLoraModelSpec(
         _gpt_oss_targets, tinker_name_renames=_GPT_OSS_TINKER_RENAMES, packed_expert_gate_up_layout="interleaved"
     ),
