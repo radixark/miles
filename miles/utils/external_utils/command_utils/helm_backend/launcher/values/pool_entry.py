@@ -3,6 +3,7 @@ from __future__ import annotations
 import shlex
 from typing import Any
 
+from miles.ray.specs.train import TrainerControllerSpec, compute_trainer_scheduling
 from miles.utils.args.configs.scaling import ScalingConfig
 from miles.utils.external_utils.colocate_pairing.config import PairingLayout
 from miles.utils.external_utils.command_utils.base_backend import TRAINER_ROLE
@@ -25,12 +26,13 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.place
     sentinel_to_placeholder,
     sentinels_to_placeholders,
 )
+from miles.utils.object_store_config import ObjectStoreBackend, mooncake_trainer_segment_env
 from miles.utils.workers.argv_utils import config_json_for_argv, python_argv_prefix
 from miles.utils.workers.connection_config import StaticConnConfig, build_worker_annotations
 from miles.utils.workers.env_vars import OMP_NUM_THREADS_ENV_VAR
 from miles.utils.workers.naming import compute_port_name
 from miles.utils.workers.serving.worker_config import ServeWorkerConfig
-from miles.utils.workers.types import PlatformAccess
+from miles.utils.workers.types import DeployComponent, PlatformAccess
 from miles.utils.workers.worker_provider.kubernetes.helm import env
 from miles.utils.workers.worker_spec import (
     BaseCommandSpec,
@@ -117,6 +119,18 @@ def _command_env_of_spec(
     scaling: ScalingConfig,
 ) -> dict[str, str]:
     if isinstance(spec, BaseServeSpec):
+        if (
+            isinstance(spec, TrainerControllerSpec)
+            and DeployComponent(spec.args.deploy_component) is DeployComponent.TRAINER
+            and "train" in spec.args.ft_components
+            and ObjectStoreBackend(spec.args.object_store_backend) is ObjectStoreBackend.MOONCAKE
+        ):
+            scheduling = compute_trainer_scheduling(spec.args, scaling)
+            pods_per_cell = scheduling.pods_per_cell()
+            return mooncake_trainer_segment_env(
+                total_segments=scheduling.num_cells * pods_per_cell,
+                max_segments_per_cell=pods_per_cell,
+            )
         return {}
 
     first = dict(spec.env_var(context))

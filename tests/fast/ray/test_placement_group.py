@@ -915,16 +915,17 @@ class TestTakeOverTrainers:
         self._patched(monkeypatch, events=[])
         handle = _make_trainer_handle()
         handle.get_deployment_identity = AsyncMock(return_value=self._identity(mooncake_replica_num=3))
+        base = dict(deploy_component="primary", object_store_backend="mooncake", ft_components=[])
 
         with pytest.raises(AssertionError, match="--mooncake-replica-num 3 or more"):
             await take_over_trainers(
-                self._args(object_store_backend="mooncake", mooncake_replica_num=2),
+                self._args(**base, mooncake_replica_num=2),
                 handles={"alpha-actor": handle},
             )
 
         handle.is_initialized = AsyncMock(return_value=False)
         await take_over_trainers(
-            self._args(object_store_backend="mooncake", mooncake_replica_num=3),
+            self._args(**base, mooncake_replica_num=3),
             handles={"alpha-actor": handle},
         )
 
@@ -957,7 +958,7 @@ class TestTakeOverTrainers:
 
         with pytest.raises(AssertionError, match="did not report --mooncake-replica-num"):
             await take_over_trainers(
-                self._args(object_store_backend="mooncake", mooncake_replica_num=2),
+                self._args(deploy_component="primary", object_store_backend="mooncake", mooncake_replica_num=2),
                 handles={"alpha-actor": handle},
             )
 
@@ -966,6 +967,66 @@ class TestTakeOverTrainers:
             self._args(object_store_backend="ray", mooncake_replica_num=1),
             handles={"alpha-actor": handle},
         )
+
+    async def test_split_mooncake_primary_checks_combined_segments_across_all_ft_trainers(self, monkeypatch):
+        """A lone single-cell split trainer leaves no segment outside its cell, while two sibling trainers survive."""
+        self._patched(monkeypatch, events=[])
+        alpha = _make_trainer_handle()
+        alpha.get_deployment_identity = AsyncMock(
+            return_value=self._identity(
+                mooncake_replica_num=2,
+                mooncake_total_segments=1,
+                mooncake_max_segments_per_cell=1,
+            )
+        )
+        alpha.is_initialized = AsyncMock(return_value=False)
+
+        with pytest.raises(AssertionError, match="leaves no store segment outside a lost trainer cell"):
+            await take_over_trainers(
+                self._args(
+                    deploy_component="primary",
+                    object_store_backend="mooncake",
+                    ft_components=["train"],
+                    mooncake_replica_num=2,
+                ),
+                handles={"alpha-actor": alpha},
+            )
+
+        beta = _make_trainer_handle()
+        beta.get_deployment_identity = AsyncMock(
+            return_value=self._identity(
+                deploy_instance_id="beta-actor",
+                trainer_id="beta-actor",
+                mooncake_replica_num=2,
+                mooncake_total_segments=1,
+                mooncake_max_segments_per_cell=1,
+            )
+        )
+        beta.is_initialized = AsyncMock(return_value=False)
+
+        await take_over_trainers(
+            self._args(
+                deploy_component="primary",
+                object_store_backend="mooncake",
+                ft_components=["train"],
+                mooncake_replica_num=2,
+                trainer_controller_addrs=["alpha-actor=10.0.0.5:1234", "beta-actor=10.0.0.6:1234"],
+            ),
+            handles={"alpha-actor": alpha, "beta-actor": beta},
+        )
+
+        legacy_ft = _make_trainer_handle()
+        legacy_ft.get_deployment_identity = AsyncMock(return_value=self._identity(mooncake_replica_num=2))
+        with pytest.raises(AssertionError, match="did not report its Mooncake segment bounds"):
+            await take_over_trainers(
+                self._args(
+                    deploy_component="primary",
+                    object_store_backend="mooncake",
+                    ft_components=["train"],
+                    mooncake_replica_num=2,
+                ),
+                handles={"alpha-actor": legacy_ft},
+            )
 
     async def test_a_run_that_deploys_its_own_trainers_verifies_no_identity(self, monkeypatch):
         """Without --trainer-controller-addrs the trainers are this release's own pools, so there is nothing to check."""

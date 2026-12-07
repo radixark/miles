@@ -255,14 +255,14 @@ Additional replicas require additional Store capacity. For trainer fault toleran
 (`--ft-components train`), Mooncake spreads replicas across distinct segments without
 cell awareness, so Miles requires `--mooncake-replica-num` strictly greater than the
 segments one cell can hold (`2` for single-pod/single-node cells, `3` for
-two-pod/two-node cells, and so on). Unsplit runs (`--deploy-component all`) also
-require segments outside any single trainer cell (ruling out single-cell layouts and
-single-node Ray trainers, and re-checked on Ray against the realized placement group);
-split `--deploy-component trainer` deployments defer that total-segment check because
-sibling trainer deployments share the same Mooncake master. In split deployments, every
-trainer reports `--mooncake-replica-num` in its deployment identity, and the primary
-launch verifies that each trainer reported one and passes at least as many replicas as
-every trainer deployment.
+two-pod/two-node cells, and so on), and total segments strictly greater than any single
+cell's segments. Kubernetes validates this from pod scheduling at launch; Ray validates
+the `>= 2` floor at launch and checks exact segment counts from the realized placement
+group (counting trainer slots whose `LOCAL_RANK == 0`). In split deployments, every
+trainer reports `--mooncake-replica-num` (and, under `--ft-components train`, its
+segment bounds) in its deployment identity, and the primary launch verifies that primary
+passes at least as many replicas as every trainer and that the combined segments across
+all trainer deployments leave a segment outside any lost cell.
 
 ## Replay data through the output store
 

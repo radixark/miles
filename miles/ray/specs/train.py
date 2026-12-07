@@ -14,6 +14,7 @@ from miles.utils.environ import default_fp8_block_scaling_fp32_scales
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.math_utils import exact_div
 from miles.utils.megatron_args_utils import compute_trainer_num_cells
+from miles.utils.object_store_config import ObjectStoreBackend, read_mooncake_trainer_segment_bounds
 from miles.utils.workers.backend_capability.base import BackendCapability
 from miles.utils.workers.naming import (
     TRAINER_CONTROLLER_POOL_ID_PREFIX,
@@ -79,6 +80,10 @@ class TrainerControllerSpec(BaseServeSpec):
 
     def ctor_kwargs(self, ctx: WorkerCtorContext) -> dict[str, Any]:
         args = ctx.args
+        is_mooncake = ObjectStoreBackend(args.object_store_backend) is ObjectStoreBackend.MOONCAKE
+        total_segments, max_segments_per_cell = (
+            read_mooncake_trainer_segment_bounds(os.environ) if is_mooncake else (None, None)
+        )
         return dict(
             args=args,
             deployment_identity=DeploymentIdentity(
@@ -86,7 +91,9 @@ class TrainerControllerSpec(BaseServeSpec):
                 deploy_component=args.deploy_component,
                 deploy_instance_id=args.deploy_instance_id,
                 trainer_id=args.trainer_id,
-                mooncake_replica_num=args.mooncake_replica_num,
+                mooncake_replica_num=args.mooncake_replica_num if is_mooncake else None,
+                mooncake_total_segments=total_segments,
+                mooncake_max_segments_per_cell=max_segments_per_cell,
             ),
             cell_provider=ctx.capability.dynamic_worker_provider(pool_ids=[compute_trainer_pool_id(args.trainer_id)]),
             cell_operations=ctx.capability.cell_operations(),
