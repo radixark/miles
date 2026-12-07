@@ -81,8 +81,13 @@ class TrainerControllerSpec(BaseServeSpec):
     def ctor_kwargs(self, ctx: WorkerCtorContext) -> dict[str, Any]:
         args = ctx.args
         is_mooncake = ObjectStoreBackend(args.object_store_backend) is ObjectStoreBackend.MOONCAKE
+        is_split_ft_trainer = (
+            is_mooncake
+            and DeployComponent(args.deploy_component) is DeployComponent.TRAINER
+            and "train" in args.ft_components
+        )
         total_segments, max_segments_per_cell = (
-            read_mooncake_trainer_segment_bounds(os.environ) if is_mooncake else (None, None)
+            read_mooncake_trainer_segment_bounds(os.environ) if is_split_ft_trainer else (None, None)
         )
         return dict(
             args=args,

@@ -802,7 +802,6 @@ class TestCreateTrainingModels:
         """A second handle would identify one connection and drive another, so the check would guard nothing."""
         handles = self._patched(monkeypatch, [])
         monkeypatch.setattr(placement_group_module, "wait_static_addrs_ready", AsyncMock(return_value=None))
-        monkeypatch.setattr(placement_group_module, "_assert_external_trainer_in_run", lambda identity, **kwargs: None)
         args = self._args(
             tmp_path,
             "--deploy-component",
@@ -816,8 +815,18 @@ class TestCreateTrainingModels:
             "--trainer-controller-addrs",
             "alpha-actor=10.0.0.5:1234",
         )
+        trainer_handles = self._handles(args)
+        handles[0].get_deployment_identity = AsyncMock(
+            return_value=DeploymentIdentity(
+                run_uuid="0123456789abcdef",
+                deploy_component=DeployComponent.TRAINER.value,
+                deploy_instance_id="alpha-actor",
+                trainer_id="alpha-actor",
+                mooncake_replica_num=1,
+            )
+        )
 
-        await _create_training_models(args, self._rollout_executor(), handles=self._handles(args))
+        await _create_training_models(args, self._rollout_executor(), handles=trainer_handles)
 
         [handle] = handles
         called = [name for name, _args, _kwargs in handle.mock_calls]
