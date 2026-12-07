@@ -68,7 +68,6 @@ class _Provider(TorchNativeTrainRayActor):
             save_debug_train_data=None,
             use_rollout_logprobs=False,
             get_mismatch_metrics=False,
-            use_tis=False,
             log_correct_samples=False,
         )
         self.model_parts = [MagicMock()]
@@ -168,7 +167,6 @@ def test_rollout_log_probs_as_the_baseline_skip_the_actor_forward_only_pass(step
     "needs_it",
     [
         dict(get_mismatch_metrics=True),
-        dict(use_tis=True),
         dict(ci_test=True),
         dict(log_correct_samples=True),
         dict(log_prob_stage="record"),
@@ -176,7 +174,7 @@ def test_rollout_log_probs_as_the_baseline_skip_the_actor_forward_only_pass(step
     ids=lambda needs_it: next(iter(needs_it)),
 )
 def test_a_reader_of_the_actor_log_probs_keeps_the_forward_only_pass(step, needs_it):
-    """The mismatch metrics, built-in TIS, the CI checks, the correct-sample entropy and a routing replay that
+    """The mismatch metrics, the CI checks, the correct-sample entropy and a routing replay that
     records in this pass all read the actor's scoring, so --use-rollout-logprobs alone does not skip it."""
     actor = _Provider()
     actor.args.use_rollout_logprobs = True

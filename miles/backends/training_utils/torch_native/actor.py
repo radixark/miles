@@ -80,15 +80,15 @@ def scores_actor_log_probs(args) -> bool:
 
     Under --use-rollout-logprobs the loss takes the engine's log-probs as the old-policy baseline, so the pass only
     feeds the rollout/log_probs and rollout/entropy metrics and the diagnostics that compare the two policies. It is
-    skipped when nothing reads it, as the Megatron backend does; it stays for the mismatch metrics and built-in
-    TIS (which score the trainer against the engine), the CI log-prob checks, the correct-sample entropy and a
-    routing replay that records the routing in this pass for the backward.
+    skipped when nothing reads it, as the Megatron backend does; it stays for the mismatch metrics (and the
+    --custom-tis-function-path they run, which scores the trainer against the engine), the CI log-prob checks, the
+    correct-sample entropy and a routing replay that records the routing in this pass for the backward. Built-in
+    --use-tis needs no case: argument validation refuses it together with --use-rollout-logprobs.
     """
     if not args.use_rollout_logprobs:
         return True
     return bool(
         args.get_mismatch_metrics
-        or args.use_tis
         or args.ci_test
         or args.log_correct_samples
         or routing_replay.log_prob_stage(args) == routing_replay.RECORD

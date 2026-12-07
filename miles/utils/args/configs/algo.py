@@ -210,7 +210,7 @@ class AlgoConfig(BaseConfig):
                 "If not set, we will use the logprobs from the actor model. When set, the actor's forward-only "
                 "log-prob pass is skipped unless something reads it, and the rollout/log_probs and rollout/entropy "
                 "metrics are then not emitted. Megatron keeps the pass only for --get-mismatch-metrics. The FSDP "
-                "and torchtitan backends keep it for --get-mismatch-metrics, --use-tis, --ci-test, "
+                "and torchtitan backends keep it for --get-mismatch-metrics, --ci-test, "
                 "--log-correct-samples and a routing replay that records in that pass."
             )
         ),
