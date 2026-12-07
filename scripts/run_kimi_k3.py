@@ -511,11 +511,14 @@ def _train(args: ScriptArgs) -> None:
     )
     extra_env_vars = {
         "NCCL_TIMEOUT": "3600",
-        "PYTHONPATH": os.pathsep.join((str(Path(__file__).resolve().parents[1]), args.sglang_path)),
         "SGLANG_JIT_ROUTE_RADIX": "1",
         # sglang's membind pins the whole TMS host backup to one NUMA node, which cannot hold it
         "SGLANG_NUMA_BIND_V2": os.environ.get("SGLANG_NUMA_BIND_V2", "0"),
     }
+    # The backend already puts the repo on the import path, and a missing sglang tree would add nothing to it;
+    # a Kubernetes run refuses PYTHONPATH, since its image fixes the code paths
+    if Path(args.sglang_path).exists():
+        extra_env_vars["PYTHONPATH"] = args.sglang_path
     if is_lora:
         # the LoRA wrapper bypasses the o_proj.forward patch the K3 all-reduce fusion relies on
         extra_env_vars["SGLANG_K3_AR_FUSION"] = "0"
