@@ -85,7 +85,10 @@ def test_qwen3_script_true_on_policy_tp2_cp4_normal_topology_contract(monkeypatc
     assert "--context-parallel-size 4" in train_args
     assert "--cp-comm-type a2a" in train_args
     assert "--rollout-num-gpus-per-engine 8" in train_args
-    assert "--ref-load /root/models/Qwen3-4B_torch_dist --load /root/shared_data/unit-test-tp2-cp4/checkpoints" in train_args
+    assert (
+        "--ref-load /root/models/Qwen3-4B_torch_dist --load /root/shared_data/unit-test-tp2-cp4/checkpoints"
+        in train_args
+    )
     assert "--save /root/shared_data/unit-test-tp2-cp4/checkpoints" in train_args
     assert "--sglang-true-on-policy-contract qwen3_dense_true_on_policy_v1" in train_args
     assert "--sglang-rl-on-policy-target" not in train_args
