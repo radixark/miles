@@ -438,3 +438,36 @@ class TestMooncakeReplicaFailover:
             store.put(value={"tokens": [1]})
         assert caught.value is error
         assert mooncake_reader.put.call_count == 1
+
+
+class TestMooncakeStoreSetupBindRetry:
+    def test_setup_retries_with_a_fresh_store_on_bind_conflict(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A Mooncake TCP port self-collision during store.setup retries on a fresh store instance."""
+        created: list[Any] = []
+        monkeypatch.setattr(object_store, "_MOONCAKE_AVAILABLE", True)
+        monkeypatch.setattr("miles.utils.object_store_config.time.sleep", lambda _s: None)
+
+        class _FlakyStore:
+            def __init__(self) -> None:
+                created.append(self)
+
+            def setup(self, _config: dict[str, Any]) -> int:
+                if len(created) == 1:
+                    raise RuntimeError("bind: Address already in use")
+                return 0
+
+        monkeypatch.setattr(object_store, "MooncakeDistributedStore", _FlakyStore, raising=False)
+        monkeypatch.setattr(
+            object_store,
+            "MooncakeBundleTransfer",
+            lambda store, key_prefix: Namespace(store=store, key_prefix=key_prefix),
+            raising=False,
+        )
+
+        store = object_store.MooncakeObjectStore(
+            Namespace(mooncake_store_init_kwargs={"local_hostname": "127.0.0.1"}, mooncake_replica_num=1),
+            contribute_segment=False,
+        )
+
+        assert len(created) == 2
+        assert store._transfer.store is created[1]

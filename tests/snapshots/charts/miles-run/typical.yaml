@@ -1234,7 +1234,7 @@ spec:
           miles.radixark.io/pool: "inference-engine-all-0-0"
         annotations:
           miles.radixark.io/meta-gpu_ids: "0,1,2,3,4,5,6,7"
-          miles.radixark.io/worker-metadata: "{\"category\":\"inference_engine\",\"dynamic_pool\":true,\"gpu_slots_per_worker\":8,\"pods_per_cell\":2,\"port_infos\":[{\"allow_dynamic\":true,\"mode\":\"per_worker\",\"name\":\"primary\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":8000},{\"allow_dynamic\":true,\"mode\":\"master\",\"name\":\"dist_init\",\"num_consecutive\":31,\"offset_by_cell\":false,\"static_port\":9000},{\"allow_dynamic\":true,\"mode\":\"per_worker\",\"name\":\"nccl\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":10000},{\"allow_dynamic\":true,\"mode\":\"per_worker\",\"name\":\"disaggregation_bootstrap\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":11000},{\"allow_dynamic\":true,\"mode\":\"master\",\"name\":\"engine_info_bootstrap\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":12000},{\"allow_dynamic\":true,\"mode\":\"master\",\"name\":\"gate\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":13000}],\"static_meta\":{\"gpu_offset_base\":0,\"gpu_offset_stride_per_cell\":16,\"include_cell_index\":false,\"values\":{\"health_check_timeout_seconds\":20,\"model_id\":\"default\",\"needs_offload\":true,\"num_gpus_per_engine\":16,\"sglang_admin_api_key\":null,\"sglang_api_key\":null,\"update_weights\":true,\"worker_type\":\"prefill\"}},\"worker_class\":null,\"workers_per_pod\":1}"
+          miles.radixark.io/worker-metadata: "{\"category\":\"inference_engine\",\"dynamic_pool\":true,\"gpu_slots_per_worker\":8,\"pods_per_cell\":2,\"port_infos\":[{\"allow_dynamic\":true,\"mode\":\"per_worker\",\"name\":\"primary\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":8000},{\"allow_dynamic\":true,\"mode\":\"master\",\"name\":\"dist_init\",\"num_consecutive\":31,\"offset_by_cell\":false,\"static_port\":9000},{\"allow_dynamic\":true,\"mode\":\"per_worker\",\"name\":\"nccl\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":10000},{\"allow_dynamic\":true,\"mode\":\"per_worker\",\"name\":\"disaggregation_bootstrap\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":11000},{\"allow_dynamic\":true,\"mode\":\"master\",\"name\":\"engine_info_bootstrap\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":12000},{\"allow_dynamic\":true,\"mode\":\"master\",\"name\":\"gate\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":18000}],\"static_meta\":{\"gpu_offset_base\":0,\"gpu_offset_stride_per_cell\":16,\"include_cell_index\":false,\"values\":{\"health_check_timeout_seconds\":20,\"model_id\":\"default\",\"needs_offload\":true,\"num_gpus_per_engine\":16,\"sglang_admin_api_key\":null,\"sglang_api_key\":null,\"update_weights\":true,\"worker_type\":\"prefill\"}},\"worker_class\":null,\"workers_per_pod\":1}"
       spec:
         enableServiceLinks: false
         imagePullSecrets:
@@ -1294,7 +1294,7 @@ spec:
               - "--dist-init-addr"
               - "$(LWS_LEADER_ADDRESS):9000"
               - "--gated-launch-port"
-              - "13000"
+              - "18000"
               - "--tp-size"
               - "16"
               - "--skip-server-warmup"
@@ -1413,7 +1413,7 @@ spec:
               - name: "engine-info-boo"
                 containerPort: 12000
               - name: "gate"
-                containerPort: 13000
+                containerPort: 18000
             resources:
               limits:
                 nvidia.com/gpu: "0"
@@ -1465,7 +1465,7 @@ spec:
           miles.radixark.io/pool: "inference-engine-all-0-1"
         annotations:
           miles.radixark.io/meta-gpu_ids: "0,1,2,3,4,5,6,7"
-          miles.radixark.io/worker-metadata: "{\"category\":\"inference_engine\",\"dynamic_pool\":true,\"gpu_slots_per_worker\":8,\"pods_per_cell\":1,\"port_infos\":[{\"allow_dynamic\":true,\"mode\":\"per_worker\",\"name\":\"primary\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":8000},{\"allow_dynamic\":true,\"mode\":\"master\",\"name\":\"dist_init\",\"num_consecutive\":31,\"offset_by_cell\":false,\"static_port\":9000},{\"allow_dynamic\":true,\"mode\":\"per_worker\",\"name\":\"nccl\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":10000},{\"allow_dynamic\":true,\"mode\":\"master\",\"name\":\"engine_info_bootstrap\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":12000},{\"allow_dynamic\":true,\"mode\":\"master\",\"name\":\"gate\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":13000}],\"static_meta\":{\"gpu_offset_base\":16,\"gpu_offset_stride_per_cell\":8,\"include_cell_index\":false,\"values\":{\"health_check_timeout_seconds\":20,\"model_id\":\"default\",\"needs_offload\":true,\"num_gpus_per_engine\":8,\"sglang_admin_api_key\":null,\"sglang_api_key\":null,\"update_weights\":true,\"worker_type\":\"decode\"}},\"worker_class\":null,\"workers_per_pod\":1}"
+          miles.radixark.io/worker-metadata: "{\"category\":\"inference_engine\",\"dynamic_pool\":true,\"gpu_slots_per_worker\":8,\"pods_per_cell\":1,\"port_infos\":[{\"allow_dynamic\":true,\"mode\":\"per_worker\",\"name\":\"primary\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":8000},{\"allow_dynamic\":true,\"mode\":\"master\",\"name\":\"dist_init\",\"num_consecutive\":31,\"offset_by_cell\":false,\"static_port\":9000},{\"allow_dynamic\":true,\"mode\":\"per_worker\",\"name\":\"nccl\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":10000},{\"allow_dynamic\":true,\"mode\":\"master\",\"name\":\"engine_info_bootstrap\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":12000},{\"allow_dynamic\":true,\"mode\":\"master\",\"name\":\"gate\",\"num_consecutive\":1,\"offset_by_cell\":false,\"static_port\":18000}],\"static_meta\":{\"gpu_offset_base\":16,\"gpu_offset_stride_per_cell\":8,\"include_cell_index\":false,\"values\":{\"health_check_timeout_seconds\":20,\"model_id\":\"default\",\"needs_offload\":true,\"num_gpus_per_engine\":8,\"sglang_admin_api_key\":null,\"sglang_api_key\":null,\"update_weights\":true,\"worker_type\":\"decode\"}},\"worker_class\":null,\"workers_per_pod\":1}"
       spec:
         enableServiceLinks: false
         imagePullSecrets:
@@ -1523,7 +1523,7 @@ spec:
               - "--dist-init-addr"
               - "$(LWS_LEADER_ADDRESS):9000"
               - "--gated-launch-port"
-              - "13000"
+              - "18000"
               - "--tp-size"
               - "8"
               - "--skip-server-warmup"
@@ -1636,7 +1636,7 @@ spec:
               - name: "engine-info-boo"
                 containerPort: 12000
               - name: "gate"
-                containerPort: 13000
+                containerPort: 18000
             resources:
               limits:
                 nvidia.com/gpu: "0"
