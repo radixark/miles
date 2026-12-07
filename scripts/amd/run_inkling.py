@@ -81,7 +81,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     def __post_init__(self):
         if (num_layers := _slice_num_layers(self.model_name)) is not None:
-            os.environ["MODEL_ARGS_NUM_LAYERS"] = str(num_layers)
+            os.environ["MODEL_ARGS_NUM_LAYERS"] = str(num_layers)  # backend-parity-exempt: model definition reads it
         if self.hf_checkpoint is None:
             self.hf_checkpoint = f"{self.model_dir}/{self.model_name}"
         if self.torch_dist is None:
@@ -263,7 +263,7 @@ def train(args: ScriptArgs):
 
 def _prepare_cp(args: ScriptArgs):
     args.create_backend().exec_command_multi_node(
-        U.rsync_cmd(path_src=args.torch_dist, path_dst=args.torch_dist_local)
+        U.rsync_cmd(path_src=args.torch_dist, path_dst=args.torch_dist_local), num_nodes=args.num_nodes
     )
 
 

@@ -518,7 +518,7 @@ def _train(args: ScriptArgs) -> None:
     # The backend already puts the repo on the import path, and a missing sglang tree would add nothing to it;
     # a Kubernetes run refuses PYTHONPATH, since its image fixes the code paths
     if Path(args.sglang_path).exists():
-        extra_env_vars["PYTHONPATH"] = args.sglang_path
+        extra_env_vars["PYTHONPATH"] = args.sglang_path  # backend-parity-exempt: Ray only: tree outside the image
     if is_lora:
         # the LoRA wrapper bypasses the o_proj.forward patch the K3 all-reduce fusion relies on
         extra_env_vars["SGLANG_K3_AR_FUSION"] = "0"

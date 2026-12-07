@@ -133,7 +133,7 @@ def execute():
 
     backend_args = megatron_args
     megatron_model_type = get_megatron_model_type(MODEL_NAME)
-    os.environ["MODEL_ARGS_ROTARY_BASE"] = "5000000"
+    os.environ["MODEL_ARGS_ROTARY_BASE"] = "5000000"  # backend-parity-exempt: model definition reads it
     train_args = (
         f"{ckpt_args} "
         f"{rollout_args} "
