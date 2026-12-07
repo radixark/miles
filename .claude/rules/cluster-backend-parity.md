@@ -1,0 +1,68 @@
+---
+paths:
+  - "scripts/**/*.py"
+  - "tests/e2e/**/*.py"
+  - "miles/utils/external_utils/command_utils/**/*.py"
+  - "tools/lint_backend_parity.py"
+---
+
+# Cluster Backend Parity
+
+One launcher or e2e test runs unchanged on Ray and on Kubernetes. The backend
+comes from the environment (`MILES_SCRIPT_CLUSTER_BACKEND`, read by
+`ScriptArgs.from_env` and `default_config()`), and it decides where each call
+runs. So a script reaches that place only through the arguments of the backend
+call, never through state of its own process: its `os.environ`, cwd, `/tmp`,
+GPUs or `localhost`.
+
+## Where each call runs
+
+| Call | Ray | Kubernetes |
+|---|---|---|
+| `exec_command_cpu`, `hf_download_dataset` | the driver's shell | the driver's shell, in a pod without GPUs |
+| `exec_command_gpu`, `exec_command_gpu_once`, `fp8_cast_bf16`, `convert_checkpoint` | the driver's shell, with every GPU of the node | a new Job pod with `num_gpus_per_node` GPUs (1 when omitted), cwd `/root/miles` |
+| `exec_command_multi_node`, `convert_checkpoint(multinode=True)` | a Ray task on each live node of a running cluster, `CUDA_VISIBLE_DEVICES` unset | an indexed Job of `num_nodes` pods |
+| `execute_train` | `ray start` and `ray job submit` | a Helm release |
+
+`execute_train` takes some inputs that only one backend reads:
+`before_ray_job_submit` and `megatron_path` (Kubernetes imports the chart's
+`/root/Megatron-LM`) are Ray's; `extra_manifests` and `--hot-restart` are
+Kubernetes'.
+
+## What crosses, and how
+
+| To hand over | Use | Never |
+|---|---|---|
+| env to a command | `env_vars=` of the call | `os.environ[...] = ...`, `.update`, `.setdefault`, `os.putenv` |
+| env to the training job | `extra_env_vars=`, or `--extra-env-vars` | the same writes |
+| an import path | nothing: the backend puts the repo and Megatron-LM on it | `PYTHONPATH` in any env |
+| files | `--model-dir`, `--data-dir`, `--output-dir` and the repo, which every pod mounts | `/tmp`, a cwd-relative path, another `/root/...` |
+| GPUs | `num_gpus_per_node=` of the call; on Ray the command may see more | `torch.cuda`, `nvidia-smi` or `--hardware auto` in the driver |
+| nodes | `num_nodes=` | Ray's count of its live nodes |
+| addresses | `{{master_addr}}`, `{{node_ip}}`, `backend.api_server_host(config)` | `localhost` for a process that runs elsewhere |
+| the backend | `ScriptArgs.from_env(...)` in a test | `ScriptArgs(...)` or `ExecuteTrainConfig(...)` in a test, a branch on `cluster_backend` |
+
+- **A driver write reaches only the driver.** On Ray a GPU command is the
+  driver's child and inherits it, so the script passes there and loses the
+  variable silently on Kubernetes or on another node.
+- **Name `--hardware` where a launch may run on Kubernetes.** `auto` detects
+  from a GPU of the driver, and a Kubernetes driver has none.
+- **A multi-node command on Ray needs a running cluster:** an external one
+  (`MILES_SCRIPT_EXTERNAL_RAY=1`) or the one an earlier `execute_train`
+  started.
+
+## Enforcement
+
+`tools/lint_backend_parity.py` (pre-commit hook `backend-parity`) rejects, in
+`scripts/` and `tests/e2e/`, writes to `os.environ`, `PYTHONPATH` in an env,
+a multi-node call without `num_nodes`, and a launch config an e2e test builds
+itself. When only this process reads a variable it writes (the Ray backend,
+`ray start`, the model definition, or a command `exec_command_cpu` starts), or
+the code cannot run on Kubernetes at all, say so on the statement:
+`# backend-parity-exempt: <who reads it, or why Ray only>`.
+
+`tests/e2e/short/test_backend_parity.py` (Ray) and
+`tests/e2e/short/test_backend_parity_k8s.py` (Kubernetes) run one body that
+drives each channel above through the real backend and asserts it arrived,
+then launches `scripts/run_qwen3_4b.py` from its CLI unchanged. A change to
+`command_utils` that touches a channel reruns both.
