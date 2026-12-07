@@ -160,10 +160,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         if defer_next_for_save and not args.colocate:
             rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
-        if args.colocate:
+        sync_before_offload = args.weight_sync_before_offload and weight_update_due
+        if args.colocate and not sync_before_offload:
             await offload_train()
             if args.offload_rollout:
                 await inference_controller.onload_weights()
+        elif sync_before_offload:
+            await inference_controller.onload_weights()
         if weight_update_due:
             if not args.fully_async and rollout_data_next_future is not None:
                 # sync generate before update weights to prevent update weight in the middle of generation
@@ -172,6 +175,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
             if defer_next_drain and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
+        if sync_before_offload:
+            await offload_train()
         if args.colocate:
             if args.offload_rollout:
                 await inference_controller.onload_kv()

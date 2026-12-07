@@ -840,6 +840,20 @@ def _resolve_ft_components(args: argparse.Namespace) -> list[str]:
     return list(args.ft_components)
 
 
+def _validate_weight_sync_before_offload(args):
+    if not args.weight_sync_before_offload:
+        return
+    assert args.colocate and args.offload_train and args.offload_rollout, (
+        "--weight-sync-before-offload reorders the colocated handoff; it needs --colocate with --offload-train and "
+        "--offload-rollout"
+    )
+    assert args.colocate_memory_peak_device == "cpu", (
+        "--weight-sync-before-offload already keeps both sides on the GPU during the sync; drop "
+        "--colocate-memory-peak-device gpu"
+    )
+    assert not is_lora_enabled(args), "--weight-sync-before-offload does not handle the LoRA grad buffers"
+
+
 def _validate_rematerialize_param_from_master_weight(args):
     if not args.rematerialize_param_from_master_weight:
         return
@@ -1769,6 +1783,7 @@ def miles_validate_args(args):
         args.disable_param_buffers_cpu_backup = True
 
     _validate_rematerialize_param_from_master_weight(args)
+    _validate_weight_sync_before_offload(args)
 
     if (args.offload_train_target == "disk" or args.stream_optimizer_state_to_disk) and (
         args.offload_train_disk_dir is None
