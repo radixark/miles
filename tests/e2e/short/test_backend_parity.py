@@ -3,7 +3,7 @@ from tests.e2e.short._backend_parity import run_ci
 
 # The same body as test_backend_parity_k8s.py, on a Ray stage; /rerun-test takes one stage per file.
 register_cuda_ci(
-    est_time=1200,
+    est_time=400,
     suite="stage-c-2-gpu-h200",
     labels=["short", "model-scripts"],
     hardware=["hopper"],
