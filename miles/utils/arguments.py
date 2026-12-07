@@ -1192,8 +1192,8 @@ def miles_validate_args(args):
     mode = args.update_weight_transfer_mode
     if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"):
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
-    if mode == "broadcast_packed" and (args.train_backend != "megatron" or args.colocate):
-        raise ValueError("broadcast_packed requires Megatron non-colocated weight transfer")
+    if mode == "broadcast_packed" and args.colocate:
+        raise ValueError("broadcast_packed is a non-colocated weight transfer; drop --colocate or pick another mode")
     # NCCL has no float8_e8m0fnu type; the packed mode sends the MXFP4 scales as raw bytes. It is the only
     # non-colocated mode validated with MXFP4 routed experts.
     if mode != "broadcast_packed" and not args.colocate and args.rollout_routed_expert_format == "mxfp4":

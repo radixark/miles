@@ -3980,12 +3980,7 @@ class TestWeightTransferModeSelection:
         "body,extra,error",
         [
             ("update_weight_transfer_mode: typo\n", [], "Unknown --update-weight-transfer-mode"),
-            ("update_weight_transfer_mode: broadcast_packed\n", ["--colocate"], "requires Megatron non-colocated"),
-            (
-                "update_weight_transfer_mode: broadcast_packed\n",
-                ["--train-backend", "fsdp"],
-                "requires Megatron non-colocated",
-            ),
+            ("update_weight_transfer_mode: broadcast_packed\n", ["--colocate"], "non-colocated weight transfer"),
         ],
     )
     def test_yaml_cannot_bypass_mode_validation(self, tmp_path, body, extra, error):

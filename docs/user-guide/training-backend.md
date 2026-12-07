@@ -167,7 +167,7 @@ The layout also decides how `update_weights` gets the weights across. Colocated,
 is on the same device, so the actor hands over CUDA IPC handles and nothing crosses the
 network. Disaggregated, the weights have to travel, and `--update-weight-transfer-mode`
 picks how: `broadcast` (the default) sends each tensor over the training-to-engine process group,
-`broadcast_packed` sends one packed byte buffer per bucket for non-colocated Megatron,
+`broadcast_packed` sends one packed byte buffer per bucket,
 `p2p` uses [RDMA point-to-point](/advanced/p2p-weight-transfer), and
 [`disk-delta`](/advanced/disaggregated-rollout) publishes only the bytes that changed since
 the last sync for each engine to pull.
