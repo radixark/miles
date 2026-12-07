@@ -251,8 +251,6 @@ class BaseCommandBackend(ABC):
         megatron_path: str = "/root/Megatron-LM",
         env_vars: dict[str, str] | None = None,
     ):
-        """`env_vars` go into the converter's command line: it may run on other nodes or in a Kubernetes Job,
-        which never see this process's `os.environ`."""
         hf_checkpoint = hf_checkpoint or f"/root/models/{model_name}"
 
         path_dst = f"{dir_dst}/{model_name}_torch_dist"
@@ -280,9 +278,7 @@ class BaseCommandBackend(ABC):
             else:
                 fn = partial(self.exec_command_gpu, num_gpus_per_node=num_gpus_per_node)
             pythonpath = shlex.quote(_pythonpath_with_sources(megatron_path))
-            env_assignments = "".join(f"{name}={shlex.quote(value)} " for name, value in (env_vars or {}).items())
             fn(
-                f"{env_assignments}"
                 f"PYTHONPATH={pythonpath} "
                 f"torchrun "
                 f"--nproc-per-node {num_gpus_per_node} "
@@ -291,7 +287,8 @@ class BaseCommandBackend(ABC):
                 f"{shell_safe_model_args(megatron_model_type)} "
                 f"--hf-checkpoint {hf_checkpoint} "
                 f"--save {path_dst} "
-                f"{extra_args}"
+                f"{extra_args}",
+                env_vars=env_vars,
             )
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(CONVERSION_VERSION)
@@ -338,7 +335,7 @@ class BaseCommandBackend(ABC):
                 f"--output-bf16-hf-path {path_dst} "
             )
 
-    def exec_command_gpu_once(self, cmd: str, path_dst: str):
+    def exec_command_gpu_once(self, cmd: str, path_dst: str, env_vars: dict[str, str] | None = None):
         """Run `cmd`, which writes `path_dst`, unless an earlier run on this host finished it.
 
         The converters copy the source's index files first, so nothing inside `path_dst`
@@ -351,7 +348,7 @@ class BaseCommandBackend(ABC):
                 return
 
             self.exec_command_cpu(f"rm -rf {shlex.quote(path_dst)}")
-            self.exec_command_gpu(cmd)
+            self.exec_command_gpu(cmd, env_vars=env_vars)
             done.touch()
 
     def api_server_host(self, config: ExecuteTrainConfig) -> str:
@@ -362,13 +359,23 @@ class BaseCommandBackend(ABC):
         self, *, request: ExecuteTrainRequest, config: ExecuteTrainConfig, guard: LaunchGuard | None
     ) -> None: ...
 
-    def exec_command_cpu(self, cmd: str, capture_output: bool = False) -> str | None:
-        return self._exec_command_cpu_inner(cmd, capture_output=capture_output)
+    # `env_vars` is the one way to hand a command variables: a GPU or multi-node command runs in a Kubernetes pod or
+    # on another ray node, neither of which ever sees this process's os.environ.
+    def exec_command_cpu(
+        self, cmd: str, capture_output: bool = False, env_vars: dict[str, str] | None = None
+    ) -> str | None:
+        return self._exec_command_cpu_inner(_with_env_vars(cmd, env_vars), capture_output=capture_output)
 
     def exec_command_gpu(
-        self, cmd: str, capture_output: bool = False, num_gpus_per_node: int | None = None
+        self,
+        cmd: str,
+        capture_output: bool = False,
+        num_gpus_per_node: int | None = None,
+        env_vars: dict[str, str] | None = None,
     ) -> str | None:
-        return self._exec_command_gpu_inner(cmd, capture_output=capture_output, num_gpus_per_node=num_gpus_per_node)
+        return self._exec_command_gpu_inner(
+            _with_env_vars(cmd, env_vars), capture_output=capture_output, num_gpus_per_node=num_gpus_per_node
+        )
 
     def exec_command_multi_node(
         self,
@@ -376,9 +383,13 @@ class BaseCommandBackend(ABC):
         capture_output: bool = False,
         num_nodes: int | None = None,
         num_gpus_per_node: int | None = None,
+        env_vars: dict[str, str] | None = None,
     ) -> list[str | None]:
         return self._exec_command_multi_node_inner(
-            cmd, capture_output=capture_output, num_nodes=num_nodes, num_gpus_per_node=num_gpus_per_node
+            _with_env_vars(cmd, env_vars),
+            capture_output=capture_output,
+            num_nodes=num_nodes,
+            num_gpus_per_node=num_gpus_per_node,
         )
 
     def _exec_command_cpu_inner(self, cmd: str, capture_output: bool = False) -> str | None:
@@ -397,6 +408,13 @@ class BaseCommandBackend(ABC):
         num_nodes: int | None = None,
         num_gpus_per_node: int | None = None,
     ) -> list[str | None]: ...
+
+
+def _with_env_vars(cmd: str, env_vars: dict[str, str] | None) -> str:
+    if not env_vars:
+        return cmd
+    assignments = " ".join(f"{name}={shlex.quote(value)}" for name, value in env_vars.items())
+    return f"export {assignments} && {cmd}"
 
 
 def resolve_extra_env_vars(extra_env_vars: dict[str, str], config: ExecuteTrainConfig) -> dict[str, str]:
