@@ -68,6 +68,7 @@ def _args(**overrides) -> Namespace:
         titan_fsdp_reduce_dtype="float32",
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
+        titan_length_buckets=None,
         # read by the padded-rows loss layout's startup check on a static-shape platform
         train_backend="torchtitan",
         loss_type="policy_loss",
@@ -227,7 +228,7 @@ def test_a_static_shape_platform_pads_each_microbatch_to_the_sequence_length(mon
 
     trainer = SimpleNamespace(
         parallelism=SimpleNamespace(pp_enabled=False, cp_enabled=False),
-        config=SimpleNamespace(training=SimpleNamespace(max_context_length=8192)),
+        config=SimpleNamespace(training=SimpleNamespace(max_context_length=8192), length_buckets=()),
     )
     assert TitanTrainer.padded_length(trainer, n_tokens) == n_tokens, "a dynamic-shape platform keeps the length"
     monkeypatch.setattr(platforms.current_platform, "dynamic_shapes", False)
@@ -266,7 +267,12 @@ def test_a_static_shape_platform_compiles_static_graphs_for_every_pass_and_bucke
     from miles.backends.torchtitan_utils.trainer import TitanTrainer
 
     trainer = SimpleNamespace(
-        config=SimpleNamespace(training=SimpleNamespace(max_context_length=8192), true_on_policy=False)
+        config=SimpleNamespace(
+            training=SimpleNamespace(max_context_length=8192),
+            true_on_policy=False,
+            length_buckets=(),
+            activation_remat=None,
+        )
     )
 
     def configure_fixed_shape_compile(*, num_passes):
@@ -449,6 +455,7 @@ def _config_args(**overrides: object) -> Namespace:
         titan_fsdp_reduce_dtype="float32",
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
+        titan_length_buckets=None,
         save=None,
         load=None,
     )

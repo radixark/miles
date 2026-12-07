@@ -154,7 +154,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         print_memory(f"after releasing the GPU cache for {where}")
 
     def _compile_warmup(self) -> None:
-        """Compile the first step's programs on a synthetic batch, before the engines are up."""
+        """Compile the first step's programs on synthetic batches, before the engines are up."""
         start = time.monotonic()
         num_samples = self.args.backend.global_batch_size // get_parallel_state().effective_dp.size
         # the engine's rows: a stream per decoder layer (as rollout decodes them), top-k wide
@@ -163,7 +163,13 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
             if self.args.use_rollout_routing_replay
             else None
         )
-        self._compile_warmup_passes(warmup_shard(num_samples, routed_experts_shape=routed_experts_shape))
+        prev_bucket = 0
+        for bucket in self.trainer.active_length_buckets():
+            target_tokens = prev_bucket + 1 if prev_bucket > 0 else None
+            self._compile_warmup_passes(
+                warmup_shard(num_samples, routed_experts_shape=routed_experts_shape, target_tokens=target_tokens)
+            )
+            prev_bucket = bucket
         logger.info(f"Compiled the first step's programs in {time.monotonic() - start:.1f} s")
 
     def _step_runner(self):

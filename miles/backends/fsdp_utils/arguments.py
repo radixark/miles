@@ -2,6 +2,7 @@ import argparse
 import dataclasses
 import difflib
 import logging
+import types
 import typing
 from dataclasses import dataclass
 
@@ -95,29 +96,26 @@ def build_dataclass_parser(
         if f.name == "config":
             continue
 
-        if typing.get_origin(f.type) is list:
-            (item_type,) = typing.get_args(f.type)
-            parser.add_argument(
-                f"--{f.name.replace('_', '-')}", type=item_type, nargs="+", default=f.default_factory()
-            )
-            continue
+        default = f.default_factory() if f.default_factory is not dataclasses.MISSING else f.default
 
-        # Handle union types like int | None, str | None, etc.
-        if hasattr(
-            f.type, "__args__"
-        ):  # Check if it's a Union type  # config-access-exempt: inspect union type arguments when deriving dataclass CLI types
-            # For T | None, use T as the type
-            non_none_types = [t for t in f.type.__args__ if t is not type(None)]
+        # Unwrap optional unions like int | None, str | None, list[int] | None
+        if typing.get_origin(f.type) in (typing.Union, types.UnionType):
+            non_none_types = [t for t in typing.get_args(f.type) if t is not type(None)]
             arg_type = non_none_types[0] if non_none_types else str
         else:
             arg_type = f.type
 
+        if typing.get_origin(arg_type) is list:
+            (item_type,) = typing.get_args(arg_type)
+            parser.add_argument(f"--{f.name.replace('_', '-')}", type=item_type, nargs="+", default=default)
+            continue
+
         if arg_type is bool:
             parser.add_argument(
-                f"--{f.name.replace('_', '-')}", action=argparse.BooleanOptionalAction, default=f.default
+                f"--{f.name.replace('_', '-')}", action=argparse.BooleanOptionalAction, default=default
             )
         else:
-            parser.add_argument(f"--{f.name.replace('_', '-')}", type=arg_type, default=f.default)
+            parser.add_argument(f"--{f.name.replace('_', '-')}", type=arg_type, default=default)
 
     if extra_args_provider is not None:
         parser = extra_args_provider(parser)
