@@ -1163,5 +1163,154 @@ def test_cpu_process_stops_on_eof_or_exact_parent_death(reason):
         resource.setrlimit(resource.RLIMIT_NOFILE, limits)
 
 
+def test_load_columns_zero_copy_and_validation():
+    from safetensors.numpy import load as st_load
+    from safetensors.numpy import save as st_save
+
+    arrays = {
+        "empty": np.empty(0, dtype=np.int64),
+        "vec": np.arange(17, dtype=np.int64),
+        "mat": np.arange(12, dtype=np.uint32).reshape(3, 4),
+        "flag": np.array([True, False, True], dtype=np.bool_),
+    }
+    raw = st_save(arrays, metadata={"note": "ignored"})
+    loaded = worker.load_columns(raw)
+    reference = st_load(raw)
+    assert set(loaded) == set(reference)
+    for name, ref in reference.items():
+        np.testing.assert_array_equal(loaded[name], ref)
+        assert loaded[name].dtype == ref.dtype
+        assert loaded[name].shape == ref.shape
+        assert not loaded[name].flags.writeable
+    with pytest.raises(ValueError, match="truncated"):
+        worker.load_columns(b"123")
+    with pytest.raises(ValueError, match="exceeds"):
+        worker.load_columns(raw[:12])
+    with pytest.raises(ValueError, match="span mismatch"):
+        bad = st_save({"x": np.arange(4, dtype=np.int64)})[:-4]
+        worker.load_columns(bad)
+
+
+def test_direct_zstd_worker_process_roundtrip_and_corrupt_rejection(tmp_path, monkeypatch):
+    import zstandard as zstd
+    from safetensors.numpy import save as st_save
+
+    # Exercise the real CpuWorker subprocess + forked _ZstdDirectPool (>1 MiB payload) and corrupt-frame rejection.
+    monkeypatch.setenv("GPU_DELTA_CPU_WORKERS", "2")
+    if sys.platform != "linux" or worker._load_libzstd() is None:
+        pytest.skip("direct libzstd pool requires Linux libzstd")
+
+    def build_1mib_pub(directory, version, corrupt=False):
+        directory.mkdir(parents=True, exist_ok=True)
+        compressor = zstd.ZstdCompressor(level=1)
+        plain_a = bytes(np.arange(256, dtype=np.uint8)) * 2400  # 614.4 KiB
+        plain_b = bytes((np.arange(256, dtype=np.uint8) * 5 + version) & 0xFF) * 2400  # 614.4 KiB
+        comp_a = compressor.compress(plain_a)
+        comp_b = compressor.compress(plain_b)
+        if corrupt:
+            comp_b = comp_b[:-8] + bytes(b ^ 0xFF for b in comp_b[-8:])
+        payload = comp_a + comp_b
+        (directory / "p0.bin").write_bytes(payload)
+        catalog_bytes = json.dumps(
+            {
+                "plan_digest": "plan-zstd-direct",
+                "tensors": [
+                    {"name": "a.weight", "encoding": "xor_bytes"},
+                    {"name": "b.weight", "encoding": "xor_bytes"},
+                ],
+            }
+        ).encode()
+        (directory / "catalog.json").write_bytes(catalog_bytes)
+        meta_bytes = st_save(
+            {
+                "tensors.changed_bytes": np.array([len(plain_a), len(plain_b)], dtype=np.int64),
+                "tensors.frame_end": np.array([1, 2], dtype=np.int64),
+                "tensors.gap_end": np.array([0, 0], dtype=np.int64),
+                "tensors.inner_nbytes": np.array([len(plain_a), len(plain_b)], dtype=np.int64),
+                "tensors.payload_file": np.array([0, 0], dtype=np.int64),
+                "tensors.payload_offset": np.array([0, len(comp_a)], dtype=np.int64),
+                "tensors.payload_nbytes": np.array([len(comp_a), len(comp_b)], dtype=np.int64),
+                "tensors.outer_end": np.array([1, 2], dtype=np.int64),
+                "frames.encoded_offset": np.array([0, 0], dtype=np.int64),
+                "frames.encoded_bytes": np.array([len(plain_a), len(plain_b)], dtype=np.int64),
+                "frames.decoded_bytes": np.array([len(plain_a), len(plain_b)], dtype=np.int64),
+                "frames.decoded_offset": np.array([0, 0], dtype=np.int64),
+                "gaps.offset": np.empty(0, dtype=np.int64),
+                "gaps.nbytes": np.empty(0, dtype=np.int64),
+                "outer_frames.encoded_offset": np.array([0, 0], dtype=np.int64),
+                "outer_frames.encoded_bytes": np.array([len(comp_a), len(comp_b)], dtype=np.int64),
+                "outer_frames.decoded_offset": np.array([0, 0], dtype=np.int64),
+                "outer_frames.decoded_bytes": np.array([len(plain_a), len(plain_b)], dtype=np.int64),
+            }
+        )
+        (directory / "metadata.safetensors").write_bytes(meta_bytes)
+        manifest = {
+            "codec": "bitcomp-zstd",
+            "frame_bytes": 1 << 20,
+            "base_stream_id": None if version == 1 else "s",
+            "base_version": version - 1,
+            "stream_id": "s",
+            "target_version": version,
+            "plan_digest": "plan-zstd-direct",
+            "catalog": {
+                "file": "catalog.json",
+                "nbytes": len(catalog_bytes),
+                "sha256": hashlib.sha256(catalog_bytes).hexdigest(),
+            },
+            "metadata": {
+                "file": "metadata.safetensors",
+                "nbytes": len(meta_bytes),
+                "sha256": hashlib.sha256(meta_bytes).hexdigest(),
+            },
+            "files": [{"name": "p0.bin", "nbytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}],
+        }
+        manifest_bytes = json.dumps(manifest).encode()
+        mpath = directory / "manifest.json"
+        mpath.write_bytes(manifest_bytes)
+        expected = {
+            "manifest_path": str(mpath),
+            "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            "session_id": f"sess-{version}",
+            "stream_id": "s",
+            "base_stream_id": None if version == 1 else "s",
+            "base_version": version - 1,
+            "target_version": version,
+            "plan_digest": "plan-zstd-direct",
+            "skip_payload_hash": False,
+        }
+        return expected, plain_a, plain_b
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    cpu_worker = host.CpuWorker(cache_dir)
+    try:
+        exp1, pa1, pb1 = build_1mib_pub(tmp_path / "pub1", 1)
+        m1 = {}
+        idx1 = cpu_worker.prepare(exp1, {"participants": []}, m1, None)
+        assert m1["host_rank_outer_zstd_frames"] == 2
+        assert m1["host_rank_outer_zstd_decoded_bytes"] == len(pa1) + len(pb1)
+        prep_bytes = (cache_dir / idx1["prepared"]["file"]).read_bytes()
+        aligned_a = (len(pa1) + 15) // 16 * 16
+        assert prep_bytes[: len(pa1)] == pa1
+        assert prep_bytes[aligned_a : aligned_a + len(pb1)] == pb1
+        cpu_worker.release(idx1["token"])
+
+        # Warm update reusing same generation
+        exp2, pa2, pb2 = build_1mib_pub(tmp_path / "pub2", 2)
+        m2 = {}
+        idx2 = cpu_worker.prepare(exp2, {"participants": []}, m2, None)
+        prep_bytes2 = (cache_dir / idx2["prepared"]["file"]).read_bytes()
+        assert prep_bytes2[: len(pa2)] == pa2
+        assert prep_bytes2[aligned_a : aligned_a + len(pb2)] == pb2
+        cpu_worker.release(idx2["token"])
+
+        # Corrupt outer Zstd payload must raise ValueError cleanly
+        exp3, _, _ = build_1mib_pub(tmp_path / "pub3", 3, corrupt=True)
+        with pytest.raises(ValueError, match="Zstd"):
+            cpu_worker.prepare(exp3, {"participants": []}, {}, None)
+    finally:
+        cpu_worker.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

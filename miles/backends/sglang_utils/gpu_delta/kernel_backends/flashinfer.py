@@ -293,6 +293,25 @@ def _blocked_scale_segments(images, rows, cols, padded_cols, mapped):
     return _factored_segments(images, rows, cols, 1, row_offset, 4, 1, 512)
 
 
+_MISSING = object()
+
+
+def _optional_module_attr(module, name):
+    """Read an optional nn.Module attribute without raising AttributeError on absence."""
+    state = module.__dict__
+    if name in state:
+        return state[name]
+    for bucket in ("_parameters", "_buffers", "_modules"):
+        mapping = state.get(bucket)
+        if mapping is not None and name in mapping:
+            return mapping[name]
+    if (
+        getattr(type(module), name, _MISSING) is not _MISSING
+    ):  # config-access-exempt: Support descriptors/class attrs on nn.Module subclasses.
+        return getattr(module, name, None)  # config-access-exempt: Fallback for descriptor-backed optional fields.
+    return None
+
+
 def _consumer_field(owner, name):
     """A consumer field the identified layout names; a missing one is an unsupported layout.
 
@@ -598,12 +617,8 @@ class FlashInferLayout:
             # MMA images are created by the standard v2 path when required.
             objects.extend(
                 (
-                    getattr(
-                        layer, "w13_blockscale_mma", None
-                    ),  # config-access-exempt: CuTe may retain a second gate/up MMA scale image.
-                    getattr(
-                        layer, "w2_blockscale_mma", None
-                    ),  # config-access-exempt: CuTe may retain a second down-projection MMA scale image.
+                    _optional_module_attr(layer, "w13_blockscale_mma"),
+                    _optional_module_attr(layer, "w2_blockscale_mma"),
                 )
             )
         elif self.backend == "megamoe":
@@ -633,9 +648,7 @@ class FlashInferLayout:
             if self.format == "nvfp4":
                 # TRTLLM activation-dependent optional tensors; absence is itself captured.
                 objects.extend(
-                    getattr(
-                        layer, name, None
-                    )  # config-access-exempt: Snapshot optional backend-owned consumer fields for identity checks.
+                    _optional_module_attr(layer, name)
                     for name in (
                         "gemm1_alpha",
                         "gemm1_beta",

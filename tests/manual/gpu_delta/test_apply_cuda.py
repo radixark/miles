@@ -15,11 +15,15 @@ from tests.fast.utils.gpu_delta.test_gpu_delta_apply import owner
 from miles.backends.sglang_utils.gpu_delta.bindings import _direct_binding
 from miles.utils.gpu_delta.apply import (
     BLOCK,
+    BLOCKED_2D_WAVES,
+    PACKED_BLOCK,
+    RESIDENT_WAVES,
     ByteApplyGroup,
     _compiled,
     _compiled_status,
     _packed_row_start,
     plan_apply,
+    prepare_derived_transpose,
     prepare_status_check,
 )
 
@@ -186,7 +190,7 @@ def case(kind, index):
 
 
 def test_changed_counts_layouts_and_alignment_reuse_three_fixed_modules_and_exact_bytes():
-    kernels = tuple(_compiled(torch.cuda.current_device(), p) for p in range(3))
+    kernels = tuple(_compiled(torch.cuda.current_device(), p) for p in range(4))
     misses = _compiled.cache_info().misses
     variants = [
         [(17, 1)],
@@ -216,7 +220,7 @@ def test_changed_counts_layouts_and_alignment_reuse_three_fixed_modules_and_exac
         _launch(group, scratch, torch.zeros(1, dtype=torch.int32, device="cuda"))()
         for _, _, storage, _, expected in items:
             torch.testing.assert_close(storage, expected, rtol=0, atol=0)
-        assert group.tiles == sum(count * math.ceil(c[0] / BLOCK) for c, count in group.contracts)
+        assert group.tiles == sum(p.tiles for p in group.programs)
         if (4100, 4) in kinds:
             assert group.word32_contracts > 0
         assert _compiled.cache_info().misses == misses
@@ -243,7 +247,14 @@ def test_grid_stride_covers_group_boundaries_empty_groups_and_partial_tiles():
     group.bind(source)
     misses = _compiled.cache_info().misses
     error = torch.zeros(1, dtype=torch.int32, device="cuda")
-    assert group.grid_ctas == sum(min(p.tiles, 4 * p.resident_ctas) for p in group.programs)
+    assert group.grid_ctas == sum(
+        (
+            p.tiles
+            if p.family in ("packed", "word_affine")
+            else min(p.tiles, (BLOCKED_2D_WAVES if p.family == "blocked_2d" else RESIDENT_WAVES) * p.resident_ctas)
+        )
+        for p in group.programs
+    )
     for grid in (1, 2, 4, group.tiles - 1, group.tiles, group.tiles + 1):
         for program in group.programs:
             program.grid = (grid, 1, 1)
@@ -376,3 +387,86 @@ def test_packed_row2d_actual_lowering_wide_tile_coordinates():
     result = torch.empty_like(source)
     _row_probe[(len(bases),)](source, metadata, result)
     torch.testing.assert_close(result, torch.tensor(expected, device="cuda"), rtol=0, atol=0)
+
+
+def test_blocked_2d_family_exactness_tail_masking_and_error_gate():
+    cases = [
+        # 4D swap-AB w13 scale layout: (outer=2, P=4, Q=16, C=36, 4) -> non-multiple-of-32 C_len!
+        ((2, 4, 16, 36, 4), (36 * 512, 4, 16, 512, 1)),
+        # 4D w2 scale layout: (outer=3, P=4, Q=32, C=32, 4)
+        ((3, 4, 32, 32, 4), (32 * 512, 4, 16, 512, 1)),
+        # 3D (outer=1): (P=4, Q=16, C=20, 4) -> non-multiple-of-32 C_len!
+        ((4, 16, 20, 4), (4, 16, 512, 1)),
+    ]
+    contracts, targets, storages, expected, offsets = [], [], [], [], []
+    src_pos = 0
+    for shape, stride in cases:
+        size = math.prod(shape)
+        extent = 1 + sum((n - 1) * s for n, s in zip(shape, stride, strict=True))
+        storage = torch.full((extent + 64,), 0x5A, dtype=torch.uint8, device="cuda")
+        target = storage.as_strided(shape, stride, 16)
+        contracts.append(((size, (size,), (1,), shape, stride), 1))
+        targets.append(target)
+        storages.append(storage)
+        offsets.append(src_pos)
+        src_pos += (size + 15) // 16 * 16
+    scratch = torch.randint(256, (src_pos,), dtype=torch.uint8, device="cuda")
+    for offset, target, storage, (contract, _) in zip(offsets, targets, storages, contracts, strict=True):
+        before = storage.clone()
+        target.bitwise_xor_(scratch[offset : offset + contract[0]].reshape(target.shape))
+        expected.append(storage.clone())
+        storage.copy_(before)
+    group = ByteApplyGroup(offsets, [t.data_ptr() for t in targets], tuple(contracts))
+    group.prepare_metadata(scratch.device.index)
+    assert [p.family for p in group.programs] == ["blocked_2d"]
+    assert group.word32_contracts == len(cases)
+    group.bind(scratch)
+    error = torch.ones(1, dtype=torch.int32, device="cuda")
+    launch = _launch(group, scratch, error)
+    # Sticky error gate must prevent all writes.
+    launch()
+    for storage in storages:
+        assert bool(torch.all(storage == 0x5A))
+    error.zero_()
+    launch()
+    for storage, exp in zip(storages, expected, strict=True):
+        torch.testing.assert_close(storage, exp, rtol=0, atol=0)
+    assert PACKED_BLOCK == 4096
+
+
+def test_batched_derived_transpose_exactness_cache_and_error_gate():
+    from miles.backends.sglang_utils.gpu_delta.bindings import DerivedImage
+
+    device = torch.device("cuda")
+    # Mix multiple-of-32 and non-multiple-of-32 3D strided BF16 views plus a non-3D fallback.
+    kv1 = torch.randn((4 * (64 + 32), 64), dtype=torch.bfloat16, device=device)
+    src1 = kv1.unflatten(0, (4, 96))[:, :64, :]
+    dst1_phys = torch.full((4, 64, 64), -1.0, dtype=torch.bfloat16, device=device)
+    dst1 = dst1_phys.transpose(1, 2)
+
+    kv2 = torch.randn((3 * (37 + 19), 65), dtype=torch.bfloat16, device=device)
+    src2 = kv2.unflatten(0, (3, 56))[:, :37, :]
+    dst2_phys = torch.full((3, 65, 37), -2.0, dtype=torch.bfloat16, device=device)
+    dst2 = dst2_phys.transpose(1, 2)
+
+    fb_src = torch.randn((16,), dtype=torch.float32, device=device)
+    fb_dst = torch.zeros((16,), dtype=torch.float32, device=device)
+
+    images = [
+        DerivedImage("a", dst1, src1),
+        DerivedImage("b", dst2, src2),
+        DerivedImage("fb", fb_dst, fb_src),
+    ]
+    error = torch.ones(1, dtype=torch.int32, device=device)
+    launch, fallback, cache = prepare_derived_transpose(images, error)
+    assert launch is not None and len(fallback) == 1 and fallback[0].name == "fb"
+    # Sticky error gate keeps destinations unchanged.
+    launch()
+    assert bool(torch.all(dst1_phys == -1.0)) and bool(torch.all(dst2_phys == -2.0))
+    # Cache reuse returns identical launch callable.
+    launch2, fallback2, cache2 = prepare_derived_transpose(images, error, cache)
+    assert launch2 is launch and cache2 is cache and len(fallback2) == 1
+    error.zero_()
+    launch()
+    torch.testing.assert_close(dst1, src1, rtol=0, atol=0)
+    torch.testing.assert_close(dst2, src2, rtol=0, atol=0)

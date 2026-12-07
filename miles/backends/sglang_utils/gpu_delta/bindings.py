@@ -90,6 +90,10 @@ class TensorBinding:
             raise ValueError(f"a raw-mask binding targets one typed tensor: {self.name}")
         self.raw_ue8m0 = self.format == "fp8-block128-ue8m0" and self.dtype == "U8"
         self._selection = tuple(slice(start, stop) for start, stop in self.slices)
+        self._full_selection = all(
+            start == 0 and stop == extent for (start, stop), extent in zip(self.slices, self.shape, strict=True)
+        )
+        self._canonical_nbytes = math.prod(self.shape) * self.torch_dtype.itemsize
         layer = _LAYER_RE.search(self.name)
         self.layer = int(layer[1]) if layer else None
 
@@ -134,7 +138,15 @@ def prepare_raw_xor(items, derived_targets=()):
     groups, prepared = {}, []
     for binding, payload in items:
         (target,) = binding.storage
-        mask = binding.selected_bytes(payload).reshape(-1)
+        mask = (
+            payload
+            if binding._full_selection
+            and payload.ndim == 1
+            and payload.dtype == torch.uint8
+            and payload.is_contiguous()
+            and payload.numel() == binding._canonical_nbytes
+            else binding.selected_bytes(payload).reshape(-1)
+        )
         if not binding.raw_ue8m0 and binding.torch_dtype == target.dtype and id(target) not in derived_targets:
             prepared.append((target, mask, None))
         else:
@@ -488,8 +500,12 @@ class ConsumerSnapshot:
 
     def check_objects(self):
         current = self.read()
-        if len(current) != len(self.objects) or any(a is not b for a, b in zip(current, self.objects, strict=False)):
+        expected = self.objects
+        if len(current) != len(expected):
             raise RuntimeError("GPU delta consumer storage changed; readmission required")
+        for a, b in zip(current, expected, strict=False):
+            if a is not b:
+                raise RuntimeError("GPU delta consumer storage changed; readmission required")
 
 
 def _output_dim(param):

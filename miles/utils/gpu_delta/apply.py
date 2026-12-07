@@ -10,11 +10,20 @@ import triton
 import triton.language as tl
 
 BLOCK = 2048
+PACKED_BLOCK = 4096
 WARPS = 4
 RESIDENT_WAVES = 4
+BLOCKED_2D_P = 4
+BLOCKED_2D_Q = 16
+BLOCKED_2D_C = 32
+BLOCKED_2D_WARPS = 2
+BLOCKED_2D_WAVES = 8
+TRANSPOSE_TILE = 32
+TRANSPOSE_WARPS = 4
 MAX_AXES = 64
 _INT64_MAX = (1 << 63) - 1
 _MAX_TILES = (1 << 31) - 1
+_FAMILIES = ("packed", "word_affine", "general", "blocked_2d")
 
 
 @lru_cache(maxsize=None, typed=True)
@@ -270,7 +279,7 @@ def _apply_record(
     # Active contracts have at most INT32_MAX tiles by admission. Only byte
     # offsets/affine coordinates need int64; variable tile division uses uint32.
     per_item = tl.cdiv(size, BLOCK).to(tl.uint32)
-    DTYPE: tl.constexpr = tl.uint32 if WORD == 4 else tl.uint8
+    DTYPE: tl.constexpr = tl.uint64 if WORD == 8 else (tl.uint32 if WORD == 4 else tl.uint8)
     ELEMENTS: tl.constexpr = 512
     # A CTA may visit several tiles of this group. Keep record selection and
     # scalar geometry outside that loop, then search again only across END.
@@ -304,9 +313,10 @@ def _apply_record(
         else:
             # Keep loads/stores inside their uniform access-mode branches:
             # merging row starts first loses the contiguous address proof.
-            # Packed WORD4 uses one subtile; general byte fallback uses four.
+            # Packed WORD8 and general WORD4 use one subtile; byte fallback uses four.
+            parts: tl.constexpr = 1 if WORD >= 4 else 4
             part = 0
-            while part < 4 // WORD:
+            while part < parts:
                 subbase = base + part * ELEMENTS * WORD
                 value = _load_source(
                     source,
@@ -360,55 +370,322 @@ def _xor_batch(pointers, metadata, error, BLOCK: tl.constexpr, FAMILY: tl.conste
                 else:
                     low = middle + 1
             record = tl.load(metadata + 1 + groups + low)
-            word = tl.load(metadata + record + 5)
-            if FAMILY != 2 or word == 4:
-                source_alignment = tl.load(metadata + record + 3)
-                target_alignment = tl.load(metadata + record + 4)
-                if (source_alignment >= 16) & (target_alignment >= 16):
-                    tile = _apply_record(
-                        pointers,
-                        metadata,
-                        record,
-                        tile,
-                        tile_stride,
-                        4,
-                        16,
-                        BLOCK,
-                        FAMILY,
-                    )
-                else:
-                    tile = _apply_record(
-                        pointers,
-                        metadata,
-                        record,
-                        tile,
-                        tile_stride,
-                        4,
-                        4,
-                        BLOCK,
-                        FAMILY,
-                    )
+            if FAMILY == 0:
+                tile = _apply_record(
+                    pointers,
+                    metadata,
+                    record,
+                    tile,
+                    tile_stride,
+                    8,
+                    16,
+                    BLOCK,
+                    FAMILY,
+                )
             else:
-                tile = _apply_record(pointers, metadata, record, tile, tile_stride, 1, 1, BLOCK, FAMILY)
+                word = tl.load(metadata + record + 5)
+                if FAMILY != 2 or word == 4:
+                    source_alignment = tl.load(metadata + record + 3)
+                    target_alignment = tl.load(metadata + record + 4)
+                    if (source_alignment >= 16) & (target_alignment >= 16):
+                        tile = _apply_record(
+                            pointers,
+                            metadata,
+                            record,
+                            tile,
+                            tile_stride,
+                            4,
+                            16,
+                            BLOCK,
+                            FAMILY,
+                        )
+                    else:
+                        tile = _apply_record(
+                            pointers,
+                            metadata,
+                            record,
+                            tile,
+                            tile_stride,
+                            4,
+                            4,
+                            BLOCK,
+                            FAMILY,
+                        )
+                else:
+                    tile = _apply_record(pointers, metadata, record, tile, tile_stride, 1, 1, BLOCK, FAMILY)
+
+
+@triton.jit
+def _xor_blocked_2d(
+    pointers,
+    metadata,
+    error,
+    TILE_P: tl.constexpr,
+    TILE_Q: tl.constexpr,
+    TILE_C: tl.constexpr,
+):
+    # 2D-tiled coalesced transpose-XOR for word4 contracts of normalized word shape
+    # (outer?, P, Q, C) with target strides (s_outer?, 1, P, s_c), coalescing both
+    # source reads (along C) and target read-modify-writes (along Q*P).
+    if tl.load(error) != 0:
+        return
+    tile = tl.program_id(0).to(tl.int64)
+    tile_stride = tl.num_programs(0).to(tl.int64)
+    groups = tl.load(metadata)
+    total = tl.load(metadata + groups)
+
+    r_flat = tl.arange(0, TILE_P * TILE_Q)
+    r_p = (r_flat // TILE_Q).to(tl.int64)
+    r_q = (r_flat % TILE_Q).to(tl.int64)
+    c_idx = tl.arange(0, TILE_C).to(tl.int64)
+    t_idx = tl.arange(0, TILE_Q * TILE_P).to(tl.int64)
+
+    while tile < total:
+        low = tl.full((), 0, tl.int64)
+        high = groups
+        while low < high:
+            middle = (low + high) // 2
+            end = tl.load(metadata + 1 + middle)
+            if tile < end:
+                high = middle
+            else:
+                low = middle + 1
+        rec = tl.load(metadata + 1 + groups + low)
+        # [0]=count, [1]=position, [2]=first, [3]=end, [4]=outer_len, [5]=Q_len,
+        # [6]=C_len, [7]=s_outer, [8]=s_c, [9]=q_blocks, [10]=c_blocks, [11]=per_item
+        count = tl.load(metadata + rec)
+        position = tl.load(metadata + rec + 1)
+        first = tl.load(metadata + rec + 2)
+        end = tl.load(metadata + rec + 3)
+        Q_len = tl.load(metadata + rec + 5)
+        C_len = tl.load(metadata + rec + 6)
+        s_outer = tl.load(metadata + rec + 7)
+        s_c = tl.load(metadata + rec + 8)
+        q_blocks = tl.load(metadata + rec + 9).to(tl.uint32)
+        c_blocks = tl.load(metadata + rec + 10).to(tl.uint32)
+        per_item = tl.load(metadata + rec + 11).to(tl.uint32)
+        per_outer = q_blocks * c_blocks
+
+        C_m = tl.multiple_of(C_len, 4)
+        s_c_m = tl.multiple_of(s_c, 4)
+        s_o_m = tl.multiple_of(s_outer, 4)
+        c_contig = tl.max_contiguous(tl.multiple_of(c_idx, TILE_C), TILE_C)
+        t_contig = tl.max_contiguous(tl.multiple_of(t_idx, TILE_Q * TILE_P), TILE_Q * TILE_P)
+        src_row_offs = r_p * (Q_len * C_m) + r_q * C_m
+
+        while tile < end:
+            local = (tile - first).to(tl.uint32)
+            item = local // per_item
+            rem = local - item * per_item
+            o = rem // per_outer
+            rem2 = rem - o * per_outer
+            qb = rem2 // c_blocks
+            cb = rem2 - qb * c_blocks
+
+            source = tl.multiple_of(tl.load(pointers + position + item), 16).to(tl.pointer_type(tl.uint32))
+            target = tl.multiple_of(tl.load(pointers + position + count + item), 16).to(tl.pointer_type(tl.uint32))
+
+            c0 = (cb * TILE_C).to(tl.int64)
+            q0 = (qb * TILE_Q).to(tl.int64)
+            c_mask = (c0 + c_idx) < C_len
+
+            src_base = o.to(tl.int64) * (TILE_P * Q_len * C_m) + q0 * C_m + tl.multiple_of(c0, TILE_C)
+            src_ptrs = source + src_base + src_row_offs[:, None] + c_contig[None, :]
+            v = tl.load(src_ptrs, mask=c_mask[None, :], other=0)
+
+            v = tl.reshape(v, (TILE_P, TILE_Q, TILE_C))
+            v = tl.permute(v, (2, 1, 0))
+            v = tl.reshape(v, (TILE_C, TILE_Q * TILE_P))
+
+            dst_base = o.to(tl.int64) * s_o_m + tl.multiple_of(c0, TILE_C) * s_c_m + q0 * TILE_P
+            dst_ptrs = target + dst_base + c_idx[:, None] * s_c_m + t_contig[None, :]
+            prev = tl.load(dst_ptrs, mask=c_mask[:, None], other=0)
+            tl.store(dst_ptrs, v ^ prev, mask=c_mask[:, None])
+            tile += tile_stride
+
+
+@triton.jit
+def _batched_transpose_2d(pointers, metadata, error, TILE: tl.constexpr):
+    """Batched 2D-tiled bitwise 16-bit transpose-copy for CUDA 3D DerivedImages, gated on sticky error."""
+    if tl.load(error) != 0:
+        return
+    tile = tl.program_id(0).to(tl.int64)
+    tile_stride = tl.num_programs(0).to(tl.int64)
+    groups = tl.load(metadata)
+    total = tl.load(metadata + groups)
+    offs = tl.arange(0, TILE).to(tl.int64)
+
+    while tile < total:
+        low = tl.full((), 0, tl.int64)
+        high = groups
+        while low < high:
+            middle = (low + high) // 2
+            end = tl.load(metadata + 1 + middle)
+            if tile < end:
+                high = middle
+            else:
+                low = middle + 1
+        rec = tl.load(metadata + 1 + groups + low)
+        # [0]=count, [1]=pos, [2]=first, [3]=end, [4]=H, [5]=R, [6]=C,
+        # [7]=src_h, [8]=src_r, [9]=dst_h, [10]=dst_c, [11]=r_tiles, [12]=c_tiles
+        count = tl.load(metadata + rec)
+        pos = tl.load(metadata + rec + 1)
+        first = tl.load(metadata + rec + 2)
+        end = tl.load(metadata + rec + 3)
+        H = tl.load(metadata + rec + 4).to(tl.uint32)
+        R = tl.load(metadata + rec + 5)
+        C = tl.load(metadata + rec + 6)
+        src_h = tl.load(metadata + rec + 7)
+        src_r = tl.load(metadata + rec + 8)
+        dst_h = tl.load(metadata + rec + 9)
+        dst_c = tl.load(metadata + rec + 10)
+        r_tiles = tl.load(metadata + rec + 11).to(tl.uint32)
+        c_tiles = tl.load(metadata + rec + 12).to(tl.uint32)
+        per_head = r_tiles * c_tiles
+        per_item = H * per_head
+
+        while tile < end:
+            local = (tile - first).to(tl.uint32)
+            item = local // per_item
+            rem = local - item * per_item
+            h = rem // per_head
+            rem2 = rem - h * per_head
+            rt = rem2 // c_tiles
+            ct = rem2 - rt * c_tiles
+
+            src = tl.load(pointers + pos + item).to(tl.pointer_type(tl.uint16))
+            dst = tl.load(pointers + pos + count + item).to(tl.pointer_type(tl.uint16))
+            r0 = (rt * TILE).to(tl.int64)
+            c0 = (ct * TILE).to(tl.int64)
+            rr = r0 + offs
+            cc = c0 + offs
+            rm = rr < R
+            cm = cc < C
+            src_offs = h.to(tl.int64) * src_h + rr[:, None] * src_r + cc[None, :]
+            val = tl.load(src + src_offs, mask=rm[:, None] & cm[None, :], other=0, eviction_policy="evict_first")
+            val_t = tl.trans(val)
+            dst_offs = h.to(tl.int64) * dst_h + cc[:, None] * dst_c + rr[None, :]
+            tl.store(dst + dst_offs, val_t, mask=cm[:, None] & rm[None, :], eviction_policy="evict_first")
+            tile += tile_stride
+
+
+@lru_cache(maxsize=None, typed=True)
+def _compiled_transpose(device_index):
+    """Load one batched 2D transpose-copy kernel per CUDA device."""
+    with torch.cuda.device(device_index):
+        kernel = _batched_transpose_2d.warmup(
+            torch.int64,
+            torch.int64,
+            torch.int32,
+            TRANSPOSE_TILE,
+            grid=(1, 1, 1),
+            num_warps=TRANSPOSE_WARPS,
+        )
+        _ = kernel.run
+        return kernel
+
+
+def prepare_derived_transpose(images, error, cache=None):
+    """Partition 3D transposed 16-bit CUDA DerivedImages into one batched Triton launch.
+
+    Returns ``(launch_callable_or_None, fallback_images, cache_entry_or_None)``.
+    """
+    grouped = {}
+    fallback = []
+    device = None
+    for image in images:
+        src = image.source
+        dst = image.destination
+        if (
+            src.device.type == "cuda"
+            and dst.device == src.device
+            and src.element_size() == 2
+            and dst.element_size() == 2
+            and src.ndim == 3
+            and dst.ndim == 3
+            and src.shape == dst.shape
+            and src.stride(2) == 1
+            and dst.stride(1) == 1
+            and src.numel() > 0
+            and (device is None or src.device == device)
+        ):
+            device = src.device
+            H, R, C = src.shape
+            key = (H, R, C, src.stride(0), src.stride(1), dst.stride(0), dst.stride(2))
+            grouped.setdefault(key, ([], []))[0].append(src.data_ptr())
+            grouped[key][1].append(dst.data_ptr())
+        else:
+            fallback.append(image)
+    if not grouped:
+        return None, fallback, cache
+
+    cache_key = (
+        device.index,
+        error.data_ptr(),
+        tuple((key, tuple(srcs), tuple(dsts)) for key, (srcs, dsts) in grouped.items()),
+    )
+    if cache is not None and cache[0] == cache_key:
+        return cache[1], fallback, cache
+
+    pointers_list = []
+    records = []
+    pos = 0
+    first = 0
+    for (H, R, C, src_h, src_r, dst_h, dst_c), (srcs, dsts) in grouped.items():
+        count = len(srcs)
+        r_tiles = triton.cdiv(R, TRANSPOSE_TILE)
+        c_tiles = triton.cdiv(C, TRANSPOSE_TILE)
+        end = first + count * H * r_tiles * c_tiles
+        if end > _MAX_TILES:
+            return None, list(images), cache
+        records.append((count, pos, first, end, H, R, C, src_h, src_r, dst_h, dst_c, r_tiles, c_tiles))
+        pointers_list.extend(srcs)
+        pointers_list.extend(dsts)
+        pos += 2 * count
+        first = end
+    meta_values = [len(records)] + [0] * (2 * len(records))
+    for i, rec in enumerate(records):
+        meta_values[1 + i] = rec[3]
+        meta_values[1 + len(records) + i] = len(meta_values)
+        meta_values.extend(rec)
+    host_ptrs = torch.tensor(pointers_list, dtype=torch.int64, pin_memory=True)
+    host_meta = torch.tensor(meta_values, dtype=torch.int64, pin_memory=True)
+    dev_ptrs = host_ptrs.to(device, non_blocking=True)
+    dev_meta = host_meta.to(device, non_blocking=True)
+    kernel = _compiled_transpose(device.index)
+    launch = partial(kernel[(first, 1, 1)], dev_ptrs, dev_meta, error)
+    return launch, fallback, (cache_key, launch, dev_ptrs, dev_meta, host_ptrs, host_meta)
 
 
 @lru_cache(maxsize=None, typed=True)
 def _compiled(device_index, family):
-    """Three fixed access families per device, all loaded before pause."""
+    """Four fixed access families per device, all loaded before pause."""
     if type(device_index) is not int or not 0 <= device_index < torch.cuda.device_count():
         raise ValueError("invalid GPU delta apply device")
-    if type(family) is not int or family not in (0, 1, 2):
+    if type(family) is not int or family not in (0, 1, 2, 3):
         raise ValueError("invalid GPU delta apply family")
     with torch.cuda.device(device_index):
-        kernel = _xor_batch.warmup(
-            torch.int64,
-            torch.int64,
-            torch.int32,
-            BLOCK,
-            family,
-            grid=(1, 1, 1),
-            num_warps=WARPS,
-        )
+        if family == 3:
+            kernel = _xor_blocked_2d.warmup(
+                torch.int64,
+                torch.int64,
+                torch.int32,
+                BLOCKED_2D_P,
+                BLOCKED_2D_Q,
+                BLOCKED_2D_C,
+                grid=(1, 1, 1),
+                num_warps=BLOCKED_2D_WARPS,
+            )
+        else:
+            kernel = _xor_batch.warmup(
+                torch.int64,
+                torch.int64,
+                torch.int32,
+                PACKED_BLOCK if family == 0 else BLOCK,
+                family,
+                grid=(1, 1, 1),
+                num_warps=WARPS,
+            )
         _ = kernel.run
         _resident_ctas(kernel, device_index)
         return kernel
@@ -459,12 +736,12 @@ def _word_bytes(contract, alignment):
     return 4 if size % 4 == 0 and min(alignment) >= 4 and aligned_rows else 1
 
 
-def _row_alignment(shape, stride, alignment):
-    mode = _access_mode(shape, stride, BLOCK)
+def _row_alignment(shape, stride, alignment, block=BLOCK):
+    mode = _access_mode(shape, stride, block)
     if mode in (0, 1):
         return alignment
     elif mode == 2:
-        # The inner row coordinate is BLOCK aligned. Include every active outer
+        # The inner row coordinate is block-aligned. Include every active outer
         # stride so a 16 B base pointer never overstates a 4 B-aligned row start.
         return math.gcd(alignment, *(step for n, step in zip(shape[:-1], stride[:-1], strict=False) if n > 1))
     else:
@@ -491,45 +768,85 @@ def _validate_contract(contract, count):
         raise ValueError("GPU delta apply tile count overflow")
 
 
+def _blocked_2d_record(ts, tt, count, alignment, position):
+    """Return a compact 2D blocked-transpose record if the word4 target satisfies the coalesced tile contract."""
+    if (
+        min(alignment) < 16
+        or len(ts) not in (3, 4)
+        or ts[-3] != BLOCKED_2D_P
+        or tt[-3] != 1
+        or tt[-2] != BLOCKED_2D_P
+        or ts[-2] % BLOCKED_2D_Q != 0
+        or ts[-1] % 4 != 0
+        or tt[-1] % 4 != 0
+        or (len(ts) == 4 and tt[0] % 4 != 0)
+    ):
+        return None
+    outer_len = ts[0] if len(ts) == 4 else 1
+    s_outer = tt[0] if len(ts) == 4 else 0
+    q_len, c_len, s_c = ts[-2], ts[-1], tt[-1]
+    q_blocks = q_len // BLOCKED_2D_Q
+    c_blocks = triton.cdiv(c_len, BLOCKED_2D_C)
+    per_item = outer_len * q_blocks * c_blocks
+    if per_item > _MAX_TILES or (count and count * per_item > _MAX_TILES):
+        return None
+    # [0]=count, [1]=position, [2]=first, [3]=end, [4]=outer_len, [5]=Q_len,
+    # [6]=C_len, [7]=s_outer, [8]=s_c, [9]=q_blocks, [10]=c_blocks, [11]=per_item
+    return (count, position, 0, 0, outer_len, q_len, c_len, s_outer, s_c, q_blocks, c_blocks, per_item)
+
+
 def _record(contract, count, alignment, position):
     """Prepare one record from its validated byte contract and pointer position.
 
-    Classify once in byte units. Only word-affine coordinate descriptors are then
-    normalized into uint32-word units; size/count/tile fields remain byte-based.
+    Classify once in byte units. Only word-affine / blocked-2D coordinate
+    descriptors are then normalized into uint32-word units.
     """
     if len(alignment) != 2 or any(a not in (1, 2, 4, 8, 16) for a in alignment):
         raise ValueError("invalid GPU delta apply pointer alignment")
     if type(position) is not int or not 0 <= position <= _INT64_MAX - 2 * count:
         raise ValueError("GPU delta apply pointer position overflow")
     size, ss, st, ts, tt = contract
-    source_mode = _access_mode(ss, st, BLOCK)
-    target_mode = _access_mode(ts, tt, BLOCK)
-    alignment = (
-        _row_alignment(ss, st, alignment[0]),
-        _row_alignment(ts, tt, alignment[1]),
+    # Fast path (family 0): 4 KiB uint64 packed tiles when 16B-aligned and 8B-divisible.
+    source_mode_4k = _access_mode(ss, st, PACKED_BLOCK)
+    target_mode_4k = _access_mode(ts, tt, PACKED_BLOCK)
+    align_4k = (
+        _row_alignment(ss, st, alignment[0], PACKED_BLOCK),
+        _row_alignment(ts, tt, alignment[1], PACKED_BLOCK),
     )
-    word = _word_bytes(contract, alignment)
     if (
-        word == 4
-        and source_mode in (1, 2)
-        and target_mode in (1, 2)
-        and (source_mode == 1 or len(ss) == 2)
-        and (target_mode == 1 or len(ts) == 2)
+        size % 8 == 0
+        and min(align_4k) >= 16
+        and source_mode_4k in (1, 2)
+        and target_mode_4k in (1, 2)
+        and (source_mode_4k == 1 or len(ss) == 2)
+        and (target_mode_4k == 1 or len(ts) == 2)
     ):
         family = 0
-    elif word == 4 and source_mode == 1:
-        family = 1
-        # Discard inactive axes before dividing potentially arbitrary strides.
-        # WORD4 admission proves divisibility of every active outer stride and
-        # the contiguous inner length. A four-byte inner axis becomes unit.
-        ts, tt = _normalize(ts, tt)
-        ts, tt = _normalize(
-            (*ts[:-1], ts[-1] // 4),
-            (*(step // 4 for step in tt[:-1]), 1),
-        )
-        ss, st = (size // 4,), (1,)
+        source_mode, target_mode, alignment, word = source_mode_4k, target_mode_4k, align_4k, 8
     else:
-        family = 2
+        source_mode = _access_mode(ss, st, BLOCK)
+        target_mode = _access_mode(ts, tt, BLOCK)
+        alignment = (
+            _row_alignment(ss, st, alignment[0], BLOCK),
+            _row_alignment(ts, tt, alignment[1], BLOCK),
+        )
+        word = _word_bytes(contract, alignment)
+        if word == 4 and source_mode == 1 and not (target_mode == 1 or (target_mode == 2 and len(ts) == 2)):
+            # Discard inactive axes before dividing potentially arbitrary strides.
+            # WORD4 admission proves divisibility of every active outer stride and
+            # the contiguous inner length. A four-byte inner axis becomes unit.
+            ts, tt = _normalize(ts, tt)
+            ts, tt = _normalize(
+                (*ts[:-1], ts[-1] // 4),
+                (*(step // 4 for step in tt[:-1]), 1),
+            )
+            blocked = _blocked_2d_record(ts, tt, count, alignment, position)
+            if blocked is not None:
+                return 3, blocked, True
+            family = 1
+            ss, st = (size // 4,), (1,)
+        else:
+            family = 2
     axes = max(len(ss), len(ts))
     values = [
         size,
@@ -546,20 +863,29 @@ def _record(contract, count, alignment, position):
     for shape, stride in ((ss, st), (ts, tt)):
         values.extend((*shape, *((1,) * (axes - len(shape)))))
         values.extend((*stride, *((0,) * (axes - len(stride)))))
-    return family, tuple(values)
+    return family, tuple(values), word >= 4
 
 
-def _metadata(records):
+def _metadata(records, family=None):
     """Assemble one family's END/index header and records, padded to 16 bytes."""
     values = [len(records)] + [0] * (2 * len(records))
     first = 0
+    block = PACKED_BLOCK if family == 0 else BLOCK
     for index, record in enumerate(records):
-        end = first + record[6] * triton.cdiv(record[0], BLOCK)
-        if end > _MAX_TILES:
-            raise ValueError("GPU delta apply metadata overflow")
-        values[1 + index] = end
-        values[1 + len(records) + index] = len(values)
-        values.extend((*record[:8], first, end, *record[10:]))
+        if family == 3:
+            end = first + record[0] * record[11]
+            if end > _MAX_TILES:
+                raise ValueError("GPU delta apply metadata overflow")
+            values[1 + index] = end
+            values[1 + len(records) + index] = len(values)
+            values.extend((*record[:2], first, end, *record[4:]))
+        else:
+            end = first + record[6] * triton.cdiv(record[0], block)
+            if end > _MAX_TILES:
+                raise ValueError("GPU delta apply metadata overflow")
+            values[1 + index] = end
+            values[1 + len(records) + index] = len(values)
+            values.extend((*record[:8], first, end, *record[10:]))
         first = end
     # Preserve the precompiled pointer signature for the next slab slice.
     if len(values) % 2:
@@ -585,7 +911,7 @@ def _launch_prebound(calls):
 
 @dataclass
 class ByteApplyGroup:
-    """A runtime batch partitioned into three fixed, prewarmed access families."""
+    """A runtime batch partitioned into four fixed, prewarmed access families."""
 
     sources: list[int]
     targets: list[int]
@@ -613,7 +939,7 @@ class ByteApplyGroup:
         if sum(count * triton.cdiv(c[0], BLOCK) for c, count in self.contracts) > _MAX_TILES:
             raise ValueError("GPU delta apply launch grid overflow")
         self.contracts = tuple(((c[0], *(tuple(part) for part in c[1:])), count) for c, count in self.contracts)
-        self.kernels = tuple(_compiled(device_index, family) for family in range(3))
+        self.kernels = tuple(_compiled(device_index, family) for family in range(len(_FAMILIES)))
         self.resident_ctas = tuple(_resident_ctas(kernel, device_index) for kernel in self.kernels)
         # Snapshot geometry: no caller-owned mutable pointer lists enter the
         # preplanned descriptor template. Actual scratch addresses remain unknown.
@@ -697,32 +1023,34 @@ class ByteApplyGroup:
         """Build descriptors and launch programs once, before pause."""
         # Keep the single global pointer table in its original order. Only
         # descriptor records are partitioned, with original pointer positions.
-        position, families, self.word32_contracts = 0, [[], [], []], 0
+        position, families, self.word32_contracts = 0, [[] for _ in _FAMILIES], 0
         for (contract, count), alignment in zip(self.contracts, alignments, strict=False):
-            family, record = _record(contract, count, alignment, position)
+            family, record, is_word32 = _record(contract, count, alignment, position)
             families[family].append(record)
-            self.word32_contracts += record[5] == 4
+            self.word32_contracts += is_word32
             position += 2 * count
         self.metadata_rows, self.programs, self.tiles = [], [], 0
         for family, records in enumerate(families):
-            rows, tiles = _metadata(records)
+            rows, tiles = _metadata(records, family)
             start = len(self.metadata_rows)
             self.metadata_rows.extend(rows)
             self.tiles += tiles
             if tiles:
                 resident = self.resident_ctas[family]
-                # Keep the fixed family policy: word-affine uses a full grid;
-                # packed/general reuse descriptors over four occupancy waves.
-                # Broader word-affine admission requires fresh measurements.
-                if family == 1:
+                # Fixed per-family grid policies measured on Blackwell B300:
+                # packed (4 KiB uint64) and word_affine use a full grid;
+                # blocked_2d uses 8 residency waves (WARPS=2); general uses 4 waves.
+                if family in (0, 1):
                     grid_ctas = tiles
-                elif family in (0, 2):
+                elif family == 2:
                     grid_ctas = min(tiles, RESIDENT_WAVES * resident)
+                elif family == 3:
+                    grid_ctas = min(tiles, BLOCKED_2D_WAVES * resident)
                 else:
                     raise ValueError(f"invalid GPU delta apply family: {family}")
                 self.programs.append(
                     ApplyProgram(
-                        ("packed", "word_affine", "general")[family],
+                        _FAMILIES[family],
                         self.kernels[family],
                         start,
                         len(self.metadata_rows),

@@ -154,59 +154,103 @@ class NvcompDecoder(_NvcompApi):
         return workspace
 
     def _frame_geometry(self, table, counts, input_base, input_bytes):
-        """Validate numeric rows and derive workspace/output bounds in one pass."""
+        """Validate numeric rows and derive workspace/output bounds in one vectorized pass."""
         if table.dtype != np.int64 or table.shape != (4, sum(counts)) or not table.flags.c_contiguous:
             raise ValueError("Expected contiguous int64(4,N) frame metadata")
         if not 0 <= input_base <= _INT64_MAX - input_bytes:
             raise ValueError("Input pointer arithmetic exceeds signed metadata")
         slots = self.decoded_slot_count
-        bounds, remainders, geometry = [0] * slots, [None] * slots, []
+        bounds, remainders = [0] * slots, [None] * slots
+        n_batches = len(counts)
+        total_frames = table.shape[1]
+        if total_frames == 0:
+            return [(0, 0, 0)] * n_batches, bounds, remainders
+        inputs, encoded, decoded, outputs = table
         maximum = self.maximum_chunk_bytes
         decoded_limit = min(MAX_FRAME_BYTES, maximum)
         in_align = self.alignments.input
         out_align = self.alignments.output
-        offset = 0
-        for index, count in enumerate(counts):
-            inputs, encoded, decoded, outputs = table[:, offset : offset + count]
-            offset += count
-            slot = index % slots
-            if not count:
-                geometry.append((0, 0, 0))
-                continue
-            # HARDWARE does not check oversized buffers. Check actual lengths,
-            # not the compressor's worst-case allocation: compressible 4 MiB
-            # frames can fit the device limit.
-            decoded_max = int(decoded.max())
-            if (
-                int(decoded.min()) <= 0
-                or decoded_max > decoded_limit
-                or int(encoded.min()) <= 0
-                or int(encoded.max()) > maximum
-            ):
-                raise ValueError(
-                    "GPU-delta frames require positive lengths, <=4 MiB "
-                    f"output and both lengths <= device limit {maximum}"
-                )
-            if int(inputs.min()) < 0 or np.any(inputs > input_bytes - encoded):
+
+        # HARDWARE does not check oversized buffers. Check actual lengths,
+        # not the compressor's worst-case allocation: compressible 4 MiB
+        # frames can fit the device limit.
+        d_min, d_max = int(decoded.min()), int(decoded.max())
+        e_min, e_max = int(encoded.min()), int(encoded.max())
+        if d_min <= 0 or d_max > decoded_limit or e_min <= 0 or e_max > maximum:
+            raise ValueError(
+                "GPU-delta frames require positive lengths, <=4 MiB "
+                f"output and both lengths <= device limit {maximum}"
+            )
+        if int(inputs.min()) < 0:
+            raise ValueError("Encoded frame outside input allocation")
+        if input_bytes <= _INT64_MAX - e_max and int(inputs.max()) <= input_bytes:
+            if int((inputs + encoded).max()) > input_bytes:
                 raise ValueError("Encoded frame outside input allocation")
-            if int(outputs.min()) < 0 or np.any(outputs > _INT64_MAX - decoded):
-                raise ValueError("Output arithmetic exceeds signed metadata")
-            if count > 1 and np.any(outputs[1:] < outputs[:-1] + decoded[:-1]):
+        elif np.any(inputs > input_bytes - encoded):
+            raise ValueError("Encoded frame outside input allocation")
+        if int(outputs.min()) < 0:
+            raise ValueError("Output arithmetic exceeds signed metadata")
+        if int(outputs.max()) > _INT64_MAX - d_max and np.any(outputs > _INT64_MAX - decoded):
+            raise ValueError("Output arithmetic exceeds signed metadata")
+
+        counts_arr = np.asarray(counts, dtype=np.int64)
+        ends = np.cumsum(counts_arr)
+        starts = ends - counts_arr
+        nonempty = np.flatnonzero(counts_arr > 0)
+        ne_starts = starts[nonempty]
+        ne_ends = ends[nonempty]
+        ne_counts = counts_arr[nonempty]
+
+        if total_frames > 1:
+            bad = outputs[1:] < outputs[:-1] + decoded[:-1]
+            if len(nonempty) > 1:
+                bad[ne_ends[:-1] - 1] = False
+            if np.any(bad):
                 raise ValueError("Overlapping or unordered decoded frames")
-            if in_align > 1 and np.any((inputs + input_base) % in_align):
-                raise ValueError("Misaligned encoded frame")
-            if out_align > 1:
-                remainder = outputs % out_align
-                first = int(remainder[0])
-                if np.any(remainder != first) or remainders[slot] not in (None, first):
+        if in_align > 1 and np.any((inputs + input_base) % in_align):
+            raise ValueError("Misaligned encoded frame")
+
+        if out_align > 1:
+            rem = outputs % out_align
+            if slots == 1:
+                first = int(rem[0])
+                if np.any(rem != first):
                     raise ValueError("Misaligned decoded frame")
+                remainders[0] = first
             else:
-                first = 0
-            remainders[slot] = first
-            bounds[slot] = max(bounds[slot], int(outputs[-1] + decoded[-1]))
-            if count > _INT64_MAX // decoded_max:
-                raise ValueError("Decoded geometry sum exceeds signed metadata")
-            geometry.append((count, decoded_max, int(decoded.sum())))
+                batch_firsts = rem[ne_starts]
+                if np.any(rem != np.repeat(batch_firsts, ne_counts)):
+                    raise ValueError("Misaligned decoded frame")
+                for idx, first in zip(nonempty.tolist(), batch_firsts.tolist(), strict=True):
+                    slot = idx % slots
+                    if remainders[slot] not in (None, first):
+                        raise ValueError("Misaligned decoded frame")
+                    remainders[slot] = first
+        else:
+            for idx in nonempty.tolist():
+                remainders[idx % slots] = 0
+
+        sums = np.add.reduceat(decoded, ne_starts)
+        maxs = np.maximum.reduceat(decoded, ne_starts)
+        last_idx = ne_ends - 1
+        batch_bounds = outputs[last_idx] + decoded[last_idx]
+        if int(ne_counts.max()) > _INT64_MAX // d_max:
+            for count, decoded_max in zip(ne_counts.tolist(), maxs.tolist(), strict=True):
+                if count > _INT64_MAX // decoded_max:
+                    raise ValueError("Decoded geometry sum exceeds signed metadata")
+        geometry = [(0, 0, 0)] * n_batches
+        for idx, count, decoded_max, decoded_sum, bound in zip(
+            nonempty.tolist(),
+            ne_counts.tolist(),
+            maxs.tolist(),
+            sums.tolist(),
+            batch_bounds.tolist(),
+            strict=True,
+        ):
+            slot = idx % slots
+            if bound > bounds[slot]:
+                bounds[slot] = bound
+            geometry[idx] = (count, decoded_max, decoded_sum)
         return geometry, bounds, remainders
 
     @profiling.annotate("gpu_delta.prepare.decoder_metadata")
@@ -292,6 +336,62 @@ def _pack_inputs(inputs, sizes, alignment):
     return offsets, ranges, int(destinations[-1] + lengths[-1])
 
 
+def _pack_inputs_batches(inputs, sizes, counts, alignment):
+    """Vectorized fast path over all batches, falling back to ``_pack_inputs`` for unsorted/gapped batches."""
+    n = len(inputs)
+    n_batches = len(counts)
+    all_offsets = np.empty(n, dtype=np.int64)
+    ranges_per_batch = [()] * n_batches
+    capacities = [0] * n_batches
+    if not n:
+        return all_offsets, ranges_per_batch, capacities
+    align = max(16, alignment)
+    counts_arr = np.asarray(counts, dtype=np.int64)
+    ends = np.cumsum(counts_arr)
+    starts = ends - counts_arr
+    nonempty = np.flatnonzero(counts_arr > 0)
+    ne_starts = starts[nonempty]
+    ne_ends = ends[nonempty]
+    ne_counts = counts_arr[nonempty]
+
+    # Identify batches that are either unsorted or have >1 coalesced H2D span.
+    fallback = set()
+    if n > 1:
+        prev_end = inputs[:-1] + sizes[:-1]
+        bad = (inputs[1:] < prev_end) | (inputs[1:] > prev_end + (align - 1))
+        if len(nonempty) > 1:
+            bad[ne_ends[:-1] - 1] = False
+        bad_pos = np.flatnonzero(bad)
+        if bad_pos.size:
+            bad_batch_idx = np.searchsorted(ne_ends, bad_pos, side="right")
+            fallback.update(nonempty[bad_batch_idx].tolist())
+
+    if not fallback:
+        batch_starts = np.repeat(inputs[ne_starts], ne_counts)
+        np.subtract(inputs, batch_starts, out=all_offsets)
+        last_idx = ne_ends - 1
+        span_starts = inputs[ne_starts].tolist()
+        span_lengths = (inputs[last_idx] + sizes[last_idx] - inputs[ne_starts]).tolist()
+        for idx, start, length in zip(nonempty.tolist(), span_starts, span_lengths, strict=True):
+            ranges_per_batch[idx] = ((start, 0, length),)
+            capacities[idx] = length
+        return all_offsets, ranges_per_batch, capacities
+
+    for idx, start, end in zip(nonempty.tolist(), ne_starts.tolist(), ne_ends.tolist(), strict=True):
+        if idx in fallback:
+            in_off, ranges, cap = _pack_inputs(inputs[start:end], sizes[start:end], align)
+            all_offsets[start:end] = in_off
+            ranges_per_batch[idx] = ranges
+            capacities[idx] = cap
+        else:
+            s0 = int(inputs[start])
+            np.subtract(inputs[start:end], s0, out=all_offsets[start:end])
+            length = int(inputs[end - 1] + sizes[end - 1]) - s0
+            ranges_per_batch[idx] = ((s0, 0, length),)
+            capacities[idx] = length
+    return all_offsets, ranges_per_batch, capacities
+
+
 class PreparedDecodePlan:
     """Publication metadata and output leases, bound only while paused."""
 
@@ -321,62 +421,88 @@ class PreparedDecodePlan:
         self.input_bounds = [0, 0]
         self.batches = []
         self._all_output_offsets = output_offsets
-        self._all_input_offsets = None if decoder.hardware else np.empty(len(output_offsets), dtype=np.int64)
-        self._odd_frame_mask = np.zeros(len(output_offsets), dtype=bool)
+        self._batch_slices = []
         temporary = workspace.temporary
+        temp_ptr, temp_bytes = temporary.data_ptr(), temporary.numel()
         decoded_slot_count = decoder.decoded_slot_count
+        meta_ptrs = (
+            metadata[0].data_ptr(),
+            metadata[1].data_ptr(),
+            metadata[2].data_ptr(),
+            metadata[3].data_ptr(),
+        )
+        stat_ptrs = tuple(workspace.statuses[s].data_ptr() for s in range(decoded_slot_count))
+        actual_ptrs = tuple(workspace.actual_sizes[s].data_ptr() for s in range(decoded_slot_count))
+        cuda_stream = stream.cuda_stream
+        options = decoder._options
+        host_row3_np = host_metadata[3].numpy()
+
+        if not decoder.hardware:
+            all_input_offsets, ranges_per_batch, capacities = _pack_inputs_batches(
+                input_frames[0], input_frames[1], counts, decoder.alignments.input
+            )
+            self._all_input_offsets = all_input_offsets
+        else:
+            self._all_input_offsets = None
+            ranges_per_batch = None
+            capacities = None
+
         offset = 0
         for index, count in enumerate(counts):
             input_slot = index % 2
             decoded_slot = index % decoded_slot_count
             end = offset + count
-            if input_slot:
-                self._odd_frame_mask[offset:end] = True
-            rows = metadata[:, offset:end]
-            host_rows = host_metadata[:, offset:end]
+            self._batch_slices.append((offset, end))
             statuses = workspace.statuses[decoded_slot, :count]
             actual_sizes = workspace.actual_sizes[decoded_slot, :count]
-            expected_sizes = rows[2]
+            expected_sizes = metadata[2, offset:end]
+            byte_off = offset * 8
             arguments = (
-                rows[0].data_ptr(),
-                rows[1].data_ptr(),
-                expected_sizes.data_ptr(),
-                actual_sizes.data_ptr(),
+                meta_ptrs[0] + byte_off if count else metadata[0, offset:end].data_ptr(),
+                meta_ptrs[1] + byte_off if count else metadata[1, offset:end].data_ptr(),
+                meta_ptrs[2] + byte_off if count else expected_sizes.data_ptr(),
+                actual_ptrs[decoded_slot] if count else actual_sizes.data_ptr(),
                 count,
-                temporary.data_ptr(),
-                temporary.numel(),
-                rows[3].data_ptr(),
-                decoder._options,
-                statuses.data_ptr(),
-                stream.cuda_stream,
+                temp_ptr,
+                temp_bytes,
+                meta_ptrs[3] + byte_off if count else metadata[3, offset:end].data_ptr(),
+                options,
+                stat_ptrs[decoded_slot] if count else statuses.data_ptr(),
+                cuda_stream,
             )
             if not decoder.hardware:
-                inputs, sizes = input_frames[:, offset:end]
-                input_offsets, copy_ranges, capacity = _pack_inputs(inputs, sizes, decoder.alignments.input)
-                self._all_input_offsets[offset:end] = input_offsets
-                self.input_bounds[input_slot] = max(self.input_bounds[input_slot], capacity)
+                input_offsets = self._all_input_offsets[offset:end]
+                copy_ranges = ranges_per_batch[index]
+                cap = capacities[index]
+                if cap > self.input_bounds[input_slot]:
+                    self.input_bounds[input_slot] = cap
                 self.input_bytes += sum(length for _, _, length in copy_ranges)
+                host_copy_slices = tuple(
+                    (destination, length, host_input[source : source + length])
+                    for source, destination, length in copy_ranges
+                )
             else:
-                input_offsets, copy_ranges = None, ()
+                input_offsets, copy_ranges, host_copy_slices = None, (), ()
             self.batches.append(
                 PreparedDecode(
                     decoder=decoder,
                     host_input=host_input,
                     decoded_slots=self.decoded_slots,
                     workspace=workspace,
-                    host_metadata=host_rows,
-                    metadata=rows,
+                    host_metadata=host_metadata[:, offset:end],
+                    metadata=metadata[:, offset:end],
                     stream=stream,
                     statuses=statuses,
                     actual_sizes=actual_sizes,
                     expected_sizes=expected_sizes,
                     _arguments=arguments,
                     output_offsets=output_offsets[offset:end],
-                    output_pointers=host_rows[3].numpy(),
+                    output_pointers=host_row3_np[offset:end],
                     input_slots=self.input_slots,
                     input_offsets=input_offsets,
                     copy_ranges=copy_ranges,
                     input_copies=[],
+                    _host_copy_slices=host_copy_slices,
                 )
             )
             offset = end
@@ -436,25 +562,27 @@ class PreparedDecodePlan:
                 self.input_capacity_bytes = sum(self.input_bounds)
                 in_bases = (self.input_slots[0].data_ptr(), self.input_slots[1].data_ptr())
                 if has_frames:
-                    input_base_vec = np.where(self._odd_frame_mask, in_bases[1], in_bases[0])
-                    np.add(self._all_input_offsets, input_base_vec, out=self.host_metadata[0].numpy())
+                    host_row0 = self.host_metadata[0].numpy()
+                    in_off = self._all_input_offsets
+                    for index, (start, end) in enumerate(self._batch_slices):
+                        if start != end:
+                            np.add(in_off[start:end], in_bases[index & 1], out=host_row0[start:end])
                     self.metadata[0].copy_(self.host_metadata[0], non_blocking=True)
                 for index, batch in enumerate(self.batches):
-                    slot = self.input_slots[index % 2]
-                    host_input = batch.host_input
+                    slot = self.input_slots[index & 1]
                     batch.input_copies[:] = [
-                        (
-                            slot[destination : destination + length],
-                            host_input[source : source + length],
-                        )
-                        for source, destination, length in batch.copy_ranges
+                        (slot[destination : destination + length], host_slice)
+                        for destination, length, host_slice in batch._host_copy_slices
                     ]
             if has_frames:
+                host_row3 = self.host_metadata[3].numpy()
                 if expected_slots == 1:
-                    np.add(self._all_output_offsets, bases[0], out=self.host_metadata[3].numpy())
+                    np.add(self._all_output_offsets, bases[0], out=host_row3)
                 else:
-                    output_base_vec = np.where(self._odd_frame_mask, bases[1], bases[0])
-                    np.add(self._all_output_offsets, output_base_vec, out=self.host_metadata[3].numpy())
+                    out_off = self._all_output_offsets
+                    for index, (start, end) in enumerate(self._batch_slices):
+                        if start != end:
+                            np.add(out_off[start:end], bases[index & 1], out=host_row3[start:end])
                 self.metadata[3].copy_(self.host_metadata[3], non_blocking=True)
         self.decoded_slots[:] = decoded_slots
         return self.batches
@@ -479,6 +607,7 @@ class PreparedDecode:
     input_offsets: np.ndarray | None
     copy_ranges: tuple
     input_copies: list
+    _host_copy_slices: tuple = ()
 
     @profiling.annotate("gpu_delta.pause.h2d_input")
     def copy_input(self, stream) -> None:
