@@ -413,6 +413,9 @@ class BaseCommandBackend(ABC):
 def _with_env_vars(cmd: str, env_vars: dict[str, str] | None) -> str:
     if not env_vars:
         return cmd
+    # a value is quoted, so a placeholder in it would reach a Kubernetes pod as `${JOB_COMPLETION_INDEX}`, unexpanded
+    templated = sorted(name for name, value in env_vars.items() if "{{" in value)
+    assert not templated, f"env_vars {templated} hold a {{{{...}}}} placeholder: put it in the command itself instead"
     assignments = " ".join(f"{name}={shlex.quote(value)}" for name, value in env_vars.items())
     return f"export {assignments} && {cmd}"
 

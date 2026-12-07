@@ -28,6 +28,7 @@ class TestTheDriverEnvironment:
             'os.environ.setdefault("AGENT_TRIAL_TIMEOUT", "1200")',
             'os.putenv("A", "1")',
             'environ["A"] = "1"',
+            'os.environ |= {"A": "1"}',
         ],
     )
     def test_a_write_is_rejected(self, scan, write: str) -> None:
@@ -55,7 +56,11 @@ class TestTheDriverEnvironment:
 class TestThePythonPath:
     @pytest.mark.parametrize(
         "source",
-        ['extra_env_vars = {"PYTHONPATH": path, "A": "1"}\n', 'extra_env_vars["PYTHONPATH"] = path\n'],
+        [
+            'extra_env_vars = {"PYTHONPATH": path, "A": "1"}\n',
+            'extra_env_vars["PYTHONPATH"] = path\n',
+            "extra_env_vars = dict(PYTHONPATH=path)\n",
+        ],
     )
     def test_setting_it_in_an_env_is_rejected(self, scan, source: str) -> None:
         """The backend owns the import path, and the Kubernetes chart refuses the variable outright."""
@@ -68,7 +73,9 @@ class TestMultiNodeCommands:
         "call",
         [
             "backend.exec_command_multi_node(cmd)",
+            "backend.exec_command_multi_node(cmd, num_nodes=None)",
             "backend.convert_checkpoint(model_name=m, megatron_model_type=t, num_gpus_per_node=8, multinode=True)",
+            "backend.convert_checkpoint(m, t, 8, True)",
             "backend.convert_checkpoint(model_name=m, megatron_model_type=t, num_gpus_per_node=8, multinode=many)",
         ],
     )
@@ -81,6 +88,9 @@ class TestMultiNodeCommands:
         "call",
         [
             "backend.exec_command_multi_node(cmd, num_nodes=2)",
+            "backend.exec_command_multi_node(cmd, False, 2)",
+            "backend.exec_command_multi_node(cmd, **options)",
+            "backend.convert_checkpoint(m, t, 8, True, 2)",
             "backend.convert_checkpoint(model_name=m, megatron_model_type=t, num_gpus_per_node=8, multinode=False)",
             "backend.convert_checkpoint(model_name=m, megatron_model_type=t, num_gpus_per_node=8)",
         ],

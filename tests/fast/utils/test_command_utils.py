@@ -297,6 +297,14 @@ class TestEnvVarsReachTheCommand:
 
         assert shell == [f"export PROBE={shlex.quote(value)} RANK=0 && python3 probe.py"]
 
+    def test_a_placeholder_in_a_value_is_refused(self, shell):
+        """Quoted, it would expand on Ray but reach a Kubernetes pod literally."""
+        backend = KubernetesCommandBackend(command_utils.ExecuteTrainConfig(namespace="rl"))
+
+        with pytest.raises(AssertionError, match=r"\['RANK'\] hold a \{\{\.\.\.\}\} placeholder"):
+            backend.exec_command_multi_node("python3 probe.py", num_nodes=2, env_vars={"RANK": "{{node_rank}}"})
+        assert shell == []
+
 
 class TestExecCommandGpuOnce:
     def test_a_finished_run_is_not_repeated(self, commands, tmp_path):

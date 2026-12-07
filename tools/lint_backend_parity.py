@@ -13,6 +13,9 @@ _ROOTS = (Path("scripts"), Path("tests/e2e"))
 _TESTS_ROOT = Path("tests/e2e")
 _EXEMPTION = "backend-parity-exempt:"
 _RULE = "see .claude/rules/cluster-backend-parity.md"
+# the position of num_nodes in each multi-node call, for a caller passing it positionally
+_NUM_NODES_POSITION = {"exec_command_multi_node": 2, "convert_checkpoint": 4}
+_MULTINODE_POSITION = 3
 
 
 def main() -> None:
@@ -53,6 +56,8 @@ def _writes_os_environ(node: ast.AST) -> bool:
             return any(isinstance(target, ast.Subscript) and _is_os_environ(target.value) for target in targets)
         case ast.AugAssign(target=ast.Subscript(value=value)) | ast.AnnAssign(target=ast.Subscript(value=value)):
             return _is_os_environ(value)
+        case ast.AugAssign(target=target):
+            return _is_os_environ(target)
         case ast.Call(func=ast.Attribute(value=value, attr="update" | "setdefault")):
             return _is_os_environ(value)
         case ast.Call(func=ast.Attribute(value=ast.Name(id="os"), attr="putenv")):
@@ -71,6 +76,8 @@ def _sets_pythonpath(node: ast.AST) -> bool:
     match node:
         case ast.Dict(keys=keys):
             return any(isinstance(key, ast.Constant) and key.value == "PYTHONPATH" for key in keys)
+        case ast.Call(func=ast.Name(id="dict"), keywords=keywords):
+            return any(keyword.arg == "PYTHONPATH" for keyword in keywords)
         case ast.Assign(targets=targets):
             return any(
                 isinstance(target, ast.Subscript)
@@ -91,16 +98,26 @@ def _builds_launch_config(call: ast.Call) -> bool:
 
 
 def _misses_num_nodes(call: ast.Call) -> bool:
-    keywords = {keyword.arg: keyword.value for keyword in call.keywords}
-    if "num_nodes" in keywords:
-        return False
     match call.func:
-        case ast.Attribute(attr="exec_command_multi_node") | ast.Name(id="exec_command_multi_node"):
-            return True
-        case ast.Attribute(attr="convert_checkpoint") | ast.Name(id="convert_checkpoint"):
-            multinode = keywords.get("multinode")
-            return multinode is not None and not (isinstance(multinode, ast.Constant) and multinode.value is False)
-    return False
+        case ast.Attribute(attr=str(name)) | ast.Name(id=str(name)) if name in _NUM_NODES_POSITION:
+            pass
+        case _:
+            return False
+    if any(keyword.arg is None for keyword in call.keywords):
+        return False  # a **kwargs splat may carry it
+    if name == "convert_checkpoint":
+        multinode = _argument(call, "multinode", _MULTINODE_POSITION)
+        if multinode is None or (isinstance(multinode, ast.Constant) and multinode.value is False):
+            return False
+    num_nodes = _argument(call, "num_nodes", _NUM_NODES_POSITION[name])
+    return num_nodes is None or (isinstance(num_nodes, ast.Constant) and num_nodes.value is None)
+
+
+def _argument(call: ast.Call, name: str, position: int) -> ast.expr | None:
+    for keyword in call.keywords:
+        if keyword.arg == name:
+            return keyword.value
+    return call.args[position] if len(call.args) > position else None
 
 
 if __name__ == "__main__":

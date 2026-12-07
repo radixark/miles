@@ -20,7 +20,7 @@ GPUs or `localhost`.
 | Call | Ray | Kubernetes |
 |---|---|---|
 | `exec_command_cpu`, `hf_download_dataset` | the driver's shell | the driver's shell, in a pod without GPUs |
-| `exec_command_gpu`, `exec_command_gpu_once`, `fp8_cast_bf16`, `convert_checkpoint` | the driver's shell, with every GPU of the node | a new Job pod with `num_gpus_per_node` GPUs (1 when omitted), cwd `/root/miles` |
+| `exec_command_gpu`, `exec_command_gpu_once`, `fp8_cast_bf16`, `convert_checkpoint` | the driver's shell, with every GPU of the node | a new Job pod with the call's `num_gpus_per_node` GPUs |
 | `exec_command_multi_node`, `convert_checkpoint(multinode=True)` | a Ray task on each live node of a running cluster, `CUDA_VISIBLE_DEVICES` unset | an indexed Job of `num_nodes` pods |
 | `execute_train` | `ray start` and `ray job submit` | a Helm release |
 
@@ -33,7 +33,7 @@ Kubernetes'.
 
 | To hand over | Use | Never |
 |---|---|---|
-| env to a command | `env_vars=` of the call | `os.environ[...] = ...`, `.update`, `.setdefault`, `os.putenv` |
+| env to a command | `env_vars=` of the call; a `{{node_rank}}`-style placeholder goes in the command itself | `os.environ[...] = ...`, `.update`, `.setdefault`, `os.putenv` |
 | env to the training job | `extra_env_vars=`, or `--extra-env-vars` | the same writes |
 | an import path | nothing: the backend puts the repo and Megatron-LM on it | `PYTHONPATH` in any env |
 | files | `--model-dir`, `--data-dir`, `--output-dir` and the repo, which every pod mounts | `/tmp`, a cwd-relative path, another `/root/...` |
