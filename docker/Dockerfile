@@ -279,8 +279,6 @@ ARG SGL_ROUTER_USE_WHEELS=1
 ARG SGL_ROUTER_REPO=https://github.com/radixark/sgl-router-for-miles.git
 ARG SGL_ROUTER_BRANCH=main
 
-# --no-deps: the wheel's dependencies are installed already, and reinstalling them (fastapi -> opentelemetry-api,
-# unbounded) moved past requirements.txt's pins: api 1.46 beside sdk 1.45 broke `ray start` in every image of 2026-12-04/05.
 RUN --mount=type=cache,target=/root/.cache/pip \
     set -eux; \
     if [ "${SGL_ROUTER_USE_WHEELS}" = "1" ]; then \
