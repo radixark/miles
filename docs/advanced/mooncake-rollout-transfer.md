@@ -250,7 +250,9 @@ Mooncake stores one replica by default. Request additional replicas with:
 --mooncake-replica-num 2
 ```
 
-Additional replicas require additional Store capacity.
+Additional replicas require additional Store capacity. Trainer fault tolerance
+(`--ft-components train`) needs at least two: a lost trainer takes its segment, and
+with it the only copy of every object stored there, so Miles refuses fewer.
 
 ## Replay data through the output store
 

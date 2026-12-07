@@ -126,6 +126,7 @@ PYTHONPATH=. python tests/e2e/ft/conftest_ft/scenario_trainer_no_failure.py run 
 - **One config throughout**: the same `ExecuteTrainConfig` threads through `prepare()`, `run_training()` and `api_server_host()`; on kubernetes the api server lives on a pod named after its `run_id`, so a second config would aim the injector at a release that does not exist.
 - **Side-specific releases**: a comparison may provide `config_for_side`; the pipeline applies it once before the target context and launch, which both receive that same transformed config.
 - **Bounded side handoff**: after each kubernetes comparison side, including a failed one, the pipeline uninstalls its Helm release and waits at most five minutes for both the release and every release-labelled pod to disappear. The next side and the CPU comparison start only after that completes, so asynchronous chart cleanup cannot overlap their GPU reservations. Ray comparisons never call Helm.
+- **A second store replica**: `get_ft_args` passes `--mooncake-replica-num 2`. A kubernetes run always uses the Mooncake object store, whose segments only trainers contribute, so a killed trainer would take the only copy of every object it held, and `miles_validate_args` refuses trainer fault tolerance on Mooncake with fewer replicas. Ray runs keep the Ray object store, which ignores the flag.
 - **Unreachable is a failure, not a skip**: `create_backend_for_run()` asserts before handing back a backend, since exiting 0 would report green for a test that never ran.
 - **Namespaced probes only**: never a cluster-scoped CRD read, which the workbench's Role cannot do.
 
@@ -185,6 +186,7 @@ Compare: dumps rel <= 0.0085; metrics rtol=1e-2, atol=1e-8
 
 1. Baseline: normal DP on debug rollout data (real engines in a real-rollout mode)
 2. Target: the same arguments plus get_ft_args(mode), which is --use-fault-tolerance
+   --enable-event-analyzer --enable-witness --mooncake-replica-num 2
    --ft-components <the mode's ft_components> --api-server-port 0
 3. Real-rollout mode only, both sides: --debug-deterministic-collective --clip-grad 10.0, as in
    scenario_trainer_with_failure's kill_train__dp2_cp2 mode, so the weights stay bitwise equal
