@@ -199,6 +199,41 @@ class TestColocatedBaseSend:
         assert engine.max_active == 1
 
 
+class TestIpcShareableBucket:
+    def test_the_bucket_is_allocated_outside_expandable_segments(self) -> None:
+        """An engine in another pod cannot open an expandable segment, so the shared bucket must avoid one."""
+        settings = "expandable_segments:True,garbage_collection_threshold:0.6"
+        seen: list[str] = []
+
+        class _RecordingBucket(_FakeFlattenedTensorBucket):
+            def __init__(self, named_tensors: list[tuple[str, torch.Tensor]]) -> None:
+                super().__init__(named_tensors)
+                seen.append(torch._C._accelerator_getAllocatorSettings())
+
+        original = torch._C._accelerator_getAllocatorSettings()
+        torch._C._accelerator_setAllocatorSettings(settings)
+        try:
+            with (
+                patch(f"{_TENSOR_MODULE}.dist") as dist_mock,
+                patch(f"{_TENSOR_MODULE}.FlattenedTensorBucket", _RecordingBucket),
+                patch(f"{_TENSOR_MODULE}.MultiprocessingSerializer", _FakeMultiprocessingSerializer),
+            ):
+                dist_mock.get_rank.return_value = 1
+                dist_mock.get_world_size.return_value = 2
+                _send_to_colocated_engine(
+                    [("weight", torch.zeros(1))],
+                    ipc_engine=MagicMock(),
+                    ipc_gather_src=0,
+                    ipc_gather_group=MagicMock(name="gather_group"),
+                )
+            restored = torch._C._accelerator_getAllocatorSettings()
+        finally:
+            torch._C._accelerator_setAllocatorSettings(original or "expandable_segments:False")
+
+        assert seen == ["expandable_segments:False,garbage_collection_threshold:0.6"]
+        assert restored == settings
+
+
 class TestObservedWorldSize:
     def test_colocation_uses_the_live_world_instead_of_declared_actor_capacity(self) -> None:
         """A smaller live trainer world sends engines outside that world through distributed transfer."""
