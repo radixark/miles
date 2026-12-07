@@ -86,8 +86,8 @@
 
 - **Gating labels**: `run-ci-ft-short` for the comparison scenarios (minutes each), `run-ci-ft-long` for the soaks (tens of minutes to hours). Nothing here runs on an unlabelled PR.
 - **Broad scopes**: `run-ci-all` includes both; the nightly cadence includes `ft-short` but not `ft-long`; `run-ci-image` excludes both.
-- **Suite**: the enabled `test_trainer_no_failure__*` entries use `suite="stage-c-8-gpu-h100"`; every other entry uses `suite="stage-c-8-gpu-h200"`. Each runs in the job of the same name in `.github/workflows/pr-test.yml`.
-- **Hardware**: every entry declares `hardware=["hopper", "blackwell"]`.
+- **Suite**: the enabled `test_trainer_no_failure__*` entries use `suite="stage-c-8-gpu-h100"`; `test_trainer_with_failure__kill_train__dp4_cp2__fake_rollout__moe_5layer.py` and the two scaling soaks use `suite="stage-c-8-gpu-h200-k8s"`; every other entry uses `suite="stage-c-8-gpu-h200"`. Each runs in the job of the same name in `.github/workflows/pr-test.yml`.
+- **Hardware**: every entry declares `hardware=["hopper", "blackwell"]`, except the two scaling soaks, which need a Kubernetes cluster backend and declare `hardware=["hopper"]`.
 - **Enabled ft-long entries**: `run-ci-ft-long` runs the sync and fully-async `random_crash` entries in mode `kill_train_rollout__dp2_cp2`. Other ft-long entries remain disabled; `tests/ci/run_suite.py` skips every test with a non-`None` `disabled`.
 - **Disabled reasons**: remaining disabled FT entries use `FT soak tests pending CI infra support` or `will enable in future FT delivery`; `tests/e2e/deploy/test_hot_restart_realistic_gsm8k.py` starts with `needs a Kubernetes cluster backend`.
 - **Add a `(scenario, mode)`**: copy an entry file, change `_MODE`.
