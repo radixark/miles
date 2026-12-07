@@ -12,6 +12,7 @@ from ray.util.placement_group import PlacementGroup, placement_group, placement_
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from miles.backends.megatron_utils.megatron_config import TRAINER_CHECKPOINT_DIRNAME, MegatronTrainerConfig
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.platforms import current_platform
 from miles.platforms.tpu_shared_slice import NODE_RANK_ENV_VAR
@@ -165,9 +166,11 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
 def _resolve_non_gpu_resource() -> str | None:
     """Return the platform's non-GPU Ray resource key, or None to use the GPU path.
 
-    Falls back to None when the cluster advertises GPUs and zero platform accelerators
-    (legacy single-host launchers that pass ``ray start --num-gpus``). When both are zero
-    (e.g., spot nodes scaling up), keep the platform key so placement groups wait for it.
+    Falls back to None when the cluster advertises GPUs and no alive node advertises the
+    platform accelerator without GPUs (legacy single-host launchers that pass
+    ``ray start --num-gpus``, where Ray may still auto-detect the platform accelerator on
+    the same node). When both are zero (e.g., spot nodes scaling up), keep the platform
+    key so placement groups wait for it.
     """
     key = current_platform.ray_accelerator_resource
     if key == "GPU":
@@ -175,8 +178,14 @@ def _resolve_non_gpu_resource() -> str | None:
     if not ray.is_initialized():
         ray.init()
     resources = ray.cluster_resources()
-    if resources.get(key, 0) <= 0 and resources.get("GPU", 0) > 0:
-        return None
+    if resources.get("GPU", 0) > 0:
+        if resources.get(key, 0) <= 0 or not any(
+            node.get("Alive")
+            and node.get("Resources", {}).get(key, 0) > 0
+            and node.get("Resources", {}).get("GPU", 0) <= 0
+            for node in ray.nodes()
+        ):
+            return None
     return key
 
 
@@ -199,16 +208,16 @@ def _create_non_gpu_placement_group(
 
     bundles_to_node_id = placement_group_table(pg)["bundles_to_node_id"]
     node_ip_by_id = {node["NodeID"]: node["NodeManagerAddress"] for node in ray.nodes()}
-    per_node_count: dict[str, int] = {}
-    bundle_infos = []
-    for i in range(len(bundles)):
-        node_id = bundles_to_node_id[i]
-        node_ip = node_ip_by_id.get(node_id, node_id)
-        base = per_node_count.get(node_ip, 0)
-        per_node_count[node_ip] = base + step
-        bundle_infos.extend((i, node_ip, base + offset) for offset in range(step))
-
-    sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
+    bundle_nodes = sorted(
+        (
+            (i, node_ip_by_id.get(bundles_to_node_id[i], bundles_to_node_id[i]), bundles_to_node_id[i])
+            for i in range(len(bundles))
+        ),
+        key=lambda entry: (sort_key((entry[0], entry[1], 0)), entry[2]),
+    )
+    sorted_bundle_infos = [
+        (bundle_idx, node_ip, offset) for bundle_idx, node_ip, _ in bundle_nodes for offset in range(step)
+    ]
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
     pg_reordered_gpu_ids = [info[2] for info in sorted_bundle_infos]
 
@@ -246,6 +255,10 @@ def _compute_trainer_num_gpus(args) -> int:
 
 
 def _resolve_non_gpu_bundle_size(args, *, num_devices: int, rollout_offset: int, resource_key: str) -> int:
+    if args.colocate and not args.debug_train_only and not args.rollout_external and not args.debug_rollout_only:
+        raise ValueError(
+            f"Colocated {resource_key} placement (--colocate) is not supported; use non-colocated single-host slices."
+        )
     has_trainer = rollout_offset > 0
     has_rollout = rollout_offset < num_devices
     if has_trainer and args.actor_num_nodes > 1:
@@ -264,6 +277,18 @@ def _resolve_non_gpu_bundle_size(args, *, num_devices: int, rollout_offset: int,
             f"Whole-slice {resource_key} placement requires trainer slots ({rollout_offset}) "
             f"to be a multiple of the per-host device count ({bundle_size})."
         )
+    if has_rollout:
+        oversized = [
+            entry.num_gpus_per_engine
+            for model in args.sglang.models
+            for entry in model.server_groups
+            if entry.worker_type != WorkerType.PLACEHOLDER and entry.num_gpus_per_engine > bundle_size
+        ]
+        if oversized:
+            raise ValueError(
+                f"Multi-host {resource_key} inference (num_gpus_per_engine={oversized[0]} > {bundle_size}) "
+                "is not supported yet; use single-host slices."
+            )
     return bundle_size
 
 
