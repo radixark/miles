@@ -408,6 +408,55 @@ def test_lora_defaults_are_the_values_torchtitan_honors(tmp_path, monkeypatch):
     assert (args.lora_type, args.lora_A_init_method) == ("lora", "kaiming")
 
 
+@pytest.mark.parametrize(
+    "trainer_ranks, engine_devices, accepted",
+    [(4, 4, True), (2, 4, False), (4, 2, False)],
+)
+def test_ici_sends_moe_experts_only_to_engines_as_large_as_the_trainer(
+    tmp_path, monkeypatch, trainer_ranks, engine_devices, accepted
+):
+    """Each trainer rank sends only its own experts, which another engine size would leave stale."""
+    from transformers import Qwen3MoeConfig
+
+    Qwen3MoeConfig(num_hidden_layers=1, num_experts=8).save_pretrained(tmp_path)
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setenv("MILES_TPU_SHARED_SLICE", f"0,{trainer_ranks + engine_devices},localhost:29600")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "test",
+            "--train-backend",
+            "torchtitan",
+            "--hf-checkpoint",
+            str(tmp_path),
+            "--update-weight-transfer-mode",
+            "ici",
+            "--actor-num-gpus-per-node",
+            str(trainer_ranks),
+            "--rollout-num-gpus",
+            str(engine_devices),
+            "--rollout-num-gpus-per-engine",
+            str(engine_devices),
+            "--sglang-ep-size",
+            str(engine_devices),
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+        ],
+    )
+    if accepted:
+        parse_args_and_get_parser()
+        return
+    with pytest.raises(AssertionError, match="one per trainer rank"):
+        parse_args_and_get_parser()
+
+
 def test_lora_targets_bypass_megatrons_native_spec(monkeypatch):
     """torchtitan runs in the default raw mode; megatron's native adapter spec must not vet its targets."""
     hf_config = SimpleNamespace(model_type="qwen3", to_dict=lambda: {"model_type": "qwen3"})
