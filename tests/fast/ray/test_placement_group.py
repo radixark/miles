@@ -421,20 +421,48 @@ class TestCreatePlacementGroups:
 
 class TestNonGpuPlacementGroups:
     @pytest.mark.parametrize(
-        ("platform_key", "cluster_resources", "expected"),
+        ("platform_key", "cluster_resources", "nodes", "expected"),
         [
-            ("GPU", {"GPU": 8}, None),
-            ("TPU", {"TPU": 16, "CPU": 108}, "TPU"),
+            ("GPU", {"GPU": 8}, [], None),
+            ("TPU", {"TPU": 16, "CPU": 108}, [], "TPU"),
             # Spot TPU nodes temporarily scaled to 0: wait for TPU rather than requesting nonexistent GPUs.
-            ("TPU", {"CPU": 12}, "TPU"),
+            ("TPU", {"CPU": 12}, [], "TPU"),
             # Legacy single-host TPU launcher (`ray start --head --num-gpus 4`) advertises GPUs only.
-            ("TPU", {"GPU": 4, "CPU": 48}, None),
+            ("TPU", {"GPU": 4, "CPU": 48}, [], None),
+            # Legacy launcher where Ray also auto-detects TPU alongside explicit --num-gpus on the same node.
+            (
+                "TPU",
+                {"GPU": 8, "TPU": 4, "CPU": 48},
+                [{"Alive": True, "Resources": {"GPU": 8, "TPU": 4}}],
+                None,
+            ),
+            # Dead TPU-only node must not override an alive legacy GPU+TPU node.
+            (
+                "TPU",
+                {"GPU": 8, "TPU": 4, "CPU": 48},
+                [
+                    {"Alive": False, "Resources": {"TPU": 8}},
+                    {"Alive": True, "Resources": {"GPU": 8, "TPU": 4}},
+                ],
+                None,
+            ),
+            # Heterogeneous GPU+TPU cluster with a dedicated alive TPU node keeps the TPU resource key.
+            (
+                "TPU",
+                {"GPU": 8, "TPU": 8, "CPU": 96},
+                [
+                    {"Alive": True, "Resources": {"GPU": 8}},
+                    {"Alive": True, "Resources": {"TPU": 8}},
+                ],
+                "TPU",
+            ),
         ],
     )
-    def test_resolve_non_gpu_resource(self, monkeypatch, platform_key, cluster_resources, expected):
+    def test_resolve_non_gpu_resource(self, monkeypatch, platform_key, cluster_resources, nodes, expected):
         monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", platform_key)
         monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: True)
         monkeypatch.setattr(placement_group_module.ray, "cluster_resources", lambda: cluster_resources)
+        monkeypatch.setattr(placement_group_module.ray, "nodes", lambda: nodes)
 
         assert placement_group_module._resolve_non_gpu_resource() == expected
 
@@ -488,6 +516,34 @@ class TestNonGpuPlacementGroups:
         assert info.pg is fake_pg
         assert info.pg_reordered_bundle_indices == [1] * 8 + [0] * 8
         assert info.pg_reordered_gpu_ids == list(range(8)) + list(range(8))
+
+    def test_create_non_gpu_placement_group_keeps_local_ids_contiguous_when_node_ips_collide(self, monkeypatch):
+        """Distinct STRICT_SPREAD nodes sharing a NodeManagerAddress keep 0..bundle_size-1 local device IDs."""
+
+        class _FakePG:
+            def ready(self):
+                return "ready-ref"
+
+        monkeypatch.setattr(placement_group_module, "placement_group", lambda bundles, strategy="PACK": _FakePG())
+        monkeypatch.setattr(placement_group_module.ray, "get", lambda x: x)
+        monkeypatch.setattr(
+            placement_group_module,
+            "placement_group_table",
+            lambda pg: {"bundles_to_node_id": {0: "node-b", 1: "node-a"}},
+        )
+        monkeypatch.setattr(
+            placement_group_module.ray,
+            "nodes",
+            lambda: [
+                {"NodeID": "node-b", "NodeManagerAddress": "127.0.0.1"},
+                {"NodeID": "node-a", "NodeManagerAddress": "127.0.0.1"},
+            ],
+        )
+
+        info = placement_group_module._create_non_gpu_placement_group(8, resource_key="TPU", bundle_size=4)
+
+        assert info.pg_reordered_bundle_indices == [1] * 4 + [0] * 4
+        assert info.pg_reordered_gpu_ids == list(range(4)) + list(range(4))
 
     @pytest.mark.parametrize(("num_devices", "bundle_size"), [(12, 8), (8, 0), (0, 8)])
     def test_create_non_gpu_placement_group_rejects_misaligned_device_counts(
@@ -594,12 +650,50 @@ class TestNonGpuPlacementGroups:
                 (16, 4),
                 "trainer slots",
             ),
+            # Active --colocate is rejected instead of being misclassified as rollout-only (rollout_offset == 0).
+            (
+                dict(
+                    colocate=True,
+                    actor_num_nodes=2,
+                    actor_num_gpus_per_node=4,
+                    rollout_num_gpus=8,
+                    num_gpus_per_node=8,
+                ),
+                None,
+                "Colocated TPU placement",
+            ),
+            # Multi-host rollout engine spans more devices than a single whole-slice bundle.
+            (
+                dict(
+                    actor_num_nodes=1,
+                    actor_num_gpus_per_node=8,
+                    rollout_num_gpus=16,
+                    rollout_num_gpus_per_engine=16,
+                    num_gpus_per_node=8,
+                ),
+                None,
+                "Multi-host TPU inference",
+            ),
+            # Multi-host eval engine spans more devices than a single whole-slice bundle.
+            (
+                dict(
+                    actor_num_nodes=1,
+                    actor_num_gpus_per_node=8,
+                    rollout_num_gpus=8,
+                    rollout_num_gpus_per_engine=8,
+                    eval_num_gpus=16,
+                    eval_num_gpus_per_engine=16,
+                    num_gpus_per_node=8,
+                ),
+                None,
+                "Multi-host TPU inference",
+            ),
         ],
     )
     def test_create_placement_groups_rejects_invalid_non_gpu_layouts(
         self, monkeypatch, overrides, layout_override, error_match
     ):
-        """Non-GPU placement groups fail fast on multi-host trainers, mismatched host sizes, or unaligned offsets."""
+        """Non-GPU placement groups fail fast on invalid topologies, colocation, or multi-host engines."""
         monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", "TPU")
         monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: True)
         monkeypatch.setattr(placement_group_module.ray, "cluster_resources", lambda: {"TPU": 16})
@@ -611,9 +705,37 @@ class TestNonGpuPlacementGroups:
         if layout_override is not None:
             monkeypatch.setattr(placement_group_module, "_get_placement_group_layout", lambda _args: layout_override)
 
-        args = TestCreatePlacementGroups._args(use_critic=False, eval_num_gpus=0, **overrides)
+        args = TestCreatePlacementGroups._args(**{"use_critic": False, "eval_num_gpus": 0, **overrides})
         with pytest.raises(ValueError, match=error_match):
             placement_group_module.create_placement_groups(args)
+
+    def test_create_placement_groups_ignores_oversized_placeholder_entry(self, monkeypatch):
+        """Placeholder inference entries reserve slots without launching multi-host engines."""
+        non_gpu_calls: list[tuple[int, str, int]] = []
+        monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: True)
+        monkeypatch.setattr(placement_group_module.ray, "cluster_resources", lambda: {"TPU": 24})
+        monkeypatch.setattr(
+            placement_group_module,
+            "_create_non_gpu_placement_group",
+            lambda num_devices, *, resource_key, bundle_size: (
+                non_gpu_calls.append((num_devices, resource_key, bundle_size)),
+                placement_group_module.PlacementGroupInfo("pg-tpu", [0] * num_devices, [0] * num_devices),
+            )[1],
+        )
+        args = TestCreatePlacementGroups._args(
+            use_critic=False,
+            actor_num_nodes=1,
+            actor_num_gpus_per_node=8,
+            rollout_num_gpus=16,
+            rollout_num_gpus_per_engine=8,
+            num_gpus_per_node=8,
+        )
+        placeholder = SimpleNamespace(worker_type=WorkerType.PLACEHOLDER, num_gpus_per_engine=16)
+        args.sglang = SimpleNamespace(models=[SimpleNamespace(server_groups=[placeholder])])
+
+        placement_group_module.create_placement_groups(args)
+        assert non_gpu_calls == [(24, "TPU", 8)]
 
     @pytest.mark.parametrize(
         ("overrides", "expected_call"),
@@ -632,6 +754,17 @@ class TestNonGpuPlacementGroups:
             (
                 dict(deploy_component="inference", actor_num_gpus_per_node=4, num_gpus_per_node=8, rollout_num_gpus=8),
                 (8, "TPU", 8),
+            ),
+            # Inactive --colocate (overridden by --rollout-external) still resolves as trainer-only.
+            (
+                dict(
+                    colocate=True,
+                    rollout_external=True,
+                    actor_num_gpus_per_node=4,
+                    num_gpus_per_node=8,
+                    rollout_num_gpus=0,
+                ),
+                (4, "TPU", 4),
             ),
         ],
     )
