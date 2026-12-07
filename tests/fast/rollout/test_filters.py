@@ -17,6 +17,7 @@ from miles.rollout.filter_hub.common_filters import (
     group_staleness,
     group_weight_version_stats,
 )
+from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.utils.function_registry import load_function
 from miles.utils.types import Sample, WeightVersionSpan, WeightVersionsPerCall
 
@@ -160,6 +161,23 @@ def test_preput_aborted_wins_before_missing_reward_and_dynamic_filter(reward):
 
     assert output == FilterOutput(keep=False, reason="group_has_aborted")
     assert custom_calls == []
+
+
+def test_preput_counts_forcing_refusals_of_the_aborted_group_it_drops():
+    """A refused session's sample is aborted, so its turns are counted before the aborted filter drops the group."""
+    gatherer = MetricGatherer()
+    refused = make_sample(reward=None, status=Sample.Status.ABORTED)
+    refused.metadata[FORCING_REFUSED_TURNS_KEY] = 2
+
+    output = apply_preput_filters(
+        Namespace(length_penalty_coeff=0.0, length_penalty_min_tokens=1, reward_key=None),
+        lambda *args, **kwargs: True,
+        [refused, make_sample()],
+        metric_gatherer=gatherer,
+    )
+
+    assert output == FilterOutput(keep=False, reason="group_has_aborted")
+    assert gatherer.collect()["rollout/r3/forcing_refused_turns"] == 2
 
 
 @pytest.mark.parametrize(
