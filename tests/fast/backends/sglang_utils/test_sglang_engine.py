@@ -49,6 +49,7 @@ def _cmd(
         dist_init_addr=addr_and_ports["dist_init_addr"],
         nccl_port=addr_and_ports["nccl_port"],
         host=addr_and_ports["host"],
+        reachable_host=addr_and_ports["host"].strip("[]"),
         port=addr_and_ports["port"],
         disaggregation_bootstrap_port=addr_and_ports["disaggregation_bootstrap_port"],
         engine_info_bootstrap_port=addr_and_ports["engine_info_bootstrap_port"],

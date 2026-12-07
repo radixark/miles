@@ -667,6 +667,8 @@ spec:
               value: "mlx5_0,mlx5_1"
             - name: "NCCL_SOCKET_IFNAME"
               value: "bond0"
+            - name: "OMP_NUM_THREADS"
+              value: "1"
             - name: "PYTHONPATH"
               value: "/root/miles:/root/Megatron-LM:/sgl-workspace/sglang/python"
             - name: "PYTHONUNBUFFERED"
@@ -675,6 +677,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: MILES_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           ports:
             - name: "rpc"
               containerPort: 8000
@@ -784,6 +790,8 @@ spec:
               value: "mlx5_0,mlx5_1"
             - name: "NCCL_SOCKET_IFNAME"
               value: "bond0"
+            - name: "OMP_NUM_THREADS"
+              value: "1"
             - name: "PYTHONPATH"
               value: "/root/miles:/root/Megatron-LM:/sgl-workspace/sglang/python"
             - name: "PYTHONUNBUFFERED"
@@ -792,6 +800,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: MILES_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           ports:
             - name: "rpc"
               containerPort: 8000
@@ -911,6 +923,8 @@ spec:
               value: "mlx5_0,mlx5_1"
             - name: "NCCL_SOCKET_IFNAME"
               value: "bond0"
+            - name: "OMP_NUM_THREADS"
+              value: "1"
             - name: "PYTHONPATH"
               value: "/root/miles:/root/Megatron-LM:/sgl-workspace/sglang/python"
             - name: "PYTHONUNBUFFERED"
@@ -919,6 +933,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: MILES_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           ports:
             - name: "primary"
               containerPort: 8000
@@ -1029,6 +1047,8 @@ spec:
               value: "mlx5_0,mlx5_1"
             - name: "NCCL_SOCKET_IFNAME"
               value: "bond0"
+            - name: "OMP_NUM_THREADS"
+              value: "1"
             - name: "PYTHONPATH"
               value: "/root/miles:/root/Megatron-LM:/sgl-workspace/sglang/python"
             - name: "PYTHONUNBUFFERED"
@@ -1037,6 +1057,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: MILES_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           ports:
             - name: "primary"
               containerPort: 8000
@@ -1146,6 +1170,8 @@ spec:
               value: "mlx5_0,mlx5_1"
             - name: "NCCL_SOCKET_IFNAME"
               value: "bond0"
+            - name: "OMP_NUM_THREADS"
+              value: "1"
             - name: "PYTHONPATH"
               value: "/root/miles:/root/Megatron-LM:/sgl-workspace/sglang/python"
             - name: "PYTHONUNBUFFERED"
@@ -1154,6 +1180,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.uid
+            - name: MILES_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           ports:
             - name: "rpc"
               containerPort: 8000
@@ -1319,6 +1349,8 @@ spec:
                 value: "all"
               - name: "NVSHMEM_DISABLE_NCCL"
                 value: "1"
+              - name: "OMP_NUM_THREADS"
+                value: "1"
               - name: "PYTHONPATH"
                 value: "/root/miles:/root/Megatron-LM:/sgl-workspace/sglang/python"
               - name: "PYTHONUNBUFFERED"
@@ -1365,6 +1397,10 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: metadata.uid
+              - name: MILES_POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
             ports:
               - name: "primary"
                 containerPort: 8000
@@ -1538,6 +1574,8 @@ spec:
                 value: "all"
               - name: "NVSHMEM_DISABLE_NCCL"
                 value: "1"
+              - name: "OMP_NUM_THREADS"
+                value: "1"
               - name: "PYTHONPATH"
                 value: "/root/miles:/root/Megatron-LM:/sgl-workspace/sglang/python"
               - name: "PYTHONUNBUFFERED"
@@ -1584,6 +1622,10 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: metadata.uid
+              - name: MILES_POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
             ports:
               - name: "primary"
                 containerPort: 8000
@@ -1709,6 +1751,8 @@ spec:
                 value: "mlx5_0,mlx5_1"
               - name: "NCCL_SOCKET_IFNAME"
                 value: "bond0"
+              - name: "OMP_NUM_THREADS"
+                value: "1"
               - name: "PYTHONPATH"
                 value: "/root/miles:/root/Megatron-LM:/sgl-workspace/sglang/python"
               - name: "PYTHONUNBUFFERED"
@@ -1717,6 +1761,10 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: metadata.uid
+              - name: MILES_POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
             ports:
               - name: "master"
                 containerPort: 9000

@@ -312,11 +312,29 @@ class TestMooncakeReplicaFailover:
         with store.get(object_store._MooncakeStoreObjectRef(payload="ref")) as value:
             assert value == {"value": 42}
 
+    def test_a_replica_read_that_waits_out_the_transfer_timeout_is_retried(
+        self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A read of a replica on a just-died segment fails only after the 60 s transfer timeout."""
+        ticks = iter([0.0, 60.0])
+        monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+        monkeypatch.setattr(time, "sleep", lambda seconds: None)
+        mooncake_reader.get.side_effect = [
+            RuntimeError("batch_get_into failed for miles-object-store/default/x/meta: expected 2817, got -800"),
+            {"value": 42},
+        ]
+        store = object_store.MooncakeObjectStore(
+            Namespace(mooncake_store_init_kwargs={"local_hostname": "127.0.0.1"}, mooncake_replica_num=2),
+            contribute_segment=False,
+        )
+        with store.get(object_store._MooncakeStoreObjectRef(payload="ref")) as value:
+            assert value == {"value": 42}
+
     def test_a_permanent_replica_failure_is_raised_after_the_deadline(
         self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """An unavailable replicated object cannot retry forever."""
-        ticks = iter([0.0, 0.0, 31.0])
+        ticks = iter([0.0, object_store._TRANSFER_RETRY_SECONDS + 1])
         monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
         monkeypatch.setattr(time, "sleep", lambda seconds: None)
         error = json.JSONDecodeError("Expecting value", "", 0)
@@ -370,7 +388,7 @@ class TestMooncakeReplicaFailover:
     ) -> None:
         """A permanently unavailable write target fails within the retry budget."""
         monkeypatch.setattr(object_store, "ReplicateConfig", Namespace)
-        ticks = iter([0.0, 0.0, object_store._PUT_RETRY_SECONDS + 1])
+        ticks = iter([0.0, object_store._TRANSFER_RETRY_SECONDS + 1])
         monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
         monkeypatch.setattr(time, "sleep", lambda seconds: None)
         error = RuntimeError("put failed for key: -800")

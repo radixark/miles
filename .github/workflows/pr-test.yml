@@ -1,5 +1,7 @@
 # doc-dev: docs/developer/ci/00-stage.md
 # doc-dev: docs/developer/ci/01-label.md
+# doc-dev: docs/developer/ci/02-docker-build.md
+# doc-dev: docs/developer/ci/platforms/cuda.md
 name: PR Test
 
 on:
@@ -342,7 +344,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition_id: ${{ fromJSON(needs.resolve-ci-policy.outputs.cadence == 'regular' && '[0]' || '[0,1]') }}
+        partition_id: ${{ fromJSON(needs.resolve-ci-policy.outputs.cadence == 'regular' && '[0,1]' || '[0,1,2]') }}
     uses: ./.github/workflows/_run-ci-k8s.yml
     with:
       runs_on: '["k8s"]'

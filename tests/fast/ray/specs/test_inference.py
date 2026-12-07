@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shlex
 import socket
@@ -47,6 +48,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.build
     compute_static_connections,
 )
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import SECTION_OF_CATEGORY, LaunchPlan
+from miles.utils.external_utils.command_utils.helm_backend.launcher.values.placeholders import POD_IP_PLACEHOLDER
 from miles.utils.function_registry import load_function
 from miles.utils.http_utils import GeneralHttpClientProvider
 from miles.utils.workers.argv_utils import parse_config_argv
@@ -139,6 +141,7 @@ def _make_router_ctx(
             primary=HostAndPort(host=host, port=port),
             prometheus=HostAndPort(host=host, port=prometheus_port),
         ),
+        reachable_host="127.0.0.1",
         pool_addrs={},
         gpu_ids=[],
         local_gpu_ids=[],
@@ -365,6 +368,7 @@ class TestComputeSpecSessionServer:
             cell_index=1,
             worker_in_cell_index=0,
             self_addrs=dict(primary=HostAndPort(host="127.0.0.1", port=5006)),
+            reachable_host="127.0.0.1",
             pool_addrs={compute_router_pool_id(0): [dict(primary=HostAndPort(host="127.0.0.1", port=3000))]},
             gpu_ids=[],
             local_gpu_ids=[],
@@ -446,6 +450,7 @@ class TestSessionServerAddressPinning:
             cell_index=0,
             worker_in_cell_index=0,
             self_addrs=dict(primary=HostAndPort(host="127.0.0.1", port=5006)),
+            reachable_host="127.0.0.1",
             pool_addrs={compute_router_pool_id(0): [dict(primary=HostAndPort(host="127.0.0.1", port=3000))]},
             gpu_ids=[],
             local_gpu_ids=[],
@@ -473,6 +478,7 @@ class TestSessionServerInterpreterFlags:
             cell_index=0,
             worker_in_cell_index=0,
             self_addrs=dict(primary=HostAndPort(host="127.0.0.1", port=5006)),
+            reachable_host="127.0.0.1",
             pool_addrs={compute_router_pool_id(0): [dict(primary=HostAndPort(host="127.0.0.1", port=3000))]},
             gpu_ids=[],
             local_gpu_ids=[],
@@ -495,6 +501,7 @@ class TestSessionServerInterpreterFlags:
             cell_index=0,
             worker_in_cell_index=0,
             self_addrs=dict(primary=HostAndPort(host="127.0.0.1", port=5006)),
+            reachable_host="127.0.0.1",
             pool_addrs={compute_router_pool_id(0): [dict(primary=HostAndPort(host="127.0.0.1", port=3000))]},
             gpu_ids=[],
             local_gpu_ids=[],
@@ -514,6 +521,7 @@ class TestSessionServerRouterPoolLookup:
             cell_index=0,
             worker_in_cell_index=0,
             self_addrs=dict(primary=HostAndPort(host="127.0.0.1", port=5006)),
+            reachable_host="127.0.0.1",
             pool_addrs=pool_addrs,
             gpu_ids=[],
             local_gpu_ids=[],
@@ -934,6 +942,32 @@ class TestInferenceEnginePortSchema:
         ]
 
 
+class TestInferenceEngineOutputStoreOnKubernetes:
+    def test_the_engine_names_the_store_its_pod_address_and_the_in_cluster_master(self):
+        """A Kubernetes engine binds 0.0.0.0, which a store peer given as the engine's address would connect to itself."""
+        master = "miles-run-260101-mooncake-master.rl.svc.cluster.local:50051"
+        args = make_args(
+            use_output_store=True,
+            output_store_local_buffer_size="64mb",
+            mooncake_store_init_kwargs={"protocol": "tcp", "master_server_address": master},
+        )
+        specs = specs_inference_engine(args)
+        scaling = ScalingConfig(sglang_scaling=args.sglang_scaling)
+
+        values = build_values(
+            specs,
+            _controller_layout(),
+            scaling=scaling,
+            static_connections=compute_static_connections(specs, scaling=scaling),
+        ).as_values()
+
+        command = values["run"]["inferenceEngines"][0]["command"]
+        store = json.loads(command[command.index("--output-store-backend-extra-config") + 1])
+        assert command[command.index("--host") + 1] == "0.0.0.0"
+        assert store["local_hostname"] == POD_IP_PLACEHOLDER
+        assert store["master_server_address"] == master
+
+
 class TestInferenceEngineGatedLaunch:
     def test_the_launch_command_is_told_the_cells_own_gate_port(self, tmp_path, monkeypatch):
         """An engine launched without its gate port would start ungated and ignore the release."""
@@ -1112,6 +1146,7 @@ def _make_engine_ctx(
             engine_info_bootstrap=HostAndPort(host="10.0.0.1", port=12000),
             gate=HostAndPort(host="10.0.0.1", port=13007),
         ),
+        reachable_host="10.0.0.1",
         pool_addrs={},
         gpu_ids=[0, 1] if gpu_ids is None else gpu_ids,
         local_gpu_ids=[0, 1] if local_gpu_ids is None else local_gpu_ids,

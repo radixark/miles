@@ -29,6 +29,7 @@ run:
     - '$(LWS_LEADER_ADDRESS):9000'
     env:
       NVSHMEM_DISABLE_NCCL: '1'
+      OMP_NUM_THREADS: '1'
     meta:
       gpu_ids: '0,1,2,3,4,5,6,7'
     name: 'inference-engine-0-0'
@@ -71,6 +72,8 @@ run:
     - '0.0.0.0'
     - '--port'
     - '30000'
+    env:
+      OMP_NUM_THREADS: '1'
     name: 'inference-router-0'
     objectName: 'miles-run-2601-98cf6da492ec-inference-router-0'
     poolId: 'inference-router-0'
@@ -93,6 +96,8 @@ run:
     - 'miles.utils.workers.serving.serve'
     - '--config'
     - '{"worker_type":"fake","args":{},"static_connections":{"static_conn_infos":{"inference-router-0":{"name":"inference-router-0","port_infos":[{"name":"primary","static_port":30000,"mode":"per_worker","allow_dynamic":false,"num_consecutive":1,"offset_by_cell":false}],"worker_class":null,"num_cells":1,"num_workers_per_cell":1,"pods_per_cell":1}}}}'
+    env:
+      OMP_NUM_THREADS: '1'
     meta:
       gpu_ids: '0,1,2,3,4,5,6,7'
     name: 'trainer-engine-actor'

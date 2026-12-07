@@ -55,6 +55,7 @@ class _MiniFTControllerRunner:
     ) -> None:
         url = api_server_url.rstrip("/")
         self._client = httpx.AsyncClient(base_url=url, timeout=30.0)
+        self._cells_auto_resume = cells_auto_resume
         self._controller = _MiniFTController(
             get_cells=self._get_cells,
             suspend_cell=self._suspend_cell,
@@ -74,7 +75,7 @@ class _MiniFTControllerRunner:
         resp = await self._client.get("/api/v1/cells")
         resp.raise_for_status()
         cell_list = CellList.model_validate(resp.json())
-        return [_compute_cell_snapshot(cell) for cell in cell_list.items]
+        return [_compute_cell_snapshot(cell, cells_auto_resume=self._cells_auto_resume) for cell in cell_list.items]
 
     async def _suspend_cell(self, name: str) -> None:
         await self._patch_cell_suspend(name=name, suspend=True)
@@ -92,11 +93,13 @@ class _MiniFTControllerRunner:
         resp.raise_for_status()
 
 
-def _compute_cell_snapshot(cell: Cell) -> _CellSnapshot:
+def _compute_cell_snapshot(cell: Cell, *, cells_auto_resume: bool) -> _CellSnapshot:
     healthy_conditions = [c for c in cell.status.conditions if c.type == "Healthy"]
     if any(c.status == TriState.FALSE for c in healthy_conditions):
         status = CellHealthStatus.UNHEALTHY
-    elif cell.status.phase == "Suspended":
+    elif cell.status.phase == "Suspended" and not cells_auto_resume:
+        # Where the workload recreates a cell's pods itself, Suspended only means its pods are not ready
+        # yet; suspending it again would delete the pods it is starting.
         status = CellHealthStatus.UNHEALTHY
     elif not healthy_conditions:
         status = CellHealthStatus.NOT_APPLICABLE

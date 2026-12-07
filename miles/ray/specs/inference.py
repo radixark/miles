@@ -361,6 +361,7 @@ class InferenceEngineSpec(BaseCommandSpec):
             dist_init_addr=f"{dist_init.host}:{dist_init.port}",
             nccl_port=ctx.self_addrs["nccl"].port,
             host=ctx.self_addrs["primary"].host,
+            reachable_host=ctx.reachable_host,
             port=ctx.self_addrs["primary"].port,
             disaggregation_bootstrap_port=d.port if (d := ctx.self_addrs.get("disaggregation_bootstrap")) else None,
             engine_info_bootstrap_port=ctx.self_addrs["engine_info_bootstrap"].port,
