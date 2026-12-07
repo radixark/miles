@@ -1,4 +1,5 @@
 import atexit
+import gc
 import logging
 import os
 import shutil
@@ -302,6 +303,10 @@ class MegatronTrainRayActor(TrainRayActor):
             from miles.utils.function_registry import load_function
 
             self.rollout_data_postprocess = load_function(x)
+
+        if self.args.train_gc_freeze:
+            gc.collect()
+            gc.freeze()
 
         if self.args.offload_train:
             self.sleep()
