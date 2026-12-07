@@ -168,7 +168,7 @@ class TestColocatedBaseSend:
         check.assert_called_once_with([{"success": True}], is_lora=False)
         barrier.assert_called_once_with(group=protocol._ipc_gather_group)
 
-    def test_multiple_colocated_buckets_are_sent_serially_in_source_order(self) -> None:
+    def test_multiple_colocated_buckets_are_sent_serially_in_source_order(self, allocator_settings: list[str]) -> None:
         """Two dtype buckets reach the engine one at a time and in the order they were built."""
         engine = _SerialProbeEngine()
         named_tensors = [
@@ -200,9 +200,10 @@ class TestColocatedBaseSend:
 
 
 class TestIpcShareableBucket:
-    def test_the_bucket_is_allocated_outside_expandable_segments(self) -> None:
+    def test_the_bucket_is_allocated_outside_expandable_segments(self, allocator_settings: list[str]) -> None:
         """An engine in another pod cannot open an expandable segment, so the shared bucket must avoid one."""
-        settings = "expandable_segments:True,garbage_collection_threshold:0.6"
+        original = "expandable_segments:True,garbage_collection_threshold:0.6"
+        allocator_settings.append(original)
         seen: list[str] = []
 
         class _RecordingBucket(_FakeFlattenedTensorBucket):
@@ -210,28 +211,22 @@ class TestIpcShareableBucket:
                 super().__init__(named_tensors)
                 seen.append(torch._C._accelerator_getAllocatorSettings())
 
-        original = torch._C._accelerator_getAllocatorSettings()
-        torch._C._accelerator_setAllocatorSettings(settings)
-        try:
-            with (
-                patch(f"{_TENSOR_MODULE}.dist") as dist_mock,
-                patch(f"{_TENSOR_MODULE}.FlattenedTensorBucket", _RecordingBucket),
-                patch(f"{_TENSOR_MODULE}.MultiprocessingSerializer", _FakeMultiprocessingSerializer),
-            ):
-                dist_mock.get_rank.return_value = 1
-                dist_mock.get_world_size.return_value = 2
-                _send_to_colocated_engine(
-                    [("weight", torch.zeros(1))],
-                    ipc_engine=MagicMock(),
-                    ipc_gather_src=0,
-                    ipc_gather_group=MagicMock(name="gather_group"),
-                )
-            restored = torch._C._accelerator_getAllocatorSettings()
-        finally:
-            torch._C._accelerator_setAllocatorSettings(original or "expandable_segments:False")
+        with (
+            patch(f"{_TENSOR_MODULE}.dist") as dist_mock,
+            patch(f"{_TENSOR_MODULE}.FlattenedTensorBucket", _RecordingBucket),
+            patch(f"{_TENSOR_MODULE}.MultiprocessingSerializer", _FakeMultiprocessingSerializer),
+        ):
+            dist_mock.get_rank.return_value = 1
+            dist_mock.get_world_size.return_value = 2
+            _send_to_colocated_engine(
+                [("weight", torch.zeros(1))],
+                ipc_engine=MagicMock(),
+                ipc_gather_src=0,
+                ipc_gather_group=MagicMock(name="gather_group"),
+            )
 
         assert seen == ["expandable_segments:False,garbage_collection_threshold:0.6"]
-        assert restored == settings
+        assert allocator_settings[-1] == original
 
 
 class TestObservedWorldSize:

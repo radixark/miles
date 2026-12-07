@@ -1,7 +1,9 @@
 from argparse import Namespace
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from unittest.mock import patch
 
 import pytest
+import torch
 
 from miles.backends.training_utils.weight_update.protocols import cuda_ipc
 from miles.backends.training_utils.weight_update.protocols.cuda_ipc import UpdateWeightFromTensor
@@ -29,3 +31,15 @@ def colocated_protocol(monkeypatch: pytest.MonkeyPatch) -> Callable[..., UpdateW
         return UpdateWeightFromTensor(args)
 
     return create
+
+
+@pytest.fixture
+def allocator_settings() -> Iterator[list[str]]:
+    """Every allocator settings string the process is given, the last one current. Stands in for torch's
+    binding, which the older torch of CPU CI lacks, and keeps a test off this process's real allocator."""
+    applied = [""]
+    with (
+        patch.object(torch._C, "_accelerator_getAllocatorSettings", lambda: applied[-1], create=True),
+        patch.object(torch._C, "_accelerator_setAllocatorSettings", applied.append, create=True),
+    ):
+        yield applied
