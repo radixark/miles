@@ -65,7 +65,7 @@ class TestThePythonPath:
     def test_setting_it_in_an_env_is_rejected(self, scan, source: str) -> None:
         """The backend owns the import path, and the Kubernetes chart refuses the variable outright."""
         [violation] = scan(source)
-        assert "PYTHONPATH belongs to the backend" in violation
+        assert "hand execute_train the tree as extra_python_paths" in violation
 
 
 class TestMultiNodeCommands:

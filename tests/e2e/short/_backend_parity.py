@@ -4,14 +4,15 @@ The backend comes from the environment, as for any launcher. Each channel
 `.claude/rules/cluster-backend-parity.md` allows is driven through it, and a probe the work runs
 reports what arrived: the command's `env_vars`, the Miles tree on the import path, the GPUs asked
 for, a file on the shared directories, captured output, and the multi-node placeholders. Then a real
-launcher runs unchanged from its CLI, and every trainer rank reports the env the launch passed.
+launcher runs unchanged from its CLI, and every trainer rank reports the env and the import path the
+launch passed.
 """
 
 import json
 import shlex
 from pathlib import Path
 
-from tests.e2e.short._backend_parity_probe import PROBE_ENV_VAR, RECORD_DIR_ENV_VAR
+from tests.e2e.short._backend_parity_probe import IMPORT_PROBE_MODULE, PROBE_ENV_VAR, RECORD_DIR_ENV_VAR
 
 from miles.utils.external_utils import command_utils as U
 
@@ -54,12 +55,17 @@ def _check_captured_output(backend) -> None:
 
 def _check_launcher(backend, record_dir: Path) -> None:
     env = {PROBE_ENV_VAR: "trainer", RECORD_DIR_ENV_VAR: str(record_dir)}
+    # on the shared directories, so every trainer pod sees the tree at this path
+    import_dir = record_dir / "import_path"
+    import_probe = import_dir / f"{IMPORT_PROBE_MODULE}.py"
+    backend.exec_command_cpu(f"mkdir -p {import_dir} && touch {import_probe}")
     backend.exec_command_cpu(
         f"python3 {_LAUNCHER} full-train "
         "--model-name Qwen3-0.6B --mode debug_one_sample "
         # a kubernetes driver has no GPU to detect the hardware from
         f"--hardware H200 --num-gpus-per-node {NUM_GPUS} "
         f"--extra-env-vars {shlex.quote(json.dumps(env))} "
+        f"--extra-python-paths {import_dir} "
         f"--extra-args {shlex.quote(f'--custom-megatron-init-path {_TRAINER_HOOK}')}"
     )
     records = [_read(path) for path in sorted(record_dir.glob("trainer-rank*.json"))]
@@ -67,6 +73,7 @@ def _check_launcher(backend, record_dir: Path) -> None:
     for record in records:
         assert record["probe"] == "trainer", record
         assert record["miles_root"] == str(U.repo_base_dir), record
+        assert record["import_probe"] == str(import_probe), record
 
 
 def _check_multi_node_command(backend, record_dir: Path) -> None:

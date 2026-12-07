@@ -515,10 +515,6 @@ def _train(args: ScriptArgs) -> None:
         # sglang's membind pins the whole TMS host backup to one NUMA node, which cannot hold it
         "SGLANG_NUMA_BIND_V2": os.environ.get("SGLANG_NUMA_BIND_V2", "0"),
     }
-    # The backend already puts the repo on the import path, and a missing sglang tree would add nothing to it;
-    # a Kubernetes run refuses PYTHONPATH, since its image fixes the code paths
-    if Path(args.sglang_path).exists():
-        extra_env_vars["PYTHONPATH"] = args.sglang_path  # backend-parity-exempt: the default is absent on Kubernetes
     if is_lora:
         # the LoRA wrapper bypasses the o_proj.forward patch the K3 all-reduce fusion relies on
         extra_env_vars["SGLANG_K3_AR_FUSION"] = "0"
@@ -535,6 +531,8 @@ def _train(args: ScriptArgs) -> None:
         num_gpus_per_node=args.num_gpus_per_node,
         megatron_model_type=args.megatron_model_type,
         extra_env_vars=extra_env_vars,
+        # a tree missing where the job runs, as the default is in the image, leaves the image's sglang in charge
+        extra_python_paths=[args.sglang_path],
         megatron_path=args.megatron_path,
     )
 

@@ -165,6 +165,7 @@ def execute_train(
             orchestrator_command=orchestrator_command,
             worker_argv=worker_argv,
             env=env,
+            extra_python_paths=request.extra_python_paths,
             infra_env=infra.env or {},
             colocate=bool(args.colocate),
             mooncake_plan=_compute_mooncake_plan(args),

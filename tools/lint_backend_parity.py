@@ -42,7 +42,10 @@ def _problem(node: ast.AST, *, is_test: bool) -> str | None:
             "put the variable in the command, or in extra_env_vars for the training job"
         )
     if _sets_pythonpath(node):
-        return "PYTHONPATH belongs to the backend, and a Kubernetes run refuses it: drop it from the env"
+        return (
+            "PYTHONPATH belongs to the backend, and a Kubernetes run refuses it: "
+            "hand execute_train the tree as extra_python_paths"
+        )
     if isinstance(node, ast.Call) and _misses_num_nodes(node):
         return "Kubernetes cannot count the nodes a multi-node command runs on: pass num_nodes"
     if is_test and isinstance(node, ast.Call) and _builds_launch_config(node):

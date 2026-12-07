@@ -35,7 +35,7 @@ Kubernetes'.
 |---|---|---|
 | env to a command | `env_vars=` of the call; a `{{node_rank}}`-style placeholder goes in the command itself | `os.environ[...] = ...`, `.update`, `.setdefault`, `os.putenv` |
 | env to the training job | `extra_env_vars=`, or `--extra-env-vars` | the same writes |
-| an import path | nothing: the backend puts the repo and Megatron-LM on it | `PYTHONPATH` in any env |
+| an import path | `extra_python_paths=` of `execute_train`, or `--extra-python-paths`: ahead of the repo and Megatron-LM the backend adds, each looked up where the job runs | `PYTHONPATH` in any env, a driver-side `Path.exists()` check |
 | files | `--model-dir`, `--data-dir`, `--output-dir` and the repo, which every pod mounts | `/tmp`, a cwd-relative path, another `/root/...` |
 | GPUs | `num_gpus_per_node=` of the call; on Ray the command may see more | `torch.cuda`, `nvidia-smi` or `--hardware auto` in the driver |
 | nodes | `num_nodes=` | Ray's count of its live nodes |
