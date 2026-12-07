@@ -92,7 +92,7 @@ class ExecuteTrainConfig(CommandUtilConfig):
     cuda_core_dump: bool = False
     num_nodes: int = field(default_factory=lambda: int(os.environ.get("SLURM_JOB_NUM_NODES", "1")))
     extra_env_vars: str = ""
-    # os.pathsep-separated; added to execute_train's extra_python_paths
+    # os.pathsep-separated; ahead of execute_train's extra_python_paths, as --extra-env-vars wins over its env
     extra_python_paths: str = ""
     output_dir: str = "/root/shared_data"
     deploy_component: DeployComponent = DeployComponent.ALL
@@ -207,9 +207,11 @@ class BaseCommandBackend(ABC):
         )
         if not os.path.isabs(train_script):
             train_script = f"{repo_base_dir}/{train_script}"
-        extra_python_paths = (*extra_python_paths, *filter(None, config.extra_python_paths.split(os.pathsep)))
+        extra_python_paths = (*filter(None, config.extra_python_paths.split(os.pathsep)), *extra_python_paths)
         relative = [path for path in extra_python_paths if not os.path.isabs(path)]
         assert not relative, f"extra_python_paths {relative} are relative, but the job resolves them in its own cwd"
+        # the chart refuses a `..` segment, so both backends get the path it names
+        extra_python_paths = tuple(os.path.normpath(path) for path in extra_python_paths)
 
         train_argv = shlex.split(train_args)
         train_backend_megatron = ArgvManipulator.get_effective(train_argv, "--train-backend") in (None, "megatron")

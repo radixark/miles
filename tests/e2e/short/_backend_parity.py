@@ -21,7 +21,7 @@ _LAUNCHER = f"{U.repo_base_dir}/scripts/run_qwen3_4b.py"
 _TRAINER_HOOK = "tests.e2e.short._backend_parity_probe.record_trainer"
 
 
-def run_ci(num_gpus: int) -> None:
+def run_ci(*, num_gpus: int, model_name: str) -> None:
     """`num_gpus` is what the calling file registers, and what each GPU call asks for."""
     config = U.default_config()
     backend = config.create_backend()
@@ -30,7 +30,7 @@ def run_ci(num_gpus: int) -> None:
 
     _check_gpu_command(backend, record_dir, num_gpus=num_gpus)
     _check_captured_output(backend)
-    _check_launcher(backend, record_dir, num_gpus=num_gpus)
+    _check_launcher(backend, record_dir, num_gpus=num_gpus, model_name=model_name)
     # a ray node exists only while a ray cluster runs, so this follows the launch that started one
     _check_multi_node_command(backend, record_dir)
 
@@ -53,7 +53,7 @@ def _check_captured_output(backend) -> None:
     assert output.strip().splitlines()[-1] == "captured", output
 
 
-def _check_launcher(backend, record_dir: Path, *, num_gpus: int) -> None:
+def _check_launcher(backend, record_dir: Path, *, num_gpus: int, model_name: str) -> None:
     env = {PROBE_ENV_VAR: "trainer", RECORD_DIR_ENV_VAR: str(record_dir)}
     # on the shared directories, so every trainer pod sees the tree at this path
     import_dir = record_dir / "import_path"
@@ -61,7 +61,7 @@ def _check_launcher(backend, record_dir: Path, *, num_gpus: int) -> None:
     backend.exec_command_cpu(f"mkdir -p {import_dir} && touch {import_probe}")
     backend.exec_command_cpu(
         f"python3 {_LAUNCHER} full-train "
-        "--model-name Qwen3-0.6B --mode debug_one_sample "
+        f"--model-name {model_name} --mode debug_one_sample "
         # a kubernetes driver has no GPU to detect the hardware from
         f"--hardware H200 --num-gpus-per-node {num_gpus} "
         f"--extra-env-vars {shlex.quote(json.dumps(env))} "

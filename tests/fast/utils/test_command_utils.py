@@ -677,10 +677,10 @@ class TestExecuteTrain:
         assert runtime_env["env_vars"]["QUOTED_VALUE"] == "it's preserved"
 
     def test_extra_python_paths_go_ahead_of_the_checkouts(self, commands, monkeypatch):
-        """A launcher's own source tree has to win over the copy of the same package the image ships."""
+        """A launcher's own source tree has to win over the image's copy, and a CLI path over the launcher's."""
         monkeypatch.setenv("PYTHONPATH", "/existing")
         monkeypatch.setenv("MILES_SCRIPT_EXTERNAL_RAY", "1")
-        config = command_utils.ExecuteTrainConfig(extra_python_paths=f"/from-cli{os.pathsep}/also-cli")
+        config = command_utils.ExecuteTrainConfig(extra_python_paths=f"/from-cli{os.pathsep}/also/../cli")
 
         _backend().execute_train(
             train_args="",
@@ -691,7 +691,7 @@ class TestExecuteTrain:
             config=config,
         )
 
-        expected = ["/k3-sglang", "/from-cli", "/also-cli", str(command_utils.repo_base_dir), "/megatron", "/existing"]
+        expected = ["/from-cli", "/cli", "/k3-sglang", str(command_utils.repo_base_dir), "/megatron", "/existing"]
         assert _runtime_env(_submit(commands))["PYTHONPATH"] == os.pathsep.join(expected)
 
     def test_a_relative_extra_python_path_is_refused(self, commands):

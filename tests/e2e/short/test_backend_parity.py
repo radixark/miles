@@ -11,4 +11,4 @@ register_cuda_ci(
 )
 
 if __name__ == "__main__":
-    run_ci(num_gpus=2)
+    run_ci(num_gpus=2, model_name="Qwen3-0.6B")

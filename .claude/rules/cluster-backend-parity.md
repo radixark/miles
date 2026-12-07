@@ -35,7 +35,7 @@ Kubernetes'.
 |---|---|---|
 | env to a command | `env_vars=` of the call; a `{{node_rank}}`-style placeholder goes in the command itself | `os.environ[...] = ...`, `.update`, `.setdefault`, `os.putenv` |
 | env to the training job | `extra_env_vars=`, or `--extra-env-vars` | the same writes |
-| an import path | `extra_python_paths=` of `execute_train`, or `--extra-python-paths`: ahead of the repo and Megatron-LM the backend adds, each looked up where the job runs | `PYTHONPATH` in any env, a driver-side `Path.exists()` check |
+| an import path | `extra_python_paths=` of `execute_train`, or `--extra-python-paths` ahead of those: ahead of the repo and Megatron-LM in the training job, each looked up where it runs | `PYTHONPATH` in any env, a driver-side `Path.exists()` check |
 | files | `--model-dir`, `--data-dir`, `--output-dir` and the repo, which every pod mounts | `/tmp`, a cwd-relative path, another `/root/...` |
 | GPUs | `num_gpus_per_node=` of the call; on Ray the command may see more | `torch.cuda`, `nvidia-smi` or `--hardware auto` in the driver |
 | nodes | `num_nodes=` | Ray's count of its live nodes |
@@ -47,10 +47,11 @@ Kubernetes'.
   variable silently on Kubernetes or on another node.
 - **Name `--hardware` where a launch may run on Kubernetes.** `auto` detects
   from a GPU of the driver, and a Kubernetes driver has none.
-- **A colocated launch on Kubernetes takes whole nodes.** The colocate
+- **A colocated trainer on Kubernetes holds whole nodes.** The colocate
   pairing puts each engine on the node GPU the trainer's index names, which is
-  the trainer pod's GPU only when that pod holds every GPU of its node; there,
-  `--colocate` needs `--num-gpus-per-node` equal to the node's GPU count.
+  the trainer pod's GPU only when that pod holds every GPU of its node. So
+  there the trainer's GPUs per node (`--actor-num-gpus-per-node`) must equal
+  `--num-gpus-per-node`, the node's GPU count; the launch refuses fewer.
 - **A multi-node command on Ray needs a running cluster:** an external one
   (`MILES_SCRIPT_EXTERNAL_RAY=1`) or the one an earlier `execute_train`
   started.

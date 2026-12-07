@@ -51,7 +51,8 @@ def _compute_pairing_layout(*, inference: BaseSpec, trainer: BaseSpec, scaling: 
     inference_scheduling = inference.scheduling(scaling)
     trainer_scheduling = trainer.scheduling(scaling)
     _assert_colocate_supported(
-        num_gpus_per_node=trainer_scheduling.num_gpus_per_node,
+        # the run's --num-gpus-per-node: the trainer's own count is only the cards its ranks use
+        num_gpus_per_node=inference_scheduling.num_gpus_per_node,
         gpus_per_inference_pod=inference_scheduling.gpus_per_pod(),
         gpus_per_trainer_pod=trainer_scheduling.gpus_per_pod(),
     )
