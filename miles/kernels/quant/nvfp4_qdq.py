@@ -38,16 +38,23 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 _FP32_MAX = 3.4028234663852886e38
 _FP4_BLOCK_SIZE = 16
-_STANDARD_THREADS = 256
-# Preserve the 4-CTA compile launch bound while using a deeper runtime grid to
-# reduce each thread's grid-stride work on model-sized tensors.
-_STANDARD_MIN_BLOCKS_PER_SM = 4
-_STANDARD_GRID_BLOCKS_PER_SM = 24
-_4OVER6_THREADS = 128
-# The largest specialization uses 56 registers/thread, so 8x128 threads stays
-# below the SM10x 64K-register budget without spills while doubling active CTAs.
-_4OVER6_BLOCKS_PER_SM = 8
+_FP4_BLOCK_BYTES = _FP4_BLOCK_SIZE * 2
+# Standard NVFP4 and FP16-error 4over6 fit within 32 registers/thread with zero
+# local spills, enabling 100% occupancy (2048 threads/SM = 8x256). Single-tensor
+# launches use 1 block/thread so single GLM-5 expert shapes fill all SMs cleanly.
+_FAST_THREADS = 256
+_FAST_MIN_BLOCKS_PER_SM = 8
+_FAST_BLOCKS_PER_THREAD = 1
+# Exact-error 4over6 performs 32 per-block FP32 divisions and needs >32 regs;
+# keep 1024 threads/SM (8x128, 64-reg budget) to avoid spills.
+_EXACT_4OVER6_THREADS = 128
+_EXACT_4OVER6_MIN_BLOCKS_PER_SM = 8
+_EXACT_4OVER6_BLOCKS_PER_THREAD = 1
 _INT32_MAX = 2**31 - 1
+
+_HAS_DIRECT_FP4_TO_BF16_CVT = cutlass.CUDA_VERSION.major > 13 or (
+    cutlass.CUDA_VERSION.major == 13 and cutlass.CUDA_VERSION.minor >= 2
+)
 
 
 class NVFP4QDQErrorMode(IntEnum):
@@ -122,17 +129,33 @@ def current_nvfp4_qdq_config() -> NVFP4QDQConfig:
 
 
 @dsl_user_op
-def _get_ptr(tensor: cute.Tensor, offset: Int32, *, loc=None, ip=None) -> Int64:
-    elem_ptr = tensor.iterator + offset
-    return Int64(llvm.ptrtoint(T.i64(), elem_ptr.llvm_ptr, loc=loc, ip=ip))
+def _get_base_ptr(tensor: cute.Tensor, *, loc=None, ip=None) -> Int64:
+    return Int64(llvm.ptrtoint(T.i64(), tensor.iterator.llvm_ptr, loc=loc, ip=ip))
 
 
 @dsl_user_op
-def _load_v4_u32(base_ptr: Int64, *, loc=None, ip=None) -> tuple[Uint32, Uint32, Uint32, Uint32]:
+def _ld_global_f32(base_ptr: Int64, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.f32 $0, [$1];",
+            "=f,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _load_v4_u32_evict_first(base_ptr: Int64, *, loc=None, ip=None) -> tuple[Uint32, Uint32, Uint32, Uint32]:
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
-        "ld.global.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "ld.global.L2::evict_first.v4.u32 {$0, $1, $2, $3}, [$4];",
         "=r,=r,=r,=r,l",
         has_side_effects=False,
         is_align_stack=False,
@@ -149,6 +172,24 @@ def _load_v4_u32(base_ptr: Int64, *, loc=None, ip=None) -> tuple[Uint32, Uint32,
 
 
 @dsl_user_op
+def _load_v8_u32_evict_first(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> tuple[Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32, Uint32]:
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L2::evict_first.v8.u32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(8))
+
+
+@dsl_user_op
 def _store_v4_u32(base_ptr: Int64, v0: Uint32, v1: Uint32, v2: Uint32, v3: Uint32, *, loc=None, ip=None) -> None:
     llvm.inline_asm(
         None,
@@ -161,6 +202,44 @@ def _store_v4_u32(base_ptr: Int64, v0: Uint32, v1: Uint32, v2: Uint32, v3: Uint3
         ],
         "st.global.v4.u32 [$0], {$1, $2, $3, $4};",
         "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _store_v8_u32(
+    base_ptr: Int64,
+    v0: Uint32,
+    v1: Uint32,
+    v2: Uint32,
+    v3: Uint32,
+    v4: Uint32,
+    v5: Uint32,
+    v6: Uint32,
+    v7: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    llvm.inline_asm(
+        None,
+        [
+            Int64(base_ptr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+            Uint32(v4).ir_value(loc=loc, ip=ip),
+            Uint32(v5).ir_value(loc=loc, ip=ip),
+            Uint32(v6).ir_value(loc=loc, ip=ip),
+            Uint32(v7).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v8.u32 [$0], {$1, $2, $3, $4, $5, $6, $7, $8};",
+        "l,r,r,r,r,r,r,r,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -221,65 +300,6 @@ def _fmul_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def _scale_f32x2_rn(value0: Float32, value1: Float32, scale: Float32, *, loc=None, ip=None) -> tuple[Float32, Float32]:
-    """Multiply two FP32 values by one common scale with packed RN arithmetic."""
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32()]),
-        [
-            Float32(value0).ir_value(loc=loc, ip=ip),
-            Float32(value1).ir_value(loc=loc, ip=ip),
-            Float32(scale).ir_value(loc=loc, ip=ip),
-        ],
-        """
-        {
-            .reg .b64 values, scales;
-            mov.b64 values, {$2, $3};
-            mov.b64 scales, {$4, $4};
-            mul.f32x2 values, values, scales;
-            mov.b64 {$0, $1}, values;
-        }
-        """,
-        "=f,=f,f,f,f",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _square_f32x2_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> tuple[Float32, Float32]:
-    """Square two FP32 values with the packed RN instruction used by TE."""
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32()]),
-        [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
-        """
-        {
-            .reg .b64 values;
-            mov.b64 values, {$2, $3};
-            mul.f32x2 values, values, values;
-            mov.b64 {$0, $1}, values;
-        }
-        """,
-        "=f,=f,f,f",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
 def _fdiv_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
     return Float32(
         llvm.inline_asm(
@@ -287,6 +307,54 @@ def _fdiv_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
             [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
             "div.rn.f32 $0, $1, $2;",
             "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _frcp_rn(a: Float32, *, loc=None, ip=None) -> Float32:
+    """IEEE-754 round-to-nearest reciprocal (bit-exact with ``div.rn.f32(1.0, a)``)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(a).ir_value(loc=loc, ip=ip)],
+            "rcp.rn.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _fdiv_by_6_rn(a: Float32, *, loc=None, ip=None) -> Float32:
+    """Exact ``div.rn.f32(a, 6.0)`` for all finite BF16/FP16 values via FMA refinement.
+
+    Uses ``q = fl(a * (1/6))``, exact residual ``r = fma(q, -6.0, a)``, and
+    ``fma(r, 1/6, q)``. Exhaustively bit-exact across all 65,536 BF16 and FP16
+    values without emitting a slow-path ``div.rn.f32`` subroutine call.
+    """
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(a).ir_value(loc=loc, ip=ip)],
+            """
+            {
+                .reg .f32 q, r;
+                mul.rn.f32 q, $1, 0f3E2AAAAB;
+                fma.rn.f32 r, q, 0fC0C00000, $1;
+                fma.rn.f32 $0, r, 0f3E2AAAAB, q;
+            }
+            """,
+            "=f,f",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -331,102 +399,106 @@ def _fabs(a: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
-def _half2_abs(x: Uint32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Uint32(x).ir_value(loc=loc, ip=ip)],
-            "and.b32 $0, $1, 0x7FFF7FFF;",
-            "=r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _half2_max(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
-            "max.f16x2 $0, $1, $2;",
-            "=r,r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _bfloat2_max(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
-            "max.bf16x2 $0, $1, $2;",
-            "=r,r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _half2_max_to_f32(x: Uint32, *, loc=None, ip=None) -> Float32:
+def _block_amax_bf16x16(
+    w0: Uint32,
+    w1: Uint32,
+    w2: Uint32,
+    w3: Uint32,
+    w4: Uint32,
+    w5: Uint32,
+    w6: Uint32,
+    w7: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Float32:
     return Float32(
         llvm.inline_asm(
             T.f32(),
-            [Uint32(x).ir_value(loc=loc, ip=ip)],
+            [Uint32(w).ir_value(loc=loc, ip=ip) for w in (w0, w1, w2, w3, w4, w5, w6, w7)],
             """
             {
-                .reg .b16 h0, h1;
+                .reg .b32 a0, a1, a2, a3, a4, a5, a6, a7;
+                .reg .b32 m01, m23, m45, m67, m03, m47, m, lo, hi;
                 .reg .f32 f0, f1;
-                mov.b32 {h0, h1}, $1;
-                cvt.f32.f16 f0, h0;
-                cvt.f32.f16 f1, h1;
-                max.f32 $0, f0, f1;
-            }
-            """,
-            "=f,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _bfloat2_max_to_f32(x: Uint32, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Uint32(x).ir_value(loc=loc, ip=ip)],
-            """
-            {
-                .reg .b32 lo, hi;
-                .reg .f32 f0, f1;
-                and.b32 lo, $1, 0xFFFF;
-                shr.b32 hi, $1, 16;
-                shl.b32 lo, lo, 16;
-                shl.b32 hi, hi, 16;
+                and.b32 a0, $1, 0x7FFF7FFF;
+                and.b32 a1, $2, 0x7FFF7FFF;
+                and.b32 a2, $3, 0x7FFF7FFF;
+                and.b32 a3, $4, 0x7FFF7FFF;
+                and.b32 a4, $5, 0x7FFF7FFF;
+                and.b32 a5, $6, 0x7FFF7FFF;
+                and.b32 a6, $7, 0x7FFF7FFF;
+                and.b32 a7, $8, 0x7FFF7FFF;
+                max.bf16x2 m01, a0, a1;
+                max.bf16x2 m23, a2, a3;
+                max.bf16x2 m45, a4, a5;
+                max.bf16x2 m67, a6, a7;
+                max.bf16x2 m03, m01, m23;
+                max.bf16x2 m47, m45, m67;
+                max.bf16x2 m, m03, m47;
+                shl.b32 lo, m, 16;
+                and.b32 hi, m, 0xFFFF0000;
                 mov.b32 f0, lo;
                 mov.b32 f1, hi;
                 max.f32 $0, f0, f1;
             }
             """,
-            "=f,r",
+            "=f,r,r,r,r,r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _block_amax_fp16x16(
+    w0: Uint32,
+    w1: Uint32,
+    w2: Uint32,
+    w3: Uint32,
+    w4: Uint32,
+    w5: Uint32,
+    w6: Uint32,
+    w7: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Uint32(w).ir_value(loc=loc, ip=ip) for w in (w0, w1, w2, w3, w4, w5, w6, w7)],
+            """
+            {
+                .reg .b32 a0, a1, a2, a3, a4, a5, a6, a7;
+                .reg .b32 m01, m23, m45, m67, m03, m47, m;
+                .reg .b16 h0, h1;
+                .reg .f32 f0, f1;
+                and.b32 a0, $1, 0x7FFF7FFF;
+                and.b32 a1, $2, 0x7FFF7FFF;
+                and.b32 a2, $3, 0x7FFF7FFF;
+                and.b32 a3, $4, 0x7FFF7FFF;
+                and.b32 a4, $5, 0x7FFF7FFF;
+                and.b32 a5, $6, 0x7FFF7FFF;
+                and.b32 a6, $7, 0x7FFF7FFF;
+                and.b32 a7, $8, 0x7FFF7FFF;
+                max.f16x2 m01, a0, a1;
+                max.f16x2 m23, a2, a3;
+                max.f16x2 m45, a4, a5;
+                max.f16x2 m67, a6, a7;
+                max.f16x2 m03, m01, m23;
+                max.f16x2 m47, m45, m67;
+                max.f16x2 m, m03, m47;
+                mov.b32 {h0, h1}, m;
+                cvt.f32.f16 f0, h0;
+                cvt.f32.f16 f1, h1;
+                max.f32 $0, f0, f1;
+            }
+            """,
+            "=f,r,r,r,r,r,r,r,r",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -470,10 +542,8 @@ def _bfloat2_to_f32x2(x: Uint32, *, loc=None, ip=None) -> tuple[Float32, Float32
         """
         {
             .reg .b32 lo, hi;
-            and.b32 lo, $2, 0xFFFF;
-            shr.b32 hi, $2, 16;
-            shl.b32 lo, lo, 16;
-            shl.b32 hi, hi, 16;
+            shl.b32 lo, $2, 16;
+            and.b32 hi, $2, 0xFFFF0000;
             mov.b32 $0, lo;
             mov.b32 $1, hi;
         }
@@ -492,21 +562,25 @@ def _bfloat2_to_f32x2(x: Uint32, *, loc=None, ip=None) -> tuple[Float32, Float32
 
 
 @dsl_user_op
-def _cvt_f32_to_e4m3(a: Float32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
+def _cvt_f32_to_e4m3_and_f32(a: Float32, *, loc=None, ip=None) -> Float32:
+    """Round an FP32 scale to E4M3FN and decode it back to FP32 in one block."""
+    return Float32(
         llvm.inline_asm(
-            T.i32(),
+            T.f32(),
             [Float32(a).ir_value(loc=loc, ip=ip)],
             """
             {
-                .reg .b16 fp8_pair;
+                .reg .b16 fp8_pair, lo, hi;
+                .reg .b32 h2;
                 .reg .f32 zero;
                 mov.f32 zero, 0f00000000;
                 cvt.rn.satfinite.e4m3x2.f32 fp8_pair, zero, $1;
-                cvt.u32.u16 $0, fp8_pair;
+                cvt.rn.f16x2.e4m3x2 h2, fp8_pair;
+                mov.b32 {lo, hi}, h2;
+                cvt.f32.f16 $0, lo;
             }
             """,
-            "=r,f",
+            "=f,f",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -517,29 +591,36 @@ def _cvt_f32_to_e4m3(a: Float32, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
-def _cvt_e4m3_to_f32(a: Uint32, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Uint32(a).ir_value(loc=loc, ip=ip)],
-            """
-            {
-                .reg .b16 fp8_pair;
-                .reg .b32 h2;
-                .reg .b16 lo, hi;
-                cvt.u16.u32 fp8_pair, $1;
-                cvt.rn.f16x2.e4m3x2 h2, fp8_pair;
-                mov.b32 {lo, hi}, h2;
-                cvt.f32.f16 $0, lo;
-            }
-            """,
-            "=f,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
+def _pack_decode_e4m3_pair(
+    s4_clamped: Float32, s6_clamped: Float32, *, loc=None, ip=None
+) -> tuple[Float32, Float32, Uint32]:
+    """Encode (scale4, scale6) into one E4M3x2 pair and decode both to FP32 and FP16x2."""
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.i32()]),
+        [Float32(s4_clamped).ir_value(loc=loc, ip=ip), Float32(s6_clamped).ir_value(loc=loc, ip=ip)],
+        """
+        {
+            .reg .b16 fp8_pair, s4_h, s6_h;
+            .reg .b32 h2;
+            cvt.rn.satfinite.e4m3x2.f32 fp8_pair, $4, $3;
+            cvt.rn.f16x2.e4m3x2 h2, fp8_pair;
+            mov.b32 {s4_h, s6_h}, h2;
+            cvt.f32.f16 $0, s4_h;
+            cvt.f32.f16 $1, s6_h;
+            mov.b32 $2, h2;
+        }
+        """,
+        "=f,=f,=r,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
     )
 
 
@@ -560,16 +641,7 @@ def _cvt_e2m1x8(
     return Uint32(
         llvm.inline_asm(
             T.i32(),
-            [
-                Float32(v0).ir_value(loc=loc, ip=ip),
-                Float32(v1).ir_value(loc=loc, ip=ip),
-                Float32(v2).ir_value(loc=loc, ip=ip),
-                Float32(v3).ir_value(loc=loc, ip=ip),
-                Float32(v4).ir_value(loc=loc, ip=ip),
-                Float32(v5).ir_value(loc=loc, ip=ip),
-                Float32(v6).ir_value(loc=loc, ip=ip),
-                Float32(v7).ir_value(loc=loc, ip=ip),
-            ],
+            [Float32(v).ir_value(loc=loc, ip=ip) for v in (v0, v1, v2, v3, v4, v5, v6, v7)],
             """
             {
                 .reg .b8 b0, b1, b2, b3;
@@ -591,73 +663,184 @@ def _cvt_e2m1x8(
 
 
 @dsl_user_op
-def _e2m1x2_to_f32x2(a: Uint32, *, loc=None, ip=None) -> tuple[Float32, Float32]:
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32()]),
-        [Uint32(a).ir_value(loc=loc, ip=ip)],
-        """
-        {
-            .reg .b8 byte0, byte1, byte2, byte3;
-            .reg .b32 h2;
-            .reg .b16 lo, hi;
-            .reg .b32 code_lo, code_hi, bits_lo, bits_hi;
-            .reg .f32 f_lo, f_hi;
-            .reg .pred negzero_lo, negzero_hi;
-
-            mov.b32 {byte0, byte1, byte2, byte3}, $2;
-            cvt.rn.f16x2.e2m1x2 h2, byte0;
-            mov.b32 {lo, hi}, h2;
-            cvt.f32.f16 f_lo, lo;
-            cvt.f32.f16 f_hi, hi;
-            mov.b32 bits_lo, f_lo;
-            mov.b32 bits_hi, f_hi;
-            and.b32 code_lo, $2, 0xF;
-            shr.u32 code_hi, $2, 4;
-            and.b32 code_hi, code_hi, 0xF;
-            setp.eq.u32 negzero_lo, code_lo, 0x8;
-            setp.eq.u32 negzero_hi, code_hi, 0x8;
-            selp.u32 bits_lo, 0x80000000, bits_lo, negzero_lo;
-            selp.u32 bits_hi, 0x80000000, bits_hi, negzero_hi;
-            mov.b32 $0, bits_lo;
-            mov.b32 $1, bits_hi;
-        }
-        """,
-        "=f,=f,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _scaled_e2m1x2_e4m3_to_f32x2(packed: Uint32, scale: Uint32, *, loc=None, ip=None) -> tuple[Float32, Float32]:
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32()]),
-        [Uint32(packed).ir_value(loc=loc, ip=ip), Uint32(scale).ir_value(loc=loc, ip=ip)],
-        """
+def _decode_e2m1x8_to_f32x8(packed: Uint32, *, loc=None, ip=None) -> tuple[Float32, ...]:
+    """Decode 8 packed E2M1 nibbles to FP32, preserving signed zero natively."""
+    if _HAS_DIRECT_FP4_TO_BF16_CVT:
+        asm = """
         {
             .reg .b8 b0, b1, b2, b3;
-            .reg .b16 fp8_pair, scale_h, unused_h, lo, hi;
-            .reg .b32 q_h2, scale_h2, product_h2;
-            mov.b32 {b0, b1, b2, b3}, $2;
-            cvt.rn.f16x2.e2m1x2 q_h2, b0;
-            cvt.u16.u32 fp8_pair, $3;
-            cvt.rn.f16x2.e4m3x2 scale_h2, fp8_pair;
-            mov.b32 {scale_h, unused_h}, scale_h2;
-            mov.b32 scale_h2, {scale_h, scale_h};
-            mul.rn.f16x2 product_h2, q_h2, scale_h2;
-            mov.b32 {lo, hi}, product_h2;
-            cvt.f32.f16 $0, lo;
-            cvt.f32.f16 $1, hi;
+            .reg .b32 q0, q1, q2, q3;
+            .reg .b32 l0, h0, l1, h1, l2, h2, l3, h3;
+            mov.b32 {b0, b1, b2, b3}, $8;
+            cvt.rn.bf16x2.e2m1x2 q0, b0;
+            cvt.rn.bf16x2.e2m1x2 q1, b1;
+            cvt.rn.bf16x2.e2m1x2 q2, b2;
+            cvt.rn.bf16x2.e2m1x2 q3, b3;
+            shl.b32 l0, q0, 16; and.b32 h0, q0, 0xFFFF0000;
+            shl.b32 l1, q1, 16; and.b32 h1, q1, 0xFFFF0000;
+            shl.b32 l2, q2, 16; and.b32 h2, q2, 0xFFFF0000;
+            shl.b32 l3, q3, 16; and.b32 h3, q3, 0xFFFF0000;
+            mov.b32 $0, l0; mov.b32 $1, h0;
+            mov.b32 $2, l1; mov.b32 $3, h1;
+            mov.b32 $4, l2; mov.b32 $5, h2;
+            mov.b32 $6, l3; mov.b32 $7, h3;
         }
-        """,
-        "=f,=f,r,r",
+        """
+    else:
+        asm = """
+        {
+            .reg .b8 b0, b1, b2, b3;
+            .reg .b32 q0, q1, q2, q3;
+            .reg .b16 l0, h0, l1, h1, l2, h2, l3, h3;
+            mov.b32 {b0, b1, b2, b3}, $8;
+            cvt.rn.f16x2.e2m1x2 q0, b0;
+            cvt.rn.f16x2.e2m1x2 q1, b1;
+            cvt.rn.f16x2.e2m1x2 q2, b2;
+            cvt.rn.f16x2.e2m1x2 q3, b3;
+            mov.b32 {l0, h0}, q0;
+            mov.b32 {l1, h1}, q1;
+            mov.b32 {l2, h2}, q2;
+            mov.b32 {l3, h3}, q3;
+            cvt.f32.f16 $0, l0; cvt.f32.f16 $1, h0;
+            cvt.f32.f16 $2, l1; cvt.f32.f16 $3, h1;
+            cvt.f32.f16 $4, l2; cvt.f32.f16 $5, h2;
+            cvt.f32.f16 $6, l3; cvt.f32.f16 $7, h3;
+        }
+        """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 8),
+        [Uint32(packed).ir_value(loc=loc, ip=ip)],
+        asm,
+        "=f,=f,=f,=f,=f,=f,=f,=f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip)) for i in range(8))
+
+
+@dsl_user_op
+def _decode_e2m1x8_with_scale_pair_to_f32x8(
+    packed: Uint32, scale_pair_h2: Uint32, use_hi_scale: bool, *, loc=None, ip=None
+) -> tuple[Float32, ...]:
+    """Decode 8 packed E2M1 values multiplied by one half of an FP16x2 scale pair."""
+    broadcast = (
+        "mov.b32 {_, sh}, $9; mov.b32 sc, {sh, sh};"
+        if use_hi_scale
+        else "mov.b32 {sh, _}, $9; mov.b32 sc, {sh, sh};"
+    )
+    asm = f"""
+    {{
+        .reg .b8 b0, b1, b2, b3;
+        .reg .b16 sh, l0, h0, l1, h1, l2, h2, l3, h3;
+        .reg .b32 sc, q0, q1, q2, q3, p0, p1, p2, p3;
+        {broadcast}
+        mov.b32 {{b0, b1, b2, b3}}, $8;
+        cvt.rn.f16x2.e2m1x2 q0, b0;
+        cvt.rn.f16x2.e2m1x2 q1, b1;
+        cvt.rn.f16x2.e2m1x2 q2, b2;
+        cvt.rn.f16x2.e2m1x2 q3, b3;
+        mul.rn.f16x2 p0, q0, sc;
+        mul.rn.f16x2 p1, q1, sc;
+        mul.rn.f16x2 p2, q2, sc;
+        mul.rn.f16x2 p3, q3, sc;
+        mov.b32 {{l0, h0}}, p0;
+        mov.b32 {{l1, h1}}, p1;
+        mov.b32 {{l2, h2}}, p2;
+        mov.b32 {{l3, h3}}, p3;
+        cvt.f32.f16 $0, l0;
+        cvt.f32.f16 $1, h0;
+        cvt.f32.f16 $2, l1;
+        cvt.f32.f16 $3, h1;
+        cvt.f32.f16 $4, l2;
+        cvt.f32.f16 $5, h2;
+        cvt.f32.f16 $6, l3;
+        cvt.f32.f16 $7, h3;
+    }}
+    """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 8),
+        [Uint32(packed).ir_value(loc=loc, ip=ip), Uint32(scale_pair_h2).ir_value(loc=loc, ip=ip)],
+        asm,
+        "=f,=f,=f,=f,=f,=f,=f,=f,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip)) for i in range(8))
+
+
+@dsl_user_op
+def _dequant_e2m1x8_to_packed4(
+    packed: Uint32, final_scale: Float32, is_bfloat16: bool, *, loc=None, ip=None
+) -> tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Dequantize 8 packed E2M1 nibbles, multiply by ``final_scale``, and pack to 4x BF16x2/FP16x2."""
+    pack_op = "cvt.rn.bf16x2.f32" if is_bfloat16 else "cvt.rn.f16x2.f32"
+    if _HAS_DIRECT_FP4_TO_BF16_CVT:
+        asm = f"""
+        {{
+            .reg .b8 b0, b1, b2, b3;
+            .reg .b32 q0, q1, q2, q3;
+            .reg .b32 l0, h0, l1, h1, l2, h2, l3, h3;
+            .reg .b64 f01, f23, f45, f67, sc2;
+            .reg .f32 r0, r1, r2, r3, r4, r5, r6, r7;
+            mov.b32 {{b0, b1, b2, b3}}, $4;
+            mov.b64 sc2, {{$5, $5}};
+            cvt.rn.bf16x2.e2m1x2 q0, b0;
+            cvt.rn.bf16x2.e2m1x2 q1, b1;
+            cvt.rn.bf16x2.e2m1x2 q2, b2;
+            cvt.rn.bf16x2.e2m1x2 q3, b3;
+            shl.b32 l0, q0, 16; and.b32 h0, q0, 0xFFFF0000;
+            shl.b32 l1, q1, 16; and.b32 h1, q1, 0xFFFF0000;
+            shl.b32 l2, q2, 16; and.b32 h2, q2, 0xFFFF0000;
+            shl.b32 l3, q3, 16; and.b32 h3, q3, 0xFFFF0000;
+            mov.b64 f01, {{l0, h0}}; mul.f32x2 f01, f01, sc2; mov.b64 {{r0, r1}}, f01;
+            mov.b64 f23, {{l1, h1}}; mul.f32x2 f23, f23, sc2; mov.b64 {{r2, r3}}, f23;
+            mov.b64 f45, {{l2, h2}}; mul.f32x2 f45, f45, sc2; mov.b64 {{r4, r5}}, f45;
+            mov.b64 f67, {{l3, h3}}; mul.f32x2 f67, f67, sc2; mov.b64 {{r6, r7}}, f67;
+            {pack_op} $0, r1, r0;
+            {pack_op} $1, r3, r2;
+            {pack_op} $2, r5, r4;
+            {pack_op} $3, r7, r6;
+        }}
+        """
+    else:
+        asm = f"""
+        {{
+            .reg .b8 b0, b1, b2, b3;
+            .reg .b32 q0, q1, q2, q3;
+            .reg .b16 l0, h0, l1, h1, l2, h2, l3, h3;
+            .reg .f32 f0, f1, f2, f3, f4, f5, f6, f7;
+            .reg .b64 p01, p23, p45, p67, sc2;
+            mov.b32 {{b0, b1, b2, b3}}, $4;
+            mov.b64 sc2, {{$5, $5}};
+            cvt.rn.f16x2.e2m1x2 q0, b0;
+            cvt.rn.f16x2.e2m1x2 q1, b1;
+            cvt.rn.f16x2.e2m1x2 q2, b2;
+            cvt.rn.f16x2.e2m1x2 q3, b3;
+            mov.b32 {{l0, h0}}, q0; cvt.f32.f16 f0, l0; cvt.f32.f16 f1, h0;
+            mov.b32 {{l1, h1}}, q1; cvt.f32.f16 f2, l1; cvt.f32.f16 f3, h1;
+            mov.b32 {{l2, h2}}, q2; cvt.f32.f16 f4, l2; cvt.f32.f16 f5, h2;
+            mov.b32 {{l3, h3}}, q3; cvt.f32.f16 f6, l3; cvt.f32.f16 f7, h3;
+            mov.b64 p01, {{f0, f1}}; mul.f32x2 p01, p01, sc2; mov.b64 {{f0, f1}}, p01;
+            mov.b64 p23, {{f2, f3}}; mul.f32x2 p23, p23, sc2; mov.b64 {{f2, f3}}, p23;
+            mov.b64 p45, {{f4, f5}}; mul.f32x2 p45, p45, sc2; mov.b64 {{f4, f5}}, p45;
+            mov.b64 p67, {{f6, f7}}; mul.f32x2 p67, p67, sc2; mov.b64 {{f6, f7}}, p67;
+            {pack_op} $0, f1, f0;
+            {pack_op} $1, f3, f2;
+            {pack_op} $2, f5, f4;
+            {pack_op} $3, f7, f6;
+        }}
+        """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Uint32(packed).ir_value(loc=loc, ip=ip), Float32(final_scale).ir_value(loc=loc, ip=ip)],
+        asm,
+        "=r,=r,=r,=r,r,f",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -665,56 +848,10 @@ def _scaled_e2m1x2_e4m3_to_f32x2(packed: Uint32, scale: Uint32, *, loc=None, ip=
         ip=ip,
     )
     return (
-        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _pack_f32x2_to_half2(a: Float32, b: Float32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
-            """
-            {
-                .reg .b16 lo, hi;
-                cvt.rn.f16.f32 lo, $1;
-                cvt.rn.f16.f32 hi, $2;
-                mov.b32 $0, {lo, hi};
-            }
-            """,
-            "=r,f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _pack_f32x2_to_bfloat2(a: Float32, b: Float32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
-            """
-            {
-                .reg .b16 lo, hi;
-                cvt.rn.bf16.f32 lo, $1;
-                cvt.rn.bf16.f32 hi, $2;
-                mov.b32 $0, {lo, hi};
-            }
-            """,
-            "=r,f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
+        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
     )
 
 
@@ -749,86 +886,51 @@ def _normal_block_scale(block_amax: Float32, global_encode_scale: Float32, *, lo
 
 
 @cute.jit
-def _input_values(words: tuple, is_bfloat16: bool) -> tuple:
-    values = ()
-    for i in cutlass.range_constexpr(8):
-        if cutlass.const_expr(is_bfloat16):
-            lo, hi = _bfloat2_to_f32x2(words[i])
-        else:
-            lo, hi = _half2_to_f32x2(words[i])
-        values = values + (lo, hi)
-    return values
+def _load_block(ptr: Int64, align32: bool) -> tuple:
+    if cutlass.const_expr(align32):
+        return _load_v8_u32_evict_first(ptr)
+    w0, w1, w2, w3 = _load_v4_u32_evict_first(ptr)
+    w4, w5, w6, w7 = _load_v4_u32_evict_first(ptr + Int64(16))
+    return (w0, w1, w2, w3, w4, w5, w6, w7)
+
+
+@cute.jit
+def _store_block(ptr: Int64, words: tuple, align32: bool) -> None:
+    if cutlass.const_expr(align32):
+        _store_v8_u32(ptr, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7])
+    else:
+        _store_v4_u32(ptr, words[0], words[1], words[2], words[3])
+        _store_v4_u32(ptr + Int64(16), words[4], words[5], words[6], words[7])
+
+
+@cute.jit
+def _word_to_f32x2(word: Uint32, is_bfloat16: bool) -> tuple[Float32, Float32]:
+    if cutlass.const_expr(is_bfloat16):
+        return _bfloat2_to_f32x2(word)
+    return _half2_to_f32x2(word)
 
 
 @cute.jit
 def _block_amax(words: tuple, is_bfloat16: bool) -> Float32:
-    maxima = ()
-    for i in cutlass.range_constexpr(8):
-        value = _half2_abs(words[i])
-        maxima = maxima + (value,)
-
     if cutlass.const_expr(is_bfloat16):
-        max01 = _bfloat2_max(maxima[0], maxima[1])
-        max23 = _bfloat2_max(maxima[2], maxima[3])
-        max45 = _bfloat2_max(maxima[4], maxima[5])
-        max67 = _bfloat2_max(maxima[6], maxima[7])
-        max_value = _bfloat2_max(_bfloat2_max(max01, max23), _bfloat2_max(max45, max67))
-        return _bfloat2_max_to_f32(max_value)
-
-    max01 = _half2_max(maxima[0], maxima[1])
-    max23 = _half2_max(maxima[2], maxima[3])
-    max45 = _half2_max(maxima[4], maxima[5])
-    max67 = _half2_max(maxima[6], maxima[7])
-    max_value = _half2_max(_half2_max(max01, max23), _half2_max(max45, max67))
-    return _half2_max_to_f32(max_value)
-
-
-@cute.jit
-def _scale_pack_e2m1(values: tuple, scale: Float32) -> tuple[Uint32, Uint32]:
-    """Scale and immediately pack each eight-value half to limit live FP32 state."""
-    scaled_lo = ()
-    for pair_idx in cutlass.range_constexpr(4):
-        value0, value1 = _scale_f32x2_rn(values[2 * pair_idx], values[2 * pair_idx + 1], scale)
-        scaled_lo = scaled_lo + (value0, value1)
-    lo = _cvt_e2m1x8(
-        scaled_lo[0],
-        scaled_lo[1],
-        scaled_lo[2],
-        scaled_lo[3],
-        scaled_lo[4],
-        scaled_lo[5],
-        scaled_lo[6],
-        scaled_lo[7],
+        return _block_amax_bf16x16(
+            words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]
+        )
+    return _block_amax_fp16x16(
+        words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]
     )
-
-    scaled_hi = ()
-    for pair_idx in cutlass.range_constexpr(4, 8):
-        value0, value1 = _scale_f32x2_rn(values[2 * pair_idx], values[2 * pair_idx + 1], scale)
-        scaled_hi = scaled_hi + (value0, value1)
-    hi = _cvt_e2m1x8(
-        scaled_hi[0],
-        scaled_hi[1],
-        scaled_hi[2],
-        scaled_hi[3],
-        scaled_hi[4],
-        scaled_hi[5],
-        scaled_hi[6],
-        scaled_hi[7],
-    )
-    return lo, hi
 
 
 @cute.jit
 def _scale_pack_input_words(words: tuple, scale: Float32, is_bfloat16: bool) -> tuple[Uint32, Uint32]:
-    """Standard-path input conversion with at most eight scaled FP32 values live."""
-    scaled_lo = ()
+    """Stream directly from 8 packed BF16x2/FP16x2 words to keep register count <= 32."""
+    scale2 = (scale, scale)
+    scaled_lo = []
     for i in cutlass.range_constexpr(4):
-        if cutlass.const_expr(is_bfloat16):
-            value0, value1 = _bfloat2_to_f32x2(words[i])
-        else:
-            value0, value1 = _half2_to_f32x2(words[i])
-        value0, value1 = _scale_f32x2_rn(value0, value1, scale)
-        scaled_lo = scaled_lo + (value0, value1)
+        v0, v1 = _word_to_f32x2(words[i], is_bfloat16)
+        p0, p1 = cute.arch.mul_packed_f32x2((v0, v1), scale2, rnd="rn")
+        scaled_lo.append(p0)
+        scaled_lo.append(p1)
     lo = _cvt_e2m1x8(
         scaled_lo[0],
         scaled_lo[1],
@@ -840,14 +942,12 @@ def _scale_pack_input_words(words: tuple, scale: Float32, is_bfloat16: bool) -> 
         scaled_lo[7],
     )
 
-    scaled_hi = ()
+    scaled_hi = []
     for i in cutlass.range_constexpr(4, 8):
-        if cutlass.const_expr(is_bfloat16):
-            value0, value1 = _bfloat2_to_f32x2(words[i])
-        else:
-            value0, value1 = _half2_to_f32x2(words[i])
-        value0, value1 = _scale_f32x2_rn(value0, value1, scale)
-        scaled_hi = scaled_hi + (value0, value1)
+        v0, v1 = _word_to_f32x2(words[i], is_bfloat16)
+        p0, p1 = cute.arch.mul_packed_f32x2((v0, v1), scale2, rnd="rn")
+        scaled_hi.append(p0)
+        scaled_hi.append(p1)
     hi = _cvt_e2m1x8(
         scaled_hi[0],
         scaled_hi[1],
@@ -875,7 +975,7 @@ def _global_encode_scale(amax: Float32, e4m3_max: int) -> Float32:
 @cute.jit
 def _candidate_inverse_scale(scale_f32: Float32, global_decode_scale: Float32) -> Float32:
     product = _fmul_rn(scale_f32, global_decode_scale)
-    return _fmin(_fdiv_rn(Float32(1.0), product), Float32(_FP32_MAX))
+    return _fmin(_frcp_rn(product), Float32(_FP32_MAX))
 
 
 @cute.jit
@@ -885,181 +985,208 @@ def _standard_quantize(
     global_encode_scale: Float32,
     global_decode_scale: Float32,
     is_bfloat16: bool,
-) -> tuple[Uint32, Uint32, Uint32]:
+) -> tuple[Float32, Uint32, Uint32]:
     scale_high_precision = _normal_block_scale(block_amax, global_encode_scale)
-    scale = _cvt_f32_to_e4m3(scale_high_precision)
-    scale_f32 = _cvt_e4m3_to_f32(scale)
+    scale_f32 = _cvt_f32_to_e4m3_and_f32(scale_high_precision)
     inverse = _candidate_inverse_scale(scale_f32, global_decode_scale)
     lo, hi = _scale_pack_input_words(words, inverse, is_bfloat16)
-    return scale, lo, hi
+    return scale_f32, lo, hi
 
 
 @cute.jit
-def _candidate_error(
-    original: tuple,
+def _fp16_candidate_errors(
+    words: tuple,
+    lo4: Uint32,
+    hi4: Uint32,
+    lo6: Uint32,
+    hi6: Uint32,
+    scale_pair_h2: Uint32,
+    neg_global_encode_scale: Float32,
+    config: NVFP4QDQConfig,
+    is_bfloat16: bool,
+) -> tuple[Float32, Float32]:
+    """Evaluate 4over6 FP16-rounded candidate errors half-by-half in exact IEEE-754 order."""
+    neg_gs2 = (neg_global_encode_scale, neg_global_encode_scale)
+    err4 = Float32(0.0)
+    err6 = Float32(0.0)
+    for half in cutlass.range_constexpr(2):
+        base = half * 4
+        neg_orig = []
+        for i in cutlass.range_constexpr(4):
+            v0, v1 = _word_to_f32x2(words[base + i], is_bfloat16)
+            n0, n1 = cute.arch.mul_packed_f32x2((v0, v1), neg_gs2, rnd="rn")
+            neg_orig.append(n0)
+            neg_orig.append(n1)
+
+        c4 = _decode_e2m1x8_with_scale_pair_to_f32x8(lo4 if half == 0 else hi4, scale_pair_h2, False)
+        for i in cutlass.range_constexpr(0, 8, 2):
+            d0, d1 = cute.arch.add_packed_f32x2((c4[i], c4[i + 1]), (neg_orig[i], neg_orig[i + 1]), rnd="rn")
+            if cutlass.const_expr(config.error_mode == NVFP4QDQErrorMode.MSE):
+                t0, t1 = cute.arch.mul_packed_f32x2((d0, d1), (d0, d1), rnd="rn")
+            else:
+                t0 = _fabs(d0)
+                t1 = _fabs(d1)
+            err4 = _fadd_rn(err4, t0)
+            err4 = _fadd_rn(err4, t1)
+
+        c6 = _decode_e2m1x8_with_scale_pair_to_f32x8(lo6 if half == 0 else hi6, scale_pair_h2, True)
+        for i in cutlass.range_constexpr(0, 8, 2):
+            d0, d1 = cute.arch.add_packed_f32x2((c6[i], c6[i + 1]), (neg_orig[i], neg_orig[i + 1]), rnd="rn")
+            if cutlass.const_expr(config.error_mode == NVFP4QDQErrorMode.MSE):
+                t0, t1 = cute.arch.mul_packed_f32x2((d0, d1), (d0, d1), rnd="rn")
+            else:
+                t0 = _fabs(d0)
+                t1 = _fabs(d1)
+            err6 = _fadd_rn(err6, t0)
+            err6 = _fadd_rn(err6, t1)
+
+    return err4, err6
+
+
+@cute.jit
+def _exact_candidate_error(
+    words: tuple,
     lo: Uint32,
     hi: Uint32,
-    scale: Uint32,
+    scale_f32: Float32,
     global_amax: Float32,
-    global_encode_scale: Float32,
     config: NVFP4QDQConfig,
+    is_bfloat16: bool,
 ) -> Float32:
+    denominator = Float32(float(6 * config.e4m3_max))
+    scale2 = (scale_f32, scale_f32)
+    amax2 = (global_amax, global_amax)
     error = Float32(0.0)
-    if cutlass.const_expr(config.error_use_fast_math):
-        for pair_idx in cutlass.range_constexpr(8):
-            if cutlass.const_expr(pair_idx < 4):
-                packed_pair = lo >> Uint32(8 * pair_idx)
-            else:
-                packed_pair = hi >> Uint32(8 * (pair_idx - 4))
-            candidate0, candidate1 = _scaled_e2m1x2_e4m3_to_f32x2(packed_pair, scale)
-            original0, original1 = _scale_f32x2_rn(
-                original[2 * pair_idx], original[2 * pair_idx + 1], global_encode_scale
-            )
-            diff0 = _fsub_rn(candidate0, original0)
-            diff1 = _fsub_rn(candidate1, original1)
+    for half in cutlass.range_constexpr(2):
+        c = _decode_e2m1x8_to_f32x8(lo if half == 0 else hi)
+        base = half * 4
+        for pair_idx in cutlass.range_constexpr(4):
+            orig0, orig1 = _word_to_f32x2(words[base + pair_idx], is_bfloat16)
+            dq0, dq1 = cute.arch.mul_packed_f32x2((c[2 * pair_idx], c[2 * pair_idx + 1]), scale2, rnd="rn")
+            dq0, dq1 = cute.arch.mul_packed_f32x2((dq0, dq1), amax2, rnd="rn")
+            dq0 = _fdiv_rn(dq0, denominator)
+            dq1 = _fdiv_rn(dq1, denominator)
+            diff0 = _fsub_rn(dq0, orig0)
+            diff1 = _fsub_rn(dq1, orig1)
             if cutlass.const_expr(config.error_mode == NVFP4QDQErrorMode.MSE):
-                term0, term1 = _square_f32x2_rn(diff0, diff1)
+                term0, term1 = cute.arch.mul_packed_f32x2((diff0, diff1), (diff0, diff1), rnd="rn")
             else:
                 term0 = _fabs(diff0)
                 term1 = _fabs(diff1)
             error = _fadd_rn(error, term0)
             error = _fadd_rn(error, term1)
-        return error
-
-    denominator = Float32(float(6 * config.e4m3_max))
-    scale_f32 = _cvt_e4m3_to_f32(scale)
-    for pair_idx in cutlass.range_constexpr(8):
-        if cutlass.const_expr(pair_idx < 4):
-            packed_pair = lo >> Uint32(8 * pair_idx)
-        else:
-            packed_pair = hi >> Uint32(8 * (pair_idx - 4))
-        candidate0, candidate1 = _e2m1x2_to_f32x2(packed_pair)
-
-        dequant0 = _fmul_rn(candidate0, scale_f32)
-        dequant0 = _fmul_rn(dequant0, global_amax)
-        dequant0 = _fdiv_rn(dequant0, denominator)
-        diff0 = _fsub_rn(dequant0, original[2 * pair_idx])
-        if cutlass.const_expr(config.error_mode == NVFP4QDQErrorMode.MSE):
-            term0 = _fmul_rn(diff0, diff0)
-        else:
-            term0 = _fabs(diff0)
-        error = _fadd_rn(error, term0)
-
-        dequant1 = _fmul_rn(candidate1, scale_f32)
-        dequant1 = _fmul_rn(dequant1, global_amax)
-        dequant1 = _fdiv_rn(dequant1, denominator)
-        diff1 = _fsub_rn(dequant1, original[2 * pair_idx + 1])
-        if cutlass.const_expr(config.error_mode == NVFP4QDQErrorMode.MSE):
-            term1 = _fmul_rn(diff1, diff1)
-        else:
-            term1 = _fabs(diff1)
-        error = _fadd_rn(error, term1)
     return error
 
 
 @cute.jit
 def _four_over_six_quantize(
-    values: tuple,
+    words: tuple,
     block_amax: Float32,
     global_amax: Float32,
     global_encode_scale: Float32,
+    neg_global_encode_scale: Float32,
     global_decode_scale: Float32,
     config: NVFP4QDQConfig,
-) -> tuple[Uint32, Uint32, Uint32]:
+    is_bfloat16: bool,
+) -> tuple[Float32, Uint32, Uint32]:
     # TE intentionally associates this differently from standard NVFP4. Keep
     # the zero-amax path in the same expression stream as TE as well: packing
     # the candidates is what preserves negative-zero E2M1 sign bits.
-    scale6_hp = _fmul_rn(_fdiv_rn(block_amax, Float32(6.0)), global_encode_scale)
+    scale6_hp = _fmul_rn(_fdiv_by_6_rn(block_amax), global_encode_scale)
     scale4_hp = _fmul_rn(scale6_hp, Float32(1.5))
-    scale4 = _cvt_f32_to_e4m3(_fmin(scale4_hp, Float32(448.0)))
-    scale6 = _cvt_f32_to_e4m3(_fmin(scale6_hp, Float32(448.0)))
-    scale4_f32 = _cvt_e4m3_to_f32(scale4)
-    scale6_f32 = _cvt_e4m3_to_f32(scale6)
+    scale4_f32, scale6_f32, scale_pair_h2 = _pack_decode_e4m3_pair(
+        _fmin(scale4_hp, Float32(448.0)),
+        _fmin(scale6_hp, Float32(448.0)),
+    )
     inv4 = _candidate_inverse_scale(scale4_f32, global_decode_scale)
     inv6 = _candidate_inverse_scale(scale6_f32, global_decode_scale)
-    lo4, hi4 = _scale_pack_e2m1(values, inv4)
-    lo6, hi6 = _scale_pack_e2m1(values, inv6)
-    error4 = _candidate_error(values, lo4, hi4, scale4, global_amax, global_encode_scale, config)
-    error6 = _candidate_error(values, lo6, hi6, scale6, global_amax, global_encode_scale, config)
+    lo4, hi4 = _scale_pack_input_words(words, inv4, is_bfloat16)
+    lo6, hi6 = _scale_pack_input_words(words, inv6, is_bfloat16)
+
+    if cutlass.const_expr(config.error_use_fast_math):
+        error4, error6 = _fp16_candidate_errors(
+            words, lo4, hi4, lo6, hi6, scale_pair_h2, neg_global_encode_scale, config, is_bfloat16
+        )
+    else:
+        error4 = _exact_candidate_error(words, lo4, hi4, scale4_f32, global_amax, config, is_bfloat16)
+        error6 = _exact_candidate_error(words, lo6, hi6, scale6_f32, global_amax, config, is_bfloat16)
 
     # Strict comparison is part of the contract: ties select map-to-6.
-    selected_scale = scale6
+    selected_scale_f32 = scale6_f32
     selected_lo = lo6
     selected_hi = hi6
     if error4 < error6:
-        selected_scale = scale4
+        selected_scale_f32 = scale4_f32
         selected_lo = lo4
         selected_hi = hi4
 
-    return selected_scale, selected_lo, selected_hi
+    return selected_scale_f32, selected_lo, selected_hi
 
 
 @cute.jit
-def _dequantize_pack_pair(packed_pair: Uint32, final_scale: Float32, is_bfloat16: bool) -> Uint32:
-    q0, q1 = _e2m1x2_to_f32x2(packed_pair)
-    out0, out1 = _scale_f32x2_rn(q0, q1, final_scale)
-    if cutlass.const_expr(is_bfloat16):
-        return _pack_f32x2_to_bfloat2(out0, out1)
-    return _pack_f32x2_to_half2(out0, out1)
-
-
-@cute.jit
-def _dequantize_store(
-    output: cute.Tensor,
-    offset: Int32,
-    lo: Uint32,
-    hi: Uint32,
-    scale: Uint32,
-    global_amax: Float32,
-    e4m3_max: int,
+def _process_and_store_block(
+    in_ptr: Int64,
+    out_ptr: Int64,
+    amax: Float32,
+    global_encode_scale: Float32,
+    neg_global_encode_scale: Float32,
+    global_decode_scale: Float32,
+    config: NVFP4QDQConfig,
     is_bfloat16: bool,
+    align32: bool,
 ) -> None:
-    """Dequantize, cast, and store one half-block at a time."""
-    scale_f32 = _cvt_e4m3_to_f32(scale)
-    final_scale = _fmul_rn(scale_f32, global_amax)
-    final_scale = _fmul_rn(final_scale, Float32(1.0 / float(6 * e4m3_max)))
+    words = _load_block(in_ptr, align32)
+    block_amax = _block_amax(words, is_bfloat16)
 
-    ptr0 = _get_ptr(output, offset)
-    out0 = _dequantize_pack_pair(lo, final_scale, is_bfloat16)
-    out1 = _dequantize_pack_pair(lo >> Uint32(8), final_scale, is_bfloat16)
-    out2 = _dequantize_pack_pair(lo >> Uint32(16), final_scale, is_bfloat16)
-    out3 = _dequantize_pack_pair(lo >> Uint32(24), final_scale, is_bfloat16)
-    _store_v4_u32(ptr0, out0, out1, out2, out3)
+    if cutlass.const_expr(config.use_4over6):
+        scale_f32, lo, hi = _four_over_six_quantize(
+            words,
+            block_amax,
+            amax,
+            global_encode_scale,
+            neg_global_encode_scale,
+            global_decode_scale,
+            config,
+            is_bfloat16,
+        )
+    else:
+        scale_f32, lo, hi = _standard_quantize(
+            words, block_amax, global_encode_scale, global_decode_scale, is_bfloat16
+        )
 
-    ptr1 = _get_ptr(output, offset + Int32(8))
-    out4 = _dequantize_pack_pair(hi, final_scale, is_bfloat16)
-    out5 = _dequantize_pack_pair(hi >> Uint32(8), final_scale, is_bfloat16)
-    out6 = _dequantize_pack_pair(hi >> Uint32(16), final_scale, is_bfloat16)
-    out7 = _dequantize_pack_pair(hi >> Uint32(24), final_scale, is_bfloat16)
-    _store_v4_u32(ptr1, out4, out5, out6, out7)
+    final_scale = _fmul_rn(_fmul_rn(scale_f32, amax), Float32(1.0 / float(6 * config.e4m3_max)))
+    out0, out1, out2, out3 = _dequant_e2m1x8_to_packed4(lo, final_scale, is_bfloat16)
+    out4, out5, out6, out7 = _dequant_e2m1x8_to_packed4(hi, final_scale, is_bfloat16)
+    _store_block(out_ptr, (out0, out1, out2, out3, out4, out5, out6, out7), align32)
 
 
 class _NVFP4QDQKernel:
-    """One thread processes one contiguous 1x16 quantization block."""
+    """One thread processes ``blocks_per_thread`` contiguous 1x16 quantization blocks."""
 
-    def __init__(self, is_bfloat16: bool, config: NVFP4QDQConfig) -> None:
+    def __init__(self, is_bfloat16: bool, config: NVFP4QDQConfig, align32: bool) -> None:
         self.is_bfloat16 = is_bfloat16
         self.config = config
-        if config.use_4over6:
-            self.threads = _4OVER6_THREADS
-            self.min_blocks_per_sm = _4OVER6_BLOCKS_PER_SM
-            self.grid_blocks_per_sm = _4OVER6_BLOCKS_PER_SM
+        self.align32 = align32
+        if config.use_4over6 and not config.error_use_fast_math:
+            self.threads = _EXACT_4OVER6_THREADS
+            self.min_blocks_per_sm = _EXACT_4OVER6_MIN_BLOCKS_PER_SM
+            self.blocks_per_thread = _EXACT_4OVER6_BLOCKS_PER_THREAD
         else:
-            self.threads = _STANDARD_THREADS
-            self.min_blocks_per_sm = _STANDARD_MIN_BLOCKS_PER_SM
-            self.grid_blocks_per_sm = _STANDARD_GRID_BLOCKS_PER_SM
+            self.threads = _FAST_THREADS
+            self.min_blocks_per_sm = _FAST_MIN_BLOCKS_PER_SM
+            self.blocks_per_thread = _FAST_BLOCKS_PER_THREAD
 
     @cute.jit
     def __call__(
         self,
-        input_tensor: cute.Tensor,
         output_tensor: cute.Tensor,
-        global_amax: cute.Tensor,
+        input_ptr: Int64,
+        amax_ptr: Int64,
         total_blocks: Int32,
         num_ctas: Int32,
         stream,
     ) -> None:
-        self.kernel(input_tensor, output_tensor, global_amax, total_blocks).launch(
+        self.kernel(output_tensor, input_ptr, amax_ptr, total_blocks).launch(
             grid=[num_ctas, 1, 1],
             block=[self.threads, 1, 1],
             max_number_threads=[self.threads, 1, 1],
@@ -1071,42 +1198,37 @@ class _NVFP4QDQKernel:
     @cute.kernel
     def kernel(
         self,
-        input_tensor: cute.Tensor,
         output_tensor: cute.Tensor,
-        global_amax: cute.Tensor,
+        input_ptr: Int64,
+        amax_ptr: Int64,
         total_blocks: Int32,
     ) -> None:
-        """Quantize and immediately dequantize grid-stride 1x16 blocks."""
+        """Quantize and immediately dequantize contiguous 1x16 blocks."""
         thread_idx, _, _ = cute.arch.thread_idx()
         block_idx, _, _ = cute.arch.block_idx()
-        grid_dim, _, _ = cute.arch.grid_dim()
 
-        amax = Float32(global_amax[Int32(0)])
+        amax = _ld_global_f32(amax_ptr)
         global_encode_scale = _global_encode_scale(amax, self.config.e4m3_max)
-        global_decode_scale = _fdiv_rn(Float32(1.0), global_encode_scale)
-        block = block_idx * Int32(self.threads) + thread_idx
-        stride = grid_dim * Int32(self.threads)
-        while block < total_blocks:
-            offset = block * Int32(_FP4_BLOCK_SIZE)
-            ptr0 = _get_ptr(input_tensor, offset)
-            ptr1 = _get_ptr(input_tensor, offset + Int32(8))
-            w0, w1, w2, w3 = _load_v4_u32(ptr0)
-            w4, w5, w6, w7 = _load_v4_u32(ptr1)
-            words = (w0, w1, w2, w3, w4, w5, w6, w7)
-            block_amax = _block_amax(words, self.is_bfloat16)
+        global_decode_scale = _frcp_rn(global_encode_scale)
+        neg_global_encode_scale = Float32(0.0) - global_encode_scale
+        out_base = _get_base_ptr(output_tensor)
 
-            if cutlass.const_expr(self.config.use_4over6):
-                values = _input_values(words, self.is_bfloat16)
-                scale, lo, hi = _four_over_six_quantize(
-                    values, block_amax, amax, global_encode_scale, global_decode_scale, self.config
+        base_block = (block_idx * Int32(self.blocks_per_thread)) * Int32(self.threads) + thread_idx
+        for unroll_idx in cutlass.range_constexpr(self.blocks_per_thread):
+            block = base_block + Int32(unroll_idx * self.threads)
+            if block < total_blocks:
+                byte_offset = Int64(block) * Int64(_FP4_BLOCK_BYTES)
+                _process_and_store_block(
+                    input_ptr + byte_offset,
+                    out_base + byte_offset,
+                    amax,
+                    global_encode_scale,
+                    neg_global_encode_scale,
+                    global_decode_scale,
+                    self.config,
+                    self.is_bfloat16,
+                    self.align32,
                 )
-            else:
-                scale, lo, hi = _standard_quantize(
-                    words, block_amax, global_encode_scale, global_decode_scale, self.is_bfloat16
-                )
-
-            _dequantize_store(output_tensor, offset, lo, hi, scale, amax, self.config.e4m3_max, self.is_bfloat16)
-            block = block + stride
 
 
 @dataclass(frozen=True)
@@ -1114,8 +1236,7 @@ class _NVFP4QDQSpecialization:
     """Compiled callable and its statically selected launch geometry."""
 
     launch: Any
-    threads: int
-    grid_blocks_per_sm: int
+    blocks_per_cta: int
 
 
 _KERNEL_CACHE: dict[tuple[Any, ...], _NVFP4QDQSpecialization] = {}
@@ -1130,7 +1251,7 @@ def _device_info(device_index: int) -> tuple[tuple[int, int], int]:
     return capability, multiprocessors
 
 
-def _validate_input(x: torch.Tensor, amax: torch.Tensor) -> tuple[int, tuple[int, int], int, int]:
+def _validate_input(x: torch.Tensor, amax: torch.Tensor) -> tuple[int, tuple[int, int], int, int, int]:
     if not x.is_cuda:
         raise ValueError("Fused NVFP4 QDQ requires a CUDA tensor.")
     if x.dtype not in (torch.bfloat16, torch.float16):
@@ -1139,7 +1260,8 @@ def _validate_input(x: torch.Tensor, amax: torch.Tensor) -> tuple[int, tuple[int
         raise ValueError(f"Fused NVFP4 QDQ requires a rank-2 tensor, got shape {tuple(x.shape)}.")
     if not x.is_contiguous():
         raise ValueError("Fused NVFP4 QDQ requires a contiguous tensor.")
-    if x.data_ptr() % 16 != 0:
+    x_ptr = x.data_ptr()
+    if x_ptr % 16 != 0:
         raise ValueError("Fused NVFP4 QDQ requires a 16-byte-aligned input tensor.")
     if x.shape[1] % _FP4_BLOCK_SIZE != 0:
         raise ValueError(f"Fused NVFP4 QDQ requires K divisible by {_FP4_BLOCK_SIZE}, got {x.shape[1]}.")
@@ -1155,63 +1277,64 @@ def _validate_input(x: torch.Tensor, amax: torch.Tensor) -> tuple[int, tuple[int
     device_index = x.device.index
     if device_index is None:
         raise RuntimeError("CUDA tensor does not have a concrete device index.")
-    capability, multiprocessors = _device_info(device_index)
+    capability, _ = _device_info(device_index)
     if capability[0] != 10:
         raise ValueError(f"Fused NVFP4 QDQ requires SM10x, got compute capability {capability}.")
-    return device_index, capability, multiprocessors, num_elements
+    return device_index, capability, num_elements, x_ptr, amax.data_ptr()
 
 
-def _compile_specialization(dtype: torch.dtype, config: NVFP4QDQConfig) -> _NVFP4QDQSpecialization:
-    """Compile one dtype/config specialization outside the steady-state path."""
+def _compile_specialization(dtype: torch.dtype, config: NVFP4QDQConfig, align32: bool) -> _NVFP4QDQSpecialization:
+    """Compile one dtype/config/alignment specialization outside the steady-state path."""
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Warm up fused NVFP4 QDQ before CUDA graph capture.")
-    kernel = _NVFP4QDQKernel(dtype == torch.bfloat16, config)
+    kernel = _NVFP4QDQKernel(dtype == torch.bfloat16, config, align32)
     element_type = cutlass.BFloat16 if dtype == torch.bfloat16 else cutlass.Float16
-    dynamic_elements = cute.sym_int()
-    input_fake = cute.runtime.make_fake_compact_tensor(element_type, (dynamic_elements,), assumed_align=16)
-    output_fake = cute.runtime.make_fake_compact_tensor(element_type, (dynamic_elements,), assumed_align=16)
-    amax_fake = cute.runtime.make_fake_compact_tensor(cutlass.Float32, (1,), assumed_align=4)
+    dynamic_m = cute.sym_int()
+    dynamic_k = cute.sym_int()
+    output_fake = cute.runtime.make_fake_compact_tensor(
+        element_type,
+        (dynamic_m, dynamic_k),
+        stride_order=(1, 0),
+        assumed_align=32 if align32 else 16,
+    )
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     compiled = cute.compile(
         kernel,
-        input_fake,
         output_fake,
-        amax_fake,
+        Int64(0),
+        Int64(0),
         Int32(1),
         Int32(1),
         stream_fake,
         options="--enable-tvm-ffi",
     )
     return _NVFP4QDQSpecialization(
-        launch=compiled, threads=kernel.threads, grid_blocks_per_sm=kernel.grid_blocks_per_sm
+        launch=compiled,
+        blocks_per_cta=kernel.threads * kernel.blocks_per_thread,
     )
 
 
 def _launch_fused_nvfp4_qdq(
     x: torch.Tensor,
-    amax: torch.Tensor,
+    x_ptr: int,
+    amax_ptr: int,
     config: NVFP4QDQConfig,
     capability: tuple[int, int],
-    multiprocessors: int,
     num_elements: int,
 ) -> torch.Tensor:
     """Launch on the current CUDA device with cached static dispatch."""
-    key = (capability, x.dtype, config)
+    output = torch.empty_like(x)
+    align32 = ((x_ptr | output.data_ptr()) & 31) == 0
+    key = (capability, x.dtype, config, align32)
     specialization = _KERNEL_CACHE.get(key)
     if specialization is None:
-        specialization = _compile_specialization(x.dtype, config)
+        specialization = _compile_specialization(x.dtype, config, align32)
         _KERNEL_CACHE[key] = specialization
 
-    output = torch.empty_like(x)
-    input_flat = x.detach().view(-1)
-    output_flat = output.view(-1)
-    amax_flat = amax.detach().reshape(1)
     total_blocks = num_elements // _FP4_BLOCK_SIZE
-    num_ctas = min(
-        (total_blocks + specialization.threads - 1) // specialization.threads,
-        multiprocessors * specialization.grid_blocks_per_sm,
-    )
-    specialization.launch(input_flat, output_flat, amax_flat, total_blocks, num_ctas)
+    blocks_per_cta = specialization.blocks_per_cta
+    num_ctas = (total_blocks + blocks_per_cta - 1) // blocks_per_cta
+    specialization.launch(output, x_ptr, amax_ptr, total_blocks, num_ctas)
     return output
 
 
@@ -1247,12 +1370,12 @@ def fused_nvfp4_qdq(x: torch.Tensor, amax: torch.Tensor, config: NVFP4QDQConfig 
     """Run register-resident NVFP4 QDQ and return a detached high-precision tensor."""
     if config is None:
         config = current_nvfp4_qdq_config()
-    device_index, capability, multiprocessors, num_elements = _validate_input(x, amax)
+    device_index, capability, num_elements, x_ptr, amax_ptr = _validate_input(x, amax)
 
     if torch.cuda.current_device() == device_index:
-        return _launch_fused_nvfp4_qdq(x, amax, config, capability, multiprocessors, num_elements)
+        return _launch_fused_nvfp4_qdq(x, x_ptr, amax_ptr, config, capability, num_elements)
     with torch.cuda.device(device_index):
-        return _launch_fused_nvfp4_qdq(x, amax, config, capability, multiprocessors, num_elements)
+        return _launch_fused_nvfp4_qdq(x, x_ptr, amax_ptr, config, capability, num_elements)
 
 
 class _FusedNVFP4QDQSTE(torch.autograd.Function):
