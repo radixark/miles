@@ -13,7 +13,7 @@ from tests.e2e.megatron.test_glm47_flash._common import CaseConfig, execute, pre
 
 register_cuda_ci(
     est_time=1000,
-    suite="stage-c-8-gpu-h200-k8s",
+    suite="stage-c-8-gpu-h200",
     labels=["megatron", "weight-update", "fully-async"],
     hardware=["hopper"],
     num_gpus=8,

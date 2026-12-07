@@ -18,6 +18,16 @@ file can exceed the target alone.
 
 Try shard counts in ascending multiples of the matching runner pool capacity and choose the first whose largest shard sum meets the budget. Do not set `max-parallel` on Hopper or ROCm shard matrices; let available runners control execution. Preserve hosted empty-shard planning and selected-test coverage. Adding shards cannot shorten an indivisible test file and adds setup cost for each nonempty shard; do not change test coverage merely to meet the runtime target.
 
+## Ray and Kubernetes 8-GPU H200 split
+
+`stage-c-8-gpu-h200` (Ray) and `stage-c-8-gpu-h200-k8s` each have one runner, which runs its shards one after another, so each stage's wall time is the sum of its selected `est_time` values. A change that moves registrations between the two stages keeps those sums balanced, in this priority:
+
+1. Nightly and regular-cadence `run-ci-image`: the busier stage's sum stays within 1.15 × the other's, unless indivisible files make that impossible.
+2. Each `run-ci-<label>` with tests on both stages: split it where its tests allow, without breaking priority 1.
+3. Weekly and `run-ci-all`: balance only through moves that keep priorities 1 and 2, such as moving `long` / `ft-long` files, which nightly and `run-ci-image` exclude.
+
+Compute each sum with the selection `tests/ci/ci_policy.py` applies (`resolve_policy`, `registration_matches_selection`), excluding disabled registrations. A test that needs a Kubernetes cluster stays on the Kubernetes stage. For each path the Kubernetes backend runs differently, such as P2P weight updates over RDMA, keep at least one test there. Every moved test gets its timing run on the new stage (steps 2–5 of `est_time` in `ci-test-registration.md`), and the PR states each scope's Ray / Kubernetes sums before and after.
+
 ## CPU stage runtime budget
 
 CPU stages gate every PR and every CUDA stage, so they carry tighter budgets than GPU stages:
