@@ -41,6 +41,7 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         offload_rollout=False,
         offload_rollout_level="",
         offload_train=False,
+        weight_sync_before_offload=False,
         save_interval=None,
         keep_recent_checkpoints=None,
         save_trigger_sentinel=None,
