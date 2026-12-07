@@ -55,6 +55,7 @@ from miles.utils.megatron_args_utils import compute_megatron_world_size_except_d
 from miles.utils.object_store_config import (
     MOONCAKE_MASTER_ADDRESS_KEY,
     ObjectStoreBackend,
+    assert_mooncake_segments_survive_cell_loss,
     compute_mooncake_init_kwargs_from_env,
     compute_mooncake_init_kwargs_vanilla,
 )
@@ -827,19 +828,12 @@ def _validate_shared_object_store(args: argparse.Namespace, *, component: Deploy
     )
 
 
-def _count_multiples_in_range(start: int, end: int, step: int) -> int:
-    if start >= end:
-        return 0
-    return ((end - 1) // step) - ((start - 1) // step)
+def _kubernetes_mooncake_segment_bounds(args: argparse.Namespace) -> tuple[int, int]:
+    """Return `(total_segments, max_segments_per_cell)` for Kubernetes trainers this launch deploys.
 
-
-def _mooncake_trainer_segment_bounds(args: argparse.Namespace) -> tuple[int, int]:
-    """Return `(total_segments, max_segments_per_cell)` for the trainers this launch deploys.
-
-    Only `LOCAL_RANK == 0` trainer processes contribute Mooncake segments: one per pod on
-    Kubernetes, one per node on Ray.
+    On Kubernetes each trainer pod has one `LOCAL_RANK == 0` process, so each cell contributes
+    `scheduling.pods_per_cell()` Mooncake segments.
     """
-    trainers = resolve_megatron_config(args, base_args={}).trainers
     schedulings = [
         compute_trainer_scheduling(
             argparse.Namespace(
@@ -856,64 +850,42 @@ def _mooncake_trainer_segment_bounds(args: argparse.Namespace) -> tuple[int, int
             ),
             args,
         )
-        for trainer in trainers
+        for trainer in resolve_megatron_config(args, base_args={}).trainers
     ]
-    if ClusterBackend(args.cluster_backend) is ClusterBackend.KUBERNETES:
-        total_segments = sum(scheduling.num_cells * scheduling.pods_per_cell() for scheduling in schedulings)
-        max_segments_per_cell = max(scheduling.pods_per_cell() for scheduling in schedulings)
-        return total_segments, max_segments_per_cell
-
-    # ray PACK fills physical nodes before spilling to the next
-    node_gpus = max(args.num_gpus_per_node, args.actor_num_gpus_per_node)
-    total_segments = 0
-    max_segments_per_cell = 0
-    for scheduling in schedulings:
-        offset = scheduling.pg_slot_offset
-        gpus_per_cell = scheduling.gpus_per_cell()
-        total_segments += _count_multiples_in_range(offset, offset + scheduling.num_cells * gpus_per_cell, node_gpus)
-        for cell_index in range(scheduling.num_cells):
-            cell_start = offset + cell_index * gpus_per_cell
-            cell_segments = _count_multiples_in_range(cell_start, cell_start + gpus_per_cell, node_gpus)
-            max_segments_per_cell = max(max_segments_per_cell, cell_segments)
+    total_segments = sum(scheduling.num_cells * scheduling.pods_per_cell() for scheduling in schedulings)
+    max_segments_per_cell = max(scheduling.pods_per_cell() for scheduling in schedulings)
     return total_segments, max_segments_per_cell
 
 
 def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
     if (
         "train" not in args.ft_components
-        or ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE
+        or ObjectStoreBackend(args.object_store_backend) is not ObjectStoreBackend.MOONCAKE
     ):
         return
     component = DeployComponent(args.deploy_component)
-    if not component.selects(DeployComponent.TRAINER):
-        assert args.mooncake_replica_num >= 2, (
-            f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} needs "
-            f"--mooncake-replica-num 2 or more: trainers contribute the store's segments, so a single replica "
-            f"can be lost with a trainer (got {args.mooncake_replica_num})"
+    if ClusterBackend(args.cluster_backend) is ClusterBackend.KUBERNETES and component.selects(
+        DeployComponent.TRAINER
+    ):
+        total_segments, max_segments_per_cell = _kubernetes_mooncake_segment_bounds(args)
+        assert_mooncake_segments_survive_cell_loss(
+            mooncake_replica_num=args.mooncake_replica_num,
+            total_segments=total_segments if component is DeployComponent.ALL else None,
+            max_segments_per_cell=max_segments_per_cell,
+            context=(
+                f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} "
+                f"(which --cluster-backend {ClusterBackend.KUBERNETES.value} always uses)"
+            ),
+            hint="add trainer cells so at least one segment sits outside any lost cell",
         )
         return
 
-    total_segments, max_segments_per_cell = _mooncake_trainer_segment_bounds(args)
-    if component is DeployComponent.ALL:
-        assert total_segments > max_segments_per_cell, (
-            f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} on "
-            f"--cluster-backend {args.cluster_backend} leaves no store segment outside a lost trainer cell "
-            f"({total_segments} segment(s) total, up to {max_segments_per_cell} per cell): only LOCAL_RANK=0 "
-            f"trainer processes contribute segments, so losing that cell drops every stored object "
-            f"(add trainer cells or nodes, set --num-gpus-per-node to match node size on Ray, or use "
-            f"--object-store-backend {ObjectStoreBackend.RAY.value} on Ray)"
-        )
-    required_replicas = max_segments_per_cell + 1
-    k8s_note = (
-        f" (which --cluster-backend {ClusterBackend.KUBERNETES.value} always uses)"
-        if ClusterBackend(args.cluster_backend) is ClusterBackend.KUBERNETES
-        else ""
-    )
-    assert args.mooncake_replica_num >= required_replicas, (
-        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value}{k8s_note} "
-        f"needs --mooncake-replica-num {required_replicas} or more: a trainer cell holds up to "
-        f"{max_segments_per_cell} store segment(s) and Mooncake spreads replicas across segments without "
-        f"cell awareness, so fewer replicas can all land in one lost cell (got {args.mooncake_replica_num})"
+    # On Ray the realized node/GPU placement is only known after placement group creation
+    # (checked in validate_ray_mooncake_store_layout); non-trainer components also enforce >= 2 here.
+    assert args.mooncake_replica_num >= 2, (
+        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} needs "
+        f"--mooncake-replica-num 2 or more: trainers contribute the store's segments, so a single replica "
+        f"can be lost with a trainer (got {args.mooncake_replica_num})"
     )
 
 
