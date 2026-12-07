@@ -50,7 +50,7 @@ Releases: TRAINER solver-actor / verifier-actor, INFERENCE solver / verifier, PR
 
 1. Install the five releases via the example, one command per part
 2. Assert: every rank trained with its own policy's args; the leader reported every rollout;
-   finite nonzero grad_norm/loss. Three rollouts say nothing about learning, so whether a policy
+   finite nonzero grad_norm and finite loss. Three rollouts say nothing about learning, so whether a policy
    improves is gated by tests/e2e/long/test_multi_policy_solver_verifier_gsm8k.py instead
 3. Assert per policy: train_rollout_logprob_abs_diff <= 0.1 (the cheapest wiring bug - a
    trainer scoring another engine's tokens - shows up here)

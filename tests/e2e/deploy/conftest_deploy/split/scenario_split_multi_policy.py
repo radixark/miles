@@ -24,7 +24,11 @@ from tests.e2e.deploy.conftest_deploy.split.split_deployment import RunDeploymen
 from miles.utils.external_utils import command_utils
 from miles.utils.external_utils.command_utils.base_backend import ExecuteTrainConfig
 from miles.utils.run_uuid import generate_run_uuid
-from miles.utils.test_utils.comparisons.metrics import assert_metric_finite_and_nonzero, read_metric_series
+from miles.utils.test_utils.comparisons.metrics import (
+    assert_metric_finite,
+    assert_metric_finite_and_nonzero,
+    read_metric_series,
+)
 
 TEST_NAME: str = "split_multi_policy"
 MIN_TRAINED_ROLLOUTS: int = 2
@@ -87,7 +91,9 @@ def _verify(args: ScriptArgs) -> None:
             key=f"{model_id}/train/grad_norm",
             min_rollouts=MIN_TRAINED_ROLLOUTS,
         )
-        assert_metric_finite_and_nonzero(
+        # Single-step on-policy GRPO with zero KL/entropy coefs and per-sample averaging has exact-zero scalar
+        # loss (zero-mean group advantages times ratio 1.0); grad_norm above proves weights moved.
+        assert_metric_finite(
             side=model_id, dump_dir=dump_dir, key=f"{model_id}/train/loss", min_rollouts=MIN_TRAINED_ROLLOUTS
         )
         _assert_trainer_scores_engine_output(dump_dir, model_id=model_id)
