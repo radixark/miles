@@ -178,6 +178,7 @@ def test_forward_log_probs_and_entropy_match(temperature, entropy_coef):
         dict(calculate_per_token_loss=True),
         dict(rollout_temperature=0.7),
         dict(rollout_mask_sums=True),
+        dict(use_tis=True, tis_clip=1.5, tis_clip_low=0.5),
     ],
     ids=[
         "default",
@@ -189,6 +190,7 @@ def test_forward_log_probs_and_entropy_match(temperature, entropy_coef):
         "per-token",
         "temp",
         "rollout-mask-sums",
+        "tis",
     ],
 )
 def test_policy_loss_matches(monkeypatch, overrides, entropy_coef):
@@ -340,6 +342,7 @@ def _startup_args(**overrides) -> Namespace:
         use_sampling_support_replay=False,
         use_opsm=False,
         use_tis=False,
+        custom_tis_function_path=None,
         get_mismatch_metrics=False,
         use_opd=False,
         custom_pg_loss_reducer_function_path=None,
@@ -372,7 +375,7 @@ def test_a_static_shape_platform_pads_the_losses_written_on_the_layout(static_sh
 @pytest.mark.parametrize(
     "overrides,refused",
     [
-        (dict(use_tis=True), "--use-tis"),
+        (dict(use_tis=True, custom_tis_function_path="pkg.tis"), "--use-tis with --custom-tis-function-path"),
         (dict(loss_type="score_centering", use_sampling_support_replay=True), "--use-sampling-support-replay"),
         (dict(advantage_estimator="gspo"), "--advantage-estimator"),
         (dict(log_probs_backend="fused"), "--log-probs-backend fused"),
@@ -388,6 +391,9 @@ def test_a_supported_run_and_every_dynamic_shape_run_pass_startup(static_shapes,
     with caplog.at_level(logging.WARNING, logger=response_layout.__name__):
         validate_response_layout_args(_startup_args())
         validate_response_layout_args(_startup_args(context_parallel_size=2))  # the loss sees all-gathered logits
+        validate_response_layout_args(_startup_args(use_tis=True))
+        # the custom TIS function is never called without --use-tis
+        validate_response_layout_args(_startup_args(custom_tis_function_path="pkg.tis"))
         assert not caplog.records
         validate_response_layout_args(_startup_args(loss_type="sft_loss", use_tis=True))  # not on the layout
         assert "per-sample loss path" in caplog.text

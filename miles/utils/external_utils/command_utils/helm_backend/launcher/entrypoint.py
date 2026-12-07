@@ -107,7 +107,8 @@ def execute_train(
     run_uuid = _resolve_run_uuid(config, installed_payload=installed_payload)
     env = train_env_vars(request, {}, config=config)
     chart = chart_dir(repo_base_dir=repo_base_dir)
-    shared_root = InfraInfo.shared_root(InfraInfo.load(chart, list(config.helm_values)), namespace=namespace)
+    infra = InfraInfo.load(chart, list(config.helm_values))
+    shared_root = InfraInfo.shared_root(infra, namespace=namespace)
     worker_argv, args = _compute_train_argv(
         request,
         run_uuid=run_uuid,
@@ -164,6 +165,7 @@ def execute_train(
             orchestrator_command=orchestrator_command,
             worker_argv=worker_argv,
             env=env,
+            infra_env=infra.env or {},
             colocate=bool(args.colocate),
             mooncake_plan=_compute_mooncake_plan(args),
             prepare_cmd=request.prepare_cmd,

@@ -16,6 +16,8 @@ from miles.backends.torchtitan_utils import lora_names
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
 from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import (
+    has_checkpoint_towers,
+    is_tower_key,
     iter_checkpoint_tower_units,
 )
 from miles.platforms import current_platform
@@ -37,16 +39,30 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
             getattr(text_config, "q_lora_rank", None)
             or None  # config-access-exempt: HF models without query LoRA omit q_lora_rank
         )
+        self._owned_towers: set[str] | None = None
 
     def _iter_hf_param_units(self, weights, *, materialize):
         # an engine sharing the slice over ICI takes each EP rank's experts from the paired trainer rank
         local_experts = self.args.update_weight_transfer_mode == "ici"
+        owned_towers: set[str] | None = set() if self._owned_towers is None else None
         for name, tensor in hf_weights(
             self.model, complete_across_pp=self.placement.gather_pp, local_experts=local_experts
         ):
+            if owned_towers is not None and is_tower_key(name):
+                owned_towers.add(name)
             if materialize:
                 yield [(name, self._to_engine_dtype(name, tensor))]
-        yield from iter_checkpoint_tower_units(self.args.hf_checkpoint, materialize=materialize)
+        if not has_checkpoint_towers(self.args.hf_checkpoint):
+            return
+        if self._owned_towers is None:
+            if not self.placement.gather_pp and dist.is_initialized() and dist.get_world_size() > 1:
+                gathered: list[set[str] | None] = [None] * dist.get_world_size()
+                dist.all_gather_object(gathered, owned_towers)
+                owned_towers = set().union(*gathered)
+            self._owned_towers = owned_towers
+        yield from iter_checkpoint_tower_units(
+            self.args.hf_checkpoint, materialize=materialize, skip=self._owned_towers
+        )
 
     def _to_engine_dtype(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
         # experts split out of a grouped checkpoint tensor take its dtype

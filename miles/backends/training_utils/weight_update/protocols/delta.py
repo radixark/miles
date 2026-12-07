@@ -25,7 +25,7 @@ from miles.backends.training_utils.weight_update.rollout_cell_updater import cre
 from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.utils import async_utils
 from miles.utils.args.custom_view import compute_custom_function_config
-from miles.utils.disk_delta import NUM_WORKERS, checksum, make_tensor_reader, overwrite_encode
+from miles.utils.disk_delta import NUM_WORKERS, CheckpointIndex, checksum, overwrite_encode
 from miles.utils.distributed_utils import get_gloo_group
 
 logger = logging.getLogger(__name__)
@@ -94,8 +94,13 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
         self.delta_encoding = args.update_weight_delta_encoding
         self.checksum_algorithm = args.update_weight_delta_checksum
         self._snapshot: dict[str, np.ndarray] = {}
+        self._checkpoint_index: CheckpointIndex | None = None
         self._baseline_captured = False
         self._snapshot_file_version = 0
+        self._max_bytes = -1
+        self._free_q: queue.Queue = queue.Queue()
+        self._pool_size = 0
+        self._use_pinned = False
         # Post-write hook: object-store-backed shared filesystems lack cross-host
         # read-after-write consistency, so written files need an explicit step
         # (e.g. uploading them to the backing object store) before the engines can see them.
@@ -135,13 +140,26 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
 
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
         """Submit each tensor of the bucket to the diff/compress pool (pipelined with the gather)."""
+        if self._encode_error is not None:
+            return
         for name, tensor in bucket:
-            flat = tensor.detach().contiguous().view(torch.uint8).reshape(-1)
+            try:
+                self._validate_tensor(name, tensor)
+                if name not in self._snapshot:
+                    raise ValueError(f"Trainer emitted {name!r}, but it is absent from the baseline snapshot")
+                if name in self._emitted:
+                    raise ValueError(f"Trainer emitted {name!r} twice in one update")
+                self._emitted.add(name)
+            except ValueError as error:
+                self._encode_error = error  # defer until iterator collectives finish
+                return
+            # reshape first: 0-D scalar tensors cannot view as uint8
+            flat = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
             nbytes = int(flat.numel())
             if self._use_pinned and nbytes <= self._max_bytes:
                 buf = self._free_q.get()  # blocks when all buffers are in flight -> backpressures the gather
                 buf[:nbytes].copy_(flat, non_blocking=True)
-                torch.cuda.current_stream().synchronize()
+                torch.accelerator.current_stream().synchronize()
                 payload, pinned = buf, True
             else:
                 payload, pinned = flat.cpu().numpy(), False
@@ -152,10 +170,17 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
 
     def after_base_weights(self) -> None:
         """Drain the in-flight diff/compress work and shut the pool down."""
-        while self._inflight:
-            self._collect(self._inflight.popleft())
+        if self._encode_error is None:
+            while self._inflight:
+                self._collect(self._inflight.popleft())
+        self._inflight.clear()
         self._pool.shutdown()
         self._pool = None
+        if self._encode_error is None and (omitted := self._snapshot.keys() - self._emitted):
+            self._encode_error = ValueError(
+                f"Trainer omitted {len(omitted)} baseline tensors from this update: {sorted(omitted)[:8]}"
+            )
+        _raise_if_validation_failed(self._encode_error, phase="update")
 
     def finalize(self, weight_version: int) -> None:
         """Write this version as a canonical HF dir, have the engines pull and reload it."""
@@ -191,54 +216,29 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
             ]
         dist.barrier(group=get_gloo_group())
 
-        read_hf = None
         local_error: ValueError | None = None
         if self.is_sender:
             try:
-                read_hf = make_tensor_reader(self.args.hf_checkpoint)  # index the HF headers once
+                self._checkpoint_index = CheckpointIndex(self.args.hf_checkpoint)
             except ValueError as error:
                 local_error = error
 
         for bucket in iter_buckets(materialize=self.is_sender):
             if not self.is_sender or local_error is not None:
                 continue
-            assert read_hf is not None
+            assert self._checkpoint_index is not None
             try:
                 for name, tensor in bucket:
-                    try:
-                        baseline = read_hf(
-                            name,
-                            expected_dtype=_safetensors_dtype(tensor.dtype),
-                            expected_shape=tuple(tensor.shape),
-                        )
-                    except KeyError as error:
-                        raise ValueError(
-                            f"Trainer emitted {name!r}, but it is absent from the canonical checkpoint"
-                        ) from error
-                    emitted_nbytes = tensor.numel() * tensor.element_size()
-                    if emitted_nbytes != baseline.nbytes:
-                        raise ValueError(
-                            f"Checkpoint tensor {name!r} has {baseline.nbytes} bytes; "
-                            f"trainer emitted {emitted_nbytes} bytes"
-                        )
-                    self._snapshot[name] = baseline
+                    self._validate_tensor(name, tensor)
+                    if name in self._snapshot:
+                        raise ValueError(f"Trainer emitted {name!r} twice in baseline")
+                    self._snapshot[name] = self._checkpoint_index.read(name)
             except ValueError as error:
                 # Source ranks read the checkpoint, but every rank drives the bucket iterator's
                 # collectives. Defer the error until iteration finishes, then make every rank fail.
                 local_error = error
 
-        group = get_gloo_group()
-        error_messages: list[str | None] = [None] * dist.get_world_size(group=group)
-        local_error_message = None if local_error is None else f"{type(local_error).__name__}: {local_error}"
-        dist.all_gather_object(error_messages, local_error_message, group=group)
-        if any(error_messages):
-            failed_rank, error_message = next(
-                (rank, message) for rank, message in enumerate(error_messages) if message is not None
-            )
-            error = RuntimeError(f"Disk-delta baseline validation failed on rank {failed_rank}: {error_message}")
-            if local_error is not None:
-                raise error from local_error
-            raise error
+        _raise_if_validation_failed(local_error, phase="baseline")
 
         if dist.get_rank() == 0:
             check_weight_sync_results(async_utils.wait_futures(pulls), is_lora=False)
@@ -248,6 +248,15 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                 self.args.hf_checkpoint,
             )
         dist.barrier(group=get_gloo_group())
+
+    def _validate_tensor(self, name: str, tensor: torch.Tensor) -> None:
+        assert self._checkpoint_index is not None
+        self._checkpoint_index.validate(
+            name,
+            dtype=_safetensors_dtype(tensor.dtype),
+            shape=tuple(tensor.shape),
+            nbytes=tensor.numel() * tensor.element_size(),
+        )
 
     def _begin_encode(self) -> None:
         """Set up this version's diff/compress pipeline: each ``send_bucket`` copies one tensor at
@@ -261,17 +270,24 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
         self._delta: dict[str, np.ndarray] = {}  # changed tensor name -> compressed diff
         self._checksums: dict[str, str] = {}  # changed tensor name -> new-state checksum
         self.changed_bytes = self.total_bytes = 0
+        self._encode_error: ValueError | None = None
+        self._emitted: set[str] = set()
 
-        # Pinned host-buffer pool: a pinned non_blocking GPU->CPU copy is far faster than .cpu().
-        self._max_bytes = max((int(v.nbytes) for v in self._snapshot.values()), default=0)
-        self._free_q: queue.Queue = queue.Queue()
-        self._use_pinned = True
-        try:
-            for _ in range(max(4, min(2 * NUM_WORKERS, (32 << 30) // max(self._max_bytes, 1)))):
-                self._free_q.put(torch.empty(self._max_bytes, dtype=torch.uint8, pin_memory=True))
-        except RuntimeError as e:  # low memlock limit
-            logger.warning("pinned host buffers unavailable (%s); using pageable .cpu()", e)
-            self._use_pinned = False
+        # pinned non_blocking D2H beats .cpu(); kept across syncs, as freed pinned memory never goes back to the OS,
+        # unless the largest tensor changed or an aborted sync left buffers out of the queue
+        max_bytes = max((int(v.nbytes) for v in self._snapshot.values()), default=0)
+        if max_bytes != self._max_bytes or self._free_q.qsize() < self._pool_size:
+            self._max_bytes = max_bytes
+            self._free_q = queue.Queue()
+            self._use_pinned = True
+            try:
+                self._pool_size = max(4, min(2 * NUM_WORKERS, (32 << 30) // max(max_bytes, 1)))
+                for _ in range(self._pool_size):
+                    self._free_q.put(torch.empty(max_bytes, dtype=torch.uint8, pin_memory=True))
+            except RuntimeError as e:  # low memlock limit
+                logger.warning("pinned host buffers unavailable (%s); using pageable .cpu()", e)
+                self._use_pinned = False
+                self._pool_size = 0
 
         self._pool = ThreadPoolExecutor(max_workers=NUM_WORKERS)
         self._inflight: deque = deque()
@@ -392,17 +408,20 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
             )
             if mode != "in_place":
                 async_utils.wait_futures([async_utils.submit(client.flush_cache()) for client in self.rollout_engines])
-            results = async_utils.wait_futures(
-                [
-                    async_utils.submit(
-                        client.update_weights_from_disk(
-                            model_path=self.args.update_weight_local_checkpoint_dir,
-                            weight_version=str(weight_version),
+            wave = self.args.update_weight_disk_reload_wave or max(1, len(self.rollout_engines))
+            results = []
+            for start in range(0, len(self.rollout_engines), wave):
+                results += async_utils.wait_futures(
+                    [
+                        async_utils.submit(
+                            client.update_weights_from_disk(
+                                model_path=self.args.update_weight_local_checkpoint_dir,
+                                weight_version=str(weight_version),
+                            )
                         )
-                    )
-                    for client in self.rollout_engines
-                ]
-            )
+                        for client in self.rollout_engines[start : start + wave]
+                    ]
+                )
             check_weight_sync_results(results, is_lora=False)
             async_utils.wait_futures(
                 [async_utils.submit(client.continue_generation()) for client in self.rollout_engines]
@@ -412,12 +431,9 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
     def _record_metrics(self, *, weight_version: int) -> None:
         """All-reduce the byte counts and record changed-fraction / wire size; the actor drains
         update_weight_metrics onto the step log."""
-        counts = torch.tensor(
-            [self.changed_bytes, self.total_bytes, self.wire_bytes],
-            dtype=torch.int64,
-            device=torch.cuda.current_device(),
-        )
-        dist.all_reduce(counts)
+        # byte counts pass 2**31, which some device collectives (neuron) saturate to int32
+        counts = torch.tensor([self.changed_bytes, self.total_bytes, self.wire_bytes], dtype=torch.int64)
+        dist.all_reduce(counts, group=get_gloo_group())
         changed, total, wire = counts.tolist()
         self.update_weight_metrics = {
             "perf/update_weights_density": changed / max(total, 1),
@@ -430,6 +446,18 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                 100.0 * changed / max(total, 1),
                 wire / 1e9,
             )
+
+
+def _raise_if_validation_failed(local_error: ValueError | None, *, phase: str) -> None:
+    group = get_gloo_group()
+    failed = torch.tensor(int(local_error is not None), dtype=torch.int32, device="cpu")
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=group)
+    if not failed.item():
+        return
+    error_messages: list[str | None] = [None] * dist.get_world_size(group=group)
+    dist.all_gather_object(error_messages, str(local_error) if local_error is not None else None, group=group)
+    failed_rank, message = next((rank, message) for rank, message in enumerate(error_messages) if message is not None)
+    raise RuntimeError(f"Disk-delta {phase} validation failed on rank {failed_rank}: {message}") from local_error
 
 
 def _atomic_write(path: str, data: bytes) -> None:

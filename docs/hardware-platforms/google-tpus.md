@@ -29,7 +29,7 @@ To set the environment up by hand instead, see
 
 The TPU launchers live under `scripts/tpu/`, one per model family: Qwen3-4B, Qwen3-30B-A3B, a 4-layer
 GLM-4.7-Flash, and `run_qwen3_5_torchtitan.py` for Qwen3.5 / Qwen3.6 / Qwen3.8, which picks its row with
-`--model-name` (`Qwen3.5-4B`, `Qwen3.5-27B`, `Qwen3.6-35B-A3B` or `Qwen3.8-27B`). Each launcher has a `prepare`, a `sglang` and a `train` command. `prepare` fetches the model and
+`--model-name` (`Qwen3.5-2B`, `Qwen3.5-4B`, `Qwen3.5-27B`, `Qwen3.6-35B-A3B` or `Qwen3.8-27B`). Each launcher has a `prepare`, a `sglang` and a `train` command. `prepare` fetches the model and
 datasets. Start the engine in its own shell, then start training a minute or two later without waiting for the
 engine's `/health`: the engine compiles only after the trainer has joined the slice.
 
@@ -38,6 +38,10 @@ python3 scripts/tpu/run_qwen3_4b_torchtitan.py prepare
 python3 scripts/tpu/run_qwen3_4b_torchtitan.py sglang               # devices 4-7
 python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --recipe full  # devices 0-3
 ```
+
+Pass `--rollout-fp8` to both `sglang` and `train` to serve rollouts in channelwise W8A8 FP8 from the same BF16
+checkpoint, and add `--train-fp8` (`--titan-fp8-recipe rowwise_with_gw_hp` or `rowwise`) to run matching rowwise W8A8
+FP8 GEMMs in the TorchTitan trainer; see [Low Precision RL](/advanced/low-precision#6-channelwise-w8a8-fp8-on-tpu-v7x).
 
 The first step of a cold run compiles the trainer's programs, and sglang has to be restarted with
 every training run. The

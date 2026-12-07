@@ -38,12 +38,15 @@ from miles.rollout.session.samples.merge import (
     truncate_samples_by_total_tokens,
 )
 from miles.rollout.session.store_refs import response_store_ref
-from miles.rollout.session.types import GetSessionResponse, SessionRecord
-from miles.utils.output_store.plan import StorePlanError
+from miles.rollout.session.types import GetSessionResponse, SessionRecord, is_aborted_choice
+from miles.utils.http_utils import NO_RETRY_HEADER
+from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY, StorePlanError
 
 logger = logging.getLogger(__name__)
 
 JSON_MEDIA_TYPE = "application/json"
+_PROXY_TURN_RETRY_DELAY = 1.0
+_PROXY_TURN_MAX_RETRIES = 60
 
 # Hop-by-hop / length-framing headers dropped from the upstream response so the
 # transport layer recomputes them from the body we actually send. "server" and
@@ -143,6 +146,10 @@ def _chat_client_response(result: dict, response: dict, response_intent: ClientR
     )
 
 
+def _mark_no_retry(result: dict) -> dict:
+    return {**result, "headers": {**result.get("headers", {}), NO_RETRY_HEADER: "false"}}
+
+
 def proxy_result_to_response(result: dict) -> Response:
     """Build the client response from a proxy result.
 
@@ -172,7 +179,7 @@ def extract_completion(result: dict) -> tuple:
     # orjson: every turn parses a multi-MB body (per-token logprobs, R3); SGLang writes it with orjson too.
     response = orjson.loads(result["response_body"])
     choice = response.get("choices", [{}])[0]
-    if choice.get("finish_reason") == "abort":
+    if is_aborted_choice(choice):
         raise UpstreamGenerationAbortedError("upstream generation aborted before completion")
 
     meta_info = choice.get("meta_info")
@@ -220,8 +227,6 @@ class SessionCore:
         self.instance_id = session_server_instance_id
         # Keep materialization serial per server, without blocking its HTTP event loop.
         self._sample_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-samples")
-        # Derived from pause_generation_mode at server bootstrap; session code
-        # must depend on this capability, never on the weight-update mode.
         self.use_addition_r3 = use_addition_r3
         # The output store client deleting what this server's sessions did not hand over; None without one.
         self._output_store = output_store
@@ -285,13 +290,19 @@ class SessionCore:
         return Response(content=_render_json(body), status_code=200, media_type=JSON_MEDIA_TYPE)
 
     async def create_session(
-        self, *, evaluation: bool = False, sampling_defaults: dict | None = None, extra_key: str | None = None
+        self,
+        *,
+        evaluation: bool = False,
+        sampling_defaults: dict | None = None,
+        extra_key: str | None = None,
+        priority: int | None = None,
     ) -> Response:
         session_id = self.registry.create_session(
             evaluation=evaluation,
             sampling_defaults=sampling_defaults,
             sampling_support_replay=not evaluation and self.config.use_sampling_support_replay,
             extra_key=extra_key,
+            priority=priority,
         )
         return Response(content=_render_json({"session_id": session_id}), status_code=200, media_type=JSON_MEDIA_TYPE)
 
@@ -428,6 +439,7 @@ class SessionCore:
             # prepare_token_ids_and_request_args applied any retry rollback, so token_ids is
             # the checkpoint this request builds on.
             self._maybe_request_addition_r3(request_body, session.token_ids, prompt_token_ids)
+            _add_session_priority(request_body, session)
 
             # orjson: the body carries the whole prompt's input_ids on every turn.
             proxy_body = orjson.dumps(request_body)
@@ -436,8 +448,13 @@ class SessionCore:
 
         # --- Phase 2: proxy to backend (NO lock held) ---
         headers = self._with_routing_key(headers, session_id)
-        result = await self.backend.do_proxy(
-            ProxyRequest(method=method, query=query), "v1/chat/completions", body=proxy_body, headers=headers
+        result = await self._proxy_turn(
+            session,
+            method=method,
+            query=query,
+            body=proxy_body,
+            headers=headers,
+            request_body=request_body,
         )
         await self._take_store_ref(session, request_body, result)
 
@@ -495,6 +512,36 @@ class SessionCore:
 
         return _chat_client_response(result, response, response_intent)
 
+    async def _proxy_turn(
+        self,
+        session,
+        *,
+        method: str,
+        query: str,
+        body: bytes,
+        headers: dict,
+        request_body: dict,
+        max_retries: int = _PROXY_TURN_MAX_RETRIES,
+    ) -> dict:
+        # The session records a turn only after a 200, so a turn lost in transport is safe to retry.
+        # With the output store, a failure after connect may leave an unreferenced store object whose
+        # ref never arrived, so only pre-dispatch connect failures retry.
+        request = ProxyRequest(method=method, query=query)
+        retryable = ("connect",) if request_body.get(OUTPUT_STORE_REQUEST_KEY) else ("connect", "other")
+        for attempt in range(1, max_retries + 1):
+            result = await self.backend.do_proxy(request, "v1/chat/completions", body=body, headers=headers)
+            if "transport_error" not in result:
+                return result
+            if result["transport_error"] not in retryable or session.closing:
+                return _mark_no_retry(result)
+            if attempt == max_retries:
+                logger.info("Max retries (%d) reached, failing... (path=v1/chat/completions)", max_retries)
+                return _mark_no_retry(result)
+            logger.info("Transport error, retrying... (attempt %d/%d, path=v1/chat/completions)", attempt, max_retries)
+            await asyncio.sleep(_PROXY_TURN_RETRY_DELAY)
+            if session.closing:
+                return _mark_no_retry(result)
+
     def _with_routing_key(self, headers: dict, session_id: str) -> dict:
         header = self.config.routing_key_header
         return {**headers, header: session_id} if header else headers
@@ -507,3 +554,9 @@ class SessionCore:
             ProxyRequest(method=method, query=query), path, body=body, headers=headers
         )
         return proxy_result_to_response(result)
+
+
+def _add_session_priority(request_body: dict, session) -> None:
+    if session.priority is not None:
+        # Rollout owns scheduling priority, so session priority intentionally overrides any client-supplied value.
+        request_body["priority"] = session.priority

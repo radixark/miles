@@ -1,8 +1,6 @@
 torchtitan on torch_tpu, applied by docker/Dockerfile.tpu at TORCHTITAN_COMMIT; rebase it whenever that commit moves.
 `patch` skips this text. Each hunk, and where it should end up:
 
-- fsdp.py `_cpu_offload_policy`: generic torch_tpu support (pinned copies deadlock against compiled
-  activation-checkpointed blocks on TPU). Upstream to torchtitan.
 - fsdp.py final norm in the root unit, not with the vocab-sized weight (tied unit, or lm_head when untied): TPU compile
   time (its dim / world elements misalign that unit's per-rank buffer; a Qwen3-4B trainer cold-compiled ~33 min before,
   ~6 min after). Upstream to torchtitan.
@@ -16,48 +14,10 @@ torchtitan on torch_tpu, applied by docker/Dockerfile.tpu at TORCHTITAN_COMMIT; 
 FSDP's force-SUM reduction (tpu_dist has no PREMUL_SUM) lives in miles (TitanTrainer, Platform.premul_sum_reduce).
 
 diff --git a/torchtitan/distributed/fsdp.py b/torchtitan/distributed/fsdp.py
-index 0f6dd9e..3231350 100644
+index 0f6dd9e..4a9f078 100644
 --- a/torchtitan/distributed/fsdp.py
 +++ b/torchtitan/distributed/fsdp.py
-@@ -24,6 +24,7 @@ from torchtitan.config.parallelism import FSDPSymmMemScope
- from torchtitan.distributed.parallelism_context import ParallelismContext
- from torchtitan.models.common.linear import GroupedLinear
- from torchtitan.models.common.moe import MoE
-+from torchtitan.tools.utils import device_type
- 
- __all__ = [
-     "apply_fsdp_to_decoder",
-@@ -153,6 +154,11 @@ def resolve_sparse_fsdp_mesh(
-     return sparse_mesh, DataParallelMeshDims(shard="edp_shard", replicate=replicate)
- 
- 
-+def _cpu_offload_policy() -> CPUOffloadPolicy:
-+    # on TPU, pinned non-blocking copies deadlock against compiled activation-checkpointed blocks
-+    return CPUOffloadPolicy(pin_memory=device_type != "tpu")
-+
-+
- def disable_fsdp_gradient_division(model: nn.Module) -> None:
-     """
-     Disable FSDP's automatic gradient division for all FSDP modules.
-@@ -251,7 +257,7 @@ def apply_fsdp_to_multimodal_encoder(
-         "dp_mesh_dims": dp_mesh_dims,
-     }
-     if cpu_offload:
--        fsdp_config["offload_policy"] = CPUOffloadPolicy()
-+        fsdp_config["offload_policy"] = _cpu_offload_policy()
-     fully_shard(encoder, **fsdp_config)
- 
- 
-@@ -323,7 +329,7 @@ def apply_fsdp_to_decoder(
-     if dp_mesh_dims is not None:
-         fsdp_config["dp_mesh_dims"] = dp_mesh_dims
-     if cpu_offload:
--        fsdp_config["offload_policy"] = CPUOffloadPolicy()
-+        fsdp_config["offload_policy"] = _cpu_offload_policy()
- 
-     reshard_after_forward = get_fsdp_reshard_after_forward_policy(
-         reshard_after_forward_policy, pp_enabled
-@@ -331,9 +337,11 @@ def apply_fsdp_to_decoder(
+@@ -331,9 +331,11 @@ def apply_fsdp_to_decoder(
      if model.enable_weight_tying:
          # When weights are tied, tok_embeddings and output share the same parameter.
          # Group them together in one FSDP unit to avoid duplicate all-gathers.
@@ -70,7 +30,7 @@ index 0f6dd9e..3231350 100644
              if m is not None
          ]
          fully_shard(
-@@ -350,9 +358,10 @@ def apply_fsdp_to_decoder(
+@@ -350,9 +352,10 @@ def apply_fsdp_to_decoder(
              )
          # As an optimization, do not reshard_after_forward the last layers
          # by default since FSDP would prefetch them immediately.

@@ -3,9 +3,11 @@ from tests.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=60, suite="stage-c-4-gpu-b200", labels=["precision"], hardware=["blackwell"], num_gpus=2)
 
 
+import gc
 import json
 import os
 import sys
+import weakref
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -707,8 +709,10 @@ def test_current_nvfp4_qdq_config_rejects_non_numeric_bool_flags(
         current_nvfp4_qdq_config()
 
 
+@pytest.mark.parametrize("fuse_wgrad", [False, True], ids=["unfused", "fused"])
 def test_te_grouped_linear_real_discrete_weight_qdq_and_backward(
     monkeypatch: pytest.MonkeyPatch,
+    fuse_wgrad: bool,
 ) -> None:
     from megatron.core.extensions import transformer_engine as te_extension
     from megatron.core.process_groups_config import ProcessGroupCollection
@@ -725,7 +729,7 @@ def test_te_grouped_linear_real_discrete_weight_qdq_and_backward(
         hidden_size=columns,
         num_attention_heads=1,
         params_dtype=torch.bfloat16,
-        gradient_accumulation_fusion=False,
+        gradient_accumulation_fusion=fuse_wgrad,
         moe_single_grouped_weight=False,
     )
     pg_collection = ProcessGroupCollection()
@@ -743,7 +747,7 @@ def test_te_grouped_linear_real_discrete_weight_qdq_and_backward(
         pg_collection=pg_collection,
     )
 
-    assert layer.fuse_wgrad_accumulation is False
+    assert layer.fuse_wgrad_accumulation is fuse_wgrad
     assert not getattr(layer, "single_grouped_weight", False)
     assert getattr(layer, "weight", None) is None
     weights = [getattr(layer, f"weight{group_idx}") for group_idx in range(group_count)]
@@ -760,17 +764,57 @@ def test_te_grouped_linear_real_discrete_weight_qdq_and_backward(
         for actual, expected in zip(actual_weights, expected_weights, strict=False)
     )
 
-    m_splits = [2, 1, 3]
-    inp = torch.ones((sum(m_splits), columns), dtype=torch.bfloat16, device="cuda", requires_grad=True)
-    output, bias = layer(inp, m_splits)
-    output.backward(torch.ones_like(output))
+    # Native TE operating on the same rounded weights is the fused/unfused reference.
+    reference = te.GroupedLinear(
+        group_count, columns, rows, bias=False, params_dtype=torch.bfloat16, fuse_wgrad_accumulation=fuse_wgrad
+    )
+    reference_weights = list(reference.parameters())
+    with torch.no_grad():
+        for param, rounded in zip(reference_weights, expected_weights, strict=True):
+            param.copy_(rounded)
+    original_weights = [weight.detach().clone() for weight in weights]
 
-    assert bias is None
-    assert tuple(output.shape) == (sum(m_splits), rows)
-    assert inp.grad is not None and torch.isfinite(inp.grad).all()
-    for weight, m_split in zip(weights, m_splits, strict=False):
-        assert weight.grad is not None
-        torch.testing.assert_close(weight.grad, torch.full_like(weight.grad, m_split), rtol=0, atol=0)
+    ready = []
+
+    def ddp_post_hook(param):
+        # Match Megatron's post-accumulate hook, including its overlap readiness requirement.
+        assert param.grad is not None
+        if not param.grad_added_to_main_grad or param.zero_out_wgrad:
+            param.main_grad.add_(param.grad)
+        param.grad = None
+        ready.append(id(param))
+
+    for index, (weight, ref_weight) in enumerate(zip(weights, reference_weights, strict=True)):
+        for param in (weight, ref_weight):
+            param.main_grad = torch.zeros_like(param, dtype=torch.float32)
+            param.grad_added_to_main_grad = False
+            param.zero_out_wgrad = index == 0
+            param.register_post_accumulate_grad_hook(ddp_post_hook)
+
+    expected_ready = sorted(id(param) for param in weights + reference_weights)
+    for microbatch, m_splits in enumerate(([2, 1, 3], [1, 3, 2])):
+        ready.clear()
+        # Each BF16 product (129/128)^2 has bits below BF16 precision.
+        inp = torch.full((sum(m_splits), columns), 129 / 128, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        ref_inp = inp.detach().clone().requires_grad_()
+        output, bias = layer(inp, m_splits)
+        ref_output = reference(ref_inp, m_splits, is_first_microbatch=(microbatch == 0))
+        assert bias is None
+        assert torch.equal(output, ref_output)
+        grad_output = torch.full_like(output, 129 / 128)
+        output.backward(grad_output)
+        ref_output.backward(grad_output)
+
+        assert sorted(ready) == expected_ready
+        assert torch.equal(inp.grad, ref_inp.grad)
+        for weight, ref_weight, original in zip(weights, reference_weights, original_weights, strict=True):
+            assert torch.equal(weight, original)
+            assert torch.equal(weight.main_grad, ref_weight.main_grad)
+        if microbatch == 0:
+            expected = (129 / 128) ** 2
+            if not fuse_wgrad:
+                expected = torch.tensor(expected, dtype=torch.bfloat16).item()
+            assert torch.all(weights[1].main_grad == expected)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -854,6 +898,121 @@ class TestNVFP4FakeQATAdapter:
         assert all(value is expected_value for value, expected_value in zip(actual, expected, strict=False))
         assert all(weight is call[0] for weight, call in zip(weights, calls, strict=False))
         assert all(call[1] is qdq_config for call in calls)
+
+    def test_amax_cache_reuses_amax_across_microbatches_invalidates_on_mutation_and_avoids_strong_refs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        weights = [torch.nn.Parameter(torch.ones(4, 16, dtype=torch.bfloat16) * (i + 1)) for i in range(3)]
+        ephemeral = torch.ones(4, 16, dtype=torch.bfloat16)
+        ephemeral_ref = weakref.ref(ephemeral)
+        qdq_config = object()
+        config_calls = 0
+        amax_calls: list[list[int]] = []
+        qdq_calls: list[tuple[int, object, torch.Tensor]] = []
+        fake_module = ModuleType("miles.kernels.quant.nvfp4_qdq")
+
+        def current_config():
+            nonlocal config_calls
+            config_calls += 1
+            return qdq_config
+
+        def compute_amaxes(xs):
+            amax_calls.append([id(x) for x in xs])
+            return [torch.linalg.vector_norm(x.detach(), ord=float("inf"), dtype=torch.float32) for x in xs]
+
+        def fake_qdq(weight, config, *, amax=None):
+            qdq_calls.append((id(weight), config, amax))
+            return weight
+
+        fake_module.current_nvfp4_qdq_config = current_config
+        fake_module.compute_nvfp4_amaxes = compute_amaxes
+        fake_module.fake_nvfp4_quantization_ste = fake_qdq
+        monkeypatch.setitem(sys.modules, "miles.kernels.quant.nvfp4_qdq", fake_module)
+
+        # Disabled flag short-circuits inside the cache context without resolving config.
+        monkeypatch.setenv(nvfp4_qat.NVFP4_FAKE_QAT_FLAG, "0")
+        with nvfp4_qat.nvfp4_fake_qat_amax_cache():
+            assert nvfp4_qat.maybe_fake_quantize_nvfp4_weight_tensors(weights) is weights
+            assert config_calls == 0
+
+        monkeypatch.setenv(nvfp4_qat.NVFP4_FAKE_QAT_FLAG, "1")
+        with nvfp4_qat.nvfp4_fake_qat_amax_cache():
+            nvfp4_qat.maybe_fake_quantize_nvfp4_weight_tensors([*weights, ephemeral])
+            del ephemeral
+            gc.collect()
+            # Cache holds only weak references to weight tensors.
+            assert ephemeral_ref() is None
+
+            # Nested cache context reuses the enclosing pass cache and exact FP32 amax tensors.
+            with nvfp4_qat.nvfp4_fake_qat_amax_cache():
+                nvfp4_qat.maybe_fake_quantize_nvfp4_weight_tensors(weights)
+            assert config_calls == 1
+            assert len(amax_calls) == 1
+            assert len(amax_calls[0]) == 4
+            first_amaxes = [call[2] for call in qdq_calls[:3]]
+            second_amaxes = [call[2] for call in qdq_calls[4:7]]
+            assert all(a is b for a, b in zip(first_amaxes, second_amaxes, strict=True))
+
+            # In-place mutation increments _version and invalidates only that tensor.
+            with torch.no_grad():
+                weights[1].mul_(3.0)
+            nvfp4_qat.maybe_fake_quantize_nvfp4_weight_tensors(weights)
+            assert len(amax_calls) == 2
+            assert amax_calls[1] == [id(weights[1])]
+            assert qdq_calls[-2][2].item() == pytest.approx(6.0)
+
+        # Cache clears unconditionally on exception as well as normal exit.
+        with pytest.raises(RuntimeError, match="boom"):
+            with nvfp4_qat.nvfp4_fake_qat_amax_cache():
+                nvfp4_qat.maybe_fake_quantize_nvfp4_weight_tensors(weights)
+                raise RuntimeError("boom")
+        assert nvfp4_qat._AMAX_CACHE_VAR.get() is None
+
+        with nvfp4_qat.nvfp4_fake_qat_amax_cache():
+            nvfp4_qat.maybe_fake_quantize_nvfp4_weight_tensors(weights)
+        assert config_calls == 3
+        assert len(amax_calls) == 4
+        assert len(amax_calls[3]) == 3
+
+    def test_cached_and_batched_qdq_match_uncached_bit_exactly_on_gpu(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from miles.kernels.quant.nvfp4_qdq import compute_nvfp4_amaxes
+
+        torch.manual_seed(7)
+        weights = [
+            torch.nn.Parameter(torch.randn(128, 256, device="cuda", dtype=torch.bfloat16) * (i + 1)) for i in range(6)
+        ]
+        # Verify batched foreach infinity norm matches per-tensor vector_norm bit-exactly.
+        batched = compute_nvfp4_amaxes(weights)
+        singles = [compute_nvfp4_amax(w) for w in weights]
+        for b, s in zip(batched, singles, strict=True):
+            assert b.dtype == torch.float32
+            assert torch.equal(b.view(torch.int32), s.view(torch.int32))
+
+        monkeypatch.setenv(nvfp4_qat.NVFP4_FAKE_QAT_FLAG, "1")
+        for env_overrides in (
+            {"NVTE_NVFP4_4OVER6": "none"},
+            {
+                "NVTE_NVFP4_4OVER6": "all",
+                "NVTE_NVFP4_4OVER6_E4M3_USE_256": "none",
+                "NVTE_NVFP4_4OVER6_ERR_MODE": "MSE",
+                "NVTE_NVFP4_4OVER6_ERR_USE_FAST_MATH": "1",
+            },
+        ):
+            for key, value in env_overrides.items():
+                monkeypatch.setenv(key, value)
+            uncached = nvfp4_qat.maybe_fake_quantize_nvfp4_weight_tensors(weights)
+            with nvfp4_qat.nvfp4_fake_qat_amax_cache():
+                cached_first = nvfp4_qat.maybe_fake_quantize_nvfp4_weight_tensors(weights)
+                cached_second = nvfp4_qat.maybe_fake_quantize_nvfp4_weight_tensors(weights)
+                with torch.no_grad():
+                    cached_no_grad = nvfp4_qat.maybe_fake_quantize_nvfp4_weight_tensors(weights)
+
+            for ref, c1, c2, cng in zip(uncached, cached_first, cached_second, cached_no_grad, strict=True):
+                assert torch.equal(c1.detach().view(torch.uint16), ref.detach().view(torch.uint16))
+                assert torch.equal(c2.detach().view(torch.uint16), ref.detach().view(torch.uint16))
+                assert torch.equal(cng.view(torch.uint16), ref.detach().view(torch.uint16))
+                assert c1.requires_grad and c2.requires_grad
+                assert not cng.requires_grad
 
 
 if __name__ == "__main__":

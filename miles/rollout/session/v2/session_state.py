@@ -30,6 +30,7 @@ from miles.rollout.session.errors import MessageValidationError, TokenizationErr
 from miles.rollout.session.linear_trajectory import (
     SessionRegistry,
     assert_continuation_roles,
+    assert_no_server_message_keys,
     assert_pretokenized_prefix,
     close_truncated_checkpoint,
 )
@@ -60,6 +61,7 @@ class SessionStateV2:
     sampling_defaults: dict[str, Any] = field(default_factory=dict)
     sampling_support_replay: bool = False
     extra_key: str | None = None
+    priority: int | None = None
 
     def snapshot(self) -> "SessionStateV2":
         """Capture the committed tree for collection. Caller holds the lock."""
@@ -143,6 +145,7 @@ def _render_token_ids(
       new prompt and the stored snapshot keeps only sampled tokens.
     """
     if parent is None:
+        assert_no_server_message_keys(request_messages, tito_tokenizer)
         return tito_tokenizer.apply_chat_template(
             request_messages,
             add_generation_prompt=True,
@@ -152,6 +155,7 @@ def _render_token_ids(
 
     stored = parent.path_messages()
     _validate_suffix_roles(request_messages[len(stored) :], tito_tokenizer)
+    assert_no_server_message_keys(request_messages[len(stored) :], tito_tokenizer)
     effective_messages = stored + request_messages[len(stored) :]
     assert_continuation_roles(
         effective_messages, appended_from=len(stored), fixed_template=tito_tokenizer.FIXED_TEMPLATE
@@ -247,6 +251,7 @@ class SessionRegistryV2(SessionRegistry):
         sampling_defaults: dict[str, Any] | None = None,
         sampling_support_replay: bool = False,
         extra_key: str | None = None,
+        priority: int | None = None,
     ) -> str:
         session_id = uuid.uuid4().hex
         self.sessions[session_id] = SessionStateV2(
@@ -254,6 +259,7 @@ class SessionRegistryV2(SessionRegistry):
             sampling_defaults=dict(sampling_defaults or {}),
             sampling_support_replay=sampling_support_replay,
             extra_key=extra_key,
+            priority=priority,
         )
         return session_id
 

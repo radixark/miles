@@ -21,6 +21,7 @@ from miles.ray import placement_group as placement_group_mod
 from miles.ray import wiring
 from miles.utils import object_store
 from miles.utils.async_utils import with_disposer
+from miles.utils.data import RolloutDataPack
 from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo
 
 
@@ -222,6 +223,105 @@ class TestPipelinedGeneration:
         assert events.index("actor_train:1") < events.index("update_weights:1")
         assert events.index("update_weights:1") < events.index("generate_start:2")
         assert components.actor_model.trained == [0, 1, 2]
+
+
+class TestCheckpointPublication:
+    async def test_rollout_save_failure_does_not_publish_a_model_checkpoint(self, monkeypatch: pytest.MonkeyPatch):
+        args = _make_args(num_rollout=1, save_interval=20)
+        components = _install_driver_fakes(monkeypatch, args, [])
+
+        async def fail_rollout_save(rollout_id):
+            raise OSError("rollout state write failed")
+
+        components.rollout_executor.save = fail_rollout_save
+
+        with pytest.raises(OSError, match="rollout state write failed"):
+            await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert components.actor_model.saved == []
+
+    @pytest.mark.parametrize("update_weights_interval", [1, 2])
+    async def test_scheduled_save_defers_next_rollout_so_next_prepare_failure_keeps_checkpoint(
+        self, monkeypatch: pytest.MonkeyPatch, update_weights_interval: int
+    ):
+        events: list[str] = []
+        args = _make_args(num_rollout=2, save_interval=1, update_weights_interval=update_weights_interval)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        orig_prepare = components.inference_controller.prepare_rollout
+
+        async def fail_next_prepare(rollout_id: int) -> None:
+            if rollout_id == 1:
+                events.append("prepare_failed:1")
+                raise RuntimeError("prepare_rollout failed")
+            await orig_prepare(rollout_id)
+
+        components.inference_controller.prepare_rollout = fail_next_prepare
+
+        with pytest.raises(RuntimeError, match="prepare_rollout failed"):
+            await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert events.index("executor_save:0") < events.index("actor_save:0") < events.index("prepare_failed:1")
+        assert "update_weights:0" not in events
+        assert components.actor_model.saved == [0]
+
+    async def test_scheduled_save_generates_deferred_next_rollout_before_weight_update(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        events: list[str] = []
+        args = _make_args(num_rollout=2, save_interval=1, update_weights_interval=1)
+        _install_driver_fakes(monkeypatch, args, events)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert (
+            events.index("executor_save:0")
+            < events.index("actor_save:0")
+            < events.index("generate_start:1")
+            < events.index("generate_done:1")
+            < events.index("update_weights:0")
+        )
+
+    @pytest.mark.parametrize("update_weights_interval", [1, 2])
+    async def test_external_save_settles_prefetched_rollout_without_losing_it(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path, update_weights_interval: int
+    ):
+        sentinel = tmp_path / "save.sentinel"
+        events: list[str] = []
+        args = _make_args(
+            num_rollout=2,
+            save_interval=None,
+            save_trigger_sentinel=str(sentinel),
+            update_weights_interval=update_weights_interval,
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+        packs = [RolloutDataPack(sample_indices=[0]), RolloutDataPack(sample_indices=[1])]
+        components.rollout_executor.generation_packs = list(packs)
+        held_generation = asyncio.Event()
+        components.rollout_executor.generation_gates[1] = held_generation
+
+        trained_packs: dict[int, Any] = {}
+        orig_train = components.actor_model.train
+
+        async def record_train(rollout_id: int, rollout_data: Any, external_data: Any = None) -> Any:
+            trained_packs[rollout_id] = rollout_data
+            if rollout_id == 0:
+                sentinel.touch()
+            return await orig_train(rollout_id, rollout_data, external_data=external_data)
+
+        components.actor_model.train = record_train
+
+        driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
+        await asyncio.wait_for(components.actor_model.train_started[0].wait(), timeout=10)
+
+        assert "generate_start:1" in events
+        assert "generate_done:1" not in events
+        assert "executor_save:0" not in events
+
+        held_generation.set()
+        await asyncio.wait_for(driver, timeout=10)
+
+        assert events.index("generate_done:1") < events.index("executor_save:0") < events.index("actor_save:0")
+        assert trained_packs == {0: packs[0], 1: packs[1]}
 
 
 class TestCriticValuesHandoff:

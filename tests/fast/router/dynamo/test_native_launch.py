@@ -50,6 +50,7 @@ def test_miles_allocates_and_launches_sidecar_with_engine(config, monkeypatch):
         gpu_ids=[4, 5],
         local_gpu_ids=[4, 5],
         pool_addrs={},
+        reachable_host="127.0.0.2",
         self_addrs={
             port.name: HostAndPort(host="127.0.0.1", port=20000 + index) for index, port in enumerate(spec.port_infos)
         },
@@ -63,6 +64,7 @@ def test_miles_allocates_and_launches_sidecar_with_engine(config, monkeypatch):
     assert overrides["incremental_streaming_output"] is True
     assert "--controller-managed" in overrides["sidecar_args"]
     assert captured["gated_launch_port"] == ctx.self_addrs[GATE_PORT_NAME].port
+    assert captured["reachable_host"] == ctx.reachable_host
     assert spec.env_var(ctx)["DYN_SGLANG_API_KEY"] == "test-key"
     assert spec.category == "inference_engine"
     assert spec.scheduling(scaling).pg_name == "rollout"
@@ -187,6 +189,7 @@ def test_native_sidecar_arguments_preserve_api_key(config, api_key, sidecar_ctx,
         dist_init_addr="127.0.0.1:18003",
         nccl_port=18004,
         host="127.0.0.1",
+        reachable_host="127.0.0.1",
         port=18000,
         disaggregation_bootstrap_port=None,
         engine_info_bootstrap_port=18005,
@@ -217,7 +220,6 @@ def sidecar_ctx():
     "name,value",
     [
         ("grpc_mode", True),
-        ("smg_grpc_mode", True),
         ("sidecar", "other.sidecar"),
         ("grpc_port", 9999),
         ("kv_events_config", '{"publisher": "other"}'),
@@ -228,7 +230,7 @@ def test_sidecar_rejects_conflicting_effective_settings(config, sidecar_ctx, sco
     args = make_engine_args(**{f"sglang_{name}": value}) if scope == "base" else make_engine_args()
     if scope == "group":
         group = group.model_copy(update={"overrides": {**group.overrides, name: value}})
-    with pytest.raises(ValueError, match="legacy gRPC mode" if name.endswith("grpc_mode") else name):
+    with pytest.raises(ValueError, match="legacy gRPC mode" if name == "grpc_mode" else name):
         sidecar_overrides(config, sglang=args.sglang, group=group, ctx=sidecar_ctx)
 
 
@@ -269,15 +271,21 @@ def test_kv_event_ports_reserve_every_dp_rank(dp_size):
 
 
 @pytest.mark.parametrize("scope", ["base", "group"])
-@pytest.mark.parametrize("dp_size", [1, 2])
-def test_engine_spec_reserves_effective_dp_ports(config, scope, dp_size):
-    args = make_args(dynamo_config=config, sglang_dp_size=dp_size if scope == "base" else 1)
+@pytest.mark.parametrize("dp_size,attn_dp_size", [(1, 1), (2, 1), (1, 2), (2, 2)])
+def test_engine_spec_reserves_effective_dp_ports(config, scope, dp_size, attn_dp_size):
+    args = make_args(
+        dynamo_config=config,
+        sglang_dp_size=dp_size if scope == "base" else 1,
+        sglang_attn_dp_size=attn_dp_size if scope == "base" else 1,
+    )
     if scope == "group":
         model = args.sglang.models[0]
         group = model.server_groups[0]
-        group = group.model_copy(update={"overrides": {**group.overrides, "dp_size": dp_size}})
+        group = group.model_copy(
+            update={"overrides": {**group.overrides, "dp_size": dp_size, "attn_dp_size": attn_dp_size}}
+        )
         args.sglang = args.sglang.model_copy(update={"models": [model.model_copy(update={"server_groups": [group]})]})
     spec = InferenceEngineSpec.create(args)[0]
     ports = {port.name: port for port in spec.port_infos}
-    assert ports["dynamo_kv"].num_consecutive == dp_size
-    assert ports["dist_init"].num_consecutive == 30 + dp_size
+    assert ports["dynamo_kv"].num_consecutive == dp_size * attn_dp_size
+    assert ports["dist_init"].num_consecutive == 30 + dp_size * attn_dp_size
