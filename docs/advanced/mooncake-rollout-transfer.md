@@ -253,11 +253,16 @@ Mooncake stores one replica by default. Request additional replicas with:
 
 Additional replicas require additional Store capacity. For trainer fault tolerance
 (`--ft-components train`), Mooncake spreads replicas across distinct segments without
-cell awareness, so Miles requires segments outside any single trainer cell (ruling out
-single-cell layouts and single-node Ray trainers) and `--mooncake-replica-num` strictly
-greater than the segments one cell can hold (`2` for single-pod/single-node cells, `3`
-for two-pod/two-node cells, and so on). In split deployments, the primary launch that
-writes rollout data must pass at least as many replicas as every trainer deployment.
+cell awareness, so Miles requires `--mooncake-replica-num` strictly greater than the
+segments one cell can hold (`2` for single-pod/single-node cells, `3` for
+two-pod/two-node cells, and so on). Unsplit runs (`--deploy-component all`) also
+require segments outside any single trainer cell (ruling out single-cell layouts and
+single-node Ray trainers, and re-checked on Ray against the realized placement group);
+split `--deploy-component trainer` deployments defer that total-segment check because
+sibling trainer deployments share the same Mooncake master. In split deployments, every
+trainer reports `--mooncake-replica-num` in its deployment identity, and the primary
+launch verifies that each trainer reported one and passes at least as many replicas as
+every trainer deployment.
 
 ## Replay data through the output store
 
