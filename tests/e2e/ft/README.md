@@ -76,7 +76,7 @@
 | `kill_rollout__dp2_tp2` | 1 | 4 + 4 | 2 | TP2 | 4 engines × 1 GPU | dense Qwen3-0.6B | `("rollout",)` | a receiving engine killed during the trainer's P2P send |
 | `kill_train__dp4_cp2_tp2_pp2_ep2_etp2__moe_full` | 4 train + 2 rollout | 32 + 16 | 4 | CP2 TP2 PP2 EP2 ETP2 | 2 engines × 8 GPU | full MoE | `("train",)` | full model, all parallelism; multi-node, so no CI entry |
 
-- **Batch shape**: `--rollout-batch-size 32 --n-samples-per-prompt 8 --global-batch-size 256` everywhere — 256 samples per rollout, divisible by both 2 and 4 cells. `scenario_trainer_with_failure` x `kill_train__dp4_cp2__fake_rollout__moe_5layer` trains the fault rollout on the 3 surviving cells, so the uneven 256-over-3 split is exercised there.
+- **Batch shape**: `--rollout-batch-size 32 --n-samples-per-prompt 8 --global-batch-size 256` everywhere — 256 samples per rollout, divisible by both 2 and 4 cells. `scenario_trainer_with_failure` x `kill_train__dp4_cp2__fake_rollout__moe_5layer` trains the fault rollout on the 3 surviving cells on ray, so the uneven 256-over-3 split is exercised there.
 - **Microbatch token budget**: `kill_train__dp2_cp2__moe_5layer` uses `--max-tokens-per-gpu 8192` on both comparison sides to bound backward memory on 80 GiB H100s. Other modes use 32768. The rollout and global batch sizes remain 256 samples.
 - **Model**: 1-node modes use the 5-layer MoE `Qwen3-30B-A3B-5layer`, except the five dense modes.
 
@@ -225,6 +225,8 @@ Phase B - target:
   4. Rollout 2, attempt 1: reconfigure to N-1 cells, commit on the degraded quorum
   5. After rollout 2: stop_cell(last) + start_cell(last) at trainer_controller_step_end
   6. Rollout 3: heal back to N cells, train with the healed cell
+  On kubernetes, steps 4-6 are instead: the pod restarts the exited process itself, and rollout 2,
+  attempt 1 heals the last cell and commits on N cells; no stop_cell / start_cell is set
 
 Fault injection: --ci-fault-hooks, JSON list of FaultHookRequest {request_id, hook_name, action, target {cell_id, rank},
   rollout_id, attempt, weight_version, delay_ms}; the same requests can be set at runtime through the api server
@@ -238,11 +240,13 @@ Fault injection: --ci-fault-hooks, JSON list of FaultHookRequest {request_id, ho
 Healing witness: target phase_b event dir, exactly two CellReconfigureEvents
   rollout 2: shrink, alive N -> N-1
   rollout 3: heal, healed = last cell, ckpt src = cell 0, alive back to N
+  on kubernetes exactly one: rollout 2: heal, healed = last cell, ckpt src = cell 0, alive N
   baseline and phase_a dirs: zero
 Dump-leaf witness: {fwd_bwd/rollout_<id> leaf dirs} == {rollouts the comparison loop walks}
 ```
 
 - **Why the healing witness**: without it the comparison degenerates into two fault-free runs that trivially agree; the shrink proves the injection fired.
+- **Why kubernetes heals in the retry**: the pod restarts the exited process within about a minute, while the faulted attempt fails only once the surviving cells' allreduce times out, so the cell is back when rollout 2 retries; the heal of a replaced last cell proves the injection fired there. Its cell operations cannot resume a cell, so the ray restart hooks would fail.
 - **Why the dump-leaf witness**: a newly added leaf dir would otherwise skip comparison unnoticed.
 
 Grad families with a `max_abs` floor (cancellation-dominated near-zero grads; real grads sit around `1e-2`):

@@ -10,6 +10,7 @@ from tests.utils.soak.ft.checkers.reconfigure import ReconfigureInfo, assert_rec
 
 from miles.ray.specs.train import compute_trainer_pool_id
 from miles.utils.audit_utils.event_logger.logger import EVENTS_DIRNAME
+from miles.utils.external_utils import command_utils
 from miles.utils.external_utils.command_utils.base_backend import ExecuteTrainConfig
 from miles.utils.test_utils.comparisons.dumps import (
     INPUT_TENSORS_ALLOW_FAILED_PATTERN,
@@ -22,6 +23,7 @@ from miles.utils.test_utils.fault_injector.actions.process import ExitProcessAct
 from miles.utils.test_utils.fault_injector.models import DeclaredFaultHookTarget, FaultHookName, FaultHookRequest
 from miles.utils.test_utils.fault_injector.static_source import compute_fault_hooks_arg
 from miles.utils.workers.naming import compute_cell_id
+from miles.utils.workers.types import ClusterBackend
 
 NUM_PHASE_A_STEPS: int = 1
 NUM_PHASE_B_STEPS: int = 4
@@ -61,18 +63,22 @@ _POST_FAULT_DIFF_THRESHOLDS: list[tuple[str, str]] = [
 
 
 # rollout_id in phase_b starts from NUM_PHASE_A_STEPS (ckpt resume offset)
-def _build_fault_hooks(num_cells: int) -> list[FaultHookRequest]:
+def _build_fault_hooks(num_cells: int, *, cluster_backend: ClusterBackend) -> list[FaultHookRequest]:
     rollout_id: int = NUM_PHASE_A_STEPS + 1
     target_cell_id: str = compute_cell_id(pool_id=compute_trainer_pool_id("actor"), cell_index=num_cells - 1)
+    exit_hook = FaultHookRequest(
+        request_id=f"exit_before_allreduce_at_{rollout_id}",
+        hook_name=FaultHookName.TRAINER_STEP_BEFORE_ALLREDUCE,
+        action=ExitProcessAction(),
+        target=DeclaredFaultHookTarget(cell_id=target_cell_id, rank=0),
+        rollout_id=rollout_id,
+        attempt=0,
+    )
+    if cluster_backend is ClusterBackend.KUBERNETES:
+        # The cell's pod restarts the exited process itself, so there is no stopped cell to start
+        return [exit_hook]
     return [
-        FaultHookRequest(
-            request_id=f"exit_before_allreduce_at_{rollout_id}",
-            hook_name=FaultHookName.TRAINER_STEP_BEFORE_ALLREDUCE,
-            action=ExitProcessAction(),
-            target=DeclaredFaultHookTarget(cell_id=target_cell_id, rank=0),
-            rollout_id=rollout_id,
-            attempt=0,
-        ),
+        exit_hook,
         FaultHookRequest(
             request_id=f"stop_cell_at_{rollout_id}",
             hook_name=FaultHookName.TRAINER_CONTROLLER_STEP_END,
@@ -88,9 +94,21 @@ def _build_fault_hooks(num_cells: int) -> list[FaultHookRequest]:
     ]
 
 
-def _expected_reconfigures(*, is_target: bool, phase: str, num_cells: int) -> list[ReconfigureInfo]:
+def _expected_reconfigures(
+    *, is_target: bool, phase: str, num_cells: int, cluster_backend: ClusterBackend
+) -> list[ReconfigureInfo]:
     if not (is_target and phase == "phase_b"):
         return []
+    if cluster_backend is ClusterBackend.KUBERNETES:
+        # The restarted cell is back before the faulted rollout's retry, which heals it instead of shrinking
+        return [
+            ReconfigureInfo(
+                rollout_id=NUM_PHASE_A_STEPS + 1,
+                src_cell_index=0,
+                healed_cell_indices=[num_cells - 1],
+                alive_cell_indices_after=list(range(num_cells)),
+            ),
+        ]
     return [
         ReconfigureInfo(
             rollout_id=NUM_PHASE_A_STEPS + 1,
@@ -125,7 +143,11 @@ def _build_phase_args(mode: FTTestMode, dump_dir: str, *, is_target: bool, enabl
         phase_a_dir = dump_dir.replace("/phase_b", "/phase_a")
         base += f"--load {phase_a_dir}/ckpt "
         if is_target:
-            base += compute_fault_hooks_arg(_build_fault_hooks(num_cells=mode.num_cells))
+            base += compute_fault_hooks_arg(
+                _build_fault_hooks(
+                    num_cells=mode.num_cells, cluster_backend=command_utils.default_config().cluster_backend
+                )
+            )
             if mode.has_real_rollout:
                 # Post-fault rollouts inject the baseline's recorded data (see README).
                 baseline_dump_dir = dump_dir.replace(f"/{TARGET_SIDE}/", f"/{BASELINE_SIDE}/")
@@ -151,11 +173,17 @@ def _build_target_args(
 
 
 def _compare(dump_dir: str, mode: FTTestMode) -> None:
+    cluster_backend = command_utils.default_config().cluster_backend
     for side in [BASELINE_SIDE, TARGET_SIDE]:
         for phase in PHASES:
             assert_reconfigure_events(
                 Path(f"{dump_dir}/{side}/{phase}/{EVENTS_DIRNAME}"),
-                expected=_expected_reconfigures(is_target=side == TARGET_SIDE, phase=phase, num_cells=mode.num_cells),
+                expected=_expected_reconfigures(
+                    is_target=side == TARGET_SIDE,
+                    phase=phase,
+                    num_cells=mode.num_cells,
+                    cluster_backend=cluster_backend,
+                ),
             )
 
     compare_metrics(

@@ -1,12 +1,15 @@
 import json
 import shlex
 
+import pytest
 from tests.e2e.ft.conftest_ft.modes import MODES
 from tests.e2e.ft.conftest_ft.scenario_trainer_with_failure import (
     NUM_PHASE_A_STEPS,
     _build_baseline_args,
     _build_target_args,
 )
+
+from miles.utils.workers.types import ClusterBackend
 
 _REAL_ROLLOUT_MODE = "kill_train__dp2_cp2"
 _FAKE_ROLLOUT_MODE = "kill_train__dp2_cp2_tp2_ep2__fake_rollout__moe_5layer"
@@ -47,3 +50,21 @@ def test_injection_starts_after_the_fault_rollout() -> None:
     assert fault_rollout_ids == {NUM_PHASE_A_STEPS + 1}
     assert start == NUM_PHASE_A_STEPS + 2
     assert "--ci-inject-rollout-data-path" not in _phase_b_tokens(_REAL_ROLLOUT_MODE, "baseline")
+
+
+@pytest.mark.parametrize(
+    ("cluster_backend", "expected_actions"),
+    [
+        (ClusterBackend.RAY, ["exit_process", "stop_cell", "start_cell"]),
+        (ClusterBackend.KUBERNETES, ["exit_process"]),
+    ],
+)
+def test_only_ray_restarts_the_exited_cell_through_the_fault_plan(
+    monkeypatch: pytest.MonkeyPatch, cluster_backend: ClusterBackend, expected_actions: list[str]
+) -> None:
+    """A Kubernetes pod restarts the exited process itself, and its cell operations cannot resume a cell."""
+    monkeypatch.setenv("MILES_SCRIPT_CLUSTER_BACKEND", cluster_backend.value)
+
+    hooks = json.loads(_option_value(_phase_b_tokens(_FAKE_ROLLOUT_MODE, "target"), "--ci-fault-hooks"))
+
+    assert [hook["action"]["kind"] for hook in hooks] == expected_actions
