@@ -8,8 +8,9 @@ register_cuda_ci(
     labels=["short", "model-scripts"],
     # Only the hopper Kubernetes stage has a cluster: a blackwell dispatch would run it on a Ray stage.
     hardware=["hopper"],
-    num_gpus=2,
+    # a colocated run on Kubernetes takes whole nodes; see .claude/rules/cluster-backend-parity.md
+    num_gpus=8,
 )
 
 if __name__ == "__main__":
-    run_ci()
+    run_ci(num_gpus=8)

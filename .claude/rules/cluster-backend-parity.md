@@ -47,6 +47,10 @@ Kubernetes'.
   variable silently on Kubernetes or on another node.
 - **Name `--hardware` where a launch may run on Kubernetes.** `auto` detects
   from a GPU of the driver, and a Kubernetes driver has none.
+- **A colocated launch on Kubernetes takes whole nodes.** The colocate
+  pairing puts each engine on the node GPU the trainer's index names, which is
+  the trainer pod's GPU only when that pod holds every GPU of its node; there,
+  `--colocate` needs `--num-gpus-per-node` equal to the node's GPU count.
 - **A multi-node command on Ray needs a running cluster:** an external one
   (`MILES_SCRIPT_EXTERNAL_RAY=1`) or the one an earlier `execute_train`
   started.
