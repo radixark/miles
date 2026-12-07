@@ -290,6 +290,10 @@ class TitanTrainer(Configurable):
         # forward over three graphs: the first block, and the later ones with a gated-delta-net or an attention
         num_graphs = (3 if self.config.true_on_policy else 2) * num_passes
         torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, num_graphs)
+        if self.parallelism.ep_enabled:
+            # RoutedExperts.forward pushes and pops the EP mesh on a Python list inside the compiled checkpointed
+            # block; a compiled checkpoint refuses that write unless its recompute skips it
+            torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
 
     def has_last_stage(self) -> bool:
         return (not self.parallelism.pp_enabled) or self.engine.pp_has_last_stage

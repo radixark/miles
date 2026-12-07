@@ -44,6 +44,8 @@ def _args(**overrides) -> Namespace:
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
         expert_model_parallel_size=1,
+        actor_num_nodes=1,
+        actor_num_gpus_per_node=4,
         max_seq_len=8192,
         rollout_max_response_len=4096,
         ref_update_interval=None,
@@ -191,12 +193,20 @@ def test_true_on_policy_refuses_lora_fp8_routing_replay_and_losses_off_the_padde
         validate_torchtitan_args(_tpu_args(**mode, use_routing_replay=True, use_rollout_routing_replay=True))
     with pytest.raises(ValueError, match="routing replay"):
         validate_torchtitan_args(_tpu_args(**mode, use_routing_replay=True))
+    # the engine-side MoE value runs every expert on each rank
+    with pytest.raises(ValueError, match="expert-model-parallel-size 4"):
+        validate_torchtitan_args(_tpu_args(**mode, expert_model_parallel_size=4))
 
 
-def test_tpu_refuses_expert_parallelism(monkeypatch, on_tpu):
+def test_tpu_expert_parallelism_spans_every_trainer_rank(monkeypatch, on_tpu):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
-    with pytest.raises(ValueError, match="expert-model-parallel-size 2"):
+    validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4))
+    with pytest.raises(ValueError, match="expert-model-parallel-size 2 must be 1 or the trainer's 4 ranks"):
         validate_torchtitan_args(_tpu_args(expert_model_parallel_size=2))
+    # a platform whose routed experts run on its own MoE kernels (neuron) takes every expert on each rank
+    monkeypatch.setattr(platforms.current_platform, "grouped_mm", False)
+    with pytest.raises(NotImplementedError, match="own MoE kernels"):
+        validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4))
 
 
 def test_the_triton_log_prob_kernel_is_refused_on_tpu(monkeypatch, on_tpu):
@@ -266,14 +276,17 @@ def test_a_static_shape_platform_compiles_static_graphs_for_every_pass_and_bucke
     from miles.backends.torchtitan_utils.trainer import TitanTrainer
 
     trainer = SimpleNamespace(
-        config=SimpleNamespace(training=SimpleNamespace(max_context_length=8192), true_on_policy=False)
+        config=SimpleNamespace(training=SimpleNamespace(max_context_length=8192), true_on_policy=False),
+        parallelism=SimpleNamespace(ep_enabled=False),
     )
 
     def configure_fixed_shape_compile(*, num_passes):
         TitanTrainer.configure_fixed_shape_compile(trainer, num_passes=num_passes)
 
     # dynamo's own patch: monkeypatch's undo deletes a config key, which hides it from every later compile
-    with torch._dynamo.config.patch(recompile_limit=1, automatic_dynamic_shapes=True):
+    with torch._dynamo.config.patch(
+        recompile_limit=1, automatic_dynamic_shapes=True, skip_fwd_side_effects_in_bwd_under_checkpoint=False
+    ):
         configure_fixed_shape_compile(num_passes=3)
         assert torch._dynamo.config.recompile_limit == 1, "a dynamic-shape platform compiles one graph per pass"
         assert torch._dynamo.config.automatic_dynamic_shapes
@@ -289,6 +302,11 @@ def test_a_static_shape_platform_compiles_static_graphs_for_every_pass_and_bucke
         trainer.config.true_on_policy = True
         configure_fixed_shape_compile(num_passes=3)
         assert torch._dynamo.config.recompile_limit == 3 * 3
+        assert not torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint
+        # RoutedExperts pushes the EP mesh inside the compiled checkpointed block
+        trainer.parallelism.ep_enabled = True
+        configure_fixed_shape_compile(num_passes=3)
+        assert torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint
 
 
 def test_context_parallelism_is_rejected_for_qwen3_5(monkeypatch):
@@ -1082,10 +1100,16 @@ def test_grouped_experts_go_out_only_under_an_even_split_in_torchtitans_layout(m
     key = "layers.1.feed_forward.routed_experts.w13.weight"
     local = torch.zeros(2, 2, 2, 3)  # 2 local experts of w13 [2, F=2, D=3]
 
-    def export(placement, num_experts, *, gpt_oss=False):
+    def export(placement, num_experts, *, gpt_oss=False, mesh=rank_1_of_4_mesh, num_local=2):
         shape = (num_experts, 2, 2, 3)
+        placements = placement if isinstance(placement, list) else [placement] * mesh.ndim
         w13 = DTensor.from_local(
-            local, rank_1_of_4_mesh, [placement], shape=shape, stride=torch.empty(shape).stride(), run_check=False
+            local[:1].expand(num_local, -1, -1, -1).contiguous(),
+            mesh,
+            placements,
+            shape=shape,
+            stride=torch.empty(shape).stride(),
+            run_check=False,
         )
         return list(hf_weight_iterator._local_experts(_GroupedExpertAdapter(gpt_oss=gpt_oss), {key: w13}, [key]))
 
@@ -1096,9 +1120,16 @@ def test_grouped_experts_go_out_only_under_an_even_split_in_torchtitans_layout(m
         f"{prefix}.3.gate_proj.weight",
         f"{prefix}.3.up_proj.weight",
     ]
-    with pytest.raises(AssertionError, match="grouped experts need trainer EP = 1"):
+    # trainer EP over every rank: experts sharded over (edp_shard = 1, ep = 4)
+    edp_ep_mesh = init_device_mesh("cpu", (1, 4), mesh_dim_names=("edp_shard", "ep"))
+    assert [name for name, _ in export(Shard(0), num_experts=8, mesh=edp_ep_mesh)][0] == f"{prefix}.2.gate_proj.weight"
+    # trainer EP 2 over 4 ranks: rank 1 holds experts [4, 8) replicated over edp_shard, not the engine's [2, 4)
+    ep2_mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("edp_shard", "ep"))
+    with pytest.raises(AssertionError, match="not whole experts of an even split"):
+        export([Replicate(), Shard(0)], num_experts=8, mesh=ep2_mesh, num_local=4)
+    with pytest.raises(AssertionError, match="not whole experts of an even split"):
         export(Replicate(), num_experts=2)
-    with pytest.raises(AssertionError, match="do not split evenly"):
+    with pytest.raises(AssertionError, match="not whole experts of an even split"):
         export(Shard(0), num_experts=6)
     with pytest.raises(AssertionError, match="projections stacked as rows"):
         export(Shard(0), num_experts=8, gpt_oss=True)
