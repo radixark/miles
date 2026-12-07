@@ -20,7 +20,7 @@ except ImportError:
 from pydantic import AfterValidator, ConfigDict, Field, PlainSerializer
 
 from miles.utils.object_store_config import ObjectStoreBackend as ObjectStoreBackend
-from miles.utils.object_store_config import compute_mooncake_store_config
+from miles.utils.object_store_config import compute_mooncake_store_config, retry_on_mooncake_bind_conflict
 from miles.utils.pydantic_utils import StrictBaseModel
 from miles.utils.retry_utils import retry_until_deadline_sync
 from miles.utils.workers.types import WorkerCommBackend
@@ -194,12 +194,16 @@ class MooncakeObjectStore(BaseObjectStore):
         if self._replica_num < 1:
             raise ValueError("--mooncake-replica-num must be >= 1")
 
-        store = MooncakeDistributedStore()
-        setup_error = store.setup(
-            compute_mooncake_store_config(self._init_kwargs, contribute_segment=contribute_segment)
-        )
-        if setup_error:
-            raise RuntimeError(f"Mooncake store setup failed: {setup_error}")
+        config = compute_mooncake_store_config(self._init_kwargs, contribute_segment=contribute_segment)
+
+        def _setup_store() -> Any:
+            store = MooncakeDistributedStore()
+            setup_error = store.setup(config)
+            if setup_error:
+                raise RuntimeError(f"Mooncake store setup failed: {setup_error}")
+            return store
+
+        store = retry_on_mooncake_bind_conflict(_setup_store)
         self._transfer = MooncakeBundleTransfer(store, key_prefix="miles-object-store")
 
     def put(self, value: Any, value_spec: dict[str, ValueSpec] | None = None) -> StoreObjectRef:

@@ -439,7 +439,8 @@ def _compute_spec_inference_engine(
                 else []
             ),
             PortInfo(name="engine_info_bootstrap", static_port=12000, mode="master", allow_dynamic=True),
-            PortInfo(name=GATE_PORT_NAME, static_port=13000, mode="master", allow_dynamic=True),
+            # 18000 stays above Mooncake's auto-selected port pools (12300-14300 RealClient, 15000-17000 TransferEngine).
+            PortInfo(name=GATE_PORT_NAME, static_port=18000, mode="master", allow_dynamic=True),
         ],
         # TODO: reduce complexity around passing around configs later during arguments refactor
         partial_static_meta=StaticMeta(
