@@ -241,8 +241,9 @@ variables. Use data-network addresses in multi-node jobs; loopback addresses wor
 only when all clients run on one node.
 
 Not every client contributes a segment: the rollout manager never does, and among
-training actors one per node does. Size `global_segment_size` for that per-node
-contribution rather than for the total client count.
+training actors only `LOCAL_RANK == 0` processes do (one per pod on Kubernetes, one per
+node on Ray). Size `global_segment_size` for that per-pod or per-node contribution rather
+than for the total client count.
 
 Mooncake stores one replica by default. Request additional replicas with:
 
@@ -250,9 +251,13 @@ Mooncake stores one replica by default. Request additional replicas with:
 --mooncake-replica-num 2
 ```
 
-Additional replicas require additional Store capacity. Trainer fault tolerance
-(`--ft-components train`) needs at least two: a lost trainer takes its segment, and
-with it the only copy of every object stored there, so Miles refuses fewer.
+Additional replicas require additional Store capacity. For trainer fault tolerance
+(`--ft-components train`), Mooncake spreads replicas across distinct segments without
+cell awareness, so Miles requires segments outside any single trainer cell (ruling out
+single-cell layouts and single-node Ray trainers) and `--mooncake-replica-num` strictly
+greater than the segments one cell can hold (`2` for single-pod/single-node cells, `3`
+for two-pod/two-node cells, and so on). In split deployments, the primary launch that
+writes rollout data must pass at least as many replicas as every trainer deployment.
 
 ## Replay data through the output store
 
