@@ -6,13 +6,7 @@ from contextlib import contextmanager
 
 import torch
 
-from miles.backends.sglang_utils.gpu_delta.bindings import (
-    ComputedImage,
-    ConsumerSnapshot,
-    DerivedImage,
-    _dtype_name,
-    _tensor_identity,
-)
+from miles.backends.sglang_utils.gpu_delta.bindings import ComputedImage, ConsumerSnapshot, DerivedImage, _dtype_name
 from miles.backends.sglang_utils.gpu_delta.byte_views import _DtypeMismatch, _storage_key
 from miles.backends.sglang_utils.gpu_delta.derived import plan_updates
 from miles.backends.sglang_utils.gpu_delta.kernel_backends import admits_moe_dispatcher
@@ -130,13 +124,31 @@ class GpuDeltaLayout:
         for _, _, tensor in self._parameter_roots:
             tid = id(tensor)
             if tid not in unique:
-                unique[tid] = (tensor, _tensor_identity(tensor), "parameter identity")
+                unique[tid] = (
+                    tensor,
+                    tensor.data_ptr(),
+                    tensor.storage_offset(),
+                    tensor.shape,
+                    tensor.stride(),
+                    tensor.dtype,
+                    tensor.device,
+                    "parameter identity",
+                )
         for consumer in self._consumers:
-            for index, expected in consumer.tensors:
+            for index, _ in consumer.tensors:
                 tensor = consumer.objects[index]
                 tid = id(tensor)
                 if tid not in unique:
-                    unique[tid] = (tensor, expected, "consumer storage")
+                    unique[tid] = (
+                        tensor,
+                        tensor.data_ptr(),
+                        tensor.storage_offset(),
+                        tensor.shape,
+                        tensor.stride(),
+                        tensor.dtype,
+                        tensor.device,
+                        "consumer storage",
+                    )
         self._tensor_checks = tuple(unique.values())
 
     @profiling.annotate("gpu_delta.check_identity")
@@ -146,8 +158,15 @@ class GpuDeltaLayout:
                 raise RuntimeError("GPU delta parameter identity changed; readmission required")
         for consumer in self._consumers:
             consumer.check_objects()
-        for tensor, expected, kind in self._tensor_checks:
-            if _tensor_identity(tensor) != expected:
+        for tensor, ptr, offset, shape, stride, dtype, device, kind in self._tensor_checks:
+            if (
+                tensor.data_ptr() != ptr
+                or tensor.storage_offset() != offset
+                or tensor.dtype is not dtype
+                or tensor.shape != shape
+                or tensor.stride() != stride
+                or tensor.device != device
+            ):
                 raise RuntimeError(f"GPU delta {kind} changed; readmission required")
 
     def _admit_images(self, updates, shadowed):

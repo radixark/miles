@@ -968,8 +968,8 @@ def _apply_metrics(timings):
         "apply_metadata_h2d_bytes": "apply_metadata_h2d_bytes",
     }
     result = {name: _seconds(timings[field]) for name, field in fields.items()}
-    # Three fixed kernel families can each miss once; reuse is a boolean counter.
-    for name, allowed in (("kernel_cache_misses", (0, 1, 2, 3)), ("kernel_cache_reused", (0, 1))):
+    # Four fixed kernel families can each miss once; reuse is a boolean counter.
+    for name, allowed in (("kernel_cache_misses", (0, 1, 2, 3, 4)), ("kernel_cache_reused", (0, 1))):
         if result[name] not in allowed:
             raise ValueError(f"Invalid per-update kernel counter: {name}")
     return result

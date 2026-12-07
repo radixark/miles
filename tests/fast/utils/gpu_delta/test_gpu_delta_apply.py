@@ -51,6 +51,8 @@ def planner(monkeypatch):
         imports.setitem(sys.modules, spec.name, module)
         spec.loader.exec_module(module)
     monkeypatch.setattr(module, "_xor_batch", SimpleNamespace(warmup=warmup))
+    monkeypatch.setattr(module, "_xor_blocked_2d", SimpleNamespace(warmup=warmup))
+    monkeypatch.setattr(module, "_batched_transpose_2d", SimpleNamespace(warmup=warmup))
     monkeypatch.setattr(module, "_check_decode", SimpleNamespace(warmup=warmup))
     monkeypatch.setattr(module, "_resident_ctas", lambda *args: 2)
     monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
@@ -107,7 +109,7 @@ def byte_offset(index, shape, strides):
 
 def records(group):
     for program in group.programs:
-        family = ("packed", "word_affine", "general").index(program.family)
+        family = ("packed", "word_affine", "general", "blocked_2d").index(program.family)
         start, stop = program.metadata_start, program.metadata_stop
         table = group.metadata_rows[start:stop]
         assert start % 2 == stop % 2 == 0
@@ -119,11 +121,12 @@ def records(group):
 def test_changed_membership_reuses_modules_and_preserves_pointer_order(planner):
     m = planner
     affine = (420, (420,), (1,), (3, 5, 7, 4), (140, 4, 20, 1))
+    blocked = (4 * 16 * 20 * 4, (4 * 16 * 20 * 4,), (1,), (4, 16, 20, 4), (4, 16, 512, 1))
     reverse = (420, affine[3], affine[4], affine[1], affine[2])
     empty = (linear((1 << 63) - 1), 0)
     for contracts in (
         ((linear(17), 2),),
-        ((affine, 2), (linear(8192), 1), (reverse, 1), empty),
+        ((affine, 2), (linear(8192), 1), (reverse, 1), (blocked, 2), empty),
         ((linear(4100), 3), (affine, 0)),
         (empty,),
     ):
@@ -140,22 +143,29 @@ def test_changed_membership_reuses_modules_and_preserves_pointer_order(planner):
             if n:
                 expected.append((position, n))
             position += 2 * n
-        assert sorted((r[7], r[6]) for _, r in records(group) if r[6]) == sorted(expected)
-        assert group.tiles == sum(n * math.ceil(c[0] / m.BLOCK) for c, n in contracts)
+        actual = [
+            (r[1], r[0]) if fam == 3 else (r[7], r[6]) for fam, r in records(group) if (r[0] if fam == 3 else r[6])
+        ]
+        assert sorted(actual) == sorted(expected)
+        assert group.tiles == sum(p.tiles for p in group.programs)
         assert len(group.metadata_rows) == group.metadata_size
         assert group.metadata_size % 2 == 0
         for program in group.programs:
-            assert program.grid[0] == (
-                program.tiles if program.family == "word_affine" else min(program.tiles, 4 * program.resident_ctas)
-            )
-    assert len(m.warmed) == 3
+            if program.family in ("packed", "word_affine"):
+                expected_grid = program.tiles
+            elif program.family == "blocked_2d":
+                expected_grid = min(program.tiles, m.BLOCKED_2D_WAVES * program.resident_ctas)
+            else:
+                expected_grid = min(program.tiles, m.RESIDENT_WAVES * program.resident_ctas)
+            assert program.grid[0] == expected_grid
+    assert len(m.warmed) == 4
     # Working on other devices must not evict modules needed by existing ranks.
-    original = tuple(m._compiled(0, f) for f in range(3))
+    original = tuple(m._compiled(0, f) for f in range(4))
     for device in range(1, 8):
-        for family in range(3):
+        for family in range(4):
             m._compiled(device, family)
-    assert tuple(m._compiled(0, f) for f in range(3)) == original
-    assert len(m.warmed) == m.kernel_cache_info().currsize == 24
+    assert tuple(m._compiled(0, f) for f in range(4)) == original
+    assert len(m.warmed) == m.kernel_cache_info().currsize == 32
 
 
 @pytest.mark.parametrize(
@@ -318,7 +328,8 @@ def test_bind_uses_immutable_template_and_never_replans(planner, monkeypatch):
 
 def test_metadata_cache_rebuilds_for_changed_device_and_rejects_invalid_devices(planner, monkeypatch):
     monkeypatch.setattr(planner, "_resident_ctas", lambda kernel, device: 2 * (device + 1))
-    group = planner.ByteApplyGroup([0], [4096], ((linear(81920), 1),))
+    # General family (size % 8 != 0 -> word4 general) exercises resident-CTA grid scaling across devices.
+    group = planner.ByteApplyGroup([0], [4096], ((linear(81924), 1),))
     group.prepare_metadata(0)
     original_kernels = group.kernels
     assert not group.prepare_metadata(1)
@@ -329,7 +340,7 @@ def test_metadata_cache_rebuilds_for_changed_device_and_rejects_invalid_devices(
     assert group.kernels == original_kernels
     assert group.programs[0].grid == (8, 1, 1)
     group.bind(scratch())
-    assert len(planner.warmed) == 6
+    assert len(planner.warmed) == 8
 
     for device in (-1, False, 0.0, None):
         group = planner.ByteApplyGroup([0], [4096], ((linear(4100), 1),))
@@ -388,7 +399,7 @@ def owner(groups, device="cpu", *, slots=2, backend=None):
 def test_slab_patch_rejects_bad_slots_and_rebinds_fresh_owners_from_cache(planner, slots):
     m = planner
     affine = (420, (420,), (1,), (3, 5, 7, 4), (140, 4, 20, 1))
-    g = m.ByteApplyGroup([0, 8192], [4096, 16384], ((linear(4100), 1), (affine, 1)))
+    g = m.ByteApplyGroup([0, 8192], [4096, 16384], ((linear(4104), 1), (affine, 1)))
     h = m.ByteApplyGroup([0], [65537], ((linear(17), 1),))
     for group in (g, h):
         group.prepare_metadata(0)

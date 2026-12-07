@@ -51,6 +51,7 @@ class GpuDeltaBackend:
         self.binding_table = None
         self.batch_plan = None
         self.apply_slab_cache = None
+        self.derived_transpose_cache = None
         self.raw_plan = None
         self.layers_per_batch = int(os.environ.get("GPU_DELTA_LAYERS_PER_BATCH", "1"))
         if self.layers_per_batch < 1:
@@ -100,6 +101,7 @@ class GpuDeltaBackend:
 
     def close(self):
         self.apply_slab_cache = None
+        self.derived_transpose_cache = None
         self.raw_plan = None
         self.error = self.error_host = None
         self.apply_done_event = None
@@ -201,6 +203,19 @@ class _BindingTable:
         )
 
 
+def _build_flat_plan(plans):
+    """Pre-concatenate batch tensor ordinals and output offsets for single-pass decode planning."""
+    if not plans:
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty, empty, empty
+    all_ids = np.concatenate([outputs[0] for outputs, _, _ in plans])
+    all_offsets = np.concatenate([outputs[1] for outputs, _, _ in plans])
+    lens = np.asarray([len(outputs[0]) for outputs, _, _ in plans], dtype=np.int64)
+    ends = np.cumsum(lens)
+    starts = ends - lens
+    return all_ids, all_offsets, starts, ends
+
+
 @profiling.annotate("gpu_delta.prepare.layer_plan")
 def _plan_layers(backend, table, rows):
     """Cache membership, canonical offsets and apply geometry, never wire frames."""
@@ -218,38 +233,67 @@ def _plan_layers(backend, table, rows):
             for start in range(0, len(model_layers), layers_per_batch)
         )
         previous = backend.batch_plan[1] if backend.batch_plan is not None else ()
-        backend.batch_plan = key, table.plan_batches(groups, previous)
+        plans = table.plan_batches(groups, previous)
+        backend.batch_plan = key, plans, _build_flat_plan(plans)
     return backend.batch_plan[1]
 
 
 @profiling.annotate("gpu_delta.prepare.frame_plan")
-def _plan_decode(plans, publication, offsets):
-    """Rebase shared numeric frame and gap slices into this rank's layer batches."""
-    batches = [publication.tensors[outputs[0]] for outputs, _, _ in plans]
-    counts = [int(tensors["frame_count"].sum()) for tensors in batches]
-    table = np.empty((4, sum(counts)), dtype=np.int64)
-    gaps, position = [], 0
-    for (outputs, _, _), tensors, count in zip(plans, batches, counts, strict=True):
-        tensor_ids, output_offsets = outputs
-        frame_counts = tensors["frame_count"]
-        starts = tensors["frame_start"] - (np.cumsum(frame_counts) - frame_counts)
-        indices = np.repeat(starts, frame_counts) + np.arange(count, dtype=np.int64)
-        destination = table[:, position : position + count]
-        destination[:] = publication.frames[:, indices]
-        destination[0] += np.repeat(offsets[tensor_ids], frame_counts)
-        destination[3] += np.repeat(output_offsets, frame_counts)
-        position += count
+def _plan_decode(plans, publication, offsets, flat_plan=None):
+    """Rebase shared numeric frame and gap slices into this rank's layer batches in one vectorized pass."""
+    n_batches = len(plans)
+    if not n_batches:
+        return np.empty((4, 0), dtype=np.int64), [], []
+    all_ids, all_offsets, batch_starts, batch_ends = _build_flat_plan(plans) if flat_plan is None else flat_plan
+    if not len(all_ids):
+        empty_gaps = np.empty((0, 2), dtype=np.int64)
+        return np.empty((4, 0), dtype=np.int64), [0] * n_batches, [empty_gaps] * n_batches
 
-        gap_counts = tensors["gap_count"]
-        total_gaps = int(gap_counts.sum())
-        if total_gaps:
-            starts = tensors["gap_start"] - (np.cumsum(gap_counts) - gap_counts)
-            indices = np.repeat(starts, gap_counts) + np.arange(total_gaps, dtype=np.int64)
-            batch_gaps = publication.gaps[indices]
-            batch_gaps[:, 0] += np.repeat(output_offsets, gap_counts)
-            gaps.append(batch_gaps)
-        else:
-            gaps.append(np.empty((0, 2), dtype=np.int64))
+    tensors = publication.tensors[all_ids]
+    frame_counts = tensors["frame_count"]
+    gap_counts = tensors["gap_count"]
+
+    nonempty = np.flatnonzero(batch_ends > batch_starts)
+    counts = [0] * n_batches
+    if len(nonempty):
+        batch_frame_sums = np.add.reduceat(frame_counts, batch_starts[nonempty])
+        for idx, cnt in zip(nonempty.tolist(), batch_frame_sums.tolist(), strict=True):
+            counts[idx] = cnt
+
+    total_frames = sum(counts)
+    table = np.empty((4, total_frames), dtype=np.int64)
+    if total_frames:
+        starts = tensors["frame_start"] - (np.cumsum(frame_counts) - frame_counts)
+        indices = np.repeat(starts, frame_counts) + np.arange(total_frames, dtype=np.int64)
+        pub_frames = publication.frames
+        for row in range(4):
+            np.take(pub_frames[row], indices, out=table[row])
+        table[0] += np.repeat(offsets[all_ids], frame_counts)
+        table[3] += np.repeat(all_offsets, frame_counts)
+
+    total_gaps = int(gap_counts.sum())
+    if not total_gaps:
+        empty_gaps = np.empty((0, 2), dtype=np.int64)
+        gaps = [empty_gaps] * n_batches
+    else:
+        g_starts = tensors["gap_start"] - (np.cumsum(gap_counts) - gap_counts)
+        g_indices = np.repeat(g_starts, gap_counts) + np.arange(total_gaps, dtype=np.int64)
+        all_gaps = publication.gaps[g_indices]
+        all_gaps[:, 0] += np.repeat(all_offsets, gap_counts)
+        batch_gap_counts = [0] * n_batches
+        if len(nonempty):
+            for idx, cnt in zip(
+                nonempty.tolist(), np.add.reduceat(gap_counts, batch_starts[nonempty]).tolist(), strict=True
+            ):
+                batch_gap_counts[idx] = cnt
+        gaps = []
+        g_pos = 0
+        for cnt in batch_gap_counts:
+            if cnt:
+                gaps.append(all_gaps[g_pos : g_pos + cnt])
+                g_pos += cnt
+            else:
+                gaps.append(np.empty((0, 2), dtype=np.int64))
     return table, counts, gaps
 
 
@@ -308,6 +352,7 @@ def _qualify_canonical_plan(backend, publication):
 
 class PreparedDelta:
     _batch0_copied = False
+    derived_transpose = None
 
     def __init__(self, backend):
         self.stream = None
@@ -315,6 +360,7 @@ class PreparedDelta:
         self.host_snapshot = None
         self._gpu_complete = False
         self._batch0_copied = False
+        self.derived_transpose = None
         self.raw_apply = None
         self.raw_apply_inputs = None
         self.raw_pointer_host = None
@@ -359,6 +405,7 @@ class PreparedDelta:
             self.static_plans,
             publication,
             self.host_snapshot.offsets,
+            flat_plan=backend.batch_plan[2] if len(backend.batch_plan) > 2 else None,
         )
         self.max_decoded = max((plan[1] for plan in self.static_plans), default=0)
         self.matrix_tensor_count = len(compressed)
@@ -420,11 +467,15 @@ class PreparedDelta:
         self.stream, self.io_stream = backend.apply_stream, backend.io_stream
         self.decoded_ready, self.decoded_free = backend.decoded_ready, backend.decoded_free
         self.error, self.error_host = backend.error, backend.error_host
-        with torch.cuda.stream(self.stream):
+        with torch.no_grad(), torch.cuda.stream(self.stream):
             raw_updates = self._prepare_raw_masks(raw_targets)
             self.error.zero_()
-            from miles.utils.gpu_delta.apply import kernel_cache_info
+            from miles.utils.gpu_delta.apply import kernel_cache_info, prepare_derived_transpose
 
+            if self.derived and torch.device(self.device).type == "cuda":
+                self.derived_transpose, self.derived, backend.derived_transpose_cache = prepare_derived_transpose(
+                    self.derived, self.error, backend.derived_transpose_cache
+                )
             compile_started = time.perf_counter()
             cache_before = kernel_cache_info()
             metadata_reused = self._prepare_raw_apply(raw_updates)
@@ -814,8 +865,10 @@ class PreparedDelta:
 
     @profiling.annotate("gpu_delta.pause.derived_refresh")
     def _refresh_images(self):
-        # After the last matrix batch: copies, prepared calibration, then computed images.
+        # After the last matrix batch: batched 2D transpose copies, prepared calibration, then computed images.
         # The sticky error gate keeps every old value when any decode or apply failed.
+        if self.derived_transpose is not None:
+            self.derived_transpose()
         images = (*self.derived, *self.computed)
         if images:
             decode_succeeded = self.error.view(()) == 0
@@ -890,6 +943,7 @@ class PreparedDelta:
         self.cpu_mirrors.clear()
         self.cpu_storages.clear()
         self.cpu_target_groups.clear()
+        self.derived_transpose = None
         self.cpu_derived = []
         self.derived = []
         self.computed = []
