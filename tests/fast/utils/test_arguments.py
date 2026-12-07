@@ -2158,6 +2158,61 @@ class TestTrainerFaultToleranceMooncakeReplicas:
             miles_validate_args(self._parse(base))
         miles_validate_args(self._parse([*base, "--mooncake-replica-num", "2"]))
 
+    def test_split_trainer_defers_total_segments_while_enforcing_per_cell_replicas(self) -> None:
+        """Sibling trainer deployments share one Mooncake master, so a single split trainer may hold only one segment locally."""
+        split_ray = [
+            *_RAY_RPC_ARGS,
+            "--deploy-component",
+            "trainer",
+            *_SHARED_STORE_ARGS,
+            *_SPLIT_RUN_UUID_ARGS,
+        ]
+        with pytest.raises(AssertionError, match="--mooncake-replica-num 2 or more"):
+            miles_validate_args(self._parse(split_ray, tp=4))
+        miles_validate_args(self._parse([*split_ray, "--mooncake-replica-num", "2"], tp=4))
+
+        split_k8s_one_cell = [
+            "--cluster-backend",
+            "kubernetes",
+            "--deploy-component",
+            "trainer",
+            *_SHARED_STORE_ARGS,
+            *_SPLIT_RUN_UUID_ARGS,
+        ]
+        with pytest.raises(AssertionError, match="--mooncake-replica-num 2 or more"):
+            miles_validate_args(self._parse(split_k8s_one_cell, tp=8))
+        miles_validate_args(self._parse([*split_k8s_one_cell, "--mooncake-replica-num", "2"], tp=8))
+
+        split_k8s_two_pod_cell = [
+            *split_k8s_one_cell,
+            "--actor-num-nodes",
+            "2",
+            "--actor-num-gpus-per-node",
+            "8",
+        ]
+        with pytest.raises(AssertionError, match="--mooncake-replica-num 3 or more"):
+            miles_validate_args(self._parse([*split_k8s_two_pod_cell, "--mooncake-replica-num", "2"], tp=8, pp=2))
+        miles_validate_args(self._parse([*split_k8s_two_pod_cell, "--mooncake-replica-num", "3"], tp=8, pp=2))
+
+    def test_ray_mooncake_replica_error_does_not_claim_kubernetes(self) -> None:
+        """The Kubernetes parenthetical only applies on Kubernetes, not on an explicit Ray Mooncake run."""
+        ray_two_node = [
+            "--cluster-backend",
+            "ray",
+            "--object-store-backend",
+            "mooncake",
+            "--actor-num-nodes",
+            "2",
+            "--actor-num-gpus-per-node",
+            "8",
+        ]
+        with pytest.raises(AssertionError, match="--mooncake-replica-num 2 or more") as exc_info:
+            miles_validate_args(self._parse(ray_two_node, tp=4))
+        assert "kubernetes always uses" not in str(exc_info.value)
+
+        with pytest.raises(AssertionError, match="kubernetes always uses"):
+            miles_validate_args(self._parse(["--cluster-backend", "kubernetes"]))
+
 
 def test_rollout_fault_tolerance_rejects_a_dedicated_eval_fleet():
     """The eval fleet pins engine addresses once, so a healed eval cell would be skipped silently."""

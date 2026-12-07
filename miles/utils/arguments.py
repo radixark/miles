@@ -1,6 +1,5 @@
 import argparse
 import logging
-import math
 import os
 import re
 import tempfile
@@ -25,7 +24,7 @@ from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
-from miles.ray.specs.train import external_trainer_controller_addrs
+from miles.ray.specs.train import compute_trainer_scheduling, external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
 from miles.router.backend import RouterKind
@@ -841,32 +840,38 @@ def _mooncake_trainer_segment_bounds(args: argparse.Namespace) -> tuple[int, int
     Kubernetes, one per node on Ray.
     """
     trainers = resolve_megatron_config(args, base_args={}).trainers
-    total_gpus_per_trainer = args.actor_num_nodes * args.actor_num_gpus_per_node
-    gpus_per_cell_of_trainer = [
-        trainer.overrides.get("tensor_model_parallel_size", args.tensor_model_parallel_size)
-        * trainer.overrides.get("pipeline_model_parallel_size", args.pipeline_model_parallel_size)
-        * trainer.overrides.get("context_parallel_size", args.context_parallel_size)
+    schedulings = [
+        compute_trainer_scheduling(
+            argparse.Namespace(
+                trainer_role=trainer.role,
+                trainer_actor_index=trainer.actor_index,
+                indep_dp=args.indep_dp,
+                tensor_model_parallel_size=trainer.overrides.get(
+                    "tensor_model_parallel_size", args.tensor_model_parallel_size
+                ),
+                pipeline_model_parallel_size=trainer.overrides.get(
+                    "pipeline_model_parallel_size", args.pipeline_model_parallel_size
+                ),
+                context_parallel_size=trainer.overrides.get("context_parallel_size", args.context_parallel_size),
+            ),
+            args,
+        )
         for trainer in trainers
     ]
     if ClusterBackend(args.cluster_backend) is ClusterBackend.KUBERNETES:
-        total_segments = 0
-        max_segments_per_cell = 0
-        for gpus_per_cell in gpus_per_cell_of_trainer:
-            num_cells = total_gpus_per_trainer // gpus_per_cell
-            pods_per_cell = math.ceil(gpus_per_cell / args.actor_num_gpus_per_node)
-            total_segments += num_cells * pods_per_cell
-            max_segments_per_cell = max(max_segments_per_cell, pods_per_cell)
+        total_segments = sum(scheduling.num_cells * scheduling.pods_per_cell() for scheduling in schedulings)
+        max_segments_per_cell = max(scheduling.pods_per_cell() for scheduling in schedulings)
         return total_segments, max_segments_per_cell
 
     # ray PACK fills physical nodes before spilling to the next
     node_gpus = max(args.num_gpus_per_node, args.actor_num_gpus_per_node)
     total_segments = 0
     max_segments_per_cell = 0
-    for index, gpus_per_cell in enumerate(gpus_per_cell_of_trainer):
-        num_cells = total_gpus_per_trainer // gpus_per_cell
-        offset = index * total_gpus_per_trainer
-        total_segments += _count_multiples_in_range(offset, offset + num_cells * gpus_per_cell, node_gpus)
-        for cell_index in range(num_cells):
+    for scheduling in schedulings:
+        offset = scheduling.pg_slot_offset
+        gpus_per_cell = scheduling.gpus_per_cell()
+        total_segments += _count_multiples_in_range(offset, offset + scheduling.num_cells * gpus_per_cell, node_gpus)
+        for cell_index in range(scheduling.num_cells):
             cell_start = offset + cell_index * gpus_per_cell
             cell_segments = _count_multiples_in_range(cell_start, cell_start + gpus_per_cell, node_gpus)
             max_segments_per_cell = max(max_segments_per_cell, cell_segments)
@@ -879,7 +884,8 @@ def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
         or ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE
     ):
         return
-    if not DeployComponent(args.deploy_component).selects(DeployComponent.TRAINER):
+    component = DeployComponent(args.deploy_component)
+    if not component.selects(DeployComponent.TRAINER):
         assert args.mooncake_replica_num >= 2, (
             f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} needs "
             f"--mooncake-replica-num 2 or more: trainers contribute the store's segments, so a single replica "
@@ -888,21 +894,26 @@ def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
         return
 
     total_segments, max_segments_per_cell = _mooncake_trainer_segment_bounds(args)
-    assert total_segments > max_segments_per_cell, (
-        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} on "
-        f"--cluster-backend {args.cluster_backend} leaves no store segment outside a lost trainer cell "
-        f"({total_segments} segment(s) total, up to {max_segments_per_cell} per cell): only LOCAL_RANK=0 "
-        f"trainer processes contribute segments, so losing that cell drops every stored object "
-        f"(add trainer cells or nodes, set --num-gpus-per-node to match node size on Ray, or use "
-        f"--object-store-backend {ObjectStoreBackend.RAY.value} on Ray)"
-    )
+    if component is DeployComponent.ALL:
+        assert total_segments > max_segments_per_cell, (
+            f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} on "
+            f"--cluster-backend {args.cluster_backend} leaves no store segment outside a lost trainer cell "
+            f"({total_segments} segment(s) total, up to {max_segments_per_cell} per cell): only LOCAL_RANK=0 "
+            f"trainer processes contribute segments, so losing that cell drops every stored object "
+            f"(add trainer cells or nodes, set --num-gpus-per-node to match node size on Ray, or use "
+            f"--object-store-backend {ObjectStoreBackend.RAY.value} on Ray)"
+        )
     required_replicas = max_segments_per_cell + 1
+    k8s_note = (
+        f" (which --cluster-backend {ClusterBackend.KUBERNETES.value} always uses)"
+        if ClusterBackend(args.cluster_backend) is ClusterBackend.KUBERNETES
+        else ""
+    )
     assert args.mooncake_replica_num >= required_replicas, (
-        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} (which "
-        f"--cluster-backend {ClusterBackend.KUBERNETES.value} always uses) needs --mooncake-replica-num "
-        f"{required_replicas} or more: a trainer cell holds up to {max_segments_per_cell} store segment(s) "
-        f"and Mooncake spreads replicas across segments without cell awareness, so fewer replicas can all land "
-        f"in one lost cell (got {args.mooncake_replica_num})"
+        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value}{k8s_note} "
+        f"needs --mooncake-replica-num {required_replicas} or more: a trainer cell holds up to "
+        f"{max_segments_per_cell} store segment(s) and Mooncake spreads replicas across segments without "
+        f"cell awareness, so fewer replicas can all land in one lost cell (got {args.mooncake_replica_num})"
     )
 
 
