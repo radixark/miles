@@ -548,6 +548,7 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
             "loss_weights",
             "advantages",
             "target_tokens",
+            "raw_reward",
         ]:
             if key not in data:
                 continue
@@ -555,7 +556,6 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
             rollout_data[key] = val
         # keys that need to be splited at train side
         for key in [
-            "raw_reward",
             "total_lengths",
             "dynamic_global_batch_size",
             "prompt_group_sizes",
