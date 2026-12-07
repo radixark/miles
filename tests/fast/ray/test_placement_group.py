@@ -910,6 +910,36 @@ class TestTakeOverTrainers:
         with pytest.raises(AssertionError, match="keys trainer 'beta-actor' under 'alpha-actor'"):
             await take_over_trainers(self._args(), handles={"alpha-actor": handle})
 
+    async def test_a_split_mooncake_primary_with_fewer_replicas_than_its_trainer_is_refused(self, monkeypatch):
+        """Primary puts the rollout data, so fewer replicas there than the FT trainer requires loses data on a kill."""
+        self._patched(monkeypatch, events=[])
+        handle = _make_trainer_handle()
+        handle.get_deployment_identity = AsyncMock(return_value=self._identity(mooncake_replica_num=3))
+
+        with pytest.raises(AssertionError, match="--mooncake-replica-num 3 or more"):
+            await take_over_trainers(
+                self._args(object_store_backend="mooncake", mooncake_replica_num=2),
+                handles={"alpha-actor": handle},
+            )
+
+        handle.is_initialized = AsyncMock(return_value=False)
+        await take_over_trainers(
+            self._args(object_store_backend="mooncake", mooncake_replica_num=3),
+            handles={"alpha-actor": handle},
+        )
+
+    async def test_a_ray_object_store_launch_ignores_trainer_mooncake_replica_count(self, monkeypatch):
+        """Ray object store ignores mooncake_replica_num, so the handshake check stays scoped to Mooncake."""
+        self._patched(monkeypatch, events=[])
+        handle = _make_trainer_handle()
+        handle.get_deployment_identity = AsyncMock(return_value=self._identity(mooncake_replica_num=2))
+        handle.is_initialized = AsyncMock(return_value=False)
+
+        await take_over_trainers(
+            self._args(object_store_backend="ray", mooncake_replica_num=1),
+            handles={"alpha-actor": handle},
+        )
+
     async def test_a_run_that_deploys_its_own_trainers_verifies_no_identity(self, monkeypatch):
         """Without --trainer-controller-addrs the trainers are this release's own pools, so there is nothing to check."""
         self._patched(monkeypatch, events=[])

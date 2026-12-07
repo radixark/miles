@@ -15,3 +15,12 @@ class TestTrainerControllerDeploymentIdentity:
         identity = spec.ctor_kwargs(_controller_context(spec, capability))["deployment_identity"]
 
         assert identity.trainer_id == "critic"
+
+    def test_the_identity_records_the_trainers_mooncake_replica_count(self) -> None:
+        """A split primary verifies its rollout-data replication against the trainer's declared replica count."""
+        capability = _controller_providers()
+        spec = specs_trainer_controller(_make_args(mooncake_replica_num=3))[0]
+
+        identity = spec.ctor_kwargs(_controller_context(spec, capability))["deployment_identity"]
+
+        assert identity.mooncake_replica_num == 3

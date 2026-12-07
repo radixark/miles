@@ -50,6 +50,7 @@ from miles.utils.hot_restart import (
     wait_trainers_idle,
     wait_until_worker_not_initialized,
 )
+from miles.utils.object_store_config import ObjectStoreBackend
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook_async
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.workers.backend_capability.base import BackendCapability
@@ -401,6 +402,14 @@ def _assert_external_trainer_in_run(identity: DeploymentIdentity, *, args, train
     assert (
         identity.trainer_id == trainer_id
     ), f"{TRAINER_CONTROLLER_ADDRS_FLAG} keys trainer {identity.trainer_id!r} under {trainer_id!r}"
+    if ObjectStoreBackend(args.object_store_backend) is ObjectStoreBackend.MOONCAKE:
+        trainer_label = f"trainer {trainer_id!r}" if trainer_id is not None else "the external trainer"
+        assert args.mooncake_replica_num >= identity.mooncake_replica_num, (
+            f"{trainer_label} uses --mooncake-replica-num {identity.mooncake_replica_num}, but this launch "
+            f"puts rollout data with --mooncake-replica-num {args.mooncake_replica_num}: pass "
+            f"--mooncake-replica-num {identity.mooncake_replica_num} or more here so stored rollout data keeps "
+            f"at least as many replicas as the trainer requires"
+        )
 
 
 # TODO: move (when reorganizing files)

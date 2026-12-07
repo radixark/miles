@@ -86,6 +86,7 @@ class TrainerControllerSpec(BaseServeSpec):
                 deploy_component=args.deploy_component,
                 deploy_instance_id=args.deploy_instance_id,
                 trainer_id=args.trainer_id,
+                mooncake_replica_num=args.mooncake_replica_num,
             ),
             cell_provider=ctx.capability.dynamic_worker_provider(pool_ids=[compute_trainer_pool_id(args.trainer_id)]),
             cell_operations=ctx.capability.cell_operations(),

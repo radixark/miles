@@ -1,5 +1,7 @@
 from enum import Enum
 
+from pydantic import Field
+
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
 
 
@@ -65,6 +67,7 @@ class DeploymentIdentity(FrozenStrictBaseModel):
     deploy_component: str
     deploy_instance_id: str | None = None
     trainer_id: str | None = None
+    mooncake_replica_num: int = Field(default=1, ge=1)
 
 
 _SUPPORTED_WORKER_COMM_BACKENDS = {
