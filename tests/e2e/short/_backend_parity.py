@@ -1,0 +1,85 @@
+"""One body for `test_backend_parity.py` (Ray) and `test_backend_parity_k8s.py` (Kubernetes).
+
+The backend comes from the environment, as for any launcher. Each channel
+`.claude/rules/cluster-backend-parity.md` allows is driven through it, and a probe the work runs
+reports what arrived: the command's `env_vars`, the Miles tree on the import path, the GPUs asked
+for, a file on the shared directories, captured output, and the multi-node placeholders. Then a real
+launcher runs unchanged from its CLI, and every trainer rank reports the env the launch passed.
+"""
+
+import json
+import shlex
+from pathlib import Path
+
+from tests.e2e.short._backend_parity_probe import PROBE_ENV_VAR, RECORD_DIR_ENV_VAR
+
+from miles.utils.external_utils import command_utils as U
+
+_PROBE = f"{U.repo_base_dir}/tests/e2e/short/_backend_parity_probe.py"
+_LAUNCHER = f"{U.repo_base_dir}/scripts/run_qwen3_4b.py"
+_TRAINER_HOOK = "tests.e2e.short._backend_parity_probe.record_trainer"
+NUM_GPUS = 2
+
+
+def run_ci() -> None:
+    config = U.default_config()
+    backend = config.create_backend()
+    record_dir = Path(config.output_dir) / config.run_id / "backend_parity"
+    backend.exec_command_cpu(f"mkdir -p {record_dir}")
+
+    _check_gpu_command(backend, record_dir)
+    _check_captured_output(backend)
+    _check_launcher(backend, record_dir)
+    # a ray node exists only while a ray cluster runs, so this follows the launch that started one
+    _check_multi_node_command(backend, record_dir)
+
+
+def _check_gpu_command(backend, record_dir: Path) -> None:
+    backend.exec_command_gpu(
+        f"python3 {_PROBE} --out {record_dir}/gpu.json", num_gpus_per_node=NUM_GPUS, env_vars={PROBE_ENV_VAR: "gpu"}
+    )
+    record = _read(record_dir / "gpu.json")
+    assert record["probe"] == "gpu", record
+    assert record["miles_root"] == str(U.repo_base_dir), record
+    # ray shows the command every GPU of the node, kubernetes exactly the ones it asked for
+    assert record["visible_gpus"] >= NUM_GPUS, record
+
+
+def _check_captured_output(backend) -> None:
+    output = backend.exec_command_gpu(
+        f"printenv {PROBE_ENV_VAR}", capture_output=True, env_vars={PROBE_ENV_VAR: "captured"}
+    )
+    assert output.strip().splitlines()[-1] == "captured", output
+
+
+def _check_launcher(backend, record_dir: Path) -> None:
+    env = {PROBE_ENV_VAR: "trainer", RECORD_DIR_ENV_VAR: str(record_dir)}
+    backend.exec_command_cpu(
+        f"python3 {_LAUNCHER} full-train "
+        "--model-name Qwen3-0.6B --mode debug_one_sample "
+        # a kubernetes driver has no GPU to detect the hardware from
+        f"--hardware H200 --num-gpus-per-node {NUM_GPUS} "
+        f"--extra-env-vars {shlex.quote(json.dumps(env))} "
+        f"--extra-args {shlex.quote(f'--custom-megatron-init-path {_TRAINER_HOOK}')}"
+    )
+    records = [_read(path) for path in sorted(record_dir.glob("trainer-rank*.json"))]
+    assert records, f"no trainer rank wrote a record under {record_dir}"
+    for record in records:
+        assert record["probe"] == "trainer", record
+        assert record["miles_root"] == str(U.repo_base_dir), record
+
+
+def _check_multi_node_command(backend, record_dir: Path) -> None:
+    backend.exec_command_multi_node(
+        f"{PROBE_ENV_VAR}={{{{node_rank}}}}/{{{{nnodes}}}} python3 {_PROBE} --out {record_dir}/node-{{{{node_rank}}}}.json",
+        num_nodes=1,
+        num_gpus_per_node=1,
+    )
+    record = _read(record_dir / "node-0.json")
+    assert record["probe"] == "0/1", record
+    assert record["miles_root"] == str(U.repo_base_dir), record
+
+
+def _read(path: Path) -> dict:
+    assert path.exists(), f"{path} is missing: the command did not write it where the driver reads"
+    return json.loads(path.read_text())
