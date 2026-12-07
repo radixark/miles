@@ -75,5 +75,5 @@ class ErgoExpertOutputNorm(nn.Module):
             F.rms_norm(rows.float(), weight.shape, weight, self.eps).to(rows.dtype)
             for rows, weight in zip(expert_output.split(tokens_per_expert), weights, strict=True)
         ]
-        # rounded per expert as the rollout engine does, then fp32 so the routed sum and the shared add stay fp32
-        return torch.cat(normed).float()
+        # rounded per expert as the rollout engine does; ErgoMoELayer upcasts them after the combine all-to-all
+        return torch.cat(normed)

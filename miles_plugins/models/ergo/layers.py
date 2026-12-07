@@ -88,7 +88,8 @@ class ErgoMoELayer(MoELayer):
         return self.token_dispatcher.combine_preprocess(expert_output), mlp_bias
 
     def postprocess(self, output: torch.Tensor, shared_expert_output: torch.Tensor) -> torch.Tensor:
-        routed = self.token_dispatcher.combine_postprocess(output)
+        # exact bf16 -> fp32 upcast; the combine only reorders rows before here, so the fp32 sums are unchanged
+        routed = self.token_dispatcher.combine_postprocess(output.float())
         dtype = shared_expert_output.dtype
         shared = self.shared_expert_output_norm(shared_expert_output).to(dtype)
         return (routed + shared).to(dtype)
