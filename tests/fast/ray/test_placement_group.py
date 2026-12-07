@@ -940,6 +940,33 @@ class TestTakeOverTrainers:
             handles={"alpha-actor": handle},
         )
 
+    async def test_a_split_mooncake_primary_refuses_a_trainer_that_omits_its_replica_count(self, monkeypatch):
+        """An older trainer that omits mooncake_replica_num must fail loudly on Mooncake rather than defaulting to 1."""
+        self._patched(monkeypatch, events=[])
+        legacy_identity = DeploymentIdentity.model_validate(
+            {
+                "run_uuid": "run-a",
+                "deploy_component": DeployComponent.TRAINER.value,
+                "deploy_instance_id": "alpha-actor",
+                "trainer_id": "alpha-actor",
+            }
+        )
+        assert legacy_identity.mooncake_replica_num is None
+        handle = _make_trainer_handle()
+        handle.get_deployment_identity = AsyncMock(return_value=legacy_identity)
+
+        with pytest.raises(AssertionError, match="did not report --mooncake-replica-num"):
+            await take_over_trainers(
+                self._args(object_store_backend="mooncake", mooncake_replica_num=2),
+                handles={"alpha-actor": handle},
+            )
+
+        handle.is_initialized = AsyncMock(return_value=False)
+        await take_over_trainers(
+            self._args(object_store_backend="ray", mooncake_replica_num=1),
+            handles={"alpha-actor": handle},
+        )
+
     async def test_a_run_that_deploys_its_own_trainers_verifies_no_identity(self, monkeypatch):
         """Without --trainer-controller-addrs the trainers are this release's own pools, so there is nothing to check."""
         self._patched(monkeypatch, events=[])

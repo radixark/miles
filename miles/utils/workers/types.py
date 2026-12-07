@@ -67,7 +67,7 @@ class DeploymentIdentity(FrozenStrictBaseModel):
     deploy_component: str
     deploy_instance_id: str | None = None
     trainer_id: str | None = None
-    mooncake_replica_num: int = Field(default=1, ge=1)
+    mooncake_replica_num: int | None = Field(default=None, ge=1)
 
 
 _SUPPORTED_WORKER_COMM_BACKENDS = {

@@ -404,6 +404,10 @@ def _assert_external_trainer_in_run(identity: DeploymentIdentity, *, args, train
     ), f"{TRAINER_CONTROLLER_ADDRS_FLAG} keys trainer {identity.trainer_id!r} under {trainer_id!r}"
     if ObjectStoreBackend(args.object_store_backend) is ObjectStoreBackend.MOONCAKE:
         trainer_label = f"trainer {trainer_id!r}" if trainer_id is not None else "the external trainer"
+        assert identity.mooncake_replica_num is not None, (
+            f"{trainer_label} did not report --mooncake-replica-num in its deployment identity: "
+            f"run every deployment of a split Mooncake run on a Miles revision that reports replica counts"
+        )
         assert args.mooncake_replica_num >= identity.mooncake_replica_num, (
             f"{trainer_label} uses --mooncake-replica-num {identity.mooncake_replica_num}, but this launch "
             f"puts rollout data with --mooncake-replica-num {args.mooncake_replica_num}: pass "
