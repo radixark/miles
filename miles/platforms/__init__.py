@@ -67,17 +67,16 @@ class Platform:
         """Keep the compiler from fusing producer/consumer layouts across `tensor` where needed."""
         return tensor
 
-    def create_trace_profiler(self, args, name: str):
-        """--use-pytorch-profiler's tracer for profile target `name`: torch.profiler on the --profile-step-start ..
-        --profile-step-end - 1 window, written under --tensorboard-dir. A platform whose activity torch.profiler does
-        not see returns its own tracer with the same start / step / stop interface and window."""
-        # profile_utils builds the trace handler from the run's flags; imported here, as it imports this module
-        from miles.utils.profile_utils import create_torch_profiler
+    def profiler_activities(self) -> list[torch.profiler.ProfilerActivity] | None:
+        """--use-pytorch-profiler's torch.profiler activities; None: torch.profiler's default (CPU, and CUDA here)."""
+        return None
 
-        return create_torch_profiler(args, name=name)
+    def profiler_experimental_config(self, args, rank: int) -> torch.profiler._ExperimentalConfig | None:
+        """--use-pytorch-profiler's torch.profiler experimental_config for this rank; None: none."""
+        return None
 
     def validate_profiler_args(self, args) -> None:
-        """Refuse --use-pytorch-profiler setups this platform's tracer cannot record; torch.profiler takes them all."""
+        """Refuse --use-pytorch-profiler setups this platform's tracer cannot record; CUDA takes them all."""
 
 
 def _select_platform() -> Platform:

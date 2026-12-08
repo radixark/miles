@@ -46,7 +46,10 @@ class TestBackendProfilerOwnership:
 
         sdk.schedule.assert_called_once_with(wait=wait, warmup=warmup, active=8 - start, repeat=1)
         sdk.trace_handler.assert_called_once_with("backend-traces", worker_name="train_overall_rank_7", use_gzip=True)
+        # torch.profiler's defaults on CUDA: CPU and CUDA activities, no experimental config
         sdk.profile.assert_called_once_with(
+            activities=None,
+            experimental_config=None,
             schedule=sdk.schedule.return_value,
             on_trace_ready=sdk.trace_handler.return_value,
             record_shapes=False,
@@ -186,8 +189,58 @@ class TestTorchProfilerWindowEnds:
         monkeypatch.setattr(profile_utils.torch.distributed, "get_rank", lambda: 0)
         return sdk
 
-    def test_the_default_platform_builds_torch_profiler(self, tmp_path: Path, sdk: Mock) -> None:
-        assert Platform().create_trace_profiler(_args(tmp_path), name="train_actor") is sdk.profile.return_value
+    @pytest.fixture
+    def device(self, monkeypatch: pytest.MonkeyPatch, sdk: Mock) -> Mock:
+        """The accelerator's synchronize, recorded in the same call log as the profiler's start / step / stop."""
+        monkeypatch.setattr(profile_utils.torch.accelerator, "is_available", lambda: True)
+        monkeypatch.setattr(profile_utils.torch.accelerator, "synchronize", sdk.synchronize)
+        return sdk
+
+    def test_the_device_finishes_the_windows_last_step_before_the_trace_ends(
+        self, tmp_path: Path, device: Mock
+    ) -> None:
+        args = _args(tmp_path, profile_ranks=[], profile_step_start=1, profile_step_end=3)
+        args.profile_target, args.num_rollout = ["train_overall"], 100
+
+        profiler = TrainProfiler(args)
+        profiler.on_init_end()
+        for rollout_id in range(5):
+            profiler.step(rollout_id=rollout_id)
+
+        prof = device.profile.return_value
+        assert [c for c in device.mock_calls if c[0] in ("synchronize", "profile().step")] == [
+            call.profile().step(),  # step 0 ends: warmup
+            call.profile().step(),  # step 1 ends: inside the window
+            call.synchronize(),  # step 2, the window's last, ends: the trace closes after the device finished it
+            call.profile().step(),
+            call.profile().step(),
+            call.profile().step(),
+        ]
+        prof.stop.assert_not_called()
+
+    @pytest.mark.parametrize(("items", "syncs"), [(2, 1), (5, 1), (0, 0)])
+    def test_a_loop_cut_short_inside_the_window_synchronizes_before_stopping(
+        self, tmp_path: Path, device: Mock, items: int, syncs: int
+    ) -> None:
+        """2 items end inside the window [1, 4): stop() syncs; 5 pass its end (step() synced); 0 never reach it."""
+        args = _args(tmp_path, profile_ranks=[], profile_step_start=1, profile_step_end=4)
+        args.profile_target = ["train_actor"]
+
+        assert list(TrainProfiler(args).iterate_train_actor(range(items))) == list(range(items))
+
+        assert device.synchronize.call_count == syncs
+        if items == 2:
+            assert device.mock_calls[-2:] == [call.synchronize(), call.profile().stop()]
+
+    def test_no_accelerator_no_synchronize(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sdk: Mock) -> None:
+        monkeypatch.setattr(profile_utils.torch.accelerator, "is_available", lambda: False)
+        monkeypatch.setattr(profile_utils.torch.accelerator, "synchronize", sdk.synchronize)
+        args = _args(tmp_path, profile_ranks=[], profile_step_start=0, profile_step_end=1)
+        args.profile_target = ["train_actor"]
+
+        assert list(TrainProfiler(args).iterate_train_actor(range(3))) == [0, 1, 2]
+
+        sdk.synchronize.assert_not_called()
 
     @pytest.mark.parametrize("ending", ["exhausted", "closed_early", "error"])
     def test_a_profiled_loop_stops_its_profiler_however_it_ends(self, tmp_path: Path, sdk: Mock, ending: str) -> None:
@@ -238,125 +291,68 @@ def _tpu_platform(monkeypatch: pytest.MonkeyPatch) -> Platform:
     return platform
 
 
-class TestXprofOnTpu:
-    """On TPU, --use-pytorch-profiler drives libtpu's tracer on the same window, through the platform's hook."""
+class TestTorchProfilerOnTpu:
+    """On TPU the platform adds torch_tpu's activity and TpuProfilerConfig; schedule, ranks and handler are CUDA's."""
 
     @pytest.fixture
-    def tpu_profiler(self, monkeypatch: pytest.MonkeyPatch) -> Mock:
+    def sdk(self, monkeypatch: pytest.MonkeyPatch) -> Mock:
         sdk = Mock()
-        sdk.ProfileOptions.side_effect = lambda **levels: dict(levels)
-        package = ModuleType("torch_tpu")
-        internal = ModuleType("torch_tpu._internal")
-        profiler = ModuleType("torch_tpu._internal.profiler")
-        profiler._impl = sdk
-        package._internal, internal.profiler = internal, profiler
-        for name, module in (
-            ("torch_tpu", package),
-            ("torch_tpu._internal", internal),
-            ("torch_tpu._internal.profiler", profiler),
-            ("torch_tpu._internal.profiler._impl", sdk),
-        ):
-            monkeypatch.setitem(sys.modules, name, module)
+        sdk.TpuProfilerConfig.side_effect = lambda **options: dict(options)
+        tpu, tpu_profiler = ModuleType("torch.tpu"), ModuleType("torch.tpu.profiler")
+        tpu_profiler.TpuProfilerConfig = sdk.TpuProfilerConfig
+        tpu.profiler = tpu_profiler
+        monkeypatch.setitem(sys.modules, "torch.tpu", tpu)
+        monkeypatch.setitem(sys.modules, "torch.tpu.profiler", tpu_profiler)
         _tpu_platform(monkeypatch)
-        monkeypatch.setattr(torch.accelerator, "synchronize", sdk.synchronize)
-        monkeypatch.setattr(torch.distributed, "get_rank", lambda: 7)
-        monkeypatch.setattr(torch.profiler, "profile", Mock(side_effect=AssertionError("torch.profiler on TPU")))
+        monkeypatch.setattr(profile_utils.torch.profiler, "profile", sdk.profile)
+        monkeypatch.setattr(profile_utils.torch.profiler, "schedule", sdk.schedule)
+        monkeypatch.setattr(profile_utils.torch.profiler, "tensorboard_trace_handler", sdk.trace_handler)
+        monkeypatch.setattr(profile_utils.torch.distributed, "get_rank", lambda: 7)
         return sdk
 
     @pytest.mark.parametrize("callstack", [False, True])
-    def test_train_overall_traces_the_schedule_window_into_the_tensorboard_dir(
-        self, tmp_path: Path, tpu_profiler: Mock, callstack: bool
-    ) -> None:
+    def test_train_overall_adds_the_tpu_activity_and_config(self, tmp_path: Path, sdk: Mock, callstack: bool) -> None:
         args = _args(
             tmp_path,
             profile_ranks=[],
-            profile_step_start=1,
-            profile_step_end=3,
+            profile_step_start=3,
+            profile_step_end=8,
             pytorch_profiler_collect_callstack=callstack,
         )
         args.profile_target, args.num_rollout = ["train_overall"], 100
 
         profiler = TrainProfiler(args)
         profiler.on_init_end()
-        tpu_profiler.start_trace.assert_not_called()
-        profiler.step(rollout_id=0)  # step 1 begins: the window opens
-        directory = tmp_path / "train_overall_rank_7"
-        tpu_profiler.start_trace.assert_called_once_with(
-            str(directory), dict(device_tracer_level=1, host_tracer_level=2, python_tracer_level=int(callstack))
+        profiler.step(rollout_id=0)
+
+        sdk.TpuProfilerConfig.assert_called_once_with(
+            run_dir=str(tmp_path), worker_rank="7", python_tracer_level=int(callstack)
         )
-        assert directory.is_dir()
-        profiler.step(rollout_id=1)  # step 2 begins: still inside the window
-        tpu_profiler.stop_trace.assert_not_called()
-        profiler.step(rollout_id=2)  # step 3 begins: the window closes after the device finished step 2
+        sdk.schedule.assert_called_once_with(wait=2, warmup=1, active=5, repeat=1)
+        sdk.trace_handler.assert_called_once_with(str(tmp_path), worker_name="train_overall_rank_7", use_gzip=True)
+        sdk.profile.assert_called_once_with(
+            activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.PrivateUse1],
+            experimental_config=dict(run_dir=str(tmp_path), worker_rank="7", python_tracer_level=int(callstack)),
+            schedule=sdk.schedule.return_value,
+            on_trace_ready=sdk.trace_handler.return_value,
+            record_shapes=False,
+            with_stack=callstack,
+        )
+        sdk.profile.return_value.start.assert_called_once_with()
+        sdk.profile.return_value.step.assert_called_once_with()
 
-        assert tpu_profiler.mock_calls.index(call.synchronize()) < tpu_profiler.mock_calls.index(call.stop_trace())
-        tpu_profiler.stop_trace.assert_called_once_with()
-        profiler.step(rollout_id=3)
-        tpu_profiler.start_trace.assert_called_once()
-
-    def test_a_window_from_step_zero_opens_at_start(self, tmp_path: Path, tpu_profiler: Mock) -> None:
-        args = _args(tmp_path, profile_ranks=[], profile_step_start=0, profile_step_end=1)
-        args.profile_target, args.num_rollout = ["train_overall"], 100
-
-        TrainProfiler(args).on_init_end()
-
-        tpu_profiler.start_trace.assert_called_once()
-
-    def test_a_run_that_ends_inside_the_window_still_writes_its_trace(
-        self, tmp_path: Path, tpu_profiler: Mock
-    ) -> None:
+    def test_a_run_that_ends_inside_the_window_still_writes_its_trace(self, tmp_path: Path, sdk: Mock) -> None:
         args = _args(tmp_path, profile_ranks=[], profile_step_start=1, profile_step_end=10)
         args.profile_target, args.num_rollout = ["train_overall"], 3
 
         profiler = TrainProfiler(args)
         profiler.on_init_end()
-        profiler.step(rollout_id=0)
-        profiler.step(rollout_id=1)
-        tpu_profiler.stop_trace.assert_not_called()
-        profiler.step(rollout_id=2)  # the last rollout
+        for rollout_id in range(3):
+            profiler.step(rollout_id=rollout_id)
 
-        tpu_profiler.start_trace.assert_called_once()
-        tpu_profiler.stop_trace.assert_called_once_with()
+        sdk.profile.return_value.stop.assert_called_once_with()
 
-    @pytest.mark.parametrize("ending", ["exhausted", "closed_early", "error"])
-    def test_a_profiled_loop_never_leaves_the_session_open(
-        self, tmp_path: Path, tpu_profiler: Mock, ending: str
-    ) -> None:
-        """libtpu keeps one session per process, so a loop that ends inside the window, normally or not, closes it.
-
-        Argument validation keeps these targets off TPU; this guards a caller that bypasses it.
-        """
-        args = _args(tmp_path, profile_ranks=[], profile_step_start=1, profile_step_end=10)
-        args.profile_target = ["train_actor"]
-
-        def items():
-            yield from range(3)
-            if ending == "error":
-                raise RuntimeError("get_batch failed")
-
-        loop = TrainProfiler(args).iterate_train_actor(items())
-        if ending == "closed_early":
-            next(loop), next(loop)
-            loop.close()
-        elif ending == "error":
-            with pytest.raises(RuntimeError, match="get_batch failed"):
-                list(loop)
-        else:
-            assert list(loop) == [0, 1, 2]
-
-        tpu_profiler.start_trace.assert_called_once()
-        tpu_profiler.stop_trace.assert_called_once_with()
-
-    def test_a_loop_that_ends_before_the_window_opens_traces_nothing(self, tmp_path: Path, tpu_profiler: Mock) -> None:
-        args = _args(tmp_path, profile_ranks=[], profile_step_start=5, profile_step_end=10)
-        args.profile_target = ["train_actor"]
-
-        assert list(TrainProfiler(args).iterate_train_actor(range(3))) == [0, 1, 2]
-
-        tpu_profiler.start_trace.assert_not_called()
-        tpu_profiler.stop_trace.assert_not_called()
-
-    def test_an_unlisted_rank_builds_no_tracer(self, tmp_path: Path, tpu_profiler: Mock) -> None:
+    def test_an_unlisted_rank_builds_no_profiler(self, tmp_path: Path, sdk: Mock) -> None:
         args = _args(tmp_path, profile_ranks=[0])
         args.profile_target, args.num_rollout = ["train_overall"], 100
 
@@ -364,7 +360,8 @@ class TestXprofOnTpu:
         profiler.on_init_end()
         profiler.step(rollout_id=0)
 
-        tpu_profiler.start_trace.assert_not_called()
+        sdk.profile.assert_not_called()
+        sdk.TpuProfilerConfig.assert_not_called()
 
 
 class TestValidateProfilerArgs:
