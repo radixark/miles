@@ -3,6 +3,7 @@
 python scripts/run_qwen3_8_next.py train --num-nodes 8 --num-gpus-per-node 4
 python scripts/run_qwen3_8_next.py train --model-name Qwen3.8-Flash-Next-4layer --num-nodes 1 --num-gpus-per-node 8
 python scripts/run_qwen3_8_next.py train --model-name Qwen4-35B-A3B --num-nodes 1 --num-gpus-per-node 4
+python scripts/run_qwen3_8_next.py train --model-name Qwen4-35B-A3B --train-mode lora --num-nodes 1 --num-gpus-per-node 4
 """
 
 import os
@@ -25,6 +26,10 @@ _MODEL_REGISTRY = {
 @dataclass
 class ScriptArgs(U.ExecuteTrainConfig):
     model_name: Literal["Qwen3.8-Flash-Next", "Qwen3.8-Flash-Next-4layer", "Qwen4-35B-A3B"] = "Qwen3.8-Flash-Next"
+    train_mode: Literal["full", "lora"] = "full"
+    lora_rank: int = 16
+    lora_alpha: int = 32
+    target_modules: str = "attn,mlp"
     num_nodes: int = 8
     num_gpus_per_node: int = 4
     run_id: str = U.create_run_id()
@@ -45,14 +50,32 @@ class ScriptArgs(U.ExecuteTrainConfig):
     def __post_init__(self):
         if self.hf_checkpoint is None:
             self.hf_checkpoint = f"{self.model_dir}/{self.model_name}"
+        # native LoRA registers qwen4_moe only; the Qwen3.8-Next checkpoints are unvalidated
+        assert (
+            self.train_mode == "full" or self.model_name == "Qwen4-35B-A3B"
+        ), f"--train-mode lora supports Qwen4-35B-A3B only, got {self.model_name}"
 
 
 def _train(args: ScriptArgs):
     megatron_model_type = _MODEL_REGISTRY[args.model_name]
+    is_lora = args.train_mode == "lora"
 
     ckpt_args = (
         f"--hf-checkpoint {args.hf_checkpoint} " f"--ref-load {args.ckpt_dir}/{megatron_model_type}_torch_dist "
     )
+
+    lora_args = ""
+    if is_lora:
+        lora_args = (
+            "--megatron-to-hf-mode raw "
+            f"--lora-rank {args.lora_rank} "
+            f"--lora-alpha {args.lora_alpha} "
+            f'--target-modules "{args.target_modules}" '
+            "--experts-shared-outer-loras "
+            "--no-gradient-accumulation-fusion "
+            "--lora-base-cpu-backup "
+            "--check-lora-weight-equal "
+        )
     if not args.skip_saving:
         load_save_path = f"{args.save_dir}/{args.run_id}/checkpoints"
         ckpt_args += (
@@ -123,7 +146,7 @@ def _train(args: ScriptArgs):
 
     optimizer_args = (
         "--optimizer adam "
-        "--lr 1e-6 "
+        f"--lr {'1e-5' if is_lora else '1e-6'} "
         "--lr-decay-style constant "
         "--weight-decay 0.1 "
         "--adam-beta1 0.9 "
@@ -140,6 +163,10 @@ def _train(args: ScriptArgs):
         "--router-health-check-interval-secs 15 "
         "--router-health-failure-threshold 40 "
     )
+    if is_lora:
+        sglang_args += (
+            "--sglang-lora-backend triton " "--sglang-lora-strict-loading " f"--sglang-max-lora-rank {args.lora_rank} "
+        )
 
     misc_args = (
         "--attention-dropout 0.0 "
@@ -164,7 +191,7 @@ def _train(args: ScriptArgs):
         "--distributed-timeout-minutes 60 "
         "--rollout-health-check-timeout 300 "
     )
-    if args.model_name == "Qwen4-35B-A3B":
+    if args.model_name == "Qwen4-35B-A3B" and not is_lora:
         misc_args += "--optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer "
     if args.check_weight_update_equal:
         misc_args += "--check-weight-update-equal " "--check-weight-update-skip-list visual. ple_embedding. "
@@ -172,7 +199,7 @@ def _train(args: ScriptArgs):
         misc_args += "--use-rollout-routing-replay "
 
     train_args = (
-        f"{ckpt_args} {rollout_args} {optimizer_args} {grpo_args} "
+        f"{ckpt_args}{lora_args} {rollout_args} {optimizer_args} {grpo_args} "
         f"{U.get_default_wandb_args(__file__, run_id=args.run_id)} "
         f"{perf_args} {sglang_args} {misc_args} {args.extra_args} "
     )
@@ -197,6 +224,11 @@ def _train(args: ScriptArgs):
         extra_env_vars=extra_env_vars,
         megatron_path=args.megatron_path,
     )
+
+
+# a lone command would otherwise collapse into the app, rejecting the `train` subcommand
+@app.callback()
+def _cli(): ...
 
 
 @app.command()

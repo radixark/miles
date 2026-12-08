@@ -254,6 +254,16 @@ def _qwen3_5_moe_targets(config):
     return _hybrid_attention_targets(config, _GDN_35), mlp
 
 
+def _qwen4_moe_targets(config):
+    # Qwen4ExpTextConfig relabels the checkpoint's QSA full-attention layers indexed_attention
+    attention = []
+    if "indexed_attention" in config["layer_types"]:
+        attention.extend(_QKVO_ATTENTION)
+    if "linear_attention" in config["layer_types"]:
+        attention.extend(_GDN_35)
+    return tuple(attention), _qwen3_5_moe_targets(config)[1]
+
+
 def _inkling_targets(config):
     attention = _prefix_paths("self_attn", "q_proj", "k_proj", "v_proj", "r_proj", "o_proj")
     # Older Inkling configs encode leading dense layers instead of mlp_layer_types.
@@ -316,6 +326,14 @@ _HF_LORA_MODELS = {
         unwrap_text_config=True,
         build_whole_fused_attention=_qwen3_5_whole_fused_attention,
         tinker_name_renames=_TINKER_RENAMES,
+        component_rows_by_fused_module=_gdn_35_component_rows,
+    ),
+    # Qwen4 keeps Qwen3.5-MoE's projection names; the QSA indexer runs without grad and is never a target
+    "qwen4_moe": _HfLoraModelSpec(
+        _qwen4_moe_targets,
+        layer_prefix="model.language_model.layers.*",
+        unwrap_text_config=True,
+        build_whole_fused_attention=_qwen3_5_whole_fused_attention,
         component_rows_by_fused_module=_gdn_35_component_rows,
     ),
     "gpt_oss": _HfLoraModelSpec(
