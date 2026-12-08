@@ -179,7 +179,9 @@ class _MooncakeStoreObjectRef(_BaseStoreObjectRef):
 
 # A segment whose client died stays allocatable and readable until Mooncake marks the client offline
 # (10 s active plus 20 s suspected, the master's defaults), and a transfer to it waits out the 60 s
-# transfer timeout; a put or a replicated read retries past both.
+# transfer timeout; a put or a replicated read retries past both. Over TCP a transfer that first has to
+# connect to the vanished peer waits out the kernel's SYN retries instead, minutes on its own, which the
+# retry window outlasts because it opens at the first failure.
 _TRANSFER_RETRY_SECONDS = 120.0
 
 
