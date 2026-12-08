@@ -80,7 +80,7 @@ RECIPES: dict[str, dict[str, object]] = {
         "max_tokens_per_gpu": 8192,
         "save_interval": 1,
         "engine_mem_fraction": 0.8,
-        "max_running_requests": 16,
+        "max_running_requests": 128,
     },
     "8card": {
         "trainer_device": "0,1,2,3",
