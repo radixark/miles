@@ -5,7 +5,7 @@ from tests.fast.ray.rollout.conftest import make_args, make_sample
 from tests.fast.train_parallel_config_utils import make_train_parallel_config
 
 from miles.ray.rollout.rollout_data_conversion import (
-    _compute_dynamic_global_batch_size,
+    _compute_dynamic_global_batch,
     postprocess_rollout_data,
     validate_compact_rollout_ids,
 )
@@ -16,50 +16,53 @@ class TestComputeDynamicGlobalBatchSize:
     def test_rounds_down_to_multiple_of_dp_size(self):
         args = make_args(global_batch_size=64)
         # 13 samples, dp_size=4 → floor(13/4)*4 = 12
-        gbs = _compute_dynamic_global_batch_size(
+        batch = _compute_dynamic_global_batch(
             args=args, train_parallel_config=make_train_parallel_config(dp_size=4), num_samples=13
         )
-        assert gbs == 12
+        assert batch.global_batch_size == 12
 
     def test_returns_num_samples_when_already_aligned(self):
         args = make_args(global_batch_size=64)
-        gbs = _compute_dynamic_global_batch_size(
+        batch = _compute_dynamic_global_batch(
             args=args, train_parallel_config=make_train_parallel_config(dp_size=4), num_samples=16
         )
-        assert gbs == 16
+        assert batch.global_batch_size == 16
 
     def test_falls_back_to_dp_size_when_below_dp_size(self):
         """When num_samples < dp_size, the rounded result is 0, which would
         produce a divide-by-zero downstream — fallback to dp_size."""
         args = make_args(global_batch_size=64)
-        gbs = _compute_dynamic_global_batch_size(
+        batch = _compute_dynamic_global_batch(
             args=args, train_parallel_config=make_train_parallel_config(dp_size=4), num_samples=2
         )
-        assert gbs == 4
+        assert batch.global_batch_size == 4
 
     @pytest.mark.parametrize(
-        ("num_samples", "dp_size", "steps", "expected_gbs", "trained"),
+        ("num_samples", "dp_size", "steps", "expected_gbs", "expected_steps"),
         [
-            (80, 1, 1, 80, 80),  # one step over everything (the default)
-            (63, 1, 2, 31, 62),  # 2 steps, 1 sample dropped
-            (64, 1, 2, 32, 64),
-            (80, 1, 2, 40, 80),
-            (73, 1, 4, 18, 72),  # 4 steps, 1 sample dropped
-            (73, 2, 2, 36, 72),  # rounded down to a multiple of dp_size
-            (3, 2, 2, 2, 2),  # too few samples: one sample per DP rank, one step
+            (80, 1, 1, 80, 1),  # one step over everything (the default)
+            (63, 1, 2, 31, 2),  # 2 steps, 1 sample dropped
+            (64, 1, 2, 32, 2),
+            (80, 1, 2, 40, 2),
+            (73, 1, 4, 18, 4),  # 4 steps, 1 sample dropped
+            (73, 2, 2, 36, 2),  # rounded down to a multiple of dp_size
+            # rounded down, the batch fits more than `steps` times: the extra batches are dropped
+            (7, 2, 2, 2, 2),
+            (31, 8, 2, 8, 2),
+            (48, 16, 2, 16, 2),
+            (63, 16, 2, 16, 2),
+            (40, 4, 4, 8, 4),
+            (3, 2, 2, 2, 1),  # too few samples: one sample per DP rank, one step
+            (1, 2, 1, 2, 0),  # fewer samples than DP ranks: no step (the trim refuses it)
         ],
     )
-    def test_splits_samples_into_the_requested_steps(self, num_samples, dp_size, steps, expected_gbs, trained):
+    def test_splits_samples_into_the_requested_steps(self, num_samples, dp_size, steps, expected_gbs, expected_steps):
         args = make_args(global_batch_size=64, dynamic_global_batch_steps=steps)
-        gbs = _compute_dynamic_global_batch_size(
+        batch = _compute_dynamic_global_batch(
             args=args, train_parallel_config=make_train_parallel_config(dp_size=dp_size), num_samples=num_samples
         )
-        assert gbs == expected_gbs
-        # the trainer runs samples // gbs steps over the trimmed samples
-        assert (num_samples // gbs) * gbs == trained
-        if num_samples >= steps * dp_size:
-            assert num_samples // gbs == steps
-            assert num_samples - trained < steps * dp_size
+        assert batch == (expected_gbs, expected_steps)
+        assert num_samples - batch.global_batch_size * batch.num_steps < steps * dp_size
 
 
 class TestPostprocessRolloutData:
@@ -126,6 +129,49 @@ class TestPostprocessRolloutData:
         # gbs = floor(11 / (2 * 2)) * 2 = 4; two steps of 4, 3 samples trimmed
         assert meta["dynamic_global_batch_size"] == 4
         assert len(out) == 8
+
+    @pytest.mark.parametrize(
+        ("num_samples", "dp_size", "expected_gbs", "expected_kept"),
+        [
+            (7, 2, 2, 4),  # a batch of 2 fits 3 times; the third is dropped
+            (31, 8, 8, 16),
+            (48, 16, 16, 32),
+            (63, 16, 16, 32),
+            (64, 16, 32, 64),
+            (72, 16, 32, 64),
+            (3, 2, 2, 2),  # too few samples for 2 steps of one sample per DP rank: one step
+        ],
+    )
+    def test_dynamic_batch_trains_at_most_the_requested_steps(self, num_samples, dp_size, expected_gbs, expected_kept):
+        args = make_args(
+            global_batch_size=64,
+            disable_rollout_trim_samples=False,
+            use_dynamic_global_batch_size=True,
+            dynamic_global_batch_steps=2,
+        )
+        data = [make_sample(index=i) for i in range(num_samples)]
+        out, meta = postprocess_rollout_data(
+            args=args, data=data, train_parallel_config=make_train_parallel_config(dp_size=dp_size)
+        )
+        assert meta["dynamic_global_batch_size"] == expected_gbs
+        assert len(out) == expected_kept
+        # the trainer runs one step per global batch: len(out) // dp_size local samples, gbs // dp_size per step
+        assert len(out) // expected_gbs <= 2
+
+    @pytest.mark.parametrize("steps", [1, 2])
+    def test_an_empty_rollout_passes_through_untrimmed(self, steps):
+        """An empty rollout is not trimmed, as before --dynamic-global-batch-steps existed."""
+        args = make_args(
+            global_batch_size=64,
+            disable_rollout_trim_samples=False,
+            use_dynamic_global_batch_size=True,
+            dynamic_global_batch_steps=steps,
+        )
+        out, meta = postprocess_rollout_data(
+            args=args, data=[], train_parallel_config=make_train_parallel_config(dp_size=2)
+        )
+        assert out == []
+        assert meta["dynamic_global_batch_size"] == 2
 
     def test_flattens_nested_list_of_lists(self):
         """The function supports list[list[Sample]] input by flattening."""

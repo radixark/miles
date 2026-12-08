@@ -2,7 +2,7 @@ import logging
 from typing import Any
 
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
-from miles.utils.dp_schedule import TrainParallelConfig
+from miles.utils.dp_schedule import DynamicGlobalBatch, TrainParallelConfig, compute_dynamic_global_batch
 from miles.utils.output_store.dropped import record_dropped_samples
 from miles.utils.types import Sample
 
@@ -37,16 +37,17 @@ def postprocess_rollout_data(
 
     if not args.disable_rollout_trim_samples and not is_compact:
         global_batch_size = args.global_batch_size
+        num_steps = len(data) // global_batch_size
         if args.use_dynamic_global_batch_size:
             logger.info(f"Collected {len(data)} samples from rollout to train with dynamic global batch size")
-            dynamic_global_batch_size = _compute_dynamic_global_batch_size(
+            global_batch_size, num_steps = _compute_dynamic_global_batch(
                 args, train_parallel_config=train_parallel_config, num_samples=len(data)
             )
-            metadata["dynamic_global_batch_size"] = dynamic_global_batch_size
-            global_batch_size = dynamic_global_batch_size
+            metadata["dynamic_global_batch_size"] = global_batch_size
 
-        if len(data) % global_batch_size != 0:
-            trim_len = (len(data) // global_batch_size) * global_batch_size
+        # the trainer runs one step per global batch it receives, so keep exactly num_steps of them
+        trim_len = num_steps * global_batch_size
+        if trim_len != len(data):
             if trim_len == 0:
                 raise ValueError(f"Not enough samples {len(data)} for global_batch_size {global_batch_size}")
             origin_data_length = len(data)
@@ -99,40 +100,30 @@ def _nested_sample_count(group) -> int:
     return sum(_nested_sample_count(item) for item in group)
 
 
-def _compute_dynamic_global_batch_size(
+def _compute_dynamic_global_batch(
     args: Any, train_parallel_config: TrainParallelConfig | None, num_samples: int
-) -> int:
-    """Calculate a dynamic global_batch_size that gives ``--dynamic-global-batch-steps`` training steps.
-
-    Strategy: global_batch_size = num_samples // steps, rounded down to a multiple of dp_size, so
-    num_steps_per_rollout = num_samples // global_batch_size = steps and at most steps * dp_size - 1
-    samples are trimmed. With fewer than steps * dp_size samples, every step takes one sample per DP rank.
-    """
+) -> DynamicGlobalBatch:
+    """The global batch size and step count for ``--dynamic-global-batch-steps``; the rule is in
+    ``compute_dynamic_global_batch``."""
     assert train_parallel_config is not None
     dp_size = train_parallel_config.dp_size
     steps = args.dynamic_global_batch_steps
     original_gbs = args.global_batch_size
 
-    dynamic_gbs = compute_dynamic_global_batch_size(num_samples=num_samples, dp_size=dp_size, steps=steps)
+    batch = compute_dynamic_global_batch(num_samples=num_samples, dp_size=dp_size, steps=steps)
     if num_samples < steps * dp_size:
         logger.warning(
-            f"num_samples={num_samples} < steps * dp_size={steps * dp_size}, using dp_size as global_batch_size"
+            f"num_samples={num_samples} < steps * dp_size={steps * dp_size}, using dp_size as global_batch_size "
+            f"for {batch.num_steps} steps"
         )
 
-    num_steps = num_samples // dynamic_gbs
-    wasted = num_samples - num_steps * dynamic_gbs
+    wasted = num_samples - batch.num_steps * batch.global_batch_size
 
-    if dynamic_gbs != original_gbs or wasted > 0:
+    if batch.global_batch_size != original_gbs or wasted > 0:
         logger.info(
-            f"Dynamic global_batch_size: {original_gbs} -> {dynamic_gbs} "
+            f"Dynamic global_batch_size: {original_gbs} -> {batch.global_batch_size} "
             f"(num_samples={num_samples}, dp_size={dp_size}, "
-            f"num_steps={num_steps}, wasted={wasted})"
+            f"num_steps={batch.num_steps}, wasted={wasted})"
         )
 
-    return dynamic_gbs
-
-
-def compute_dynamic_global_batch_size(*, num_samples: int, dp_size: int, steps: int) -> int:
-    """Samples per optimizer step so that ``num_samples`` gives ``steps`` steps, never below ``dp_size``."""
-    assert num_samples >= 1 and dp_size >= 1 and steps >= 1, (num_samples, dp_size, steps)
-    return max((num_samples // (steps * dp_size)) * dp_size, dp_size)
+    return batch

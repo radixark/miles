@@ -421,6 +421,40 @@ class TestALoraAdapterThatCarriesItsOwnIteration:
             )
         scheduler.step.assert_called_once_with(increment=101 * 16)
 
+    @pytest.mark.parametrize(
+        ("dp_size", "steps", "trained_per_rollout"),
+        [
+            (2, 2, 20),  # 2 steps of 10
+            (3, 2, 18),  # 2 steps of 9
+            (8, 2, 16),  # 2 steps of 8
+            (8, 4, 16),  # fewer than 4 * 8 samples: 2 steps of one sample per DP rank
+        ],
+    )
+    def test_an_adapter_replays_the_samples_a_dynamic_batch_kept(
+        self, tmp_path: Path, dp_size: int, steps: int, trained_per_rollout: int
+    ) -> None:
+        """With --dynamic-global-batch-steps the scheduler counts the samples the rollout side kept of each 20."""
+        scheduler = MagicMock()
+        with patch(
+            "miles.backends.megatron_utils.model.get_parallel_state",
+            return_value=types.SimpleNamespace(effective_dp=types.SimpleNamespace(size=dp_size)),
+        ):
+            _load_model_state_with(
+                tmp_path=tmp_path,
+                finetune=True,
+                iteration=0,
+                adapter_iteration=100,
+                adapter_scheduler_restored=False,
+                opt_param_scheduler=scheduler,
+                lora_adapter_path=str(tmp_path / "adapter"),
+                resume_from_ckpt=False,
+                rollout_batch_size=5,
+                n_samples_per_prompt=4,
+                use_dynamic_global_batch_size=True,
+                dynamic_global_batch_steps=steps,
+            )
+        scheduler.step.assert_called_once_with(increment=101 * trained_per_rollout)
+
     def test_an_adapter_from_a_run_started_at_a_later_rollout_steps_the_scheduler_past_its_trained_rollouts(
         self, tmp_path: Path
     ) -> None:

@@ -35,6 +35,7 @@ from miles.backends.training_utils.metrics.checks import check_grad_norm, check_
 from miles.backends.training_utils.metrics.log_utils import (
     aggregate_forward_results,
     aggregate_train_losses,
+    compute_accumulated_step_id,
     log_train_step,
 )
 from miles.backends.training_utils.model_companion import (
@@ -50,6 +51,7 @@ from miles.utils.bf16_stochastic_rounding import (
     is_bf16_stochastic_rounding_enabled,
     validate_bf16_stochastic_rounding_optimizer,
 )
+from miles.utils.dp_schedule import compute_dynamic_global_batch
 from miles.utils.dumper_utils import DumperMegatronUtil, DumperPhase
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.memory_utils import clear_memory
@@ -902,7 +904,9 @@ def train(
 
         # per train step log.
         if (train_step_outcome == TrainStepOutcome.NORMAL) and is_first_replica_megatron_main_rank():
-            accumulated_step_id = rollout_id * num_steps_per_rollout + step_id
+            accumulated_step_id = compute_accumulated_step_id(
+                args, rollout_id=rollout_id, step_id=step_id, num_steps_per_rollout=num_steps_per_rollout
+            )
             role = getattr(
                 model[0], "role", "actor"
             )  # config-access-exempt: upstream model wrappers do not carry Miles actor/critic roles
@@ -1134,12 +1138,17 @@ def load_model_state(
             # the scheduler counts trained samples: a rollout trains whole global batches and trims the rest
             rollout_samples = args.rollout_batch_size * args.n_samples_per_prompt
             if args.use_dynamic_global_batch_size:
-                # --dynamic-global-batch-steps steps on the rollout, rounded down to steps * the DP size
-                batch_size = get_parallel_state().effective_dp.size * args.dynamic_global_batch_steps
+                # the batch and step count the rollout side trimmed each rollout to
+                batch_size, num_steps = compute_dynamic_global_batch(
+                    num_samples=rollout_samples,
+                    dp_size=get_parallel_state().effective_dp.size,
+                    steps=args.dynamic_global_batch_steps,
+                )
             else:
                 batch_size = args.backend.global_batch_size
+                num_steps = rollout_samples // batch_size
             # an adapter's iteration is its last completed rollout; its run trained from its first rollout on
-            increment = (adapter_iteration + 1 - adapter_first_rollout) * (rollout_samples // batch_size * batch_size)
+            increment = (adapter_iteration + 1 - adapter_first_rollout) * (num_steps * batch_size)
         else:
             increment = iteration * args.backend.global_batch_size
         opt_param_scheduler.step(increment=increment)

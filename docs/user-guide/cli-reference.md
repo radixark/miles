@@ -188,7 +188,7 @@ Sections mirror the launch-script argument groups.
 | `--n-samples-per-prompt` | int | `1` | Responses per prompt. |
 | `--global-batch-size` | int | derived | Samples per optimizer step. |
 | `--num-steps-per-rollout` | int | – | Optimizer steps per rollout. Alternative to `--global-batch-size`; setting one derives the other. |
-| `--dynamic-global-batch-steps` | int | `1` | Optimizer steps per rollout with `--use-dynamic-global-batch-size`. Each step takes the rollout's sample count divided by this value, rounded down to a multiple of the DP size, so at most `steps × DP size − 1` samples are dropped. Above 1 it is refused with multi-LoRA and with `--async-submit-within-staleness`. |
+| `--dynamic-global-batch-steps` | int | `1` | Optimizer steps per rollout with `--use-dynamic-global-batch-size`. Each step takes the rollout's sample count divided by this value, rounded down to a multiple of the DP size; batches past this many steps are dropped, so at most `steps × DP size − 1` samples are dropped. A rollout with fewer than `steps × DP size` samples trains fewer steps, of one sample per DP rank. Above 1 it is refused with multi-LoRA, `--async-submit-within-staleness`, `--skip-actor-forward-only`, Tinker, and compact rollouts (samples with a `rollout_id`). |
 | `--over-sampling-batch-size` | int | – | Oversample size for dynamic sampling (DAPO). |
 | `--balance-data` | flag | off | Balance per-rank token count. |
 

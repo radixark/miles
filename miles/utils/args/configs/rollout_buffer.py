@@ -28,8 +28,10 @@ class RolloutBufferConfig(BaseConfig):
         Arg(
             help=(
                 "With --use-dynamic-global-batch-size: optimizer steps per rollout. The global batch is the "
-                "rollout's sample count divided by this, rounded down to a multiple of the data parallel size, "
-                "so up to steps * dp_size - 1 samples are dropped (default: 1, one step over all samples)"
+                "rollout's sample count divided by this, rounded down to a multiple of the data parallel size; "
+                "batches past this many steps are dropped, so up to steps * dp_size - 1 samples are dropped. "
+                "A rollout with fewer than steps * dp_size samples trains fewer steps, of one sample per data "
+                "parallel rank (default: 1, one step over all samples)"
             )
         ),
     ] = 1
