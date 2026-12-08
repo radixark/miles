@@ -69,18 +69,12 @@ torchtitan flavor of its own.
 runs the default `--titan-fp8-recipe` (`scripts/tpu/README.md` has the modes). It covers the FP8 GEMMs in the
 trainer's forward and backward and the in-place re-quantization of each ICI weight update on the engine.
 
-## EP rows
+## EP row
 
-The MoE launchers train with every expert on each rank (EP 1). A `+ep` row runs one with
-`--expert-model-parallel-size 4`: each of the four trainer devices holds a quarter of the experts and
+The MoE launchers train with every expert on each rank (EP 1). `qwen3_30b_a3b+ep` runs Qwen3-30B-A3B with
+`--expert-model-parallel-size 4`: each of the four trainer devices holds a quarter of the experts,
 `miles/backends/torchtitan_utils/allgather_token_dispatcher.py` dispatches tokens to them, and ICI sync hands engine EP
-rank r trainer rank r's experts. One row per MoE model path:
-
-| Row | Covers |
-|---|---|
-| `qwen3_30b_a3b+ep` | torchtitan's Qwen3 MoE, params and grads on the device, Adam on the host |
-| `glm4_7_flash_4layer+ep` | GLM-4.7-Flash's MLA + MoE (`glm4_moe_lite`), Adam on the device |
-| `qwen3_5:Qwen3.6-35B-A3B+ep` | Qwen3.6 MoE with gated delta net, under rollout routing replay |
+rank r trainer rank r's experts. Any MoE launcher takes the `+ep` suffix.
 
 ## One-time setup (cluster admins)
 

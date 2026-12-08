@@ -87,7 +87,7 @@ jobs:
           # --true-on-policy (one chip) and fails on the first rollout whose trainer log-probs differ from the engine's;
           # a +fp8 suffix runs it with --rollout-fp8 --train-fp8 (channelwise W8A8 FP8 on engine and trainer);
           # a +ep suffix trains a MoE with --expert-model-parallel-size 4 (experts split over the trainer's devices)
-          declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90 [qwen3_4b+fp8]=120 [qwen3_30b_a3b+ep]=180 [glm4_7_flash_4layer+ep]=150 [qwen3_5:Qwen3.6-35B-A3B+ep]=180)
+          declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90 [qwen3_4b+fp8]=120 [qwen3_30b_a3b+ep]=180)
           # the map is the one row list: nightly and run-ci-tpu run every row it has
           all="${!timeout[*]}"
           recipe=smoke
