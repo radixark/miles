@@ -19,9 +19,6 @@ from miles.utils.workers.worker_spec import HostAndPort, NamedHostAndPorts
 
 logger = logging.getLogger(__name__)
 
-# the default of --rollout-external-engine-discovery-timeout
-DISCOVERY_TIMEOUT_SECONDS = 600.0
-
 _EXTERNAL_ENGINE_POOL_ID = "external-inference-engine-0"
 _EXTERNAL_MODEL_ID = "default"
 
@@ -220,7 +217,7 @@ def _canonicalize_host(hostname: str) -> str:
 
 
 async def _discover_external_engines(
-    urls: list[str], *, api_key: str | None, timeout_seconds: float = DISCOVERY_TIMEOUT_SECONDS
+    urls: list[str], *, api_key: str | None, timeout_seconds: float
 ) -> list[_ExternalEngineInfo]:
     return list(
         await asyncio.gather(
@@ -229,9 +226,7 @@ async def _discover_external_engines(
     )
 
 
-async def _discover_external_engine(
-    url: str, *, api_key: str | None, timeout_seconds: float = DISCOVERY_TIMEOUT_SECONDS
-) -> _ExternalEngineInfo:
+async def _discover_external_engine(url: str, *, api_key: str | None, timeout_seconds: float) -> _ExternalEngineInfo:
     addr = _parse_external_engine_url(url)
     server_info = await _fetch_server_info_with_retry(url, api_key=api_key, timeout_seconds=timeout_seconds)
 
@@ -248,9 +243,7 @@ async def _discover_external_engine(
     )
 
 
-async def _fetch_server_info_with_retry(
-    url: str, *, api_key: str | None, timeout_seconds: float = DISCOVERY_TIMEOUT_SECONDS
-) -> dict[str, Any]:
+async def _fetch_server_info_with_retry(url: str, *, api_key: str | None, timeout_seconds: float) -> dict[str, Any]:
     async def _attempt(_remaining_seconds: float) -> dict[str, Any]:
         return await SGLangApiClient(server_url=url, api_key=api_key).get_server_info()
 

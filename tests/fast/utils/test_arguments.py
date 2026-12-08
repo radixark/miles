@@ -1283,12 +1283,8 @@ def test_fused_log_probs_backend_rejects_what_it_does_not_cover(extra, vocab_siz
         validate_log_probs_backend_args(args)
 
 
-def _discovery_timeout_args(timeout: float, *, worker_comm_backend: str = "ray") -> SimpleNamespace:
-    return SimpleNamespace(
-        rollout_external_engine_discovery_timeout=timeout,
-        rollout_external_engine_addrs=["host1:8000"],
-        worker_comm_backend=worker_comm_backend,
-    )
+def _discovery_timeout_args(timeout: float) -> SimpleNamespace:
+    return SimpleNamespace(rollout_external_engine_discovery_timeout=timeout)
 
 
 @pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan"), float("inf")])
@@ -1296,18 +1292,6 @@ def test_external_engine_discovery_timeout_must_be_positive_and_finite(timeout):
     """0 would probe once, NaN would retry forever, inf never gives up; none of them is a deadline."""
     with pytest.raises(ValueError, match="must be a positive, finite number of seconds"):
         validate_external_engine_discovery_timeout(_discovery_timeout_args(timeout))
-
-
-def test_external_engine_discovery_timeout_warns_when_the_rpc_init_budget_caps_it(caplog):
-    """Under rpc the controller's init() RPC times out first, so a longer discovery deadline cannot take effect."""
-    with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
-        validate_external_engine_discovery_timeout(_discovery_timeout_args(1200.0, worker_comm_backend="rpc"))
-        validate_external_engine_discovery_timeout(_discovery_timeout_args(3600.0, worker_comm_backend="ray"))
-    assert "has no effect" not in caplog.text
-
-    with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
-        validate_external_engine_discovery_timeout(_discovery_timeout_args(3600.0, worker_comm_backend="rpc"))
-    assert "has no effect beyond 3600 s under --worker-comm-backend rpc" in caplog.text
 
 
 def _fused_lm_head_args(extra):

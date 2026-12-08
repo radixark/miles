@@ -252,12 +252,8 @@ class RolloutRelatedConfig(BaseConfig):
         float,
         Arg(
             help=(
-                "With --rollout-external-engine-addrs: seconds to keep probing each external engine's "
-                "/server_info before the run gives up on it; must be positive and finite. An engine that loads a "
-                "large checkpoint from a network mount can take well over the default 600 s to answer. Under "
-                "--worker-comm-backend rpc (the default of --cluster-backend kubernetes) discovery runs inside "
-                "the inference controller's init() RPC, which times out after 3600 s, so values near or above "
-                "that have no effect there."
+                "Seconds to wait for each external engine's /server_info (with --rollout-external-engine-addrs), "
+                "capped by the 3600 s init() RPC under --worker-comm-backend rpc."
             )
         ),
     ] = 600.0
