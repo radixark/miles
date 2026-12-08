@@ -160,15 +160,6 @@ class TestInitialWeightPublication:
         compared = [call.kwargs["model_id"] for call in context["inference_controller"].check_weights.await_args_list]
         assert sorted(compared) == ["a", "b"]
 
-    async def test_only_a_policy_starting_from_the_hf_weights_is_compared(self):
-        """A resumed policy no longer holds the HF weights its engines snapshot at startup."""
-        context = await _run(
-            _make_args(num_rollout=0, check_weight_update_equal=True), start_rollout_ids=dict(a=0, b=7)
-        )
-
-        compared = [call.kwargs["model_id"] for call in context["inference_controller"].check_weights.await_args_list]
-        assert compared == ["a"]
-
     async def test_each_policy_stamps_its_startup_sync_with_its_own_restore_point(self):
         """The policies resume at their own rollouts, so one global start id would misattribute their weights."""
         await _run(_make_args(num_rollout=0), start_rollout_ids=dict(a=3, b=7))

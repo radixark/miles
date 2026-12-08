@@ -2,13 +2,7 @@ import asyncio
 import logging
 import os
 
-from miles.ray.placement_group import (
-    check_weights_after_startup_update,
-    create_components,
-    create_trainer_handles,
-    maybe_start_api_server,
-    update_weights,
-)
+from miles.ray.placement_group import create_components, create_trainer_handles, maybe_start_api_server, update_weights
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
 from miles.ray.specs.train import compute_trainer_configs
 from miles.utils import checkpoint_decay
@@ -56,7 +50,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     # always update weight first so that sglang has the loaded weights from training.
     await update_weights(args, actor_model, rollout_executor, inference_controller)
 
-    await check_weights_after_startup_update(args, inference_controller)
+    if args.check_weight_update_equal:
+        await inference_controller.check_weights(
+            action="compare",
+            allow_quant_error=args.check_weight_update_allow_quant_error,
+            selector=args.check_weight_update_selector,
+            skip_list=args.check_weight_update_skip_list,
+        )
 
     if args.offload_rollout:
         await inference_controller.onload_kv()

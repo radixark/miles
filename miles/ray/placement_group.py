@@ -449,26 +449,6 @@ async def update_weights(
         await rollout_executor.set_weight_version(output.weight_version, trainer_model_id=trainer_model_id)
 
 
-async def check_weights_after_startup_update(args, inference_controller, *, model_id: str | None = None) -> None:
-    """Compare the engines with the snapshot they took of the HF weights at startup, which a resumed trainer no longer
-    holds."""
-    if not args.check_weight_update_equal:
-        return
-    if args.start_rollout_id > 0:
-        logger.warning(
-            f"Skipping --check-weight-update-equal: the trainer resumed at rollout {args.start_rollout_id}, so its "
-            "weights differ from the HF weights the engines snapshot at startup"
-        )
-        return
-    await inference_controller.check_weights(
-        action="compare",
-        allow_quant_error=args.check_weight_update_allow_quant_error,
-        selector=args.check_weight_update_selector,
-        skip_list=args.check_weight_update_skip_list,
-        model_id=model_id,
-    )
-
-
 def _log_inference_engine_weight_checksums(
     args,
     *,

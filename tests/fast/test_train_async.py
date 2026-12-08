@@ -171,7 +171,6 @@ class TestWeightEqualityCheck:
                 allow_quant_error=True,
                 selector="layers.0",
                 skip_list=["lm_head", "embed_tokens"],
-                model_id=None,
             )
         ]
 
