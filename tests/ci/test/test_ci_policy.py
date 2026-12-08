@@ -131,7 +131,8 @@ def test_weekly_schedule_resolves_to_independent_full_policy():
             "existing=value\ncadence=regular\nraw_labels=\nbypass_fastfail=false\ncluster_backend=kubernetes\n"
             f"skipped_stages={json.dumps(sorted(PR_GPU_STAGES), separators=(',', ':'))}\n"
             "needs_cuda_image=false\n"
-            "needs_stage_b_cpu=false\n",
+            "needs_stage_b_cpu=false\n"
+            "match_all_labels=false\n",
         ),
         (
             '["run-ci-megatron", "nightly", "run-ci-megatron", "ignored"]',
@@ -139,7 +140,8 @@ def test_weekly_schedule_resolves_to_independent_full_policy():
             "raw_labels=run-ci-megatron nightly run-ci-megatron\n"
             "bypass_fastfail=true\ncluster_backend=kubernetes\n"
             "skipped_stages=[]\nneeds_cuda_image=true\n"
-            "needs_stage_b_cpu=true\n",
+            "needs_stage_b_cpu=true\n"
+            "match_all_labels=false\n",
         ),
     ],
 )
@@ -235,6 +237,7 @@ def test_non_pr_cli_preserves_image_preparation(tmp_path, event_name, schedule, 
     assert (outputs["skipped_stages"] == "[]") is (schedule != "0 15 * * 0")
     assert outputs["needs_cuda_image"] == "true"
     assert outputs["needs_stage_b_cpu"] == "true"
+    assert outputs["match_all_labels"] == str(event_name == "workflow_dispatch").lower()
 
 
 def test_cli_fails_for_unknown_schedule(tmp_path):
@@ -261,3 +264,42 @@ def test_cli_fails_for_unknown_schedule(tmp_path):
     assert result.returncode == 1
     assert "::error::No CI policy is defined for schedule: 0 0 * * 0" in result.stderr
     assert not output_path.exists()
+
+
+def test_a_dispatch_selects_as_a_pr_with_its_labels_on_the_stages_it_names():
+    policy = resolve_workflow_inputs(
+        "workflow_dispatch", "", "", dispatch_labels="nightly run-on-ray", dispatch_stages="stage-c-8-gpu-h200"
+    )
+
+    assert (policy.cadence, policy.raw_labels, policy.cluster_backend) == (
+        NIGHTLY_CADENCE,
+        ("nightly", "run-on-ray"),
+        "ray",
+    )
+    assert set(policy.skipped_stages) == set(CUDA_STAGES) - {"stage-c-8-gpu-h200"}
+    assert not policy.match_all_labels
+
+
+@pytest.mark.parametrize(
+    ("labels", "stages", "error"),
+    [
+        ("nightley", "", "select nothing"),
+        ("run-ci-megatorn", "", "select nothing"),
+        ("nightly", "stage-c-8-gpu-h300", "not CUDA stages"),
+    ],
+)
+def test_a_dispatch_refuses_what_it_cannot_select(tmp_path, labels, stages, error):
+    repo_root = Path(__file__).resolve().parents[3]
+    env = os.environ.copy()
+    env.update(
+        EVENT_NAME="workflow_dispatch",
+        DISPATCH_LABELS=labels,
+        DISPATCH_STAGES=stages,
+        GITHUB_OUTPUT=str(tmp_path / "github-output"),
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "tests.ci.ci_policy"], cwd=repo_root, env=env, capture_output=True, text=True
+    )
+
+    assert result.returncode == 1
+    assert error in result.stderr

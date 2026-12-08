@@ -89,6 +89,7 @@ jobs:
       raw_labels: ${{ steps.resolve.outputs.raw_labels }}
       bypass_fastfail: ${{ steps.resolve.outputs.bypass_fastfail }}
       skipped_stages: ${{ steps.resolve.outputs.skipped_stages }}
+      match_all_labels: ${{ steps.resolve.outputs.match_all_labels }}
       rocm_file_jobs: ${{ steps.rocm-files.outputs.rocm_file_jobs }}
       # A selected ROCm stage or changed-file job; both use the resolved image.
       needs_rocm_image: >-
@@ -201,7 +202,7 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}
+        ${{ needs.resolve-ci-policy.outputs.match_all_labels == 'true' && '--match-all-labels' || '' }}
         --enable-retry --max-attempts 2
     secrets:
       AMD_WANDB_API_KEY: ${{ secrets.AMD_WANDB_API_KEY }}
@@ -233,7 +234,7 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}
+        ${{ needs.resolve-ci-policy.outputs.match_all_labels == 'true' && '--match-all-labels' || '' }}
         --enable-retry --max-attempts 2
     secrets:
       AMD_WANDB_API_KEY: ${{ secrets.AMD_WANDB_API_KEY }}
@@ -264,7 +265,7 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}
+        ${{ needs.resolve-ci-policy.outputs.match_all_labels == 'true' && '--match-all-labels' || '' }}
         --enable-retry --max-attempts 2
     secrets:
       AMD_WANDB_API_KEY: ${{ secrets.AMD_WANDB_API_KEY }}

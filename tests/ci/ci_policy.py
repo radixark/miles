@@ -76,6 +76,8 @@ class WorkflowPolicy:
     cluster_backend: str
     skipped_stages: tuple[str, ...]
     needs_stage_b_cpu: bool = True
+    # A manual dispatch without labels runs every enabled GPU test of its cadence.
+    match_all_labels: bool = False
 
 
 def strip_run_ci_prefix(raw_labels: Iterable[str]) -> set[str]:
@@ -200,8 +202,35 @@ def _canonical_pr_labels(pr_labels_json: str) -> tuple[str, ...]:
     )
 
 
+def _dispatch_labels(labels: str) -> tuple[str, ...]:
+    names = tuple(labels.replace(",", " ").split())
+    selecting = (
+        _WORKFLOW_ONLY_LABELS
+        | {"run-ci-all", "run-ci-image", _BLACKWELL_ONLY_LABEL}
+        | {_RUN_CI_PREFIX + label for label in KNOWN_LABELS}
+    )
+    if unknown := [name for name in names if name not in selecting]:
+        raise ValueError(
+            f"Dispatch labels {unknown} select nothing; use a workflow label, a scope label, "
+            "or run-ci-<label> for a label in tests/ci/labels.py"
+        )
+    return names
+
+
+def _dispatch_skipped_stages(stages: str) -> tuple[str, ...]:
+    names = set(stages.replace(",", " ").split())
+    if unknown := sorted(names - set(CUDA_STAGES)):
+        raise ValueError(f"Dispatch stages {unknown} are not CUDA stages; choose from {sorted(CUDA_STAGES)}")
+    return tuple(sorted(set(CUDA_STAGES) - names)) if names else ()
+
+
 def resolve_workflow_inputs(
-    event_name: str, schedule: str, pr_labels_json: str, cadence_override: str = ""
+    event_name: str,
+    schedule: str,
+    pr_labels_json: str,
+    cadence_override: str = "",
+    dispatch_labels: str = "",
+    dispatch_stages: str = "",
 ) -> WorkflowPolicy:
     """Adapt GitHub trigger facts to the workflow's stable policy outputs.
 
@@ -210,20 +239,25 @@ def resolve_workflow_inputs(
     trigger inference: a called workflow inherits the *caller's* event_name, so
     inferring from the trigger would silently degrade a release run to
     `regular` scope.
+
+    A manual dispatch's `labels` input selects as a PR carrying those labels
+    would, and its `stages` input skips every CUDA stage it does not name.
     """
     skipped_stages: tuple[str, ...] = ()
     if cadence_override:
         cadence, raw_labels = cadence_override, ()
-    elif event_name == "pull_request":
-        raw_labels = _canonical_pr_labels(pr_labels_json)
+    elif event_name in ("pull_request", "workflow_dispatch"):
+        if event_name == "pull_request":
+            raw_labels = _canonical_pr_labels(pr_labels_json)
+        else:
+            raw_labels = _dispatch_labels(dispatch_labels)
+            skipped_stages = _dispatch_skipped_stages(dispatch_stages)
         cadence = NIGHTLY_CADENCE if "nightly" in raw_labels else REGULAR_CADENCE
     elif event_name == "schedule":
         try:
             cadence, raw_labels, skipped_stages = SCHEDULE_POLICIES[schedule]
         except KeyError as exc:
             raise ValueError(f"No CI policy is defined for schedule: {schedule}") from exc
-    elif event_name == "workflow_dispatch":
-        cadence, raw_labels = REGULAR_CADENCE, ()
     else:
         raise ValueError(f"Unsupported PR Test trigger: {event_name}")
 
@@ -234,6 +268,7 @@ def resolve_workflow_inputs(
         bypass_fastfail=run_policy.bypass_fastfail,
         cluster_backend=run_policy.cluster_backend,
         skipped_stages=skipped_stages,
+        match_all_labels=event_name == "workflow_dispatch" and not raw_labels,
     )
 
 
@@ -243,6 +278,7 @@ def _write_github_outputs(policy: WorkflowPolicy, output_path: str) -> None:
     skipped_stages = json.dumps(policy.skipped_stages, separators=(",", ":"))
     needs_cuda_image = str(bool(CUDA_STAGES.keys() - set(policy.skipped_stages))).lower()
     needs_stage_b_cpu = str(policy.needs_stage_b_cpu).lower()
+    match_all_labels = str(policy.match_all_labels).lower()
     with open(output_path, "a", encoding="utf-8") as output:
         output.write(f"cadence={policy.cadence}\n")
         output.write(f"raw_labels={raw_labels}\n")
@@ -251,6 +287,7 @@ def _write_github_outputs(policy: WorkflowPolicy, output_path: str) -> None:
         output.write(f"skipped_stages={skipped_stages}\n")
         output.write(f"needs_cuda_image={needs_cuda_image}\n")
         output.write(f"needs_stage_b_cpu={needs_stage_b_cpu}\n")
+        output.write(f"match_all_labels={match_all_labels}\n")
     print(
         f"Resolved CI policy: cadence={policy.cadence} labels=[{raw_labels}] "
         f"bypass_fastfail={bypass_fastfail} cluster_backend={policy.cluster_backend} "
@@ -266,6 +303,8 @@ def main() -> int:
             schedule=os.environ.get("SCHEDULE", ""),
             pr_labels_json=os.environ.get("PR_LABELS_JSON", ""),
             cadence_override=os.environ.get("CADENCE_OVERRIDE", ""),
+            dispatch_labels=os.environ.get("DISPATCH_LABELS", ""),
+            dispatch_stages=os.environ.get("DISPATCH_STAGES", ""),
         )
         if event_name == "pull_request":
             from tests.ci.ci_register import HWBackend, collect_tests, discover_ci_files
