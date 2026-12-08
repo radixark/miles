@@ -15,6 +15,7 @@ from tests.ci.ci_policy import (
     resolve_workflow_inputs,
 )
 from tests.ci.ci_register import register_cpu_ci
+from tests.ci.hardware import CUDA_STAGES
 from tests.ci.stage_selection import PR_GPU_STAGES
 
 register_cpu_ci(est_time=1, suite="stage-a-cpu", labels=[])
@@ -77,7 +78,14 @@ def test_trigger_facts_resolve_to_stable_workflow_outputs(
     assert policy.cluster_backend == cluster_backend
     # run_suite.py resolves the backend again from the forwarded raw labels.
     assert resolve_policy(policy.cadence, set(policy.raw_labels)).cluster_backend == cluster_backend
-    assert policy.skipped_stages == ()
+    # Only Sunday's weekly pass skips stages: the ones that cannot run Kubernetes ran weekly on Saturday.
+    if schedule == "0 15 * * 0":
+        assert policy.skipped_stages == tuple(
+            sorted(name for name, stage in CUDA_STAGES.items() if stage.cluster_backends == ("ray",))
+        )
+        assert "stage-c-8-gpu-h200" not in policy.skipped_stages
+    else:
+        assert policy.skipped_stages == ()
 
 
 @pytest.mark.parametrize("labels_json", ["{", "{}", "null", '["run-ci-megatron", 1]'])
@@ -224,7 +232,7 @@ def test_non_pr_cli_preserves_image_preparation(tmp_path, event_name, schedule, 
     )
     assert result.returncode == 0, result.stderr
     outputs = dict(line.split("=", 1) for line in output_path.read_text().splitlines())
-    assert outputs["skipped_stages"] == "[]"
+    assert (outputs["skipped_stages"] == "[]") is (schedule != "0 15 * * 0")
     assert outputs["needs_cuda_image"] == "true"
     assert outputs["needs_stage_b_cpu"] == "true"
 

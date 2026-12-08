@@ -33,14 +33,22 @@ WEEKLY_CADENCE = "weekly"
 RELEASE_CADENCE = "release"
 CI_CADENCES = frozenset({REGULAR_CADENCE, NIGHTLY_CADENCE, WEEKLY_CADENCE, RELEASE_CADENCE})
 
+# Stages whose executor cannot run Kubernetes: they run Ray in every run.
+_RAY_ONLY_STAGES = tuple(
+    sorted(name for name, stage in CUDA_STAGES.items() if "kubernetes" not in stage.cluster_backends)
+)
+
 # A scheduled trigger has no policy by itself. Each configured cron must map
 # explicitly so a future cadence cannot silently inherit nightly behavior.
-# The cluster backend alternates by day, as a PR selects it: `run-on-ray` or Kubernetes.
-SCHEDULE_POLICIES: dict[str, tuple[str, tuple[str, ...]]] = {
-    "0 15 * * 1,3,5": (NIGHTLY_CADENCE, ()),
-    "0 15 * * 2,4": (NIGHTLY_CADENCE, ("run-on-ray",)),
-    "0 15 * * 6": (WEEKLY_CADENCE, ("run-on-ray",)),
-    "0 15 * * 0": (WEEKLY_CADENCE, ()),
+# Each row is (cadence, raw labels, skipped stages). The cluster backend alternates
+# by day, as a PR selects it: `run-on-ray` or Kubernetes. Sunday's weekly pass exists
+# only to give the stages that can run Kubernetes their other backend, so the
+# Ray-only stages run weekly scope once, on Saturday.
+SCHEDULE_POLICIES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
+    "0 15 * * 1,3,5": (NIGHTLY_CADENCE, (), ()),
+    "0 15 * * 2,4": (NIGHTLY_CADENCE, ("run-on-ray",), ()),
+    "0 15 * * 6": (WEEKLY_CADENCE, ("run-on-ray",), ()),
+    "0 15 * * 0": (WEEKLY_CADENCE, (), _RAY_ONLY_STAGES),
 }
 
 
@@ -203,6 +211,7 @@ def resolve_workflow_inputs(
     inferring from the trigger would silently degrade a release run to
     `regular` scope.
     """
+    skipped_stages: tuple[str, ...] = ()
     if cadence_override:
         cadence, raw_labels = cadence_override, ()
     elif event_name == "pull_request":
@@ -210,7 +219,7 @@ def resolve_workflow_inputs(
         cadence = NIGHTLY_CADENCE if "nightly" in raw_labels else REGULAR_CADENCE
     elif event_name == "schedule":
         try:
-            cadence, raw_labels = SCHEDULE_POLICIES[schedule]
+            cadence, raw_labels, skipped_stages = SCHEDULE_POLICIES[schedule]
         except KeyError as exc:
             raise ValueError(f"No CI policy is defined for schedule: {schedule}") from exc
     elif event_name == "workflow_dispatch":
@@ -224,7 +233,7 @@ def resolve_workflow_inputs(
         raw_labels=raw_labels,
         bypass_fastfail=run_policy.bypass_fastfail,
         cluster_backend=run_policy.cluster_backend,
-        skipped_stages=(),
+        skipped_stages=skipped_stages,
     )
 
 
