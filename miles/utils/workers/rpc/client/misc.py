@@ -51,23 +51,47 @@ NEVER_REACHED_SERVER_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.P
 class RpcTransport:
     def __init__(self, *, server_url: str, http_client: httpx.AsyncClient | None, boot_uuid_pin: BootUuidPin) -> None:
         self._server_url = server_url.rstrip("/")
+        self._base_url = httpx.URL(self._server_url)
+        self._base_raw_path = self._base_url.raw_path.rstrip(b"/")
+        self._static_urls: dict[str, httpx.URL] = {}
         self._http_client_override = http_client
         self._boot_uuid_pin = boot_uuid_pin
 
+    def _build_url(self, path: str, *, cache: bool) -> httpx.URL | str:
+        if cache and (cached := self._static_urls.get(path)) is not None:
+            return cached
+        url: httpx.URL | str = (
+            self._base_url.copy_with(raw_path=self._base_raw_path + path.encode("ascii"))
+            if path.isascii()
+            else f"{self._server_url}{path}"
+        )
+        if cache and isinstance(url, httpx.URL):
+            self._static_urls[path] = url
+        return url
+
     async def request(
-        self, method: str, path: str, *, seconds: float, response_model: type[_ResponseT], **kwargs: Any
+        self,
+        method: str,
+        path: str,
+        *,
+        seconds: float,
+        response_model: type[_ResponseT],
+        cache_url: bool = False,
+        **kwargs: Any,
     ) -> _ResponseT:
-        response = await self.send(method, path, seconds=seconds, **kwargs)
+        response = await self.send(method, path, seconds=seconds, cache_url=cache_url, **kwargs)
         return response_model.model_validate(response.json())
 
-    async def send(self, method: str, path: str, *, seconds: float, **kwargs: Any) -> httpx.Response:
-        headers = dict(kwargs.pop("headers", {}))
-        if self._boot_uuid_pin.expected is not None:
-            headers[EXPECTED_BOOT_UUID_HEADER] = self._boot_uuid_pin.expected
+    async def send(
+        self, method: str, path: str, *, seconds: float, cache_url: bool = False, **kwargs: Any
+    ) -> httpx.Response:
+        headers = kwargs.pop("headers", None)
+        if (expected := self._boot_uuid_pin.expected) is not None:
+            headers = {**(headers or {}), EXPECTED_BOOT_UUID_HEADER: expected}
         response = await asyncio.wait_for(
             self._client.request(
                 method,
-                f"{self._server_url}{path}",
+                self._build_url(path, cache=cache_url and "params" not in kwargs),
                 timeout=seconds,
                 headers=headers,
                 follow_redirects=False,

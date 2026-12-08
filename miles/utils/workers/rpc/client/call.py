@@ -92,11 +92,11 @@ class RpcCall:
         self._transport = transport
         self._call_timeout_seconds = call_timeout_seconds
         self._call_id = uuid.uuid4().hex
+        self._poll_path_prefix = f"{CALL_STATUS_PATH.format(call_id=self._call_id)}?timeout="
+        self._log_fields = {"tag": "rpc", "worker": worker_cls_name, "method": spec.name, "call": self._call_id}
 
     async def run(self) -> Any:
-        log_structured(
-            logger.debug, op="call", phase="start", **self._log_fields, args=list(self._encoded_query.arg_names)
-        )
+        log_structured(logger.debug, op="call", phase="start", **self._log_fields, args=self._encoded_query.arg_names)
 
         started_at = time.monotonic()
         await self.submit()
@@ -133,6 +133,7 @@ class RpcCall:
             SUBMIT_PATH.format(method_name=self._spec.name),
             seconds=min(SUBMIT_ATTEMPT_TIMEOUT_SECONDS, remaining),
             response_model=SubmitResponse,
+            cache_url=True,
             content=body,
             headers=_JSON_CONTENT_TYPE_HEADER,
         )
@@ -165,10 +166,9 @@ class RpcCall:
         try:
             outcome = await self._transport.request(
                 "GET",
-                CALL_STATUS_PATH.format(call_id=self._call_id),
+                f"{self._poll_path_prefix}{server_seconds}",
                 seconds=poll_seconds,
                 response_model=CallStatusResponse,
-                params={"timeout": server_seconds},
             )
         except (TimeoutError, asyncio.TimeoutError) as e:
             raise _CallStillPendingError(f"long poll timed out after {poll_seconds:.1f}s") from e
@@ -179,10 +179,6 @@ class RpcCall:
         if outcome.status == "pending":
             raise _CallStillPendingError("call still pending")
         return outcome
-
-    @property
-    def _log_fields(self) -> dict[str, Any]:
-        return {"tag": "rpc", "worker": self._worker_cls_name, "method": self._spec.name, "call": self._call_id}
 
     @property
     def _method_label(self) -> str:

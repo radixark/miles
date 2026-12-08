@@ -52,7 +52,7 @@ class TrainerCell:
         self.with_opd_teacher = with_opd_teacher
         self.health_checker = health_checker
         self._disposed = False
-        self._cancellabel_tasks = CancellableTasks()
+        self._cancellable_tasks = CancellableTasks()
 
         (worker_infos,) = provider.get_worker_infos(cell_ids=[cell_id])
         self._master_addr: HostAndPort = worker_infos[0].self_addrs[MASTER_PORT_NAME]
@@ -96,7 +96,7 @@ class TrainerCell:
     def dispose(self) -> None:
         self._disposed = True
         self.health_checker.stop()
-        self._cancellabel_tasks.cancel()
+        self._cancellable_tasks.cancel()
 
     async def load_state(self, ckpt_load_config: MegatronCkptLoadConfig | None) -> list:
         return await self.execute("load_state", ckpt_load_config=ckpt_load_config)
@@ -267,7 +267,7 @@ class TrainerCell:
                 calls = (
                     getattr(handle, fn_name)(**compute_kwargs(i)) for i, handle in enumerate(handles)
                 )  # config-access-exempt: attribute selected at runtime from fn_name
-            result = await self._cancellabel_tasks.gather(calls, timeout=timeout)
+            result = await self._cancellable_tasks.gather(calls, timeout=timeout)
             log_structured(
                 logger.info,
                 tag="ft",

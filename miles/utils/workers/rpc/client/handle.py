@@ -105,7 +105,11 @@ class RpcWorkerHandle(BaseWorkerHandle):
             if allow_server_uuid_change:
                 self._boot_uuid_pin.unpin()
             await self._transport.request(
-                "GET", HEALTH_PATH, seconds=min(_HEALTH_TIMEOUT_SECONDS, remaining), response_model=HealthResponse
+                "GET",
+                HEALTH_PATH,
+                seconds=min(_HEALTH_TIMEOUT_SECONDS, remaining),
+                response_model=HealthResponse,
+                cache_url=True,
             )
 
         try:
@@ -138,6 +142,7 @@ class RpcWorkerHandle(BaseWorkerHandle):
                 IN_FLIGHT_PATH,
                 seconds=min(_HEALTH_TIMEOUT_SECONDS, remaining),
                 response_model=InFlightResponse,
+                cache_url=True,
             )
             if response.call_ids:
                 raise WorkerStillBusyError(f"{self._worker_cls_name} is still running the calls {response.call_ids}")
@@ -152,7 +157,7 @@ class RpcWorkerHandle(BaseWorkerHandle):
         )
 
     async def read_health(self) -> ServerHealth:
-        response = await self._transport.send("GET", HEALTH_PATH, seconds=_HEALTH_TIMEOUT_SECONDS)
+        response = await self._transport.send("GET", HEALTH_PATH, seconds=_HEALTH_TIMEOUT_SECONDS, cache_url=True)
         return ServerHealth(
             boot_uuid=response.headers.get(BOOT_UUID_HEADER), pod_uid=response.headers.get(POD_UID_HEADER)
         )
@@ -160,7 +165,7 @@ class RpcWorkerHandle(BaseWorkerHandle):
     async def probe_is_dead(self) -> bool:
         try:
             await self._transport.request(
-                "GET", HEALTH_PATH, seconds=_HEALTH_TIMEOUT_SECONDS, response_model=HealthResponse
+                "GET", HEALTH_PATH, seconds=_HEALTH_TIMEOUT_SECONDS, response_model=HealthResponse, cache_url=True
             )
         except ServerRestartedError:
             return True
