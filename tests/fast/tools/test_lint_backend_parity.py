@@ -105,7 +105,7 @@ class TestLaunchConfigsInE2eTests:
         ["ScriptArgs(model_name=m)", "ExecuteTrainConfig()", "command_utils.ExecuteTrainConfig(namespace=n)"],
     )
     def test_building_one_directly_is_rejected(self, scan, build: str) -> None:
-        """A config built in the test outranks the environment and pins the test to one cluster."""
+        """A config built in the test keeps the default backend, Ray, whatever backend the run picks."""
         [violation] = scan(f"args = {build}\n", relative="tests/e2e/x/test_x.py")
         assert "build it with from_env" in violation
 

@@ -49,7 +49,10 @@ def _problem(node: ast.AST, *, is_test: bool) -> str | None:
     if isinstance(node, ast.Call) and _misses_num_nodes(node):
         return "Kubernetes cannot count the nodes a multi-node command runs on: pass num_nodes"
     if is_test and isinstance(node, ast.Call) and _builds_launch_config(node):
-        return "a config built here outranks the backend the stage selects: build it with from_env(...)"
+        return (
+            "a config built here keeps the default cluster_backend, Ray, whatever backend the run picks, "
+            "so a Kubernetes run starts Ray on its GPU-less driver: build it with from_env(...)"
+        )
     return None
 
 

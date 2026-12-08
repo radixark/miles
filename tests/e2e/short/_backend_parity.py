@@ -4,8 +4,8 @@ The backend comes from the environment, as for any launcher. Each channel
 `.claude/rules/cluster-backend-parity.md` allows is driven through it, and a probe the work runs
 reports what arrived: the command's `env_vars`, the Miles tree on the import path, the GPUs asked
 for, a file on the shared directories, captured output, and the multi-node placeholders. Then a real
-launcher runs unchanged from its CLI, and every trainer rank reports the env and the import path the
-launch passed.
+launcher runs unchanged from its CLI, and every trainer rank and every SGLang engine reports the env
+and the import path the launch passed.
 """
 
 import json
@@ -19,6 +19,7 @@ from miles.utils.external_utils import command_utils as U
 _PROBE = f"{U.repo_base_dir}/tests/e2e/short/_backend_parity_probe.py"
 _LAUNCHER = f"{U.repo_base_dir}/scripts/run_qwen3_4b.py"
 _TRAINER_HOOK = "tests.e2e.short._backend_parity_probe.record_trainer"
+_SITECUSTOMIZE = f"{U.repo_base_dir}/tests/e2e/short/_backend_parity_sitecustomize.py"
 
 
 def run_ci(*, num_gpus: int, model_name: str) -> None:
@@ -58,7 +59,10 @@ def _check_launcher(backend, record_dir: Path, *, num_gpus: int, model_name: str
     # on the shared directories, so every trainer pod sees the tree at this path
     import_dir = record_dir / "import_path"
     import_probe = import_dir / f"{IMPORT_PROBE_MODULE}.py"
-    backend.exec_command_cpu(f"mkdir -p {import_dir} && touch {import_probe}")
+    # python imports a sitecustomize from its import path at startup, so every engine runs this one
+    backend.exec_command_cpu(
+        f"mkdir -p {import_dir} && touch {import_probe} && cp {_SITECUSTOMIZE} {import_dir}/sitecustomize.py"
+    )
     backend.exec_command_cpu(
         f"python3 {_LAUNCHER} full-train "
         f"--model-name {model_name} --mode debug_one_sample "
@@ -73,6 +77,13 @@ def _check_launcher(backend, record_dir: Path, *, num_gpus: int, model_name: str
     for record in records:
         assert record["probe"] == "trainer", record
         assert record["miles_root"] == str(U.repo_base_dir), record
+        assert record["import_probe"] == str(import_probe), record
+
+    engines = {record["engine"]: record for record in map(_read, record_dir.glob("engine-*.json"))}
+    # an engine the env or the import path missed wrote no record
+    assert len(engines) == records[0]["num_engines"], (engines, records[0])
+    for record in engines.values():
+        assert record["probe"] == "trainer", record
         assert record["import_probe"] == str(import_probe), record
 
 

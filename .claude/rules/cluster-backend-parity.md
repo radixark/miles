@@ -69,5 +69,6 @@ the code cannot run on Kubernetes at all, say so on the statement:
 `tests/e2e/short/test_backend_parity.py` (Ray) and
 `tests/e2e/short/test_backend_parity_k8s.py` (Kubernetes) run one body that
 drives each channel above through the real backend and asserts it arrived,
-then launches `scripts/run_qwen3_4b.py` from its CLI unchanged. A change to
-`command_utils` that touches a channel reruns both.
+then launches `scripts/run_qwen3_4b.py` from its CLI unchanged and asserts
+that every trainer rank and every SGLang engine got the run's env and import
+path. A change to `command_utils` that touches a channel reruns both.
