@@ -12,7 +12,7 @@ description: The executor for the Kubernetes stage - a GPU-less runner pod that 
 
 Its runner is a pod in the namespace the tests run in: it holds no GPU and starts no container, so one runner carrying the stage's `runs_on` label (set on the stage job in `pr-test.yml`, matching `tests/ci/hardware.py::CUDA_STAGES`, which `/rerun-test` reads) serves the whole node and takes one job at a time. `runs-on` matches label subsets, so that runner must not also carry the Hopper GPU-class or GPU-count labels.
 
-A job labels its driver and its runs with the name of its runner and removes only releases that carry that name, so runners that share a namespace leave each other's jobs alone. The staged source directories have fixed paths under `MILES_K8S_CI_SOURCE_ROOT`: two runners need different roots, and each runner's pods must mount its own.
+A job labels its driver and its runs with the name of its runner and removes only releases that carry that name, so runners that share a namespace leave each other's jobs alone. Until `/rerun-test` and release CI stop running trees that label with `true` instead of the runner's name, a job also removes releases labelled `true`, so a second runner cannot join the namespace before that value is dropped. The staged source directories have fixed paths under `MILES_K8S_CI_SOURCE_ROOT`: two runners need different roots, and each runner's pods must mount its own.
 
 ## Launch and time budget
 

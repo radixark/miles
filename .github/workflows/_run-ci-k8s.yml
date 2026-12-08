@@ -148,9 +148,14 @@ jobs:
           echo "K8S_NAMESPACE=$namespace" >> "$GITHUB_ENV"
           echo "DRIVER_RELEASE=$release" >> "$GITHUB_ENV"
           driver_label="$DRIVER_LABEL_KEY=$RUNNER_NAME"
-          # A driver of this runner that is still installed belongs to a job that died before its cleanup step.
-          helm list --namespace "$namespace" --selector "$driver_label" --short \
-            | xargs -r -n1 helm uninstall --namespace "$namespace" --wait
+          # A release of this runner that is still installed belongs to a job that died before its cleanup step.
+          # `true` is the value of a job from before the runner's name; drop it together with the last step's.
+          for owner in "$RUNNER_NAME" true; do
+            for key in "$DRIVER_LABEL_KEY" "$RUN_LABEL_KEY"; do
+              helm list --namespace "$namespace" --selector "$key=$owner" --short \
+                | xargs -r -n1 helm uninstall --namespace "$namespace" --wait
+            done
+          done
           helm dependency build charts/miles-workbench
           # The driver reuses the account of the namespace's own workbench instead of creating one.
           install_driver() {
