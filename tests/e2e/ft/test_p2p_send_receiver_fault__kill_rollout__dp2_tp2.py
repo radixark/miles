@@ -8,7 +8,7 @@ from tests.e2e.ft.conftest_ft.scenario_p2p_send_receiver_fault import run_ci
 
 register_cuda_ci(
     est_time=1300,
-    suite="stage-c-8-gpu-h200",
+    suite="stage-c-8-gpu-h200-k8s",
     labels=["ft-short"],
     hardware=["hopper", "blackwell"],
 )
