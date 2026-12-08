@@ -174,7 +174,9 @@ jobs:
           # last step gives.
           for owner in "$RUNNER_NAME" true; do
             for key in "$DRIVER_LABEL_KEY" "$RUN_LABEL_KEY"; do
-              for stale in $(helm list --namespace "$namespace" --selector "$key=$owner" --short); do
+              # Its own assignment, so a failed listing fails the step instead of looking empty.
+              stale_releases=$(helm list --namespace "$namespace" --selector "$key=$owner" --short)
+              for stale in $stale_releases; do
                 helm uninstall "$stale" --namespace "$namespace" --wait
                 kubectl wait --for=delete pod --selector "app.kubernetes.io/instance=$stale" --namespace "$namespace" \
                   --timeout 10m
