@@ -155,12 +155,13 @@ jobs:
           NUM_GPUS: ${{ inputs.num_gpus }}
         run: |
           set -euo pipefail
-          # The chart gives a driver that holds GPUs the node's /dev/shm and RDMA devices, as a GPU pod of a run.
+          # The chart gives a driver that holds GPUs the node's /dev/shm and RDMA devices, as a GPU pool pod of a run.
+          # RAY_TMPDIR keeps Ray's session in /tmp/ray, as on a host runner: tests read worker logs there.
           case "$CLUSTER_BACKEND" in
             kubernetes) shape=() ;;
             ray)
               [ "$NUM_GPUS" -gt 0 ] || { echo "::error::cluster_backend ray needs num_gpus, the GPU count of the stage"; exit 1; }
-              shape=(--set-string "infra.env.MILES_SCRIPT_CLUSTER_BACKEND=ray" --set-string "resources.limits.nvidia\.com/gpu=$NUM_GPUS") ;;
+              shape=(--set-string "infra.env.MILES_SCRIPT_CLUSTER_BACKEND=ray" --set-string "infra.env.RAY_TMPDIR=/tmp" --set-string "resources.limits.nvidia\.com/gpu=$NUM_GPUS") ;;
             *) echo "::error::cluster_backend is kubernetes or ray, not $CLUSTER_BACKEND"; exit 1 ;;
           esac
           namespace=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)

@@ -21,9 +21,9 @@ The job copies the tested Miles tree and the resolved Megatron-LM and SGLang tre
 | `cluster_backend` | Driver | Where the tests' processes run |
 |---|---|---|
 | `kubernetes` (default) | no GPU | in the `miles-run` releases the tests install |
-| `ray` | `num_gpus` GPUs and `MILES_SCRIPT_CLUSTER_BACKEND=ray` | in the driver, which starts the tests' Ray cluster as a host runner's job container does |
+| `ray` | `num_gpus` GPUs, `MILES_SCRIPT_CLUSTER_BACKEND=ray` and `RAY_TMPDIR=/tmp` | in the driver, which starts the tests' Ray cluster as a host runner's job container does |
 
-The chart gives a workbench that holds GPUs what it gives a GPU pod of a run: the `infra.devShm` mount, since NCCL needs more than the container's 64 MiB `/dev/shm`, and one `infra.rdmaResource`, without which the pod sees no `/dev/infiniband` and Mooncake quietly falls back to TCP. Ray puts its sockets under the driver's `TMPDIR`, so that path stays short: a socket path stops at 107 bytes.
+The chart gives a workbench that holds GPUs what it gives a GPU pool pod of a run: the `infra.devShm` mount, since NCCL needs more than the container's 64 MiB `/dev/shm`, and, when `infra.rdmaResource` is set, one of that resource, without which the pod sees no `/dev/infiniband` and Mooncake quietly falls back to TCP. The Ray driver also gets `RAY_TMPDIR=/tmp`, so Ray keeps its session in `/tmp/ray` as on a host runner, where tests read worker logs.
 
 The driver is not a job container, so the job forwards the Actions variables the tests read and copies the step summary back from the staged tree. The driver's `TMPDIR` is in that tree too, because tests hand `tempfile` paths to run pods; the pods keep their own, since libraries name files there after process ids that repeat across pods. Its last step removes the driver, waits until the driver's pod is gone, and then removes every release that carries the launcher's CI label with this runner's name, so a cancelled job returns its GPUs. The wait matters because the launcher runs under `kubectl exec`: the pod's SIGTERM does not reach it, and it can still install a run while the pod terminates. `_run-ci-k8s.yml`'s `timeout_minutes` covers staging, driver start, GPU admission waiting, execution, and cleanup.
 

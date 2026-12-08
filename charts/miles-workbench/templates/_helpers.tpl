@@ -107,13 +107,13 @@ infra-values
 {{- end }}
 
 {{- /* A workbench that holds GPUs runs a run's processes in its own pod (the Ray cluster backend), so
-       it gets what a GPU pod of a run gets: the node's shared memory and its RDMA devices. */ -}}
+       it gets what a GPU pool pod of a run gets: the node's shared memory and its RDMA devices. */ -}}
 {{- define "miles-workbench.holdsGpus" -}}
-{{- if gt (int (get (.Values.resources.limits | default dict) "nvidia.com/gpu" | default 0)) 0 }}true{{ end }}
+{{- if gt (int (dig "limits" "nvidia.com/gpu" 0 (.Values.resources | default dict))) 0 }}true{{ end }}
 {{- end }}
 
 {{- define "miles-workbench.resources" -}}
-{{- $resources := deepCopy .Values.resources }}
+{{- $resources := deepCopy (.Values.resources | default dict) }}
 {{- with .Values.infra.rdmaResource }}
 {{- if include "miles-workbench.holdsGpus" $ }}
 {{- $_ := set $resources "limits" (merge (dict . 1) (deepCopy ($resources.limits | default dict))) }}
