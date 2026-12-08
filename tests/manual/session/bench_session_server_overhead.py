@@ -14,11 +14,13 @@ server-group RSS.
 Run it directly:
 
   python tests/manual/session/bench_session_server_overhead.py \
-      --sessions 32 --turns 50 --r3-scale 1000 --session-server-instances 16
+      --sessions 32 --turns 50 --r3-scale 1000 --session-server-instances 16 --incremental-r3
 
-Add `--incremental-r3` to mock a backend that returns only the new per-turn
-`routed_experts` payload instead of the full accumulated sequence payload;
-add `--get-records` to also exercise the full-records GET (read path).
+`--incremental-r3` mocks a backend that returns only the new per-turn
+`routed_experts` payload, which is what the session server requests in every
+pause mode; without it each turn returns the full accumulated sequence payload,
+a historical comparison point that no session server requests any more.
+Add `--get-records` to also exercise the full-records GET (read path).
 Use `--append-role tool` to make turns after the first append tool responses
 to assistant tool calls instead of user messages. This selects the benchmark
 traffic shape; the TITO family's fixed template owns the allowed role surface.
@@ -383,9 +385,9 @@ def _build_server_config(
     `return_routed_experts=True` upstream and exercise the R3-strip path, i.e.
     the production-shaped large-R3 scenario the overhead doc is about.
 
-    `pause_generation_mode` follows `--incremental-r3` so the delta-shaped
-    payloads run against a server that actually requests additional R3
-    (`routed_experts_start_len` on every upstream chat request).
+    The server requests additional R3 (`routed_experts_start_len` on every
+    upstream chat request) in every pause mode; `--incremental-r3` makes the
+    mocked payloads match that.
 
     `use_session_server` selects which implementation is measured, so it comes
     from the command line rather than being pinned here; the sample picker and
@@ -405,6 +407,7 @@ def _build_server_config(
             TITOTokenizerType.get_tokenizer_class(tito_type).FIXED_TEMPLATE.truncation_closer is not None
         ),
         use_rollout_routing_replay=True,
+        use_rollout_routing_replay_forcing=False,
         use_rollout_indexer_replay=False,
         rollout_indexer_topk_num_streams=None,
         replay_layer_splits=[],
@@ -424,7 +427,7 @@ def _build_server_config(
         instance_id=f"bench-i{instance_idx}",
         use_session_server=bench_args.use_session_server,
         session_message_matcher="strict",
-        pause_generation_mode="in_place" if bench_args.incremental_r3 else "retract",
+        pause_generation_mode="retract",
         session_sample_picker_path=None,
         session_sample_postprocessor_path=None,
         rollout_top_logprobs_num=0,
@@ -897,7 +900,7 @@ def main() -> None:
     parser.add_argument(
         "--incremental-r3",
         action="store_true",
-        help="mock routed_experts as only the per-turn delta instead of the full accumulated sequence",
+        help="mock routed_experts as only the per-turn delta (what the server requests) instead of the full sequence",
     )
     parser.add_argument("--hf-checkpoint", default=DEFAULT_HF_CHECKPOINT, help="tokenizer checkpoint or local path")
     parser.add_argument("--tito-model", default=DEFAULT_TITO_MODEL, help="TITO tokenizer family")

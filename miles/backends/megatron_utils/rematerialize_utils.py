@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator, Sequence
 import torch
 
 from miles.backends.megatron_utils.misc_utils import strip_param_name_prefix
+from miles.backends.megatron_utils.optimizer_utils import non_stub_optimizers
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.bf16_stochastic_rounding import is_bf16_stochastic_rounding_enabled, replay_stochastic_round_copy_back
 from miles.utils.tensor_backper import MainCastContext
@@ -45,7 +46,7 @@ def build_main_cast_context(args: TrainerConfig, *, model: Sequence[torch.nn.Mod
 
 
 def _build_cast_main_to_params_fn(optimizer, *, precision_aware: bool) -> Callable[[], None]:
-    dist_opts = optimizer.chained_optimizers
+    dist_opts = list(non_stub_optimizers(optimizer))
     if not precision_aware:
 
         def cast_mcore():

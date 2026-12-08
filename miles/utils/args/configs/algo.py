@@ -245,7 +245,7 @@ class AlgoConfig(BaseConfig):
     custom_pg_loss_reducer_function_path: A[
         CustomFunctionConfig | None,
         Arg(
-            help="Path to a custom reducer function for pg_loss only. When set, pg_loss will use this custom reducer while other metrics (pg_clipfrac, ppo_kl, entropy_loss, etc.) still use the default sum_of_sample_mean. (e.g., examples/experimental/DrGRPO/custom_reducer.py:get_pg_loss_reducer).",
+            help="Path to a custom reducer function for pg_loss only. When set, pg_loss will use this custom reducer while other metrics (pg_clipfrac, ppo_kl, entropy_loss, etc.) still use the default sum_of_sample_mean. (e.g., examples.experimental.DrGRPO.custom_reducer.get_pg_loss_reducer).",
         ),
     ] = None
 
@@ -260,6 +260,16 @@ class AlgoConfig(BaseConfig):
                 "The rollout routing replay technique from https://arxiv.org/abs/2510.11370 (R3): "
                 "replay the rollout's MoE routing in training. MoE-only; the GLM-5 launchers pass it "
                 "explicitly."
+            )
+        ),
+    ] = False
+    use_rollout_routing_replay_forcing: A[
+        bool,
+        Arg(
+            help=(
+                "Requires --use-rollout-routing-replay and --use-session-server v1. SGLang reuses the MoE "
+                "routes it first computed for a session's tokens whenever it re-prefills them, and refuses a turn "
+                "whose routes it no longer holds, which aborts that sample. See docs/advanced/miles-router.md."
             )
         ),
     ] = False

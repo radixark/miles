@@ -10,7 +10,8 @@ from miles.utils.run_uuid import RUN_UUID_LENGTH
 
 
 class TestCheckpointLoadInputs:
-    def test_checkpoint_creation_changes_runtime_loading_inputs(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("no_load_optim", [False, True])
+    def test_checkpoint_creation_changes_runtime_loading_inputs(self, tmp_path: Path, no_load_optim: bool) -> None:
         """A fresh launch loads reference weights while a repeated launch restores saved state."""
         load = tmp_path / "run"
         ref = tmp_path / "reference"
@@ -21,6 +22,7 @@ class TestCheckpointLoadInputs:
             str(ref),
             "--run-uuid",
             "a" * RUN_UUID_LENGTH,
+            *(("--no-load-optim",) if no_load_optim else ()),
         )
         before = parse_megatron_test_config(*argv)
         [trainer] = before.raw_megatron.trainers
@@ -35,11 +37,13 @@ class TestCheckpointLoadInputs:
         assert before_request.load == str(ref)
         assert before_request.resume_from_ckpt is False
         assert before_request.no_load_optim is True
+        assert before_request.adapter_no_load_optim is no_load_optim
         assert before_request.no_load_rng is True
         assert before_request.finetune is True
         assert after_request.load == str(load)
         assert after_request.resume_from_ckpt is True
-        assert not after_request.no_load_optim
+        assert bool(after_request.no_load_optim) is no_load_optim
+        assert after_request.adapter_no_load_optim is no_load_optim
         assert not after_request.no_load_rng
         assert not after_request.finetune
 
@@ -75,6 +79,7 @@ class TestCheckpointLoadInputs:
             finetune=True,
             ckpt_step=4,
             resume_from_ckpt=False,
+            adapter_no_load_optim=True,
         )
         with pytest.raises(RuntimeError, match="loader failed"):
             with request.apply(args):

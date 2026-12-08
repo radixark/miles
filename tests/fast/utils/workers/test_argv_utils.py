@@ -127,6 +127,7 @@ class TestConfigToArgv:
             allow_truncated_continuation=False,
             apply_chat_template_kwargs={"enable_thinking": False},
             use_rollout_routing_replay=True,
+            use_rollout_routing_replay_forcing=True,
             use_rollout_indexer_replay=False,
             rollout_indexer_topk_num_streams=None,
             replay_layer_splits=[],

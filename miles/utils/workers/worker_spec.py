@@ -1,3 +1,4 @@
+import math
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar, Literal
 
@@ -55,6 +56,14 @@ class SchedulingSpec(FrozenStrictBaseModel):
     pg_name: str | None = None
     pg_slot_offset: int = 0
     pin_to_head: bool = False
+
+    def default_omp_num_threads(self) -> int:
+        """The OMP_NUM_THREADS a worker gets when nothing it starts with sets one.
+
+        Ray's rule for an actor (``ray._private.utils.set_omp_num_threads_if_unset``): the whole CPUs it asked
+        for, at least one. Without it, every torch process on a node takes all of the node's cores.
+        """
+        return max(math.floor(self.num_cpus_per_worker), 1)
 
     def gpus_per_cell(self) -> int:
         return self.num_workers_per_cell * self.num_gpu_slots_per_worker
@@ -176,6 +185,9 @@ NamedHostAndPorts = dict[str, HostAndPort]
 class LaunchCommandContext(WorkerLaunchContext):
     scaling: ScalingConfig
     self_addrs: NamedHostAndPorts
+    # The bare address the run's other workers reach this worker at. A self_addrs host is what the
+    # worker binds, which may be a wildcard no peer can connect to.
+    reachable_host: str
     pool_addrs: dict[str, list[NamedHostAndPorts]]
     local_gpu_ids: list[int]
 

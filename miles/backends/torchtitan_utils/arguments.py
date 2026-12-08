@@ -1,14 +1,15 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
 from miles.backends.fsdp_utils.arguments import FSDPArgs, build_dataclass_parser, load_args_from_parser
-from miles.backends.training_utils.loss.hub.response_layout import validate_response_layout_args
+from miles.backends.training_utils.loss.hub.response_layout import padded_rows_enabled, validate_response_layout_args
 from miles.kernels.tpu import FLASH_ATTENTION_BLOCK
 from miles.platforms import current_platform, tpu_shared_slice
 from miles.utils.lora.utils import is_lora_enabled, lora_rollout_enabled
 
 _FSDP_REDUCE_DTYPES = ("float32", "bfloat16")
+TITAN_FP8_RECIPES = ("rowwise", "rowwise_with_gw_hp")
 
 
 @dataclass
@@ -28,6 +29,13 @@ class TorchtitanArgs(FSDPArgs):
     titan_fsdp_gather_once: bool = False
     # FSDP's gradient reduce dtype: bfloat16 halves the reduce-scatter buffers and bytes
     titan_fsdp_reduce_dtype: str = "float32"
+    # dynamic rowwise W8A8 FP8 GEMMs on transformer block projections ("rowwise" or "rowwise_with_gw_hp")
+    titan_fp8_recipe: str | None = None
+    # module FQN substrings kept in BF16 when --titan-fp8-recipe is set
+    titan_fp8_filter_fqns: list[str] = field(default_factory=list)
+    # with --optimizer-cpu-offload: fp32 params and grads stay on the device and only the AdamW update runs on the host,
+    # one grad copy down and one param copy up per step (host_adamw.py); without it they live on the host too
+    titan_params_on_device: bool = False
 
 
 def build_torchtitan_parser(extra_args_provider=None):
@@ -67,6 +75,10 @@ def validate_torchtitan_args(args) -> None:
         raise ValueError(
             f"--titan-fsdp-reduce-dtype {args.titan_fsdp_reduce_dtype!r}: expected one of {_FSDP_REDUCE_DTYPES}"
         )
+    if args.titan_fp8_recipe is not None and args.titan_fp8_recipe not in TITAN_FP8_RECIPES:
+        raise ValueError(f"--titan-fp8-recipe {args.titan_fp8_recipe!r}: expected one of {TITAN_FP8_RECIPES}")
+    if args.titan_fp8_filter_fqns and args.titan_fp8_recipe is None:
+        raise ValueError("--titan-fp8-filter-fqns requires --titan-fp8-recipe")
     _validate_platform_args(args)
     if args.update_weight_transfer_mode == "ici" and tpu_shared_slice.spec() is None:
         raise ValueError(
@@ -83,6 +95,8 @@ def validate_torchtitan_args(args) -> None:
         )
     if args.ref_update_interval is not None:
         raise ValueError("--ref-update-interval is not supported by the torchtitan backend")
+    if args.true_on_policy_mode:
+        _validate_true_on_policy_args(args)
     if args.fp16:
         raise ValueError("the torchtitan backend trains in bf16 mixed precision; --fp16 is not supported")
     if args.lr_decay_style not in ("constant", "linear", "cosine"):
@@ -103,6 +117,8 @@ def validate_torchtitan_args(args) -> None:
             "--ci-test with --use-routing-replay: the replay checker syncs to the host from inside a block, which a "
             "static-shape platform compiles fullgraph. Drop --ci-test or run the check on a dynamic-shape platform."
         )
+    if args.titan_params_on_device:
+        _validate_params_on_device(args)
     if args.stream_optimizer_state_to_disk:
         if not args.optimizer_cpu_offload:
             raise ValueError(
@@ -117,6 +133,31 @@ def validate_torchtitan_args(args) -> None:
     if is_lora_enabled(args):
         _validate_lora_args(args)
     validate_response_layout_args(args)
+
+
+def _validate_params_on_device(args) -> None:
+    if not current_platform.titan_params_on_device:
+        raise ValueError(
+            f"--titan-params-on-device is validated on TPU only; on {current_platform.device_type} use "
+            "--optimizer-cpu-offload alone"
+        )
+    if not args.optimizer_cpu_offload:
+        raise ValueError("--titan-params-on-device keeps AdamW on the host; it needs --optimizer-cpu-offload")
+    if args.stream_optimizer_state_to_disk:
+        raise ValueError(
+            "--titan-params-on-device holds the Adam moments in host memory; --stream-optimizer-state-to-disk is "
+            "unsupported with it"
+        )
+    if args.offload_train:
+        raise ValueError(
+            "--titan-params-on-device keeps the params and grads on the device, and moving them to the host for "
+            "--offload-train is not implemented"
+        )
+    if args.kl_coef != 0 or args.use_kl_loss:
+        raise ValueError(
+            "--titan-params-on-device leaves no HBM for the reference model, which moves onto the device for each "
+            "pass; drop --kl-coef / --use-kl-loss or the flag"
+        )
 
 
 def _validate_lora_args(args) -> None:
@@ -155,6 +196,21 @@ def _validate_platform_args(args) -> None:
         raise ValueError(
             f"--log-probs-backend fused is a Triton kernel; on {platform.device_type} use --log-probs-backend torch"
         )
+    if args.tensor_model_parallel_size != 1 and not platform.tensor_parallel:
+        raise NotImplementedError(
+            f"--tensor-model-parallel-size {args.tensor_model_parallel_size} is not supported on "
+            f"{platform.device_type} yet; train with FSDP alone"
+        )
+    if args.expert_model_parallel_size != 1 and not platform.grouped_mm:
+        raise NotImplementedError(
+            f"--expert-model-parallel-size {args.expert_model_parallel_size} is not supported on "
+            f"{platform.device_type}: its routed experts run on the platform's own MoE kernels, which hold every expert"
+        )
+    if args.titan_fp8_recipe is not None and not platform.titan_fp8_rowwise:
+        raise ValueError(
+            f"--titan-fp8-recipe is not supported on {platform.device_type}; "
+            "use the megatron backend's --fp8-recipe on CUDA or run on TPU"
+        )
     # colocate syncs through CUDA IPC, outside the transfer modes
     modes = platform.weight_transfer_modes
     if modes is not None and (args.colocate or args.update_weight_transfer_mode not in modes):
@@ -177,11 +233,18 @@ def _validate_platform_args(args) -> None:
             f"--context-parallel-size {args.context_parallel_size} does not divide --seq-length {args.seq_length}: "
             "every microbatch pads to --seq-length and shards evenly across the CP ranks"
         )
-    if args.expert_model_parallel_size != 1:
+    if args.titan_fp8_recipe is not None and (args.seq_length // args.context_parallel_size) % 16 != 0:
         raise ValueError(
-            f"--expert-model-parallel-size {args.expert_model_parallel_size} is not supported on "
-            f"{platform.device_type}: the all-to-all token dispatcher's split sizes depend on the routing, which a "
-            "fullgraph static-shape compile cannot trace; keep every expert on each rank"
+            f"--titan-fp8-recipe requires --seq-length / --context-parallel-size "
+            f"({args.seq_length} / {args.context_parallel_size} = "
+            f"{args.seq_length // args.context_parallel_size}) to be a multiple of 16 for torch._scaled_mm"
+        )
+    num_trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
+    if args.expert_model_parallel_size not in (1, num_trainer_ranks):
+        raise ValueError(
+            f"--expert-model-parallel-size {args.expert_model_parallel_size} must be 1 or the trainer's "
+            f"{num_trainer_ranks} ranks on {platform.device_type}: ICI weight sync sends each engine EP rank the "
+            "whole experts of one trainer rank, which a smaller EP group splits further over FSDP"
         )
     if args.use_dynamic_batch_size and args.max_tokens_per_gpu > args.seq_length:
         raise ValueError(
@@ -192,4 +255,44 @@ def _validate_platform_args(args) -> None:
         raise ValueError(
             f"--micro-batch-size {args.micro_batch_size} can pack more than --seq-length {args.seq_length} "
             "tokens, the shape every microbatch pads to; use --use-dynamic-batch-size with --max-tokens-per-gpu"
+        )
+
+
+def _validate_true_on_policy_args(args) -> None:
+    """The trainer reproduces sglang-torchtpu's true on-policy programs (true_on_policy.py): TPU, no split reductions."""
+    if current_platform.device_type != "tpu":
+        raise ValueError("--true-on-policy-mode on the torchtitan backend runs on TPU only")
+    splits = {
+        "--tensor-model-parallel-size": args.tensor_model_parallel_size,
+        "--context-parallel-size": args.context_parallel_size,
+        "--pipeline-model-parallel-size": args.pipeline_model_parallel_size,
+        "--expert-model-parallel-size": args.expert_model_parallel_size,
+    }
+    if bad := [f"{name} {size}" for name, size in splits.items() if size != 1]:
+        raise ValueError(f"--true-on-policy-mode needs every parallel split at 1, got {', '.join(bad)}")
+    # the engine does not check its own configuration: a TP split rounds partial sums, and nothing would say so
+    if args.rollout_num_gpus_per_engine != 1:
+        raise ValueError(
+            f"--true-on-policy-mode serves from a TP 1 engine, got --rollout-num-gpus-per-engine "
+            f"{args.rollout_num_gpus_per_engine}"
+        )
+    if args.entropy_coef != 0:
+        raise ValueError("--true-on-policy-mode scores with the engine's log-prob kernel, which has no entropy term")
+    if not padded_rows_enabled(args):
+        raise ValueError(
+            f"--true-on-policy-mode scores with the engine's log-prob kernel, which only the padded-row losses call; "
+            f"--loss-type {args.loss_type} does not"
+        )
+    # the installed forward runs each projection's base weight, so the adapters would drop out of the graph
+    if is_lora_enabled(args):
+        raise ValueError("--true-on-policy-mode does not cover LoRA")
+    if args.rollout_top_p != 1.0 or args.rollout_top_k > 0:
+        raise ValueError("--true-on-policy-mode covers plain temperature sampling: --rollout-top-p 1, no top-k")
+    # the installed forward multiplies each projection's BF16 weight directly, skipping the FP8 linear
+    if args.titan_fp8_recipe is not None:
+        raise ValueError("--true-on-policy-mode does not cover --titan-fp8-recipe")
+    if args.use_routing_replay or args.use_rollout_routing_replay:
+        raise ValueError(
+            "--true-on-policy-mode reruns the engine's routing for the MoE value, so routing replay would reach only "
+            "the gradient; drop the routing replay flags"
         )

@@ -36,7 +36,7 @@ Usage examples::
         --hf-checkpoint Qwen/Qwen3-4B \\
         --tito-model qwen3 \\
         --sglang-reasoning-parser qwen3 \\
-        --sglang-tool-call-parser qwen25 \\
+        --sglang-tool-call-parser qwen \\
         --rollout-num-gpus-per-engine 1
 
     # Multi-node example: ray cluster must already be up across N nodes

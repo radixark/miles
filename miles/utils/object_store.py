@@ -177,6 +177,14 @@ class _MooncakeStoreObjectRef(_BaseStoreObjectRef):
     payload: Any
 
 
+# A segment whose client died stays allocatable and readable until Mooncake marks the client offline
+# (10 s active plus 20 s suspected, the master's defaults), and a transfer to it waits out the 60 s
+# transfer timeout; a put or a replicated read retries past both. Over TCP a transfer that first has to
+# connect to the vanished peer waits out the kernel's SYN retries instead, minutes on its own, which the
+# retry window outlasts because it opens at the first failure.
+_TRANSFER_RETRY_SECONDS = 120.0
+
+
 class MooncakeObjectStore(BaseObjectStore):
     def __init__(self, args: Namespace, *, contribute_segment: bool) -> None:
         _check_mooncake_available()
@@ -195,7 +203,9 @@ class MooncakeObjectStore(BaseObjectStore):
         self._transfer = MooncakeBundleTransfer(store, key_prefix="miles-object-store")
 
     def put(self, value: Any, value_spec: dict[str, ValueSpec] | None = None) -> StoreObjectRef:
-        ref = _retry_transfer(
+        # A put that cannot reach its segment is revoked, and the retry allocates anew, so it retries
+        # whatever the replica count.
+        ref = retry_until_deadline_sync(
             lambda: self._transfer.put(
                 value,
                 type="dict",
@@ -204,13 +214,19 @@ class MooncakeObjectStore(BaseObjectStore):
                 config=self._replicate_config(),
                 field_schemas=_field_schemas_for_value(value, value_spec),
             ),
-            replica_num=self._replica_num,
+            total_seconds=_TRANSFER_RETRY_SECONDS,
+            retry_if=_is_mooncake_transfer_error,
         )
         return _MooncakeStoreObjectRef(payload=export_ref(ref))
 
     def get(self, ref: StoreObjectRef) -> ObjectStoreGetResult:
         remote_ref = import_ref(ref.payload)
-        value = _retry_transfer(lambda: self._transfer.get(remote_ref, type="dict"), replica_num=self._replica_num)
+        # A read retries only where another replica can serve it: a sole replica that is lost stays lost.
+        value = retry_until_deadline_sync(
+            lambda: self._transfer.get(remote_ref, type="dict"),
+            total_seconds=_TRANSFER_RETRY_SECONDS,
+            retry_if=lambda error: self._replica_num > 1 and _is_mooncake_transfer_error(error),
+        )
         return ObjectStoreGetResult(value=value, release_fn=MooncakeBundleTransfer.release_result)
 
     def remove(self, ref: StoreObjectRef) -> None:
@@ -222,14 +238,6 @@ class MooncakeObjectStore(BaseObjectStore):
         config = ReplicateConfig()
         config.replica_num = self._replica_num
         return config
-
-
-def _retry_transfer(operation: Callable[[], Any], *, replica_num: int) -> Any:
-    return retry_until_deadline_sync(
-        operation,
-        total_seconds=30.0,
-        retry_if=lambda error: replica_num > 1 and _is_mooncake_transfer_error(error),
-    )
 
 
 def _is_mooncake_transfer_error(error: Exception) -> bool:

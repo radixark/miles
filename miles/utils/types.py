@@ -188,9 +188,9 @@ class Sample:
     rollout_topk_token_ids: numpy.ndarray | None = None  # [response_length, k], int32; -1 pads unused slots
     rollout_topk_log_probs: numpy.ndarray | None = None  # [response_length, k], float32; -inf pads unused slots
     rollout_sampling_mask: RolloutSamplingMask | None = None
-    rollout_routed_experts: numpy.ndarray | None = (
-        None  # Routed experts from rollout engine. shape: (num_tokens-1, num_layers, moe_router_topk), dtype=int32
-    )
+    # Routed experts from rollout engine. shape: (num_tokens-1, num_layers, moe_router_topk),
+    # dtype: one of miles.utils.routed_experts.ROUTED_EXPERTS_DTYPES
+    rollout_routed_experts: numpy.ndarray | None = None
     rollout_indexer_topk: numpy.ndarray | None = (
         None  # Indexer topk from rollout engine. shape: (num_tokens-1, num_indexer_layers, index_topk), dtype=int32
     )
@@ -232,6 +232,8 @@ class Sample:
     trainer_model_id: str | None = None
 
     kv_cache_namespace: str | None = None
+
+    request_priority: int | None = None
 
     non_generation_time: float = 0.0  # time spent in non-generation steps
 
@@ -459,7 +461,7 @@ class Sample:
 
         Keeps identity / prompt fields (group_index, index, prompt, label,
         multimodal_inputs, metadata, generate_function_path, max_response_len,
-        agent_function_path, max_seq_len, routing_key) and restores everything else to dataclass defaults.
+        agent_function_path, max_seq_len, routing_key, request_priority) and restores everything else to dataclass defaults.
         """
         self.tokens = []
         self.multimodal_train_inputs = None

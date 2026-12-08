@@ -131,6 +131,7 @@ def _compute_metrics_from_samples(args, samples):
         prefix="weight_version/prefill_",
     )
     log_dict |= _compute_prefill_lag_metrics(samples)
+    log_dict |= _compute_r3_metrics(args, samples)
     if args.ci_test and args.ci_assert_prefill_lag_max is not None:
         _assert_prefill_lag_metrics(metrics=log_dict, bound=args.ci_assert_prefill_lag_max)
 
@@ -242,6 +243,22 @@ def _compute_prefill_lag_metrics(samples: list[Sample]) -> dict[str, float]:
     }
 
 
+def _compute_r3_metrics(args, samples: list[Sample]) -> dict[str, float]:
+    """Fractions of session turns the engine retracted and forced, from each turn's lifecycle segment."""
+    if not args.use_rollout_routing_replay:
+        return {}
+    segments = []
+    for sample in samples:
+        lifecycle = sample.metadata.get("lifecycle") or []
+        segments += lifecycle if isinstance(lifecycle, list) else [lifecycle]
+    log_dict = {}
+    if retractions := [segment["num_retractions"] for segment in segments if "num_retractions" in segment]:
+        log_dict["r3/retracted_turn_frac"] = sum(count > 0 for count in retractions) / len(retractions)
+    if forcing := [segment["routed_experts_forcing"] for segment in segments if "routed_experts_forcing" in segment]:
+        log_dict["r3/forced_turn_frac"] = sum(f["forced_tokens"] > 0 for f in forcing) / len(forcing)
+    return log_dict
+
+
 def _assert_prefill_lag_metrics(*, metrics: dict[str, float], bound: int) -> None:
     lag = metrics.get("weight_version/prefill_lag_max")
     stale_ratio = metrics.get("weight_version/prefill_stale_token_ratio")
@@ -323,7 +340,8 @@ def _compute_zero_std_metrics(args, all_samples: list[Sample]):
     interesting_sample_groups = [g for g in all_sample_groups.values() if _is_zero_std(g)]
 
     uniform_rewards = [g[0].get_reward_value(args) for g in interesting_sample_groups]
-    interesting_rewards = [str(round(reward, 1)) for reward in uniform_rewards if reward is not None]
+    # Only numeric rewards get a bucket: an aborted episode has None, and sglang OPD keeps the teacher's response dict.
+    interesting_rewards = [str(round(reward, 1)) for reward in uniform_rewards if isinstance(reward, Number)]
 
     counts = {reward: len(items) for reward, items in group_by(interesting_rewards).items()}
     log_dict = {f"zero_std/count_{reward}": count for reward, count in counts.items()}

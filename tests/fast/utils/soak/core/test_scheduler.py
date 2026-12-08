@@ -324,6 +324,14 @@ class TestSchedulerFormPreference:
         assert request is not None
         assert request.target.kind == "rollout"
 
+    def test_a_covered_kind_waits_while_another_kind_is_uncovered(self) -> None:
+        """A covered kind's faults cannot keep resetting the quiescence an uncovered kind waits for."""
+        scheduler = _scheduler({"actor": [_FakeForm(name="a")], "rollout": [_FakeForm(name="b")]})
+        events = self._proven("a", applied=True)
+        events += _polls([*_actors(), _cell_target(kind="rollout", cell_index=0)], start=4)
+
+        assert scheduler.choose(events=events, now=_LATER) is None
+
     def test_coverage_still_requires_quiescent_observations(self) -> None:
         """Missing coverage never bypasses the healthy observation gate."""
         scheduler = _scheduler({"actor": [_FakeForm()]}, quiescent_polls_required=2)

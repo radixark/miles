@@ -68,6 +68,7 @@ def test_native_sidecar_arguments_preserve_api_key(config, api_key, sidecar_ctx,
         dist_init_addr="127.0.0.1:18003",
         nccl_port=18004,
         host="127.0.0.1",
+        reachable_host="127.0.0.1",
         port=18000,
         disaggregation_bootstrap_port=None,
         engine_info_bootstrap_port=18005,
@@ -98,7 +99,6 @@ def sidecar_ctx():
     "name,value",
     [
         ("grpc_mode", True),
-        ("smg_grpc_mode", True),
         ("sidecar", "other.sidecar"),
         ("grpc_port", 9999),
         ("kv_events_config", '{"publisher": "other"}'),
@@ -109,7 +109,7 @@ def test_sidecar_rejects_conflicting_effective_settings(config, sidecar_ctx, sco
     args = make_engine_args(**{f"sglang_{name}": value}) if scope == "base" else make_engine_args()
     if scope == "group":
         group = group.model_copy(update={"overrides": {**group.overrides, name: value}})
-    with pytest.raises(ValueError, match="legacy gRPC mode" if name.endswith("grpc_mode") else name):
+    with pytest.raises(ValueError, match="legacy gRPC mode" if name == "grpc_mode" else name):
         sidecar_overrides(config, sglang=args.sglang, group=group, ctx=sidecar_ctx)
 
 

@@ -270,7 +270,7 @@ class RolloutRelatedConfig(BaseConfig):
                 "only the changed bytes to --update-weight-disk-dir; each engine's /pull_weights applies "
                 "them into a host-local checkpoint that the engine reloads from. "
                 "'ici' sends each bucket device to device over the ICI links of a TPU slice the trainer "
-                "shares with one engine (MILES_TPU_SHARED_SLICE on the trainer, SGLANG_TPU_SHARED_SLICE "
+                "shares with its engines (MILES_TPU_SHARED_SLICE on the trainer, SGLANG_TPU_SHARED_SLICE "
                 "on the engine). "
                 "'http-lora' is LoRA-only: rank 0 hands the adapter to each engine's LoRA load route over "
                 "HTTP (see --http-lora-ship), so the trainer and the engines need not share a vendor, an "
@@ -304,6 +304,16 @@ class RolloutRelatedConfig(BaseConfig):
                 "(changed tensors only) per sync, written by the trainer and read by every "
                 "rollout host. Required for --update-weight-transfer-mode=disk-delta, and the "
                 "adapter staging directory of --http-lora-ship path."
+            )
+        ),
+    ] = None
+    update_weight_disk_reload_wave: A[
+        int | None,
+        Arg(
+            help=(
+                "How many rollout engines reload a disk-delta sync at once; all of them when unset. Each engine "
+                "stages its shard of the new weights in host memory while it reloads, so engines sharing a host "
+                "can reload in smaller waves to bound that host's peak memory."
             )
         ),
     ] = None

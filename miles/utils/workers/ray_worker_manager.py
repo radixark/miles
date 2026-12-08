@@ -363,6 +363,7 @@ class _BaseActorManager(Generic[SpecT]):
     spec: SpecT
     actor_handle: ray.actor.ActorHandle | None
     self_addrs: NamedHostAndPorts | None = None
+    node_ip: str | None = None
     local_gpu_ids: list[int] | None = None
     gpu_slot_index: int | None
 
@@ -396,6 +397,7 @@ class _BaseActorManager(Generic[SpecT]):
                 external_host=wrap_ipv6(external_ip) if external_ip else None,
             )
 
+        self.node_ip = node_ip
         self.self_addrs = allocated
 
     async def _assert_static_port_is_free(self, *, port: int, port_name: str, node_ip: str) -> None:
@@ -456,9 +458,9 @@ class _BaseActorManager(Generic[SpecT]):
 
         try:
             ray.kill(self.actor_handle)
-            logger.info(f"Killed actor at {self=}")
+            logger.info(f"Killed actor {self.name}")
         except Exception as e:
-            logger.warning(f"Failed to kill actor at {self=} ({e})")
+            logger.warning(f"Failed to kill actor {self.name} ({e})")
 
     async def _shutdown_gracefully(self) -> None:
         pass
@@ -469,7 +471,7 @@ class _BaseActorManager(Generic[SpecT]):
                 self.actor_handle.report_process_end.remote(), timeout=observers.END_PROCESS_TIMEOUT_S
             )
         except Exception as e:
-            logger.warning(f"Reporting the end of {self=} to its run observers failed ({e!r}); killing it anyway")
+            logger.warning(f"Reporting the end of {self.name} to its run observers failed ({e!r}); killing it anyway")
 
     @property
     def name(self) -> str:
@@ -510,6 +512,7 @@ class _CommandActorManager(_BaseActorManager[BaseCommandSpec]):
                 **self.self_addrs,
                 **self.parent.actors[0].master_mode_addrs,
             },
+            reachable_host=self.node_ip,
             pool_addrs=self.manager.get_addrs(),
             local_gpu_ids=self.local_gpu_ids,
         )
@@ -522,7 +525,7 @@ class _CommandActorManager(_BaseActorManager[BaseCommandSpec]):
         try:
             await asyncio.wait_for(self.actor_handle.shutdown.remote(), timeout=_SHUTDOWN_TIMEOUT)
         except Exception as e:
-            logger.warning(f"Graceful shutdown of {self=} failed ({e})")
+            logger.warning(f"Graceful shutdown of {self.name} failed ({e})")
 
 
 @dataclass
