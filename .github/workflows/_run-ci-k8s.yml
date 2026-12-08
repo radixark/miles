@@ -150,11 +150,15 @@ jobs:
           driver_label="$DRIVER_LABEL_KEY=$RUNNER_NAME"
           # A release of this runner that is still installed belongs to a job that died before its cleanup step.
           # `true` is the value of a job from before the runner's name; drop it together with the last step's.
-          # Drivers go first and in the foreground, for the reason the last step gives.
+          # Drivers go first, and each release's pods must be gone before the next listing, for the reason the
+          # last step gives.
           for owner in "$RUNNER_NAME" true; do
             for key in "$DRIVER_LABEL_KEY" "$RUN_LABEL_KEY"; do
-              helm list --namespace "$namespace" --selector "$key=$owner" --short \
-                | xargs -r -n1 helm uninstall --namespace "$namespace" --cascade foreground --wait
+              for stale in $(helm list --namespace "$namespace" --selector "$key=$owner" --short); do
+                helm uninstall "$stale" --namespace "$namespace" --wait
+                kubectl wait --for=delete pod --selector "app.kubernetes.io/instance=$stale" --namespace "$namespace" \
+                  --timeout 10m
+              done
             done
           done
           helm dependency build charts/miles-workbench
@@ -236,10 +240,12 @@ jobs:
         run: |
           set -uo pipefail
           [ -n "${DRIVER_RELEASE:-}" ] || exit 0
-          # The launcher runs under `kubectl exec`, so the pod's SIGTERM misses it, and it keeps installing
-          # runs until the pod is gone. A background cascade returns while the pod is still terminating, and
-          # a run installed after the sweep below stays.
-          helm uninstall "$DRIVER_RELEASE" --namespace "$K8S_NAMESPACE" --ignore-not-found --cascade foreground --wait
+          helm uninstall "$DRIVER_RELEASE" --namespace "$K8S_NAMESPACE" --ignore-not-found --wait
+          # The launcher runs under `kubectl exec`, so the pod's SIGTERM misses it, and it keeps installing runs
+          # until the pod is gone. helm returns while the pod is still terminating, and a run installed after the
+          # sweep below would stay.
+          kubectl wait --for=delete pod --selector "app.kubernetes.io/instance=$DRIVER_RELEASE" \
+            --namespace "$K8S_NAMESPACE" --timeout 10m
           # Removing the driver kills a launcher before it tears its runs down, and those keep their
           # GPUs. MILES_SCRIPT_CI_RUNNER gave them the launcher's CI_LABEL with this runner's name. A tree from
           # before that variable reads MILES_SCRIPT_CI_RUN and labels them `true`: drop that value, and the
