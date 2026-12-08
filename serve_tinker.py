@@ -39,6 +39,7 @@ async def serve(args, *, disposer: Disposer):
     full_hf_config = load_hf_config(args.hf_checkpoint)
     hf_config = full_hf_config.get_text_config()
     max_tokens_per_datum = hf_config.max_position_embeddings
+    trainer_token_limit = max_tokens_per_datum
     if args.max_tokens_per_gpu is not None:
         # The trainer pads each packed microbatch to this multiple.
         pad_size = args.raw_megatron.base_args["tensor_model_parallel_size"] * args.data_pad_size_multiplier
@@ -106,7 +107,8 @@ async def serve(args, *, disposer: Disposer):
         * args.raw_megatron.base_args["context_parallel_size"]
     )
     if args.tinker_training_only:
-        config.batch_token_budget = min(config.max_tokens_per_request, max_tokens_per_datum * dp_size)
+        config.batch_token_budget = trainer_token_limit * dp_size
+        config.max_tokens_per_request = max(config.max_tokens_per_request, config.batch_token_budget)
     service = TinkerService(MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size), config)
 
     server = uvicorn.Server(

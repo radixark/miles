@@ -16,12 +16,17 @@ _ = tinker_startup
 
 
 class TestServe:
+    @pytest.mark.parametrize("per_gpu_budget,expected_batch_budget", [(4096, 8192), (8192, 16384)])
     async def test_training_only_starts_trainer_without_inference(
-        self, tinker_startup: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+        self,
+        tinker_startup: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+        per_gpu_budget: int,
+        expected_batch_budget: int,
     ) -> None:
         tinker_startup.args.starts_inference_engines = False
         tinker_startup.args.tinker_training_only = True
-        tinker_startup.args.max_tokens_per_gpu = 4096
+        tinker_startup.args.max_tokens_per_gpu = per_gpu_budget
         tinker_startup.args.data_pad_size_multiplier = 1
         configs = []
         original_service = serve_tinker.TinkerService
@@ -37,7 +42,8 @@ class TestServe:
         assert tinker_startup.trainer.request is not None
         assert not tinker_startup.controller.initialized
         assert http_utils._client_concurrency == 0
-        assert configs[0].batch_token_budget == 8192
+        assert configs[0].batch_token_budget == expected_batch_budget
+        assert configs[0].max_tokens_per_datum == 4096
 
     async def test_training_only_rejects_sampling(self) -> None:
         backend = MilesBackend(trainer=object(), router_url=None, lora_layout=None)
