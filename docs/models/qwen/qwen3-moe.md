@@ -107,8 +107,7 @@ python scripts/run_qwen3_235b_a22b.py
 ```bash
 --rollout-num-gpus-per-engine 32
 --sglang-mem-fraction-static 0.7
---sglang-enable-dp-attention
---sglang-dp-size 4
+--sglang-attn-dp-size 4
 --sglang-ep-size 32
 --sglang-enable-dp-lm-head
 --sglang-cuda-graph-bs-decode 1 2 4 8 16 24 ... 256

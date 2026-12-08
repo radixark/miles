@@ -649,6 +649,14 @@ weights, gradients and Adam state on the host and steps Adam on the CPU, and
 same policy through torchtitan's parallelize functions but have not been run that way.
 `--offload-train-target=disk` (the rollout-window backup) remains Megatron-only.
 
+**On TPU, `--titan-params-on-device` keeps the weights and gradients on the device.** With
+`--optimizer-cpu-offload`, FSDP otherwise copies each layer's fp32 shard to the device on every microbatch and every
+gradient back. With the flag, the fp32 weights and gradients stay in HBM, and only the AdamW update runs on the host:
+one gradient copy down and one weight copy up per step. On Qwen3-30B-A3B over four v7x devices, the trainer's
+training phase drops from 268 s to 140 s, and HBM peaks at ~90.5 of 103 GB. The flag needs about 8 bytes per
+parameter per FSDP rank of HBM on top of activations. It excludes `--stream-optimizer-state-to-disk`,
+`--offload-train` and a KL reference model (`--kl-coef`, `--use-kl-loss`), and is accepted on TPU only.
+
 **[LoRA](/advanced/lora) covers the Linear projections of `qwen3` models only.** torchtitan's converter adapts a
 projection by name in every layer at once, so MoE routed experts and per-layer target sets
 are refused at launch; use `--target-modules attn` on MoE models (not yet run end to end). Expert LoRA
@@ -771,8 +779,7 @@ Any flag `python -m sglang.launch_server` accepts, Miles accepts with a `--sglan
 
 ```bash
 --sglang-ep-size 8
---sglang-enable-dp-attention
---sglang-dp-size 8
+--sglang-attn-dp-size 8
 --sglang-mem-fraction-static 0.7
 --sglang-log-level INFO
 ```

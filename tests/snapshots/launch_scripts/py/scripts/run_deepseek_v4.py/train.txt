@@ -131,7 +131,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --sglang-fp8-gemm-backend auto
   --sglang-moe-runner-backend auto
   --sglang-tp-size 4
-  --sglang-dp-size 1
+  --sglang-attn-dp-size 1
   --sglang-ep-size 4
   --router-health-success-threshold 1
   --router-health-check-interval-secs 15

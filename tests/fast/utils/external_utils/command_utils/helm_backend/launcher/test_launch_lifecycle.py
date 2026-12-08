@@ -272,7 +272,7 @@ class TestAGuardedLaunch:
             "check": True,
         }
         upgrade = guard.kwargs_of("upgrade")
-        assert (upgrade["release"], upgrade["namespace"], upgrade["ci_run"]) == (_RELEASE, "rl", False)
+        assert (upgrade["release"], upgrade["namespace"], upgrade["ci_runner"]) == (_RELEASE, "rl", "")
         assert Path(upgrade["values_files"][-1]) == _written_values_path(tmp_path)
         assert recorded.kubectl == []
         assert recorded.upgraded == []

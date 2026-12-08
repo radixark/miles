@@ -1131,12 +1131,13 @@ class TestClusterBackend:
         with pytest.raises(AssertionError, match="--use-distributed-post"):
             miles_validate_args(args)
 
-    def test_refuses_a_kubernetes_run_that_uses_the_output_store(self):
-        """Its launcher renders engine commands before it points Mooncake at the in-cluster master."""
+    def test_a_kubernetes_run_may_use_the_output_store(self):
+        """Its engines name the store their pod address and the in-cluster master, so it has nothing to refuse."""
         args = self._parse(["--cluster-backend", "kubernetes", "--num-rollout", "1", "--use-output-store"])
 
-        with pytest.raises(AssertionError, match="--use-output-store"):
-            miles_validate_args(args)
+        miles_validate_args(args)
+
+        assert args.use_output_store
 
     def test_refuses_a_kubernetes_run_that_drives_multi_lora(self, tmp_path: Path, monkeypatch) -> None:
         """The multi-LoRA controller calls into RayWorkerManager, which this backend never instantiates."""
@@ -1384,7 +1385,7 @@ def test_sglang_parallel_sizes_keep_server_args_destinations():
         [
             "--sglang-tp-size",
             "6",
-            "--sglang-data-parallel-size",
+            "--sglang-attention-data-parallel-size",
             "2",
             "--sglang-pipeline-parallel-size",
             "3",
@@ -1396,7 +1397,6 @@ def test_sglang_parallel_sizes_keep_server_args_destinations():
     )
     args.rollout_num_gpus_per_engine = 8 * args.sglang_pp_size
     args.true_on_policy_mode = False
-    args.sglang_enable_dp_attention = True
     args.loss_type = "policy_loss"
     args.use_session_server = False
     args.recompute_logprobs_via_prefill = False
@@ -1404,7 +1404,7 @@ def test_sglang_parallel_sizes_keep_server_args_destinations():
     validate_sglang_args(args)
 
     assert args.sglang_tp_size == 8
-    assert args.sglang_dp_size == 2
+    assert args.sglang_attn_dp_size == 2
     assert args.sglang_pp_size == 3
     assert args.sglang_ep_size == 4
     assert args.sglang_attn_cp_size == 5
@@ -2027,6 +2027,16 @@ class TestIndepDpBatchSchedule:
         assert args.use_dynamic_batch_size
 
 
+def test_trainer_fault_tolerance_refuses_a_single_mooncake_replica():
+    """Trainers contribute the Mooncake segments, so a killed trainer would take the only copy of what it held."""
+    args = _parse_megatron_args(
+        ["--cluster-backend", "kubernetes", "--use-fault-tolerance", "--ft-components", "train"] + DYNAMIC_BATCH_ARGS
+    )
+
+    with pytest.raises(AssertionError, match="--mooncake-replica-num 2 or more"):
+        miles_validate_args(args)
+
+
 def test_rollout_fault_tolerance_rejects_a_dedicated_eval_fleet():
     """The eval fleet pins engine addresses once, so a healed eval cell would be skipped silently."""
     parser = get_megatron_arg_parser()
@@ -2450,39 +2460,61 @@ class TestSessionServerPauseGenerationMode:
         with pytest.raises(AssertionError, match="does not support --partial-rollout"):
             miles_validate_args(args)
 
-    @pytest.mark.parametrize(
-        ("extra", "expect_warning"),
-        [
-            (
-                ["--use-session-server", "--use-rollout-routing-replay", "--pause-generation-mode", "retract"],
-                True,
-            ),
-            (["--use-session-server", "--pause-generation-mode", "retract"], False),
-            (["--use-rollout-routing-replay", "--pause-generation-mode", "retract"], False),
-            (
-                [
-                    "--use-session-server",
-                    "--use-rollout-routing-replay",
-                    "--colocate",
-                    "--pause-generation-mode",
-                    "abort",
-                ],
-                False,
-            ),
-            (
-                ["--use-session-server", "--use-rollout-routing-replay", "--pause-generation-mode", "in_place"],
-                False,
-            ),
-        ],
-    )
-    def test_retract_r3_warning(self, caplog, extra, expect_warning):
-        args = self._parse(extra)
+    @pytest.mark.parametrize("version", ["v1", "v2"])
+    @pytest.mark.parametrize("mode", ["abort", "in_place", "retract"])
+    def test_r3_warns_only_retract_about_retracted_turns(self, caplog, version, mode):
+        args = self._parse(
+            ["--use-session-server", version, "--use-rollout-routing-replay", "--pause-generation-mode", mode]
+        )
 
         with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
             miles_validate_args(args)
 
-        warned = any("R3 payloads can become very large" in record.message for record in caplog.records)
-        assert warned is expect_warning
+        warned = any("a turn retracted while decoding" in record.message for record in caplog.records)
+        assert warned is (mode == "retract")
+        assert not any("R3 payloads can become very large" in record.message for record in caplog.records)
+
+    def test_r3_retract_warning_is_silent_with_forcing(self, caplog):
+        args = self._parse(
+            [
+                "--use-session-server",
+                "--use-rollout-routing-replay",
+                "--use-rollout-routing-replay-forcing",
+                "--pause-generation-mode",
+                "retract",
+            ]
+        )
+
+        with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
+            miles_validate_args(args)
+
+        assert not any("a turn retracted while decoding" in record.message for record in caplog.records)
+
+
+class TestRoutingReplayForcingValidation:
+    _R3_V1 = ["--use-rollout-routing-replay", "--use-session-server"]
+
+    def _validate(self, extra):
+        argv = ["--use-rollout-routing-replay-forcing", *extra, "--num-rollout", "1", *REQUIRED_ARGS]
+        miles_validate_args(get_megatron_arg_parser().parse_args(argv))
+
+    @pytest.mark.parametrize("policy", [[], ["--sglang-router-policy", "consistent_hashing"]])
+    def test_a_v1_session_layout_that_pins_sessions_passes(self, policy):
+        self._validate([*self._R3_V1, *policy])
+
+    @pytest.mark.parametrize(
+        ("extra", "reason"),
+        [
+            (["--use-session-server"], "and --use-session-server v1"),
+            (["--use-rollout-routing-replay"], "and --use-session-server v1"),
+            ([*_R3_V1, "v2"], "and --use-session-server v1"),
+            ([*_R3_V1, "--router", "miles"], "pins a session to one engine"),
+            ([*_R3_V1, "--sglang-router-policy", "round_robin"], "pins a session to one engine"),
+        ],
+    )
+    def test_a_layout_forcing_cannot_serve_is_refused(self, extra, reason):
+        with pytest.raises(ValueError, match=reason):
+            self._validate(extra)
 
 
 class TestSnapshotEvalValidation:
@@ -3213,8 +3245,8 @@ class TestMultiLoRAValidation:
 
     @pytest.mark.parametrize(
         "attention_dp",
-        [["--sglang-attn-dp-size", "2"], ["--sglang-enable-dp-attention", "--sglang-dp-size", "2"]],
-        ids=["attn-dp-size", "deprecated-enable-dp-attention"],
+        [["--sglang-attn-dp-size", "2"], ["--sglang-attention-data-parallel-size", "2"]],
+        ids=["attn-dp-size", "attention-data-parallel-size"],
     )
     def test_rejects_sglang_attention_dp(self, attention_dp):
         """Attention DP serves only pinned adapters, which multi-LoRA could never swap out of its slots."""
@@ -3347,13 +3379,12 @@ class TestDebugUnifiedGradFusedLogprobArgument:
             [
                 "--sglang-tensor-parallel-size",
                 "2",
-                "--sglang-data-parallel-size",
+                "--sglang-attention-data-parallel-size",
                 "3",
                 "--sglang-pipeline-parallel-size",
                 "4",
                 "--sglang-expert-parallel-size",
                 "5",
-                "--sglang-enable-dp-attention",
             ],
             (2, 3, 4, 5),
         ),
@@ -3361,13 +3392,12 @@ class TestDebugUnifiedGradFusedLogprobArgument:
             [
                 "--sglang-tp-size",
                 "2",
-                "--sglang-dp-size",
+                "--sglang-attn-dp-size",
                 "3",
                 "--sglang-pp-size",
                 "4",
                 "--sglang-ep-size",
                 "5",
-                "--sglang-enable-dp-attention",
             ],
             (2, 3, 4, 5),
         ),
@@ -3379,8 +3409,9 @@ def test_sglang_parallel_sizes_use_short_namespace_fields(parallel_args, expecte
     RouterConfig.add_arguments(parser)
     args = parser.parse_args(parallel_args)
 
-    assert (args.sglang_tp_size, args.sglang_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected
+    assert (args.sglang_tp_size, args.sglang_attn_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected
     assert not hasattr(args, "sglang_tensor_parallel_size")
+    assert not hasattr(args, "sglang_attention_data_parallel_size")
     assert not hasattr(args, "sglang_data_parallel_size")
     assert not hasattr(args, "sglang_pipeline_parallel_size")
     assert not hasattr(args, "sglang_expert_parallel_size")
@@ -3395,7 +3426,7 @@ def test_sglang_parallel_sizes_use_short_namespace_fields(parallel_args, expecte
     validate_sglang_args(args)
 
     assert args.sglang_tp_size == 8
-    assert (args.sglang_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected[1:]
+    assert (args.sglang_attn_dp_size, args.sglang_pp_size, args.sglang_ep_size) == expected[1:]
 
 
 def test_sglang_parallel_size_aliases_keep_last_value():
@@ -4588,7 +4619,6 @@ class TestMultimodalTokenSpaceProcessingArgs:
         "model_config_parser": "auto",
         "json_model_override_args": "{}",
         "image_processor_backend": "auto",
-        "disable_fast_image_processor": False,
         "mm_process_config": None,
         "token_space_preprocess_cache_dir": None,
         "mm_attention_backend": None,

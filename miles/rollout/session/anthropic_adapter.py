@@ -14,6 +14,7 @@ except ImportError:
     is_server_tool = None
 
 from miles.rollout.session.core import JSON_MEDIA_TYPE, _render_json
+from miles.utils.http_utils import NO_RETRY_HEADER
 
 
 def anthropic_adapter_available() -> bool:
@@ -22,7 +23,7 @@ def anthropic_adapter_available() -> bool:
 
 
 # Preserve end-to-end error metadata; drop headers tied to the replaced body.
-_ANTHROPIC_ERROR_HEADER_ALLOWLIST = ("www-authenticate", "retry-after", "x-request-id")
+_ANTHROPIC_ERROR_HEADER_ALLOWLIST = ("www-authenticate", "retry-after", "x-request-id", NO_RETRY_HEADER)
 _ANTHROPIC_ERROR_HEADER_PREFIXES = ("x-ratelimit-", "anthropic-ratelimit-")
 
 

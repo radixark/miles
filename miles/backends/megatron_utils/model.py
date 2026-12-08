@@ -74,6 +74,7 @@ from .lora.checkpoint import restore_single_lora, save_single_lora
 from .lora.native.checkpoint import NativeAdapterSlots
 from .lora.utils import is_lora_enabled, is_lora_model, patch_param_grad_buffer_for_colocate_mode_lora
 from .model_provider import get_model_provider_func
+from .optimizer_utils import is_chunked_optimizer_state_offload_enabled
 from .parallel import get_packed_seq_params
 
 logger = logging.getLogger(__name__)
@@ -617,7 +618,15 @@ def train_one_step(
     disable_optimizer = args.debug_disable_optimizer or optimizer is None
     if args.enable_sample_ownership_checker:
         sample_consumption_start = data_iterator[0].offset
+    chunked_offload = not disable_optimizer and is_chunked_optimizer_state_offload_enabled(args)
+    pre_forward_param_sync = chunked_offload and optimizer.optimizer_state_offload_requires_pre_forward_param_sync()
+    if chunked_offload and not pre_forward_param_sync:
+        optimizer.offload_optimizer_state_for_forward()
     _zero_grads(model, optimizer, disable_optimizer)
+    if pre_forward_param_sync:
+        optimizer.ensure_master_weights_for_pre_forward_param_sync()
+        optimizer.start_param_sync_for_bucket_group_subset(force_sync=True)
+        optimizer.offload_optimizer_state_for_forward()
 
     if (x := args.custom_megatron_before_train_step_hook_path) is not None:
         from miles.utils.args.custom_view import compute_custom_function_config
@@ -727,6 +736,8 @@ def train_one_step(
     )
 
     if outcome == TrainStepOutcome.NORMAL:
+        if chunked_offload and args.save_local_weight_checksum:
+            optimizer.synchronize_optimizer_state_for_checkpoint()
         dump_local_weight_checksums(args=args, model=model, optimizer=optimizer)
         if args.enable_witness:
             witness_dump_and_clear_stale(model=model, witness_info=witness_info, optimizer=optimizer)
@@ -743,12 +754,16 @@ def train_one_step(
     return {}, grad_norm, outcome
 
 
-def finalize_model_grads_with_empty_cache(*args, finalize=finalize_model_grads, **kwargs):
+def finalize_model_grads_with_empty_cache(
+    *args, finalize=finalize_model_grads, chunked_offload_optimizer: MegatronOptimizer | None = None, **kwargs
+):
     # TODO: this is an ad-hoc method and we should figure out why the oom happens in the first place.
     device = torch.cuda.current_device()
     free, total = torch.cuda.mem_get_info(device)
     if free / total < 0.1:
         clear_memory()
+    if chunked_offload_optimizer is not None:
+        chunked_offload_optimizer.prefetch_optimizer_state_for_gradient_finalization()
     from .lora.utils import reduce_marked_lora_grads
 
     reduce_marked_lora_grads(args[0])
@@ -773,7 +788,13 @@ def setup_train_iteration_config(args, model, optimizer, disable_optimizer):
     if is_lora_enabled(args) and args.megatron_to_hf_mode == "bridge":
         # Bridge expert adapters sum their EP-replicated grads in finalize; other runs need no Bridge
         from megatron.bridge.peft.utils import finalize_model_grads_with_expert_adapter_sync as finalize
-    config.finalize_model_grads_func = partial(finalize_model_grads_with_empty_cache, finalize=finalize)
+    finalize_kwargs = {"finalize": finalize}
+    if not disable_optimizer and is_chunked_optimizer_state_offload_enabled(args):
+        finalize_kwargs["chunked_offload_optimizer"] = optimizer
+    config.finalize_model_grads_func = partial(
+        finalize_model_grads_with_empty_cache,
+        **finalize_kwargs,
+    )
     return config
 
 
@@ -825,6 +846,8 @@ def train(
     if args.reset_optimizer_states and not disable_optimizer:
         if is_first_replica_megatron_main_rank():
             logger.info("Reset optimizer states")
+        if is_chunked_optimizer_state_offload_enabled(args):
+            optimizer.synchronize_optimizer_state_for_checkpoint()
         reset_optimizer_states(optimizer)
 
     if args.backend.manual_gc:
@@ -947,6 +970,9 @@ def train(
     if pre_hook_enabled:
         disable_forward_pre_hook(model)
 
+    if not disable_optimizer and is_chunked_optimizer_state_offload_enabled(args):
+        optimizer.offload_optimizer_state_for_forward()
+
     return train_step_outcome
 
 
@@ -978,6 +1004,8 @@ def save(
         hashes = compute_model_hashes_by_layer(model)
     if should_disable_forward_pre_hook(args):
         disable_forward_pre_hook(model)
+    if optimizer is not None and is_chunked_optimizer_state_offload_enabled(args):
+        optimizer.synchronize_optimizer_state_for_checkpoint()
 
     if is_lora_model(model):
         assert adapter_slots is not None, "a LoRA --save needs the model's adapter slots"
@@ -1031,6 +1059,7 @@ def initialize_model_and_optimizer(
         role=role,
         checkpointing_context=checkpointing_context,
         resume_from_ckpt=resume_from_ckpt,
+        adapter_no_load_optim=bool(args.backend.no_load_optim),
     )
     return model, optimizer, opt_param_scheduler, load_output
 
@@ -1065,6 +1094,7 @@ def load_model_state(
     checkpointing_context: dict | None,
     resume_from_ckpt: bool,
     adapter_slots: BridgeAdapterSlots | NativeAdapterSlots | None = None,
+    adapter_no_load_optim: bool,
 ) -> LoadCheckpointOutput:
     if is_multi_lora_enabled(args) and args.megatron_to_hf_mode == "bridge":
         # Hide adapter params so the bridge's conversion-task walk doesn't see them
@@ -1109,7 +1139,12 @@ def load_model_state(
     adapter_iteration, adapter_first_rollout = None, 0
     if is_lora_enabled(args) and role == "actor" and args.lora_adapter_path is not None:
         restored = restore_single_lora(
-            model, args, adapter_slots=adapter_slots, optimizer=optimizer, opt_param_scheduler=opt_param_scheduler
+            model,
+            args,
+            adapter_slots=adapter_slots,
+            optimizer=optimizer,
+            opt_param_scheduler=opt_param_scheduler,
+            adapter_no_load_optim=adapter_no_load_optim,
         )
         adapter_iteration, adapter_first_rollout = restored.iteration, restored.first_rollout
         if adapter_iteration is not None:
@@ -1117,6 +1152,8 @@ def load_model_state(
             restored_trained_iteration = True
             scheduler_restored = restored.scheduler_restored
 
+    if optimizer is not None and is_chunked_optimizer_state_offload_enabled(args):
+        optimizer.offload_optimizer_state_for_forward()
     check_peak_gpu_memory_after_load(args)
     clear_memory()
 
