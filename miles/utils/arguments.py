@@ -1886,9 +1886,10 @@ def miles_validate_args(args):
             "adapter into the model params without refreshing the streamed main params"
         )
         assert not args.optimizer_cpu_offload, "--stream-optimizer-state-to-disk excludes --optimizer-cpu-offload"
-        assert (
-            _muon_disk_state or not args.offload_optimizer_states
-        ), "--stream-optimizer-state-to-disk excludes --offload-optimizer-states"
+        assert _muon_disk_state or not (
+            args.offload_optimizer_states
+            or (args.chunked_optimizer_state_offload and args.optimizer_state_offload_fraction > 0.0)
+        ), "--stream-optimizer-state-to-disk excludes --chunked-optimizer-state-offload / --offload-optimizer-states"
         assert (
             not args.use_precision_aware_optimizer
         ), "--stream-optimizer-state-to-disk requires mcore to hold the fp32 main params"
@@ -1914,6 +1915,12 @@ def miles_validate_args(args):
             "--stream-optimizer-state-page-cache-mb caps the Megatron Adam bucket store; it needs "
             "--stream-optimizer-state-to-disk and is not supported on other backends"
         )
+
+    if args.enable_witness and args.train_backend == "megatron":
+        assert not (
+            (args.chunked_optimizer_state_offload or args.offload_optimizer_states)
+            and args.optimizer_state_offload_fraction > 0.0
+        ), "--enable-witness does not support --chunked-optimizer-state-offload (offloaded optimizer state lives on CPU)"
 
     if args.async_max_concurrent_samples is not None:
         assert args.async_max_concurrent_samples >= args.n_samples_per_prompt, (
