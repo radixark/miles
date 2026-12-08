@@ -35,7 +35,7 @@ from miles.utils.external_utils.command_utils.common import (
 )
 from miles.utils.external_utils.command_utils.helm_backend import naming
 from miles.utils.external_utils.command_utils.helm_backend.launcher import manifest_diff
-from miles.utils.external_utils.command_utils.helm_backend.launcher.command_wrapper import CI_LABEL, Helm, Kubectl
+from miles.utils.external_utils.command_utils.helm_backend.launcher.command_wrapper import Helm, Kubectl, ci_selector
 from miles.utils.external_utils.command_utils.helm_backend.launcher.hot_restart import (
     compute_orchestrator_object_key,
     plan_hot_restart,
@@ -132,8 +132,8 @@ def execute_train(
         specs = compute_specs(args)
         static_connections = compute_static_connections(specs, scaling=scaling)
 
-    if config.ci_run:
-        _uninstall_leftover_ci_releases(namespace, keep_run_id=run_id)
+    if config.ci_runner:
+        _uninstall_leftover_ci_releases(namespace, ci_runner=config.ci_runner, keep_run_id=run_id)
     Helm.build_dependencies(chart)
 
     orchestrator_command = (
@@ -247,7 +247,7 @@ def execute_train(
         namespace=namespace,
         chart=chart,
         values_files=values_files,
-        ci_run=config.ci_run,
+        ci_runner=config.ci_runner,
     )
 
     if not deploys_orchestration_script:
@@ -488,8 +488,8 @@ def _belongs_to_run(release: str, *, run_id: str) -> bool:
         return False
 
 
-def _uninstall_leftover_ci_releases(namespace: str, *, keep_run_id: str) -> list[str]:
-    listed = Helm.list_releases(namespace=namespace, selector=f"{CI_LABEL}=true")
+def _uninstall_leftover_ci_releases(namespace: str, *, ci_runner: str, keep_run_id: str) -> list[str]:
+    listed = Helm.list_releases(namespace=namespace, selector=ci_selector(ci_runner))
     releases = [release for release in listed if not _belongs_to_run(release, run_id=keep_run_id)]
     for release in releases:
         logger.info(f"Uninstalling the leftover ci release {release} before this run installs its own")

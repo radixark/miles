@@ -55,9 +55,9 @@ class LaunchGuard:
         Kubectl.delete_job(name, namespace=namespace, check=check)
 
     def upgrade(
-        self, *, release: str, namespace: str, chart: str | Path, values_files: list[str | Path], ci_run: bool
+        self, *, release: str, namespace: str, chart: str | Path, values_files: list[str | Path], ci_runner: str
     ) -> None:
-        Helm.upgrade(release=release, namespace=namespace, chart=chart, values_files=values_files, ci_run=ci_run)
+        Helm.upgrade(release=release, namespace=namespace, chart=chart, values_files=values_files, ci_runner=ci_runner)
 
     def get_manifest(self, release: str, namespace: str) -> Manifest | None:
         return Helm.get_manifest(release, namespace)
@@ -68,7 +68,9 @@ class CommandUtilConfig:
     cluster_backend: ClusterBackend = ClusterBackend.RAY
     namespace: str = ""
     helm_values: tuple[str, ...] = ()
-    ci_run: bool = False
+    # The CI runner whose job launches this; empty outside CI. A runner takes one job at a time, so a CI release
+    # that carries its name and is not this run's is a leftover.
+    ci_runner: str = ""
 
     @classmethod
     def from_env(cls, **kwargs: Any) -> CommandUtilConfig:

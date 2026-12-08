@@ -116,20 +116,6 @@ affinity:
       fieldPath: metadata.annotations['{{ .annotation }}']
 {{- end }}
 
-{{- define "miles-run.shmVolume" -}}
-{{- with .Values.infra.devShm -}}
-- name: dev-shm
-  {{- include "miles-common.volumeSource" . | trim | nindent 2 }}
-{{- end }}
-{{- end }}
-
-{{- define "miles-run.shmVolumeMount" -}}
-{{- with .Values.infra.devShm -}}
-- name: dev-shm
-  mountPath: {{ .mountPath | quote }}
-{{- end }}
-{{- end }}
-
 {{- define "miles-run.containerDefaults" -}}
 {{- include "miles-run.containerDefaultsWith" (dict "context" . "extraMounts" "") }}
 {{- end }}

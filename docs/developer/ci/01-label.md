@@ -8,6 +8,7 @@ A label is a GitHub PR label that changes what CI runs or how it fails. Three ki
 |---|---|---|
 | Domain label | `run-ci-megatron` | selects which tests run |
 | Dispatch label | `run-on-blackwell` | selects which GPU generation runs them |
+| Cluster-backend label | `run-on-ray` | runs the stages that can run either cluster backend on Ray instead of Kubernetes |
 | Scope label | `run-ci-image` | run every enabled tag except `long`, `ft-short`, and `ft-long` |
 | Cadence/scope label | `nightly` | select nightly cadence and every enabled tag except `long` and `ft-long`, with fast-fail disabled |
 | Scope label | `run-ci-all` | run every enabled tag |
@@ -52,13 +53,17 @@ Each CUDA test declares `num_gpus`, the minimum count preserving all cases, and 
 | both | a test supporting both generations runs **twice**, once per generation |
 | `run-ci-blackwell-only` | every test that can *only* run on Blackwell, across all domains |
 
-`run-on-*` is what permits a test to execute outside its home stage. Without one — a plain PR, nightly, weekly, release, or a called workflow — nothing moves, so those runs select exactly what they always did.
+`run-on-hopper` / `run-on-blackwell` is what permits a test to execute outside its home stage. Without one — a plain PR, nightly, weekly, release, or a called workflow — nothing moves, so those runs select exactly what they always did.
 
 `run-ci-blackwell-only` and `run-on-blackwell` are one preposition apart and mean different things. The first runs the Blackwell-exclusive tests; the second moves whatever it can onto Blackwell. The `-only` suffix is the reminder.
 
 The generation order `hopper, blackwell` is the default-dispatch preference: a test supporting both lands on Hopper unless asked otherwise, because one Blackwell host against four-plus Hopper hosts would otherwise saturate the Blackwell queue. Adding Blackwell capacity is a change to `tests/ci/hardware.py::CUDA_STAGES`; nothing else routes.
 
 Each generation keeps its own performance baseline, keyed on the stage that executed the run — see [Metric history & regression gate](/developer/ci/03-metric-history-gate). A test dispatched to both owns two independent series, so Blackwell numbers never regress against Hopper ones.
+
+## Cluster-backend label: `run-on-ray`
+
+A pull request runs every stage that can run either [cluster backend](/developer/ci/00-stage#cluster-backend) on Kubernetes; `run-on-ray` runs them on Ray instead, for example to test a change to `miles/ray_backend/` before it merges. It selects no tests by itself and, like the dispatch labels, is independent of the domain labels: `run-ci-ft-short` + `run-on-ray` runs the `ft-short` tests that support Ray, on Ray. Tests that support only Kubernetes do not run, and tests that support only Ray run only with it. Stages whose executor runs only Ray are unaffected. Scheduled runs pick the backend by day, as [Broad CI scopes](#broad-ci-scopes) lists.
 
 ## Manage CI from PR comments
 
@@ -90,7 +95,7 @@ For AMD, post the whole command with the ROCm selector:
 /rerun-test tests/fast-gpu/kernels/position/test_rope.py --hw rocm
 ```
 
-The plain command uses the CPU/CUDA registration. With `--hw rocm`, the resolver uses the file's enabled ROCm registration, and its suite supplies the GPU count for Spur. A file with more than one enabled ROCm registration fails resolution with the suite names. ROCm file runs take their image from the PR body's `ci-rocm-image-tag:`, as ROCm PR CI does, and otherwise use its default image; `ci-image-tag:` applies to CUDA runs only. ROCm file requests use the same access group as CUDA single-file reruns. On pull requests, `run-ci-amd` also [plans file jobs for changed ROCm tests outside the selected regular suites](/developer/ci/platforms/rocm#stages-and-executors) within the changed-file limit.
+The plain command uses the CPU/CUDA registration. A CUDA file runs on Kubernetes when its home stage can and the test supports it, otherwise on the [cluster backend](/developer/ci/00-stage#cluster-backend) the two share; PR labels such as `run-on-ray` do not reach it. With `--hw rocm`, the resolver uses the file's enabled ROCm registration, and its suite supplies the GPU count for Spur. A file with more than one enabled ROCm registration fails resolution with the suite names. ROCm file runs take their image from the PR body's `ci-rocm-image-tag:`, as ROCm PR CI does, and otherwise use its default image; `ci-image-tag:` applies to CUDA runs only. ROCm file requests use the same access group as CUDA single-file reruns. On pull requests, `run-ci-amd` also [plans file jobs for changed ROCm tests outside the selected regular suites](/developer/ci/platforms/rocm#stages-and-executors) within the changed-file limit.
 
 Merging the PR cancels its unfinished `Rerun Test` runs, including runs waiting for a runner or queued behind another run of the same file. The trusted `cancel-merged-file-ci.yml` workflow matches the PR number in the file run's name; it leaves completed runs and other PRs alone. Closing without merging does not cancel file runs. While the PR is open, repeated requests for the same file retain their existing queue order.
 
@@ -159,14 +164,15 @@ ci-megatron-bridge-pr: #41
 ```
 
 The value may also be a branch, tag, or full commit SHA in `radixark/Megatron-Bridge`.
-CPU, CUDA, and ROCm jobs install the selected Bridge with `--no-deps --no-build-isolation`,
-leaving Torch, Megatron, and other runtime dependencies unchanged. CPU jobs use Python 3.12,
+CPU, CUDA, and ROCm jobs install the selected Bridge with `--no-deps --no-build-isolation`
+(`stage-c-8-gpu-h200` places its source on the staged Megatron-LM tree instead; see
+[k8s-workbench](/developer/ci/executors/k8s-workbench)), leaving Torch, Megatron, and other runtime dependencies unchanged. CPU jobs use Python 3.12,
 matching the Miles Docker runtime. Without the directive, jobs keep their existing Bridge
 installation (the hosted CPU environment does not install Bridge by default).
 
 Manual dispatch accepts `ci_megatron_bridge_pr`, which takes precedence over the PR body.
 `/rerun-test` forwards the directive too. Jobs log the resolved SHA, installed version,
-and import path. Use a full SHA for reproducible runs; changes requiring new binary
+and import path; `stage-c-8-gpu-h200` logs the SHA and import path, as it installs nothing. Use a full SHA for reproducible runs; changes requiring new binary
 runtime dependencies still need a compatible image.
 
 Editing a PR description alone does not trigger CI; start a new run after updating the pin.
@@ -210,11 +216,20 @@ The workflow's `resolve-ci-policy` job forwards trigger-specific facts or a call
 | nightly | resolved nightly cadence from the PR label, exact nightly cron, or local `--nightly` | every enabled tag except `long` and `ft-long`, incl. `ft-short` | `long`, `ft-long` | disabled on both levels (within-stage only for local runs) |
 | image | `run-ci-image` label | every enabled tag except `long` and FT tags | `long`, `ft-short`, `ft-long` | determined by cadence |
 
-Release and weekly have the same selection and fast-fail policy. Release is separate because frozen release refs must never write the rolling performance baseline; see [Metric history & regression gate](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes).
+Release and weekly have the same scope and fast-fail policy; release carries no labels, so it runs the [cluster backend](/developer/ci/00-stage#cluster-backend) Kubernetes. Release is separate because frozen release refs must never write the rolling performance baseline; see [Metric history & regression gate](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes).
 
 Rows are in precedence order: when scope signals overlap, the higher row wins (`run-ci-all` > weekly/release full scope > nightly > `run-ci-image`, the branch order of `resolve_policy`). `run-ci-all` widens only the domain scope; regular cadence still does not admit `nightly=True` registrations.
 
-The generic triggers carry no policy. All scheduled runs use UTC: nightly is identified by the exact cron `0 15 * * 0-5`, and weekly by `0 15 * * 6`. Saturday weekly replaces that day's nightly rather than starting alongside it. A manual dispatch uses regular cadence and no PR labels; the GPU workflow commands explicitly add `--match-all-labels` so that operation runs the full regular GPU suites without changing cadence. A called workflow instead supplies its cadence explicitly, which is how `release-branch-cut.yml` selects release.
+The generic triggers carry no policy. All scheduled runs use UTC, and `tests/ci/ci_policy.py::SCHEDULE_POLICIES` maps each exact cron to a cadence and, through the `run-on-ray` label, a [cluster backend](/developer/ci/00-stage#cluster-backend):
+
+| Cron | Days | Cadence | Cluster backend | Stages |
+|---|---|---|---|---|
+| `0 15 * * 1,3,5` | Monday, Wednesday, Friday | nightly | Kubernetes | all |
+| `0 15 * * 2,4` | Tuesday, Thursday | nightly | Ray | all |
+| `0 15 * * 6` | Saturday | weekly | Ray | all |
+| `0 15 * * 0` | Sunday | weekly | Kubernetes | CPU stages, and the CUDA stages that can run Kubernetes |
+
+Each weekend day runs weekly scope on one backend, so the long tests that support only one backend still run every week. Sunday's run exists only for that: it skips every stage that runs Ray in every run, which runs weekly scope once, on Saturday. A manual dispatch uses regular cadence and no PR labels; the GPU workflow commands explicitly add `--match-all-labels` so that operation runs the full regular GPU suites without changing cadence. A called workflow instead supplies its cadence explicitly, which is how `release-branch-cut.yml` selects release.
 
 A subtraction is not a per-test veto — it only stops that label from granting inclusion. A test carrying a subtracted label still runs when another of its labels is in the set, so a test that must stay outside the standard nightly scope must carry only labels that nightly subtracts.
 

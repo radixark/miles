@@ -25,6 +25,7 @@ from miles.utils.external_utils.command_utils.ray_backend.backend import RayComm
 from miles.utils.external_utils.model_args_utils import load_model_args
 from miles.utils.file_arg_utils import resolve_file_arg
 from miles.utils.test_utils.snapshot import SNAPSHOT_RECORD_DIR_ENV_VAR
+from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV as CI_GATE_RECORD_DIR_ENV
 from miles.utils.typer_utils import SCRIPT_ENV_VAR_PREFIX
 
 
@@ -942,22 +943,31 @@ class TestBuildTrainEnvVars:
         )
         return ExecuteTrainRequest(**{**defaults, **overrides})
 
-    def test_keeps_the_backend_vars_where_the_serialized_order_expects_them(self, monkeypatch):
+    @pytest.mark.parametrize("record_dir", [None, "/ci/metrics"])
+    def test_keeps_the_backend_vars_where_the_serialized_order_expects_them(self, monkeypatch, record_dir):
         """The ray backend serializes this dict verbatim, so the launch snapshots pin its key order."""
         monkeypatch.delenv("MILES_UPDATE_SNAPSHOTS", raising=False)
         monkeypatch.delenv("MILES_SNAPSHOT_RECORD_DIR", raising=False)
+        if record_dir is None:
+            monkeypatch.delenv(CI_GATE_RECORD_DIR_ENV, raising=False)
+        else:
+            monkeypatch.setenv(CI_GATE_RECORD_DIR_ENV, record_dir)
         env = common.train_env_vars(
             self._request(),
             {"NCCL_NVLS_ENABLE": "0", "MASTER_ADDR": "10.0.0.1"},
             config=command_utils.ExecuteTrainConfig(run_id="explicit-id"),
         )
 
-        assert list(env) == [
+        expected_keys = [
             "PYTHONUNBUFFERED",
             "CUDA_DEVICE_MAX_CONNECTIONS",
             "NCCL_NVLS_ENABLE",
             "MASTER_ADDR",
         ]
+        if record_dir is not None:
+            expected_keys.append(CI_GATE_RECORD_DIR_ENV)
+            assert env[CI_GATE_RECORD_DIR_ENV] == record_dir
+        assert list(env) == expected_keys
         assert "MILES_UPDATE_SNAPSHOTS" not in env
         assert "MILES_SNAPSHOT_RECORD_DIR" not in env
 

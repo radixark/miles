@@ -131,20 +131,20 @@ class TestAScriptReadsItsLauncherConfigFromTheEnvironment:
     @pytest.mark.parametrize("value", ["1", "true", "TRUE", "yes", "on"])
     def test_a_flag_is_true_for_every_spelling_a_command_line_accepts(self, value: str, monkeypatch):
         """An operator who types what click accepts must not silently get the opposite."""
-        monkeypatch.setenv("MILES_SCRIPT_CI_RUN", value)
+        monkeypatch.setenv("MILES_SCRIPT_SKIP_UPGRADE_CHECK", value)
 
-        assert default_config().ci_run is True
+        assert default_config().skip_upgrade_check is True
 
     @pytest.mark.parametrize("value", ["0", "false", "no", "off"])
     def test_a_flag_is_false_for_every_spelling_a_command_line_accepts(self, value: str, monkeypatch):
-        """`MILES_SCRIPT_CI_RUN=false` reading as true is the failure this rules out."""
-        monkeypatch.setenv("MILES_SCRIPT_CI_RUN", value)
+        """`MILES_SCRIPT_SKIP_UPGRADE_CHECK=false` reading as true is the failure this rules out."""
+        monkeypatch.setenv("MILES_SCRIPT_SKIP_UPGRADE_CHECK", value)
 
-        assert default_config().ci_run is False
+        assert default_config().skip_upgrade_check is False
 
     def test_a_flag_that_is_neither_is_refused_rather_than_guessed(self, monkeypatch):
         """Guessing would install a backend nobody asked for, and a run is expensive to discover that on."""
-        monkeypatch.setenv("MILES_SCRIPT_CI_RUN", "maybe")
+        monkeypatch.setenv("MILES_SCRIPT_SKIP_UPGRADE_CHECK", "maybe")
 
         with pytest.raises(typer.BadParameter):
             default_config()
@@ -197,7 +197,7 @@ class TestCommandUtilConfig:
             "cluster_backend",
             "namespace",
             "helm_values",
-            "ci_run",
+            "ci_runner",
         ]
 
     def test_backend_rejects_an_unrelated_config_type(self):
@@ -387,7 +387,7 @@ class TestTheDefaultLaunchGuard:
             namespace="rl",
             chart=Path("/chart"),
             values_files=["/infra.yaml", Path("/v.yaml")],
-            ci_run=True,
+            ci_runner="runner-a",
         )
 
         assert commands == [
@@ -401,7 +401,7 @@ class TestTheDefaultLaunchGuard:
                     "--namespace",
                     "rl",
                     "--labels",
-                    f"{command_wrapper.CI_LABEL}=true",
+                    f"{command_wrapper.CI_LABEL}=runner-a",
                     "--values",
                     "/infra.yaml",
                     "--values",

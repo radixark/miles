@@ -54,10 +54,9 @@ run the test; copying a neighbouring test's `suite=` is not a reason.
 | 3 | `tests/fast-gpu/`, suite `stage-b-2-gpu-h200` | 2× H200 | GPU tests that finish in a few minutes |
 | 4 | `stage-c-2-gpu-h200` | 2× H200 | 2-GPU tests |
 | 5 | `stage-c-4-gpu-h200` | 4× H200 | 4-GPU tests |
-| 6 | `stage-c-8-gpu-h200` or `stage-c-8-gpu-h100` | 8× H200 / 8× H100 | 8-GPU tests |
+| 6 | `stage-c-8-gpu-h200` or `stage-c-8-gpu-h100` | 8× H200 on Kubernetes / 8× H100 | 8-GPU tests; a test that needs the Kubernetes cluster itself uses `stage-c-8-gpu-h200` |
 | — | `stage-c-4-gpu-b200` | 4× B200 | Blackwell tests needing up to 4 GPUs |
 | — | `stage-c-8-gpu-b200` | 8× B200 | Blackwell tests needing 8 GPUs |
-| — | `stage-c-8-gpu-h200-k8s` | 8× H200, Kubernetes | tests that need a Kubernetes cluster backend, declaring `hardware=["hopper"]` only; also 8-GPU H200 tests that pass there (`cluster-backend-parity.md` says what that takes), to share the load of `stage-c-8-gpu-h200`'s one runner (their other arches still dispatch to Ray stages) |
 
 CPU registrations with `est_time > 30` seconds must use `stage-b-cpu` and at least one existing domain tag in `labels`; the registration parser rejects either violation, and `stage-a-cpu` emits a CI warning when a file's actual whole-file runtime exceeds 30 seconds. Apply the budget to the whole file, including setup and teardown, not to each test case separately:
 
@@ -104,6 +103,12 @@ register_cuda_ci(
 - `hardware`: list a GPU generation only when the code paths the test runs
   support it (`--sglang-attention-backend fa3` is Hopper-only; nvfp4 / mxfp8
   kernels are Blackwell-only). The generation of the home `suite` comes first.
+- `cluster_backends`: omit it; a test runs on Ray and on Kubernetes alike
+  (`cluster-backend-parity.md` says what that takes), and the run decides which ("Cluster backend" in `docs/developer/ci/00-stage.md`).
+  Declare `["kubernetes"]` only for a test that needs the cluster itself (split
+  deployment, hot restart, scaling), and `["ray"]` only for a test that does
+  not pass on Kubernetes, with a comment that names the cause and, when a fix
+  is tracked, its issue or PR. Every stage except `stage-c-8-gpu-h200` runs Ray only.
 
 ## Which PRs run it
 
