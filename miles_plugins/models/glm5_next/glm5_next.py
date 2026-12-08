@@ -64,8 +64,11 @@ class Glm5NextMeanOutputContraction(torch.nn.Module):
 
 
 def _reference_proj_rms(x, weight, eps):
-    proj = torch.matmul(x, weight.t())
-    r = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
+    x = x.to(torch.float32)
+    weight = weight.to(torch.float32)
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        proj = torch.matmul(x, weight.t())
+        r = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
     return proj, r
 
 
