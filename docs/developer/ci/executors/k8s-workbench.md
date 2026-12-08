@@ -29,7 +29,7 @@ The chart gives a workbench that holds GPUs what it gives a GPU pool pod of a ru
 
 The driver is not a job container, so the job forwards the Actions variables the tests read and copies the step summary back from the staged tree. The driver's `TMPDIR` is in that tree too, because tests hand `tempfile` paths to run pods; the pods keep their own, since libraries name files there after process ids that repeat across pods. Its last step removes the driver, waits until the driver's pod is gone, and then removes every release that carries the launcher's CI label with this runner's name, so a cancelled job returns its GPUs. The wait matters because the launcher runs under `kubectl exec`: the pod's SIGTERM does not reach it, and it can still install a run while the pod terminates. `_run-ci-k8s.yml`'s `timeout_minutes` covers staging, driver start, GPU admission waiting, execution, and cleanup.
 
-Pods use the packages baked into the CI image: the dependency reconciliation, the `radix_transfer_plugins` reinstall, and the Megatron Bridge override of the other CUDA stages do not run here.
+Pods use the packages baked into the CI image: the dependency reconciliation, the `radix_transfer_plugins` reinstall, and the Megatron Bridge override of the other CUDA stages do not run here. A `ci-megatron-bridge-pr` pin fails the job instead of running without it.
 
 ## Trust boundary
 

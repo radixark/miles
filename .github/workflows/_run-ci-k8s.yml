@@ -108,6 +108,13 @@ jobs:
           sparse-checkout: .github/actions
           persist-credentials: false
 
+      # Pods and the Ray driver run the image's Megatron Bridge; a pinned one would silently go untested.
+      - name: Refuse a Megatron Bridge override
+        if: ${{ github.event.inputs.ci_megatron_bridge_pr != '' || contains(github.event.pull_request.body, 'ci-megatron-bridge-pr:') }}
+        run: |
+          echo "::error::This executor runs the CI image's Megatron Bridge and cannot install a ci-megatron-bridge-pr pin; see docs/developer/ci/executors/k8s-workbench.md"
+          exit 1
+
       - name: Resolve dependency refs
         id: resolve-refs
         uses: ./.ci-actions/.github/actions/resolve-dependency-refs
@@ -219,6 +226,7 @@ jobs:
           GITHUB_COMMIT_NAME: ${{ inputs.ref || github.sha }}_${{ github.event.pull_request.number || github.event.inputs.pull_number || 'non-pr' }}
           WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          MILES_TEST_ENABLE_INFINITE_RUN: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.infinite_run) || 'false' }}
         run: |
           set -euo pipefail
           # The driver is not a job container, so it gets the Actions variables the tests read from
@@ -245,7 +253,8 @@ jobs:
               SGLANG_SOURCE_ROOT /sgl-workspace/sglang/python \
               MEGATRON_SOURCE_ROOT /root/Megatron-LM \
               MILES_SCRIPT_CI_RUNNER "$RUNNER_NAME" \
-              MILES_SCRIPT_CI_RUN true
+              MILES_SCRIPT_CI_RUN true \
+              MILES_TEST_ENABLE_INFINITE_RUN "$MILES_TEST_ENABLE_INFINITE_RUN"
             printf '%s\n' \
               'export PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT"' \
               'mkdir -p "$TMPDIR"' \
