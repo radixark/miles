@@ -11,6 +11,8 @@ register_cuda_ci(
     suite="stage-c-8-gpu-h200",
     labels=["ft-short"],
     hardware=["hopper", "blackwell"],
+    # Ray only until its Kubernetes qualification run passes (#5229).
+    cluster_backends=["ray"],
 )
 
 _MODE: str = "kill_rollout__dp2_tp2"

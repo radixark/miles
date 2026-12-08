@@ -12,6 +12,8 @@ register_cuda_ci(
     labels=["ft-long"],
     hardware=["hopper", "blackwell"],
     num_gpus=8,
+    # Ray only until its Kubernetes qualification run passes (#5229).
+    cluster_backends=["ray"],
 )
 
 if __name__ == "__main__":

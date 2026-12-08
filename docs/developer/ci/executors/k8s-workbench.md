@@ -1,8 +1,8 @@
 ---
 title: k8s-workbench
-description: The executor for the Kubernetes stage - a GPU-less runner pod that stages sources and drives each job, on either cluster backend, from a workbench release.
+description: The executor of stage-c-8-gpu-h200 - a GPU-less runner pod that stages sources and drives each job, on either cluster backend, from a workbench release.
 ---
-`_run-ci-k8s.yml` runs a stage on a Kubernetes node. Its runner is a pod without GPUs or a container runtime: it stages the sources on the storage every pod mounts, installs a workbench running the CI image as the job's driver, and runs `execute_command` in it. Its `cluster_backend` input changes only what that driver holds. This page answers the [executor slots](/developer/ci/07-execution#executor-slots) for it.
+`_run-ci-k8s.yml` runs `stage-c-8-gpu-h200` on a Kubernetes node, on either [cluster backend](/developer/ci/00-stage#cluster-backend). Its runner is a pod without GPUs or a container runtime: it stages the sources on the storage every pod mounts, installs a workbench running the CI image as the job's driver, and runs `execute_command` in it. Its `cluster_backend` input changes only what that driver holds. This page answers the [executor slots](/developer/ci/07-execution#executor-slots) for it.
 
 ## Planning unit
 
@@ -17,6 +17,8 @@ A job labels its driver and its runs with the name of its runner and removes onl
 ## Launch and time budget
 
 The job copies the tested Miles tree and the resolved Megatron-LM and SGLang trees to fixed directories on the storage every pod mounts, adds the extensions the CI image built into its own SGLang and Megatron-LM trees (git ignores them), installs `charts/miles-workbench` from the tested checkout running the resolved CI image as its driver, and runs `execute_command` in it with `MILES_SCRIPT_CI_RUNNER` set to the runner's name.
+
+`pr-test.yml` passes the run's backend from `resolve-ci-policy` and the stage's GPU count; the job's `run_suite.py` command resolves the same backend from the same labels and selects the tests that support it.
 
 | `cluster_backend` | Driver | Where the tests' processes run |
 |---|---|---|
@@ -35,7 +37,7 @@ GitHub withholds repository secrets (`WANDB_API_KEY`, `NEON_DATABASE_URL`) on fo
 
 ## Single-file runs
 
-`/rerun-test` routes a file homed on this executor's stage to the same workflow; see [Manage CI from PR comments](/developer/ci/01-label#manage-ci-from-pr-comments).
+`/rerun-test` routes a file homed on this executor's stage to the same workflow, with `cluster_backend: kubernetes` when the test supports it and `ray` otherwise, and the resolver's `run_suite.py` command, which carries `run-on-ray` for a Ray run; see [Manage CI from PR comments](/developer/ci/01-label#manage-ci-from-pr-comments).
 
 ## Operations
 

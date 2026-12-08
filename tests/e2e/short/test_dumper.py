@@ -35,7 +35,7 @@ from miles.utils.external_utils import command_utils
 # Its Kubernetes run outgrows the regular per-test budget, so it runs nightly there.
 register_cuda_ci(
     est_time=900,
-    suite="stage-c-8-gpu-h200-k8s",
+    suite="stage-c-8-gpu-h200",
     labels=["short"],
     hardware=["hopper"],
     nightly=True,

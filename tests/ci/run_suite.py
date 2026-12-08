@@ -61,11 +61,18 @@ CI_SUITES = {
 def snapshot_hardware(suite: str) -> str:
     if suite in CI_SUITES[HWBackend.CPU]:
         return "cpu"
-    if suite in CUDA_STAGES:
-        return CUDA_STAGES[suite].runs_on[0]
-    if suite in CI_SUITES[HWBackend.ROCM]:
+    if suite in CUDA_STAGES or suite in CI_SUITES[HWBackend.ROCM]:
         return suite.rsplit("-", maxsplit=1)[-1]
     raise ValueError(f"Unknown snapshot execution suite: {suite!r}")
+
+
+def metric_series_suite(suite: str, cluster_backend: str) -> str:
+    """The `suite` a CUDA stage's metric history is keyed on for one cluster backend.
+
+    A stage that runs both backends keeps their numbers apart under the names the two
+    stages had before the backend left the stage name, so both histories continue.
+    """
+    return f"{suite}-k8s" if cluster_backend == "kubernetes" else suite
 
 
 def runs_in_stage(
@@ -74,6 +81,7 @@ def runs_in_stage(
     *,
     dispatch_arches: frozenset[str] = frozenset(),
     absorb: bool = False,
+    cluster_backend: str = "kubernetes",
 ) -> bool:
     """Whether `registration` executes in `suite`, ignoring label selection.
 
@@ -81,19 +89,21 @@ def runs_in_stage(
     answer, except that `run-ci-blackwell-only` (an arch restriction without
     `run-on-*`) selects no ROCm test. A CUDA registration's home stage is where
     AUTO sends it; an explicit `run-on-*` can send it to another arch's stage
-    instead. Shared with `stage_selection` so runner allocation and test
-    collection cannot disagree.
+    instead. A CUDA stage then runs it only when the cluster backend that stage
+    runs for `cluster_backend` is one the registration supports. Shared with
+    `stage_selection` so runner allocation and test collection cannot disagree.
     """
     if registration.backend is HWBackend.ROCM:
         return registration.suite == suite and (absorb or not dispatch_arches)
     if registration.backend is not HWBackend.CUDA:
         return registration.suite == suite
-    return suite in dispatch_targets(
+    targets = dispatch_targets(
         registration.suite,
         registration.hardware,
         dispatch_arches=dispatch_arches,
         absorb=absorb,
     )
+    return suite in targets and CUDA_STAGES[suite].run_backend(cluster_backend) in registration.cluster_backends
 
 
 def filter_tests(
@@ -104,6 +114,7 @@ def filter_tests(
     labels: set[str] | None = None,
     dispatch_arches: frozenset[str] = frozenset(),
     absorb: bool = False,
+    cluster_backend: str = "kubernetes",
 ) -> tuple[list[CIRegistry], list[CIRegistry]]:
     """Filter registered tests down to the set that should run.
 
@@ -126,7 +137,7 @@ def filter_tests(
         t
         for t in ci_tests
         if t.backend == hw
-        and runs_in_stage(t, suite, dispatch_arches=dispatch_arches, absorb=absorb)
+        and runs_in_stage(t, suite, dispatch_arches=dispatch_arches, absorb=absorb, cluster_backend=cluster_backend)
         and registration_matches_selection(
             t.labels,
             t.nightly,
@@ -185,8 +196,11 @@ def pretty_print_tests(
         partition_info = "full"
 
     msg = f"\n{'='*60}\n"
+    backend = (
+        f"  Cluster backend: {CUDA_STAGES[suite].run_backend(policy.cluster_backend)}" if hw == HWBackend.CUDA else ""
+    )
     msg += (
-        f"Hardware: {hw.name}  Suite: {suite}  Cadence: {policy.cadence}  "
+        f"Hardware: {hw.name}  Suite: {suite}{backend}  Cadence: {policy.cadence}  "
         f"Continue on error: {continue_on_error}  Partition: {partition_info}\n"
     )
     msg += f"{'='*60}\n"
@@ -345,6 +359,7 @@ def run_a_suite(args):
         labels=include_labels,
         dispatch_arches=policy.dispatch_arches,
         absorb=policy.absorb,
+        cluster_backend=policy.cluster_backend,
     )
 
     if args.test_file:
@@ -407,7 +422,11 @@ def run_a_suite(args):
         max_attempts=args.max_attempts,
         retry_wait_seconds=args.retry_wait_seconds,
         gate_store=gate_store,
-        gate_executing_suite=suite,
+        gate_executing_suite=(
+            metric_series_suite(suite, CUDA_STAGES[suite].run_backend(policy.cluster_backend))
+            if hw == HWBackend.CUDA
+            else suite
+        ),
         snapshot_hardware=snapshot_hardware(suite) if SNAPSHOT_TESTING_ENABLED else None,
         gate_write_baseline=policy.write_baseline,
         gate_provenance=gate_provenance,
