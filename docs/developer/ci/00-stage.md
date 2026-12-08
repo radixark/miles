@@ -14,7 +14,7 @@ The mapping is kept in sync by hand on both sides:
 - A `suite=` with no matching job never runs.
 - A stage job whose suite no test uses runs zero tests and exits 0 (intended during incremental migration).
 
-Stage names follow `stage-<tier>-<gpus>-<hw>` (or `stage-<tier>-<hw>` for CPU, e.g. `stage-a-cpu`): `tier ∈ {a, b, c}` classifies cost/role, `gpus` is the stage capacity (an executor that allocates per test uses each test's `num_gpus` instead), and `hw` is the hardware class in the roster below. A `-k8s` suffix marks a stage whose tests run with `--cluster-backend kubernetes`.
+Stage names follow `stage-<tier>-<gpus>-<hw>` (or `stage-<tier>-<hw>` for CPU, e.g. `stage-a-cpu`): `tier ∈ {a, b, c}` classifies cost/role, `gpus` is the stage capacity (an executor that allocates per test uses each test's `num_gpus` instead), and `hw` is the hardware class in the roster below. A stage name says nothing about the cluster backend; the run decides it, as [Cluster backend](#cluster-backend) specifies.
 
 ## Stage roster
 
@@ -28,8 +28,7 @@ Every stage, the platform whose workflow runs it, and the executor that launches
 | `stage-c-2-gpu-h200` | 2× H200 | [CUDA and CPU](/developer/ci/platforms/cuda) | [runner-partition](/developer/ci/executors/runner-partition) | 4 |
 | `stage-c-4-gpu-h200` | 4× H200 | [CUDA and CPU](/developer/ci/platforms/cuda) | [runner-partition](/developer/ci/executors/runner-partition) | 9 |
 | `stage-c-8-gpu-h100` | 8× H100 | [CUDA and CPU](/developer/ci/platforms/cuda) | [runner-partition](/developer/ci/executors/runner-partition) | 2 regular / 3 otherwise |
-| `stage-c-8-gpu-h200` | 8× H200 | [CUDA and CPU](/developer/ci/platforms/cuda) | [runner-partition](/developer/ci/executors/runner-partition) | 4 regular / 5 otherwise |
-| `stage-c-8-gpu-h200-k8s` | 8× H200, one Kubernetes node | [CUDA and CPU](/developer/ci/platforms/cuda) | [k8s-workbench](/developer/ci/executors/k8s-workbench) | 2 regular / 3 otherwise |
+| `stage-c-8-gpu-h200` | 8× H200, one Kubernetes node | [CUDA and CPU](/developer/ci/platforms/cuda) | [k8s-workbench](/developer/ci/executors/k8s-workbench) | 3 regular / 4 otherwise |
 | `stage-c-8-gpu-b200` | B200 pool | [CUDA and CPU](/developer/ci/platforms/cuda) | [b200-pool](/developer/ci/executors/b200-pool) | one job per file |
 | `stage-c-4-gpu-b200` | same B200 pool | [CUDA and CPU](/developer/ci/platforms/cuda) | [b200-pool](/developer/ci/executors/b200-pool) | one job per file |
 | `stage-c-2-gpu-mi350` | 2× MI355X | [ROCm](/developer/ci/platforms/rocm) | [spur](/developer/ci/executors/spur) | 2 regular / 4 otherwise |
@@ -42,6 +41,18 @@ A platform whose [test unit](/developer/ci/07-execution#test-unit-strategies) is
 
 Before runner allocation, PR GPU stages are filtered by `runnable ∩ affected`: `runnable` reuses cadence/label selection, while `affected` maps changed registered tests to their suites. Known non-GPU paths affect none; unknown, missing, or malformed diffs affect all. `nightly`, `run-ci-all`, and `run-ci-image` add their runnable stages; `bypass-fastfail` does not. This path-based filter does not apply to CPU stages or scheduled/manual runs.
 
+## Cluster backend
+
+Three facts decide whether a CUDA stage runs a test on Ray or Kubernetes, each owned in one place:
+
+| Fact | Owner |
+|---|---|
+| backends a stage can run | its executor, `tests/ci/hardware.py::CudaStage.executor`: [k8s-workbench](/developer/ci/executors/k8s-workbench) runs both; every other executor runs Ray |
+| backends a test supports | `register_cuda_ci(cluster_backends=[...])`, every backend when omitted |
+| the run's backend | `tests/ci/ci_policy.py::resolve_policy`: Ray with the [`run-on-ray`](/developer/ci/01-label#cluster-backend-label-run-on-ray) label, otherwise Kubernetes |
+
+A stage runs the run's backend when its executor can, otherwise its only one, so every stage except `stage-c-8-gpu-h200` runs Ray in every run. Selection is strict: a stage runs a test only when the backend it runs is one the test supports, with no fallback, so a Ray-only test does not run in a Kubernetes run and a Kubernetes-only test does not run in a Ray run. This holds for every cadence, release included, which runs Kubernetes; the coverage such a skip loses is accepted by design, and nothing records or compensates for it. [PR GPU stage selection](#pr-gpu-stage-selection) and `/rerun-test` use the same rule. The two backends' numbers stay apart in the [metric history](/developer/ci/03-metric-history-gate): a Kubernetes run of `stage-c-8-gpu-h200` records under the suite `stage-c-8-gpu-h200-k8s`, the name that stage had before the backend left its name.
+
 ## Sharding
 
 A stage with a `partition_id` matrix splits its tests across N shards; `run_suite.py` balances the shards by each test's `est_time`. Each shard is an independent job instance running the same `execute_command` with a different `--auto-partition-id`.
@@ -50,7 +61,7 @@ Shard sizing and concurrency policy live in [CI Maintenance](https://github.com/
 
 ## Generation dispatch
 
-`tests/ci/hardware.py::CUDA_STAGES` is the single source of truth for the CUDA taxonomy: each stage's GPU generation, GPU count, and runner labels. `CI_SUITES` and the default `/rerun-test` runner map derive from it. B200 builds each job's runner labels from the registration's `required_gpus` (`num_gpus`, defaulting to the home suite's GPU count; `tests/ci/b200_plan.py`, `tests/ci/file_run.py`); a stage's `--suite` still names its generation.
+`tests/ci/hardware.py::CUDA_STAGES` is the single source of truth for the CUDA taxonomy: each stage's GPU generation, GPU count, runner labels, and executor. `CI_SUITES` and the default `/rerun-test` runner map derive from it. B200 builds each job's runner labels from the registration's `required_gpus` (`num_gpus`, defaulting to the home suite's GPU count; `tests/ci/b200_plan.py`, `tests/ci/file_run.py`); a stage's `--suite` still names its generation.
 
 A test normally runs at its home stage. A [dispatch label](/developer/ci/01-label) can send it to another generation instead, in which case the destination is the smallest stage on that generation with enough GPUs — a test declares its own GPU budget through `ray start --num-gpus` / `torchrun --nproc-per-node` rather than reading the devices it can see, so a wider stage simply leaves the surplus idle. Blackwell dispatch sends 2/4-GPU registrations to `stage-c-4-gpu-b200` and 8-GPU registrations to `stage-c-8-gpu-b200`.
 
