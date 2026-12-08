@@ -26,6 +26,7 @@ def make_args(**overrides: object) -> SimpleNamespace:
         sglang_ep_size=1,
         sglang_mem_fraction_static=0.7,
         use_rollout_routing_replay=False,
+        use_rollout_routing_replay_forcing=False,
         use_rollout_indexer_replay=False,
         fp16=False,
         lora_adapter_path=None,
@@ -46,6 +47,7 @@ def compute(args: SimpleNamespace, **overrides: object) -> dict:
         dist_init_addr="127.0.0.1:1234",
         nccl_port=5000,
         host="127.0.0.1",
+        reachable_host="127.0.0.1",
         port=30000,
         worker_type=WorkerType.REGULAR,
         disaggregation_bootstrap_port=None,
@@ -184,8 +186,8 @@ class TestDecoderSwaBoundedReplay:
 
 
 class TestOutputStore:
-    def test_every_engine_writes_to_the_run_store_with_its_own_host(self, monkeypatch):
-        """The engine's address goes into its store config, without the IPv6 brackets."""
+    def test_every_engine_names_the_store_the_address_its_peers_reach_not_the_one_it_binds(self, monkeypatch):
+        """A Kubernetes engine binds a wildcard, and a store peer given 0.0.0.0 would connect to itself."""
         hosts = []
 
         def server_args(args, *, local_hostname):
@@ -193,15 +195,23 @@ class TestOutputStore:
             return {"output_store_backend": "mooncake"}
 
         monkeypatch.setattr(sglang_engine, "sglang_output_store_server_args", server_args)
-        monkeypatch.setattr(sglang_engine, "_record_field_names", lambda record: ("output_store_backend",))
+        monkeypatch.setattr(sglang_engine, "_record_field_names", lambda record: ("output_store_backend", "host"))
 
-        kwargs = compute(make_args(use_output_store=True), host="[::1]")
+        kwargs = compute(make_args(use_output_store=True), host="0.0.0.0", reachable_host="10.0.0.7")
 
-        assert hosts == ["::1"]
+        assert hosts == ["10.0.0.7"]
+        assert kwargs["host"] == "0.0.0.0"
         assert kwargs["output_store_backend"] == "mooncake"
 
     def test_without_the_switch_no_store_is_set(self):
         assert "output_store_backend" not in compute(make_args())
+
+
+def test_routing_replay_forcing_turns_forcing_on_in_the_engine(monkeypatch):
+    fields = [("gated_launch_port", int), ("enable_routed_experts_forcing", bool)]
+    monkeypatch.setattr(sglang_engine, "ServerArgs", dataclasses.make_dataclass("ServerArgs", fields))
+
+    assert compute(make_args(use_rollout_routing_replay_forcing=True))["enable_routed_experts_forcing"] is True
 
 
 class TestAdapterOwnership:

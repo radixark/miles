@@ -261,6 +261,10 @@ def test_an_opted_in_response_without_a_ref_breaks_the_store_contract(monkeypatc
         response_store_ref(opted_in, answered("stop"))
     # Aborted in SGLang's waiting queue: nothing was written, so there is no ref to take.
     assert response_store_ref(opted_in, answered("abort")) is None
+    # The Kimi-K3 wire reports that abort as server_interrupted; SGLang's meta_info type still says abort.
+    renamed = {"finish_reason": "server_interrupted", "meta_info": {"finish_reason": {"type": "abort"}}}
+    body = orjson.dumps({"choices": [renamed]})
+    assert response_store_ref(opted_in, {"status_code": 200, "response_body": body}) is None
 
 
 @pytest.mark.parametrize("v2", [False, True], ids=["v1", "v2"])

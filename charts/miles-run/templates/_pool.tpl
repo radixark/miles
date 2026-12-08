@@ -87,6 +87,24 @@ spec:
             {{- $alsoIgnored := set $resources "requests" (set (deepCopy .) "nvidia.com/gpu" 0) }}
             {{- end }}
             {{- end }}
+            {{- /* A pod that holds GPUs runs a weight-transfer endpoint, and its RDMA transport needs the
+                   node's devices; a gated pod holds them too, behind a limit of zero. */ -}}
+            {{- with $context.Values.infra.rdmaResource }}
+            {{- if hasKey ($resources.limits | default dict) "nvidia.com/gpu" }}
+            {{- $resources = merge (dict "limits" (merge (dict . 1) (deepCopy $resources.limits))) (deepCopy $resources) }}
+            {{- end }}
+            {{- end }}
+            {{- /* The API server stores a LeaderWorkerSet's quantities as strings, and a helm upgrade writes
+                   back the manifest's form: a number would rewrite an unchanged pool on every upgrade. */ -}}
+            {{- range $kind := list "limits" "requests" }}
+            {{- with get $resources $kind }}
+            {{- $amounts := dict }}
+            {{- range $name, $amount := . }}
+            {{- $_ := set $amounts $name (toString $amount) }}
+            {{- end }}
+            {{- $resources = set (deepCopy $resources) $kind $amounts }}
+            {{- end }}
+            {{- end }}
             resources:
               {{- toYaml $resources | nindent 14 }}
         {{- $volumes := compact (list (include "miles-common.volumes" $context | trim) (include "miles-run.shmVolume" $context | trim)) | join "\n" }}

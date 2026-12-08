@@ -46,6 +46,9 @@ CUDA_STAGES: dict[str, CudaStage] = {
     "stage-c-2-gpu-h200": CudaStage("hopper", 2, ("h200", "2gpu"), "amd64"),
     "stage-c-4-gpu-b200": CudaStage("blackwell", 4, ("b200", "4gpu"), "amd64"),
     "stage-c-8-gpu-b200": CudaStage("blackwell", 8, ("b200", "8gpu"), "amd64"),
+    # Runs through _run-ci-k8s.yml with --cluster-backend kubernetes. Its runner carries no other
+    # label: `runs-on` matches label subsets, so sharing h200/8gpu would route Ray jobs onto it.
+    "stage-c-8-gpu-h200-k8s": CudaStage("hopper", 8, ("k8s",), "amd64"),
 }
 
 
@@ -71,7 +74,8 @@ def target_stage(home_suite: str, arch: str) -> str | None:
     if home.arch == arch:
         return home_suite
     fits = [name for name, stage in CUDA_STAGES.items() if stage.arch == arch and stage.num_gpus >= home.num_gpus]
-    # Tie-break on the name so two stages of equal width choose deterministically.
+    # Tie-break on the name so two stages of equal width choose deterministically. It also keeps
+    # the Kubernetes stage out: `<stage>` sorts before `<stage>-k8s`.
     return min(fits, key=lambda name: (CUDA_STAGES[name].num_gpus, name), default=None)
 
 

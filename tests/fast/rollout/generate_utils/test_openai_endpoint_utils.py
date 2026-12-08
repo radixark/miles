@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 
 from miles.rollout.generate_utils.openai_endpoint_utils import OpenAIEndpointTracer
-from miles.rollout.session.errors import OutputStoreContractError
+from miles.rollout.session.errors import SessionContractError
 from miles.rollout.session.samples.codec import (
     COMPUTED_FIELDS,
     COMPUTED_FIELDS_V2,
@@ -30,7 +30,7 @@ from miles.rollout.session.samples.codec import (
 )
 from miles.rollout.session.types import SessionServerInstance
 from miles.utils.http_utils import PostStatusError, post_buffer_no_retry
-from miles.utils.output_store.plan import StorePlanError
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample
 
 
@@ -407,11 +407,11 @@ async def test_collect_samples_decoding_does_not_block_event_loop(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "expected_error"),
-    [(422, PostStatusError), (OutputStoreContractError.status_code, StorePlanError)],
-    ids=["assembly-error", "store-contract"],
+    [(422, PostStatusError), (SessionContractError.status_code, NonRetryableError)],
+    ids=["assembly-error", "session-contract"],
 )
 async def test_collect_samples_non_2xx_raises_with_body_and_still_deletes(monkeypatch, status, expected_error):
-    """A broken store contract comes back as StorePlanError, which stops the rollout; other errors cost the sample."""
+    """A broken session contract comes back as NonRetryableError, which stops the rollout; other errors cost the sample."""
     url = "http://127.0.0.1:12345/sessions/sid-1/samples"
     calls = _CollectCalls(monkeypatch, post_outcome=PostStatusError(url, status, "trim_count 2 exceeds allowed=1"))
     with pytest.raises(expected_error, match="trim_count 2 exceeds allowed=1"):

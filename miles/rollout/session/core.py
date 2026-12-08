@@ -5,7 +5,8 @@ HTTP-agnostic: the FastAPI adapter (``sessions.py`` + ``server.py``) turns each 
 - `chat_completions` omits choice `meta_info` from client replies, and choice `logprobs` unless the client's request asked for them, without modifying the stored response; `SessionRecord` retains both for sample collection and `GET /sessions/{id}`.
 - ``chat_completions`` holds the per-session lock for prep and state update but not across the proxy call; ``closing`` re-checks and the ``num_assistant`` check gate concurrent DELETE/chat.
 - ``stream: true`` is served as fake streaming: the backend call stays non-streaming (TITO needs the complete message + meta_info) and the full response is re-rendered as a single SSE chunk plus ``data: [DONE]``. Errors all happen before the SSE body is built, so they keep their real status codes as JSON.
-- ``collect_samples`` captures committed session state, then assembles and encodes it off the event loop; deterministic assembly failures return 422 with the assertion text, and a broken output store contract raises ``OutputStoreContractError`` (424).
+- ``collect_samples`` captures committed session state, then assembles and encodes it off the event loop; deterministic assembly failures return 422 with the assertion text, and a broken output store or routing replay forcing contract raises a ``SessionContractError`` (424).
+- Routing replay forcing fails closed: a turn the engine refused or recomputed with unforced tokens returns 503 and marks the session; its later turns get 503 without reaching the engine and its collect returns no samples. A turn that shows forcing never reached a forcing engine returns 424, and so do the session's later turns and its collect.
 """
 
 import asyncio
@@ -22,7 +23,10 @@ from starlette.responses import Response
 from miles.rollout.generate_utils.sample_utils import merge_samples
 from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.errors import (
+    FORCING_REFUSED_TURNS_KEY,
     OutputStoreContractError,
+    RoutingReplayForcingContractError,
+    RoutingReplayForcingRefusedError,
     SessionNotFoundError,
     TokenizationError,
     UpstreamGenerationAbortedError,
@@ -38,7 +42,7 @@ from miles.rollout.session.samples.merge import (
     truncate_samples_by_total_tokens,
 )
 from miles.rollout.session.store_refs import response_store_ref
-from miles.rollout.session.types import GetSessionResponse, SessionRecord
+from miles.rollout.session.types import GetSessionResponse, SessionRecord, is_aborted_choice
 from miles.utils.http_utils import NO_RETRY_HEADER
 from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY, StorePlanError
 
@@ -170,6 +174,15 @@ def proxy_result_to_response(result: dict) -> Response:
     return Response(content=_render_json(data), status_code=status_code, headers=headers, media_type=JSON_MEDIA_TYPE)
 
 
+# SGLang's routed-experts forcing refusals: the finish_reason message of each is "<code>: <detail>".
+# A missing route refuses one session; the others mean forcing is not wired for any session.
+_ROUTED_EXPERTS_FORCING_REFUSAL = "routed_experts_missing"
+_ROUTED_EXPERTS_FORCING_UNWIRED = (
+    "routed_experts_forcing_disabled",
+    "routed_experts_forcing_requires_return_routed_experts",
+)
+
+
 def extract_completion(result: dict) -> tuple:
     """Decode and validate the backend chat response — shared verbatim by the
     v1 and v2 cores. Returns ``(response, choice, assistant_message,
@@ -179,7 +192,13 @@ def extract_completion(result: dict) -> tuple:
     # orjson: every turn parses a multi-MB body (per-token logprobs, R3); SGLang writes it with orjson too.
     response = orjson.loads(result["response_body"])
     choice = response.get("choices", [{}])[0]
-    if choice.get("finish_reason") == "abort":
+    if is_aborted_choice(choice):
+        message = ((choice.get("meta_info") or {}).get("finish_reason") or {}).get("message") or ""
+        code = message.split(":", 1)[0]
+        if code == _ROUTED_EXPERTS_FORCING_REFUSAL:
+            raise RoutingReplayForcingRefusedError(f"routed-experts forcing refused the turn: {message}")
+        if code in _ROUTED_EXPERTS_FORCING_UNWIRED:
+            raise RoutingReplayForcingContractError(f"the engine does not run routed-experts forcing: {message}")
         raise UpstreamGenerationAbortedError("upstream generation aborted before completion")
 
     meta_info = choice.get("meta_info")
@@ -206,6 +225,21 @@ def extract_completion(result: dict) -> tuple:
 
     completion_token_ids = [t[1] for t in output_token_logprobs]
     return response, choice, assistant_message, completion_token_ids
+
+
+def _check_routed_experts_forcing_honored(meta_info: dict) -> None:
+    """Fail closed unless the engine confirms it forced every held token it recomputed for this turn."""
+    forcing = meta_info.get("routed_experts_forcing")
+    unforced = forcing.get("unforced_tokens") if isinstance(forcing, dict) else None
+    if unforced is None:
+        # The key never reached a forcing engine, e.g. a router without routed_experts_session_key support.
+        raise RoutingReplayForcingContractError(
+            f"the engine reported no unforced_tokens for a routed_experts_session_key turn (got {forcing!r})"
+        )
+    if unforced:
+        raise RoutingReplayForcingRefusedError(
+            f"the engine recomputed {unforced} held tokens without forcing their routes"
+        )
 
 
 class SessionCore:
@@ -334,8 +368,8 @@ class SessionCore:
     async def collect_samples(self, session_id: str, *, max_seq_len: int | None) -> Response:
         """Assemble training Samples from this session's records.
 
-        Validation failures return 422; a broken output store contract raises ``OutputStoreContractError``;
-        unexpected errors propagate.
+        Validation failures return 422; a broken output store or routing replay forcing contract raises a
+        ``SessionContractError`` (424); unexpected errors propagate.
         """
         session = self.registry.get_session(session_id)
         async with session.lock:
@@ -343,6 +377,8 @@ class SessionCore:
                 raise SessionNotFoundError(f"session not found: session_id={session_id}")
             if session.store_refs.contract_error is not None:
                 raise OutputStoreContractError(session.store_refs.contract_error)
+            if session.forcing_contract_error is not None:
+                raise RoutingReplayForcingContractError(session.forcing_contract_error)
             snapshot = session.snapshot()
         return await asyncio.get_running_loop().run_in_executor(
             self._sample_executor, partial(self._collect_samples, session_id, snapshot, max_seq_len=max_seq_len)
@@ -354,6 +390,11 @@ class SessionCore:
         fields = COMPUTED_FIELDS
         if session.sampling_support_replay:
             fields += ROLLOUT_SAMPLING_MASK_FIELDS
+        if session.forcing_refused_turns:
+            metadata[FORCING_REFUSED_TURNS_KEY] = session.forcing_refused_turns
+            return _samples_response(
+                encode_samples([], metadata, empty_reason="routing_replay_forcing_refused", fields=fields)
+            )
         if not session.records:
             return _samples_response(encode_samples([], metadata, empty_reason="no_records", fields=fields))
         try:
@@ -422,6 +463,13 @@ class SessionCore:
         async with session.lock:
             if session.closing:
                 raise SessionNotFoundError(f"session not found: session_id={session_id}")
+            if session.forcing_contract_error is not None:
+                raise RoutingReplayForcingContractError(session.forcing_contract_error)
+            if session.forcing_refused_turns:
+                # A refused session cannot yield a sample, so later turns fail fast without reaching the engine.
+                raise RoutingReplayForcingRefusedError(
+                    f"session {session_id} already had a turn refused by routing replay forcing"
+                )
 
             client_args = parse_chat_request(body)
             prepared = session.prepare_token_ids_and_request_args(
@@ -440,6 +488,8 @@ class SessionCore:
             # the checkpoint this request builds on.
             self._maybe_request_addition_r3(request_body, session.token_ids, prompt_token_ids)
             _add_session_priority(request_body, session)
+            if self.config.use_rollout_routing_replay_forcing and "routed_experts_start_len" in request_body:
+                request_body["routed_experts_session_key"] = session_id
 
             # orjson: the body carries the whole prompt's input_ids on every turn.
             proxy_body = orjson.dumps(request_body)
@@ -463,7 +513,20 @@ class SessionCore:
         if result["status_code"] != 200:
             return proxy_result_to_response(result)
 
-        response, choice, assistant_message, completion_token_ids = extract_completion(result)
+        try:
+            response, choice, assistant_message, completion_token_ids = extract_completion(result)
+            if "routed_experts_session_key" in request_body:
+                _check_routed_experts_forcing_honored(choice["meta_info"])
+        except RoutingReplayForcingRefusedError as exc:
+            logger.error(f"Session {session_id}: {exc}; its sample will be aborted")
+            async with session.lock:
+                session.forcing_refused_turns += 1
+            raise
+        except RoutingReplayForcingContractError as exc:
+            # The agent may swallow this turn's error, so the session's /samples fails with it too.
+            async with session.lock:
+                session.forcing_contract_error = str(exc)
+            raise
         assistant_message = tito_tokenizer.postprocess_completion(
             choice=choice,
             assistant_message=assistant_message,

@@ -827,6 +827,20 @@ def _validate_shared_object_store(args: argparse.Namespace, *, component: Deploy
     )
 
 
+def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
+    if (
+        "train" not in args.ft_components
+        or ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE
+    ):
+        return
+    assert args.mooncake_replica_num >= 2, (
+        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} (which "
+        f"--cluster-backend {ClusterBackend.KUBERNETES.value} always uses) needs --mooncake-replica-num 2 or more: "
+        f"trainers contribute the store's segments, so a lost trainer takes the only copy of every object it held "
+        f"(got {args.mooncake_replica_num})"
+    )
+
+
 _FT_DEFAULT_COMPONENTS: list[str] = ["rollout", "weight_update"]
 
 
@@ -1181,6 +1195,21 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
     RolloutEngineProcessorArgs.from_sglang_config(sglang, hf_checkpoint=args.hf_checkpoint)
 
 
+def _validate_rollout_routing_replay_forcing(args) -> None:
+    """The Miles side of routing replay forcing; SGLang refuses at startup the engine settings it cannot honor."""
+    if not args.use_rollout_routing_replay_forcing:
+        return
+    if not args.use_rollout_routing_replay or args.use_session_server not in (True, "v1"):
+        raise ValueError(
+            "--use-rollout-routing-replay-forcing requires --use-rollout-routing-replay and --use-session-server v1"
+        )
+    if args.router == RouterKind.MILES or args.sglang_router_policy not in (None, "manual", "consistent_hashing"):
+        raise ValueError(
+            "--use-rollout-routing-replay-forcing needs a router policy that pins a session to one engine "
+            "(manual or consistent_hashing, with --router sglang)"
+        )
+
+
 def miles_validate_args(args):
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
@@ -1279,7 +1308,12 @@ def miles_validate_args(args):
                 f"--use-session-server v2 does not support {', '.join(unsupported)}; v2 returns list[Sample]"
             )
 
-    if args.use_session_server and args.use_rollout_routing_replay and args.pause_generation_mode == "retract":
+    if (
+        args.use_session_server
+        and args.use_rollout_routing_replay
+        and args.pause_generation_mode == "retract"
+        and not args.use_rollout_routing_replay_forcing
+    ):
         logger.warning(
             "--use-session-server with --use-rollout-routing-replay and --pause-generation-mode=retract: "
             "earlier turns keep the routes they were decoded with, but a turn retracted while decoding "
@@ -1709,7 +1743,7 @@ def miles_validate_args(args):
             args.train_backend == "torchtitan"
         ), "ICI weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "ICI weight transfer needs the engine on its own devices of the shared slice."
-        assert args.prefill_num_servers is None, "ICI weight transfer pairs the trainer with one engine; PD runs two."
+        assert args.prefill_num_servers is None, "ICI weight transfer does not support prefill-decode disaggregation."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for ICI weight transfer."
         assert (
             not args.use_critic
@@ -1720,10 +1754,12 @@ def miles_validate_args(args):
             getattr(hf_config, name, None)  # config-access-exempt: model families name the expert count differently
             for name in ("n_routed_experts", "num_experts", "num_local_experts")
         )
-        # trainer rank i sends only its own experts, so engine rank i must own exactly those
-        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine, (
-            f"ICI weight transfer of a MoE model needs --sglang-ep-size {args.rollout_num_gpus_per_engine} (one EP "
-            f"rank per engine device), got {args.sglang_ep_size}; other expert splits would keep stale experts."
+        # trainer rank i sends only its own experts, so engine rank i of every engine must own exactly those
+        trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
+        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine == trainer_ranks, (
+            f"ICI weight transfer of a MoE model needs engines of {trainer_ranks} devices (one per trainer rank) "
+            f"with --sglang-ep-size {trainer_ranks}, got {args.rollout_num_gpus_per_engine} devices per engine and "
+            f"--sglang-ep-size {args.sglang_ep_size}; other expert splits would keep stale experts."
         )
 
     if args.update_weight_transfer_mode == "http-lora":
@@ -2028,6 +2064,7 @@ def miles_validate_args(args):
 
     if args.use_rollout_routing_replay:
         args.use_routing_replay = True
+    _validate_rollout_routing_replay_forcing(args)
 
     args.rollout_external = _compute_rollout_external(args)
     args.custom_inference_engine_provider_path = _compute_custom_inference_engine_provider_path(args)
@@ -2043,10 +2080,6 @@ def miles_validate_args(args):
         assert (
             args.multi_lora_n_adapters == 0
         ), "--multi-lora-n-adapters drives RayWorkerManager, which --cluster-backend kubernetes does not use"
-        assert not args.use_output_store, (
-            "--use-output-store puts the store config in engine and session server commands, which --cluster-backend "
-            "kubernetes renders before it points Mooncake at the in-cluster master, with a 0.0.0.0 engine host"
-        )
         if ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE:
             logger.info(
                 f"Overriding --object-store-backend {args.object_store_backend} with "
@@ -2118,6 +2151,7 @@ def miles_validate_args(args):
     validate_score_centering_args(args)
 
     _maybe_apply_dumper_overrides(args)
+    _validate_store_survives_a_lost_trainer(args)
 
     args.api_server_port = _resolve_api_server_port(args)
     args.mini_ft_controller_enable = _resolve_mini_ft_controller_enable(args)

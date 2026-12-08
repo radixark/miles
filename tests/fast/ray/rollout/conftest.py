@@ -125,6 +125,7 @@ def make_args(**overrides: Any) -> Namespace:
         use_session_server=False,
         use_rollout_routing_replay=False,
         multimodal_token_space_processing=False,
+        use_rollout_routing_replay_forcing=False,
         sglang_enable_prefill_weight_versions=False,
         session_server_ip=None,
         session_server_external_host=None,
