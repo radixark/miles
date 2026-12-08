@@ -257,10 +257,22 @@ class V41HyperConnection(HyperConnectionModule):
         super().__init__(config, layer_number)
         self.norm_eps = config.layernorm_epsilon
 
-    def forward(self, hidden_states, mhc_recompute_manager=None, output_slot=None):
+    def forward(
+        self,
+        hidden_states,
+        mhc_recompute_manager=None,
+        output_slot=None,
+        return_residual: bool = False,
+        *,
+        checkpoint_fn=None,
+    ):
         if mhc_recompute_manager is not None or output_slot is not None:
             raise NotImplementedError("mHC recompute is not supported for the DeepSeek-V4.1 plugin")
-        return self._forward_normal(hidden_states)
+        del checkpoint_fn
+        aggregated, h_res, h_post, hs_for_residual = self._forward_normal(hidden_states)
+        if return_residual:
+            return aggregated, h_res, h_post, hs_for_residual
+        return aggregated, h_res, h_post
 
     def _forward_normal(self, hidden_states):
         rt = get_runtime(self.config)
@@ -276,8 +288,19 @@ class V41HyperConnection(HyperConnectionModule):
         return aggregated, h_res, h_post, hs_for_residual
 
     def fused_h_res_h_post_bda(
-        self, h_res, original_residual, h_post, layer_output_with_bias, dropout_prob, training, fused, manager=None
+        self,
+        h_res,
+        original_residual,
+        h_post,
+        layer_output_with_bias,
+        dropout_prob,
+        training,
+        fused,
+        manager=None,
+        *,
+        checkpoint_fn=None,
     ):
+        del checkpoint_fn
         x, bias = layer_output_with_bias
         assert bias is None
         if HC_FUSED:
