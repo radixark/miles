@@ -1,3 +1,4 @@
+import argparse
 import logging
 import os
 import re
@@ -15,7 +16,7 @@ from megatron.core.utils import unwrap_model
 # TODO: may need to copy those 2 functions and do refactoring.
 from megatron.training.checkpointing import get_checkpoint_name
 from megatron.training.checkpointing import load_checkpoint as _load_checkpoint_megatron
-from megatron.training.checkpointing import save_checkpoint
+from megatron.training.checkpointing import save_checkpoint as _save_checkpoint_megatron
 from torch.serialization import safe_globals
 
 from miles.backends.megatron_utils.megatron_config import MegatronArgsNamespace, has_hf_checkpoint
@@ -114,6 +115,33 @@ logger = logging.getLogger(__name__)
 __all__ = ["save_checkpoint", "load_checkpoint"]
 
 
+@contextmanager
+def _mutable_global_args_snapshot():
+    """Expose a plain argparse.Namespace while Megatron builds checkpoint state dicts.
+
+    Megatron-LM 0.22+ calls ``project_checkpoint_policy(args, ...)`` which runs ``copy.copy(args)``
+    and mutates checkpoint fields on the copy. ``MegatronArgsNamespace`` enforces immutability
+    even across copies, so temporarily swap ``_GLOBAL_ARGS`` for a plain namespace snapshot.
+    """
+    from megatron.training import global_vars
+
+    if "_GLOBAL_ARGS" not in vars(global_vars):
+        yield
+        return
+    prev = global_vars._GLOBAL_ARGS
+    if isinstance(prev, MegatronArgsNamespace):
+        global_vars._GLOBAL_ARGS = argparse.Namespace(**vars(prev))
+    try:
+        yield
+    finally:
+        global_vars._GLOBAL_ARGS = prev
+
+
+def save_checkpoint(*args: Any, **kwargs: Any) -> Any:
+    with _mutable_global_args_snapshot():
+        return _save_checkpoint_megatron(*args, **kwargs)
+
+
 class _CheckpointLoadResult(NamedTuple):
     iteration: int
     restored_trained_iteration: bool
@@ -155,7 +183,7 @@ def load_checkpoint(
             assert_checkpoint_is_current(checkpoint_path)
         if not has_local_checkpoint_manager and _has_linear_attention(ddp_model):
             assert_linear_attn_checkpoint_is_current(checkpoint_path)
-        with safe_globals([MegatronArgsNamespace]), args.backend.mutable():
+        with safe_globals([MegatronArgsNamespace]), args.backend.mutable(), _mutable_global_args_snapshot():
             result_iteration, _ = _load_checkpoint_megatron(
                 ddp_model=ddp_model,
                 optimizer=optimizer,

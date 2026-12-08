@@ -197,17 +197,18 @@ def _patch_sdks(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], Simple
 
 
 @pytest.mark.parametrize("untied", [False, True])
-def test_actor_embedding_sharing_uses_backend_and_rejects_external_config(
+def test_actor_embedding_sharing_uses_backend_and_rebuilds_from_backend_config(
     monkeypatch: pytest.MonkeyPatch, untied: bool
 ) -> None:
-    """Actor sharing follows the backend while caller-supplied config is rejected before conversion."""
+    """Actor sharing follows the backend and rebuilds config from args.backend even when Megatron passes one."""
     args = _args(kind="local", untie_embeddings_and_output_weights=untied)
-    calls, _ = _patch_sdks(monkeypatch=monkeypatch)
+    calls, expected_config = _patch_sdks(monkeypatch=monkeypatch)
     provider = subject.get_model_provider_func(args=args)
 
-    with pytest.raises(AssertionError, match="expects config to be None"):
-        provider(config=SimpleNamespace())
-    assert calls == {}
+    external_config = SimpleNamespace(external=True)
+    model_with_external = provider(config=external_config)
+    assert calls["config_args"] is args.backend
+    assert model_with_external.kwargs["config"] is expected_config
 
     model = provider()
 
