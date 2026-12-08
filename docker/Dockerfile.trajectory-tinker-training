@@ -1,0 +1,9 @@
+FROM us-central1-docker.pkg.dev/useful-memory-477923-v7/trajectory/miles:main@sha256:64c96207a2403dba39dc5bfca282d9e947d789ec3e9bdb6e4bd963c942182b7c
+
+ARG MILES_SOURCE_COMMIT
+LABEL org.opencontainers.image.revision=${MILES_SOURCE_COMMIT}
+
+COPY . /root/miles
+WORKDIR /root/miles
+RUN python docker/patch-expert-groups.py \
+    && python -m compileall -q miles serve_tinker.py

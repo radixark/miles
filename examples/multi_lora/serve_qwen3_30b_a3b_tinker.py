@@ -27,6 +27,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     rollout_num_gpus: int = 4
     tp: int = 2
     ep: int = 4
+    cp: int = 1
+    max_tokens_per_gpu: int = 262_144
 
     # LoRA slot pool; per-client rank comes from the SDK, capped by lora_rank.
     lora_rank: int = 32
@@ -85,9 +87,9 @@ def serve(args: ScriptArgs):
 
     perf_args = (
         f"--tensor-model-parallel-size {args.tp} --sequence-parallel "
-        "--pipeline-model-parallel-size 1 --context-parallel-size 1 "
+        f"--pipeline-model-parallel-size 1 --context-parallel-size {args.cp} "
         f"--expert-model-parallel-size {args.ep} --expert-tensor-parallel-size 1 "
-        "--use-dynamic-batch-size --max-tokens-per-gpu 8192 "
+        f"--use-dynamic-batch-size --max-tokens-per-gpu {args.max_tokens_per_gpu} "
         # Tinker targets cover full sequences; bound the FP32 cross-entropy temporaries
         "--log-probs-chunk-size 1024 "
     )

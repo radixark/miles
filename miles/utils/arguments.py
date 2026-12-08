@@ -1217,6 +1217,15 @@ def miles_validate_args(args):
         logger.warning("--custom-config-path is deprecated; use the custom function's declared CLI arguments instead.")
         _apply_custom_config(args, yaml.safe_load(resolve_file_arg(args.custom_config_path)) or {})
 
+    if args.tinker_training_only:
+        if args.entry != "serve":
+            raise ValueError("--tinker-training-only requires serve_tinker.py")
+        if args.eval_num_gpus:
+            raise ValueError("--tinker-training-only requires --eval-num-gpus 0")
+        if args.debug_rollout_only:
+            raise ValueError("--tinker-training-only conflicts with --debug-rollout-only")
+        args.debug_train_only = True
+
     validate_length_penalty_args(args)
     mode = args.update_weight_transfer_mode
     if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"):
