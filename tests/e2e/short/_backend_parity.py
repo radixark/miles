@@ -81,7 +81,7 @@ def _check_launcher(backend, record_dir: Path, *, num_gpus: int, model_name: str
 
     engines = {record["engine"]: record for record in map(_read, record_dir.glob("engine-*.json"))}
     # an engine the env or the import path missed wrote no record
-    assert len(engines) == records[0]["num_engines"], (engines, records[0])
+    assert len(engines) == records[0]["num_engines"], (sorted(engines), records[0]["num_engines"])
     for record in engines.values():
         assert record["probe"] == "trainer", record
         assert record["import_probe"] == str(import_probe), record

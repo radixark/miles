@@ -9,6 +9,7 @@ register_cuda_ci(
     # Only stage-c-8-gpu-h200 runs Kubernetes: a blackwell dispatch would run it on a Ray stage.
     hardware=["hopper"],
     num_gpus=8,
+    # it checks the Kubernetes backend itself; a Ray run would repeat test_backend_parity.py on eight GPUs
     cluster_backends=["kubernetes"],
 )
 

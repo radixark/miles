@@ -29,8 +29,10 @@ def record_trainer(args) -> None:
 
     # a KeyError here means the launcher's env never reached the trainer
     record_dir = Path(os.environ[RECORD_DIR_ENV_VAR])
-    num_engines = args.rollout_num_gpus // args.rollout_num_gpus_per_engine
-    _write(record_dir / f"trainer-rank{dist.get_rank()}.json", {**_process_record(), "num_engines": num_engines})
+    # the engine cells the run declares; each engine of this launch is one cell on one node
+    cells = args.init_expected_num_cells
+    record = {**_process_record(), "num_engines": sum(cells.values()) if isinstance(cells, dict) else cells}
+    _write(record_dir / f"trainer-rank{dist.get_rank()}.json", record)
 
 
 def record_engine() -> None:
