@@ -3604,6 +3604,7 @@ def _make_skip_actor_forward_only_args(**overrides) -> SimpleNamespace:
         dumper_fwd_only=None,
         dumper_source_patcher_config_train=None,
         dump_details=None,
+        dynamic_global_batch_steps=1,
         get_mismatch_metrics=False,
         global_batch_size=64,
         hidden_dropout=0.0,
@@ -3712,6 +3713,7 @@ class TestValidateSkipActorForwardOnly:
             {"use_indexer_replay": True},
             {"num_steps_per_rollout": 2},
             {"global_batch_size": 32},
+            {"use_dynamic_global_batch_size": True, "dynamic_global_batch_steps": 2},
         ],
     )
     def test_incompatible_configuration_is_rejected(self, overrides):

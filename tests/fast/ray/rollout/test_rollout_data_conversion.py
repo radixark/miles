@@ -158,9 +158,10 @@ class TestPostprocessRolloutData:
 
 
 class TestCompactDynamicGlobalBatchSize:
-    def _train_data(self, train_parallel_config, groups=None):
+    def _train_data(self, train_parallel_config, groups=None, dynamic_global_batch_steps=1):
         args = make_args(
             use_dynamic_global_batch_size=True,
+            dynamic_global_batch_steps=dynamic_global_batch_steps,
             use_dynamic_batch_size=True,
             max_tokens_per_gpu=1024,
             rewards_normalization=False,
@@ -194,6 +195,13 @@ class TestCompactDynamicGlobalBatchSize:
         assert data["dynamic_global_batch_size"] == 4
         assert [shard["num_rollouts"] for shard in shards] == [[4], [4]]
         assert sorted(index for shard in shards for index in shard["sample_indices"]) == [0, 1, 2, 3, 4]
+
+    def test_more_than_one_step_is_refused_for_a_compact_batch(self):
+        """A compact batch trains as one step, so a larger step count would be silently ignored."""
+        config = make_train_parallel_config(dp_size=2, supports_precomputed_schedule=True)
+
+        with pytest.raises(ValueError, match="--dynamic-global-batch-steps 2 does not apply to compact rollouts"):
+            self._train_data(config, dynamic_global_batch_steps=2)
 
     @pytest.mark.parametrize(
         "groups",

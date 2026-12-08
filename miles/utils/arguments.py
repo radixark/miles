@@ -2180,6 +2180,10 @@ def validate_skip_actor_forward_only(args) -> None:
         f"{option} requires exactly one optimizer step per rollout; "
         f"got --num-steps-per-rollout {args.num_steps_per_rollout}"
     )
+    assert args.dynamic_global_batch_steps == 1, (
+        f"{option} requires exactly one optimizer step per rollout; "
+        f"got --dynamic-global-batch-steps {args.dynamic_global_batch_steps}"
+    )
     if not args.use_dynamic_global_batch_size and not args.multi_lora:
         samples_per_rollout = args.rollout_batch_size * args.n_samples_per_prompt
         assert args.global_batch_size == samples_per_rollout, (

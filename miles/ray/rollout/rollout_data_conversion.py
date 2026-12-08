@@ -25,6 +25,12 @@ def postprocess_rollout_data(
 
     if is_compact and args.use_dynamic_global_batch_size:
         # The DP schedule counts a compact batch in rollouts, so this is one step over all of them.
+        if args.dynamic_global_batch_steps != 1:
+            # refuse instead of training one step, which would silently ignore the flag
+            raise ValueError(
+                f"--dynamic-global-batch-steps {args.dynamic_global_batch_steps} does not apply to compact rollouts: "
+                "a compact batch trains as one step over all of its rollouts"
+            )
         metadata["dynamic_global_batch_size"] = len(
             {s.rollout_id if s.rollout_id is not None else s.index for s in data}
         )
