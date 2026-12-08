@@ -17,6 +17,7 @@ from miles.utils.ft_utils.health_checker import BaseHealthChecker
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.retry_utils import NonRetryableError
 from miles.utils.tracking_utils.structured_log import log_structured
+from miles.utils.workers.rpc.client.handle import try_build_shared_rpc_calls
 from miles.utils.workers.rpc.client.misc import ServerRestartedError
 from miles.utils.workers.worker_handle import BaseWorkerHandle, WorkerUnreachableError
 from miles.utils.workers.worker_provider.base import BaseWorkerProvider
@@ -112,15 +113,18 @@ class TrainerCell:
         if external_data is not None and len(external_data) != len(self._get_worker_handles()):
             raise NonRetryableError("external_data must contain one payload per train worker")
 
+        common_kwargs = dict(
+            rollout_id=rollout_id,
+            rollout_data_ref=rollout_data_ref,
+            witness_info=witness_info,
+            attempt=attempt,
+        )
+        if external_data is None:
+            return await self.execute("train", **common_kwargs)
+
         return await self._execute_raw(
             "train",
-            compute_kwargs=lambda i: dict(
-                rollout_id=rollout_id,
-                rollout_data_ref=rollout_data_ref,
-                witness_info=witness_info,
-                attempt=attempt,
-                **({} if external_data is None else dict(external_data=external_data[i])),
-            ),
+            compute_kwargs=lambda i: dict(common_kwargs, external_data=external_data[i]),
         )
 
     # ------------------------ API :: cooperatively prepare ------------------------
@@ -236,6 +240,7 @@ class TrainerCell:
         return await self._execute_raw(
             fn_name,
             compute_kwargs=lambda _: kwargs,
+            shared_kwargs=kwargs,
             kill_on_failure=kill_on_failure,
             timeout=timeout,
         )
@@ -246,6 +251,8 @@ class TrainerCell:
         compute_kwargs,
         kill_on_failure: bool = True,
         timeout: float | None = None,
+        *,
+        shared_kwargs: dict | None = None,
     ) -> list:
         if self._disposed:
             raise WorkerUnreachableError(f"Cell {self.cell_id} was removed")
@@ -255,12 +262,12 @@ class TrainerCell:
         )
         start = time.monotonic()
         try:
-            result = await self._cancellabel_tasks.gather(
-                (
+            calls = try_build_shared_rpc_calls(handles, fn_name, shared_kwargs) if shared_kwargs is not None else None
+            if calls is None:
+                calls = (
                     getattr(handle, fn_name)(**compute_kwargs(i)) for i, handle in enumerate(handles)
-                ),  # config-access-exempt: attribute selected at runtime from fn_name
-                timeout=timeout,
-            )
+                )  # config-access-exempt: attribute selected at runtime from fn_name
+            result = await self._cancellabel_tasks.gather(calls, timeout=timeout)
             log_structured(
                 logger.info,
                 tag="ft",

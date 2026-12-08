@@ -1,5 +1,8 @@
 import asyncio
+import contextlib
+from typing import Any
 
+import httpx
 import pytest
 import ray
 from tests.ci.ci_register import register_cpu_ci
@@ -13,7 +16,10 @@ from tests.fast.ray.train.conftest import (
 )
 
 from miles.ray.train import cell as cell_module
+from miles.utils.workers.rpc.client import handle as rpc_handle_module
+from miles.utils.workers.rpc.client.handle import RpcWorkerHandle
 from miles.utils.workers.rpc.client.misc import ServerRestartedError
+from miles.utils.workers.rpc.server.app import create_rpc_app
 from miles.utils.workers.worker_handle import BaseWorkerHandle
 from miles.utils.workers.worker_info import WorkerInfo
 from miles.utils.workers.worker_provider.ray import RayWorkerProvider
@@ -491,3 +497,84 @@ class TestExecuteDeadline:
 
         assert cell.is_alive
         assert not cell.is_errored
+
+
+class _RpcTrainerWorker:
+    def __init__(self) -> None:
+        self.updates: list[dict[str, Any]] = []
+        self.trains: list[dict[str, Any]] = []
+
+    def update_weights(self, info: dict[str, Any], rollout_id: int | None = None) -> str:
+        self.updates.append({"info": info, "rollout_id": rollout_id})
+        return f"updated:{rollout_id}"
+
+    def train(
+        self,
+        rollout_id: int,
+        rollout_data_ref: str,
+        witness_info: dict[str, list[int]] | None = None,
+        attempt: int = 0,
+        external_data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        call = {
+            "rollout_id": rollout_id,
+            "rollout_data_ref": rollout_data_ref,
+            "witness_info": witness_info,
+            "attempt": attempt,
+            "external_data": external_data,
+        }
+        self.trains.append(call)
+        return call
+
+
+class TestExecuteSharedRpcEncoding:
+    async def test_execute_and_train_without_external_data_encode_rpc_payload_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cell-wide RPC broadcasts encode identical payloads once instead of once per rank."""
+        workers = [_RpcTrainerWorker() for _ in range(3)]
+        encode_calls = 0
+        original_encode = rpc_handle_module.encode_rpc_query
+
+        def counting_encode(spec: Any, kwargs: dict[str, Any]) -> Any:
+            nonlocal encode_calls
+            encode_calls += 1
+            return original_encode(spec, kwargs)
+
+        monkeypatch.setattr(rpc_handle_module, "encode_rpc_query", counting_encode)
+
+        cell = make_alive_cell(0, alive_cell_indices=[0])
+        async with contextlib.AsyncExitStack() as stack:
+            handles = []
+            for idx, worker in enumerate(workers):
+                app = create_rpc_app(worker)
+                await stack.enter_async_context(app.router.lifespan_context(app))
+                client = await stack.enter_async_context(httpx.AsyncClient(transport=httpx.ASGITransport(app=app)))
+                handles.append(
+                    RpcWorkerHandle(_RpcTrainerWorker, server_url=f"http://worker-{idx}", http_client=client)
+                )
+            monkeypatch.setattr(cell, "_get_worker_handles", lambda: handles)
+
+            assert (
+                await cell.execute("update_weights", info={"engines": ["http://e0"]}, rollout_id=9)
+                == ["updated:9"] * 3
+            )
+            assert encode_calls == 1
+            assert all(w.updates == [{"info": {"engines": ["http://e0"]}, "rollout_id": 9}] for w in workers)
+
+            await cell.train(rollout_id=9, rollout_data_ref="ref-9", witness_info={"ids": [1, 2]}, attempt=1)
+            assert encode_calls == 2
+            assert all(
+                w.trains[0]["witness_info"] == {"ids": [1, 2]} and w.trains[0]["external_data"] is None
+                for w in workers
+            )
+
+            ext = await cell.train(
+                rollout_id=10,
+                rollout_data_ref="ref-10",
+                witness_info=None,
+                attempt=0,
+                external_data=[{"rank": i} for i in range(3)],
+            )
+            assert [r["external_data"] for r in ext] == [{"rank": 0}, {"rank": 1}, {"rank": 2}]
+            assert encode_calls == 5
