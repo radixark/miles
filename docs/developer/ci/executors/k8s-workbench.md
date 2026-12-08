@@ -1,8 +1,8 @@
 ---
 title: k8s-workbench
-description: The executor of stage-c-8-gpu-h200 - a GPU-less runner pod that stages sources and drives each job, on either cluster backend, from a workbench release.
+description: The executor of stage-c-8-gpu-h200 - a GPU-less runner pod that stages sources and drives each job from a workbench release, whichever cluster backend the run picks.
 ---
-`_run-ci-k8s.yml` runs `stage-c-8-gpu-h200` on a Kubernetes node, on either [cluster backend](/developer/ci/00-stage#cluster-backend). Its runner is a pod without GPUs or a container runtime: it stages the sources on the storage every pod mounts, installs a workbench running the CI image as the job's driver, and runs `execute_command` in it. Its `cluster_backend` input changes only what that driver holds. This page answers the [executor slots](/developer/ci/07-execution#executor-slots) for it.
+`_run-ci-k8s.yml` runs `stage-c-8-gpu-h200`. Every job runs in pods on one Kubernetes node; the run's [cluster backend](/developer/ci/00-stage#cluster-backend) decides only how a test starts its processes there. Its runner is a pod without GPUs or a container runtime: it stages the sources on the storage every pod mounts, installs a workbench running the CI image as the job's driver, and runs `execute_command` in it. Its `cluster_backend` input changes only what that driver holds. This page answers the [executor slots](/developer/ci/07-execution#executor-slots) for it.
 
 ## Planning unit
 
@@ -25,11 +25,13 @@ The job copies the tested Miles tree and the resolved Megatron-LM and SGLang tre
 | `kubernetes` | no GPU | in the `miles-run` releases the tests install |
 | `ray` | `num_gpus` GPUs, `MILES_SCRIPT_CLUSTER_BACKEND=ray` and `RAY_TMPDIR=/tmp` | in the driver, which starts the tests' Ray cluster as a host runner's job container does |
 
+In a Ray job the driver is the whole Ray cluster: the tests' launcher runs `ray start --head` in it ([`RayCommandBackend`](https://github.com/radixark/miles/blob/main/miles/utils/external_utils/command_utils/ray_backend/backend.py)) and submits each test to that one-node cluster, so the namespace needs no Ray operator such as KubeRay. A multi-node Ray cluster, whose workers join the head with `ray start --address` and whose launcher sets `MILES_SCRIPT_EXTERNAL_RAY=1`, has no setup here: the driver is a one-replica StatefulSet, and no CUDA stage is wider than one node. Kubernetes runs that span nodes use the `kubernetes` backend instead.
+
 The chart gives a workbench that holds GPUs what it gives a GPU pool pod of a run: the `infra.devShm` mount, since NCCL needs more than the container's 64 MiB `/dev/shm`, and, when `infra.rdmaResource` is set, one of that resource, without which the pod sees no `/dev/infiniband` and Mooncake quietly falls back to TCP. The Ray driver also gets `RAY_TMPDIR=/tmp`, so Ray keeps its session in `/tmp/ray` as on a host runner, where tests read worker logs.
 
 The driver is not a job container, so the job forwards the Actions variables the tests read and copies the step summary back from the staged tree. The driver's `TMPDIR` is in that tree too, because tests hand `tempfile` paths to run pods; the pods keep their own, since libraries name files there after process ids that repeat across pods. Its last step removes the driver, waits until the driver's pod is gone, and then removes every release that carries the launcher's CI label with this runner's name, so a cancelled job returns its GPUs. The wait matters because the launcher runs under `kubectl exec`: the pod's SIGTERM does not reach it, and it can still install a run while the pod terminates. `_run-ci-k8s.yml`'s `timeout_minutes` covers staging, driver start, GPU admission waiting, execution, and cleanup.
 
-Pods use the packages baked into the CI image: the dependency reconciliation and the `radix_transfer_plugins` reinstall of the other CUDA stages do not run here. A `ci-megatron-bridge-pr` pin is not installed either: the job places the pinned Bridge's `megatron/bridge` in the staged Megatron-LM tree, which every process with that tree on its `PYTHONPATH` (the driver, its Ray workers, and every pod) imports ahead of the image's Bridge. The package metadata still reports the image's Bridge version.
+Pods use the packages baked into the CI image: the dependency reconciliation and the `radix_transfer_plugins` reinstall of the other CUDA stages do not run here. A `ci-megatron-bridge-pr` pin still takes effect, without a `pip install`: the job moves the pinned Bridge's `megatron/bridge` into the staged Megatron-LM tree. `megatron` is a namespace package, and that tree precedes the image's site-packages on the `PYTHONPATH` of the driver, its Ray workers, and every pod, so each of them imports the pinned Bridge. The package metadata still reports the image's Bridge version, so a version check does not show whether the pin took effect; the `Bridge commit:` line in the staging step's log does.
 
 ## Trust boundary
 
