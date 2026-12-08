@@ -46,7 +46,7 @@ class WeightTransferProtocol(ABC):
         """Hook in argument validation for a ``--custom-weight-transfer-protocol-path`` class: reject the
         argument combinations this protocol does not support. ``args`` is the parsed namespace, with the
         flags of the class's ``config_class`` on it. Built-in protocols are validated in
-        ``miles_validate_args``, which cannot import their transport dependencies."""
+        ``miles_validate_args``."""
 
     @abstractmethod
     def connect(

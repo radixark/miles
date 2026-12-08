@@ -1,7 +1,6 @@
 from argparse import Namespace
 
 import pytest
-from tests.ci.ci_register import register_cpu_ci
 
 from miles.backends.training_utils.weight_update.protocol import (
     WeightTransferProtocol,
@@ -10,8 +9,6 @@ from miles.backends.training_utils.weight_update.protocol import (
 )
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.function_registry import function_registry
-
-register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[])
 
 _PLUGIN_PATH = "test_plugins.PluginProtocol"
 
