@@ -75,7 +75,10 @@ jobs:
     permissions:
       contents: read
     env:
-      DRIVER_LABEL: miles.radixark.io/ci-driver=true
+      # A runner takes one job at a time, so the releases labelled with its name are this job's or a dead
+      # job's leftovers. Runners that share a namespace never touch each other's.
+      DRIVER_LABEL_KEY: miles.radixark.io/ci-driver
+      RUN_LABEL_KEY: miles.radixark.io/ci-run
       # In the staged Miles tree: the one directory this job owns that the runner and every pod mount.
       SCRATCH_DIR: .ci-scratch
     steps:
@@ -144,13 +147,14 @@ jobs:
           release="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
           echo "K8S_NAMESPACE=$namespace" >> "$GITHUB_ENV"
           echo "DRIVER_RELEASE=$release" >> "$GITHUB_ENV"
-          # A driver that is still installed belongs to a job that died before its cleanup step.
-          helm list --namespace "$namespace" --selector "$DRIVER_LABEL" --short \
+          driver_label="$DRIVER_LABEL_KEY=$RUNNER_NAME"
+          # A driver of this runner that is still installed belongs to a job that died before its cleanup step.
+          helm list --namespace "$namespace" --selector "$driver_label" --short \
             | xargs -r -n1 helm uninstall --namespace "$namespace" --wait
           helm dependency build charts/miles-workbench
           # The driver reuses the account of the namespace's own workbench instead of creating one.
           install_driver() {
-            helm upgrade --install "$release" charts/miles-workbench --namespace "$namespace" --labels "$DRIVER_LABEL" \
+            helm upgrade --install "$release" charts/miles-workbench --namespace "$namespace" --labels "$driver_label" \
               --values "${MILES_K8S_CI_INFRA_VALUES:?the runner pod sets it}" \
               --set-string objectName="$release" \
               --set rbac.create=false \
@@ -207,6 +211,7 @@ jobs:
               NEON_DATABASE_URL "$NEON_DATABASE_URL" \
               SGLANG_SOURCE_ROOT /sgl-workspace/sglang/python \
               MEGATRON_SOURCE_ROOT /root/Megatron-LM \
+              MILES_SCRIPT_CI_RUNNER "$RUNNER_NAME" \
               MILES_SCRIPT_CI_RUN true
             printf '%s\n' \
               'export PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT"' \
@@ -227,6 +232,10 @@ jobs:
           [ -n "${DRIVER_RELEASE:-}" ] || exit 0
           helm uninstall "$DRIVER_RELEASE" --namespace "$K8S_NAMESPACE" --ignore-not-found --wait
           # Removing the driver kills a launcher before it tears its runs down, and those keep their
-          # GPUs. MILES_SCRIPT_CI_RUN gave them the launcher's CI_LABEL, matched here.
-          helm list --namespace "$K8S_NAMESPACE" --selector miles.radixark.io/ci-run=true --short \
-            | xargs -r -n1 helm uninstall --namespace "$K8S_NAMESPACE" --wait
+          # GPUs. MILES_SCRIPT_CI_RUNNER gave them the launcher's CI_LABEL with this runner's name. A tree from
+          # before that variable reads MILES_SCRIPT_CI_RUN and labels them `true`: drop that value, and the
+          # variable, once /rerun-test and release CI no longer run such a tree.
+          for owner in "$RUNNER_NAME" true; do
+            helm list --namespace "$K8S_NAMESPACE" --selector "$RUN_LABEL_KEY=$owner" --short \
+              | xargs -r -n1 helm uninstall --namespace "$K8S_NAMESPACE" --wait
+          done

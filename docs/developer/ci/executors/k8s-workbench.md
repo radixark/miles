@@ -12,13 +12,13 @@ description: The executor for the Kubernetes stage - a GPU-less runner pod that 
 
 Its runner is a pod in the namespace the tests run in: it holds no GPU and starts no container, so one runner carrying the stage's `runs_on` label (set on the stage job in `pr-test.yml`, matching `tests/ci/hardware.py::CUDA_STAGES`, which `/rerun-test` reads) serves the whole node and takes one job at a time. `runs-on` matches label subsets, so that runner must not also carry the Hopper GPU-class or GPU-count labels.
 
-The Kubernetes stage assumes one runner and one node: its staged source directories and its leftover cleanup are not safe for two concurrent jobs.
+A job labels its driver and its runs with the name of its runner and removes only releases that carry that name, so runners that share a namespace leave each other's jobs alone. The staged source directories have fixed paths under `MILES_K8S_CI_SOURCE_ROOT`: two runners need different roots, and each runner's pods must mount its own.
 
 ## Launch and time budget
 
-The job copies the tested Miles tree and the resolved Megatron-LM and SGLang trees to fixed directories on the storage every pod mounts, adds the extensions the CI image built into its own SGLang and Megatron-LM trees (git ignores them), installs `charts/miles-workbench` from the tested checkout running the resolved CI image as its driver, and runs `execute_command` in it with `MILES_SCRIPT_CI_RUN=true`.
+The job copies the tested Miles tree and the resolved Megatron-LM and SGLang trees to fixed directories on the storage every pod mounts, adds the extensions the CI image built into its own SGLang and Megatron-LM trees (git ignores them), installs `charts/miles-workbench` from the tested checkout running the resolved CI image as its driver, and runs `execute_command` in it with `MILES_SCRIPT_CI_RUNNER` set to the runner's name.
 
-The driver is not a job container, so the job forwards the Actions variables the tests read and copies the step summary back from the staged tree. The driver's `TMPDIR` is in that tree too, because tests hand `tempfile` paths to run pods; the pods keep their own, since libraries name files there after process ids that repeat across pods. Its last step removes the driver and every release that carries the launcher's CI label, so a cancelled job returns its GPUs. `_run-ci-k8s.yml`'s `timeout_minutes` covers staging, driver start, GPU admission waiting, execution, and cleanup.
+The driver is not a job container, so the job forwards the Actions variables the tests read and copies the step summary back from the staged tree. The driver's `TMPDIR` is in that tree too, because tests hand `tempfile` paths to run pods; the pods keep their own, since libraries name files there after process ids that repeat across pods. Its last step removes the driver and every release that carries the launcher's CI label with this runner's name, so a cancelled job returns its GPUs. `_run-ci-k8s.yml`'s `timeout_minutes` covers staging, driver start, GPU admission waiting, execution, and cleanup.
 
 Pods use the packages baked into the CI image: the dependency reconciliation, the `radix_transfer_plugins` reinstall, and the Megatron Bridge override of the other CUDA stages do not run here.
 
