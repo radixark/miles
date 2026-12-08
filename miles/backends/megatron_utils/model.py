@@ -122,6 +122,14 @@ def get_optimizer_param_scheduler(args: TrainerConfig, optimizer: MegatronOptimi
     else:
         lr_warmup_steps = args.backend.lr_warmup_iters * args.backend.global_batch_size
 
+    start_wd = args.backend.start_weight_decay
+    end_wd = args.backend.end_weight_decay
+    if args.backend.weight_decay_incr_style == "constant":
+        if start_wd is None:
+            start_wd = args.backend.weight_decay
+        if end_wd is None:
+            end_wd = args.backend.weight_decay
+
     opt_param_scheduler = OptimizerParamScheduler(
         optimizer,
         init_lr=args.backend.lr_warmup_init,
@@ -130,8 +138,8 @@ def get_optimizer_param_scheduler(args: TrainerConfig, optimizer: MegatronOptimi
         lr_warmup_steps=lr_warmup_steps,
         lr_decay_steps=lr_decay_steps,
         lr_decay_style=args.backend.lr_decay_style,
-        start_wd=args.backend.start_weight_decay,
-        end_wd=args.backend.end_weight_decay,
+        start_wd=start_wd,
+        end_wd=end_wd,
         wd_incr_steps=wd_incr_steps,
         wd_incr_style=args.backend.weight_decay_incr_style,
         use_checkpoint_opt_param_scheduler=args.backend.use_checkpoint_opt_param_scheduler,
