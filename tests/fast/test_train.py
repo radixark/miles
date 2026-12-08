@@ -219,8 +219,19 @@ class TestWeightEqualityCheck:
                 allow_quant_error=True,
                 selector="layers.0",
                 skip_list=["lm_head", "embed_tokens"],
+                model_id=None,
             )
         ]
+
+    async def test_a_resumed_trainer_skips_the_comparison(self, monkeypatch: pytest.MonkeyPatch):
+        """The engines snapshot the HF weights at startup, which a trainer restored from a trained step no longer holds."""
+        events: list[str] = []
+        args = _make_args(check_weight_update_equal=True, start_rollout_id=3)
+        components = _install_driver_fakes(monkeypatch, args, events)
+
+        await with_disposer(train_driver.train, _startup_info(args))
+
+        assert components.inference_controller.check_weights_calls == []
 
     async def test_no_weight_comparison_without_the_flag(self, monkeypatch: pytest.MonkeyPatch):
         """The comparison reloads weights on every engine, so an ordinary run must never trigger it."""

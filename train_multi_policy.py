@@ -7,6 +7,7 @@ from argparse import Namespace
 from pathlib import Path
 
 from miles.ray.placement_group import (
+    check_weights_after_startup_update,
     create_rollout_components,
     create_trainer_handles,
     maybe_start_api_server,
@@ -70,21 +71,15 @@ async def train_multi_policy(startup_info: OrchestratorStartupInfo, *, disposer:
     maybe_start_mini_ft_controller(args)
 
     for model_id, trainer in trainers.items():
+        startup_args = _startup_args(args, trainer=trainer)
         await update_weights(
-            _startup_args(args, trainer=trainer),
+            startup_args,
             trainer.handle,
             rollout_executor,
             inference_controller,
             trainer_model_id=model_id,
         )
-        if args.check_weight_update_equal:
-            await inference_controller.check_weights(
-                action="compare",
-                allow_quant_error=args.check_weight_update_allow_quant_error,
-                selector=args.check_weight_update_selector,
-                skip_list=args.check_weight_update_skip_list,
-                model_id=model_id,
-            )
+        await check_weights_after_startup_update(startup_args, inference_controller, model_id=model_id)
 
     leader_start_rollout_id = trainers[megatron_config.leader_model_id].start_rollout_id
     if args.eval_interval is not None and leader_start_rollout_id == 0 and not args.skip_eval_before_train:
