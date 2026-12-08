@@ -522,6 +522,15 @@ def aggregate_train_losses(
     return loss_reduced
 
 
+def compute_accumulated_step_id(args: Namespace, *, rollout_id: int, step_id: int, num_steps_per_rollout: int) -> int:
+    """The step across rollouts that train metrics are logged at (``train/step``)."""
+    if args.use_dynamic_global_batch_size:
+        # The fixed maximum, not this rollout's step count: a rollout with fewer than --dynamic-global-batch-steps
+        # samples per DP rank trains fewer steps, and a smaller multiplier would move train/step backwards.
+        num_steps_per_rollout = args.dynamic_global_batch_steps
+    return rollout_id * num_steps_per_rollout + step_id
+
+
 def log_train_step(
     args: Namespace,
     loss_dict: dict[str, float],
@@ -551,7 +560,9 @@ def log_train_step(
     Returns:
         The formatted log_dict (for CI tests or other uses).
     """
-    accumulated_step_id = rollout_id * num_steps_per_rollout + step_id
+    accumulated_step_id = compute_accumulated_step_id(
+        args, rollout_id=rollout_id, step_id=step_id, num_steps_per_rollout=num_steps_per_rollout
+    )
     role_tag = "" if role == "actor" else f"{role}-"
 
     log_dict_out = {

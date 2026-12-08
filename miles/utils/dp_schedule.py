@@ -36,6 +36,27 @@ class DPSchedule(NamedTuple):
     num_rollouts: list[int]  # (num_steps,): distinct rollout counts
 
 
+class DynamicGlobalBatch(NamedTuple):
+    global_batch_size: int  # samples per optimizer step, a multiple of the DP size
+    num_steps: int  # optimizer steps; the samples after num_steps * global_batch_size are dropped
+
+
+def compute_dynamic_global_batch(*, num_samples: int, dp_size: int, steps: int) -> DynamicGlobalBatch:
+    """The batch of a rollout of ``num_samples`` under ``--use-dynamic-global-batch-size``.
+
+    The batch is ``num_samples // steps`` rounded down to a multiple of ``dp_size``, never below ``dp_size``. Rounding
+    down can fit more than ``steps`` batches (7 samples, DP size 2, 2 steps: a batch of 2 fits 3 times), so the step
+    count is capped at ``steps``. A rollout trains ``steps`` steps when ``num_samples >= steps * dp_size``, and
+    otherwise ``num_samples // dp_size`` steps of one sample per DP rank; at most ``steps * dp_size - 1`` samples are
+    dropped. The rollout side trims each rollout with it, and the trainer replays the LR scheduler with it on resume.
+    """
+    assert num_samples >= 0 and dp_size >= 1 and steps >= 1, (num_samples, dp_size, steps)
+    global_batch_size = max((num_samples // (steps * dp_size)) * dp_size, dp_size)
+    return DynamicGlobalBatch(
+        global_batch_size=global_batch_size, num_steps=min(num_samples // global_batch_size, steps)
+    )
+
+
 @functools.cache
 def _model_flops(hf_checkpoint: str) -> ModelFlops | None:
     hf_config = load_hf_config(hf_checkpoint)
