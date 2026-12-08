@@ -30,6 +30,7 @@ _SKIPPED_SERVER_ARGS = [
     "enable_return_routed_experts",
     "enable_return_indexer_topk",
     *SGLANG_OUTPUT_STORE_FIELDS,
+    "enable_routed_experts_forcing",
 ]
 
 # tp_size comes from --eval-num-gpus-per-engine, which also places the engines.

@@ -8,7 +8,7 @@ import random
 from argparse import Namespace
 
 from miles.rollout.generate_utils.sampling_mask import should_return_sampling_mask
-from miles.rollout.session.errors import OutputStoreContractError
+from miles.rollout.session.errors import SessionContractError
 from miles.rollout.session.samples.codec import (
     COMPUTED_FIELDS,
     COMPUTED_FIELDS_V2,
@@ -18,7 +18,7 @@ from miles.rollout.session.samples.codec import (
 )
 from miles.rollout.session.types import CreateSessionRequest
 from miles.utils.http_utils import PostStatusError, post, post_buffer_no_retry
-from miles.utils.output_store.plan import StorePlanError
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
@@ -112,9 +112,9 @@ class OpenAIEndpointTracer:
                 fields=self.samples_wire_fields,
             )
         except PostStatusError as exc:
-            if exc.status == OutputStoreContractError.status_code:
+            if exc.status == SessionContractError.status_code:
                 # Raised again here so the rollout stops, as for a StorePlanError on /generate.
-                raise StorePlanError(f"session {self.session_id}: {exc.body}") from exc
+                raise NonRetryableError(f"session {self.session_id}: {exc.body}") from exc
             raise
         finally:
             # Without a decoded reply, the session's DELETE also deletes the objects it handed over.
