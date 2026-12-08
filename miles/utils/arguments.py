@@ -31,6 +31,7 @@ from miles.router.backend import RouterKind
 from miles.utils.args.configs.data import DataConfig
 from miles.utils.args.configs.fault_tolerance import _DEFAULT_FT_API_SERVER_PORT
 from miles.utils.args.configs.router import RouterConfig
+from miles.utils.args.configs.train import validate_trainer_cpu_threads_args
 from miles.utils.args.custom_function import (
     _compute_config_class,
     add_user_provided_function_arguments,
@@ -1217,6 +1218,7 @@ def miles_validate_args(args):
             f"not {mode!r}; use --update-weight-transfer-mode broadcast_packed."
         )
     validate_miles_ext_kernels_args(args)
+    validate_trainer_cpu_threads_args(args)
 
     args.ft_components = _resolve_ft_components(args)
     assert "rollout" not in args.ft_components or supports_partial_target_weight_update(args), (

@@ -8,6 +8,7 @@ from miles.backends.megatron_utils.megatron_config import ACTOR_ROLE, CRITIC_ROL
 from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 from miles.utils.args.configs.backend_fields import RawTrainerBackendConfig
 from miles.utils.args.configs.scaling import ScalingConfig
+from miles.utils.args.configs.train import parse_train_env_vars
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.args.trainer_utils import compute_trainer_config, compute_trainer_total_gpus
 from miles.utils.environ import default_fp8_block_scaling_fp32_scales
@@ -211,6 +212,7 @@ def compute_trainer_pool_id(trainer_id: str) -> str:
 
 
 def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str) -> dict[str, str]:
+    train_env_vars = parse_train_env_vars(args.train_env_vars)
     env_vars = {
         # because sglang will always set NCCL_CUMEM_ENABLE to 0
         # we need also set it to 0 to prevent nccl error.
@@ -219,8 +221,14 @@ def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str)
         "NVSHMEM_DISABLE_NCCL": os.environ.get("NVSHMEM_DISABLE_NCCL", "1"),
         "NVTE_FP8_BLOCK_SCALING_FP32_SCALES": fp8_scales,
         **{name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST},
-        **args.train_env_vars,
+        **train_env_vars,
     }
+    if args.trainer_cpu_threads is not None:
+        if "OMP_NUM_THREADS" in train_env_vars:
+            raise ValueError(
+                "Cannot set both --trainer-cpu-threads and OMP_NUM_THREADS in --train-env-vars; pass one or the other."
+            )
+        env_vars["OMP_NUM_THREADS"] = str(args.trainer_cpu_threads)
 
     if source_patcher_config := args.dumper_source_patcher_config_train:
         env_vars["DUMPER_SOURCE_PATCHER_CONFIG"] = source_patcher_config
