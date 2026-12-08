@@ -69,8 +69,12 @@ def join(shared: SharedSlice, *, job_rank: int, job_size: int) -> None:
     from torch_tpu._internal.distributed import tpu_distributed
 
     slice_rank = shared.rank_offset + job_rank
-    os.environ["RANK"] = os.environ["LOCAL_RANK"] = str(slice_rank)
-    os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(shared.size)
+    devices_per_host = int(os.environ.get("TORCH_TPU_DEVICES_PER_HOST", str(shared.size)))
+    orig_local_rank = os.environ.get("LOCAL_RANK", str(job_rank % devices_per_host))
+    os.environ["RANK"] = str(slice_rank)
+    os.environ["LOCAL_RANK"] = str(slice_rank % devices_per_host)
+    os.environ["WORLD_SIZE"] = str(shared.size)
+    os.environ["LOCAL_WORLD_SIZE"] = str(min(shared.size, devices_per_host))
     # libtpu only checks these exist; the trainer sets its world's real ones before init_process_group
     os.environ.setdefault("MASTER_ADDR", shared.store_host)
     os.environ.setdefault("MASTER_PORT", str(shared.store_port))
@@ -85,8 +89,10 @@ def join(shared: SharedSlice, *, job_rank: int, job_size: int) -> None:
         PrefixStore(receiver_contract().BACKEND_NAME, store), slice_rank, shared.size, _SEND_TIMEOUT
     )
     _membership = _Membership(backend=backend, store=store, slice_rank=slice_rank)
-    os.environ["RANK"] = os.environ["LOCAL_RANK"] = str(job_rank)
-    os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(job_size)
+    os.environ["RANK"] = str(job_rank)
+    os.environ["LOCAL_RANK"] = orig_local_rank
+    os.environ["WORLD_SIZE"] = str(job_size)
+    os.environ["LOCAL_WORLD_SIZE"] = str(min(job_size, devices_per_host))
 
 
 def reset_tags() -> None:

@@ -178,9 +178,10 @@ def _clear_chip_masks() -> None:
 def _slice_env(args: ScriptArgs, libtpu_args: str) -> dict[str, str]:
     """What both jobs share: one topology and the slice builders; each job brings its own libtpu flags."""
     return {
-        "TORCH_TPU_TOPOLOGY": _layout(args).topology,
-        "TORCH_TPU_SLICEBUILDER_ADDRESSES": ",".join(
-            f"localhost:{args.slice_port_base + index}" for index in range(_layout(args).slice_size)
+        "TORCH_TPU_TOPOLOGY": os.environ.get("TORCH_TPU_TOPOLOGY", _layout(args).topology),
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES": os.environ.get(
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+            ",".join(f"localhost:{args.slice_port_base + index}" for index in range(_layout(args).slice_size)),
         ),
         "LIBTPU_INIT_ARGS": os.environ.get("LIBTPU_INIT_ARGS", libtpu_args),  # a caller's flag set wins
         # the engine compiles each program itself; the trainer shares its programs across ranks (_trainer_env)
