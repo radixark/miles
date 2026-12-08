@@ -1690,6 +1690,7 @@ def miles_validate_args(args):
             "KV computed under the old weights, does not apply"
         )
         assert args.prefill_num_servers is None, "WeightBridge weight transfer does not support PD disaggregation."
+        validate_weightbridge_weight_dtypes(args, load_hf_config(args.hf_checkpoint) if args.hf_checkpoint else None)
 
     if args.update_weight_transfer_mode == "disk-delta":
         assert not args.colocate, (
@@ -2344,6 +2345,66 @@ def validate_routed_expert_quantization_args(args, hf_config) -> None:
                 "--rollout-routed-expert-format overrides the routed experts of a block-wise FP8 rollout "
                 f"checkpoint, but --hf-checkpoint has quantization_config={quantization_config}."
             )
+
+
+_FLOAT_DTYPE_ALIASES = {
+    "bfloat16": "bfloat16",
+    "bf16": "bfloat16",
+    "float16": "float16",
+    "half": "float16",
+    "fp16": "float16",
+    "float32": "float32",
+    "float": "float32",
+    "fp32": "float32",
+}
+
+
+def validate_weightbridge_weight_dtypes(args, hf_config) -> None:
+    """Reject rollout weight dtypes that WeightBridge would fill with corrupted values.
+
+    WeightBridge copies the trainer's tensors into the rollout's without quantizing or rescaling
+    them, unlike broadcast, which quantizes to the checkpoint's ``quantization_config`` on the way.
+    So the rollout must hold the trainer's dtype, or FP32, which every trainer dtype widens into
+    losslessly. The WeightBridge connect step checks every tensor; this catches the flags that
+    break it at startup.
+    """
+    quantization = getattr(args, "sglang_quantization", None)  # config-access-exempt: absent without SGLang args
+    assert quantization is None, (
+        f"--sglang-quantization={quantization} quantizes the rollout weights at load, but WeightBridge copies "
+        "trainer values without quantizing them; use broadcast weight transfer for a quantized rollout."
+    )
+    quantization_config = (
+        getattr(hf_config, "quantization_config", None) if hf_config is not None else None
+    )  # config-access-exempt: unquantized HF checkpoints omit quantization_config
+    assert not quantization_config, (
+        f"--hf-checkpoint is quantized (quantization_config={quantization_config}), but WeightBridge copies "
+        "trainer values without quantizing them; use broadcast weight transfer for a quantized rollout."
+    )
+
+    trainer_dtype = "bfloat16" if args.bf16 else "float16" if args.fp16 else "float32"
+    rollout_dtype_arg = (
+        getattr(args, "sglang_dtype", None) or "auto"
+    )  # config-access-exempt: absent without SGLang args
+    if rollout_dtype_arg == "auto":
+        # SGLang keeps a half-precision checkpoint dtype as is and picks its own dtype for an FP32
+        # checkpoint; the connect-time check covers that case.
+        config_dtype = (
+            getattr(hf_config, "torch_dtype", None) or getattr(hf_config, "dtype", None)
+            if hf_config is not None
+            else None
+        )  # config-access-exempt: HF configs name the dtype torch_dtype or dtype by version
+        rollout_dtype = _FLOAT_DTYPE_ALIASES.get(str(config_dtype).removeprefix("torch."))
+        if rollout_dtype == "float32":
+            return
+    else:
+        rollout_dtype = _FLOAT_DTYPE_ALIASES.get(str(rollout_dtype_arg))
+    if rollout_dtype is None:
+        return
+    assert rollout_dtype in (trainer_dtype, "float32"), (
+        f"the trainer holds {trainer_dtype} weights but the rollout loads {rollout_dtype} "
+        f"(--sglang-dtype={rollout_dtype_arg}); WeightBridge copies values without rescaling, so the rollout "
+        "dtype must match the trainer's (set --bf16/--fp16 or --sglang-dtype) or be float32."
+    )
 
 
 # Models whose routed-expert layout keeps each 1x32 MXFP4 block of the trained weight intact through

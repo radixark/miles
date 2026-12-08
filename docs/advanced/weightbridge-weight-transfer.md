@@ -10,7 +10,7 @@ disaggregated placement (no `--colocate`), the Megatron backend, and SGLang engi
 ## Usage
 
 ```bash
-pip install 'wbridge[cuda]'   # plus a Mooncake transfer engine build matching your CUDA version
+pip install 'wbridge[cuda]>=0.1.1'   # plus a Mooncake transfer engine build matching your CUDA version
 
 python train_async.py ... \
   --update-weight-transfer-mode weightbridge \
@@ -56,3 +56,8 @@ The update itself runs without miles' engine session:
 Rollout engines may use TP, PP, attention DP, and span several nodes (miles allocates the control-hub
 port and passes `--weightbridge-hub-addr`). Not supported: data-parallel replicas inside one engine,
 PD disaggregation, speculative decoding with PP, `--colocate`, LoRA, and `--fully-async`.
+
+WeightBridge copies trainer values into the rollout tensors without quantizing or rescaling them, so the
+rollout must load the trainer's dtype (or FP32). miles rejects a quantized rollout (`--sglang-quantization`
+or a checkpoint with `quantization_config`) and a mismatched `--sglang-dtype` at startup; WeightBridge
+itself checks every tensor's dtype at connect and rejects a `load_weights` that changes values at load.
