@@ -2107,6 +2107,7 @@ def miles_validate_args(args):
                 "--no-mtp-detach-heads: MTP loss gradients flow back into the main model's embedding, "
                 "output layer and hidden states, so the MTP loss also trains the policy"
             )
+    assert args.mtp_lr is None or args.enable_mtp_training, "--mtp-lr needs --enable-mtp-training"
     resolve_mtp_num_layers(args)
 
     if args.use_rollout_routing_replay:

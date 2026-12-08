@@ -15,7 +15,13 @@ from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.distributed import finalize_model_grads
 from megatron.core.enums import ModelType
 from megatron.core.models.gpt import GPTModel
-from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+from megatron.core.optimizer import (
+    OptimizerConfig,
+    ParamGroupOverride,
+    ParamKey,
+    get_megatron_optimizer,
+    get_standard_config_overrides,
+)
 from megatron.core.optimizer.muon import get_megatron_muon_optimizer
 from megatron.core.optimizer.optimizer import MegatronOptimizer
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
@@ -228,6 +234,7 @@ def setup_model_and_optimizer(
         optimizer = get_megatron_muon_optimizer(
             config=config,
             model_chunks=model,
+            config_overrides=_mtp_lr_overrides(args, config),
             use_gloo_process_groups=args.backend.use_gloo_process_groups,
             layer_wise_distributed_optimizer="dist" in config.optimizer.lower(),
         )
@@ -241,6 +248,7 @@ def setup_model_and_optimizer(
         optimizer = get_megatron_optimizer(
             config=config,
             model_chunks=model,
+            config_overrides=_mtp_lr_overrides(args, config),
             use_gloo_process_groups=args.backend.use_gloo_process_groups,
         )
 
@@ -256,6 +264,14 @@ def setup_model_and_optimizer(
 
     opt_param_scheduler = get_optimizer_param_scheduler(args, optimizer)
     return model, optimizer, opt_param_scheduler
+
+
+def _mtp_lr_overrides(args: TrainerConfig, config: OptimizerConfig) -> dict[ParamKey, ParamGroupOverride] | None:
+    # --mtp-lr: the MTP layers' own peak learning rate. Overrides given to Megatron replace its standard ones
+    # (no weight decay on biases and norms, --decoupled-lr), so the MTP override extends them.
+    if args.mtp_lr is None:
+        return None
+    return {**get_standard_config_overrides(config), ParamKey(name="*mtp.*"): ParamGroupOverride(max_lr=args.mtp_lr)}
 
 
 # ---------------------------------------------------------------------------

@@ -15,6 +15,15 @@ class MtpTrainingConfig(BaseConfig):
             )
         ),
     ] = False
+    mtp_lr: A[
+        float | None,
+        Arg(
+            help=(
+                "Peak learning rate of the MTP layers, on the policy's own schedule. Default: the policy's --lr. "
+                "Needs --enable-mtp-training."
+            )
+        ),
+    ] = None
 
     @classmethod
     def add_arguments(cls, parser: argparse.ArgumentParser) -> None:
