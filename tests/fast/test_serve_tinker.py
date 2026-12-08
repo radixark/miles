@@ -16,14 +16,28 @@ _ = tinker_startup
 
 
 class TestServe:
-    async def test_training_only_starts_trainer_without_inference(self, tinker_startup: SimpleNamespace) -> None:
+    async def test_training_only_starts_trainer_without_inference(
+        self, tinker_startup: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         tinker_startup.args.starts_inference_engines = False
+        tinker_startup.args.tinker_training_only = True
+        tinker_startup.args.max_tokens_per_gpu = 4096
+        tinker_startup.args.data_pad_size_multiplier = 1
+        configs = []
+        original_service = serve_tinker.TinkerService
+
+        def capture_service(backend, config):
+            configs.append(config)
+            return original_service(backend, config)
+
+        monkeypatch.setattr(serve_tinker, "TinkerService", capture_service)
 
         await with_disposer(serve_tinker.serve, tinker_startup.args)
 
         assert tinker_startup.trainer.request is not None
         assert not tinker_startup.controller.initialized
         assert http_utils._client_concurrency == 0
+        assert configs[0].batch_token_budget == 8192
 
     async def test_training_only_rejects_sampling(self) -> None:
         backend = MilesBackend(trainer=object(), router_url=None, lora_layout=None)

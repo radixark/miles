@@ -105,6 +105,8 @@ async def serve(args, *, disposer: Disposer):
         * args.raw_megatron.base_args["pipeline_model_parallel_size"]
         * args.raw_megatron.base_args["context_parallel_size"]
     )
+    if args.tinker_training_only:
+        config.batch_token_budget = min(config.max_tokens_per_request, max_tokens_per_datum * dp_size)
     service = TinkerService(MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size), config)
 
     server = uvicorn.Server(
