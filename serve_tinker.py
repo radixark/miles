@@ -109,6 +109,12 @@ async def serve(args, *, disposer: Disposer):
     if args.tinker_training_only:
         config.batch_token_budget = trainer_token_limit * dp_size
         config.max_tokens_per_request = max(config.max_tokens_per_request, config.batch_token_budget)
+    if args.tinker_max_batch_size is not None:
+        assert args.tinker_max_batch_size > 0, "--tinker-max-batch-size must be positive"
+        config.max_batch_size = args.tinker_max_batch_size
+    if args.tinker_max_queue_size is not None:
+        assert args.tinker_max_queue_size > 0, "--tinker-max-queue-size must be positive"
+        config.max_queue_size = args.tinker_max_queue_size
     service = TinkerService(MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size), config)
 
     server = uvicorn.Server(

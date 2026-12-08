@@ -42,8 +42,9 @@ class BarrierUnit:
 
 
 class RequestScheduler:
-    def __init__(self, batch_token_budget: int) -> None:
+    def __init__(self, batch_token_budget: int, max_batch_size: int | None = None) -> None:
         self.batch_token_budget = batch_token_budget
+        self.max_batch_size = max_batch_size
         self._model_queues: dict[str, ModelRequestQueue] = {}
 
     def add_model_queue(self, model_queue: ModelRequestQueue) -> None:
@@ -54,6 +55,19 @@ class RequestScheduler:
 
     def model_queue(self, model_id: str) -> ModelRequestQueue:
         return self._model_queues[model_id]
+
+    def count_pending_datums(self) -> int:
+        return sum(
+            len(pending.command.payload["datums"])
+            for model_queue in self._model_queues.values()
+            for pending in model_queue.queue
+            if pending.is_batch_op
+        ) + sum(
+            len(command.payload["datums"])
+            for model_queue in self._model_queues.values()
+            for command in model_queue.pending_by_seq.values()
+            if command.op.is_batch()
+        )
 
     def ready_rejections(self) -> list[tuple[ModelRequestQueue, PendingRequest]]:
         return [
@@ -101,6 +115,8 @@ class RequestScheduler:
         picked: list[DatumRef] = []
         tokens = 0
         for ref in compatible:
+            if self.max_batch_size is not None and len(picked) >= self.max_batch_size:
+                break
             datum_tokens = len(ref.datum["tokens"])
             if picked and tokens + datum_tokens > self.batch_token_budget:
                 break

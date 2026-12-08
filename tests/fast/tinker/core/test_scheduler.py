@@ -6,8 +6,10 @@ from miles.tinker.core.model_queue import ModelRequestQueue
 from miles.tinker.core.scheduler import BarrierUnit, BatchUnit, RequestScheduler
 
 
-def _scheduler_with_model_queues(n: int, budget: int = 1_000_000) -> tuple[RequestScheduler, list[ModelRequestQueue]]:
-    scheduler = RequestScheduler(budget)
+def _scheduler_with_model_queues(
+    n: int, budget: int = 1_000_000, max_batch_size: int | None = None
+) -> tuple[RequestScheduler, list[ModelRequestQueue]]:
+    scheduler = RequestScheduler(budget, max_batch_size)
     model_queues = [ModelRequestQueue(f"model-{i}", f"tenant-{i}", slot=i) for i in range(n)]
     for model_queue in model_queues:
         scheduler.add_model_queue(model_queue)
@@ -57,6 +59,24 @@ def test_the_token_budget_splits_a_large_request():
 
     first, second = scheduler.schedule_next(), scheduler.schedule_next()
     assert [len(first.datums), len(second.datums)] == [2, 1]
+
+
+def test_max_batch_size_splits_a_request_within_the_token_budget():
+    scheduler, (model_queue,) = _scheduler_with_model_queues(1, max_batch_size=2)
+    _submit_fb(model_queue, 1, arrival=1, datums=[datum(), datum(), datum()])
+
+    first, second = scheduler.schedule_next(), scheduler.schedule_next()
+    assert [len(first.datums), len(second.datums)] == [2, 1]
+
+
+def test_max_batch_size_packs_eight_model_queues_in_one_step():
+    scheduler, model_queues = _scheduler_with_model_queues(8, max_batch_size=8)
+    for index, model_queue in enumerate(model_queues):
+        _submit_fb(model_queue, 1, arrival=index, datums=[datum()])
+
+    unit = scheduler.schedule_next()
+    assert len(unit.datums) == 8
+    assert {ref.model_queue.model_id for ref in unit.datums} == {queue.model_id for queue in model_queues}
 
 
 def test_an_oversized_datum_still_ships_alone():
