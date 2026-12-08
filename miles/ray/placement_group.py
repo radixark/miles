@@ -13,6 +13,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from miles.backends.megatron_utils.megatron_config import TRAINER_CHECKPOINT_DIRNAME, MegatronTrainerConfig
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
+from miles.platforms.tpu_shared_slice import NODE_RANK_ENV_VAR
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.rollout.rollout_executor import compute_rollout_checkpoint_dir
 from miles.ray.rollout.router_manager import resolve_router_addrs, wait_session_server_ready
@@ -62,14 +63,6 @@ from miles.utils.workers.worker_provider.static import wait_static_addrs_ready
 logger = logging.getLogger(__name__)
 
 
-# Launcher contract: a launcher that needs the nodes in a fixed order (the hosts of one TPU slice take trainer ranks
-# in the slice builders' host order, which is not their IP order) exports this on every node before `ray start`, set
-# to that node's position (0, 1, ...); the raylet's workers inherit it. It is read from the node's environment, not
-# from the arguments, because it differs per node and Ray must see it before any job starts. Unset on every node, the
-# nodes sort by IP as before.
-NODE_RANK_ENV_VAR = "MILES_RAY_NODE_RANK"
-
-
 @ray.remote(num_gpus=1)
 class InfoActor:
     def get_ip_and_gpu_id(self):
@@ -78,11 +71,7 @@ class InfoActor:
 
 
 def _node_order(nodes) -> dict[str, str]:
-    """IP -> the identifier its bundles sort by: the node rank where MILES_RAY_NODE_RANK is set, else the IP.
-
-    The variable must be set on every node or on none (a mix would sort ranks and IPs against each other), be a
-    non-negative integer, and name each node once: two nodes with one rank would interleave their devices.
-    """
+    """IP -> its sort key: MILES_RAY_NODE_RANK (on every node or none, one distinct integer each), else the IP."""
     ranks_of_ip: dict[str, set] = {}
     for ip, rank in nodes:
         ranks_of_ip.setdefault(ip, set()).add(rank)

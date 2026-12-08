@@ -98,5 +98,5 @@ def test_a_rank_placed_on_the_wrong_host_is_refused():
     from a rank on host 0's device 3."""
     env, _ = _join(job_rank=11, job_size=16, local_rank="3", size=32, node_rank="1")
     assert env["LOCAL_RANK"] == "3"
-    with pytest.raises(RuntimeError, match="MILES_RAY_NODE_RANK=0, but the slice builders put slice rank 11 on host 1"):
+    with pytest.raises(RuntimeError, match="slice rank 11 belongs on host 1, not on MILES_RAY_NODE_RANK=0"):
         _join(job_rank=11, job_size=16, local_rank="3", size=32, node_rank="0")

@@ -22,11 +22,10 @@ import torch.distributed as dist
 from torch._C._distributed_c10d import PrefixStore
 
 ENV_VAR = "MILES_TPU_SHARED_SLICE"
-# torch_tpu's slice-builder layout: one host's devices are consecutive slice ranks (TORCH_TPU_SLICEBUILDER_ADDRESSES
-# lists host 0's devices, then host 1's, ...), so a slice rank's device index on its host is the rank modulo this
+# slice ranks are host-contiguous blocks of this many devices, in TORCH_TPU_SLICEBUILDER_ADDRESSES order
 DEVICES_PER_HOST_ENV_VAR = "TORCH_TPU_DEVICES_PER_HOST"
 DEFAULT_DEVICES_PER_HOST = 8
-# the launcher contract of miles.ray.placement_group: each Ray node's position in the slice's host order
+# launcher contract: exported on each Ray node before `ray start` as its position in the slice's host order
 NODE_RANK_ENV_VAR = "MILES_RAY_NODE_RANK"
 # joining waits for the other job to start
 _JOIN_TIMEOUT = timedelta(minutes=30)
@@ -80,31 +79,18 @@ def join(shared: SharedSlice, *, job_rank: int, job_size: int) -> None:
     from torch_tpu._internal.distributed import tpu_distributed
 
     slice_rank = shared.rank_offset + job_rank
-    # LOCAL_RANK is this process's device on its host (the actor's Ray device id); torch_tpu pins the device to it.
-    # On one host it equals the slice rank; on a further host of the slice the rank carries that host's offset.
-    # TORCH_TPU_DEVICES_PER_HOST and MILES_RAY_NODE_RANK are per-host launcher settings, read from the environment
-    devices_per_host = int(os.environ.get(DEVICES_PER_HOST_ENV_VAR) or DEFAULT_DEVICES_PER_HOST)
-    host, device = divmod(slice_rank, devices_per_host)
-    local_rank = os.environ.get("LOCAL_RANK") or str(device)
-    # a rank on the wrong host or device would bind another host's slice builder and wait for it forever
+    # a rank on the wrong host or device would wait forever on another host's slice builder
+    host, device = divmod(slice_rank, int(os.environ.get(DEVICES_PER_HOST_ENV_VAR) or DEFAULT_DEVICES_PER_HOST))
     node_rank = os.environ.get(NODE_RANK_ENV_VAR)
     if node_rank is not None and int(node_rank) != host:
+        raise RuntimeError(f"slice rank {slice_rank} belongs on host {host}, not on {NODE_RANK_ENV_VAR}={node_rank}")
+    local_rank = int(os.environ["LOCAL_RANK"])
+    if local_rank != device:
         raise RuntimeError(
-            f"trainer rank {job_rank} (slice rank {slice_rank}) runs on the Ray node with {NODE_RANK_ENV_VAR}="
-            f"{node_rank}, but the slice builders put slice rank {slice_rank} on host {host} (blocks of "
-            f"{devices_per_host} devices per host in TORCH_TPU_SLICEBUILDER_ADDRESSES order): set {NODE_RANK_ENV_VAR} "
-            "on each Ray node to its host's position in that order"
-        )
-    if int(local_rank) != device:
-        raise RuntimeError(
-            f"trainer rank {job_rank} (slice rank {slice_rank}) sits on device {local_rank} of its host, but the "
-            f"slice builders put slice rank {slice_rank} on device {device} of host {host}: the trainer's ranks "
-            f"must follow the slice's host order (blocks of {devices_per_host} devices per host in "
-            f"TORCH_TPU_SLICEBUILDER_ADDRESSES order); set {NODE_RANK_ENV_VAR} on each Ray node to its host's "
-            "position in that order"
+            f"slice rank {slice_rank} belongs on device {device} of host {host}, not on device {local_rank}: "
+            f"order the Ray nodes by slice host with {NODE_RANK_ENV_VAR}"
         )
     os.environ["RANK"] = str(slice_rank)
-    os.environ["LOCAL_RANK"] = local_rank
     os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(shared.size)
     # libtpu only checks these exist; the trainer sets its world's real ones before init_process_group
     os.environ.setdefault("MASTER_ADDR", shared.store_host)
@@ -121,7 +107,6 @@ def join(shared: SharedSlice, *, job_rank: int, job_size: int) -> None:
     )
     _membership = _Membership(backend=backend, store=store, slice_rank=slice_rank)
     os.environ["RANK"] = str(job_rank)
-    os.environ["LOCAL_RANK"] = local_rank
     os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(job_size)
 
 
