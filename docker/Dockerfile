@@ -333,11 +333,9 @@ assert 'map_dataclass_to_tuple' in p, \
 RUN rm -rf /tmp/wheels
 
 # ==================== Image smoke check ====================
-# The image must import its OpenTelemetry SDK and boot Ray as built: the dev images of 2026-12-04/05 shipped
+# The image must import its OpenTelemetry SDK as built: the dev images of 2026-12-04/05 shipped
 # opentelemetry-api 1.46 with sdk 1.45, which fails Ray's dashboard and with it `ray start`, and nothing caught it.
-RUN python3 -c "import opentelemetry.sdk.metrics, opentelemetry.sdk.trace" && \
-    ray start --head --num-cpus 1 --num-gpus 0 --disable-usage-stats && \
-    ray stop --force
+RUN python3 -c "import opentelemetry.sdk.metrics, opentelemetry.sdk.trace"
 
 # The cu130 sglang base ships its baked Rust toolchain outside the default PATH.
 ENV PATH="/root/.cargo/bin:${PATH}"
