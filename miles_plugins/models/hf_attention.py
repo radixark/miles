@@ -57,6 +57,8 @@ class HuggingfaceAttention(MegatronModule, ABC):
         cp_comm_type: str = "p2p",
         pg_collection=None,
         name: str | None = None,
+        is_mtp_layer: bool = False,
+        **_kwargs,
     ):
         super().__init__(config=config)
         self.args = args

@@ -92,6 +92,7 @@ class DSAMultiLatentAttention(Attention):
         model_comm_pgs=None,
         pg_collection=None,
         name: str | None = None,
+        **_kwargs,
     ) -> None:
 
         super().__init__(
@@ -339,6 +340,7 @@ class DSAMLASelfAttention(DSAMultiLatentAttention):
         model_comm_pgs=None,
         pg_collection=None,
         name: str | None = None,
+        **_kwargs,
     ):
         super().__init__(
             config=config,

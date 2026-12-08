@@ -347,6 +347,8 @@ class DeepSeekV41Attention(MegatronModule):
         cp_comm_type: str = None,
         pg_collection=None,
         name: str | None = None,
+        is_mtp_layer: bool = False,
+        **_kwargs,
     ):
         torch.backends.cuda.matmul.allow_tf32 = True
         super().__init__(config=config)

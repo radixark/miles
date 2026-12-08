@@ -28,6 +28,7 @@ def nvme_setup_chain(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         use_precision_aware_optimizer=False,
         optimizer_cpu_offload=False,
         offload_optimizer_states=False,
+        chunked_optimizer_state_offload=False,
         reuse_grad_buf_for_mxfp8_param_ag=False,
         log_num_zeros_in_grad=False,
     )

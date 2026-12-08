@@ -140,8 +140,12 @@ class Glm5NextKDAAttention(HuggingfaceAttention):
         cp_comm_type: str = "p2p",
         pg_collection=None,
         name: str | None = None,
+        is_mtp_layer: bool = False,
+        **_kwargs,
     ):
-        super().__init__(args, config, layer_number, cp_comm_type, pg_collection, name=name)
+        super().__init__(
+            args, config, layer_number, cp_comm_type, pg_collection, name=name, is_mtp_layer=is_mtp_layer
+        )
         text_config = _get_text_config(self.hf_config)
         # the native config parses linear_attn_config into the linear_* fields
         if text_config.linear_lower_bound is None:

@@ -76,6 +76,7 @@ def test_actual_mtp_loss_selects_intended_targets(
         cross_entropy_loss_fusion=True,
         cross_entropy_fusion_impl="linear",
         mtp_loss_scaling_factor=0.2,
+        attention_cp_layout="zigzag",
     )
     mask = batch["input_loss_masks"]
     original_mask = mask.clone()

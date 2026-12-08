@@ -63,7 +63,17 @@ class Attention(LinearAttentionLayer):
 
     core_cls: type[GatedDeltaNet] = Qwen3_5GatedDeltaNet
 
-    def __init__(self, args, config, layer_number: int, cp_comm_type=None, pg_collection=None, name=None):
+    def __init__(
+        self,
+        args,
+        config,
+        layer_number: int,
+        cp_comm_type=None,
+        pg_collection=None,
+        name=None,
+        is_mtp_layer: bool = False,
+        **_kwargs,
+    ):
         if pg_collection is None:
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
         text_config = _get_text_config(load_hf_config(args.hf_checkpoint))
