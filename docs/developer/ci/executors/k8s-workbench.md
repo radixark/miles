@@ -1,8 +1,8 @@
 ---
 title: k8s-workbench
-description: The executor of stage-c-8-gpu-h200 - a GPU-less runner pod that stages sources and drives each job, on either cluster backend, from a workbench release.
+description: The executor of stage-c-8-gpu-h200 - a GPU-less runner pod that stages sources and drives each job from a workbench release, whichever cluster backend the run picks.
 ---
-`_run-ci-k8s.yml` runs `stage-c-8-gpu-h200` on a Kubernetes node, on either [cluster backend](/developer/ci/00-stage#cluster-backend). Its runner is a pod without GPUs or a container runtime: it stages the sources on the storage every pod mounts, installs a workbench running the CI image as the job's driver, and runs `execute_command` in it. Its `cluster_backend` input changes only what that driver holds. This page answers the [executor slots](/developer/ci/07-execution#executor-slots) for it.
+`_run-ci-k8s.yml` runs `stage-c-8-gpu-h200`. Every job runs in pods on one Kubernetes node; the run's [cluster backend](/developer/ci/00-stage#cluster-backend) decides only how a test starts its processes there. Its runner is a pod without GPUs or a container runtime: it stages the sources on the storage every pod mounts, installs a workbench running the CI image as the job's driver, and runs `execute_command` in it. Its `cluster_backend` input changes only what that driver holds. This page answers the [executor slots](/developer/ci/07-execution#executor-slots) for it.
 
 ## Planning unit
 
@@ -31,7 +31,7 @@ The chart gives a workbench that holds GPUs what it gives a GPU pool pod of a ru
 
 The driver is not a job container, so the job forwards the Actions variables the tests read and copies the step summary back from the staged tree. The driver's `TMPDIR` is in that tree too, because tests hand `tempfile` paths to run pods; the pods keep their own, since libraries name files there after process ids that repeat across pods. Its last step removes the driver, waits until the driver's pod is gone, and then removes every release that carries the launcher's CI label with this runner's name, so a cancelled job returns its GPUs. The wait matters because the launcher runs under `kubectl exec`: the pod's SIGTERM does not reach it, and it can still install a run while the pod terminates. `_run-ci-k8s.yml`'s `timeout_minutes` covers staging, driver start, GPU admission waiting, execution, and cleanup.
 
-Pods use the packages baked into the CI image: the dependency reconciliation and the `radix_transfer_plugins` reinstall of the other CUDA stages do not run here. A `ci-megatron-bridge-pr` pin is not installed either: the job places the pinned Bridge's `megatron/bridge` in the staged Megatron-LM tree, which every process with that tree on its `PYTHONPATH` (the driver, its Ray workers, and every pod) imports ahead of the image's Bridge. The package metadata still reports the image's Bridge version.
+Pods use the packages baked into the CI image: the dependency reconciliation and the `radix_transfer_plugins` reinstall of the other CUDA stages do not run here. A `ci-megatron-bridge-pr` pin still takes effect, without a `pip install`: the job moves the pinned Bridge's `megatron/bridge` into the staged Megatron-LM tree. `megatron` is a namespace package, and that tree precedes the image's site-packages on the `PYTHONPATH` of the driver, its Ray workers, and every pod, so each of them imports the pinned Bridge. The package metadata still reports the image's Bridge version, so a version check does not show whether the pin took effect; the `Bridge commit:` line in the staging step's log does.
 
 ## Trust boundary
 

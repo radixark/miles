@@ -51,7 +51,13 @@ Three facts decide whether a CUDA stage runs a test on Ray or Kubernetes, each o
 | backends a test supports | `register_cuda_ci(cluster_backends=[...])`, every backend when omitted |
 | the run's backend | `tests/ci/ci_policy.py::resolve_policy`: Ray with the [`run-on-ray`](/developer/ci/01-label#cluster-backend-label-run-on-ray) label, otherwise Kubernetes |
 
-A stage runs the run's backend when its executor can, otherwise its only one, so every stage except `stage-c-8-gpu-h200` runs Ray in every run. Selection is strict: a stage runs a test only when the backend it runs is one the test supports, with no fallback, so a Ray-only test does not run in a Kubernetes run and a Kubernetes-only test does not run in a Ray run. This holds for every cadence, release included, which runs Kubernetes; the coverage such a skip loses is accepted by design, and nothing records or compensates for it. [PR GPU stage selection](#pr-gpu-stage-selection) and `/rerun-test` use the same rule. The two backends' numbers stay apart in the [metric history](/developer/ci/03-metric-history-gate): a Kubernetes run of `stage-c-8-gpu-h200` records under the suite `stage-c-8-gpu-h200-k8s`, the name that stage had before the backend left its name.
+What follows from them:
+
+- **Stage backend.** A stage runs the run's backend when its executor can, otherwise its only one, so every stage except `stage-c-8-gpu-h200` runs Ray in every run.
+- **Strict selection.** A stage runs a test only when the backend it runs is one the test supports, with no fallback: a Ray-only test does not run in a Kubernetes run, and a Kubernetes-only test does not run in a Ray run.
+- **Every cadence.** Strict selection holds for every cadence, release included, which runs Kubernetes. The coverage such a skip loses is accepted by design, and nothing records or compensates for it.
+- **Other entry points.** [PR GPU stage selection](#pr-gpu-stage-selection) and `/rerun-test` use the same rule.
+- **Metric history.** The two backends' numbers stay apart in the [metric history](/developer/ci/03-metric-history-gate): a Kubernetes run of `stage-c-8-gpu-h200` records under the suite `stage-c-8-gpu-h200-k8s`, the name that stage had before the backend left its name.
 
 ## Sharding
 
