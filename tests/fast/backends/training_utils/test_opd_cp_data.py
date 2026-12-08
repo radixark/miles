@@ -63,7 +63,9 @@ def _load_rollout_data(
     loaded_rollout_data, _store_get_result = data_utils.get_rollout_data(
         args=_args(qkv_format),
         rollout_data_ref=object(),
-        train_parallel_config=parallel_state.train_parallel_config(supports_precomputed_schedule=True),
+        train_parallel_config=parallel_state.train_parallel_config(
+            supports_precomputed_schedule=True, dp_ranks_need_equal_micro_batch_counts=True
+        ),
     )
     return loaded_rollout_data
 

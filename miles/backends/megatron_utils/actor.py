@@ -6,6 +6,7 @@ from contextlib import ExitStack, nullcontext
 
 import torch
 import torch.distributed as dist
+from megatron.core.utils import get_model_config
 from megatron.training.async_utils import maybe_finalize_async_save
 from torch_memory_saver import torch_memory_saver
 
@@ -59,6 +60,7 @@ from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRec
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.context_utils import with_defer
 from miles.utils.distributed_utils import get_gloo_group
+from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.logging_utils import rebind_env_reporting
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
@@ -104,6 +106,31 @@ from .replay_utils import assign_routed_experts_streams
 logging.getLogger("megatron").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
+
+
+def _dp_ranks_need_equal_micro_batch_counts(args, model: list) -> bool:
+    """Whether a collective inside the micro-batch loop spans DP ranks, which hang unless all run the same count."""
+    config = get_model_config(model[0])
+    backend = args.backend
+    load_balancing_types = config.moe_router_load_balancing_type
+    if isinstance(load_balancing_types, str):
+        load_balancing_types = [load_balancing_types]
+    return (
+        # the loss scaling across independent replicas is not derived for unequal counts
+        args.indep_dp
+        # An EP group is `ep` consecutive ranks of the cp x dp grid under "tp-cp-ep-dp-pp" with the decoder's
+        # TP size: it stays inside one DP rank only if ep divides cp.
+        or get_parallel_state().cp.size % backend.expert_model_parallel_size != 0
+        or backend.use_tp_pp_dp_mapping
+        or backend.expert_tensor_parallel_size not in (None, backend.tensor_model_parallel_size)
+        # reduces tokens-per-expert over tp x dp x cp on every forward
+        or "global_aux_loss" in load_balancing_types
+        # all-gathers DP-sharded parameters on every forward
+        or model[0].ddp_config.use_megatron_fsdp
+        # CUDA graphs read the process-wide micro-batch count
+        or backend.cuda_graph_impl != "none"
+    )
+
 
 CRITIC_VALUES_VALUE_SPEC: dict[str, ValueSpec] = {"values": ValueSpec(codec="typed_ragged")}
 
@@ -193,9 +220,6 @@ class MegatronTrainRayActor(TrainRayActor):
 
         self.load_hf_assets()
 
-        self.train_parallel_config = (
-            None if args.indep_dp else get_parallel_state().train_parallel_config(supports_precomputed_schedule=True)
-        )
         dist.barrier(group=get_gloo_group())
 
         if args.offload_train:
@@ -207,6 +231,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 _setup_disk_offload_reclaim(os.environ.get("TMS_DISK_BACKUP_DIR"))
 
         if self.args.debug_rollout_only:
+            # no model to read the micro-batch collectives from: keep DP ranks at equal counts
+            self._dp_ranks_need_equal_micro_batch_counts = True
+            self.train_parallel_config = None if args.indep_dp else self._make_train_parallel_config()
             return 0
 
         if role != "critic":
@@ -232,6 +259,8 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         with ckpt_load_config.apply(args.backend):
             self.model, self.optimizer, self.opt_param_scheduler = build_model_and_optimizer(args, role=role)
+        self._dp_ranks_need_equal_micro_batch_counts = _dp_ranks_need_equal_micro_batch_counts(args, self.model)
+        self.train_parallel_config = None if args.indep_dp else self._make_train_parallel_config()
         if routing_replay_manager.enabled and args.use_rollout_routing_replay:
             assign_routed_experts_streams(routing_replay_manager.replays, self.model)
         self._post_init_random_state = RandomState.capture()
@@ -309,6 +338,12 @@ class MegatronTrainRayActor(TrainRayActor):
         self.prof.on_init_end()
 
         return load_output.start_rollout_id
+
+    def _make_train_parallel_config(self) -> TrainParallelConfig:
+        return get_parallel_state().train_parallel_config(
+            supports_precomputed_schedule=True,
+            dp_ranks_need_equal_micro_batch_counts=self._dp_ranks_need_equal_micro_batch_counts,
+        )
 
     def _init_training_state(self) -> None:
         args = self.args
@@ -697,9 +732,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     output_store=self.output_store,
                     witness_info=witness_info,
                     token_space_processor=self.token_space_processor,
-                    train_parallel_config=get_parallel_state().train_parallel_config(
-                        supports_precomputed_schedule=True
-                    ),
+                    train_parallel_config=self._make_train_parallel_config(),
                 )
                 stack.enter_context(store_get_result)
                 # Before the shard is released, on failure too: the replay fills still read it.
@@ -751,6 +784,7 @@ class MegatronTrainRayActor(TrainRayActor):
             data_iterator,
             num_microbatches,
             get_num_rollouts(self.args, rollout_data, len(num_microbatches)),
+            rollout_data.get("total_num_microbatches"),
             witness_info=None,
             attempt=0,
         )
@@ -888,6 +922,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     data_iterator,
                     num_microbatches,
                     num_rollouts,
+                    rollout_data.get("total_num_microbatches"),
                     witness_info=witness_info,
                     attempt=attempt,
                 )

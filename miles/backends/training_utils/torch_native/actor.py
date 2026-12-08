@@ -103,7 +103,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
 
     @property
     def train_parallel_config(self) -> TrainParallelConfig:
-        return get_parallel_state().train_parallel_config(supports_precomputed_schedule=False)
+        return get_parallel_state().train_parallel_config(
+            supports_precomputed_schedule=False, dp_ranks_need_equal_micro_batch_counts=True
+        )
 
     def _build_weight_updater(self, model, iterator_factory: Callable) -> WeightUpdater:
         model_name = self.args.model_name

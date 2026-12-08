@@ -57,6 +57,7 @@ class TrainDumpWriter:
             microbatch_group_size_per_vp_stage=None,
             independent_dp=False,
             supports_precomputed_schedule=True,  # megatron
+            dp_ranks_need_equal_micro_batch_counts=True,
         )
         # per-process counter in a real run: one per rank here
         self.policy_loss_calls_by_rank: dict[int, int] = defaultdict(int)

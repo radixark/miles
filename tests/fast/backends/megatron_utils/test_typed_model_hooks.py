@@ -49,7 +49,7 @@ class TestTypedModelHooks:
 
         with function_registry.temporary(hook.path, callback), pytest.raises(_HookReached):
             model_module.train_one_step(
-                args, 7, 3, env.data_iterator, env.model, None, None, 1, 1, witness_info=None, attempt=0
+                args, 7, 3, env.data_iterator, env.model, None, None, 1, 1, 1, witness_info=None, attempt=0
             )
 
     def test_before_log_prob_hook_receives_backend_fields_and_store_identity(self) -> None:

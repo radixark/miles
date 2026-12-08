@@ -5,7 +5,7 @@ import gc
 import logging
 import math
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -465,6 +465,7 @@ def run_forward_backward_pass(
     num_rollouts,
     forward_only=False,
     adapter_slots: BridgeAdapterSlots | None = None,
+    loss_num_microbatches: float | None = None,
 ):
     """One pipeline forward/backward pass over the microbatches; no optimizer interaction."""
 
@@ -578,7 +579,8 @@ def run_forward_backward_pass(
             loss_function,
             args,
             batch,
-            num_microbatches,
+            # None: every DP rank runs num_microbatches
+            num_microbatches if loss_num_microbatches is None else loss_num_microbatches,
             apply_megatron_loss_scaling=True,
             num_rollouts=num_rollouts,
         )
@@ -598,6 +600,24 @@ def run_forward_backward_pass(
         )
 
 
+@contextmanager
+def _average_over_step_micro_batches(model: Sequence[DDP], num_microbatches: int, mean_num_microbatches: float):
+    """Megatron averages the main loss and every auxiliary loss over this rank's micro-batch count. When DP ranks
+    run different counts, rescale to the step's mean count, so that a micro-batch weighs 1 / (the step's total
+    count) on every rank, as it does when the counts are equal."""
+    config = get_model_config(model[0])
+    assert (
+        config.moe_grad_scale_func is None and config.mtp_grad_scale_func is None
+    ), "a dedicated MoE / MTP grad scale bypasses grad_scale_func"
+    grad_scale_func = config.grad_scale_func
+    count_ratio = num_microbatches / mean_num_microbatches
+    config.grad_scale_func = lambda loss: (loss if grad_scale_func is None else grad_scale_func(loss)) * count_ratio
+    try:
+        yield
+    finally:
+        config.grad_scale_func = grad_scale_func
+
+
 def train_one_step(
     args: TrainerConfig,
     rollout_id: int,
@@ -608,6 +628,7 @@ def train_one_step(
     opt_param_scheduler: OptimizerParamScheduler | None,
     num_microbatches: int,
     num_rollouts: int,
+    total_num_microbatches: int,
     witness_info: WitnessInfo | None,
     attempt: int,
 ) -> tuple[dict[str, float], float, TrainStepOutcome]:
@@ -627,9 +648,19 @@ def train_one_step(
         fn_args = compute_custom_function_config(args, x)
         custom_before_train_step_hook(fn_args, rollout_id, step_id, model, optimizer, opt_param_scheduler)
 
-    losses_reduced = run_forward_backward_pass(
-        args, dumper_phase_util, data_iterator, model, num_microbatches, num_rollouts
-    )
+    mean_num_microbatches = total_num_microbatches / parallel_state.effective_dp.size
+    # per-token loss: Megatron divides by the step's token count, not by a micro-batch count
+    ragged = mean_num_microbatches != num_microbatches and not args.backend.calculate_per_token_loss
+    with _average_over_step_micro_batches(model, num_microbatches, mean_num_microbatches) if ragged else nullcontext():
+        losses_reduced = run_forward_backward_pass(
+            args,
+            dumper_phase_util,
+            data_iterator,
+            model,
+            num_microbatches,
+            num_rollouts,
+            loss_num_microbatches=mean_num_microbatches if ragged else None,
+        )
     if args.enable_sample_ownership_checker:
         local_consumed_identities = SampleIdentityExtractor.get_consumed_sample_identities(
             start_offset=sample_consumption_start,
@@ -786,6 +817,7 @@ def train(
     data_iterator: Sequence[DataIterator],
     num_microbatches: Sequence[int],
     num_rollouts: Sequence[int],
+    total_num_microbatches: Sequence[int] | None,
     witness_info: WitnessInfo | None,
     attempt: int,
 ) -> TrainStepOutcome:
@@ -802,6 +834,8 @@ def train(
         data_iterator (Sequence[DataIterator]): Iterable(s) yielding training batches.
         num_microbatches (Sequence[int]): Microbatches per step in the rollout.
         num_rollouts (Sequence[int]): Rollout count per step (total across DP).
+        total_num_microbatches (Sequence[int] | None): Microbatches per step, summed over DP ranks.
+            None for a schedule built on the trainer, which gives every DP rank the same counts.
     """
     parallel_state = get_parallel_state()
     disable_optimizer = args.debug_disable_optimizer or optimizer is None
@@ -810,6 +844,8 @@ def train(
         f"num_microbatches and num_rollouts must have the same length, "
         f"got {len(num_microbatches)} vs {len(num_rollouts)}"
     )
+    if total_num_microbatches is None:
+        total_num_microbatches = [count * parallel_state.effective_dp.size for count in num_microbatches]
 
     for iterator in data_iterator:
         iterator.reset()
@@ -865,6 +901,7 @@ def train(
             opt_param_scheduler,
             num_microbatches[step_id],
             num_rollouts[step_id],
+            total_num_microbatches[step_id],
             witness_info=witness_info,
             attempt=attempt,
         )
@@ -882,7 +919,11 @@ def train(
         if args.enable_mtp_training:
             from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 
-            mtp_loss_scale = 1.0 if args.backend.calculate_per_token_loss else 1 / num_microbatches[step_id]
+            mtp_loss_scale = (
+                1.0
+                if args.backend.calculate_per_token_loss
+                else parallel_state.effective_dp.size / total_num_microbatches[step_id]
+            )
             MTPLossLoggingHelper.reduce_loss_in_tracker()
             tracker = MTPLossLoggingHelper.tracker
             # here we assume only one mtp layer

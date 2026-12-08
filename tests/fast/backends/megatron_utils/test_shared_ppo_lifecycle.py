@@ -83,6 +83,7 @@ def _worker(actor_module, role, *, asleep=True):
     )
     worker.role = role
     worker._asleep = asleep
+    worker._dp_ranks_need_equal_micro_batch_counts = True
     worker._heartbeat = Mock()
     worker.wake_up = Mock()
     worker.sleep = Mock()
@@ -171,7 +172,9 @@ class TestTrainParallelConfigWiring:
             vpp_size=2,
             microbatch_group_size_per_vp_stage=4,
         )
-        worker.train_parallel_config = state.train_parallel_config(supports_precomputed_schedule=True)
+        worker.train_parallel_config = state.train_parallel_config(
+            supports_precomputed_schedule=True, dp_ranks_need_equal_micro_batch_counts=True
+        )
         state.indep_dp = GroupInfo(rank=2, size=3, group=None)
         received: list[TrainParallelConfig] = []
 
@@ -225,7 +228,9 @@ class TestTrainParallelConfigWiring:
             vpp_size=2,
             microbatch_group_size_per_vp_stage=4,
         )
-        worker.train_parallel_config = state.train_parallel_config(supports_precomputed_schedule=True)
+        worker.train_parallel_config = state.train_parallel_config(
+            supports_precomputed_schedule=True, dp_ranks_need_equal_micro_batch_counts=True
+        )
         state.indep_dp = GroupInfo(rank=1, size=3, group=None)
         received: list[TrainParallelConfig] = []
 
@@ -369,6 +374,7 @@ def test_update_weights_only_uses_temporary_process_groups_when_asleep(actor_mod
         rematerialize_param_from_master_weight=False,
     )
     worker._asleep = asleep
+    worker._dp_ranks_need_equal_micro_batch_counts = True
     worker._heartbeat = Mock()
     worker.weight_updater = Mock()
     worker.weight_updater.receiver_pool.side_effect = lambda _pool: nullcontext()

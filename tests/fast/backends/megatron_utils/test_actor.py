@@ -393,3 +393,63 @@ class TestUpdateWeightsFaultHookContext:
         reach_fault_hook(FaultHookName.TRAINER_WEIGHT_UPDATE_BEFORE_ALL_GATHER)
 
         assert log == []
+
+
+_UNCOUPLED = dict(
+    indep_dp=False,
+    cp_size=4,
+    expert_model_parallel_size=4,
+    use_tp_pp_dp_mapping=False,
+    expert_tensor_parallel_size=None,
+    moe_router_load_balancing_type="aux_loss",
+    use_megatron_fsdp=False,
+    cuda_graph_impl="none",
+)
+
+
+@pytest.mark.parametrize(
+    "override,need_equal",
+    [
+        ({}, False),
+        (dict(expert_model_parallel_size=1), False),
+        (dict(expert_model_parallel_size=2), False),
+        (dict(moe_router_load_balancing_type=["aux_loss", "seq_aux_loss"]), False),
+        (dict(expert_tensor_parallel_size=1), False),
+        (dict(indep_dp=True), True),
+        (dict(expert_model_parallel_size=8), True),
+        (dict(expert_model_parallel_size=3), True),
+        (dict(use_tp_pp_dp_mapping=True), True),
+        (dict(expert_tensor_parallel_size=2), True),
+        (dict(moe_router_load_balancing_type="global_aux_loss"), True),
+        (dict(moe_router_load_balancing_type=["aux_loss", "global_aux_loss"]), True),
+        (dict(use_megatron_fsdp=True), True),
+        (dict(cuda_graph_impl="local"), True),
+    ],
+)
+def test_dp_ranks_need_equal_micro_batch_counts_only_when_a_micro_batch_collective_spans_them(
+    actor_module, monkeypatch, override, need_equal
+):
+    """DP ranks may run different micro-batch counts unless a collective inside the micro-batch loop spans them:
+    an EP group that leaves its DP rank, the global aux loss, FSDP; or a path not derived for unequal counts."""
+    case = {**_UNCOUPLED, **override}
+    args = SimpleNamespace(
+        indep_dp=case["indep_dp"],
+        backend=SimpleNamespace(
+            expert_model_parallel_size=case["expert_model_parallel_size"],
+            use_tp_pp_dp_mapping=case["use_tp_pp_dp_mapping"],
+            expert_tensor_parallel_size=case["expert_tensor_parallel_size"],
+            tensor_model_parallel_size=1,
+            cuda_graph_impl=case["cuda_graph_impl"],
+        ),
+    )
+    model = [SimpleNamespace(ddp_config=SimpleNamespace(use_megatron_fsdp=case["use_megatron_fsdp"]))]
+    monkeypatch.setattr(
+        actor_module,
+        "get_model_config",
+        lambda model: SimpleNamespace(moe_router_load_balancing_type=case["moe_router_load_balancing_type"]),
+    )
+    monkeypatch.setattr(
+        actor_module, "get_parallel_state", lambda: SimpleNamespace(cp=SimpleNamespace(size=case["cp_size"]))
+    )
+
+    assert actor_module._dp_ranks_need_equal_micro_batch_counts(args, model) is need_equal

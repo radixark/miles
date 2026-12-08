@@ -1207,8 +1207,24 @@ class TestSplitTrainDataByDpScheduled:
 
         assert shards[0]["num_rollouts"] == [2, 2]
         assert len(shards[0]["num_microbatches"]) == 2
+        assert shards[0]["total_num_microbatches"] == [2 * n for n in shards[0]["num_microbatches"]]
         seen = sorted(j for shard in shards for j in shard["partition"])
         assert seen == list(range(6))
+
+    def test_a_ragged_step_gives_each_shard_its_own_count_and_the_step_total(self):
+        """3 unpackable samples on dp 2 whose ranks share no micro-batch collective: one rank runs 2 micro-batches,
+        the other 1, and both carry the step's total for the loss scaling."""
+        args = make_args(balance_data=False, micro_batch_size=1, use_dynamic_batch_size=True, max_tokens_per_gpu=10)
+        data = _make_split_data(3, lengths=[9, 7, 8])
+        data["dynamic_global_batch_size"] = 3
+        config = FULL_SCHEDULE_CONFIG.model_copy(update={"dp_ranks_need_equal_micro_batch_counts": False})
+
+        shards = split_train_data_by_dp_scheduled_raw(args=args, data=data, train_parallel_config=config)
+
+        assert [shard["num_microbatches"] for shard in shards] == [[2], [1]]
+        assert [len(shard["micro_batch_indices"]) for shard in shards] == [2, 1]
+        assert [shard["total_num_microbatches"] for shard in shards] == [[3], [3]]
+        assert sorted(j for shard in shards for j in shard["partition"]) == [0, 1, 2]
 
     def test_dynamic_schedule_respects_token_cap(self):
         args = make_args(
