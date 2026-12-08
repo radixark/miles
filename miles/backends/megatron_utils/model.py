@@ -1022,6 +1022,7 @@ def save(
             preprocess_common_state_dict_fn=None,
             checkpointing_context=checkpointing_context,
             non_persistent_ckpt=non_persistent_ckpt,
+            save=args.backend.save,
         )
 
     if hashes is not None:

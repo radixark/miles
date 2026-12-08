@@ -11,7 +11,8 @@ from megatron.core import mpu, tensor_parallel
 from megatron.core.config import set_experimental_flag
 from megatron.core.num_microbatches_calculator import init_num_microbatches_calculator
 from megatron.core.tensor_parallel.random import _get_all_rng_states, _set_all_rng_states
-from megatron.training.global_vars import _build_tokenizer, set_args
+from megatron.training.argument_utils import pretrain_cfg_container_from_args
+from megatron.training.global_vars import _build_tokenizer, set_args, set_run_config
 
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.megatron_utils.megatron_config import MegatronArgsNamespace
@@ -105,6 +106,9 @@ def init(
     if indep_dp_info is None:
         indep_dp_info = IndepDPInfo.create_trivial()
 
+    with args.backend.mutable():
+        cfg = pretrain_cfg_container_from_args(args.backend)
+    set_run_config(cfg)
     set_args(args.backend)
     if args.backend.enable_experimental:
         logger.info("Enable megatron experimental")
@@ -130,7 +134,10 @@ def init(
     set_random_seed_from_args(args)
     register_hf_config_aliases()
     with args.backend.mutable():
-        _build_tokenizer(args.backend)
+        _build_tokenizer(cfg, args.backend)
+        cfg_tokenizer = getattr(cfg, "tokenizer", None)
+        if args.backend.padded_vocab_size is None and getattr(cfg_tokenizer, "padded_vocab_size", None) is not None:
+            args.backend.padded_vocab_size = cfg_tokenizer.padded_vocab_size
     # We won't use this. initialize to pass some validation in megatron.
     init_num_microbatches_calculator(
         args.backend.rank,
@@ -157,7 +164,13 @@ def init(
     if args.backend.tp_comm_overlap:
         from megatron.training.initialize import _initialize_tp_communicators
 
-        _initialize_tp_communicators()
+        cfg_model = getattr(cfg, "model", None)
+        _initialize_tp_communicators(
+            getattr(cfg_model, "transformer", None),
+            sequence_length=args.backend.seq_length,
+            micro_batch_size=args.backend.micro_batch_size,
+            tp_comm_overlap_cfg=getattr(args.backend, "tp_comm_overlap_cfg", None),
+        )
 
     if (x := args.custom_megatron_init_path) is not None:
         from miles.utils.args.custom_view import compute_custom_function_config

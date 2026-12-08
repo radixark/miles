@@ -116,11 +116,16 @@ def _mock_megatron_environment():
         _stub_module("megatron.core.num_microbatches_calculator", {"init_num_microbatches_calculator": MagicMock()})
         _stub_module("megatron.training", is_package=True)
         _stub_module(
+            "megatron.training.argument_utils",
+            {"pretrain_cfg_container_from_args": MagicMock(return_value=None)},
+        )
+        _stub_module(
             "megatron.training.global_vars",
             {
                 "get_args": MagicMock(),
                 "_build_tokenizer": MagicMock(),
                 "set_args": MagicMock(),
+                "set_run_config": MagicMock(),
             },
         )
         _stub_module("megatron.training.training", {"get_model": MagicMock()})

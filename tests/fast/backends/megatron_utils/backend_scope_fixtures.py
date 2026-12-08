@@ -22,6 +22,8 @@ def _tokenizer_initialization(monkeypatch: pytest.MonkeyPatch) -> TrainerConfig:
     with args.backend.mutable():
         args.backend.rank = 0
     for name in (
+        "pretrain_cfg_container_from_args",
+        "set_run_config",
         "set_args",
         "_initialize_distributed",
         "create_indep_dp_group",
@@ -37,8 +39,8 @@ def _tokenizer_initialization(monkeypatch: pytest.MonkeyPatch) -> TrainerConfig:
     return args
 
 
-def _tokenizer_builder(*, fails: bool) -> Callable[[MegatronArgsNamespace], None]:
-    def build(backend: MegatronArgsNamespace) -> None:
+def _tokenizer_builder(*, fails: bool) -> Callable[[Any, MegatronArgsNamespace], None]:
+    def build(_cfg: Any, backend: MegatronArgsNamespace) -> None:
         backend.padded_vocab_size = 128
         if fails:
             raise RuntimeError("tokenizer construction failed")

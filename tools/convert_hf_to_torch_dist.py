@@ -177,7 +177,7 @@ def main():
     gc.collect()
     torch.cuda.empty_cache()
 
-    save_checkpoint(1, model, None, None, 0)
+    save_checkpoint(1, model, None, None, 0, save=args.backend.save)
 
     if dist.get_rank() == 0:
         publish_as_release(args.backend.save)

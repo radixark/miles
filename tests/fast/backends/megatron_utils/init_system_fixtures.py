@@ -40,6 +40,8 @@ def _install_process_environment(
     monkeypatch.setattr(torch.serialization, "add_safe_globals", lambda values: None)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(initialize, "pretrain_cfg_container_from_args", lambda backend: None)
+    monkeypatch.setattr(initialize, "set_run_config", lambda cfg: None)
     monkeypatch.setattr(initialize, "set_args", lambda backend: None)
     monkeypatch.setattr(parallel, "get_args", lambda: args.backend)
     monkeypatch.setattr(initialize, "register_hf_config_aliases", lambda: None)
@@ -100,7 +102,7 @@ def _install_megatron_groups(*, monkeypatch: pytest.MonkeyPatch, group: object) 
     monkeypatch.setattr(mpu, "is_pipeline_last_stage", lambda: True)
 
 
-def _build_tokenizer(backend: Any) -> None:
+def _build_tokenizer(_cfg: Any, backend: Any) -> None:
     backend.padded_vocab_size = 128
 
 

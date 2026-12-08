@@ -167,6 +167,8 @@ class TestCustomInitializationRequest:
         seen = []
 
         for name in (
+            "pretrain_cfg_container_from_args",
+            "set_run_config",
             "set_args",
             "_initialize_distributed",
             "create_indep_dp_group",
