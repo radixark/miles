@@ -63,9 +63,8 @@ def get_rollout_data(
 
     `sample_device` defaults to the accelerator; `PaddedRows` keeps them on the host.
     """
-    # Both the first and the last pp stage receive the data. The two phases are the host-side start of the step's
-    # "train" timer: the store read (one shard, or the whole batch split here under --delay-split-train-data-by-dp)
-    # and the per-sample lists becoming tensors on `sample_device`.
+    # Fetch data through ray on CPU, not sure if this will be performance bottleneck.
+    # Both first pp stage and the last pp stage will receive the data.
     with timer("rollout_data_fetch"):
         rollout_data, store_get_result = process_rollout_data(
             args,

@@ -250,9 +250,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         # The dp schedule and a custom convert may leave rows out of the train data: collect from the samples.
         self._unreleased_store_refs[rollout_id] = store_refs_of(data) | take_dropped_refs()
 
-        # After generation the batch is still on this actor's critical path for two host phases, timed as the
-        # "rollout" timer's neighbours: the sample -> train-data conversion and the DP split + object-store put.
-        # Keyed by trainer model like "rollout": multi-policy runs call get() concurrently and the put awaits.
+        # Per-model names like "rollout": multi-policy runs call get() concurrently and the put awaits.
         timer_prefix = "" if trainer_model_id is None else f"{trainer_model_id}/"
         with SampleOwnershipRecorder.suppress_drop_logging() if replay is not None else nullcontext():
             with timer(f"{timer_prefix}convert_train_data"):
