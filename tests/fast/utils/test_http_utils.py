@@ -23,6 +23,7 @@ This lets us simulate 20 seconds of polling in <1ms of real time.
 
 import asyncio
 import inspect
+import json
 import multiprocessing
 import socket
 import subprocess
@@ -35,6 +36,7 @@ from typing import Any, NamedTuple
 from unittest.mock import patch
 
 import httpx
+import orjson
 import pytest
 import ray
 from tests.fast.import_isolation_utils import run_with_blocked_imports
@@ -963,3 +965,69 @@ assert wrap_ipv6("::1") == "[::1]"
 assert wrap_ipv6("127.0.0.1") == "127.0.0.1"
 """,
     )
+
+
+class TestDecodeResponseJson:
+    def test_uses_orjson_only_at_or_above_threshold(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        orjson_calls: list[int] = []
+        real_loads = orjson.loads
+
+        def spy_loads(content):
+            orjson_calls.append(len(content))
+            return real_loads(content)
+
+        monkeypatch.setattr(http_utils.orjson, "loads", spy_loads)
+
+        small_payload = {"ok": True, "text": "hi"}
+        small_resp = httpx.Response(200, content=json.dumps(small_payload).encode("utf-8"))
+        assert len(small_resp.content) < http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES
+        assert http_utils._decode_response_json(small_resp) == small_payload
+        assert orjson_calls == []
+
+        large_payload = {"text": "x" * (http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES + 1024)}
+        large_resp = httpx.Response(200, content=json.dumps(large_payload).encode("utf-8"))
+        assert len(large_resp.content) >= http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES
+        assert http_utils._decode_response_json(large_resp) == large_payload
+        assert orjson_calls == [len(large_resp.content)]
+
+    @pytest.mark.parametrize("size", [16, http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES + 64])
+    def test_invalid_json_falls_back_to_response_text_identically_across_sizes(self, size: int) -> None:
+        body = b"not-json-" + b"a" * size
+        resp = httpx.Response(200, content=body)
+        assert http_utils._decode_response_json(resp) == resp.text
+
+    @pytest.mark.parametrize("size", [16, http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES + 64])
+    def test_invalid_utf8_raises_unicode_decode_error_identically_across_sizes(self, size: int) -> None:
+        # Both small and large paths must raise UnicodeDecodeError so _post retries them identically.
+        bad_utf8 = b'{"s": "' + b"\xff" * size + b'"}'
+        resp = httpx.Response(200, content=bad_utf8)
+        with pytest.raises(UnicodeDecodeError):
+            http_utils._decode_response_json(resp)
+
+    def test_non_strict_large_json_with_utf8_bom_falls_back_to_stdlib_json(self) -> None:
+        payload = {"text": "y" * http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES}
+        bom_bytes = b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8")
+        resp = httpx.Response(200, content=bom_bytes)
+        assert http_utils._decode_response_json(resp) == payload
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("size", [16, http_utils._LARGE_JSON_DECODE_THRESHOLD_BYTES + 64])
+    async def test_post_retries_transient_non_utf8_reply_regardless_of_size(
+        self, size: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = []
+        valid_payload = {"text": "z" * size}
+
+        def respond(request):
+            calls.append(request)
+            if len(calls) == 1:
+                return httpx.Response(200, content=b'{"s": "' + b"\xff" * size + b'"}')
+            return httpx.Response(200, content=json.dumps(valid_payload).encode("utf-8"))
+
+        async def no_wait(_):
+            pass
+
+        monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            assert await http_utils._post(client, "http://engine/generate", {}) == valid_payload
+        assert len(calls) == 2
