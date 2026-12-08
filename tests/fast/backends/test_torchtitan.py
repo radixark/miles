@@ -1,10 +1,9 @@
-import importlib.util
 import json
 import re
 import sys
 from argparse import Namespace
-from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from dataclasses import dataclass
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -71,6 +70,7 @@ def _args(**overrides) -> Namespace:
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
         titan_params_on_device=False,
+        titan_adamw_foreach=False,
         # read by the padded-rows loss layout's startup check on a static-shape platform
         train_backend="torchtitan",
         loss_type="policy_loss",
@@ -118,33 +118,6 @@ def test_the_sequence_must_cover_the_rotary_tables(monkeypatch):
     with pytest.raises(ValueError, match="no room for a prompt"):
         validate_torchtitan_args(_args(seq_length=8192, max_seq_len=None, rollout_max_response_len=8192))
     validate_torchtitan_args(_args(seq_length=16384, max_seq_len=None, rollout_max_response_len=8192))
-
-
-_TPU_FACTS = (
-    "dynamic_shapes",
-    "compile_backend",
-    "triton_kernels",
-    "flex_attention",
-    "trains_multimodal_encoders",
-    "rooted_reduce",
-    "premul_sum_reduce",
-    "weight_transfer_modes",
-    "titan_fp8_rowwise",
-    "titan_params_on_device",
-)
-
-
-@pytest.fixture
-def on_tpu(monkeypatch):
-    """The process platform takes TpuPlatform's facts, read from its module loaded against a stub torch_tpu."""
-    monkeypatch.setitem(sys.modules, "torch_tpu", ModuleType("torch_tpu"))
-    spec = importlib.util.spec_from_file_location("_test_tpu_platform", Path(platforms.__file__).with_name("tpu.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    for fact in _TPU_FACTS:
-        monkeypatch.setattr(platforms.current_platform, fact, getattr(module.TpuPlatform, fact))
-    # TPU trainers sync weights over ICI, which needs the slice they share with the engine
-    monkeypatch.setenv("MILES_TPU_SHARED_SLICE", "0,8,localhost:29600")
 
 
 def _tpu_args(**overrides) -> Namespace:
@@ -519,6 +492,7 @@ def _config_args(**overrides: object) -> Namespace:
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
         titan_params_on_device=False,
+        titan_adamw_foreach=False,
         save=None,
         load=None,
     )
@@ -1373,3 +1347,52 @@ def test_titan_iterator_skips_checkpoint_towers_owned_by_other_pp_rank(tmp_path)
     assert [name for name, _ in emitted_first] == ["audio.encoder.weight"]
     assert [name for name, _ in emitted_second] == ["audio.encoder.weight"]
     assert mock_all_gather.call_count == 1
+
+
+def test_titan_adamw_foreach_parses_and_rejects_optimizer_cpu_offload(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    parser = arguments.build_torchtitan_parser()
+    assert parser.parse_args([]).titan_adamw_foreach is False
+    assert parser.parse_args(["--titan-adamw-foreach"]).titan_adamw_foreach is True
+
+    validate_torchtitan_args(_args(titan_adamw_foreach=True))
+    with pytest.raises(ValueError, match="--titan-adamw-foreach"):
+        validate_torchtitan_args(_args(titan_adamw_foreach=True, optimizer_cpu_offload=True))
+
+
+def test_titan_adamw_foreach_configures_adamw_and_raises_on_missing_kwargs(monkeypatch, tmp_path, single_gpu_dims):
+    pytest.importorskip("torchtitan")
+    from torchtitan.components.optim import AdamW
+
+    from miles.backends.torchtitan_utils import config as titan_config
+
+    hf = _checkpoint_dir(tmp_path, tie_word_embeddings=False)
+    default_cfg = titan_config.build_trainer_config(
+        _config_args(), hf_assets_path=hf, lr_total_steps=1, dump_subdir="x"
+    )
+    [default_adamw] = default_cfg.optim.optimizer.optimizers
+    assert type(default_adamw) is AdamW.Config
+    assert default_adamw.foreach is None
+    assert default_adamw.fused is True
+
+    foreach_cfg = titan_config.build_trainer_config(
+        _config_args(titan_adamw_foreach=True), hf_assets_path=hf, lr_total_steps=1, dump_subdir="x"
+    )
+    [foreach_adamw] = foreach_cfg.optim.optimizer.optimizers
+    assert type(foreach_adamw) is AdamW.Config
+    assert foreach_adamw.foreach is True
+    assert foreach_adamw.fused is False
+
+    @dataclass
+    class _AdamWConfigWithoutForeach:
+        pattern: str
+        lr: float
+        betas: tuple[float, float]
+        eps: float
+        weight_decay: float
+
+    monkeypatch.setattr(titan_config, "AdamW", SimpleNamespace(Config=_AdamWConfigWithoutForeach))
+    with pytest.raises(RuntimeError, match="foreach/fused"):
+        titan_config.build_trainer_config(
+            _config_args(titan_adamw_foreach=True), hf_assets_path=hf, lr_total_steps=1, dump_subdir="x"
+        )

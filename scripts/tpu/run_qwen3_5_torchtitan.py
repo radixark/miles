@@ -7,7 +7,7 @@ Run `prepare` once, then `sglang` in its own shell (it stays in the foreground),
 scripts/tpu/README.md describes the environment both expect.
 
 Args:
-  --model-name: Qwen3.5-2B, Qwen3.5-4B, Qwen3.5-27B, Qwen3.6-35B-A3B or Qwen3.8-27B; also the checkpoint's
+  --model-name: Qwen3.5-0.8B, Qwen3.5-2B, Qwen3.5-4B, Qwen3.5-27B, Qwen3.6-35B-A3B or Qwen3.8-27B; also the checkpoint's
     directory under --model-dir.
   --recipe: smoke (3 short rollouts), bench (4 full-shape rollouts, no eval), full, or two_step (2 rollouts and
     2 training steps).
@@ -45,10 +45,10 @@ from miles.utils.external_utils import command_utils
 _ENGINE_ARGS = "--tpu-compile-tokens 128 256 512 1024 2048 "
 # an empty ladder skips the vision tower's precompile (~14 of ~17 startup minutes); rollouts are text only
 _ENGINE_ENV = "SGLANG_TPU_VIT_PRECOMPILE_SIZES='' "
-# 27B has 48 linear-attention value heads, so GDN in_proj_ba has 2 * 48 / 4 = 24 rows per TP4 rank (% 16 != 0)
-_27B_FP8_ENGINE_ENV = "SGLANG_FP8_IGNORED_LAYERS=in_proj_ba,in_proj_b,in_proj_a "
+# on the launcher's TP4 engine, 0.8B (16 value heads -> 8 rows/rank) and 27B (48 -> 24) have GDN in_proj_ba % 16 != 0
+_UNALIGNED_GDN_FP8_ENGINE_ENV = "SGLANG_FP8_IGNORED_LAYERS=in_proj_ba,in_proj_b,in_proj_a "
 # the trainer keeps the same GDN gate projections in BF16 (torchtitan's layers.N.attention.in_proj_a / in_proj_b)
-_27B_TITAN_FP8_FILTER = "in_proj_a in_proj_b"
+_UNALIGNED_GDN_TITAN_FP8_FILTER = "in_proj_a in_proj_b"
 # true on-policy serves the language model alone: the vision tower's linears have a bias, which the engine's
 # batch-invariant matmul does not take. The engine then compiles token-id extend programs only, and its warmup
 # request, which carries an image, is skipped.
@@ -63,6 +63,20 @@ _EVAL_DATA = "aime-2024-dapo"
 _HOST_OPTIMIZER = "--optimizer-cpu-offload "
 
 _MODELS: dict[str, TitanTpuModel] = {
+    # a dense 0.8B fits its fully gathered params, grads and AdamW state in HBM;
+    # foreach skips fused AdamW's step-2 recompile (2.68 s -> 0.12 s warm); steady state matches
+    "Qwen3.5-0.8B": TitanTpuModel(
+        name="Qwen3.5-0.8B",
+        titan_model_name="qwen3_5",
+        titan_model_flavor="0.8B",
+        sglang_args=_ENGINE_ARGS,
+        sglang_env=_ENGINE_ENV,
+        sglang_fp8_env=_UNALIGNED_GDN_FP8_ENGINE_ENV,
+        titan_fp8_filter_fqns=_UNALIGNED_GDN_TITAN_FP8_FILTER,
+        rollout_args=_ROLLOUT_ARGS,
+        eval_data=_EVAL_DATA,
+        train_args="--titan-fsdp-gather-once --titan-adamw-foreach ",
+    ),
     # the true on-policy CI model: trainer and engine each fit one core
     "Qwen3.5-2B": TitanTpuModel(
         name="Qwen3.5-2B",
@@ -91,8 +105,8 @@ _MODELS: dict[str, TitanTpuModel] = {
         titan_model_flavor="27B",
         sglang_args=_ENGINE_ARGS,
         sglang_env=_ENGINE_ENV,
-        sglang_fp8_env=_27B_FP8_ENGINE_ENV,
-        titan_fp8_filter_fqns=_27B_TITAN_FP8_FILTER,
+        sglang_fp8_env=_UNALIGNED_GDN_FP8_ENGINE_ENV,
+        titan_fp8_filter_fqns=_UNALIGNED_GDN_TITAN_FP8_FILTER,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
         train_args=_HOST_OPTIMIZER,
@@ -116,8 +130,8 @@ _MODELS: dict[str, TitanTpuModel] = {
         titan_model_flavor="27B",
         sglang_args=_ENGINE_ARGS,
         sglang_env=_ENGINE_ENV,
-        sglang_fp8_env=_27B_FP8_ENGINE_ENV,
-        titan_fp8_filter_fqns=_27B_TITAN_FP8_FILTER,
+        sglang_fp8_env=_UNALIGNED_GDN_FP8_ENGINE_ENV,
+        titan_fp8_filter_fqns=_UNALIGNED_GDN_TITAN_FP8_FILTER,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
         # fp32 params and grads in HBM, AdamW on the host: ~94.9 of 103 GB peak at --seq-length 8192
@@ -128,7 +142,9 @@ _MODELS: dict[str, TitanTpuModel] = {
 
 @dataclass
 class Qwen35ScriptArgs(ScriptArgs):
-    model_name: Literal["Qwen3.5-2B", "Qwen3.5-4B", "Qwen3.5-27B", "Qwen3.6-35B-A3B", "Qwen3.8-27B"] = "Qwen3.5-4B"
+    model_name: Literal[
+        "Qwen3.5-0.8B", "Qwen3.5-2B", "Qwen3.5-4B", "Qwen3.5-27B", "Qwen3.6-35B-A3B", "Qwen3.8-27B"
+    ] = "Qwen3.5-4B"
 
     @property
     def model(self) -> TitanTpuModel:
