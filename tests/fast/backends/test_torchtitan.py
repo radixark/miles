@@ -46,6 +46,7 @@ def _args(**overrides) -> Namespace:
         expert_model_parallel_size=1,
         actor_num_nodes=1,
         actor_num_gpus_per_node=4,
+        dp_replicate_size=1,
         max_seq_len=8192,
         rollout_max_response_len=4096,
         ref_update_interval=None,
@@ -203,12 +204,38 @@ def test_true_on_policy_refuses_lora_fp8_routing_replay_and_losses_off_the_padde
 def test_tpu_expert_parallelism_spans_every_trainer_rank(monkeypatch, on_tpu):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4))
-    with pytest.raises(ValueError, match="expert-model-parallel-size 2 must be 1 or the trainer's 4 ranks"):
+    with pytest.raises(ValueError, match=r"expert-model-parallel-size 2 must be 1 or 4 \(the trainer's 4 ranks / "):
         validate_torchtitan_args(_tpu_args(expert_model_parallel_size=2))
     # a platform whose routed experts run on its own MoE kernels (neuron) takes every expert on each rank
     monkeypatch.setattr(platforms.current_platform, "grouped_mm", False)
     with pytest.raises(NotImplementedError, match="own MoE kernels"):
         validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4))
+
+
+@pytest.mark.parametrize(
+    ("trainer_ranks", "dp_replicate", "accepted", "refused"),
+    [
+        # HSDP 2 x 4: EP over one replica's 4 ranks holds EP shard i % 4 whole on rank i
+        (8, 2, [1, 4], [2, 8]),
+        (16, 4, [1, 4], [2, 8, 16]),
+        (16, 2, [1, 8], [2, 4, 16]),
+    ],
+)
+def test_tpu_expert_parallelism_spans_one_hsdp_replica(
+    monkeypatch, on_tpu, trainer_ranks, dp_replicate, accepted, refused
+):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    replica = trainer_ranks // dp_replicate
+    hsdp = dict(actor_num_gpus_per_node=trainer_ranks, dp_replicate_size=dp_replicate)
+    for ep in accepted:
+        validate_torchtitan_args(_tpu_args(**hsdp, expert_model_parallel_size=ep))
+    for ep in refused:
+        message = (
+            rf"expert-model-parallel-size {ep} must be 1 or {replica} \(the trainer's {trainer_ranks} ranks / "
+            rf"--dp-replicate-size {dp_replicate}\) .* smaller than one replica's ranks"
+        )
+        with pytest.raises(ValueError, match=message):
+            validate_torchtitan_args(_tpu_args(**hsdp, expert_model_parallel_size=ep))
 
 
 def test_the_triton_log_prob_kernel_is_refused_on_tpu(monkeypatch, on_tpu):
@@ -1225,13 +1252,14 @@ def test_hsdp_experts_go_to_the_engine_rank_of_their_shard(fake_world):
     fake_world(9, 16)
     key = "layers.1.feed_forward.routed_experts.w13.weight"
     prefix = "model.language_model.layers.1.mlp.experts"
-    for mesh_shape, names in [
-        ((2, 8), ("dp_replicate", "dp_shard")),
+    for mesh_shape, names, placements in [
+        ((2, 8), ("dp_replicate", "dp_shard"), [Replicate(), Shard(0)]),
         # torchtitan may hand FSDP a (dp_replicate, dp_shard, cp, tp) mesh; cp = tp = 1 change nothing
-        ((2, 8, 1, 1), ("dp_replicate", "dp_shard", "cp", "tp")),
+        ((2, 8, 1, 1), ("dp_replicate", "dp_shard", "cp", "tp"), [Replicate(), Shard(0), Replicate(), Replicate()]),
+        # trainer EP 8 = 16 ranks / --dp-replicate-size 2: torchtitan's sparse mesh keeps ep innermost, efsdp = 1
+        ((2, 1, 8), ("dp_replicate", "efsdp", "ep"), [Replicate(), Shard(0), Shard(0)]),
     ]:
         mesh = init_device_mesh("cpu", mesh_shape, mesh_dim_names=names)
-        placements = [Replicate(), Shard(0)] + [Replicate()] * (len(mesh_shape) - 2)
         w13 = _hsdp_w13(mesh, placements)
         exported = dict(hf_weight_iterator._local_experts(_GroupedExpertAdapter(), {key: w13}, [key], engine_size=8))
         assert list(exported) == [

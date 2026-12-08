@@ -15,7 +15,8 @@ Several engines may share the slice: they take the slice ranks after the trainer
 need not match the trainer's size. A MoE model sends each trainer rank's own experts, so each engine
 must be one expert shard group of the trainer, with `--sglang-ep-size` equal to its devices: as many
 devices as trainer ranks, or under HSDP (`--dp-replicate-size n`) one replica's dp_shard ranks, so
-that n engines of k devices serve a trainer of n x k ranks.
+that n engines of k devices serve a trainer of n x k ranks. The trainer's `--expert-model-parallel-size`
+is then 1 or k: EP over one replica's ranks keeps each rank's experts whole.
 
 ## Image
 
