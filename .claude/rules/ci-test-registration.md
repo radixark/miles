@@ -103,12 +103,15 @@ register_cuda_ci(
 - `hardware`: list a GPU generation only when the code paths the test runs
   support it (`--sglang-attention-backend fa3` is Hopper-only; nvfp4 / mxfp8
   kernels are Blackwell-only). The generation of the home `suite` comes first.
-- `cluster_backends`: omit it; a test runs on Ray and on Kubernetes alike, and
-  the run decides which ("Cluster backend" in `docs/developer/ci/00-stage.md`).
-  Declare `["kubernetes"]` only for a test that needs the cluster itself (split
-  deployment, hot restart, scaling), and `["ray"]` only for a test that does
-  not pass on Kubernetes, with a comment that names the cause and, when a fix
-  is tracked, its issue or PR. Every stage except `stage-c-8-gpu-h200` runs Ray only.
+- `cluster_backends`: matters only on a stage whose executor runs both Ray and
+  Kubernetes, today `stage-c-8-gpu-h200` ("Cluster backend" in
+  `docs/developer/ci/00-stage.md`). Every other stage runs Ray in every run,
+  and `["kubernetes"]` there fails registration. On a two-backend stage, omit
+  it: the test runs on whichever backend the run picks. Declare
+  `["kubernetes"]` only for a test that depends on a Kubernetes-only capability
+  (split deployment, hot restart, scaling), and `["ray"]` only for a test that
+  does not pass on Kubernetes, with a comment that names the cause and, when a
+  fix is tracked, its issue or PR.
 
 ## Which PRs run it
 
