@@ -125,7 +125,11 @@ receives the same calls as the built-in modes: `connect`, then per sync `begin_s
 `send_bucket` for each bucket of HF-named tensors, `after_base_weights`, `finalize`
 and `after_engines_resumed`. Like any custom function, it declares its own CLI flags
 with a `config_class` attribute; its `validate_args(args)` classmethod runs during
-argument validation and rejects the flag combinations it does not support. `--colocate`
+argument validation and rejects the flag combinations it does not support. Two class
+attributes tell miles how to drive it: `stateful = True` for a protocol that sends deltas
+(a failed sync is then never re-run from another trainer cell), and
+`supports_partial_target = True` for one that can update a subset of rollout cells, which
+rollout fault tolerance requires. `--colocate`
 always transfers over CUDA IPC, so it is rejected together with `custom`.
 
 ### Disk-delta publication and activation

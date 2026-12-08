@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from miles.backends.megatron_utils.megatron_config import CRITIC_ROLE
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
+from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.specs.train import compute_trainer_pool_id
 from miles.ray.train.cell import TrainerCell
@@ -464,7 +465,8 @@ class TrainerController:
     async def _update_weights_on_first_alive_cell(
         self, info: UpdatableEngines, *, debug_weight_update_id: str, rollout_id: int | None
     ) -> WeightUpdateOutput:
-        # Catch with vanilla retry: cells w/ exceptions are auto marked errored, thus retry will find the next one
+        # Catch with vanilla retry: cells w/ exceptions are auto marked errored, thus retry will find the next one.
+        # A stateful protocol gets one attempt: the next cell's sender does not know the engines' base.
         outputs = await retry(
             lambda _: self._execute_first_alive(
                 "update_weights",
@@ -473,7 +475,7 @@ class TrainerController:
                 debug_weight_update_id=debug_weight_update_id,
                 rollout_id=rollout_id,
             ),
-            max_attempts=_RETRY_MAX_ATTEMPTS,
+            max_attempts=1 if get_weight_transfer_protocol_class(self.args).stateful else _RETRY_MAX_ATTEMPTS,
         )
         return _unique(outputs)
 

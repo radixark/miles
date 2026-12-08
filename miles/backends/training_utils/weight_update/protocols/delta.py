@@ -85,6 +85,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
     # per-host flock behind /pull_weights and the reload pauses each engine itself, so
     # the sync never runs inside the pause/begin session frame.
     use_weight_update_session = False
+    stateful = True
 
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)
