@@ -58,7 +58,6 @@ register_cpu_ci(est_time=1, suite="stage-a-cpu", labels=[])
         ("schedule", "0 15 * * 2,4", "not JSON", NIGHTLY_CADENCE, ("run-on-ray",), True, "ray"),
         ("schedule", "0 15 * * 6", "not JSON", WEEKLY_CADENCE, ("run-on-ray",), True, "ray"),
         ("schedule", "0 15 * * 0", "not JSON", WEEKLY_CADENCE, (), True, "kubernetes"),
-        ("workflow_dispatch", "", "not JSON", REGULAR_CADENCE, (), False, "kubernetes"),
     ],
 )
 def test_trigger_facts_resolve_to_stable_workflow_outputs(
@@ -131,8 +130,7 @@ def test_weekly_schedule_resolves_to_independent_full_policy():
             "existing=value\ncadence=regular\nraw_labels=\nbypass_fastfail=false\ncluster_backend=kubernetes\n"
             f"skipped_stages={json.dumps(sorted(PR_GPU_STAGES), separators=(',', ':'))}\n"
             "needs_cuda_image=false\n"
-            "needs_stage_b_cpu=false\n"
-            "match_all_labels=false\n",
+            "needs_stage_b_cpu=false\n",
         ),
         (
             '["run-ci-megatron", "nightly", "run-ci-megatron", "ignored"]',
@@ -140,8 +138,7 @@ def test_weekly_schedule_resolves_to_independent_full_policy():
             "raw_labels=run-ci-megatron nightly run-ci-megatron\n"
             "bypass_fastfail=true\ncluster_backend=kubernetes\n"
             "skipped_stages=[]\nneeds_cuda_image=true\n"
-            "needs_stage_b_cpu=true\n"
-            "match_all_labels=false\n",
+            "needs_stage_b_cpu=true\n",
         ),
     ],
 )
@@ -225,6 +222,7 @@ def test_non_pr_cli_preserves_image_preparation(tmp_path, event_name, schedule, 
         EVENT_NAME=event_name,
         SCHEDULE=schedule,
         CADENCE_OVERRIDE=cadence_override,
+        DISPATCH_LABELS="run-ci-all",
         PR_LABELS_JSON="[]",
         CHANGED_FILES_PATH="",
         GITHUB_OUTPUT=str(output_path),
@@ -237,7 +235,6 @@ def test_non_pr_cli_preserves_image_preparation(tmp_path, event_name, schedule, 
     assert (outputs["skipped_stages"] == "[]") is (schedule != "0 15 * * 0")
     assert outputs["needs_cuda_image"] == "true"
     assert outputs["needs_stage_b_cpu"] == "true"
-    assert outputs["match_all_labels"] == str(event_name == "workflow_dispatch").lower()
 
 
 def test_cli_fails_for_unknown_schedule(tmp_path):
@@ -277,7 +274,6 @@ def test_a_dispatch_selects_as_a_pr_with_its_labels_on_the_stages_it_names():
         "ray",
     )
     assert set(policy.skipped_stages) == set(CUDA_STAGES) - {"stage-c-8-gpu-h200"}
-    assert not policy.match_all_labels
 
 
 @pytest.mark.parametrize(
@@ -286,6 +282,7 @@ def test_a_dispatch_selects_as_a_pr_with_its_labels_on_the_stages_it_names():
         ("nightley", "", "select nothing"),
         ("run-ci-megatorn", "", "select nothing"),
         ("run-on-ray", "", "choose no test domain"),
+        ("", "", "choose no test domain"),
         ("nightly", "stage-c-8-gpu-h300", "not CUDA stages"),
     ],
 )

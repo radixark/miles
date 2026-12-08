@@ -76,8 +76,6 @@ class WorkflowPolicy:
     cluster_backend: str
     skipped_stages: tuple[str, ...]
     needs_stage_b_cpu: bool = True
-    # A manual dispatch without labels runs every enabled GPU test of its cadence.
-    match_all_labels: bool = False
 
 
 def strip_run_ci_prefix(raw_labels: Iterable[str]) -> set[str]:
@@ -262,10 +260,10 @@ def resolve_workflow_inputs(
         raise ValueError(f"Unsupported PR Test trigger: {event_name}")
 
     run_policy = resolve_policy(cadence, set(raw_labels))
-    if event_name == "workflow_dispatch" and raw_labels and not run_policy.include_labels:
+    if event_name == "workflow_dispatch" and not run_policy.include_labels:
         raise ValueError(
             f"Dispatch labels {list(raw_labels)} choose no test domain; "
-            "add nightly, run-ci-all, or run-ci-<label> for a label in tests/ci/labels.py"
+            "add nightly, run-ci-all (every label), or run-ci-<label> for a label in tests/ci/labels.py"
         )
     return WorkflowPolicy(
         cadence=cadence,
@@ -273,7 +271,6 @@ def resolve_workflow_inputs(
         bypass_fastfail=run_policy.bypass_fastfail,
         cluster_backend=run_policy.cluster_backend,
         skipped_stages=skipped_stages,
-        match_all_labels=event_name == "workflow_dispatch" and not raw_labels,
     )
 
 
@@ -283,7 +280,6 @@ def _write_github_outputs(policy: WorkflowPolicy, output_path: str) -> None:
     skipped_stages = json.dumps(policy.skipped_stages, separators=(",", ":"))
     needs_cuda_image = str(bool(CUDA_STAGES.keys() - set(policy.skipped_stages))).lower()
     needs_stage_b_cpu = str(policy.needs_stage_b_cpu).lower()
-    match_all_labels = str(policy.match_all_labels).lower()
     with open(output_path, "a", encoding="utf-8") as output:
         output.write(f"cadence={policy.cadence}\n")
         output.write(f"raw_labels={raw_labels}\n")
@@ -292,7 +288,6 @@ def _write_github_outputs(policy: WorkflowPolicy, output_path: str) -> None:
         output.write(f"skipped_stages={skipped_stages}\n")
         output.write(f"needs_cuda_image={needs_cuda_image}\n")
         output.write(f"needs_stage_b_cpu={needs_stage_b_cpu}\n")
-        output.write(f"match_all_labels={match_all_labels}\n")
     print(
         f"Resolved CI policy: cadence={policy.cadence} labels=[{raw_labels}] "
         f"bypass_fastfail={bypass_fastfail} cluster_backend={policy.cluster_backend} "

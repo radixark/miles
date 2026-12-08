@@ -45,10 +45,9 @@ on:
         type: string
         default: 'dev'
       labels:
-        description: 'PR labels to select as, e.g. "nightly run-on-ray" (empty: every label at regular cadence)'
-        required: false
+        description: 'PR labels to select as, e.g. "nightly run-on-ray"; run-ci-all selects every label'
+        required: true
         type: string
-        default: ''
       stages:
         description: 'CUDA stages to run, e.g. "stage-c-8-gpu-h200" (empty: every stage)'
         required: false
@@ -92,8 +91,7 @@ concurrency:
 # skip list and bypass output for their job-level gates.
 #
 # Trigger type is not policy: each scheduled cron maps to an explicit cadence,
-# while workflow_dispatch selects as a PR carrying its `labels` input, or every
-# label at regular cadence without one.
+# while workflow_dispatch selects as a PR carrying its required `labels` input.
 
 jobs:
   resolve-ci-policy:
@@ -114,7 +112,6 @@ jobs:
       skipped_stages: ${{ steps.resolve.outputs.skipped_stages }}
       needs_cuda_image: ${{ steps.resolve.outputs.needs_cuda_image }}
       needs_stage_b_cpu: ${{ steps.resolve.outputs.needs_stage_b_cpu }}
-      match_all_labels: ${{ steps.resolve.outputs.match_all_labels }}
     steps:
       - name: Checkout repository
         # Deliberately not inputs.ref: this job executes ci_policy.py, so it
@@ -293,7 +290,6 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ needs.resolve-ci-policy.outputs.match_all_labels == 'true' && '--match-all-labels' || '' }}
     secrets: inherit
 
   stage-c-8-gpu-h100:
@@ -319,7 +315,6 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ needs.resolve-ci-policy.outputs.match_all_labels == 'true' && '--match-all-labels' || '' }}
     secrets: inherit
 
   # One runner on one Kubernetes node runs every shard, one after another, on the run's cluster backend.
@@ -348,7 +343,6 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ needs.resolve-ci-policy.outputs.match_all_labels == 'true' && '--match-all-labels' || '' }}
     secrets: inherit
 
   stage-c-4-gpu-h200:
@@ -376,7 +370,6 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ needs.resolve-ci-policy.outputs.match_all_labels == 'true' && '--match-all-labels' || '' }}
     secrets: inherit
 
   stage-c-2-gpu-h200:
@@ -402,7 +395,6 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ needs.resolve-ci-policy.outputs.match_all_labels == 'true' && '--match-all-labels' || '' }}
     secrets: inherit
 
   # Select both B200 suites into one pool of independently runnable tests.
@@ -422,7 +414,6 @@ jobs:
       ref: ${{ inputs.ref || '' }}
       cadence: ${{ needs.resolve-ci-policy.outputs.cadence }}
       raw_labels: ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-      match_all_labels: ${{ needs.resolve-ci-policy.outputs.match_all_labels == 'true' }}
       run_8_gpu: ${{ !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-8-gpu-b200') }}
       run_4_gpu: ${{ !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-4-gpu-b200') }}
     secrets: inherit
