@@ -1331,35 +1331,6 @@ class TestUpdateWeightsReturnsTheVersion:
         )
 
 
-class TestAFailedSyncMovesToTheNextCellOnlyForAStatelessProtocol:
-    def _make_group(self, mode: str) -> TrainerController:
-        group = TrainerController.__new__(TrainerController)
-        group.args = _make_broadcast_args()
-        group.args.colocate = False
-        group.args.update_weight_transfer_mode = mode
-        group._execute_first_alive = AsyncMock(side_effect=[RuntimeError("cell died"), [_output(1)]])
-        return group
-
-    async def _update(self, group: TrainerController) -> WeightUpdateOutput:
-        return await group._update_weights_on_first_alive_cell(
-            _make_engines(1), debug_weight_update_id="id", rollout_id=None
-        )
-
-    async def test_a_full_weight_protocol_is_retried_on_the_next_cell(self):
-        group = self._make_group("broadcast")
-
-        assert _outcome_of(await self._update(group)) == _outcome_of(_output(1))
-        assert group._execute_first_alive.await_count == 2
-
-    async def test_a_delta_protocol_fails_instead_of_resending_from_a_cell_that_lacks_the_base(self):
-        """The next cell's sender restarts the delta stream, which engines that already applied deltas ignore."""
-        group = self._make_group("disk-delta")
-
-        with pytest.raises(RuntimeError, match="cell died"):
-            await self._update(group)
-        assert group._execute_first_alive.await_count == 1
-
-
 class TestModelOwnedWeightVersions:
     @pytest.mark.parametrize("versions", [[7, 7], [4, 9], [8, 2], [None, 5], [0, 0]])
     async def test_controller_returns_model_versions_without_allocating_ordinals(self, versions: list) -> None:

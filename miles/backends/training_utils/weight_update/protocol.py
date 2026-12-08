@@ -31,9 +31,6 @@ class WeightTransferProtocol(ABC):
     # Opt in only when separate instances own independent transfer state.
     supports_receiver_pools: ClassVar[bool] = False
     use_weight_update_session: ClassVar[bool] = True
-    # An engine's weights after a sync depend on its weights before it (a delta), so a failed sync is never
-    # re-run or handed to another trainer cell: the new sender would not know the engines' base.
-    stateful: ClassVar[bool] = False
     # A sync can target a subset of the rollout cells, and a cell that stops during it fails only itself.
     supports_partial_target: ClassVar[bool] = False
     needs_base_resync_for_lora: bool = False
