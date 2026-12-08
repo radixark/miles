@@ -177,7 +177,7 @@ jobs:
               # Its own assignment, so a failed listing fails the step instead of looking empty.
               stale_releases=$(helm list --namespace "$namespace" --selector "$key=$owner" --short)
               for stale in $stale_releases; do
-                helm uninstall "$stale" --namespace "$namespace" --wait
+                helm uninstall "$stale" --namespace "$namespace" --ignore-not-found --wait
                 kubectl wait --for=delete pod --selector "app.kubernetes.io/instance=$stale" --namespace "$namespace" \
                   --timeout 10m
               done
@@ -277,6 +277,6 @@ jobs:
           # variable, once /rerun-test and release CI no longer run such a tree.
           for owner in "$RUNNER_NAME" true; do
             helm list --namespace "$K8S_NAMESPACE" --selector "$RUN_LABEL_KEY=$owner" --short \
-              | xargs -r -n1 helm uninstall --namespace "$K8S_NAMESPACE" --wait || status=1
+              | xargs -r -n1 helm uninstall --namespace "$K8S_NAMESPACE" --ignore-not-found --wait || status=1
           done
           exit "$status"
