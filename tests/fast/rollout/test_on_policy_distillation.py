@@ -306,3 +306,66 @@ def test_routing_missing_name_without_default_raises():
     args = _routing_args(urls=["math=http://h1/generate"])
     with pytest.raises(ValueError, match="missing teacher key"):
         _teacher_url_for_sample(args, _tagged_sample({}))
+
+
+class _RefusedThenServingSession:
+    """aiohttp.ClientSession stand-in whose server refuses `refusals` connections, then answers."""
+
+    attempts = 0
+
+    def __init__(self, refusals: int, **_kwargs):
+        self._refusals = refusals
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    def post(self, url, json):
+        type(self).attempts += 1
+        if type(self).attempts <= self._refusals:
+            key = Namespace(host="localhost", port=30010, ssl=False)
+            raise on_policy_distillation.aiohttp.ClientConnectorError(key, ConnectionRefusedError(111, "refused"))
+        return _JsonResponse({"ok": True})
+
+
+class _JsonResponse:
+    def __init__(self, body):
+        self._body = body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    def raise_for_status(self):
+        pass
+
+    async def json(self):
+        return self._body
+
+
+async def test_a_teacher_not_listening_yet_is_retried_until_it_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    _RefusedThenServingSession.attempts = 0
+    monkeypatch.setattr(
+        on_policy_distillation.aiohttp, "ClientSession", lambda **kw: _RefusedThenServingSession(refusals=2, **kw)
+    )
+    monkeypatch.setattr(on_policy_distillation, "_TEACHER_CONNECT_RETRY_SECS", 0)
+
+    assert await on_policy_distillation._post_json("http://localhost:30010/generate", {}) == {"ok": True}
+    assert _RefusedThenServingSession.attempts == 3
+
+
+async def test_a_teacher_that_never_listens_fails_after_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    _RefusedThenServingSession.attempts = 0
+    monkeypatch.setattr(
+        on_policy_distillation.aiohttp, "ClientSession", lambda **kw: _RefusedThenServingSession(refusals=10**9, **kw)
+    )
+    monkeypatch.setattr(on_policy_distillation, "_TEACHER_CONNECT_RETRY_SECS", 0)
+    monkeypatch.setattr(on_policy_distillation, "_TEACHER_CONNECT_DEADLINE_SECS", -1)
+
+    with pytest.raises(on_policy_distillation.aiohttp.ClientConnectorError):
+        await on_policy_distillation._post_json("http://localhost:30010/generate", {})
+    assert _RefusedThenServingSession.attempts == 1

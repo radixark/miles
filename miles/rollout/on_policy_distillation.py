@@ -1,4 +1,6 @@
+import asyncio
 import math
+import time
 from argparse import Namespace
 from collections.abc import Iterable
 from typing import Any
@@ -21,6 +23,10 @@ STUDENT_ON_TEACHER_STRATEGIES = {"only-teacher", "union", "xor"}
 
 # Reserved teacher name in --opd-teacher-urls used as the fallback route.
 DEFAULT_TEACHER_NAME = "default"
+
+# a teacher in a TPU shared slice loads only once every job of the slice has joined, which may take this long
+_TEACHER_CONNECT_DEADLINE_SECS = 1800
+_TEACHER_CONNECT_RETRY_SECS = 5
 
 
 def parse_teacher_urls(values: Iterable[str] | None) -> dict[str, str]:
@@ -147,10 +153,19 @@ def _student_score_url(args: Namespace) -> str:
 
 async def _post_json(url: str, payload: dict[str, Any], timeout_secs: int | float | None = None) -> dict[str, Any]:
     timeout = aiohttp.ClientTimeout(total=timeout_secs)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(url, json=payload) as resp:
-            resp.raise_for_status()
-            return await resp.json()
+    # a teacher that starts with the run may not listen yet when the first rollout scores; a refused connection
+    # delivered nothing, so it is retried
+    deadline = time.monotonic() + _TEACHER_CONNECT_DEADLINE_SECS
+    while True:
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, json=payload) as resp:
+                    resp.raise_for_status()
+                    return await resp.json()
+        except aiohttp.ClientConnectorError:
+            if time.monotonic() > deadline:
+                raise
+            await asyncio.sleep(_TEACHER_CONNECT_RETRY_SECS)
 
 
 def _top_entry_token_id(entry: list[Any]) -> int:

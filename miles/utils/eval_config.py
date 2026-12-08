@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from miles.utils.args.custom_function import CustomFunctionConfig
+from miles.utils.types import RewardSpec
 
 _MISSING = object()
 
@@ -136,6 +137,11 @@ class EvalDatasetConfig:
             self.tool_key,
             self.metadata_key,
         )
+
+    @property
+    def reward_spec(self) -> RewardSpec | None:
+        """This dataset's samples are graded by its rm_type, which outranks --custom-rm-path."""
+        return RewardSpec(rm_type=self.rm_type) if self.rm_type is not None else None
 
     def inject_metadata(self, sample_metadata: Any) -> dict[str, Any]:
         """Return updated metadata merging overrides."""

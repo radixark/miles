@@ -64,6 +64,8 @@ def _resolve_reward_config(args, sample: Sample) -> tuple[CustomFunctionConfig |
     metadata = sample.metadata if isinstance(sample.metadata, dict) else {}
     if (spec_path := _spec_custom_rm_path(sample)) is not None:
         custom_rm_path = _resolve_spec_custom_rm_path(args, spec_path)
+    elif spec is not None and spec.rm_type:
+        custom_rm_path = None
     else:
         custom_rm_path = args.custom_rm_path
     if isinstance(custom_rm_path, str):
