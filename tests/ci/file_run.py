@@ -231,7 +231,7 @@ def collect_snapshot_tests(source_root: str | Path):
             # The registration rules come from the default branch, so a head older than them may not parse.
             raise FileRunError(
                 f"{error}. The PR's CI registrations do not parse under the default branch's rules; "
-                "merge the default branch into the PR, then rerun."
+                "if the PR predates them, merge the default branch into it, then rerun."
             ) from error
     finally:
         os.chdir(previous_directory)

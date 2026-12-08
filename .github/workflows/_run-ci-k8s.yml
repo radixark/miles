@@ -109,11 +109,18 @@ jobs:
           persist-credentials: false
 
       # Pods and the Ray driver run the image's Megatron Bridge; a pinned one would silently go untested.
+      # The directive is a line of its own, as install-megatron-bridge parses it; prose mentioning it is no pin.
       - name: Refuse a Megatron Bridge override
         if: ${{ github.event.inputs.ci_megatron_bridge_pr != '' || contains(github.event.pull_request.body, 'ci-megatron-bridge-pr:') }}
+        shell: bash
+        env:
+          BRIDGE_REF: ${{ github.event.inputs.ci_megatron_bridge_pr || '' }}
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
         run: |
-          echo "::error::This executor runs the CI image's Megatron Bridge and cannot install a ci-megatron-bridge-pr pin; see docs/developer/ci/executors/k8s-workbench.md"
-          exit 1
+          if [ -n "$BRIDGE_REF" ] || printf '%s\n' "$PR_BODY" | grep -qP '^ci-megatron-bridge-pr:\s+\S+'; then
+            echo "::error::This executor runs the CI image's Megatron Bridge and cannot install a ci-megatron-bridge-pr pin; see docs/developer/ci/executors/k8s-workbench.md"
+            exit 1
+          fi
 
       - name: Resolve dependency refs
         id: resolve-refs

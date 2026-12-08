@@ -227,7 +227,7 @@ The generic triggers carry no policy. All scheduled runs use UTC, and `tests/ci/
 | `0 15 * * 1,3,5` | Monday, Wednesday, Friday | nightly | Kubernetes | all |
 | `0 15 * * 2,4` | Tuesday, Thursday | nightly | Ray | all |
 | `0 15 * * 6` | Saturday | weekly | Ray | all |
-| `0 15 * * 0` | Sunday | weekly | Kubernetes | only those that can run Kubernetes (`stage-c-8-gpu-h200`) |
+| `0 15 * * 0` | Sunday | weekly | Kubernetes | CPU stages, and the CUDA stages that can run Kubernetes |
 
 Each weekend day runs weekly scope on one backend, so the long tests that support only one backend still run every week. Sunday's run exists only for that: it skips every stage that runs Ray in every run, which runs weekly scope once, on Saturday. A manual dispatch uses regular cadence and no PR labels; the GPU workflow commands explicitly add `--match-all-labels` so that operation runs the full regular GPU suites without changing cadence. A called workflow instead supplies its cadence explicitly, which is how `release-branch-cut.yml` selects release.
 
