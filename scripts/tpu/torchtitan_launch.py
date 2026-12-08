@@ -9,7 +9,6 @@ scripts/tpu/README.md describes the environment both expect.
 """
 
 import os
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, get_args
@@ -196,22 +195,12 @@ def _nccl_port(args: ScriptArgs, index: int) -> int | None:
     return port if port < _EPHEMERAL_PORTS_START else None
 
 
-def _engine_ep_size(model: TitanTpuModel) -> int:
-    """The expert-parallel size the launcher fixes for its engine (sglang's --ep-size), 1 for a dense model."""
-    match = re.search(r"--ep-size[= ](\d+)", model.sglang_args)
-    return int(match.group(1)) if match else 1
-
-
-def _validate_engine_layout(args: ScriptArgs, model: TitanTpuModel) -> None:
+def _validate_engine_layout(args: ScriptArgs) -> None:
     engine_devices = _layout(args).engine_devices
     if _engine_tp(args) not in (1, 2, engine_devices) or engine_devices % _engine_tp(args):
         raise ValueError(f"--engine-tp {args.engine_tp} must be 1, 2 or {engine_devices} (the engine devices)")
-    ep_size = _engine_ep_size(model)
-    if ep_size > 1 and ep_size != _engine_tp(args):
-        raise ValueError(
-            f"{model.name} serves its experts over --ep-size {ep_size} devices (--ep-size and --sglang-ep-size in its "
-            f"launcher), so it takes --engine-tp {ep_size} only"
-        )
+    # a MoE launcher takes --engine-tp 4 only: under ICI weight transfer miles_validate_args requires
+    # --sglang-ep-size == --rollout-num-gpus-per-engine (--engine-tp) == the trainer ranks (4)
 
 
 def _shared_slice(args: ScriptArgs, rank_offset: int) -> str:
@@ -248,7 +237,7 @@ def _slice_env(args: ScriptArgs, libtpu_args: str) -> dict[str, str]:
 def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
     """Serve the policy on the engine's devices (4-7, or core 1 with --true-on-policy) in the foreground: one server,
     or --engine-tp smaller ones side by side."""
-    _validate_engine_layout(args, model)
+    _validate_engine_layout(args)
     U = args.create_backend()
     _clear_chip_masks()
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
@@ -258,13 +247,18 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         return
     # every server is a direct background job of this shell, so the env script applies to all of them and the kill
     # below reaches each one; the first keeps this terminal, the others log to sglang-<port>.log in the directory the
-    # launcher runs in. The first to exit ends them all, as one server's exit ends the single-server command
+    # launcher runs in. The first to exit ends them all, as one server's exit ends the single-server command.
+    # A SIGTERM to this shell alone never reaches the servers, and a background job of a shell without job control
+    # may ignore SIGINT: the trap stops them on Ctrl-C, SIGTERM or any exit of the shell, and an interrupted
+    # `wait -n` falls through to the kill + wait below, so the shell still outlives the servers
     launches = " ".join(
         f"({command}) {'' if index == 0 else f'> sglang-{args.engine_port(index)}.log 2>&1 '}& "
         for index, command in enumerate(servers)
     )
     U.exec_command_cpu(
-        f"source {args.sglang_env_script} || exit 1; {launches}"
+        f"source {args.sglang_env_script} || exit 1; "
+        "trap 'kill $(jobs -p) 2> /dev/null' EXIT INT TERM; "
+        f"{launches}"
         "wait -n; status=$?; kill $(jobs -p) 2> /dev/null; wait; exit $status"
     )
 
@@ -367,7 +361,7 @@ def _trainer_env(args: ScriptArgs) -> dict[str, str]:
 
 def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str) -> None:
     """Train on the trainer's devices (0-3, or core 0 with --true-on-policy) against the sglang server(s)."""
-    _validate_engine_layout(args, model)
+    _validate_engine_layout(args)
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
     _clear_chip_masks()

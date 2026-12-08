@@ -1,5 +1,9 @@
+import os
 import re
 import shlex
+import signal
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -12,7 +16,6 @@ from tests.fast.launch_scripts.py_harness import (
 )
 
 _DENSE = "scripts/tpu/run_qwen3_4b_torchtitan.py"
-_MOE = "scripts/tpu/run_qwen3_5_torchtitan.py"
 _ENV_SCRIPT = "/sgl-workspace/sglang/benchmark/tpu/common_env.sh"
 
 
@@ -41,7 +44,9 @@ class TestSubHostEngines:
 
         assert len(servers) == num_engines
         # sourced by this shell, so every server inherits it, and each server is a direct job the kill reaches
-        assert command.startswith(f"source {_ENV_SCRIPT} || exit 1; (")
+        assert command.startswith(
+            f"source {_ENV_SCRIPT} || exit 1; trap 'kill $(jobs -p) 2> /dev/null' EXIT INT TERM; ("
+        )
         assert command.endswith("wait -n; status=$?; kill $(jobs -p) 2> /dev/null; wait; exit $status")
         for index, (server, log_redirect) in enumerate(servers):
             tokens = shlex.split(server)
@@ -105,19 +110,48 @@ class TestSubHostEngines:
         with pytest.raises(ValueError, match="--engine-tp 3 must be 1, 2 or 4"):
             _record(monkeypatch, tmp_path, _DENSE, entrypoint, engine_tp=3)
 
-    @pytest.mark.parametrize("entrypoint", ["sglang", "train"])
     @pytest.mark.parametrize(
-        ("script", "overrides"),
-        [
-            (_MOE, {"model_name": "Qwen3.6-35B-A3B"}),
-            ("scripts/tpu/run_qwen3_30b_a3b_torchtitan.py", {}),
-            ("scripts/tpu/run_glm4_7_flash_4layer_torchtitan.py", {}),
-        ],
+        ("sig", "to_group"), [(signal.SIGINT, True), (signal.SIGTERM, False)], ids=["ctrl-c", "sigterm-to-shell"]
     )
-    def test_a_moe_launcher_keeps_its_experts_over_the_whole_engine(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entrypoint: str, script: str, overrides: dict
+    def test_a_signal_to_the_command_stops_every_server(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sig: signal.Signals, to_group: bool
     ) -> None:
-        """Every MoE launcher fixes --ep-size / --sglang-ep-size to the engine's 4 devices, which a smaller server
-        cannot serve, whether or not it replays routing."""
-        with pytest.raises(ValueError, match="takes --engine-tp 4 only"):
-            _record(monkeypatch, tmp_path, script, entrypoint, engine_tp=2, **overrides)
+        """Runs the generated command in bash with each server swapped for a sleep that, like a background job of a
+        shell without job control, ignores SIGINT. Without the trap a Ctrl-C (SIGINT to the process group) or a
+        SIGTERM to the shell alone would leave the servers holding their devices."""
+        (command,) = _record(monkeypatch, tmp_path, _DENSE, "sglang", engine_tp=1)
+        pid_file = tmp_path / "pids"
+        fake_server = f"(trap '' INT; echo $BASHPID >> {pid_file}; exec sleep 300)"
+        script = re.sub(r"\(SGLANG_TPU_SHARED_SLICE=.*?\)(?= (?:> sglang-\d+\.log 2>&1 )?& )", fake_server, command)
+        script = script.replace(f"source {_ENV_SCRIPT}", "source /dev/null")
+        assert script.count(fake_server) == 4
+
+        shell = subprocess.Popen(["bash", "-c", script], cwd=tmp_path, start_new_session=True)
+        pids: list[int] = []
+        try:
+            deadline = time.monotonic() + 10
+            while len(pids) < 4 and time.monotonic() < deadline:
+                pids = [int(line) for line in pid_file.read_text().split()] if pid_file.exists() else []
+                time.sleep(0.05)
+            assert len(pids) == 4
+            if to_group:
+                os.killpg(shell.pid, sig)
+            else:
+                shell.send_signal(sig)
+            shell.wait(timeout=10)
+            assert not [pid for pid in pids if _alive(pid)]
+        finally:
+            for pid in pids:
+                if _alive(pid):
+                    os.kill(pid, signal.SIGKILL)
+            if shell.poll() is None:
+                shell.kill()
+                shell.wait()
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True

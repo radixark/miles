@@ -110,10 +110,11 @@ its status. A small model's decode step is bound by its per-token latency, not b
 engine devices into independent servers raises the batch's throughput by the number of servers: on tpu7x with
 Qwen3.5-0.8B at 512 samples per step, 16 TP1 servers on the same chips as 2 TP8 ones took the step from 22.1 s to
 14.6 s (GSM8K unchanged). A TP4 or larger server stays right for a model whose weights or KV cache need the HBM of 4
-devices, and every MoE launcher (each fixes `--ep-size 4`, the engine's 4 devices) takes `--engine-tp 4` only. Weight
-sync to several engines in one shared slice needs the trainer to pick each engine rank's sender (radixark/miles#5137;
-the image's sglang-torchtpu already reads it); before that, `--engine-tp 4` is the only layout the weight update
-accepts.
+devices, and every MoE launcher (each fixes `--ep-size 4`, the engine's 4 devices) takes `--engine-tp 4` only: the
+trainer's argument check rejects a MoE engine whose size or `--sglang-ep-size` differs from the trainer's 4 ranks.
+Weight sync to several engines in one shared slice needs the trainer to pick each engine rank's sender
+(radixark/miles#5137; the image's sglang-torchtpu already reads it); before that, `--engine-tp 4` is the only layout
+the weight update accepts.
 
 wandb is on when `WANDB_API_KEY` is set. On `sglang-torchtpu` builds that include upstream SGLang's admin-endpoint
 gate (`sgl-project/sglang#49896`), export a shared `SGLANG_ADMIN_API_KEY` in both the `sglang` and `train` shells so
