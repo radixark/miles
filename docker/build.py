@@ -77,6 +77,7 @@ VARIANTS = {
             "WHEELS_TAG_ROCM": "rocm10-gfx950-v0.5.18",
             "APEX_USE_PREBUILT": "1",
             "TE_USE_WHEEL": "1",
+            "AITER_PREBUILD_JIT": "1",
             "APPLY_ROCR_SHAREABLE_FIX": "1",
         },
     },
