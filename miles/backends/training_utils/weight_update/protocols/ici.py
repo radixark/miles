@@ -17,11 +17,13 @@ from miles.utils.timer import timer
 
 
 class UpdateWeightFromIci(WeightTransferProtocol):
-    """Device-to-device weight sync over the ICI links of a TPU slice the trainer shares with one engine.
+    """Device-to-device weight sync over the ICI links of a TPU slice the trainer shares with its engines.
 
-    Trainer rank i sends each bucket to engine TP rank i in one transfer, all ranks at once: the gathered dense
-    tensors and rank i's own experts (the engine's EP shard of rank i), with their names, since those differ per
-    rank. Each engine rank loads them through its own weight loader; no host copies.
+    The engines take the slice ranks after the trainer's, in order. Engine slice rank d hears from trainer rank
+    (d - trainer ranks) % trainer ranks, so trainer and engine sizes need not match and several engines can share
+    the slice. Each sender sends a bucket in one transfer per engine rank, all ranks at once: the gathered dense
+    tensors and its own experts, with their names, since those differ per rank. Each engine rank loads them through
+    its own weight loader; no host copies.
     """
 
     # every trainer rank sends whole dense tensors, so it must hold every PP stage's
@@ -43,24 +45,34 @@ class UpdateWeightFromIci(WeightTransferProtocol):
     ) -> None:
         shared = tpu_shared_slice.spec()
         trainer_size = dist.get_world_size()
-        # the engine pairs its TP rank i with slice rank i and expects the store at slice rank 0
-        if (
-            shared.rank_offset != 0
-            or list(engine_gpu_counts or ()) != [trainer_size]
-            or shared.size != 2 * trainer_size
-        ):
+        # offsets count from the first engine device, so an errored engine leaves a gap rather than shifting the rest
+        engine_slice_ranks = [
+            trainer_size + offset + rank
+            for offset, count in zip(engine_gpu_offsets or (), engine_gpu_counts or (), strict=True)
+            for rank in range(count)
+        ]
+        # the engines find the store at slice rank 0; slice ranks past theirs (an OPD teacher) receive nothing
+        if shared.rank_offset != 0 or not engine_slice_ranks or max(engine_slice_ranks) >= shared.size:
             raise ValueError(
-                "--update-weight-transfer-mode ici pairs trainer rank i (slice rank i) with TP rank i of one engine "
-                f"that fills the rest of the shared slice: slice rank offset {shared.rank_offset} (must be 0), "
-                f"trainer ranks {trainer_size}, engine devices {engine_gpu_counts}, slice size {shared.size}"
+                "--update-weight-transfer-mode ici puts the trainer at slice ranks 0.. and its engines right after: "
+                f"slice rank offset {shared.rank_offset} (must be 0), trainer ranks {trainer_size}, engine devices "
+                f"{engine_gpu_counts} at offsets {engine_gpu_offsets}, slice size {shared.size}"
             )
+        # startup checked the flags; an external engine's real size can still differ, and then experts go stale
+        if self.args.sglang.actor_value("ep_size") > 1 and set(engine_gpu_counts) != {trainer_size}:
+            raise ValueError(
+                f"ICI weight transfer of a MoE model needs every engine to have {trainer_size} devices (one per "
+                f"trainer rank), got {engine_gpu_counts}"
+            )
+        source_of = {dst: (dst - trainer_size) % trainer_size for dst in engine_slice_ranks}
         self.rollout_engines = rollout_engines
         self.cell_updaters_of_cell_id = create_rollout_cell_updaters(self.args, rollout_engines, engine_cell_ids)
         self.is_sender = True
         self._selector = selector
-        self._engine_slice_rank = trainer_size + dist.get_rank()
+        self._dst_slice_ranks = [dst for dst, src in source_of.items() if src == dist.get_rank()]
         tpu_shared_slice.reset_tags()
         if dist.get_rank() == 0:
+            tpu_shared_slice.post_sources(source_of)
             if self.args.backend.titan_fp8_recipe is not None:
                 _assert_engines_serve_fp8(self.cell_updaters_of_cell_id)
             futures = [
@@ -79,8 +91,13 @@ class UpdateWeightFromIci(WeightTransferProtocol):
 
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
         names = [name for name, _ in bucket]
-        # pack before asking the engine to enter its receives, so a refused dtype cannot strand it there
-        packed = tpu_shared_slice.pack([tensor for _, tensor in bucket])
+        # pack before asking the engine to enter its receives, so a refused dtype cannot strand it there; rank 0 packs
+        # even with no engine rank of its own, since only it posts the receives
+        packed = (
+            tpu_shared_slice.pack([tensor for _, tensor in bucket])
+            if self._dst_slice_ranks or dist.get_rank() == 0
+            else None
+        )
         futures = []
         if dist.get_rank() == 0:
             # posts the engine's receives; each engine rank reads its paired trainer rank's names from the store
@@ -96,7 +113,8 @@ class UpdateWeightFromIci(WeightTransferProtocol):
                 for updater in self.cell_updaters_of_cell_id.values()
             ]
         with timer("ici_send"):
-            tpu_shared_slice.send(packed, self._engine_slice_rank, names=names)
+            for dst_slice_rank in self._dst_slice_ranks:
+                tpu_shared_slice.send(packed, dst_slice_rank, names=names)
         with timer("ici_engine_load"):
             engine_error = None
             if futures:

@@ -25,6 +25,7 @@ class SessionServerConfig(FrozenStrictBaseModel):
     allow_truncated_continuation: bool
     apply_chat_template_kwargs: dict[str, Any] | None
     use_rollout_routing_replay: bool
+    use_rollout_routing_replay_forcing: bool
     use_rollout_indexer_replay: bool
     rollout_indexer_topk_num_streams: int | None
     use_sampling_support_replay: bool
@@ -66,6 +67,7 @@ def compute_session_server_config(
         allow_truncated_continuation=args.allow_truncated_continuation,
         apply_chat_template_kwargs=args.apply_chat_template_kwargs,
         use_rollout_routing_replay=args.use_rollout_routing_replay,
+        use_rollout_routing_replay_forcing=args.use_rollout_routing_replay_forcing,
         use_rollout_indexer_replay=args.use_rollout_indexer_replay,
         rollout_indexer_topk_num_streams=args.rollout_indexer_topk_num_streams,
         use_sampling_support_replay=args.use_sampling_support_replay,

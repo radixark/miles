@@ -20,6 +20,7 @@ def make_session_server_config(**overrides: Any) -> SessionServerConfig:
         allow_truncated_continuation=False,
         apply_chat_template_kwargs=None,
         use_rollout_routing_replay=False,
+        use_rollout_routing_replay_forcing=False,
         use_rollout_indexer_replay=False,
         rollout_indexer_topk_num_streams=None,
         replay_layer_splits=[],

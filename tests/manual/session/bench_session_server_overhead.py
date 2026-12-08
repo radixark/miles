@@ -407,6 +407,7 @@ def _build_server_config(
             TITOTokenizerType.get_tokenizer_class(tito_type).FIXED_TEMPLATE.truncation_closer is not None
         ),
         use_rollout_routing_replay=True,
+        use_rollout_routing_replay_forcing=False,
         use_rollout_indexer_replay=False,
         rollout_indexer_topk_num_streams=None,
         replay_layer_splits=[],

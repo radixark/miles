@@ -9,7 +9,8 @@ from dataclasses import dataclass, replace
 import safetensors
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor import DTensor
+from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.torchtitan_utils import lora_names
@@ -195,15 +196,20 @@ def _grouped_experts_by_id(
     rank's Shard(0) slice still as a DTensor. The engine's grouped loader indexes all E experts, so this rank's experts
     go out under the per-expert names the engine also loads (experts.{id}.gate_proj.weight).
 
-    Trainer EP = 1 only: FSDP alone shards the experts, so rank r holds the engine EP rank r's experts. Trainer EP > 1
-    is refused at startup on TPU, and its expert layout (EP and FSDP shards combined) is not handled here."""
+    Rank r must hold the engine EP rank r's experts, whole: FSDP alone (trainer EP = 1) or trainer EP over every
+    rank both put them there."""
     for name, grouped in converted.items():
-        assert (
-            isinstance(grouped, DTensor) and grouped.placements == (Shard(0),) and grouped.device_mesh.size() == world
-        ), f"{name} is not FSDP's Shard(0) over all {world} ranks; grouped experts need trainer EP = 1"
+        assert isinstance(grouped, DTensor), f"{name} is not a DTensor sharded over the {world} ranks"
         num_experts = grouped.shape[0]
-        # the engine skips experts it does not own, so an uneven split would leave some stale silently
-        assert num_experts % world == 0, f"{num_experts} experts of {name} do not split evenly over {world} ranks"
+        local_shape, global_offset = compute_local_shape_and_global_offset(
+            grouped.shape, grouped.device_mesh, grouped.placements
+        )
+        # the engine skips experts it does not own, so any other split would leave some stale silently
+        assert (
+            local_shape == (num_experts // world, *grouped.shape[1:])
+            and global_offset[0] == rank * num_experts // world
+            and num_experts % world == 0
+        ), f"rank {rank} holds rows {global_offset[0]}+{local_shape} of {name}, not whole experts of an even split"
         # the per-expert split takes rows of torchtitan's [E, out, in] layout (w13 [E, 2, F, D] -> [E, 2F, D]);
         # an adapter that transposes them (gpt-oss: [E, D, 2F]) would send wrong per-expert tensors
         rows_by_columns = (titan_shape[1:-1].numel(), titan_shape[-1])
