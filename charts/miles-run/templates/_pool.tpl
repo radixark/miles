@@ -91,7 +91,8 @@ spec:
                    node's devices; a gated pod holds them too, behind a limit of zero. */ -}}
             {{- with $context.Values.infra.rdmaResource }}
             {{- if hasKey ($resources.limits | default dict) "nvidia.com/gpu" }}
-            {{- $resources = merge (dict "limits" (merge (dict . 1) (deepCopy $resources.limits))) (deepCopy $resources) }}
+            {{- $resources = deepCopy $resources }}
+            {{- include "miles-common.addRdmaLimit" (dict "resources" $resources "rdmaResource" .) }}
             {{- end }}
             {{- end }}
             {{- /* The API server stores a LeaderWorkerSet's quantities as strings, and a helm upgrade writes

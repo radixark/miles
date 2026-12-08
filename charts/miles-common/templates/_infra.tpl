@@ -169,3 +169,9 @@ emptyDir:
 {{- end }}
 {{- end }}
 {{- end }}
+
+{{- /* Puts one infra.rdmaResource, the node's RDMA devices, in the limits of .resources, in place. Each
+       chart decides which of its pods get it. */ -}}
+{{- define "miles-common.addRdmaLimit" -}}
+{{- $_ := set .resources "limits" (merge (dict .rdmaResource 1) (deepCopy (.resources.limits | default dict))) }}
+{{- end }}

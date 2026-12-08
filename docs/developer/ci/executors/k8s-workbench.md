@@ -20,9 +20,9 @@ The job copies the tested Miles tree and the resolved Megatron-LM and SGLang tre
 
 `pr-test.yml` passes the run's backend from `resolve-ci-policy` and the stage's GPU count; the job's `run_suite.py` command resolves the same backend from the same labels and selects the tests that support it.
 
-| `cluster_backend` | Driver | Where the tests' processes run |
+| [`cluster_backend`](https://github.com/radixark/miles/blob/main/.github/workflows/_run-ci-k8s.yml) | Driver | Where the tests' processes run |
 |---|---|---|
-| `kubernetes` (default) | no GPU | in the `miles-run` releases the tests install |
+| `kubernetes` | no GPU | in the `miles-run` releases the tests install |
 | `ray` | `num_gpus` GPUs, `MILES_SCRIPT_CLUSTER_BACKEND=ray` and `RAY_TMPDIR=/tmp` | in the driver, which starts the tests' Ray cluster as a host runner's job container does |
 
 The chart gives a workbench that holds GPUs what it gives a GPU pool pod of a run: the `infra.devShm` mount, since NCCL needs more than the container's 64 MiB `/dev/shm`, and, when `infra.rdmaResource` is set, one of that resource, without which the pod sees no `/dev/infiniband` and Mooncake quietly falls back to TCP. The Ray driver also gets `RAY_TMPDIR=/tmp`, so Ray keeps its session in `/tmp/ray` as on a host runner, where tests read worker logs.
