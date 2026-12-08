@@ -76,7 +76,7 @@ class WorkflowPolicy:
     cluster_backend: str
     skipped_stages: tuple[str, ...]
     needs_stage_b_cpu: bool = True
-    # A manual dispatch whose labels choose no domain runs every enabled GPU test of its cadence.
+    # A manual dispatch without labels runs every enabled GPU test of its cadence.
     match_all_labels: bool = False
 
 
@@ -268,8 +268,7 @@ def resolve_workflow_inputs(
         bypass_fastfail=run_policy.bypass_fastfail,
         cluster_backend=run_policy.cluster_backend,
         skipped_stages=skipped_stages,
-        # A dispatch whose labels choose no domain (none, or only `run-on-ray` and the like) runs every domain.
-        match_all_labels=event_name == "workflow_dispatch" and not run_policy.include_labels,
+        match_all_labels=event_name == "workflow_dispatch" and not raw_labels,
     )
 
 
