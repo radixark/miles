@@ -225,7 +225,14 @@ def collect_snapshot_tests(source_root: str | Path):
     try:
         os.chdir(root)
         files = _discover_regular_ci_files()
-        return collect_tests(files, sanity_check=True, known_labels=_read_snapshot_labels())
+        try:
+            return collect_tests(files, sanity_check=True, known_labels=_read_snapshot_labels())
+        except ValueError as error:
+            # The registration rules come from the default branch, so a head older than them may not parse.
+            raise FileRunError(
+                f"{error}. The PR's CI registrations do not parse under the default branch's rules; "
+                "merge the default branch into the PR, then rerun."
+            ) from error
     finally:
         os.chdir(previous_directory)
 

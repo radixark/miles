@@ -363,6 +363,20 @@ def test_main_writes_github_outputs(monkeypatch, tmp_path):
     assert "timeout_seconds=1800" in lines
 
 
+def test_a_head_registering_a_retired_suite_is_told_to_merge_the_default_branch(tmp_path):
+    source = tmp_path / "source"
+    test_file = source / "tests" / "e2e" / "deploy" / "test_old.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text(
+        'register_cuda_ci(est_time=600, suite="stage-c-8-gpu-h200-k8s", labels=["deploy"], hardware=["hopper"])\n'
+    )
+    (source / "tests" / "ci").mkdir()
+    shutil.copy(Path(__file__).parents[1] / "labels.py", source / "tests" / "ci" / "labels.py")
+
+    with pytest.raises(FileRunError, match="unknown CUDA suite 'stage-c-8-gpu-h200-k8s'.*merge the default branch"):
+        resolve_file_run("tests/e2e/deploy/test_old.py", "dev", source)
+
+
 def test_main_rejects_rocm_file_over_spur_budget_and_reports_the_limit(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("GITHUB_REPOSITORY", "radixark/miles")
     output_path = tmp_path / "github-output"
