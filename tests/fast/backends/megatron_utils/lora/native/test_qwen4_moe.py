@@ -25,7 +25,8 @@ QWEN4_CONFIG = {
     "text_config": {
         "model_type": "qwen4_moe_text",
         "num_hidden_layers": 2,
-        "layer_types": ["linear_attention", "full_attention"],
+        # as load_hf_config(...).to_dict() returns it: the HF config relabels full_attention indexed_attention
+        "layer_types": ["linear_attention", "indexed_attention"],
         "num_experts": 4,
         "shared_expert_intermediate_size": 16,
         "linear_num_key_heads": 2,
