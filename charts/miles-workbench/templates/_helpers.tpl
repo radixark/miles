@@ -116,7 +116,7 @@ infra-values
 {{- $resources := deepCopy (.Values.resources | default dict) }}
 {{- with .Values.infra.rdmaResource }}
 {{- if include "miles-workbench.holdsGpus" $ }}
-{{- $_ := set $resources "limits" (merge (dict . 1) (deepCopy ($resources.limits | default dict))) }}
+{{- include "miles-common.addRdmaLimit" (dict "resources" $resources "rdmaResource" .) }}
 {{- end }}
 {{- end }}
 {{- toYaml $resources }}
