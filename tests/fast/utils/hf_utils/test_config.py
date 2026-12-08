@@ -167,3 +167,35 @@ class TestQwen4MoeAlias:
         assert cfg.model_type == "qwen4_moe"
         assert isinstance(cfg.text_config, Qwen4ExpTextConfig)
         assert (cfg.text_config.hidden_size, cfg.text_config.num_experts) == (2048, 256)
+
+    def test_qwen4_moe_per_expert_names_resolve_to_the_packed_hf_experts(self, tmp_path):
+        """The converter names routed experts per expert; LoRA naming checks them against the HF model."""
+        pytest.importorskip("transformers.models.qwen4_exp.configuration_qwen4_exp")
+        from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
+
+        from miles.utils.hf_utils.config import load_hf_config
+        from miles.utils.hf_utils.weight_mapping import HfWeightMapping
+
+        base_dict = Qwen4ExpConfig().to_dict()
+        base_dict["model_type"] = "qwen4_moe"
+        base_dict["architectures"] = ["Qwen4MoeForConditionalGeneration"]
+        base_dict["text_config"].update(
+            model_type="qwen4_moe_text",
+            num_experts=4,
+            num_experts_per_tok=2,
+            indexer_budget=2048,
+            indexer_n_heads=4,
+            indexer_kv_heads=1,
+            indexer_head_dim=128,
+            indexer_compress_ratio=4,
+            # the released checkpoint's partial RoPE, which keeps the rotary dims inside the index head
+            partial_rotary_factor=0.25,
+            rope_parameters={"rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.25},
+        )
+        _write_config_json(str(tmp_path), base_dict)
+
+        mapping = HfWeightMapping.from_config(load_hf_config(str(tmp_path)))
+        layer = "model.language_model.layers.0.mlp.experts."
+        assert mapping.model_parameter(f"{layer}1.gate_proj.weight") == f"{layer}gate_up_proj"
+        assert mapping.model_parameter(f"{layer}1.down_proj.weight") == f"{layer}down_proj"
+        assert f"{layer}gate_up_proj" in mapping.parameter_names
