@@ -66,7 +66,9 @@ def _clear_github_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each test starts from a clean GitHub environment so leftovers from the
     real CI runner (or a prior test) cannot leak in."""
     for var in _GITHUB_ENV_VARS:
-        monkeypatch.delenv(var, raising=False)
+        # setenv first so teardown also removes a value run_suite.main() writes straight into os.environ
+        monkeypatch.setenv(var, "")
+        monkeypatch.delenv(var)
 
 
 @pytest.fixture
