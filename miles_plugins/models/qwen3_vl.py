@@ -25,6 +25,54 @@ def install_qwen3_vl_packed_mrope_patch() -> None:
     _patch_rotary_signature()
     _patch_model_forward_and_rope_index()
     _patch_allgather_vision_embeddings_kwarg()
+    _patch_multilora_output_head()
+
+
+def _patch_multilora_output_head() -> None:
+    """Keep the unembed LoRA delta to a small tile while the base logits are live."""
+    from megatron.bridge.peft.multi_lora_layers import MultiLoRALinear
+
+    if getattr(MultiLoRALinear, "_miles_tiled_output_head", False):
+        return
+    original = MultiLoRALinear.forward
+
+    def forward(self, x, *args, **kwargs):
+        if not self.base_linear_name.endswith(("output_layer", "lm_head")):
+            return original(self, x, *args, **kwargs)
+        if self.to_wrap.config.tensor_model_parallel_size != 1:
+            return original(self, x, *args, **kwargs)
+
+        logits, bias, layernorm_output = self.base_linear_forward(x, *args, **kwargs)
+        if not self._adapter_enabled:
+            return self._finish_forward(logits, bias)
+        counts = self.tokens_per_adapter_splits
+        assert counts is not None and sum(counts) == logits.numel() // logits.shape[-1]
+        assert logits.is_contiguous(), "tiled output-head update needs contiguous base logits"
+        assert not self.input_is_parallel and not self._projection_sizes
+        hidden = layernorm_output.contiguous().view(-1, layernorm_output.shape[-1])
+        _add_tiled_output_head_delta(logits, hidden, self.adapters, counts, self.alpha_values / self.rank_values)
+        return self._finish_forward(logits, bias)
+
+    MultiLoRALinear.forward = forward
+    MultiLoRALinear._miles_tiled_output_head = True
+
+
+def _add_tiled_output_head_delta(logits, hidden, adapters, counts, scales, tile_rows=1024):
+    """Add each LoRA slot's output-head delta without a vocab-sized delta tensor."""
+    rows = logits.view(-1, logits.shape[-1])
+    start = 0
+    for slot, count in enumerate(counts):
+        adapter = adapters[slot]
+        if count == 0:
+            down = torch.nn.functional.linear(hidden[start:start], adapter.linear_in.weight)
+            delta = torch.nn.functional.linear(down, adapter.linear_out.weight)
+            rows[0, 0].add_(delta.sum() * scales[slot])
+        for offset in range(start, start + count, tile_rows):
+            stop = min(offset + tile_rows, start + count)
+            down = torch.nn.functional.linear(hidden[offset:stop], adapter.linear_in.weight)
+            delta = torch.nn.functional.linear(down, adapter.linear_out.weight)
+            rows[offset:stop].add_(delta * scales[slot])
+        start += count
 
 
 def _patch_allgather_vision_embeddings_kwarg() -> None:
