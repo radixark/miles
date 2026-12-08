@@ -473,15 +473,21 @@ def _optim_config(args: TrainerConfig) -> Optim.Config:
             decay_type=args.backend.lr_decay_style,
             min_lr_factor=args.backend.min_lr / args.backend.lr,
         )
-    adamw = AdamW.Config(
+    adamw_kwargs: dict[str, object] = dict(
         pattern=r".*",
         lr=args.backend.lr,
         betas=(args.backend.adam_beta1, args.backend.adam_beta2),
         eps=args.backend.adam_eps,
         weight_decay=args.backend.weight_decay,
     )
+    if args.backend.titan_adamw_foreach:
+        adamw_params = inspect.signature(AdamW.Config).parameters
+        if "foreach" not in adamw_params or "fused" not in adamw_params:
+            raise RuntimeError("torchtitan AdamW.Config does not accept foreach/fused kwargs")
+        adamw_kwargs["foreach"] = True
+        adamw_kwargs["fused"] = False
     return Optim.Config(
-        optimizer=OptimizersContainer.Config(optimizers=[adamw]),
+        optimizer=OptimizersContainer.Config(optimizers=[AdamW.Config(**adamw_kwargs)]),
         lr_scheduler=lr_scheduler,
         max_norm=args.backend.clip_grad,
     )

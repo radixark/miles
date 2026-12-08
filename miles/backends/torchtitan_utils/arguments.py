@@ -36,6 +36,8 @@ class TorchtitanArgs(FSDPArgs):
     # with --optimizer-cpu-offload: fp32 params and grads stay on the device and only the AdamW update runs on the host,
     # one grad copy down and one param copy up per step (host_adamw.py); without it they live on the host too
     titan_params_on_device: bool = False
+    # select AdamW(foreach=True, fused=False) instead of torchtitan's fused=True default (device-resident AdamW only)
+    titan_adamw_foreach: bool = False
 
 
 def build_torchtitan_parser(extra_args_provider=None):
@@ -79,6 +81,10 @@ def validate_torchtitan_args(args) -> None:
         raise ValueError(f"--titan-fp8-recipe {args.titan_fp8_recipe!r}: expected one of {TITAN_FP8_RECIPES}")
     if args.titan_fp8_filter_fqns and args.titan_fp8_recipe is None:
         raise ValueError("--titan-fp8-filter-fqns requires --titan-fp8-recipe")
+    if args.titan_adamw_foreach and args.optimizer_cpu_offload:
+        raise ValueError(
+            "--titan-adamw-foreach selects device-resident foreach AdamW; drop it with --optimizer-cpu-offload"
+        )
     _validate_platform_args(args)
     if args.update_weight_transfer_mode == "ici" and tpu_shared_slice.spec() is None:
         raise ValueError(

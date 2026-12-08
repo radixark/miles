@@ -7,7 +7,7 @@ import pytest
 import torch
 from scripts.tpu.run_qwen3_5_torchtitan import Qwen35ScriptArgs
 from scripts.tpu.torchtitan_launch import ScriptArgs, TitanFp8Recipe, TitanTpuModel, execute_train, serve_sglang
-from tests.fast.backends.test_torchtitan import _checkpoint_dir, _config_args, on_tpu, single_gpu_dims  # noqa: F401
+from tests.fast.backends.test_torchtitan import _checkpoint_dir, _config_args, single_gpu_dims  # noqa: F401
 
 from miles.backends.torchtitan_utils.arguments import TITAN_FP8_RECIPES, build_torchtitan_parser
 

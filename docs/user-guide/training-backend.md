@@ -621,6 +621,10 @@ padded to `--seq-length`, and `--max-tokens-per-gpu` may not exceed
 reduce-scatters the gradients once per step instead of once per microbatch, at the cost of
 holding the full parameters and gradients on every rank. Pipeline parallelism refuses it.
 
+`--titan-adamw-foreach` switches torchtitan's `AdamW` from its default `fused=True` to
+`foreach=True, fused=False`. On TPU this skips a one-time recompile of the fused step at step 2;
+steady-state step time is unchanged. `--optimizer-cpu-offload` refuses it.
+
 ### 4. Getting weights in and out
 
 Nothing to configure: weights are streamed to SGLang under HF names through the model's own
