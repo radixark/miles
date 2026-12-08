@@ -12,7 +12,8 @@ register_cuda_ci(
     labels=["ft-long"],
     hardware=["hopper", "blackwell"],
     num_gpus=8,
-    # Ray only until its Kubernetes qualification run passes (#5229).
+    # Ray only: on Kubernetes, killing a trainer cell loses objects from the Mooncake object store
+    # (`get_into_ranges ... got -800`), a Kubernetes backend defect.
     cluster_backends=["ray"],
 )
 

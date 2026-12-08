@@ -12,7 +12,8 @@ register_cuda_ci(
     labels=["ft-long"],
     hardware=["hopper", "blackwell"],
     num_gpus=8,
-    # Ray only until its Kubernetes qualification run passes (#5229).
+    # Ray only: conftest_ft/scenario_random_crash.py gives the trainer heartbeat no first wait and runs the
+    # final eval only on Ray, so on Kubernetes the soak ends before a healed cell is ready again.
     cluster_backends=["ray"],
 )
 

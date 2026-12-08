@@ -107,8 +107,8 @@ register_cuda_ci(
   the run decides which ("Cluster backend" in `docs/developer/ci/00-stage.md`).
   Declare `["kubernetes"]` only for a test that needs the cluster itself (split
   deployment, hot restart, scaling), and `["ray"]` only for a test that does
-  not pass on Kubernetes yet, with a comment that names the cause and the issue
-  or PR that removes it. Every stage except `stage-c-8-gpu-h200` runs Ray only.
+  not pass on Kubernetes, with a comment that names the cause and, when a fix
+  is tracked, its issue or PR. Every stage except `stage-c-8-gpu-h200` runs Ray only.
 
 ## Which PRs run it
 
