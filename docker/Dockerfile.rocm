@@ -8,14 +8,33 @@
 # 2. rocm10-mi35x   (gfx950, ROCm 10 / MI350 / MI355X, Python 3.12 base)
 #    build-arg:SGLANG_IMAGE_REPO=lmsysorg/sglang  SGLANG_IMAGE_TAG=v1.0.0-rocm10-mi35x
 #                WHEELS_TAG_ROCM=rocm10-gfx950-v0.5.18  TE_USE_WHEEL=1  APEX_USE_PREBUILT=1   (cp312 shelf)
+#                APPLY_ROCR_SHAREABLE_FIX=1
 #
 # 3. rocm10-mi30x   (gfx942, ROCm 10 / MI300X / MI325X, Python 3.12 base)
 #    build-arg:GPU_ARCH=gfx942  SGLANG_IMAGE_REPO=lmsysorg/sglang  SGLANG_IMAGE_TAG=v1.0.0-rocm10-mi30x
 #                WHEELS_TAG_ROCM=rocm10-gfx942-v0.5.20  TE_USE_WHEEL=1  APEX_USE_PREBUILT=1   (cp312 shelf)
-#                AITER_PREBUILD_JIT=1
+#                AITER_PREBUILD_JIT=1  APPLY_ROCR_SHAREABLE_FIX=1
 
 ARG SGLANG_IMAGE_REPO=lmsysorg/sglang
 ARG SGLANG_IMAGE_TAG=v1.0.0-rocm724-mi35x
+# ROCm 10.0's ROCr frees the KFD allocation behind VMM shareable handles. With --colocate and
+# --rollout-num-gpus-per-engine 1, the engine then reads stale weights after a weight sync (garbled
+# rollouts, NaN, --check-weight-update-equal failures). APPLY_ROCR_SHAREABLE_FIX=1 rebuilds ROCr from
+# the base's source (therock-10.0) with the fix from ROCm 10.1 (ROCm/rocm-systems#9908).
+FROM ${SGLANG_IMAGE_REPO}:${SGLANG_IMAGE_TAG} AS rocr_builder
+ARG APPLY_ROCR_SHAREABLE_FIX=0
+RUN mkdir -p /opt/rocr && [ "$APPLY_ROCR_SHAREABLE_FIX" = "1" ] || exit 0; \
+    test "$(cat /opt/rocm/.info/version)" = "10.0.0" && \
+    apt-get update && apt-get install -y --no-install-recommends libdrm-dev libelf-dev xxd && \
+    git init -q /tmp/src && cd /tmp/src && git sparse-checkout set projects/rocr-runtime && \
+    git fetch -q --filter=blob:none --depth=3 https://github.com/ROCm/rocm-systems.git \
+        6b0e43f341195e203754e08f850e437ff2fc09f9 391ec91ede33dcf0ac1a784cbdd9aad9403f97a5 && \
+    git checkout -q 6b0e43f341195e203754e08f850e437ff2fc09f9 && \
+    git diff 1e0287ee25bc79536fca9bfe4f2a8d7108008793^ 391ec91ede33dcf0ac1a784cbdd9aad9403f97a5 | git apply && \
+    cmake -G Ninja -S projects/rocr-runtime -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm && \
+    cmake --build build && \
+    install "$(find build -name libhsa-runtime64.so.1)" /opt/rocr/libhsa-runtime64.so.1
+
 FROM ${SGLANG_IMAGE_REPO}:${SGLANG_IMAGE_TAG} AS sglang
 
 SHELL ["/bin/bash", "-ceuxo", "pipefail"]
@@ -32,6 +51,8 @@ ARG MILES_COMMIT=main
 ARG GPU_ARCH=gfx950
 # 1 installs the ROCm 7.2.4 VMM-pause fix; ROCm 10 has it upstream.
 ARG APPLY_ROCR_VMMFIX=0
+# 1 rebuilds the ROCm 10.0 ROCr with rocm-systems#9908, for colocated TP=1 engines (see rocr_builder).
+ARG APPLY_ROCR_SHAREABLE_FIX=0
 ARG WHEELS_REPO=XinyuJiangCMU/miles-wheels-rocm
 ARG WHEELS_TAG_ROCM=rocm724-gfx950-v0.5.20
 ARG APEX_USE_PREBUILT=0
@@ -207,6 +228,14 @@ RUN if [ "$APPLY_ROCR_VMMFIX" = "1" ]; then \
     else \
       echo "[vmmfix] skipped (APPLY_ROCR_VMMFIX=$APPLY_ROCR_VMMFIX; ROCm 10 has the fix upstream)"; \
     fi
+# Fix the ROCm 10.0 ROCr shareable-handle bug that leaves colocated TP=1 engines with stale weights.
+COPY --from=rocr_builder /opt/rocr /tmp/rocr
+RUN if [ "$APPLY_ROCR_SHAREABLE_FIX" = "1" ]; then \
+      find "$(python3 -c 'import site; print(site.getsitepackages()[0])')"/_rocm_sdk_*/lib \
+          -name 'libhsa-runtime64.so*' -type f -exec install -m0755 /tmp/rocr/libhsa-runtime64.so.1 {} \; && \
+      cmp /tmp/rocr/libhsa-runtime64.so.1 /opt/rocm/lib/libhsa-runtime64.so.1; \
+    fi; \
+    rm -rf /tmp/rocr
 RUN torch_lib="$(python3 -c 'import os, torch; print(os.path.join(os.path.dirname(torch.__file__), "lib"))')" && \
     for lib in libamdhip64.so libhsa-runtime64.so; do \
       target="$(readlink -f "/opt/rocm/lib/${lib}")"; \
