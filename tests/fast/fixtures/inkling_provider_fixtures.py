@@ -54,9 +54,7 @@ def inkling_provider_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
     monkeypatch.setattr(parallel, "_parallel_state", SimpleNamespace(pp=rank, tp=rank, cp=rank, intra_dp=rank))
     monkeypatch.setattr(model, "get_model", _build_local_model)
     monkeypatch.setattr(model, "is_first_replica_megatron_main_rank", lambda: True)
-    monkeypatch.setattr(
-        model, "get_megatron_muon_optimizer", lambda *, config, **kwargs: SimpleNamespace(config=config)
-    )
+    monkeypatch.setattr(model, "get_megatron_optimizer", lambda *, config, **kwargs: SimpleNamespace(config=config))
     monkeypatch.setattr(model, "get_optimizer_param_scheduler", lambda args, optimizer: None)
     monkeypatch.setattr(model, "check_peak_gpu_memory_after_load", lambda args: None)
     monkeypatch.setattr(model, "clear_memory", lambda: None)

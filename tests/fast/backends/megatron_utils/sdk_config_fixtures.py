@@ -41,7 +41,6 @@ class _ModelSdk:
     model: _SdkModel
     scheduler: Mock
     optimizer: Mock
-    muon: Mock
     pipeline_calls: list[dict[str, Any]] = field(default_factory=list)
     pipeline_outputs: list[dict[str, Any]] = field(default_factory=list)
 
@@ -51,7 +50,7 @@ def model_sdk(monkeypatch: pytest.MonkeyPatch) -> _ModelSdk:
     from miles.backends.megatron_utils import model as module
 
     model = _SdkModel()
-    sdk = _ModelSdk(module=module, model=model, scheduler=Mock(), optimizer=Mock(), muon=Mock())
+    sdk = _ModelSdk(module=module, model=model, scheduler=Mock(), optimizer=Mock())
     trivial = GroupInfo(rank=0, size=1, group=None)
     state = parallel.ParallelState(
         intra_dp=trivial,
@@ -70,7 +69,6 @@ def model_sdk(monkeypatch: pytest.MonkeyPatch) -> _ModelSdk:
     monkeypatch.setattr(module, "DDP", _SdkModel)
     monkeypatch.setattr(module, "OptimizerParamScheduler", sdk.scheduler)
     monkeypatch.setattr(module, "get_megatron_optimizer", sdk.optimizer)
-    monkeypatch.setattr(module, "get_megatron_muon_optimizer", sdk.muon)
     monkeypatch.setattr(module.mpu, "is_pipeline_last_stage", lambda **_kwargs: True)
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(torch.distributed, "reduce", lambda *_args, **_kwargs: None)

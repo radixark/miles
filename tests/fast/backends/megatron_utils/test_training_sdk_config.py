@@ -87,6 +87,10 @@ class TestBackendOptimizerOptions:
             clip_grad=0.61,
             bf16=True,
             fp16=False,
+            main_params_dtype="fp32",
+            main_grads_dtype="fp32",
+            exp_avg_dtype="fp32",
+            exp_avg_sq_dtype="fp32",
             use_distributed_optimizer=True,
             use_gloo_process_groups=use_gloo,
             moe_use_upcycling=False,
@@ -116,25 +120,27 @@ class TestBackendOptimizerOptions:
 
         models, optimizer, scheduler = model_sdk.module.setup_model_and_optimizer(args)
 
-        selected = model_sdk.optimizer if kind == "adam" else model_sdk.muon
-        unselected = model_sdk.muon if kind == "adam" else model_sdk.optimizer
-        selected.assert_called_once()
-        unselected.assert_not_called()
-        kwargs = selected.call_args.kwargs
+        model_sdk.optimizer.assert_called_once()
+        kwargs = model_sdk.optimizer.call_args.kwargs
         config = kwargs["config"]
+        expected_optimizer = "muon" if kind == "dist_muon" else kind
         assert (config.optimizer, config.lr, config.min_lr, config.weight_decay, config.clip_grad) == (
-            kind,
+            expected_optimizer,
             0.031,
             0.002,
             0.17,
             0.61,
         )
         assert config.bf16 and not config.fp16 and config.use_distributed_optimizer
+        assert config.main_params_dtype is torch.float32
+        assert config.main_grads_dtype is torch.float32
+        assert config.exp_avg_dtype is torch.float32
+        assert config.exp_avg_sq_dtype is torch.float32
         assert kwargs["model_chunks"] == models == [model_sdk.model]
         assert kwargs["use_gloo_process_groups"] is use_gloo
         if kind == "dist_muon":
-            assert kwargs["layer_wise_distributed_optimizer"] is True
-        assert optimizer is selected.return_value
+            assert config.use_layer_wise_distributed_optimizer is True
+        assert optimizer is model_sdk.optimizer.return_value
         assert scheduler is model_sdk.scheduler.return_value
 
 
@@ -236,7 +242,6 @@ class TestBackendTrainingValidation:
             model_sdk.module.setup_model_and_optimizer(args)
 
         model_sdk.optimizer.assert_not_called()
-        model_sdk.muon.assert_not_called()
 
     @pytest.mark.parametrize("check_nan", [False, True])
     def test_backend_nan_policy_controls_external_gradient_preparation(

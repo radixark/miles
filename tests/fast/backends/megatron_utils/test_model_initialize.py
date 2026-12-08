@@ -52,6 +52,9 @@ class _DummyOptimizerConfig:
     def __init__(self, **kwargs):
         self.__dict__.update(kwargs)
 
+    def finalize_optimizer_config(self) -> None:
+        pass
+
 
 class _FakeModelChunk:
     role: str | None = None

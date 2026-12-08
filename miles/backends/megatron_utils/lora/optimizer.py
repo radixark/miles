@@ -123,6 +123,7 @@ class SlotOptimizer:
                 f.name: getattr(args.backend, f.name) for f in fields(OptimizerConfig) if hasattr(args.backend, f.name)
             }  # config-access-exempt: attribute selected at runtime from f.name
         )
+        config.finalize_optimizer_config()
         config.timers = None
         base_optimizers = _build_slot_base_optimizers(
             config, model, slot_params, use_gloo_process_groups=args.backend.use_gloo_process_groups
