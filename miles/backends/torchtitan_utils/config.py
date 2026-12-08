@@ -16,7 +16,7 @@ from torchtitan.components.optim import AdamW, LRSchedulersContainer, Optim, Opt
 from torchtitan.config import TrainingConfig
 from torchtitan.config.configs import DebugConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.transform import ContextParallelTransform
+from torchtitan.config.transform import ContextParallelTransform, TokenDispatcherTransform
 from torchtitan.config.transform.apply import transform_model_config_
 from torchtitan.distributed.activation_remat import FullActivationRematConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName
@@ -32,6 +32,7 @@ from torchtitan.models.common.multimodal import MultimodalModel
 
 from miles import platforms
 from miles.backends.torchtitan_utils import float8, lora
+from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
 from miles.backends.torchtitan_utils.components import TiedCheckpointManager
 from miles.backends.torchtitan_utils.loss import RLLossAdapter
 from miles.backends.torchtitan_utils.trainer import TitanTrainer
@@ -77,6 +78,8 @@ def build_model_config(
     _disable_load_balancing(model)
     if not platforms.current_platform.grouped_mm:
         _use_neuron_routed_experts(model, seq_len=args.backend.seq_length)
+    if parallelism.expert_parallel_degree > 1 and not platforms.current_platform.dynamic_shapes:
+        model = transform_model_config_(model, [TokenDispatcherTransform(dispatcher=AllGatherTokenDispatcher)])
     if not platforms.current_platform.flex_attention:
         _replace_inner_attention(model)
         _check_gated_delta_runs_without_tp(model, tp=parallelism.tensor_parallel_degree)
@@ -553,6 +556,7 @@ def build_trainer_config(
     if args.backend.optimizer != "adam":
         raise ValueError(f"torchtitan backend supports --optimizer adam, got {args.backend.optimizer!r}")
 
+    params_on_device = args.backend.titan_params_on_device
     hf_config = load_hf_config(hf_assets_path)
     ties_embeddings = hf_config.tie_word_embeddings
     if ties_embeddings and args.backend.pipeline_model_parallel_size > 1:
@@ -601,6 +605,7 @@ def build_trainer_config(
         hf_assets_path=hf_assets_path,
         compile_backend=compile_backend,
         true_on_policy=args.true_on_policy_mode,
+        params_on_device=params_on_device,
         output_dir=os.path.join(
             args.backend.save or tempfile.mkdtemp(prefix="miles-torchtitan-"), "torchtitan", dump_subdir
         ),
@@ -610,7 +615,7 @@ def build_trainer_config(
             max_context_length=args.backend.seq_length,
             mixed_precision_reduce=args.backend.titan_fsdp_reduce_dtype,
             steps=max(lr_total_steps, 1),
-            enable_cpu_offload=args.backend.optimizer_cpu_offload,
+            enable_cpu_offload=args.backend.optimizer_cpu_offload and not params_on_device,
             disable_cuda_graphs=True,
         ),
         optim=_optim_config(args),
