@@ -297,7 +297,7 @@ class NVMeOptimizerStateStore:
         )
         assert not config.optimizer_cpu_offload, "NVMe state store is mutually exclusive with CPU offload."
         assert not (
-            config.offload_optimizer_states or getattr(config, "chunked_optimizer_state_offload", False)
+            config.offload_optimizer_states or config.chunked_optimizer_state_offload
         ), "NVMe state store is mutually exclusive with --offload-optimizer-states / --chunked-optimizer-state-offload."
         assert not distrib_optimizer.ddp_config.use_megatron_fsdp
         # See _copy_main_to_model_params for why fp8 params cannot be streamed.

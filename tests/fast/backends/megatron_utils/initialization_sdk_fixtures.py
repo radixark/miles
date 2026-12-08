@@ -99,6 +99,8 @@ def _initialization_args(**overrides: Any) -> Any:
         "use_gloo_process_groups": False,
         "enable_experimental": False,
         "tp_comm_overlap": False,
+        "tp_comm_overlap_cfg": None,
+        "seq_length": 4096,
         "deterministic_mode": False,
         "rank": 0,
         "seed": 71,

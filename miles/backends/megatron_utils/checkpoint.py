@@ -165,8 +165,8 @@ def load_checkpoint(
                 restore_training_state=(optimizer is not None or opt_param_scheduler is not None),
                 load_dir=load_path,
                 finetune=args.backend.finetune,
-                load_optim=not getattr(args.backend, "no_load_optim", False),
-                load_rng=not getattr(args.backend, "no_load_rng", False),
+                load_optim=not args.backend.no_load_optim,
+                load_rng=not args.backend.no_load_rng,
                 ckpt_step=ckpt_step,
             )
         if ckpt_step is not None and not args.backend.finetune and result_iteration != ckpt_step:
