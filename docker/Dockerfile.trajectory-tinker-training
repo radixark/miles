@@ -6,4 +6,5 @@ LABEL org.opencontainers.image.revision=${MILES_SOURCE_COMMIT}
 COPY . /root/miles
 WORKDIR /root/miles
 RUN python docker/patch-expert-groups.py \
+    && python docker/patch-sequence-indices.py \
     && python -m compileall -q miles serve_tinker.py
