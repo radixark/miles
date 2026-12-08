@@ -21,7 +21,7 @@ def _install_mbridge_fsdp_compat() -> None:
     except ImportError:
         return
 
-    if hasattr(mcore_fsdp, "FullyShardedDataParallel"):
+    if "FullyShardedDataParallel" in vars(mcore_fsdp):
         return
 
     try:
