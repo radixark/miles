@@ -1,9 +1,9 @@
 # doc-dev: docs/developer/ci/executors/k8s-workbench.md
 name: CI Job (Kubernetes)
 
-# One CI job run with --cluster-backend kubernetes. Its runner is a pod without GPUs or a container
-# runtime: it stages the sources on the storage every pod mounts, installs a workbench from the CI
-# image as the job's driver, and runs `execute_command` in it.
+# One CI job on a Kubernetes runner. Its runner is a pod without GPUs or a container runtime: it
+# stages the sources on the storage every pod mounts, installs a workbench from the CI image as the
+# job's driver, and runs `execute_command` in it. `cluster_backend` only shapes that driver.
 
 on:
   workflow_call:
@@ -28,6 +28,16 @@ on:
         type: string
         required: false
         default: ''
+      cluster_backend:
+        description: 'kubernetes: the driver holds no GPU and the tests launch miles-run releases. ray: the driver holds num_gpus GPUs and the tests run their Ray cluster in it, as in the job container of a host runner.'
+        type: string
+        required: false
+        default: kubernetes
+      num_gpus:
+        description: 'GPUs the driver holds with cluster_backend ray: the GPU count of the stage.'
+        type: number
+        required: false
+        default: 0
       plan_already_resolved:
         description: 'Skip hosted planning when a trusted caller already selected an enabled test at an exact ref.'
         type: boolean
@@ -141,8 +151,18 @@ jobs:
         shell: bash
         env:
           CONTAINER_IMAGE: ${{ inputs.container_image }}
+          CLUSTER_BACKEND: ${{ inputs.cluster_backend }}
+          NUM_GPUS: ${{ inputs.num_gpus }}
         run: |
           set -euo pipefail
+          # The chart gives a driver that holds GPUs the node's /dev/shm and RDMA devices, as a GPU pod of a run.
+          case "$CLUSTER_BACKEND" in
+            kubernetes) shape=() ;;
+            ray)
+              [ "$NUM_GPUS" -gt 0 ] || { echo "::error::cluster_backend ray needs num_gpus, the GPU count of the stage"; exit 1; }
+              shape=(--set-string "infra.env.MILES_SCRIPT_CLUSTER_BACKEND=ray" --set-string "resources.limits.nvidia\.com/gpu=$NUM_GPUS") ;;
+            *) echo "::error::cluster_backend is kubernetes or ray, not $CLUSTER_BACKEND"; exit 1 ;;
+          esac
           namespace=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
           release="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
           echo "K8S_NAMESPACE=$namespace" >> "$GITHUB_ENV"
@@ -187,7 +207,7 @@ jobs:
           sglang /sgl-workspace/sglang
           Megatron-LM /root/Megatron-LM
           TREES
-          install_driver
+          install_driver "${shape[@]}"
 
       - name: Run tests
         shell: bash

@@ -51,7 +51,7 @@ spec:
         {{- end }}
         containers:
           - name: {{ $pool.containerName | default "worker" | quote }}
-            {{- include "miles-run.containerDefaultsWith" (dict "context" $context "extraMounts" (include "miles-run.shmVolumeMount" $context)) | nindent 12 }}
+            {{- include "miles-run.containerDefaultsWith" (dict "context" $context "extraMounts" (include "miles-common.shmVolumeMount" $context)) | nindent 12 }}
             command:
               {{- range $pool.command }}
               - {{ . | quote }}
@@ -107,7 +107,7 @@ spec:
             {{- end }}
             resources:
               {{- toYaml $resources | nindent 14 }}
-        {{- $volumes := compact (list (include "miles-common.volumes" $context | trim) (include "miles-run.shmVolume" $context | trim)) | join "\n" }}
+        {{- $volumes := compact (list (include "miles-common.volumes" $context | trim) (include "miles-common.shmVolume" $context | trim)) | join "\n" }}
         {{- with $volumes }}
         volumes:
           {{- . | nindent 10 }}

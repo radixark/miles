@@ -103,6 +103,20 @@ emptyDir:
 {{- end }}
 {{- end }}
 
+{{- define "miles-common.shmVolume" -}}
+{{- with .Values.infra.devShm -}}
+- name: dev-shm
+  {{- include "miles-common.volumeSource" . | trim | nindent 2 }}
+{{- end }}
+{{- end }}
+
+{{- define "miles-common.shmVolumeMount" -}}
+{{- with .Values.infra.devShm -}}
+- name: dev-shm
+  mountPath: {{ .mountPath | quote }}
+{{- end }}
+{{- end }}
+
 {{- define "miles-common.volumeMounts" -}}
 {{- $root := . -}}
 {{- range $volume := (.Values.infra.volumes | default list) }}
