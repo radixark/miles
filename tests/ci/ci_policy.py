@@ -262,6 +262,11 @@ def resolve_workflow_inputs(
         raise ValueError(f"Unsupported PR Test trigger: {event_name}")
 
     run_policy = resolve_policy(cadence, set(raw_labels))
+    if event_name == "workflow_dispatch" and raw_labels and not run_policy.include_labels:
+        raise ValueError(
+            f"Dispatch labels {list(raw_labels)} choose no test domain; "
+            "add nightly, run-ci-all, or run-ci-<label> for a label in tests/ci/labels.py"
+        )
     return WorkflowPolicy(
         cadence=cadence,
         raw_labels=raw_labels,

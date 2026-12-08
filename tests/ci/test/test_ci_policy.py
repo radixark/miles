@@ -285,6 +285,7 @@ def test_a_dispatch_selects_as_a_pr_with_its_labels_on_the_stages_it_names():
     [
         ("nightley", "", "select nothing"),
         ("run-ci-megatorn", "", "select nothing"),
+        ("run-on-ray", "", "choose no test domain"),
         ("nightly", "stage-c-8-gpu-h300", "not CUDA stages"),
     ],
 )
