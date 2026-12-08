@@ -742,6 +742,9 @@ class TestWorkflowScopeSeam:
         assert "ci_cadence" not in dispatch_inputs
         assert "ci_scope" not in dispatch_inputs
         assert "      labels:" in dispatch_inputs
+        assert "      stages:" in dispatch_inputs
+        assert "DISPATCH_LABELS: ${{ inputs.labels || '' }}" in workflow
+        assert "DISPATCH_STAGES: ${{ inputs.stages || '' }}" in workflow
         manual_scope = (
             "${{ needs.resolve-ci-policy.outputs.match_all_labels == 'true' && '--match-all-labels' || '' }}"
         )
