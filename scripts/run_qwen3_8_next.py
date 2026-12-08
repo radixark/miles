@@ -226,6 +226,11 @@ def _train(args: ScriptArgs):
     )
 
 
+# a lone command would otherwise collapse into the app, rejecting the `train` subcommand
+@app.callback()
+def _cli(): ...
+
+
 @app.command()
 @U.dataclass_cli
 def train(args: ScriptArgs):
