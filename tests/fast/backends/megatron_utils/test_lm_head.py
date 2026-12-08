@@ -75,6 +75,30 @@ def test_project_scales_the_logits_as_the_model_would(scale):
     torch.testing.assert_close(context.project(rows), logits if scale is None else logits * scale)
 
 
+def test_project_routes_selected_rows_to_their_multi_lora_slots():
+    class MultiLoRAOutput(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.to_wrap = SimpleNamespace(
+                sequence_parallel=False, config=SimpleNamespace(tensor_model_parallel_size=1)
+            )
+            self.tokens_per_adapter_splits = (3, 4, 2)
+            self.biases = torch.nn.Parameter(torch.arange(3.0).unsqueeze(1))
+
+        def forward(self, x, weight=None, runtime_gather_output=None):
+            slot_bias = torch.cat([self.biases[i].expand(n, 1) for i, n in enumerate(self.tokens_per_adapter_splits)])
+            return x + slot_bias.unsqueeze(1), None
+
+    layer = MultiLoRAOutput()
+    context = LMHeadContext(output_layer=layer)
+    selected = torch.tensor([1, 2, 4, 7, 8])
+    output = context.project(torch.ones(5, 1), selected)
+    torch.testing.assert_close(output[:, 0], torch.tensor([1.0, 1.0, 2.0, 3.0, 3.0]))
+    output.sum().backward()
+    torch.testing.assert_close(layer.biases.grad[:, 0], torch.tensor([2.0, 1.0, 2.0]))
+    assert layer.tokens_per_adapter_splits == (3, 4, 2)
+
+
 def test_a_model_with_the_hook_is_accepted():
     check_model_takes_output_processor([_ModelWithHook(), _ModelWithHook()])
 
