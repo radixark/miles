@@ -27,7 +27,7 @@ class Qwen3TITOTokenizer(TITOTokenizer):
     """
 
     reasoning_parser = "qwen3"
-    tool_call_parser = "qwen25"
+    tool_call_parser = "qwen"
 
     FIXED_TEMPLATE = FixedTemplate(
         template="qwen3_fixed.jinja",

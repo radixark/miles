@@ -1036,6 +1036,7 @@ def initialize_model_and_optimizer(
         role=role,
         checkpointing_context=checkpointing_context,
         resume_from_ckpt=resume_from_ckpt,
+        adapter_no_load_optim=bool(args.backend.no_load_optim),
     )
     return model, optimizer, opt_param_scheduler, load_output
 
@@ -1070,6 +1071,7 @@ def load_model_state(
     checkpointing_context: dict | None,
     resume_from_ckpt: bool,
     adapter_slots: BridgeAdapterSlots | NativeAdapterSlots | None = None,
+    adapter_no_load_optim: bool,
 ) -> LoadCheckpointOutput:
     if is_multi_lora_enabled(args) and args.megatron_to_hf_mode == "bridge":
         # Hide adapter params so the bridge's conversion-task walk doesn't see them
@@ -1114,7 +1116,12 @@ def load_model_state(
     adapter_iteration, adapter_first_rollout = None, 0
     if is_lora_enabled(args) and role == "actor" and args.lora_adapter_path is not None:
         restored = restore_single_lora(
-            model, args, adapter_slots=adapter_slots, optimizer=optimizer, opt_param_scheduler=opt_param_scheduler
+            model,
+            args,
+            adapter_slots=adapter_slots,
+            optimizer=optimizer,
+            opt_param_scheduler=opt_param_scheduler,
+            adapter_no_load_optim=adapter_no_load_optim,
         )
         adapter_iteration, adapter_first_rollout = restored.iteration, restored.first_rollout
         if adapter_iteration is not None:

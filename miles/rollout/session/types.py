@@ -5,6 +5,7 @@ from miles.utils.pydantic_utils import FrozenStrictBaseModel, StrictBaseModel
 
 class CreateSessionRequest(StrictBaseModel):
     extra_key: str | None = None
+    priority: StrictInt | None = None
     evaluation: StrictBool = False
     # the caller resolves rollout/eval/dataset values; the session only fills fields a request omits
     temperature: StrictFloat | None = None
@@ -43,6 +44,17 @@ class SessionServerInstance(FrozenStrictBaseModel):
     @property
     def external_url(self) -> str:
         return f"http://{self.external_addr}"
+
+
+def is_aborted_choice(choice: dict) -> bool:
+    """Whether SGLang aborted this chat choice, by its OpenAI ``finish_reason`` or its own ``meta_info`` type.
+
+    A chat wire may rename the OpenAI value: the Kimi-K3 wire reports an abort as ``server_interrupted``.
+    """
+    finish_reason = (choice.get("meta_info") or {}).get("finish_reason")
+    return choice.get("finish_reason") == "abort" or (
+        isinstance(finish_reason, dict) and finish_reason.get("type") == "abort"
+    )
 
 
 class SessionRecord(BaseModel):

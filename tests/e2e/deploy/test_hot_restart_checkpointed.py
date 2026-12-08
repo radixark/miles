@@ -3,11 +3,13 @@ from tests.ci.ci_register import register_cuda_ci
 from tests.e2e.deploy.conftest_deploy.hot_restart.scenario_hot_restart_deterministic import CHECKPOINTED, run_ci
 
 register_cuda_ci(
-    est_time=5400,
-    suite="stage-c-8-gpu-h200",
+    est_time=1400,
+    suite="stage-c-8-gpu-h200-k8s",
     labels=["deploy"],
-    hardware=["hopper", "blackwell"],
-    disabled="needs a Kubernetes cluster backend",
+    # Only the hopper Kubernetes stage has a cluster: a blackwell dispatch would run it on a Ray stage.
+    hardware=["hopper"],
+    # Nightly: together they add 45 minutes to the regular Kubernetes shard, which one runner runs serially.
+    nightly=True,
     num_gpus=8,
 )
 

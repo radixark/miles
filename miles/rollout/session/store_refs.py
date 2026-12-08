@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import orjson
 
+from miles.rollout.session.types import is_aborted_choice
 from miles.utils.output_store.dropped import store_refs_of
 from miles.utils.output_store.plan import (
     OUTPUT_STORE_REF_KEY,
@@ -57,7 +58,7 @@ def response_store_ref(request_body: dict, result: dict) -> StoreRef | None:
         return None  # extract_completion rejects the response; its ref, if any, is lost
     ref = store_ref_from_dict((choice.get("meta_info") or {}).get(OUTPUT_STORE_REF_KEY))
     # An abort in SGLang's waiting queue wrote nothing, and no abort becomes a record.
-    if ref is None and choice.get("finish_reason") != "abort":
+    if ref is None and not is_aborted_choice(choice):
         raise StorePlanError(
             f"the request set {OUTPUT_STORE_REQUEST_KEY}, but the response carries no {OUTPUT_STORE_REF_KEY}: "
             "the router or engine dropped the opt-in"

@@ -390,8 +390,8 @@ def test_target_workflow_keeps_orchestration_trusted_and_checks_out_exact_head()
     assert "name: Rerun Test" in workflow
     assert 'run-name: "/rerun-test ' in workflow
     assert workflow.count("actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683") == 4
-    assert workflow.count("ref: ${{ inputs.head_sha }}") == 4
-    assert workflow.count("plan_already_resolved: true") == 3
+    assert workflow.count("ref: ${{ inputs.head_sha }}") == 5
+    assert workflow.count("plan_already_resolved: true") == 4
     assert "path: pr-source" in workflow
     assert "CI_SOURCE_ROOT: ${{ github.workspace }}/pr-source" in workflow
     assert "run: python3 -S -m tests.ci.file_run" in workflow
@@ -434,7 +434,10 @@ def test_target_workflow_keeps_orchestration_trusted_and_checks_out_exact_head()
     assert workflow.count("pull-requests: write") == 2
     report_job = workflow.split("  report-file-run:", 1)[1]
     assert "actions: read" in report_job
-    assert "needs: [announce-file-run, resolve-file-run, run-cuda-file, run-cpu-file, run-rocm-file]" in report_job
+    assert (
+        "needs: [announce-file-run, resolve-file-run, run-cuda-file, run-k8s-file, run-cpu-file, run-rocm-file]"
+        in report_job
+    )
     assert "FILE_RUN_ROCM_RESULT: ${{ needs.run-rocm-file.result }}" in report_job
     rocm_job = workflow.split("  run-rocm-file:", 1)[1].split("  run-cpu-file:", 1)[0]
     assert "uses: ./.github/workflows/_run-ci-rocm.yml" in rocm_job

@@ -67,7 +67,15 @@ class TestInferenceEngines:
         """An engine pod owning a whole node must hold every gpu on it."""
         container = _leader_worker_set()["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]["containers"][0]
 
-        assert container["resources"] == {"limits": {"nvidia.com/gpu": 8}}
+        assert container["resources"] == {"limits": {"nvidia.com/gpu": "8"}}
+
+    def test_writes_each_quantity_in_the_form_the_api_server_stores(self):
+        """A number would make every helm upgrade rewrite the pool, which a hot restart has to leave untouched."""
+        engines = [{**ONE_GROUP[0], "resources": {"limits": {"nvidia.com/gpu": 8}, "requests": {"nvidia.com/gpu": 8}}}]
+        template = _leader_worker_set(engines)["spec"]["leaderWorkerTemplate"]["workerTemplate"]
+        container = template["spec"]["containers"][0]
+
+        assert container["resources"] == {"limits": {"nvidia.com/gpu": "8"}, "requests": {"nvidia.com/gpu": "8"}}
 
     def test_disables_the_service_link_environment(self):
         """Engine pods import miles too, so the injected <SERVICE>_PORT vars would break arg parsing."""

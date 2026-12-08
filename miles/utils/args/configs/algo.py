@@ -263,6 +263,16 @@ class AlgoConfig(BaseConfig):
             )
         ),
     ] = False
+    use_rollout_routing_replay_forcing: A[
+        bool,
+        Arg(
+            help=(
+                "Requires --use-rollout-routing-replay and --use-session-server v1. SGLang reuses the MoE "
+                "routes it first computed for a session's tokens whenever it re-prefills them, and refuses a turn "
+                "whose routes it no longer holds, which aborts that sample. See docs/advanced/miles-router.md."
+            )
+        ),
+    ] = False
     use_indexer_replay: A[
         bool,
         Arg(help="Replay indexer topk decisions for layers with indexers."),

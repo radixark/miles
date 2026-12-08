@@ -1,4 +1,4 @@
-"""Share one TPU slice with a rollout engine so weights move to it over ICI.
+"""Share one TPU slice with the rollout engines so weights move to them over ICI.
 
 Enabled by MILES_TPU_SHARED_SLICE="<slice rank offset>,<slice size>,<store host>:<store port>", with the engine
 given the matching SGLANG_TPU_SHARED_SLICE. libtpu builds the slice from the slice-wide RANK / WORLD_SIZE, while
@@ -8,7 +8,7 @@ the trainer's own world keeps its job ranks. Needs a torch_tpu build with job-lo
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 
 import torch
@@ -35,7 +35,8 @@ class _Membership:
     backend: dist.ProcessGroup
     store: dist.Store
     slice_rank: int
-    next_tag: int = 0
+    # the engine numbers each of its ranks' receives on its own, so tags count per destination
+    next_tags: dict[int, int] = field(default_factory=dict)
 
 
 # a process joins the slice once, before its first TPU op, and sends through it for its whole life
@@ -91,17 +92,24 @@ def join(shared: SharedSlice, *, job_rank: int, job_size: int) -> None:
 def reset_tags() -> None:
     """The engine numbers its receives from 1 again for every weight-update group it opens."""
     assert _membership is not None, f"{ENV_VAR} is unset or the slice was not joined"
-    _membership.next_tag = 0
+    _membership.next_tags.clear()
+
+
+def post_sources(source_of: dict[int, int]) -> None:
+    """Tell each engine rank (by slice rank) which slice rank sends to it, before the engine opens its group."""
+    assert _membership is not None, f"{ENV_VAR} is unset or the slice was not joined"
+    for dst_slice_rank, src_slice_rank in source_of.items():
+        _membership.store.set(receiver_contract().source_rank_key(dst_slice_rank), str(src_slice_rank))
 
 
 def send(packed: torch.Tensor, dst_slice_rank: int, *, names: list[str]) -> None:
     """Send one packed bucket to one engine rank, with the HF names of what this rank sends."""
     assert _membership is not None, f"{ENV_VAR} is unset or the slice was not joined"
     # the tag also keys this send's names in the store, which the engine deletes once read
-    _membership.next_tag += 1
-    key = receiver_contract().bucket_names_key(_membership.slice_rank, dst_slice_rank, _membership.next_tag)
+    tag = _membership.next_tags[dst_slice_rank] = _membership.next_tags.get(dst_slice_rank, 0) + 1
+    key = receiver_contract().bucket_names_key(_membership.slice_rank, dst_slice_rank, tag)
     _membership.store.set(key, json.dumps(names))
-    _membership.backend.send([packed], dst_slice_rank, _membership.next_tag).wait()
+    _membership.backend.send([packed], dst_slice_rank, tag).wait()
 
 
 def pack(tensors: list[torch.Tensor]) -> torch.Tensor:
