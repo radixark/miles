@@ -1211,6 +1211,10 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
 
 
 def miles_validate_args(args):
+    from miles.backends.training_utils.weight_update.protocol_registry import (
+        CUSTOM_MODE,
+        validate_weight_transfer_mode,
+    )
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
     if args.custom_config_path:
@@ -1219,10 +1223,7 @@ def miles_validate_args(args):
 
     validate_length_penalty_args(args)
     mode = args.update_weight_transfer_mode
-    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"):
-        raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
-    if mode == "broadcast_packed" and (args.train_backend != "megatron" or args.colocate):
-        raise ValueError("broadcast_packed requires Megatron non-colocated weight transfer")
+    validate_weight_transfer_mode(args)
     # NCCL has no float8_e8m0fnu type; the packed mode sends the MXFP4 scales as raw bytes. It is the only
     # non-colocated mode validated with MXFP4 routed experts.
     if mode != "broadcast_packed" and not args.colocate and args.rollout_routed_expert_format == "mxfp4":
@@ -1756,6 +1757,9 @@ def miles_validate_args(args):
             "--check-lora-weight-equal verifies the adapter in the weight-update session's end_weight_update, "
             "which only --http-lora-ship tensors uses; path mode has no checksum to compare against."
         )
+
+    if args.update_weight_transfer_mode == CUSTOM_MODE:
+        load_function(args.custom_weight_transfer_protocol_path).validate_args(args)
 
     if args.colocate:
         if args.offload_train is None:
