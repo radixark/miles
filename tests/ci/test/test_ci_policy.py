@@ -280,6 +280,12 @@ def test_a_dispatch_selects_as_a_pr_with_its_labels_on_the_stages_it_names():
     assert not policy.match_all_labels
 
 
+def test_a_dispatch_whose_labels_choose_no_domain_runs_every_domain():
+    policy = resolve_workflow_inputs("workflow_dispatch", "", "", dispatch_labels="run-on-ray")
+
+    assert (policy.cadence, policy.cluster_backend, policy.match_all_labels) == (REGULAR_CADENCE, "ray", True)
+
+
 @pytest.mark.parametrize(
     ("labels", "stages", "error"),
     [
