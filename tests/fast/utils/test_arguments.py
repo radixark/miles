@@ -2027,6 +2027,16 @@ class TestIndepDpBatchSchedule:
         assert args.use_dynamic_batch_size
 
 
+def test_trainer_fault_tolerance_refuses_a_single_mooncake_replica():
+    """Trainers contribute the Mooncake segments, so a killed trainer would take the only copy of what it held."""
+    args = _parse_megatron_args(
+        ["--cluster-backend", "kubernetes", "--use-fault-tolerance", "--ft-components", "train"] + DYNAMIC_BATCH_ARGS
+    )
+
+    with pytest.raises(AssertionError, match="--mooncake-replica-num 2 or more"):
+        miles_validate_args(args)
+
+
 def test_rollout_fault_tolerance_rejects_a_dedicated_eval_fleet():
     """The eval fleet pins engine addresses once, so a healed eval cell would be skipped silently."""
     parser = get_megatron_arg_parser()

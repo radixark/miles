@@ -200,9 +200,9 @@ def execute():
         "--weight-decay 0.1 "
         "--adam-beta1 0.9 "
         "--adam-beta2 0.98 "
-        "--optimizer-cpu-offload "
-        "--overlap-cpu-optimizer-d2h-h2d "
-        "--use-precision-aware-optimizer "
+        "--chunked-optimizer-state-offload "
+        "--optimizer-state-offload-chunk-size-mb 256 "
+        "--optimizer-state-offload-fraction 1.0 "
     )
 
     sglang_args = (

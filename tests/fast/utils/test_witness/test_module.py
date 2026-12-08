@@ -342,6 +342,8 @@ def _make_distributed_optimizer(
     optimizer.config = SimpleNamespace(
         use_precision_aware_optimizer_no_fp8_or_ds_fp8=False,
         optimizer_cpu_offload=False,
+        chunked_optimizer_state_offload=False,
+        optimizer_state_offload_fraction=1.0,
         optimizer="adam",
     )
     optimizer.model_param_gbuf_map = {model_weight: (0, torch.bfloat16, 0)}
