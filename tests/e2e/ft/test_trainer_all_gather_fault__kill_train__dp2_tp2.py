@@ -7,12 +7,10 @@ from tests.ci.ci_register import register_cuda_ci
 from tests.e2e.ft.conftest_ft.scenario_trainer_all_gather_fault import run_ci
 
 register_cuda_ci(
-    est_time=2200,
+    est_time=2400,
     suite="stage-c-8-gpu-h200",
     labels=["ft-short"],
     hardware=["hopper", "blackwell"],
-    # Ray only until its Kubernetes qualification run passes (#5229).
-    cluster_backends=["ray"],
 )
 
 _MODE: str = "kill_train__dp2_tp2"
