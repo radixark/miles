@@ -263,7 +263,7 @@ class RolloutRelatedConfig(BaseConfig):
         str,
         Arg(
             type_parser=None,
-            choices=["broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"],
+            choices=["broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "weightbridge"],
             help=(
                 "The method to transfer weights to remote rollout engines during update weight. "
                 "'disk-delta' diffs each sync against a CPU snapshot of the previous one and publishes "
@@ -274,7 +274,11 @@ class RolloutRelatedConfig(BaseConfig):
                 "on the engine). "
                 "'http-lora' is LoRA-only: rank 0 hands the adapter to each engine's LoRA load route over "
                 "HTTP (see --http-lora-ship), so the trainer and the engines need not share a vendor, an "
-                "interconnect, or a host."
+                "interconnect, or a host. "
+                "'weightbridge' hands the whole update to WeightBridge: every trainer rank writes its live "
+                "shards into the engines with one-sided RDMA, and each engine's scheduler polls for the update "
+                "and pauses, loads and resumes itself, so an update sends no Ray or HTTP request to the engines. "
+                "Requires the wbridge package and an SGLang build with --enable-weightbridge-receiver."
             ),
         ),
     ] = "broadcast"
@@ -296,6 +300,27 @@ class RolloutRelatedConfig(BaseConfig):
             ),
         ),
     ] = "tensors"
+    weightbridge_protocol: A[
+        str,
+        Arg(
+            choices=["efa", "rdma", "tcp", "monarch"],
+            help=(
+                "WeightBridge data-plane transport (SenderArgs.protocol): 'efa' is Mooncake over AWS EFA, "
+                "'rdma' is Mooncake's native RC-QP RDMA (InfiniBand/RoCE), 'tcp' is Mooncake over TCP for "
+                "fabric-less tests, and 'monarch' needs Monarch-actor workers."
+            ),
+        ),
+    ] = "efa"
+    weightbridge_async_delivery: A[
+        bool,
+        Arg(
+            help=(
+                "Return from a WeightBridge update once the trainer's weights are packed, letting delivery "
+                "overlap the next training step; engines apply it whenever it lands. By default the update "
+                "returns only after every engine rank has loaded it, so the next rollout runs on the new weights."
+            )
+        ),
+    ] = False
     update_weight_disk_dir: A[
         str | None,
         Arg(
