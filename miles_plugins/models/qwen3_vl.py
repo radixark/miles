@@ -130,6 +130,9 @@ def _patch_model_forward_and_rope_index() -> None:
         parsed = _parse_packed_thd(args, kwargs)
         packed = _build_packed_positions(self, parsed, kwargs, orig_get_rope_index)
         ctx = _prepare_cp_local_context(parsed)
+        if ctx is not None and packed is not None:
+            # Bridge requires explicit rank-local 3D MRoPE IDs for pre-sharded CP input.
+            kwargs["position_ids"] = packed
         if packed is not None:
             _tls.packed_positions = packed
         if ctx is not None:
