@@ -4582,10 +4582,22 @@ class TestWeightUpdateCheckOnTrainedLoad:
         )
 
     @staticmethod
-    def _check_enabled_after(load: Path | None, *, trainers: list[MegatronTrainerConfig], ckpt_step=None) -> bool:
-        args = SimpleNamespace(
-            check_weight_update_equal=True, requested_load=None if load is None else str(load), ckpt_step=ckpt_step
+    def _args(load: Path | None, **overrides) -> SimpleNamespace:
+        defaults = dict(
+            check_weight_update_equal=True,
+            requested_load=None if load is None else str(load),
+            ckpt_step=None,
+            lora_rank=0,
+            lora_adapter_path=None,
+            lora_train_only=False,
+            lora_sync_sends_base=True,
         )
+        return SimpleNamespace(**(defaults | overrides))
+
+    def _check_enabled_after(
+        self, load: Path | None, *, trainers: list[MegatronTrainerConfig], ckpt_step=None
+    ) -> bool:
+        args = self._args(load, ckpt_step=ckpt_step)
         _disable_weight_update_check_on_trained_load(args, trainers=trainers)
         return args.check_weight_update_equal
 
@@ -4615,6 +4627,15 @@ class TestWeightUpdateCheckOnTrainedLoad:
 
         assert self._check_enabled_after(tmp_path, trainers=[self._trainer("a")])
         assert not self._check_enabled_after(tmp_path, trainers=[self._trainer("a"), self._trainer("b")])
+
+    def test_a_colocated_lora_sync_stops_resending_the_base_once_the_check_is_off(self, tmp_path: Path):
+        """The check made every sync rewrite the frozen base; without it the engines keep their own copy."""
+        (tmp_path / "latest_checkpointed_iteration.txt").write_text("1")
+        args = self._args(tmp_path, lora_rank=8, colocate=True, offload_rollout=True, lora_base_cpu_backup=True)
+
+        _disable_weight_update_check_on_trained_load(args, trainers=[self._trainer()])
+
+        assert not args.lora_sync_sends_base
 
 
 class TestValidateCompileWarmup:

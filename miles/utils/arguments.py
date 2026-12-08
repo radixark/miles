@@ -460,6 +460,7 @@ def _disable_weight_update_check_on_trained_load(
             "HF weights the engines compare the first weight sync against"
         )
         args.check_weight_update_equal = False
+        args.lora_sync_sends_base = lora_sync_sends_base(args)
 
 
 def _holds_training_checkpoint(load_dir: str | None, *, ckpt_step: int | None) -> bool:
