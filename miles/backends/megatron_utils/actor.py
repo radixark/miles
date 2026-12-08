@@ -978,12 +978,11 @@ class MegatronTrainRayActor(TrainRayActor):
                 adapter_slots=self.adapter_slots,
             )
 
-        if force_sync:
+        # Megatron's async-save finalize is collective, so every rank must call it before rank 0 runs the hook.
+        if force_sync or self.args.custom_megatron_post_save_hook_path is not None:
             self._finalize_pending_async_save()
 
         if (x := self.args.custom_megatron_post_save_hook_path) is not None and dist.get_rank() == 0:
-            self._finalize_pending_async_save()
-
             from megatron.training.checkpointing import get_checkpoint_name
 
             from miles.utils.function_registry import load_function
