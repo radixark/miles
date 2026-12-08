@@ -108,19 +108,14 @@ jobs:
           sparse-checkout: .github/actions
           persist-credentials: false
 
-      # Pods and the Ray driver run the image's Megatron Bridge; a pinned one would silently go untested.
-      # The directive is a line of its own, as install-megatron-bridge parses it; prose mentioning it is no pin.
-      - name: Refuse a Megatron Bridge override
+      - name: Check out a Megatron Bridge override
+        id: bridge
         if: ${{ github.event.inputs.ci_megatron_bridge_pr != '' || contains(github.event.pull_request.body, 'ci-megatron-bridge-pr:') }}
-        shell: bash
-        env:
-          BRIDGE_REF: ${{ github.event.inputs.ci_megatron_bridge_pr || '' }}
-          PR_BODY: ${{ github.event.pull_request.body || '' }}
-        run: |
-          if [ -n "$BRIDGE_REF" ] || printf '%s\n' "$PR_BODY" | grep -qP '^ci-megatron-bridge-pr:\s+\S+'; then
-            echo "::error::This executor runs the CI image's Megatron Bridge and cannot install a ci-megatron-bridge-pr pin; see docs/developer/ci/executors/k8s-workbench.md"
-            exit 1
-          fi
+        uses: ./.ci-actions/.github/actions/install-megatron-bridge
+        with:
+          ref: ${{ github.event.inputs.ci_megatron_bridge_pr || '' }}
+          pr_body: ${{ github.event.pull_request.body || '' }}
+          install: 'false'
 
       - name: Resolve dependency refs
         id: resolve-refs
@@ -149,13 +144,23 @@ jobs:
 
       # One runner serves this stage and takes one job at a time, so the staged trees have fixed
       # paths: the runner's infra values mount them over the image's own checkouts in every pod.
+      # A Bridge override joins the staged Megatron-LM tree: `megatron` is a namespace package, and that
+      # tree precedes the image's site-packages on every pod's PYTHONPATH, so its `megatron.bridge` wins.
       - name: Stage sources on the shared storage
         shell: bash
+        env:
+          BRIDGE_REF: ${{ steps.bridge.outputs.ref }}
         run: |
           set -euo pipefail
           root="${MILES_K8S_CI_SOURCE_ROOT:?the runner pod sets it; see docs/developer/ci/executors/k8s-workbench.md}"
           rm -rf "$root/miles" "$root/Megatron-LM" "$root/sglang"
           mkdir -p "$root"
+          if [ -n "$BRIDGE_REF" ]; then
+            [ ! -e .ci-megatron/megatron/bridge ] || { echo "::error::Megatron-LM has its own megatron/bridge"; exit 1; }
+            git -C Megatron-Bridge log -1 --format='Bridge commit: %H'
+            mv Megatron-Bridge/src/megatron/bridge .ci-megatron/megatron/bridge
+            rm -rf Megatron-Bridge
+          fi
           mv .ci-megatron "$root/Megatron-LM"
           mv .ci-sglang "$root/sglang"
           rm -rf .ci-actions

@@ -123,7 +123,7 @@ Same-repository CUDA runs receive `NEON_DATABASE_URL` and apply the [metric-hist
 
 The trust boundary ends after the resolver produces that fixed plan. The execution job intentionally installs and runs PR-controlled dependencies, configuration, imports, and test code; it is not a sandbox for hostile PR code. Same-repository and fork heads are accepted from any commenter the policy admits; a fork head's run receives no repository secrets, and the resolver derives fork-ness from the live pull request rather than a dispatch input. The command requires the fixed `run-ci-file.yml` workflow on the default branch. A later push does not change the already dispatched snapshot.
 
-A file run honors the PR body's `ci-megatron-pr`, `ci-sglang-pr`, and `ci-megatron-bridge-pr` pins, except that a file homed on `stage-c-8-gpu-h200` refuses a Bridge pin ([k8s-workbench](/developer/ci/executors/k8s-workbench)); CUDA file runs also honor `ci-image-tag`, while CPU file runs use the hosted bare environment. The gateway validates these inputs and forwards the pins for the selected backend. ROCm file runs resolve those refs as CUDA ones do. Without an image pin, CUDA and ROCm comment runs use the PR's published `pr-<N>` or `pr-<N>-rocm10-mi35x` tag from `radixark/miles`; if absent, they use the released `dev` or default ROCm image. An explicit `ci-image-tag` or `ci-rocm-image-tag` pin wins for these comment runs. The run writes no perf baseline, and its result is informational: it does not appear among the PR's required checks.
+A file run honors the PR body's `ci-megatron-pr`, `ci-sglang-pr`, and `ci-megatron-bridge-pr` pins; CUDA file runs also honor `ci-image-tag`, while CPU file runs use the hosted bare environment. The gateway validates these inputs and forwards the pins for the selected backend. ROCm file runs resolve those refs as CUDA ones do. Without an image pin, CUDA and ROCm comment runs use the PR's published `pr-<N>` or `pr-<N>-rocm10-mi35x` tag from `radixark/miles`; if absent, they use the released `dev` or default ROCm image. An explicit `ci-image-tag` or `ci-rocm-image-tag` pin wins for these comment runs. The run writes no perf baseline, and its result is informational: it does not appear among the PR's required checks.
 
 `/rerun-test` and `/rerun-failed-ci` work as soon as the gateway workflow is on the default branch, with no App and no repository variables. Their jobs use the workflow's own `GITHUB_TOKEN`: the command job has `actions: write` plus `pull-requests: read`; the reaction job has `issues: write` plus `pull-requests: write`; and the file run's status jobs have `issues: write` plus `pull-requests: write`, with `actions: read` added to the final status job so it can calculate elapsed time from the workflow run.
 
@@ -164,15 +164,15 @@ ci-megatron-bridge-pr: #41
 ```
 
 The value may also be a branch, tag, or full commit SHA in `radixark/Megatron-Bridge`.
-CPU, CUDA, and ROCm jobs install the selected Bridge with `--no-deps --no-build-isolation`, except
-`stage-c-8-gpu-h200`, which runs the CI image's Bridge and fails when the directive is present,
-leaving Torch, Megatron, and other runtime dependencies unchanged. CPU jobs use Python 3.12,
+CPU, CUDA, and ROCm jobs install the selected Bridge with `--no-deps --no-build-isolation`
+(`stage-c-8-gpu-h200` places its source on the staged Megatron-LM tree instead; see
+[k8s-workbench](/developer/ci/executors/k8s-workbench)), leaving Torch, Megatron, and other runtime dependencies unchanged. CPU jobs use Python 3.12,
 matching the Miles Docker runtime. Without the directive, jobs keep their existing Bridge
 installation (the hosted CPU environment does not install Bridge by default).
 
 Manual dispatch accepts `ci_megatron_bridge_pr`, which takes precedence over the PR body.
 `/rerun-test` forwards the directive too. Jobs log the resolved SHA, installed version,
-and import path. Use a full SHA for reproducible runs; changes requiring new binary
+and import path; `stage-c-8-gpu-h200` logs the SHA and import path, as it installs nothing. Use a full SHA for reproducible runs; changes requiring new binary
 runtime dependencies still need a compatible image.
 
 Editing a PR description alone does not trigger CI; start a new run after updating the pin.
