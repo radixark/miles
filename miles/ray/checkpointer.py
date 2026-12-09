@@ -62,26 +62,49 @@ class CheckpointerContext:
     trainers_stay_awake_after_save: bool
 
 
+def is_last_rollout(args: Namespace, rollout_id: int) -> bool:
+    """Whether the run ends after ``rollout_id``: the last rollout, or the one --debug-exit-after-rollout stops at."""
+    exits_early = (
+        args.debug_exit_after_rollout is not None
+        and rollout_id - args.start_rollout_id + 1 >= args.debug_exit_after_rollout
+    )
+    return rollout_id == args.num_rollout - 1 or exits_early
+
+
 class PeriodicCheckpointer:
     """Saves in place every --save-interval rollouts or when the sentinel file appears, then prunes old steps."""
 
-    def __init__(self, args: Namespace, *, save_parts: SaveParts, num_rollout_per_epoch: int | None) -> None:
+    def __init__(
+        self,
+        args: Namespace,
+        *,
+        save_parts: SaveParts,
+        num_rollout_per_epoch: int | None,
+        trainers: Sequence[TrainerController],
+    ) -> None:
         self._args = args
         self._save_parts = save_parts
         self._num_rollout_per_epoch = num_rollout_per_epoch
+        self._trainers = trainers
+        # (rollout_id, present): save_due and after_train of one rollout must see the same sentinel
+        self._sentinel_seen: tuple[int, bool] | None = None
 
     def save_due(self, rollout_id: int) -> bool:
-        return self._sentinel_present() or self.scheduled_save_due(rollout_id)
+        return self._sentinel_present(rollout_id) or self.scheduled_save_due(rollout_id)
 
     def exports_engine_weights(self, rollout_id: int) -> bool:
         return False
 
     async def after_train(self, rollout_id: int) -> None:
         args = self._args
-        external_save = self._sentinel_present()
+        is_last = is_last_rollout(args, rollout_id)
+        external_save = self._sentinel_present(rollout_id)
         if not external_save and not self.scheduled_save_due(rollout_id):
+            # a debug exit off the save cadence: publish the interval save still being written
+            if is_last and args.save_interval is not None:
+                await asyncio.gather(*(trainer.finalize_save(wait=True) for trainer in self._trainers))
             return
-        await self._save_parts(rollout_id, external_save or rollout_id == args.num_rollout - 1, None)
+        await self._save_parts(rollout_id, external_save or is_last, None)
         if args.keep_recent_checkpoints is not None:
             await asyncio.to_thread(
                 checkpoint_decay.prune_checkpoints,
@@ -109,9 +132,11 @@ class PeriodicCheckpointer:
             rollout_id, args.save_interval, self._num_rollout_per_epoch, args.num_rollout
         )
 
-    def _sentinel_present(self) -> bool:
-        path = self._args.save_trigger_sentinel
-        return path is not None and os.path.exists(path)
+    def _sentinel_present(self, rollout_id: int) -> bool:
+        if self._sentinel_seen is None or self._sentinel_seen[0] != rollout_id:
+            path = self._args.save_trigger_sentinel
+            self._sentinel_seen = (rollout_id, path is not None and os.path.exists(path))
+        return self._sentinel_seen[1]
 
 
 def create_checkpointer(args: Namespace, context: CheckpointerContext) -> Checkpointer:
@@ -119,7 +144,10 @@ def create_checkpointer(args: Namespace, context: CheckpointerContext) -> Checkp
     _refuse_save_owned_by_another_checkpointer(args)
     if args.custom_checkpointer_path is None:
         return PeriodicCheckpointer(
-            args, save_parts=context.save_parts, num_rollout_per_epoch=context.num_rollout_per_epoch
+            args,
+            save_parts=context.save_parts,
+            num_rollout_per_epoch=context.num_rollout_per_epoch,
+            trainers=context.trainers,
         )
     return load_function(args.custom_checkpointer_path)(args, context)
 

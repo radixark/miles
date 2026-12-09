@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
 from miles.backends.training_utils.weight_update.weights_export import WeightsExport
-from miles.ray.checkpointer import SAVE_OWNER_FILE, CheckpointerContext
+from miles.ray.checkpointer import SAVE_OWNER_FILE, CheckpointerContext, is_last_rollout
 from miles.ray.train.group import RETRY_MAX_ATTEMPTS
 from miles.utils.checkpoint_service import retention as checkpoint_retention
 from miles.utils.checkpoint_service.manifest import (
@@ -74,6 +74,8 @@ class CheckpointCommitter:
         self._trainers_awake = context.trainers_stay_awake_after_save
         self._save_engine_weights_interval = save_engine_weights_interval
         self._pending: _PendingStep | None = None
+        # (rollout_id, requested): save_due and after_train of one rollout must see the same sentinel
+        self._sentinel_seen: tuple[int, bool] | None = None
         self._last_export_started_step: int | None = None
         self._export_start_failure: WeightsExport | None = None
         self._cleanup: asyncio.Task | None = None
@@ -92,13 +94,13 @@ class CheckpointCommitter:
         """Call once per rollout, after training and before the trainers offload."""
         await self._commit_if_finished(wait=False)
 
-        requested_by_sentinel = self._sentinel_requests_save()
+        requested_by_sentinel = self._sentinel_requests_save(rollout_id)
         if not requested_by_sentinel and not self.scheduled_save_due(rollout_id):
-            if self._is_last_rollout(rollout_id):  # a debug exit off the save cadence
+            if is_last_rollout(self._args, rollout_id):  # a debug exit off the save cadence
                 await self._finish_without_saving(rollout_id)
             return
 
-        is_last = self._is_last_rollout(rollout_id)
+        is_last = is_last_rollout(self._args, rollout_id)
         if self._pending is not None:
             must_save = (
                 requested_by_sentinel
@@ -146,7 +148,7 @@ class CheckpointCommitter:
 
     def save_due(self, rollout_id: int) -> bool:
         """Whether after_train saves ``rollout_id`` (or skips it behind a save still being written)."""
-        return self._sentinel_requests_save() or self.scheduled_save_due(rollout_id)
+        return self._sentinel_requests_save(rollout_id) or self.scheduled_save_due(rollout_id)
 
     def scheduled_save_due(self, rollout_id: int) -> bool:
         return should_run_periodic_action(
@@ -178,7 +180,7 @@ class CheckpointCommitter:
     async def after_update_weights(self, rollout_id: int) -> None:
         """Call after the weight update after ``rollout_id``; the last rollout waits for its export and the commit.
         Other rollouts commit a save that finished meanwhile, so a crash before the next save does not lose it."""
-        await self._commit_if_finished(wait=self._is_last_rollout(rollout_id))
+        await self._commit_if_finished(wait=is_last_rollout(self._args, rollout_id))
 
     async def _commit_if_finished(self, *, wait: bool) -> None:
         pending = self._pending
@@ -193,7 +195,7 @@ class CheckpointCommitter:
                     await self._weights_exporter.finalize_weights_export(wait=True)
                 self._pending = None
                 logger.error(f"checkpoint: the save of rollout {pending.rollout_id} was lost; it is not committed")
-                if self._is_last_rollout(pending.rollout_id):
+                if is_last_rollout(self._args, pending.rollout_id):
                     await self._finish_after_losing_the_last_save(pending.rollout_id)
                 return
             if any(state == "writing" for state in states):
@@ -216,7 +218,7 @@ class CheckpointCommitter:
         self._cleanup = asyncio.create_task(asyncio.to_thread(self._after_commit, pending))
         if self._uploader is not None:
             await self._hand_to_uploader(pending.rollout_id)
-        if self._is_last_rollout(pending.rollout_id):
+        if is_last_rollout(self._args, pending.rollout_id):
             last_cleanup_error = await self._previous_cleanup_error()  # always waited for, even after an error
             cleanup_error = cleanup_error or last_cleanup_error
         if cleanup_error is not None:
@@ -227,7 +229,7 @@ class CheckpointCommitter:
         Stops the run when uploads lag beyond --save-upload-max-lag-hours."""
         await asyncio.to_thread(self._uploader.submit, step)
         try:
-            if self._is_last_rollout(step):
+            if is_last_rollout(self._args, step):
                 await self._drain_uploads()
             self._uploader.raise_if_run_must_stop()
         except (UploadStoppedRunError, UploadDrainError):
@@ -325,7 +327,7 @@ class CheckpointCommitter:
             step=pending.rollout_id,
             attempt=pending.attempt,
             run_uuid=args.run_uuid,
-            parts=[*self._saved_parts(pending.rollout_id), *(["engine_weights"] if engine_weights_saved else [])],
+            parts=[*self._saved_parts(), *(["engine_weights"] if engine_weights_saved else [])],
             files=self._list_files(pending, with_engine_weights=engine_weights_saved),
             model=model,
         )
@@ -417,25 +419,20 @@ class CheckpointCommitter:
                 # the step is committed; only the legacy view is stale
                 logger.exception(f"checkpoint: could not refresh the legacy view under {part_root}")
 
-    def _saved_parts(self, rollout_id: int) -> list[str]:
-        args = self._args
-        actor_trained = not args.use_critic or rollout_id >= args.num_critic_only_steps
-        return ["rollout", *(["actor"] if actor_trained else []), *(["critic"] if args.use_critic else [])]
+    def _saved_parts(self) -> list[str]:
+        return ["rollout", "actor", *(["critic"] if self._args.use_critic else [])]
 
-    def _is_last_rollout(self, rollout_id: int) -> bool:
-        args = self._args
-        exits_early = (
-            args.debug_exit_after_rollout is not None
-            and rollout_id - args.start_rollout_id + 1 >= args.debug_exit_after_rollout
-        )
-        return rollout_id == args.num_rollout - 1 or exits_early
-
-    def _sentinel_requests_save(self) -> bool:
-        # the sentinel is removed when its step commits; a step still waiting for its engine weights export keeps it
-        if self._pending is not None and self._pending.requested_by_sentinel:
-            return False
-        path = self._args.save_trigger_sentinel
-        return path is not None and os.path.exists(path)
+    def _sentinel_requests_save(self, rollout_id: int) -> bool:
+        if self._sentinel_seen is None or self._sentinel_seen[0] != rollout_id:
+            path = self._args.save_trigger_sentinel
+            # the sentinel is removed when its step commits; a step still waiting for its engine weights export keeps it
+            requested = (
+                not (self._pending is not None and self._pending.requested_by_sentinel)
+                and path is not None
+                and os.path.exists(path)
+            )
+            self._sentinel_seen = (rollout_id, requested)
+        return self._sentinel_seen[1]
 
     def _is_milestone(self, rollout_id: int) -> bool:
         return should_run_periodic_action(rollout_id, self._args.keep_checkpoint_every)

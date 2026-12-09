@@ -100,8 +100,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         await settle_release()
         # Persist data progress before model saving publishes the latest checkpoint.
         await rollout_executor.save(rollout_id, save_subdir=save_subdir)
-        if (not args.use_critic) or (rollout_id >= args.num_critic_only_steps):
-            await save_training_model(actor_model, rollout_id, force_sync, save_subdir)
+        # saved in critic-only steps too: a resume restores the actor and the critic to the same rollout
+        await save_training_model(actor_model, rollout_id, force_sync, save_subdir)
         if args.use_critic:
             await save_training_model(critic_model, rollout_id, force_sync, save_subdir)
 

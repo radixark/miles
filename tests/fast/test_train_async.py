@@ -234,9 +234,7 @@ class TestPipelinedGeneration:
 
 
 class TestCheckpointPublication:
-    async def test_an_untrained_actor_is_not_saved_during_critic_only_steps(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path
-    ):
+    async def test_the_actor_is_saved_during_critic_only_steps(self, monkeypatch: pytest.MonkeyPatch, tmp_path):
         args = _make_args(
             save=str(tmp_path),
             num_rollout=2,
@@ -251,7 +249,7 @@ class TestCheckpointPublication:
 
         await with_disposer(train_async_driver.train, _startup_info(args))
 
-        assert components.actor_model.saved == [1]
+        assert components.actor_model.saved == [0, 1]
         assert components.critic_model.saved == [0, 1]
 
     async def test_rollout_save_failure_does_not_publish_a_model_checkpoint(self, monkeypatch: pytest.MonkeyPatch):

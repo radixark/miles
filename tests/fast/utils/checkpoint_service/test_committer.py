@@ -176,13 +176,13 @@ class TestCommitPoint:
         assert committed_steps(args.save) == [4]
         assert True not in trainer.finalize_calls, "polling must never block on a running write"
 
-    async def test_the_actor_is_not_recorded_during_critic_only_steps(self, tmp_path):
+    async def test_the_actor_is_recorded_during_critic_only_steps(self, tmp_path):
         args = _args(tmp_path, use_critic=True, num_critic_only_steps=2)
         committer, _ = _committer(args, FakeTrainer(), async_save=False)
 
         await committer.after_train(0)
 
-        assert read_manifest(args.save, 0)["parts"] == ["rollout", "critic"]
+        assert read_manifest(args.save, 0)["parts"] == ["rollout", "actor", "critic"]
 
 
 class TestSkipAndQueue:
@@ -260,6 +260,21 @@ class TestSentinel:
         assert saves == [(0, False), (1, True)]
         assert committed_steps(args.save) == [0, 1]
         assert not sentinel.exists()
+
+    async def test_a_sentinel_that_appears_after_save_due_waits_for_the_next_rollout(self, tmp_path):
+        """train_async settles the prefetch only when save_due says so; a save it did not settle for loses prompts."""
+        sentinel = tmp_path / "save-now"
+        args = _args(tmp_path, save_interval=None, save_trigger_sentinel=str(sentinel))
+        committer, saves = _committer(args, FakeTrainer(), async_save=False)
+
+        assert not committer.save_due(0)
+        sentinel.touch()
+        await committer.after_train(0)
+        assert saves == []
+
+        assert committer.save_due(1)
+        await committer.after_train(1)
+        assert saves == [(1, True)]
 
     async def test_a_sentinel_step_is_pinned_before_its_manifest(self, tmp_path, monkeypatch):
         """Retention prunes an unpinned committed step; a crash between the two must not leave the step prunable."""

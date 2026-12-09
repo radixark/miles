@@ -21,17 +21,28 @@ def _args(tmp_path, **overrides) -> SimpleNamespace:
         save_trigger_sentinel=None,
         keep_recent_checkpoints=None,
         keep_checkpoint_every=None,
+        start_rollout_id=0,
+        debug_exit_after_rollout=None,
     )
     return SimpleNamespace(**{**defaults, **overrides})
 
 
-def _checkpointer(args) -> tuple[PeriodicCheckpointer, list]:
+class _FakeTrainer:
+    def __init__(self) -> None:
+        self.finalize_calls: list[bool] = []
+
+    async def finalize_save(self, wait: bool = False) -> str:
+        self.finalize_calls.append(wait)
+        return "finished"
+
+
+def _checkpointer(args, trainers=()) -> tuple[PeriodicCheckpointer, list]:
     saves = []
 
     async def save_parts(rollout_id: int, force_sync: bool, save_subdir: str | None) -> None:
         saves.append((rollout_id, force_sync, save_subdir))
 
-    return PeriodicCheckpointer(args, save_parts=save_parts, num_rollout_per_epoch=None), saves
+    return PeriodicCheckpointer(args, save_parts=save_parts, num_rollout_per_epoch=None, trainers=trainers), saves
 
 
 class TestPeriodicCheckpointer:
@@ -71,12 +82,47 @@ class TestPeriodicCheckpointer:
             raise OSError("disk full")
 
         checkpointer = PeriodicCheckpointer(
-            _args(tmp_path, save_trigger_sentinel=str(sentinel)), save_parts=failing_save, num_rollout_per_epoch=None
+            _args(tmp_path, save_trigger_sentinel=str(sentinel)),
+            save_parts=failing_save,
+            num_rollout_per_epoch=None,
+            trainers=[],
         )
 
         with pytest.raises(OSError, match="disk full"):
             await checkpointer.after_train(0)
         assert sentinel.exists()
+
+    async def test_a_sentinel_that_appears_after_save_due_waits_for_the_next_rollout(self, tmp_path):
+        """train_async settles the prefetch only when save_due says so; a save it did not settle for loses prompts."""
+        sentinel = tmp_path / "save_now"
+        checkpointer, saves = _checkpointer(_args(tmp_path, save_trigger_sentinel=str(sentinel)))
+
+        assert not checkpointer.save_due(0)
+        sentinel.touch()
+        await checkpointer.after_train(0)
+        assert saves == []
+
+        assert checkpointer.save_due(1)
+        await checkpointer.after_train(1)
+        assert saves == [(1, True, None)]
+
+    async def test_a_debug_exit_on_the_save_cadence_saves_synchronously(self, tmp_path):
+        checkpointer, saves = _checkpointer(_args(tmp_path, debug_exit_after_rollout=2))
+
+        for rollout_id in range(2):
+            await checkpointer.after_train(rollout_id)
+
+        assert saves == [(1, True, None)]
+
+    async def test_a_debug_exit_off_the_save_cadence_publishes_the_save_still_being_written(self, tmp_path):
+        trainers = [_FakeTrainer(), _FakeTrainer()]
+        checkpointer, saves = _checkpointer(_args(tmp_path, debug_exit_after_rollout=3), trainers)
+
+        for rollout_id in range(3):
+            await checkpointer.after_train(rollout_id)
+
+        assert saves == [(1, False, None)]
+        assert [trainer.finalize_calls for trainer in trainers] == [[True], [True]]
 
 
 def test_without_an_installed_checkpointer_the_save_is_periodic(tmp_path):
