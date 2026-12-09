@@ -20,7 +20,6 @@ Usage patterns:
        python scripts/amd/run_inkling.py full-train --model-name Inkling-Small-4layer ...
 """
 
-import os
 import re
 from dataclasses import dataclass, field
 from typing import Literal
@@ -31,11 +30,10 @@ import miles.utils.external_utils.command_utils as U
 
 app = typer.Typer()
 
-# model name -> scripts/models/<type>.py; a `-<N>layer` slice reuses the base
-# definition with MODEL_ARGS_NUM_LAYERS=N (set in ScriptArgs.__post_init__)
+# model name -> scripts/models/<type>.py; a `-<N>layer` slice has its own type, derived from the base one
 _MODEL_REGISTRY = {
-    "Inkling-Small-4layer": "inkling-small",
-    "Inkling-Small-6layer": "inkling-small",
+    "Inkling-Small-4layer": "inkling-small-4layer",
+    "Inkling-Small-6layer": "inkling-small-6layer",
 }
 
 
@@ -80,8 +78,6 @@ class ScriptArgs(U.ExecuteTrainConfig):
     extra_args: str = ""
 
     def __post_init__(self):
-        if (num_layers := _slice_num_layers(self.model_name)) is not None:
-            os.environ["MODEL_ARGS_NUM_LAYERS"] = str(num_layers)  # backend-parity-exempt: model definition reads it
         if self.hf_checkpoint is None:
             self.hf_checkpoint = f"{self.model_dir}/{self.model_name}"
         if self.torch_dist is None:
