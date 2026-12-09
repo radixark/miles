@@ -10,8 +10,6 @@ register_cuda_ci(
     labels=["megatron", "model-scripts"],
     hardware=["hopper", "blackwell"],
     num_gpus=8,
-    # Ray only until it builds ScriptArgs.from_env: on Kubernetes it starts Ray in the GPU-less driver (#5213).
-    cluster_backends=["ray"],
 )
 register_rocm_ci(
     est_time=1100,
