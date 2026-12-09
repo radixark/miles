@@ -132,6 +132,9 @@ def _checkpoint_args(args: ScriptArgs) -> list[str]:
     )
     if args.resume:
         values += ["--lora-adapter-path", str(_latest_adapter(Path(args.output_dir)))]
+    elif any(Path(args.output_dir).glob("iter_*/adapter")):
+        # a later --resume would take the highest-numbered adapter, whichever run saved it
+        raise ValueError(f"{args.output_dir} holds adapter checkpoints: pass --resume, or a new output-dir")
     return values + ["--use-checkpoint-opt-param-scheduler"]
 
 
