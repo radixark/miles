@@ -350,8 +350,14 @@ def _opd_args(args: ScriptArgs) -> str:
 
 
 def _opd_eval_config(eval_data: str, rm_type: str) -> str:
-    """The eval set with its own rm_type, which grades its samples ahead of the run's --custom-rm-path."""
-    config = {"eval": {"datasets": [{"name": "aime", "path": eval_data, "rm_type": rm_type}]}}
+    """The eval set graded by its rm_type: its own custom_rm_path opts it out of the run's OPD reward hook."""
+    dataset = {
+        "name": "aime",
+        "path": eval_data,
+        "rm_type": rm_type,
+        "custom_rm_path": "miles.rollout.rm_hub.rule_based_rm",
+    }
+    config = {"eval": {"datasets": [dataset]}}
     return f"--eval-config base64:{base64.b64encode(json.dumps(config).encode()).decode()} "
 
 
@@ -389,7 +395,9 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
     if recipe.enable_eval:
         eval_data = f"{args.data_dir}/{model.eval_data}/{model.eval_data}.jsonl"
         eval_set = (
-            _opd_eval_config(eval_data, model.opd_eval_rm_type) if args.opd else f"--eval-prompt-data aime {eval_data} "
+            _opd_eval_config(eval_data, model.opd_eval_rm_type)
+            if args.opd
+            else f"--eval-prompt-data aime {eval_data} "
         )
         eval_args = (
             "--eval-interval 10 "

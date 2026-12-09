@@ -26,12 +26,6 @@ def test_spec_fields_win_over_args():
         assert _resolve_reward_config(args, sample) == (CustomFunctionConfig(path="pkg.fn"), "math")
 
 
-def test_spec_rm_type_outranks_run_custom_rm_path():
-    sample = Sample(prompt="p", reward_spec=RewardSpec(rm_type="math"))
-    args = SimpleNamespace(rm_type=None, custom_rm_path="global.fn")
-    assert _resolve_reward_config(args, sample) == (None, "math")
-
-
 def test_empty_spec_falls_back_to_args():
     sample = Sample(prompt="p", reward_spec=RewardSpec(rm_type=None, custom_rm_path=None))
     args = SimpleNamespace(rm_type="math", custom_rm_path=None)

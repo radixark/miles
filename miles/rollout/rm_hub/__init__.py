@@ -64,8 +64,6 @@ def _resolve_reward_config(args, sample: Sample) -> tuple[CustomFunctionConfig |
     metadata = sample.metadata if isinstance(sample.metadata, dict) else {}
     if (spec_path := _spec_custom_rm_path(sample)) is not None:
         custom_rm_path = _resolve_spec_custom_rm_path(args, spec_path)
-    elif spec is not None and spec.rm_type:
-        custom_rm_path = None
     else:
         custom_rm_path = args.custom_rm_path
     if isinstance(custom_rm_path, str):
@@ -81,7 +79,12 @@ async def async_rm(args, sample: Sample, **kwargs):
         rm_function = load_function(custom_rm_path)
         fn_args = compute_custom_function_config(args, custom_rm_path)
         return await rm_function(fn_args, sample, **kwargs)
+    return await rule_based_rm(args, sample)
 
+
+async def rule_based_rm(args, sample: Sample, **kwargs):
+    """Grade by the sample's rm_type alone; a dataset's custom_rm_path can name it to opt out of --custom-rm-path."""
+    _, rm_type = _resolve_reward_config(args, sample)
     response = sample.response
     label = sample.label
     metadata = sample.metadata if isinstance(sample.metadata, dict) else {}

@@ -120,6 +120,8 @@ class EvalDatasetConfig:
 
     # per-dataset custom generate function (e.g., for tool calling)
     custom_generate_function_path: CustomFunctionConfig | None = None
+    # set as this dataset's Sample.reward_spec: custom_rm_path wins over --custom-rm-path
+    custom_rm_path: str | None = None
 
     metadata_overrides: dict[str, Any] = field(default_factory=dict)
 
@@ -140,8 +142,7 @@ class EvalDatasetConfig:
 
     @property
     def reward_spec(self) -> RewardSpec | None:
-        """This dataset's samples are graded by its rm_type, which outranks --custom-rm-path."""
-        return RewardSpec(rm_type=self.rm_type) if self.rm_type is not None else None
+        return RewardSpec(custom_rm_path=self.custom_rm_path) if self.custom_rm_path is not None else None
 
     def inject_metadata(self, sample_metadata: Any) -> dict[str, Any]:
         """Return updated metadata merging overrides."""
