@@ -111,6 +111,7 @@ class TrainerConfig(
     TensorboardConfig,
     WandbConfig,
     SglangFieldsConfig,
+    TinkerConfig,
 ):
     # ========================== same-name delegates ===========================
 
