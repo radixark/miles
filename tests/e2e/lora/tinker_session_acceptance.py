@@ -17,8 +17,7 @@ import tinker
 async def execute(base_url, base_model, store_url):
     service = tinker.ServiceClient(base_url=base_url, api_key="tml-session-acceptance")
     training = await service.create_lora_training_client_async(base_model=base_model, rank=8)
-    saved = await (await training.save_weights_for_sampler_async(name="session-start"))
-    sampler = await service.create_sampling_client_async(model_path=saved.path)
+    sampler = await training.save_weights_and_get_sampling_client(kind="inflight")
     renderer = renderers.get_renderer("qwen3_instruct", sampler.get_tokenizer())
     async with serve_proxy(renderer, sampler, model_label=base_model, default_max_tokens=32) as port:
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=300) as http:
@@ -59,15 +58,21 @@ async def execute(base_url, base_model, store_url):
     step = await training.optim_step_async(tinker.types.AdamParams(learning_rate=1e-5))
     await backward
     await step
-    trained = await (await training.save_weights_for_sampler_async(name="session-trained"))
-    updated_sampler = await service.create_sampling_client_async(model_path=trained.path)
-    response = await updated_sampler.sample_async(
-        prompt=sent[0].model_input,
-        num_samples=1,
-        sampling_params=tinker.SamplingParams(max_tokens=4),
+    updated_sampler = await training.save_weights_and_get_sampling_client(kind="inflight")
+    # the second save deleted the first client's export, so the first client samples only if it moved to the new one
+    responses = await asyncio.gather(
+        *[
+            client.sample_async(
+                prompt=sent[0].model_input,
+                num_samples=1,
+                sampling_params=tinker.SamplingParams(max_tokens=4),
+            )
+            for client in (updated_sampler, sampler)
+        ]
     )
-    assert response.sequences[0].tokens
-    assert len(response.sequences[0].tokens) == len(response.sequences[0].logprobs)
+    for response in responses:
+        assert response.sequences[0].tokens
+        assert len(response.sequences[0].tokens) == len(response.sequences[0].logprobs)
     print("capture acceptance passed: 6 samples from official store, 6 Datums, PPO step, updated-policy sampling")
 
 
