@@ -127,7 +127,9 @@ and `after_engines_resumed`. Like any custom function, it declares its own CLI f
 with a `config_class` attribute; its `validate_args(args)` classmethod runs during
 argument validation and rejects the flag combinations it does not support. A protocol
 that can update a subset of rollout cells declares `supports_partial_target = True`, which
-rollout fault tolerance requires. `--colocate`
+rollout fault tolerance requires. One whose receivers cannot continue under a new sender
+declares `supports_sender_failover = False`, and a failed sync is then not retried from
+another trainer cell. `--colocate`
 always transfers over CUDA IPC, so it is rejected together with `custom`.
 
 ### Disk-delta publication and activation
