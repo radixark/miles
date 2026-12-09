@@ -22,6 +22,10 @@ logger = logging.getLogger(__name__)
 def apply_native_lora(model, args):
     """Attach native LoRA to one model chunk before Float16Module/DDP wrapping."""
     model_type, arch_spec = resolve_checkpoint_spec(args.hf_checkpoint)
+    if model_type == "qwen4_moe":
+        from miles_plugins.models.qwen3_8_next.model_provider import install_ple_context_hooks
+
+        install_ple_context_hooks(model)
     context = _resolve_attach_context(args, model.config, arch_spec)
     arch_spec.validate(context)
 
