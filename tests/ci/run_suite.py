@@ -30,7 +30,7 @@ from tests.ci.ci_utils import (
     reaping_is_isolated,
     run_unittest_files,
 )
-from tests.ci.hardware import CUDA_STAGES, dispatch_targets
+from tests.ci.hardware import CLUSTER_BACKENDS, CUDA_STAGES, dispatch_targets
 from tests.ci.labels import KNOWN_LABELS, PERF_LABEL
 from tests.ci.rocm import LEGACY_NIGHTLY_SUITES, ROCM_STAGES
 
@@ -81,7 +81,6 @@ def runs_in_stage(
     *,
     dispatch_arches: frozenset[str] = frozenset(),
     absorb: bool = False,
-    cluster_backend: str = "kubernetes",
 ) -> bool:
     """Whether `registration` executes in `suite`, ignoring label selection.
 
@@ -89,8 +88,8 @@ def runs_in_stage(
     answer, except that `run-ci-blackwell-only` (an arch restriction without
     `run-on-*`) selects no ROCm test. A CUDA registration's home stage is where
     AUTO sends it; an explicit `run-on-*` can send it to another arch's stage
-    instead. A CUDA stage then runs it only when the cluster backend that stage
-    runs for `cluster_backend` is one the registration supports. Shared with
+    instead. A CUDA stage then runs it when the two share a cluster backend,
+    whichever one the run prefers (`cluster_backend_groups`). Shared with
     `stage_selection` so runner allocation and test collection cannot disagree.
     """
     if registration.backend is HWBackend.ROCM:
@@ -103,7 +102,7 @@ def runs_in_stage(
         dispatch_arches=dispatch_arches,
         absorb=absorb,
     )
-    return suite in targets and CUDA_STAGES[suite].run_backend(cluster_backend) in registration.cluster_backends
+    return suite in targets and bool(set(CUDA_STAGES[suite].cluster_backends) & set(registration.cluster_backends))
 
 
 def filter_tests(
@@ -114,7 +113,6 @@ def filter_tests(
     labels: set[str] | None = None,
     dispatch_arches: frozenset[str] = frozenset(),
     absorb: bool = False,
-    cluster_backend: str = "kubernetes",
 ) -> tuple[list[CIRegistry], list[CIRegistry]]:
     """Filter registered tests down to the set that should run.
 
@@ -137,7 +135,7 @@ def filter_tests(
         t
         for t in ci_tests
         if t.backend == hw
-        and runs_in_stage(t, suite, dispatch_arches=dispatch_arches, absorb=absorb, cluster_backend=cluster_backend)
+        and runs_in_stage(t, suite, dispatch_arches=dispatch_arches, absorb=absorb)
         and registration_matches_selection(
             t.labels,
             t.nightly,
@@ -179,12 +177,60 @@ def auto_partition(files: list[CIRegistry], rank, size):
     return []
 
 
+def cluster_backend_groups(
+    ci_tests: list[CIRegistry], hw: HWBackend, suite: str, preferred: str
+) -> dict[str | None, list[CIRegistry]]:
+    """`ci_tests` grouped by the cluster backend each runs on in `suite`, in `CLUSTER_BACKENDS` order.
+
+    A CUDA test runs on the run's `preferred` backend when it and its stage both can,
+    otherwise on one they share. CPU and ROCm tests have no cluster backend: one group, None.
+    """
+    if hw is not HWBackend.CUDA:
+        return {None: ci_tests}
+    stage = CUDA_STAGES[suite]
+    groups: dict[str | None, list[CIRegistry]] = {backend: [] for backend in CLUSTER_BACKENDS}
+    for test in ci_tests:
+        groups[stage.run_backend(preferred, test.cluster_backends)].append(test)
+    return {backend: tests for backend, tests in groups.items() if tests}
+
+
+def backend_partition(
+    groups: dict[str | None, list[CIRegistry]], rank: int, size: int
+) -> tuple[str | None, list[CIRegistry]]:
+    """Shard `rank` of `size` and the one cluster backend all its tests run on.
+
+    A job's driver runs one backend, so no shard mixes two. Each backend group
+    gets one shard, and each further shard goes to the group whose shards are
+    longest on average; `auto_partition` balances a group across its shards.
+    With one group this is `auto_partition` over every test. A job's plan and
+    the job itself each compute it, so it depends on nothing but `groups`.
+    """
+    if not groups:
+        return None, []
+    if len(groups) > size:
+        raise ValueError(
+            f"{size} shard(s) cannot keep the cluster backends {list(groups)} apart: "
+            f"a job runs one backend, so shard the suite into at least {len(groups)}"
+        )
+    shard_counts = dict.fromkeys(groups, 1)
+    totals = {backend: sum(test.est_time for test in tests) for backend, tests in groups.items()}
+    for _ in range(size - len(groups)):
+        longest = max(groups, key=lambda backend: totals[backend] / shard_counts[backend])
+        shard_counts[longest] += 1
+    for backend, tests in groups.items():
+        if rank < shard_counts[backend]:
+            return backend, auto_partition(tests, rank, shard_counts[backend])
+        rank -= shard_counts[backend]
+    return None, []
+
+
 def pretty_print_tests(
     args,
     policy: RunPolicy,
     continue_on_error: bool,
     ci_tests: list[CIRegistry],
     skipped_tests: list[CIRegistry],
+    cluster_backend: str | None,
 ):
     hw = HW_MAPPING[args.hw]
     suite = args.suite
@@ -196,9 +242,7 @@ def pretty_print_tests(
         partition_info = "full"
 
     msg = f"\n{'='*60}\n"
-    backend = (
-        f"  Cluster backend: {CUDA_STAGES[suite].run_backend(policy.cluster_backend)}" if hw == HWBackend.CUDA else ""
-    )
+    backend = f"  Cluster backend: {cluster_backend}" if cluster_backend is not None else ""
     msg += (
         f"Hardware: {hw.name}  Suite: {suite}{backend}  Cadence: {policy.cadence}  "
         f"Continue on error: {continue_on_error}  Partition: {partition_info}\n"
@@ -359,21 +403,26 @@ def run_a_suite(args):
         labels=include_labels,
         dispatch_arches=policy.dispatch_arches,
         absorb=policy.absorb,
-        cluster_backend=policy.cluster_backend,
     )
 
     if args.test_file:
         ci_tests = [test for test in ci_tests if test.filename == args.test_file]
         assert len(ci_tests) == 1, f"Selected test is not enabled in this suite: {args.test_file}"
 
+    groups = cluster_backend_groups(ci_tests, hw, suite, policy.cluster_backend)
     if auto_partition_size:
-        ci_tests = auto_partition(ci_tests, auto_partition_id, auto_partition_size)
+        cluster_backend, ci_tests = backend_partition(groups, auto_partition_id, auto_partition_size)
+    else:
+        # Unsharded, the suite is one job, so it must run on one backend.
+        cluster_backend = backend_partition(groups, 0, 1)[0]
 
-    pretty_print_tests(args, policy, continue_on_error, ci_tests, skipped_tests)
+    pretty_print_tests(args, policy, continue_on_error, ci_tests, skipped_tests, cluster_backend)
 
     if args.github_output:
         with open(args.github_output, "a", encoding="utf-8") as output:
             output.write(f"has_tests={str(bool(ci_tests)).lower()}\n")
+            if cluster_backend is not None:
+                output.write(f"cluster_backend={cluster_backend}\n")
 
     if len(ci_tests) == 0:
         print("No tests to run. Exiting with success.", flush=True)
@@ -422,11 +471,7 @@ def run_a_suite(args):
         max_attempts=args.max_attempts,
         retry_wait_seconds=args.retry_wait_seconds,
         gate_store=gate_store,
-        gate_executing_suite=(
-            metric_series_suite(suite, CUDA_STAGES[suite].run_backend(policy.cluster_backend))
-            if hw == HWBackend.CUDA
-            else suite
-        ),
+        gate_executing_suite=(metric_series_suite(suite, cluster_backend) if hw == HWBackend.CUDA else suite),
         snapshot_hardware=snapshot_hardware(suite) if SNAPSHOT_TESTING_ENABLED else None,
         gate_write_baseline=policy.write_baseline,
         gate_provenance=gate_provenance,

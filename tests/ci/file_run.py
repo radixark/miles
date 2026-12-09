@@ -184,7 +184,11 @@ def plan_file_run(
                 "release",
                 "--timeout-per-file",
                 plan["timeout_seconds"],
-                *(["--labels", "run-on-ray"] if cuda_stage.run_backend("kubernetes") != cluster_backend else []),
+                *(
+                    ["--labels", "run-on-ray"]
+                    if cuda_stage.run_backend("kubernetes", registration.cluster_backends) != cluster_backend
+                    else []
+                ),
             ]
         )
     if hw == "rocm":

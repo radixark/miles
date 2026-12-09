@@ -7,9 +7,10 @@
   by `dispatch_targets` from the test's home suite plus the run's dispatch policy.
 * `CUDA_STAGES` is the single source of truth for the CUDA stage taxonomy;
   `run_suite.CI_SUITES` and `file_run.CUDA_SUITE_RUNS_ON` derive from it.
-* A stage's executor decides which cluster backends it can run. The run's
-  backend comes from `ci_policy.RunPolicy.cluster_backend`; a stage whose
-  executor cannot run it runs its only backend instead.
+* A stage's executor decides which cluster backends it can run. The run
+  prefers `ci_policy.RunPolicy.cluster_backend`; a test runs on it when its
+  stage and the test both can, otherwise on a backend the two share
+  (`CudaStage.run_backend`), so no test is left out for its backend.
 * Stdlib only. `tests/ci/file_run.py` imports this chain on a bare hosted runner
   before any dependency install, so it cannot reach into `miles.*`.
 """
@@ -57,10 +58,16 @@ class CudaStage:
     def cluster_backends(self) -> tuple[str, ...]:
         return _EXECUTOR_CLUSTER_BACKENDS[self.executor]
 
-    def run_backend(self, requested: str) -> str:
-        """The cluster backend this stage runs when the run asks for `requested`."""
-        backends = self.cluster_backends
-        return requested if requested in backends else backends[0]
+    def run_backend(self, preferred: str, test_backends: tuple[str, ...]) -> str | None:
+        """The cluster backend this stage runs a test supporting `test_backends` on.
+
+        The run's `preferred` backend when the stage and the test both can run it,
+        otherwise the first backend they share; None when they share none.
+        """
+        shared = [backend for backend in self.cluster_backends if backend in test_backends]
+        if preferred in shared:
+            return preferred
+        return shared[0] if shared else None
 
 
 CUDA_STAGES: dict[str, CudaStage] = {

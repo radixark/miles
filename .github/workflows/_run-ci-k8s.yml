@@ -3,7 +3,8 @@ name: CI Job (Kubernetes)
 
 # One CI job on a Kubernetes runner. Its runner is a pod without GPUs or a container runtime: it
 # stages the sources on the storage every pod mounts, installs a workbench from the CI image as the
-# job's driver, and runs `execute_command` in it. `cluster_backend` only shapes that driver.
+# job's driver, and runs `execute_command` in it. The job's cluster backend, which its plan picks for
+# its shard, only shapes that driver.
 
 on:
   workflow_call:
@@ -29,7 +30,7 @@ on:
         required: false
         default: ''
       cluster_backend:
-        description: 'kubernetes: the driver holds no GPU and the tests launch miles-run releases. ray: the driver holds num_gpus GPUs and the tests run their Ray cluster in it, as in the job container of a host runner.'
+        description: 'With plan_already_resolved, the backend of the planned test; otherwise the plan picks it. kubernetes: the driver holds no GPU and the tests launch miles-run releases. ray: the driver holds num_gpus GPUs and the tests run their Ray cluster in it, as in the job container of a host runner.'
         type: string
         required: false
         default: kubernetes
@@ -57,6 +58,8 @@ jobs:
       contents: read
     outputs:
       has_tests: ${{ steps.select.outputs.has_tests }}
+      # The one cluster backend every test of this shard runs on.
+      cluster_backend: ${{ steps.select.outputs.cluster_backend }}
       ref: ${{ steps.select.outputs.ref }}
     steps:
       - uses: actions/checkout@v4
@@ -170,7 +173,7 @@ jobs:
         shell: bash
         env:
           CONTAINER_IMAGE: ${{ inputs.container_image }}
-          CLUSTER_BACKEND: ${{ inputs.cluster_backend }}
+          CLUSTER_BACKEND: ${{ inputs.plan_already_resolved && inputs.cluster_backend || needs.plan.outputs.cluster_backend }}
           NUM_GPUS: ${{ inputs.num_gpus }}
         run: |
           set -euo pipefail

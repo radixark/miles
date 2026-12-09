@@ -28,7 +28,7 @@ Every stage, the platform whose workflow runs it, and the executor that launches
 | `stage-c-2-gpu-h200` | 2× H200 | [CUDA and CPU](/developer/ci/platforms/cuda) | [runner-partition](/developer/ci/executors/runner-partition) | 4 |
 | `stage-c-4-gpu-h200` | 4× H200 | [CUDA and CPU](/developer/ci/platforms/cuda) | [runner-partition](/developer/ci/executors/runner-partition) | 9 |
 | `stage-c-8-gpu-h100` | 8× H100 | [CUDA and CPU](/developer/ci/platforms/cuda) | [runner-partition](/developer/ci/executors/runner-partition) | 2 regular / 3 otherwise |
-| `stage-c-8-gpu-h200` | 8× H200, one Kubernetes node | [CUDA and CPU](/developer/ci/platforms/cuda) | [k8s-workbench](/developer/ci/executors/k8s-workbench) | 3 regular / 4 otherwise |
+| `stage-c-8-gpu-h200` | 8× H200, one Kubernetes node | [CUDA and CPU](/developer/ci/platforms/cuda) | [k8s-workbench](/developer/ci/executors/k8s-workbench) | 4 regular / 6 otherwise |
 | `stage-c-8-gpu-b200` | B200 pool | [CUDA and CPU](/developer/ci/platforms/cuda) | [b200-pool](/developer/ci/executors/b200-pool) | one job per file |
 | `stage-c-4-gpu-b200` | same B200 pool | [CUDA and CPU](/developer/ci/platforms/cuda) | [b200-pool](/developer/ci/executors/b200-pool) | one job per file |
 | `stage-c-2-gpu-mi350` | 2× MI355X | [ROCm](/developer/ci/platforms/rocm) | [spur](/developer/ci/executors/spur) | 2 regular / 4 otherwise |
@@ -49,19 +49,21 @@ Three facts decide whether a CUDA stage runs a test on Ray or Kubernetes, each o
 |---|---|
 | backends a stage can run | its executor, `tests/ci/hardware.py::CudaStage.executor`: [k8s-workbench](/developer/ci/executors/k8s-workbench) runs both; every other executor runs Ray |
 | backends a test supports | `register_cuda_ci(cluster_backends=[...])`, every backend when omitted |
-| the run's backend | `tests/ci/ci_policy.py::resolve_policy`: Ray with the [`run-on-ray`](/developer/ci/01-label#cluster-backend-label-run-on-ray) label, otherwise Kubernetes |
+| the run's preferred backend | `tests/ci/ci_policy.py::resolve_policy`: Ray with the [`run-on-ray`](/developer/ci/01-label#cluster-backend-label-run-on-ray) label, otherwise Kubernetes |
 
 What follows from them:
 
-- **Stage backend.** A stage runs the run's backend when its executor can, otherwise its only one, so every stage except `stage-c-8-gpu-h200` runs Ray in every run.
-- **Strict selection.** A stage runs a test only when the backend it runs is one the test supports, with no fallback: a Ray-only test does not run in a Kubernetes run, and a Kubernetes-only test does not run in a Ray run.
-- **Every cadence.** Strict selection holds for every cadence, release included, which runs Kubernetes. The coverage such a skip loses is accepted by design, and nothing records or compensates for it.
-- **Other entry points.** [PR GPU stage selection](#pr-gpu-stage-selection) uses the same rule; `/rerun-test` has its own single-file backend rule and `--cluster-backend` selector in [Manage CI from PR comments](/developer/ci/01-label#manage-ci-from-pr-comments).
-- **Metric history.** The two backends' numbers stay apart in the [metric history](/developer/ci/03-metric-history-gate): a Kubernetes run of `stage-c-8-gpu-h200` records under the suite `stage-c-8-gpu-h200-k8s`, the name that stage had before the backend left its name.
+- **Test backend.** A stage runs each test on the run's preferred backend when both its executor and the test can, otherwise on a backend the two share (`tests/ci/hardware.py::CudaStage.run_backend`). Every stage except `stage-c-8-gpu-h200` can run only Ray, so it runs Ray in every run.
+- **No backend skip.** The preference never leaves a test out, for any cadence: a Ray-only test runs on Ray in a run that prefers Kubernetes, and a Kubernetes-only test runs on Kubernetes in a run that prefers Ray. A test runs nowhere only when a [dispatch label](/developer/ci/01-label#dispatch-labels-which-gpu-generation-runs-the-selection) moves it to a stage it shares no backend with.
+- **One backend per job.** A job runs one backend, so a stage whose tests run on two keeps them in separate shards, as [Sharding](#sharding) specifies.
+- **Other entry points.** [PR GPU stage selection](#pr-gpu-stage-selection) does not depend on the preference, which no longer changes the tests a stage runs; `/rerun-test` has its own single-file backend rule and `--cluster-backend` selector in [Manage CI from PR comments](/developer/ci/01-label#manage-ci-from-pr-comments).
+- **Metric history.** The two backends' numbers stay apart in the [metric history](/developer/ci/03-metric-history-gate): a test that runs on Kubernetes in `stage-c-8-gpu-h200` records under the suite `stage-c-8-gpu-h200-k8s`, the name that stage had before the backend left its name.
 
 ## Sharding
 
 A stage with a `partition_id` matrix splits its tests across N shards; `run_suite.py` balances the shards by each test's `est_time`. Each shard is an independent job instance running the same `execute_command` with a different `--auto-partition-id`.
+
+No shard mixes [cluster backends](#cluster-backend). When a stage's tests run on two, each backend gets one shard, each further shard goes to the backend whose shards are longest on average, and `est_time` balances each backend's tests across its own shards (`tests/ci/run_suite.py::backend_partition`). The shard's plan names its backend.
 
 Shard sizing and concurrency policy live in [CI Maintenance](https://github.com/radixark/miles/blob/main/.claude/rules/ci-maintenance.md).
 

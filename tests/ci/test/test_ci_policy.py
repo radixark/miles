@@ -74,8 +74,7 @@ def test_trigger_facts_resolve_to_stable_workflow_outputs(
     assert policy.cadence == cadence
     assert policy.raw_labels == raw_labels
     assert policy.bypass_fastfail is bypass_fastfail
-    assert policy.cluster_backend == cluster_backend
-    # run_suite.py resolves the backend again from the forwarded raw labels.
+    # run_suite.py resolves the preferred backend from the forwarded raw labels.
     assert resolve_policy(policy.cadence, set(policy.raw_labels)).cluster_backend == cluster_backend
     # Only Sunday's weekly pass skips stages: the ones that cannot run Kubernetes ran weekly on Saturday.
     if schedule == "0 15 * * 0":
@@ -127,7 +126,7 @@ def test_weekly_schedule_resolves_to_independent_full_policy():
     [
         (
             "[]",
-            "existing=value\ncadence=regular\nraw_labels=\nbypass_fastfail=false\ncluster_backend=kubernetes\n"
+            "existing=value\ncadence=regular\nraw_labels=\nbypass_fastfail=false\n"
             f"skipped_stages={json.dumps(sorted(PR_GPU_STAGES), separators=(',', ':'))}\n"
             "needs_cuda_image=false\n"
             "needs_stage_b_cpu=false\n",
@@ -136,7 +135,7 @@ def test_weekly_schedule_resolves_to_independent_full_policy():
             '["run-ci-megatron", "nightly", "run-ci-megatron", "ignored"]',
             "existing=value\ncadence=nightly\n"
             "raw_labels=run-ci-megatron nightly run-ci-megatron\n"
-            "bypass_fastfail=true\ncluster_backend=kubernetes\n"
+            "bypass_fastfail=true\n"
             "skipped_stages=[]\nneeds_cuda_image=true\n"
             "needs_stage_b_cpu=true\n",
         ),
@@ -268,11 +267,8 @@ def test_a_dispatch_selects_as_a_pr_with_its_labels_on_the_stages_it_names():
         "workflow_dispatch", "", "", dispatch_labels="nightly run-on-ray", dispatch_stages="stage-c-8-gpu-h200"
     )
 
-    assert (policy.cadence, policy.raw_labels, policy.cluster_backend) == (
-        NIGHTLY_CADENCE,
-        ("nightly", "run-on-ray"),
-        "ray",
-    )
+    assert (policy.cadence, policy.raw_labels) == (NIGHTLY_CADENCE, ("nightly", "run-on-ray"))
+    assert resolve_policy(policy.cadence, set(policy.raw_labels)).cluster_backend == "ray"
     assert set(policy.skipped_stages) == set(CUDA_STAGES) - {"stage-c-8-gpu-h200"}
 
 
