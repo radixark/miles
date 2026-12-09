@@ -138,7 +138,7 @@ The engines serve BF16 with Triton attention and MoE. Each engine takes its shar
 --sglang-chunked-prefill-size 8192
 --sglang-max-running-requests 128      # 256 / engines: 128, colocated 64, LoRA 256
 --sglang-cuda-graph-max-bs-decode 128  # same as max-running-requests
---update-weight-transfer-mode broadcast
+--update-weight-transfer-mode broadcast  # not used with --colocate (CUDA IPC)
 --update-weights-interval 1
 ```
 
