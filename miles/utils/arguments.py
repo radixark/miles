@@ -16,7 +16,6 @@ from miles.backends.megatron_utils.megatron_config import (
     CRITIC_ROLE,
     MegatronTrainerConfig,
     compute_trainer_checkpoint_dir,
-    has_megatron_checkpoint,
     resolve_megatron_config,
     resolve_mtp_num_layers,
 )
@@ -1755,16 +1754,6 @@ def miles_validate_args(args):
             "--update-weight-transfer-mode=disk-delta requires --hf-checkpoint to be a local directory: "
             "the baseline snapshot is seeded from its safetensors bytes."
         )
-        if has_megatron_checkpoint(
-            args.requested_load,
-            ckpt_step=(
-                getattr(args, "ckpt_step", None) if args.load == args.requested_load else None
-            ),  # config-access-exempt: native backend parsers do not define the Megatron step selector
-        ):
-            raise ValueError(
-                "--update-weight-transfer-mode=disk-delta cannot resume from a training checkpoint: "
-                f"Requested --load={args.requested_load}."
-            )
 
     if args.update_weight_transfer_mode == "ici":
         assert (
