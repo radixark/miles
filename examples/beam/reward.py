@@ -8,6 +8,8 @@ def overlong_penalty(length: int, maximum: int, buffer: int) -> float:
 
 
 async def reward(args, sample, **kwargs):
+    if isinstance(sample, list):
+        return [await reward(args, item, **kwargs) for item in sample]
     result = dict(compute_score(sample.response, sample.label, strict_box_verify=True))
     penalty = overlong_penalty(
         sample.response_length,
