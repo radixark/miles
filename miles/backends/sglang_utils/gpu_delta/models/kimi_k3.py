@@ -11,8 +11,8 @@ Mirrors SGLang main's ``sglang/srt/models/kimi_k3.py``: ``KimiK3ForConditionalGe
 - MLA layers (``KimiK3MLAAttention``) through the DeepSeek-V2 MLA helpers;
 - the dense ``KimiK3MLP`` and the ``KimiK3MoE`` layers: the router, the latent down projection and the
   shared experts' gate/up served as views of ``_front_w``, the FP32 router correction bias pinned for
-  TopK, and compressed-tensors MXFP4 routed experts, which only ``Mxfp4MoEMethod`` serves
-  (``kernel_backends/flashinfer.py``);
+  TopK, and routed experts served through ``Mxfp4MoEMethod`` (compressed-tensors MXFP4) or
+  ``ModelOptNvFp4FusedMoEMethod`` (ModelOpt NVFP4, ``kernel_backends/flashinfer.py``);
 - the attention-residual scores ``get_cw`` caches in BF16 and FP32, as computed images.
 
 Live classes match by exact type; SGLang is imported lazily. The admitted architecture is listed only in
@@ -46,7 +46,7 @@ from miles.backends.sglang_utils.gpu_delta.models.deepseek_v2 import (
 )
 
 _LAYER = re.compile(r"language_model\.model\.layers\.(\d+)\.(.+)")
-_EXPERT = re.compile(r"mlp\.experts\.(\d+)\.(w[123])\.(weight_packed|weight_scale)")
+_EXPERT = re.compile(r"mlp\.experts\.(\d+)\.(w[123])\.(weight_packed|weight|weight_scale|weight_scale_2|input_scale)")
 _SCORE = re.compile(r"(.+_res)_(?:norm|proj)\.weight")
 
 # Routes of the live (mapped) names: how bind() serves each canonical tensor. Outside the decoder:
@@ -173,6 +173,7 @@ def route(live, attention):
 @cache
 def _classes():
     """The SGLang classes the mapping admits, by exact type."""
+    from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
     from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
     from sglang.srt.models.kimi_k3 import (
         KimiK3DeltaAttention,
@@ -190,6 +191,7 @@ def _classes():
             KimiK3MLAAttention,
             KimiK3MLP,
             KimiK3MoE,
+            ModelOptNvFp4FusedMoEMethod,
             Mxfp4MoEMethod,
         )
     }
@@ -288,7 +290,11 @@ def _check_stash(attn, stash):
 
 def _kda_snapshot(attn):
     """Pin a KDA layer's merged [f_a | b] buffer, its conv view and its fused-decode stash."""
-    if attn._bfa_w is None or attn._bfa_f_b_w is not attn.f_b_proj.weight:
+    if (
+        attn._bfa_w is None
+        or attn._bfa_f_b_w is None
+        or _tensor_identity(attn._bfa_f_b_w) != _tensor_identity(attn.f_b_proj.weight)
+    ):
         raise ValueError("Kimi-K3 KDA must serve [f_a | b] as views of _bfa_w and f_b_proj in place")
     linear = attn.attn
     # The KDA kernels read conv_weights, a view RadixLinearAttention takes of qkv_conv1d; the checkpoint has no bias.
@@ -309,10 +315,12 @@ def _kda_snapshot(attn):
 
 def _moe_snapshot(mlp):
     """Pin a MoE layer's merged front: SGLang copies router and latent rows only into ``_front_block_w``."""
+    classes = _classes()
     method = type(mlp.experts.quant_method)
-    if method is not _classes()["Mxfp4MoEMethod"]:
+    if method not in (classes["Mxfp4MoEMethod"], classes["ModelOptNvFp4FusedMoEMethod"]):
         raise ValueError(
-            f"GPU delta maps Kimi-K3 routed experts only through SGLang's Mxfp4MoEMethod, not {method.__name__}"
+            "GPU delta maps Kimi-K3 routed experts only through SGLang's "
+            f"Mxfp4MoEMethod or ModelOptNvFp4FusedMoEMethod, not {method.__name__}"
         )
     return ConsumerSnapshot(lambda: (mlp._front_w, mlp._front_block_w))
 
@@ -558,8 +566,9 @@ class KimiK3Mapping:
         if layer.prefix not in self._routing:
             # Mxfp4MoEMethod caches a BF16 routing bias lazily, only for bypassed top-k; K3 routes STANDARD.
             experts = layer.mlp.experts
-            if experts._situ_routing_bias_bf16 is not None:
-                raise ValueError("GPU delta cannot refresh Kimi-K3's cached BF16 routing bias")
-            self.consumers.append(ConsumerSnapshot(lambda: (experts._situ_routing_bias_bf16,)))
+            if type(experts.quant_method) is _classes()["Mxfp4MoEMethod"]:
+                if experts._situ_routing_bias_bf16 is not None:
+                    raise ValueError("GPU delta cannot refresh Kimi-K3's cached BF16 routing bias")
+                self.consumers.append(ConsumerSnapshot(lambda experts=experts: (experts._situ_routing_bias_bf16,)))
             self._routing.add(layer.prefix)
         return binding

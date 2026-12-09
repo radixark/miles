@@ -121,6 +121,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._raw_names = self._gpu_batch_names = ()
         self._batch_by_name = {}
         self._plan = {}
+        self._kimi_k3_linear_num_heads = None
         self._capturing = False
         self._baseline_captured = False
         self._eval_predecessor = None
@@ -224,6 +225,11 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             plan = gpu_delta_publication.read_checkpoint_plan(self.args.hf_checkpoint)
             self._plan = {spec["name"]: spec for spec in plan}
             self._plan_digest = gpu_delta_publication.checkpoint_plan_digest(self.args.hf_checkpoint, plan)
+            config = json.loads((Path(self.args.hf_checkpoint) / "config.json").read_text())
+            if (config.get("architectures") or [None])[0] == "KimiK3ForConditionalGeneration":
+                linear_cfg = (config.get("text_config") or {}).get("linear_attn_config") or {}
+                num_heads = linear_cfg.get("num_heads")
+                self._kimi_k3_linear_num_heads = int(num_heads) if num_heads is not None else None
         return self._plan
 
     def _encoder(self, codec):
@@ -414,9 +420,19 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._uncommitted = False
         self._committed_incarnations = self._incarnations()
 
+    def _is_narrowed_kimi_k3_a_log(self, name, tensor, spec):
+        return (
+            self._kimi_k3_linear_num_heads is not None
+            and name.endswith(".self_attn.A_log")
+            and len(spec["shape"]) == 1
+            and list(tensor.shape) == [self._kimi_k3_linear_num_heads]
+            and spec["shape"][0] > self._kimi_k3_linear_num_heads
+            and spec["dtype"] in _PLAIN_FLOAT_DTYPE_BY_SAFETENSORS_DTYPE
+        )
+
     def _match_layout(self, name, tensor):
         spec = self._plan[name]
-        if self._capturing and list(tensor.shape) != spec["shape"]:
+        if list(tensor.shape) != spec["shape"] and not self._is_narrowed_kimi_k3_a_log(name, tensor, spec):
             raise ValueError(f"Exporter/checkpoint canonical shape differs for {name!r}")
         target_dtype = spec["dtype"]
         emitted = _safetensors_dtype(tensor.dtype)
@@ -454,6 +470,13 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                         continue
                 if name not in self._snapshot:
                     raise ValueError(f"Canonical ownership changed for {name!r}")
+                spec = self._plan.get(name)
+                if spec is not None and list(tensor.shape) != spec["shape"]:
+                    # Kimi-K3's HF checkpoint stores A_log at head_dim while Megatron and SGLang
+                    # use only the leading num_heads entries; keep the immutable HF tail unchanged.
+                    baseline = self._hf_snapshot.get(name, self._snapshot[name])
+                    tail = baseline[tensor.nbytes :].view(tensor.dtype).to(device=tensor.device)
+                    tensor = torch.cat((tensor.detach().contiguous(), tail), dim=0)
                 flat = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
                 if name not in self._next_snapshot:
                     self._next_snapshot[name] = torch.empty(
