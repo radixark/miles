@@ -379,7 +379,8 @@ def _compute_train_argv(
     if ci_event_root is not None and not ArgvManipulator.is_defined(argv, "--ci-event-root"):
         argv = ArgvManipulator.set(argv, "--ci-event-root", str(ci_event_root))
 
-    # parsing imports every custom function the args name, and the pods find those on extra_python_paths
+    # parsing imports every custom function the args name, and the pods find those on extra_python_paths;
+    # sglang and Megatron are imported before this, so the parser stays the image's even when a path leads with its own
     with override_argv(argv), override_env(env), override_sys_path(request.extra_python_paths):
         args = parse_args()
     assert LAUNCHER_REPORT_ENV_VAR not in args.train_env_vars
