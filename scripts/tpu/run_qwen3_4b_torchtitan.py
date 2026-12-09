@@ -20,6 +20,7 @@ Args:
   --opd: on-policy distillation from --opd-teacher, which `opd-teacher` serves TP2 on devices 6-7; the trainer
     takes devices 0-1 and the policy engine TP4 devices 2-5. Pass it to `sglang` and `train`.
   --opd-teacher / --opd-teacher-port: the teacher checkpoint's directory under --model-dir (Qwen3-8B), its port.
+  --async-train: train_async.py, which generates rollout N+1 while training on N (samples one update old).
 
 Examples:
   python scripts/tpu/run_qwen3_4b_torchtitan.py prepare
