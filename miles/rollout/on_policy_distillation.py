@@ -2,6 +2,7 @@ import asyncio
 import logging
 import math
 import time
+import urllib.parse
 from argparse import Namespace
 from collections.abc import Iterable
 from typing import Any
@@ -28,10 +29,8 @@ STUDENT_ON_TEACHER_STRATEGIES = {"only-teacher", "union", "xor"}
 DEFAULT_TEACHER_NAME = "default"
 
 # a teacher in a TPU shared slice loads only once every job of the slice has joined, which may take this long
-_TEACHER_CONNECT_DEADLINE_SECS = 1800
-_TEACHER_CONNECT_RETRY_SECS = 5
-# URLs that answered once; a refusal after that means the server died, which waiting does not fix
-_answered_urls: set[str] = set()
+_TEACHER_READY_TIMEOUT_SECS = 1800
+_TEACHER_READY_POLL_SECS = 5
 
 
 def parse_teacher_urls(values: Iterable[str] | None) -> dict[str, str]:
@@ -158,29 +157,29 @@ def _student_score_url(args: Namespace) -> str:
 
 async def _post_json(url: str, payload: dict[str, Any], timeout_secs: int | float | None = None) -> dict[str, Any]:
     timeout = aiohttp.ClientTimeout(total=timeout_secs)
-    # a teacher that starts with the run may not listen yet when the first rollout scores; until it first answers,
-    # a refused connection (nothing was delivered) is retried
-    deadline = time.monotonic() + _TEACHER_CONNECT_DEADLINE_SECS
-    warned = False
-    while True:
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, json=payload) as resp:
-                    _answered_urls.add(url)
-                    resp.raise_for_status()
-                    return await resp.json()
-        except aiohttp.ClientConnectorError as e:
-            # DNS and TLS failures do not heal by waiting
-            if (
-                url in _answered_urls
-                or not isinstance(e.os_error, ConnectionRefusedError)
-                or time.monotonic() > deadline
-            ):
-                raise
-            if not warned:
-                logger.warning(f"{url} refuses connections; retrying for up to {_TEACHER_CONNECT_DEADLINE_SECS} s")
-                warned = True
-            await asyncio.sleep(_TEACHER_CONNECT_RETRY_SECS)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(url, json=payload) as resp:
+            resp.raise_for_status()
+            return await resp.json()
+
+
+async def wait_teachers_ready(args: Namespace) -> None:
+    """Block until every OPD teacher answers /health, so no scoring call reaches a teacher that is still loading."""
+    teacher_urls = set(parse_teacher_urls(args.opd_teacher_urls).values()) or {args.rm_url}
+    deadline = time.monotonic() + _TEACHER_READY_TIMEOUT_SECS
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_TEACHER_READY_POLL_SECS)) as session:
+        for health_url in sorted(urllib.parse.urljoin(url, "/health") for url in teacher_urls):
+            logger.info(f"Waiting up to {_TEACHER_READY_TIMEOUT_SECS} s for the OPD teacher at {health_url}")
+            while True:
+                try:
+                    async with session.get(health_url) as resp:
+                        if resp.status == 200:
+                            break
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    pass
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"OPD teacher {health_url} not healthy after {_TEACHER_READY_TIMEOUT_SECS} s")
+                await asyncio.sleep(_TEACHER_READY_POLL_SECS)
 
 
 def _top_entry_token_id(entry: list[Any]) -> int:

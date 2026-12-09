@@ -1149,8 +1149,31 @@ class TestCreateComponents:
             compile_warmup=True,
             start_rollout_id=0,
             trainer_controller_addrs=None,
+            use_opd=False,
+            opd_type=None,
         )
         return SimpleNamespace(**{**defaults, **overrides})
+
+    @pytest.mark.parametrize("compile_warmup", [True, False])
+    async def test_an_opd_run_waits_for_its_teachers_once_trainers_and_engines_started(
+        self, monkeypatch, compile_warmup
+    ):
+        events, _components, actor, _controller, disposer = self._install(monkeypatch)
+        monkeypatch.setattr(
+            placement_group_module,
+            "wait_teachers_ready",
+            AsyncMock(side_effect=lambda args: events.append("teachers")),
+        )
+
+        await placement_group_module.create_components(
+            self._args(compile_warmup=compile_warmup, use_opd=True, opd_type="sglang"),
+            capability=None,
+            trainer_handles={"actor": actor},
+            disposer=disposer,
+        )
+
+        assert events.index("teachers") == events.index("attach") - 1
+        assert {"rollout_done", "trainers_done"} <= set(events[: events.index("teachers")])
 
     async def test_external_engines_start_while_the_trainers_initialize(self, monkeypatch):
         events, components, actor, controller, disposer = self._install(monkeypatch)
