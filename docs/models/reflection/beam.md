@@ -93,6 +93,10 @@ MASTER_ADDR=<head ip> python scripts/run_beam_lora.py full-train --num-rollout 1
     --output-dir /root/shared_data/beam-lora-run
 ```
 
+### 4.5 Resume
+
+`--resume` continues a run from the last checkpoint in its `--output-dir`: `run_beam.py` from the latest full checkpoint, `run_beam_lora.py` from the highest-numbered `iter_*/adapter`. Both restore the optimizer, the LR schedule and the rollout position, so `--num-rollout` stays the total. Give a new run a fresh `--output-dir`.
+
 ## 5. Recipe Configuration
 
 ### 5.1 Parallelism
