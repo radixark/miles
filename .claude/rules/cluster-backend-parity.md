@@ -73,12 +73,16 @@ the statement:
 
 | Reader | Why the write reaches it | Example |
 |---|---|---|
-| code the driver imports and runs: the model definition, the Ray backend | same process | `MODEL_ARGS_NUM_LAYERS`, `NCCL_NVLS_ENABLE`, `MASTER_ADDR` |
+| code the driver imports and runs: the Ray backend | same process | `MASTER_ADDR`, the head of a multi-node Ray launch |
 | a child the driver starts: `ray start`, a command from `exec_command_cpu` | inherits the driver's env on both backends | `CUDA_VISIBLE_DEVICES` for `ray start` |
 | nothing on Kubernetes: the code runs on Ray only | no Kubernetes run reaches the statement | a launcher for hardware without a Kubernetes path, the legacy API |
 
 Before adding one, name the process that reads the variable. If it is not in
 this table, the value needs a channel from "What crosses, and how" instead.
+A reader in the table still takes a call argument where one exists: the Ray
+backend probes NVLink only when neither env names `NCCL_NVLS_ENABLE`, so a
+launcher puts it in `extra_env_vars`; a layer count or rotary base is a model
+type of its own in `scripts/models/`, derived with `load_sibling_model_args`.
 
 ## Enforcement
 

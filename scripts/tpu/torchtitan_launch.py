@@ -278,6 +278,8 @@ def _trainer_env(args: ScriptArgs) -> dict[str, str]:
         "MILES_TPU_SHARED_SLICE": _shared_slice(args, rank_offset=0),
         # wandb's system-stats sampler polls the node's TPU device plugin, whose restarts kill TPU sessions
         "WANDB_X_DISABLE_STATS": "true",
+        # no NVLink on a TPU host; naming it spares execute_train's nvidia-smi probe
+        "NCCL_NVLS_ENABLE": "0",
         **sglang_admin_key,
     }
 
@@ -287,8 +289,6 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
     _clear_chip_masks()
-    # exported rather than passed as extra_env_vars so execute_train skips its nvidia-smi probe
-    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")  # backend-parity-exempt: the Ray backend reads it here
 
     model_path = f"{args.model_dir}/{model.name}"
     ckpt_args = f"--hf-checkpoint {model_path}"
