@@ -24,17 +24,22 @@ class TestHfWeightIteratorFactory:
         )
 
     def _create(self, mode, required_placement=None):
+        from miles.backends.megatron_utils.update_weight import hf_weight_iterator_direct
         from miles.backends.megatron_utils.update_weight.hf_weight_iterator import get_hf_weight_iterator
 
         if required_placement is None:
             required_placement = WeightUpdatePlacement(gather_pp=True)
-        return get_hf_weight_iterator(
-            self._make_args(mode),
-            [MagicMock()],
-            required_placement=required_placement,
-            model_name="qwen",
-            quantization_config=None,
-        )
+        # the direct iterator's build reads the expert-TP size
+        with patch.object(
+            hf_weight_iterator_direct, "get_parallel_state", return_value=Namespace(etp=Namespace(size=1))
+        ):
+            return get_hf_weight_iterator(
+                self._make_args(mode),
+                [MagicMock()],
+                required_placement=required_placement,
+                model_name="qwen",
+                quantization_config=None,
+            )
 
     def test_bridge_mode_creates_bridge_iterator(self):
         from miles.backends.megatron_utils.update_weight.hf_weight_iterator_bridge import HfWeightIteratorBridge
@@ -77,7 +82,7 @@ class TestHfWeightIteratorFactory:
         full = WeightUpdatePlacement(gather_pp=True)
         keep_pp = WeightUpdatePlacement(gather_pp=False)
         assert HfWeightIteratorBridge.forced_placement == full
-        assert HfWeightIteratorDirect.forced_placement == keep_pp
+        assert HfWeightIteratorDirect.forced_placement == WeightUpdatePlacement(gather_pp=False, gather_ep=False)
 
         captured = {}
 

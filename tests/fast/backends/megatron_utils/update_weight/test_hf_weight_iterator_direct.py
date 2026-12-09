@@ -6,7 +6,9 @@ import torch
 from tests.fast.fixtures.args_fixtures import replace_config_values
 from tests.fast.fixtures.inkling_provider_fixtures import inkling_adapter_model, inkling_provider_env
 
+from miles.backends.megatron_utils.update_weight import hf_weight_iterator_direct as direct_module
 from miles.backends.megatron_utils.update_weight.hf_weight_iterator_direct import HfWeightIteratorDirect
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.utils.args.custom_function import CustomFunctionConfig
 
 _ = inkling_adapter_model, inkling_provider_env
@@ -68,3 +70,77 @@ class TestExpertOwnerPartition:
         names = [info.name for batch in iterator._expert_batches for info in batch.param_infos]
 
         assert names == [f"decoder.layers.0.mlp.experts.linear_fc1.weight{i}" for i in expert_ids]
+
+
+class TestLocalExpertPlacement:
+    def _expert_units(self, iterator: HfWeightIteratorDirect, monkeypatch: pytest.MonkeyPatch, *, materialize: bool):
+        """The units one rank yields for its expert batches, with the conversion and the gather stubbed."""
+        gathered_from_peers = [("peer.expert.weight", torch.zeros(1))]
+        monkeypatch.setattr(
+            iterator, "_convert_to_hf_param_units", lambda named_params: [[named] for named in named_params]
+        )
+        monkeypatch.setattr(
+            direct_module.ExpertGather, "__call__", lambda self, units, device: [*units, gathered_from_peers]
+        )
+        monkeypatch.setattr(direct_module.torch.cuda, "current_device", lambda: "cpu")
+        monkeypatch.setattr(direct_module.torch, "device", lambda *args: "cpu")
+        weights = {info.name: torch.ones(1) for batch in iterator._expert_batches for info in batch.param_infos}
+        iterator._non_expert_batches = []
+        monkeypatch.setattr(direct_module, "_iter_mm_tower_units", lambda args, materialize: iter(()))
+        return [name for unit in iterator._iter_hf_param_units(weights, materialize=materialize) for name, _ in unit]
+
+    @pytest.mark.parametrize("edp_rank,expert_ids", [(0, [0, 1]), (1, [2])])
+    @pytest.mark.parametrize("materialize", [True, False])
+    def test_without_the_ep_gather_a_rank_yields_exactly_its_own_experts(
+        self,
+        expert_owner_iterator: Callable[..., HfWeightIteratorDirect],
+        monkeypatch: pytest.MonkeyPatch,
+        edp_rank: int,
+        expert_ids: list[int],
+        materialize: bool,
+    ) -> None:
+        """Nobody else holds these experts, so they are yielded even on a rank that takes no gathered tensor."""
+        iterator = expert_owner_iterator(edp_rank, gather_ep=False)
+
+        assert all(batch.gathers == () for batch in iterator._expert_batches)
+        assert self._expert_units(iterator, monkeypatch, materialize=materialize) == [
+            f"decoder.layers.0.mlp.experts.linear_fc1.weight{i}" for i in expert_ids
+        ]
+
+    @pytest.mark.parametrize("materialize,yields", [(True, True), (False, False)])
+    def test_with_the_ep_gather_only_a_materializing_rank_yields(
+        self,
+        expert_owner_iterator: Callable[..., HfWeightIteratorDirect],
+        monkeypatch: pytest.MonkeyPatch,
+        materialize: bool,
+        yields: bool,
+    ) -> None:
+        iterator = expert_owner_iterator(0)
+
+        names = self._expert_units(iterator, monkeypatch, materialize=materialize)
+
+        assert ("peer.expert.weight" in names) is yields
+        assert bool(names) is yields
+
+    @pytest.mark.parametrize("etp_size,gather_ep", [(1, False), (2, True)])
+    def test_experts_split_over_etp_are_still_gathered_across_ep(
+        self, monkeypatch: pytest.MonkeyPatch, etp_size: int, gather_ep: bool
+    ) -> None:
+        """An expert sharded over ETP is whole only after a gather, on several ranks at once."""
+        monkeypatch.setattr(
+            direct_module, "get_parallel_state", lambda: SimpleNamespace(etp=SimpleNamespace(size=etp_size))
+        )
+        captured = {}
+        monkeypatch.setattr(
+            HfWeightIteratorDirect, "__init__", lambda self, *args, placement, **kwargs: captured.update(p=placement)
+        )
+
+        HfWeightIteratorDirect.build(
+            None,
+            None,
+            required_placement=WeightUpdatePlacement(gather_pp=False, gather_ep=False),
+            model_name="m",
+            quantization_config=None,
+        )
+
+        assert captured["p"] == WeightUpdatePlacement(gather_pp=False, gather_ep=gather_ep)
