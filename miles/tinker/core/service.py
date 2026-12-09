@@ -521,7 +521,7 @@ class TinkerService:
         if payload["kind"] == "inflight":
             inflight = record.inflight
             inflight.saved += 1
-            inflight.exports[inflight.saved] = result["path"]
+            inflight.exports_by_save[inflight.saved] = (result["path"], written.commit_id)
             await self._delete_published_inflight_exports(record)
             # the save is complete at the commit above; the engines catch up behind it
             task = asyncio.create_task(self._publish_inflight(record))
@@ -542,21 +542,30 @@ class TinkerService:
         """Requires the trainer lock. Exports older than the published save: no engine loads or reloads them."""
         inflight = record.inflight
         async with self._expiry_lock:
-            for save in [save for save in inflight.exports if save < inflight.published]:
-                tinker_path = inflight.exports[save]
-                name = parse_tinker_path(tinker_path)[2]
-                root = os.path.dirname(
-                    resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, "sampler_weights", name)
-                )
+            for save in [save for save in inflight.exports_by_save if save < inflight.published]:
+                tinker_path = inflight.exports_by_save[save][0]
                 try:
-                    await self._delete_checkpoint(tinker_path, root, name, record.tenant)
-                except FileNotFoundError:
-                    pass  # the tenant deleted it through delete_checkpoint
+                    export = await self._resolve_inflight_export(record, save)
+                    if export is not None:
+                        root, name, _ = export
+                        await self._delete_checkpoint(tinker_path, root, name, record.tenant)
                 except OSError:
                     # the save is committed; a storage failure only keeps the old export until the next save
                     logger.exception(f"could not delete replaced inflight export {tinker_path}")
                     continue
-                del inflight.exports[save]
+                del inflight.exports_by_save[save]
+
+    async def _resolve_inflight_export(self, record: ModelRecord, save: int) -> tuple[str, str, str] | None:
+        """(root, name, physical dir) of an inflight export; None once the tenant deleted it, maybe reusing its name."""
+        tinker_path, commit_id = record.inflight.exports_by_save[save]
+        name = parse_tinker_path(tinker_path)[2]
+        root = os.path.dirname(
+            resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, "sampler_weights", name)
+        )
+        files = await asyncio.to_thread(self.backend.resolve_checkpoint_files, root, name, record.tenant)
+        if files is None or files["commit_id"] != commit_id:
+            return None
+        return root, name, files["path"]
 
     async def _publish_inflight(self, record: ModelRecord) -> str | None:
         """Load the newest inflight save over the model's adapter on every engine; the error if an engine fails.
@@ -567,14 +576,10 @@ class TinkerService:
         async with inflight.publish_lock:
             while inflight.published < inflight.saved or not (await self.backend.engine_keys() <= inflight.engines):
                 save = inflight.saved
-                try:
-                    _, lora_path = resolve_sampler_checkpoint(
-                        self.config, record.tenant, inflight.exports[save], self.backend.resolve_adapter
-                    )
-                except UserInputError as error:
-                    # the tenant deleted the export through delete_checkpoint; the next inflight save publishes
-                    return str(error)
-                outcome = await self.backend.publish_adapter(inflight_lora_name(record.model_id), lora_path)
+                if (export := await self._resolve_inflight_export(record, save)) is None:
+                    # the tenant deleted it through delete_checkpoint; the next inflight save publishes
+                    return f"inflight save {inflight.exports_by_save[save][0]!r} was deleted"
+                outcome = await self.backend.publish_adapter(inflight_lora_name(record.model_id), export[2])
                 if "error" in outcome:
                     logger.error(f"could not publish inflight save {save} of {record.model_id}: {outcome['error']}")
                     return outcome["error"]
@@ -823,7 +828,7 @@ class TinkerService:
         model_path = session.model_path
         if session.inflight is not None:
             inflight = self.get_model(tenant, session.inflight[0]).inflight
-            model_path = inflight.exports[inflight.saved]
+            model_path = inflight.exports_by_save[inflight.saved][0]
         return {
             "sampler_id": sampling_session_id,
             "base_model": self.config.base_model,

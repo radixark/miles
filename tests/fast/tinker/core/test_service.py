@@ -761,8 +761,35 @@ async def test_deleting_the_newest_inflight_export_fails_its_session_not_the_gat
     await service.delete_checkpoint("tenant", model_id, "sampler_weights/2")
 
     refused = await _inflight_sample(service, newer, 0)
-    assert (refused.state, refused.error_category) == (FAILED, "server") and "unknown checkpoint" in refused.error
+    assert (refused.state, refused.error_category) == (FAILED, "server") and "was deleted" in refused.error
     assert (await _inflight_sample(service, session, 0)).state == DONE
+
+
+async def test_a_checkpoint_saved_under_a_deleted_inflight_exports_name_is_neither_deleted_nor_published(service):
+    model_id = await created_model(service)
+    root = Path(resolve_checkpoint_dir(service.config.checkpoint_root, model_id, "sampler_weights", "1")).parent
+    await _inflight_save(service, model_id, 1)
+    await asyncio.gather(*service._publish_tasks)
+    service.backend.fail_on["publish_adapter"] = {"error": "engine-0 could not load"}
+    newer = await _inflight_save(service, model_id, 2)
+    await asyncio.gather(*service._publish_tasks)
+    await service.delete_checkpoint("tenant", model_id, "sampler_weights/1")
+    await service.delete_checkpoint("tenant", model_id, "sampler_weights/2")
+    for seq_id, name in ((3, "1"), (4, "2")):
+        own = service.submit(
+            "tenant",
+            "save_weights_for_sampler",
+            {"model_id": model_id, "seq_id": seq_id, "sampler_path": name, "kind": "snapshot", "ttl_seconds": None},
+        )
+        assert (await await_settled(service, "tenant", own)).state == DONE
+
+    refused = await _inflight_sample(service, newer, 0)
+    assert refused.state == FAILED and "was deleted" in refused.error, "the tenant's own '2' is not the inflight save"
+    await _inflight_save(service, model_id, 5)
+    await asyncio.gather(*service._publish_tasks)
+    await _inflight_save(service, model_id, 6)
+    assert resolve_adapter_dir(root, "1", tenant="tenant") is not None
+    assert resolve_adapter_dir(root, "2", tenant="tenant") is not None
 
 
 async def test_inflight_exports_older_than_the_published_save_are_deleted(service):
