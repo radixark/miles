@@ -162,8 +162,9 @@ async def _post_json(url: str, payload: dict[str, Any], timeout_secs: int | floa
                 async with session.post(url, json=payload) as resp:
                     resp.raise_for_status()
                     return await resp.json()
-        except aiohttp.ClientConnectorError:
-            if time.monotonic() > deadline:
+        except aiohttp.ClientConnectorError as e:
+            # DNS and TLS failures do not heal by waiting
+            if not isinstance(e.os_error, ConnectionRefusedError) or time.monotonic() > deadline:
                 raise
             await asyncio.sleep(_TEACHER_CONNECT_RETRY_SECS)
 

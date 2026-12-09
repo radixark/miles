@@ -1,4 +1,5 @@
 import math
+import socket
 from argparse import Namespace
 
 import pytest
@@ -369,3 +370,24 @@ async def test_a_teacher_that_never_listens_fails_after_the_deadline(monkeypatch
     with pytest.raises(on_policy_distillation.aiohttp.ClientConnectorError):
         await on_policy_distillation._post_json("http://localhost:30010/generate", {})
     assert _RefusedThenServingSession.attempts == 1
+
+
+class _UnresolvableHostSession(_RefusedThenServingSession):
+    def post(self, url, json):
+        type(self).attempts += 1
+        key = Namespace(host="no-such-teacher", port=30010, ssl=False)
+        raise on_policy_distillation.aiohttp.ClientConnectorError(
+            key, socket.gaierror(-2, "Name or service not known")
+        )
+
+
+async def test_a_teacher_host_that_does_not_resolve_fails_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    _UnresolvableHostSession.attempts = 0
+    monkeypatch.setattr(
+        on_policy_distillation.aiohttp, "ClientSession", lambda **kw: _UnresolvableHostSession(0, **kw)
+    )
+    monkeypatch.setattr(on_policy_distillation, "_TEACHER_CONNECT_RETRY_SECS", 0)
+
+    with pytest.raises(on_policy_distillation.aiohttp.ClientConnectorError):
+        await on_policy_distillation._post_json("http://no-such-teacher:30010/generate", {})
+    assert _UnresolvableHostSession.attempts == 1
