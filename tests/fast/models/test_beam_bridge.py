@@ -11,12 +11,25 @@ from tests.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=40, suite="stage-b-cpu", labels=["megatron"])
 
 BeamConfig = pytest.importorskip("sglang.srt.configs.beam").BeamConfig
-AutoBridge = pytest.importorskip("megatron.bridge").AutoBridge
-pytest.importorskip("miles_plugins.megatron_bridge.beam")
+
+
+def _beam_bridge():
+    # CPU CI installs no Megatron-Bridge
+    pytest.importorskip("megatron.bridge")
+    return pytest.importorskip("miles_plugins.megatron_bridge.beam")
+
+
+def _provider(config):
+    _beam_bridge()
+    from megatron.bridge import AutoBridge
+
+    return AutoBridge.from_hf_config(config).to_megatron_provider(load_weights=False)
 
 
 @pytest.mark.parametrize("entry", ["hf_loader", "bridge"])
 def test_config_registration_in_fresh_process(tmp_path, entry):
+    if entry == "bridge":
+        _beam_bridge()
     BeamConfig().save_pretrained(tmp_path)
     if entry == "hf_loader":
         code = """
@@ -50,7 +63,7 @@ def test_bridge_rejects_unsupported_checkpoint(overrides, message):
     config = BeamConfig(**overrides)
     before = deepcopy(config.to_dict())
     with pytest.raises(ValueError, match=message):
-        AutoBridge.from_hf_config(config).to_megatron_provider(load_weights=False)
+        _provider(config)
     assert config.to_dict() == before
 
 
@@ -63,7 +76,7 @@ def test_bridge_rejects_unsupported_checkpoint(overrides, message):
     ],
 )
 def test_provider_rejects_unsupported_config_before_build(overrides, message):
-    provider = AutoBridge.from_hf_config(BeamConfig()).to_megatron_provider(load_weights=False)
+    provider = _provider(BeamConfig())
     for name, value in overrides.items():
         setattr(provider, name, value)
     before = vars(provider).copy()
@@ -73,9 +86,8 @@ def test_provider_rejects_unsupported_config_before_build(overrides, message):
 
 
 def _softcap_head(cap):
+    BeamOutputLayer = _beam_bridge().BeamOutputLayer
     from megatron.bridge.models.gemma.modules import extend_instance
-
-    from miles_plugins.megatron_bridge.beam import BeamOutputLayer
 
     class Head(torch.nn.Module):
         def __init__(self):
@@ -161,7 +173,7 @@ def _qkvg_rows(groups=2, heads=6, head_dim=4, rank=3):
 
 
 def test_lora_export_splits_the_fused_qkvg_adapter():
-    from miles_plugins.megatron_bridge.beam import BeamBridge
+    BeamBridge = _beam_bridge().BeamBridge
 
     rows, fused, config = _qkvg_rows()
     names = [f"model.layers.0.self_attn.{name}.weight" for name in ("q_proj", "k_proj", "v_proj", "gate_proj")]
