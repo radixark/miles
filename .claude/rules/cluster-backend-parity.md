@@ -52,7 +52,7 @@ Kubernetes'.
   pairing puts each engine on the node GPU the trainer's index names, which is
   the trainer pod's GPU only when that pod holds every GPU of its node. So
   there the trainer's GPUs per node (`--actor-num-gpus-per-node`) must equal
-  `--num-gpus-per-node`, the node's GPU count; the launch refuses fewer.
+  `--num-gpus-per-node`, the node's GPU count; the launch refuses any other count.
 - **A multi-node command on Ray needs a running cluster:** an external one
   (`MILES_SCRIPT_EXTERNAL_RAY=1`) or the one an earlier `execute_train`
   started.
