@@ -106,7 +106,6 @@ def _validate_glm_checkpoint():
 
 def prepare():
     U = command_utils.default_config().create_backend()
-    os.environ.update(NVFP4_ENV)
     U.exec_command_cpu(f"mkdir -p {MODEL_DIR} {DATA_DIR}")
     U.exec_command_cpu(f"hf download {MODEL_ORG}/{MODEL_NAME} --local-dir {MODEL_DIR}/{MODEL_NAME}")
     U.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=DATA_DIR)
@@ -119,6 +118,8 @@ def prepare():
         f"--num-layers-at-start-in-bf16 {NUM_LAYERS_AT_START_IN_BF16} "
         f"--num-layers-at-end-in-bf16 {NUM_LAYERS_AT_END_IN_BF16} ",
         f"{MODEL_DIR}/{NVFP4_MODEL_NAME}",
+        # the quantizer reads the NVFP4 recipe from its env
+        env_vars=NVFP4_ENV,
     )
 
     U.convert_checkpoint(
@@ -134,13 +135,12 @@ def prepare():
         dir_dst=MODEL_DIR,
         hf_checkpoint=f"{MODEL_DIR}/{MODEL_NAME}",
         megatron_path=MEGATRON_PATH,
+        env_vars=NVFP4_ENV,
     )
 
 
 def execute():
     U = command_utils.default_config().create_backend()
-    os.environ.update(NVFP4_ENV)
-    os.environ.update(GLM5_ENV)
     os.environ.setdefault("RAY_TMPDIR", "/tmp/ray")
     te_precision_config_path = command_utils.encode_pseudo_file(TE_PRECISION_CONFIG)
 

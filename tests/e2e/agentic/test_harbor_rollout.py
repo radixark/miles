@@ -93,8 +93,6 @@ def harbor_worker_env() -> dict[str, str]:
     # bound each trial so the smoke stays a smoke: a looping agent would
     # otherwise run to the engine's context limit. fix-git takes terminus
     # well over 12 of its one-command turns, so the cap leaves room to solve.
-    os.environ.setdefault("AGENT_TRIAL_TIMEOUT", "1200")
-    os.environ.setdefault("HARBOR_AGENT_MAX_ITERATIONS", "30")
     args = SimpleNamespace(
         harbor_env_type=os.environ.get("HARBOR_ENV_TYPE", ""),
         harbor_env_kwargs=os.environ.get("HARBOR_ENV_KWARGS", ""),
@@ -105,7 +103,11 @@ def harbor_worker_env() -> dict[str, str]:
         # every registered provider's key-file argument, so a new backend needs no change here
         **{spec["arg_attr"]: os.environ.get(spec["file_env_var"], "") for spec in PROVIDER_CREDENTIALS.values()},
     )
-    return harbor_env_vars(args)
+    return {
+        "AGENT_TRIAL_TIMEOUT": os.environ.get("AGENT_TRIAL_TIMEOUT", "1200"),
+        "HARBOR_AGENT_MAX_ITERATIONS": os.environ.get("HARBOR_AGENT_MAX_ITERATIONS", "30"),
+        **harbor_env_vars(args),
+    }
 
 
 def probe_e2b_endpoint() -> None:

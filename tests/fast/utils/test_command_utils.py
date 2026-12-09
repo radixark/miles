@@ -17,6 +17,9 @@ from miles.utils.audit_utils.config_snapshot.generated_value_registry import (
 )
 from miles.utils.external_utils.command_utils import base_backend, common
 from miles.utils.external_utils.command_utils.base_backend import ExecuteTrainRequest
+from miles.utils.external_utils.command_utils.helm_backend import command_job
+from miles.utils.external_utils.command_utils.helm_backend.backend import KubernetesCommandBackend
+from miles.utils.external_utils.command_utils.ray_backend import backend as ray_backend
 from miles.utils.external_utils.command_utils.ray_backend import command as ray_command
 from miles.utils.external_utils.command_utils.ray_backend.backend import RayCommandBackend
 from miles.utils.external_utils.model_args_utils import load_model_args
@@ -158,6 +161,18 @@ class TestConvertCheckpoint:
         expected = os.pathsep.join([str(command_utils.repo_base_dir), "/megatron", "/sglang", "/existing"])
         assert f"PYTHONPATH={shlex.quote(expected)} " in commands[0]
 
+    def test_env_vars_travel_in_the_command(self, commands, tmp_path):
+        """A Kubernetes Job or another node runs the converter and never sees this process's os.environ."""
+        _backend().convert_checkpoint(
+            model_name="model",
+            megatron_model_type="qwen3-4B",
+            num_gpus_per_node=1,
+            dir_dst=str(tmp_path),
+            env_vars={"CONVERT_KEEP_PP1": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1"},
+        )
+
+        assert commands[0].startswith("export CONVERT_KEEP_PP1=1 CUDA_DEVICE_MAX_CONNECTIONS=1 && PYTHONPATH=")
+
     def test_defaults_the_hf_checkpoint_to_the_model_name(self, commands, tmp_path):
         """Callers that only pass a model name get /root/models/<model_name> as the source."""
         _backend().convert_checkpoint(
@@ -255,6 +270,43 @@ class TestConvertCheckpoint:
         assert "--master-addr" not in commands[0]
 
 
+class TestEnvVarsReachTheCommand:
+    """A GPU or multi-node command may run in a Kubernetes pod or on another ray node, never under os.environ."""
+
+    @pytest.fixture
+    def shell(self, monkeypatch):
+        ran: list[str] = []
+
+        def run(cmd, capture_output=False, **kwargs):
+            ran.append(cmd)
+            return [None] * kwargs.get("completions", 1)
+
+        monkeypatch.setattr(base_backend, "run_shell_command", run)
+        monkeypatch.setattr(ray_backend, "run_shell_command", run)
+        monkeypatch.setattr(ray_backend, "exec_command_all_ray_nodes", run)
+        monkeypatch.setattr(command_job, "run_on_nodes", lambda context, cmd, **kwargs: run(cmd, **kwargs))
+        return ran
+
+    @pytest.mark.parametrize("backend_class", [RayCommandBackend, KubernetesCommandBackend])
+    @pytest.mark.parametrize("method", ["exec_command_cpu", "exec_command_gpu", "exec_command_multi_node"])
+    def test_every_command_exports_them_in_its_own_shell(self, shell, backend_class, method):
+        backend = backend_class(command_utils.ExecuteTrainConfig(namespace="rl"))
+        nodes = {"num_nodes": 1} if method == "exec_command_multi_node" else {}
+        value = "it's here"
+
+        getattr(backend, method)("python3 probe.py", env_vars={"PROBE": value, "RANK": "0"}, **nodes)
+
+        assert shell == [f"export PROBE={shlex.quote(value)} RANK=0 && python3 probe.py"]
+
+    def test_a_placeholder_in_a_value_is_refused(self, shell):
+        """Quoted, it would expand on Ray but reach a Kubernetes pod literally."""
+        backend = KubernetesCommandBackend(command_utils.ExecuteTrainConfig(namespace="rl"))
+
+        with pytest.raises(AssertionError, match=r"\['RANK'\] hold a \{\{\.\.\.\}\} placeholder"):
+            backend.exec_command_multi_node("python3 probe.py", num_nodes=2, env_vars={"RANK": "{{node_rank}}"})
+        assert shell == []
+
+
 class TestExecCommandGpuOnce:
     def test_a_finished_run_is_not_repeated(self, commands, tmp_path):
         dst = str(tmp_path / "Qwen3-30B-A3B-INT4")
@@ -264,6 +316,14 @@ class TestExecCommandGpuOnce:
 
         assert commands == [f"rm -rf {dst}", "convert"]
         assert (tmp_path / "Qwen3-30B-A3B-INT4.done").exists()
+
+    def test_env_vars_reach_the_converter(self, commands, tmp_path):
+        """The converter may run in a Kubernetes Job, which never sees this process's os.environ."""
+        dst = str(tmp_path / "GLM-NVFP4")
+
+        _backend().exec_command_gpu_once("convert", dst, env_vars={"NVTE_NVFP4_4OVER6": "all"})
+
+        assert commands == [f"rm -rf {dst}", "export NVTE_NVFP4_4OVER6=all && convert"]
 
     def test_a_failed_run_leaves_no_marker(self, commands, monkeypatch, tmp_path):
         def fail(self, cmd, capture_output=False, **kwargs):
