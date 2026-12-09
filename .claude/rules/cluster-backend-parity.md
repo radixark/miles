@@ -34,7 +34,7 @@ Kubernetes'.
 
 | To hand over | Use | Works only on Ray |
 |---|---|---|
-| env to a command | `env_vars=` of the call; a `{{node_rank}}`-style placeholder goes in the command itself | `os.environ[...] = ...`, `.update`, `.setdefault`, `os.putenv` |
+| env to a command | `command_env_vars=` of the call; a `{{node_rank}}`-style placeholder goes in the command itself | `os.environ[...] = ...`, `.update`, `.setdefault`, `os.putenv` |
 | env to the training job | `extra_env_vars=`, or `--extra-env-vars` | the same writes |
 | an import path | `extra_python_paths=` of `execute_train`, or `--extra-python-paths` ahead of those: ahead of the repo and Megatron-LM in the training job, each looked up where it runs | `PYTHONPATH` in any env, a driver-side `Path.exists()` check |
 | files | `--model-dir`, `--data-dir`, `--output-dir` and the repo, which every pod mounts | `/tmp`, a cwd-relative path, another `/root/...` |
