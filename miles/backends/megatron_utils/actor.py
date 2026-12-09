@@ -261,6 +261,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     resume_from_ckpt=ckpt_load_config.resume_from_ckpt,
                     adapter_no_load_optim=ckpt_load_config.adapter_no_load_optim,
                 )
+            self._maybe_freeze_init_objects()
             if self.args.offload_train:
                 self.sleep()
             return load_output.start_rollout_id
@@ -306,9 +307,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
             self.rollout_data_postprocess = load_function(x)
 
-        if self.args.train_gc_freeze:
-            gc.collect()
-            gc.freeze()
+        self._maybe_freeze_init_objects()
 
         if self.args.offload_train:
             self.sleep()
@@ -316,6 +315,11 @@ class MegatronTrainRayActor(TrainRayActor):
         self.prof.on_init_end()
 
         return load_output.start_rollout_id
+
+    def _maybe_freeze_init_objects(self) -> None:
+        if self.args.train_gc_freeze:
+            gc.collect()
+            gc.freeze()
 
     def _init_training_state(self) -> None:
         args = self.args
