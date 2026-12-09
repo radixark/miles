@@ -265,9 +265,17 @@ def _publish_with_experts_left_on_their_ranks(rank: int, world_size: int, port: 
             yield [("dense", updated["dense"])]
         yield [(f"experts.{rank}", updated[f"experts.{rank}"])]
 
+    torch_empty = torch.empty
+
+    def empty_unless_pinned(*args, **kwargs):
+        # all_gather_object allocates through torch.empty as well
+        if kwargs.get("pin_memory"):
+            raise RuntimeError("CPU test has no pinned memory")
+        return torch_empty(*args, **kwargs)
+
     with (
         patch(f"{_DELTA_MODULE}.get_gloo_group", return_value=None),
-        patch.object(torch, "empty", side_effect=RuntimeError("CPU test has no pinned memory")),
+        patch.object(torch, "empty", side_effect=empty_unless_pinned),
     ):
         assert protocol.begin_sync(weight_version=1, iter_buckets=iter_buckets)
         for bucket in iter_buckets(materialize=protocol.is_sender):
