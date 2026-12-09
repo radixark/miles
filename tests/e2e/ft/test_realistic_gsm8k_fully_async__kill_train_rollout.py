@@ -12,8 +12,8 @@ register_cuda_ci(
     labels=["ft-long"],
     hardware=["hopper", "blackwell"],
     num_gpus=8,
-    # Ray only: on Kubernetes, killing a trainer cell loses objects from the Mooncake object store
-    # (`get_into_ranges ... got -800`), a Kubernetes backend defect.
+    # Ray only: on Kubernetes, the trainer controller stalls for over 10 s late in the run, so its in-flight
+    # update_weights submits time out, both trainer cells are marked unreachable, and the run exits.
     cluster_backends=["ray"],
 )
 

@@ -10,12 +10,17 @@ class TestSynchronousRetry:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Retryable failures preserve the successful operation's exact result."""
-        clock = iter([0.0, 1.0])
+        now = [0.0]
         sleeps: list[float] = []
         attempts: list[int] = []
         result = object()
-        monkeypatch.setattr("miles.utils.retry_utils.time.monotonic", lambda: next(clock))
-        monkeypatch.setattr("miles.utils.retry_utils.time.sleep", sleeps.append)
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        monkeypatch.setattr("miles.utils.retry_utils.time.monotonic", lambda: now[0])
+        monkeypatch.setattr("miles.utils.retry_utils.time.sleep", fake_sleep)
 
         def operation() -> object:
             attempts.append(1)
@@ -35,20 +40,27 @@ class TestSynchronousRetry:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A retry cannot sleep beyond its deadline or replace the final operation error."""
-        clock = iter([0.0, 3.0, 5.0])
+        now = [0.0]
         sleeps: list[float] = []
         error = ConnectionError("last error")
-        monkeypatch.setattr("miles.utils.retry_utils.time.monotonic", lambda: next(clock))
-        monkeypatch.setattr("miles.utils.retry_utils.time.sleep", sleeps.append)
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        monkeypatch.setattr("miles.utils.retry_utils.time.monotonic", lambda: now[0])
+        monkeypatch.setattr("miles.utils.retry_utils.time.sleep", fake_sleep)
 
         def operation() -> None:
+            if not sleeps:
+                now[0] += 3.0
             raise error
 
         with pytest.raises(ConnectionError) as captured:
             retry_until_deadline_sync(operation, total_seconds=5, retry_if=lambda error: True, interval_seconds=10)
 
         assert captured.value is error
-        assert sleeps == [5, 2]
+        assert sleeps == [2.0]
 
     def test_an_attempt_that_outlasts_the_window_still_gets_its_retry(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A read that blocked for minutes on a vanished peer is retried; the retry is the one that finds the
@@ -68,6 +80,64 @@ class TestSynchronousRetry:
 
         assert retry_until_deadline_sync(operation, total_seconds=120, retry_if=lambda error: True) == 7
         assert len(attempts) == 2
+        assert sleeps == []
+
+    def test_a_later_attempt_that_outlasts_the_window_still_gets_its_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fast initial failures (e.g. Connection refused before pod deletion) must not stop a retry after a
+        subsequent attempt blocks past the deadline on TCP SYN retries."""
+        now = [0.0]
+        sleeps: list[float] = []
+        attempts: list[int] = []
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        monkeypatch.setattr("miles.utils.retry_utils.time.monotonic", lambda: now[0])
+        monkeypatch.setattr("miles.utils.retry_utils.time.sleep", fake_sleep)
+
+        def operation() -> int:
+            attempts.append(1)
+            if len(attempts) <= 2:
+                raise ConnectionError("connection refused")
+            if len(attempts) == 3:
+                now[0] += 538.0
+                raise ConnectionError("peer vanished")
+            return 7
+
+        assert retry_until_deadline_sync(operation, total_seconds=120, retry_if=lambda error: True) == 7
+        assert len(attempts) == 4
+        assert sleeps == [1.0, 1.0]
+
+    def test_a_permanent_failure_after_a_long_attempt_raises_without_extra_window(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Once a post-deadline retry also fails, the loop raises immediately instead of opening another window."""
+        now = [0.0]
+        sleeps: list[float] = []
+        attempts: list[int] = []
+        error = ConnectionError("still gone")
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        monkeypatch.setattr("miles.utils.retry_utils.time.monotonic", lambda: now[0])
+        monkeypatch.setattr("miles.utils.retry_utils.time.sleep", fake_sleep)
+
+        def operation() -> int:
+            attempts.append(1)
+            if len(attempts) == 2:
+                now[0] += 538.0
+            raise error
+
+        with pytest.raises(ConnectionError) as captured:
+            retry_until_deadline_sync(operation, total_seconds=120, retry_if=lambda error: True)
+
+        assert captured.value is error
+        assert len(attempts) == 3
         assert sleeps == [1.0]
 
     def test_nonretryable_errors_escape_without_sleeping(self, monkeypatch: pytest.MonkeyPatch) -> None:
