@@ -3,6 +3,7 @@ from __future__ import annotations
 import fcntl
 import logging
 import os
+import re
 import shlex
 import sys
 from abc import ABC, abstractmethod
@@ -313,6 +314,7 @@ class BaseCommandBackend(ABC):
             'echo "Starting Ray worker on $worker_ip"; '
             'ssh root@"$worker_ip" '
             '"pkill -9 sglang ; ray stop --force ; pkill -9 miles ; '
+            f"{_escape_for_double_quotes(_ray_token_auth_env_assignments())}"
             f"ray start --address={master_addr}:6379 --num-gpus {num_gpus_per_node} "
             f'--node-ip-address $worker_ip --disable-usage-stats{ray_worker_port_args()}" & '
             "done; wait"
@@ -423,6 +425,30 @@ def resolve_hardware(config: ExecuteTrainConfig) -> str:
     supported = get_args(config.__dataclass_fields__["hardware"].type)
     assert hardware in supported, f"{type(config).__name__} has no verified profile for {hardware}"
     return hardware
+
+
+# not RAY_AUTH_TOKEN: the token itself would land on a command line
+_RAY_TOKEN_AUTH_ENV_VARS = ("RAY_AUTH_MODE", "RAY_AUTH_TOKEN_PATH")
+
+
+def _ray_token_auth_env_assignments() -> str:
+    """Shell assignments that start a `ray start` on another host with this process's Ray token settings.
+
+    ssh does not carry the environment over, and a worker started without them cannot join a head that requires a token.
+    """
+    if os.environ.get("RAY_AUTH_MODE") == "token" and "RAY_AUTH_TOKEN" in os.environ:
+        raise ValueError(
+            "RAY_AUTH_TOKEN holds the token itself, and starting a worker over ssh would write it into a command line "
+            "and into the launcher's log. Write the token to a file that every node can read and set "
+            "RAY_AUTH_TOKEN_PATH to that file instead."
+        )
+    return "".join(
+        f"{name}={shlex.quote(os.environ[name])} " for name in _RAY_TOKEN_AUTH_ENV_VARS if name in os.environ
+    )
+
+
+def _escape_for_double_quotes(text: str) -> str:
+    return re.sub(r'([\\"$`])', r"\\\1", text)
 
 
 def _assert_train_args_name_no_other_deploy_component(train_argv: list[str], *, deploy_component: str) -> None:
