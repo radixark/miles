@@ -31,7 +31,7 @@ def prepare():
     U.exec_command_cpu("hf download Qwen/Qwen3-4B --local-dir /root/models/Qwen3-4B")
     U.hf_download_dataset("zhuzilin/dapo-math-17k")
     U.convert_checkpoint(model_name=MODEL_NAME, megatron_model_type=MODEL_TYPE, num_gpus_per_node=NUM_GPUS)
-    U.exec_command_cpu(f"rm -rf {SAVE_DIR} {DELTA_DIR} {LOCAL_CHECKPOINT_DIR}")
+    U.exec_command_cpu(f"rm -rf {SAVE_DIR} {SAVE_DIR}_resumed {DELTA_DIR} {LOCAL_CHECKPOINT_DIR}")
 
 
 def execute(mode: str, ckpt_step: int | None = None):
@@ -39,11 +39,13 @@ def execute(mode: str, ckpt_step: int | None = None):
     ckpt_args = (
         f"--hf-checkpoint /root/models/{MODEL_NAME}/ "
         f"--ref-load /root/models/{MODEL_NAME}_torch_dist "
-        f"--save {SAVE_DIR} "
         "--save-interval 1 "
     )
-    if mode == "load":
-        ckpt_args += f"--load {SAVE_DIR} --ckpt-step {ckpt_step} "
+    if mode == "save":
+        ckpt_args += f"--save {SAVE_DIR} "
+    else:
+        # a rollback: the resumed run re-does rollouts the saved run already recorded, so it records elsewhere
+        ckpt_args += f"--load {SAVE_DIR} --ckpt-step {ckpt_step} --save {SAVE_DIR}_resumed "
 
     rollout_args = (
         "--prompt-data /root/datasets/dapo-math-17k/dapo-math-17k.jsonl "
@@ -84,7 +86,9 @@ def execute(mode: str, ckpt_step: int | None = None):
 
     optimizer_args = (
         "--optimizer adam "
-        "--lr 1e-6 "
+        # large enough that the bf16 weights change every step: with unchanged weights every delta is empty and
+        # a stale local checkpoint would hold the right bytes by coincidence
+        "--lr 2e-4 "
         "--lr-decay-style constant "
         "--weight-decay 0.1 "
         "--adam-beta1 0.9 "
