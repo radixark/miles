@@ -306,10 +306,6 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
 
 def execute(case: CaseConfig, *, wandb_file: str) -> None:
     U = command_utils.default_config().create_backend()
-    if case.use_r3:
-        # Loosen replay mismatch threshold for GLM-4.7-Flash
-        os.environ["MILES_TEST_R3_THRESHOLD"] = "0.05"
-
     train_args = build_train_args(case, wandb_file=wandb_file)
 
     U.execute_train(
@@ -317,6 +313,10 @@ def execute(case: CaseConfig, *, wandb_file: str) -> None:
         num_gpus_per_node=case.num_gpus_per_node + (0 if case.colocate else case.rollout_num_gpus),
         megatron_model_type=MODEL_TYPE,
         train_script="train_async.py" if case.fully_async else "train.py",
-        # CI hosts lack nvidia_peermem; use dmabuf
-        extra_env_vars={"WITH_NVIDIA_PEERMEM": "0"} if case.update_weight_transfer_mode == "p2p" else {},
+        extra_env_vars={
+            # CI hosts lack nvidia_peermem; use dmabuf
+            **({"WITH_NVIDIA_PEERMEM": "0"} if case.update_weight_transfer_mode == "p2p" else {}),
+            # Loosen replay mismatch threshold for GLM-4.7-Flash
+            **({"MILES_TEST_R3_THRESHOLD": "0.05"} if case.use_r3 else {}),
+        },
     )
