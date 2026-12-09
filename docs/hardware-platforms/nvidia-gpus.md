@@ -18,12 +18,11 @@ SGLANG_ARGS+=(
 )
 ```
 
-Measured on 8x H200 with colocated Megatron training (median rollout time,
-rollouts 2-8):
+Measured on 8x H200 with colocated Megatron training and custom all-reduce v2
+on (median rollout time, rollouts 2-8):
 
 | Model | Engine | Fusion on | Fusion off |
 |---|---|---|---|
 | Qwen3.8-27B (dense) | TP4 | 66.5 s | 60.0 s |
-| Qwen3.6-35B-A3B (MoE) | TP8 | 105.3 s | 95.4 s |
 
 Blackwell has not been measured; keep the default there until it is.
