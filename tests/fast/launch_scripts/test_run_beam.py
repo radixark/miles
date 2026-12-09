@@ -3,7 +3,13 @@ import sys
 import pytest
 from tests.ci.ci_register import register_cpu_ci
 from tests.fast.launch_scripts.model_args_harness import expand_model_args
-from tests.fast.launch_scripts.py_harness import REPO_ROOT, import_launch_script
+from tests.fast.launch_scripts.py_harness import (
+    REPO_ROOT,
+    call_entrypoint,
+    freeze_environment,
+    import_launch_script,
+    install_command_recorder,
+)
 
 register_cpu_ci(est_time=15, suite="stage-a-cpu", labels=[])
 
@@ -49,8 +55,10 @@ def test_recipe_passes_argument_validation(monkeypatch, tmp_path, script, overri
 
 def test_a_new_run_refuses_an_output_dir_with_a_checkpoint(monkeypatch, tmp_path):
     """Until the new run's first save, --resume would load the checkpoint already there."""
-    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    freeze_environment(monkeypatch)
+    recording = install_command_recorder(monkeypatch)
     (tmp_path / "latest_checkpointed_iteration.txt").write_text("100")
     recipe = import_launch_script(REPO_ROOT / "scripts/run_beam.py")
     with pytest.raises(ValueError, match="holds a checkpoint"):
-        recipe._train(recipe.ScriptArgs(run_id="test", output_dir=str(tmp_path)))
+        call_entrypoint(recipe, "train", {"run_id": "test", "output_dir": str(tmp_path)}, sandbox=tmp_path)
+    assert not recording.commands, "the launcher issued commands before refusing"
