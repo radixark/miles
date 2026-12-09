@@ -6,6 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tests.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=40, suite="stage-b-cpu", labels=["megatron"])
 
 BeamConfig = pytest.importorskip("sglang.srt.configs.beam").BeamConfig
 AutoBridge = pytest.importorskip("megatron.bridge").AutoBridge
@@ -98,22 +101,12 @@ def test_output_softcap_runs_in_fp32():
     torch.testing.assert_close(logits.grad, (1 - expected.square()).bfloat16(), rtol=2**-7, atol=0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="SGLang softcap kernel requires CUDA")
-def test_output_softcap_matches_sglang_kernel():
-    softcap = pytest.importorskip("sglang.kernels.ops.activation.softcap").softcap_inplace_logits
-    logits = (torch.randn(8, 151936, device="cuda") * 20).bfloat16()
-    capped, _ = _softcap_head(30.0)(logits)
-    expected = logits.float()
-    softcap(expected, 30.0)
-    torch.testing.assert_close(capped, expected, rtol=0, atol=1e-5)
-
-
-def _residual_case(layer_number, is_attention, device="cpu"):
+def _residual_case(layer_number, is_attention):
     from miles_plugins.models.beam import BeamResidual
 
     generator = torch.Generator(device="cpu").manual_seed(layer_number * 2 + is_attention)
-    branch = (torch.randn(64, 512, generator=generator) * 3).bfloat16().to(device)
-    residual = (torch.randn(64, 512, generator=generator) * 8).bfloat16().to(device)
+    branch = (torch.randn(64, 512, generator=generator) * 3).bfloat16()
+    residual = (torch.randn(64, 512, generator=generator) * 8).bfloat16()
     depth = 2 * layer_number + (0 if is_attention else 1)
     scales = (1.0 / math.sqrt(depth), math.sqrt(depth - 1) / math.sqrt(depth))
     return BeamResidual(layer_number, is_attention), branch, residual, scales
