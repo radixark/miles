@@ -11,6 +11,7 @@ import math
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import torch
 from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_kernel as sk
 from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask as sm
@@ -34,12 +35,16 @@ def _skip_blocks_across_segments(mask_info, segment_ids, block_q: int, block_kv:
     overlaps = (q_seg.min(-1)[:, None] <= kv_seg.max(-1)[None, :]) & (
         kv_seg.min(-1)[None, :] <= q_seg.max(-1)[:, None]
     )
-    data_next = mask_info.data_next.astype(jnp.int32)
-    rows = jnp.arange(data_next.shape[-2], dtype=jnp.int32)[None, :, None]
-    cols = jnp.arange(data_next.shape[-1], dtype=jnp.int32)[None, None, :]
-    shares_segment = overlaps[data_next, cols] if is_dkv else overlaps[rows, data_next]
+    # a static one-hot instead of a gather: a gathered mask is copied into the kernel, a fused one is not
+    data_next = np.asarray(mask_info.data_next)
+    if is_dkv:
+        picks_block = data_next[..., None] == np.arange(num_q)
+        shares_segment = (picks_block & overlaps.T[None, None]).any(-1)
+    else:
+        picks_block = data_next[..., None] == np.arange(num_kv)
+        shares_segment = (picks_block & overlaps[None, :, None]).any(-1)
     block_mask = jnp.where(shares_segment, mask_info.block_mask, 0).astype(mask_info.block_mask.dtype)
-    data_next = jnp.where(block_mask == 0, 0, data_next).astype(mask_info.data_next.dtype)
+    data_next = jnp.where(block_mask == 0, 0, data_next).astype(data_next.dtype)
     return mask_info._replace(block_mask=block_mask, data_next=data_next)
 
 
