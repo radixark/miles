@@ -134,6 +134,7 @@ def _capture_baseline(protocol: UpdateWeightFromDiskDelta, tmp_path) -> None:
     protocol.args.hf_checkpoint = "/fake/hf"
     protocol._snapshot = {}
     protocol.is_sender = False
+    protocol._publishes = False
 
     with (
         patch(f"{_MODULE}.dist") as dist_mock,
@@ -168,6 +169,7 @@ def test_non_source_rank_waits_for_baseline_materialization(tmp_path):
     protocol.args.hf_checkpoint = "/fake/hf"
     protocol._snapshot = {}
     protocol.is_sender = False
+    protocol._publishes = False
 
     with (
         patch(f"{_MODULE}.dist") as dist_mock,
