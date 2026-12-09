@@ -315,15 +315,9 @@ def _train_args(args: ScriptArgs, *, colocate: bool) -> list[str]:
 
 
 def _check_resume(directory: Path) -> None:
-    tracker = directory / "latest_checkpointed_iteration.txt"
-    if not tracker.is_file():
+    # without the tracker Miles would read output-dir as an HF checkpoint
+    if not (directory / "latest_checkpointed_iteration.txt").is_file():
         raise ValueError("Resume requires an existing Miles checkpoint in output-dir")
-    iteration = int(tracker.read_text().strip())
-    if (
-        not (directory / f"iter_{iteration:07d}").is_dir()
-        or not (directory / "rollout" / f"global_dataset_state_dict_{iteration}.pt").is_file()
-    ):
-        raise ValueError("Resume requires checkpoint shards and rollout dataset state")
 
 
 def _prepare(args: ScriptArgs) -> None:
