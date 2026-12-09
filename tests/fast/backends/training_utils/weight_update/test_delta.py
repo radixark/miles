@@ -1,12 +1,15 @@
 from argparse import Namespace
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 import safetensors.torch
 import torch
+from tests.fast.dist_utils import init_gloo, run_multiprocess
 
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocols.delta import UpdateWeightFromDiskDelta
 from miles.utils.disk_delta import CheckpointIndex
 
@@ -156,6 +159,7 @@ def _make_protocol(checkpoint: Path, tmp_path: Path) -> UpdateWeightFromDiskDelt
     )
     protocol.rollout_engines = []
     protocol.is_sender = True
+    protocol._publishes = True
     return protocol
 
 
@@ -235,3 +239,74 @@ def test_baseline_validation_rejects_duplicate_tensors(tmp_path: Path) -> None:
                 weight_version=0,
                 iter_buckets=lambda **kwargs: [[("a", torch.zeros(2, 3)), ("a", torch.zeros(2, 3))]],
             )
+
+
+def _bytes(tensor: torch.Tensor) -> bytes:
+    return tensor.reshape(-1).view(torch.uint8).numpy().tobytes()
+
+
+def _publish_with_experts_left_on_their_ranks(rank: int, world_size: int, port: int, *, tmp_path: Path) -> None:
+    init_gloo(rank, world_size, port=port)
+    baseline = {"dense": torch.zeros(4), **{f"experts.{r}": torch.zeros(4) for r in range(world_size)}}
+    updated = {name: tensor + 1 + index for index, (name, tensor) in enumerate(baseline.items())}
+    checkpoint = tmp_path / "hf"
+    if rank == 0:
+        checkpoint.mkdir()
+        safetensors.torch.save_file(baseline, checkpoint / "model.safetensors")
+    torch.distributed.barrier()
+
+    protocol = _make_protocol(checkpoint, tmp_path)
+    protocol.is_sender = rank == 0
+    receiver = _DeltaReceiver({name: _bytes(tensor) for name, tensor in baseline.items()})
+    protocol.rollout_engines = [receiver]
+
+    def iter_buckets(*, materialize: bool):
+        if materialize:
+            yield [("dense", updated["dense"])]
+        yield [(f"experts.{rank}", updated[f"experts.{rank}"])]
+
+    with (
+        patch(f"{_DELTA_MODULE}.get_gloo_group", return_value=None),
+        patch.object(torch, "empty", side_effect=RuntimeError("CPU test has no pinned memory")),
+    ):
+        assert protocol.begin_sync(weight_version=1, iter_buckets=iter_buckets)
+        for bucket in iter_buckets(materialize=protocol.is_sender):
+            protocol.send_bucket(bucket)
+        protocol.after_base_weights()
+        protocol.finalize(weight_version=1)
+
+    assert set(protocol._snapshot) == ({"dense"} if rank == 0 else set()) | {f"experts.{rank}"}
+    if rank == 0:
+        assert receiver.weights == {name: bytearray(_bytes(tensor)) for name, tensor in updated.items()}
+        assert protocol.update_weight_metrics["perf/update_weights_density"] > 0
+
+
+def test_each_rank_publishes_the_experts_it_holds(tmp_path: Path) -> None:
+    """Without the EP gather a rank that sends no gathered tensor still diffs and writes its own experts, and
+    the engine reconstructs the whole model from every rank's file."""
+    run_multiprocess(partial(_publish_with_experts_left_on_their_ranks, tmp_path=tmp_path), world_size=2)
+
+
+@pytest.mark.parametrize(("gather_ep", "publishes"), [(False, True), (True, False)])
+def test_a_rank_past_the_first_of_its_replica_set_publishes_only_ungathered_experts(
+    tmp_path: Path, gather_ep: bool, publishes: bool
+) -> None:
+    protocol = _make_protocol(tmp_path, tmp_path)
+
+    with (
+        patch(f"{_DELTA_MODULE}.get_data_replica_rank_and_size", return_value=(1, 2)) as replica,
+        patch(f"{_DELTA_MODULE}.create_rollout_cell_updaters", return_value={}),
+    ):
+        protocol.connect(
+            rollout_engines=[],
+            engine_gpu_counts=None,
+            engine_gpu_offsets=None,
+            engine_cell_ids=[],
+            parallel_state=None,
+            placement=WeightUpdatePlacement(gather_pp=False, gather_ep=gather_ep),
+            selector="target",
+        )
+
+    assert not protocol.is_sender
+    assert protocol._publishes == publishes
+    assert replica.call_args.args[1] == WeightUpdatePlacement(gather_pp=False)
