@@ -39,6 +39,7 @@ _TRAIN_BACKEND_DEFAULTS: dict[str, Any] = dict(
 _RESOLVED_AFTER_PARSING: dict[str, Any] = dict(
     offload_train=False,
     offload_rollout=False,
+    use_distributed_post_explicit=False,
     eval_uses_snapshots=False,
     starts_inference_engines=True,
     use_critic=False,

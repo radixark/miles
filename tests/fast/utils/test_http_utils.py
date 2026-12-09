@@ -835,6 +835,45 @@ async def test_distributed_post_decodes_stream_in_poster_actor(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_cancelling_a_distributed_post_cancels_the_remote_actor_task(monkeypatch):
+    """Cancelling the local await must forward cancellation to the poster actor so the HTTP request aborts."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cancelled: list[object] = []
+
+    class _PendingRef:
+        def __await__(self):
+            async def _wait():
+                started.set()
+                await release.wait()
+
+            return _wait().__await__()
+
+    pending_ref = _PendingRef()
+
+    def refuse_local_fallback():
+        pytest.fail("cancelled distributed post unexpectedly fell back to the local client")
+
+    monkeypatch.setattr(ray, "cancel", cancelled.append)
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(
+        http_utils,
+        "_post_actors",
+        [SimpleNamespace(do_post=SimpleNamespace(remote=lambda *_args, **_kwargs: pending_ref))],
+    )
+    monkeypatch.setattr(http_utils, "_rollout_client", refuse_local_fallback)
+
+    task = asyncio.create_task(http_utils.post("http://engine/generate", {"prompt": "hello"}))
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cancelled == [pending_ref]
+
+
+@pytest.mark.asyncio
 async def test_distributed_post_propagates_no_retry_status_error_without_local_fallback(monkeypatch):
     actor = _run_init_ray_distributed_post(monkeypatch).actor_class(concurrency=1)
     await actor._client.aclose()
@@ -951,6 +990,42 @@ class TestInitHttpClientConcurrency:
     def test_no_client_without_gpus_or_snapshot_eval(self, monkeypatch):
         _, client = self._init(monkeypatch, self._args(eval_uses_snapshots=False))
         assert client is None
+
+
+class TestInitHttpClientRayFallback:
+    def _args(self, *, explicit: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            inference_runtime_mut_state=InferenceRuntimeMutState(engine_count=1, eval_engine_count=0),
+            eval_uses_snapshots=False,
+            sglang_server_concurrency=512,
+            use_distributed_post=True,
+            use_distributed_post_explicit=explicit,
+        )
+
+    def test_default_distributed_post_falls_back_to_local_when_ray_is_uninitialized(self, monkeypatch, caplog):
+        """A process without a Ray client keeps the local pool when distributed post came from the default."""
+        monkeypatch.setattr(ray, "is_initialized", lambda: False)
+        monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+        monkeypatch.setattr(
+            http_utils,
+            "_init_ray_distributed_post",
+            lambda _args: pytest.fail("should not initialize Ray poster actors without Ray"),
+        )
+
+        http_utils.init_http_client(self._args(explicit=False))
+
+        assert not http_utils._distributed_post_enabled
+        assert "Ray is not initialized" in caplog.text
+
+    def test_explicit_distributed_post_raises_when_ray_is_uninitialized(self, monkeypatch):
+        """An operator who explicitly asked for --use-distributed-post must fail rather than silently run locally."""
+        monkeypatch.setattr(ray, "is_initialized", lambda: False)
+        monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+
+        with pytest.raises(RuntimeError, match="--use-distributed-post"):
+            http_utils.init_http_client(self._args(explicit=True))
+
+        assert not http_utils._distributed_post_enabled
 
 
 def test_http_utilities_import_without_router_logging_initialization() -> None:

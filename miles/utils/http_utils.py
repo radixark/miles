@@ -424,6 +424,16 @@ def init_http_client(args):
 
     # Optionally initialize distributed POST via Ray without changing interfaces
     if args.use_distributed_post:
+        import ray
+
+        if not ray.is_initialized():
+            if args.use_distributed_post_explicit:
+                raise RuntimeError(
+                    "--use-distributed-post requires an initialized Ray client (ray.is_initialized() is False)."
+                )
+            # the default under --cluster-backend ray; a process without a Ray client keeps the local pool
+            logger.warning("[http_utils] Ray is not initialized in this process; posting from the local client")
+            return
         _init_ray_distributed_post(args)
         _distributed_post_enabled = True
 
@@ -486,9 +496,10 @@ def _init_ray_distributed_post(args):
         node_id = node["NodeID"]
         scheduling = NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
         for _ in range(args.num_gpus_per_node):
+            # Owned by the process that calls init_http_client (the rollout executor), so the
+            # actors go away with the run instead of outliving it on a shared Ray cluster.
             actor = _HttpPosterActor.options(
                 name=None,
-                lifetime="detached",
                 scheduling_strategy=scheduling,
                 max_concurrency=per_actor_conc,
                 # Use tiny CPU to schedule
@@ -523,7 +534,7 @@ async def post(
         try:
             actor = _next_actor()
             if actor is not None:
-                return await actor.do_post.remote(
+                ref = actor.do_post.remote(
                     url,
                     payload,
                     max_retries,
@@ -532,6 +543,15 @@ async def post(
                     response_decoder=response_decoder,
                     response_timeout=response_timeout,
                 )
+                try:
+                    return await ref
+                except asyncio.CancelledError:
+                    # Cancelling the local await leaves the actor's HTTP request running and holds the engine slot;
+                    # cancel the remote task so the async actor closes the connection before we re-raise.
+                    import ray
+
+                    ray.cancel(ref)
+                    raise
         except ResponseDecodeError:
             # A completed decoder failure is not an actor outage; do not replay it locally.
             raise
