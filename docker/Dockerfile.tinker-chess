@@ -4,6 +4,7 @@ ARG MILES_SOURCE_COMMIT
 LABEL org.opencontainers.image.revision="${MILES_SOURCE_COMMIT}"
 
 WORKDIR /root/miles
+RUN pip install --no-deps tinker==0.39.0
 COPY miles/ miles/
 COPY miles_plugins/ miles_plugins/
 COPY scripts/ scripts/
