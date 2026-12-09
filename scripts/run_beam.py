@@ -54,7 +54,6 @@ Examples:
       --output-dir /root/shared_data/beam-colocate-run
 """
 
-import json
 import os
 import shlex
 from dataclasses import dataclass, field
@@ -75,13 +74,6 @@ ROLLOUT_GPUS_PER_ENGINE = 16
 PROMPT_LENGTH = 1024
 RESPONSE_LENGTH = 4096
 CONTEXT_LENGTH = PROMPT_LENGTH + RESPONSE_LENGTH
-# DAPO-Math-17K wraps every problem in this answer-format instruction; AIME25 ships bare problems
-# while the grader requires \boxed{}, so eval prompts get the same wrapping (see `prepare`).
-ANSWER_FORMAT_PREFIX = (
-    "Solve the following math problem step by step. The last line of your response should be of the "
-    "form Answer: \\boxed{$Answer} where $Answer is the answer to the problem.\n\n"
-)
-ANSWER_FORMAT_SUFFIX = '\n\nRemember to put your answer on its own line after "Answer:".'
 EVAL_FILE = "aime-2025/aime-2025-answer-format.jsonl"
 
 
@@ -325,7 +317,9 @@ def _prepare(args: ScriptArgs) -> None:
     backend.exec_command_cpu(shlex.join(["hf", "download", args.model_id, "--local-dir", args.model_dir]))
     backend.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
     backend.hf_download_dataset("zhuzilin/aime-2025", data_dir=args.data_dir)
-    _write_answer_format_eval(Path(args.data_dir))
+    # AIME25 ships bare problems, and the grader requires the \boxed{} the training prompts ask for
+    wrap = [f"{U.repo_base_dir}/examples/beam/answer_format.py", f"{args.data_dir}/aime-2025/aime-2025.jsonl"]
+    backend.exec_command_cpu(shlex.join(["python", *wrap, f"{args.data_dir}/{EVAL_FILE}"]))
 
 
 @app.command()
@@ -333,16 +327,6 @@ def _prepare(args: ScriptArgs) -> None:
 def prepare(args: ScriptArgs):
     """Download the HF checkpoint into model-dir and both datasets into data-dir."""
     _prepare(args)
-
-
-def _write_answer_format_eval(data_dir: Path) -> None:
-    """AIME25 with the training prompts' answer-format instruction around each problem."""
-    rows = [json.loads(line) for line in (data_dir / "aime-2025/aime-2025.jsonl").read_text().splitlines() if line]
-    with open(data_dir / EVAL_FILE, "w") as f:
-        for row in rows:
-            *history, last = row["prompt"]
-            last = {**last, "content": ANSWER_FORMAT_PREFIX + last["content"] + ANSWER_FORMAT_SUFFIX}
-            f.write(json.dumps({**row, "prompt": [*history, last]}) + "\n")
 
 
 @app.command()
