@@ -845,7 +845,7 @@ class TinkerService:
             raise UserInputError(f"this gateway serves {self.config.base_model!r}, not {base_model!r}")
         model_path = payload.get("model_path")
         sampling_session = None
-        inflight = None
+        inflight_sample = None
         if payload.get("sampling_session_id"):
             sampling_session_id = payload["sampling_session_id"]
             sampling_session = self.sampling_sessions.get(sampling_session_id)
@@ -864,7 +864,7 @@ class TinkerService:
                 return request_id, sequence_ids
             if model_path is None and sampling_session.inflight is not None:
                 model_id, save = sampling_session.inflight
-                inflight = (self.get_model(tenant, model_id), sampling_session_id, save)
+                inflight_sample = (self.get_model(tenant, model_id), sampling_session_id, save)
         validate_sample_payload(payload, self.config)
         params = payload["sampling_params"]
         # the shared sampling/training window takes precedence over the requested generation maximum
@@ -881,10 +881,10 @@ class TinkerService:
             if model_path
             else (None, None)
         )
-        future = self.futures.create(inflight[0].model_id if inflight is not None else model_path or "base", tenant)
+        future = self.futures.create(model_path or "base", tenant)
         sequence_ids = [f"seq-{uuid.uuid4().hex}" for _ in range(payload.get("num_samples", 1))]
         task = asyncio.create_task(
-            self._run_sample(future.request_id, sequence_ids, payload, lora_name, lora_path, inflight)
+            self._run_sample(future.request_id, sequence_ids, payload, lora_name, lora_path, inflight_sample)
         )
         session_id = sampling_session.session_id if sampling_session is not None else None
         self._sample_tasks[future.request_id] = (task, session_id)
@@ -901,13 +901,13 @@ class TinkerService:
         payload: dict,
         lora_name: str | None,
         lora_path: str | None = None,
-        inflight: tuple[ModelRecord, str, int] | None = None,
+        inflight_sample: tuple[ModelRecord, str, int] | None = None,
     ) -> None:
         try:
-            if inflight is None:
+            if inflight_sample is None:
                 result = await self.backend.sample(payload, lora_name, lora_path)
             else:
-                result = await self._sample_inflight(payload, *inflight)
+                result = await self._sample_inflight(payload, *inflight_sample)
         except asyncio.CancelledError:
             self.futures.fail(request_id, "cancelled", "user")
         except UserInputError as error:
