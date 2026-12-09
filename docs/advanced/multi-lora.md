@@ -128,7 +128,8 @@ version on the client, with `tinker-cookbook==0.5.9` for the cookbook. The
 cookbook only requires `tinker>=0.35`, so install the SDK pin explicitly. It supports:
 
 - Training: `forward`, `forward_backward`, `optim_step`, `save_state`,
-  `load_state`, and `save_weights_for_sampler`, with the Adam optimizer only.
+  `load_state`, and `save_weights_for_sampler` (`kind="snapshot"` only; `"inflight"` is rejected),
+  with the Adam optimizer only.
 - Losses: `cross_entropy`, `importance_sampling`, `ppo`, `cispo`, and `dro`, with
   1-D per-token inputs. 2-D soft targets are not supported.
 - LoRA targets: the `attn`, `mlp`, and `unembed` groups, matching the SDK's
