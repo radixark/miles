@@ -63,7 +63,7 @@ def prepare(args: ScriptArgs):
         hf_checkpoint=args.hf_checkpoint,
         megatron_path=args.megatron_path,
         extra_args="--tensor-model-parallel-size 2 --pipeline-model-parallel-size 1",
-        env_vars={"CONVERT_KEEP_PP1": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1"},
+        command_env_vars={"CONVERT_KEEP_PP1": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1"},
     )
 
 

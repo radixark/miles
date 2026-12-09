@@ -118,7 +118,7 @@ def prepare():
         f"{_extra_high_precision_layers_hf_args()}",
         f"{MODEL_DIR}/{NVFP4_MODEL_NAME}",
         # the quantizer reads the NVFP4 recipe from its env
-        env_vars=NVFP4_ENV,
+        command_env_vars=NVFP4_ENV,
     )
 
     U.convert_checkpoint(
@@ -135,7 +135,7 @@ def prepare():
         dir_dst=MODEL_DIR,
         hf_checkpoint=f"{MODEL_DIR}/{MODEL_NAME}",
         megatron_path=MEGATRON_PATH,
-        env_vars=NVFP4_ENV,
+        command_env_vars=NVFP4_ENV,
     )
 
 
