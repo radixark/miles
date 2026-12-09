@@ -2,8 +2,8 @@
 
 The backend comes from the environment, as for any launcher. Each channel
 `.claude/rules/cluster-backend-parity.md` allows is driven through it, and a probe the work runs
-reports what arrived: the command's `env_vars`, the Miles tree on the import path, the GPUs asked
-for, a file on the shared directories, captured output, and the multi-node placeholders. Then a real
+reports what arrived: the command's `command_env_vars`, the Miles tree on the import path, the GPUs
+asked for, a file on the shared directories, captured output, and the multi-node placeholders. Then a real
 launcher runs unchanged from its CLI, and every trainer rank and every SGLang engine reports the env
 and the import path the launch passed.
 """
@@ -38,7 +38,9 @@ def run_ci(*, num_gpus: int, model_name: str) -> None:
 
 def _check_gpu_command(backend, record_dir: Path, *, num_gpus: int) -> None:
     backend.exec_command_gpu(
-        f"python3 {_PROBE} --out {record_dir}/gpu.json", num_gpus_per_node=num_gpus, env_vars={PROBE_ENV_VAR: "gpu"}
+        f"python3 {_PROBE} --out {record_dir}/gpu.json",
+        num_gpus_per_node=num_gpus,
+        command_env_vars={PROBE_ENV_VAR: "gpu"},
     )
     record = _read(record_dir / "gpu.json")
     assert record["probe"] == "gpu", record
@@ -49,7 +51,7 @@ def _check_gpu_command(backend, record_dir: Path, *, num_gpus: int) -> None:
 
 def _check_captured_output(backend) -> None:
     output = backend.exec_command_gpu(
-        f"printenv {PROBE_ENV_VAR}", capture_output=True, env_vars={PROBE_ENV_VAR: "captured"}
+        f"printenv {PROBE_ENV_VAR}", capture_output=True, command_env_vars={PROBE_ENV_VAR: "captured"}
     )
     assert output.strip().splitlines()[-1] == "captured", output
 
