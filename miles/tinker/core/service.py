@@ -83,7 +83,7 @@ class TinkerService:
         self.free_slots = set(range(config.n_slots))
         self._wake = asyncio.Event()
         self._trainer_lock = asyncio.Lock()
-        self._sample_tasks: dict[str, tuple] = {}  # request_id -> (task, session_id)
+        self._sample_tasks: dict[str, tuple] = {}  # request_id -> (task, session_id, model_path)
         self._create_tasks: set = set()
         self._cleanup_tasks: set = set()
         # two cleanups would race on the same .deleting dirs
@@ -137,7 +137,12 @@ class TinkerService:
                 await self._wake.wait()
                 self._wake.clear()
         finally:
-            tasks = [sweep_task, expiry_task, *self._create_tasks, *(task for task, _ in self._sample_tasks.values())]
+            tasks = [
+                sweep_task,
+                expiry_task,
+                *self._create_tasks,
+                *(entry[0] for entry in self._sample_tasks.values()),
+            ]
             for task in tasks:
                 task.cancel()
             # Cleanup failures must not replace the error that stopped the dispatcher.
@@ -506,12 +511,36 @@ class TinkerService:
             "path": f"tinker://{record.model_id}/sampler_weights/{version}",
         }
         await self._set_expiry_after_commit(result["path"], written.commit_id, payload["ttl_seconds"])
-        if payload.get("sampler_path") is None:
+        if payload["kind"] == "inflight":
+            # the commit above is what moves every inflight session of this model to the new export
+            record.inflight_exports.append(result["path"])
+            await self._delete_replaced_inflight_exports(record)
+            result["sampling_session_id"] = self._new_sampling_session(
+                record.tenant, record.session_id, None, inflight_model_id=record.model_id
+            )
+        elif payload.get("sampler_path") is None:
             # unnamed saves return a sampling session bound to the new version
             result["sampling_session_id"] = self._new_sampling_session(
                 record.tenant, record.session_id, result["path"]
             )
         return result
+
+    async def _delete_replaced_inflight_exports(self, record: ModelRecord) -> None:
+        """Requires the trainer lock. An export a sample still runs on stays until a later inflight save."""
+        sampled = {model_path for _, _, model_path in self._sample_tasks.values()}
+        async with self._expiry_lock:
+            for tinker_path in [path for path in record.inflight_exports[:-1] if path not in sampled]:
+                name = parse_tinker_path(tinker_path)[2]
+                root = os.path.dirname(
+                    resolve_checkpoint_dir(self.config.checkpoint_root, record.model_id, "sampler_weights", name)
+                )
+                try:
+                    await self._delete_checkpoint(tinker_path, root, name, record.tenant)
+                except OSError:
+                    # the save is committed; a storage failure only keeps the old export until the next save
+                    logger.exception(f"could not delete replaced inflight export {tinker_path}")
+                else:
+                    record.inflight_exports.remove(tinker_path)
 
     async def _save_weights_external(self, record: ModelRecord, payload: dict) -> dict:
         """The official Tinker export of the adapter, for download (get_external_weights_urls)."""
@@ -711,14 +740,21 @@ class TinkerService:
         session.sampling_sessions_by_seq[seq_id] = sampling_session_id
         return sampling_session_id
 
-    def _new_sampling_session(self, tenant: str, session_id: str, model_path: str | None) -> str:
+    def _new_sampling_session(
+        self, tenant: str, session_id: str, model_path: str | None, inflight_model_id: str | None = None
+    ) -> str:
         if model_path is not None:
             resolve_sampler_checkpoint(self.config, tenant, model_path, self.backend.resolve_adapter)
         sampling_session_id = f"sampling-{uuid.uuid4().hex}"
         self.sampling_sessions[sampling_session_id] = SamplingSessionRecord(
-            tenant=tenant, model_path=model_path, session_id=session_id
+            tenant=tenant, model_path=model_path, session_id=session_id, inflight_model_id=inflight_model_id
         )
         return sampling_session_id
+
+    def _sampled_path(self, session: SamplingSessionRecord) -> str | None:
+        if session.inflight_model_id is None:
+            return session.model_path
+        return self.get_model(session.tenant, session.inflight_model_id).inflight_exports[-1]
 
     def get_sampler(self, tenant: str, sampling_session_id: str) -> dict:
         session = self.sampling_sessions.get(sampling_session_id)
@@ -729,7 +765,7 @@ class TinkerService:
         return {
             "sampler_id": sampling_session_id,
             "base_model": self.config.base_model,
-            "model_path": session.model_path,
+            "model_path": self._sampled_path(session),
         }
 
     def submit_sample(self, tenant: str, payload: dict) -> tuple[str, list[str]]:
@@ -747,7 +783,7 @@ class TinkerService:
                 )
             if sampling_session.tenant != tenant:
                 raise OwnershipError("sampling session does not belong to this tenant")
-            model_path = model_path or sampling_session.model_path
+            model_path = model_path or self._sampled_path(sampling_session)
             seq_id = validate_seq_id(payload["seq_id"], "seq_id", minimum=0)
             if (previous := sampling_session.samples_by_seq.get(seq_id)) is not None:
                 request_id, sequence_ids = previous
@@ -774,7 +810,7 @@ class TinkerService:
         sequence_ids = [f"seq-{uuid.uuid4().hex}" for _ in range(payload.get("num_samples", 1))]
         task = asyncio.create_task(self._run_sample(future.request_id, sequence_ids, payload, lora_name, lora_path))
         session_id = sampling_session.session_id if sampling_session is not None else None
-        self._sample_tasks[future.request_id] = (task, session_id)
+        self._sample_tasks[future.request_id] = (task, session_id, model_path)
         task.add_done_callback(lambda _t, rid=future.request_id: self._sample_tasks.pop(rid, None))
         task.add_done_callback(self._observe_background_task)
         if sampling_session is not None:
@@ -857,7 +893,7 @@ class TinkerService:
             if record.session_id in session_ids:
                 del self.sampling_sessions[sampling_session_id]
 
-        for request_id, (task, session_id) in list(self._sample_tasks.items()):
+        for request_id, (task, session_id, _) in list(self._sample_tasks.items()):
             if session_id in session_ids:
                 logger.warning(f"{error} for session of sample {request_id}; cancelling")
                 self.futures.fail(request_id, error, "user")

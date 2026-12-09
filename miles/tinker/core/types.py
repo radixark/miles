@@ -107,6 +107,8 @@ class ModelRecord:
     slot_initialized: bool = False
     # failed publications burn their version number, leaving gaps
     next_sampler_version: int = 1
+    # undeleted inflight exports, oldest first; the model's inflight sampling sessions sample the last
+    inflight_exports: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -122,4 +124,6 @@ class SamplingSessionRecord:
     tenant: str
     model_path: str | None
     session_id: str
+    # set for kind="inflight": samples this model's newest inflight export, and model_path is None
+    inflight_model_id: str | None = None
     samples_by_seq: dict[int, tuple[str, list[str]]] = field(default_factory=dict)

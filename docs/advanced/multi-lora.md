@@ -128,8 +128,7 @@ version on the client, with `tinker-cookbook==0.5.9` for the cookbook. The
 cookbook only requires `tinker>=0.35`, so install the SDK pin explicitly. It supports:
 
 - Training: `forward`, `forward_backward`, `optim_step`, `save_state`,
-  `load_state`, and `save_weights_for_sampler` (`kind="snapshot"` only; `"inflight"` is rejected),
-  with the Adam optimizer only.
+  `load_state`, and `save_weights_for_sampler`, with the Adam optimizer only.
 - Losses: `cross_entropy`, `importance_sampling`, `ppo`, `cispo`, and `dro`, with
   1-D per-token inputs. 2-D soft targets are not supported.
 - LoRA targets: the `attn`, `mlp`, and `unembed` groups, matching the SDK's
@@ -139,6 +138,11 @@ cookbook only requires `tinker>=0.35`, so install the SDK pin explicitly. It sup
   window shared by training and inference (see
   [Context window](/examples/multi-lora#context-window)). Outputs are sampled
   tokens with their logprobs, `prompt_logprobs`, and `topk_prompt_logprobs`.
+- Inflight sampling (`save_weights_and_get_sampling_client(kind="inflight")`):
+  every inflight client of a training model samples that model's newest inflight
+  save, and the gateway deletes the saves it replaced. Each sample runs on one
+  saved version from its first token to its last. A client's cached prefixes are
+  not reused after a newer inflight save.
 
 - Checkpoints: `ttl_seconds` on every save, `set_checkpoint_ttl`, and
   `delete_checkpoint`. Expired checkpoints are deleted by the gateway.

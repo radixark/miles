@@ -134,12 +134,19 @@ def test_save_weights_for_sampler_accepts_snapshot_kind(path):
     """The 0.39 SDK sends kind="snapshot" on every sampler save, named or not."""
     payload = {"model_id": "m", "seq_id": 1, "kind": "snapshot"} | ({"path": path} if path else {})
     _, decoded = decode_command("save_weights_for_sampler", payload)
-    assert "validation_error" not in decoded and decoded["sampler_path"] == path
+    assert "validation_error" not in decoded and (decoded["sampler_path"], decoded["kind"]) == (path, "snapshot")
 
 
-def test_save_weights_for_sampler_rejects_inflight_kind():
+def test_save_weights_for_sampler_accepts_inflight_kind():
     _, decoded = decode_command("save_weights_for_sampler", {"model_id": "m", "seq_id": 1, "kind": "inflight"})
-    assert "only kind='snapshot'" in decoded["validation_error"]
+    assert "validation_error" not in decoded and decoded["kind"] == "inflight"
+
+
+@pytest.mark.parametrize("option", [{"path": "sampler-1"}, {"ttl_seconds": 3600}])
+def test_an_inflight_save_takes_neither_a_name_nor_a_ttl(option):
+    payload = {"model_id": "m", "seq_id": 1, "kind": "inflight"} | option
+    _, decoded = decode_command("save_weights_for_sampler", payload)
+    assert "neither path nor ttl_seconds" in decoded["validation_error"]
 
 
 def test_save_weights_for_sampler_rejects_an_unknown_kind():

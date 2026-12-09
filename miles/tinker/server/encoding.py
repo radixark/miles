@@ -155,11 +155,12 @@ def _decode_command(op: str, payload: dict, decoded: dict) -> tuple[str, dict]:
             "weights_access_token": request.weights_access_token,
         }
     if op == "save_weights_for_sampler":
-        # inflight shares one mutable weights target across sessions; sampler exports here are fixed
-        if request.kind != "snapshot":
-            raise UserInputError(f"kind={request.kind!r} is not supported: this gateway serves only kind='snapshot'")
+        if request.kind == "inflight" and (request.path is not None or request.ttl_seconds is not None):
+            raise UserInputError(
+                "kind='inflight' takes neither path nor ttl_seconds: the next inflight save replaces its weights"
+            )
         validate_save_options(request.ttl_seconds, request.user_metadata)
-        return op, decoded | {"sampler_path": request.path, "ttl_seconds": request.ttl_seconds}
+        return op, decoded | {"sampler_path": request.path, "kind": request.kind, "ttl_seconds": request.ttl_seconds}
     if op == "save_weights_external":
         validate_ttl_seconds(request.ttl_seconds)
         recipients = request.age_encryption_recipients or []

@@ -153,7 +153,9 @@ async def test_sampler_save_publishes_successive_versions(service):
     model_id = await created_model(service)
     for seq_id in (1, 2):
         request_id = service.submit(
-            "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": seq_id, "ttl_seconds": None}
+            "tenant",
+            "save_weights_for_sampler",
+            {"model_id": model_id, "seq_id": seq_id, "kind": "snapshot", "ttl_seconds": None},
         )
         future = await await_settled(service, "tenant", request_id)
         assert future.result["path"] == f"tinker://{model_id}/sampler_weights/{seq_id}"
@@ -168,7 +170,9 @@ async def test_sampler_save_publishes_successive_versions(service):
 async def test_sampling_resolves_against_the_saved_version(service):
     model_id = await created_model(service)
     save = service.submit(
-        "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "kind": "snapshot", "ttl_seconds": None},
     )
     sampler_path = (await await_settled(service, "tenant", save)).result["path"]
 
@@ -249,7 +253,9 @@ async def test_a_short_inference_window_does_not_shrink_the_training_window(serv
 async def test_sampler_requests_carry_the_published_checkpoint_path(service):
     model_id = await created_model(service)
     request_id = service.submit(
-        "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "kind": "snapshot", "ttl_seconds": None},
     )
     path = (await await_settled(service, "tenant", request_id)).result["path"]
 
@@ -277,7 +283,9 @@ async def test_sampler_requests_carry_the_published_checkpoint_path(service):
 async def test_sample_failure_preserves_the_snapshot_and_training_model_queue(service):
     model_id = await created_model(service)
     request_id = service.submit(
-        "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "kind": "snapshot", "ttl_seconds": None},
     )
     future = await await_settled(service, "tenant", request_id)
     assert future.result["path"] == f"tinker://{model_id}/sampler_weights/1"
@@ -475,7 +483,9 @@ async def test_a_nonfinite_step_reports_the_skip(service):
 async def test_num_samples_is_capped(service):
     model_id = await created_model(service)
     version = service.submit(
-        "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "kind": "snapshot", "ttl_seconds": None},
     )
     path = (await await_settled(service, "tenant", version)).result["path"]
     with pytest.raises(UserInputError):
@@ -557,7 +567,9 @@ async def test_sampler_paths_resolve_independently_of_the_lease(service, expire_
     session_id = service.create_session("tenant")
     model_id = await created_model(service, session_id=session_id)
     save = service.submit(
-        "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "kind": "snapshot", "ttl_seconds": None},
     )
     path = (await await_settled(service, "tenant", save)).result["path"]
 
@@ -593,7 +605,13 @@ async def test_the_commit_runs_off_the_event_loop(service, monkeypatch, op):
     monkeypatch.setattr(service.backend, "commit_adapter", recording_commit)
     payload = {"model_id": model_id, "seq_id": 1, "name": "ck", "overwrite": False, "ttl_seconds": None}
     save = service.submit(
-        "tenant", op, payload if op == "save_state" else {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+        "tenant",
+        op,
+        (
+            payload
+            if op == "save_state"
+            else {"model_id": model_id, "seq_id": 1, "kind": "snapshot", "ttl_seconds": None}
+        ),
     )
     assert (await await_settled(service, "tenant", save)).state == DONE
     assert commit_threads and commit_threads[0] is not threading.current_thread()
@@ -616,7 +634,7 @@ async def test_a_failed_commit_fails_only_that_request(service, monkeypatch, op)
                 "overwrite": False,
                 "ttl_seconds": None,
             }
-        return {"model_id": model_id, "seq_id": seq_id, "ttl_seconds": None}
+        return {"model_id": model_id, "seq_id": seq_id, "kind": "snapshot", "ttl_seconds": None}
 
     monkeypatch.setattr(service.backend, "commit_adapter", failing_commit)
     future = await await_settled(service, "tenant", service.submit("tenant", op, payload(1)))
@@ -632,7 +650,7 @@ async def test_an_unnamed_sampler_save_returns_a_sampling_session(service):
     unnamed = service.submit(
         "tenant",
         "save_weights_for_sampler",
-        {"model_id": model_id, "seq_id": 1, "sampler_path": None, "ttl_seconds": None},
+        {"model_id": model_id, "seq_id": 1, "sampler_path": None, "kind": "snapshot", "ttl_seconds": None},
     )
     result = (await await_settled(service, "tenant", unnamed)).result
     session = service.sampling_sessions[result["sampling_session_id"]]
@@ -641,9 +659,81 @@ async def test_an_unnamed_sampler_save_returns_a_sampling_session(service):
     named = service.submit(
         "tenant",
         "save_weights_for_sampler",
-        {"model_id": model_id, "seq_id": 2, "sampler_path": "ckpt", "ttl_seconds": None},
+        {"model_id": model_id, "seq_id": 2, "sampler_path": "ckpt", "kind": "snapshot", "ttl_seconds": None},
     )
     assert "sampling_session_id" not in (await await_settled(service, "tenant", named)).result
+
+
+def _sample_payload(sampling_session_id: str, seq_id: int) -> dict:
+    return {
+        "sampling_session_id": sampling_session_id,
+        "seq_id": seq_id,
+        "num_samples": 1,
+        "prompt_tokens": [1],
+        "sampling_params": {"max_tokens": 2},
+        "prompt_logprobs": False,
+        "topk_prompt_logprobs": 0,
+    }
+
+
+async def _inflight_save(service, model_id: str, seq_id: int) -> str:
+    save = service.submit(
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": seq_id, "kind": "inflight", "ttl_seconds": None},
+    )
+    return (await await_settled(service, "tenant", save)).result["sampling_session_id"]
+
+
+async def test_an_inflight_session_samples_the_newest_inflight_save(service):
+    model_id = await created_model(service)
+    first = await _inflight_save(service, model_id, 1)
+    snapshot = service.submit(
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 2, "kind": "snapshot", "ttl_seconds": None},
+    )
+    await await_settled(service, "tenant", snapshot)
+    await await_settled(service, "tenant", service.submit_sample("tenant", _sample_payload(first, 0))[0])
+    second = await _inflight_save(service, model_id, 3)
+    assert second != first
+    for sampling_session_id in (first, second):
+        await await_settled(
+            service, "tenant", service.submit_sample("tenant", _sample_payload(sampling_session_id, 1))[0]
+        )
+
+    # a snapshot save in between moves no inflight session; the next inflight save moves every one
+    versions = [sample["lora_name"].split("@")[1] for sample in service.backend.named("sample")]
+    assert versions == ["1", "3", "3"]
+    assert service.get_sampler("tenant", first)["model_path"] == f"tinker://{model_id}/sampler_weights/3"
+
+
+async def test_a_replaced_inflight_export_is_deleted_once_no_sample_runs_on_it(service):
+    model_id = await created_model(service)
+    root = Path(resolve_checkpoint_dir(service.config.checkpoint_root, model_id, "sampler_weights", "1")).parent
+    release = asyncio.Event()
+    sample = service.backend.sample
+
+    async def held_sample(payload, lora_name, lora_path=None):
+        await release.wait()
+        return await sample(payload, lora_name, lora_path)
+
+    service.backend.sample = held_sample
+    session = await _inflight_save(service, model_id, 1)
+    running, _ = service.submit_sample("tenant", _sample_payload(session, 0))
+    await asyncio.sleep(0)
+
+    await _inflight_save(service, model_id, 2)
+    assert resolve_adapter_dir(root, "1", tenant="tenant") is not None, "a sample still runs on it"
+    release.set()
+    assert (await await_settled(service, "tenant", running)).state == DONE
+
+    await _inflight_save(service, model_id, 3)
+    assert [resolve_adapter_dir(root, name, tenant="tenant") is not None for name in ("1", "2", "3")] == [
+        False,
+        False,
+        True,
+    ]
 
 
 async def test_weights_info_reads_the_checkpoint_not_the_lease(service):
@@ -755,7 +845,7 @@ async def test_a_named_sampler_save_uses_the_name_and_rejects_reuse(service):
     save = service.submit(
         "tenant",
         "save_weights_for_sampler",
-        {"model_id": model_id, "seq_id": 1, "sampler_path": "v1", "ttl_seconds": None},
+        {"model_id": model_id, "seq_id": 1, "sampler_path": "v1", "kind": "snapshot", "ttl_seconds": None},
     )
     result = (await await_settled(service, "tenant", save)).result
     assert result["path"] == f"tinker://{model_id}/sampler_weights/v1"
@@ -778,7 +868,7 @@ async def test_a_named_sampler_save_uses_the_name_and_rejects_reuse(service):
     reuse = service.submit(
         "tenant",
         "save_weights_for_sampler",
-        {"model_id": model_id, "seq_id": 2, "sampler_path": "v1", "ttl_seconds": None},
+        {"model_id": model_id, "seq_id": 2, "sampler_path": "v1", "kind": "snapshot", "ttl_seconds": None},
     )
     future = await await_settled(service, "tenant", reuse)
     assert future.state == FAILED and "already exist" in future.error, "saved versions are immutable"
@@ -1047,7 +1137,9 @@ async def test_an_unknown_failure_stops_the_dispatcher(tmp_path, source):
         if source == "export":
             gateway.backend.fail_on["export_slot"] = error
             gateway.submit(
-                "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+                "tenant",
+                "save_weights_for_sampler",
+                {"model_id": model_id, "seq_id": 1, "kind": "snapshot", "ttl_seconds": None},
             )
         elif source == "load":
             saved = gateway.submit(
@@ -1130,7 +1222,9 @@ async def test_a_retried_sampling_session_returns_the_same_id(service):
 async def test_a_retried_sample_does_not_sample_again(service):
     model_id = await created_model(service)
     save = service.submit(
-        "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "kind": "snapshot", "ttl_seconds": None},
     )
     path = (await await_settled(service, "tenant", save)).result["path"]
     sampling_session_id = service.create_sampling_session(
@@ -1201,7 +1295,7 @@ async def test_dispatcher_shutdown_stops_model_creation_and_sampling(tmp_path, m
     run_task = asyncio.create_task(gateway.run())
     gateway.create_model("tenant", model_payload(gateway))
     gateway.submit_sample("tenant", {"num_samples": 1, "prompt_tokens": [1], "sampling_params": {"max_tokens": 1}})
-    tasks = [run_task, *gateway._create_tasks, *(task for task, _ in gateway._sample_tasks.values())]
+    tasks = [run_task, *gateway._create_tasks, *(entry[0] for entry in gateway._sample_tasks.values())]
     try:
         backend_tasks = [await asyncio.wait_for(started.get(), timeout=2) for _ in range(2)]
         if shutdown == "cancel":
@@ -1236,7 +1330,9 @@ async def test_a_sampler_name_resolves_to_a_commit_a_dir_before_commits_or_nothi
     """weights_info and engine reloads share one resolution: a link whose target is gone is an unknown checkpoint."""
     model_id = await created_model(service)
     save = service.submit(
-        "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "kind": "snapshot", "ttl_seconds": None},
     )
     path = (await await_settled(service, "tenant", save)).result["path"]
     link = resolve_checkpoint_dir(service.config.checkpoint_root, model_id, "sampler_weights", "1")
@@ -1256,7 +1352,9 @@ async def test_a_sampler_name_resolves_to_a_commit_a_dir_before_commits_or_nothi
 async def test_a_truncated_sampler_commit_file_is_a_user_error(service, filename):
     model_id = await created_model(service)
     save = service.submit(
-        "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "kind": "snapshot", "ttl_seconds": None},
     )
     path = (await await_settled(service, "tenant", save)).result["path"]
     root = Path(resolve_checkpoint_dir(service.config.checkpoint_root, model_id, "sampler_weights", "1")).parent
@@ -1274,7 +1372,9 @@ async def test_a_truncated_sampler_commit_file_is_a_user_error(service, filename
 async def test_a_sampler_commit_file_of_the_wrong_schema_is_a_user_error(service, filename, content):
     model_id = await created_model(service)
     save = service.submit(
-        "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "kind": "snapshot", "ttl_seconds": None},
     )
     path = (await await_settled(service, "tenant", save)).result["path"]
     root = Path(resolve_checkpoint_dir(service.config.checkpoint_root, model_id, "sampler_weights", "1")).parent
@@ -1288,7 +1388,9 @@ async def test_a_sampler_commit_file_of_the_wrong_schema_is_a_user_error(service
 async def test_another_tenants_sampler_export_does_not_resolve(service):
     model_id = await created_model(service)
     save = service.submit(
-        "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "kind": "snapshot", "ttl_seconds": None},
     )
     path = (await await_settled(service, "tenant", save)).result["path"]
     with pytest.raises(OwnershipError):
@@ -1591,7 +1693,9 @@ async def test_an_expiring_name_relinked_by_an_operator_is_kept_and_the_rest_are
 async def test_trainer_ranks_get_only_the_tenant_digest(service):
     model_id = await created_model(service)
     save = service.submit(
-        "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "kind": "snapshot", "ttl_seconds": None},
     )
     assert (await await_settled(service, "tenant", save)).state == DONE
     (export,) = service.backend.named("export_slot")
@@ -1616,7 +1720,9 @@ async def test_a_ttl_change_does_not_wait_for_a_training_call(service):
 async def test_weights_info_reports_a_sampler_exports_own_groups_not_the_gateways(service):
     model_id = await created_model(service)
     save = service.submit(
-        "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+        "tenant",
+        "save_weights_for_sampler",
+        {"model_id": model_id, "seq_id": 1, "kind": "snapshot", "ttl_seconds": None},
     )
     path = (await await_settled(service, "tenant", save)).result["path"]
     root = Path(resolve_checkpoint_dir(service.config.checkpoint_root, model_id, "sampler_weights", "1")).parent
