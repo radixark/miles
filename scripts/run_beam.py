@@ -36,9 +36,9 @@ Args:
   --async-training / --no-async-training: train_async.py overlap, or synchronous
       train.py; ignored with `--colocate`.
   --colocate: Host the rollout engines on the 8 trainer nodes.
-  --join-ray-workers: Start the Ray head here and ssh every host of --ray-hostfile
-      into it. Without it the launcher only submits the job, to the Ray head on
-      this node unless RAY_ADDRESS names another.
+  --join-ray-workers: Start the Ray head at MASTER_ADDR and ssh every host of
+      --ray-hostfile into it. Without it the launcher starts no Ray and submits
+      the job to the Ray head on this node, unless RAY_ADDRESS names another.
   --use-rollout-routing-replay: Enable rollout routing replay.
   --extra-args: Extra Miles/Megatron/SGLang flags, appended last so they override.
 
@@ -98,9 +98,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
     # Put the rollout engines on the trainer nodes instead of giving them their
     # own: TRAIN_NODES in total rather than NUM_NODES.
     colocate: bool = False
-    # Ray: by default this submits to a cluster someone else already built, so
-    # MASTER_ADDR must name its head. --join-ray-workers makes the launcher
-    # build the cluster itself, ssh-ing every host of --ray-hostfile into it.
+    # Ray: by default the cluster is already up and the launcher starts none.
+    # --join-ray-workers makes it start the head at MASTER_ADDR and ssh every
+    # host of --ray-hostfile into it.
     ray_hostfile: str = "/root/mpi_rack_hostfile"
     join_ray_workers: bool = False
 
@@ -350,7 +350,7 @@ def _train(args: ScriptArgs) -> None:
         raise ValueError(f"Set MASTER_ADDR for the {num_nodes}-node Ray cluster")
     backend = args.create_backend()
     if not args.join_ray_workers:
-        # The cluster is already up and someone else owns it; only submit.
+        # the cluster is already up: start no Ray here
         os.environ["MILES_SCRIPT_EXTERNAL_RAY"] = "1"  # backend-parity-exempt: the Ray backend reads it here
     if args.resume:
         _check_resume(Path(args.output_dir))

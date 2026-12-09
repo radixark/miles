@@ -48,7 +48,7 @@ docker pull radixark/miles:dev
 
 Run `radixark/miles:dev` on every node, with the checkpoint, the datasets and `--output-dir` on shared storage.
 
-Pass `--join-ray-workers` and the launcher builds the cluster itself, ssh-ing every host in `--ray-hostfile` (default `/root/mpi_rack_hostfile`) into it before submitting the job; skip the rest of this section. Without that flag the launchers only submit, so bring the cluster up yourself:
+Pass `--join-ray-workers` and the launcher builds the cluster itself, ssh-ing every host in `--ray-hostfile` (default `/root/mpi_rack_hostfile`) into it before submitting the job; skip the rest of this section. Without that flag the launchers start no Ray, so bring the cluster up yourself:
 
 ```bash
 # on the head node
