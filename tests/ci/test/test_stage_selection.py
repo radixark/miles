@@ -353,3 +353,20 @@ def test_each_cuda_stage_requires_the_image_of_its_declared_architecture():
         assert resolver in job["needs"], name
         assert f"needs.{resolver}.outputs.container_image" in job["with"]["container_image"], name
         assert f"docker-build-{stage.image_arch}" in jobs[resolver]["needs"]
+
+
+@pytest.mark.parametrize(
+    ("raw_labels", "skipped"), [(("run-ci-precision",), True), (("run-ci-precision", "run-on-ray"), False)]
+)
+def test_a_stage_whose_tests_do_not_support_the_run_backend_is_skipped(raw_labels, skipped):
+    registration = CIRegistry(
+        backend=HWBackend.CUDA,
+        filename="tests/e2e/ray_only.py",
+        est_time=1,
+        suite="stage-c-8-gpu-h200",
+        labels=["precision"],
+        hardware=["hopper"],
+        cluster_backends=("ray",),
+    )
+    changed = (ChangedFile("M", ("tests/e2e/ray_only.py",)),)
+    assert ("stage-c-8-gpu-h200" in _select(changed, [registration], raw_labels=raw_labels)) is skipped

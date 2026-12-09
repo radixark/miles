@@ -20,7 +20,11 @@ from tests.fast.fixtures.megatron_config_fixtures import encode_megatron_config,
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.backends.fsdp_utils.arguments import build_fsdp_parser
-from miles.backends.megatron_utils.megatron_config import MegatronConfig, get_megatron_arg_parser
+from miles.backends.megatron_utils.megatron_config import (
+    MegatronConfig,
+    MegatronTrainerConfig,
+    get_megatron_arg_parser,
+)
 from miles.backends.sglang_utils.arguments import add_sglang_arguments, collect_eval_sglang_overrides
 from miles.backends.sglang_utils.arguments import validate_args as validate_sglang_args
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
@@ -39,6 +43,7 @@ from miles.utils.arguments import (
     _check_stop_token_replace_streaming_session,
     _compute_custom_inference_engine_provider_path,
     _compute_rollout_external,
+    _disable_weight_update_check_on_trained_load,
     _maybe_apply_dumper_overrides,
     _resolve_api_server_port,
     _resolve_ft_components,
@@ -4629,6 +4634,72 @@ def _compile_warmup_args(**overrides) -> SimpleNamespace:
         context_parallel_size=1,
     )
     return SimpleNamespace(**{**parser_defaults(), **defaults, **overrides})
+
+
+class TestWeightUpdateCheckOnTrainedLoad:
+    """The engines compare the first weight sync with the HF weights they load, which a trained checkpoint is not."""
+
+    @staticmethod
+    def _trainer(model_id: str | None = None) -> MegatronTrainerConfig:
+        return MegatronTrainerConfig(
+            trainer_id=model_id or "actor", model_id=model_id, role="actor", actor_index=0, overrides={}
+        )
+
+    @staticmethod
+    def _args(load: Path | None, **overrides) -> SimpleNamespace:
+        defaults = dict(
+            check_weight_update_equal=True,
+            requested_load=None if load is None else str(load),
+            ckpt_step=None,
+            lora_rank=0,
+            lora_adapter_path=None,
+            lora_train_only=False,
+            lora_sync_sends_base=True,
+        )
+        return SimpleNamespace(**(defaults | overrides))
+
+    def _check_enabled_after(
+        self, load: Path | None, *, trainers: list[MegatronTrainerConfig], ckpt_step=None
+    ) -> bool:
+        args = self._args(load, ckpt_step=ckpt_step)
+        _disable_weight_update_check_on_trained_load(args, trainers=trainers)
+        return args.check_weight_update_equal
+
+    @pytest.mark.parametrize("tracker", [None, "release"])
+    def test_a_trainer_starting_from_hf_weights_keeps_the_check(self, tmp_path: Path, tracker: str | None):
+        """No checkpoint yet, or a converted HF checkpoint, still loads the weights the engines hold."""
+        if tracker is not None:
+            (tmp_path / "latest_checkpointed_iteration.txt").write_text(tracker)
+
+        assert self._check_enabled_after(tmp_path, trainers=[self._trainer()])
+        assert self._check_enabled_after(None, trainers=[self._trainer()])
+
+    @pytest.mark.parametrize("ckpt_step", [None, 0])
+    def test_a_trainer_loading_a_training_checkpoint_turns_the_check_off(self, tmp_path: Path, ckpt_step):
+        if ckpt_step is None:
+            (tmp_path / "latest_checkpointed_iteration.txt").write_text("1")
+        else:
+            (tmp_path / f"iter_{ckpt_step:07d}").mkdir()
+
+        assert not self._check_enabled_after(tmp_path, trainers=[self._trainer()], ckpt_step=ckpt_step)
+
+    def test_one_resumed_policy_turns_the_check_off_for_the_run(self, tmp_path: Path):
+        """The engines snapshot and scramble at startup, before any trainer restores, so the flag is run-wide."""
+        resumed = tmp_path / "trainers" / "b"
+        resumed.mkdir(parents=True)
+        (resumed / "latest_checkpointed_iteration.txt").write_text("7")
+
+        assert self._check_enabled_after(tmp_path, trainers=[self._trainer("a")])
+        assert not self._check_enabled_after(tmp_path, trainers=[self._trainer("a"), self._trainer("b")])
+
+    def test_a_colocated_lora_sync_stops_resending_the_base_once_the_check_is_off(self, tmp_path: Path):
+        """The check made every sync rewrite the frozen base; without it the engines keep their own copy."""
+        (tmp_path / "latest_checkpointed_iteration.txt").write_text("1")
+        args = self._args(tmp_path, lora_rank=8, colocate=True, offload_rollout=True, lora_base_cpu_backup=True)
+
+        _disable_weight_update_check_on_trained_load(args, trainers=[self._trainer()])
+
+        assert not args.lora_sync_sends_base
 
 
 class TestValidateCompileWarmup:
