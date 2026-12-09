@@ -5,13 +5,11 @@ from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.lora.hf_lora_targets import GDN_IN_PROJ_COMPONENTS_BY_MODULE
 from miles.utils.lora.utils import matches_lora_target
 
+# the adapters CanonicalLoRA gives each HF projection, by the module Bridge fuses it into
 _CANONICAL_PROJECTIONS = {
-    "q_proj": ("linear_q",),
-    "k_proj": ("linear_k",),
-    "v_proj": ("linear_v",),
-    "gate_proj": ("linear_fc1_gate",),
-    "up_proj": ("linear_fc1_up",),
-    **GDN_IN_PROJ_COMPONENTS_BY_MODULE,
+    "linear_qkv": {"q_proj": ("linear_q",), "k_proj": ("linear_k",), "v_proj": ("linear_v",)},
+    "linear_fc1": {"gate_proj": ("linear_fc1_gate",), "up_proj": ("linear_fc1_up",)},
+    "in_proj": GDN_IN_PROJ_COMPONENTS_BY_MODULE,
 }
 
 
@@ -31,9 +29,10 @@ def _splits_canonically(megatron_module, checkpoint_parameters):
 
 
 def _canonical_adapter_modules(module, checkpoint_parameter):
-    leaf = _hf_leaf(checkpoint_parameter)
-    assert leaf in _CANONICAL_PROJECTIONS, f"CanonicalLoRA has no split adapter for {checkpoint_parameter!r}"
-    return [f"{module.rsplit('.', 1)[0]}.{component}" for component in _CANONICAL_PROJECTIONS[leaf]]
+    parent, fused = module.rsplit(".", 1)
+    components = _CANONICAL_PROJECTIONS[fused].get(_hf_leaf(checkpoint_parameter))
+    assert components, f"CanonicalLoRA has no split adapter for {checkpoint_parameter!r} in {fused}"
+    return [f"{parent}.{component}" for component in components]
 
 
 def _checkpoint_parameters(mapping):
