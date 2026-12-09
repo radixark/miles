@@ -6,7 +6,7 @@ description: How the TPU workflow smoke-tests the scripts/tpu launchers - what i
 
 ## Test unit
 
-[`launcher`](/developer/ci/07-execution#test-unit-strategies). `pr-test-tpu.yml` is outside the stage inventory: it runs whole `scripts/tpu` launchers rather than registered test files. Each matrix row in `plan`'s timeout map runs one launcher recipe (optionally narrowed to a model or mode such as `+true_on_policy` or `+fp8`): the sglang-torchtpu engine and the torchtitan trainer share one TPU v7x 2x2x1 host and sync weights over ICI.
+[`launcher`](/developer/ci/07-execution#test-unit-strategies). `pr-test-tpu.yml` is outside the stage inventory: it runs whole `scripts/tpu` launchers rather than registered test files. Each matrix row in `plan`'s timeout map runs one launcher recipe (optionally narrowed to a model or mode such as `+true_on_policy`, `+fp8` or `+ep`): the sglang-torchtpu engine and the torchtitan trainer share one TPU v7x 2x2x1 host and sync weights over ICI.
 
 ## Environment
 
