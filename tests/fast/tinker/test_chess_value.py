@@ -16,7 +16,7 @@ def test_chess_value_uses_last_token_and_ignores_dp_padding(monkeypatch):
     scores = torch.nn.Parameter(torch.zeros(1, 158, 128))
     batch = {
         "total_lengths": [79, 79],
-        "chess_values": [torch.tensor([0.0]), torch.tensor([1.0])],
+        "chess_values": [[0.0], [1.0]],
         "loss_masks": [torch.tensor([1]), torch.tensor([0])],
         "sample_indices": [0, 1],
         "loss_fn_config": {"name": "chess_value", "batch_size": 1},

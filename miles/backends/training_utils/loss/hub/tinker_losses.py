@@ -249,7 +249,7 @@ def chess_value_loss_function(
     assert all(length == 79 for length in lengths)
     positions = torch.as_tensor(lengths, device=logits.device).cumsum(0) - 1
     scores = logits.reshape(-1, 128).index_select(0, positions).float()
-    values = torch.stack([value.flatten()[0] for value in batch["chess_values"]]).to(scores).reshape(-1, 1)
+    values = torch.stack([torch.as_tensor(value).reshape(-1)[0] for value in batch["chess_values"]]).to(scores).reshape(-1, 1)
     edges = torch.linspace(0, 1, 129, device=scores.device)
     targets = torch.special.ndtr((edges - values) / (0.75 / 128)).diff(dim=-1)
     targets = targets / targets.sum(dim=-1, keepdim=True)
