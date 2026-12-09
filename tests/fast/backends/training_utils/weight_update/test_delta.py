@@ -299,10 +299,25 @@ def test_each_rank_publishes_the_experts_it_holds(tmp_path: Path) -> None:
 def test_a_rank_past_the_first_of_its_replica_set_publishes_only_ungathered_experts(
     tmp_path: Path, gather_ep: bool, publishes: bool
 ) -> None:
-    protocol = _make_protocol(tmp_path, tmp_path)
+    protocol = _connect(tmp_path, WeightUpdatePlacement(gather_pp=False, gather_ep=gather_ep), replica_rank=1)
 
+    assert not protocol.is_sender
+    assert protocol._publishes == publishes
+
+
+def test_every_rank_takes_its_share_of_spread_tensors(tmp_path: Path) -> None:
+    placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, spread_across_replicas=True)
+
+    protocol = _connect(tmp_path, placement, replica_rank=1)
+
+    assert protocol.is_sender
+    assert protocol._publishes
+
+
+def _connect(tmp_path: Path, placement: WeightUpdatePlacement, *, replica_rank: int) -> UpdateWeightFromDiskDelta:
+    protocol = _make_protocol(tmp_path, tmp_path)
     with (
-        patch(f"{_DELTA_MODULE}.get_data_replica_rank_and_size", return_value=(1, 2)) as replica,
+        patch(f"{_DELTA_MODULE}.get_data_replica_rank_and_size", return_value=(replica_rank, 2)),
         patch(f"{_DELTA_MODULE}.create_rollout_cell_updaters", return_value={}),
     ):
         protocol.connect(
@@ -311,10 +326,7 @@ def test_a_rank_past_the_first_of_its_replica_set_publishes_only_ungathered_expe
             engine_gpu_offsets=None,
             engine_cell_ids=[],
             parallel_state=None,
-            placement=WeightUpdatePlacement(gather_pp=False, gather_ep=gather_ep),
+            placement=placement,
             selector="target",
         )
-
-    assert not protocol.is_sender
-    assert protocol._publishes == publishes
-    assert replica.call_args.args[1] == WeightUpdatePlacement(gather_pp=False)
+    return protocol

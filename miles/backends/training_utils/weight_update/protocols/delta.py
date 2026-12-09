@@ -75,8 +75,9 @@ def _safetensors_dtype(dtype: torch.dtype) -> str:
 
 class UpdateWeightFromDiskDelta(WeightTransferProtocol):
     """
-    Delta weight sync over a shared filesystem. One rank per data replica set diffs the gathered HF
-    tensors, and every rank the routed experts it holds, against a CPU snapshot of the previous sync;
+    Delta weight sync over a shared filesystem. Every rank diffs its share of the gathered HF tensors
+    (all of them on one rank per data replica set where the iterator cannot spread them) and the routed
+    experts it holds against a CPU snapshot of the previous sync;
     together they publish the changes as a canonical HF checkpoint dir;
     each engine's /pull_weights fans the apply out to every host it spans, then the engine reloads
     the patched local checkpoint via the ordinary update_weights_from_disk path. miles only ever
@@ -87,8 +88,9 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
     # per-host flock behind /pull_weights and the reload pauses each engine itself, so
     # the sync never runs inside the pause/begin session frame.
     use_weight_update_session = False
-    # Each tensor is diffed and written on its own, so an expert never has to leave the rank that holds it.
-    required_placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False)
+    # Each tensor is diffed and written on its own, so an expert never has to leave the rank that holds it, and
+    # the gathered tensors can be divided among the ranks that hold them.
+    required_placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, spread_across_replicas=True)
 
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)
@@ -130,11 +132,15 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
         self.rollout_engines = rollout_engines
         self.cell_updaters_of_cell_id = create_rollout_cell_updaters(self.args, self.rollout_engines, engine_cell_ids)
         self.group_name = "miles-disk-delta"
-        # The gathered tensors are identical across a data replica set whether or not the experts are gathered.
-        replica_rank, _ = get_data_replica_rank_and_size(
-            parallel_state, dataclasses.replace(placement, gather_ep=True)
-        )
-        self.is_sender = replica_rank == 0
+        if placement.spread_across_replicas:
+            # every rank takes the share of the gathered tensors the iterator gives it
+            self.is_sender = True
+        else:
+            # The gathered tensors are identical across a data replica set whether or not the experts are gathered.
+            replica_rank, _ = get_data_replica_rank_and_size(
+                parallel_state, dataclasses.replace(placement, gather_ep=True)
+            )
+            self.is_sender = replica_rank == 0
         self._publishes = self.is_sender or not placement.gather_ep
 
     def begin_sync(self, weight_version: int, iter_buckets) -> bool:
