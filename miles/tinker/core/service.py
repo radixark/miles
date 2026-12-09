@@ -580,16 +580,20 @@ class TinkerService:
                 await self._engines_hold_inflight_adapter(inflight)
             ):
                 save = inflight.latest_save
+                tinker_path = inflight.exports_by_save[save][0]
                 try:
                     export = await self._resolve_inflight_export(record, save)
                 except OSError as error:
                     # e.g. a delete_checkpoint renaming the export mid-read; fails this publication, not the gateway
-                    return f"cannot read inflight save {inflight.exports_by_save[save][0]!r}: {error}"
-                if export is None:
-                    # the tenant deleted it through delete_checkpoint; the next inflight save publishes
-                    return f"inflight save {inflight.exports_by_save[save][0]!r} was deleted"
-                outcome = await self.backend.publish_adapter(inflight_lora_name(record.model_id), export[2])
+                    outcome = {"error": f"cannot read inflight save {tinker_path!r}: {error}"}
+                else:
+                    if export is None:
+                        # the tenant deleted it through delete_checkpoint; the next inflight save publishes
+                        outcome = {"error": f"inflight save {tinker_path!r} was deleted"}
+                    else:
+                        outcome = await self.backend.publish_adapter(inflight_lora_name(record.model_id), export[2])
                 if "error" in outcome:
+                    # a background publication's error reaches no client
                     logger.error(f"could not publish inflight save {save} of {record.model_id}: {outcome['error']}")
                     return outcome["error"]
                 inflight.published_save, inflight.engine_keys = save, outcome["engine_keys"]
