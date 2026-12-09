@@ -144,6 +144,7 @@ def _orchestration_args(**overrides) -> Namespace:
         mini_ft_controller_poll_interval=0.01,
         log_inference_engine_weight_checksums=True,
         update_weight_engine_request_timeout=5.0,
+        check_weight_update_replay_dir=None,
     )
     values.update(overrides)
     return Namespace(**values)

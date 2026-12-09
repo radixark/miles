@@ -121,6 +121,7 @@ class TestValidateMultiPolicyArgs:
                     "b",
                     eval_interval=10,
                     eval_uses_snapshots=True,
+                    check_weight_update_replay_dir=None,
                     sglang=_sglang_models(("a", True), ("b", True)),
                 )
             )
