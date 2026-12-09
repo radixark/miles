@@ -1665,6 +1665,16 @@ def miles_validate_args(args):
             speculative_algorithm=args.sglang_speculative_algorithm, enable_mtp_training=args.enable_mtp_training
         )
 
+    if args.check_weight_update_replay_dir is not None:
+        assert not args.colocate, (
+            "--check-weight-update-replay-dir is untested with --colocate: the export needs the trainer's "
+            "weights on the GPUs the engines are reloading on"
+        )
+        assert not is_lora_enabled(args), (
+            "--check-weight-update-replay-dir is untested with LoRA: the reload path loads base weights, "
+            "and an adapter-only update never rewrites them"
+        )
+
     # always true on offload for colocate at the moment.
     assert (
         args.update_weight_engine_request_timeout > 0
