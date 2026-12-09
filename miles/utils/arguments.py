@@ -1701,6 +1701,10 @@ def miles_validate_args(args):
         )
 
     if args.check_weight_update_replay_dir is not None:
+        assert args.train_backend == "megatron", (
+            "--check-weight-update-replay-dir needs the trainer to export an HF checkpoint, which only the "
+            f"Megatron trainer implements (export_hf); got --train-backend {args.train_backend}"
+        )
         assert not args.colocate, (
             "--check-weight-update-replay-dir is untested with --colocate: the export needs the trainer's "
             "weights on the GPUs the engines are reloading on"

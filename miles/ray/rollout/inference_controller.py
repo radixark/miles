@@ -336,6 +336,11 @@ class InferenceController:
                 )
             )
 
+        logger.info(
+            f"Weight update replay check passed for version {weight_version}: "
+            f"{sum(len(checksums) for checksums in synced.values())} tensors on {len(synced)} cells"
+        )
+
     @requires_lock
     async def _collect_update_checksums(
         self, *, model_id: str | None, cell_ids: list[str]

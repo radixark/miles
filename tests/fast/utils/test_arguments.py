@@ -4054,6 +4054,11 @@ class TestWeightTransferModeSelection:
         with pytest.raises(ValueError, match=error):
             miles_validate_args(args)
 
+    def test_the_replay_check_rejects_a_trainer_that_cannot_export_hf(self):
+        args = self._parse(["--check-weight-update-replay-dir", "/shared/replay", "--train-backend", "fsdp"])
+        with pytest.raises(AssertionError, match="only the Megatron trainer implements"):
+            miles_validate_args(args)
+
     def test_the_replay_check_rejects_colocate_which_it_has_not_been_run_on(self):
         args = self._parse(["--check-weight-update-replay-dir", "/shared/replay", "--colocate"])
         _set_megatron_parallel_sizes(args)
