@@ -53,6 +53,8 @@ def execute(mode: str):
         f"--ref-load /root/models/{MODEL_NAME}_torch_dist "
         f"--save {SAVE_DIR} "
         "--save-interval 1 "
+        # a checkpoint of this model with its optimizer state is about 50 GB
+        "--keep-recent-checkpoints 1 "
     )
     if mode == "resume":
         ckpt_args += f"--load {SAVE_DIR} "
