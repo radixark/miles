@@ -404,6 +404,20 @@ class TestMooncakeReplicaFailover:
         assert caught.value is error
         assert mooncake_reader.get.call_count == 1
 
+    def test_a_remove_whose_manifest_read_fails_on_a_dead_replica_is_retried(
+        self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Freeing a rollout batch reads its manifest first, which a just-died replica fails like a get."""
+        monkeypatch.setattr(time, "sleep", lambda seconds: None)
+        mooncake_reader.cleanup_dataproto.side_effect = [json.JSONDecodeError("Expecting value", "", 0), None]
+        store = object_store.MooncakeObjectStore(
+            Namespace(mooncake_store_init_kwargs={"local_hostname": "127.0.0.1"}, mooncake_replica_num=2),
+            contribute_segment=False,
+        )
+
+        store.remove(object_store._MooncakeStoreObjectRef(payload="ref"))
+        assert mooncake_reader.cleanup_dataproto.call_count == 2
+
     @pytest.mark.parametrize("operation", ["put", "batch_put_from"])
     def test_a_failed_replica_write_retries_the_same_value(
         self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch, operation: str
