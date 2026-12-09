@@ -1,4 +1,5 @@
-"""Causal attention over packed sequences on TPU: JAX's Pallas splash-attention kernel, called through torch_tpu.
+"""Causal or sliding-window attention over packed sequences on TPU: JAX's Pallas splash-attention kernel, called
+through torch_tpu.
 
 The torch ops wrap the JAX functions with torch_tpu's Pallas bridge, as sglang-torchtpu does
 (sglang_tpu/attention_pallas.py). Skipping the q/kv blocks that share no segment follows google-pytorch/torchtitan
@@ -19,10 +20,12 @@ from miles.kernels.tpu import FLASH_ATTENTION_BLOCK as BLOCK
 
 
 def _skip_blocks_across_segments(mask_info, segment_ids, block_q: int, block_kv: int, *, is_dkv: bool):
-    """Zero the causal block mask where a q block and a kv block share no segment.
+    """Zero the block mask where a q block and a kv block share no segment.
 
     Segment ids are non-decreasing, so a block's segments are the interval [min, max] over it, and a tile holds a
-    same-segment pair iff the two intervals overlap.
+    same-segment pair iff the two intervals overlap. Entry (i, j) of the forward mask info is q block i and kv block
+    `data_next[i, j]` (splash drops each row's empty kv blocks); of the dkv mask info, q block `data_next[i, j]` and
+    kv block j.
     """
     seq_len = segment_ids.shape[-1]
     num_q, num_kv = seq_len // block_q, seq_len // block_kv
@@ -31,17 +34,17 @@ def _skip_blocks_across_segments(mask_info, segment_ids, block_q: int, block_kv:
     overlaps = (q_seg.min(-1)[:, None] <= kv_seg.max(-1)[None, :]) & (
         kv_seg.min(-1)[None, :] <= q_seg.max(-1)[:, None]
     )
-    block_mask = jnp.where(overlaps[None], mask_info.block_mask, 0).astype(mask_info.block_mask.dtype)
-    if is_dkv:
-        data_next = jnp.arange(num_q, dtype=jnp.int32)[None, :, None]
-    else:
-        data_next = jnp.arange(num_kv, dtype=jnp.int32)[None, None, :]
-    data_next = jnp.where(block_mask == 0, 0, jnp.broadcast_to(data_next, block_mask.shape))
-    return mask_info._replace(block_mask=block_mask, data_next=data_next.astype(mask_info.data_next.dtype))
+    data_next = mask_info.data_next.astype(jnp.int32)
+    rows = jnp.arange(data_next.shape[-2], dtype=jnp.int32)[None, :, None]
+    cols = jnp.arange(data_next.shape[-1], dtype=jnp.int32)[None, None, :]
+    shares_segment = overlaps[data_next, cols] if is_dkv else overlaps[rows, data_next]
+    block_mask = jnp.where(shares_segment, mask_info.block_mask, 0).astype(mask_info.block_mask.dtype)
+    data_next = jnp.where(block_mask == 0, 0, data_next).astype(mask_info.data_next.dtype)
+    return mask_info._replace(block_mask=block_mask, data_next=data_next)
 
 
 @functools.cache
-def _kernel(seq_len: int, num_heads: int, block: int):
+def _kernel(seq_len: int, num_heads: int, block: int, window_size: int | None = None):
     block = min(block, seq_len)
     block_sizes = sk.BlockSizes(
         block_q=block,
@@ -52,7 +55,14 @@ def _kernel(seq_len: int, num_heads: int, block: int):
         block_kv_dkv_compute=block,
         use_fused_bwd_kernel=True,
     )
-    mask = sm.MultiHeadMask(masks=(sm.CausalMask(shape=(seq_len, seq_len)),) * num_heads)
+    shape = (seq_len, seq_len)
+    # W tokens, the current one included (torchtitan's convention)
+    head_mask = (
+        sm.CausalMask(shape=shape)
+        if window_size is None
+        else sm.LocalMask(shape=shape, window_size=(window_size - 1, 0), offset=0)
+    )
+    mask = sm.MultiHeadMask(masks=(head_mask,) * num_heads)
     # first built inside a trace: concrete mask metadata, or the cached tracers leak into the other pass's trace
     with jax.ensure_compile_time_eval():
         return block_sizes, sk.make_splash_mha(mask=mask, head_shards=1, q_seq_shards=1, block_sizes=block_sizes)
@@ -64,9 +74,15 @@ def _scaled(x):
 
 
 def _forward(
-    q: jax.Array, k: jax.Array, v: jax.Array, segment_ids: jax.Array, *, interpret: bool = False
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    segment_ids: jax.Array,
+    *,
+    window_size: int | None = None,
+    interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    block_sizes, kernel = _kernel(q.shape[2], q.shape[1], BLOCK)
+    block_sizes, kernel = _kernel(q.shape[2], q.shape[1], BLOCK, window_size)
     kw = kernel.kwargs
 
     def one(q, k, v, seg):
@@ -103,9 +119,10 @@ def _backward(
     grad_out: jax.Array,
     segment_ids: jax.Array,
     *,
+    window_size: int | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    block_sizes, kernel = _kernel(q.shape[2], q.shape[1], BLOCK)
+    block_sizes, kernel = _kernel(q.shape[2], q.shape[1], BLOCK, window_size)
     kw = kernel.kwargs
 
     def one(q, k, v, out, lse, grad_out, seg):
@@ -133,59 +150,78 @@ def _backward(
     return _scaled(dq), dk, dv
 
 
-# torch_tpu's Pallas bridge traces every parameter of the function it is given, so a static flag such as `interpret`
-# would arrive as a tracer: the registered kernels take tensors only
-def _forward_on_tpu(q: jax.Array, k: jax.Array, v: jax.Array, segment_ids: jax.Array) -> tuple[jax.Array, jax.Array]:
-    return _forward(q, k, v, segment_ids)
-
-
-def _backward_on_tpu(
-    q: jax.Array,
-    k: jax.Array,
-    v: jax.Array,
-    out: jax.Array,
-    lse: jax.Array,
-    grad_out: jax.Array,
-    segment_ids: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    return _backward(q, k, v, out, lse, grad_out, segment_ids)
-
-
-# registered at import, outside any compiled region. custom_jax_kernel, not jax_op: jax_op exports the function, and
-# the splash mask metadata it closes over then counts as extra inputs
-_forward_op = torch.library.custom_op(
-    "miles_tpu::flash_attention_fwd",
-    pallas.custom_jax_kernel(jax.jit(_forward_on_tpu), name="flash_attention_fwd"),
-    mutates_args=(),
-    schema="(Tensor q, Tensor k, Tensor v, Tensor segment_ids) -> (Tensor, Tensor)",
-)
-_backward_op = torch.library.custom_op(
-    "miles_tpu::flash_attention_bwd",
-    pallas.custom_jax_kernel(jax.jit(_backward_on_tpu), name="flash_attention_bwd"),
-    mutates_args=(),
-    schema="(Tensor q, Tensor k, Tensor v, Tensor out, Tensor lse, Tensor grad_out, Tensor segment_ids)"
-    " -> (Tensor, Tensor, Tensor)",
-)
-_forward_op.register_fake(
-    lambda q, k, v, segment_ids: (torch.empty_like(q), q.new_empty(q.shape[:3], dtype=torch.float32))
-)
-_backward_op.register_fake(
-    lambda q, k, v, out, lse, grad_out, segment_ids: (torch.empty_like(q), torch.empty_like(k), torch.empty_like(v))
-)
-
-
 def _setup_context(ctx, inputs, output):
     q, k, v, segment_ids = inputs
     ctx.save_for_backward(q, k, v, output[0], output[1], segment_ids)
 
 
-def _grad(ctx, grad_out, grad_lse):
-    q, k, v, out, lse, segment_ids = ctx.saved_tensors
-    dq, dk, dv = _backward_op(q, k, v, out, lse, grad_out.contiguous(), segment_ids)
-    return dq, dk, dv, None
+def _register_ops(window_size: int | None):
+    """Register the forward and backward torch ops of one mask, with the backward as the forward's autograd."""
+    suffix = "" if window_size is None else f"_window{window_size}"
+
+    # torch_tpu's Pallas bridge traces every parameter of the function it is given, so static settings such as
+    # `interpret` or the window would arrive as tracers: the registered kernels take tensors only
+    def forward_on_tpu(
+        q: jax.Array, k: jax.Array, v: jax.Array, segment_ids: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        return _forward(q, k, v, segment_ids, window_size=window_size)
+
+    def backward_on_tpu(
+        q: jax.Array,
+        k: jax.Array,
+        v: jax.Array,
+        out: jax.Array,
+        lse: jax.Array,
+        grad_out: jax.Array,
+        segment_ids: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return _backward(q, k, v, out, lse, grad_out, segment_ids, window_size=window_size)
+
+    # custom_jax_kernel, not jax_op: jax_op exports the function, and the splash mask metadata it closes over then
+    # counts as extra inputs
+    forward_op = torch.library.custom_op(
+        f"miles_tpu::flash_attention_fwd{suffix}",
+        pallas.custom_jax_kernel(jax.jit(forward_on_tpu), name=f"flash_attention_fwd{suffix}"),
+        mutates_args=(),
+        schema="(Tensor q, Tensor k, Tensor v, Tensor segment_ids) -> (Tensor, Tensor)",
+    )
+    backward_op = torch.library.custom_op(
+        f"miles_tpu::flash_attention_bwd{suffix}",
+        pallas.custom_jax_kernel(jax.jit(backward_on_tpu), name=f"flash_attention_bwd{suffix}"),
+        mutates_args=(),
+        schema="(Tensor q, Tensor k, Tensor v, Tensor out, Tensor lse, Tensor grad_out, Tensor segment_ids)"
+        " -> (Tensor, Tensor, Tensor)",
+    )
+    forward_op.register_fake(
+        lambda q, k, v, segment_ids: (torch.empty_like(q), q.new_empty(q.shape[:3], dtype=torch.float32))
+    )
+    backward_op.register_fake(
+        lambda q, k, v, out, lse, grad_out, segment_ids: (
+            torch.empty_like(q),
+            torch.empty_like(k),
+            torch.empty_like(v),
+        )
+    )
+
+    def grad(ctx, grad_out, grad_lse):
+        q, k, v, out, lse, segment_ids = ctx.saved_tensors
+        dq, dk, dv = backward_op(q, k, v, out, lse, grad_out.contiguous(), segment_ids)
+        return dq, dk, dv, None
+
+    forward_op.register_autograd(grad, setup_context=_setup_context)
+    return forward_op, backward_op
 
 
-_forward_op.register_autograd(_grad, setup_context=_setup_context)
+# the causal ops at import: a compiled region cannot register ops
+_forward_op, _backward_op = _register_ops(None)
+
+
+def _flash_attention(q, k, v, *, segment_ids, scale, forward_op) -> torch.Tensor:
+    head_dim = q.shape[-1]
+    if scale is not None and abs(scale * math.sqrt(head_dim) - 1.0) > 1e-6:
+        q = q * (scale * math.sqrt(head_dim))  # the kernel applies 1/sqrt(head_dim)
+    out, _ = forward_op(q.contiguous(), k.contiguous(), v.contiguous(), segment_ids)
+    return out
 
 
 def flash_attention(
@@ -198,8 +234,12 @@ def flash_attention(
 ) -> torch.Tensor:
     """Causal attention within each segment, GQA included. q: [B, Hq, L, D]; k, v: [B, Hkv, L, D];
     segment_ids: [B, L] int32, non-decreasing, L a multiple of `BLOCK`."""
-    head_dim = q.shape[-1]
-    if scale is not None and abs(scale * math.sqrt(head_dim) - 1.0) > 1e-6:
-        q = q * (scale * math.sqrt(head_dim))  # the kernel applies 1/sqrt(head_dim)
-    out, _ = _forward_op(q.contiguous(), k.contiguous(), v.contiguous(), segment_ids)
-    return out
+    return _flash_attention(q, k, v, segment_ids=segment_ids, scale=scale, forward_op=_forward_op)
+
+
+@functools.cache
+def sliding_window_flash_attention(window_size: int):
+    """`flash_attention` where each token sees itself and the `window_size - 1` tokens before it. Call it outside
+    any compiled region: the first call for a window registers that window's torch ops."""
+    forward_op, _ = _register_ops(window_size)
+    return functools.partial(_flash_attention, forward_op=forward_op)

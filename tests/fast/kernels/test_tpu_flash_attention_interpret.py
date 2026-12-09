@@ -60,44 +60,66 @@ _MASK_CASES = {
 }
 
 
+def _dense_blocks(info, num_blocks: int, *, is_dkv: bool) -> np.ndarray:
+    """The block mask over the full [q blocks, kv blocks] grid. Splash keeps the forward's non-empty kv blocks of each
+    q block row (kv block `data_next[i, j]`) and the dkv's full grid (q block `data_next[i, j]`, kv block j)."""
+    block_mask, data_next = np.asarray(info.block_mask)[0], np.asarray(info.data_next)[0]
+    dense = np.zeros((num_blocks, num_blocks), dtype=block_mask.dtype)
+    for i, j in zip(*np.nonzero(block_mask), strict=True):
+        q_block, kv_block = (data_next[i, j], j) if is_dkv else (i, data_next[i, j])
+        dense[q_block, kv_block] = block_mask[i, j]
+    return dense
+
+
+# a window shorter than a block, and the causal mask; a block of 256 makes the forward grid 3 kv blocks wide
+@pytest.mark.parametrize("window_size", [None, 300], ids=["causal", "window"])
 @pytest.mark.parametrize("is_dkv", [False, True], ids=["fwd", "dkv"])
 @pytest.mark.parametrize("segment_ids", _MASK_CASES.values(), ids=_MASK_CASES.keys())
-def test_skip_blocks_zeroes_exactly_the_blocks_sharing_no_segment(segment_ids, is_dkv):
+def test_skip_blocks_zeroes_exactly_the_blocks_sharing_no_segment(segment_ids, is_dkv, window_size):
     num_heads, num_blocks = 2, _SEQ_LEN // _BLOCK
-    _, kernel = fa._kernel(_SEQ_LEN, num_heads, _BLOCK)
-    causal = kernel.dkv_mask_info if is_dkv else kernel.fwd_mask_info
+    _, kernel = fa._kernel(_SEQ_LEN, num_heads, _BLOCK, window_size)
+    unskipped = kernel.dkv_mask_info if is_dkv else kernel.fwd_mask_info
 
-    info = fa._skip_blocks_across_segments(causal, jnp.asarray(segment_ids), _BLOCK, _BLOCK, is_dkv=is_dkv)
+    info = fa._skip_blocks_across_segments(unskipped, jnp.asarray(segment_ids), _BLOCK, _BLOCK, is_dkv=is_dkv)
 
     blocks = segment_ids.reshape(num_blocks, _BLOCK)
     shares_segment = np.array(
         [[np.intersect1d(blocks[i], blocks[j]).size > 0 for j in range(num_blocks)] for i in range(num_blocks)]
     )
-    causal_mask = np.asarray(causal.block_mask)  # [1, q blocks, kv blocks]: the heads share one causal mask
-    assert causal_mask.shape[-2:] == (num_blocks, num_blocks)
-    np.testing.assert_array_equal(np.asarray(info.block_mask), np.where(shares_segment, causal_mask, 0))
-    # kept blocks keep the causal kernel's next-block indices, skipped ones point at block 0; the rest is untouched
+    want = np.where(shares_segment, _dense_blocks(unskipped, num_blocks, is_dkv=is_dkv), 0)
+    np.testing.assert_array_equal(_dense_blocks(info, num_blocks, is_dkv=is_dkv), want)
+    # kept blocks keep their block indices, skipped ones point at block 0; the rest is untouched
     kept = np.asarray(info.block_mask) != 0
-    np.testing.assert_array_equal(np.asarray(info.data_next), np.where(kept, np.asarray(causal.data_next), 0))
-    for field in set(causal._fields) - {"block_mask", "data_next"}:
-        assert (getattr(info, field) is None) == (getattr(causal, field) is None), field
-        if getattr(causal, field) is not None:
-            np.testing.assert_array_equal(np.asarray(getattr(info, field)), np.asarray(getattr(causal, field)))
+    np.testing.assert_array_equal(np.asarray(info.data_next), np.where(kept, np.asarray(unskipped.data_next), 0))
+    for field in set(unskipped._fields) - {"block_mask", "data_next"}:
+        assert (getattr(info, field) is None) == (getattr(unskipped, field) is None), field
+        if getattr(unskipped, field) is not None:
+            np.testing.assert_array_equal(np.asarray(getattr(info, field)), np.asarray(getattr(unskipped, field)))
 
 
-def _dense_attention(q, k, v, segment_ids):
-    """Causal attention within each segment, in float32 at full matmul precision. q: [B, Hq, L, D]."""
+def _dense_attention(q, k, v, segment_ids, window_size=None):
+    """Causal (sliding-window) attention within each segment, in float32 at full matmul precision. q: [B, Hq, L, D]."""
     k, v = (jnp.repeat(x, q.shape[1] // k.shape[1], axis=1) for x in (k, v))
     scores = jnp.einsum("bhqd,bhkd->bhqk", q, k, precision="highest") / math.sqrt(q.shape[-1])
     positions = jnp.arange(q.shape[2])
     same_segment = segment_ids[:, :, None] == segment_ids[:, None, :]
-    mask = same_segment[:, None] & (positions[:, None] >= positions[None, :])
+    distance = positions[:, None] - positions[None, :]
+    in_window = (distance >= 0) & (distance < (q.shape[2] if window_size is None else window_size))
+    mask = same_segment[:, None] & in_window
     probs = jax.nn.softmax(jnp.where(mask, scores, -jnp.inf), axis=-1)
     return jnp.einsum("bhqk,bhkd->bhqd", probs, v, precision="highest")
 
 
-def test_interpreted_kernel_matches_dense_attention():
-    batch, q_heads, kv_heads, seq_len, head_dim = 2, 4, 2, 2 * fa.BLOCK, 128
+# windows inside one block and across the block boundary; with 256-token blocks the forward drops the empty kv blocks
+# of each row, so its mask info no longer maps column j to kv block j
+@pytest.mark.parametrize(
+    "window_size, block",
+    [(None, fa.BLOCK), (128, fa.BLOCK), (1500, fa.BLOCK), (300, 256)],
+    ids=["causal", "window-128", "window-1500", "window-300-small-blocks"],
+)
+def test_interpreted_kernel_matches_dense_attention(window_size, block, monkeypatch):
+    monkeypatch.setattr(fa, "BLOCK", block)
+    batch, q_heads, kv_heads, seq_len, head_dim = 2, 4, 2, 2048, 128
     # row 0: segments cross the block boundary at 1024; row 1: a segment ends on it, so its row skips block (1, 0).
     # Both end in a padding segment.
     segment_ids = jnp.asarray(np.stack([_segment_ids([700, 900, 300, 148]), _segment_ids([1024, 1000, 24])]))
@@ -105,10 +127,11 @@ def test_interpreted_kernel_matches_dense_attention():
     q, grad_out = (jax.random.normal(key, (batch, q_heads, seq_len, head_dim)) for key in keys[:2])
     k, v = (jax.random.normal(key, (batch, kv_heads, seq_len, head_dim)) for key in keys[2:])
 
-    out, lse = jax.jit(functools.partial(fa._forward, interpret=True))(q, k, v, segment_ids)
-    grads = jax.jit(functools.partial(fa._backward, interpret=True))(q, k, v, out, lse, grad_out, segment_ids)
+    kw = dict(window_size=window_size, interpret=True)
+    out, lse = jax.jit(functools.partial(fa._forward, **kw))(q, k, v, segment_ids)
+    grads = jax.jit(functools.partial(fa._backward, **kw))(q, k, v, out, lse, grad_out, segment_ids)
 
-    ref_out, ref_vjp = jax.vjp(lambda q, k, v: _dense_attention(q, k, v, segment_ids), q, k, v)
+    ref_out, ref_vjp = jax.vjp(lambda q, k, v: _dense_attention(q, k, v, segment_ids, window_size), q, k, v)
     # float32 throughout and full-precision matmuls on CPU, so the kernel differs from the reference only in summation
     # order and the online-softmax rescaling: <= 5e-6 absolute on values up to ~7. A wrong mask, head mapping or scale
     # is off by O(1).
