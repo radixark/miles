@@ -17,6 +17,7 @@ from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.utils import get_attr_wrapped_model
 
 from miles.backends.megatron_utils.lora.slots import create_multi_lora_instance
+from miles.backends.megatron_utils.lora.chess_value import add_chess_value_head
 from miles.backends.megatron_utils.lora.target_modules import resolve_megatron_lora_targets
 from miles.backends.megatron_utils.lora.utils import (
     create_lora_instance,
@@ -90,7 +91,7 @@ def _make_value_model_hook(hidden_size: int):
 def _add_chess_value_head(model_chunks):
     """Attach the trainable head after LoRA freezes the backbone, before DDP wraps it."""
     assert len(model_chunks) == 1, "chess_value currently needs pipeline parallel size 1"
-    model_chunks[0].chess_value_head = torch.nn.Linear(2048, 128, bias=True)
+    add_chess_value_head(model_chunks[0])
 
 
 def _get_model_config_from_wrapped(model):

@@ -6,6 +6,7 @@ import logging
 
 import torch.nn as nn
 
+from miles.backends.megatron_utils.lora.chess_value import add_chess_value_head
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
 from miles.backends.megatron_utils.lora.native.hf_adapter import export_lora_hf_named, load_lora_adapter_hf
 from miles.backends.megatron_utils.lora.native.modules.linear import assert_every_adapter_slotted
@@ -58,7 +59,10 @@ def wrap_model_provider_with_lora(provider_func, args):
     """Wrap a Miles model provider so every model chunk gets native LoRA."""
 
     def wrapped(*provider_args, **provider_kwargs):
-        return apply_native_lora(provider_func(*provider_args, **provider_kwargs), args)
+        model = apply_native_lora(provider_func(*provider_args, **provider_kwargs), args)
+        if args.tinker_chess_value_head:
+            add_chess_value_head(model)
+        return model
 
     return wrapped
 

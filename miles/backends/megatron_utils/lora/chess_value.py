@@ -8,6 +8,11 @@ from megatron.core.utils import unwrap_model
 HEAD_FILENAME = "chess_value_head.pt"
 
 
+def add_chess_value_head(model) -> None:
+    """Attach the trainable head after LoRA freezes the backbone, before DDP wrapping."""
+    model.chess_value_head = torch.nn.Linear(model.config.hidden_size, 128, bias=True)
+
+
 class ChessValueHeadState:
     def __init__(self, model) -> None:
         self.head = unwrap_model(model[0]).chess_value_head
