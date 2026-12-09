@@ -6,7 +6,7 @@ import os
 import shlex
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -94,6 +94,8 @@ class ExecuteTrainConfig(CommandUtilConfig):
     cuda_core_dump: bool = False
     num_nodes: int = field(default_factory=lambda: int(os.environ.get("SLURM_JOB_NUM_NODES", "1")))
     extra_env_vars: str = ""
+    # os.pathsep-separated; ahead of execute_train's extra_python_paths, as --extra-env-vars wins over its env
+    extra_python_paths: str = ""
     output_dir: str = "/root/shared_data"
     deploy_component: DeployComponent = DeployComponent.ALL
     deploy_instance_id: str | None = None
@@ -123,6 +125,8 @@ class ExecuteTrainRequest(FrozenStrictBaseModel):
     train_script: str
     train_backend_fsdp: bool
     extra_env_vars: dict[str, str]
+    # source trees the training job imports ahead of the backend's own; each is looked up where the job runs
+    extra_python_paths: tuple[str, ...] = ()
     megatron_path: str
     before_ray_job_submit: Callable[[], None] | None
     job_lifetime: Literal["independent", "launcher"] = "independent"
@@ -166,6 +170,7 @@ class BaseCommandBackend(ABC):
         train_script: str = "train.py",
         before_ray_job_submit: Callable[[], None] | None = None,
         extra_env_vars: dict[str, str] | None = None,
+        extra_python_paths: Sequence[str] = (),
         megatron_path: str = "/root/Megatron-LM",
         job_lifetime: Literal["independent", "launcher"] = "independent",
         prepare_cmd: dict[str, str] | None = None,
@@ -204,6 +209,11 @@ class BaseCommandBackend(ABC):
         )
         if not os.path.isabs(train_script):
             train_script = f"{repo_base_dir}/{train_script}"
+        extra_python_paths = (*filter(None, config.extra_python_paths.split(os.pathsep)), *extra_python_paths)
+        relative = [path for path in extra_python_paths if not os.path.isabs(path)]
+        assert not relative, f"extra_python_paths {relative} are relative, but the job resolves them in its own cwd"
+        # the chart refuses a `..` segment, so both backends get the path it names
+        extra_python_paths = tuple(os.path.normpath(path) for path in extra_python_paths)
 
         train_argv = shlex.split(train_args)
         train_backend_megatron = ArgvManipulator.get_effective(train_argv, "--train-backend") in (None, "megatron")
@@ -230,6 +240,7 @@ class BaseCommandBackend(ABC):
                 train_script=train_script,
                 train_backend_fsdp=not train_backend_megatron,
                 extra_env_vars=extra_env_vars if extra_env_vars is not None else {},
+                extra_python_paths=extra_python_paths,
                 megatron_path=megatron_path,
                 before_ray_job_submit=before_ray_job_submit,
                 job_lifetime=job_lifetime,

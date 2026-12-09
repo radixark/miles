@@ -182,15 +182,12 @@ def execute(worker_env: dict[str, str]):
     )
     train_args = f"{ckpt_args} {rollout_args} {agent_args} {sglang_args} {command_utils.get_default_wandb_args(__file__)} {misc_args}"
 
-    extra_env_vars = {
-        "PYTHONPATH": ":".join([*agentic_pythonpath_dirs(), str(REPO)]),
-        **worker_env,
-    }
     U.execute_train(
         train_args=train_args,
         num_gpus_per_node=NUM_GPUS,
         megatron_model_type=None,
-        extra_env_vars=extra_env_vars,
+        extra_env_vars=worker_env,
+        extra_python_paths=agentic_pythonpath_dirs(),
     )
 
 

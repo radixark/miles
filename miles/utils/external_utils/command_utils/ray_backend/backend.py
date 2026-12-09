@@ -65,7 +65,7 @@ class RayCommandBackend(BaseCommandBackend):
 
         runtime_env_vars = train_env_vars(request, self._ray_env_vars(master_addr=master_addr), config=config)
         runtime_env_vars["PYTHONPATH"] = _pythonpath_with_sources(
-            request.megatron_path, runtime_env_vars.get("PYTHONPATH")
+            request.megatron_path, runtime_env_vars.get("PYTHONPATH"), leading=request.extra_python_paths
         )
 
         if get_bool_env_var("MILES_SCRIPT_ENABLE_RAY_SUBMIT", "1"):
