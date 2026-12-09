@@ -1,9 +1,11 @@
 from argparse import Namespace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from miles.backends.training_utils.weight_update import updater as updater_module
+from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
 
 _GLOO_GROUP = object()
@@ -141,3 +143,50 @@ class TestGatherLoraChecksums:
     def test_other_ranks_get_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Only rank 0 passes the manifest to the engines."""
         assert self._gather(monkeypatch, rank=1, manifests=[{"lora": {}}, {"lora": {"x": "h"}}]) is None
+
+
+class _ExportingProtocol(WeightTransferProtocol):
+    exports_with_checkpoint = True
+
+    def __init__(self) -> None:
+        self.exports: list[tuple] = []
+
+    def connect(self, *args, **kwargs) -> None:
+        raise AssertionError("a checkpoint export does not connect")
+
+    def send_bucket(self, bucket) -> None:
+        raise AssertionError("a checkpoint export does not send")
+
+    def export_with_checkpoint(self, checkpoint_dir, weight_version, iter_buckets) -> None:
+        self.exports.append((checkpoint_dir, weight_version, list(iter_buckets(materialize=True))))
+
+
+class _PlainProtocol(_ExportingProtocol):
+    exports_with_checkpoint = False
+    export_with_checkpoint = WeightTransferProtocol.export_with_checkpoint
+
+
+def _updater_over(protocol: WeightTransferProtocol, weights: dict) -> updater_module.WeightUpdater:
+    updater = object.__new__(updater_module.WeightUpdater)
+    updater.protocol = protocol
+    updater.weights_getter = lambda: weights
+    updater._hf_weight_iterator = SimpleNamespace(
+        iter_hf_weights=lambda named, *, materialize: iter([list(named.items())])
+    )
+    return updater
+
+
+class TestCheckpointExport:
+    def test_the_protocol_reads_the_saved_weights_from_the_updaters_bucket_stream(self) -> None:
+        protocol = _ExportingProtocol()
+
+        _updater_over(protocol, {"w": 1}).export_with_checkpoint("/ckpt/iter_3", 5)
+
+        assert protocol.exports == [("/ckpt/iter_3", 5, [[("w", 1)]])]
+
+    def test_sealing_without_an_export_is_a_noop_for_a_protocol_that_does_not_export(self) -> None:
+        _updater_over(_PlainProtocol(), {}).seal_checkpoint_export()
+
+    def test_a_protocol_that_declares_an_export_must_implement_it(self) -> None:
+        with pytest.raises(NotImplementedError):
+            _updater_over(_PlainProtocol(), {}).export_with_checkpoint("/ckpt/iter_3", 5)
