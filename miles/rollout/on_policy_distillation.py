@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import math
 import time
 from argparse import Namespace
@@ -9,6 +10,8 @@ import aiohttp
 import torch
 
 from miles.utils.types import Sample
+
+logger = logging.getLogger(__name__)
 
 TopLogprobs = list[list[Any]]
 LogprobMaps = list[dict[int, float]]
@@ -166,6 +169,7 @@ async def _post_json(url: str, payload: dict[str, Any], timeout_secs: int | floa
             # DNS and TLS failures do not heal by waiting
             if not isinstance(e.os_error, ConnectionRefusedError) or time.monotonic() > deadline:
                 raise
+            logger.warning(f"{url} refused the connection; retrying for up to {_TEACHER_CONNECT_DEADLINE_SECS} s")
             await asyncio.sleep(_TEACHER_CONNECT_RETRY_SECS)
 
 
