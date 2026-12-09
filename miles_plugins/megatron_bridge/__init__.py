@@ -85,6 +85,6 @@ except Exception as _e:  # pragma: no cover - defensive
     logger.warning("miles mimo_v2 plugin failed to load: %s", _e)
 
 try:
-    from miles_plugins.megatron_bridge import beam as beam
-except ImportError as _e:
+    from . import beam  # noqa: F401
+except Exception as _e:  # pragma: no cover - defensive
     logger.warning("miles beam plugin failed to load: %s", _e)
