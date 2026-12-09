@@ -168,7 +168,7 @@ class TestConvertCheckpoint:
             megatron_model_type="qwen3-4B",
             num_gpus_per_node=1,
             dir_dst=str(tmp_path),
-            env_vars={"CONVERT_KEEP_PP1": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1"},
+            command_env_vars={"CONVERT_KEEP_PP1": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1"},
         )
 
         assert commands[0].startswith("export CONVERT_KEEP_PP1=1 CUDA_DEVICE_MAX_CONNECTIONS=1 && PYTHONPATH=")
@@ -294,7 +294,7 @@ class TestEnvVarsReachTheCommand:
         nodes = {"num_nodes": 1} if method == "exec_command_multi_node" else {}
         value = "it's here"
 
-        getattr(backend, method)("python3 probe.py", env_vars={"PROBE": value, "RANK": "0"}, **nodes)
+        getattr(backend, method)("python3 probe.py", command_env_vars={"PROBE": value, "RANK": "0"}, **nodes)
 
         assert shell == [f"export PROBE={shlex.quote(value)} RANK=0 && python3 probe.py"]
 
@@ -303,7 +303,9 @@ class TestEnvVarsReachTheCommand:
         backend = KubernetesCommandBackend(command_utils.ExecuteTrainConfig(namespace="rl"))
 
         with pytest.raises(AssertionError, match=r"\['RANK'\] hold a \{\{\.\.\.\}\} placeholder"):
-            backend.exec_command_multi_node("python3 probe.py", num_nodes=2, env_vars={"RANK": "{{node_rank}}"})
+            backend.exec_command_multi_node(
+                "python3 probe.py", num_nodes=2, command_env_vars={"RANK": "{{node_rank}}"}
+            )
         assert shell == []
 
 
@@ -321,7 +323,7 @@ class TestExecCommandGpuOnce:
         """The converter may run in a Kubernetes Job, which never sees this process's os.environ."""
         dst = str(tmp_path / "GLM-NVFP4")
 
-        _backend().exec_command_gpu_once("convert", dst, env_vars={"NVTE_NVFP4_4OVER6": "all"})
+        _backend().exec_command_gpu_once("convert", dst, command_env_vars={"NVTE_NVFP4_4OVER6": "all"})
 
         assert commands == [f"rm -rf {dst}", "export NVTE_NVFP4_4OVER6=all && convert"]
 
