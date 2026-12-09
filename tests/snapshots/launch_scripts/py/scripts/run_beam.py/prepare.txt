@@ -1,6 +1,6 @@
 ### 0
 hf download reflection/Beam-1.0-501B-A23B
-  --local-dir /root/models/Beam
+  --local-dir /root/models/Beam-1.0-501B-A23B
 
 ### 1
 hf download
