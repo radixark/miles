@@ -59,9 +59,11 @@ ray start --address=${MASTER_ADDR}:6379 --node-ip-address ${WORKER_IP} --num-gpu
 
 `ray status` on the head must list 96, 64 or 32 GPUs before launching, for 4.2, 4.3 and 4.4 respectively.
 
+Run the launcher on the head node: it submits the job to the Ray dashboard at `127.0.0.1:8265`, unless `RAY_ADDRESS` names another address.
+
 ### 4.2 Full parameter, 12 nodes
 
-`full-train` downloads the checkpoint and datasets if they are not already in place, then runs on twelve 8×H200 nodes: eight train and four host two rollout engines. Each trainer node needs at least 2 TB free on node-local NVMe for the optimizer state, at `/scratch/beam-optimizer` by default (`--optimizer-disk-dir`):
+`full-train` downloads the checkpoint and datasets if they are not already in place, then runs on twelve 8×H200 nodes: eight train and four host two rollout engines. Each trainer node keeps about 0.5 TB of optimizer state on node-local NVMe (8 bytes per parameter), at `/scratch/beam-optimizer` by default (`--optimizer-disk-dir`):
 
 ```bash
 MASTER_ADDR=<head ip> python scripts/run_beam.py full-train --num-rollout 100 \
@@ -149,6 +151,8 @@ The engines serve BF16 with Triton attention and MoE. Each engine takes its shar
 ```
 
 The adapter's optimizer state stays on the GPUs, so the NVMe flags of 5.3 are dropped, and each weight update sends only the adapter (~8.7 GiB).
+
+The LoRA loss is not normalized per token: miles' Megatron-Bridge LoRA setup does not pass `--calculate-per-token-loss` to the model, so each response's loss is averaged over its own tokens, and then over the responses.
 
 ## 6. Pairs Well With
 

@@ -7,33 +7,30 @@ full-parameter training. Only what LoRA needs changes:
     the output gate, the dense MLPs and the routed experts (per-expert
     factors); the router, embeddings and LM head stay frozen;
   - lr peaks at 1e-4 after a 10-step warmup and decays (cosine) to 1e-5 by
-    step 400, instead of a constant 1e-6. At a constant 1e-5 the zero-initialized
-    LoRA B barely moves (no learning in 75 steps); a constant 2e-4 learns fast
-    but turns unstable after ~100 steps, as the adapter's effective step grows
-    with |B|;
+    step 400, instead of a constant 1e-6;
   - rollout routing replay is on by default;
   - the adapter's optimizer state fits on the GPUs, so the NVMe-streamed
     optimizer is dropped (it does not support LoRA);
   - expert-TP 1: expert LoRA under expert-TP > 1 is wrong in Megatron-Bridge
-    (forward, backward and export), so experts shard by EP only.
+    (NVIDIA-NeMo/Megatron-Bridge#5635), so experts shard by EP only;
+  - the loss is averaged over each response's tokens, then over the responses:
+    the Bridge LoRA setup does not pass --calculate-per-token-loss to the model.
 
 32 GPUs = 16 trainers (TP8/EP16/expert-TP1, DP2) + one TP16 SGLang engine.
 The frozen BF16 base is ~62 GB per trainer GPU. Weight updates broadcast only
 the adapter (~8.7 GiB) into the engine.
 
 AIME25 eval prompts carry the training prompts' answer-format instruction
-(Answer: \\boxed{...}, see `prepare`): the grader requires \\boxed{}, and on bare
-AIME problems the policy drops it as its final message gets shorter.
+(Answer: \\boxed{...}, see `prepare`), since the grader requires \\boxed{}.
 
 Requires a 4-node Ray cluster, already running or built by
 `--join-ray-workers`, and a Beam HF checkpoint and the datasets on storage
 shared by every node (downloaded by `prepare`).
 
 Args:
-  --resume: Continue from the latest adapter checkpoint in output-dir (adapter,
-      optimizer and LR scheduler). Rollout ids and the dataset position restart
-      at 0: Miles does not restore them when the base loads from HF.
-  --num-rollout: Total rollout count.
+  --resume: Continue from the latest adapter checkpoint in output-dir: adapter,
+      optimizer, LR scheduler and rollout position.
+  --num-rollout: Total rollout count, including completed rollouts when resuming.
   --model-id: Hugging Face repository to download during prepare.
   --model-dir: BeamForCausalLM HF checkpoint directory, including tokenizer.
   --data-dir: Parent of dapo-math-17k/ and aime-2025/ (see `prepare`).
@@ -46,9 +43,10 @@ Args:
   --enable-eval / --no-enable-eval: AIME25 every five rollouts (default on).
   --async-training / --no-async-training: train_async.py overlap, or synchronous train.py.
   --use-rollout-routing-replay / --no-use-rollout-routing-replay: Rollout routing
-      replay and the Miles router (default on).
+      replay (default on).
   --join-ray-workers: Start the Ray head here and ssh every host of --ray-hostfile
-      into it; without it the launcher submits to the cluster at MASTER_ADDR.
+      into it. Without it the launcher only submits the job, to the Ray head on
+      this node unless RAY_ADDRESS names another.
   --extra-args: Extra Miles/Megatron/SGLang flags, appended last so they override.
 
 Examples:

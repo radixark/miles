@@ -11,11 +11,10 @@ policy update stale; TIS and the clip bound the mismatch. Rollout Routing Replay
 `--colocate` instead runs on 8 x 8 H200: all 64 GPUs train and also host
 four TP16 SGLang engines, which receive the weights over CUDA IPC. The paused
 trainer spills to node-local NVMe while the engines generate, and training runs
-synchronously (train.py), since train_async.py does not support colocation.
+synchronously (train.py): train_async.py colocates only with --fully-async.
 
 AIME25 eval prompts carry the training prompts' answer-format instruction
-(Answer: \\boxed{...}, see `prepare`): the grader requires \\boxed{}, and on bare
-AIME problems the policy drops it as its final message gets shorter.
+(Answer: \\boxed{...}, see `prepare`), since the grader requires \\boxed{}.
 
 Requires a 12-node (8-node with `--colocate`) Ray cluster, already running or
 built by `--join-ray-workers`, and a Beam HF checkpoint and the datasets on
@@ -38,8 +37,9 @@ Args:
       train.py; ignored with `--colocate`.
   --colocate: Host the rollout engines on the 8 trainer nodes.
   --join-ray-workers: Start the Ray head here and ssh every host of --ray-hostfile
-      into it; without it the launcher submits to the cluster at MASTER_ADDR.
-  --use-rollout-routing-replay: Enable rollout routing replay and the Miles router.
+      into it. Without it the launcher only submits the job, to the Ray head on
+      this node unless RAY_ADDRESS names another.
+  --use-rollout-routing-replay: Enable rollout routing replay.
   --extra-args: Extra Miles/Megatron/SGLang flags, appended last so they override.
 
 Examples:
