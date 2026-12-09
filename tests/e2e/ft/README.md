@@ -86,7 +86,7 @@
 
 - **Gating labels**: `run-ci-ft-short` for the comparison scenarios (minutes each), `run-ci-ft-long` for the soaks (tens of minutes to hours). Nothing here runs on an unlabelled PR.
 - **Broad scopes**: `run-ci-all` includes both; the nightly cadence includes `ft-short` but not `ft-long`; `run-ci-image` excludes both.
-- **Suite**: the enabled `test_trainer_no_failure__*` entries use `suite="stage-c-8-gpu-h100"`; every other entry uses `suite="stage-c-8-gpu-h200"`, whose run picks the cluster backend; the two scaling soaks declare `cluster_backends=["kubernetes"]`, and the `p2p_send_receiver_fault` entry and the enabled `random_crash` and `realistic_gsm8k_fully_async` soaks declare `cluster_backends=["ray"]`, each with its reason in the registration. Each runs in the job of the same name in `.github/workflows/pr-test.yml`.
+- **Suite**: the enabled `test_trainer_no_failure__*` entries use `suite="stage-c-8-gpu-h100"`; every other entry uses `suite="stage-c-8-gpu-h200"`, whose run picks the cluster backend; the two scaling soaks declare `cluster_backends=["kubernetes"]`, and the `p2p_send_receiver_fault` entry and `realistic_gsm8k_fully_async` soak declare `cluster_backends=["ray"]`, each with its reason in the registration. Each runs in the job of the same name in `.github/workflows/pr-test.yml`.
 - **Hardware**: every entry declares `hardware=["hopper", "blackwell"]`, except the two scaling soaks, which need a Kubernetes cluster backend and declare `hardware=["hopper"]`.
 - **Enabled ft-long entries**: `run-ci-ft-long` runs the sync and fully-async `random_crash` entries in mode `kill_train_rollout__dp2_cp2`. Other ft-long entries remain disabled; `tests/ci/run_suite.py` skips every test with a non-`None` `disabled`.
 - **Disabled reasons**: remaining disabled FT entries, and `tests/e2e/deploy/test_hot_restart_realistic_gsm8k.py`, use `FT soak tests pending CI infra support` or `will enable in future FT delivery`.
@@ -628,8 +628,8 @@ Fault recovery must not cost end-to-end learning, which the comparison scenarios
 
 ### `scenario_random_crash_fully_async` and `scenario_realistic_gsm8k_fully_async`
 
-- **Random-crash Ray final evaluation**: the fully-async soak uses the normal `train_async.py` entry and evaluates the prepared GSM8K test split after the final weight update, with no pre-training eval, one sample per prompt and a 200-token response limit. Normal eval preparation resumes rollout health checks; the original final-state and fault-coverage assertions remain unchanged.
-- **Random-crash Ray probe grace**: the fully-async eager soak sets `--trainer-heartbeat-checker-first-wait 0`; a 300-second wait after each recovery otherwise consumes its 60-rollout injection window before every enabled fault form can run. Health probes, quiescence, recovery witnesses and coverage assertions remain mandatory.
+- **Random-crash final evaluation**: the soak evaluates the prepared GSM8K test split after the final weight update on both cluster backends, with no pre-training eval, one sample per prompt and a 200-token response limit. Normal eval preparation resumes rollout health checks; the original final-state and fault-coverage assertions remain unchanged.
+- **Random-crash probe grace**: the eager soak sets `--trainer-heartbeat-checker-first-wait 0` on both cluster backends; a 300-second wait after each recovery otherwise consumes its 60-rollout injection window before every enabled fault form can run. Health probes, quiescence, recovery witnesses and coverage assertions remain mandatory.
 
 ```
 Type: shells - each calls its sync twin with fully_async=True and pins nothing else
