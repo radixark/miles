@@ -82,7 +82,9 @@ class TestHfWeightIteratorFactory:
         full = WeightUpdatePlacement(gather_pp=True)
         keep_pp = WeightUpdatePlacement(gather_pp=False)
         assert HfWeightIteratorBridge.forced_placement == full
-        assert HfWeightIteratorDirect.forced_placement == WeightUpdatePlacement(gather_pp=False, gather_ep=False)
+        assert HfWeightIteratorDirect.forced_placement == WeightUpdatePlacement(
+            gather_pp=False, gather_ep=False, spread_across_replicas=True
+        )
 
         captured = {}
 
