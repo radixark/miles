@@ -277,6 +277,16 @@ def workflow_run(
         "/rerun-test tests/e2e/test_a.py --hw cuda",
         "/rerun-test tests/e2e/test_a.py --hw rocm extra",
         "/rerun-test tests/e2e/test_a.py\n--hw rocm",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend k8s",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend Ray",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend auto",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend",
+        "/rerun-test tests/e2e/test_a.py --backend ray",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend ray extra",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend ray --cluster-backend ray",
+        "/rerun-test tests/e2e/test_a.py --hw rocm --cluster-backend ray",
+        "/rerun-test tests/e2e/test_a.py --cluster-backend ray --hw rocm",
+        "/rerun-test tests/e2e/test_a.py\n--cluster-backend ray",
         "/rerun-test tests/e2e/test_a.py\n/run-ci-short",
         "please /rerun-test tests/e2e/test_a.py",
         "/rerun-test tests/unit/test_a.py",
@@ -338,6 +348,26 @@ def test_rocm_file_command_uses_the_shared_request_type(body):
 
     assert type(request) is HANDLER.RunTestFile
     assert request == HANDLER.RunTestFile(RUN_FILE_PATH, "rocm")
+
+
+@pytest.mark.parametrize("backend", ["kubernetes", "ray"])
+def test_cluster_backend_file_command_uses_the_shared_request_type(backend):
+    request = HANDLER.parse_command(f" \n{RUN_FILE_BODY}  --cluster-backend  {backend}\t")
+
+    assert type(request) is HANDLER.RunTestFile
+    assert request == HANDLER.RunTestFile(RUN_FILE_PATH, "auto", backend)
+
+
+def test_cluster_backend_grammar_names_every_ci_backend():
+    from tests.ci.hardware import CLUSTER_BACKENDS
+
+    assert f"--cluster-backend +({'|'.join(CLUSTER_BACKENDS)})" in HANDLER.RUN_FILE_COMMAND_PATTERN.pattern
+    accepted = {
+        backend
+        for backend in (*CLUSTER_BACKENDS, "auto", "k8s")
+        if HANDLER.RUN_FILE_COMMAND_PATTERN.fullmatch(f"{RUN_FILE_BODY} --cluster-backend {backend}")
+    }
+    assert accepted == set(CLUSTER_BACKENDS)
 
 
 @pytest.mark.parametrize("body", ["", "ordinary review comment", "/Clear-labels", "/unknown-command"])
@@ -588,10 +618,11 @@ def test_checked_in_policy_exposes_exact_labels_and_access_groups():
     assert labels == {f"run-ci-{key}" for key in KNOWN_LABELS} | {
         "bypass-fastfail",
         "run-ci-image",
-        # Scope and dispatch labels: consumed by ci_policy, not KNOWN_LABELS.
+        # Scope, dispatch and cluster-backend labels: consumed by ci_policy, not KNOWN_LABELS.
         "run-ci-blackwell-only",
         "run-on-hopper",
         "run-on-blackwell",
+        "run-on-ray",
     }
     assert loaded["groups"]["add_label_access"] == {
         "repository_permissions": WRITE_PERMISSIONS,
@@ -701,6 +732,7 @@ def test_add_label_access_user_id_preflight_does_not_require_repository_permissi
     [
         (RUN_FILE_BODY, HANDLER.RunTestFile),
         (f"{RUN_FILE_BODY} --hw rocm", HANDLER.RunTestFile),
+        (f"{RUN_FILE_BODY} --cluster-backend ray", HANDLER.RunTestFile),
         ("/rerun-failed-ci", HANDLER.RerunFailedCI),
     ],
 )
@@ -1702,6 +1734,28 @@ def test_rocm_file_command_dispatches_the_requested_backend():
             "run-ci-file.yml",
             "main",
             {"pull_number": "123", "head_sha": HEAD_SHA, "test_file": RUN_FILE_PATH, "hw": "rocm"},
+        )
+    ]
+
+
+@pytest.mark.parametrize("backend", ["kubernetes", "ray"])
+def test_cluster_backend_file_command_dispatches_the_requested_backend(backend):
+    target = pull()
+    target["body"] = "ci-image-tag: pr-42"
+    api = FakeAPI(target, permission="write")
+    HANDLER.process_event(event(body=f"{RUN_FILE_BODY} --cluster-backend {backend}"), policy(), api)
+
+    assert api.dispatch_calls == [
+        (
+            "run-ci-file.yml",
+            "main",
+            {
+                "pull_number": "123",
+                "head_sha": HEAD_SHA,
+                "test_file": RUN_FILE_PATH,
+                "cluster_backend": backend,
+                "ci_image_tag": "pr-42",
+            },
         )
     ]
 
