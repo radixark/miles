@@ -8,15 +8,19 @@ import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
-from tests.ci.hardware import CUDA_STAGES, KNOWN_ARCHES
+from tests.ci.hardware import CLUSTER_BACKENDS, CUDA_STAGES, DEFAULT_CLUSTER_BACKEND, KNOWN_ARCHES
 from tests.ci.labels import KNOWN_LABELS, PERF_LABEL
 
 _RUN_CI_PREFIX = "run-ci-"
-# `run-on-<arch>` lacks the `run-ci-` prefix, so membership here is what
+# `run-on-<arch>` and `run-on-<backend>` lack the `run-ci-` prefix, so membership here is what
 # admits it past `_SAFE_RUN_CI_LABEL` and keeps `strip_run_ci_prefix` quiet.
 # `run-ci-blackwell-only` matches the prefix regex already and, being absent
 # from KNOWN_LABELS, is dropped from the domain set like any other scope label.
-_WORKFLOW_ONLY_LABELS = {"nightly", "bypass-fastfail", "run-on-ray"} | {f"run-on-{arch}" for arch in KNOWN_ARCHES}
+_WORKFLOW_ONLY_LABELS = (
+    {"nightly", "bypass-fastfail"}
+    | {f"run-on-{backend}" for backend in CLUSTER_BACKENDS}
+    | {f"run-on-{arch}" for arch in KNOWN_ARCHES}
+)
 
 # Scope label selecting the tests that only run on Blackwell. Distinct from
 # `run-on-blackwell`: this one runs the Blackwell-exclusive set, that one
@@ -40,16 +44,16 @@ _RAY_ONLY_STAGES = tuple(
 
 # A scheduled trigger has no policy by itself. Each configured cron must map
 # explicitly so a future cadence cannot silently inherit nightly behavior.
-# Each row is (cadence, raw labels, skipped stages). The preferred cluster backend
-# alternates by day, as a PR selects it: `run-on-ray` or Kubernetes. Sunday's weekly
+# Each row is (cadence, raw labels, skipped stages). The cluster backend alternates
+# by day through the label a PR would carry. Sunday's weekly
 # pass exists only to give the stages that can run Kubernetes their other backend, so
 # the Ray-only stages run weekly scope once, on Saturday; a test supporting one backend
 # runs on it both days.
 SCHEDULE_POLICIES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
-    "0 15 * * 1,3,5": (NIGHTLY_CADENCE, (), ()),
+    "0 15 * * 1,3,5": (NIGHTLY_CADENCE, ("run-on-kubernetes",), ()),
     "0 15 * * 2,4": (NIGHTLY_CADENCE, ("run-on-ray",), ()),
     "0 15 * * 6": (WEEKLY_CADENCE, ("run-on-ray",), ()),
-    "0 15 * * 0": (WEEKLY_CADENCE, (), _RAY_ONLY_STAGES),
+    "0 15 * * 0": (WEEKLY_CADENCE, ("run-on-kubernetes",), _RAY_ONLY_STAGES),
 }
 
 
@@ -65,9 +69,9 @@ class RunPolicy:
     # Whether a test may execute outside its home stage. Only an explicit
     # `run-on-<arch>` sets this, so every other run selects exactly what it does today.
     absorb: bool = False
-    # The cluster backend this run prefers. A test runs on it when the test and its stage both can,
-    # otherwise on a backend the two share (`hardware.CudaStage.run_backend`).
-    cluster_backend: str = "kubernetes"
+    # The cluster backends this run asks for. A test runs on each one it and its stage both can,
+    # otherwise on a backend the two share (`hardware.CudaStage.run_backends`).
+    cluster_backends: tuple[str, ...] = (DEFAULT_CLUSTER_BACKEND,)
 
 
 @dataclass(frozen=True)
@@ -130,9 +134,9 @@ def resolve_policy(cadence: str, raw_labels: set[str]) -> RunPolicy:
     not a per-test veto: a test carrying a subtracted label still runs when
     another of its labels is included.
 
-    The preferred cluster backend is Kubernetes unless `run-on-ray` is among
-    the raw labels: a PR carries it as a label, a Ray schedule row in
-    `SCHEDULE_POLICIES`.
+    The run asks for each cluster backend a `run-on-<backend>` raw label names,
+    and for `DEFAULT_CLUSTER_BACKEND` when none does: a PR carries these as
+    labels, a schedule row in `SCHEDULE_POLICIES` as its raw labels.
     """
     if cadence not in CI_CADENCES:
         raise ValueError(f"Unknown CI cadence {cadence!r}; expected one of {sorted(CI_CADENCES)}")
@@ -171,7 +175,10 @@ def resolve_policy(cadence: str, raw_labels: set[str]) -> RunPolicy:
         write_baseline=cadence in {NIGHTLY_CADENCE, WEEKLY_CADENCE},
         dispatch_arches=dispatch_arches,
         absorb=absorb,
-        cluster_backend="ray" if "run-on-ray" in raw_labels else "kubernetes",
+        cluster_backends=(
+            tuple(backend for backend in CLUSTER_BACKENDS if f"run-on-{backend}" in raw_labels)
+            or (DEFAULT_CLUSTER_BACKEND,)
+        ),
     )
 
 

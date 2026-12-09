@@ -688,7 +688,7 @@ class TestWorkflowScopeSeam:
             dispatch_arches=policy.dispatch_arches,
             absorb=policy.absorb,
         )
-        groups = cluster_backend_groups(tests, HWBackend.CUDA, suite, policy.cluster_backend)
+        groups = cluster_backend_groups(tests, HWBackend.CUDA, suite, policy.cluster_backends)
         loads = [
             sum(test.est_time for test in backend_partition(groups, rank, shard_count)[1])
             for rank in range(shard_count)
@@ -1153,6 +1153,12 @@ class TestClusterBackendGroups:
             # The Kubernetes stage runs every test: on the run's backend when the test supports it, else on its own.
             (set(), "stage-c-8-gpu-h200", {"kubernetes": {"both.py", "kubernetes.py"}, "ray": {"ray.py"}}),
             ({"run-on-ray"}, "stage-c-8-gpu-h200", {"kubernetes": {"kubernetes.py"}, "ray": {"both.py", "ray.py"}}),
+            # Asking for both runs a test that supports both once on each.
+            (
+                {"run-on-kubernetes", "run-on-ray"},
+                "stage-c-8-gpu-h200",
+                {"kubernetes": {"both.py", "kubernetes.py"}, "ray": {"both.py", "ray.py"}},
+            ),
             # A stage that runs only Ray runs what it always did, whatever the run prefers.
             (set(), "stage-c-8-gpu-h100", {"ray": {"host.py"}}),
             ({"run-on-ray"}, "stage-c-8-gpu-h100", {"ray": {"host.py"}}),
@@ -1170,7 +1176,7 @@ class TestClusterBackendGroups:
             dispatch_arches=policy.dispatch_arches,
             absorb=policy.absorb,
         )
-        groups = cluster_backend_groups(enabled, HWBackend.CUDA, suite, policy.cluster_backend)
+        groups = cluster_backend_groups(enabled, HWBackend.CUDA, suite, policy.cluster_backends)
         assert {backend: _names(tests) for backend, tests in groups.items()} == expected
 
 

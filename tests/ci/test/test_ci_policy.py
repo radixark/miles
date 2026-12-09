@@ -22,10 +22,19 @@ register_cpu_ci(est_time=1, suite="stage-a-cpu", labels=[])
 
 
 @pytest.mark.parametrize(
-    ("event_name", "schedule", "labels_json", "cadence", "raw_labels", "bypass_fastfail", "cluster_backend"),
+    ("event_name", "schedule", "labels_json", "cadence", "raw_labels", "bypass_fastfail", "cluster_backends"),
     [
-        ("pull_request", "", "[]", REGULAR_CADENCE, (), False, "kubernetes"),
-        ("pull_request", "", '["run-on-ray"]', REGULAR_CADENCE, ("run-on-ray",), False, "ray"),
+        ("pull_request", "", "[]", REGULAR_CADENCE, (), False, ("kubernetes",)),
+        ("pull_request", "", '["run-on-ray"]', REGULAR_CADENCE, ("run-on-ray",), False, ("ray",)),
+        (
+            "pull_request",
+            "",
+            '["run-on-ray", "run-on-kubernetes"]',
+            REGULAR_CADENCE,
+            ("run-on-ray", "run-on-kubernetes"),
+            False,
+            ("kubernetes", "ray"),
+        ),
         (
             "pull_request",
             "",
@@ -33,7 +42,7 @@ register_cpu_ci(est_time=1, suite="stage-a-cpu", labels=[])
             REGULAR_CADENCE,
             ("run-ci-megatron", "bypass-fastfail"),
             True,
-            "kubernetes",
+            ("kubernetes",),
         ),
         (
             "pull_request",
@@ -51,13 +60,13 @@ register_cpu_ci(est_time=1, suite="stage-a-cpu", labels=[])
             NIGHTLY_CADENCE,
             ("run-ci-megatron", "nightly", "run-ci-megatron", "run-ci-a_B.c-d"),
             True,
-            "kubernetes",
+            ("kubernetes",),
         ),
         # Monday, Wednesday, Friday; Tuesday, Thursday; Saturday; Sunday (UTC).
-        ("schedule", "0 15 * * 1,3,5", "not JSON", NIGHTLY_CADENCE, (), True, "kubernetes"),
-        ("schedule", "0 15 * * 2,4", "not JSON", NIGHTLY_CADENCE, ("run-on-ray",), True, "ray"),
-        ("schedule", "0 15 * * 6", "not JSON", WEEKLY_CADENCE, ("run-on-ray",), True, "ray"),
-        ("schedule", "0 15 * * 0", "not JSON", WEEKLY_CADENCE, (), True, "kubernetes"),
+        ("schedule", "0 15 * * 1,3,5", "not JSON", NIGHTLY_CADENCE, ("run-on-kubernetes",), True, ("kubernetes",)),
+        ("schedule", "0 15 * * 2,4", "not JSON", NIGHTLY_CADENCE, ("run-on-ray",), True, ("ray",)),
+        ("schedule", "0 15 * * 6", "not JSON", WEEKLY_CADENCE, ("run-on-ray",), True, ("ray",)),
+        ("schedule", "0 15 * * 0", "not JSON", WEEKLY_CADENCE, ("run-on-kubernetes",), True, ("kubernetes",)),
     ],
 )
 def test_trigger_facts_resolve_to_stable_workflow_outputs(
@@ -67,15 +76,15 @@ def test_trigger_facts_resolve_to_stable_workflow_outputs(
     cadence,
     raw_labels,
     bypass_fastfail,
-    cluster_backend,
+    cluster_backends,
 ):
     policy = resolve_workflow_inputs(event_name, schedule, labels_json)
 
     assert policy.cadence == cadence
     assert policy.raw_labels == raw_labels
     assert policy.bypass_fastfail is bypass_fastfail
-    # run_suite.py resolves the preferred backend from the forwarded raw labels.
-    assert resolve_policy(policy.cadence, set(policy.raw_labels)).cluster_backend == cluster_backend
+    # run_suite.py resolves the requested backends from the forwarded raw labels.
+    assert resolve_policy(policy.cadence, set(policy.raw_labels)).cluster_backends == cluster_backends
     # Only Sunday's weekly pass skips stages: the ones that cannot run Kubernetes ran weekly on Saturday.
     if schedule == "0 15 * * 0":
         assert policy.skipped_stages == tuple(
@@ -268,7 +277,7 @@ def test_a_dispatch_selects_as_a_pr_with_its_labels_on_the_stages_it_names():
     )
 
     assert (policy.cadence, policy.raw_labels) == (NIGHTLY_CADENCE, ("nightly", "run-on-ray"))
-    assert resolve_policy(policy.cadence, set(policy.raw_labels)).cluster_backend == "ray"
+    assert resolve_policy(policy.cadence, set(policy.raw_labels)).cluster_backends == ("ray",)
     assert set(policy.skipped_stages) == set(CUDA_STAGES) - {"stage-c-8-gpu-h200"}
 
 

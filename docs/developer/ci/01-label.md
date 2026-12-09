@@ -8,7 +8,7 @@ A label is a GitHub PR label that changes what CI runs or how it fails. Three ki
 |---|---|---|
 | Domain label | `run-ci-megatron` | selects which tests run |
 | Dispatch label | `run-on-blackwell` | selects which GPU generation runs them |
-| Cluster-backend label | `run-on-ray` | makes Ray instead of Kubernetes the preferred backend of the stages that can run either |
+| Cluster-backend label | `run-on-kubernetes`, `run-on-ray` | picks the cluster backend of the stages that can run either: Kubernetes without one, both with both |
 | Scope label | `run-ci-image` | run every enabled tag except `long`, `ft-short`, and `ft-long` |
 | Cadence/scope label | `nightly` | select nightly cadence and every enabled tag except `long` and `ft-long`, with fast-fail disabled |
 | Scope label | `run-ci-all` | run every enabled tag |
@@ -61,9 +61,9 @@ The generation order `hopper, blackwell` is the default-dispatch preference: a t
 
 Each generation keeps its own performance baseline, keyed on the stage that executed the run — see [Metric history & regression gate](/developer/ci/03-metric-history-gate). A test dispatched to both owns two independent series, so Blackwell numbers never regress against Hopper ones.
 
-## Cluster-backend label: `run-on-ray`
+## Cluster-backend labels
 
-A pull request prefers Kubernetes on every stage that can run either [cluster backend](/developer/ci/00-stage#cluster-backend); `run-on-ray` prefers Ray instead, for example to test a change to `miles/ray_backend/` before it merges. It selects no tests by itself and, like the dispatch labels, is independent of the domain labels: `run-ci-ft-short` + `run-on-ray` runs the `ft-short` tests on Ray. A test that supports only one backend runs on it either way. Stages whose executor runs only Ray are unaffected. Scheduled runs pick the preference by day, as [Broad CI scopes](#broad-ci-scopes) lists.
+`run-on-kubernetes` and `run-on-ray` pick the [cluster backend](/developer/ci/00-stage#cluster-backend) of every stage that can run either. A pull request without one runs as if it carried `run-on-kubernetes`. `run-on-ray` runs those stages on Ray instead, for example to test a change to `miles/ray_backend/` before it merges; the two together run each test on every backend it supports, for example to test a change both backends share in one run. They select no tests by themselves and, like the dispatch labels, are independent of the domain labels: `run-ci-ft-short` + `run-on-ray` runs the `ft-short` tests on Ray. A test that supports none of the requested backends runs on the one it supports. Stages whose executor runs only Ray are unaffected. Scheduled runs pick the label by day, as [Broad CI scopes](#broad-ci-scopes) lists.
 
 ## Manage CI from PR comments
 
@@ -101,7 +101,7 @@ To run a CUDA file on a named [cluster backend](/developer/ci/00-stage#cluster-b
 /rerun-test tests/e2e/megatron/model_scripts/test_mimo_v2_6_flash_4layer_ci.py --cluster-backend ray
 ```
 
-The plain command uses the CPU/CUDA registration. A CUDA file runs on Kubernetes when its home stage can and the test supports it, otherwise on the cluster backend the two share; PR labels such as `run-on-ray` do not reach it. With `--cluster-backend kubernetes` or `--cluster-backend ray` (or the `cluster_backend` input of a manual `Rerun Test` dispatch), the file runs on that backend; the resolver refuses the request, naming the command to post instead, when its home stage's executor or the file's `cluster_backends` registration does not run that backend, when the file is a CPU file, or in a manual dispatch that also selects ROCm.
+The plain command uses the CPU/CUDA registration. A CUDA file runs on Kubernetes when its home stage can and the test supports it, otherwise on the cluster backend the two share, as a run without a backend label would; PR labels such as `run-on-ray` do not reach it. With `--cluster-backend kubernetes` or `--cluster-backend ray` (or the `cluster_backend` input of a manual `Rerun Test` dispatch), the file runs on that backend; the resolver refuses the request, naming the command to post instead, when its home stage's executor or the file's `cluster_backends` registration does not run that backend, when the file is a CPU file, or in a manual dispatch that also selects ROCm.
 
 With `--hw rocm`, the resolver uses the file's enabled ROCm registration, and its suite supplies the GPU count for Spur. A file with more than one enabled ROCm registration fails resolution with the suite names. ROCm file runs take their image from the PR body's `ci-rocm-image-tag:`, as ROCm PR CI does, and otherwise use its default image; `ci-image-tag:` applies to CUDA runs only. ROCm file requests use the same access group as CUDA single-file reruns. On pull requests, `run-ci-amd` also [plans file jobs for changed ROCm tests outside the selected regular suites](/developer/ci/platforms/rocm#stages-and-executors) within the changed-file limit.
 
@@ -201,7 +201,7 @@ Each of these workflows starts with a `resolve-ci-policy` job:
 - `pull_request`, `schedule`, and `workflow_dispatch` only say how the workflow started; none itself implies a cadence or domain scope.
 - The job passes trigger facts and, for PRs, the diff to `tests/ci/ci_policy.py`, which publishes the resolved policy and `skipped_stages` for `run_suite.py` and GPU job gates.
 - A scheduled run maps its exact UTC `github.event.schedule` cron to a cadence; an unknown cron fails.
-- A manual dispatch of `pr-test.yml` or `pr-test-rocm.yml` requires a `labels` input (PR labels, e.g. `nightly run-on-ray`) and resolves cadence, scope, and preferred cluster backend as a PR carrying those labels; `run-ci-all` is how to run every label, and nothing widens implicitly. The `pr-test.yml` `stages` input names the CUDA stages to run and skips the others; ROCm takes `labels` but no `stages`. CPU selection is unchanged. The policy job fails an empty `labels`, a label that selects nothing (not a workflow, scope, or registered domain label), labels that together choose no test domain (such as `run-on-ray` alone), and a `stages` name that is not a CUDA stage.
+- A manual dispatch of `pr-test.yml` or `pr-test-rocm.yml` requires a `labels` input (PR labels, e.g. `nightly run-on-ray`) and resolves cadence, scope, and cluster backend as a PR carrying those labels; `run-ci-all` is how to run every label, and nothing widens implicitly. The `pr-test.yml` `stages` input names the CUDA stages to run and skips the others; ROCm takes `labels` but no `stages`. CPU selection is unchanged. The policy job fails an empty `labels`, a label that selects nothing (not a workflow, scope, or registered domain label), labels that together choose no test domain (such as `run-on-ray` alone), and a `stages` name that is not a CUDA stage.
 - A reusable `workflow_call` supplies an explicit cadence override because the called workflow inherits the caller's event name. Policy resolution deliberately runs the caller commit's `ci_policy.py`; only suite jobs check out the requested release ref.
 
 [Cadence eligibility](#cadence-eligibility) and [Broad CI scopes](#broad-ci-scopes) specify what each cadence and scope label selects, the cron and label that map to each, and their precedence. The resolved cadence and raw/synthetic labels are passed to `run_suite.py`, which computes one run policy.
@@ -224,20 +224,20 @@ The workflow's `resolve-ci-policy` job forwards trigger-specific facts or a call
 | nightly | resolved nightly cadence from the PR label, exact nightly cron, or local `--nightly` | every enabled tag except `long` and `ft-long`, incl. `ft-short` | `long`, `ft-long` | disabled on both levels (within-stage only for local runs) |
 | image | `run-ci-image` label | every enabled tag except `long` and FT tags | `long`, `ft-short`, `ft-long` | determined by cadence |
 
-Release and weekly have the same scope and fast-fail policy; release carries no labels, so it prefers the [cluster backend](/developer/ci/00-stage#cluster-backend) Kubernetes. Release is separate because frozen release refs must never write the rolling performance baseline; see [Metric history & regression gate](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes).
+Release and weekly have the same scope and fast-fail policy; release carries no labels, so it runs the [cluster backend](/developer/ci/00-stage#cluster-backend) Kubernetes, as `run-on-kubernetes` would. Release is separate because frozen release refs must never write the rolling performance baseline; see [Metric history & regression gate](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes).
 
 Rows are in precedence order: when scope signals overlap, the higher row wins (`run-ci-all` > weekly/release full scope > nightly > `run-ci-image`, the branch order of `resolve_policy`). `run-ci-all` widens only the domain scope; regular cadence still does not admit `nightly=True` registrations.
 
-The generic triggers carry no policy. All scheduled runs use UTC, and `tests/ci/ci_policy.py::SCHEDULE_POLICIES` maps each exact cron to a cadence and, through the `run-on-ray` label, a preferred [cluster backend](/developer/ci/00-stage#cluster-backend):
+The generic triggers carry no policy. All scheduled runs use UTC, and `tests/ci/ci_policy.py::SCHEDULE_POLICIES` maps each exact cron to a cadence and a [cluster-backend label](#cluster-backend-labels):
 
-| Cron | Days | Cadence | Preferred backend | Stages |
+| Cron | Days | Cadence | Backend label | Stages |
 |---|---|---|---|---|
-| `0 15 * * 1,3,5` | Monday, Wednesday, Friday | nightly | Kubernetes | all |
-| `0 15 * * 2,4` | Tuesday, Thursday | nightly | Ray | all |
-| `0 15 * * 6` | Saturday | weekly | Ray | all |
-| `0 15 * * 0` | Sunday | weekly | Kubernetes | CPU stages, and the CUDA stages that can run Kubernetes |
+| `0 15 * * 1,3,5` | Monday, Wednesday, Friday | nightly | `run-on-kubernetes` | all |
+| `0 15 * * 2,4` | Tuesday, Thursday | nightly | `run-on-ray` | all |
+| `0 15 * * 6` | Saturday | weekly | `run-on-ray` | all |
+| `0 15 * * 0` | Sunday | weekly | `run-on-kubernetes` | CPU stages, and the CUDA stages that can run Kubernetes |
 
-Each weekend day runs weekly scope preferring one backend, so a long test that supports both runs on each every week; one that supports a single backend runs on it both days. Sunday's run exists only for that: it skips every stage that runs Ray in every run, which runs weekly scope once, on Saturday. A manual dispatch has no cadence of its own: it takes the one its required `labels` select (regular without `nightly`), so it runs only what those labels select ([Policy resolution](#policy-resolution)). A called workflow instead supplies its cadence explicitly, which is how `release-branch-cut.yml` selects release.
+Each weekend day runs weekly scope on one backend, so a long test that supports both runs on each every week; one that supports a single backend runs on it both days. Sunday's run exists only for that: it skips every stage that runs Ray in every run, which runs weekly scope once, on Saturday. A manual dispatch has no cadence of its own: it takes the one its required `labels` select (regular without `nightly`), so it runs only what those labels select ([Policy resolution](#policy-resolution)). A called workflow instead supplies its cadence explicitly, which is how `release-branch-cut.yml` selects release.
 
 A subtraction is not a per-test veto — it only stops that label from granting inclusion. A test carrying a subtracted label still runs when another of its labels is in the set, so a test that must stay outside the standard nightly scope must carry only labels that nightly subtracts.
 

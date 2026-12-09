@@ -162,8 +162,8 @@ def test_kubernetes_stage_file_runs_on_the_backend_the_test_supports(cluster_bac
     # run_suite.py resolves the same backend from the command.
     args = shlex.split(plan["execute_command"])
     labels = set(args[args.index("--labels") + 1 :]) if "--labels" in args else set()
-    preferred = resolve_policy("release", labels).cluster_backend
-    assert CUDA_STAGES["stage-c-8-gpu-h200"].run_backend(preferred, cluster_backends) == expected_backend
+    requested = resolve_policy("release", labels).cluster_backends
+    assert CUDA_STAGES["stage-c-8-gpu-h200"].run_backends(requested, cluster_backends) == (expected_backend,)
 
 
 @pytest.mark.parametrize(
@@ -181,8 +181,8 @@ def test_kubernetes_stage_file_runs_on_the_requested_backend(cluster_backends, r
     assert (plan["executor"], plan["cluster_backend"]) == ("k8s-workbench", requested)
     args = shlex.split(plan["execute_command"])
     labels = set(args[args.index("--labels") + 1 :]) if "--labels" in args else set()
-    preferred = resolve_policy("release", labels).cluster_backend
-    assert CUDA_STAGES["stage-c-8-gpu-h200"].run_backend(preferred, cluster_backends) == requested
+    run_backends = CUDA_STAGES["stage-c-8-gpu-h200"].run_backends
+    assert run_backends(resolve_policy("release", labels).cluster_backends, cluster_backends) == (requested,)
 
 
 @pytest.mark.parametrize(("registered", "requested"), [(("ray",), "kubernetes"), (("kubernetes",), "ray")])

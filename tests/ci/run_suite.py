@@ -89,7 +89,7 @@ def runs_in_stage(
     `run-on-*`) selects no ROCm test. A CUDA registration's home stage is where
     AUTO sends it; an explicit `run-on-*` can send it to another arch's stage
     instead. A CUDA stage then runs it when the two share a cluster backend,
-    whichever one the run prefers (`cluster_backend_groups`). Shared with
+    whichever ones the run asks for (`cluster_backend_groups`). Shared with
     `stage_selection` so runner allocation and test collection cannot disagree.
     """
     if registration.backend is HWBackend.ROCM:
@@ -178,19 +178,21 @@ def auto_partition(files: list[CIRegistry], rank, size):
 
 
 def cluster_backend_groups(
-    ci_tests: list[CIRegistry], hw: HWBackend, suite: str, preferred: str
+    ci_tests: list[CIRegistry], hw: HWBackend, suite: str, requested: tuple[str, ...]
 ) -> dict[str | None, list[CIRegistry]]:
-    """`ci_tests` grouped by the cluster backend each runs on in `suite`, in `CLUSTER_BACKENDS` order.
+    """`ci_tests` grouped by the cluster backends each runs on in `suite`, in `CLUSTER_BACKENDS` order.
 
-    A CUDA test runs on the run's `preferred` backend when it and its stage both can,
-    otherwise on one they share. CPU and ROCm tests have no cluster backend: one group, None.
+    A CUDA test runs on each `requested` backend it and its stage both can, so it joins
+    one group per such backend, otherwise on one they share. CPU and ROCm tests have no
+    cluster backend: one group, None.
     """
     if hw is not HWBackend.CUDA:
         return {None: ci_tests}
     stage = CUDA_STAGES[suite]
     groups: dict[str | None, list[CIRegistry]] = {backend: [] for backend in CLUSTER_BACKENDS}
     for test in ci_tests:
-        groups[stage.run_backend(preferred, test.cluster_backends)].append(test)
+        for backend in stage.run_backends(requested, test.cluster_backends):
+            groups[backend].append(test)
     return {backend: tests for backend, tests in groups.items() if tests}
 
 
@@ -409,7 +411,7 @@ def run_a_suite(args):
         ci_tests = [test for test in ci_tests if test.filename == args.test_file]
         assert len(ci_tests) == 1, f"Selected test is not enabled in this suite: {args.test_file}"
 
-    groups = cluster_backend_groups(ci_tests, hw, suite, policy.cluster_backend)
+    groups = cluster_backend_groups(ci_tests, hw, suite, policy.cluster_backends)
     if auto_partition_size:
         cluster_backend, ci_tests = backend_partition(groups, auto_partition_id, auto_partition_size)
     else:

@@ -49,12 +49,12 @@ Three facts decide whether a CUDA stage runs a test on Ray or Kubernetes, each o
 |---|---|
 | backends a stage can run | its executor, `tests/ci/hardware.py::CudaStage.executor`: [k8s-workbench](/developer/ci/executors/k8s-workbench) runs both; every other executor runs Ray |
 | backends a test supports | `register_cuda_ci(cluster_backends=[...])`, every backend when omitted |
-| the run's preferred backend | `tests/ci/ci_policy.py::resolve_policy`: Ray with the [`run-on-ray`](/developer/ci/01-label#cluster-backend-label-run-on-ray) label, otherwise Kubernetes |
+| the backends the run asks for | `tests/ci/ci_policy.py::resolve_policy`: each one a [`run-on-<backend>` label](/developer/ci/01-label#cluster-backend-labels) names, Kubernetes (`tests/ci/hardware.py::DEFAULT_CLUSTER_BACKEND`) when none does |
 
 What follows from them:
 
-- **Test backend.** A stage runs each test on the run's preferred backend when both its executor and the test can, otherwise on a backend the two share (`tests/ci/hardware.py::CudaStage.run_backend`). Every stage except `stage-c-8-gpu-h200` can run only Ray, so it runs Ray in every run.
-- **No backend skip.** The preference never leaves a test out, for any cadence: a Ray-only test runs on Ray in a run that prefers Kubernetes, and a Kubernetes-only test runs on Kubernetes in a run that prefers Ray. A test runs nowhere only when a [dispatch label](/developer/ci/01-label#dispatch-labels-which-gpu-generation-runs-the-selection) moves it to a stage it shares no backend with.
+- **Test backend.** A stage runs each test on every backend the run asks for that both its executor and the test can run, and when there is none, on one backend the two share (`tests/ci/hardware.py::CudaStage.run_backends`). A run that asks for both backends thus runs a test that supports both once on each. Every stage except `stage-c-8-gpu-h200` can run only Ray, so it runs Ray in every run.
+- **No backend skip.** The request never leaves a test out, for any cadence: a Ray-only test runs on Ray in a run that asks for Kubernetes, and a Kubernetes-only test runs on Kubernetes in a run that asks for Ray. A test runs nowhere only when a [dispatch label](/developer/ci/01-label#dispatch-labels-which-gpu-generation-runs-the-selection) moves it to a stage it shares no backend with.
 - **One backend per job.** A job runs one backend, so a stage whose tests run on two keeps them in separate shards, as [Sharding](#sharding) specifies.
 - **Other entry points.** [PR GPU stage selection](#pr-gpu-stage-selection) does not depend on the preference, which no longer changes the tests a stage runs; `/rerun-test` has its own single-file backend rule and `--cluster-backend` selector in [Manage CI from PR comments](/developer/ci/01-label#manage-ci-from-pr-comments).
 - **Metric history.** The two backends' numbers stay apart in the [metric history](/developer/ci/03-metric-history-gate): a test that runs on Kubernetes in `stage-c-8-gpu-h200` records under the suite `stage-c-8-gpu-h200-k8s`, the name that stage had before the backend left its name.
