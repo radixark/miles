@@ -312,9 +312,10 @@ def _prepare(args: ScriptArgs) -> None:
     backend.exec_command_cpu(shlex.join(["hf", "download", args.model_id, "--local-dir", args.model_dir]))
     backend.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
     backend.hf_download_dataset("zhuzilin/aime-2025", data_dir=args.data_dir)
-    # AIME25 ships bare problems, and the grader requires the \boxed{} the training prompts ask for
-    wrap = [f"{U.repo_base_dir}/examples/beam/answer_format.py", f"{args.data_dir}/aime-2025/aime-2025.jsonl"]
-    backend.exec_command_cpu(shlex.join(["python", *wrap, f"{args.data_dir}/{EVAL_FILE}"]))
+    backend.exec_command_cpu(
+        f"python {U.repo_base_dir}/tools/add_dapo_answer_instruction.py --boxed-preamble "
+        f"--src {args.data_dir}/aime-2025/aime-2025.jsonl --dst {args.data_dir}/{EVAL_FILE}"
+    )
 
 
 @app.command()

@@ -13,4 +13,7 @@ hf download
   --local-dir /root/datasets/aime-2025
 
 ### 3
-python <REPO_ROOT>/examples/beam/answer_format.py /root/datasets/aime-2025/aime-2025.jsonl /root/datasets/aime-2025/aime-2025-answer-format.jsonl
+python <REPO_ROOT>/tools/add_dapo_answer_instruction.py
+  --boxed-preamble
+  --src /root/datasets/aime-2025/aime-2025.jsonl
+  --dst /root/datasets/aime-2025/aime-2025-answer-format.jsonl
