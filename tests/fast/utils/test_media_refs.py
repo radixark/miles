@@ -180,6 +180,20 @@ def test_message_media_options_are_refused_before_anything_is_stored():
         materialize_message_media([{"role": "user", "content": [part]}], None)
 
 
+def test_options_inside_the_source_object_are_refused(tmp_path):
+    """SGLang reads video_url.max_frames as the item's frame cap; the reference would drop it."""
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"mp4")
+    part = {"type": "video_url", "video_url": {"url": str(video), "max_frames": 2}}
+    with pytest.raises(ValueError, match="max_frames"):
+        materialize_message_media([{"role": "user", "content": [part]}], None)
+
+
+def test_a_data_url_without_a_payload_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="Malformed data URL"):
+        materialize_media_ref("data:image/png;base64", media_dir=str(tmp_path))
+
+
 def test_message_media_without_a_shared_dir_are_refused():
     data_url = "data:image/png;base64," + base64.b64encode(_png_bytes("red")).decode()
     with pytest.raises(ValueError, match="--shared-media-dir"):

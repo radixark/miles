@@ -58,13 +58,16 @@ def _media_source(part: Any) -> tuple[str, str | None, Any] | None:
     if part_type not in _PART_TYPES:
         return None
     key, fields = _PART_TYPES[part_type]
-    if options := _PER_PART_OPTIONS.intersection(part):
+    field = next((field for field in fields if part.get(field) is not None), None)
+    source = part[field] if field is not None else None
+    # SGLang also reads these options inside the source object, e.g. video_url.max_frames.
+    nested = source if isinstance(source, dict) else {}
+    if options := _PER_PART_OPTIONS.intersection(part) | _PER_PART_OPTIONS.intersection(nested):
         raise ValueError(
             f"Media part options {sorted(options)} are not supported: a media reference carries only its "
             "source, so set them for every media in the processor configuration (--sglang-mm-process-config)."
         )
-    field = next((field for field in fields if part.get(field) is not None), None)
-    return key, field, (part[field] if field is not None else None)
+    return key, field, source
 
 
 def collect_media_refs(messages: Iterable[dict[str, Any]], media_dir: str | None) -> dict[str, list[str]] | None:
@@ -152,7 +155,10 @@ def materialize_media_ref(source: Any, media_dir: str | None) -> str:
     if not isinstance(source, str):
         raise TypeError(f"Unsupported media source type: {type(source).__name__}")
     if source.startswith("data:"):
-        return _dump_media_by_hash(base64.b64decode(source.split(",", 1)[1]), media_dir)
+        _, comma, payload = source.partition(",")
+        if not comma:
+            raise ValueError(f"Malformed data URL, no ',' before its payload: {source[:64]}")
+        return _dump_media_by_hash(base64.b64decode(payload), media_dir)
     if source.startswith(("http://", "https://")):
         raise ValueError(
             f"Remote media URLs are not supported: {source}; download the media to a filesystem shared with every "

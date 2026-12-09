@@ -352,6 +352,7 @@ def test_a_turn_with_an_image_cut_by_length_can_be_continued(version, tokenizer,
     for text in ("next", "and then"):
         response = asyncio.run(_chat(core, session_id, messages))
         assert response.status_code == 200, response.body
+        assert _non_assistant_mismatches(core, session_id) == []
         messages = messages + [json.loads(response.body)["choices"][0]["message"], _user(text)]
     assert asyncio.run(_chat(core, session_id, messages)).status_code == 200
 
@@ -453,25 +454,40 @@ def test_an_engine_without_token_space_processing_is_refused(tokenizer, processo
     assert registry.get_session(session_id).tree.nodes == [], "nothing was committed"
 
 
-def test_a_client_cannot_set_the_expansion_offset(tokenizer, processor_core, tmp_path):
+@pytest.mark.parametrize("field, value", [("mm_token_expansion_start_len", 3), ("mm_placeholder_suffix", [1, 2])])
+def test_a_client_cannot_set_the_expansion_fields(field, value, tokenizer, processor_core, tmp_path):
     engine = TokenSpaceEngine(processor_core, tokenizer)
     core, registry = _make_core("v2", tokenizer, engine, tmp_path)
     session_id = registry.create_session()
-    body = json.dumps({"messages": [_user("hi")], "mm_token_expansion_start_len": 3}).encode()
-    with pytest.raises(MessageValidationError, match="mm_token_expansion_start_len"):
+    body = json.dumps({"messages": [_user("hi")], field: value}).encode()
+    with pytest.raises(MessageValidationError, match=field):
         asyncio.run(core.chat_completions(session_id, method="POST", query="", headers={}, body=body))
+    assert engine.bodies == [], "nothing reached the engine"
 
 
-def test_per_part_media_options_are_refused_with_the_turn(tokenizer, processor_core, tmp_path):
+@pytest.mark.parametrize("version", ["v1", "v2"])
+@pytest.mark.parametrize("nested", [False, True], ids=["on-the-part", "in-the-source"])
+def test_per_part_media_options_are_refused_with_the_turn(version, nested, tokenizer, processor_core, tmp_path):
     """A part option such as max_pixels is refused on the turn that carries it (400), not at the samples op
     after every turn ran: a media reference carries only its source, so the option would be dropped."""
     engine = TokenSpaceEngine(processor_core, tokenizer)
-    core, registry = _make_core("v2", tokenizer, engine, tmp_path)
+    core, registry = _make_core(version, tokenizer, engine, tmp_path)
     session_id = registry.create_session()
     message = _user("look", _data_url(64, 64, (1, 2, 3)))
-    message["content"][1]["max_pixels"] = 1024
+    part = message["content"][1]
+    (part["image_url"] if nested else part)["max_pixels"] = 1024
     with pytest.raises(MessageValidationError, match="max_pixels"):
         asyncio.run(_chat(core, session_id, [message]))
+    assert engine.bodies == [], "nothing reached the engine"
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_a_malformed_data_url_is_refused_with_the_turn(version, tokenizer, processor_core, tmp_path):
+    engine = TokenSpaceEngine(processor_core, tokenizer)
+    core, registry = _make_core(version, tokenizer, engine, tmp_path)
+    session_id = registry.create_session()
+    with pytest.raises(MessageValidationError, match="Malformed data URL"):
+        asyncio.run(_chat(core, session_id, [_user("look", "data:image/png;base64")]))
     assert engine.bodies == [], "nothing reached the engine"
 
 

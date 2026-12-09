@@ -207,12 +207,12 @@ def resolve_request_args_by_config(
             "the session server"
         )
     request_args.pop("routed_experts_session_key", None)
-    if (value := request_args.get("mm_token_expansion_start_len")) is not None:
-        raise MessageValidationError(
-            f"mm_token_expansion_start_len={value!r} is not accepted: media expansion offsets are computed by the "
-            "session server"
-        )
-    request_args.pop("mm_token_expansion_start_len", None)
+    for key in ("mm_token_expansion_start_len", "mm_placeholder_suffix"):
+        if (value := request_args.get(key)) is not None:
+            raise MessageValidationError(
+                f"{key}={value!r} is not accepted: media expansion fields are set by the session server"
+            )
+        request_args.pop(key, None)
     if (value := request_args.get("logprob_start_len")) is not None:
         raise MessageValidationError(
             f"logprob_start_len={value!r} is not accepted: not supported on the session chat path"

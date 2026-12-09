@@ -86,18 +86,19 @@ def placeholder_token_ids(token_ids: list[int], records: list[SessionRecord]) ->
     """
     if not any(MM_TOKEN_EXPANSION_START_LEN in record.request for record in records):
         return token_ids
-    token_ids = []
+    token_ids: list[int] = []
     expanded_len = 0
     for record in records:
         request = record.request
         if MM_TOKEN_EXPANSION_START_LEN in request:
-            dropped = expanded_len - request[MM_TOKEN_EXPANSION_START_LEN]
-            token_ids = token_ids[: len(token_ids) - dropped] + request[MM_PLACEHOLDER_SUFFIX]
+            if dropped := expanded_len - request[MM_TOKEN_EXPANSION_START_LEN]:
+                del token_ids[-dropped:]
+            token_ids.extend(request[MM_PLACEHOLDER_SUFFIX])
         else:
             token_ids = list(request["input_ids"])
-        completion = [item[1] for item in record.response["choices"][0]["meta_info"]["output_token_logprobs"]]
-        token_ids = token_ids + completion
-        expanded_len = len(request["input_ids"]) + len(completion)
+        output = record.response["choices"][0]["meta_info"]["output_token_logprobs"]
+        token_ids.extend(item[1] for item in output)
+        expanded_len = len(request["input_ids"]) + len(output)
     return token_ids
 
 
