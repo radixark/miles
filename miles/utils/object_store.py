@@ -179,9 +179,9 @@ class _MooncakeStoreObjectRef(_BaseStoreObjectRef):
 
 # A segment whose client died stays allocatable and readable until Mooncake marks the client offline
 # (10 s active plus 20 s suspected, the master's defaults), and a transfer to it waits out the 60 s
-# transfer timeout; a put or a replicated read retries past both. Over TCP a transfer that first has to
-# connect to the vanished peer waits out the kernel's SYN retries instead, minutes on its own, which the
-# retry window outlasts because it opens at the first failure.
+# transfer timeout; a put or a replicated read retries past both. Over TCP a transfer that connects to a
+# vanished peer waits out the kernel's SYN retries instead, minutes on its own, which the retry loop still
+# recovers from because exhaustion is checked against when the failing attempt started rather than returned.
 _TRANSFER_RETRY_SECONDS = 120.0
 
 
@@ -230,7 +230,13 @@ class MooncakeObjectStore(BaseObjectStore):
         return ObjectStoreGetResult(value=value, release_fn=MooncakeBundleTransfer.release_result)
 
     def remove(self, ref: StoreObjectRef) -> None:
-        self._transfer.cleanup_dataproto(import_ref(ref.payload))
+        remote_ref = import_ref(ref.payload)
+        # The cleanup first reads the object's manifest, which fails like a get on a just-died replica.
+        retry_until_deadline_sync(
+            lambda: self._transfer.cleanup_dataproto(remote_ref),
+            total_seconds=_TRANSFER_RETRY_SECONDS,
+            retry_if=lambda error: self._replica_num > 1 and _is_mooncake_transfer_error(error),
+        )
 
     def _replicate_config(self) -> Any:
         if self._replica_num == 1:
