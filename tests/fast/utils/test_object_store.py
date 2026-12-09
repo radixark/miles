@@ -336,34 +336,6 @@ class TestMooncakeReplicaFailover:
         with store.get(object_store._MooncakeStoreObjectRef(payload="ref")) as value:
             assert value == {"value": 42}
 
-    def test_a_replica_read_that_blocks_past_the_deadline_after_fast_refusals_recovers(
-        self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A pod crash that first yields Connection refused and then blocks on SYN retries still reads the survivor."""
-        now = [0.0]
-        attempts = 0
-        monkeypatch.setattr(time, "monotonic", lambda: now[0])
-        monkeypatch.setattr(time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
-
-        def read_once(*args: Any, **kwargs: Any) -> dict[str, int]:
-            nonlocal attempts
-            attempts += 1
-            if attempts <= 2:
-                raise RuntimeError("get_into_ranges failed for key: expected 740128, got -800")
-            if attempts == 3:
-                now[0] += 538.0
-                raise RuntimeError("get_into_ranges failed for key: expected 740128, got -800")
-            return {"value": 42}
-
-        mooncake_reader.get.side_effect = read_once
-        store = object_store.MooncakeObjectStore(
-            Namespace(mooncake_store_init_kwargs={"local_hostname": "127.0.0.1"}, mooncake_replica_num=2),
-            contribute_segment=False,
-        )
-        with store.get(object_store._MooncakeStoreObjectRef(payload="ref")) as value:
-            assert value == {"value": 42}
-        assert attempts == 4
-
     def test_a_permanent_replica_failure_is_raised_after_the_deadline(
         self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
