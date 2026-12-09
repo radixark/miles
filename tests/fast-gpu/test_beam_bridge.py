@@ -114,3 +114,7 @@ def test_lora_export_splits_the_fused_qkvg_adapter():
     assert slices.keys() == set(names)
     for name, expected in rows.items():
         assert torch.equal(slices[f"model.layers.0.self_attn.{name}.weight"], expected)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
