@@ -3,12 +3,8 @@
 The chat template renders one placeholder per media item. SGLang's token-space processor expands each
 placeholder to the item's tokens and returns the expanded prompt (``return_prompt_token_ids``).
 
-A session stores each checkpoint once, expanded: the prompt the engine ran plus the completion, as
-the ``/generate`` path does (``adopt_expanded_prompt_ids``). TITO merges a new turn straight onto it,
-so a request is the stored checkpoint followed by the new part with one placeholder per new media
-item, and ``mm_token_expansion_start_len`` is their common prefix (``request_expansion``). The prompt
-the engine returns becomes the turn's ``input_ids`` (``adopt_engine_prompt``), so the code after it
-sees an ordinary prompt. Only the TITO mismatch check needs placeholders (``placeholder_token_ids``).
+A session stores checkpoints in this expanded form only, as ``/generate`` does; only the TITO mismatch
+check needs placeholders (``placeholder_token_ids``).
 The messages carry every media item of the conversation as a shared path
 (``miles.utils.media_refs``); the trainer rebuilds the processor inputs from those paths.
 """
@@ -46,11 +42,7 @@ def store_message_media(client_args: dict[str, Any], *, token_space: bool, media
 
 
 def request_expansion(request_body: dict[str, Any], *, checkpoint_token_ids: list[int], token_space: bool) -> None:
-    """Ask the engine to expand the placeholders after the part of the checkpoint this prompt keeps.
-
-    ``request_body["input_ids"]`` is the checkpoint (expanded, as stored) followed by the new turn as
-    rendered, one placeholder per new media item. A text request is left as is.
-    """
+    """Ask the engine to expand only the placeholders after the checkpoint prefix this prompt keeps."""
     if not (token_space and has_message_media(request_body.get("messages") or [])):
         return
     start_len = lcp_len(checkpoint_token_ids, request_body["input_ids"])
@@ -58,11 +50,7 @@ def request_expansion(request_body: dict[str, Any], *, checkpoint_token_ids: lis
 
 
 def adopt_engine_prompt(request_body: dict[str, Any], choice: dict[str, Any]) -> None:
-    """Make the prompt the engine ran the request's ``input_ids``, as it already is for a text turn.
-
-    The engine must return its prompt and keep the expanded prefix it was sent. The placeholder-form
-    suffix that was sent is kept beside it, for ``placeholder_token_ids``.
-    """
+    """Store the prompt the engine ran as ``input_ids``, keeping the placeholder suffix that was sent."""
     if MM_TOKEN_EXPANSION_START_LEN not in request_body:
         return
     returned = choice.get("prompt_token_ids")
@@ -78,12 +66,7 @@ def adopt_engine_prompt(request_body: dict[str, Any], choice: dict[str, Any]) ->
 
 
 def placeholder_token_ids(token_ids: list[int], records: list[SessionRecord]) -> list[int]:
-    """A checkpoint with one placeholder per media item, as the chat template renders it.
-
-    ``token_ids`` is the checkpoint as stored and ``records`` the chain that committed it. Only the TITO
-    mismatch check needs this form. A chain without media is ``token_ids`` itself; otherwise it is rebuilt
-    from what each turn sent after its expanded prefix.
-    """
+    """The stored checkpoint with one placeholder per media item, rebuilt from the records that committed it."""
     if not any(MM_TOKEN_EXPANSION_START_LEN in record.request for record in records):
         return token_ids
     token_ids: list[int] = []

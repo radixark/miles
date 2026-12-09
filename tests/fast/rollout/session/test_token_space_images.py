@@ -319,8 +319,6 @@ def test_a_retry_resends_the_checkpoint_it_continues(version, tokenizer, process
 
 
 class CutFirstTurnEngine(TokenSpaceEngine):
-    """The first reply ends with finish_reason='length' and no end-of-turn token."""
-
     async def do_proxy(self, request, path, *, body, headers):
         result = await super().do_proxy(request, path, body=body, headers=headers)
         if len(self.bodies) == 1:
@@ -335,7 +333,7 @@ class CutFirstTurnEngine(TokenSpaceEngine):
 
 
 def _non_assistant_mismatches(core, session_id: str) -> list[dict]:
-    """The session's TITO mismatches outside assistant text, where the stub's replies differ from the template."""
+    """The stub's replies differ from the template, so only mismatches outside assistant text count."""
     metadata = json.loads(asyncio.run(core.get_session(session_id)).body)["metadata"]
     assert "tito_session_mismatch" in metadata, "the mismatch was computed"
     return [m for m in metadata["tito_session_mismatch"] if m["type"] != "assistant_text"]
@@ -343,8 +341,6 @@ def _non_assistant_mismatches(core, session_id: str) -> list[dict]:
 
 @pytest.mark.parametrize("version", ["v1", "v2"])
 def test_a_turn_with_an_image_cut_by_length_can_be_continued(version, tokenizer, processor_core, tmp_path):
-    """The truncated checkpoint is closed in the one form it is stored in, so its completion offset fits it.
-    The image expands to more tokens than the completion holds, which made the v2 closer index past the end."""
     pad_id = tokenizer.convert_tokens_to_ids(IMAGE_PAD)
     engine = CutFirstTurnEngine(processor_core, tokenizer, reply="<think>\nlet me look")
     core, registry = _make_core(version, tokenizer, engine, tmp_path, allow_truncated_continuation=True)
@@ -371,8 +367,6 @@ def test_a_turn_with_an_image_cut_by_length_can_be_continued(version, tokenizer,
 def test_the_tito_mismatch_compares_the_render_with_one_placeholder_per_image(
     version, tokenizer, processor_core, tmp_path
 ):
-    """The session stores expanded checkpoints; the mismatch check rebuilds the placeholder form from the
-    records, over an image turn, a text turn, a retried image turn and a turn cut by length."""
     pad_id = tokenizer.convert_tokens_to_ids(IMAGE_PAD)
     engine = CutFirstTurnEngine(processor_core, tokenizer)
     core, registry = _make_core(version, tokenizer, engine, tmp_path, allow_truncated_continuation=True)
@@ -491,7 +485,7 @@ def test_per_part_media_options_are_refused_with_the_turn(version, nested, token
 def test_an_unreadable_data_url_is_refused_before_the_session_changes(
     version, url, tokenizer, processor_core, tmp_path
 ):
-    """The media are stored before the checkpoint is selected, so a refusal leaves a v1 retry unrolled-back."""
+    """Sent as a retry, so v1 shows its history is kept."""
     engine = TokenSpaceEngine(processor_core, tokenizer)
     core, registry = _make_core(version, tokenizer, engine, tmp_path)
     session_id = registry.create_session()
@@ -512,7 +506,6 @@ def _video_part(url: str, **options) -> dict:
 @pytest.mark.parametrize("version", ["v1", "v2"])
 @pytest.mark.parametrize("option", ["max_frames", "max_tokens_per_frame", "max_image_tokens", "max_dynamic_patch"])
 def test_options_in_any_source_field_are_refused(version, option, tokenizer, processor_core, tmp_path):
-    """SGLang applies each of these to the item; the sample's reference would drop it."""
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"mp4")
     engine = TokenSpaceEngine(processor_core, tokenizer)
@@ -547,7 +540,6 @@ def test_a_file_the_server_cannot_read_is_refused_before_the_session_changes(
 
 @pytest.mark.parametrize("version", ["v1", "v2"])
 def test_a_part_naming_two_different_media_is_refused(version, tokenizer, processor_core, tmp_path):
-    """The template, the engine and the sample may each read another field of the part."""
     engine = TokenSpaceEngine(processor_core, tokenizer)
     core, registry = _make_core(version, tokenizer, engine, tmp_path)
     session_id = registry.create_session()

@@ -39,8 +39,7 @@ _PART_TYPES = {
 }
 # multimodal_inputs key -> the SGLang GenerateReqInput field that carries those references.
 _TO_SGLANG_MEDIA_FIELDS = {"images": "image_data", "audios": "audio_data", "videos": "video_data"}
-# A reference carries only the source, so any other field of a part or a source object, such as a processing
-# option the engine would apply (max_pixels, video_url.max_frames), is refused rather than dropped.
+# Any other field, such as a processing option (max_pixels), would be dropped from the reference, so it is refused.
 _SOURCE_OBJECT_FIELDS = frozenset({"url", "detail", "bytes", "path"})  # SGLang stores image detail and never reads it
 
 
@@ -49,11 +48,7 @@ def has_media(multimodal_inputs: dict[str, list[str]] | None) -> bool:
 
 
 def _media_sources(part: Any) -> tuple[str, dict[str, Any]] | None:
-    """A media part's modality and every source field it holds; None for any other part.
-
-    Raises:
-        ValueError: The part, or one of its source objects, holds a field other than its source.
-    """
+    """A media part's modality and every source field it holds; None for any other part."""
     part_type = part.get("type") if isinstance(part, dict) else None
     if part_type not in _PART_TYPES:
         return None
@@ -72,8 +67,7 @@ def _media_sources(part: Any) -> tuple[str, dict[str, Any]] | None:
 
 
 def _part_refs(sources: dict[str, Any], media_dir: str | None) -> dict[str, str]:
-    """Each source field's reference; all must name one media, since the template and the engine may read
-    different fields of the same part (Qwen's template needs ``video`` beside ``video_url``)."""
+    """Each source field's reference; the template and the engine may read different fields, so all must match."""
     if not sources:
         raise ValueError("A media part has no source")
     refs = {
@@ -181,14 +175,13 @@ def materialize_media_ref(source: Any, media_dir: str | None) -> str:
     path = Path(os.path.abspath(source.removeprefix("file://")))
     if not path.is_file():
         raise FileNotFoundError(f"Media file not found: {source}")
-    with open(path, "rb") as f:  # an OSError here (permission, I/O) is an unreadable source too
+    with open(path, "rb") as f:
         if not f.read(1):
             raise ValueError(f"Media file is empty: {source}")
     return str(path)
 
 
 def _data_url_bytes(url: str) -> bytes:
-    """The payload of a base64 data URL; SGLang decodes the media itself."""
     header, comma, payload = url.partition(",")
     if not comma or not header.endswith(";base64"):
         raise ValueError(f"Unsupported data URL, expected data:<type>;base64,<payload>: {url[:64]}")

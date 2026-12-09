@@ -48,9 +48,6 @@ def compute_samples_from_openai_records(
     """Convert per-turn session records into training Samples, aligning each
     turn's output tokens against the TITO accumulated token sequence.
 
-    Prompts are the ones the engine ran: for a request with media in token space, ``input_ids`` is
-    the expanded prompt it returned (``token_space.adopt_engine_prompt``).
-
     Each record carries its own ``prompt_token_ids`` and ``output_token_ids``
     (with logprobs).  We want to reuse those per-turn logprobs directly
     instead of re-decoding, but we must first trim "trailing tokens" — stop
@@ -131,9 +128,9 @@ def _compute_sample_from_openai_record(
     choice = record.response["choices"][0]
     finish_reason = choice.get("finish_reason")
 
-    if record.request.get("input_ids") is None:
+    prompt_token_ids = record.request.get("input_ids")
+    if prompt_token_ids is None:
         raise ValueError("input_ids not found in request — the session server should populate it")
-    prompt_token_ids = record.request["input_ids"]
 
     output_token_ids = [item[1] for item in choice["meta_info"]["output_token_logprobs"]]
     output_log_probs = [item[0] for item in choice["meta_info"]["output_token_logprobs"]]
@@ -218,7 +215,6 @@ def adopt_session_records(merged: Sample, records: list[SessionRecord]) -> None:
     next turn's incremental object starts after. Like ``merge_samples_with_addition_r3``, they are
     rebuilt from the untrimmed records, each continuing from its ``routed_experts_start_len``. The
     sample also owns every record's object, so objects of turns the merge dropped are deleted with it.
-    Rows are counted on the prompt the engine ran, media placeholders expanded.
     """
     plan = merged.rollout_store_plan
     if plan is None:
@@ -251,10 +247,7 @@ def merge_samples_with_addition_r3(
     records: list[SessionRecord],
     tokenizer,
 ) -> Sample:
-    """Merge ordinary fields, then materialize the required append-only R3 prefix.
-
-    A record's rows end at the length of the prompt the engine ran (media placeholders expanded)
-    plus its outputs, minus one, where the next record's offset starts."""
+    """Merge ordinary fields, then materialize the required append-only R3 prefix."""
     merged = merge_samples(samples, tokenizer)
     if all(record.response["choices"][0]["meta_info"].get("routed_experts") is None for record in records):
         return merged

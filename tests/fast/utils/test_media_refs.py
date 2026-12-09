@@ -187,7 +187,6 @@ def test_message_media_options_are_refused_before_anything_is_stored():
     ids=["one-field", "beside-the-alias"],
 )
 def test_options_inside_any_source_object_are_refused(tmp_path, fields):
-    """SGLang reads video_url.max_frames as the item's frame cap; the reference would drop it."""
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"mp4")
     part = {"type": "video_url"}
@@ -234,7 +233,6 @@ def test_an_unreadable_data_url_is_refused(tmp_path, url):
     ids=["source-object", "part", "beside-the-alias"],
 )
 def test_any_field_besides_the_source_is_refused(tmp_path, part):
-    """An allowlist, not a list of known options: SGLang reads fields a list would have to keep up with."""
     image = tmp_path / "a.png"
     image.write_bytes(_png_bytes("red"))
     part = {k: (str(image) if v == "<image>" else v) for k, v in part.items()}
