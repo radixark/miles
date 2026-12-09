@@ -19,8 +19,11 @@ _parallel_state: "ParallelState | None" = None
 def set_parallel_state(state: "ParallelState") -> None:
     global _parallel_state
     _parallel_state = state
+    reported = observers.Observers()
+    if not reported.hears("parallel_layout"):
+        return
     dims = {"dp": state.effective_dp, "cp": state.cp, "tp": state.tp, "pp": state.pp, "ep": state.ep, "etp": state.etp}
-    observers.Observers().parallel_layout(
+    reported.parallel_layout(
         {name: observers.ParallelRank(rank=group.rank, size=group.size) for name, group in dims.items()}
     )
 
