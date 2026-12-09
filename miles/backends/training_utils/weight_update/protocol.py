@@ -29,6 +29,7 @@ class WeightTransferProtocol(ABC):
     # Opt in only when separate instances own independent transfer state.
     supports_receiver_pools: ClassVar[bool] = False
     use_weight_update_session: ClassVar[bool] = True
+    accepts_rollout_id: ClassVar[bool] = False
     needs_base_resync_for_lora: bool = False
 
     def __init__(self, args: Namespace) -> None:
@@ -38,6 +39,9 @@ class WeightTransferProtocol(ABC):
         self.group_name = "miles"
         self.update_weight_metrics: dict[str, float] = {}
         self.cell_updaters_of_cell_id: dict[str, _RolloutCellUpdater] = {}
+
+    def attach_iterator(self, iterator, parallel_state: ParallelState) -> None:  # noqa: B027 — optional hook
+        """Hook once the updater builds its HF weight iterator."""
 
     @abstractmethod
     def connect(
@@ -79,7 +83,7 @@ class WeightTransferProtocol(ABC):
 
 def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:
     mode = args.update_weight_transfer_mode
-    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"):
+    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "gpu-delta"):
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
     if mode == "broadcast_packed" and (args.train_backend != "megatron" or args.colocate):
         raise ValueError("broadcast_packed requires Megatron non-colocated weight transfer")
@@ -91,6 +95,10 @@ def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:
         from miles.backends.training_utils.weight_update.protocols.broadcast import UpdateWeightFromDistributed
 
         return UpdateWeightFromDistributed(args)
+    if mode == "gpu-delta":
+        from miles.backends.training_utils.weight_update.protocols.gpu_delta.protocol import UpdateWeightFromGpuDelta
+
+        return UpdateWeightFromGpuDelta(args)
     if mode == "disk-delta":
         from miles.backends.training_utils.weight_update.protocols.delta import UpdateWeightFromDiskDelta
 
