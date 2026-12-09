@@ -45,3 +45,12 @@ def test_recipe_passes_argument_validation(monkeypatch, tmp_path, script, overri
     args = parse_args()
     assert args.max_seq_len == recipe.CONTEXT_LENGTH
     assert args.use_routing_replay == script_args.use_rollout_routing_replay
+
+
+def test_a_new_run_refuses_an_output_dir_with_a_checkpoint(monkeypatch, tmp_path):
+    """Until the new run's first save, --resume would load the checkpoint already there."""
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("100")
+    recipe = import_launch_script(REPO_ROOT / "scripts/run_beam.py")
+    with pytest.raises(ValueError, match="holds a checkpoint"):
+        recipe._train(recipe.ScriptArgs(run_id="test", output_dir=str(tmp_path)))

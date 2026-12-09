@@ -342,12 +342,15 @@ def _train(args: ScriptArgs) -> None:
     num_nodes = TRAIN_NODES if args.colocate else NUM_NODES
     if not (master := os.environ.get("MASTER_ADDR")):
         raise ValueError(f"Set MASTER_ADDR for the {num_nodes}-node Ray cluster")
+    if args.resume:
+        _check_resume(Path(args.output_dir))
+    elif (Path(args.output_dir) / "latest_checkpointed_iteration.txt").exists():
+        # until this run's first save, a --resume would load the checkpoint already there
+        raise ValueError(f"{args.output_dir} holds a checkpoint: pass --resume, or a new output-dir")
     backend = args.create_backend()
     if not args.join_ray_workers:
         # the cluster is already up: start no Ray here
         os.environ["MILES_SCRIPT_EXTERNAL_RAY"] = "1"  # backend-parity-exempt: the Ray backend reads it here
-    if args.resume:
-        _check_resume(Path(args.output_dir))
     backend.execute_train(
         train_args=shlex.join(_train_args(args, colocate=args.colocate)),
         num_gpus_per_node=NUM_GPUS_PER_NODE,
