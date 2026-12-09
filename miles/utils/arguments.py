@@ -1149,6 +1149,14 @@ def _resolve_allow_truncated_continuation(args: argparse.Namespace) -> bool:
     return allowed
 
 
+def _validate_session_fit_max_seq_len(args: argparse.Namespace) -> None:
+    if not args.session_fit_max_seq_len:
+        return
+    # A dataset's max_seq_len may only lower --max-seq-len, so the run-wide limit is the one required.
+    if args.use_session_server != "v2" or args.max_seq_len is None:
+        raise ValueError("--session-fit-max-seq-len requires --use-session-server v2 and --max-seq-len")
+
+
 def _check_stop_token_replace_streaming_session(args: argparse.Namespace, *, sglang: SglangConfig) -> None:
     if args.allow_stop_token_replace and sglang.common_value("enable_streaming_session"):
         raise ValueError(
@@ -1405,6 +1413,7 @@ def miles_validate_args(args):
 
     args.allow_stop_token_replace = _resolve_allow_stop_token_replace(args)
     args.allow_truncated_continuation = _resolve_allow_truncated_continuation(args)
+    _validate_session_fit_max_seq_len(args)
 
     if args.debug_disable_optimizer:
         args.no_load_optim = True
