@@ -44,3 +44,22 @@ class ApiServerFaultAction(BaseFaultAction):
             )
             if response.is_client_error:
                 response.raise_for_status()
+
+
+class ApiServerSuspendCellAction(BaseFaultAction):
+    kind: Literal["api_server_suspend_cell"] = "api_server_suspend_cell"
+    base_url: str
+    cell_id: str
+
+    async def __call__(self, *, context: FaultHookContext, resources: FaultHookResources) -> None:
+        from miles.utils.ft_utils.api_server.models import CellPatch, CellPatchSpec
+
+        patch = CellPatch(spec=CellPatchSpec(suspend=True))
+        async with httpx.AsyncClient(timeout=API_SERVER_TIMEOUT_SECONDS) as client:
+            response = await client.patch(
+                f"{self.base_url}/api/v1/cells/{self.cell_id}",
+                content=patch.model_dump_json(),
+                headers={"Content-Type": "application/json"},
+            )
+            if response.is_client_error:
+                response.raise_for_status()

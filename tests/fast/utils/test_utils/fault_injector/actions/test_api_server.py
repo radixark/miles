@@ -5,16 +5,22 @@ import pytest
 from pydantic import ValidationError
 from tests.fast.utils.test_utils.fault_injector.fakes import _ApiServer
 
+from miles.utils.ft_utils.api_server.models import CellPatch, CellPatchSpec
 from miles.utils.test_utils.fault_injector.actions.base import FaultHookContext, FaultHookResources
 from miles.utils.test_utils.fault_injector.actions.process import KillProcessAction, StopProcessAction
-from miles.utils.test_utils.fault_injector.actions.remote import API_SERVER_TIMEOUT_SECONDS, ApiServerFaultAction
+from miles.utils.test_utils.fault_injector.actions.remote import (
+    API_SERVER_TIMEOUT_SECONDS,
+    ApiServerFaultAction,
+    ApiServerSuspendCellAction,
+)
 from miles.utils.test_utils.fault_injector.controller import FaultHookCommand, FaultHookOperation
 from miles.utils.test_utils.fault_injector.models import ObservedFaultHookTarget
 
 _ACTION = ApiServerFaultAction(base_url="http://api:9000", cell_id="rollout-0", rank=1, inner=KillProcessAction())
+_SUSPEND_ACTION = ApiServerSuspendCellAction(base_url="http://api:9000", cell_id="rollout-0")
 
 
-async def _run(action: ApiServerFaultAction = _ACTION) -> None:
+async def _run(action: ApiServerFaultAction | ApiServerSuspendCellAction = _ACTION) -> None:
     await action(context=FaultHookContext(rollout_id=3, weight_version=7), resources=FaultHookResources())
 
 
@@ -135,3 +141,41 @@ class TestApiServerFaultActionModel:
         """A negative rank would select a worker by accident on the receiver."""
         with pytest.raises(ValidationError):
             ApiServerFaultAction.model_validate({**_ACTION.model_dump(mode="json"), "rank": -1})
+
+
+class TestApiServerSuspendCellAction:
+    async def test_patches_the_cell_with_suspend_true_under_the_api_timeout(self, api_server: _ApiServer) -> None:
+        """Suspending a remote cell must PATCH spec.suspend=True to its cell route within the API timeout."""
+        await _run(_SUSPEND_ACTION)
+
+        [patch] = api_server.requests
+        assert (patch.method, str(patch.url)) == ("PATCH", "http://api:9000/api/v1/cells/rollout-0")
+        assert patch.headers["content-type"] == "application/json"
+        assert CellPatch.model_validate_json(patch.content) == CellPatch(spec=CellPatchSpec(suspend=True))
+        assert api_server.client_timeouts == [API_SERVER_TIMEOUT_SECONDS]
+
+    @pytest.mark.parametrize("status", [400, 404, 422])
+    async def test_a_refused_patch_is_raised(self, api_server: _ApiServer, status: int) -> None:
+        """A client error means the suspend definitely did not land and must fail the hook."""
+        api_server.patch_status = status
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await _run(_SUSPEND_ACTION)
+
+    @pytest.mark.parametrize("status", [500, 502, 504])
+    async def test_a_server_error_leaves_the_outcome_to_the_evidence(
+        self, api_server: _ApiServer, status: int
+    ) -> None:
+        """A 5xx may hide a pod deletion that did land, so the hook must not fail on it."""
+        api_server.patch_status = status
+
+        await _run(_SUSPEND_ACTION)
+
+        assert [request.method for request in api_server.requests] == ["PATCH"]
+
+    async def test_a_transport_timeout_is_raised(self, api_server: _ApiServer) -> None:
+        """A transport timeout must surface instead of being mistaken for a delivered suspend."""
+        api_server.patch_error = httpx.ReadTimeout("no answer")
+
+        with pytest.raises(httpx.ReadTimeout):
+            await _run(_SUSPEND_ACTION)

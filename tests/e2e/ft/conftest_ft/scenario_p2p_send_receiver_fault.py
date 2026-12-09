@@ -19,7 +19,8 @@ from miles.utils.audit_utils.event_logger.models import (
 )
 from miles.utils.external_utils import command_utils
 from miles.utils.test_utils.fault_injector.actions.process import KillProcessAction
-from miles.utils.test_utils.fault_injector.actions.remote import ApiServerFaultAction
+from miles.utils.test_utils.fault_injector.actions.remote import ApiServerFaultAction, ApiServerSuspendCellAction
+from miles.utils.test_utils.fault_injector.actions.union import FaultAction
 from miles.utils.test_utils.fault_injector.models import (
     DeclaredFaultHookTarget,
     FaultHookName,
@@ -36,26 +37,27 @@ RECEIVER_FAULT_DELAY_MS: float = 50.0
 
 
 def _build_fault_hooks(mode: FTTestMode, config: command_utils.ExecuteTrainConfig) -> list[FaultHookRequest]:
-    assert config.cluster_backend is ClusterBackend.RAY, (
-        f"{TEST_NAME} reaches the api server from the sending trainer rank, and only the ray backend serves it on "
-        f"the trainer's own host, not the {config.cluster_backend.value} backend"
-    )
     sender_cell_id: str = compute_cell_id(pool_id=compute_trainer_pool_id("actor"), cell_index=0)
     return [
         FaultHookRequest(
             request_id=f"kill_receiver_before_send_at_{FAULT_ROLLOUT_ID}",
             hook_name=FaultHookName.TRAINER_WEIGHT_UPDATE_BEFORE_SEND,
-            action=ApiServerFaultAction(
-                base_url=compute_base_url(config),
-                cell_id=_receiver_cell_id(config),
-                rank=0,
-                inner=KillProcessAction(),
-            ),
+            action=_receiver_fault_action(config),
             target=DeclaredFaultHookTarget(cell_id=sender_cell_id, rank=0),
             rollout_id=FAULT_ROLLOUT_ID,
             delay_ms=RECEIVER_FAULT_DELAY_MS,
         )
     ]
+
+
+def _receiver_fault_action(config: command_utils.ExecuteTrainConfig) -> FaultAction:
+    base_url = compute_base_url(config)
+    cell_id = _receiver_cell_id(config)
+    match config.cluster_backend:
+        case ClusterBackend.RAY:
+            return ApiServerFaultAction(base_url=base_url, cell_id=cell_id, rank=0, inner=KillProcessAction())
+        case ClusterBackend.KUBERNETES:
+            return ApiServerSuspendCellAction(base_url=base_url, cell_id=cell_id)
 
 
 def _receiver_cell_id(config: command_utils.ExecuteTrainConfig) -> str:

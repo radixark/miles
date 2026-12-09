@@ -17,7 +17,7 @@ from miles.utils.test_utils.fault_injector.actions.process import (
     SegfaultProcessAction,
     StopProcessAction,
 )
-from miles.utils.test_utils.fault_injector.actions.remote import ApiServerFaultAction
+from miles.utils.test_utils.fault_injector.actions.remote import ApiServerFaultAction, ApiServerSuspendCellAction
 
 FaultAction = Annotated[
     ObserveAction
@@ -32,6 +32,7 @@ FaultAction = Annotated[
     | RestartRolloutCellAction
     | SleepAction
     | SleepForeverAction
-    | ApiServerFaultAction,
+    | ApiServerFaultAction
+    | ApiServerSuspendCellAction,
     Discriminator("kind"),
 ]

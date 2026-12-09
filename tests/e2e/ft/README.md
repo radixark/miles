@@ -86,7 +86,7 @@
 
 - **Gating labels**: `run-ci-ft-short` for the comparison scenarios (minutes each), `run-ci-ft-long` for the soaks (tens of minutes to hours). Nothing here runs on an unlabelled PR.
 - **Broad scopes**: `run-ci-all` includes both; the nightly cadence includes `ft-short` but not `ft-long`; `run-ci-image` excludes both.
-- **Suite**: the enabled `test_trainer_no_failure__*` entries use `suite="stage-c-8-gpu-h100"`; every other entry uses `suite="stage-c-8-gpu-h200"`, whose run picks the cluster backend; the two scaling soaks declare `cluster_backends=["kubernetes"]`, and the `p2p_send_receiver_fault` entry and `realistic_gsm8k_fully_async` soak declare `cluster_backends=["ray"]`, each with its reason in the registration. Each runs in the job of the same name in `.github/workflows/pr-test.yml`.
+- **Suite**: the enabled `test_trainer_no_failure__*` entries use `suite="stage-c-8-gpu-h100"`; every other entry uses `suite="stage-c-8-gpu-h200"`, whose run picks the cluster backend; the two scaling soaks declare `cluster_backends=["kubernetes"]`, and the `realistic_gsm8k_fully_async` soak declares `cluster_backends=["ray"]`, each with its reason in the registration. Each runs in the job of the same name in `.github/workflows/pr-test.yml`.
 - **Hardware**: every entry declares `hardware=["hopper", "blackwell"]`, except the two scaling soaks, which need a Kubernetes cluster backend and declare `hardware=["hopper"]`.
 - **Enabled ft-long entries**: `run-ci-ft-long` runs the sync and fully-async `random_crash` entries in mode `kill_train_rollout__dp2_cp2`. Other ft-long entries remain disabled; `tests/ci/run_suite.py` skips every test with a non-`None` `disabled`.
 - **Disabled reasons**: remaining disabled FT entries, and `tests/e2e/deploy/test_hot_restart_realistic_gsm8k.py`, use `FT soak tests pending CI infra support` or `will enable in future FT delivery`.
@@ -428,14 +428,16 @@ Type: comparison; both sides run the deterministic P2P recipe of scenario_rollou
       the target side with --ci-fault-hooks
 Entry: test_p2p_send_receiver_fault__kill_rollout__dp2_tp2.py, ft-short
 Steps: 8 rollouts (NUM_ROLLOUTS)
-Requires: mode.has_real_rollout, ft_components == ("rollout",) exactly, and the ray backend
+Requires: mode.has_real_rollout and ft_components == ("rollout",) exactly
 Compare: dumps rel <= 0 (bitwise); metrics rtol=0 / atol=0 over train/* and rollout/*
 
 Fault (target side only), declared at launch on trainer cell 0 rank 0 at
 trainer_weight_update_before_send, rollout 3, 50 ms after the hook is reached:
-  api_server_fault: the sending rank asks the api server for engine cell 0's observed fault
-  target and sets an immediate kill_process on it, so the receiver dies while its weights are
-  still in flight
+  ray:        api_server_fault — the sending rank asks the api server for engine cell 0's observed
+              fault target and sets an immediate kill_process on it
+  kubernetes: api_server_suspend_cell — the sending rank asks the orchestrator's api server to
+              suspend engine cell 0 (deleting its pod, which the LeaderWorkerSet recreates)
+  In both cases the receiver dies while its weights are still in flight.
 
 Assertions:
   1. Reconfigure events: zero on BOTH sides - crashing an engine must not reconfigure trainer cells
@@ -450,7 +452,7 @@ Assertions:
 ```
 
 - **Why it exists**: `scenario_rollout_deterministic` kills engines at random wall-clock moments, so a run can pass without ever losing a receiver in the middle of a transfer; this pins the fault to that moment.
-- **Why the sender pulls the trigger**: only the sending rank knows when the transfer is about to start; going through the api server keeps the kill on the same route the soaks use, bound to the receiver's observed incarnation, so a stale target fails loudly instead of killing a replacement.
+- **Why the sender pulls the trigger**: only the sending rank knows when the transfer is about to start; going through the api server keeps the kill on the same route the soaks and mini FT controller use — on ray bound to the receiver's observed incarnation via `/fault-hook`, and on kubernetes via `PATCH /api/v1/cells/{name}` (`spec.suspend=true`) because rollout engines are bare SGLang pods without a Miles RPC fault-hook server.
 - **Why 50 ms**: a fixed delay intended to put dispatch inside an active write; the timing witness rejects runs where dispatch misses that window.
 - **Why the failure witnesses**: the failed-cell result and the transport failure must name the same update and receiver incarnation; a successful transfer followed only by a finalize RPC failure cannot pass.
 - **What the timing witness proves**: the sender dispatched the declared hook during a transport write that failed; `FIRED` records dispatch, not the remote receiver's actual kill time.

@@ -179,6 +179,11 @@ class TestFaultHookRequestValidation:
                 "rank": 0,
                 "inner": {"kind": "observe"},
             },
+            {
+                "kind": "api_server_suspend_cell",
+                "base_url": "http://x",
+                "cell_id": "c",
+            },
         ],
     )
     def test_every_action_kind_round_trips_through_json(self, action: dict[str, object]) -> None:

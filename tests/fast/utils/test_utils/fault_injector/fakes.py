@@ -146,11 +146,20 @@ async def _configure_marker_hook(hooks: _FaultHookController, operations: _Marke
 
 
 class _ApiServer:
-    def __init__(self, *, target: dict[str, object], get_status: int = 200, post_status: int = 200) -> None:
+    def __init__(
+        self,
+        *,
+        target: dict[str, object],
+        get_status: int = 200,
+        post_status: int = 200,
+        patch_status: int = 200,
+    ) -> None:
         self.target = target
         self.get_status = get_status
         self.post_status = post_status
+        self.patch_status = patch_status
         self.post_error: Exception | None = None
+        self.patch_error: Exception | None = None
         self.requests: list[httpx.Request] = []
         self.client_timeouts: list[object] = []
 
@@ -162,6 +171,10 @@ class _ApiServer:
         self.requests.append(request)
         if request.method == "GET":
             return httpx.Response(self.get_status, json=self.target)
+        if request.method == "PATCH":
+            if self.patch_error is not None:
+                raise self.patch_error
+            return httpx.Response(self.patch_status, json={})
         if self.post_error is not None:
             raise self.post_error
         return httpx.Response(self.post_status, json={})
