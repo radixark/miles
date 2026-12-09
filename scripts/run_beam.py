@@ -307,7 +307,7 @@ def _train_args(args: ScriptArgs, *, colocate: bool) -> list[str]:
 
 
 def _check_resume(directory: Path) -> None:
-    # without the tracker Miles would read output-dir as an HF checkpoint
+    # without the tracker Miles starts over from the HF checkpoint
     if not (directory / "latest_checkpointed_iteration.txt").is_file():
         raise ValueError("Resume requires an existing Miles checkpoint in output-dir")
 
