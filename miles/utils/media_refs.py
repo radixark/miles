@@ -39,10 +39,9 @@ _PART_TYPES = {
 }
 # multimodal_inputs key -> the SGLang GenerateReqInput field that carries those references.
 _TO_SGLANG_MEDIA_FIELDS = {"images": "image_data", "audios": "audio_data", "videos": "video_data"}
-# qwen-vl-utils per-part options; a reference carries only the source, so they would be dropped without notice.
-_PER_PART_OPTIONS = frozenset(
-    {"resized_height", "resized_width", "min_pixels", "max_pixels", "total_pixels", "fps", "nframes", "max_frames"}
-)
+# A reference carries only the source, so any other field of a part or a source object, such as a processing
+# option the engine would apply (max_pixels, video_url.max_frames), is refused rather than dropped.
+_SOURCE_OBJECT_FIELDS = frozenset({"url", "detail", "bytes", "path"})  # SGLang stores image detail and never reads it
 
 
 def has_media(multimodal_inputs: dict[str, list[str]] | None) -> bool:
@@ -53,20 +52,21 @@ def _media_sources(part: Any) -> tuple[str, dict[str, Any]] | None:
     """A media part's modality and every source field it holds; None for any other part.
 
     Raises:
-        ValueError: The part, or one of its source objects, carries per-part options; a reference carries
-            only its source.
+        ValueError: The part, or one of its source objects, holds a field other than its source.
     """
     part_type = part.get("type") if isinstance(part, dict) else None
     if part_type not in _PART_TYPES:
         return None
     key, fields = _PART_TYPES[part_type]
     sources = {field: part[field] for field in fields if part.get(field) is not None}
-    # SGLang also reads these options inside a source object, e.g. video_url.max_frames.
-    nested = (source for source in sources.values() if isinstance(source, dict))
-    if options := _PER_PART_OPTIONS.intersection(part).union(*(_PER_PART_OPTIONS.intersection(s) for s in nested)):
+    extra = set(part) - {"type", *fields}
+    for field, source in sources.items():
+        if isinstance(source, dict):
+            extra |= {f"{field}.{name}" for name in set(source) - _SOURCE_OBJECT_FIELDS}
+    if extra:
         raise ValueError(
-            f"Media part options {sorted(options)} are not supported: a media reference carries only its "
-            "source, so set them for every media in the processor configuration (--sglang-mm-process-config)."
+            f"Media part fields {sorted(extra)} are not supported: a media reference carries only its source, so "
+            "set processing options for every media in the processor configuration (--sglang-mm-process-config)."
         )
     return key, sources
 
@@ -181,8 +181,9 @@ def materialize_media_ref(source: Any, media_dir: str | None) -> str:
     path = Path(os.path.abspath(source.removeprefix("file://")))
     if not path.is_file():
         raise FileNotFoundError(f"Media file not found: {source}")
-    if path.stat().st_size == 0:
-        raise ValueError(f"Media file is empty: {source}")
+    with open(path, "rb") as f:  # an OSError here (permission, I/O) is an unreadable source too
+        if not f.read(1):
+            raise ValueError(f"Media file is empty: {source}")
     return str(path)
 
 

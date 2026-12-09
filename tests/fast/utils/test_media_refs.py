@@ -12,6 +12,7 @@ symlink, that non-path sources are written once by content hash, and the rejecti
 
 import base64
 import io
+import os
 from pathlib import Path
 
 import pytest
@@ -221,6 +222,41 @@ def test_an_unreadable_data_url_is_refused(tmp_path, url):
     with pytest.raises(ValueError, match="data URL|empty"):
         materialize_media_ref(url, media_dir=str(tmp_path))
     assert not any(tmp_path.iterdir()), "nothing was written"
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "image_url", "image_url": {"url": "<image>", "content_hash": "x"}},
+        {"type": "image_url", "image_url": {"url": "<image>"}, "modalities": "video"},
+        {"type": "video_url", "video": "<image>", "video_url": {"url": "<image>", "max_tokens_per_frame": 32}},
+    ],
+    ids=["source-object", "part", "beside-the-alias"],
+)
+def test_any_field_besides_the_source_is_refused(tmp_path, part):
+    """An allowlist, not a list of known options: SGLang reads fields a list would have to keep up with."""
+    image = tmp_path / "a.png"
+    image.write_bytes(_png_bytes("red"))
+    part = {k: (str(image) if v == "<image>" else v) for k, v in part.items()}
+    part = {k: ({**v, "url": str(image)} if isinstance(v, dict) else v) for k, v in part.items()}
+    with pytest.raises(ValueError, match="are not supported"):
+        materialize_message_media([{"role": "user", "content": [part]}], None)
+
+
+def test_an_image_url_keeps_its_detail(tmp_path):
+    image = tmp_path / "a.png"
+    image.write_bytes(_png_bytes("red"))
+    part = {"type": "image_url", "image_url": {"url": str(image), "detail": "high"}}
+    assert collect_media_refs([{"role": "user", "content": [part]}], None) == {"images": [str(image)]}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
+def test_a_file_that_cannot_be_read_is_refused(tmp_path):
+    image = tmp_path / "locked.png"
+    image.write_bytes(_png_bytes("red"))
+    image.chmod(0)
+    with pytest.raises(PermissionError):
+        materialize_media_ref(str(image), media_dir=None)
 
 
 def test_empty_media_are_refused(tmp_path):

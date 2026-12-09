@@ -11,6 +11,7 @@ import asyncio
 import base64
 import io
 import json
+import os
 import threading
 import uuid
 
@@ -509,16 +510,39 @@ def _video_part(url: str, **options) -> dict:
 
 
 @pytest.mark.parametrize("version", ["v1", "v2"])
-def test_options_in_any_source_field_are_refused(version, tokenizer, processor_core, tmp_path):
+@pytest.mark.parametrize("option", ["max_frames", "max_tokens_per_frame", "max_image_tokens", "max_dynamic_patch"])
+def test_options_in_any_source_field_are_refused(version, option, tokenizer, processor_core, tmp_path):
+    """SGLang applies each of these to the item; the sample's reference would drop it."""
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"mp4")
     engine = TokenSpaceEngine(processor_core, tokenizer)
     core, registry = _make_core(version, tokenizer, engine, tmp_path)
     session_id = registry.create_session()
-    message = {"role": "user", "content": [{"type": "text", "text": "watch"}, _video_part(str(video), max_frames=2)]}
-    with pytest.raises(MessageValidationError, match="max_frames"):
+    part = _video_part(str(video), **{option: 2})
+    message = {"role": "user", "content": [{"type": "text", "text": "watch"}, part]}
+    with pytest.raises(MessageValidationError, match=option):
         asyncio.run(_chat(core, session_id, [message]))
     assert engine.bodies == [], "nothing reached the engine"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_a_file_the_server_cannot_read_is_refused_before_the_session_changes(
+    version, tokenizer, processor_core, tmp_path
+):
+    image = tmp_path / "locked.png"
+    image.write_bytes(b"png")
+    image.chmod(0)
+    engine = TokenSpaceEngine(processor_core, tokenizer)
+    core, registry = _make_core(version, tokenizer, engine, tmp_path)
+    session_id = registry.create_session()
+    assert asyncio.run(_chat(core, session_id, [_user("hi")])).status_code == 200
+    before = json.loads(asyncio.run(core.get_session(session_id)).body)["records"]
+
+    with pytest.raises(MessageValidationError, match="Permission denied"):
+        asyncio.run(_chat(core, session_id, [_user("look", str(image))]))
+    assert len(engine.bodies) == 1, "nothing more reached the engine"
+    assert json.loads(asyncio.run(core.get_session(session_id)).body)["records"] == before
 
 
 @pytest.mark.parametrize("version", ["v1", "v2"])
