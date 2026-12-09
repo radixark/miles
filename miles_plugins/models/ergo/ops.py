@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from megatron.core.transformer.moe.moe_utils import unpermute
 
 from miles.backends.megatron_utils.fp32_param_utils import mark_param_dtype
 
@@ -72,8 +73,104 @@ class ErgoExpertOutputNorm(nn.Module):
     ) -> torch.Tensor:
         weights = self.weight.view(self.num_experts, -1)[local_expert_indices]
         normed = [
-            F.rms_norm(rows.float(), weight.shape, weight, self.eps).to(rows.dtype)
+            _UpcastRMSNorm.apply(rows, weight, self.eps)
             for rows, weight in zip(expert_output.split(tokens_per_expert), weights, strict=True)
         ]
         # rounded per expert as the rollout engine does; ErgoMoELayer upcasts them after the combine all-to-all
         return torch.cat(normed)
+
+
+class _UpcastRMSNorm(torch.autograd.Function):
+    """F.rms_norm(rows.float(), ...).to(rows.dtype), saving the rows rather than their fp32 copy; the backward
+    rebuilds that copy exactly and runs the same norm and backward on it."""
+
+    @staticmethod
+    def forward(ctx, rows: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+        ctx.save_for_backward(rows, weight)
+        ctx.eps = eps
+        return F.rms_norm(rows.float(), weight.shape, weight, eps).to(rows.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        rows, weight = ctx.saved_tensors
+        with torch.enable_grad():
+            upcast, weight_leaf = rows.detach().float().requires_grad_(), weight.detach().requires_grad_()
+            normed = F.rms_norm(upcast, weight_leaf.shape, weight_leaf, ctx.eps)
+        # .to(rows.dtype)'s backward casts the gradient up; .float()'s casts it back down
+        grad_upcast, grad_weight = torch.autograd.grad(normed, (upcast, weight_leaf), grad_output.float())
+        return grad_upcast.to(rows.dtype), grad_weight, None
+
+
+# backward rows per chunk; every chunk keeps >= 600 rows, so CUDA's per-row sums keep the full-size launch shape
+COMBINE_BACKWARD_CHUNK_ROWS = 16384
+# forward rows per chunk of the elementwise rows * probs; any size gives the same products
+COMBINE_FORWARD_CHUNK_ROWS = 16384
+
+
+def _row_chunks(rows: int, chunk: int):
+    """[start, end) ranges of `chunk` rows, a short tail folded into the chunk before it."""
+    starts = list(range(0, rows, chunk))
+    if len(starts) > 1 and rows - starts[-1] < chunk // 4:
+        starts.pop()
+    return zip(starts, starts[1:] + [rows] if starts else [], strict=True)
+
+
+def _permuted_probs(probs: torch.Tensor, routing_map: torch.Tensor) -> torch.Tensor:
+    """unpermute's gather of the router's [tokens, experts] probs into the permuted row order."""
+    return probs.T.contiguous().masked_select(routing_map.T.contiguous())
+
+
+class _UpcastCombine(torch.autograd.Function):
+    """The alltoall dispatcher's combine of bf16 rows upcast to fp32. It weights the rows a chunk at a time and saves
+    the bf16 rows, so neither pass holds their fp32 copy, and runs unpermute's backward in row chunks instead of four
+    [rows, hidden] fp32 tensors."""
+
+    @staticmethod
+    def forward(ctx, rows: torch.Tensor, probs: torch.Tensor, dispatcher) -> torch.Tensor:
+        assert dispatcher.probs is probs, "the combine's probs must be the router's, so they get its gradient"
+        ctx.save_for_backward(rows, probs)
+        ctx.routing_map = routing_map = dispatcher.routing_map
+        ctx.indices = indices = dispatcher.reversed_local_input_permutation_mapping
+        # unpermute's rows.float() * probs, a row chunk at a time, so no fp32 copy of all the rows is built
+        permuted_probs = _permuted_probs(probs, routing_map).unsqueeze(-1)
+        weighted = rows.new_empty(rows.shape, dtype=torch.promote_types(torch.float32, probs.dtype))
+        for start, end in _row_chunks(rows.shape[0], COMBINE_FORWARD_CHUNK_ROWS):
+            torch.mul(rows[start:end].float(), permuted_probs[start:end], out=weighted[start:end])
+        # the rest of combine_postprocess; unpermute without probs scatter-adds the weighted rows as they are
+        output = unpermute(
+            weighted,
+            indices,
+            restore_shape=dispatcher.hidden_shape_before_permute,
+            routing_map=routing_map,
+            accumulate_in_fp32=dispatcher.config.moe_permute_accumulation_in_fp32,
+        )
+        del weighted
+        dispatcher._release_routing_tensors()
+        output = output.to(torch.float32).view(dispatcher.hidden_shape)
+        if dispatcher.shared_experts is not None:
+            output += dispatcher.shared_experts.get_output()
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        rows, probs = ctx.saved_tensors
+        grad_output = grad_output.reshape(-1, rows.shape[-1])
+        # unpermute's gather of the probs, replayed so autograd returns its gradient to the router's [tokens, experts]
+        with torch.enable_grad():
+            probs_leaf = probs.detach().requires_grad_()
+            permuted_probs = _permuted_probs(probs_leaf, ctx.routing_map)
+        grad_rows = torch.empty_like(rows)
+        grad_permuted_probs = torch.empty_like(permuted_probs)
+        for start, end in _row_chunks(rows.shape[0], COMBINE_BACKWARD_CHUNK_ROWS):
+            # the scatter-add's backward gathers; then rows * probs' backward, and .float()'s cast back
+            grad = grad_output.index_select(0, ctx.indices[start:end])
+            grad_rows[start:end] = (grad * permuted_probs[start:end].unsqueeze(-1)).to(rows.dtype)
+            grad_permuted_probs[start:end] = (grad * rows[start:end].float()).sum(-1)
+        (grad_probs,) = torch.autograd.grad(permuted_probs, probs_leaf, grad_permuted_probs)
+        return grad_rows, grad_probs, None
+
+
+def upcast_combine(dispatcher, rows: torch.Tensor) -> torch.Tensor:
+    """dispatcher.combine_postprocess(rows.float()) of the unfused, dropless alltoall dispatcher, bitwise, without
+    building that fp32 copy or keeping it."""
+    return _UpcastCombine.apply(rows, dispatcher.probs, dispatcher)
