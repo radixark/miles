@@ -1,6 +1,7 @@
 import math
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -60,6 +61,22 @@ def test_ssmax_scaling_matches_sglang_apply_ssmax():
     positions = torch.arange(5120).float()
     expected = sglang_beam.apply_ssmax(query.flatten(1), sglang_beam.compute_ssmax_scale(positions))
     assert torch.equal(_apply_ssmax(query, positions).flatten(1), expected)
+
+
+def test_output_gate_matches_sglang_attention_gate():
+    gate_op = pytest.importorskip("sglang.kernels.ops.elementwise.beam_fused").BeamAttentionGateOp()
+    from miles_plugins.models.beam import BeamSelfAttention
+
+    heads, head_dim = 6, 16
+    generator = torch.Generator(device="cpu").manual_seed(0)
+    x = (torch.randn(64, 2, heads * head_dim, generator=generator) * 3).bfloat16()
+    gate = (torch.randn(64, 2, heads * head_dim, generator=generator) * 2).bfloat16()
+    bias = torch.randn(heads, generator=generator).bfloat16()
+    attention = SimpleNamespace(output_gate_bias=SimpleNamespace(bias=bias))
+    actual = BeamSelfAttention._apply_output_gate(attention, x, gate)
+    expected = gate_op.forward_native(x.flatten(0, 1), gate.flatten(0, 1), bias, head_dim)
+    assert actual.dtype == x.dtype
+    assert torch.equal(actual.flatten(0, 1), expected)
 
 
 def test_lora_targets_cover_every_beam_projection():
