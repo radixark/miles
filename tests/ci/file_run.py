@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 from tests.ci.ci_register import HWBackend, collect_tests, file_timeout
-from tests.ci.hardware import CUDA_STAGES
+from tests.ci.hardware import CLUSTER_BACKENDS, CUDA_STAGES
 from tests.ci.rocm import ROCM_FILE_RUN_LIMIT_SECONDS, ROCM_STAGES
 from tests.ci.rocm import container_image as rocm_container_image
 
@@ -65,7 +65,13 @@ def _discover_regular_ci_files() -> list[str]:
 
 
 def plan_file_run(
-    all_tests, test_file: str, image_tag: str, *, hw: str = "auto", image_repo: str = "radixark/miles"
+    all_tests,
+    test_file: str,
+    image_tag: str,
+    *,
+    hw: str = "auto",
+    cluster_backend: str = "auto",
+    image_repo: str = "radixark/miles",
 ) -> dict[str, str]:
     """Map one registered test file to the hw/suite/runner/image that runs it.
 
@@ -74,11 +80,21 @@ def plan_file_run(
     AUTO preserves CPU/CUDA selection. An explicit ROCm request uses the file's
     one enabled ROCm registration. Ambiguous selections are errors.
 
-    A CUDA file runs through its home stage's executor, on Kubernetes when both
-    that stage and the test can, otherwise on the one backend they share.
+    A CUDA file runs through its home stage's executor. AUTO runs it on
+    Kubernetes when both that stage and the test can, otherwise on the one
+    backend they share; an explicit backend runs it there or is an error.
     """
     if hw not in {"auto", "rocm"}:
         raise FileRunError(f"unsupported file-run hardware: {hw!r}")
+    if cluster_backend != "auto" and cluster_backend not in CLUSTER_BACKENDS:
+        raise FileRunError(
+            f"unsupported cluster backend: {cluster_backend!r}; expected one of {['auto', *CLUSTER_BACKENDS]}"
+        )
+    if hw == "rocm" and cluster_backend != "auto":
+        raise FileRunError(
+            f"--cluster-backend selects Ray or Kubernetes for a CUDA file; a ROCm file run has no such choice. "
+            f"Post /rerun-test {test_file} --hw rocm"
+        )
     if hw == "rocm":
         try:
             image = rocm_container_image(image_tag)
@@ -121,7 +137,7 @@ def plan_file_run(
             runs_on = ["b200", f"{num_gpus}gpu"]
         hw = "cuda"
         runs_on_json = json.dumps(runs_on)
-        cluster_backend = next(b for b in cuda_stage.cluster_backends if b in registration.cluster_backends)
+        cluster_backend = _cuda_cluster_backend(registration, cuda_stage, cluster_backend)
     elif registration.backend is HWBackend.ROCM:
         stage = ROCM_STAGES.get(registration.suite)
         if stage is None:
@@ -134,6 +150,11 @@ def plan_file_run(
     else:
         if registration.suite not in CPU_SUITES:
             raise FileRunError(f"CPU suite {registration.suite} is not allowed for an explicit file run")
+        if cluster_backend != "auto":
+            raise FileRunError(
+                f"{test_file} is a CPU file, which runs on a hosted runner with no cluster backend. "
+                f"Post /rerun-test {test_file}"
+            )
         hw = "cpu"
         num_gpus = 0
         runs_on_json = ""
@@ -185,6 +206,24 @@ def plan_file_run(
             ]
         )
     return plan
+
+
+def _cuda_cluster_backend(registration, cuda_stage, requested: str) -> str:
+    """The backend a CUDA file run uses: the requested one, or else the first both sides support."""
+    shared = [b for b in cuda_stage.cluster_backends if b in registration.cluster_backends]
+    if requested == "auto":
+        return shared[0]
+    if requested not in cuda_stage.cluster_backends:
+        raise FileRunError(
+            f"{registration.suite} runs only {list(cuda_stage.cluster_backends)} (its {cuda_stage.executor} executor), "
+            f"not {requested}. Post /rerun-test {registration.filename} to run it on {shared[0]}"
+        )
+    if requested not in registration.cluster_backends:
+        raise FileRunError(
+            f"{registration.filename} registers cluster_backends={list(registration.cluster_backends)}, "
+            f"not {requested}. Post /rerun-test {registration.filename} to run it on {shared[0]}"
+        )
+    return requested
 
 
 def _read_snapshot_labels() -> dict[str, str]:
@@ -243,9 +282,17 @@ def resolve_file_run(
     source_root: str | Path = ".",
     *,
     hw: str = "auto",
+    cluster_backend: str = "auto",
     image_repo: str = "radixark/miles",
 ) -> dict[str, str]:
-    return plan_file_run(collect_snapshot_tests(source_root), test_file, image_tag, hw=hw, image_repo=image_repo)
+    return plan_file_run(
+        collect_snapshot_tests(source_root),
+        test_file,
+        image_tag,
+        hw=hw,
+        cluster_backend=cluster_backend,
+        image_repo=image_repo,
+    )
 
 
 def main() -> int:
@@ -257,6 +304,7 @@ def main() -> int:
             image_tag,
             os.environ.get("CI_SOURCE_ROOT") or ".",
             hw=hw,
+            cluster_backend=os.environ.get("CI_CLUSTER_BACKEND") or "auto",
             image_repo=os.environ["GITHUB_REPOSITORY"],
         )
     except FileRunError as error:
