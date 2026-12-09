@@ -44,8 +44,6 @@ def execute(mode: str, ckpt_step: int | None = None):
     )
     if mode == "load":
         ckpt_args += f"--load {SAVE_DIR} --ckpt-step {ckpt_step} "
-    # the resumed run goes past the saved one, so its syncs carry weights no earlier stream published
-    num_rollout = 2 if mode == "save" else 4
 
     rollout_args = (
         "--prompt-data /root/datasets/dapo-math-17k/dapo-math-17k.jsonl "
@@ -54,7 +52,7 @@ def execute(mode: str, ckpt_step: int | None = None):
         "--apply-chat-template "
         "--rollout-shuffle "
         "--rm-type deepscaler "
-        f"--num-rollout {num_rollout} "
+        "--num-rollout 4 "
         "--rollout-batch-size 4 "
         "--n-samples-per-prompt 2 "
         "--rollout-max-response-len 100 "
@@ -99,8 +97,8 @@ def execute(mode: str, ckpt_step: int | None = None):
 
     ci_args = "--ci-test "
 
-    # The resumed run keeps the rollout host's local checkpoint, which the saved run left at a later
-    # version than the checkpoint it resumes from: the replay check fails unless the new stream replaces it.
+    # The resumed run starts from the earliest saved step and keeps the rollout host's local checkpoint,
+    # which the saved run left at its last version: the replay check fails unless the new stream replaces it.
     misc_args = (
         "--attention-dropout 0.0 "
         "--hidden-dropout 0.0 "
