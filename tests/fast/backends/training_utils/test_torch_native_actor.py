@@ -10,6 +10,7 @@ import torch.distributed as dist
 from tests.ci.ci_register import register_cpu_ci
 from tests.fast.backends.training_utils.loss.loss_test_utils import make_args
 from tests.fast.dist_utils import init_gloo, run_multiprocess
+from tests.fast.fixtures.fsync_recorder import record_fsyncs
 
 from miles.backends.training_utils.checkpoint.pending_save import PendingSave
 from miles.backends.training_utils.data.rollout import DataIterator
@@ -386,6 +387,17 @@ class TestPublishedWeightVersion:
 
         assert actor._published_weight_version == 3
         actor.weight_updater.verify_engine_version.assert_not_called()
+
+    def test_the_saved_version_is_durable_when_written(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Trainer rank 0 may run on another node, whose writes the committing driver cannot fsync."""
+        synced = record_fsyncs(monkeypatch, base_module)
+        save_root = tmp_path / "attempt"
+
+        base_module._write_published_weight_version(str(save_root), rollout_id=3, weight_version=5)
+
+        version_dir = save_root / "published_weight_version"
+        assert (version_dir / "3").read_text() == "5"
+        assert synced == [save_root, tmp_path, version_dir]
 
 
 class TestFailedTargetStopsTraining:

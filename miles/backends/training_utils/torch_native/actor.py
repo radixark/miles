@@ -1,5 +1,4 @@
 import logging
-import os
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
@@ -47,6 +46,7 @@ from miles.ray.train_actor import TrainRayActor, WeightUpdateOutput
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.dp_schedule import TrainParallelConfig
+from miles.utils.file_utils import atomic_write_text, fsync_path, mkdir_durable
 from miles.utils.lora.utils import build_lora_config, lora_rollout_enabled
 from miles.utils.memory_utils import clear_memory, print_memory
 from miles.utils.object_store import StoreObjectRef
@@ -441,11 +441,11 @@ def _published_weight_version_path(directory: str, *, rollout_id: int) -> Path:
 
 
 def _write_published_weight_version(directory: str, *, rollout_id: int, weight_version: int) -> None:
+    # durable here: another node's commit cannot fsync what this node wrote
     path = _published_weight_version_path(directory, rollout_id=rollout_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f"{path.name}.tmp-{os.getpid()}")
-    tmp_path.write_text(str(weight_version))
-    tmp_path.replace(path)
+    mkdir_durable(path.parent)
+    atomic_write_text(path, str(weight_version))
+    fsync_path(path.parent)
 
 
 def _count_step_loss_tokens(data_iterator: DataIterator, num_microbatches: list[int]) -> torch.Tensor:

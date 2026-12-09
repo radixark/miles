@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from miles.backends.training_utils.checkpoint.tracker import CHECKPOINT_TRACKER_FILENAME
-from miles.utils.file_utils import atomic_write_text, fsync_path
+from miles.utils.file_utils import atomic_write_text, fsync_path, fsync_tree
 
 logger = logging.getLogger(__name__)
 
@@ -75,15 +75,12 @@ def make_attempt_durable(part_root: str | Path, *, step: int, attempt: str) -> N
 
     Covers only what this node's page cache holds; a writer on another node must fsync its own files before
     reporting them saved: the DCP and Megatron .distcp writers do, Megatron's rank 0 metadata is fsynced by the
-    trainer's finalize_save, and the engine weights export fsyncs each shard."""
+    trainer's finalize_save, the engine weights export fsyncs each shard, the rollout executor's atomic_save_folder
+    fsyncs the rollout state, and trainer rank 0 fsyncs the published weight version."""
     attempt_dir = compute_attempt_dir(part_root, step=step, attempt=attempt)
     if not attempt_dir.is_dir():
         return  # this part wrote nothing into the step
-    for directory, _, names in os.walk(attempt_dir, onerror=_raise):
-        for name in names:
-            if not os.path.islink(path := os.path.join(directory, name)):
-                fsync_path(path)
-        fsync_path(directory)
+    fsync_tree(attempt_dir)
     fsync_path(attempt_dir.parent)
     fsync_path(part_root)
     fsync_path(Path(part_root).parent)  # the first save creates the part root
@@ -302,7 +299,3 @@ def _create_exclusively(path: Path, data: bytes, *, durable_up_to: Path) -> None
         fsync_path(directory)
         if directory == durable_up_to:
             break
-
-
-def _raise(error: OSError) -> None:
-    raise error
