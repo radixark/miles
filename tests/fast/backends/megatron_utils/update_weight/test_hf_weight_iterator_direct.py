@@ -145,11 +145,12 @@ class TestLocalExpertPlacement:
 
         assert captured["p"] == WeightUpdatePlacement(gather_pp=False, gather_ep=gather_ep)
 
-    @pytest.mark.parametrize("etp_size,gather_ep,spreads", [(1, False, True), (1, True, False), (2, False, False)])
-    def test_gathered_tensors_are_spread_only_where_the_experts_stay_local(
-        self, monkeypatch: pytest.MonkeyPatch, etp_size: int, gather_ep: bool, spreads: bool
+    @pytest.mark.parametrize("etp_size,gather_ep", [(1, False), (1, True), (2, False)])
+    def test_a_spread_placement_survives_whatever_happens_to_the_experts(
+        self, monkeypatch: pytest.MonkeyPatch, etp_size: int, gather_ep: bool
     ) -> None:
-        """A gathered expert is not spread, so a placement that gathers experts does not spread at all."""
+        """Gathered experts are spread like any gathered tensor, so gathering them does not turn the spread off:
+        a model without routed experts at TP > 1 has ETP > 1 as well."""
         monkeypatch.setattr(
             direct_module, "get_parallel_state", lambda: SimpleNamespace(etp=SimpleNamespace(size=etp_size))
         )
@@ -168,7 +169,7 @@ class TestLocalExpertPlacement:
             quantization_config=None,
         )
 
-        assert captured["p"].spread_across_replicas is spreads
+        assert captured["p"].spread_across_replicas
 
 
 class TestSpreadAcrossReplicas:
@@ -225,6 +226,19 @@ class TestSpreadAcrossReplicas:
 
         assert yielded == {0: ["hf.a"], 1: ["hf.b", "hf.c", "hf.d", "hf.e"]}
         assert set(towers) == {(0, True), (1, False)}
+
+    def test_experts_gathered_after_conversion_are_spread_by_hf_unit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        units = [
+            [(f"experts.{i}.weight", torch.zeros(size, dtype=torch.uint8))] for i, size in enumerate([8, 2, 2, 4])
+        ]
+        yielded = {}
+        for replica_rank in (0, 1):
+            iterator = self._replica(monkeypatch, replica_rank, towers=[], converted=[])
+            first_pass = [unit[0][0] for unit in iterator._gathered_units_of_this_replica(units)]
+            assert [unit[0][0] for unit in iterator._gathered_units_of_this_replica(units)] == first_pass
+            yielded[replica_rank] = first_pass
+
+        assert yielded == {0: ["experts.0.weight"], 1: ["experts.1.weight", "experts.2.weight", "experts.3.weight"]}
 
     def test_a_rank_that_does_not_materialize_would_drop_its_share(self, monkeypatch: pytest.MonkeyPatch) -> None:
         iterator = self._replica(monkeypatch, 0, towers=[], converted=[])
