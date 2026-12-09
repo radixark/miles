@@ -1,6 +1,5 @@
 """Boxed integer accuracy and the DAPO soft overlong penalty."""
 
-from miles.rollout.filter_hub.base_types import FilterOutput
 from miles.rollout.rm_hub.math_dapo_utils import compute_score
 
 
@@ -24,12 +23,3 @@ async def reward(args, sample, **kwargs):
     result.update(raw_score=result["score"], overlong_penalty=penalty)
     result["score"] += penalty
     return result
-
-
-def filter_group(args, samples, **kwargs):
-    if len(samples) < 2:
-        raise ValueError("DAPO requires at least two completions per prompt")
-    # Length penalties must not make an all-wrong group eligible for training.
-    accuracy = [sample.reward["acc"] for sample in samples]
-    keep = min(accuracy) != max(accuracy)
-    return FilterOutput(keep=keep, reason=None if keep else "uniform_accuracy")

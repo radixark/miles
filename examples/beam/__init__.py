@@ -1,1 +1,1 @@
-"""Reward and sampling helpers for the Beam DAPO recipe."""
+"""Reward for the Beam DAPO recipe."""
