@@ -190,8 +190,10 @@ class ServerCell:
     async def init(self) -> None:
         assert isinstance(self._state, StateUninitialized), f"{self._state=}"
         addr_info = await self._compute_addr_info()
-        if (gate_url := addr_info.gate_url) is not None:
-            await activate_launch_gate(gate_url=gate_url)
+        if addr_info.gate_url is not None:
+            await activate_launch_gate(resolve_gate_url=self._compute_gate_url, worker_name=self.meta.worker_name)
+            # The pod may have been recreated at a new address while its gate was awaited.
+            addr_info = await self._compute_addr_info()
         self._change_state(
             "init", StateUninitialized, StateInitializing(addr_info=addr_info, start_time=time.monotonic())
         )
@@ -342,6 +344,11 @@ class ServerCell:
             bootstrap_port=x.port if (x := master_addrs.get("disaggregation_bootstrap")) else None,
             gate_url=build_server_url(host=gate.host, port=gate.port) if gate else None,
         )
+
+    async def _compute_gate_url(self) -> str:
+        gate_url = (await self._compute_addr_info()).gate_url
+        assert gate_url is not None, f"{self.meta.worker_name} no longer publishes a gate port"
+        return gate_url
 
     def _mark_serving(self) -> None:
         self._change_state("mark_serving", StatePendingWeights, StateServing(addr_info=self.addr_info))
