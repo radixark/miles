@@ -245,7 +245,7 @@ def serve_opd_teacher(args: ScriptArgs) -> None:
     args = dataclasses.replace(args, opd=True)  # the teacher exists only in the --opd layout
     U = args.create_backend()
     _clear_chip_masks()
-    os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))
+    os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
     layout = _layout(args)
     U.exec_command_cpu(
         f"source {args.sglang_env_script} && "
