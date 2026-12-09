@@ -25,13 +25,15 @@ FROM ${SGLANG_IMAGE_REPO}:${SGLANG_IMAGE_TAG} AS rocr_builder
 ARG APPLY_ROCR_SHAREABLE_FIX=0
 RUN mkdir -p /opt/rocr && [ "$APPLY_ROCR_SHAREABLE_FIX" = "1" ] || exit 0; \
     test "$(cat /opt/rocm/.info/version)" = "10.0.0" && \
-    apt-get update && apt-get install -y --no-install-recommends libdrm-dev libelf-dev xxd && \
+    apt-get update && apt-get install -y --no-install-recommends xxd && \
     git init -q /tmp/src && cd /tmp/src && git sparse-checkout set projects/rocr-runtime && \
     git fetch -q --filter=blob:none --depth=3 https://github.com/ROCm/rocm-systems.git \
         6b0e43f341195e203754e08f850e437ff2fc09f9 391ec91ede33dcf0ac1a784cbdd9aad9403f97a5 && \
     git checkout -q 6b0e43f341195e203754e08f850e437ff2fc09f9 && \
     git diff 1e0287ee25bc79536fca9bfe4f2a8d7108008793^ 391ec91ede33dcf0ac1a784cbdd9aad9403f97a5 | git apply && \
-    cmake -G Ninja -S projects/rocr-runtime -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/opt/rocm && \
+    SYS=/opt/rocm/lib/rocm_sysdeps && export PKG_CONFIG_PATH=$SYS/lib/pkgconfig && \
+    cmake -G Ninja -S projects/rocr-runtime -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=/opt/rocm;$SYS" \
+        '-DCMAKE_BUILD_RPATH=$ORIGIN:$ORIGIN/rocm_sysdeps/lib' && \
     cmake --build build && \
     install "$(find build -name libhsa-runtime64.so.1)" /opt/rocr/libhsa-runtime64.so.1
 
