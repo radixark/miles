@@ -27,7 +27,8 @@ Examples:
   python scripts/tpu/run_qwen3_4b_torchtitan.py sglang
   python scripts/tpu/run_qwen3_4b_torchtitan.py train --recipe full
 
-  # on-policy distillation from Qwen3-8B (download it to --model-dir first), each command in its own shell
+  # on-policy distillation from Qwen3-8B (prepare --opd also downloads it), each command in its own shell
+  python scripts/tpu/run_qwen3_4b_torchtitan.py prepare --opd
   python scripts/tpu/run_qwen3_4b_torchtitan.py sglang --opd
   python scripts/tpu/run_qwen3_4b_torchtitan.py opd-teacher
   python scripts/tpu/run_qwen3_4b_torchtitan.py train --recipe smoke --opd
@@ -56,7 +57,7 @@ app = typer.Typer()
 @app.command()
 @command_utils.dataclass_cli
 def sglang(args: ScriptArgs):
-    """Serve the policy on devices 4-7 in the foreground."""
+    """Serve the policy on devices 4-7 (2-5 with --opd) in the foreground."""
     serve_sglang(args, MODEL)
 
 
@@ -82,7 +83,7 @@ def prepare(args: ScriptArgs):
 @app.command()
 @command_utils.dataclass_cli
 def train(args: ScriptArgs):
-    """Prepare as `prepare` does, then train on devices 0-3 against the sglang server."""
+    """Prepare as `prepare` does, then train on devices 0-3 (0-1 with --opd) against the sglang server."""
     _prepare(args)
     execute_train(args, MODEL, launcher_file=__file__)
 

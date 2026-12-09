@@ -264,7 +264,7 @@ def serve_opd_teacher(args: ScriptArgs) -> None:
 
 
 def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
-    """Serve the policy on the engine's devices (4-7, or core 1 with --true-on-policy) in the foreground."""
+    """Serve the policy in the foreground on devices 4-7 (2-5 with --opd, core 1 with --true-on-policy)."""
     U = args.create_backend()
     _clear_chip_masks()
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))
@@ -290,7 +290,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         f"--tp-size {_layout(args).engine_devices} "
         f"--base-gpu-id {_layout(args).engine_base_device} "
         "--gpu-id-step 1 "
-        # the engine has devices 4-7 to itself; the rest of HBM holds XLA's program buffers
+        # no other job shares the engine's devices; the rest of HBM holds XLA's program buffers
         "--mem-fraction-static 0.7 "
         # the bench and full recipes generate 128 samples per rollout: decode them all at once
         "--max-running-requests 128 "
@@ -363,7 +363,7 @@ def _opd_eval_config(eval_data: str, rm_type: str) -> str:
 
 
 def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str) -> None:
-    """Train on the trainer's devices (0-3, or core 0 with --true-on-policy) against the sglang server."""
+    """Train on the trainer's devices (0-3; 0-1 with --opd; core 0 with --true-on-policy) against the sglang server."""
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
     _clear_chip_masks()
