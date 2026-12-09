@@ -262,7 +262,7 @@ class BaseCommandBackend(ABC):
         dir_dst: str = "/root/models",
         hf_checkpoint: str | None = None,
         megatron_path: str = "/root/Megatron-LM",
-        env_vars: dict[str, str] | None = None,
+        command_env_vars: dict[str, str] | None = None,
     ):
         hf_checkpoint = hf_checkpoint or f"/root/models/{model_name}"
 
@@ -301,7 +301,7 @@ class BaseCommandBackend(ABC):
                 f"--hf-checkpoint {hf_checkpoint} "
                 f"--save {path_dst} "
                 f"{extra_args}",
-                env_vars=env_vars,
+                command_env_vars=command_env_vars,
             )
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(CONVERSION_VERSION)
@@ -348,7 +348,7 @@ class BaseCommandBackend(ABC):
                 f"--output-bf16-hf-path {path_dst} "
             )
 
-    def exec_command_gpu_once(self, cmd: str, path_dst: str, env_vars: dict[str, str] | None = None):
+    def exec_command_gpu_once(self, cmd: str, path_dst: str, command_env_vars: dict[str, str] | None = None):
         """Run `cmd`, which writes `path_dst`, unless an earlier run on this host finished it.
 
         The converters copy the source's index files first, so nothing inside `path_dst`
@@ -361,7 +361,7 @@ class BaseCommandBackend(ABC):
                 return
 
             self.exec_command_cpu(f"rm -rf {shlex.quote(path_dst)}")
-            self.exec_command_gpu(cmd, env_vars=env_vars)
+            self.exec_command_gpu(cmd, command_env_vars=command_env_vars)
             done.touch()
 
     def api_server_host(self, config: ExecuteTrainConfig) -> str:
@@ -372,22 +372,26 @@ class BaseCommandBackend(ABC):
         self, *, request: ExecuteTrainRequest, config: ExecuteTrainConfig, guard: LaunchGuard | None
     ) -> None: ...
 
-    # `env_vars` is the one way to hand a command variables: a GPU or multi-node command runs in a Kubernetes pod or
-    # on another ray node, neither of which ever sees this process's os.environ.
+    # `command_env_vars` is the one way to hand a command variables: a GPU or multi-node command runs in a Kubernetes
+    # pod or on another ray node, neither of which ever sees this process's os.environ.
     def exec_command_cpu(
-        self, cmd: str, capture_output: bool = False, env_vars: dict[str, str] | None = None
+        self, cmd: str, capture_output: bool = False, command_env_vars: dict[str, str] | None = None
     ) -> str | None:
-        return self._exec_command_cpu_inner(_with_env_vars(cmd, env_vars), capture_output=capture_output)
+        return self._exec_command_cpu_inner(
+            _with_command_env_vars(cmd, command_env_vars), capture_output=capture_output
+        )
 
     def exec_command_gpu(
         self,
         cmd: str,
         capture_output: bool = False,
         num_gpus_per_node: int | None = None,
-        env_vars: dict[str, str] | None = None,
+        command_env_vars: dict[str, str] | None = None,
     ) -> str | None:
         return self._exec_command_gpu_inner(
-            _with_env_vars(cmd, env_vars), capture_output=capture_output, num_gpus_per_node=num_gpus_per_node
+            _with_command_env_vars(cmd, command_env_vars),
+            capture_output=capture_output,
+            num_gpus_per_node=num_gpus_per_node,
         )
 
     def exec_command_multi_node(
@@ -396,10 +400,10 @@ class BaseCommandBackend(ABC):
         capture_output: bool = False,
         num_nodes: int | None = None,
         num_gpus_per_node: int | None = None,
-        env_vars: dict[str, str] | None = None,
+        command_env_vars: dict[str, str] | None = None,
     ) -> list[str | None]:
         return self._exec_command_multi_node_inner(
-            _with_env_vars(cmd, env_vars),
+            _with_command_env_vars(cmd, command_env_vars),
             capture_output=capture_output,
             num_nodes=num_nodes,
             num_gpus_per_node=num_gpus_per_node,
@@ -423,13 +427,15 @@ class BaseCommandBackend(ABC):
     ) -> list[str | None]: ...
 
 
-def _with_env_vars(cmd: str, env_vars: dict[str, str] | None) -> str:
-    if not env_vars:
+def _with_command_env_vars(cmd: str, command_env_vars: dict[str, str] | None) -> str:
+    if not command_env_vars:
         return cmd
     # a value is quoted, so a placeholder in it would reach a Kubernetes pod as `${JOB_COMPLETION_INDEX}`, unexpanded
-    templated = sorted(name for name, value in env_vars.items() if "{{" in value)
-    assert not templated, f"env_vars {templated} hold a {{{{...}}}} placeholder: put it in the command itself instead"
-    assignments = " ".join(f"{name}={shlex.quote(value)}" for name, value in env_vars.items())
+    templated = sorted(name for name, value in command_env_vars.items() if "{{" in value)
+    assert (
+        not templated
+    ), f"command_env_vars {templated} hold a {{{{...}}}} placeholder: put it in the command itself instead"
+    assignments = " ".join(f"{name}={shlex.quote(value)}" for name, value in command_env_vars.items())
     return f"export {assignments} && {cmd}"
 
 
