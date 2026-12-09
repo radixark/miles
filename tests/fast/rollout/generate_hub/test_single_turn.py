@@ -1,18 +1,22 @@
 from tests.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=220, suite="stage-b-cpu", labels=[])
+register_cpu_ci(est_time=130, suite="stage-b-cpu", labels=["rollout"])
 
+from dataclasses import replace
 import numpy as np
-import pybase64
 import pytest
 import torch
 from PIL import Image
+from sglang.srt.state_capturer.routed_experts_codec import BASE64_INT32, ZSTD, RoutedExpertsEncoder
 from tests.fast.fixtures.generation_fixtures import GenerateEnv, generation_env, listify, make_sample, run_generate
 from transformers import AutoProcessor
 
+from miles.rollout import sglang_rollout
 from miles.rollout.base_types import GenerateFnInput
 from miles.rollout.generate_hub import single_turn
+from miles.rollout.inference_rollout import inference_rollout_common
 from miles.rollout.inference_rollout.inference_rollout_common import GenerateState
+from miles.utils.async_utils import run
 from miles.utils.processing_utils import encode_image_for_rollout_engine
 from miles.utils.test_utils.mock_sglang_server import ProcessResult, ProcessResultMetaInfo
 from miles.utils.types import Sample, WeightVersionSpan, WeightVersionsPerCall
@@ -46,6 +50,8 @@ def expected_request(
     return_routed_experts: bool = False,
     return_indexer_topk: bool = False,
     image_data: list[str] | None = None,
+    extra_key: str | None = None,
+    token_space: bool = False,
 ) -> dict:
     result = {
         "input_ids": input_ids or PROMPT_TOKENS,
@@ -58,6 +64,11 @@ def expected_request(
         result["return_indexer_topk"] = return_indexer_topk
     if image_data is not None:
         result["image_data"] = image_data
+    if token_space:
+        result["mm_token_expansion_start_len"] = 0
+        result["return_prompt_token_ids"] = True
+    if extra_key is not None:
+        result["extra_key"] = extra_key
     return result
 
 
@@ -80,25 +91,34 @@ def expected_sample(
     cached_tokens: int = 0,
     prompt_tokens: int = 7,
     weight_versions: list[str | None] | None = None,
+    prefill_spans: list[WeightVersionSpan] | None = None,
+    output_starts: list[int] | None = None,
     rollout_routed_experts: np.ndarray | None = None,
     spec_info: Sample.SpecInfo | None = None,
     multimodal_inputs: dict | None = None,
     multimodal_train_inputs: dict | None = None,
     loss_mask: list[int] | None | _Unset = _UNSET,
+    kv_cache_namespace: str | None = None,
 ) -> Sample:
     actual_response_length = response_length if response_length is not None else len(RESPONSE_TOKENS)
     if isinstance(loss_mask, _Unset):
         loss_mask = [1] * actual_response_length if variant == "multi_turn" else None
     actual_tokens = PROMPT_TOKENS + RESPONSE_TOKENS if isinstance(tokens, _Unset) else tokens
+    versions = weight_versions if weight_versions is not None else [None]
     expected_weight_versions = [
         WeightVersionsPerCall(
             spans=(
                 []
                 if version is None
                 else [WeightVersionSpan(version, len(actual_tokens) - actual_response_length, len(actual_tokens))]
-            )
+            ),
+            prefill_spans=prefill_spans or [],
+            output_start=output_start,
+            prompt_tokens=output_start,
         )
-        for version in (weight_versions if weight_versions is not None else [None])
+        for version, output_start in zip(
+            versions, output_starts or [len(actual_tokens) - actual_response_length] * len(versions), strict=True
+        )
     ]
 
     return Sample(
@@ -123,6 +143,7 @@ def expected_sample(
         non_generation_time=0.0,
         spec_info=spec_info or Sample.SpecInfo(),
         prefix_cache_info=Sample.PrefixCacheInfo(cached_tokens=cached_tokens, total_prompt_tokens=prompt_tokens),
+        kv_cache_namespace=kv_cache_namespace,
     )
 
 
@@ -147,6 +168,26 @@ def _run_generate(variant: str, env: GenerateEnv, sample: Sample | None = None, 
 class TestBasicGeneration:
     def test_basic_generation(self, variant, generation_env):
         result = _run_generate(variant, generation_env)
+        assert result.requests == [expected_request(variant)]
+        assert listify(result.sample) == [expected_sample(variant)]
+
+
+class TestRadixCacheExtraKey:
+    def test_a_started_sample_partitions_the_cache_by_its_kv_cache_namespace(self, variant, generation_env):
+        """A sample with a kv_cache_namespace sends extra_key the namespace itself and keeps it."""
+        sample = _make_sample()
+        sample.kv_cache_namespace = "train:-:7"
+
+        result = _run_generate(variant, generation_env, sample)
+
+        assert result.requests == [expected_request(variant, extra_key="train:-:7")]
+        assert listify(result.sample) == [expected_sample(variant, kv_cache_namespace="train:-:7")]
+
+    def test_an_unstamped_sample_carries_no_extra_key(self, variant, generation_env):
+        """With the partition off nothing stamps the sample, so the request looks exactly as it used to."""
+        result = _run_generate(variant, generation_env, _make_sample())
+
+        assert "extra_key" not in result.requests[0]
         assert result.requests == [expected_request(variant)]
         assert listify(result.sample) == [expected_sample(variant)]
 
@@ -181,7 +222,8 @@ class TestEndpointRouting:
 
 
 class TestResumedSingleTurn:
-    def test_two_consecutive_calls_on_same_sample(self, variant, generation_env):
+    def test_two_consecutive_calls_on_same_sample(self, variant: str, generation_env: GenerateEnv) -> None:
+        """An aborted sample resumes with the same radix cache key and accumulated output."""
         if variant == "multi_turn":
             pytest.skip("not tested yet")
         partial_text = "\\boxed"
@@ -194,10 +236,12 @@ class TestResumedSingleTurn:
 
         generation_env.mock_server.process_fn = lambda _: ProcessResult(text=partial_text, finish_reason="abort")
         sample = _make_sample()
-        result1 = _run_generate(variant, generation_env, sample)
-        assert result1.requests == [expected_request(variant)]
+        sample.kv_cache_namespace = "train:-:7"
+        result1 = _run_generate(variant=variant, env=generation_env, sample=sample)
+        assert result1.requests == [expected_request(variant=variant, extra_key="train:-:7")]
         assert result1.sample == expected_sample(
-            variant,
+            variant=variant,
+            kv_cache_namespace="train:-:7",
             response=partial_text,
             response_length=2,
             tokens=PROMPT_TOKENS + partial_tokens,
@@ -206,17 +250,19 @@ class TestResumedSingleTurn:
         )
 
         generation_env.mock_server.process_fn = lambda _: ProcessResult(text=remaining_text, finish_reason="stop")
-        result2 = _run_generate(variant, generation_env, result1.sample)
+        result2 = _run_generate(variant=variant, env=generation_env, sample=result1.sample)
         tokens_after_turn1 = PROMPT_TOKENS + partial_tokens
         assert result2.requests == [
             expected_request(
-                variant,
+                variant=variant,
+                extra_key="train:-:7",
                 input_ids=tokens_after_turn1,
                 sampling_params={"max_new_tokens": 14, "temperature": 0.7},
             )
         ]
         assert result2.sample == expected_sample(
-            variant,
+            variant=variant,
+            kv_cache_namespace="train:-:7",
             response=partial_text + remaining_text,
             response_length=2 + 3,
             tokens=tokens_after_turn1 + remaining_tokens,
@@ -224,6 +270,7 @@ class TestResumedSingleTurn:
             prompt_tokens=len(PROMPT_TOKENS) + len(tokens_after_turn1),
             status=Sample.Status.COMPLETED,
             weight_versions=[None, None],
+            output_starts=[len(PROMPT_TOKENS), len(tokens_after_turn1)],
         )
 
 
@@ -248,22 +295,21 @@ class TestRoutedExperts:
         "generation_env",
         [
             {
-                "args_kwargs": {"use_rollout_routing_replay": True},
+                "args_kwargs": {"use_rollout_routing_replay": True, "num_layers": 2},
                 "process_fn_kwargs": {"routed_experts": "placeholder"},
             }
         ],
         indirect=True,
     )
-    def test_routed_experts_enabled_and_parsed(self, variant, generation_env):
-        num_layers, moe_router_topk = 2, 4
+    @pytest.mark.parametrize("encoding", [BASE64_INT32, ZSTD])
+    def test_routed_experts_enabled_and_parsed(self, variant, generation_env, encoding):
+        num_layers, moe_router_topk = generation_env.args.num_layers, 4
         num_tokens = len(PROMPT_TOKENS) + len(RESPONSE_TOKENS)
         routed_experts_array = np.arange((num_tokens - 1) * num_layers * moe_router_topk, dtype=np.int32).reshape(
             num_tokens - 1, num_layers, moe_router_topk
         )
 
-        generation_env.args.num_layers = num_layers
-        generation_env.args.moe_router_topk = moe_router_topk
-        routed_experts_str = pybase64.b64encode(routed_experts_array.tobytes()).decode("ascii")
+        routed_experts_str = RoutedExpertsEncoder(encoding).encode(routed_experts_array)
         generation_env.mock_server.process_fn = lambda _: ProcessResult(
             text=RESPONSE_TEXT,
             finish_reason="stop",
@@ -286,6 +332,33 @@ class TestMetaInfo:
         result = _run_generate(variant, generation_env)
         assert result.requests == [expected_request(variant)]
         assert listify(result.sample) == [expected_sample(variant, cached_tokens=3, weight_versions=["v1.0"])]
+
+    @pytest.mark.parametrize(
+        "generation_env",
+        [
+            {
+                "process_fn_kwargs": {
+                    "weight_version": "2",
+                    "prefill_weight_versions": [
+                        {"version": "1", "start": 0, "end": 3},
+                        {"version": "2", "start": 3, "end": PROMPT_TOKEN_LEN},
+                    ],
+                }
+            }
+        ],
+        indirect=True,
+    )
+    def test_prefill_weight_versions_reach_the_sample(self, variant, generation_env):
+        """Prompt KV version spans reported by the engine land on the call, indexed from the first prompt token."""
+        result = _run_generate(variant, generation_env)
+
+        assert listify(result.sample) == [
+            expected_sample(
+                variant,
+                weight_versions=["2"],
+                prefill_spans=[WeightVersionSpan("1", 0, 3), WeightVersionSpan("2", 3, PROMPT_TOKEN_LEN)],
+            )
+        ]
 
     @pytest.mark.parametrize(
         "generation_env",
@@ -339,6 +412,25 @@ class TestPayloadStructure:
         ]
         assert listify(result.sample) == [expected_sample(variant)]
 
+    def test_sample_max_response_len_reaches_the_engine_request(self, variant, generation_env):
+        """generate_and_rm of each rollout path sends the sample's own budget to the engine."""
+        sample = _make_sample()
+        sample.index = 0
+        sample.max_response_len = 5
+        generation_env.mock_server.request_log.clear()
+        if variant == "old_sglang_rollout":
+            run(sglang_rollout.generate_and_rm(generation_env.args, sample, dict(SAMPLING_PARAMS)))
+        else:
+            run(
+                inference_rollout_common.generate_and_rm(
+                    GenerateState(generation_env.args), sample, dict(SAMPLING_PARAMS)
+                )
+            )
+
+        requests = generation_env.mock_server.request_log
+        assert requests[0]["sampling_params"]["max_new_tokens"] == 5
+        assert all(r["sampling_params"]["max_new_tokens"] <= 5 for r in requests)
+
 
 class TestBoundaryConditions:
     def test_max_new_tokens_zero_returns_truncated(self, variant, generation_env):
@@ -360,10 +452,10 @@ class TestBoundaryConditions:
             weight_versions=[],
         )
 
-    @pytest.mark.parametrize("generation_env", [{"args_kwargs": {"rollout_max_context_len": 5}}], indirect=True)
-    def test_prompt_exceeds_max_context_len_returns_truncated(self, variant, generation_env):
+    @pytest.mark.parametrize("generation_env", [{"args_kwargs": {"max_seq_len": 5}}], indirect=True)
+    def test_prompt_exceeds_max_seq_len_returns_truncated(self, variant, generation_env):
         if variant == "old_sglang_rollout":
-            pytest.skip("old_sglang_rollout does not support rollout_max_context_len")
+            pytest.skip("old_sglang_rollout does not support max_seq_len")
         result = _run_generate(variant, generation_env)
         assert result.requests == []
         tokens = PROMPT_TOKENS if variant == "multi_turn" else []
@@ -384,15 +476,15 @@ class TestBoundaryConditions:
     @pytest.mark.parametrize(
         "generation_env,expected_max_new_tokens",
         [
-            ({"args_kwargs": {"rollout_max_context_len": 10}}, 10 - PROMPT_TOKEN_LEN),
-            ({"args_kwargs": {"rollout_max_context_len": 8}}, 8 - PROMPT_TOKEN_LEN),
-            ({"args_kwargs": {"rollout_max_context_len": 100}}, DEFAULT_MAX_NEW_TOKENS),
+            ({"args_kwargs": {"max_seq_len": 10}}, 10 - PROMPT_TOKEN_LEN),
+            ({"args_kwargs": {"max_seq_len": 8}}, 8 - PROMPT_TOKEN_LEN),
+            ({"args_kwargs": {"max_seq_len": 100}}, DEFAULT_MAX_NEW_TOKENS),
         ],
         indirect=["generation_env"],
     )
     def test_moderate_length_input_adjusts_max_new_tokens(self, variant, generation_env, expected_max_new_tokens):
         if variant == "old_sglang_rollout":
-            pytest.skip("old_sglang_rollout does not support rollout_max_context_len")
+            pytest.skip("old_sglang_rollout does not support max_seq_len")
         result = _run_generate(variant, generation_env)
         assert len(result.requests) == 1
         assert result.requests[0]["sampling_params"]["max_new_tokens"] == expected_max_new_tokens
@@ -401,12 +493,12 @@ class TestBoundaryConditions:
 
     @pytest.mark.parametrize(
         "generation_env",
-        [{"args_kwargs": {"rollout_max_context_len": PROMPT_TOKEN_LEN}}],
+        [{"args_kwargs": {"max_seq_len": PROMPT_TOKEN_LEN}}],
         indirect=True,
     )
     def test_adjusted_max_new_tokens_zero_returns_truncated(self, variant, generation_env):
         if variant == "old_sglang_rollout":
-            pytest.skip("old_sglang_rollout does not support rollout_max_context_len")
+            pytest.skip("old_sglang_rollout does not support max_seq_len")
         result = _run_generate(variant, generation_env)
         assert result.requests == []
         tokens = PROMPT_TOKENS if variant == "multi_turn" else []
@@ -473,3 +565,24 @@ class TestMultimodal:
             multimodal_inputs=multimodal_inputs,
             multimodal_train_inputs=actual_mti,
         )
+
+    @pytest.mark.parametrize("generation_env", [{"args_kwargs": {"model_name": VLM_MODEL_NAME}}], indirect=True)
+    def test_token_space_sends_template_ids_and_paths_only(self, variant, generation_env, tmp_path):
+        if variant == "multi_turn":
+            pytest.skip("not tested yet")
+        image_path = tmp_path / "red.png"
+        Image.new("RGB", (64, 64), color="red").save(image_path)
+        multimodal_inputs = {"images": [str(image_path)]}
+        # Only the request Miles builds is under test, so the flag goes onto the parsed args: on the command line the
+        # argument check would reject it, since token space runs on the Megatron backend only.
+        args = generation_env.args.model_copy(update={"multimodal_token_space_processing": True})
+        env = replace(generation_env, args=args)
+
+        result = _run_generate(variant, env, _make_sample(multimodal_inputs=multimodal_inputs))
+
+        # Miles runs no processor: SGLang expands the placeholders and the trainer builds the tensors.
+        assert result.requests == [
+            expected_request(variant, input_ids=PROMPT_TOKENS, image_data=[str(image_path)], token_space=True)
+        ]
+        assert result.sample.multimodal_train_inputs is None
+        assert result.sample.multimodal_inputs == multimodal_inputs

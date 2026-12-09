@@ -8,14 +8,19 @@ from argparse import Namespace
 from typing import Any
 
 import pytest
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.backends.sglang_utils.conftest import make_engine_args as _args
 from tests.fast.backends.sglang_utils.conftest import tiny_model_path
+
+register_cpu_ci(est_time=40, suite="stage-b-cpu", labels=["sglang"])
 
 pytest.importorskip("sglang")
 
 from sglang.srt.server_args import ServerArgs
 
+from miles.backends.sglang_utils import sglang_engine as sglang_engine_module
 from miles.backends.sglang_utils.server_args_utils import parse_server_args_argv, server_args_to_argv
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_engine import _compute_server_args
 from miles.utils.workers.argv_utils import _actions_by_dest, _record_field_names, _render_action_argv, _resolve_action
 
@@ -46,19 +51,52 @@ _FIELDS_WITHOUT_A_RENDERABLE_CLI: dict[str, str] = {
     "speculative_boundary_reduction": (
         "Derived from boundary_reduction and declared Arg(no_cli=True); sglang registers no CLI option for it."
     ),
+    "enable_cp_tp_group_sharing": (
+        "Resolved from the model architecture and declared Arg(no_cli=True); sglang registers no CLI option for it."
+    ),
+    "aux_hidden_state_capture": (
+        "Resolved from --enable-return-aux-hidden-states and --speculative-algorithm and declared Arg(no_cli=True); "
+        "sglang registers no CLI option for it."
+    ),
     "grpc_worker_threads": (
         "Env-only (SGLANG_GRPC_WORKER_THREADS) and declared Arg(no_cli=True); sglang registers no CLI option for it."
+    ),
+    "disable_cuda_graph": (
+        "Declared Arg(no_cli=True); SGLang 1.0 registers --disable-cuda-graph only to reject it "
+        "(REMOVED_FLAGS: use --disable-decode-cuda-graph --disable-prefill-cuda-graph)."
+    ),
+    "_max_running_requests_explicitly_set": (
+        "Derived during resolution and declared Arg(no_cli=True); sglang registers no CLI option for it."
+    ),
+    "speculative_dflash_draft_kv_ring": (
+        "Resolved from SGLANG_ENABLE_DFLASH_DRAFT_KV_RING and declared Arg(no_cli=True); "
+        "sglang registers no CLI option for it."
+    ),
+    "decode_state_free_radix_default": (
+        "Set by model overrides and declared Arg(no_cli=True); sglang registers no CLI option for it."
     ),
     "cuda_graph_config": (
         "The CLI parses a validated per-phase JSON object while ServerArgs holds a CudaGraphConfig "
         "instance, so no generically rendered token parses back to the same value."
+    ),
+    **dict.fromkeys(
+        (
+            "watermark_key",
+            "watermark_key_b",
+            "watermark_context_window",
+            "watermark_mixing_probability",
+            "watermark_max_probability",
+            "watermark_default_enabled",
+            "watermark_enforce_all",
+        ),
+        "Resolved from --watermark-config and declared Arg(no_cli=True); sglang registers no CLI option for it.",
     ),
 }
 
 
 def _server_args(
     *,
-    worker_type: str = "regular",
+    worker_type: WorkerType = WorkerType.REGULAR,
     node_rank: int = 0,
     dist_init_addr: str = "10.0.0.1:20000",
     args: Namespace | None = None,
@@ -77,6 +115,7 @@ def _server_args(
         dist_init_addr=dist_init_addr,
         nccl_port=20031,
         host="10.0.0.1",
+        reachable_host="10.0.0.1",
         port=30000,
         worker_type=worker_type,
         disaggregation_bootstrap_port=disaggregation_bootstrap_port,
@@ -84,6 +123,8 @@ def _server_args(
         engine_info_bootstrap_port=20033,
         sglang_overrides=overrides,
         num_gpus_per_engine=num_gpus_per_engine,
+        tp_size=num_gpus_per_engine,
+        pp_size=1,
         random_seed=random_seed,
     )
     return server_args_dict
@@ -127,14 +168,14 @@ class TestServerArgsToArgv:
 
     def test_a_prefill_worker_roundtrips(self):
         """PD-disaggregation prefill fields survive the argv boundary."""
-        server_args = _server_args(worker_type="prefill", disaggregation_bootstrap_port=20090)
+        server_args = _server_args(worker_type=WorkerType.PREFILL, disaggregation_bootstrap_port=20090)
         assert server_args["disaggregation_mode"] == "prefill"
         assert "--disaggregation-mode" in server_args_to_argv(server_args)
         _assert_roundtrips(server_args)
 
     def test_a_decode_worker_roundtrips(self):
         """PD-disaggregation decode fields survive the argv boundary."""
-        server_args = _server_args(worker_type="decode")
+        server_args = _server_args(worker_type=WorkerType.DECODE)
         assert server_args["disaggregation_mode"] == "decode"
         _assert_roundtrips(server_args)
 
@@ -160,8 +201,7 @@ class TestServerArgsToArgv:
         server_args = _server_args(
             args=_args(
                 rollout_num_gpus_per_engine=2,
-                sglang_dp_size=2,
-                sglang_enable_dp_attention=True,
+                sglang_attn_dp_size=2,
                 sglang_chunked_prefill_size=4096,
                 sglang_schedule_conservativeness=1.0,
             ),
@@ -202,8 +242,11 @@ class TestServerArgsToArgv:
         assert "--cuda-graph-config" not in argv
         _assert_roundtrips(server_args)
 
-    def test_lora_adapter_paths_roundtrip(self):
-        """The name=path lora mapping survives the argv boundary."""
+    @pytest.mark.parametrize("pinned", [False, True], ids=["name-equals-path", "pinned-object"])
+    def test_lora_adapter_paths_roundtrip(self, pinned, monkeypatch):
+        """The startup adapter reaches SGLang in the form miles chose, pinned flag included."""
+        # attention DP itself needs a multi-GPU engine shape; only the rendering of its pinned adapter is under test
+        monkeypatch.setattr(sglang_engine_module, "sglang_attention_dp_enabled", lambda **kwargs: pinned)
         server_args = _server_args(
             args=_args(
                 lora_rank=8, target_modules=["linear_qkv"], lora_adapter_path="/fake/adapter", debug_rollout_only=True
@@ -219,7 +262,6 @@ class TestSglangPrefixedPassthrough:
             pytest.param("fp4_gemm_runner_backend", "marlin", id="cli-name-renamed-field"),
             pytest.param("preferred_sampling_params", {"temperature": 0.7}, id="json-parsed-field"),
             pytest.param("dllm_fdfo", False, id="boolean-optional-action-set-to-false"),
-            pytest.param("disable_cuda_graph", True, id="field-reachable-only-by-a-legacy-alias"),
         ],
     )
     def test_a_prefixed_user_flag_reaches_the_engine_command(self, field_name: str, value: Any) -> None:

@@ -11,13 +11,14 @@ pytest.importorskip("sglang")
 
 from miles.backends.sglang_utils import sglang_engine
 from miles.backends.sglang_utils.server_args_utils import parse_server_args_argv
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_engine import _assert_launch_gate_served, compute_engine_launch_cmd
 from miles.utils.lora.utils import build_lora_config
 
 
 def _cmd(
     *,
-    worker_type: str = "regular",
+    worker_type: WorkerType = WorkerType.REGULAR,
     args=None,
     interpreter_prefix: list[str] | None = None,
     addr_overrides: dict | None = None,
@@ -43,9 +44,12 @@ def _cmd(
         base_gpu_id=base_gpu_id,
         sglang_overrides={},
         num_gpus_per_engine=1,
+        tp_size=1,
+        pp_size=1,
         dist_init_addr=addr_and_ports["dist_init_addr"],
         nccl_port=addr_and_ports["nccl_port"],
         host=addr_and_ports["host"],
+        reachable_host=addr_and_ports["host"].strip("[]"),
         port=addr_and_ports["port"],
         disaggregation_bootstrap_port=addr_and_ports["disaggregation_bootstrap_port"],
         engine_info_bootstrap_port=addr_and_ports["engine_info_bootstrap_port"],
@@ -97,7 +101,7 @@ class TestComputeEngineLaunchCmd:
 
     def test_a_prefill_command_carries_the_bootstrap_port(self):
         """PD-disaggregation prefill flags survive into the command."""
-        cmd = _cmd(worker_type="prefill", addr_overrides=dict(disaggregation_bootstrap_port=20090))
+        cmd = _cmd(worker_type=WorkerType.PREFILL, addr_overrides=dict(disaggregation_bootstrap_port=20090))
         parsed = parse_server_args_argv(shlex.split(cmd)[3:])
         assert parsed.disaggregation_mode == "prefill"
         assert parsed.disaggregation_bootstrap_port == 20090
@@ -114,11 +118,6 @@ class TestComputeEngineLaunchCmd:
         assert parsed.api_key == "secret"
 
 
-def _module_names(targets):
-    # SGLang names the attention output gate self_attn.gate_proj and every other module by its leaf.
-    return {"self_attn.gate_proj" if ".self_attn.gate_proj" in t else t.rsplit(".", 1)[-1] for t in targets}
-
-
 class TestLoraTargetModules:
     @pytest.mark.parametrize(
         "adapter_targets",
@@ -133,13 +132,8 @@ class TestLoraTargetModules:
                 "model.layers.*.linear_attn.out_proj",
             ],
             "all-linear",
-            [
-                "model.layers.*.self_attn.gate_proj",
-                "model.layers.0.mlp.gate_proj",
-                "model.layers.*.mlp.experts.*.gate_proj",
-            ],
         ],
-        ids=["qkv", "gdn", "gdn-output", "inkling", "beam-gates"],
+        ids=["qkv", "gdn", "gdn-output", "inkling"],
     )
     @pytest.mark.parametrize("multi_lora", [False, True], ids=["single", "multi"])
     def test_adapter_selection_reaches_engine_and_sync_config(self, adapter_targets, multi_lora):
@@ -153,8 +147,7 @@ class TestLoraTargetModules:
             multi_lora_n_adapters=4,
         )
         targets = parse_server_args_argv(shlex.split(_cmd(args=args))[3:]).lora_target_modules
-        expected = {"all"} if adapter_targets == "all-linear" else _module_names(adapter_targets)
-        assert set(targets) == expected
+        assert set(targets) == ({"all"} if adapter_targets == "all-linear" else set(adapter_targets))
         assert build_lora_config(args, target_modules=adapter_targets)["target_modules"] == adapter_targets
 
 

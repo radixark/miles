@@ -1,0 +1,54 @@
+---
+title: k8s-workbench
+description: The executor of stage-c-8-gpu-h200 - a GPU-less runner pod that stages sources and drives each job from a workbench release, whichever cluster backend the run picks.
+---
+`_run-ci-k8s.yml` runs `stage-c-8-gpu-h200`. Every job runs in pods on one Kubernetes node; the run's [cluster backend](/developer/ci/00-stage#cluster-backend) decides only how a test starts its processes there. Its runner is a pod without GPUs or a container runtime: it stages the sources on the storage every pod mounts, installs a workbench running the CI image as the job's driver, and runs `execute_command` in it. Its `cluster_backend` input changes only what that driver holds. This page answers the [executor slots](/developer/ci/07-execution#executor-slots) for it.
+
+## Planning unit
+
+[`sharded`](/developer/ci/07-execution#planning-strategies).
+
+## Allocation and queue
+
+Its runner is a pod in the namespace the tests run in: it holds no GPU and starts no container, so one runner carrying the stage's `runs_on` label (set on the stage job in `pr-test.yml`, matching `tests/ci/hardware.py::CUDA_STAGES`, which `/rerun-test` reads) serves the whole node and takes one job at a time: a Ray job's driver and a Kubernetes job's run pods never hold that node's GPUs at once. `runs-on` matches label subsets, so that runner must not also carry the Hopper GPU-class or GPU-count labels.
+
+A job labels its driver and its runs with the name of its runner and removes only releases that carry that name, so runners that share a namespace leave each other's jobs alone. Until `/rerun-test` and release CI stop running trees that label with `true` instead of the runner's name, a job also removes releases labelled `true`, so a second runner cannot join the namespace before that value is dropped. The staged source directories have fixed paths under `MILES_K8S_CI_SOURCE_ROOT`: two runners need different roots, and each runner's pods must mount its own.
+
+## Launch and time budget
+
+The job copies the tested Miles tree and the resolved Megatron-LM and SGLang trees to fixed directories on the storage every pod mounts, adds the extensions the CI image built into its own SGLang and Megatron-LM trees (git ignores them), installs `charts/miles-workbench` from the tested checkout running the resolved CI image as its driver, and runs `execute_command` in it with `MILES_SCRIPT_CI_RUNNER` set to the runner's name.
+
+The CI image is a moving tag such as `dev`, and a node that already holds an older image under that tag can start pods from it: under `IfNotPresent` in the infra values, or behind a registry mirror that caches the tag. So the job asks Docker Hub for the tag's current digest and installs the driver with `<tag>@<digest>`; the runs the driver installs inherit it through its infra values, so every pod of the job runs that image. When the digest cannot be resolved (no answer from Docker Hub, or a runner pod without what [Operations](#operations) lists), the job warns and keeps the bare tag.
+
+`pr-test.yml` passes the run's backend from `resolve-ci-policy` and the stage's GPU count; the job's `run_suite.py` command resolves the same backend from the same labels and selects the tests that support it.
+
+| [`cluster_backend`](https://github.com/radixark/miles/blob/main/.github/workflows/_run-ci-k8s.yml) | Driver | Where the tests' processes run |
+|---|---|---|
+| `kubernetes` | no GPU | in the `miles-run` releases the tests install |
+| `ray` | `num_gpus` GPUs, `MILES_SCRIPT_CLUSTER_BACKEND=ray` and `RAY_TMPDIR=/tmp` | in the driver, which starts the tests' Ray cluster as a host runner's job container does |
+
+In a Ray job the driver is the whole Ray cluster: the tests' launcher runs `ray start --head` in it ([`RayCommandBackend`](https://github.com/radixark/miles/blob/main/miles/utils/external_utils/command_utils/ray_backend/backend.py)) and submits each test to that one-node cluster, so the namespace needs no Ray operator such as KubeRay. A multi-node Ray cluster, whose workers join the head with `ray start --address` and whose launcher sets `MILES_SCRIPT_EXTERNAL_RAY=1`, has no setup here: the driver is a one-replica StatefulSet, and no CUDA stage is wider than one node. Kubernetes runs that span nodes use the `kubernetes` backend instead.
+
+The chart gives a workbench that holds GPUs what it gives a GPU pool pod of a run: the `infra.devShm` mount, since NCCL needs more than the container's 64 MiB `/dev/shm`, and, when `infra.rdmaResource` is set, one of that resource, without which the pod sees no `/dev/infiniband` and Mooncake quietly falls back to TCP. The Ray driver also gets `RAY_TMPDIR=/tmp`, so Ray keeps its session in `/tmp/ray` as on a host runner, where tests read worker logs.
+
+The driver is not a job container, so the job forwards the Actions variables the tests read and copies the step summary back from the staged tree. The driver's `TMPDIR` is in that tree too, because tests hand `tempfile` paths to run pods; the pods keep their own, since libraries name files there after process ids that repeat across pods. Its last step removes the driver, waits until the driver's pod is gone, and then removes every release that carries the launcher's CI label with this runner's name, so a cancelled job returns its GPUs. The wait matters because the launcher runs under `kubectl exec`: the pod's SIGTERM does not reach it, and it can still install a run while the pod terminates. `_run-ci-k8s.yml`'s `timeout_minutes` covers staging, driver start, GPU admission waiting, execution, and cleanup.
+
+Pods use the packages baked into the CI image: the dependency reconciliation and the `radix_transfer_plugins` reinstall of the other CUDA stages do not run here. A `ci-megatron-bridge-pr` pin still takes effect, without a `pip install`: the job moves the pinned Bridge's `megatron/bridge` into the staged Megatron-LM tree. `megatron` is a namespace package, and that tree precedes the image's site-packages on the `PYTHONPATH` of the driver, its Ray workers, and every pod, so each of them imports the pinned Bridge. The package metadata still reports the image's Bridge version, so a version check does not show whether the pin took effect; the `Bridge commit:` line in the staging step's log does.
+
+## Trust boundary
+
+GitHub withholds repository secrets (`WANDB_API_KEY`, `NEON_DATABASE_URL`) on fork runs per [fork credentials](/developer/ci/07-execution#fork-credentials). The runner pod itself holds namespace-scoped `kubectl` and `helm` access, installs the PR's `charts/miles-workbench` running as `MILES_K8S_CI_SERVICE_ACCOUNT`, and writes staged trees under `MILES_K8S_CI_SOURCE_ROOT` as root.
+
+## Single-file runs
+
+`/rerun-test` routes a file homed on this executor's stage to the same workflow, with `cluster_backend: kubernetes` when the test supports it and `ray` otherwise, or the backend the command's `--cluster-backend` suffix names, and the resolver's `run_suite.py` command, which carries `run-on-ray` for a Ray run; see [Manage CI from PR comments](/developer/ci/01-label#manage-ci-from-pr-comments).
+
+## Operations
+
+The runner pod supplies what is specific to the cluster: `kubectl`, `helm`, and `curl` on `PATH`, HTTPS access to `auth.docker.io` and `registry-1.docker.io` for the image pin, the user pods run as (root, so the next job can replace trees a pod wrote into), and
+
+| Variable | Meaning |
+|---|---|
+| `MILES_K8S_CI_SOURCE_ROOT` | writable directory on the shared storage that receives `miles/`, `Megatron-LM/`, and `sglang/` |
+| `MILES_K8S_CI_INFRA_VALUES` | Helm values file with the `infra` block of the namespace; its volumes mount the three staged trees at `/root/miles`, `/root/Megatron-LM`, and `/sgl-workspace/sglang` in every pod, and the recipe directories `/root/models`, `/root/datasets`, and `/root/shared_data` from the shared storage, so the driver reads what run pods write there |
+| `MILES_K8S_CI_SERVICE_ACCOUNT` | existing ServiceAccount with the workbench role, which the driver runs as |

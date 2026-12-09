@@ -31,8 +31,16 @@ from tests.e2e.conftest_dumper import (
 
 from miles.utils.external_utils import command_utils
 
-register_cuda_ci(est_time=900, suite="stage-c-8-gpu-h100", labels=["short"], hardware=["hopper", "blackwell"])
-register_rocm_ci(est_time=1800, suite="nightly-stage-c-8-gpu-mi350", labels=["short"])
+# Its Kubernetes run outgrows the regular per-test budget, so it runs nightly.
+register_cuda_ci(
+    est_time=900,
+    suite="stage-c-8-gpu-h200",
+    labels=["short"],
+    hardware=["hopper", "blackwell"],
+    nightly=True,
+    num_gpus=8,
+)
+register_rocm_ci(est_time=1800, suite="stage-c-8-gpu-mi350", labels=["short"])
 
 
 app: typer.Typer = typer.Typer()
@@ -104,7 +112,7 @@ def _execute(perf_args: str, dump_subdir: str, dump_dir: str) -> None:
     U = command_utils.default_config().create_backend()
     full_dump_dir: str = f"{dump_dir}/{dump_subdir}"
 
-    ckpt_args = f"--hf-checkpoint /root/models/{MODEL_NAME} " f"--ref-load /root/{MODEL_NAME}_torch_dist "
+    ckpt_args = f"--hf-checkpoint /root/models/{MODEL_NAME} " f"--ref-load /root/models/{MODEL_NAME}_torch_dist "
 
     rollout_args = (
         "--prompt-data /root/datasets/gsm8k/train.parquet "
@@ -114,7 +122,7 @@ def _execute(perf_args: str, dump_subdir: str, dump_dir: str) -> None:
         # NOTE: Only generate 1 training sample
         "--num-rollout 1 --rollout-batch-size 1 --n-samples-per-prompt 1 --global-batch-size 1 "
         # NOTE: Must disable cuda graph to allow dumping
-        "--sglang-disable-cuda-graph "
+        "--sglang-disable-decode-cuda-graph --sglang-disable-prefill-cuda-graph "
     )
 
     optimizer_args = (
@@ -130,7 +138,7 @@ def _execute(perf_args: str, dump_subdir: str, dump_dir: str) -> None:
         # Workaround: enable DP attention to avoid flashinfer allreduce fusion,
         # which crashes with base_gpu_id != 0 in colocate mode.
         # See https://github.com/flashinfer-ai/flashinfer/pull/2662
-        "--sglang-dp-size 4 --sglang-enable-dp-attention "
+        "--sglang-attn-dp-size 4 "
     )
 
     dumper_filter: str = "'filter=layer_id is None or layer_id < 3 or layer_id == 24'"

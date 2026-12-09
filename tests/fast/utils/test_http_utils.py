@@ -37,11 +37,14 @@ from unittest.mock import patch
 import httpx
 import pytest
 import ray
+from tests.fast.import_isolation_utils import run_with_blocked_imports
 from tests.fast.utils.fake_ray_ids import fake_ray_node_id
 
 from miles.utils import http_utils
+from miles.utils.args.component_rollout import InferenceRuntimeMutState
 from miles.utils.http_utils import (
     MILES_PREFER_IPV6_ENV,
+    NO_RETRY_HEADER,
     GeneralHttpClientProvider,
     resolve_ip,
     wait_for_server_ready,
@@ -53,6 +56,79 @@ def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+async def test_post_does_not_retry_permanent_client_errors(status, streaming):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(status, stream=_ResponseStream(b"invalid request"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(httpx.HTTPStatusError, match=rf"{status}.*invalid request"):
+            await http_utils._post(
+                client, "http://engine/generate", {}, response_decoder=_decode_json if streaming else None
+            )
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_post_does_not_retry_when_no_retry_header_is_set(streaming):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(
+            502,
+            headers={NO_RETRY_HEADER: "false"},
+            stream=_ResponseStream(b"backend lost"),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(httpx.HTTPStatusError, match=r"502.*backend lost"):
+            await http_utils._post(
+                client, "http://session/v1/chat/completions", {}, response_decoder=_decode_json if streaming else None
+            )
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("status", [408, 429, 503])
+async def test_post_still_retries_transient_responses(status, streaming, monkeypatch):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(status if len(calls) == 1 else 200, stream=_ResponseStream(b'{"ok": true}'))
+
+    async def no_wait(_):
+        pass
+
+    monkeypatch.setattr(http_utils.asyncio, "sleep", no_wait)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        assert await http_utils._post(
+            client, "http://engine/generate", {}, response_decoder=_decode_json if streaming else None
+        ) == {"ok": True}
+    assert len(calls) == 2
+
+
+class _ResponseStream(httpx.AsyncByteStream):
+    def __init__(self, body: bytes):
+        self.body = body
+
+    async def __aiter__(self):
+        yield self.body
+
+
+async def _decode_json(response):
+    await response.aread()
+    return response.json()
 
 
 def _listen_after_delay(host: str, port: int, delay: float, stop_event: threading.Event):
@@ -727,6 +803,72 @@ def _run_init_ray_distributed_post(
     return _PosterActorInit(actor_class=captured["actor_class"], calls=remote_actor_class.calls)
 
 
+@pytest.mark.asyncio
+async def test_distributed_post_decodes_stream_in_poster_actor(monkeypatch):
+    actor = _run_init_ray_distributed_post(monkeypatch).actor_class(concurrency=1)
+    await actor._client.aclose()
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, stream=_ResponseStream(b'{"ok": true}'))
+
+    def refuse_local_fallback():
+        pytest.fail("distributed decoding unexpectedly fell back to the local client")
+
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(http_utils, "_post_actors", [SimpleNamespace(do_post=SimpleNamespace(remote=actor.do_post))])
+    monkeypatch.setattr(http_utils, "_rollout_client", refuse_local_fallback)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        actor._client = client
+        assert await http_utils.post(
+            "http://engine/generate",
+            {"prompt": "hello"},
+            headers={"Authorization": "Bearer test-key"},
+            response_decoder=_decode_json,
+            response_timeout=1,
+        ) == {"ok": True}
+    assert len(requests) == 1
+    assert requests[0].headers["Authorization"] == "Bearer test-key"
+    assert requests[0].content == b'{"prompt":"hello"}'
+
+
+@pytest.mark.asyncio
+async def test_distributed_post_propagates_no_retry_status_error_without_local_fallback(monkeypatch):
+    actor = _run_init_ray_distributed_post(monkeypatch).actor_class(concurrency=1)
+    await actor._client.aclose()
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(502, headers={NO_RETRY_HEADER: "false"}, stream=_ResponseStream(b"backend lost"))
+
+    async def remote_do_post(*args, **kwargs):
+        try:
+            return await actor.do_post(*args, **kwargs)
+        except Exception as exc:
+            # Round-trip through Ray's exception serializer just like an out-of-process poster actor.
+            task_error = ray.exceptions.RayTaskError("do_post", str(exc), exc)
+            raise ray.exceptions.RayTaskError.from_bytes(task_error.to_bytes()).as_instanceof_cause() from None
+
+    def refuse_local_fallback():
+        pytest.fail("no-retry status error unexpectedly fell back to the local client")
+
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(http_utils, "_post_actors", [SimpleNamespace(do_post=SimpleNamespace(remote=remote_do_post))])
+    monkeypatch.setattr(http_utils, "_rollout_client", refuse_local_fallback)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        actor._client = client
+        with pytest.raises(httpx.HTTPStatusError, match=r"502.*backend lost") as exc_info:
+            await http_utils.post("http://session/v1/chat/completions", {"messages": []})
+    assert exc_info.value.response.status_code == 502
+    assert exc_info.value.response.headers.get(NO_RETRY_HEADER) == "false"
+    assert exc_info.value.response.text == "backend lost"
+    assert len(requests) == 1
+
+
 class TestPosterActorKeywordOnlyConstruction:
     def test_the_poster_actor_refuses_a_positional_concurrency(self, monkeypatch):
         """Constructing the poster actor positionally must fail so a later parameter cannot silently steal the slot."""
@@ -766,26 +908,29 @@ class TestPosterActorKeywordOnlyConstruction:
 
 
 class TestInitHttpClientConcurrency:
-    def _args(self, **overrides):
-        defaults = dict(
-            rollout_num_gpus=0,
-            rollout_num_gpus_per_engine=1,
-            eval_num_gpus=0,
-            eval_num_gpus_per_engine=1,
-            eval_uses_snapshots=True,
+    def _args(self, *, engine_count: int = 0, eval_engine_count: int = 0, eval_uses_snapshots: bool = True):
+        return SimpleNamespace(
+            inference_runtime_mut_state=InferenceRuntimeMutState(
+                engine_count=engine_count, eval_engine_count=eval_engine_count
+            ),
+            eval_uses_snapshots=eval_uses_snapshots,
             sglang_server_concurrency=512,
             use_distributed_post=False,
         )
-        defaults.update(overrides)
-        return SimpleNamespace(**defaults)
 
     def _init(self, monkeypatch, args):
-        monkeypatch.setattr(http_utils, "_http_client", None)
+        monkeypatch.setattr(http_utils, "_http_clients", {})
         monkeypatch.setattr(http_utils, "_client_concurrency", 0)
         http_utils.init_http_client(args)
-        if http_utils._http_client is not None:
-            asyncio.run(http_utils._http_client.aclose())
-        return http_utils._client_concurrency, http_utils._http_client
+
+        async def _create_client() -> httpx.AsyncClient | None:
+            if http_utils._client_concurrency == 0:
+                return None
+            client = http_utils._rollout_client()
+            await client.aclose()
+            return client
+
+        return http_utils._client_concurrency, asyncio.run(_create_client())
 
     def test_external_snapshot_eval_without_in_job_gpus_gets_one_engine_of_connections(self, monkeypatch):
         concurrency, client = self._init(monkeypatch, self._args())
@@ -793,16 +938,28 @@ class TestInitHttpClientConcurrency:
         assert concurrency == 512
 
     def test_train_only_eval_fleet_sizes_the_pool_from_the_fleet(self, monkeypatch):
-        args = self._args(rollout_num_gpus=None, eval_num_gpus=4, eval_num_gpus_per_engine=2)
+        args = self._args(eval_engine_count=4 // 2)
         concurrency, client = self._init(monkeypatch, args)
         assert client is not None
         assert concurrency == 512 * 4 // 2
 
     def test_in_job_gpu_sizing_is_unchanged(self, monkeypatch):
-        args = self._args(rollout_num_gpus=8, rollout_num_gpus_per_engine=2, eval_uses_snapshots=False)
+        args = self._args(engine_count=8 // 2, eval_uses_snapshots=False)
         concurrency, _ = self._init(monkeypatch, args)
         assert concurrency == 512 * 8 // 2
 
     def test_no_client_without_gpus_or_snapshot_eval(self, monkeypatch):
         _, client = self._init(monkeypatch, self._args(eval_uses_snapshots=False))
         assert client is None
+
+
+def test_http_utilities_import_without_router_logging_initialization() -> None:
+    """General HTTP helpers remain available without importing the router logging dependency graph."""
+    run_with_blocked_imports(
+        blocked_prefixes=("miles.utils.logging_utils",),
+        script="""
+from miles.utils.http_utils import wrap_ipv6
+assert wrap_ipv6("::1") == "[::1]"
+assert wrap_ipv6("127.0.0.1") == "127.0.0.1"
+""",
+    )

@@ -10,8 +10,7 @@ from tests.ci.ci_register import CIRegistry
 from tests.ci.labels import KNOWN_LABELS
 from tests.ci.run_suite import runs_in_stage
 
-# Only stages with jobs in the Miles PR workflows belong here; the external
-# MI350 nightly suites are not local runner-allocation targets.
+# Only stages with jobs in the Miles PR workflows belong here.
 PR_GPU_STAGES = frozenset(
     {
         "stage-b-2-gpu-h200",
@@ -19,8 +18,11 @@ PR_GPU_STAGES = frozenset(
         "stage-c-4-gpu-h200",
         "stage-c-8-gpu-h100",
         "stage-c-8-gpu-h200",
+        "stage-c-4-gpu-b200",
         "stage-c-8-gpu-b200",
+        "stage-c-2-gpu-mi350",
         "stage-c-4-gpu-mi350",
+        "stage-c-8-gpu-mi350",
     }
 )
 
@@ -30,7 +32,7 @@ _BROAD_PR_SCOPES = frozenset({"nightly", "run-ci-all", "run-ci-image", "run-ci-b
 # Keep this allowlist to paths proven not to affect GPU runtime. Every
 # unmatched path deliberately fans out to all local GPU stages.
 _NO_GPU_PATHS = frozenset({".pre-commit-config.yaml", "scripts/tools/sync_example_docs.py"})
-_NO_GPU_PREFIXES = ("docs/",)
+_NO_GPU_PREFIXES = ("docs/", ".claude/")
 _NO_GPU_SUFFIXES = (".md", ".mdx")
 _STATUS = re.compile(r"^(?:[ADMTUXB]|[RC][0-9]{1,3})$")
 
@@ -91,6 +93,7 @@ def _stages_for(registration: CIRegistry, run_policy: RunPolicy) -> set[str]:
             stage,
             dispatch_arches=run_policy.dispatch_arches,
             absorb=run_policy.absorb,
+            cluster_backend=run_policy.cluster_backend,
         )
     }
 
@@ -134,7 +137,7 @@ def _explicit_scope_stages(
     return stages
 
 
-def _known_no_gpu_path(path: str) -> bool:
+def known_no_gpu_path(path: str) -> bool:
     return path in _NO_GPU_PATHS or path.startswith(_NO_GPU_PREFIXES) or path.endswith(_NO_GPU_SUFFIXES)
 
 
@@ -147,7 +150,11 @@ def _affected_stages(
         registered_files.add(registration.filename)
         for stage in PR_GPU_STAGES:
             if runs_in_stage(
-                registration, stage, dispatch_arches=run_policy.dispatch_arches, absorb=run_policy.absorb
+                registration,
+                stage,
+                dispatch_arches=run_policy.dispatch_arches,
+                absorb=run_policy.absorb,
+                cluster_backend=run_policy.cluster_backend,
             ):
                 stages_by_file.setdefault(registration.filename, set()).add(stage)
 
@@ -156,7 +163,7 @@ def _affected_stages(
         for path in changed_file.paths:
             if path in registered_files:
                 affected.update(stages_by_file.get(path, ()))
-            elif _known_no_gpu_path(path):
+            elif known_no_gpu_path(path):
                 continue
             else:
                 return set(PR_GPU_STAGES)

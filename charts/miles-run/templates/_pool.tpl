@@ -31,10 +31,13 @@ spec:
         labels:
           {{- include "miles-run.labels" $labels | nindent 10 }}
           miles.radixark.io/pool: {{ default $pool.name $pool.poolId | quote }}
-        {{- with $pool.meta }}
+        {{- if or $pool.meta $pool.annotations }}
         annotations:
-          {{- range $key, $value := . }}
+          {{- range $key, $value := $pool.meta }}
           miles.radixark.io/meta-{{ $key }}: {{ $value | quote }}
+          {{- end }}
+          {{- range $key, $value := $pool.annotations }}
+          {{ $key }}: {{ $value | quote }}
           {{- end }}
         {{- end }}
       spec:
@@ -48,7 +51,7 @@ spec:
         {{- end }}
         containers:
           - name: {{ $pool.containerName | default "worker" | quote }}
-            {{- include "miles-run.containerDefaultsWith" (dict "context" $context "extraMounts" (include "miles-run.shmVolumeMount" $context)) | nindent 12 }}
+            {{- include "miles-run.containerDefaultsWith" (dict "context" $context "extraMounts" (include "miles-common.shmVolumeMount" $context)) | nindent 12 }}
             command:
               {{- range $pool.command }}
               - {{ . | quote }}
@@ -58,6 +61,7 @@ spec:
             {{- $entry = merge (dict "env" (merge (dict "NVIDIA_VISIBLE_DEVICES" "all") (deepCopy ($pool.env | default dict)))) (deepCopy $pool) }}
             {{- end }}
             env:
+              {{- include "miles-run.annotationEnv" (dict "name" "MILES_WORKER_METADATA" "annotation" "miles.radixark.io/worker-metadata") | trim | nindent 14 }}
               {{- include "miles-run.labelEnv" (dict "name" "MILES_CELL_INDEX" "label" "leaderworkerset.sigs.k8s.io/group-index") | trim | nindent 14 }}
               {{- include "miles-run.labelEnv" (dict "name" "MILES_POD_INDEX" "label" "leaderworkerset.sigs.k8s.io/worker-index") | trim | nindent 14 }}
               {{- if $gated }}
@@ -83,9 +87,28 @@ spec:
             {{- $alsoIgnored := set $resources "requests" (set (deepCopy .) "nvidia.com/gpu" 0) }}
             {{- end }}
             {{- end }}
+            {{- /* A pod that holds GPUs runs a weight-transfer endpoint, and its RDMA transport needs the
+                   node's devices; a gated pod holds them too, behind a limit of zero. */ -}}
+            {{- with $context.Values.infra.rdmaResource }}
+            {{- if hasKey ($resources.limits | default dict) "nvidia.com/gpu" }}
+            {{- $resources = deepCopy $resources }}
+            {{- include "miles-common.addRdmaLimit" (dict "resources" $resources "rdmaResource" .) }}
+            {{- end }}
+            {{- end }}
+            {{- /* The API server stores a LeaderWorkerSet's quantities as strings, and a helm upgrade writes
+                   back the manifest's form: a number would rewrite an unchanged pool on every upgrade. */ -}}
+            {{- range $kind := list "limits" "requests" }}
+            {{- with get $resources $kind }}
+            {{- $amounts := dict }}
+            {{- range $name, $amount := . }}
+            {{- $_ := set $amounts $name (toString $amount) }}
+            {{- end }}
+            {{- $resources = set (deepCopy $resources) $kind $amounts }}
+            {{- end }}
+            {{- end }}
             resources:
               {{- toYaml $resources | nindent 14 }}
-        {{- $volumes := compact (list (include "miles-common.volumes" $context | trim) (include "miles-run.shmVolume" $context | trim)) | join "\n" }}
+        {{- $volumes := compact (list (include "miles-common.volumes" $context | trim) (include "miles-common.shmVolume" $context | trim)) | join "\n" }}
         {{- with $volumes }}
         volumes:
           {{- . | nindent 10 }}

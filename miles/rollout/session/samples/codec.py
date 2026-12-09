@@ -15,6 +15,8 @@ import numpy as np
 import safetensors.numpy
 import torch
 
+from miles.utils.output_store.plan import StorePlan
+from miles.utils.routed_experts import ROUTED_EXPERTS_DTYPES
 from miles.utils.sampling_mask import RolloutSamplingMask
 from miles.utils.types import Sample, WeightVersionsPerCall
 
@@ -24,8 +26,9 @@ class ValueSpec:
     """Wire contract of one computed field."""
 
     codec: str  # "tensor" | "tensor_list" | "sampling_mask" | "json"
-    dtype: np.dtype | None = None  # tensor codecs: pinned on both sides; a mismatch raises instead of converting
-    strict: bool = False  # encode never converts, only validates (R3 replay tensors must arrive as int32)
+    # tensor codecs: pinned on both sides (a tuple admits any of them); a mismatch raises instead of converting
+    dtype: np.dtype | tuple[np.dtype, ...] | None = None
+    strict: bool = False  # encode never converts, only validates
     null: object = None  # decoded value for a null-marked field; copied per sample so no instance is shared
 
 
@@ -40,8 +43,9 @@ SAMPLES_VALUE_SPEC: dict[str, ValueSpec] = {
     "rollout_topk_token_ids": ValueSpec("tensor", np.dtype(np.int32), strict=True),
     "rollout_topk_log_probs": ValueSpec("tensor", np.dtype(np.float32), strict=True),
     "rollout_sampling_mask": ValueSpec("sampling_mask"),
-    "rollout_routed_experts": ValueSpec("tensor", np.dtype(np.int32), strict=True),
+    "rollout_routed_experts": ValueSpec("tensor", ROUTED_EXPERTS_DTYPES, strict=True),
     "rollout_indexer_topk": ValueSpec("tensor", np.dtype(np.int32), strict=True),
+    "rollout_store_plan": ValueSpec("json"),
     "status": ValueSpec("json"),
     "weight_versions": ValueSpec("json"),
     "spec_info": ValueSpec("json"),
@@ -82,6 +86,13 @@ class SamplesReply:
     empty_reason: str | None
 
 
+def _check_dtype(field: str, spec: ValueSpec, dtype: np.dtype) -> None:
+    allowed = spec.dtype if isinstance(spec.dtype, tuple) else (spec.dtype,)
+    if dtype not in allowed:
+        expected = " or ".join(str(d) for d in allowed)
+        raise ValueError(f"{field} must have dtype {expected}, got {dtype}")
+
+
 def _asarray_wire(field: str, value, dtype: np.dtype) -> np.ndarray:
     """Convert to the wire dtype, refusing any conversion that changes values
     (e.g. a negative loss-mask entry wrapping into uint8)."""
@@ -92,6 +103,44 @@ def _asarray_wire(field: str, value, dtype: np.dtype) -> np.ndarray:
     if not np.array_equal(converted, arr):
         raise ValueError(f"{field} values do not fit wire dtype {dtype}")
     return converted
+
+
+# safetensors dtype names of every wire dtype in SAMPLES_VALUE_SPEC_V2 (incl. sampling-mask ids/offsets).
+_WIRE_DTYPES = {
+    "I64": np.int64,
+    "I32": np.int32,
+    "I16": np.int16,
+    "U8": np.uint8,
+    "F64": np.float64,
+    "F32": np.float32,
+}
+
+
+def _load_tensor_views(payload: bytes | np.ndarray) -> dict[str, np.ndarray]:
+    """Parse the safetensors container into arrays that view ``payload`` instead of copying it.
+
+    Layout: u64-le header length, JSON header (``dtype``, ``shape``, ``data_offsets`` per tensor),
+    then the tensor bytes. A read-only payload (``bytes``) is copied once into a writable buffer, so
+    decoded arrays are writable either way; the caller's buffer stays alive while any view does.
+    """
+    buffer = np.frombuffer(payload, dtype=np.uint8)
+    if not buffer.flags.writeable:
+        buffer = buffer.copy()
+    header_len = int.from_bytes(buffer[:8].tobytes(), "little")
+    if len(buffer) < 8 or 8 + header_len > len(buffer):
+        raise ValueError(f"invalid safetensors container: {len(buffer)} bytes, header length {header_len}")
+    header = json.loads(buffer[8 : 8 + header_len].tobytes())
+    data = buffer[8 + header_len :]
+    tensors = {}
+    for name, info in header.items():
+        if name == "__metadata__":
+            continue
+        dtype = np.dtype(_WIRE_DTYPES[info["dtype"]])  # KeyError propagates: dtype outside the wire contract
+        start, end = info["data_offsets"]
+        if not 0 <= start <= end <= len(data) or end - start != dtype.itemsize * int(np.prod(info["shape"])):
+            raise ValueError(f"invalid safetensors entry {name}: offsets {start}..{end}, shape {info['shape']}")
+        tensors[name] = data[start:end].view(dtype).reshape(info["shape"])
+    return tensors
 
 
 def encode_samples(
@@ -114,15 +163,20 @@ def encode_samples(
         nulls: list[str] = []
         for field in fields:
             spec = SAMPLES_VALUE_SPEC_V2[field]
-            value = getattr(sample, field)
+            value = getattr(sample, field)  # config-access-exempt: attribute selected at runtime from field
             if spec.codec == "json":
                 if field == "status":
                     value = value.value
                 elif field == "weight_versions":
-                    value = [call.to_dicts() for call in value]
+                    value = [call.to_dict() for call in value]
                 elif field == "spec_info":
                     value = value.to_dict()
                 elif field == "prefix_cache_info":
+                    value = value.to_dict()
+                elif field == "rollout_store_plan":
+                    if value is None:
+                        # No key: a payload without plans stays byte-identical.
+                        continue
                     value = value.to_dict()
                 sample_meta[field] = value
                 continue
@@ -141,8 +195,7 @@ def encode_samples(
                 continue
             if spec.strict:
                 arr = np.asarray(value)
-                if arr.dtype != spec.dtype:
-                    raise ValueError(f"{field} must have dtype {spec.dtype}, got {arr.dtype}")
+                _check_dtype(field, spec, arr.dtype)
             else:
                 arr = _asarray_wire(field, value, spec.dtype)
             # ascontiguousarray is a correctness requirement: the numpy adapter
@@ -158,15 +211,17 @@ def encode_samples(
 
 
 def decode_samples_and_merge_input_sample(
-    payload: bytes, input_sample: Sample, *, fields: tuple[str, ...] = COMPUTED_FIELDS
+    payload: bytes | np.ndarray, input_sample: Sample, *, fields: tuple[str, ...] = COMPUTED_FIELDS
 ) -> SamplesReply:
     """Driver side: overlay each wire sample's computed fields onto a deepcopy of `input_sample`.
 
     ``fields`` must match the server's encode allowlist (v1 default); extra
     keys a newer server sent are ignored, so a v1 decode of a v2 payload
-    keeps exactly the v1 overlay semantics.
+    keeps exactly the v1 overlay semantics. R3 and top-k tensor fields are
+    views of the payload buffer (see ``_load_tensor_views``); a sampling mask
+    copies its ids and offsets.
     """
-    tensors = safetensors.numpy.load(payload)  # SafetensorError propagates: invalid container
+    tensors = _load_tensor_views(payload)  # ValueError/KeyError propagate: invalid container
     meta_arr = tensors.pop(_SAMPLES_META_KEY)  # KeyError propagates: missing meta is malformed
     if meta_arr.ndim != 1 or meta_arr.dtype != np.uint8:
         raise ValueError(
@@ -184,11 +239,16 @@ def decode_samples_and_merge_input_sample(
         for field in fields:
             spec = SAMPLES_VALUE_SPEC_V2[field]
             if spec.codec == "json":
+                if field == "rollout_store_plan":
+                    # No key means no plan; the server's plan replaces the input sample's.
+                    value = sample_meta.get(field)
+                    sample.rollout_store_plan = None if value is None else StorePlan.from_dict(value)
+                    continue
                 value = sample_meta[field]
                 if field == "status":
                     value = Sample.Status(value)
                 elif field == "weight_versions":
-                    value = [WeightVersionsPerCall.from_dicts(call) for call in value]
+                    value = [WeightVersionsPerCall.from_dict(call) for call in value]
                 elif field == "spec_info":
                     value = Sample.SpecInfo.from_dict(value)
                 elif field == "prefix_cache_info":
@@ -227,8 +287,7 @@ def decode_samples_and_merge_input_sample(
                 )
                 continue
             arr = tensors.pop(f"{field}.{sample_index}")  # KeyError propagates: a promised tensor must exist
-            if arr.dtype != spec.dtype:
-                raise ValueError(f"{field} must have dtype {spec.dtype}, got {arr.dtype}")
+            _check_dtype(field, spec, arr.dtype)
             setattr(sample, field, arr.tolist() if spec.codec == "tensor_list" else arr)
         samples.append(sample)
     if tensors:

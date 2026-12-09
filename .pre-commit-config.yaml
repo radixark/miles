@@ -92,3 +92,16 @@ repos:
         language: pygrep
         entry: 'huggingface-cli'
         types: [python]
+
+      - id: config-attribute-access
+        name: Ban dynamic attribute access without an explicit exemption
+        entry: python3 tools/lint_config_attribute_access.py
+        language: system
+        pass_filenames: false
+
+      - id: backend-parity
+        name: Ban launcher and e2e code that only one cluster backend honors (see .claude/rules/cluster-backend-parity.md)
+        entry: python3 -m tools.lint_backend_parity
+        language: system
+        pass_filenames: false
+        files: '^(scripts|tests/e2e)/.*\.py$'

@@ -49,8 +49,8 @@ miles supports the first two topologies today. The single-endpoint external
 rollout service is coming soon and extends that separation from GPU placement
 to independent scaling, routing, and lifecycle.
 
-`--rollout-external` is the second row, not the third. It prevents miles from
-launching SGLang, but miles still knows the individual engine addresses, checks
+`--rollout-external-engine-addrs` is the second row, not the third. It prevents
+miles from launching SGLang, but miles still knows the individual engine addresses, checks
 their configuration, registers them with its router, and calls their
 weight-update lifecycle.
 
@@ -82,13 +82,17 @@ To attach SGLang engines launched outside the miles Ray job, provide their
 addresses explicitly:
 
 ```bash
---rollout-external \
 --rollout-external-engine-addrs 10.0.1.10:30000 10.0.1.11:30000
 ```
 
+Setting the addresses is what makes the rollout external; miles discovers each
+engine's topology from its `/server_info`. If the attached fleet runs PD
+disaggregation, add `--rollout-external-router-pd`, because the router starts
+before the engines are discovered.
+
 The engines must be reachable from the miles job and must have server settings
 compatible with the rollout configuration. Because miles retains individual
-engine handles, `--rollout-external` does not hand off weight-update ownership:
+engine handles, attaching external engines does not hand off weight-update ownership:
 miles still runs the selected weight-update lifecycle.
 
 ## Weight synchronization
@@ -100,7 +104,7 @@ miles-managed path:
 | Mode | Data path | Use when |
 |---|---|---|
 | `broadcast` | Gather and convert trainer weights, then broadcast each tensor separately to the SGLang ranks over NCCL | Trainer and rollout ranks have NCCL connectivity; this remains the default |
-| `broadcast_packed` | Pack each weight bucket into one byte buffer and issue one NCCL broadcast | Non-colocated Megatron with SGLang mixed-dtype flattened-bucket support; trades contiguous bucket storage for fewer collectives |
+| `broadcast_packed` | Pack each weight bucket into one byte buffer and issue one NCCL broadcast | Non-colocated runs with SGLang mixed-dtype flattened-bucket support; trades contiguous bucket storage for fewer collectives |
 | `p2p` | Convert and re-shard weights, then write them directly to rollout-rank memory over RDMA | miles-managed, in-cluster jobs with direct rank-to-rank connectivity; see [P2P Weight Transfer](/advanced/p2p-weight-transfer) |
 | `disk-delta` | Publish changed canonical checkpoint bytes to shared storage, let rollout hosts materialize them locally, then reload | Trainer and rollout cannot share an NCCL fabric, or model-sized full-weight transfer dominates the update |
 

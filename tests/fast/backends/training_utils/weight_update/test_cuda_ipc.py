@@ -1,5 +1,6 @@
 import asyncio
 from argparse import Namespace
+from collections.abc import Iterator
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -61,12 +62,14 @@ class TestConnect:
     def _make_protocol() -> UpdateWeightFromTensor:
         protocol = UpdateWeightFromTensor.__new__(UpdateWeightFromTensor)
         protocol.args = Namespace(
+            train_backend="megatron",
             rollout_num_gpus_per_engine=2,
             actor_num_nodes=1,
             actor_num_gpus_per_node=8,
             check_weight_update_equal=False,
             colocate=True,
             offload_rollout=True,
+            lora_sync_sends_base=True,
         )
         protocol.rollout_engines = None
         protocol._model_update_groups = None
@@ -90,10 +93,12 @@ class TestConnect:
             patch(f"{_TENSOR_MODULE}.disconnect_rollout_engines_from_distributed") as disconnect,
         ):
             dist_mock.get_rank.return_value = rank
+            dist_mock.get_world_size.return_value = 8
             protocol.connect(
                 engines,
                 engine_gpu_counts=_ENGINE_GPU_COUNTS,
                 engine_gpu_offsets=_SPARSE_GPU_OFFSETS,
+                engine_cell_ids=[f"cell-{i}" for i in range(len(_ENGINE_GPU_COUNTS))],
                 parallel_state=parallel_state,
                 placement=SimpleNamespace(gather_pp=True),
                 selector="all",
@@ -119,7 +124,7 @@ class TestConnect:
         assert protocol.use_distribute is True
         assert protocol.rollout_engines == engines[:3]
         assert protocol.distributed_rollout_engines == engines[3:]
-        connect.assert_called_once_with(protocol.args, "miles", engines[3:], engine_gpu_counts=[2])
+        connect.assert_called_once_with("miles", engines[3:], engine_gpu_counts=[2])
         disconnect.assert_not_called()
         assert protocol._model_update_groups is connect.return_value
         assert protocol._ipc_engine is engines[expected_engine_index]
@@ -143,6 +148,27 @@ class TestConnect:
 
 
 class TestColocatedBaseSend:
+    def test_bucket_storage_is_released_after_all_ipc_consumers_finish(self) -> None:
+        protocol = UpdateWeightFromTensor.__new__(UpdateWeightFromTensor)
+        protocol.use_distribute = False
+        protocol._ipc_engine = MagicMock()
+        protocol._ipc_gather_src = 0
+        protocol._ipc_gather_group = MagicMock(name="ipc_group")
+        protocol._selector = "all"
+        future = MagicMock(name="engine_future")
+
+        with (
+            patch(f"{_TENSOR_MODULE}._send_to_colocated_engine", return_value=([future], object())),
+            patch(f"{_TENSOR_MODULE}.async_utils.wait_futures", return_value=[{"success": True}]) as wait,
+            patch(f"{_TENSOR_MODULE}.check_weight_sync_results") as check,
+            patch(f"{_TENSOR_MODULE}.dist.barrier") as barrier,
+        ):
+            protocol.send_bucket([("weight", torch.zeros(1))])
+
+        wait.assert_called_once_with([future])
+        check.assert_called_once_with([{"success": True}], is_lora=False)
+        barrier.assert_called_once_with(group=protocol._ipc_gather_group)
+
     def test_multiple_colocated_buckets_are_sent_serially_in_source_order(self) -> None:
         """Two dtype buckets reach the engine one at a time and in the order they were built."""
         engine = _SerialProbeEngine()
@@ -172,3 +198,73 @@ class TestColocatedBaseSend:
             "serialized:model.layers.0.mlp.up_proj.weight",
         ]
         assert engine.max_active == 1
+
+
+@pytest.fixture
+def allocator_settings() -> Iterator[list[str]]:
+    """Every allocator settings string the process is given, the last one current. Stands in for torch's
+    binding, which the older torch of CPU CI lacks, and keeps a test off this process's real allocator."""
+    applied = [""]
+    with (
+        patch.object(torch._C, "_accelerator_getAllocatorSettings", lambda: applied[-1], create=True),
+        patch.object(torch._C, "_accelerator_setAllocatorSettings", applied.append, create=True),
+    ):
+        yield applied
+
+
+def _send_one_bucket_from_a_non_source_rank(bucket_class: type) -> None:
+    with (
+        patch(f"{_TENSOR_MODULE}.dist") as dist_mock,
+        patch(f"{_TENSOR_MODULE}.FlattenedTensorBucket", bucket_class),
+        patch(f"{_TENSOR_MODULE}.MultiprocessingSerializer", _FakeMultiprocessingSerializer),
+    ):
+        dist_mock.get_rank.return_value = 1
+        dist_mock.get_world_size.return_value = 2
+        _send_to_colocated_engine(
+            [("weight", torch.zeros(1))],
+            ipc_engine=MagicMock(),
+            ipc_gather_src=0,
+            ipc_gather_group=MagicMock(name="gather_group"),
+        )
+
+
+class TestIpcShareableBucket:
+    def test_the_bucket_is_allocated_outside_expandable_segments(self, allocator_settings: list[str]) -> None:
+        """An engine in another pod cannot open an expandable segment, so the shared bucket must avoid one."""
+        original = "expandable_segments:True,garbage_collection_threshold:0.6"
+        allocator_settings.append(original)
+        seen: list[str] = []
+
+        class _RecordingBucket(_FakeFlattenedTensorBucket):
+            def __init__(self, named_tensors: list[tuple[str, torch.Tensor]]) -> None:
+                super().__init__(named_tensors)
+                seen.append(torch._C._accelerator_getAllocatorSettings())
+
+        _send_one_bucket_from_a_non_source_rank(_RecordingBucket)
+
+        assert seen == ["expandable_segments:False,garbage_collection_threshold:0.6"]
+        assert allocator_settings[-1] == original
+
+    def test_a_torch_without_the_settings_getter_keeps_the_allocator(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """torch before 2.12, as in the ROCm image, has only the setter, and the bucket is built as before."""
+        monkeypatch.delattr(torch._C, "_accelerator_getAllocatorSettings", raising=False)
+        set_settings = MagicMock()
+        monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", set_settings, raising=False)
+
+        _send_one_bucket_from_a_non_source_rank(_FakeFlattenedTensorBucket)
+
+        set_settings.assert_not_called()
+
+
+class TestObservedWorldSize:
+    def test_colocation_uses_the_live_world_instead_of_declared_actor_capacity(self) -> None:
+        """A smaller live trainer world sends engines outside that world through distributed transfer."""
+        protocol = TestConnect._make_protocol()
+        protocol.args.actor_num_gpus_per_node = 32
+        engines = [MagicMock(name=f"engine{i}") for i in range(4)]
+
+        _, connect, _ = TestConnect._connect(protocol, engines, rank=0, tp_rank=0)
+
+        assert protocol.rollout_engines == engines[:3]
+        assert protocol.distributed_rollout_engines == engines[3:]
+        connect.assert_called_once_with("miles", engines[3:], engine_gpu_counts=[2])

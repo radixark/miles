@@ -1,0 +1,328 @@
+# doc-dev: docs/developer/ci/executors/k8s-workbench.md
+name: CI Job (Kubernetes)
+
+# One CI job on a Kubernetes runner. Its runner is a pod without GPUs or a container runtime: it
+# stages the sources on the storage every pod mounts, installs a workbench from the CI image as the
+# job's driver, and runs `execute_command` in it. `cluster_backend` only shapes that driver.
+
+on:
+  workflow_call:
+    inputs:
+      execute_command:
+        type: string
+        required: true
+      runs_on:
+        type: string
+        required: true
+        description: 'JSON-encoded list of runner labels (all required), e.g. ''["k8s"]''.'
+      container_image:
+        type: string
+        required: true
+      timeout_minutes:
+        description: 'Job budget, including staging, driver start, GPU admission waiting, execution, and cleanup.'
+        type: number
+        required: false
+        default: 360
+      ref:
+        description: 'Git ref to check out (empty = the triggering commit).'
+        type: string
+        required: false
+        default: ''
+      cluster_backend:
+        description: 'kubernetes: the driver holds no GPU and the tests launch miles-run releases. ray: the driver holds num_gpus GPUs and the tests run their Ray cluster in it, as in the job container of a host runner.'
+        type: string
+        required: false
+        default: kubernetes
+      num_gpus:
+        description: 'GPUs the driver holds with cluster_backend ray: the GPU count of the stage.'
+        type: number
+        required: false
+        default: 0
+      plan_already_resolved:
+        description: 'Skip hosted planning when a trusted caller already selected an enabled test at an exact ref.'
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      WANDB_API_KEY:
+        required: false
+      NEON_DATABASE_URL:
+        required: false
+
+jobs:
+  plan:
+    if: ${{ !inputs.plan_already_resolved }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      has_tests: ${{ steps.select.outputs.has_tests }}
+      ref: ${{ steps.select.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resolve suite plan
+        id: select
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          ${{ inputs.execute_command }} --list-only --github-output "$GITHUB_OUTPUT"
+
+  run:
+    needs: plan
+    if: |
+      !cancelled() &&
+      (inputs.plan_already_resolved ||
+        (needs.plan.result == 'success' && needs.plan.outputs.has_tests == 'true'))
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    env:
+      # A runner takes one job at a time, so the releases labelled with its name are this job's or a dead
+      # job's leftovers. Runners that share a namespace never touch each other's.
+      DRIVER_LABEL_KEY: miles.radixark.io/ci-driver
+      RUN_LABEL_KEY: miles.radixark.io/ci-run
+      # In the staged Miles tree: the one directory this job owns that the runner and every pod mount.
+      SCRATCH_DIR: .ci-scratch
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.plan_already_resolved && inputs.ref || needs.plan.outputs.ref }}
+          submodules: true
+          persist-credentials: false
+
+      # local actions load from the checked-out ref, which may predate them (/rerun-test, release CI)
+      - name: Checkout CI actions
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .ci-actions
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Check out a Megatron Bridge override
+        id: bridge
+        if: ${{ github.event.inputs.ci_megatron_bridge_pr != '' || contains(github.event.pull_request.body, 'ci-megatron-bridge-pr:') }}
+        uses: ./.ci-actions/.github/actions/install-megatron-bridge
+        with:
+          ref: ${{ github.event.inputs.ci_megatron_bridge_pr || '' }}
+          pr_body: ${{ github.event.pull_request.body || '' }}
+          install: 'false'
+
+      - name: Resolve dependency refs
+        id: resolve-refs
+        uses: ./.ci-actions/.github/actions/resolve-dependency-refs
+        with:
+          megatron_ref: ${{ github.event.inputs.ci_megatron_pr || '' }}
+          sglang_ref: ${{ github.event.inputs.ci_sglang_pr || '' }}
+          pr_body: ${{ github.event.pull_request.body || '' }}
+
+      - name: Checkout Megatron-LM
+        uses: actions/checkout@v4
+        with:
+          repository: radixark/Megatron-LM
+          ref: ${{ steps.resolve-refs.outputs.ci_megatron_pr }}
+          path: .ci-megatron
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Checkout SGLang
+        uses: actions/checkout@v4
+        with:
+          repository: sgl-project/sglang
+          ref: ${{ steps.resolve-refs.outputs.ci_sglang_pr }}
+          path: .ci-sglang
+          persist-credentials: false
+
+      # One runner serves this stage and takes one job at a time, so the staged trees have fixed
+      # paths: the runner's infra values mount them over the image's own checkouts in every pod.
+      # A Bridge override joins the staged Megatron-LM tree: `megatron` is a namespace package, and that
+      # tree precedes the image's site-packages on every pod's PYTHONPATH, so its `megatron.bridge` wins.
+      - name: Stage sources on the shared storage
+        shell: bash
+        env:
+          BRIDGE_REF: ${{ steps.bridge.outputs.ref }}
+        run: |
+          set -euo pipefail
+          root="${MILES_K8S_CI_SOURCE_ROOT:?the runner pod sets it; see docs/developer/ci/executors/k8s-workbench.md}"
+          rm -rf "$root/miles" "$root/Megatron-LM" "$root/sglang"
+          mkdir -p "$root"
+          if [ -n "$BRIDGE_REF" ]; then
+            [ ! -e .ci-megatron/megatron/bridge ] || { echo "::error::Megatron-LM has its own megatron/bridge"; exit 1; }
+            git -C Megatron-Bridge log -1 --format='Bridge commit: %H'
+            mv Megatron-Bridge/src/megatron/bridge .ci-megatron/megatron/bridge
+            rm -rf Megatron-Bridge
+          fi
+          mv .ci-megatron "$root/Megatron-LM"
+          mv .ci-sglang "$root/sglang"
+          rm -rf .ci-actions
+          cp -a . "$root/miles"
+
+      - name: Install the driver
+        shell: bash
+        env:
+          CONTAINER_IMAGE: ${{ inputs.container_image }}
+          CLUSTER_BACKEND: ${{ inputs.cluster_backend }}
+          NUM_GPUS: ${{ inputs.num_gpus }}
+        run: |
+          set -euo pipefail
+          # The chart gives a driver that holds GPUs the node's /dev/shm and RDMA devices, as a GPU pool pod of a run.
+          # RAY_TMPDIR keeps Ray's session in /tmp/ray, as on a host runner: tests read worker logs there.
+          case "$CLUSTER_BACKEND" in
+            kubernetes) shape=() ;;
+            ray)
+              [ "$NUM_GPUS" -gt 0 ] || { echo "::error::cluster_backend ray needs num_gpus, the GPU count of the stage"; exit 1; }
+              shape=(--set-string "infra.env.MILES_SCRIPT_CLUSTER_BACKEND=ray" --set-string "infra.env.RAY_TMPDIR=/tmp" --set-string "resources.limits.nvidia\.com/gpu=$NUM_GPUS") ;;
+            *) echo "::error::cluster_backend is kubernetes or ray, not $CLUSTER_BACKEND"; exit 1 ;;
+          esac
+          namespace=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+          release="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+          echo "K8S_NAMESPACE=$namespace" >> "$GITHUB_ENV"
+          echo "DRIVER_RELEASE=$release" >> "$GITHUB_ENV"
+          driver_label="$DRIVER_LABEL_KEY=$RUNNER_NAME"
+          # A release of this runner that is still installed belongs to a job that died before its cleanup step.
+          # `true` is the value of a job from before the runner's name; drop it together with the last step's.
+          # Drivers go first, and each release's pods must be gone before the next listing, for the reason the
+          # last step gives.
+          for owner in "$RUNNER_NAME" true; do
+            for key in "$DRIVER_LABEL_KEY" "$RUN_LABEL_KEY"; do
+              # Its own assignment, so a failed listing fails the step instead of looking empty.
+              stale_releases=$(helm list --namespace "$namespace" --selector "$key=$owner" --short)
+              for stale in $stale_releases; do
+                helm uninstall "$stale" --namespace "$namespace" --ignore-not-found --wait
+                kubectl wait --for=delete pod --selector "app.kubernetes.io/instance=$stale" --namespace "$namespace" \
+                  --timeout 10m
+              done
+            done
+          done
+          helm dependency build charts/miles-workbench
+          # A node can hold an older image under a moving tag such as `dev` and start pods from it, so pin the
+          # tag's current digest on Docker Hub. The tag stays in the reference for reading; the runs the driver
+          # installs inherit the pin through its infra values. Best effort: without an answer the tag is used.
+          image_repository="${CONTAINER_IMAGE%:*}"
+          image_tag="${CONTAINER_IMAGE##*:}"
+          resolve_image_digest() {
+            local token digest
+            token=$(curl -fsS --max-time 20 \
+              "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${image_repository}:pull" \
+              | sed -n 's/.*"token" *: *"\([^"]*\)".*/\1/p') || return 1
+            [ -n "$token" ] || return 1
+            digest=$(curl -fsSI --max-time 20 -H "Authorization: Bearer $token" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://registry-1.docker.io/v2/${image_repository}/manifests/${image_tag}" \
+              | tr -d '\r' | sed -n 's/^docker-content-digest: *//Ip') || return 1
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+            echo "$digest"
+          }
+          if image_digest=$(resolve_image_digest); then
+            echo "CI image: $CONTAINER_IMAGE@$image_digest"
+            image_tag="$image_tag@$image_digest"
+          else
+            echo "::warning::could not resolve the digest of $CONTAINER_IMAGE; pods start from whatever image their node holds under that tag"
+          fi
+          # The driver reuses the account of the namespace's own workbench instead of creating one.
+          install_driver() {
+            helm upgrade --install "$release" charts/miles-workbench --namespace "$namespace" --labels "$driver_label" \
+              --values "${MILES_K8S_CI_INFRA_VALUES:?the runner pod sets it}" \
+              --set-string objectName="$release" \
+              --set rbac.create=false \
+              --set-string serviceAccount.name="${MILES_K8S_CI_SERVICE_ACCOUNT:?the runner pod sets it}" \
+              --set-string infra.image.repository="$image_repository" \
+              --set-string infra.image.tag="$image_tag" \
+              "$@" --wait --timeout 30m
+            kubectl rollout status "statefulset/$release" --namespace "$namespace" --timeout 30m
+          }
+          # The image built extensions into its own SGLang and Megatron-LM trees. Git ignores them, so
+          # the staged checkouts lack them; a driver without the volumes still sees the image's trees.
+          install_driver --set-json 'infra.volumes=[]'
+          while read -r name image_tree; do
+            kubectl exec --namespace "$namespace" "statefulset/$release" -- bash -euo pipefail -c '
+              cd "$1"
+              git ls-files -z --others --ignored --exclude-standard -- ":(exclude)*.pyc" ":(exclude,glob)**/target/**" \
+                | tar --null --files-from=- --create --file=-' bash "$image_tree" < /dev/null \
+              | tar --directory "$MILES_K8S_CI_SOURCE_ROOT/$name" --extract --file=-
+          done <<'TREES'
+          sglang /sgl-workspace/sglang
+          Megatron-LM /root/Megatron-LM
+          TREES
+          install_driver "${shape[@]}"
+
+      - name: Run tests
+        shell: bash
+        env:
+          EXECUTE_COMMAND: ${{ inputs.execute_command }}
+          GITHUB_COMMIT_NAME: ${{ inputs.ref || github.sha }}_${{ github.event.pull_request.number || github.event.inputs.pull_number || 'non-pr' }}
+          WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          MILES_TEST_ENABLE_INFINITE_RUN: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.infinite_run) || 'false' }}
+        run: |
+          set -euo pipefail
+          # The driver is not a job container, so it gets the Actions variables the tests read from
+          # here. The script travels on stdin: the secrets stay out of the pod spec and process list.
+          # TMPDIR is shared for the driver alone: tests hand tempfile paths to run pods, while pods
+          # sharing one would collide on the files libraries name after their process ids.
+          status=0
+          {
+            printf 'export %s=%q\n' \
+              CI true \
+              GITHUB_ACTIONS true \
+              GITHUB_REPOSITORY "$GITHUB_REPOSITORY" \
+              GITHUB_SHA "$GITHUB_SHA" \
+              GITHUB_REF "$GITHUB_REF" \
+              GITHUB_EVENT_NAME "$GITHUB_EVENT_NAME" \
+              GITHUB_RUN_ID "$GITHUB_RUN_ID" \
+              GITHUB_RUN_ATTEMPT "$GITHUB_RUN_ATTEMPT" \
+              GITHUB_COMMIT_NAME "$GITHUB_COMMIT_NAME" \
+              GITHUB_WORKSPACE /root/miles \
+              GITHUB_STEP_SUMMARY "/root/miles/$SCRATCH_DIR/step-summary.md" \
+              TMPDIR "/root/miles/$SCRATCH_DIR/tmp" \
+              WANDB_API_KEY "$WANDB_API_KEY" \
+              NEON_DATABASE_URL "$NEON_DATABASE_URL" \
+              SGLANG_SOURCE_ROOT /sgl-workspace/sglang/python \
+              MEGATRON_SOURCE_ROOT /root/Megatron-LM \
+              MILES_SCRIPT_CI_RUNNER "$RUNNER_NAME" \
+              MILES_SCRIPT_CI_RUN true \
+              MILES_TEST_ENABLE_INFINITE_RUN "$MILES_TEST_ENABLE_INFINITE_RUN"
+            printf '%s\n' \
+              'export PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT"' \
+              'mkdir -p "$TMPDIR"' \
+              'cd "$GITHUB_WORKSPACE"' \
+              'python tests/ci/verify_source_resolution.py' \
+              "$EXECUTE_COMMAND"
+          } | kubectl exec --stdin --namespace "$K8S_NAMESPACE" "statefulset/$DRIVER_RELEASE" -- bash -euo pipefail -s \
+            || status=$?
+          cat "$MILES_K8S_CI_SOURCE_ROOT/miles/$SCRATCH_DIR/step-summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          exit "$status"
+
+      - name: Remove the driver and its runs
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          [ -n "${DRIVER_RELEASE:-}" ] || exit 0
+          # Every command runs even when one fails, and any failure fails the step: a cleanup that quietly
+          # leaves a release keeps its GPUs.
+          status=0
+          helm uninstall "$DRIVER_RELEASE" --namespace "$K8S_NAMESPACE" --ignore-not-found --wait || status=1
+          # The launcher runs under `kubectl exec`, so the pod's SIGTERM misses it, and it keeps installing runs
+          # until the pod is gone. helm returns while the pod is still terminating, and a run installed after the
+          # sweep below would stay.
+          kubectl wait --for=delete pod --selector "app.kubernetes.io/instance=$DRIVER_RELEASE" \
+            --namespace "$K8S_NAMESPACE" --timeout 10m || status=1
+          # Removing the driver kills a launcher before it tears its runs down, and those keep their
+          # GPUs. MILES_SCRIPT_CI_RUNNER gave them the launcher's CI_LABEL with this runner's name. A tree from
+          # before that variable reads MILES_SCRIPT_CI_RUN and labels them `true`: drop that value, and the
+          # variable, once /rerun-test and release CI no longer run such a tree.
+          for owner in "$RUNNER_NAME" true; do
+            helm list --namespace "$K8S_NAMESPACE" --selector "$RUN_LABEL_KEY=$owner" --short \
+              | xargs -r -n1 helm uninstall --namespace "$K8S_NAMESPACE" --ignore-not-found --wait || status=1
+          done
+          exit "$status"

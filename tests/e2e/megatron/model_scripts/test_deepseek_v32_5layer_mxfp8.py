@@ -10,6 +10,7 @@ register_cuda_ci(
     labels=["megatron", "model-scripts"],
     hardware=["blackwell"],
     disabled="Temporarily disabled; superseded by test_deepseek_v32_5layer_ci on H100.",
+    num_gpus=8,
 )
 
 MODEL_ORG = "Pinaster"
@@ -113,7 +114,7 @@ def prepare():
 
 def execute():
     U = command_utils.default_config().create_backend()
-    os.environ.setdefault("RAY_TMPDIR", "/tmp/ray")
+    os.environ.setdefault("RAY_TMPDIR", "/tmp/ray")  # backend-parity-exempt: ray start reads it
     te_precision_config_path = command_utils.encode_pseudo_file(TE_PRECISION_CONFIG)
 
     ckpt_args = f"--hf-checkpoint {MODEL_DIR}/{MODEL_NAME}-MXFP8/ " f"--ref-load {MODEL_DIR}/{MODEL_NAME}_torch_dist "
@@ -184,8 +185,7 @@ def execute():
         "--sglang-fp8-gemm-backend flashinfer_trtllm "
         "--sglang-moe-runner-backend flashinfer_trtllm_routed "
         f"--sglang-tp-size {ROLLOUT_GPUS_PER_ENGINE} "
-        f"--sglang-dp-size {ROLLOUT_GPUS_PER_ENGINE} "
-        "--sglang-enable-dp-attention "
+        f"--sglang-attn-dp-size {ROLLOUT_GPUS_PER_ENGINE} "
         "--sglang-enable-dp-lm-head "
         "--sglang-cuda-graph-max-bs-decode 256 "
     )
@@ -233,7 +233,6 @@ def execute():
         f"--actor-num-gpus-per-node {ACTOR_NUM_GPUS} "
         f"--num-gpus-per-node {NUM_GPUS} "
         f"--rollout-num-gpus {ROLLOUT_NUM_GPUS} "
-        "--use-fault-tolerance "
     )
 
     train_args = (

@@ -6,13 +6,14 @@ import os
 import shlex
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, get_args
 
+from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.external_utils.command_utils.common import (
     ArgvManipulator,
     _parse_extra_env_vars,
@@ -22,12 +23,17 @@ from miles.utils.external_utils.command_utils.common import (
     repo_base_dir,
     run_shell_command,
 )
+from miles.utils.external_utils.command_utils.helm_backend.launcher.command_wrapper import Helm, Kubectl
+from miles.utils.external_utils.command_utils.helm_backend.launcher.manifest_types import Manifest
 from miles.utils.external_utils.model_args_utils import shell_safe_model_args
+from miles.utils.port_range import ray_worker_port_args
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
+from miles.utils.test_utils.snapshot import SNAPSHOT_RECORD_DIR_ENV_VAR
 from miles.utils.typer_utils import dataclass_from_env
 from miles.utils.workers.types import ClusterBackend, DeployComponent, HotRestartComponent, parse_hot_restart
 
 logger = logging.getLogger(__name__)
+_CONFIG_SNAPSHOT_LAUNCH_COUNTS: dict[str, int] = {}
 
 
 CONVERSION_VERSION_FILE = "miles_conversion_version.txt"
@@ -36,7 +42,25 @@ CONVERSION_VERSION_FILE = "miles_conversion_version.txt"
 # weight layout change bumps it. Values 1 and 2 were written briefly by an earlier numbering and
 # are never trusted. 3: the layouts before the head-sharded linear-attention layer.
 # 4: Qwen3.5 / Qwen3-Next GDN weights in group-major rows. 5: Kimi-K3 KDA under linear_attn.*.
-CONVERSION_VERSION = "5"
+CONVERSION_VERSION = "6"
+
+
+class LaunchGuard:
+    def before_defuse(
+        self, release: str, *, namespace: str, superseded_state_file: Path | None, state_file: Path | None
+    ) -> None:
+        pass
+
+    def delete_uninstall_job(self, name: str, *, namespace: str, check: bool = False) -> None:
+        Kubectl.delete_job(name, namespace=namespace, check=check)
+
+    def upgrade(
+        self, *, release: str, namespace: str, chart: str | Path, values_files: list[str | Path], ci_runner: str
+    ) -> None:
+        Helm.upgrade(release=release, namespace=namespace, chart=chart, values_files=values_files, ci_runner=ci_runner)
+
+    def get_manifest(self, release: str, namespace: str) -> Manifest | None:
+        return Helm.get_manifest(release, namespace)
 
 
 @dataclass
@@ -44,7 +68,9 @@ class CommandUtilConfig:
     cluster_backend: ClusterBackend = ClusterBackend.RAY
     namespace: str = ""
     helm_values: tuple[str, ...] = ()
-    ci_run: bool = False
+    # The CI runner whose job launches this; empty outside CI. A runner takes one job at a time, so a CI release
+    # that carries its name and is not this run's is a leftover.
+    ci_runner: str = ""
 
     @classmethod
     def from_env(cls, **kwargs: Any) -> CommandUtilConfig:
@@ -68,6 +94,8 @@ class ExecuteTrainConfig(CommandUtilConfig):
     cuda_core_dump: bool = False
     num_nodes: int = field(default_factory=lambda: int(os.environ.get("SLURM_JOB_NUM_NODES", "1")))
     extra_env_vars: str = ""
+    # os.pathsep-separated; ahead of execute_train's extra_python_paths, as --extra-env-vars wins over its env
+    extra_python_paths: str = ""
     output_dir: str = "/root/shared_data"
     deploy_component: DeployComponent = DeployComponent.ALL
     deploy_instance_id: str | None = None
@@ -76,6 +104,10 @@ class ExecuteTrainConfig(CommandUtilConfig):
     run_uuid: str | None = None
     skip_upgrade_check: bool = False
     external_mooncake: bool = False
+    ray_submission_id: str | None = None
+    # stop ray with SIGTERM and a grace period, and skip the pkill -9 sweep: a SIGKILL of a process holding a TPU can
+    # take the host's TPU session, and an engine sharing it, down with it
+    graceful_ray_stop: bool = False
 
     @property
     def parsed_hot_restart(self) -> list[HotRestartComponent]:
@@ -93,6 +125,8 @@ class ExecuteTrainRequest(FrozenStrictBaseModel):
     train_script: str
     train_backend_fsdp: bool
     extra_env_vars: dict[str, str]
+    # source trees the training job imports ahead of the backend's own; each is looked up where the job runs
+    extra_python_paths: tuple[str, ...] = ()
     megatron_path: str
     before_ray_job_submit: Callable[[], None] | None
     job_lifetime: Literal["independent", "launcher"] = "independent"
@@ -136,11 +170,13 @@ class BaseCommandBackend(ABC):
         train_script: str = "train.py",
         before_ray_job_submit: Callable[[], None] | None = None,
         extra_env_vars: dict[str, str] | None = None,
+        extra_python_paths: Sequence[str] = (),
         megatron_path: str = "/root/Megatron-LM",
         job_lifetime: Literal["independent", "launcher"] = "independent",
         prepare_cmd: dict[str, str] | None = None,
         extra_manifests: list[str] | None = None,
         config: ExecuteTrainConfig | None = None,
+        guard: LaunchGuard | None = None,
     ) -> None:
         if config is None:
             assert isinstance(
@@ -173,6 +209,11 @@ class BaseCommandBackend(ABC):
         )
         if not os.path.isabs(train_script):
             train_script = f"{repo_base_dir}/{train_script}"
+        extra_python_paths = (*filter(None, config.extra_python_paths.split(os.pathsep)), *extra_python_paths)
+        relative = [path for path in extra_python_paths if not os.path.isabs(path)]
+        assert not relative, f"extra_python_paths {relative} are relative, but the job resolves them in its own cwd"
+        # the chart refuses a `..` segment, so both backends get the path it names
+        extra_python_paths = tuple(os.path.normpath(path) for path in extra_python_paths)
 
         train_argv = shlex.split(train_args)
         train_backend_megatron = ArgvManipulator.get_effective(train_argv, "--train-backend") in (None, "megatron")
@@ -189,6 +230,8 @@ class BaseCommandBackend(ABC):
             _assert_train_args_name_no_other_run_uuid(train_argv, run_uuid=config.run_uuid)
             train_args = f"{train_args} {_RUN_UUID_FLAG} {config.run_uuid}"
 
+        if SNAPSHOT_TESTING_ENABLED:
+            train_args = _add_config_snapshot_name(train_args)
         self._execute_train_inner(
             request=ExecuteTrainRequest(
                 train_args=train_args,
@@ -197,6 +240,7 @@ class BaseCommandBackend(ABC):
                 train_script=train_script,
                 train_backend_fsdp=not train_backend_megatron,
                 extra_env_vars=extra_env_vars if extra_env_vars is not None else {},
+                extra_python_paths=extra_python_paths,
                 megatron_path=megatron_path,
                 before_ray_job_submit=before_ray_job_submit,
                 job_lifetime=job_lifetime,
@@ -204,6 +248,7 @@ class BaseCommandBackend(ABC):
                 extra_manifests=extra_manifests if extra_manifests is not None else [],
             ),
             config=config,
+            guard=guard,
         )
 
     def convert_checkpoint(
@@ -214,13 +259,13 @@ class BaseCommandBackend(ABC):
         multinode: bool = False,
         num_nodes: int | None = None,
         extra_args: str = "",
-        dir_dst: str = "/root",
+        dir_dst: str = "/root/models",
         hf_checkpoint: str | None = None,
         megatron_path: str = "/root/Megatron-LM",
+        command_env_vars: dict[str, str] | None = None,
     ):
         hf_checkpoint = hf_checkpoint or f"/root/models/{model_name}"
 
-        # TODO shall we make it in host-mapped folder and thus can cache it to speedup CI
         path_dst = f"{dir_dst}/{model_name}_torch_dist"
         with exclusive_path_lock(path_dst):
             tracker = Path(path_dst) / "latest_checkpointed_iteration.txt"
@@ -255,7 +300,8 @@ class BaseCommandBackend(ABC):
                 f"{shell_safe_model_args(megatron_model_type)} "
                 f"--hf-checkpoint {hf_checkpoint} "
                 f"--save {path_dst} "
-                f"{extra_args}"
+                f"{extra_args}",
+                command_env_vars=command_env_vars,
             )
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(CONVERSION_VERSION)
@@ -281,7 +327,7 @@ class BaseCommandBackend(ABC):
             'ssh root@"$worker_ip" '
             '"pkill -9 sglang ; ray stop --force ; pkill -9 miles ; '
             f"ray start --address={master_addr}:6379 --num-gpus {num_gpus_per_node} "
-            '--node-ip-address $worker_ip --disable-usage-stats" & '
+            f'--node-ip-address $worker_ip --disable-usage-stats{ray_worker_port_args()}" & '
             "done; wait"
         )
 
@@ -302,19 +348,51 @@ class BaseCommandBackend(ABC):
                 f"--output-bf16-hf-path {path_dst} "
             )
 
+    def exec_command_gpu_once(self, cmd: str, path_dst: str, command_env_vars: dict[str, str] | None = None):
+        """Run `cmd`, which writes `path_dst`, unless an earlier run on this host finished it.
+
+        The converters copy the source's index files first, so nothing inside `path_dst`
+        marks completion; a sibling `<path_dst>.done` written after `cmd` succeeds does.
+        """
+        done = Path(f"{path_dst}.done")
+        with exclusive_path_lock(path_dst):
+            if done.exists():
+                logger.info(f"exec_command_gpu_once skip {path_dst} since {done} exists")
+                return
+
+            self.exec_command_cpu(f"rm -rf {shlex.quote(path_dst)}")
+            self.exec_command_gpu(cmd, command_env_vars=command_env_vars)
+            done.touch()
+
     def api_server_host(self, config: ExecuteTrainConfig) -> str:
         return "localhost"
 
     @abstractmethod
-    def _execute_train_inner(self, *, request: ExecuteTrainRequest, config: ExecuteTrainConfig) -> None: ...
+    def _execute_train_inner(
+        self, *, request: ExecuteTrainRequest, config: ExecuteTrainConfig, guard: LaunchGuard | None
+    ) -> None: ...
 
-    def exec_command_cpu(self, cmd: str, capture_output: bool = False) -> str | None:
-        return self._exec_command_cpu_inner(cmd, capture_output=capture_output)
+    # `command_env_vars` is the one way to hand a command variables: a GPU or multi-node command runs in a Kubernetes
+    # pod or on another ray node, neither of which ever sees this process's os.environ.
+    def exec_command_cpu(
+        self, cmd: str, capture_output: bool = False, command_env_vars: dict[str, str] | None = None
+    ) -> str | None:
+        return self._exec_command_cpu_inner(
+            _with_command_env_vars(cmd, command_env_vars), capture_output=capture_output
+        )
 
     def exec_command_gpu(
-        self, cmd: str, capture_output: bool = False, num_gpus_per_node: int | None = None
+        self,
+        cmd: str,
+        capture_output: bool = False,
+        num_gpus_per_node: int | None = None,
+        command_env_vars: dict[str, str] | None = None,
     ) -> str | None:
-        return self._exec_command_gpu_inner(cmd, capture_output=capture_output, num_gpus_per_node=num_gpus_per_node)
+        return self._exec_command_gpu_inner(
+            _with_command_env_vars(cmd, command_env_vars),
+            capture_output=capture_output,
+            num_gpus_per_node=num_gpus_per_node,
+        )
 
     def exec_command_multi_node(
         self,
@@ -322,9 +400,13 @@ class BaseCommandBackend(ABC):
         capture_output: bool = False,
         num_nodes: int | None = None,
         num_gpus_per_node: int | None = None,
+        command_env_vars: dict[str, str] | None = None,
     ) -> list[str | None]:
         return self._exec_command_multi_node_inner(
-            cmd, capture_output=capture_output, num_nodes=num_nodes, num_gpus_per_node=num_gpus_per_node
+            _with_command_env_vars(cmd, command_env_vars),
+            capture_output=capture_output,
+            num_nodes=num_nodes,
+            num_gpus_per_node=num_gpus_per_node,
         )
 
     def _exec_command_cpu_inner(self, cmd: str, capture_output: bool = False) -> str | None:
@@ -343,6 +425,18 @@ class BaseCommandBackend(ABC):
         num_nodes: int | None = None,
         num_gpus_per_node: int | None = None,
     ) -> list[str | None]: ...
+
+
+def _with_command_env_vars(cmd: str, command_env_vars: dict[str, str] | None) -> str:
+    if not command_env_vars:
+        return cmd
+    # a value is quoted, so a placeholder in it would reach a Kubernetes pod as `${JOB_COMPLETION_INDEX}`, unexpanded
+    templated = sorted(name for name, value in command_env_vars.items() if "{{" in value)
+    assert (
+        not templated
+    ), f"command_env_vars {templated} hold a {{{{...}}}} placeholder: put it in the command itself instead"
+    assignments = " ".join(f"{name}={shlex.quote(value)}" for name, value in command_env_vars.items())
+    return f"export {assignments} && {cmd}"
 
 
 def resolve_extra_env_vars(extra_env_vars: dict[str, str], config: ExecuteTrainConfig) -> dict[str, str]:
@@ -388,6 +482,25 @@ def _assert_train_args_name_no_other_run_uuid(train_argv: list[str], *, run_uuid
     assert (
         not conflicting
     ), f"the train arguments already say {_RUN_UUID_FLAG} {conflicting}, but this launch drives run {run_uuid}"
+
+
+def _add_config_snapshot_name(train_args: str) -> str:
+    if not os.environ.get(SNAPSHOT_RECORD_DIR_ENV_VAR):
+        return train_args
+    argv = shlex.split(train_args)
+    if not ArgvManipulator.is_defined(argv=argv, flag="--ci-test"):
+        return train_args
+    if ArgvManipulator.is_defined(argv=argv, flag="--ci-disable-config-snapshot"):
+        return train_args
+    if ArgvManipulator.is_defined(argv=argv, flag="--config-snapshot-name"):
+        return train_args
+
+    script = Path(sys.argv[0]).resolve()
+    relative = script.relative_to(repo_base_dir)
+    name = relative.with_suffix("").as_posix()
+    index = _CONFIG_SNAPSHOT_LAUNCH_COUNTS.get(name, 0)
+    _CONFIG_SNAPSHOT_LAUNCH_COUNTS[name] = index + 1
+    return f"{train_args} --config-snapshot-name {shlex.quote(f'{name}/run-{index:04d}')}"
 
 
 def _declared_cluster_backends(train_argv: list[str]) -> list[str]:

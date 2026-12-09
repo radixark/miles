@@ -2,7 +2,7 @@ import json
 import shlex
 
 import miles.utils.external_utils.ray_job as ray_job
-from miles.utils.external_utils.command_utils.base_backend import BaseCommandBackend
+from miles.utils.external_utils.command_utils.base_backend import BaseCommandBackend, _with_command_env_vars
 
 
 def patch_helper(monkeypatch, name: str, replacement, *, backend_class: type = BaseCommandBackend) -> None:
@@ -18,8 +18,10 @@ def record_commands(monkeypatch) -> list[str]:
     """
     commands: list[str] = []
 
-    def fake_exec_command(self, cmd: str, capture_output: bool = False, **kwargs) -> str | None:
-        commands.append(cmd)
+    def fake_exec_command(
+        self, cmd: str, capture_output: bool = False, command_env_vars: dict[str, str] | None = None, **kwargs
+    ) -> str | None:
+        commands.append(_with_command_env_vars(cmd, command_env_vars))
         return "0" if capture_output else None
 
     def fake_exec_command_multi_node(
@@ -28,14 +30,18 @@ def record_commands(monkeypatch) -> list[str]:
         capture_output: bool = False,
         num_nodes: int | None = None,
         num_gpus_per_node: int | None = None,
+        command_env_vars: dict[str, str] | None = None,
     ) -> list[str | None]:
-        commands.append(f"[multi_node num_nodes={num_nodes}] {cmd}")
+        commands.append(f"[multi_node num_nodes={num_nodes}] {_with_command_env_vars(cmd, command_env_vars)}")
         return ["0"]
 
-    def fake_run_launcher_owned_job(*, address, entrypoint, runtime_env):
+    def fake_run_launcher_owned_job(
+        *, address: str, entrypoint: str, runtime_env: dict, submission_id: str | None = None
+    ) -> None:
+        submission_args = f"--submission-id={shlex.quote(submission_id)} " if submission_id else ""
         commands.append(
             f"[launcher lifetime] ray job submit --address={shlex.quote(address)} "
-            f"--runtime-env-json={shlex.quote(json.dumps(runtime_env))} -- {entrypoint}"
+            f"{submission_args}--runtime-env-json={shlex.quote(json.dumps(runtime_env))} -- {entrypoint}"
         )
 
     monkeypatch.setattr(ray_job, "exec_command_cpu", lambda cmd, **kwargs: fake_exec_command(None, cmd, **kwargs))

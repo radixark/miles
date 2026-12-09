@@ -46,9 +46,11 @@ Training uses packed `--qkv-format thd` and supports sequence parallelism. Nativ
 
 The fused cuDNN indexer supports CP1, single-sequence CP batches, and complete multi-sequence CP query partitions. TP-local query slices of multi-sequence CP batches are rejected; select the reference implementation explicitly for that layout. Fused execution uses the configured cuDNN frontend directly and does not silently switch to reference scoring.
 
-`--miles-dsa-topk-backend` selects top-k for both implementations and is accepted by conversion, training, and the standalone `run_megatron` debug worker. This runtime selection does not change the checkpoint layout. The W4A16 test keeps `flashinfer` and `SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK=large`, preserving its top-k backend and tie policy when selecting native Megatron DSA.
+`--miles-dsa-topk-backend` selects top-k for both implementations and is accepted by conversion, training, and the standalone `run_megatron` debug worker. The default `canonical` returns the exact top-k with ties at the k-th score kept by the smaller key (the rule of SGLang's DSA top-k) in ascending key order; native Megatron DSA runs it as its exact `torch` top-k, and `torch` keeps the previous Miles selector. This runtime selection does not change the checkpoint layout. The W4A16 test keeps `flashinfer` and `SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK=large`, preserving its top-k backend and tie policy when selecting native Megatron DSA.
 
 Native DSA defaults to `--dsa-indexer-loss-coeff 0` and freezes its indexer parameters, because native top-k selection runs without gradients when the auxiliary objective is disabled. This excludes unused parameters from DDP and optimizer weight decay. A positive native loss coefficient keeps the indexer trainable and requires explicitly selecting the reference implementation with `--dsa-kernel-backend none` or `--attention-backend unfused` when using an external top-k backend.
+
+The Miles DSA implementation (`--dsa-impl miles`) has no indexer loss and always freezes its indexer (`wq_b`, `wk`, `k_norm`, `weights_proj`). Checkpoints saved before this freeze hold optimizer state for those parameters, so resuming one with optimizer state fails on the distributed optimizer's bucket sizes; resume it with `--no-load-optim`. Converted HF checkpoints, `release` checkpoints and LoRA runs are unaffected.
 
 Convert into a separate `torch_dist` directory when changing implementations: the native attention and indexer parameter names differ from the Miles checkpoint layout. Use the same implementation for conversion, checkpoint loading, and training. This selector applies to DSA training; SGLang rollout backend flags remain independent.
 
@@ -98,9 +100,8 @@ Always-on flags:
 
 ```bash
 --sglang-mem-fraction-static 0.70
---sglang-enable-dp-attention
 --sglang-ep-size <world_size>
---sglang-dp-size <world_size>
+--sglang-attn-dp-size <world_size>
 --sglang-moe-dense-tp-size 1
 --sglang-enable-dp-lm-head
 
@@ -108,7 +109,7 @@ Always-on flags:
 --sglang-page-size 64
 --sglang-dsa-decode-backend flashmla_sparse
 --sglang-dsa-prefill-backend flashmla_sparse
---sglang-attention-backend nsa
+--sglang-attention-backend dsa
 
 --sglang-max-running-requests 512
 --sglang-watchdog-timeout 3600

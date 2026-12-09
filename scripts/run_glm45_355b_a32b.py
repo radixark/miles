@@ -257,8 +257,7 @@ def _execute_train(args: ScriptArgs):
         sglang_attn_dp_size = sglang_world_size // sglang_attn_tp_size
         sglang_args += (
             f"--sglang-ep-size {sglang_world_size} "
-            "--sglang-enable-dp-attention "
-            f"--sglang-dp-size {sglang_attn_dp_size} "
+            f"--sglang-attn-dp-size {sglang_attn_dp_size} "
             "--sglang-moe-dense-tp-size 1 "
             "--sglang-enable-dp-lm-head "
             "--sglang-moe-runner-backend deep_gemm "
@@ -303,7 +302,6 @@ def _execute_train(args: ScriptArgs):
         f"--actor-num-gpus-per-node {args.num_gpus_per_node} "
         f"--num-gpus-per-node {args.num_gpus_per_node} "
         "--colocate "
-        "--use-fault-tolerance "
         f"--dump-details {args.output_dir}/{args.run_id}/dump_details "
         # TODO if good, also configure to other scripts
         "--router-health-success-threshold 1 "
@@ -326,21 +324,16 @@ def _execute_train(args: ScriptArgs):
         sglang_args += "--sglang-kv-cache-dtype fp8_e4m3 "
 
     if args.enable_mis:
-        config_text = f"""
-use_tis: true
-use_rs: {"true" if args.tis_use_rs else "false"}
-tis_level: "token"
-rs_level: "token"
-tis_mode: "truncate"
-tis_lower_bound: 0.5
-tis_upper_bound: 2.0
-rs_lower_bound: null
-rs_upper_bound: null
-rs_veto_threshold: 1.0e-4
-tis_batch_normalize: true
-""".strip()
         misc_args += (
-            f"--custom-config-path {command_utils.encode_pseudo_file(config_text)} "
+            "--use-tis "
+            f"{'--use-rs ' if args.tis_use_rs else ''}"
+            "--tis-level token "
+            "--rs-level token "
+            "--tis-mode truncate "
+            "--tis-lower-bound 0.5 "
+            "--tis-upper-bound 2.0 "
+            "--rs-veto-threshold 1.0e-4 "
+            "--tis-batch-normalize "
             "--custom-tis-function-path examples.infra_features.train_infer_mismatch_helper.mis.compute_mis_weights_with_cp "
         )
 

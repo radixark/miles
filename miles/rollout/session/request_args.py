@@ -1,26 +1,32 @@
 """Resolve chat arguments before rendering or forwarding a request.
 
-``prepare_chat_request`` owns a copy of the client's input. Config rules apply
-Session server constraints and retain what the client asked the response to
-carry. The session's sampling defaults fill the fields the client omitted. The TITO
-tokenizer then applies model rules to the same full request.
+``prepare_chat_request`` owns a copy of the client's input, except ``messages``,
+which it shares read-only. Config rules apply Session server constraints and
+retain what the client asked the response to carry. The session's sampling
+defaults fill the fields the client omitted. The TITO tokenizer then applies
+model rules to the same full request.
 
 After rendering and a successful generation, the session records the complete
 resolved request as ``turn_args``. A continuation supplies that history to the
 model resolver, which decides which fields inherit or must stay compatible.
 """
 
-import json
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
+import orjson
+
 from miles.rollout.generate_utils.rollout_topk_logprobs import configure_rollout_topk_logprobs_request
-from miles.rollout.generate_utils.sampling_mask import validate_sampling_support_request
+from miles.rollout.generate_utils.sampling_mask import (
+    configure_sampling_mask_request,
+    validate_sampling_support_request,
+)
 from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.errors import MessageValidationError
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer, extract_template_args
 from miles.utils.lora.utils import LORA_ADAPTER_NAME, lora_rollout_enabled
+from miles.utils.output_store.plan import FIELDS, OUTPUT_STORE_REQUEST_KEY, REPLAY_LAYER_SPLITS_KEY
 
 DEFAULT_TURN_ARGS_DROP_KEYS = ("input_ids", "messages")
 
@@ -35,8 +41,9 @@ def filter_turn_args(
 def parse_chat_request(body: bytes) -> dict[str, Any]:
     """Decode the JSON request body, treating an empty body as an empty dict."""
     try:
-        return json.loads(body) if body else {}
-    except json.JSONDecodeError as e:
+        # Reject invalid Unicode before tokenization or session rollback, matching the proxy encoder.
+        return orjson.loads(body) if body else {}
+    except orjson.JSONDecodeError as e:
         raise MessageValidationError(f"invalid JSON body: {e}") from e
 
 
@@ -77,11 +84,12 @@ def prepare_chat_request(
 
     ``turn_args`` is the continued turn's full request; ``None`` starts a root.
     ``sampling_defaults`` are the session's values for sampling fields the client omits.
-    Client input and recorded history remain unchanged.
+    Client input and recorded history remain unchanged: every field is copied, so rules may
+    edit nested values in place, except ``messages``. They are most of the request, no rule
+    resolves them, and they become the turn's recorded history, so they are shared read-only.
     """
-    request_args, response_intent = resolve_request_args_by_config(
-        deepcopy(client_args), config, evaluation=evaluation
-    )
+    owned_args = {key: value if key == "messages" else deepcopy(value) for key, value in client_args.items()}
+    request_args, response_intent = resolve_request_args_by_config(owned_args, config, evaluation=evaluation)
     apply_session_sampling_defaults(request_args, sampling_defaults or {}, evaluation=evaluation)
     try:
         request_args = tito_tokenizer.resolve_request_args(request_args, turn_args=turn_args)
@@ -107,9 +115,52 @@ def prepare_chat_request(
             request_args["return_sampling_mask"] = True
         else:
             request_args.pop("return_sampling_mask", None)
+    # The launch flag owns the output store, as it owns the replay outputs, and the run's pipeline layout owns the
+    # layer splits: a client's values are replaced.
+    request_args.pop(OUTPUT_STORE_REQUEST_KEY, None)
+    request_args.pop(REPLAY_LAYER_SPLITS_KEY, None)
+    if (
+        config.output_store_backend_config is not None
+        and not evaluation
+        and any(request_args.get(field.request_key) for field in FIELDS)
+    ):
+        request_args[OUTPUT_STORE_REQUEST_KEY] = True
+        if config.replay_layer_splits:
+            request_args[REPLAY_LAYER_SPLITS_KEY] = list(config.replay_layer_splits)
+    configure_sampling_mask_request(request_args)
     return PreparedChatRequest(
         body=request_args, template_args=extract_template_args(request_args), response_intent=response_intent
     )
+
+
+def fit_reply_to_max_seq_len(request_args: dict[str, Any], *, prompt_len: int, max_seq_len: int | None) -> None:
+    """Cap the rendered request's reply in place so prompt and reply fit the session's ``max_seq_len``.
+
+    ``None`` leaves the request as sent. A prompt that leaves no room for a reply is refused.
+    """
+    if max_seq_len is None:
+        return
+    assert_room_for_reply(prompt_len=prompt_len, max_seq_len=max_seq_len)
+    room = max_seq_len - prompt_len
+    caps = [key for key in ("max_tokens", "max_completion_tokens") if request_args.get(key) is not None]
+    # The session's limit wins over a larger client cap. A client that sent none gets the room left.
+    for key in caps:
+        request_args[key] = min(request_args[key], room)
+    if not caps:
+        request_args["max_tokens"] = room
+    # The limit lowers a client floor above the room too, as SGLang refuses a min_tokens over max_tokens.
+    if request_args.get("min_tokens") is not None:
+        request_args["min_tokens"] = min(request_args["min_tokens"], room)
+
+
+def assert_room_for_reply(*, prompt_len: int, max_seq_len: int) -> None:
+    """Refuse a prompt of ``prompt_len`` tokens that leaves no room for a reply within ``max_seq_len``."""
+    if prompt_len >= max_seq_len:
+        # OpenAI's context-length wording, which agent clients such as litellm match on.
+        raise MessageValidationError(
+            f"This model's maximum context length is {max_seq_len} tokens. However, your request has "
+            f"{prompt_len} input tokens. Please reduce the length of the input messages."
+        )
 
 
 def apply_session_sampling_defaults(
@@ -176,6 +227,13 @@ def resolve_request_args_by_config(
             f"routed_experts_start_len={value!r} is not accepted: R3 offsets are computed by the session server"
         )
     request_args.pop("routed_experts_start_len", None)
+    # The session server sets this key in training; eval engines run without forcing, so eval drops a client key.
+    if not evaluation and (value := request_args.get("routed_experts_session_key")) is not None:
+        raise MessageValidationError(
+            f"routed_experts_session_key={value!r} is not accepted: routing replay forcing keys are set by "
+            "the session server"
+        )
+    request_args.pop("routed_experts_session_key", None)
     if (value := request_args.get("logprob_start_len")) is not None:
         raise MessageValidationError(
             f"logprob_start_len={value!r} is not accepted: not supported on the session chat path"

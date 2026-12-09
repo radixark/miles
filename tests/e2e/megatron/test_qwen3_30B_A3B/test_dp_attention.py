@@ -1,5 +1,5 @@
 """E2E for sglang dp-attention x rollout-side DP schedule: with
---sglang-enable-dp-attention the router runs dp-aware request dispatch
+--sglang-attn-dp-size the router runs dp-aware request dispatch
 (worker urls carry an @<rank> suffix, requests are hashed onto attention
 DP ranks), which reshuffles sample completion order. The rollout-side
 schedule must stay order-insensitive: grouping keys on rollout_id, so the
@@ -17,14 +17,16 @@ register_cuda_ci(
     labels=["megatron", "short"],
     hardware=["hopper", "blackwell"],
     nightly=True,
+    num_gpus=4,
 )
-register_rocm_ci(est_time=800, suite="nightly-stage-c-4-gpu-mi350", labels=["megatron", "short"])
+register_rocm_ci(est_time=800, suite="stage-c-4-gpu-mi350", labels=["megatron", "short"], nightly=True)
 
 register_ci_gate(metric_key="train/grad_norm")
 register_ci_gate(metric_key="train/ppo_kl")
 register_ci_gate(metric_key="train/train_rollout_logprob_abs_diff")
 register_ci_gate(metric_key="train/train_rollout_kl")
 register_ci_gate(metric_key="rollout/raw_reward")
+register_ci_gate(metric_key="perf/actor_train_mfu")
 
 CASE = CaseConfig(
     num_gpus_per_node=4,
@@ -33,8 +35,7 @@ CASE = CaseConfig(
     tp_size=1,
     ep_size=2,
     rollout_num_gpus_per_engine=4,
-    sglang_dp_size=4,
-    sglang_enable_dp_attention=True,
+    sglang_attn_dp_size=4,
 )
 
 

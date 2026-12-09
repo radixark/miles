@@ -4,8 +4,10 @@ from tests.ci.ci_register import register_cuda_ci, register_rocm_ci
 
 from miles.utils.external_utils import command_utils
 
-register_cuda_ci(est_time=900, suite="stage-c-2-gpu-h200", labels=["ckpt"], hardware=["hopper", "blackwell"])
-register_rocm_ci(est_time=1500, suite="nightly-stage-c-2-gpu-mi350", labels=["ckpt"])
+register_cuda_ci(
+    est_time=900, suite="stage-c-2-gpu-h200", labels=["ckpt"], hardware=["hopper", "blackwell"], num_gpus=2
+)
+register_rocm_ci(est_time=1500, suite="stage-c-2-gpu-mi350", labels=["ckpt"])
 
 ENABLE_EVAL = bool(int(os.environ.get("MILES_TEST_ENABLE_EVAL", "1")))
 
@@ -87,7 +89,7 @@ def execute(mode: str = "", ckpt_step: int | None = None):
         "--kl-loss-coef 0.00 "
         "--kl-loss-type k1 "
         "--kl-coef 0.00 "
-        "--entropy-coef 0.00 "
+        "--entropy-coef 0.01 "  # moves the weights even at reward 0, so the resumed weights differ from HF
         "--eps-clip 0.2 "
     )
 

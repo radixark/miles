@@ -245,8 +245,7 @@ def _execute_train(args: ScriptArgs):
         f"--sglang-tp-size {sglang_world_size} "
         f"--sglang-ep-size {sglang_world_size} "
         # dp attention
-        "--sglang-enable-dp-attention "
-        f"--sglang-dp-size {sglang_attn_dp_size} "
+        f"--sglang-attn-dp-size {sglang_attn_dp_size} "
         "--sglang-moe-dense-tp-size 1 "
         "--sglang-enable-dp-lm-head "
         # enable deepep for sglang
@@ -283,7 +282,6 @@ def _execute_train(args: ScriptArgs):
         f"--actor-num-gpus-per-node {args.num_gpus_per_node} "
         f"--num-gpus-per-node {args.num_gpus_per_node} "
         "--colocate "
-        "--use-fault-tolerance "
         f"--dump-details {args.output_dir}/{args.run_id}/dump_details "
     )
 

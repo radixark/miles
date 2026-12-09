@@ -18,9 +18,13 @@ import pytest
 import requests
 import safetensors.numpy
 from fastapi.responses import JSONResponse
+from tests.fast.fixtures.args_fixtures import sglang_router_args
+from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 from tests.fast.router.test_sessions import _create_session, _post_chat
 
+from miles.backends.megatron_utils.megatron_config import MegatronConfig
 from miles.rollout.session.config import compute_session_server_config
+from miles.rollout.session.samples.codec import decode_samples_and_merge_input_sample
 from miles.rollout.session.server import SessionServer
 from miles.rollout.session.v2 import core as session_core_v2
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer
@@ -29,6 +33,7 @@ from miles.utils.http_utils import find_available_port
 from miles.utils.lora.utils import LORA_ADAPTER_NAME
 from miles.utils.test_utils.mock_sglang_server import MockSGLangServer, ProcessResult, with_mock_server
 from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
+from miles.utils.types import Sample, WeightVersionSpan
 
 
 @contextmanager
@@ -45,22 +50,31 @@ def _serve_router(extra_args: dict | None = None):
             "chat_template_path": None,
             "apply_chat_template_kwargs": {"enable_thinking": False},
             "tito_model": "default",
+            "allow_stop_token_replace": False,
+            "allow_truncated_continuation": False,
             "use_rollout_routing_replay": False,
+            "use_rollout_routing_replay_forcing": False,
             "use_rollout_indexer_replay": False,
+            "rollout_indexer_topk_num_streams": None,
+            "replay_layer_splits": [],
             "use_sampling_support_replay": False,
+            "use_output_store": False,
             "rollout_top_logprobs_num": 0,
             "rollout_sampling_logprobs_mode": "selected",
-            "sglang_speculative_algorithm": None,
+            "sglang": make_sglang_config(speculative_algorithm=None),
             "num_layers": None,
-            "moe_router_topk": None,
+            "raw_megatron": MegatronConfig(trainers=[], base_args={}),
             "save_debug_trajectory_data": None,
             "lora_rank": 0,
             "lora_adapter_path": None,
+            "lora_train_only": False,
             "use_session_server": "v2",
+            "session_message_matcher": "strict",
             "session_server_instance_id": uuid.uuid4().hex,
             "pause_generation_mode": "retract",
             "session_sample_picker_path": "miles.rollout.session.v2.picker_hub.drop_same_prompt_retries",
             "session_sample_postprocessor_path": "miles.rollout.session.v2.postprocessor_hub.default_postprocess",
+            **sglang_router_args("manual"),
         }
         args_values.update(extra_args or {})
         args = SimpleNamespace(**args_values)
@@ -314,6 +328,22 @@ class TestRollbackPins:
         assert len(records) == 2
         assert records[-1]["request"]["messages"][-1] == self.T1_DIFF
 
+    def test_a_keyed_session_stamps_every_turn_of_a_divergent_retry(self, router_env):
+        """The turns before a branch, and the branch itself, all go out under the session key, not the client's."""
+        session_id = _create_session(router_env.url, extra_key=TestSessionExtraKey.KEY)
+        client_body = {"extra_key": "mine"}
+        marker = len(router_env.backend.request_log)
+
+        first = _post_chat(router_env.url, session_id, {"messages": [self.U1], **client_body})
+        a1 = first.json()["choices"][0]["message"]
+        second = _post_chat(router_env.url, session_id, {"messages": [self.U1, a1, self.T1], **client_body})
+        retry = _post_chat(router_env.url, session_id, {"messages": [self.U1, a1, self.T1_DIFF], **client_body})
+
+        assert [first.status_code, second.status_code, retry.status_code] == [200, 200, 200]
+        proxied = router_env.backend.request_log[marker:]
+        assert len(proxied) == 3
+        assert [body["extra_key"] for body in proxied] == [TestSessionExtraKey.KEY] * 3
+
     def test_deep_divergence_branches_and_keeps_both_lines(self, router_env):
         """Was the deep-rollback 400 pin: a divergence beyond one generation now
         branches at the deep anchor (200), the abandoned deep line stays in the
@@ -490,6 +520,38 @@ def _decode_samples_meta(payload: bytes) -> dict:
     return json.loads(tensors["_samples_meta"].tobytes().decode("utf-8"))
 
 
+class TestPrefillWeightVersions:
+    def test_prefill_weight_versions_reach_the_collected_sample(self):
+        """Prompt KV version spans the engine reports for a chat turn land on that turn's call in the assembled sample."""
+        fixture_response = MockSGLangServer._compute_chat_completions_response
+
+        def stamped_response(mock_self, payload: dict) -> dict:
+            response = fixture_response(mock_self, payload)
+            meta = response["choices"][0]["meta_info"]
+            num_prompt_tokens = len(payload["input_ids"])
+            meta["weight_versions"] = [{"version": "4", "start": 0, "end": meta["completion_tokens"]}]
+            meta["prefill_weight_versions"] = [
+                {"version": "1", "start": 0, "end": 2},
+                {"version": "4", "start": 2, "end": num_prompt_tokens},
+            ]
+            return response
+
+        with patch.object(MockSGLangServer, "_compute_chat_completions_response", new=stamped_response):
+            with _serve_router() as env:
+                session_id = _create_session(env.url)
+                resp = _post_chat(env.url, session_id, {"messages": [{"role": "user", "content": "What is 1+2?"}]})
+                assert resp.status_code == 200
+                num_prompt_tokens = len(env.backend.request_log[-1]["input_ids"])
+
+                resp = requests.post(f"{env.url}/sessions/{session_id}/samples", json={}, timeout=10.0)
+
+        assert resp.status_code == 200
+        [sample] = decode_samples_and_merge_input_sample(resp.content, Sample()).samples
+        [call] = sample.weight_versions
+        assert call.spans == [WeightVersionSpan("4", num_prompt_tokens, len(sample.tokens))]
+        assert call.prefill_spans == [WeightVersionSpan("1", 0, 2), WeightVersionSpan("4", 2, num_prompt_tokens)]
+
+
 class TestTruncationAndCompaction:
     U1 = {"role": "user", "content": "What is 1+2?"}
     T1 = {"role": "tool", "content": "tool-result-1", "tool_call_id": "t0"}
@@ -539,7 +601,7 @@ class TestTruncationAndCompaction:
         assert nodes[1]["parent"] == nodes[0]["id"]
 
 
-# ── additional R3 (non-retract pause modes): request offsets on the tree ──
+# ── additional R3: request offsets on the tree ──
 
 
 class TestAdditionR3RequestOffsetV2:
@@ -549,7 +611,7 @@ class TestAdditionR3RequestOffsetV2:
         data = requests.get(f"{url}/sessions/{session_id}", timeout=5.0).json()
         return data["metadata"]["accumulated_token_ids"]
 
-    @pytest.mark.parametrize("mode", ["abort", "in_place"])
+    @pytest.mark.parametrize("mode", ["abort", "in_place", "retract"])
     def test_incremental_offsets_across_turns_and_branches(self, mode):
         with _serve_router({"use_rollout_routing_replay": True, "pause_generation_mode": mode}) as env:
             session_id = _create_session(env.url)
@@ -590,10 +652,131 @@ class TestAdditionR3RequestOffsetV2:
             assert branch_body["routed_experts_start_len"] == len(checkpoint1) - 1
             assert len(checkpoint1) - 1 < len(checkpoint2) - 1
 
-    def test_retract_request_has_no_start_len(self):
-        with _serve_router({"use_rollout_routing_replay": True, "pause_generation_mode": "retract"}) as env:
-            session_id = _create_session(env.url)
-            assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 200
-            body = env.backend.request_log[-1]
-            assert body["return_routed_experts"] is True
-            assert "routed_experts_start_len" not in body
+
+class TestSessionExtraKey:
+    MESSAGES = [{"role": "user", "content": "partition me"}]
+    KEY = "train:-:7"
+
+    @pytest.mark.parametrize(
+        "client_body",
+        [{}, {"extra_key": KEY}, {"extra_key": "mine"}, {"extra_key": None}],
+        ids=["absent", "same", "different", "null"],
+    )
+    def test_a_keyed_session_stamps_its_key_on_every_chat_completion(self, router_env, client_body):
+        """Every backend request of a keyed session carries the session key, whatever extra_key the client sent."""
+        session_id = _create_session(router_env.url, extra_key=self.KEY)
+
+        first = _post_chat(router_env.url, session_id, {"messages": self.MESSAGES, **client_body})
+        assert first.status_code == 200
+        assert router_env.backend.request_log[-1]["extra_key"] == self.KEY
+
+        second_messages = [*self.MESSAGES, first.json()["choices"][0]["message"], {"role": "user", "content": "more"}]
+        second = _post_chat(router_env.url, session_id, {"messages": second_messages, **client_body})
+        assert second.status_code == 200
+        assert router_env.backend.request_log[-1]["extra_key"] == self.KEY
+
+    def test_a_keyed_session_stamps_a_failed_turn_and_its_retry(self, router_env):
+        """A backend-rejected turn and the retry after it both go out under the session key, not the client's."""
+        session_id = _create_session(router_env.url, extra_key=self.KEY)
+        body = {"messages": self.MESSAGES, "extra_key": "mine"}
+
+        async def log_and_reject(self, request, compute_fn):
+            self.request_log.append(await request.json())
+            return JSONResponse(content={"error": "context too long"}, status_code=400)
+
+        with patch.object(MockSGLangServer, "_handle_generate_like_request", new=log_and_reject):
+            failed = _post_chat(router_env.url, session_id, body)
+        assert failed.status_code == 400
+        assert router_env.backend.request_log[-1]["extra_key"] == self.KEY
+
+        retry = _post_chat(router_env.url, session_id, body)
+        assert retry.status_code == 200
+        assert router_env.backend.request_log[-1]["extra_key"] == self.KEY
+
+    def test_an_unkeyed_session_proxies_the_client_key_as_is(self, router_env):
+        """With the partition off the session is unkeyed, so the server neither rewrites nor injects extra_key."""
+        session_id = _create_session(router_env.url)
+
+        response = _post_chat(router_env.url, session_id, {"messages": self.MESSAGES, "extra_key": "mine"})
+
+        assert response.status_code == 200
+        assert router_env.backend.request_log[-1]["extra_key"] == "mine"
+
+
+class TestSessionPriority:
+    def test_session_priority_overrides_client_priority(self, router_env):
+        session_id = _create_session(router_env.url, priority=3)
+        response = _post_chat(
+            router_env.url, session_id, {"messages": [{"role": "user", "content": "hi"}], "priority": 99}
+        )
+        assert response.status_code == 200
+        assert router_env.backend.request_log[-1]["priority"] == 3
+
+
+class TestSessionFitMaxSeqLen:
+    """A session created with max_seq_len fits each turn to it, and a prompt with no room is a 400."""
+
+    USER = {"role": "user", "content": "hi"}
+
+    def test_the_forwarded_max_tokens_fits_the_room_left(self, router_env):
+        session_id = _create_session(router_env.url, max_seq_len=10_000)
+
+        resp = _post_chat(router_env.url, session_id, {"messages": [self.USER], "max_tokens": 50_000})
+
+        assert resp.status_code == 200
+        forwarded = router_env.backend.request_log[-1]
+        assert forwarded["max_tokens"] == 10_000 - len(forwarded["input_ids"])
+
+    def test_a_session_without_a_limit_forwards_max_tokens_as_sent(self, router_env):
+        session_id = _create_session(router_env.url)
+
+        resp = _post_chat(router_env.url, session_id, {"messages": [self.USER], "max_tokens": 50_000})
+
+        assert resp.status_code == 200
+        assert router_env.backend.request_log[-1]["max_tokens"] == 50_000
+
+    def test_a_prompt_with_no_room_is_refused_without_reaching_the_backend_or_the_session(self, router_env):
+        session_id = _create_session(router_env.url, max_seq_len=1_000)
+        first = _post_chat(router_env.url, session_id, {"messages": [self.USER]})
+        assert first.status_code == 200
+        a1 = first.json()["choices"][0]["message"]
+        sent = len(router_env.backend.request_log)
+
+        too_long = {"role": "user", "content": "word " * 2_000}
+        refused = _post_chat(router_env.url, session_id, {"messages": [self.USER, a1, too_long]})
+
+        assert refused.status_code == 400
+        assert "Please reduce the length of the input messages" in refused.json()["error"]
+        assert len(router_env.backend.request_log) == sent
+        records = requests.get(f"{router_env.url}/sessions/{session_id}", timeout=5.0).json()["records"]
+        assert len(records) == 1
+        follow_up = _post_chat(
+            router_env.url, session_id, {"messages": [self.USER, a1, {"role": "user", "content": "ok"}]}
+        )
+        assert follow_up.status_code == 200
+
+    def test_a_reply_cut_at_the_limit_makes_the_next_turn_a_context_length_400_not_a_409(self, router_env):
+        # The limit is exactly the first turn, so its cap is the whole reply and the reply ends by length.
+        probe = _post_chat(router_env.url, _create_session(router_env.url), {"messages": [self.USER]})
+        usage = probe.json()["usage"]
+        session_id = _create_session(router_env.url, max_seq_len=usage["prompt_tokens"] + usage["completion_tokens"])
+        fixture_response = MockSGLangServer._compute_chat_completions_response
+
+        def length_finish(self, payload: dict) -> dict:
+            response = fixture_response(self, payload)
+            response["choices"][0]["finish_reason"] = "length"
+            return response
+
+        with patch.object(MockSGLangServer, "_compute_chat_completions_response", new=length_finish):
+            first = _post_chat(router_env.url, session_id, {"messages": [self.USER]})
+        assert first.status_code == 200
+        assert router_env.backend.request_log[-1]["max_tokens"] == usage["completion_tokens"]
+        a1 = first.json()["choices"][0]["message"]
+
+        # The router fixture has no truncated continuation, so the render alone would answer 409.
+        extend = _post_chat(
+            router_env.url, session_id, {"messages": [self.USER, a1, {"role": "user", "content": "ok"}]}
+        )
+
+        assert extend.status_code == 400
+        assert "Please reduce the length of the input messages" in extend.json()["error"]

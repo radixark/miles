@@ -13,6 +13,7 @@ register_cuda_ci(
     hardware=["hopper", "blackwell"],
     disabled="needs a CI image with GLM-5.3-Flash sglang support (branch sglang-miles-glm53); "
     "re-enable once it lands.",
+    num_gpus=8,
 )
 
 register_ci_gate(metric_key="train/grad_norm")
@@ -20,6 +21,7 @@ register_ci_gate(metric_key="train/ppo_kl")
 register_ci_gate(metric_key="train/train_rollout_logprob_abs_diff")
 register_ci_gate(metric_key="train/train_rollout_kl")
 register_ci_gate(metric_key="rollout/raw_reward")
+register_ci_gate(metric_key="perf/actor_train_mfu")
 
 _MODEL_ORG = "CharyZeng"
 
@@ -27,6 +29,7 @@ _MODEL_ORG = "CharyZeng"
 def _args() -> ScriptArgs:
     return ScriptArgs.from_env(
         model_name="GLM-5.3-Flash-4layer",
+        ckpt_dir="/root/models",
         num_nodes=1,
         num_gpus_per_node=8,
         num_rollout=5,
@@ -39,8 +42,6 @@ def _args() -> ScriptArgs:
 
 def prepare(args: ScriptArgs):
     U = args.create_backend()
-    os.environ["CONVERT_KEEP_PP1"] = "1"
-    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
     U.exec_command_cpu(f"mkdir -p {args.model_dir} {args.ckpt_dir} {args.data_dir}")
     U.exec_command_cpu(f"hf download {_MODEL_ORG}/{args.model_name} --local-dir {args.hf_checkpoint}")
     U.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
@@ -52,6 +53,7 @@ def prepare(args: ScriptArgs):
         hf_checkpoint=args.hf_checkpoint,
         megatron_path=args.megatron_path,
         extra_args="--tensor-model-parallel-size 2 --pipeline-model-parallel-size 1",
+        command_env_vars={"CONVERT_KEEP_PP1": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1"},
     )
 
 

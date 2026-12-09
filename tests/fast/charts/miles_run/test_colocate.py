@@ -13,9 +13,9 @@ from tests.fast.charts.utils import (
     with_object_names,
 )
 from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.values import utils as values_utils
+from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.values.utils import build_values_as_launched
 
 from miles.utils.external_utils.colocate_pairing.pods import _GATE_NAME, release_patch
-from miles.utils.external_utils.command_utils.helm_backend.launcher.values.builder import build_values
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.helm_values_types import (
     _PLATFORM_OWNED_ENV_VARS,
 )
@@ -25,6 +25,7 @@ from miles.utils.workers.env_vars import (
     NAMESPACE_ENV_VAR,
     PLATFORM_IDENTITY_ENV_VARS,
     POD_INDEX_ENV_VAR,
+    POD_IP_ENV_VAR,
     RELEASE_ENV_VAR,
     SUBPROCESS_INDEX_ENV_VAR,
 )
@@ -132,7 +133,7 @@ class TestColocatedEnginePool:
 
     def test_requests_no_gpus_of_its_own(self):
         """The trainer requests the whole node, and two claims on one gpu would never both schedule."""
-        assert colocated_engine_pod()["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == 0
+        assert colocated_engine_pod()["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == "0"
 
     def test_zeroes_a_gpu_request_the_pool_declared_for_itself(self):
         """A request left above the zeroed limit is rejected outright, so the engine never runs at all."""
@@ -140,8 +141,8 @@ class TestColocatedEnginePool:
         pod = colocated_engine_pod("--set-json", f"run.inferenceEngines={json.dumps(with_object_names(engines))}")
 
         assert pod["containers"][0]["resources"] == {
-            "limits": {"nvidia.com/gpu": 0},
-            "requests": {"nvidia.com/gpu": 0},
+            "limits": {"nvidia.com/gpu": "0"},
+            "requests": {"nvidia.com/gpu": "0"},
         }
 
     def test_gives_a_second_colocated_pool_the_same_treatment(self):
@@ -150,7 +151,7 @@ class TestColocatedEnginePool:
 
         assert pod["schedulingGates"] == [GATE]
         assert pod["hostIPC"] is True
-        assert pod["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == 0
+        assert pod["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == "0"
 
     def test_is_told_which_card_of_the_node_the_pairing_gave_it(self):
         """The controller writes that annotation in the patch that releases the gate, before the pod runs."""
@@ -208,7 +209,7 @@ class TestDisaggregatedRun:
         assert "schedulingGates" not in pod
         assert "hostIPC" not in pod
         assert not _env_names(pod["containers"][0]) & {"NVIDIA_VISIBLE_DEVICES", BASE_GPU_ID_ENV_VAR}
-        assert pod["containers"][0]["resources"] == {"limits": {"nvidia.com/gpu": 8}}
+        assert pod["containers"][0]["resources"] == {"limits": {"nvidia.com/gpu": "8"}}
 
     def test_installs_no_pairing_controller(self):
         """A run whose engines have their own nodes must not gain a controller with pod write rights."""
@@ -277,7 +278,15 @@ class TestAPoolTheConfigDoesNotName:
 @requires_helm
 class TestTheVariablesThePlatformOwns:
     @pytest.mark.parametrize(
-        "name", [CELL_INDEX_ENV_VAR, POD_INDEX_ENV_VAR, BASE_GPU_ID_ENV_VAR, NAMESPACE_ENV_VAR, RELEASE_ENV_VAR]
+        "name",
+        [
+            CELL_INDEX_ENV_VAR,
+            POD_INDEX_ENV_VAR,
+            POD_IP_ENV_VAR,
+            BASE_GPU_ID_ENV_VAR,
+            NAMESPACE_ENV_VAR,
+            RELEASE_ENV_VAR,
+        ],
     )
     @pytest.mark.parametrize("section", ["infra", "run"])
     def test_the_schema_refuses_one_in_a_values_environment(self, section: str, name: str):
@@ -301,7 +310,13 @@ class TestTheTwoListsOfPlatformVariables:
         reserved = set(_PLATFORM_OWNED_ENV_VARS)
         identity = set(PLATFORM_IDENTITY_ENV_VARS)
 
-        assert reserved - identity == {"PYTHONPATH", BASE_GPU_ID_ENV_VAR, NAMESPACE_ENV_VAR, RELEASE_ENV_VAR}
+        assert reserved - identity == {
+            "PYTHONPATH",
+            BASE_GPU_ID_ENV_VAR,
+            NAMESPACE_ENV_VAR,
+            RELEASE_ENV_VAR,
+            POD_IP_ENV_VAR,
+        }
         assert identity - reserved == {SUBPROCESS_INDEX_ENV_VAR}
 
 
@@ -317,7 +332,9 @@ class TestTheNamesTheChartWritesAreTheNamesTheSchemaReserves:
 def _sub_node_engine_argv() -> list[str]:
     specs = [values_utils.engine(num_cells=2, gpus_per_engine=4), values_utils.trainer(num_cells=1, gpus_per_cell=8)]
     plan = values_utils.LAYOUT.model_copy(update={"colocate": True})
-    return build_values(specs, plan).as_values()["run"]["inferenceEngines"][0]["command"]
+    return build_values_as_launched(specs, plan, scaling=values_utils.SCALING).as_values()["run"]["inferenceEngines"][
+        0
+    ]["command"]
 
 
 @requires_helm
