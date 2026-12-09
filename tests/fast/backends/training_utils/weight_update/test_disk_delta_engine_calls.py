@@ -202,6 +202,7 @@ def test_initial_sync_encodes_loaded_trainer_from_hf_baseline(tmp_path, changed)
     calls = []
     protocol.rollout_engines = [_RecordingApiClient(calls)]
     protocol.is_sender = True
+    protocol._publishes = True
 
     def buckets(materialize):
         assert materialize
