@@ -301,3 +301,10 @@ def test_a_dispatch_refuses_what_it_cannot_select(tmp_path, labels, stages, erro
 
     assert result.returncode == 1
     assert error in result.stderr
+
+
+def test_a_called_release_run_resolves_without_dispatch_labels():
+    # release-branch-cut.yml calls pr-test.yml, whose inherited event_name is workflow_dispatch.
+    policy = resolve_workflow_inputs("workflow_dispatch", "", "", cadence_override="release")
+
+    assert policy.cadence == "release"

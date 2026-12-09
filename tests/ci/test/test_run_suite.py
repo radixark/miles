@@ -863,6 +863,8 @@ class TestRocmWorkflowScopeSeam:
         assert "--labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}" in command
         assert "--match-all-labels" not in command
         assert "DISPATCH_LABELS: ${{ inputs.labels || '' }}" in workflow
+        assert "      labels:\n        description:" in workflow
+        assert "required: true\n        type: string\n      ci_megatron_pr" in workflow.split("      labels:", 1)[1]
         assert workflow.count("AMD_WANDB_API_KEY: ${{ secrets.AMD_WANDB_API_KEY }}") == 4
         assert "secrets.WANDB_API_KEY" not in workflow
         assert "needs.resolve-ci-policy.result == 'success'" in stage
