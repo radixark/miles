@@ -160,6 +160,7 @@ def _make_protocol(checkpoint: Path, tmp_path: Path) -> UpdateWeightFromDiskDelt
     protocol.rollout_engines = []
     protocol.is_sender = True
     protocol._publishes = True
+    protocol._pinned_budget = 32 << 30
     return protocol
 
 
@@ -304,7 +305,9 @@ def test_a_rank_past_the_first_of_its_replica_set_publishes_only_ungathered_expe
     with (
         patch(f"{_DELTA_MODULE}.get_data_replica_rank_and_size", return_value=(1, 2)) as replica,
         patch(f"{_DELTA_MODULE}.create_rollout_cell_updaters", return_value={}),
+        patch(f"{_DELTA_MODULE}.dist") as distributed,
     ):
+        distributed.get_world_size.return_value = 4
         protocol.connect(
             rollout_engines=[],
             engine_gpu_counts=None,
@@ -317,4 +320,6 @@ def test_a_rank_past_the_first_of_its_replica_set_publishes_only_ungathered_expe
 
     assert not protocol.is_sender
     assert protocol._publishes == publishes
+    # four publishing ranks share the pinned staging budget one sender has to itself
+    assert protocol._pinned_budget == (32 << 30) // (4 if publishes else 1)
     assert replica.call_args.args[1] == WeightUpdatePlacement(gather_pp=False)
