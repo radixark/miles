@@ -213,7 +213,7 @@ jobs:
             local token digest
             token=$(curl -fsS --max-time 20 \
               "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${image_repository}:pull" \
-              | sed -n 's/.*"token":"\([^"]*\)".*/\1/p') || return 1
+              | sed -n 's/.*"token" *: *"\([^"]*\)".*/\1/p') || return 1
             [ -n "$token" ] || return 1
             digest=$(curl -fsSI --max-time 20 -H "Authorization: Bearer $token" \
               -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
