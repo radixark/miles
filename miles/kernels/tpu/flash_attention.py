@@ -216,7 +216,7 @@ def _register_ops(window_size: int | None):
 _forward_op, _backward_op = _register_ops(None)
 
 
-def _flash_attention(q, k, v, *, segment_ids, scale, forward_op) -> torch.Tensor:
+def _flash_attention(q, k, v, *, segment_ids, forward_op, scale=None) -> torch.Tensor:
     head_dim = q.shape[-1]
     if scale is not None and abs(scale * math.sqrt(head_dim) - 1.0) > 1e-6:
         q = q * (scale * math.sqrt(head_dim))  # the kernel applies 1/sqrt(head_dim)
