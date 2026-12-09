@@ -144,8 +144,9 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
             )
             self.is_sender = replica_rank == 0
         self._publishes = self.is_sender or not placement.gather_ep
+        every_rank_publishes = placement.spread_across_replicas or not placement.gather_ep
         # Pinned staging buffers are sized from a host-memory budget; when every rank publishes, the ranks split it.
-        self._pinned_budget = _PINNED_BUDGET_BYTES // (1 if placement.gather_ep else dist.get_world_size())
+        self._pinned_budget = _PINNED_BUDGET_BYTES // (dist.get_world_size() if every_rank_publishes else 1)
 
     def begin_sync(self, weight_version: int, iter_buckets) -> bool:
         # Capture the HF baseline before the first publication.

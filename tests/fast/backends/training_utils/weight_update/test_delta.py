@@ -315,6 +315,16 @@ def test_every_rank_takes_its_share_of_spread_tensors(tmp_path: Path) -> None:
 
     assert protocol.is_sender
     assert protocol._publishes
+    assert protocol._pinned_budget == (32 << 30) // 4
+
+
+def test_spread_tensors_split_the_pinned_budget_even_with_gathered_experts(tmp_path: Path) -> None:
+    placement = WeightUpdatePlacement(gather_pp=False, gather_ep=True, spread_across_replicas=True)
+
+    protocol = _connect(tmp_path, placement, replica_rank=1)
+
+    assert protocol.is_sender
+    assert protocol._pinned_budget == (32 << 30) // 4
 
 
 def _connect(tmp_path: Path, placement: WeightUpdatePlacement, *, replica_rank: int) -> UpdateWeightFromDiskDelta:
