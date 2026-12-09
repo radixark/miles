@@ -391,13 +391,10 @@ def _train(args: ScriptArgs) -> None:
         extra_env_vars={
             "NCCL_CUMEM_ENABLE": "1",
             "NCCL_NVLS_ENABLE": "0",
+            # as SGLang's deterministic mode: tree all-reduce on a fixed channel count
             "NCCL_ALGO": "allreduce:tree",
-            # Match the team server's deterministic NCCL channels on every rank.
             "NCCL_MIN_NCHANNELS": "8",
             "NCCL_MAX_NCHANNELS": "8",
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "RAY_USAGE_STATS_ENABLED": "0",
-            "DO_NOT_TRACK": "1",
         },
     )
 
