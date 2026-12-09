@@ -147,9 +147,9 @@ cookbook only requires `tinker>=0.35`, so install the SDK pin explicitly. It sup
   that created it. Each client has its own prefix cache, which is kept across
   saves, so new tokens can be generated over prefixes computed with older weights.
   Logprobs are those of the distribution each token was sampled from; treat the
-  samples as off-policy. Inflight saves take no name or TTL and the gateway
-  deletes them as newer ones replace them. Requires engines without pipeline
-  parallelism.
+  samples as off-policy. Inflight saves take no name or TTL; later inflight
+  saves delete the older ones, and a model's last ones stay on disk. Requires
+  engines without pipeline parallelism.
 
 - Checkpoints: `ttl_seconds` on every save, `set_checkpoint_ttl`, and
   `delete_checkpoint`. Expired checkpoints are deleted by the gateway.
