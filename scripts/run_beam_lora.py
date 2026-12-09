@@ -12,23 +12,22 @@ full-parameter training. Only what LoRA needs changes:
     but turns unstable after ~100 steps, as the adapter's effective step grows
     with |B|;
   - rollout routing replay is on by default;
-  - the adapter's optimizer state (~4.7B params) fits on the GPUs, so the
-    NVMe-streamed optimizer is dropped (it does not support LoRA);
+  - the adapter's optimizer state fits on the GPUs, so the NVMe-streamed
+    optimizer is dropped (it does not support LoRA);
   - expert-TP 1: expert LoRA under expert-TP > 1 is wrong in Megatron-Bridge
     (forward, backward and export), so experts shard by EP only.
 
 32 GPUs = 16 trainers (TP8/EP16/expert-TP1, DP2) + one TP16 SGLang engine.
 The frozen BF16 base is ~62 GB per trainer GPU. Weight updates broadcast only
-the adapter (~8.7 GB) into the engine; requires Reflection SGLang with streamed
-LoRA updates (register_lora_adapter + weight-update sessions).
+the adapter (~8.7 GiB) into the engine.
 
 AIME25 eval prompts carry the training prompts' answer-format instruction
 (Answer: \\boxed{...}, see `prepare`): the grader requires \\boxed{}, and on bare
 AIME problems the policy drops it as its final message gets shorter.
 
-Requires an existing 4-node Ray cluster built from docker/Dockerfile.beam,
-and a Beam HF checkpoint and the datasets on storage shared by every node
-(downloaded by `prepare`).
+Requires a 4-node Ray cluster, already running or built by
+`--join-ray-workers`, and a Beam HF checkpoint and the datasets on storage
+shared by every node (downloaded by `prepare`).
 
 Args:
   --resume: Continue from the latest adapter checkpoint in output-dir (adapter,
@@ -48,13 +47,14 @@ Args:
   --async-training / --no-async-training: train_async.py overlap, or synchronous train.py.
   --use-rollout-routing-replay / --no-use-rollout-routing-replay: Rollout routing
       replay and the Miles router (default on).
+  --join-ray-workers: Start the Ray head here and ssh every host of --ray-hostfile
+      into it; without it the launcher submits to the cluster at MASTER_ADDR.
   --extra-args: Extra Miles/Megatron/SGLang flags, appended last so they override.
 
 Examples:
   python scripts/run_beam_lora.py prepare --data-dir /data/datasets
 
-  MASTER_ADDR=10.0.0.1 RAY_ADDRESS=http://10.0.0.1:8265 \
-    python scripts/run_beam_lora.py execute --num-rollout 100 \
+  MASTER_ADDR=10.0.0.1 python scripts/run_beam_lora.py train --num-rollout 100 \
       --model-dir /root/models/Beam --data-dir /data/datasets \
       --output-dir /root/shared_data/beam-lora-run
 """
@@ -166,7 +166,7 @@ def _rollout_args(args: ScriptArgs) -> list[str]:
             "global-batch-size": args.global_batch_size,
             "rollout-max-response-len": RESPONSE_LENGTH,
             "rollout-max-prompt-len": PROMPT_LENGTH,
-            "rollout-max-context-len": CONTEXT_LENGTH,
+            "max-seq-len": CONTEXT_LENGTH,
             "rollout-temperature": 1.0,
             "rollout-top-p": 1.0,
             "rollout-top-k": -1,
@@ -225,7 +225,7 @@ def _parallel_args(args: ScriptArgs) -> list[str]:
     )
     if args.use_rollout_routing_replay:
         values += ["--use-rollout-routing-replay", "--use-miles-router"]
-    return values + ["--bf16", "--sequence-parallel", "--data-parallel-random-init"]
+    return values + ["--bf16", "--sequence-parallel"]
 
 
 def _algorithm_args(args: ScriptArgs) -> list[str]:
@@ -360,17 +360,15 @@ def full_train(args: ScriptArgs):
 def _train(args: ScriptArgs) -> None:
     if not (master := os.environ.get("MASTER_ADDR")):
         raise ValueError("Set MASTER_ADDR for the 4-node Ray cluster")
-    os.environ.setdefault("RAY_ADDRESS", f"http://{master}:8265")
     backend = args.create_backend()
     if not args.join_ray_workers:
         # The cluster is already up and someone else owns it; only submit.
-        os.environ["MILES_SCRIPT_EXTERNAL_RAY"] = "1"
+        os.environ["MILES_SCRIPT_EXTERNAL_RAY"] = "1"  # backend-parity-exempt: the Ray backend reads it here
     backend.execute_train(
         train_args=shlex.join(_train_args(args)),
         num_gpus_per_node=NUM_GPUS_PER_NODE,
         megatron_model_type="beam",
         train_script="train_async.py" if args.async_training else "train.py",
-        config=args,
         megatron_path=args.megatron_path,
         before_ray_job_submit=(
             (
@@ -387,13 +385,10 @@ def _train(args: ScriptArgs) -> None:
         extra_env_vars={
             "NCCL_CUMEM_ENABLE": "1",
             "NCCL_NVLS_ENABLE": "0",
-            # Async graph replay must not reuse NCCL registrations after buffer remapping.
-            "NCCL_GRAPH_REGISTER": "0",
             "NCCL_ALGO": "allreduce:tree",
             # Match the team server's deterministic NCCL channels on every rank.
             "NCCL_MIN_NCHANNELS": "8",
             "NCCL_MAX_NCHANNELS": "8",
-            "MILES_USE_LEGACY_ROLLOUT_V1": "0",
             "PYTHONDONTWRITEBYTECODE": "1",
             "RAY_USAGE_STATS_ENABLED": "0",
             "DO_NOT_TRACK": "1",

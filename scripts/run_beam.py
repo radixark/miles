@@ -8,7 +8,7 @@ generates the next rollout while the current one trains, so responses are one
 policy update stale; TIS and the clip bound the mismatch. Rollout Routing Replay
 (R3) is disabled by default; enable it with --use-rollout-routing-replay.
 
-`execute-colocate` instead runs on 8 x 8 H200: all 64 GPUs train and also host
+`--colocate` instead runs on 8 x 8 H200: all 64 GPUs train and also host
 four TP16 SGLang engines, which receive the weights over CUDA IPC. The paused
 trainer spills to node-local NVMe while the engines generate, and training runs
 synchronously (train.py), since train_async.py does not support colocation.
@@ -17,8 +17,8 @@ AIME25 eval prompts carry the training prompts' answer-format instruction
 (Answer: \\boxed{...}, see `prepare`): the grader requires \\boxed{}, and on bare
 AIME problems the policy drops it as its final message gets shorter.
 
-Requires an existing 12-node (8-node for `execute-colocate`) Ray cluster built
-from docker/Dockerfile.beam, a Beam HF checkpoint and the datasets on
+Requires a 12-node (8-node with `--colocate`) Ray cluster, already running or
+built by `--join-ray-workers`, and a Beam HF checkpoint and the datasets on
 storage shared by every node (downloaded by `prepare`).
 
 Args:
@@ -35,20 +35,21 @@ Args:
       responses, each used once (default: all of them, one step per rollout).
   --enable-eval / --no-enable-eval: AIME25 every five rollouts (default on).
   --async-training / --no-async-training: train_async.py overlap, or synchronous
-      train.py; ignored by `execute-colocate`.
+      train.py; ignored with `--colocate`.
+  --colocate: Host the rollout engines on the 8 trainer nodes.
+  --join-ray-workers: Start the Ray head here and ssh every host of --ray-hostfile
+      into it; without it the launcher submits to the cluster at MASTER_ADDR.
   --use-rollout-routing-replay: Enable rollout routing replay and the Miles router.
   --extra-args: Extra Miles/Megatron/SGLang flags, appended last so they override.
 
 Examples:
   python scripts/run_beam.py prepare --data-dir /data/datasets
 
-  MASTER_ADDR=10.0.0.1 RAY_ADDRESS=http://10.0.0.1:8265 \
-    python scripts/run_beam.py execute --num-rollout 100 \
+  MASTER_ADDR=10.0.0.1 python scripts/run_beam.py train --num-rollout 100 \
       --model-dir /root/models/Beam --data-dir /data/datasets \
       --output-dir /root/shared_data/beam-run
 
-  MASTER_ADDR=10.0.0.1 RAY_ADDRESS=http://10.0.0.1:8265 \
-    python scripts/run_beam.py execute-colocate --num-rollout 100 \
+  MASTER_ADDR=10.0.0.1 python scripts/run_beam.py train --colocate --num-rollout 100 \
       --model-dir /root/models/Beam --data-dir /data/datasets \
       --output-dir /root/shared_data/beam-colocate-run
 """
@@ -147,7 +148,7 @@ def _rollout_args(args: ScriptArgs) -> list[str]:
             "global-batch-size": args.global_batch_size,
             "rollout-max-response-len": RESPONSE_LENGTH,
             "rollout-max-prompt-len": PROMPT_LENGTH,
-            "rollout-max-context-len": CONTEXT_LENGTH,
+            "max-seq-len": CONTEXT_LENGTH,
             "rollout-temperature": 1.0,
             "rollout-top-p": 1.0,
             "rollout-top-k": -1,
@@ -214,7 +215,7 @@ def _parallel_args(args: ScriptArgs, *, colocate: bool) -> list[str]:
     )
     if args.use_rollout_routing_replay:
         values += ["--use-rollout-routing-replay", "--use-miles-router"]
-    values += ["--bf16", "--sequence-parallel", "--data-parallel-random-init"]
+    values += ["--bf16", "--sequence-parallel"]
     return values + (["--colocate"] if colocate else [])
 
 
@@ -369,11 +370,10 @@ def _train(args: ScriptArgs) -> None:
     num_nodes = TRAIN_NODES if args.colocate else NUM_NODES
     if not (master := os.environ.get("MASTER_ADDR")):
         raise ValueError(f"Set MASTER_ADDR for the {num_nodes}-node Ray cluster")
-    os.environ.setdefault("RAY_ADDRESS", f"http://{master}:8265")
     backend = args.create_backend()
     if not args.join_ray_workers:
         # The cluster is already up and someone else owns it; only submit.
-        os.environ["MILES_SCRIPT_EXTERNAL_RAY"] = "1"
+        os.environ["MILES_SCRIPT_EXTERNAL_RAY"] = "1"  # backend-parity-exempt: the Ray backend reads it here
     if args.resume:
         _check_resume(Path(args.output_dir))
     backend.execute_train(
@@ -381,7 +381,6 @@ def _train(args: ScriptArgs) -> None:
         num_gpus_per_node=NUM_GPUS_PER_NODE,
         megatron_model_type="beam",
         train_script="train_async.py" if args.async_training and not args.colocate else "train.py",
-        config=args,
         megatron_path=args.megatron_path,
         before_ray_job_submit=(
             (
@@ -398,13 +397,10 @@ def _train(args: ScriptArgs) -> None:
         extra_env_vars={
             "NCCL_CUMEM_ENABLE": "1",
             "NCCL_NVLS_ENABLE": "0",
-            # Async graph replay must not reuse NCCL registrations after buffer remapping.
-            "NCCL_GRAPH_REGISTER": "0",
             "NCCL_ALGO": "allreduce:tree",
             # Match the team server's deterministic NCCL channels on every rank.
             "NCCL_MIN_NCHANNELS": "8",
             "NCCL_MAX_NCHANNELS": "8",
-            "MILES_USE_LEGACY_ROLLOUT_V1": "0",
             "PYTHONDONTWRITEBYTECODE": "1",
             "RAY_USAGE_STATS_ENABLED": "0",
             "DO_NOT_TRACK": "1",
