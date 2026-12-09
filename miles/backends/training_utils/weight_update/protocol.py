@@ -29,6 +29,8 @@ class WeightTransferProtocol(ABC):
     # Opt in only when separate instances own independent transfer state.
     supports_receiver_pools: ClassVar[bool] = False
     use_weight_update_session: ClassVar[bool] = True
+    # Core calls export_with_checkpoint at every checkpoint save only for a protocol that sets this.
+    exports_with_checkpoint: ClassVar[bool] = False
     needs_base_resync_for_lora: bool = False
 
     def __init__(self, args: Namespace) -> None:
@@ -71,6 +73,20 @@ class WeightTransferProtocol(ABC):
 
     def after_engines_resumed(self) -> None:  # noqa: B027 — optional hook
         """Hook once the engines have applied every bucket and resumed generation."""
+
+    def export_with_checkpoint(
+        self,
+        checkpoint_dir: str,
+        weight_version: int,
+        iter_buckets: Callable[..., Iterator[list[tuple[str, torch.Tensor]]]],
+    ) -> None:
+        """Hook on every rank when a checkpoint is saved, if ``exports_with_checkpoint``: write an export of the
+        saved weights next to it. Nothing reads it back on resume."""
+        raise NotImplementedError
+
+    def seal_checkpoint_export(self) -> None:  # noqa: B027 — optional hook
+        """Hook on every rank once the checkpoint's writer has drained: mark the pending export usable.
+        Also called with no export pending."""
 
     def pop_metrics(self) -> dict[str, float]:
         metrics, self.update_weight_metrics = self.update_weight_metrics, {}

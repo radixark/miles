@@ -506,10 +506,10 @@ class MegatronTrainRayActor(TrainRayActor):
                 self.weights_backuper.backup("rollout_actor")
 
     def _finalize_pending_async_save(self) -> None:
-        if not self.args.backend.async_save:
-            return
-
-        maybe_finalize_async_save(blocking=True)
+        if self.args.backend.async_save:
+            maybe_finalize_async_save(blocking=True)
+        if self.weight_updater is not None:
+            self.weight_updater.seal_checkpoint_export()
 
     @with_logs
     @timer
@@ -969,6 +969,13 @@ class MegatronTrainRayActor(TrainRayActor):
             adapter_slots=self.adapter_slots,
             schedule_first_rollout=self._schedule_first_rollout,
         )
+        if self.weight_updater is not None and self.weight_updater.protocol.exports_with_checkpoint:
+            from megatron.training.checkpointing import get_checkpoint_name
+
+            self.weight_updater.export_with_checkpoint(
+                get_checkpoint_name(self.args.backend.save, rollout_id, return_base_dir=True),
+                self._get_actor_weight_version(),
+            )
 
         if self.args.save_hf is not None and self.role == "actor":
             assert self.snapshot_publisher is not None, "HF export requires a snapshot publisher"
@@ -981,7 +988,8 @@ class MegatronTrainRayActor(TrainRayActor):
             )
 
         # Megatron's async-save finalize is collective, so every rank must call it before rank 0 runs the hook.
-        if force_sync or self.args.custom_megatron_post_save_hook_path is not None:
+        # Without async save the checkpoint is already complete, so its export is sealed here.
+        if force_sync or not self.args.backend.async_save or self.args.custom_megatron_post_save_hook_path is not None:
             self._finalize_pending_async_save()
 
         if (x := self.args.custom_megatron_post_save_hook_path) is not None and dist.get_rank() == 0:
