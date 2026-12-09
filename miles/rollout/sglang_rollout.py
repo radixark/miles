@@ -282,7 +282,7 @@ async def generate(
         new_response_log_probs = [item[0] for item in output["meta_info"]["output_token_logprobs"]]
     elif not payload["return_logprob"]:
         # Log-probs were not requested: the tokens come from output_ids and no log-probs are recorded.
-        new_response_tokens = list(output.get("output_ids") or [])
+        new_response_tokens = list(output["output_ids"])
         new_response_log_probs = None
     else:
         new_response_tokens, new_response_log_probs = [], []

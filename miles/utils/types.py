@@ -103,7 +103,7 @@ class WeightVersionsPerCall:
         if logprobs_requested:
             num_output_tokens = len(meta_info.get("output_token_logprobs") or [])
         else:
-            num_output_tokens = int(meta_info.get("completion_tokens") or 0)
+            num_output_tokens = meta_info["completion_tokens"]
         if (raw_spans := meta_info.get("weight_versions")) is not None:
             output_relative = [(span["version"], span["start"], span["end"]) for span in raw_spans]
             assert all(end <= num_output_tokens for _, _, end in output_relative), (
