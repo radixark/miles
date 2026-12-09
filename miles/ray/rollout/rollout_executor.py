@@ -35,6 +35,7 @@ from miles.rollout.checkpoint_eval import CheckpointEvalFn, EvalSkip
 from miles.rollout.data_source import RolloutDataResumeMismatch
 from miles.rollout.fully_async_data_buffer import Group
 from miles.rollout.inference_rollout.compatibility import load_rollout_function
+from miles.rollout.on_policy_distillation import wait_teachers_ready
 from miles.utils import object_store, observers
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.custom_view import ImmutableNamespace, compute_custom_function_config
@@ -116,6 +117,11 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         """Run the agent functions' ``preflight`` hooks. Needs nothing from ``init``, so it runs before the engine wait."""
         if self.args.load_debug_rollout_data is None:  # replayed rollouts call no agent function
             await call_agent_preflight_hook(self.args)
+
+    async def wait_teachers_ready(self) -> None:
+        """Block until every OPD teacher server answers /health; a no-op for runs without one."""
+        if self.args.use_opd and self.args.opd_type == "sglang":
+            await wait_teachers_ready(self.args)
 
     @init_once
     async def init(self) -> None:

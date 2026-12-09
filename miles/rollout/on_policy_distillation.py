@@ -163,12 +163,18 @@ async def _post_json(url: str, payload: dict[str, Any], timeout_secs: int | floa
             return await resp.json()
 
 
+def _health_url(url: str) -> str:
+    """The /health endpoint next to a scoring URL, keeping any path prefix and query (e.g. a gateway token)."""
+    parts = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit(parts._replace(path=parts.path.rpartition("/")[0] + "/health"))
+
+
 async def wait_teachers_ready(args: Namespace) -> None:
     """Block until every OPD teacher answers /health, so no scoring call reaches a teacher that is still loading."""
     teacher_urls = set(parse_teacher_urls(args.opd_teacher_urls).values()) or {args.rm_url}
     deadline = time.monotonic() + _TEACHER_READY_TIMEOUT_SECS
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_TEACHER_READY_POLL_SECS)) as session:
-        for health_url in sorted(urllib.parse.urljoin(url, "/health") for url in teacher_urls):
+        for health_url in sorted(_health_url(url) for url in teacher_urls):
             logger.info(f"Waiting up to {_TEACHER_READY_TIMEOUT_SECS} s for the OPD teacher at {health_url}")
             while True:
                 try:

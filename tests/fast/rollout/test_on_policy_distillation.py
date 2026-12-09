@@ -13,6 +13,7 @@ from miles.rollout.on_policy_distillation import (
     parse_teacher_urls,
     reward_func,
 )
+from miles.utils.args.runtime import RolloutConfig
 from miles.utils.types import Sample
 
 register_cpu_ci(est_time=10, suite="stage-b-cpu", labels=["rollout"])
@@ -373,3 +374,19 @@ async def test_wait_teachers_ready_fails_after_the_timeout(monkeypatch: pytest.M
 
     with pytest.raises(RuntimeError, match="not healthy"):
         await on_policy_distillation.wait_teachers_ready(args)
+
+
+@pytest.mark.parametrize(
+    ("url", "health_url"),
+    [
+        ("http://localhost:30010/generate", "http://localhost:30010/health"),
+        ("http://gw/teacher/generate?token=x", "http://gw/teacher/health?token=x"),
+        ("http://localhost:30010", "http://localhost:30010/health"),
+    ],
+)
+def test_health_url_keeps_the_path_prefix_and_query(url: str, health_url: str) -> None:
+    assert on_policy_distillation._health_url(url) == health_url
+
+
+def test_the_rollout_config_holds_every_field_the_teacher_wait_reads() -> None:
+    assert {"use_opd", "opd_type", "opd_teacher_urls", "rm_url"} <= RolloutConfig.model_fields.keys()
