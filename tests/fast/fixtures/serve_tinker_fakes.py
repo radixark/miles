@@ -63,7 +63,8 @@ async def tinker_startup(monkeypatch: pytest.MonkeyPatch, tmp_path) -> AsyncIter
             }
         ),
         sglang=SimpleNamespace(
-            common_value={"context_length": None, "pp_size": 1}.__getitem__, models=[SimpleNamespace(name="actor")]
+            common_value={"context_length": None}.__getitem__,
+            models=[SimpleNamespace(name="actor", server_groups=[SimpleNamespace(pp_size=1)])],
         ),
         tinker_server_host="127.0.0.1",
         tinker_server_port=10613,
