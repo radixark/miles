@@ -751,6 +751,22 @@ async def test_an_engine_that_joined_after_the_publication_gets_the_adapter_on_i
     assert len(service.backend.named("publish_adapter")) == 2
 
 
+async def test_an_older_inflight_sessions_failure_is_its_own_while_a_newer_save_fails_to_publish(service):
+    model_id = await created_model(service)
+    first = await _inflight_save(service, model_id, 1)
+    await asyncio.gather(*service._publish_tasks)
+    service.backend.fail_on["publish_adapter"] = {"error": "engine-0 could not load"}
+    await _inflight_save(service, model_id, 2)
+    await asyncio.gather(*service._publish_tasks)
+
+    service.backend.fail_on["publish_adapter"] = {"error": "engine-0 could not load"}
+    service.backend.fail_on["sample"] = {"error": "engine timeout"}
+    failed = await _inflight_sample(service, first, 0)
+    assert failed.state == FAILED and failed.error == "engine timeout"
+    assert len(service.backend.named("sample")) == 1, "sent once, not retried"
+    assert len(service.backend.named("publish_adapter")) == 2, "the newer save is not published from this sample"
+
+
 async def test_deleting_the_newest_inflight_export_fails_its_session_not_the_gateway(service):
     model_id = await created_model(service)
     session = await _inflight_save(service, model_id, 1)

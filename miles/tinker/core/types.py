@@ -106,8 +106,7 @@ class InflightState:
     # every engine holding the adapter holds this save or a newer one
     published: int = 0
     # the engines the last publication loaded the adapter on
-    engines: frozenset[str] = frozenset()
-    publications: int = 0
+    engine_keys: frozenset[str] = frozenset()
     publish_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 

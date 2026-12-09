@@ -205,7 +205,7 @@ class FakeBackend:
             return failure
         for adapters in self.engine_adapters.values():
             adapters[lora_name] = lora_path
-        return {"engines": frozenset(self.engine_adapters)}
+        return {"engine_keys": frozenset(self.engine_adapters)}
 
     async def sample(self, payload, lora_name, lora_path=None, kv_namespace=None):
         if kv_namespace is not None:

@@ -27,6 +27,7 @@ from miles.tinker.core.types import (
     Command,
     CommandOp,
     GatewayConfig,
+    InflightState,
     ModelRecord,
     NotFoundError,
     OwnershipError,
@@ -574,7 +575,7 @@ class TinkerService:
         older than ``published``."""
         inflight = record.inflight
         async with inflight.publish_lock:
-            while inflight.published < inflight.saved or not (await self.backend.engine_keys() <= inflight.engines):
+            while inflight.published < inflight.saved or not await self._engines_hold_inflight_adapter(inflight):
                 save = inflight.saved
                 if (export := await self._resolve_inflight_export(record, save)) is None:
                     # the tenant deleted it through delete_checkpoint; the next inflight save publishes
@@ -583,16 +584,19 @@ class TinkerService:
                 if "error" in outcome:
                     logger.error(f"could not publish inflight save {save} of {record.model_id}: {outcome['error']}")
                     return outcome["error"]
-                inflight.published, inflight.engines = save, outcome["engines"]
-                inflight.publications += 1
+                inflight.published, inflight.engine_keys = save, outcome["engine_keys"]
         return None
+
+    async def _engines_hold_inflight_adapter(self, inflight: InflightState) -> bool:
+        """No engine joined or restarted since the last publication."""
+        return await self.backend.engine_keys() <= inflight.engine_keys
 
     async def _sample_inflight(self, payload: dict, record: ModelRecord, sampling_session_id: str, save: int) -> dict:
         """Sample the model's inflight adapter once every engine holding it holds ``save`` or a newer save."""
         inflight = record.inflight
         if inflight.published < save and (error := await self._publish_inflight(record)) is not None:
             return {"error": error}
-        publications = inflight.publications
+        engine_keys = inflight.engine_keys
         lora_name = inflight_lora_name(record.model_id)
         refusal = None
         try:
@@ -601,13 +605,13 @@ class TinkerService:
             refusal = error
         if refusal is None and "error" not in result:
             return result
-        # an engine that joined after the last publication does not know the adapter: load it there, sample again
-        if (error := await self._publish_inflight(record)) is not None:
-            return {"error": error}
-        if inflight.publications == publications:
+        if inflight.engine_keys == engine_keys and await self._engines_hold_inflight_adapter(inflight):
             if refusal is not None:
                 raise refusal
             return result
+        # an engine that joined after the last publication does not know the adapter: load it there, sample again
+        if (error := await self._publish_inflight(record)) is not None:
+            return {"error": error}
         return await self.backend.sample(payload, lora_name, kv_namespace=sampling_session_id)
 
     async def _save_weights_external(self, record: ModelRecord, payload: dict) -> dict:

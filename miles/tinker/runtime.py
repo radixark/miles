@@ -294,7 +294,7 @@ class MilesBackend:
         failed = {engine: error for engine, error in errors.items() if error is not None}
         if failed:
             return {"error": f"engines could not load {lora_name!r}: {failed}"}
-        return {"engines": frozenset(errors)}
+        return {"engine_keys": frozenset(errors)}
 
     async def sample(
         self, payload: dict, lora_name: str | None, lora_path: str | None = None, kv_namespace: str | None = None
