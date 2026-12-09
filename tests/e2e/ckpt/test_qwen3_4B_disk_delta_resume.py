@@ -55,6 +55,7 @@ def execute(mode: str):
         "--save-interval 1 "
         # a checkpoint of this model with its optimizer state is about 50 GB
         "--keep-recent-checkpoints 1 "
+        "--keep-checkpoint-every 100 "
     )
     if mode == "resume":
         ckpt_args += f"--load {SAVE_DIR} "
