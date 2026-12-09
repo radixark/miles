@@ -36,7 +36,9 @@ def test_recipe_passes_argument_validation(monkeypatch, tmp_path, script, overri
     )
     BeamConfig().save_pretrained(tmp_path)
     recipe = import_launch_script(REPO_ROOT / script)
-    script_args = recipe.ScriptArgs(run_id="test", model_dir=str(tmp_path), **overrides)
+    script_args = recipe.ScriptArgs(
+        run_id="test", model_dir=str(tmp_path), output_dir=str(tmp_path / "out"), **overrides
+    )
     colocate = {"colocate": script_args.colocate} if script.endswith("run_beam.py") else {}
     tokens = recipe._train_args(script_args, **colocate)
     monkeypatch.setattr(sys, "argv", ["train.py", *expand_model_args("beam"), *tokens])
