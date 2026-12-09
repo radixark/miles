@@ -361,6 +361,7 @@ def test_cluster_backend_file_command_uses_the_shared_request_type(backend):
 def test_cluster_backend_grammar_names_every_ci_backend():
     from tests.ci.hardware import CLUSTER_BACKENDS
 
+    assert f"--cluster-backend +({'|'.join(CLUSTER_BACKENDS)})" in HANDLER.RUN_FILE_COMMAND_PATTERN.pattern
     accepted = {
         backend
         for backend in (*CLUSTER_BACKENDS, "auto", "k8s")

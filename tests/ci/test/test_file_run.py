@@ -436,6 +436,30 @@ def test_main_writes_github_outputs(monkeypatch, tmp_path):
     assert "timeout_seconds=1800" in lines
 
 
+def test_main_forwards_cluster_backend_from_env(monkeypatch, tmp_path):
+    output_path = tmp_path / "github-output"
+    source = tmp_path / "source"
+    test_file = source / "tests" / "e2e" / "megatron" / "test_dual.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text(
+        'register_cuda_ci(est_time=600, suite="stage-c-8-gpu-h200", labels=["megatron"], hardware=["hopper"])\n'
+    )
+    (source / "tests" / "ci").mkdir()
+    shutil.copy(Path(__file__).parents[1] / "labels.py", source / "tests" / "ci" / "labels.py")
+    monkeypatch.delenv("CI_HW", raising=False)
+    monkeypatch.setenv("TEST_FILE", "tests/e2e/megatron/test_dual.py")
+    monkeypatch.setenv("CI_IMAGE_TAG", "")
+    monkeypatch.setenv("CI_SOURCE_ROOT", str(source))
+    monkeypatch.setenv("CI_CLUSTER_BACKEND", "ray")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/miles-copy")
+
+    assert main() == 0
+    outputs = dict(line.split("=", 1) for line in output_path.read_text().splitlines())
+    assert outputs["cluster_backend"] == "ray"
+    assert "--labels run-on-ray" in outputs["execute_command"]
+
+
 def test_a_head_registering_a_retired_suite_is_told_to_merge_the_default_branch(tmp_path):
     source = tmp_path / "source"
     test_file = source / "tests" / "e2e" / "deploy" / "test_old.py"
