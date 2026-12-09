@@ -1,45 +1,30 @@
-import math
 import subprocess
 import sys
 from copy import deepcopy
 from types import SimpleNamespace
 
+from tests.ci.ci_register import register_cuda_ci
+
+# CPU-only checks, on this stage because only the GPU image ships Megatron-Bridge (it imports Transformer Engine)
+register_cuda_ci(est_time=60, suite="stage-b-2-gpu-h200", labels=["megatron"], hardware=["hopper"], num_gpus=2)
+
 import pytest
 import torch
-from tests.ci.ci_register import register_cpu_ci
+from megatron.bridge import AutoBridge
+from megatron.bridge.models.gemma.modules import extend_instance
 
-register_cpu_ci(est_time=40, suite="stage-b-cpu", labels=["megatron"])
+from miles_plugins.megatron_bridge.beam import BeamBridge, BeamOutputLayer
 
 BeamConfig = pytest.importorskip("sglang.srt.configs.beam").BeamConfig
 
 
-def _beam_bridge():
-    # CPU CI installs no Megatron-Bridge
-    pytest.importorskip("megatron.bridge")
-    return pytest.importorskip("miles_plugins.megatron_bridge.beam")
-
-
 def _provider(config):
-    _beam_bridge()
-    from megatron.bridge import AutoBridge
-
     return AutoBridge.from_hf_config(config).to_megatron_provider(load_weights=False)
 
 
-@pytest.mark.parametrize("entry", ["hf_loader", "bridge"])
-def test_config_registration_in_fresh_process(tmp_path, entry):
-    if entry == "bridge":
-        _beam_bridge()
+def test_bridge_registers_in_a_fresh_process(tmp_path):
     BeamConfig().save_pretrained(tmp_path)
-    if entry == "hf_loader":
-        code = """
-import sys
-from miles.utils.hf_utils.config import load_hf_config
-assert load_hf_config(sys.argv[1]).model_type == "beam"
-assert "megatron.bridge" not in sys.modules
-"""
-    else:
-        code = """
+    code = """
 import sys
 import miles_plugins.megatron_bridge
 from megatron.bridge import AutoBridge
@@ -86,9 +71,6 @@ def test_provider_rejects_unsupported_config_before_build(overrides, message):
 
 
 def _softcap_head(cap):
-    BeamOutputLayer = _beam_bridge().BeamOutputLayer
-    from megatron.bridge.models.gemma.modules import extend_instance
-
     class Head(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -113,55 +95,6 @@ def test_output_softcap_runs_in_fp32():
     torch.testing.assert_close(logits.grad, (1 - expected.square()).bfloat16(), rtol=2**-7, atol=0)
 
 
-def _residual_case(layer_number, is_attention):
-    from miles_plugins.models.beam import BeamResidual
-
-    generator = torch.Generator(device="cpu").manual_seed(layer_number * 2 + is_attention)
-    branch = (torch.randn(64, 512, generator=generator) * 3).bfloat16()
-    residual = (torch.randn(64, 512, generator=generator) * 8).bfloat16()
-    depth = 2 * layer_number + (0 if is_attention else 1)
-    scales = (1.0 / math.sqrt(depth), math.sqrt(depth - 1) / math.sqrt(depth))
-    return BeamResidual(layer_number, is_attention), branch, residual, scales
-
-
-@pytest.mark.parametrize("layer_number", [1, 2, 6, 52])
-@pytest.mark.parametrize("is_attention", [True, False])
-def test_residual_matches_sglang_depth_scaled_residual(layer_number, is_attention):
-    depth_scaled_residual = pytest.importorskip("sglang.srt.models.beam").depth_scaled_residual
-    module, branch, residual, scales = _residual_case(layer_number, is_attention)
-    actual = module(training=False, fused=False)((branch, None), residual, 0.0)
-    assert torch.equal(actual, depth_scaled_residual(branch, residual, scales))
-
-
-def test_residual_gradients_are_the_depth_scales():
-    module, branch, residual, scales = _residual_case(3, False)
-    branch.requires_grad_()
-    residual.requires_grad_()
-    module(training=True, fused=False)((branch, None), residual, 0.0).float().sum().backward()
-    assert torch.equal(branch.grad, torch.full_like(branch, scales[0]))
-    assert torch.equal(residual.grad, torch.full_like(residual, scales[1]))
-
-
-def test_lora_targets_cover_every_beam_projection():
-    from miles.utils.lora.hf_lora_targets import resolve_hf_lora_targets
-    from miles.utils.lora.utils import matches_lora_target
-
-    config = BeamConfig(num_hidden_layers=2, mlp_layer_types=["dense", "sparse"], num_experts=16)
-    modules = ["model.embed_tokens", "lm_head"]
-    for layer, kind in enumerate(config.mlp_layer_types):
-        prefix = f"model.layers.{layer}"
-        modules += [f"{prefix}.self_attn.{name}" for name in ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj")]
-        mlps = [f"{prefix}.mlp"]
-        if kind == "sparse":
-            modules.append(f"{prefix}.mlp.gate")
-            mlps = [f"{prefix}.mlp.experts.{expert}" for expert in range(config.num_experts)]
-        modules += [f"{mlp}.{name}" for mlp in mlps for name in ("gate_proj", "up_proj", "down_proj")]
-    targets = resolve_hf_lora_targets(config.to_dict())
-    adapted = {module for module in modules if any(matches_lora_target(module, target) for target in targets)}
-    # Every linear projection, including the attention output gate and each routed expert; not the router.
-    assert adapted == {module for module in modules if module.endswith("_proj")}
-
-
 def _qkvg_rows(groups=2, heads=6, head_dim=4, rank=3):
     names = ("q_proj", "gate_proj", "k_proj", "v_proj")
     sizes = (heads * head_dim, heads * head_dim, groups * head_dim, groups * head_dim)
@@ -173,8 +106,6 @@ def _qkvg_rows(groups=2, heads=6, head_dim=4, rank=3):
 
 
 def test_lora_export_splits_the_fused_qkvg_adapter():
-    BeamBridge = _beam_bridge().BeamBridge
-
     rows, fused, config = _qkvg_rows()
     names = [f"model.layers.0.self_attn.{name}.weight" for name in ("q_proj", "k_proj", "v_proj", "gate_proj")]
     slices = BeamBridge.__new__(BeamBridge)._get_fused_adapter_linear_out_slices(

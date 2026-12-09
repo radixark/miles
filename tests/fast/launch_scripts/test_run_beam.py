@@ -28,7 +28,7 @@ def test_recipe_passes_argument_validation(monkeypatch, tmp_path, script, overri
     monkeypatch.delenv("WANDB_API_KEY", raising=False)
     monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1")
     monkeypatch.setattr("megatron.training.arguments.get_device_arch_version", lambda: 9)
-    # CPU CI has no Megatron-Bridge, which resolves the LoRA targets
+    # Megatron-Bridge resolves the LoRA targets, and CPU CI cannot import it (no Transformer Engine)
     targets = ["model.layers.*.self_attn.q_proj"]
     monkeypatch.setattr(lora_arguments, "_resolve_lora_targets", lambda args, config: targets)
     monkeypatch.setattr(
