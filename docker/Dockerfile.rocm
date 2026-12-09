@@ -234,7 +234,8 @@ RUN if [ "$APPLY_ROCR_VMMFIX" = "1" ]; then \
 COPY --from=rocr_builder /opt/rocr /tmp/rocr
 RUN if [ "$APPLY_ROCR_SHAREABLE_FIX" = "1" ]; then \
       find "$(python3 -c 'import site; print(site.getsitepackages()[0])')"/_rocm_sdk_*/lib \
-          -name 'libhsa-runtime64.so*' -type f -exec install -m0755 /tmp/rocr/libhsa-runtime64.so.1 {} \; && \
+          -name 'libhsa-runtime64.so*' -type f -exec sh -c \
+          'for dst do install -m0755 /tmp/rocr/libhsa-runtime64.so.1 "$dst" || exit; done' sh {} +; \
       cmp /tmp/rocr/libhsa-runtime64.so.1 /opt/rocm/lib/libhsa-runtime64.so.1; \
     fi; \
     rm -rf /tmp/rocr
