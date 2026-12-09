@@ -95,12 +95,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     async_training: bool = True
     use_rollout_routing_replay: bool = False
     extra_args: str = ""
-    # Put the rollout engines on the trainer nodes instead of giving them their
-    # own: TRAIN_NODES in total rather than NUM_NODES.
     colocate: bool = False
-    # Ray: by default the cluster is already up and the launcher starts none.
-    # --join-ray-workers makes it start the head at MASTER_ADDR and ssh every
-    # host of --ray-hostfile into it.
     ray_hostfile: str = "/root/mpi_rack_hostfile"
     join_ray_workers: bool = False
 
@@ -299,9 +294,7 @@ def _train_args(args: ScriptArgs, *, colocate: bool) -> list[str]:
         + _optimizer_args(args, colocate=colocate)
         + _sglang_args(args, colocate=colocate)
         + _debug_args(args)
-        # Engages only when WANDB_API_KEY is set.
         + shlex.split(U.get_default_wandb_args(__file__, run_id=args.run_id))
-        # Last, so they override anything above.
         + shlex.split(args.extra_args)
     )
 

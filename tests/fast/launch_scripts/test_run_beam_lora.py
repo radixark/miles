@@ -14,7 +14,7 @@ def _values(**overrides):
 
 
 def test_lora_resume_loads_the_latest_adapter(tmp_path):
-    # LoRA saves iter_*/adapter without Megatron's latest_checkpointed_iteration.txt.
+    """LoRA saves iter_*/adapter without Megatron's latest_checkpointed_iteration.txt."""
     for it in (19, 39, 100):
         (tmp_path / f"iter_{it:07d}" / "adapter").mkdir(parents=True)
     values = _values(resume=True, output_dir=str(tmp_path))

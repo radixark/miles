@@ -99,9 +99,6 @@ class ScriptArgs(U.ExecuteTrainConfig):
     async_training: bool = True
     use_rollout_routing_replay: bool = True
     extra_args: str = ""
-    # Ray: by default the cluster is already up and the launcher starts none.
-    # --join-ray-workers makes it start the head at MASTER_ADDR and ssh every
-    # host of --ray-hostfile into it.
     ray_hostfile: str = "/root/mpi_rack_hostfile"
     join_ray_workers: bool = False
 
@@ -302,9 +299,7 @@ def _train_args(args: ScriptArgs) -> list[str]:
         + _optimizer_args(args)
         + _sglang_args(args)
         + _debug_args(args)
-        # Engages only when WANDB_API_KEY is set.
         + shlex.split(U.get_default_wandb_args(__file__, run_id=args.run_id))
-        # Last, so they override anything above.
         + shlex.split(args.extra_args)
     )
 
