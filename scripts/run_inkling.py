@@ -130,7 +130,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
 
     def __post_init__(self):
         if (num_layers := _slice_num_layers(self.model_name)) is not None:
-            os.environ["MODEL_ARGS_NUM_LAYERS"] = str(num_layers)
+            os.environ["MODEL_ARGS_NUM_LAYERS"] = str(num_layers)  # backend-parity-exempt: model definition reads it
         if self.hf_checkpoint is None:
             self.hf_checkpoint = f"{self.model_dir}/{self.model_name}"
         if self.torch_dist is None:

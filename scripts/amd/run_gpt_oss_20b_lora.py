@@ -64,12 +64,12 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
 
 def _set_rocm_environment() -> None:
-    os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES", "1")
-    os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
+    for name in ("RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES", "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"):
+        os.environ.setdefault(name, "1")  # backend-parity-exempt: ray start reads it
     if hip_visible_devices := os.environ.get("HIP_VISIBLE_DEVICES"):
-        os.environ["CUDA_VISIBLE_DEVICES"] = hip_visible_devices
+        os.environ["CUDA_VISIBLE_DEVICES"] = hip_visible_devices  # backend-parity-exempt: ray start reads it
     # Avoid execute_train's NVIDIA topology probe and disable unsupported NVLink SHARP.
-    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
+    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")  # backend-parity-exempt: the Ray backend reads it here
 
 
 def _resolve_num_gpus(args: ScriptArgs) -> tuple[str, int]:
