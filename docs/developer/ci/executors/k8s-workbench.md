@@ -18,6 +18,8 @@ A job labels its driver and its runs with the name of its runner and removes onl
 
 The job copies the tested Miles tree and the resolved Megatron-LM and SGLang trees to fixed directories on the storage every pod mounts, adds the extensions the CI image built into its own SGLang and Megatron-LM trees (git ignores them), installs `charts/miles-workbench` from the tested checkout running the resolved CI image as its driver, and runs `execute_command` in it with `MILES_SCRIPT_CI_RUNNER` set to the runner's name.
 
+The CI image is a moving tag such as `dev`, and a node that already holds an older image under that tag can start pods from it: under `IfNotPresent` in the infra values, or behind a registry mirror that caches the tag. So the job asks Docker Hub for the tag's current digest and installs the driver with `<tag>@<digest>`; the runs the driver installs inherit it through its infra values, so every pod of the job runs that image. When Docker Hub does not answer, the job warns and keeps the bare tag.
+
 `pr-test.yml` passes the run's backend from `resolve-ci-policy` and the stage's GPU count; the job's `run_suite.py` command resolves the same backend from the same labels and selects the tests that support it.
 
 | [`cluster_backend`](https://github.com/radixark/miles/blob/main/.github/workflows/_run-ci-k8s.yml) | Driver | Where the tests' processes run |

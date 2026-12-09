@@ -204,6 +204,30 @@ jobs:
             done
           done
           helm dependency build charts/miles-workbench
+          # A node can hold an older image under a moving tag such as `dev` and start pods from it, so pin the
+          # tag's current digest on Docker Hub. The tag stays in the reference for reading; the runs the driver
+          # installs inherit the pin through its infra values. Best effort: without an answer the tag is used.
+          image_repository="${CONTAINER_IMAGE%:*}"
+          image_tag="${CONTAINER_IMAGE##*:}"
+          resolve_image_digest() {
+            local token digest
+            token=$(curl -fsS --max-time 20 \
+              "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${image_repository}:pull" \
+              | sed -n 's/.*"token":"\([^"]*\)".*/\1/p') || return 1
+            [ -n "$token" ] || return 1
+            digest=$(curl -fsSI --max-time 20 -H "Authorization: Bearer $token" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://registry-1.docker.io/v2/${image_repository}/manifests/${image_tag}" \
+              | tr -d '\r' | sed -n 's/^docker-content-digest: *//Ip') || return 1
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+            echo "$digest"
+          }
+          if image_digest=$(resolve_image_digest); then
+            echo "CI image: $CONTAINER_IMAGE@$image_digest"
+            image_tag="$image_tag@$image_digest"
+          else
+            echo "::warning::could not resolve the digest of $CONTAINER_IMAGE; pods start from whatever image their node holds under that tag"
+          fi
           # The driver reuses the account of the namespace's own workbench instead of creating one.
           install_driver() {
             helm upgrade --install "$release" charts/miles-workbench --namespace "$namespace" --labels "$driver_label" \
@@ -211,8 +235,8 @@ jobs:
               --set-string objectName="$release" \
               --set rbac.create=false \
               --set-string serviceAccount.name="${MILES_K8S_CI_SERVICE_ACCOUNT:?the runner pod sets it}" \
-              --set-string infra.image.repository="${CONTAINER_IMAGE%:*}" \
-              --set-string infra.image.tag="${CONTAINER_IMAGE##*:}" \
+              --set-string infra.image.repository="$image_repository" \
+              --set-string infra.image.tag="$image_tag" \
               "$@" --wait --timeout 30m
             kubectl rollout status "statefulset/$release" --namespace "$namespace" --timeout 30m
           }
