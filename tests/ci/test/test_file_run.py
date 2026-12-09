@@ -13,6 +13,7 @@ import yaml
 from tests.ci.ci_policy import resolve_policy
 from tests.ci.ci_register import CIRegistry, HWBackend, register_cpu_ci
 from tests.ci.file_run import CPU_SUITES, CUDA_SUITE_RUNS_ON, FileRunError, main, plan_file_run, resolve_file_run
+from tests.ci.hardware import CLUSTER_BACKENDS
 from tests.ci.rocm import main as rocm_main
 from tests.ci.run_suite import CI_SUITES
 
@@ -162,6 +163,77 @@ def test_kubernetes_stage_file_runs_on_the_backend_the_test_supports(cluster_bac
     args = shlex.split(plan["execute_command"])
     labels = set(args[args.index("--labels") + 1 :]) if "--labels" in args else set()
     assert resolve_policy("release", labels).cluster_backend == expected_backend
+
+
+@pytest.mark.parametrize(
+    ("cluster_backends", "requested"),
+    [
+        (("kubernetes", "ray"), "kubernetes"),
+        (("kubernetes", "ray"), "ray"),
+        (("kubernetes",), "kubernetes"),
+        (("ray",), "ray"),
+    ],
+)
+def test_kubernetes_stage_file_runs_on_the_requested_backend(cluster_backends, requested):
+    tests = [_make("tests/e2e/x/test_a.py", suite="stage-c-8-gpu-h200", cluster_backends=cluster_backends)]
+    plan = plan_file_run(tests, "tests/e2e/x/test_a.py", "dev", cluster_backend=requested)
+    assert (plan["executor"], plan["cluster_backend"]) == ("k8s-workbench", requested)
+    args = shlex.split(plan["execute_command"])
+    labels = set(args[args.index("--labels") + 1 :]) if "--labels" in args else set()
+    assert resolve_policy("release", labels).cluster_backend == requested
+
+
+@pytest.mark.parametrize(("registered", "requested"), [(("ray",), "kubernetes"), (("kubernetes",), "ray")])
+def test_requested_backend_the_registration_lacks_is_refused(registered, requested):
+    tests = [_make("tests/e2e/x/test_a.py", suite="stage-c-8-gpu-h200", cluster_backends=registered)]
+    with pytest.raises(FileRunError) as error:
+        plan_file_run(tests, "tests/e2e/x/test_a.py", "dev", cluster_backend=requested)
+    assert str(error.value) == (
+        f"tests/e2e/x/test_a.py registers cluster_backends={list(registered)}, not {requested}. "
+        f"Post /rerun-test tests/e2e/x/test_a.py to run it on {registered[0]}"
+    )
+
+
+@pytest.mark.parametrize("suite", ["stage-c-4-gpu-h200", "stage-c-8-gpu-b200"])
+def test_kubernetes_on_a_ray_only_stage_is_refused(suite):
+    tests = [_make("tests/e2e/x/test_a.py", suite=suite)]
+    assert plan_file_run(tests, "tests/e2e/x/test_a.py", "dev", cluster_backend="ray")["cluster_backend"] == "ray"
+    with pytest.raises(FileRunError) as error:
+        plan_file_run(tests, "tests/e2e/x/test_a.py", "dev", cluster_backend="kubernetes")
+    executor = "b200-pool" if suite.endswith("-b200") else "runner-partition"
+    assert str(error.value) == (
+        f"{suite} runs only ['ray'] (its {executor} executor), not kubernetes. "
+        "Post /rerun-test tests/e2e/x/test_a.py to run it on ray"
+    )
+
+
+@pytest.mark.parametrize("requested", ["kubernetes", "ray"])
+def test_cluster_backend_with_rocm_is_refused(requested):
+    tests = [_make("tests/e2e/x/test_a.py", backend=HWBackend.ROCM, suite="stage-c-8-gpu-mi350")]
+    with pytest.raises(FileRunError, match=r"Post /rerun-test tests/e2e/x/test_a.py --hw rocm$"):
+        plan_file_run(tests, "tests/e2e/x/test_a.py", "miles-rocm", hw="rocm", cluster_backend=requested)
+
+
+def test_cluster_backend_on_a_cpu_file_is_refused():
+    tests = [_make("tests/fast/test_a.py", backend=HWBackend.CPU, suite="stage-a-cpu")]
+    with pytest.raises(FileRunError, match=r"is a CPU file.*Post /rerun-test tests/fast/test_a.py$"):
+        plan_file_run(tests, "tests/fast/test_a.py", "dev", cluster_backend="ray")
+
+
+def test_unknown_cluster_backend_is_refused():
+    tests = [_make("tests/e2e/x/test_a.py", suite="stage-c-8-gpu-h200")]
+    with pytest.raises(FileRunError, match="unsupported cluster backend: 'k8s'"):
+        plan_file_run(tests, "tests/e2e/x/test_a.py", "dev", cluster_backend="k8s")
+
+
+def test_dispatch_offers_every_ci_cluster_backend():
+    root = Path(__file__).resolve().parents[3]
+    workflow = yaml.safe_load((root / ".github/workflows/run-ci-file.yml").read_text())
+    # PyYAML reads the `on:` key as True.
+    choice = workflow[True]["workflow_dispatch"]["inputs"]["cluster_backend"]
+    assert (choice["options"], choice["default"]) == (["auto", *CLUSTER_BACKENDS], "auto")
+    resolver = next(step for step in workflow["jobs"]["resolve-file-run"]["steps"] if step.get("id") == "resolve")
+    assert resolver["env"]["CI_CLUSTER_BACKEND"] == "${{ inputs.cluster_backend }}"
 
 
 def test_cpu_file_resolves_without_runner_labels():
@@ -351,6 +423,7 @@ def test_main_writes_github_outputs(monkeypatch, tmp_path):
     output_path = tmp_path / "github-output"
     monkeypatch.setenv("TEST_FILE", "tests/ci/test/test_file_run.py")
     monkeypatch.setenv("CI_IMAGE_TAG", "")
+    monkeypatch.setenv("CI_CLUSTER_BACKEND", "auto")
     monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
     monkeypatch.setenv("GITHUB_REPOSITORY", "example/miles-copy")
 

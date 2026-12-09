@@ -28,6 +28,12 @@ on:
         type: choice
         options: [auto, rocm]
         default: auto
+      cluster_backend:
+        description: 'Cluster backend of a CUDA file (auto: Kubernetes when its stage and registration allow, else their shared one).'
+        required: false
+        type: choice
+        options: [auto, kubernetes, ray]
+        default: auto
       ci_megatron_pr:
         description: 'Megatron-LM branch/commit pin forwarded from the PR body (empty: miles-main).'
         required: false
@@ -187,6 +193,7 @@ jobs:
         env:
           TEST_FILE: ${{ inputs.test_file }}
           CI_HW: ${{ inputs.hw }}
+          CI_CLUSTER_BACKEND: ${{ inputs.cluster_backend }}
           CI_IMAGE_TAG: ${{ steps.image.outputs.tag }}
           CI_SOURCE_ROOT: ${{ github.workspace }}/pr-source
         run: python3 -S -m tests.ci.file_run
