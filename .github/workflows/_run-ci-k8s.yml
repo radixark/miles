@@ -30,7 +30,7 @@ on:
         required: false
         default: ''
       cluster_backend:
-        description: 'With plan_already_resolved, the backend of the planned test; otherwise the plan picks it. kubernetes: the driver holds no GPU and the tests launch miles-run releases. ray: the driver holds num_gpus GPUs and the tests run their Ray cluster in it, as in the job container of a host runner.'
+        description: 'The backend when the plan names none: the planned test''s with plan_already_resolved, or a tree whose run_suite.py predates naming it (an older release branch). kubernetes: the driver holds no GPU and the tests launch miles-run releases. ray: the driver holds num_gpus GPUs and the tests run their Ray cluster in it, as in the job container of a host runner.'
         type: string
         required: false
         default: kubernetes
@@ -173,7 +173,7 @@ jobs:
         shell: bash
         env:
           CONTAINER_IMAGE: ${{ inputs.container_image }}
-          CLUSTER_BACKEND: ${{ inputs.plan_already_resolved && inputs.cluster_backend || needs.plan.outputs.cluster_backend }}
+          CLUSTER_BACKEND: ${{ needs.plan.outputs.cluster_backend || inputs.cluster_backend }}
           NUM_GPUS: ${{ inputs.num_gpus }}
         run: |
           set -euo pipefail
