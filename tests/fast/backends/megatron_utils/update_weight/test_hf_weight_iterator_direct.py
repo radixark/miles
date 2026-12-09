@@ -144,3 +144,90 @@ class TestLocalExpertPlacement:
         )
 
         assert captured["p"] == WeightUpdatePlacement(gather_pp=False, gather_ep=gather_ep)
+
+    @pytest.mark.parametrize("etp_size,gather_ep,spreads", [(1, False, True), (1, True, False), (2, False, False)])
+    def test_gathered_tensors_are_spread_only_where_the_experts_stay_local(
+        self, monkeypatch: pytest.MonkeyPatch, etp_size: int, gather_ep: bool, spreads: bool
+    ) -> None:
+        """A gathered expert is not spread, so a placement that gathers experts does not spread at all."""
+        monkeypatch.setattr(
+            direct_module, "get_parallel_state", lambda: SimpleNamespace(etp=SimpleNamespace(size=etp_size))
+        )
+        captured = {}
+        monkeypatch.setattr(
+            HfWeightIteratorDirect, "__init__", lambda self, *args, placement, **kwargs: captured.update(p=placement)
+        )
+
+        HfWeightIteratorDirect.build(
+            None,
+            None,
+            required_placement=WeightUpdatePlacement(
+                gather_pp=False, gather_ep=gather_ep, spread_across_replicas=True
+            ),
+            model_name="m",
+            quantization_config=None,
+        )
+
+        assert captured["p"].spread_across_replicas is spreads
+
+
+class TestSpreadAcrossReplicas:
+    _SIZES = {"a": 8, "b": 2, "c": 2, "d": 2, "e": 4}
+
+    def _replica(self, monkeypatch: pytest.MonkeyPatch, replica_rank: int, *, towers: list, converted: list):
+        iterator = object.__new__(HfWeightIteratorDirect)
+        iterator.args = None
+        iterator.placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, spread_across_replicas=True)
+        iterator._non_expert_batches = [["a", "b"], ["c", "d", "e"]]
+        iterator._expert_batches = []
+        iterator._replica_rank = replica_rank
+        iterator._replica_spread = direct_module.ReplicaSpread(2, [])
+        iterator._replica_of_param = {}
+
+        def convert(named_params):
+            for name, param in named_params:
+                converted.append((replica_rank, name))
+                yield [(f"hf.{name}", param)]
+
+        monkeypatch.setattr(iterator, "_convert_to_hf_param_units", convert)
+        monkeypatch.setattr(
+            direct_module,
+            "_materialize_non_expert_batch",
+            lambda args, names, weights, gather_pp: [
+                (name, torch.zeros(self._SIZES[name], dtype=torch.uint8)) for name in names
+            ],
+        )
+        monkeypatch.setattr(direct_module.dist, "get_rank", lambda: replica_rank)
+        monkeypatch.setattr(
+            direct_module,
+            "_iter_mm_tower_units",
+            lambda args, materialize: towers.append((replica_rank, materialize)) or iter(()),
+        )
+        return iterator
+
+    def _names(self, iterator: HfWeightIteratorDirect) -> list[str]:
+        return [name for unit in iterator._iter_hf_param_units(None, materialize=True) for name, _ in unit]
+
+    def test_every_gathered_tensor_is_yielded_by_one_replica_on_every_pass(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        towers: list = []
+        converted: list = []
+        yielded = {}
+        for replica_rank in (0, 1):
+            iterator = self._replica(monkeypatch, replica_rank, towers=towers, converted=converted)
+            first_pass = self._names(iterator)
+            converted.clear()
+            assert self._names(iterator) == first_pass
+            # from the second pass on a replica converts only what it yields
+            assert converted == [(replica_rank, name.removeprefix("hf.")) for name in first_pass]
+            yielded[replica_rank] = first_pass
+
+        assert yielded == {0: ["hf.a"], 1: ["hf.b", "hf.c", "hf.d", "hf.e"]}
+        assert set(towers) == {(0, True), (1, False)}
+
+    def test_a_rank_that_does_not_materialize_would_drop_its_share(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        iterator = self._replica(monkeypatch, 0, towers=[], converted=[])
+
+        with pytest.raises(AssertionError, match="every rank yields its share"):
+            list(iterator._iter_hf_param_units(None, materialize=False))
