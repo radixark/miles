@@ -4,7 +4,14 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.transformer_layer import TransformerLayer
 
-from miles_plugins.models.ergo.ops import ErgoExpertOutputNorm, ErgoResidualBlend, ErgoRMSNorm
+from miles_plugins.models.ergo.ops import ErgoExpertOutputNorm, ErgoResidualBlend, ErgoRMSNorm, upcast_combine
+
+
+def _release_if_copied(consumed: torch.Tensor, result: torch.Tensor) -> None:
+    """Free `consumed`'s memory while autograd keeps its node, as Megatron's deallocate_output_tensor does, unless
+    `result` still shares it (a one-rank all-to-all or an identity sort returns its input)."""
+    if consumed.untyped_storage().data_ptr() != result.untyped_storage().data_ptr():
+        consumed.data = torch.empty((1,), device=consumed.device, dtype=consumed.dtype)
 
 
 class ErgoTransformerLayer(TransformerLayer):
@@ -71,6 +78,9 @@ class ErgoMoELayer(MoELayer):
         # A routing weight applied inside the experts would be cancelled by the norm after them; only the
         # alltoall dispatcher applies --moe-combine-in-fp32's probs at the combine instead.
         assert config.moe_combine_in_fp32 and config.moe_token_dispatcher_type == "alltoall"
+        assert not (
+            config.moe_permute_fusion or config.moe_pad_expert_input_to_capacity
+        ), "upcast_combine replays the unfused, dropless unpermute"
         assert config.expert_tensor_parallel_size == 1, "the expert norm needs each expert's whole output"
         assert not config.moe_shared_expert_overlap, "the shared expert output is normed in postprocess"
         assert not (
@@ -79,17 +89,25 @@ class ErgoMoELayer(MoELayer):
         self.expert_output_norm = ErgoExpertOutputNorm(config)
         self.shared_expert_output_norm = ErgoRMSNorm(config, config.hidden_size, config.layernorm_epsilon)
 
+    def dispatch(self, hidden_states: torch.Tensor, probs: torch.Tensor):
+        dispatched = super().dispatch(hidden_states, probs)
+        # the all-to-all has sent the permuted tokens; neither its backward nor permute's reads them
+        _release_if_copied(hidden_states, dispatched[0])
+        return dispatched
+
     def routed_experts_compute(self, hidden_states: torch.Tensor, probs: torch.Tensor):
         dispatched_input, tokens_per_expert, permuted_probs = self.token_dispatcher.dispatch_postprocess(
             hidden_states, probs
         )
+        # the sort into expert order has read the all-to-all's output; nothing reads it again
+        _release_if_copied(hidden_states, dispatched_input)
         expert_output, mlp_bias = self.experts(dispatched_input, tokens_per_expert, permuted_probs)
         expert_output = self.expert_output_norm(expert_output, tokens_per_expert.tolist(), self.local_expert_indices)
         return self.token_dispatcher.combine_preprocess(expert_output), mlp_bias
 
     def postprocess(self, output: torch.Tensor, shared_expert_output: torch.Tensor) -> torch.Tensor:
         # exact bf16 -> fp32 upcast; the combine only reorders rows before here, so the fp32 sums are unchanged
-        routed = self.token_dispatcher.combine_postprocess(output.float())
+        routed = upcast_combine(self.token_dispatcher, output)
         dtype = shared_expert_output.dtype
         shared = self.shared_expert_output_norm(shared_expert_output).to(dtype)
         return (routed + shared).to(dtype)
