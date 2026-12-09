@@ -175,7 +175,7 @@ class MilesBackend:
         dp_size: int = 1,
         *,
         inference_controller,
-        model_name: str | None = None,
+        model_name: str,
     ) -> None:
         self.trainer = trainer
         self.inference_controller = inference_controller

@@ -32,6 +32,7 @@ class TestServe:
             router_url="http://router:30000",
             lora_layout=None,
             inference_controller=None,
+            model_name=None,
         ).sample(
             payload={
                 "prompt_tokens": [1, 2],

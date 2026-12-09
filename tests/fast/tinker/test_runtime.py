@@ -39,7 +39,9 @@ async def test_sampling_preserves_engine_client_error_details(monkeypatch):
         "topk_prompt_logprobs": 0,
     }
     with pytest.raises(UserInputError, match="prompt is too long"):
-        await MilesBackend(None, "http://router", lora_layout=None, inference_controller=None).sample(payload, None)
+        await MilesBackend(None, "http://router", lora_layout=None, inference_controller=None, model_name=None).sample(
+            payload, None
+        )
 
 
 def _datum(tokens: list[int], **extra) -> dict:
@@ -68,7 +70,9 @@ class TestBuildTrainData:
 
 
 async def test_forward_backward_merges_worker_replicas():
-    backend = MilesBackend(trainer=None, router_url="http://router", lora_layout=None, inference_controller=None)
+    backend = MilesBackend(
+        trainer=None, router_url="http://router", lora_layout=None, inference_controller=None, model_name=None
+    )
     per_datum = [
         {"sample_index": 1, "loss": 2.0, "logprobs": torch.tensor([-0.2])},
         {"sample_index": 0, "loss": 1.0, "logprobs": torch.tensor([-0.1])},
@@ -96,9 +100,9 @@ class TestGenerateRequest:
             "topk_prompt_logprobs": 0,
             **payload_extra,
         }
-        return MilesBackend(None, "http://router", lora_layout=None, inference_controller=None)._generate_request(
-            payload, lora_name="m@1"
-        )
+        return MilesBackend(
+            None, "http://router", lora_layout=None, inference_controller=None, model_name=None
+        )._generate_request(payload, lora_name="m@1")
 
     def test_params_map_to_sglang_names(self):
         request = self._request({"max_tokens": 8, "temperature": 0.0, "seed": 7})
@@ -162,7 +166,9 @@ class TestEngineResponseParsing:
 
 
 async def test_forward_only_runs_the_requested_loss():
-    backend = MilesBackend(trainer=None, router_url="http://router", lora_layout=None, inference_controller=None)
+    backend = MilesBackend(
+        trainer=None, router_url="http://router", lora_layout=None, inference_controller=None, model_name=None
+    )
     captured = {}
 
     async def fake_call_trainer(method, batch_id, train_data):
@@ -197,7 +203,12 @@ class TestPadToDpMultiple:
 
 async def test_forward_backward_pads_the_batch_and_drops_padding_outputs():
     backend = MilesBackend(
-        trainer=None, router_url="http://router", lora_layout=None, dp_size=2, inference_controller=None
+        trainer=None,
+        router_url="http://router",
+        lora_layout=None,
+        dp_size=2,
+        inference_controller=None,
+        model_name=None,
     )
     seen = {}
 
