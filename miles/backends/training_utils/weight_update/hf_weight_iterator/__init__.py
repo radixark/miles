@@ -26,8 +26,9 @@ class WeightUpdatePlacement:
     """
 
     gather_pp: bool
-    # Always gathered today; explicit so a future protocol can relax them.
+    # Always gathered today; explicit so a future protocol can relax it.
     gather_tp: bool = True
+    # False: each rank yields the routed experts it holds.
     gather_ep: bool = True
 
     @property

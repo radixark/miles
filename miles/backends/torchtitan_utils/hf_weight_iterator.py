@@ -43,11 +43,9 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
         self._owned_towers: set[str] | None = None
 
     def _iter_hf_param_units(self, weights, *, materialize):
-        # an engine sharing the slice over ICI takes each EP rank's experts from the paired trainer rank
-        local_experts = self.args.update_weight_transfer_mode == "ici"
         owned_towers: set[str] | None = set() if self._owned_towers is None else None
         for name, tensor in hf_weights(
-            self.model, complete_across_pp=self.placement.gather_pp, local_experts=local_experts
+            self.model, complete_across_pp=self.placement.gather_pp, local_experts=not self.placement.gather_ep
         ):
             if owned_towers is not None and is_tower_key(name):
                 owned_towers.add(name)

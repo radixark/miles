@@ -26,8 +26,9 @@ class UpdateWeightFromIci(WeightTransferProtocol):
     its own weight loader; no host copies.
     """
 
-    # every trainer rank sends whole dense tensors, so it must hold every PP stage's
-    required_placement = WeightUpdatePlacement(gather_pp=True)
+    # every trainer rank sends whole dense tensors, so it must hold every PP stage's; an engine rank takes each
+    # EP rank's experts from the paired trainer rank, so those stay where they are
+    required_placement = WeightUpdatePlacement(gather_pp=True, gather_ep=False)
 
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)
