@@ -831,9 +831,11 @@ def _merge_addition(records, accumulated, max_trim_tokens=0):
 
 def _in_token_space(record: SessionRecord, start_len: int, engine_prompt: list[int]) -> SessionRecord:
     """Mark a record as a token-space request with media: SGLang expanded its placeholders after
-    ``start_len`` and returned ``engine_prompt``, the prompt it ran."""
+    ``start_len`` and returned ``engine_prompt``, the prompt it ran, which the session stores as ``input_ids``."""
     record.request["mm_token_expansion_start_len"] = start_len
     record.request["return_prompt_token_ids"] = True
+    record.request["mm_placeholder_suffix"] = record.request["input_ids"][start_len:]
+    record.request["input_ids"] = engine_prompt
     record.response["choices"][0]["prompt_token_ids"] = engine_prompt
     return record
 

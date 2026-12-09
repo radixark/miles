@@ -42,7 +42,7 @@ from miles.rollout.session.samples.merge import (
     truncate_samples_by_total_tokens,
 )
 from miles.rollout.session.store_refs import response_store_ref
-from miles.rollout.session.token_space import check_engine_prompt, engine_token_ids, lcp_len, store_message_media
+from miles.rollout.session.token_space import adopt_engine_prompt, lcp_len, request_expansion, store_message_media
 from miles.rollout.session.types import GetSessionResponse, SessionRecord, is_aborted_choice
 from miles.utils.http_utils import NO_RETRY_HEADER
 from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY, StorePlanError
@@ -303,8 +303,8 @@ class SessionCore:
         (v1: the post-rollback checkpoint; v2: the positioned attach node). The
         checkpoint's N - 1 rows must remain a causal prefix of the new prompt,
         so every persisted patch starts exactly where the previous one ended.
-        Both lists are in the engine's form (``token_space``), with media
-        placeholders expanded, as the engine counts rows.
+        The checkpoint holds its media expanded (``token_space``), as the engine
+        counts rows.
         """
         if not (self.use_addition_r3 and request_body.get("return_routed_experts")):
             return
@@ -400,7 +400,7 @@ class SessionCore:
                 self.config,
                 session.records,
                 tokenizer,
-                accumulated_token_ids=engine_token_ids(session.token_ids, session.records[-1]),
+                accumulated_token_ids=session.token_ids,
                 max_trim_tokens=metadata.get("max_trim_tokens", 0),
                 use_addition_r3=self.use_addition_r3,
                 evaluation=session.evaluation,
@@ -479,19 +479,16 @@ class SessionCore:
             request_body, tito_tokenizer = prepared.body, self.registry.tito_tokenizer
             response_intent = prepared.response_intent
             request_messages = request_body.get("messages", [])
-            prompt_token_ids = prepared.prompt_token_ids  # TITO's form; the body may hold the engine's
-            logger.debug("Using TITO input_ids: %d tokens", len(prompt_token_ids))
+            logger.debug("Using TITO input_ids: %d tokens", len(request_body["input_ids"]))
 
             # prepare_token_ids_and_request_args applied any retry rollback, so token_ids is
             # the checkpoint this request builds on.
-            # It also rewrote a request with media into the engine's form (token_space).
-            checkpoint_record = session.records[-1] if session.records else None
-            # R3 rows count the tokens the engine runs: the offset uses the engine's form.
-            self._maybe_request_addition_r3(
+            request_expansion(
                 request_body,
-                engine_token_ids(session.token_ids, checkpoint_record),
-                request_body["input_ids"],
+                checkpoint_token_ids=session.token_ids,
+                token_space=self.config.multimodal_token_space_processing,
             )
+            self._maybe_request_addition_r3(request_body, session.token_ids, request_body["input_ids"])
             _add_session_priority(request_body, session)
             if self.config.use_rollout_routing_replay_forcing and "routed_experts_start_len" in request_body:
                 request_body["routed_experts_session_key"] = session_id
@@ -532,7 +529,8 @@ class SessionCore:
             async with session.lock:
                 session.forcing_contract_error = str(exc)
             raise
-        check_engine_prompt(request_body, choice)
+        adopt_engine_prompt(request_body, choice)
+        prompt_token_ids = request_body["input_ids"]
         assistant_message = tito_tokenizer.postprocess_completion(
             choice=choice,
             assistant_message=assistant_message,

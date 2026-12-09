@@ -28,7 +28,7 @@ from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer, extrac
 from miles.utils.lora.utils import LORA_ADAPTER_NAME, lora_rollout_enabled
 from miles.utils.output_store.plan import FIELDS, OUTPUT_STORE_REQUEST_KEY, REPLAY_LAYER_SPLITS_KEY
 
-DEFAULT_TURN_ARGS_DROP_KEYS = ("input_ids", "messages")
+DEFAULT_TURN_ARGS_DROP_KEYS = ("input_ids", "messages", "mm_placeholder_suffix")
 
 
 def filter_turn_args(
@@ -70,9 +70,6 @@ class PreparedChatRequest:
     body: dict[str, Any]
     template_args: dict[str, Any]
     response_intent: ClientResponseIntent
-    # The rendered prompt in TITO's form, set by a session that then rewrites ``body["input_ids"]`` into the
-    # engine's form for a request with media (token_space.prepare_engine_request).
-    prompt_token_ids: list[int] | None = None
 
 
 def prepare_chat_request(

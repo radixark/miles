@@ -1,30 +1,29 @@
 """Media on the TITO session path with ``--multimodal-token-space-processing``.
 
 The chat template renders one placeholder per media item. SGLang's token-space processor expands each
-placeholder to the item's tokens and returns the expanded prompt (``return_prompt_token_ids``). So a
-session checkpoint has two forms:
+placeholder to the item's tokens and returns the expanded prompt (``return_prompt_token_ids``).
 
-* ``token_ids`` (TITO's form): one placeholder per media item. TITO renders, merges, checks prefixes
-  and rolls back in this form, exactly as for text.
-* the engine's form: the expanded prompt the engine returned for the checkpoint's turn, plus the
-  completion. It is read from the turn's record (``engine_token_ids``), so it needs no state of its own.
-  Requests, samples and R3 rows use this form.
-
-A request sends the checkpoint in the engine's form and only the new part in TITO's form, with
-``mm_token_expansion_start_len`` at the boundary (``engine_input_ids``), so SGLang expands only the
-placeholders of the new media. The messages carry every media item of the conversation as a shared
-path (``miles.utils.media_refs``); the trainer rebuilds the processor inputs from those paths.
+A session stores each checkpoint once, expanded: the prompt the engine ran plus the completion, as
+the ``/generate`` path does (``adopt_expanded_prompt_ids``). TITO merges a new turn straight onto it,
+so a request is the stored checkpoint followed by the new part with one placeholder per new media
+item, and ``mm_token_expansion_start_len`` is their common prefix (``request_expansion``). The prompt
+the engine returns becomes the turn's ``input_ids`` (``adopt_engine_prompt``), so the code after it
+sees an ordinary prompt. Only the TITO mismatch check needs placeholders (``placeholder_token_ids``).
+The messages carry every media item of the conversation as a shared path
+(``miles.utils.media_refs``); the trainer rebuilds the processor inputs from those paths.
 """
 
 from typing import Any
 
 from miles.rollout.generate_utils.generate_endpoint_utils import token_space_request_fields
-from miles.rollout.session.errors import MessageValidationError, TokenizationError, UpstreamResponseError
+from miles.rollout.session.errors import MessageValidationError, UpstreamResponseError
 from miles.rollout.session.types import SessionRecord
 from miles.utils.media_refs import has_message_media, materialize_message_media
 
 # Request fields only the session server sets.
 MM_TOKEN_EXPANSION_START_LEN = "mm_token_expansion_start_len"
+# Kept in the stored request only, never sent: the request is serialized before the engine answers.
+MM_PLACEHOLDER_SUFFIX = "mm_placeholder_suffix"
 
 
 def store_message_media(client_args: dict[str, Any], *, token_space: bool, media_dir: str | None) -> dict[str, Any]:
@@ -46,92 +45,60 @@ def store_message_media(client_args: dict[str, Any], *, token_space: bool, media
         raise MessageValidationError(f"cannot store the request's media: {e}") from e
 
 
-def engine_prompt_ids(record: SessionRecord) -> list[int]:
-    """The prompt the engine ran for this turn: the expanded IDs it returned, else the IDs it was sent."""
-    if MM_TOKEN_EXPANSION_START_LEN in record.request:
-        return record.response["choices"][0]["prompt_token_ids"]
-    return record.request["input_ids"]
+def request_expansion(request_body: dict[str, Any], *, checkpoint_token_ids: list[int], token_space: bool) -> None:
+    """Ask the engine to expand the placeholders after the part of the checkpoint this prompt keeps.
 
-
-def engine_token_ids(token_ids: list[int], record: SessionRecord | None) -> list[int]:
-    """A checkpoint in the engine's form: ``token_ids`` (TITO's form) as committed by ``record``.
-
-    A turn sent in token space gives its expanded prompt plus its completion; any other turn ran its IDs
-    as sent, so both forms are ``token_ids``.
-    """
-    if record is None or MM_TOKEN_EXPANSION_START_LEN not in record.request:
-        return token_ids
-    output_ids = [item[1] for item in record.response["choices"][0]["meta_info"]["output_token_logprobs"]]
-    return engine_prompt_ids(record) + output_ids
-
-
-def engine_input_ids(
-    prompt_token_ids: list[int],
-    checkpoint_token_ids: list[int],
-    checkpoint_engine_ids: list[int],
-    checkpoint_completion_len: int,
-) -> tuple[list[int], int]:
-    """The request IDs in the engine's form, and the length of their expanded prefix.
-
-    ``prompt_token_ids`` (TITO's form) extends the checkpoint, up to the few trailing tokens TITO may
-    re-render. The part it shares with the checkpoint is replaced by the checkpoint's expanded IDs; the
-    rest, with one placeholder per new media item, is left for SGLang to expand. The two forms of a
-    checkpoint differ only in its prompt, so this holds when the shared part covers the prompt: the
-    unshared tokens are then completion tokens, the same in both forms. A request that keeps less
-    raises.
-    """
-    shared = lcp_len(checkpoint_token_ids, prompt_token_ids)
-    unshared = len(checkpoint_token_ids) - shared
-    if unshared > checkpoint_completion_len:
-        raise TokenizationError(
-            f"the new prompt reuses {shared} of the checkpoint's {len(checkpoint_token_ids)} tokens, which "
-            f"cuts into its prompt; only its {checkpoint_completion_len} completion tokens may be re-rendered"
-        )
-    start = len(checkpoint_engine_ids) - unshared
-    return checkpoint_engine_ids[:start] + prompt_token_ids[shared:], start
-
-
-def prepare_engine_request(
-    request_body: dict[str, Any],
-    *,
-    checkpoint_token_ids: list[int],
-    checkpoint_record: SessionRecord | None,
-    token_space: bool,
-) -> None:
-    """Rewrite a request with media into the engine's form, in place.
-
-    ``request_body["input_ids"]`` holds TITO's form on entry. The checkpoint (``checkpoint_token_ids``,
-    committed by ``checkpoint_record``; empty and None for a new trajectory) is sent expanded, and SGLang
-    expands the placeholders after it and returns the expanded prompt. A text request is left as is.
+    ``request_body["input_ids"]`` is the checkpoint (expanded, as stored) followed by the new turn as
+    rendered, one placeholder per new media item. A text request is left as is.
     """
     if not (token_space and has_message_media(request_body.get("messages") or [])):
         return
-    completion_len = (
-        len(checkpoint_record.response["choices"][0]["meta_info"]["output_token_logprobs"])
-        if checkpoint_record is not None
-        else 0
-    )
-    input_ids, start_len = engine_input_ids(
-        request_body["input_ids"],
-        checkpoint_token_ids,
-        engine_token_ids(checkpoint_token_ids, checkpoint_record),
-        completion_len,
-    )
-    request_body["input_ids"] = input_ids
+    start_len = lcp_len(checkpoint_token_ids, request_body["input_ids"])
     request_body.update(token_space_request_fields(start_len))
 
 
-def check_engine_prompt(request_body: dict[str, Any], choice: dict[str, Any]) -> None:
-    """The engine must return its prompt and keep the expanded prefix it was sent."""
+def adopt_engine_prompt(request_body: dict[str, Any], choice: dict[str, Any]) -> None:
+    """Make the prompt the engine ran the request's ``input_ids``, as it already is for a text turn.
+
+    The engine must return its prompt and keep the expanded prefix it was sent. The placeholder-form
+    suffix that was sent is kept beside it, for ``placeholder_token_ids``.
+    """
     if MM_TOKEN_EXPANSION_START_LEN not in request_body:
         return
     returned = choice.get("prompt_token_ids")
     start = request_body[MM_TOKEN_EXPANSION_START_LEN]
-    if not isinstance(returned, list) or returned[:start] != request_body["input_ids"][:start]:
+    sent = request_body["input_ids"]
+    if not isinstance(returned, list) or returned[:start] != sent[:start]:
         raise UpstreamResponseError(
             "the engine did not return the expanded prompt it ran, starting with the "
             f"{start} expanded tokens it was sent; it needs --enable-token-space-processor"
         )
+    request_body[MM_PLACEHOLDER_SUFFIX] = sent[start:]
+    request_body["input_ids"] = returned
+
+
+def placeholder_token_ids(token_ids: list[int], records: list[SessionRecord]) -> list[int]:
+    """A checkpoint with one placeholder per media item, as the chat template renders it.
+
+    ``token_ids`` is the checkpoint as stored and ``records`` the chain that committed it. Only the TITO
+    mismatch check needs this form. A chain without media is ``token_ids`` itself; otherwise it is rebuilt
+    from what each turn sent after its expanded prefix.
+    """
+    if not any(MM_TOKEN_EXPANSION_START_LEN in record.request for record in records):
+        return token_ids
+    token_ids = []
+    expanded_len = 0
+    for record in records:
+        request = record.request
+        if MM_TOKEN_EXPANSION_START_LEN in request:
+            dropped = expanded_len - request[MM_TOKEN_EXPANSION_START_LEN]
+            token_ids = token_ids[: len(token_ids) - dropped] + request[MM_PLACEHOLDER_SUFFIX]
+        else:
+            token_ids = list(request["input_ids"])
+        completion = [item[1] for item in record.response["choices"][0]["meta_info"]["output_token_logprobs"]]
+        token_ids = token_ids + completion
+        expanded_len = len(request["input_ids"]) + len(completion)
+    return token_ids
 
 
 def lcp_len(a: list[int], b: list[int]) -> int:

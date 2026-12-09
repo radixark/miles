@@ -20,14 +20,15 @@ import torch
 from tests.fast.fixtures.session_fixtures import make_session_server_config
 
 from miles.rollout.session.core import SessionCore
-from miles.rollout.session.errors import MessageValidationError, TokenizationError, UpstreamResponseError
+from miles.rollout.session.errors import MessageValidationError, UpstreamResponseError
 from miles.rollout.session.linear_trajectory import SessionRegistry
 from miles.rollout.session.samples.codec import (
     COMPUTED_FIELDS,
     COMPUTED_FIELDS_V2,
     decode_samples_and_merge_input_sample,
 )
-from miles.rollout.session.token_space import engine_input_ids
+from miles.rollout.session.token_space import placeholder_token_ids
+from miles.rollout.session.types import SessionRecord
 from miles.rollout.session.v2.core import SessionCoreV2
 from miles.rollout.session.v2.session_state import SessionRegistryV2
 from miles.utils.chat_template_utils import get_tito_tokenizer
@@ -35,30 +36,6 @@ from miles.utils.types import Sample
 
 MODEL = "Qwen/Qwen3.8-27B"
 IMAGE_PAD = "<|image_pad|>"
-
-
-class TestEngineInputIds:
-    # A checkpoint with prompt [1, 9, 2] (9 expands to three 9s in the engine's form) and completion [5, 6].
-    CHECKPOINT = [1, 9, 2, 5, 6]
-    EXPANDED = [1, 9, 9, 9, 2, 5, 6]
-
-    def test_the_first_turn_is_sent_as_rendered(self):
-        assert engine_input_ids([1, 2, 9, 3], [], [], 0) == ([1, 2, 9, 3], 0)
-
-    def test_the_checkpoint_is_sent_expanded_and_the_new_part_as_rendered(self):
-        # Qwen3 appends the newline its stop token lacks, then the new turn with one more image.
-        prompt = self.CHECKPOINT + [7, 4, 9, 8]
-        assert engine_input_ids(prompt, self.CHECKPOINT, self.EXPANDED, 2) == (self.EXPANDED + [7, 4, 9, 8], 7)
-
-    def test_a_trimmed_trailing_token_is_sent_as_rendered(self):
-        # GLM re-renders the ambiguous last token of the completion.
-        prompt = [1, 9, 2, 5, 4, 9]
-        assert engine_input_ids(prompt, self.CHECKPOINT, self.EXPANDED, 2) == ([1, 9, 9, 9, 2, 5, 4, 9], 6)
-
-    def test_a_prompt_that_cuts_into_the_checkpoint_prompt_raises(self):
-        # The engine tails coincide here ([9, 2] in both), so only the completion bound catches it.
-        with pytest.raises(TokenizationError, match="cuts into its prompt"):
-            engine_input_ids([1, 4], [1, 9, 2], [1, 9, 9, 2], 0)
 
 
 def _model_files(model: str) -> str:
@@ -340,6 +317,112 @@ def test_a_retry_resends_the_checkpoint_it_continues(version, tokenizer, process
     assert len(retried) == 1 and retried[0].tokens == engine.prompts[2] + engine.output_ids
 
 
+class CutFirstTurnEngine(TokenSpaceEngine):
+    """The first reply ends with finish_reason='length' and no end-of-turn token."""
+
+    async def do_proxy(self, request, path, *, body, headers):
+        result = await super().do_proxy(request, path, body=body, headers=headers)
+        if len(self.bodies) == 1:
+            response = json.loads(result["response_body"])
+            choice = response["choices"][0]
+            choice["finish_reason"] = "length"
+            choice["meta_info"]["output_token_logprobs"].pop()
+            choice["meta_info"]["completion_tokens"] -= 1
+            response["usage"]["completion_tokens"] -= 1
+            result["response_body"] = json.dumps(response)
+        return result
+
+
+def _non_assistant_mismatches(core, session_id: str) -> list[dict]:
+    """The session's TITO mismatches outside assistant text, where the stub's replies differ from the template."""
+    metadata = json.loads(asyncio.run(core.get_session(session_id)).body)["metadata"]
+    assert "tito_session_mismatch" in metadata, "the mismatch was computed"
+    return [m for m in metadata["tito_session_mismatch"] if m["type"] != "assistant_text"]
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_a_turn_with_an_image_cut_by_length_can_be_continued(version, tokenizer, processor_core, tmp_path):
+    """The truncated checkpoint is closed in the one form it is stored in, so its completion offset fits it.
+    The image expands to more tokens than the completion holds, which made the v2 closer index past the end."""
+    pad_id = tokenizer.convert_tokens_to_ids(IMAGE_PAD)
+    engine = CutFirstTurnEngine(processor_core, tokenizer, reply="<think>\nlet me look")
+    core, registry = _make_core(version, tokenizer, engine, tmp_path, allow_truncated_continuation=True)
+    session_id = registry.create_session()
+    messages = [_user("look", _data_url(640, 480, (200, 10, 10)))]
+    for text in ("next", "and then"):
+        response = asyncio.run(_chat(core, session_id, messages))
+        assert response.status_code == 200, response.body
+        messages = messages + [json.loads(response.body)["choices"][0]["message"], _user(text)]
+    assert asyncio.run(_chat(core, session_id, messages)).status_code == 200
+
+    truncated = engine.prompts[0] + engine.output_ids[:-1]
+    assert engine.prompts[0].count(pad_id) - 1 > len(engine.output_ids), "the expansion outgrows the completion"
+    body2 = engine.bodies[1]
+    assert body2["mm_token_expansion_start_len"] == len(truncated)
+    assert body2["input_ids"][: len(truncated)] == truncated
+    (sample,) = _samples(core, session_id, version)
+    assert sample.tokens == engine.prompts[2] + engine.output_ids
+    assert _non_assistant_mismatches(core, session_id) == []
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_the_tito_mismatch_compares_the_render_with_one_placeholder_per_image(
+    version, tokenizer, processor_core, tmp_path
+):
+    """The session stores expanded checkpoints; the mismatch check rebuilds the placeholder form from the
+    records, over an image turn, a text turn, a retried image turn and a turn cut by length."""
+    pad_id = tokenizer.convert_tokens_to_ids(IMAGE_PAD)
+    engine = CutFirstTurnEngine(processor_core, tokenizer)
+    core, registry = _make_core(version, tokenizer, engine, tmp_path, allow_truncated_continuation=True)
+    session_id = registry.create_session()
+    messages = [_user("look", _data_url(64, 64, (200, 10, 10)))]
+    for message in (_user("text only"), _user("next", _data_url(96, 64, (5, 5, 5)))):
+        response = asyncio.run(_chat(core, session_id, messages))
+        assert response.status_code == 200, response.body
+        messages = messages + [json.loads(response.body)["choices"][0]["message"], message]
+    assert asyncio.run(_chat(core, session_id, messages)).status_code == 200
+    messages[-1] = _user("next", _data_url(96, 64, (9, 90, 9)))
+    assert asyncio.run(_chat(core, session_id, messages)).status_code == 200
+
+    samples = _samples(core, session_id, version)
+    assert samples and all(sample.tokens.count(pad_id) > 2 for sample in samples), "the samples are expanded"
+    assert _non_assistant_mismatches(core, session_id) == []
+
+
+def _record(input_ids, output_ids, *, start_len=None, suffix=None) -> SessionRecord:
+    request = {"input_ids": input_ids}
+    if start_len is not None:
+        request.update(mm_token_expansion_start_len=start_len, mm_placeholder_suffix=suffix)
+    output = [[-0.1, token_id] for token_id in output_ids]
+    response = {"choices": [{"meta_info": {"output_token_logprobs": output}}]}
+    return SessionRecord(
+        timestamp=0.0, method="POST", path="/v1/chat/completions", request=request, response=response, status_code=200
+    )
+
+
+class TestPlaceholderTokenIds:
+    # 9 is a placeholder that the engine expands to three 9s.
+    def test_a_chain_without_media_is_returned_as_stored(self):
+        assert placeholder_token_ids([1, 2, 3], [_record([1, 2], [3])]) == [1, 2, 3]
+
+    def test_each_turn_replaces_its_expanded_part_with_the_placeholders_it_sent(self):
+        first = _record([1, 9, 9, 9, 2], [5, 6], start_len=0, suffix=[1, 9, 2])
+        second = _record([1, 9, 9, 9, 2, 5, 6, 7, 9, 9, 9], [8], start_len=7, suffix=[7, 9])
+        stored = [1, 9, 9, 9, 2, 5, 6, 7, 9, 9, 9, 8]
+        assert placeholder_token_ids(stored, [first, second]) == [1, 9, 2, 5, 6, 7, 9, 8]
+
+    def test_a_re_rendered_trailing_token_is_dropped_before_the_suffix(self):
+        # GLM re-renders the sampled stop token 6 as 4 when it merges the next turn.
+        first = _record([1, 9, 9, 9, 2], [5, 6], start_len=0, suffix=[1, 9, 2])
+        second = _record([1, 9, 9, 9, 2, 5, 4, 9, 9, 9], [8], start_len=6, suffix=[4, 9])
+        assert placeholder_token_ids([1, 9, 9, 9, 2, 5, 4, 9, 9, 9, 8], [first, second]) == [1, 9, 2, 5, 4, 9, 8]
+
+    def test_text_turns_before_the_first_image_are_kept_as_sent(self):
+        first = _record([1, 2], [5])
+        second = _record([1, 2, 5, 7, 9, 9, 9], [8], start_len=3, suffix=[7, 9])
+        assert placeholder_token_ids([1, 2, 5, 7, 9, 9, 9, 8], [first, second]) == [1, 2, 5, 7, 9, 8]
+
+
 def test_text_requests_are_unchanged_with_the_flag_on(tokenizer, processor_core, tmp_path):
     engine = TokenSpaceEngine(processor_core, tokenizer)
     core, registry = _make_core("v2", tokenizer, engine, tmp_path)
@@ -390,31 +473,6 @@ def test_per_part_media_options_are_refused_with_the_turn(tokenizer, processor_c
     with pytest.raises(MessageValidationError, match="max_pixels"):
         asyncio.run(_chat(core, session_id, [message]))
     assert engine.bodies == [], "nothing reached the engine"
-
-
-def test_a_v1_retry_whose_engine_rewrite_fails_leaves_the_session_unchanged(
-    tokenizer, processor_core, tmp_path, monkeypatch
-):
-    """The rewrite into the engine's form runs before the retry's rollback, so its error discards nothing."""
-    from miles.rollout.session import linear_trajectory
-
-    engine = TokenSpaceEngine(processor_core, tokenizer)
-    core, registry = _make_core("v1", tokenizer, engine, tmp_path)
-    session_id = registry.create_session()
-    turn1 = [_user("look", _data_url(64, 64, (1, 2, 3)))]
-    assistant = json.loads(asyncio.run(_chat(core, session_id, turn1)).body)["choices"][0]["message"]
-    assert asyncio.run(_chat(core, session_id, turn1 + [assistant, _user("next")])).status_code == 200
-    session = registry.get_session(session_id)
-    before = (list(session.messages), list(session.records), list(session.trajectory_token_ids))
-
-    def refuse(*args, **kwargs):
-        raise TokenizationError("cuts into its prompt")
-
-    monkeypatch.setattr(linear_trajectory, "prepare_engine_request", refuse)
-    # A new second turn is a retry: it would roll the session back to turn 1.
-    with pytest.raises(TokenizationError):
-        asyncio.run(_chat(core, session_id, turn1 + [assistant, _user("retry")]))
-    assert (session.messages, session.records, session.trajectory_token_ids) == before
 
 
 def test_a_client_that_asks_for_the_prompt_gets_the_expanded_one(tokenizer, processor_core, tmp_path):
@@ -530,7 +588,7 @@ def test_addition_r3_rows_follow_the_expanded_media_across_turns_and_branches(to
     samples = _samples(core, session_id, "v2")
     assert len(samples) == 2, "one sample per leaf"
     # Turn 1's reply is the first response tokens of both leaves; it trains in the earlier leaf only. The
-    # spans that place it are in the engine's form, like the tokens, so turn 1's image does not shift them.
+    # spans that place it count expanded tokens, like the tokens, so turn 1's image does not shift them.
     first, second = sorted(samples, key=lambda sample: sample.metadata["leaf"]["node_id"])
     shared = len(engine.output_ids)
     assert first.loss_mask[:shared] == [1] * shared
