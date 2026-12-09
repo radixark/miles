@@ -14,6 +14,8 @@ from miles.backends.fsdp_utils.config import FsdpArgsNamespace
 from miles.backends.megatron_utils.megatron_config import (
     ACTOR_ROLE,
     CRITIC_ROLE,
+    MegatronTrainerConfig,
+    compute_trainer_checkpoint_dir,
     has_megatron_checkpoint,
     resolve_megatron_config,
     resolve_mtp_num_layers,
@@ -23,6 +25,7 @@ from miles.backends.sglang_utils.arguments import validate_args as sglang_valida
 from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
+from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
 from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
@@ -417,6 +420,7 @@ def parse_args_and_get_parser(
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
     sglang, sglang_scaling = SglangConfig.parse_args(args)
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
+    _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
     check_output_store_args(args, sglang=sglang, megatron=raw_megatron)
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
@@ -433,6 +437,37 @@ def parse_args_and_get_parser(
     }
     values.update(RouterConfig.from_args(args))
     return AllConfig.model_validate(values), parser
+
+
+def _disable_weight_update_check_on_trained_load(
+    args: argparse.Namespace, *, trainers: list[MegatronTrainerConfig]
+) -> None:
+    """The check compares the first sync with the HF weights the engines load, so it only holds for trainers that
+    start from those weights. Off for the whole run, so the engines neither snapshot nor scramble their weights."""
+    if not args.check_weight_update_equal:
+        return
+    load_dirs = {
+        (
+            compute_trainer_checkpoint_dir(base_dir=args.requested_load, trainer_id=trainer.trainer_id)
+            if trainer.model_id is not None
+            else args.requested_load
+        )
+        for trainer in trainers
+    }
+    if trained := sorted(d for d in load_dirs if _holds_training_checkpoint(d, ckpt_step=args.ckpt_step)):
+        logger.warning(
+            f"Turning off --check-weight-update-equal: the trainer loads trained weights from {trained}, not the "
+            "HF weights the engines compare the first weight sync against"
+        )
+        args.check_weight_update_equal = False
+        args.lora_sync_sends_base = lora_sync_sends_base(args)
+
+
+def _holds_training_checkpoint(load_dir: str | None, *, ckpt_step: int | None) -> bool:
+    # a converted HF checkpoint's tracker reads "release", which read_checkpoint_tracker_iteration ignores
+    return read_checkpoint_tracker_iteration(load_dir) is not None or (
+        ckpt_step is not None and load_dir is not None and Path(load_dir, f"iter_{ckpt_step:07d}").is_dir()
+    )
 
 
 def _validate_argument_ownership(
@@ -1229,8 +1264,8 @@ def miles_validate_args(args):
     mode = args.update_weight_transfer_mode
     if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"):
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
-    if mode == "broadcast_packed" and (args.train_backend != "megatron" or args.colocate):
-        raise ValueError("broadcast_packed requires Megatron non-colocated weight transfer")
+    if mode == "broadcast_packed" and args.colocate:
+        raise ValueError("broadcast_packed is a non-colocated weight transfer; drop --colocate or pick another mode")
     # NCCL has no float8_e8m0fnu type; the packed mode sends the MXFP4 scales as raw bytes. It is the only
     # non-colocated mode validated with MXFP4 routed experts.
     if mode != "broadcast_packed" and not args.colocate and args.rollout_routed_expert_format == "mxfp4":

@@ -108,6 +108,15 @@ jobs:
           sparse-checkout: .github/actions
           persist-credentials: false
 
+      - name: Check out a Megatron Bridge override
+        id: bridge
+        if: ${{ github.event.inputs.ci_megatron_bridge_pr != '' || contains(github.event.pull_request.body, 'ci-megatron-bridge-pr:') }}
+        uses: ./.ci-actions/.github/actions/install-megatron-bridge
+        with:
+          ref: ${{ github.event.inputs.ci_megatron_bridge_pr || '' }}
+          pr_body: ${{ github.event.pull_request.body || '' }}
+          install: 'false'
+
       - name: Resolve dependency refs
         id: resolve-refs
         uses: ./.ci-actions/.github/actions/resolve-dependency-refs
@@ -135,13 +144,23 @@ jobs:
 
       # One runner serves this stage and takes one job at a time, so the staged trees have fixed
       # paths: the runner's infra values mount them over the image's own checkouts in every pod.
+      # A Bridge override joins the staged Megatron-LM tree: `megatron` is a namespace package, and that
+      # tree precedes the image's site-packages on every pod's PYTHONPATH, so its `megatron.bridge` wins.
       - name: Stage sources on the shared storage
         shell: bash
+        env:
+          BRIDGE_REF: ${{ steps.bridge.outputs.ref }}
         run: |
           set -euo pipefail
           root="${MILES_K8S_CI_SOURCE_ROOT:?the runner pod sets it; see docs/developer/ci/executors/k8s-workbench.md}"
           rm -rf "$root/miles" "$root/Megatron-LM" "$root/sglang"
           mkdir -p "$root"
+          if [ -n "$BRIDGE_REF" ]; then
+            [ ! -e .ci-megatron/megatron/bridge ] || { echo "::error::Megatron-LM has its own megatron/bridge"; exit 1; }
+            git -C Megatron-Bridge log -1 --format='Bridge commit: %H'
+            mv Megatron-Bridge/src/megatron/bridge .ci-megatron/megatron/bridge
+            rm -rf Megatron-Bridge
+          fi
           mv .ci-megatron "$root/Megatron-LM"
           mv .ci-sglang "$root/sglang"
           rm -rf .ci-actions
@@ -185,6 +204,30 @@ jobs:
             done
           done
           helm dependency build charts/miles-workbench
+          # A node can hold an older image under a moving tag such as `dev` and start pods from it, so pin the
+          # tag's current digest on Docker Hub. The tag stays in the reference for reading; the runs the driver
+          # installs inherit the pin through its infra values. Best effort: without an answer the tag is used.
+          image_repository="${CONTAINER_IMAGE%:*}"
+          image_tag="${CONTAINER_IMAGE##*:}"
+          resolve_image_digest() {
+            local token digest
+            token=$(curl -fsS --max-time 20 \
+              "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${image_repository}:pull" \
+              | sed -n 's/.*"token" *: *"\([^"]*\)".*/\1/p') || return 1
+            [ -n "$token" ] || return 1
+            digest=$(curl -fsSI --max-time 20 -H "Authorization: Bearer $token" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://registry-1.docker.io/v2/${image_repository}/manifests/${image_tag}" \
+              | tr -d '\r' | sed -n 's/^docker-content-digest: *//Ip') || return 1
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+            echo "$digest"
+          }
+          if image_digest=$(resolve_image_digest); then
+            echo "CI image: $CONTAINER_IMAGE@$image_digest"
+            image_tag="$image_tag@$image_digest"
+          else
+            echo "::warning::could not resolve the digest of $CONTAINER_IMAGE; pods start from whatever image their node holds under that tag"
+          fi
           # The driver reuses the account of the namespace's own workbench instead of creating one.
           install_driver() {
             helm upgrade --install "$release" charts/miles-workbench --namespace "$namespace" --labels "$driver_label" \
@@ -192,8 +235,8 @@ jobs:
               --set-string objectName="$release" \
               --set rbac.create=false \
               --set-string serviceAccount.name="${MILES_K8S_CI_SERVICE_ACCOUNT:?the runner pod sets it}" \
-              --set-string infra.image.repository="${CONTAINER_IMAGE%:*}" \
-              --set-string infra.image.tag="${CONTAINER_IMAGE##*:}" \
+              --set-string infra.image.repository="$image_repository" \
+              --set-string infra.image.tag="$image_tag" \
               "$@" --wait --timeout 30m
             kubectl rollout status "statefulset/$release" --namespace "$namespace" --timeout 30m
           }
@@ -219,6 +262,7 @@ jobs:
           GITHUB_COMMIT_NAME: ${{ inputs.ref || github.sha }}_${{ github.event.pull_request.number || github.event.inputs.pull_number || 'non-pr' }}
           WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
           NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          MILES_TEST_ENABLE_INFINITE_RUN: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.infinite_run) || 'false' }}
         run: |
           set -euo pipefail
           # The driver is not a job container, so it gets the Actions variables the tests read from
@@ -245,7 +289,8 @@ jobs:
               SGLANG_SOURCE_ROOT /sgl-workspace/sglang/python \
               MEGATRON_SOURCE_ROOT /root/Megatron-LM \
               MILES_SCRIPT_CI_RUNNER "$RUNNER_NAME" \
-              MILES_SCRIPT_CI_RUN true
+              MILES_SCRIPT_CI_RUN true \
+              MILES_TEST_ENABLE_INFINITE_RUN "$MILES_TEST_ENABLE_INFINITE_RUN"
             printf '%s\n' \
               'export PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT"' \
               'mkdir -p "$TMPDIR"' \

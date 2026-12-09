@@ -205,6 +205,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 torch_memory_saver.memory_margin_bytes = x
             if args.offload_train_target == "disk":
                 _setup_disk_offload_reclaim(os.environ.get("TMS_DISK_BACKUP_DIR"))
+            elif args.offload_train_retain_host_backup:
+                torch_memory_saver.retain_cpu_backup = True
 
         if self.args.debug_rollout_only:
             return 0
@@ -978,12 +980,11 @@ class MegatronTrainRayActor(TrainRayActor):
                 adapter_slots=self.adapter_slots,
             )
 
-        if force_sync:
+        # Megatron's async-save finalize is collective, so every rank must call it before rank 0 runs the hook.
+        if force_sync or self.args.custom_megatron_post_save_hook_path is not None:
             self._finalize_pending_async_save()
 
         if (x := self.args.custom_megatron_post_save_hook_path) is not None and dist.get_rank() == 0:
-            self._finalize_pending_async_save()
-
             from megatron.training.checkpointing import get_checkpoint_name
 
             from miles.utils.function_registry import load_function
