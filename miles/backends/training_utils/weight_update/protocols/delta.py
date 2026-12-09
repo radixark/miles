@@ -31,6 +31,8 @@ from miles.utils.distributed_utils import get_gloo_group
 
 logger = logging.getLogger(__name__)
 
+_PINNED_BUDGET_BYTES = 32 << 30
+
 # Safetensors stores its own dtype codes in the file header but does not expose a
 # public torch-dtype encoder. Disk-delta needs the exact code because it patches
 # raw bytes without rewriting that header.
@@ -142,6 +144,8 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
             )
             self.is_sender = replica_rank == 0
         self._publishes = self.is_sender or not placement.gather_ep
+        # Pinned staging buffers are sized from a host-memory budget; when every rank publishes, the ranks split it.
+        self._pinned_budget = _PINNED_BUDGET_BYTES // (1 if placement.gather_ep else dist.get_world_size())
 
     def begin_sync(self, weight_version: int, iter_buckets) -> bool:
         # Capture the HF baseline before the first publication.
@@ -295,7 +299,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
             self._free_q = queue.Queue()
             self._use_pinned = True
             try:
-                self._pool_size = max(4, min(2 * NUM_WORKERS, (32 << 30) // max(max_bytes, 1)))
+                self._pool_size = max(4, min(2 * NUM_WORKERS, self._pinned_budget // max(max_bytes, 1)))
                 for _ in range(self._pool_size):
                     self._free_q.put(torch.empty(max_bytes, dtype=torch.uint8, pin_memory=True))
             except RuntimeError as e:  # low memlock limit
