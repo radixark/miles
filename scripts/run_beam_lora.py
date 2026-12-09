@@ -17,7 +17,7 @@ full-parameter training. Only what LoRA needs changes:
     the Bridge LoRA setup does not pass --calculate-per-token-loss to the model.
 
 32 GPUs = 16 trainers (TP8/EP16/expert-TP1, DP2) + one TP16 SGLang engine.
-The frozen BF16 base is ~62 GB per trainer GPU. Weight updates broadcast only
+The frozen BF16 base is ~59 GiB per trainer GPU. Weight updates broadcast only
 the adapter (~8.7 GiB) into the engine.
 
 AIME25 eval prompts carry the training prompts' answer-format instruction
