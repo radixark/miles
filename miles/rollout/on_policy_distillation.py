@@ -30,6 +30,8 @@ DEFAULT_TEACHER_NAME = "default"
 # a teacher in a TPU shared slice loads only once every job of the slice has joined, which may take this long
 _TEACHER_CONNECT_DEADLINE_SECS = 1800
 _TEACHER_CONNECT_RETRY_SECS = 5
+# URLs that answered once; a refusal after that means the server died, which waiting does not fix
+_answered_urls: set[str] = set()
 
 
 def parse_teacher_urls(values: Iterable[str] | None) -> dict[str, str]:
@@ -156,20 +158,28 @@ def _student_score_url(args: Namespace) -> str:
 
 async def _post_json(url: str, payload: dict[str, Any], timeout_secs: int | float | None = None) -> dict[str, Any]:
     timeout = aiohttp.ClientTimeout(total=timeout_secs)
-    # a teacher that starts with the run may not listen yet when the first rollout scores; a refused connection
-    # delivered nothing, so it is retried
+    # a teacher that starts with the run may not listen yet when the first rollout scores; until it first answers,
+    # a refused connection (nothing was delivered) is retried
     deadline = time.monotonic() + _TEACHER_CONNECT_DEADLINE_SECS
+    warned = False
     while True:
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(url, json=payload) as resp:
+                    _answered_urls.add(url)
                     resp.raise_for_status()
                     return await resp.json()
         except aiohttp.ClientConnectorError as e:
             # DNS and TLS failures do not heal by waiting
-            if not isinstance(e.os_error, ConnectionRefusedError) or time.monotonic() > deadline:
+            if (
+                url in _answered_urls
+                or not isinstance(e.os_error, ConnectionRefusedError)
+                or time.monotonic() > deadline
+            ):
                 raise
-            logger.warning(f"{url} refused the connection; retrying for up to {_TEACHER_CONNECT_DEADLINE_SECS} s")
+            if not warned:
+                logger.warning(f"{url} refuses connections; retrying for up to {_TEACHER_CONNECT_DEADLINE_SECS} s")
+                warned = True
             await asyncio.sleep(_TEACHER_CONNECT_RETRY_SECS)
 
 
