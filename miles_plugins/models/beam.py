@@ -46,7 +46,7 @@ class BeamSelfAttention(SelfAttention):
     def __init__(self, config, submodules, layer_number, *args, **kwargs):
         super().__init__(config, submodules, layer_number, *args, **kwargs)
         self.output_gate_bias = BeamGateBias(config, self.num_attention_heads_per_partition, self.pg_collection.tp)
-        # Preserve optimizer shard order: gate bias precedes Q/K normalization.
+        # optimizer state is saved by parameter position: keep the gate bias ahead of the Q/K norms
         for name in ("q_layernorm", "k_layernorm"):
             self.add_module(name, self._modules.pop(name))
 
