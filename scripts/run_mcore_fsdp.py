@@ -258,7 +258,6 @@ eval:
         has_nvlink = "1" if int(nvlink_count or "0") > 0 else "0"
 
         extra_env_vars |= {
-            "PYTHONPATH": args.megatron_path,
             "CUDA_DEVICE_MAX_CONNECTIONS": "1",
             "NCCL_NVLS_ENABLE": has_nvlink,
         }

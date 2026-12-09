@@ -677,6 +677,36 @@ class TestExecuteTrain:
         assert runtime_env["env_vars"]["PYTHONPATH"] == expected
         assert runtime_env["env_vars"]["QUOTED_VALUE"] == "it's preserved"
 
+    def test_extra_python_paths_go_ahead_of_the_checkouts(self, commands, monkeypatch):
+        """A launcher's own source tree has to win over the image's copy, and a CLI path over the launcher's."""
+        monkeypatch.setenv("PYTHONPATH", "/existing")
+        monkeypatch.setenv("MILES_SCRIPT_EXTERNAL_RAY", "1")
+        config = command_utils.ExecuteTrainConfig(extra_python_paths=f"/from-cli{os.pathsep}/also/../cli")
+
+        _backend().execute_train(
+            train_args="",
+            num_gpus_per_node=1,
+            megatron_model_type="qwen3-4B",
+            megatron_path="/megatron",
+            extra_python_paths=["/k3-sglang"],
+            config=config,
+        )
+
+        expected = ["/from-cli", "/cli", "/k3-sglang", str(command_utils.repo_base_dir), "/megatron", "/existing"]
+        assert _runtime_env(_submit(commands))["PYTHONPATH"] == os.pathsep.join(expected)
+
+    def test_a_relative_extra_python_path_is_refused(self, commands):
+        """It would resolve against the cwd of each process the job starts, which no launcher controls."""
+        with pytest.raises(AssertionError, match=r"extra_python_paths \['sglang/python'\] are relative"):
+            _backend().execute_train(
+                train_args="",
+                num_gpus_per_node=1,
+                megatron_model_type="qwen3-4B",
+                extra_python_paths=["sglang/python"],
+            )
+
+        assert commands == []
+
     def test_rejects_fsdp_with_a_megatron_model_type(self, commands):
         """FSDP runs have no megatron model config, so a model type means the launcher is confused."""
         with pytest.raises(AssertionError):
