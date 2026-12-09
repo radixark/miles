@@ -4,7 +4,7 @@ The chat template renders one placeholder per media item. SGLang's token-space p
 placeholder to the item's tokens and returns the expanded prompt (``return_prompt_token_ids``).
 
 A session stores checkpoints in this expanded form only, as ``/generate`` does; only the TITO mismatch
-check needs placeholders (``placeholder_token_ids``).
+check needs placeholders (``rebuild_placeholder_token_ids``).
 The messages carry every media item of the conversation as a shared path
 (``miles.utils.media_refs``); the trainer rebuilds the processor inputs from those paths.
 """
@@ -41,7 +41,9 @@ def store_message_media(client_args: dict[str, Any], *, token_space: bool, media
         raise MessageValidationError(f"cannot store the request's media: {e}") from e
 
 
-def request_expansion(request_body: dict[str, Any], *, checkpoint_token_ids: list[int], token_space: bool) -> None:
+def prepare_token_space_request(
+    request_body: dict[str, Any], *, checkpoint_token_ids: list[int], token_space: bool
+) -> None:
     """Ask the engine to expand only the placeholders after the checkpoint prefix this prompt keeps."""
     if not (token_space and has_message_media(request_body.get("messages") or [])):
         return
@@ -49,7 +51,7 @@ def request_expansion(request_body: dict[str, Any], *, checkpoint_token_ids: lis
     request_body.update(token_space_request_fields(start_len))
 
 
-def adopt_engine_prompt(request_body: dict[str, Any], choice: dict[str, Any]) -> None:
+def adopt_token_space_prompt(request_body: dict[str, Any], choice: dict[str, Any]) -> None:
     """Store the prompt the engine ran as ``input_ids``, keeping the placeholder suffix that was sent."""
     if MM_TOKEN_EXPANSION_START_LEN not in request_body:
         return
@@ -65,7 +67,7 @@ def adopt_engine_prompt(request_body: dict[str, Any], choice: dict[str, Any]) ->
     request_body["input_ids"] = returned
 
 
-def placeholder_token_ids(token_ids: list[int], records: list[SessionRecord]) -> list[int]:
+def rebuild_placeholder_token_ids(token_ids: list[int], records: list[SessionRecord]) -> list[int]:
     """The stored checkpoint with one placeholder per media item, rebuilt from the records that committed it."""
     if not any(MM_TOKEN_EXPANSION_START_LEN in record.request for record in records):
         return token_ids

@@ -42,7 +42,12 @@ from miles.rollout.session.samples.merge import (
     truncate_samples_by_total_tokens,
 )
 from miles.rollout.session.store_refs import response_store_ref
-from miles.rollout.session.token_space import adopt_engine_prompt, lcp_len, request_expansion, store_message_media
+from miles.rollout.session.token_space import (
+    adopt_token_space_prompt,
+    lcp_len,
+    prepare_token_space_request,
+    store_message_media,
+)
 from miles.rollout.session.types import GetSessionResponse, SessionRecord, is_aborted_choice
 from miles.utils.http_utils import NO_RETRY_HEADER
 from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY, StorePlanError
@@ -483,7 +488,7 @@ class SessionCore:
 
             # prepare_token_ids_and_request_args applied any retry rollback, so token_ids is
             # the checkpoint this request builds on.
-            request_expansion(
+            prepare_token_space_request(
                 request_body,
                 checkpoint_token_ids=session.token_ids,
                 token_space=self.config.multimodal_token_space_processing,
@@ -529,7 +534,7 @@ class SessionCore:
             async with session.lock:
                 session.forcing_contract_error = str(exc)
             raise
-        adopt_engine_prompt(request_body, choice)
+        adopt_token_space_prompt(request_body, choice)
         prompt_token_ids = request_body["input_ids"]
         assistant_message = tito_tokenizer.postprocess_completion(
             choice=choice,

@@ -28,7 +28,7 @@ from miles.rollout.session.samples.codec import (
     COMPUTED_FIELDS_V2,
     decode_samples_and_merge_input_sample,
 )
-from miles.rollout.session.token_space import placeholder_token_ids
+from miles.rollout.session.token_space import rebuild_placeholder_token_ids
 from miles.rollout.session.types import SessionRecord
 from miles.rollout.session.v2.core import SessionCoreV2
 from miles.rollout.session.v2.session_state import SessionRegistryV2
@@ -396,27 +396,35 @@ def _record(input_ids, output_ids, *, start_len=None, suffix=None) -> SessionRec
     )
 
 
-class TestPlaceholderTokenIds:
+class TestRebuildPlaceholderTokenIds:
     # 9 is a placeholder that the engine expands to three 9s.
     def test_a_chain_without_media_is_returned_as_stored(self):
-        assert placeholder_token_ids([1, 2, 3], [_record([1, 2], [3])]) == [1, 2, 3]
+        assert rebuild_placeholder_token_ids([1, 2, 3], [_record([1, 2], [3])]) == [1, 2, 3]
 
     def test_each_turn_replaces_its_expanded_part_with_the_placeholders_it_sent(self):
         first = _record([1, 9, 9, 9, 2], [5, 6], start_len=0, suffix=[1, 9, 2])
         second = _record([1, 9, 9, 9, 2, 5, 6, 7, 9, 9, 9], [8], start_len=7, suffix=[7, 9])
         stored = [1, 9, 9, 9, 2, 5, 6, 7, 9, 9, 9, 8]
-        assert placeholder_token_ids(stored, [first, second]) == [1, 9, 2, 5, 6, 7, 9, 8]
+        assert rebuild_placeholder_token_ids(stored, [first, second]) == [1, 9, 2, 5, 6, 7, 9, 8]
 
     def test_a_re_rendered_trailing_token_is_dropped_before_the_suffix(self):
         # GLM re-renders the sampled stop token 6 as 4 when it merges the next turn.
         first = _record([1, 9, 9, 9, 2], [5, 6], start_len=0, suffix=[1, 9, 2])
         second = _record([1, 9, 9, 9, 2, 5, 4, 9, 9, 9], [8], start_len=6, suffix=[4, 9])
-        assert placeholder_token_ids([1, 9, 9, 9, 2, 5, 4, 9, 9, 9, 8], [first, second]) == [1, 9, 2, 5, 4, 9, 8]
+        assert rebuild_placeholder_token_ids([1, 9, 9, 9, 2, 5, 4, 9, 9, 9, 8], [first, second]) == [
+            1,
+            9,
+            2,
+            5,
+            4,
+            9,
+            8,
+        ]
 
     def test_text_turns_before_the_first_image_are_kept_as_sent(self):
         first = _record([1, 2], [5])
         second = _record([1, 2, 5, 7, 9, 9, 9], [8], start_len=3, suffix=[7, 9])
-        assert placeholder_token_ids([1, 2, 5, 7, 9, 9, 9, 8], [first, second]) == [1, 2, 5, 7, 9, 8]
+        assert rebuild_placeholder_token_ids([1, 2, 5, 7, 9, 9, 9, 8], [first, second]) == [1, 2, 5, 7, 9, 8]
 
 
 def test_text_requests_are_unchanged_with_the_flag_on(tokenizer, processor_core, tmp_path):
