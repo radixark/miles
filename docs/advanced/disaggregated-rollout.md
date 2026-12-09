@@ -91,8 +91,8 @@ engine's topology from its `/server_info`, probing each address for up to
 run gives up on it; raise it for engines that load a large checkpoint from a
 network mount. Under `--worker-comm-backend rpc` (the default of
 `--cluster-backend kubernetes`) discovery runs inside the inference controller's
-`init()` RPC, which times out after 3600 s, so a longer deadline has no effect
-there. If the attached fleet runs PD disaggregation, add
+`init()` RPC, which times out after 3600 s, so discovery there cannot run
+longer than that. If the attached fleet runs PD disaggregation, add
 `--rollout-external-router-pd`, because the router starts before the engines
 are discovered.
 
