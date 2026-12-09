@@ -11,9 +11,10 @@ paths:
 One launcher or e2e test runs unchanged on Ray and on Kubernetes. The backend
 comes from the environment (`MILES_SCRIPT_CLUSTER_BACKEND`, read by
 `ScriptArgs.from_env` and `default_config()`), and it decides where each call
-runs. So a script reaches that place only through the arguments of the backend
-call, never through state of its own process: its `os.environ`, cwd, `/tmp`,
-GPUs or `localhost`.
+runs. So whatever a script wants that place to see goes through the arguments
+of the backend call. The script's own process state (its `os.environ`, cwd,
+`/tmp`, GPUs, `localhost`) is for what the script itself reads: on Kubernetes
+no other process sees it.
 
 ## Where each call runs
 
@@ -31,7 +32,7 @@ Kubernetes'.
 
 ## What crosses, and how
 
-| To hand over | Use | Never |
+| To hand over | Use | Works only on Ray |
 |---|---|---|
 | env to a command | `env_vars=` of the call; a `{{node_rank}}`-style placeholder goes in the command itself | `os.environ[...] = ...`, `.update`, `.setdefault`, `os.putenv` |
 | env to the training job | `extra_env_vars=`, or `--extra-env-vars` | the same writes |
@@ -40,7 +41,7 @@ Kubernetes'.
 | GPUs | `num_gpus_per_node=` of the call; on Ray the command may see more | `torch.cuda`, `nvidia-smi` or `--hardware auto` in the driver |
 | nodes | `num_nodes=` | Ray's count of its live nodes |
 | addresses | `{{master_addr}}`, `{{node_ip}}`, `backend.api_server_host(config)` | `localhost` for a process that runs elsewhere |
-| the backend | `ScriptArgs.from_env(...)` in a test | `ScriptArgs(...)` or `ExecuteTrainConfig(...)` in a test, a branch on `cluster_backend` |
+| the backend | `ScriptArgs.from_env(...)` in a test | `ScriptArgs(...)` or `ExecuteTrainConfig(...)` in a test, which keep the default, Ray |
 
 - **A driver write reaches only the driver.** On Ray a GPU command is the
   driver's child and inherits it, so the script passes there and loses the
@@ -55,16 +56,37 @@ Kubernetes'.
 - **A multi-node command on Ray needs a running cluster:** an external one
   (`MILES_SCRIPT_EXTERNAL_RAY=1`) or the one an earlier `execute_train`
   started.
+- **Branch on `cluster_backend` only for what one backend lacks.** A test whose
+  setup differs by backend (engines started beside the trainer on Ray,
+  installed as manifests on Kubernetes) branches there; a test of a
+  Kubernetes-only capability asserts the backend.
+
+## Exemptions
+
+The lint reads syntax: it sees a write to `os.environ`, not who reads the
+variable or whether the code can run on Kubernetes, so it rejects every write.
+The write is correct when the reader is the script's own process or a child
+that process starts itself, and wrong when the reader is a GPU command, a
+multi-node command or the training job. A correct one says who reads it, on
+the statement:
+`# backend-parity-exempt: <who reads it, or why Ray only>`.
+
+| Reader | Why the write reaches it | Example |
+|---|---|---|
+| code the driver imports and runs: the model definition, the Ray backend | same process | `MODEL_ARGS_NUM_LAYERS`, `NCCL_NVLS_ENABLE`, `MASTER_ADDR` |
+| a child the driver starts: `ray start`, a command from `exec_command_cpu` | inherits the driver's env on both backends | `CUDA_VISIBLE_DEVICES` for `ray start` |
+| nothing on Kubernetes: the code runs on Ray only | no Kubernetes run reaches the statement | a launcher for hardware without a Kubernetes path, the legacy API |
+
+Before adding one, name the process that reads the variable. If it is not in
+this table, the value needs a channel from "What crosses, and how" instead.
 
 ## Enforcement
 
 `tools/lint_backend_parity.py` (pre-commit hook `backend-parity`) rejects, in
 `scripts/` and `tests/e2e/`, writes to `os.environ`, `PYTHONPATH` in an env,
 a multi-node call without `num_nodes`, and a launch config an e2e test builds
-itself. When only this process reads a variable it writes (the Ray backend,
-`ray start`, the model definition, or a command `exec_command_cpu` starts), or
-the code cannot run on Kubernetes at all, say so on the statement:
-`# backend-parity-exempt: <who reads it, or why Ray only>`.
+itself, unless the statement carries an exemption ("Exemptions" above). The
+other rows of the table are not linted.
 
 `tests/e2e/short/test_backend_parity.py` (Ray) and
 `tests/e2e/short/test_backend_parity_k8s.py` (Kubernetes) run one body that
