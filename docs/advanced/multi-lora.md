@@ -122,7 +122,7 @@ The trainer rejects a multi-LoRA launch that breaks any of these constraints:
 
 ## Tinker compatibility
 
-The gateway implements the `tinker==0.36.0` wire schema and rejects clients on
+The gateway implements the `tinker==0.39.2` wire schema and rejects clients on
 any other SDK version when they connect, patch releases included; pin that
 version on the client, with `tinker-cookbook==0.5.9` for the cookbook. The
 cookbook only requires `tinker>=0.35`, so install the SDK pin explicitly. It supports:
@@ -160,7 +160,7 @@ not survive a restart; saved checkpoints do.
 1. Launch the [Qwen3-30B-A3B gateway](/examples/multi-lora) on one 8-GPU node and
    run its single- and multi-tenant smoke checks.
 2. Point a Tinker client or a `tinker-cookbook` recipe at the gateway URL, with
-   `tinker==0.36.0` and `tinker-cookbook==0.5.9`.
+   `tinker==0.39.2` and `tinker-cookbook==0.5.9`.
 3. For agentic RL with your own sandbox or harness, use the
    [tinker_agent client](/examples/multi-lora/tinker-agent), or the
    [Harbor integration](/examples/multi-lora/harbor-tinker) for Harbor tasks.

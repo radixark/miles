@@ -14,7 +14,7 @@ from tinker import types as tinker_types
 from tinker.types.topk_logprobs import MASK_LOGPROB
 
 # the SDK release whose request models and semantics this gateway is written and tested against
-TINKER_SDK_VERSION = "0.36.0"
+TINKER_SDK_VERSION = "0.39.2"
 
 # JSON-wire request models; forward_backward travels as protobuf and its datums
 # are checked in build_datum instead
