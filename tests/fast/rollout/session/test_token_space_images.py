@@ -482,12 +482,58 @@ def test_per_part_media_options_are_refused_with_the_turn(version, nested, token
 
 
 @pytest.mark.parametrize("version", ["v1", "v2"])
-def test_a_malformed_data_url_is_refused_with_the_turn(version, tokenizer, processor_core, tmp_path):
+@pytest.mark.parametrize(
+    "url",
+    ["data:image/png;base64", "data:image/png;base64,", "data:image/png;base64,!!!!", "data:image/png,raw"],
+    ids=["no-payload", "empty", "invalid-base64", "not-base64"],
+)
+def test_an_unreadable_data_url_is_refused_before_the_session_changes(
+    version, url, tokenizer, processor_core, tmp_path
+):
+    """The media are stored before the checkpoint is selected, so a refusal leaves a v1 retry unrolled-back."""
     engine = TokenSpaceEngine(processor_core, tokenizer)
     core, registry = _make_core(version, tokenizer, engine, tmp_path)
     session_id = registry.create_session()
-    with pytest.raises(MessageValidationError, match="Malformed data URL"):
-        asyncio.run(_chat(core, session_id, [_user("look", "data:image/png;base64")]))
+    assert asyncio.run(_chat(core, session_id, [_user("hi")])).status_code == 200
+    before = json.loads(asyncio.run(core.get_session(session_id)).body)["records"]
+
+    with pytest.raises(MessageValidationError, match="data URL|empty"):
+        asyncio.run(_chat(core, session_id, [_user("look", url)]))
+    assert len(engine.bodies) == 1, "nothing more reached the engine"
+    assert json.loads(asyncio.run(core.get_session(session_id)).body)["records"] == before
+
+
+def _video_part(url: str, **options) -> dict:
+    """A Qwen video part: the template needs ``video``, the engine reads ``video_url``."""
+    return {"type": "video_url", "video": url, "video_url": {"url": url, **options}}
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_options_in_any_source_field_are_refused(version, tokenizer, processor_core, tmp_path):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"mp4")
+    engine = TokenSpaceEngine(processor_core, tokenizer)
+    core, registry = _make_core(version, tokenizer, engine, tmp_path)
+    session_id = registry.create_session()
+    message = {"role": "user", "content": [{"type": "text", "text": "watch"}, _video_part(str(video), max_frames=2)]}
+    with pytest.raises(MessageValidationError, match="max_frames"):
+        asyncio.run(_chat(core, session_id, [message]))
+    assert engine.bodies == [], "nothing reached the engine"
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_a_part_naming_two_different_media_is_refused(version, tokenizer, processor_core, tmp_path):
+    """The template, the engine and the sample may each read another field of the part."""
+    engine = TokenSpaceEngine(processor_core, tokenizer)
+    core, registry = _make_core(version, tokenizer, engine, tmp_path)
+    session_id = registry.create_session()
+    part = {
+        "type": "image",
+        "image": _data_url(64, 64, (1, 2, 3)),
+        "image_url": {"url": _data_url(64, 64, (9, 9, 9))},
+    }
+    with pytest.raises(MessageValidationError, match="different media"):
+        asyncio.run(_chat(core, session_id, [{"role": "user", "content": [part]}]))
     assert engine.bodies == [], "nothing reached the engine"
 
 

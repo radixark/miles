@@ -180,18 +180,55 @@ def test_message_media_options_are_refused_before_anything_is_stored():
         materialize_message_media([{"role": "user", "content": [part]}], None)
 
 
-def test_options_inside_the_source_object_are_refused(tmp_path):
+@pytest.mark.parametrize(
+    "fields",
+    [{"video_url": {"max_frames": 2}}, {"video": None, "video_url": {"max_frames": 2}}],
+    ids=["one-field", "beside-the-alias"],
+)
+def test_options_inside_any_source_object_are_refused(tmp_path, fields):
     """SGLang reads video_url.max_frames as the item's frame cap; the reference would drop it."""
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"mp4")
-    part = {"type": "video_url", "video_url": {"url": str(video), "max_frames": 2}}
+    part = {"type": "video_url"}
+    for field, options in fields.items():
+        part[field] = str(video) if options is None else {"url": str(video), **options}
     with pytest.raises(ValueError, match="max_frames"):
         materialize_message_media([{"role": "user", "content": [part]}], None)
+    with pytest.raises(ValueError, match="max_frames"):
+        collect_media_refs([{"role": "user", "content": [part]}], None)
 
 
-def test_a_data_url_without_a_payload_is_refused(tmp_path):
-    with pytest.raises(ValueError, match="Malformed data URL"):
-        materialize_media_ref("data:image/png;base64", media_dir=str(tmp_path))
+def test_every_source_field_of_a_part_becomes_the_same_reference(tmp_path):
+    data_url = "data:image/png;base64," + base64.b64encode(_png_bytes("red")).decode()
+    part = {"type": "video_url", "video": data_url, "video_url": {"url": data_url}}
+    (message,) = materialize_message_media([{"role": "user", "content": [part]}], str(tmp_path))
+    (out,) = message["content"]
+    assert out["video"] == out["video_url"]["url"] and out["video"].startswith(str(tmp_path))
+    assert collect_media_refs([message], None) == {"videos": [out["video"]]}
+
+
+def test_a_part_naming_two_different_media_is_refused(tmp_path):
+    red, blue = ("data:image/png;base64," + base64.b64encode(_png_bytes(c)).decode() for c in ("red", "blue"))
+    part = {"type": "image", "image": red, "image_url": {"url": blue}}
+    with pytest.raises(ValueError, match="different media"):
+        collect_media_refs([{"role": "user", "content": [part]}], str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "url", ["data:image/png;base64", "data:image/png;base64,", "data:image/png;base64,!!!!", "data:image/png,raw"]
+)
+def test_an_unreadable_data_url_is_refused(tmp_path, url):
+    with pytest.raises(ValueError, match="data URL|empty"):
+        materialize_media_ref(url, media_dir=str(tmp_path))
+    assert not any(tmp_path.iterdir()), "nothing was written"
+
+
+def test_empty_media_are_refused(tmp_path):
+    empty = tmp_path / "empty.png"
+    empty.write_bytes(b"")
+    for source in (str(empty), b""):
+        with pytest.raises(ValueError, match="empty"):
+            materialize_media_ref(source, media_dir=str(tmp_path / "media"))
 
 
 def test_message_media_without_a_shared_dir_are_refused():

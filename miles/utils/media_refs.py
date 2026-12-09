@@ -11,6 +11,7 @@ written once under ``media_dir``, named by content hash.
 """
 
 import base64
+import binascii
 import hashlib
 import io
 import os
@@ -48,26 +49,42 @@ def has_media(multimodal_inputs: dict[str, list[str]] | None) -> bool:
     return bool(multimodal_inputs) and any(multimodal_inputs.values())
 
 
-def _media_source(part: Any) -> tuple[str, str | None, Any] | None:
-    """A media part's modality, the field holding its source, and the source; None for any other part.
+def _media_sources(part: Any) -> tuple[str, dict[str, Any]] | None:
+    """A media part's modality and every source field it holds; None for any other part.
 
     Raises:
-        ValueError: The part carries per-part options; a reference carries only its source.
+        ValueError: The part, or one of its source objects, carries per-part options; a reference carries
+            only its source.
     """
     part_type = part.get("type") if isinstance(part, dict) else None
     if part_type not in _PART_TYPES:
         return None
     key, fields = _PART_TYPES[part_type]
-    field = next((field for field in fields if part.get(field) is not None), None)
-    source = part[field] if field is not None else None
-    # SGLang also reads these options inside the source object, e.g. video_url.max_frames.
-    nested = source if isinstance(source, dict) else {}
-    if options := _PER_PART_OPTIONS.intersection(part) | _PER_PART_OPTIONS.intersection(nested):
+    sources = {field: part[field] for field in fields if part.get(field) is not None}
+    # SGLang also reads these options inside a source object, e.g. video_url.max_frames.
+    nested = (source for source in sources.values() if isinstance(source, dict))
+    if options := _PER_PART_OPTIONS.intersection(part).union(*(_PER_PART_OPTIONS.intersection(s) for s in nested)):
         raise ValueError(
             f"Media part options {sorted(options)} are not supported: a media reference carries only its "
             "source, so set them for every media in the processor configuration (--sglang-mm-process-config)."
         )
-    return key, field, source
+    return key, sources
+
+
+def _part_refs(sources: dict[str, Any], media_dir: str | None) -> dict[str, str]:
+    """Each source field's reference; all must name one media, since the template and the engine may read
+    different fields of the same part (Qwen's template needs ``video`` beside ``video_url``)."""
+    if not sources:
+        raise ValueError("A media part has no source")
+    refs = {
+        field: materialize_media_ref(
+            source["url"] if isinstance(source, dict) and "url" in source else source, media_dir
+        )
+        for field, source in sources.items()
+    }
+    if len(set(refs.values())) > 1:
+        raise ValueError(f"A media part names different media in {sorted(refs)}; give it one source")
+    return refs
 
 
 def collect_media_refs(messages: Iterable[dict[str, Any]], media_dir: str | None) -> dict[str, list[str]] | None:
@@ -86,12 +103,11 @@ def collect_media_refs(messages: Iterable[dict[str, Any]], media_dir: str | None
         if not isinstance(content, list):
             continue
         for part in content:
-            if (media := _media_source(part)) is None:
+            if (media := _media_sources(part)) is None:
                 continue
-            key, _, source = media
-            if isinstance(source, dict) and "url" in source:
-                source = source["url"]
-            multimodal_inputs.setdefault(key, []).append(materialize_media_ref(source, media_dir))
+            key, sources = media
+            ref = next(iter(_part_refs(sources, media_dir).values()))
+            multimodal_inputs.setdefault(key, []).append(ref)
     return multimodal_inputs or None
 
 
@@ -120,14 +136,14 @@ def materialize_message_media(messages: list[dict[str, Any]], media_dir: str | N
             continue
         parts = []
         for part in content:
-            if (media := _media_source(part)) is None:
+            if (media := _media_sources(part)) is None:
                 parts.append(part)
                 continue
-            _, field, source = media
-            if isinstance(source, dict) and "url" in source:
-                part = {**part, field: {**source, "url": materialize_media_ref(source["url"], media_dir)}}
-            else:
-                part = {**part, field: materialize_media_ref(source, media_dir)}
+            _, sources = media
+            part = dict(part)
+            for field, ref in _part_refs(sources, media_dir).items():
+                source = sources[field]
+                part[field] = {**source, "url": ref} if isinstance(source, dict) and "url" in source else ref
             parts.append(part)
         out.append({**message, "content": parts})
     return out
@@ -155,10 +171,7 @@ def materialize_media_ref(source: Any, media_dir: str | None) -> str:
     if not isinstance(source, str):
         raise TypeError(f"Unsupported media source type: {type(source).__name__}")
     if source.startswith("data:"):
-        _, comma, payload = source.partition(",")
-        if not comma:
-            raise ValueError(f"Malformed data URL, no ',' before its payload: {source[:64]}")
-        return _dump_media_by_hash(base64.b64decode(payload), media_dir)
+        return _dump_media_by_hash(_data_url_bytes(source), media_dir)
     if source.startswith(("http://", "https://")):
         raise ValueError(
             f"Remote media URLs are not supported: {source}; download the media to a filesystem shared with every "
@@ -168,7 +181,20 @@ def materialize_media_ref(source: Any, media_dir: str | None) -> str:
     path = Path(os.path.abspath(source.removeprefix("file://")))
     if not path.is_file():
         raise FileNotFoundError(f"Media file not found: {source}")
+    if path.stat().st_size == 0:
+        raise ValueError(f"Media file is empty: {source}")
     return str(path)
+
+
+def _data_url_bytes(url: str) -> bytes:
+    """The payload of a base64 data URL; SGLang decodes the media itself."""
+    header, comma, payload = url.partition(",")
+    if not comma or not header.endswith(";base64"):
+        raise ValueError(f"Unsupported data URL, expected data:<type>;base64,<payload>: {url[:64]}")
+    try:
+        return base64.b64decode(payload, validate=True)
+    except binascii.Error as e:
+        raise ValueError(f"Invalid base64 in data URL: {e}") from e
 
 
 def rollout_media_payload(multimodal_inputs: dict[str, list[str]] | None) -> dict[str, list[str]]:
@@ -178,6 +204,8 @@ def rollout_media_payload(multimodal_inputs: dict[str, list[str]] | None) -> dic
 
 def _dump_media_by_hash(data: bytes, media_dir: str | None) -> str:
     """Dump media bytes under ``media_dir``, named by their sha256 and written once, and return the path."""
+    if not data:
+        raise ValueError("A media source is empty")
     if media_dir is None:
         raise ValueError(
             "This media source is not a shared file path; set --shared-media-dir to a directory "
