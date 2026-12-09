@@ -200,8 +200,35 @@ def _canonical_pr_labels(pr_labels_json: str) -> tuple[str, ...]:
     )
 
 
+def _dispatch_labels(labels: str) -> tuple[str, ...]:
+    names = tuple(labels.replace(",", " ").split())
+    selecting = (
+        _WORKFLOW_ONLY_LABELS
+        | {"run-ci-all", "run-ci-image", _BLACKWELL_ONLY_LABEL}
+        | {_RUN_CI_PREFIX + label for label in KNOWN_LABELS}
+    )
+    if unknown := [name for name in names if name not in selecting]:
+        raise ValueError(
+            f"Dispatch labels {unknown} select nothing; use a workflow label, a scope label, "
+            "or run-ci-<label> for a label in tests/ci/labels.py"
+        )
+    return names
+
+
+def _dispatch_skipped_stages(stages: str) -> tuple[str, ...]:
+    names = set(stages.replace(",", " ").split())
+    if unknown := sorted(names - set(CUDA_STAGES)):
+        raise ValueError(f"Dispatch stages {unknown} are not CUDA stages; choose from {sorted(CUDA_STAGES)}")
+    return tuple(sorted(set(CUDA_STAGES) - names)) if names else ()
+
+
 def resolve_workflow_inputs(
-    event_name: str, schedule: str, pr_labels_json: str, cadence_override: str = ""
+    event_name: str,
+    schedule: str,
+    pr_labels_json: str,
+    cadence_override: str = "",
+    dispatch_labels: str = "",
+    dispatch_stages: str = "",
 ) -> WorkflowPolicy:
     """Adapt GitHub trigger facts to the workflow's stable policy outputs.
 
@@ -210,24 +237,34 @@ def resolve_workflow_inputs(
     trigger inference: a called workflow inherits the *caller's* event_name, so
     inferring from the trigger would silently degrade a release run to
     `regular` scope.
+
+    A manual dispatch's `labels` input selects as a PR carrying those labels
+    would, and its `stages` input skips every CUDA stage it does not name.
     """
     skipped_stages: tuple[str, ...] = ()
     if cadence_override:
         cadence, raw_labels = cadence_override, ()
-    elif event_name == "pull_request":
-        raw_labels = _canonical_pr_labels(pr_labels_json)
+    elif event_name in ("pull_request", "workflow_dispatch"):
+        if event_name == "pull_request":
+            raw_labels = _canonical_pr_labels(pr_labels_json)
+        else:
+            raw_labels = _dispatch_labels(dispatch_labels)
+            skipped_stages = _dispatch_skipped_stages(dispatch_stages)
         cadence = NIGHTLY_CADENCE if "nightly" in raw_labels else REGULAR_CADENCE
     elif event_name == "schedule":
         try:
             cadence, raw_labels, skipped_stages = SCHEDULE_POLICIES[schedule]
         except KeyError as exc:
             raise ValueError(f"No CI policy is defined for schedule: {schedule}") from exc
-    elif event_name == "workflow_dispatch":
-        cadence, raw_labels = REGULAR_CADENCE, ()
     else:
         raise ValueError(f"Unsupported PR Test trigger: {event_name}")
 
     run_policy = resolve_policy(cadence, set(raw_labels))
+    if event_name == "workflow_dispatch" and not run_policy.include_labels:
+        raise ValueError(
+            f"Dispatch labels {list(raw_labels)} choose no test domain; "
+            "add nightly, run-ci-all (every label), or run-ci-<label> for a label in tests/ci/labels.py"
+        )
     return WorkflowPolicy(
         cadence=cadence,
         raw_labels=raw_labels,
@@ -266,6 +303,8 @@ def main() -> int:
             schedule=os.environ.get("SCHEDULE", ""),
             pr_labels_json=os.environ.get("PR_LABELS_JSON", ""),
             cadence_override=os.environ.get("CADENCE_OVERRIDE", ""),
+            dispatch_labels=os.environ.get("DISPATCH_LABELS", ""),
+            dispatch_stages=os.environ.get("DISPATCH_STAGES", ""),
         )
         if event_name == "pull_request":
             from tests.ci.ci_register import HWBackend, collect_tests, discover_ci_files

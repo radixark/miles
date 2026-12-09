@@ -58,7 +58,6 @@ register_cpu_ci(est_time=1, suite="stage-a-cpu", labels=[])
         ("schedule", "0 15 * * 2,4", "not JSON", NIGHTLY_CADENCE, ("run-on-ray",), True, "ray"),
         ("schedule", "0 15 * * 6", "not JSON", WEEKLY_CADENCE, ("run-on-ray",), True, "ray"),
         ("schedule", "0 15 * * 0", "not JSON", WEEKLY_CADENCE, (), True, "kubernetes"),
-        ("workflow_dispatch", "", "not JSON", REGULAR_CADENCE, (), False, "kubernetes"),
     ],
 )
 def test_trigger_facts_resolve_to_stable_workflow_outputs(
@@ -223,6 +222,7 @@ def test_non_pr_cli_preserves_image_preparation(tmp_path, event_name, schedule, 
         EVENT_NAME=event_name,
         SCHEDULE=schedule,
         CADENCE_OVERRIDE=cadence_override,
+        DISPATCH_LABELS="run-ci-all",
         PR_LABELS_JSON="[]",
         CHANGED_FILES_PATH="",
         GITHUB_OUTPUT=str(output_path),
@@ -261,3 +261,50 @@ def test_cli_fails_for_unknown_schedule(tmp_path):
     assert result.returncode == 1
     assert "::error::No CI policy is defined for schedule: 0 0 * * 0" in result.stderr
     assert not output_path.exists()
+
+
+def test_a_dispatch_selects_as_a_pr_with_its_labels_on_the_stages_it_names():
+    policy = resolve_workflow_inputs(
+        "workflow_dispatch", "", "", dispatch_labels="nightly run-on-ray", dispatch_stages="stage-c-8-gpu-h200"
+    )
+
+    assert (policy.cadence, policy.raw_labels, policy.cluster_backend) == (
+        NIGHTLY_CADENCE,
+        ("nightly", "run-on-ray"),
+        "ray",
+    )
+    assert set(policy.skipped_stages) == set(CUDA_STAGES) - {"stage-c-8-gpu-h200"}
+
+
+@pytest.mark.parametrize(
+    ("labels", "stages", "error"),
+    [
+        ("nightley", "", "select nothing"),
+        ("run-ci-megatorn", "", "select nothing"),
+        ("run-on-ray", "", "choose no test domain"),
+        ("", "", "choose no test domain"),
+        ("nightly", "stage-c-8-gpu-h300", "not CUDA stages"),
+    ],
+)
+def test_a_dispatch_refuses_what_it_cannot_select(tmp_path, labels, stages, error):
+    repo_root = Path(__file__).resolve().parents[3]
+    env = os.environ.copy()
+    env.update(
+        EVENT_NAME="workflow_dispatch",
+        DISPATCH_LABELS=labels,
+        DISPATCH_STAGES=stages,
+        GITHUB_OUTPUT=str(tmp_path / "github-output"),
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "tests.ci.ci_policy"], cwd=repo_root, env=env, capture_output=True, text=True
+    )
+
+    assert result.returncode == 1
+    assert error in result.stderr
+
+
+def test_a_called_release_run_resolves_without_dispatch_labels():
+    # release-branch-cut.yml calls pr-test.yml, whose inherited event_name is workflow_dispatch.
+    policy = resolve_workflow_inputs("workflow_dispatch", "", "", cadence_override="release")
+
+    assert policy.cadence == "release"
