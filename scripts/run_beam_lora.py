@@ -224,7 +224,7 @@ def _parallel_args(args: ScriptArgs) -> list[str]:
         }
     )
     if args.use_rollout_routing_replay:
-        values += ["--use-rollout-routing-replay", "--use-miles-router"]
+        values.append("--use-rollout-routing-replay")
     return values + ["--bf16", "--sequence-parallel"]
 
 

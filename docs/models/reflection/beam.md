@@ -145,7 +145,7 @@ The engines serve BF16 with Triton attention and MoE. Each engine takes its shar
 --expert-model-parallel-size 16
 --expert-tensor-parallel-size 1        # expert LoRA is wrong under expert-TP > 1 in Megatron-Bridge
 --lr 1e-4 --min-lr 1e-5 --lr-decay-style cosine --lr-warmup-iters 10 --lr-decay-iters 400
---use-rollout-routing-replay --use-miles-router
+--use-rollout-routing-replay
 ```
 
 The adapter's optimizer state stays on the GPUs, so the NVMe flags of 5.3 are dropped, and each weight update sends only the adapter (~8.7 GiB).

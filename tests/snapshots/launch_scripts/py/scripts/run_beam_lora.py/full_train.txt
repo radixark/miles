@@ -106,7 +106,6 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --attention-dropout 0.0
   --hidden-dropout 0.0
   --use-rollout-routing-replay
-  --use-miles-router
   --bf16
   --sequence-parallel
   --advantage-estimator grpo
