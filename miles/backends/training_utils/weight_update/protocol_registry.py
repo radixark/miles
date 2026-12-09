@@ -27,8 +27,8 @@ def validate_weight_transfer_mode(args: Namespace) -> None:
     mode = args.update_weight_transfer_mode
     if mode not in WEIGHT_TRANSFER_MODES:
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
-    if mode == "broadcast_packed" and (args.train_backend != "megatron" or args.colocate):
-        raise ValueError("broadcast_packed requires Megatron non-colocated weight transfer")
+    if mode == "broadcast_packed" and args.colocate:
+        raise ValueError("broadcast_packed is a non-colocated weight transfer; drop --colocate or pick another mode")
     if (mode == CUSTOM_MODE) != (args.custom_weight_transfer_protocol_path is not None):
         raise ValueError(
             f"--update-weight-transfer-mode {CUSTOM_MODE} and --custom-weight-transfer-protocol-path "
