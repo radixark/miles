@@ -736,19 +736,20 @@ class TestWorkflowScopeSeam:
         assert "run_8_gpu:" in caller
         assert "run_4_gpu:" in caller
 
-    def test_dispatch_has_no_scope_input_but_runs_all_cuda_domains(self):
+    def test_dispatch_requires_labels_and_never_matches_all_labels(self):
         workflow = self._workflow()
         dispatch_inputs = workflow.split("workflow_dispatch:", 1)[1].split("permissions:", 1)[0]
         assert "ci_cadence" not in dispatch_inputs
         assert "ci_scope" not in dispatch_inputs
-        manual_scope = "${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}"
-        cuda_stages = workflow.split("  stage-b-2-gpu-h200:", 1)[1]
-        assert cuda_stages.count(manual_scope) == 5
-        assert "match_all_labels: ${{ github.event_name == 'workflow_dispatch' }}" in cuda_stages
-        assert "match_all_labels: ${{ inputs.match_all_labels }}" in self._reusable_workflow("_run-ci-b200.yml")
-        assert "${{ inputs.match_all_labels && '--match-all-labels' || '' }}" in self._reusable_workflow(
-            "_run-ci-b200-batch.yml"
-        )
+        assert "      labels:" in dispatch_inputs
+        assert "      stages:" in dispatch_inputs
+        assert "DISPATCH_LABELS: ${{ inputs.labels || '' }}" in workflow
+        assert "DISPATCH_STAGES: ${{ inputs.stages || '' }}" in workflow
+        assert "required: true" in dispatch_inputs.split("      labels:", 1)[1].split("      stages:", 1)[0]
+        for name in ("pr-test.yml", "pr-test-rocm.yml", "_run-ci-b200.yml", "_run-ci-b200-batch.yml"):
+            text = workflow if name == "pr-test.yml" else self._reusable_workflow(name)
+            assert "match-all-labels" not in text
+            assert "match_all_labels" not in text
 
     def test_gpu_gates_consume_shared_bypass_output(self):
         workflow = self._workflow()
@@ -860,7 +861,10 @@ class TestRocmWorkflowScopeSeam:
         assert "checkout_ref:" not in stage
         assert "--cadence ${{ needs.resolve-ci-policy.outputs.cadence }}" in command
         assert "--labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}" in command
-        assert "${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}" in command
+        assert "--match-all-labels" not in command
+        assert "DISPATCH_LABELS: ${{ inputs.labels || '' }}" in workflow
+        assert "      labels:\n        description:" in workflow
+        assert "required: true\n        type: string\n      ci_megatron_pr" in workflow.split("      labels:", 1)[1]
         assert workflow.count("AMD_WANDB_API_KEY: ${{ secrets.AMD_WANDB_API_KEY }}") == 4
         assert "secrets.WANDB_API_KEY" not in workflow
         assert "needs.resolve-ci-policy.result == 'success'" in stage
