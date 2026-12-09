@@ -1,6 +1,7 @@
 import errno
 import socket
 import struct
+import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -9,7 +10,7 @@ import pytest
 
 from miles.utils import port_range
 from miles.utils.misc import get_free_port
-from miles.utils.port_range import ephemeral_port_range, ray_worker_port_args, service_port_range
+from miles.utils.port_range import ephemeral_port_range, ray_worker_port_args, reserve_port_block, service_port_range
 
 # Linux 6.3+: narrows one socket's ephemeral range, packed as low | high << 16.
 _IP_LOCAL_PORT_RANGE = 51
@@ -161,3 +162,59 @@ class TestProbedPortsAndOutgoingConnections:
         with _outgoing_connection_asking_for(port) as source_port:
             assert source_port != port
             _serve_on(port)
+
+
+@pytest.fixture
+def released_port_reservations(monkeypatch):
+    """Give back the ports a test reserved, which the process would otherwise hold until it exits."""
+    reservations: list[socket.socket] = []
+    monkeypatch.setattr(port_range, "_port_reservations", reservations)
+    yield
+    for reservation in reservations:
+        reservation.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="ports are reserved through abstract unix sockets")
+class TestReservePortBlock:
+    def test_a_reserved_block_cannot_be_reserved_again(self, released_port_reservations):
+        """Nothing is bound on a port between the probe and its server's start, so the reservation is what marks it taken."""
+        port = get_free_port(start_port=21000, consecutive=2)
+
+        assert reserve_port_block(port, 2) is False
+        assert reserve_port_block(port + 1, 1) is False
+
+    def test_a_block_overlapping_a_reserved_port_reserves_nothing(self, released_port_reservations):
+        """A refused block must not keep the ports before the taken one, or each refusal would leak them."""
+        port = get_free_port(start_port=21000, consecutive=4)
+        for reservation in port_range._port_reservations[:3]:
+            reservation.close()
+        del port_range._port_reservations[:3]
+
+        assert reserve_port_block(port, 4) is False
+        assert reserve_port_block(port, 3) is True
+
+    def test_a_reservation_spans_processes_and_ends_with_its_holder(self):
+        """Two clusters probe from different processes, and a holder that died will never bind its port."""
+        port = get_free_port(start_port=21000)
+        port_range._port_reservations.pop().close()
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys\n"
+                "from miles.utils.port_range import reserve_port_block\n"
+                f"print(reserve_port_block({port}, 1), flush=True)\n"
+                "sys.stdin.read()\n",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert holder.stdout.readline().strip() == "True"
+            assert reserve_port_block(port, 1) is False
+        finally:
+            holder.communicate()
+
+        assert reserve_port_block(port, 1) is True
+        port_range._port_reservations.pop().close()
