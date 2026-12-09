@@ -314,3 +314,44 @@ def test_only_events_some_observer_implements_are_heard(install):
 
     assert observers.hears("metrics")
     assert not observers.hears("rollout_samples")
+
+
+def test_setting_the_parallel_state_reports_each_dimension(install, monkeypatch):
+    from miles.backends.training_utils import parallel
+    from miles.utils.ft_utils.process_group_utils import GroupInfo
+
+    class _Layouts(Observer):
+        def __init__(self):
+            self.layouts = []
+
+        def parallel_layout(self, layout):
+            self.layouts.append(layout)
+
+    recorder = _Layouts()
+    install(recorder)
+    monkeypatch.setattr(parallel, "_parallel_state", None)
+    group = lambda rank, size: GroupInfo(rank=rank, size=size, group=None)  # noqa: E731
+
+    parallel.set_parallel_state(
+        parallel.ParallelState(
+            intra_dp=group(1, 4),
+            intra_dp_cp=group(3, 8),
+            cp=group(1, 2),
+            tp=group(2, 4),
+            pp=group(0, 2),
+            ep=group(0, 1),
+            etp=group(0, 1),
+            indep_dp=group(0, 1),
+        )
+    )
+
+    assert recorder.layouts == [
+        {
+            "dp": {"rank": 1, "size": 4},
+            "cp": {"rank": 1, "size": 2},
+            "tp": {"rank": 2, "size": 4},
+            "pp": {"rank": 0, "size": 2},
+            "ep": {"rank": 0, "size": 1},
+            "etp": {"rank": 0, "size": 1},
+        }
+    ]
