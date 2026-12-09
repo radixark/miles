@@ -156,11 +156,11 @@ async def test_disposing_an_executor_whose_init_failed_still_sweeps_the_output_s
 
 class TestWaitTeachersReady:
     @pytest.mark.parametrize(
-        ("opd_type", "load_debug_rollout_data", "waits"),
-        [("sglang", None, True), ("megatron", None, False), ("sglang", "/dump/{}.pt", False)],
+        ("opd_type", "debug_train_only", "waits"),
+        [("sglang", False, True), ("megatron", False, False), ("sglang", True, False)],
     )
     async def test_only_a_run_that_scores_with_an_sglang_teacher_waits(
-        self, monkeypatch: pytest.MonkeyPatch, opd_type: str, load_debug_rollout_data: str | None, waits: bool
+        self, monkeypatch: pytest.MonkeyPatch, opd_type: str, debug_train_only: bool, waits: bool
     ) -> None:
         waited = []
 
@@ -169,9 +169,7 @@ class TestWaitTeachersReady:
 
         monkeypatch.setattr(executor_module, "wait_teachers_ready", wait_teachers_ready)
         executor = RolloutExecutor.__new__(RolloutExecutor)
-        executor.args = SimpleNamespace(
-            use_opd=True, opd_type=opd_type, load_debug_rollout_data=load_debug_rollout_data
-        )
+        executor.args = SimpleNamespace(use_opd=True, opd_type=opd_type, debug_train_only=debug_train_only)
 
         await executor.wait_teachers_ready()
 

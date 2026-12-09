@@ -77,8 +77,9 @@ class TitanTpuModel:
     rollout_args: str = "--rm-type math "
     # the AIME eval set's directory under --data-dir, graded like the rollouts
     eval_data: str = "aime-2024"
-    # the grader an --opd run gives the eval set itself, since the run's reward hook asks the teacher
-    opd_eval_rm_type: str = "math"
+    # the grader an --opd run gives the eval set itself, since the run's reward hook asks the teacher; a model
+    # without one has no --opd recipe
+    opd_eval_rm_type: str | None = None
     train_args: str = ""
     # MoE: replay the engine's expert routing (R3)
     routing_replay: bool = False
@@ -364,6 +365,8 @@ def _opd_eval_config(eval_data: str, rm_type: str) -> str:
 
 def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str) -> None:
     """Train on the trainer's devices (0-3; 0-1 with --opd; core 0 with --true-on-policy) against the sglang server."""
+    if args.opd and model.opd_eval_rm_type is None:
+        raise ValueError(f"--opd has no recipe for {model.name}: its launcher sets no opd_eval_rm_type")
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
     _clear_chip_masks()

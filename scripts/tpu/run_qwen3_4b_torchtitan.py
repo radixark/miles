@@ -48,7 +48,11 @@ from miles.utils.external_utils import command_utils
 
 # a dense 4B fits its fully gathered params and grads
 MODEL = TitanTpuModel(
-    name="Qwen3-4B", titan_model_name="qwen3", titan_model_flavor="4B", train_args="--titan-fsdp-gather-once "
+    name="Qwen3-4B",
+    titan_model_name="qwen3",
+    titan_model_flavor="4B",
+    train_args="--titan-fsdp-gather-once ",
+    opd_eval_rm_type="math",
 )
 
 app = typer.Typer()

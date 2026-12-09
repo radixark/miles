@@ -373,6 +373,7 @@ async def test_wait_teachers_ready_has_nothing_to_wait_for_without_teacher_urls(
     session = _install_health_session(monkeypatch, {})
 
     await on_policy_distillation.wait_teachers_ready(Namespace(opd_teacher_urls=None, rm_url=None))
+    await on_policy_distillation.wait_teachers_ready(Namespace(opd_teacher_urls=None, rm_url=""))
 
     assert session.probes == []
 
@@ -392,6 +393,7 @@ async def test_wait_teachers_ready_fails_after_the_timeout(monkeypatch: pytest.M
         ("http://localhost:30010/generate", "http://localhost:30010/health"),
         ("http://gw/teacher/generate?token=x", "http://gw/teacher/health?token=x"),
         ("http://localhost:30010", "http://localhost:30010/health"),
+        ("http://localhost:30010/generate/", "http://localhost:30010/health"),
     ],
 )
 def test_health_url_keeps_the_path_prefix_and_query(url: str, health_url: str) -> None:
@@ -400,3 +402,28 @@ def test_health_url_keeps_the_path_prefix_and_query(url: str, health_url: str) -
 
 def test_the_rollout_config_holds_every_field_the_teacher_wait_reads() -> None:
     assert {"use_opd", "opd_type", "opd_teacher_urls", "rm_url"} <= RolloutConfig.model_fields.keys()
+
+
+class _StatusSequenceSession(_HealthSession):
+    """Answers each probe with the next status in `statuses`."""
+
+    def __init__(self, statuses: list[int]):
+        super().__init__({})
+        self.statuses = list(statuses)
+
+    def get(self, url):
+        self.probes.append(url)
+        return _StatusResponse(self.statuses.pop(0))
+
+
+async def test_wait_teachers_ready_takes_any_answer_below_500_as_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A loading server answers 503; a custom reward server without a /health route answers 404 once it is up."""
+    session = _StatusSequenceSession([503, 404])
+    monkeypatch.setattr(on_policy_distillation.aiohttp, "ClientSession", lambda **_kw: session)
+    monkeypatch.setattr(on_policy_distillation, "_TEACHER_READY_POLL_SECS", 0)
+
+    await on_policy_distillation.wait_teachers_ready(
+        Namespace(opd_teacher_urls=None, rm_url="http://rm-host:8000/reward")
+    )
+
+    assert session.probes == ["http://rm-host:8000/health"] * 2

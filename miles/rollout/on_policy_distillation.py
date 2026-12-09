@@ -166,13 +166,16 @@ async def _post_json(url: str, payload: dict[str, Any], timeout_secs: int | floa
 def _health_url(url: str) -> str:
     """The /health endpoint next to a scoring URL, keeping any path prefix and query (e.g. a gateway token)."""
     parts = urllib.parse.urlsplit(url)
-    return urllib.parse.urlunsplit(parts._replace(path=parts.path.rpartition("/")[0] + "/health"))
+    return urllib.parse.urlunsplit(parts._replace(path=parts.path.rstrip("/").rpartition("/")[0] + "/health"))
 
 
 async def wait_teachers_ready(args: Namespace) -> None:
-    """Block until every OPD teacher answers /health, so no scoring call reaches a teacher that is still loading."""
+    """Block until every OPD teacher's server answers, so no scoring call reaches a teacher that is still loading.
+
+    Any answer below 500 counts: a teacher behind a custom reward server may serve no /health route.
+    """
     # a run that reaches its teacher through its own reward function may name no URL here
-    teacher_urls = set(parse_teacher_urls(args.opd_teacher_urls).values()) or {args.rm_url} - {None}
+    teacher_urls = set(parse_teacher_urls(args.opd_teacher_urls).values()) or {args.rm_url} - {None, ""}
     deadline = time.monotonic() + _TEACHER_READY_TIMEOUT_SECS
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_TEACHER_READY_POLL_SECS)) as session:
         for health_url in sorted(_health_url(url) for url in teacher_urls):
@@ -180,7 +183,7 @@ async def wait_teachers_ready(args: Namespace) -> None:
             while True:
                 try:
                     async with session.get(health_url) as resp:
-                        if resp.status == 200:
+                        if resp.status < 500:
                             break
                 except (aiohttp.ClientError, asyncio.TimeoutError):
                     pass
