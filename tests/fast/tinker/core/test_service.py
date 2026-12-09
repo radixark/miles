@@ -778,6 +778,24 @@ async def test_an_inflight_session_keeps_sampling_after_its_model_is_retired(ser
     assert service.get_sampler("tenant", session)["model_path"] == f"tinker://{model_id}/sampler_weights/1"
 
 
+async def test_a_storage_error_reading_an_inflight_save_fails_its_publication_not_the_gateway(service, monkeypatch):
+    model_id = await created_model(service)
+    session = await _inflight_save(service, model_id, 1)
+    await asyncio.gather(*service._publish_tasks)
+    service.backend.fail_on["publish_adapter"] = {"error": "engine-0 could not load"}
+    newer = await _inflight_save(service, model_id, 2)
+    await asyncio.gather(*service._publish_tasks)
+
+    def vanishing(root, name, tenant):
+        raise FileNotFoundError(f"{root}/{name}")
+
+    monkeypatch.setattr(service.backend, "resolve_checkpoint_files", vanishing)
+    failed = await _inflight_sample(service, newer, 0)
+    assert failed.state == FAILED and "cannot read inflight save" in failed.error
+    assert service._background_error is None, "the dispatcher keeps running"
+    assert (await _inflight_sample(service, session, 0)).state == DONE
+
+
 async def test_deleting_the_newest_inflight_export_fails_its_session_not_the_gateway(service):
     model_id = await created_model(service)
     session = await _inflight_save(service, model_id, 1)
