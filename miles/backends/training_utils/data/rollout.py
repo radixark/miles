@@ -652,14 +652,28 @@ def get_data_iterator(
                 num_microbatches, step_lengths, max_tokens, max_samples_per_microbatch, dp_group
             )
 
-        if vpp_size > 1:
-            # vpp requies the number of microbatches to be divisible by vpp_size
-            num_microbatches = torch.clamp(
-                num_microbatches // microbatch_group_size_per_vp_stage * microbatch_group_size_per_vp_stage,
-                min=1,
-            )
-
         num_microbatches = num_microbatches.tolist()
+
+        if vpp_size > 1:
+            assert microbatch_group_size_per_vp_stage is not None and microbatch_group_size_per_vp_stage > 0, (
+                f"vpp_size={vpp_size} requires a positive microbatch_group_size_per_vp_stage, "
+                f"got {microbatch_group_size_per_vp_stage}"
+            )
+            # Megatron interleaved 1F1B (with microbatch_group_size_per_vp_stage == pp_size) rejects
+            # num_microbatches < mb_group or 0 < num_microbatches % mb_group < pp_size; round up to a
+            # positive multiple (matching dp_schedule.py) so micro-batches stay within max_tokens_per_gpu.
+            mb_group = microbatch_group_size_per_vp_stage
+            rounded = []
+            for step_i, count in enumerate(num_microbatches):
+                target = max((count + mb_group - 1) // mb_group * mb_group, mb_group)
+                assert target <= num_local_gbs, (
+                    f"VPP dynamic batching requires {target} micro-batches (rounded up from {count} to a multiple of "
+                    f"microbatch_group_size_per_vp_stage={mb_group}) for step {step_i}, but local batch only has "
+                    f"{num_local_gbs} samples (global_batch_size={global_batch_size}, dp_size={dp_size}). "
+                    f"Increase global_batch_size or max_tokens_per_gpu, or adjust pipeline parallelism."
+                )
+                rounded.append(target)
+            num_microbatches = rounded
 
         # balance the each micro batch
         samples = rollout_data["total_lengths"]
