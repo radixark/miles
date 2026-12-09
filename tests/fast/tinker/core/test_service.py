@@ -767,6 +767,17 @@ async def test_an_older_inflight_sessions_failure_is_its_own_while_a_newer_save_
     assert len(service.backend.named("publish_adapter")) == 2, "the newer save is not published from this sample"
 
 
+async def test_an_inflight_session_keeps_sampling_after_its_model_is_retired(service):
+    model_id = await created_model(service)
+    session = await _inflight_save(service, model_id, 1)
+    service.backend.optim_outcomes[service.models[model_id].slot] = {"error": "slot update rejected"}
+    await await_settled(service, "tenant", service.submit("tenant", "optim_step", _optim_payload(model_id, 2)))
+    assert model_id not in service.models
+
+    assert (await _inflight_sample(service, session, 0)).state == DONE, "a snapshot session would too"
+    assert service.get_sampler("tenant", session)["model_path"] == f"tinker://{model_id}/sampler_weights/1"
+
+
 async def test_deleting_the_newest_inflight_export_fails_its_session_not_the_gateway(service):
     model_id = await created_model(service)
     session = await _inflight_save(service, model_id, 1)

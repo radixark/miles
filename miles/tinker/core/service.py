@@ -530,7 +530,7 @@ class TinkerService:
             task.add_done_callback(self._publish_tasks.discard)
             task.add_done_callback(self._observe_background_task)
             result["sampling_session_id"] = self._new_sampling_session(
-                record.tenant, record.session_id, None, inflight=(record.model_id, inflight.saved)
+                record.tenant, record.session_id, None, inflight=(record, inflight.saved)
             )
         elif payload.get("sampler_path") is None:
             # unnamed saves return a sampling session bound to the new version
@@ -813,7 +813,7 @@ class TinkerService:
         return sampling_session_id
 
     def _new_sampling_session(
-        self, tenant: str, session_id: str, model_path: str | None, inflight: tuple[str, int] | None = None
+        self, tenant: str, session_id: str, model_path: str | None, inflight: tuple[ModelRecord, int] | None = None
     ) -> str:
         if model_path is not None:
             resolve_sampler_checkpoint(self.config, tenant, model_path, self.backend.resolve_adapter)
@@ -831,7 +831,7 @@ class TinkerService:
             raise OwnershipError("sampling session does not belong to this tenant")
         model_path = session.model_path
         if session.inflight is not None:
-            inflight = self.get_model(tenant, session.inflight[0]).inflight
+            inflight = session.inflight[0].inflight
             model_path = inflight.exports_by_save[inflight.saved][0]
         return {
             "sampler_id": sampling_session_id,
@@ -863,8 +863,8 @@ class TinkerService:
                 sampling_session.samples_by_seq[seq_id] = (request_id, sequence_ids)
                 return request_id, sequence_ids
             if model_path is None and sampling_session.inflight is not None:
-                model_id, save = sampling_session.inflight
-                inflight_sample = (self.get_model(tenant, model_id), sampling_session_id, save)
+                record, save = sampling_session.inflight
+                inflight_sample = (record, sampling_session_id, save)
         validate_sample_payload(payload, self.config)
         params = payload["sampling_params"]
         # the shared sampling/training window takes precedence over the requested generation maximum

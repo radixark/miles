@@ -140,6 +140,7 @@ class SamplingSessionRecord:
     tenant: str
     model_path: str | None
     session_id: str
-    # kind="inflight": (model_id, the inflight save this session must at least sample); model_path is None
-    inflight: tuple[str, int] | None = None
+    # kind="inflight": (its training model, the inflight save this session must at least sample); model_path is None.
+    # The record, not the model id: like a snapshot session, it keeps sampling after its model closes
+    inflight: tuple[ModelRecord, int] | None = None
     samples_by_seq: dict[int, tuple[str, list[str]]] = field(default_factory=dict)
