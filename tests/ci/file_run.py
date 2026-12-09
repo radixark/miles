@@ -168,7 +168,8 @@ def plan_file_run(
     }
     if hw == "cuda":
         # The backend reaches run_suite.py the way a stage run's does: as its `run-on-<backend>` label,
-        # which only a backend other than the default needs.
+        # which only a backend other than the default needs. It is named even when the file supports
+        # no other, since a head older than this file may still skip a test off the run's backend.
         plan["executor"] = cuda_stage.executor
         plan["cluster_backend"] = cluster_backend
         plan["execute_command"] = shlex.join(
@@ -187,7 +188,8 @@ def plan_file_run(
                 plan["timeout_seconds"],
                 *(
                     ["--labels", f"run-on-{cluster_backend}"]
-                    if _cuda_cluster_backend(registration, cuda_stage, "auto") != cluster_backend
+                    if cluster_backend != DEFAULT_CLUSTER_BACKEND
+                    and DEFAULT_CLUSTER_BACKEND in cuda_stage.cluster_backends
                     else []
                 ),
             ]

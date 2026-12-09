@@ -9,7 +9,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, closed]
   schedule:
     # All scheduled runs use UTC. tests/ci/ci_policy.py::SCHEDULE_POLICIES maps each cron to its
-    # cadence, preferred cluster backend and skipped stages: nightly on weekdays, weekly scope on the weekend.
+    # cadence, cluster-backend label and skipped stages: nightly on weekdays, weekly scope on the weekend.
     - cron: '0 15 * * 1,3,5'
     - cron: '0 15 * * 2,4'
     - cron: '0 15 * * 6'
@@ -317,7 +317,7 @@ jobs:
     secrets: inherit
 
   # A Kubernetes runner holds one node and runs one shard at a time. Each shard runs on one cluster
-  # backend: the run's preferred one, or another for the tests that cannot run on it (run_suite.py).
+  # backend: one the run asks for, or another for the tests that cannot run on it (run_suite.py).
   stage-c-8-gpu-h200:
     needs: [resolve-ci-policy, resolve-ci-image-amd64, stage-a-cpu]
     if: |

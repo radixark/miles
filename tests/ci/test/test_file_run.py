@@ -164,6 +164,8 @@ def test_kubernetes_stage_file_runs_on_the_backend_the_test_supports(cluster_bac
     labels = set(args[args.index("--labels") + 1 :]) if "--labels" in args else set()
     requested = resolve_policy("release", labels).cluster_backends
     assert CUDA_STAGES["stage-c-8-gpu-h200"].run_backends(requested, cluster_backends) == (expected_backend,)
+    # A head whose run_suite.py still skips a test off the run's backend needs the label too.
+    assert labels == ({"run-on-ray"} if expected_backend == "ray" else set())
 
 
 @pytest.mark.parametrize(

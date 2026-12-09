@@ -224,7 +224,7 @@ The workflow's `resolve-ci-policy` job forwards trigger-specific facts or a call
 | nightly | resolved nightly cadence from the PR label, exact nightly cron, or local `--nightly` | every enabled tag except `long` and `ft-long`, incl. `ft-short` | `long`, `ft-long` | disabled on both levels (within-stage only for local runs) |
 | image | `run-ci-image` label | every enabled tag except `long` and FT tags | `long`, `ft-short`, `ft-long` | determined by cadence |
 
-Release and weekly have the same scope and fast-fail policy; release carries no labels, so it runs the [cluster backend](/developer/ci/00-stage#cluster-backend) Kubernetes, as `run-on-kubernetes` would. Release is separate because frozen release refs must never write the rolling performance baseline; see [Metric history & regression gate](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes).
+Release and weekly have the same scope and fast-fail policy; release carries no labels, so it asks for the [cluster backend](/developer/ci/00-stage#cluster-backend) Kubernetes, as `run-on-kubernetes` would. Release is separate because frozen release refs must never write the rolling performance baseline; see [Metric history & regression gate](/developer/ci/03-metric-history-gate#trust-cleanup-who-writes).
 
 Rows are in precedence order: when scope signals overlap, the higher row wins (`run-ci-all` > weekly/release full scope > nightly > `run-ci-image`, the branch order of `resolve_policy`). `run-ci-all` widens only the domain scope; regular cadence still does not admit `nightly=True` registrations.
 
@@ -237,7 +237,7 @@ The generic triggers carry no policy. All scheduled runs use UTC, and `tests/ci/
 | `0 15 * * 6` | Saturday | weekly | `run-on-ray` | all |
 | `0 15 * * 0` | Sunday | weekly | `run-on-kubernetes` | CPU stages, and the CUDA stages that can run Kubernetes |
 
-Each weekend day runs weekly scope on one backend, so a long test that supports both runs on each every week; one that supports a single backend runs on it both days. Sunday's run exists only for that: it skips every stage that runs Ray in every run, which runs weekly scope once, on Saturday. A manual dispatch has no cadence of its own: it takes the one its required `labels` select (regular without `nightly`), so it runs only what those labels select ([Policy resolution](#policy-resolution)). A called workflow instead supplies its cadence explicitly, which is how `release-branch-cut.yml` selects release.
+Each weekend day runs weekly scope asking for one backend, so a long test that supports both runs on each every week; one that supports a single backend runs on it both days. Sunday's run exists only for that: it skips every stage that runs Ray in every run, which runs weekly scope once, on Saturday. A manual dispatch has no cadence of its own: it takes the one its required `labels` select (regular without `nightly`), so it runs only what those labels select ([Policy resolution](#policy-resolution)). A called workflow instead supplies its cadence explicitly, which is how `release-branch-cut.yml` selects release.
 
 A subtraction is not a per-test veto — it only stops that label from granting inclusion. A test carrying a subtracted label still runs when another of its labels is in the set, so a test that must stay outside the standard nightly scope must carry only labels that nightly subtracts.
 

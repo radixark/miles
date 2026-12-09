@@ -102,7 +102,7 @@ def runs_in_stage(
         dispatch_arches=dispatch_arches,
         absorb=absorb,
     )
-    return suite in targets and bool(set(CUDA_STAGES[suite].cluster_backends) & set(registration.cluster_backends))
+    return suite in targets and bool(CUDA_STAGES[suite].run_backends((), registration.cluster_backends))
 
 
 def filter_tests(
