@@ -191,6 +191,7 @@ def test_packed_mode_serves_every_non_colocated_backend(monkeypatch):
         colocate=False,
         update_weight_transfer_mode="broadcast_packed",
         check_weight_update_equal=False,
+        custom_weight_transfer_protocol_path=None,
     )
     assert isinstance(get_weight_transfer_protocol(args), broadcast.UpdateWeightFromDistributed)
 
