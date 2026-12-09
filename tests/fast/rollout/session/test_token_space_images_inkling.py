@@ -46,6 +46,8 @@ def tokenizer(model_path):
 
 @pytest.fixture(scope="module")
 def trainer_processor(model_path):
+    # SGLang registers Inkling's strategy only when its audio dependencies (soundfile, torchaudio) import.
+    pytest.importorskip("sglang.srt.multimodal.token_space_mm_process.models.inkling")
     from miles.backends.training_utils.data.token_space_media_process import build_trainer_processor
 
     return build_trainer_processor(
