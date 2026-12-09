@@ -33,6 +33,9 @@ class WeightTransferProtocol(ABC):
     use_weight_update_session: ClassVar[bool] = True
     # A sync can target a subset of the rollout cells, and a cell that stops during it fails only itself.
     supports_partial_target: ClassVar[bool] = False
+    # A sync that failed on one trainer cell can be sent again from another, whose protocol instance is new.
+    # False for a protocol whose receivers cannot be brought back to a point a new sender knows.
+    supports_sender_failover: ClassVar[bool] = True
     needs_base_resync_for_lora: bool = False
 
     def __init__(self, args: Namespace) -> None:

@@ -15,6 +15,7 @@ from tests.fast.train_parallel_config_utils import make_train_parallel_config
 import miles.ray.train.group as group_module
 import miles.utils.test_utils.fault_injector.controller as fault_hook_module
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
+from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.train.group import TrainerController, compute_trainer_health_checker_config
 from miles.ray.train.init_request import TrainerControllerInitRequest
@@ -30,6 +31,7 @@ from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.audit_utils.witness.allocator import WitnessIdAllocator
 from miles.utils.data import RolloutDataPack
 from miles.utils.dp_schedule import TrainParallelConfig
+from miles.utils.function_registry import function_registry
 from miles.utils.object_store import _MooncakeStoreObjectRef
 from miles.utils.ray_utils import Box
 from miles.utils.retry_utils import NonRetryableError
@@ -1329,6 +1331,41 @@ class TestUpdateWeightsReturnsTheVersion:
             debug_weight_update_id=ANY,
             rollout_id=None,
         )
+
+
+class TestAFailedSyncChangesSendersOnlyWhereTheProtocolAllowsIt:
+    class _SingleSenderProtocol(WeightTransferProtocol):
+        supports_sender_failover = False
+
+    def _make_group(self, protocol_class: type[WeightTransferProtocol]) -> TrainerController:
+        group = TrainerController.__new__(TrainerController)
+        group.args = _make_broadcast_args()
+        group.args.colocate = False
+        group.args.update_weight_transfer_mode = "custom"
+        group.args.custom_weight_transfer_protocol_path = "test:protocol"
+        group._execute_first_alive = AsyncMock(side_effect=[RuntimeError("cell died"), [_output(1)]])
+        self._protocol_class = protocol_class
+        return group
+
+    async def _update(self, group: TrainerController) -> WeightUpdateOutput:
+        with function_registry.temporary("test:protocol", self._protocol_class):
+            return await group._update_weights_on_first_alive_cell(
+                _make_engines(1), debug_weight_update_id="id", rollout_id=None
+            )
+
+    async def test_by_default_the_sync_is_retried_on_the_next_cell(self):
+        group = self._make_group(WeightTransferProtocol)
+
+        assert _outcome_of(await self._update(group)) == _outcome_of(_output(1))
+        assert group._execute_first_alive.await_count == 2
+
+    async def test_a_protocol_without_sender_failover_fails_on_the_first_error(self):
+        """Its receivers cannot be brought back to a point the next cell's sender knows, so resending is wrong."""
+        group = self._make_group(self._SingleSenderProtocol)
+
+        with pytest.raises(RuntimeError, match="cell died"):
+            await self._update(group)
+        assert group._execute_first_alive.await_count == 1
 
 
 class TestModelOwnedWeightVersions:
