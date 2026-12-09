@@ -685,53 +685,97 @@ async def _inflight_save(service, model_id: str, seq_id: int) -> str:
     return (await await_settled(service, "tenant", save)).result["sampling_session_id"]
 
 
-async def test_an_inflight_session_samples_the_newest_inflight_save(service):
+async def _inflight_sample(service, sampling_session_id: str, seq_id: int):
+    request_id, _ = service.submit_sample("tenant", _sample_payload(sampling_session_id, seq_id))
+    return await await_settled(service, "tenant", request_id)
+
+
+def _served_versions(service) -> list[str]:
+    """The sampler version each sample ran on, read from the commit dir ``.<version>.<commit_id>``."""
+    return [Path(sample["lora_path"]).name.split(".")[1] for sample in service.backend.named("sample")]
+
+
+async def test_an_inflight_save_replaces_the_adapter_every_inflight_session_samples(service):
     model_id = await created_model(service)
     first = await _inflight_save(service, model_id, 1)
+    await _inflight_sample(service, first, 0)
     snapshot = service.submit(
         "tenant",
         "save_weights_for_sampler",
         {"model_id": model_id, "seq_id": 2, "kind": "snapshot", "ttl_seconds": None},
     )
     await await_settled(service, "tenant", snapshot)
-    await await_settled(service, "tenant", service.submit_sample("tenant", _sample_payload(first, 0))[0])
     second = await _inflight_save(service, model_id, 3)
-    assert second != first
-    for sampling_session_id in (first, second):
-        await await_settled(
-            service, "tenant", service.submit_sample("tenant", _sample_payload(sampling_session_id, 1))[0]
-        )
+    # the new session waits for the engines; the first is then on the new save too
+    await _inflight_sample(service, second, 0)
+    await _inflight_sample(service, first, 1)
 
-    # a snapshot save in between moves no inflight session; the next inflight save moves every one
-    versions = [sample["lora_name"].split("@")[1] for sample in service.backend.named("sample")]
-    assert versions == ["1", "3", "3"]
+    assert _served_versions(service) == ["1", "3", "3"], "the snapshot save in between replaced nothing"
+    samples = service.backend.named("sample")
+    assert {sample["lora_name"] for sample in samples} == {f"{model_id}@@inflight"}
+    assert [sample["kv_namespace"] for sample in samples] == [first, second, first]
     assert service.get_sampler("tenant", first)["model_path"] == f"tinker://{model_id}/sampler_weights/3"
 
 
-async def test_a_replaced_inflight_export_is_deleted_once_no_sample_runs_on_it(service):
+async def test_a_new_inflight_session_does_not_sample_engines_that_lack_its_save(service):
+    model_id = await created_model(service)
+    first = await _inflight_save(service, model_id, 1)
+    await asyncio.gather(*service._publish_tasks)
+
+    service.backend.fail_on["publish_adapter"] = {"error": "engine-0 could not load"}
+    second = await _inflight_save(service, model_id, 2)
+    await asyncio.gather(*service._publish_tasks)
+    service.backend.fail_on["publish_adapter"] = {"error": "engine-0 could not load"}
+    refused = await _inflight_sample(service, second, 0)
+    assert (refused.state, refused.error_category) == (FAILED, "server") and "could not load" in refused.error
+    assert (await _inflight_sample(service, first, 0)).state == DONE, "the older session needs only its own save"
+
+    assert (await _inflight_sample(service, second, 1)).state == DONE
+    assert _served_versions(service) == ["1", "2"]
+
+
+async def test_an_engine_that_joined_after_the_publication_gets_the_adapter_on_its_first_refusal(service):
+    model_id = await created_model(service)
+    session = await _inflight_save(service, model_id, 1)
+    await asyncio.gather(*service._publish_tasks)
+    service.backend.engine_adapters["engine-1"] = {}
+
+    assert (await _inflight_sample(service, session, 0)).state == DONE
+    assert len(service.backend.named("refused_sample")) == 1
+    assert len(service.backend.named("publish_adapter")) == 2
+    assert set(service.backend.engine_adapters["engine-1"]) == {f"{model_id}@@inflight"}
+
+    # a failure with every engine already loaded is the request's own, and loads nothing again
+    service.backend.fail_on["sample"] = {"error": "engine timeout"}
+    assert (await _inflight_sample(service, session, 1)).state == FAILED
+    assert len(service.backend.named("publish_adapter")) == 2
+
+
+async def test_deleting_the_newest_inflight_export_fails_its_session_not_the_gateway(service):
+    model_id = await created_model(service)
+    session = await _inflight_save(service, model_id, 1)
+    await asyncio.gather(*service._publish_tasks)
+    service.backend.fail_on["publish_adapter"] = {"error": "engine-0 could not load"}
+    newer = await _inflight_save(service, model_id, 2)
+    await asyncio.gather(*service._publish_tasks)
+    await service.delete_checkpoint("tenant", model_id, "sampler_weights/2")
+
+    refused = await _inflight_sample(service, newer, 0)
+    assert (refused.state, refused.error_category) == (FAILED, "server") and "unknown checkpoint" in refused.error
+    assert (await _inflight_sample(service, session, 0)).state == DONE
+
+
+async def test_inflight_exports_older_than_the_published_save_are_deleted(service):
     model_id = await created_model(service)
     root = Path(resolve_checkpoint_dir(service.config.checkpoint_root, model_id, "sampler_weights", "1")).parent
-    release = asyncio.Event()
-    sample = service.backend.sample
+    for seq_id in (1, 2, 3):
+        await _inflight_save(service, model_id, seq_id)
+        await asyncio.gather(*service._publish_tasks)
 
-    async def held_sample(payload, lora_name, lora_path=None):
-        await release.wait()
-        return await sample(payload, lora_name, lora_path)
-
-    service.backend.sample = held_sample
-    session = await _inflight_save(service, model_id, 1)
-    running, _ = service.submit_sample("tenant", _sample_payload(session, 0))
-    await asyncio.sleep(0)
-
-    await _inflight_save(service, model_id, 2)
-    assert resolve_adapter_dir(root, "1", tenant="tenant") is not None, "a sample still runs on it"
-    release.set()
-    assert (await await_settled(service, "tenant", running)).state == DONE
-
-    await _inflight_save(service, model_id, 3)
+    # save 3 ran with save 2 published: an engine may still reload save 2, none reloads save 1
     assert [resolve_adapter_dir(root, name, tenant="tenant") is not None for name in ("1", "2", "3")] == [
         False,
-        False,
+        True,
         True,
     ]
 

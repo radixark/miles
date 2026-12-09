@@ -59,7 +59,7 @@ async def execute(base_url, base_model, store_url):
     await backward
     await step
     updated_sampler = await training.save_weights_and_get_sampling_client(kind="inflight")
-    # the second save deleted the first client's export, so the first client samples only if it moved to the new one
+    # both clients sample the model's one inflight adapter, which the second save replaced on the engines
     responses = await asyncio.gather(
         *[
             client.sample_async(

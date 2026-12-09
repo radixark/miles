@@ -139,10 +139,17 @@ cookbook only requires `tinker>=0.35`, so install the SDK pin explicitly. It sup
   [Context window](/examples/multi-lora#context-window)). Outputs are sampled
   tokens with their logprobs, `prompt_logprobs`, and `topk_prompt_logprobs`.
 - Inflight sampling (`save_weights_and_get_sampling_client(kind="inflight")`):
-  every inflight client of a training model samples that model's newest inflight
-  save, and the gateway deletes the saves it replaced. Each sample runs on one
-  saved version from its first token to its last. A client's cached prefixes are
-  not reused after a newer inflight save.
+  each training model has one inflight adapter on the engines, and every inflight
+  save replaces it in place for all of the model's inflight clients. A save returns
+  once it is on disk; the engines load it afterwards, so an older client can
+  sample the previous save for a moment, and a generation that is running takes the
+  new weights at its next token. A client never samples a save older than the one
+  that created it. Each client has its own prefix cache, which is kept across
+  saves, so new tokens can be generated over prefixes computed with older weights.
+  Logprobs are those of the distribution each token was sampled from; treat the
+  samples as off-policy. Inflight saves take no name or TTL and the gateway
+  deletes them as newer ones replace them. Requires engines without pipeline
+  parallelism.
 
 - Checkpoints: `ttl_seconds` on every save, `set_checkpoint_ttl`, and
   `delete_checkpoint`. Expired checkpoints are deleted by the gateway.

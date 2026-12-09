@@ -28,7 +28,10 @@ class TestServe:
         assert not http_utils._http_clients
         assert http_utils._client_concurrency == 24
         result = await MilesBackend(
-            trainer=tinker_startup.trainer, router_url="http://router:30000", lora_layout=None
+            trainer=tinker_startup.trainer,
+            router_url="http://router:30000",
+            lora_layout=None,
+            inference_controller=None,
         ).sample(
             payload={
                 "prompt_tokens": [1, 2],

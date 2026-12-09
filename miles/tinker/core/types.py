@@ -4,6 +4,7 @@ An internal datum has tokens = model_input + target_tokens[-1:] and explicit tar
 Its target_len counts every label position, including prompt positions; loss inputs align to it.
 """
 
+import asyncio
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -78,6 +79,8 @@ class GatewayConfig:
     trains_unembed: bool = False
     # download URLs are built from it; None: from the URL each request arrived at, wrong behind an ingress
     public_url: str | None = None
+    # the engines can replace a loaded adapter in place, which kind="inflight" saves need
+    supports_inflight: bool = True
     lease_timeout_s: float = 300.0  # sessions stale beyond this lose their sampling, models, and slots
     batch_token_budget: int = 262_144  # packing bound per BatchUnit
 
@@ -94,6 +97,20 @@ class Command:
 
 
 @dataclass
+class InflightState:
+    """A model's kind="inflight" saves, and how far its one engine adapter has been brought to them."""
+
+    saved: int = 0  # the newest save's number; saves count from 1
+    exports: dict[int, str] = field(default_factory=dict)  # save number -> tinker path of each undeleted export
+    # every engine holding the adapter holds this save or a newer one
+    published: int = 0
+    # the engines the last publication loaded the adapter on
+    engines: frozenset[str] = frozenset()
+    publications: int = 0
+    publish_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass
 class ModelRecord:
     model_id: str
     session_id: str
@@ -107,8 +124,7 @@ class ModelRecord:
     slot_initialized: bool = False
     # failed publications burn their version number, leaving gaps
     next_sampler_version: int = 1
-    # undeleted inflight exports, oldest first; the model's inflight sampling sessions sample the last
-    inflight_exports: list[str] = field(default_factory=list)
+    inflight: InflightState = field(default_factory=InflightState)
 
 
 @dataclass
@@ -124,6 +140,6 @@ class SamplingSessionRecord:
     tenant: str
     model_path: str | None
     session_id: str
-    # set for kind="inflight": samples this model's newest inflight export, and model_path is None
-    inflight_model_id: str | None = None
+    # kind="inflight": (model_id, the inflight save this session must at least sample); model_path is None
+    inflight: tuple[str, int] | None = None
     samples_by_seq: dict[int, tuple[str, list[str]]] = field(default_factory=dict)

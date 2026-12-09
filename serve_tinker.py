@@ -95,6 +95,8 @@ async def serve(args, *, disposer: Disposer):
         trains_attn="attn" in args.tinker_lora_groups,
         trains_mlp="mlp" in args.tinker_lora_groups,
         trains_unembed="unembed" in args.tinker_lora_groups,
+        # sglang rewrites a loaded adapter's slot in place only without pipeline parallelism
+        supports_inflight=args.sglang.common_value("pp_size") == 1,
     )
     router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
     actor_world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
@@ -103,7 +105,10 @@ async def serve(args, *, disposer: Disposer):
         * args.raw_megatron.base_args["pipeline_model_parallel_size"]
         * args.raw_megatron.base_args["context_parallel_size"]
     )
-    service = TinkerService(MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size), config)
+    service = TinkerService(
+        MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size, inference_controller=inference_controller),
+        config,
+    )
 
     server = uvicorn.Server(
         uvicorn.Config(
