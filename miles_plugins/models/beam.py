@@ -5,7 +5,6 @@ from functools import partial
 
 import torch
 import torch.nn.functional as F
-from megatron.core import parallel_state
 from megatron.core.extensions.transformer_engine import TEDotProductAttention, TENorm
 from megatron.core.jit import jit_fuser
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
@@ -17,7 +16,7 @@ from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.moe.moe_layer import MoESubmodules
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
-from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
+from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group, make_sharded_tensors_for_checkpoint
 
 
 class BeamGateBias(MegatronModule):
@@ -29,16 +28,13 @@ class BeamGateBias(MegatronModule):
         set_tensor_model_parallel_attributes(self.bias, is_parallel=True, dim=0, stride=1)
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        dp_cp_group = (metadata or {}).get("dp_cp_group")
-        if dp_cp_group is None:
-            dp_cp_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
         return make_sharded_tensors_for_checkpoint(
             self.state_dict(keep_vars=True),
             prefix,
             {"bias": 0},
             sharded_offsets,
             tp_group=self.tp_group,
-            dp_cp_group=dp_cp_group,
+            dp_cp_group=ensure_metadata_has_dp_cp_group(metadata)["dp_cp_group"],
         )
 
 
