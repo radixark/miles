@@ -106,7 +106,15 @@ async def serve(args, *, disposer: Disposer):
         * args.raw_megatron.base_args["context_parallel_size"]
     )
     service = TinkerService(
-        MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size, inference_controller=inference_controller),
+        MilesBackend(
+            trainer,
+            router_url,
+            lora_layout,
+            dp_size=dp_size,
+            inference_controller=inference_controller,
+            # resolve_router_addrs sets sglang_router_ip/port to the first model's router
+            model_name=args.sglang.models[0].name,
+        ),
         config,
     )
 
