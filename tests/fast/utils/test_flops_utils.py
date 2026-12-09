@@ -466,3 +466,30 @@ def test_a_model_without_an_indexer_trains_at_three_forwards():
     assert flops.train_flops([4096, 8192]) == pytest.approx(3 * flops.fwd_flops([4096, 8192]))
     assert not flops.has_indexers
     assert released_model_flops("deepseek-ai/DeepSeek-V3.2-Exp").has_indexers
+
+
+def test_beam_counts_its_separate_attention_gate():
+    """Beam's output gate is a projection of its own (self_attn.gate_proj), as wide as q_proj."""
+    hidden = 5120
+    flops = model_flops_from_hf_config(
+        dict(
+            model_type="beam",
+            hidden_size=hidden,
+            intermediate_size=20480,
+            num_hidden_layers=6,
+            num_attention_heads=48,
+            num_key_value_heads=8,
+            head_dim=128,
+            sliding_window=512,
+            layer_types=["sliding_attention"] * 5 + ["full_attention"],
+            mlp_layer_types=["dense"] * 3 + ["sparse"] * 3,
+            moe_intermediate_size=2560,
+            num_experts=256,
+            num_experts_per_tok=8,
+            vocab_size=151936,
+        )
+    )
+    gated_attention = 2 * hidden * 6144 * 2 + 4 * hidden * 1024 + 2 * 6144 * hidden
+    assert per_layer(flops, 0).per_token == gated_attention + 6 * hidden * 20480
+    assert per_layer(flops, 5).per_token == gated_attention + 2 * hidden * 256 + 8 * 6 * hidden * 2560
+    assert [layer.key_terms[0].cap for layer in flops.layers] == [512] * 5 + [None]
