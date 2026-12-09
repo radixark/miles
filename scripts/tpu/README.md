@@ -112,9 +112,7 @@ Qwen3.5-0.8B at 512 samples per step, 16 TP1 servers on the same chips as 2 TP8 
 14.6 s (GSM8K unchanged). A TP4 or larger server stays right for a model whose weights or KV cache need the HBM of 4
 devices, and every MoE launcher (each fixes `--ep-size 4`, the engine's 4 devices) takes `--engine-tp 4` only: the
 trainer's argument check rejects a MoE engine whose size or `--sglang-ep-size` differs from the trainer's 4 ranks.
-Weight sync to several engines in one shared slice needs the trainer to pick each engine rank's sender
-(radixark/miles#5137; the image's sglang-torchtpu already reads it); before that, `--engine-tp 4` is the only layout
-the weight update accepts.
+ICI weight sync (radixark/miles#5137) feeds every server in the shared slice.
 
 wandb is on when `WANDB_API_KEY` is set. On `sglang-torchtpu` builds that include upstream SGLang's admin-endpoint
 gate (`sgl-project/sglang#49896`), export a shared `SGLANG_ADMIN_API_KEY` in both the `sglang` and `train` shells so
