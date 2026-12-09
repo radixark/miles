@@ -80,6 +80,7 @@ def validate_torchtitan_args(args) -> None:
     if args.titan_fp8_filter_fqns and args.titan_fp8_recipe is None:
         raise ValueError("--titan-fp8-filter-fqns requires --titan-fp8-recipe")
     _validate_platform_args(args)
+    _validate_multimodal_args(args)
     if args.update_weight_transfer_mode == "ici" and tpu_shared_slice.spec() is None:
         raise ValueError(
             f"--update-weight-transfer-mode ici needs {tpu_shared_slice.ENV_VAR} on the trainer, naming the slice "
@@ -182,6 +183,19 @@ def _validate_lora_args(args) -> None:
         raise ValueError(
             "--colocate-memory-peak-device gpu pauses the LoRA grad buffers of the megatron backend, "
             "which the torchtitan backend does not have; use the default cpu"
+        )
+
+
+def _validate_multimodal_args(args) -> None:
+    if args.multimodal_keys is not None and not args.multimodal_token_space_processing:
+        raise ValueError(
+            "--multimodal-keys on the torchtitan backend needs --multimodal-token-space-processing: the trainer "
+            "reads media only as the token-space processor's tensors"
+        )
+    if args.multimodal_token_space_processing and args.titan_model_name != "qwen3_5":
+        raise ValueError(
+            f"--multimodal-token-space-processing on the torchtitan backend runs Qwen3.5's frozen vision tower, "
+            f"not {args.titan_model_name}'s"
         )
 
 

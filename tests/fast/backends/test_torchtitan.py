@@ -90,6 +90,7 @@ def _args(**overrides) -> Namespace:
         dump_details=None,
         multi_lora=False,
         multimodal_keys=None,
+        multimodal_token_space_processing=False,
     )
     return Namespace(**{**base, **overrides})
 
@@ -489,7 +490,7 @@ def test_lora_targets_bypass_megatrons_native_spec(monkeypatch):
     assert args.lora_adapter_targets == ["q_proj"]
 
 
-def _config_args(**overrides: object) -> Namespace:
+def _config_args(*, multimodal_token_space_processing: bool = False, **overrides: object) -> Namespace:
     base = dict(
         optimizer="adam",
         titan_model_name="qwen3",
@@ -522,7 +523,11 @@ def _config_args(**overrides: object) -> Namespace:
         save=None,
         load=None,
     )
-    return Namespace(backend=TorchtitanArgsNamespace(**{**base, **overrides}), true_on_policy_mode=False)
+    return Namespace(
+        backend=TorchtitanArgsNamespace(**{**base, **overrides}),
+        true_on_policy_mode=False,
+        multimodal_token_space_processing=multimodal_token_space_processing,
+    )
 
 
 def _checkpoint_dir(tmp_path, **config) -> str:
@@ -663,12 +668,14 @@ def test_gated_delta_layers_get_the_tpu_gated_delta_and_attention_layers_tpu_fla
     assert set(inner) == {TpuGatedDeltaInnerAttention.Config, TpuFlashInnerAttention.Config}
 
 
-@pytest.mark.parametrize("tpu", [True, False], ids=["tpu", "gpu"])
-def test_tpu_trains_the_language_model_alone_but_reads_the_multimodal_checkpoint(
-    request, tmp_path, single_gpu_dims, tpu
+@pytest.mark.parametrize(
+    ("tpu", "token_space"), [(True, False), (False, False), (False, True)], ids=["tpu", "gpu", "gpu-token-space"]
+)
+def test_the_language_model_trains_alone_where_the_encoders_do_not_but_reads_the_multimodal_checkpoint(
+    request, tmp_path, single_gpu_dims, tpu, token_space
 ):
     """Built for the trained model alone, the adapter would read text-only HF names from the multimodal checkpoint,
-    find none, and leave the language model at its random init."""
+    find none, and leave the language model at its random init. Token space runs the frozen tower instead."""
     from torchtitan.models.qwen3_5.state_dict_adapter import Qwen35StateDictAdapter
 
     from miles.backends.torchtitan_utils.config import build_trainer_config
@@ -676,12 +683,17 @@ def test_tpu_trains_the_language_model_alone_but_reads_the_multimodal_checkpoint
     if tpu:
         request.getfixturevalue("on_tpu")
     config = build_trainer_config(
-        _config_args(titan_model_name="qwen3_5", titan_model_flavor="debugmodel"),
+        _config_args(
+            titan_model_name="qwen3_5",
+            titan_model_flavor="debugmodel",
+            multimodal_token_space_processing=token_space,
+        ),
         hf_assets_path=_checkpoint_dir(tmp_path, tie_word_embeddings=False),
         lr_total_steps=1,
         dump_subdir="x",
     )
-    assert (config.model.vision_encoder is None) == tpu
+    assert (config.model.vision_encoder is None) == (tpu or token_space)
+    assert config.frozen_vision_tower == token_space
     assert Qwen35StateDictAdapter(config.checkpoint_model, None).hf_language_model_prefix == "model.language_model"
 
 
@@ -719,6 +731,43 @@ def test_tpu_gated_delta_layers_refuse_tensor_parallelism(on_tpu):
     build_model_config(args, parallelism=ParallelismConfig())
     # a model with no gated delta-net layers keeps TP
     build_model_config(_config_args(), parallelism=ParallelismConfig(tensor_parallel_degree=2))
+
+
+def test_torchtitan_reads_media_only_through_token_space_and_only_for_qwen3_5(monkeypatch):
+    """Without token space the trainer dropped the images and trained on placeholder tokens alone."""
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="needs --multimodal-token-space-processing"):
+        validate_torchtitan_args(_args(titan_model_name="qwen3_5", multimodal_keys={"image": "images"}))
+    with pytest.raises(ValueError, match="Qwen3.5's frozen vision tower"):
+        validate_torchtitan_args(_args(multimodal_token_space_processing=True))
+    validate_torchtitan_args(
+        _args(titan_model_name="qwen3_5", multimodal_keys={"image": "images"}, multimodal_token_space_processing=True)
+    )
+
+
+def test_media_rows_and_mrope_positions_become_model_inputs_padded_to_the_microbatch():
+    """Bank index i at a token takes the tower's i-th row; padding keeps text embeddings and restarts its positions."""
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.trainer import TitanTrainer
+
+    trainer = SimpleNamespace(device=torch.device("cpu"))
+    mrope = torch.arange(15).view(3, 1, 5)
+    batch = {
+        "mrope_position_ids": mrope,
+        "multimodal_train_inputs": {
+            "pixel_values": torch.ones(8, 4),
+            "image_grid_thw": torch.tensor([[1, 2, 4]]),
+            "mm_image_positions": torch.tensor([1, 2]),
+        },
+    }
+    inputs = TitanTrainer._multimodal_inputs(trainer, batch, num_tokens=7)
+
+    assert inputs["image_vision_bank_indices_T"].tolist() == [-1, 0, 1, -1, -1, -1, -1]
+    assert torch.equal(inputs["mrope_positions"][:5], mrope.squeeze(1).T)
+    assert inputs["mrope_positions"][5:].tolist() == [[0, 0, 0], [1, 1, 1]]
+    assert torch.equal(inputs["grid_thw"], batch["multimodal_train_inputs"]["image_grid_thw"])
+    assert "pixel_values_videos" not in inputs
+    assert TitanTrainer._multimodal_inputs(trainer, {"multimodal_train_inputs": None}, num_tokens=7) == {}
 
 
 def test_tpu_refuses_multimodal_training(monkeypatch, on_tpu):
