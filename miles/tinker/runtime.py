@@ -172,7 +172,7 @@ def classify_lora_groups(target_modules, layout: HfLoraTargets) -> dict[str, boo
 
 
 class MilesBackend:
-    def __init__(self, trainer, router_url: str, lora_layout: HfLoraTargets, dp_size: int = 1) -> None:
+    def __init__(self, trainer, router_url: str | None, lora_layout: HfLoraTargets, dp_size: int = 1) -> None:
         self.trainer = trainer
         self.router_url = router_url
         self.lora_layout = lora_layout
@@ -292,6 +292,8 @@ class MilesBackend:
     # -------- sampling --------
 
     async def sample(self, payload: dict, lora_name: str | None, lora_path: str | None = None) -> dict:
+        if self.router_url is None:
+            raise UserInputError("Sampling is unavailable on a training-only Miles service")
         request = self._generate_request(payload, lora_name, lora_path)
         try:
             responses = await asyncio.gather(
