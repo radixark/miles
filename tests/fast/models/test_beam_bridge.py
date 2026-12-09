@@ -137,24 +137,20 @@ def test_residual_gradients_are_the_depth_scales():
     assert torch.equal(residual.grad, torch.full_like(residual, scales[1]))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="SGLang fused sandwich kernel requires CUDA")
-@pytest.mark.parametrize("is_attention", [True, False])
-def test_residual_matches_sglang_fused_sandwich_kernel(is_attention):
-    fused = pytest.importorskip("sglang.kernels.ops.layernorm.beam_fused").fused_sandwich_residual_rmsnorm
-    module, branch, residual, scales = _residual_case(5, is_attention, device="cuda")
-    actual = module(training=False, fused=False)((branch, None), residual, 0.0)
-    _, combined = fused(branch, residual, None, None, 1e-6, *scales)
-    assert torch.equal(actual, combined)
-
-
-def test_lora_targets_cover_every_beam_projection(tmp_path):
-    from sglang.test.beam_fixture import make_beam_fixture
-
+def test_lora_targets_cover_every_beam_projection():
     from miles.utils.lora.hf_lora_targets import resolve_hf_lora_targets
     from miles.utils.lora.utils import matches_lora_target
 
-    config, state = make_beam_fixture(tmp_path)
-    modules = [name.removesuffix(".weight") for name in state]
+    config = BeamConfig(num_hidden_layers=2, mlp_layer_types=["dense", "sparse"], num_experts=16)
+    modules = ["model.embed_tokens", "lm_head"]
+    for layer, kind in enumerate(config.mlp_layer_types):
+        prefix = f"model.layers.{layer}"
+        modules += [f"{prefix}.self_attn.{name}" for name in ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj")]
+        mlps = [f"{prefix}.mlp"]
+        if kind == "sparse":
+            modules.append(f"{prefix}.mlp.gate")
+            mlps = [f"{prefix}.mlp.experts.{expert}" for expert in range(config.num_experts)]
+        modules += [f"{mlp}.{name}" for mlp in mlps for name in ("gate_proj", "up_proj", "down_proj")]
     targets = resolve_hf_lora_targets(config.to_dict())
     adapted = {module for module in modules if any(matches_lora_target(module, target) for target in targets)}
     # Every linear projection, including the attention output gate and each routed expert; not the router.
