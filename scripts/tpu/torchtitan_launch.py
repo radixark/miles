@@ -8,7 +8,6 @@ a third job joins the slice: the trainer on devices 0-1, a TP4 engine on 2-5 and
 scripts/tpu/README.md describes the environment both expect.
 """
 
-import base64
 import dataclasses
 import json
 import os
@@ -360,7 +359,7 @@ def _opd_eval_config(eval_data: str, rm_type: str) -> str:
         "custom_rm_path": "miles.rollout.rm_hub.rule_based_rm",
     }
     config = {"eval": {"datasets": [dataset]}}
-    return f"--eval-config base64:{base64.b64encode(json.dumps(config).encode()).decode()} "
+    return f"--eval-config {command_utils.encode_pseudo_file(json.dumps(config))} "
 
 
 def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str) -> None:
