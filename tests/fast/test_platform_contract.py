@@ -69,6 +69,8 @@ UPPER_LAYER_EXEMPTIONS = {
     "miles/utils/workers/backend_capability/factory.py": "the fork itself: it is the switch every composition root asks",
     "miles/utils/workers/reconcile/k8s_api.py": "the kubernetes client the observing provider is written against",
     "miles/utils/arguments.py": "validates the other flags against the --cluster-backend the composition roots read",
+    "miles/utils/args/checkpointer_args.py": "refuses a --load that a kubernetes restart cannot resolve",
+    "miles/utils/checkpoint_service/plugin.py": "refuses a remote --load that a kubernetes launcher would download",
     "miles/utils/args/configs/cluster.py": "declares the --cluster-backend flag the composition roots read",
     "miles/utils/tracking_utils/base.py": "the prometheus collector is a ray actor and has no kubernetes form",
 }

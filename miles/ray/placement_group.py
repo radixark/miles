@@ -412,6 +412,7 @@ async def update_weights(
     *,
     rollout_id: int | None = None,
     trainer_model_id: str | None = None,
+    export_dir: str | None = None,
 ) -> None:
     if rollout_id is not None:
         await reach_fault_hook_async(
@@ -420,7 +421,9 @@ async def update_weights(
 
     info: UpdatableEngines = await inference_controller.start_update_weights(model_id=trainer_model_id)
     try:
-        output: WeightUpdateOutput = await actor_model.update_weights(info=info, rollout_id=rollout_id)
+        output: WeightUpdateOutput = await actor_model.update_weights(
+            info=info, rollout_id=rollout_id, export_dir=export_dir
+        )
     except BaseException:
         await inference_controller.abort_update_weights()
         raise

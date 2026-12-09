@@ -18,7 +18,7 @@ def _make_actor(*, save: str | None = None, load: str | None = None) -> TorchNat
         backend=SimpleNamespace(save=save, load=load, async_save=False),
     )
     actor._published_weight_version = 0
-    actor._save_checkpoint = lambda rollout_id: None
+    actor._save_checkpoint = lambda rollout_id, *, save_root: None
     return actor
 
 
@@ -32,22 +32,11 @@ class TestNativeCheckpointOwner:
         saved: list[int] = []
         actor = _make_actor(save=str(tmp_path) if save_set else None)
         actor.args.debug_rollout_only = debug
-        actor._save_checkpoint = saved.append
+        actor._save_checkpoint = lambda rollout_id, *, save_root: saved.append(rollout_id)
 
         actor.save_model(rollout_id=7)
 
         assert saved == expected
-
-    def test_unsupported_async_save_is_rejected_before_writing(self) -> None:
-        """Native async saving must fail rather than silently use the synchronous writer."""
-        saved: list[int] = []
-        actor = object.__new__(TorchNativeTrainRayActor)
-        actor.args = SimpleNamespace(debug_rollout_only=False, backend=SimpleNamespace(save="/ckpt", async_save=True))
-        actor._save_checkpoint = saved.append
-
-        with pytest.raises(AssertionError, match="does not support async_save"):
-            actor.save_model(rollout_id=7)
-        assert saved == []
 
 
 class TestPublishedWeightVersionResume:
@@ -69,7 +58,7 @@ class TestPublishedWeightVersionResume:
         )
 
         assert output.weight_version == 11
-        resumed.weight_updater.update_weights.assert_called_once_with(weight_version=11)
+        resumed.weight_updater.update_weights.assert_called_once_with(weight_version=11, export_dir=None)
 
     @pytest.mark.parametrize("load_set,start_rollout_id", [(False, 10), (True, 0), (True, 10)])
     def test_fresh_start_or_unversioned_checkpoint_starts_at_zero(
@@ -102,10 +91,25 @@ class TestPublishedWeightVersionResume:
         actor = _make_actor(save=str(tmp_path))
         actor._published_weight_version = 4
         seen: list[str] = []
-        actor._save_checkpoint = lambda rollout_id: seen.append(
+        actor._save_checkpoint = lambda rollout_id, *, save_root: seen.append(
             (tmp_path / "published_weight_version" / str(rollout_id)).read_text()
         )
 
         actor.save_model(rollout_id=9)
 
         assert seen == ["4"]
+
+
+def test_a_save_into_a_subdir_puts_the_checkpoint_and_its_weight_version_there(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    actor = _make_actor(save=str(tmp_path))
+    actor._published_weight_version = 3
+    roots: list[str] = []
+    actor._save_checkpoint = lambda rollout_id, *, save_root: roots.append(save_root)
+
+    actor.save_model(rollout_id=5, save_subdir="step_000000005/run-ab")
+
+    subdir = tmp_path / "step_000000005" / "run-ab"
+    assert roots == [str(subdir)]
+    assert (subdir / "published_weight_version" / "5").read_text() == "3"
+    assert not (tmp_path / "published_weight_version").exists()

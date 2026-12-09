@@ -12,6 +12,7 @@ from typing import Any, ClassVar, Literal
 import pydantic
 import yaml
 
+from miles.backends.training_utils.checkpoint.tracker import find_tracked_checkpoint
 from miles.utils.args.custom_function import resolve_custom_function_overrides
 from miles.utils.args.enhanced_argparse_namespace import EnhancedArgparseNamespace, SerializableConfigDict
 from miles.utils.file_arg_utils import resolve_file_arg
@@ -201,6 +202,8 @@ class MegatronArgsNamespace(EnhancedArgparseNamespace):
             "padded_vocab_size",
             "pretrained_checkpoint",
             "rank",
+            # swapped per save by _megatron_saving_into
+            "save",
             "skipped_train_samples",
             "train_iters",
             "vocab_size",
@@ -488,14 +491,10 @@ def resolve_args_checkpoint_load(args: Namespace, *, role: str) -> bool:
 
 
 def has_megatron_checkpoint(load_dir: str | None, ckpt_step: int | None = None) -> bool:
-    return (
-        load_dir is not None
-        and os.path.exists(load_dir)
-        and (
-            os.path.exists(os.path.join(load_dir, "latest_checkpointed_iteration.txt"))
-            or (ckpt_step is not None and os.path.isdir(os.path.join(load_dir, f"iter_{ckpt_step:07d}")))
-        )
-    )
+    if find_tracked_checkpoint(load_dir) is not None:
+        return True
+    selected = find_tracked_checkpoint(load_dir, iteration=ckpt_step) if ckpt_step is not None else None
+    return selected is not None and selected.directory.is_dir()
 
 
 def has_hf_checkpoint(load_dir: str | None) -> bool:

@@ -24,6 +24,7 @@ from miles.backends.training_utils.checkpoint.adapter.adapter_dir import Adapter
 from miles.backends.training_utils.checkpoint.adapter.adapter_state import agree_on_failure_context, gloo_group
 from miles.backends.training_utils.checkpoint.adapter.base_model_check import assert_same_base_model
 from miles.backends.training_utils.checkpoint.adapter.parametrization import AdapterParametrization
+from miles.backends.training_utils.checkpoint.tracker import tracked_checkpoint_dir
 from miles.backends.training_utils.parallel import get_parallel_state
 
 _BRIDGE_LORA_TYPES = {
@@ -106,11 +107,7 @@ def torch_dist_base_dir(pretrained_checkpoint: str | None) -> Path | None:
     when it is no torch_dist on this machine."""
     if not pretrained_checkpoint or not Path(pretrained_checkpoint).is_dir():
         return None
-    root = Path(pretrained_checkpoint)
-    tracker = root / "latest_checkpointed_iteration.txt"
-    if tracker.is_file():
-        iteration = tracker.read_text().strip()
-        root = root / ("release" if iteration == "release" else f"iter_{int(iteration):07d}")
+    root = tracked_checkpoint_dir(pretrained_checkpoint)
     return root if dist_checkpointing.check_is_distributed_checkpoint(str(root)) else None
 
 

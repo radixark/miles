@@ -41,13 +41,13 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
             or None  # config-access-exempt: HF models without query LoRA omit q_lora_rank
         )
         self._owned_towers: set[str] | None = None
+        # an engine sharing the slice over ICI takes each EP rank's experts from the paired trainer rank
+        self.yields_rank_local_experts = self.args.update_weight_transfer_mode == "ici"
 
     def _iter_hf_param_units(self, weights, *, materialize):
-        # an engine sharing the slice over ICI takes each EP rank's experts from the paired trainer rank
-        local_experts = self.args.update_weight_transfer_mode == "ici"
         owned_towers: set[str] | None = set() if self._owned_towers is None else None
         for name, tensor in hf_weights(
-            self.model, complete_across_pp=self.placement.gather_pp, local_experts=local_experts
+            self.model, complete_across_pp=self.placement.gather_pp, local_experts=self.yields_rank_local_experts
         ):
             if owned_towers is not None and is_tower_key(name):
                 owned_towers.add(name)

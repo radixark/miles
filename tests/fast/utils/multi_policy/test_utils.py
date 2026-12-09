@@ -90,6 +90,7 @@ class TestValidateMultiPolicyArgs:
             (dict(load_debug_rollout_data="/tmp/{rollout_id}.pt"), "--load-debug-rollout-data"),
             (dict(ci_inject_rollout_data_path="/tmp/{rollout_id}.pt"), "--ci-inject-rollout-data-path"),
             (dict(ckpt_step=7), "--ckpt-step"),
+            (dict(custom_checkpointer_path="my.checkpointer"), "--custom-checkpointer-path"),
         ],
     )
     def test_the_unsupported_run_shapes_are_refused(self, overrides, message):

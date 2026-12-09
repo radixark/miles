@@ -150,7 +150,9 @@ def _orchestration_args(**overrides) -> Namespace:
 
 
 def _actor_model(order: list[str]) -> MagicMock:
-    async def _record_update_weights(*, info: object, rollout_id: int | None = None) -> WeightUpdateOutput:
+    async def _record_update_weights(
+        *, info: object, rollout_id: int | None = None, export_dir: str | None = None
+    ) -> WeightUpdateOutput:
         order.append("trainer_update_weights")
         return WeightUpdateOutput(weight_version=11, failed_cell_ids=())
 

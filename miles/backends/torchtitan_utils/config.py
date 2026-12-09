@@ -429,7 +429,12 @@ def _latest_step_dir(load_root: str, dump_subdir: str) -> str | None:
     folder = os.path.join(load_root, "torchtitan", dump_subdir, "checkpoint")
     if not os.path.isdir(folder):
         return None
-    steps = [int(name.removeprefix("step-")) for name in os.listdir(folder) if name.startswith("step-")]
+    # DCP writes .metadata last
+    steps = [
+        int(name.removeprefix("step-"))
+        for name in os.listdir(folder)
+        if name.startswith("step-") and os.path.isfile(os.path.join(folder, name, ".metadata"))
+    ]
     return os.path.join(folder, f"step-{max(steps)}") if steps else None
 
 
@@ -492,15 +497,18 @@ def _checkpointer_config(args: TrainerConfig, *, dump_subdir: str, with_lora: bo
     if with_lora:
         _assert_lora_not_resumed_by_checkpointer(args, dump_subdir, resume_from)
         resume_from = None
+    # torchtitan writes last-step saves synchronously
+    save_mode = dict(async_mode="async", interval=1) if args.backend.async_save else dict(async_mode="disabled")
     if resume_from is None:
         return TiedCheckpointManager.Config(
-            last_save_model_only=False, initial_load_model_only=True, initial_load_in_hf=True
+            last_save_model_only=False, initial_load_model_only=True, initial_load_in_hf=True, **save_mode
         )
     return TiedCheckpointManager.Config(
         last_save_model_only=False,
         initial_load_path=resume_from,
         initial_load_model_only=False,
         initial_load_in_hf=False,
+        **save_mode,
     )
 
 

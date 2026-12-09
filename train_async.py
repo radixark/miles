@@ -1,11 +1,10 @@
 import asyncio
 import logging
-import os
 
+from miles.ray.checkpointer import CheckpointerContext, create_checkpointer
 from miles.ray.placement_group import create_components, create_trainer_handles, maybe_start_api_server, update_weights
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
 from miles.ray.specs.train import compute_trainer_configs
-from miles.utils import checkpoint_decay
 from miles.utils.arguments import validate_async_off_policy_correction
 from miles.utils.async_utils import Disposer, eager_create_task, with_disposer
 from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
@@ -68,25 +67,6 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         await inference_controller.prepare_eval()
         await eval_dispatcher.dispatch(0, hf_dir=args.hf_checkpoint)
 
-    async def save_training_model(model, rollout_id, force_sync):
-        if args.use_critic and args.offload_train:
-            await model.onload()
-        await model.save_model(rollout_id, force_sync=force_sync)
-        if args.use_critic and args.offload_train:
-            await model.offload()
-
-    async def offload_train():
-        if args.use_critic:
-            return
-        if args.offload_train:
-            await actor_model.offload()
-        else:
-            await actor_model.clear_memory()
-
-    async def prepare_and_generate(rollout_id):
-        await inference_controller.prepare_rollout(rollout_id)
-        return await rollout_executor.get(rollout_id)
-
     # The executor answers a release only when its event loop gets to it, which under a fully-async producer
     # with thousands of streams in flight can take tens of seconds; nothing after the training step reads the
     # released objects, so the call runs in the background and the step moves on to the weight update. One
@@ -108,6 +88,47 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     # on every exit path the outstanding release lands before the executor's final audit and disposal
     disposer.add(settle_release)
 
+    async def save_training_model(model, rollout_id, force_sync, save_subdir):
+        if args.use_critic and args.offload_train:
+            await model.onload()
+        await model.save_model(rollout_id, force_sync=force_sync, save_subdir=save_subdir)
+        if args.use_critic and args.offload_train:
+            await model.offload()
+
+    async def save(rollout_id, force_sync, save_subdir):
+        # the executor's save records what it still holds: the trained rollout must be gone by then
+        await settle_release()
+        # Persist data progress before model saving publishes the latest checkpoint.
+        await rollout_executor.save(rollout_id, save_subdir=save_subdir)
+        if (not args.use_critic) or (rollout_id >= args.num_critic_only_steps):
+            await save_training_model(actor_model, rollout_id, force_sync, save_subdir)
+        if args.use_critic:
+            await save_training_model(critic_model, rollout_id, force_sync, save_subdir)
+
+    checkpointer = create_checkpointer(
+        args,
+        CheckpointerContext(
+            save_parts=save,
+            num_rollout_per_epoch=num_rollout_per_epoch,
+            trainers=[model for model in (actor_model, critic_model) if model is not None],
+            weights_exporter=actor_model,
+            trainers_stay_awake_after_save=not (args.use_critic and args.offload_train),
+        ),
+    )
+    disposer.add_exit(checkpointer.close)
+
+    async def offload_train():
+        if args.use_critic:
+            return
+        if args.offload_train:
+            await actor_model.offload()
+        else:
+            await actor_model.clear_memory()
+
+    async def prepare_and_generate(rollout_id):
+        await inference_controller.prepare_rollout(rollout_id)
+        return await rollout_executor.get(rollout_id)
+
     # async train loop.
     rollout_data_next_future = await eager_create_task(prepare_and_generate(args.start_rollout_id))
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
@@ -117,17 +138,16 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             rollout_data_next_future = None
 
         has_next_rollout = rollout_id + 1 < args.num_rollout
-        weight_update_due = (rollout_id + 1) % args.update_weights_interval == 0
-        scheduled_save_due = should_run_periodic_action(
-            rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
-        )
+        on_update_cadence = (rollout_id + 1) % args.update_weights_interval == 0
+        # the last rollout can export engine weights off the update cadence
+        weight_update_due = on_update_cadence or checkpointer.exports_engine_weights(rollout_id)
 
         # A fully-async producer keeps generating without a pending get(). When
         # weights will change, defer the next drain so it uses the new version.
         defer_next_drain = args.fully_async and has_next_rollout and weight_update_due
         # In non-fully-async mode, defer prefetching N+1 across a scheduled save so
         # step N saves cleanly without waiting on or failing inside N+1.
-        defer_next_for_save = not args.fully_async and has_next_rollout and scheduled_save_due
+        defer_next_for_save = not args.fully_async and has_next_rollout and checkpointer.scheduled_save_due(rollout_id)
         if args.colocate:
             await inference_controller.pause_generation(mode=args.pause_generation_mode)
             await inference_controller.flush_cache()
@@ -154,32 +174,12 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         await settle_release()
         pending_release = await eager_create_task(release_rollout(rollout_id))
 
-        external_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
-        if external_save or scheduled_save_due:
-            force_sync = external_save or rollout_id == args.num_rollout - 1
-            if not args.fully_async and rollout_data_next_future is not None:
-                # InferenceRolloutFn does not checkpoint in-flight prompts; settle the prefetched rollout so
-                # _output_snapshotter captures it alongside the data_source cursor that already drew it.
-                rollout_data_curr_ref = await rollout_data_next_future
-                rollout_data_next_future = None
-            # the executor's save records what it still holds: the trained rollout must be gone by then
-            await settle_release()
-            # Persist data progress before model saving publishes the latest checkpoint.
-            await rollout_executor.save(rollout_id)
-            await save_training_model(actor_model, rollout_id, force_sync)
-            if args.use_critic:
-                await save_training_model(critic_model, rollout_id, force_sync)
-            if args.keep_recent_checkpoints is not None:
-                await asyncio.to_thread(
-                    checkpoint_decay.prune_checkpoints,
-                    args.save,
-                    saved_step=rollout_id,
-                    keep_recent=args.keep_recent_checkpoints,
-                    keep_every=args.keep_checkpoint_every,
-                    pin_saved=external_save,
-                )
-            if external_save:
-                os.remove(args.save_trigger_sentinel)
+        if not args.fully_async and rollout_data_next_future is not None and checkpointer.save_due(rollout_id):
+            # InferenceRolloutFn does not checkpoint in-flight prompts; settle the prefetched rollout so
+            # _output_snapshotter captures it alongside the data_source cursor that already drew it.
+            rollout_data_curr_ref = await rollout_data_next_future
+            rollout_data_next_future = None
+        await checkpointer.after_train(rollout_id)
 
         if defer_next_for_save and not args.colocate:
             rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
@@ -193,7 +193,14 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 # sync generate before update weights to prevent update weight in the middle of generation
                 rollout_data_curr_ref = await rollout_data_next_future
                 rollout_data_next_future = None
-            await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
+            await update_weights(
+                args,
+                actor_model,
+                rollout_executor,
+                inference_controller,
+                rollout_id=rollout_id,
+                export_dir=await checkpointer.engine_weights_export_dir(rollout_id),
+            )
             if defer_next_drain and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
         if args.colocate:
@@ -202,6 +209,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             await inference_controller.continue_generation()
             if rollout_id + 1 < args.num_rollout:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
+        if weight_update_due:
+            await checkpointer.after_update_weights(rollout_id)
 
         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout):
             await inference_controller.prepare_eval()
