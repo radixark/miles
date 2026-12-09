@@ -64,7 +64,8 @@
         "run-ci-tpu",
         "run-ci-weight-update",
         "run-on-blackwell",
-        "run-on-hopper"
+        "run-on-hopper",
+        "run-on-ray"
       ]
     },
     "clear_labels": {

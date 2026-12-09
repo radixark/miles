@@ -19,9 +19,6 @@ on:
       raw_labels:
         type: string
         required: true
-      match_all_labels:
-        type: boolean
-        required: true
     secrets:
       WANDB_API_KEY:
         required: false
@@ -50,5 +47,4 @@ jobs:
         --test-file ${{ matrix.shell_file }}
         --cadence ${{ inputs.cadence }}
         --labels ${{ inputs.raw_labels }}
-        ${{ inputs.match_all_labels && '--match-all-labels' || '' }}
     secrets: inherit
