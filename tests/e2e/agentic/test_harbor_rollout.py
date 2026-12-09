@@ -90,9 +90,6 @@ def harbor_worker_env() -> dict[str, str]:
     Building it is also the credential and SDK preflight: the launcher raises
     with the provider's provision hint when either is missing.
     """
-    # bound each trial so the smoke stays a smoke: a looping agent would
-    # otherwise run to the engine's context limit. fix-git takes terminus
-    # well over 12 of its one-command turns, so the cap leaves room to solve.
     args = SimpleNamespace(
         harbor_env_type=os.environ.get("HARBOR_ENV_TYPE", ""),
         harbor_env_kwargs=os.environ.get("HARBOR_ENV_KWARGS", ""),
@@ -104,8 +101,12 @@ def harbor_worker_env() -> dict[str, str]:
         **{spec["arg_attr"]: os.environ.get(spec["file_env_var"], "") for spec in PROVIDER_CREDENTIALS.values()},
     )
     return {
-        "AGENT_TRIAL_TIMEOUT": os.environ.get("AGENT_TRIAL_TIMEOUT", "1200"),
-        "HARBOR_AGENT_MAX_ITERATIONS": os.environ.get("HARBOR_AGENT_MAX_ITERATIONS", "30"),
+        # bound each trial so the smoke stays a smoke: a looping agent would
+        # otherwise run to the engine's context limit. fix-git takes terminus
+        # well over 12 of its one-command turns, so the cap leaves room to solve.
+        # harbor_env_vars forwards a value set in the environment over these.
+        "AGENT_TRIAL_TIMEOUT": "1200",
+        "HARBOR_AGENT_MAX_ITERATIONS": "30",
         **harbor_env_vars(args),
     }
 
