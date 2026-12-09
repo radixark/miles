@@ -143,7 +143,7 @@ class BeamResidual:
         assert bias is None, "Beam residuals require bias-free projections"
         if training and dropout:
             output = F.dropout(output, p=dropout, training=True)
-        # Round both scaled operands to the activation dtype before adding, as Reflection SGLang's
+        # Round both scaled operands to the activation dtype before adding, as SGLang's
         # depth_scaled_residual and fused sandwich kernel do; torch.add(..., alpha=) skips one rounding.
         return residual * self.residual_scale + output.to(residual.dtype) * self.output_scale
 

@@ -3,11 +3,6 @@ title: Beam 1.0
 sidebarTitle: Beam 1.0
 description: Launch recipes for Reflection's Beam 1.0 (501B MoE, 23B active) — full-parameter BF16 GRPO on 96 or 64 H200 GPUs, and LoRA on 32.
 ---
-The complete Beam RL implementation is open at the Miles pull request:
-[`radixark/miles#4149`](https://github.com/radixark/miles/pull/4149), branch
-[`beam-support`](https://github.com/radixark/miles/tree/beam-support). The scripts and image
-below come from that branch.
-
 ## 1. Model Introduction
 
 [Beam-1.0-501B-A23B](https://huggingface.co/reflection/Beam-1.0-501B-A23B) is Reflection's 501B-parameter MoE model (23B active) with a 1M-token context window, released in BF16, FP8 and NVFP4. miles trains the BF16 checkpoint, either the full model or a LoRA adapter on the frozen base, and loads it straight from HF through Megatron-Bridge, with no offline `torch_dist` conversion.
@@ -39,21 +34,19 @@ The fetch also writes `aime-2025/aime-2025-answer-format.jsonl`, the AIME25 prob
 
 To stage the download on its own — to finish it before claiming the cluster, or to share one copy between the recipes — `prepare` does that part alone, and `run_beam_lora.py prepare` is identical.
 
-### 3.2 SGLang
+### 3.2 Image
 
-The engine needs the Beam support on SGLang's [`beam-miles`](https://github.com/sgl-project/sglang/tree/beam-miles) branch.
-
-The `radixark/miles:beam` image (multi-arch, built on `radixark/miles:v0.1.2` by `docker/Dockerfile.beam`) carries it and the recipe code:
+Use the `radixark/miles:dev` image. Its `sglang-miles` build serves Beam in BF16, with LoRA adapters on the Triton MoE runner:
 
 ```bash
-docker pull radixark/miles:beam
+docker pull radixark/miles:dev
 ```
 
 ## 4. Launch
 
 ### 4.1 Bring up the Ray cluster
 
-Run `radixark/miles:beam` on every node, with the checkpoint, the datasets and `--output-dir` on shared storage.
+Run `radixark/miles:dev` on every node, with the checkpoint, the datasets and `--output-dir` on shared storage.
 
 Pass `--join-ray-workers` and the launcher builds the cluster itself, ssh-ing every host in `--ray-hostfile` (default `/root/mpi_rack_hostfile`) into it before submitting the job; skip the rest of this section. Without that flag the launchers only submit, so bring the cluster up yourself:
 

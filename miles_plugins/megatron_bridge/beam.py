@@ -16,7 +16,7 @@ from miles_plugins.models.beam import BeamTopKRouter, beam_layer_spec
 
 
 class BeamOutputLayer(torch.nn.Module):
-    """Softcap the BF16 head projection in FP32, as Reflection SGLang does before logprobs."""
+    """Softcap the BF16 head projection in FP32, as SGLang does before logprobs."""
 
     def forward(self, *args, **kwargs):
         output, bias = super().forward(*args, **kwargs)
