@@ -13,8 +13,10 @@ full-parameter training. Only what LoRA needs changes:
     optimizer is dropped (it does not support LoRA);
   - expert-TP 1: expert LoRA under expert-TP > 1 is wrong in Megatron-Bridge
     (NVIDIA-NeMo/Megatron-Bridge#5635), so experts shard by EP only;
-  - the loss is averaged over each response's tokens, then over the responses:
-    the Bridge LoRA setup does not pass --calculate-per-token-loss to the model.
+  - --calculate-per-token-loss does not normalize over the step's tokens here:
+    the Bridge LoRA setup does not pass it on to the model, so with one response
+    per microbatch the loss is each response's token mean, averaged over the
+    responses.
 
 32 GPUs = 16 trainers (TP8/EP16/expert-TP1, DP2) + one TP16 SGLang engine.
 The frozen BF16 base is ~59 GiB per trainer GPU. Weight updates broadcast only
