@@ -568,14 +568,17 @@ class TinkerService:
             return None
         return root, name, files["path"]
 
-    async def _publish_inflight(self, record: ModelRecord) -> str | None:
-        """Load the newest inflight save over the model's adapter on every engine; the error if an engine fails.
+    async def _publish_inflight(self, record: ModelRecord, floor: int | None = None) -> str | None:
+        """Load the newest inflight save over the model's adapter on every engine, until every engine holds ``floor``
+        or a newer save (None: the newest); the error if an engine fails.
 
         Saves reach an engine in order and only from here, so an engine holding the adapter never holds a save
         older than ``published``."""
         inflight = record.inflight
         async with inflight.publish_lock:
-            while inflight.published < inflight.saved or not await self._engines_hold_inflight_adapter(inflight):
+            while inflight.published < (inflight.saved if floor is None else floor) or not (
+                await self._engines_hold_inflight_adapter(inflight)
+            ):
                 save = inflight.saved
                 try:
                     export = await self._resolve_inflight_export(record, save)
@@ -599,7 +602,8 @@ class TinkerService:
     async def _sample_inflight(self, payload: dict, record: ModelRecord, sampling_session_id: str, save: int) -> dict:
         """Sample the model's inflight adapter once every engine holding it holds ``save`` or a newer save."""
         inflight = record.inflight
-        if inflight.published < save and (error := await self._publish_inflight(record)) is not None:
+        # a sample waits for its own save only; the background publication brings the engines to newer ones
+        if inflight.published < save and (error := await self._publish_inflight(record, floor=save)) is not None:
             return {"error": error}
         engine_keys = inflight.engine_keys
         lora_name = inflight_lora_name(record.model_id)
@@ -615,7 +619,7 @@ class TinkerService:
                 raise refusal
             return result
         # an engine that joined after the last publication does not know the adapter: load it there, sample again
-        if (error := await self._publish_inflight(record)) is not None:
+        if (error := await self._publish_inflight(record, floor=save)) is not None:
             return {"error": error}
         return await self.backend.sample(payload, lora_name, kv_namespace=sampling_session_id)
 

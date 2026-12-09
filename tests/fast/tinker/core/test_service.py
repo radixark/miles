@@ -796,6 +796,30 @@ async def test_a_storage_error_reading_an_inflight_save_fails_its_publication_no
     assert (await _inflight_sample(service, session, 0)).state == DONE
 
 
+async def test_a_new_inflight_session_waits_for_its_own_save_not_for_saves_made_meanwhile(service, monkeypatch):
+    model_id = await created_model(service)
+    await _inflight_save(service, model_id, 1)
+    await asyncio.gather(*service._publish_tasks)
+    service.backend.fail_on["publish_adapter"] = {"error": "engine-0 could not load"}
+    second = await _inflight_save(service, model_id, 2)
+    await asyncio.gather(*service._publish_tasks)
+
+    publish = service.backend.publish_adapter
+    saved_meanwhile = []
+
+    async def publish_while_the_model_saves_again(lora_name, lora_path):
+        if not saved_meanwhile:
+            saved_meanwhile.append(await _inflight_save(service, model_id, 3))
+        return await publish(lora_name, lora_path)
+
+    monkeypatch.setattr(service.backend, "publish_adapter", publish_while_the_model_saves_again)
+    assert (await _inflight_sample(service, second, 0)).state == DONE
+    await asyncio.gather(*service._publish_tasks)
+
+    calls = [name for name, _ in service.backend.calls if name in ("publish_adapter", "sample")]
+    assert calls[-3:] == ["publish_adapter", "sample", "publish_adapter"], "save 3 is published behind the sample"
+
+
 async def test_deleting_the_newest_inflight_export_fails_its_session_not_the_gateway(service):
     model_id = await created_model(service)
     session = await _inflight_save(service, model_id, 1)
