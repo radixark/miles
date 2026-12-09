@@ -212,7 +212,7 @@ def backend_partition(
     if len(groups) > size:
         raise ValueError(
             f"{size} shard(s) cannot keep the cluster backends {list(groups)} apart: "
-            f"a job runs one backend, so shard the suite into at least {len(groups)}"
+            f"a job runs one backend, so pass --auto-partition-size {len(groups)} or more"
         )
     shard_counts = dict.fromkeys(groups, 1)
     totals = {backend: sum(test.est_time for test in tests) for backend, tests in groups.items()}
