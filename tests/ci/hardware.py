@@ -7,6 +7,9 @@
   by `dispatch_targets` from the test's home suite plus the run's dispatch policy.
 * `CUDA_STAGES` is the single source of truth for the CUDA stage taxonomy;
   `run_suite.CI_SUITES` and `file_run.CUDA_SUITE_RUNS_ON` derive from it.
+* A stage's executor decides which cluster backends it can run. The run's
+  backend comes from `ci_policy.RunPolicy.cluster_backend`; a stage whose
+  executor cannot run it runs its only backend instead.
 * Stdlib only. `tests/ci/file_run.py` imports this chain on a bare hosted runner
   before any dependency install, so it cannot reach into `miles.*`.
 """
@@ -14,6 +17,7 @@
 from dataclasses import dataclass
 
 __all__ = [
+    "CLUSTER_BACKENDS",
     "KNOWN_ARCHES",
     "CUDA_STAGES",
     "CudaStage",
@@ -28,6 +32,17 @@ __all__ = [
 # saturate the Blackwell queue.
 KNOWN_ARCHES: tuple[str, ...] = ("hopper", "blackwell")
 
+# Values of `--cluster-backend` / `MILES_SCRIPT_CLUSTER_BACKEND` a CI run can use.
+CLUSTER_BACKENDS: tuple[str, ...] = ("kubernetes", "ray")
+
+# A host runner's job container and a B200 pool job run Ray in themselves; the Kubernetes runner's
+# driver either launches miles-run releases or holds the stage's GPUs and runs Ray (`_run-ci-k8s.yml`).
+_EXECUTOR_CLUSTER_BACKENDS: dict[str, tuple[str, ...]] = {
+    "runner-partition": ("ray",),
+    "b200-pool": ("ray",),
+    "k8s-workbench": CLUSTER_BACKENDS,
+}
+
 
 @dataclass(frozen=True)
 class CudaStage:
@@ -36,19 +51,28 @@ class CudaStage:
     runs_on: tuple[str, ...]
     # CPU architecture of the stage's runners; its job requires that architecture's CI image.
     image_arch: str
+    executor: str = "runner-partition"
+
+    @property
+    def cluster_backends(self) -> tuple[str, ...]:
+        return _EXECUTOR_CLUSTER_BACKENDS[self.executor]
+
+    def run_backend(self, requested: str) -> str:
+        """The cluster backend this stage runs when the run asks for `requested`."""
+        backends = self.cluster_backends
+        return requested if requested in backends else backends[0]
 
 
 CUDA_STAGES: dict[str, CudaStage] = {
     "stage-b-2-gpu-h200": CudaStage("hopper", 2, ("h200", "2gpu"), "amd64"),
     "stage-c-8-gpu-h100": CudaStage("hopper", 8, ("h100", "8gpu"), "amd64"),
-    "stage-c-8-gpu-h200": CudaStage("hopper", 8, ("h200", "8gpu"), "amd64"),
+    # Its runner carries only the `k8s` label: `runs-on` matches label subsets, so an h200/8gpu
+    # label would let a host runner take its jobs.
+    "stage-c-8-gpu-h200": CudaStage("hopper", 8, ("k8s",), "amd64", "k8s-workbench"),
     "stage-c-4-gpu-h200": CudaStage("hopper", 4, ("h200", "4gpu"), "amd64"),
     "stage-c-2-gpu-h200": CudaStage("hopper", 2, ("h200", "2gpu"), "amd64"),
-    "stage-c-4-gpu-b200": CudaStage("blackwell", 4, ("b200", "4gpu"), "amd64"),
-    "stage-c-8-gpu-b200": CudaStage("blackwell", 8, ("b200", "8gpu"), "amd64"),
-    # Runs through _run-ci-k8s.yml with --cluster-backend kubernetes. Its runner carries no other
-    # label: `runs-on` matches label subsets, so sharing h200/8gpu would route Ray jobs onto it.
-    "stage-c-8-gpu-h200-k8s": CudaStage("hopper", 8, ("k8s",), "amd64"),
+    "stage-c-4-gpu-b200": CudaStage("blackwell", 4, ("b200", "4gpu"), "amd64", "b200-pool"),
+    "stage-c-8-gpu-b200": CudaStage("blackwell", 8, ("b200", "8gpu"), "amd64", "b200-pool"),
 }
 
 
@@ -74,8 +98,7 @@ def target_stage(home_suite: str, arch: str) -> str | None:
     if home.arch == arch:
         return home_suite
     fits = [name for name, stage in CUDA_STAGES.items() if stage.arch == arch and stage.num_gpus >= home.num_gpus]
-    # Tie-break on the name so two stages of equal width choose deterministically. It also keeps
-    # the Kubernetes stage out: `<stage>` sorts before `<stage>-k8s`.
+    # Tie-break on the name so two stages of equal width choose deterministically.
     return min(fits, key=lambda name: (CUDA_STAGES[name].num_gpus, name), default=None)
 
 

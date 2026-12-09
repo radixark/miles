@@ -588,10 +588,11 @@ def test_checked_in_policy_exposes_exact_labels_and_access_groups():
     assert labels == {f"run-ci-{key}" for key in KNOWN_LABELS} | {
         "bypass-fastfail",
         "run-ci-image",
-        # Scope and dispatch labels: consumed by ci_policy, not KNOWN_LABELS.
+        # Scope, dispatch and cluster-backend labels: consumed by ci_policy, not KNOWN_LABELS.
         "run-ci-blackwell-only",
         "run-on-hopper",
         "run-on-blackwell",
+        "run-on-ray",
     }
     assert loaded["groups"]["add_label_access"] == {
         "repository_permissions": WRITE_PERMISSIONS,

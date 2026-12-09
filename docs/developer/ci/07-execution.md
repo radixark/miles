@@ -23,7 +23,11 @@ Rules that hold across platforms (or across [`registered`](#test-unit-strategies
 
 ## Execution contract
 
-Reusable sharded GPU workflows (`_run-ci.yml`, `_run-ci-k8s.yml`, `_run-ci-rocm.yml`) own planning, checkout, environment setup, and test execution; callers supply `execute_command`, `ref`, `runs_on`, and `container_image` (plus `num_gpus` for ROCm). Per-file workflows (`_run-ci-b200.yml`) instead take policy inputs and generate per-file commands and `runs_on`. Planning uses only Python's standard library and runs before GPU container startup or dependency installation.
+Reusable sharded GPU workflows (`_run-ci.yml`, `_run-ci-k8s.yml`, `_run-ci-rocm.yml`) own planning, checkout, environment setup, and test execution; callers supply `execute_command`, `ref`, `runs_on`, and `container_image` (plus `num_gpus` for ROCm, and `cluster_backend` and `num_gpus` for `_run-ci-k8s.yml`). Per-file workflows (`_run-ci-b200.yml`) instead take policy inputs and generate per-file commands and `runs_on`. Planning uses only Python's standard library and runs before GPU container startup or dependency installation.
+
+### Cluster backends
+
+An executor runs one or more [cluster backends](/developer/ci/00-stage#cluster-backend); `tests/ci/hardware.py` records which. An executor that runs only Ray runs it in the job's own container. An executor that runs both takes the run's backend from its caller as `cluster_backend` and passes it to the job's command as the policy that selects the tests, so the backend it starts and the tests it runs cannot disagree. Its page states, in **Launch and time budget**, what each backend changes.
 
 ### Planning strategies
 

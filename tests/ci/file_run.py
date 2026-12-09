@@ -73,6 +73,9 @@ def plan_file_run(
     nightly cadence gate do not apply; only `disabled` still blocks the run.
     AUTO preserves CPU/CUDA selection. An explicit ROCm request uses the file's
     one enabled ROCm registration. Ambiguous selections are errors.
+
+    A CUDA file runs through its home stage's executor, on Kubernetes when both
+    that stage and the test can, otherwise on the one backend they share.
     """
     if hw not in {"auto", "rocm"}:
         raise FileRunError(f"unsupported file-run hardware: {hw!r}")
@@ -113,10 +116,12 @@ def plan_file_run(
         runs_on = CUDA_SUITE_RUNS_ON.get(registration.suite)
         if runs_on is None:
             raise FileRunError(f"CUDA suite {registration.suite} has no runner mapping in CUDA_SUITE_RUNS_ON")
-        if CUDA_STAGES[registration.suite].arch == "blackwell":
+        cuda_stage = CUDA_STAGES[registration.suite]
+        if cuda_stage.arch == "blackwell":
             runs_on = ["b200", f"{num_gpus}gpu"]
         hw = "cuda"
         runs_on_json = json.dumps(runs_on)
+        cluster_backend = next(b for b in cuda_stage.cluster_backends if b in registration.cluster_backends)
     elif registration.backend is HWBackend.ROCM:
         stage = ROCM_STAGES.get(registration.suite)
         if stage is None:
@@ -140,6 +145,27 @@ def plan_file_run(
         "container_image": image,
         "timeout_seconds": str(timeout),
     }
+    if hw == "cuda":
+        # The run's backend reaches run_suite.py the way a stage run's does: as the `run-on-ray` label.
+        plan["executor"] = cuda_stage.executor
+        plan["cluster_backend"] = cluster_backend
+        plan["execute_command"] = shlex.join(
+            [
+                "python3",
+                "tests/ci/run_suite.py",
+                "--hw",
+                "cuda",
+                "--suite",
+                plan["suite"],
+                "--test-file",
+                test_file,
+                "--cadence",
+                "release",
+                "--timeout-per-file",
+                plan["timeout_seconds"],
+                *(["--labels", "run-on-ray"] if cuda_stage.run_backend("kubernetes") != cluster_backend else []),
+            ]
+        )
     if hw == "rocm":
         # Both PR and comment callers execute this command in the PR snapshot.
         plan["execute_command"] = shlex.join(
@@ -199,7 +225,14 @@ def collect_snapshot_tests(source_root: str | Path):
     try:
         os.chdir(root)
         files = _discover_regular_ci_files()
-        return collect_tests(files, sanity_check=True, known_labels=_read_snapshot_labels())
+        try:
+            return collect_tests(files, sanity_check=True, known_labels=_read_snapshot_labels())
+        except ValueError as error:
+            # The registration rules come from the default branch, so a head older than them may not parse.
+            raise FileRunError(
+                f"{error}. The PR's CI registrations do not parse under the default branch's rules; "
+                "if the PR predates them, merge the default branch into it, then rerun."
+            ) from error
     finally:
         os.chdir(previous_directory)
 
