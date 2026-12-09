@@ -367,6 +367,16 @@ async def test_wait_teachers_ready_uses_rm_url_without_teacher_urls(monkeypatch:
     assert session.probes == ["http://localhost:30010/health"]
 
 
+async def test_wait_teachers_ready_has_nothing_to_wait_for_without_teacher_urls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _install_health_session(monkeypatch, {})
+
+    await on_policy_distillation.wait_teachers_ready(Namespace(opd_teacher_urls=None, rm_url=None))
+
+    assert session.probes == []
+
+
 async def test_wait_teachers_ready_fails_after_the_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_health_session(monkeypatch, {"http://localhost:30010/health": 10**9})
     monkeypatch.setattr(on_policy_distillation, "_TEACHER_READY_TIMEOUT_SECS", -1)

@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -151,3 +152,27 @@ async def test_disposing_an_executor_whose_init_failed_still_sweeps_the_output_s
     await executor.dispose()
 
     assert swept == [True]
+
+
+class TestWaitTeachersReady:
+    @pytest.mark.parametrize(
+        ("opd_type", "load_debug_rollout_data", "waits"),
+        [("sglang", None, True), ("megatron", None, False), ("sglang", "/dump/{}.pt", False)],
+    )
+    async def test_only_a_run_that_scores_with_an_sglang_teacher_waits(
+        self, monkeypatch: pytest.MonkeyPatch, opd_type: str, load_debug_rollout_data: str | None, waits: bool
+    ) -> None:
+        waited = []
+
+        async def wait_teachers_ready(args) -> None:
+            waited.append(args)
+
+        monkeypatch.setattr(executor_module, "wait_teachers_ready", wait_teachers_ready)
+        executor = RolloutExecutor.__new__(RolloutExecutor)
+        executor.args = SimpleNamespace(
+            use_opd=True, opd_type=opd_type, load_debug_rollout_data=load_debug_rollout_data
+        )
+
+        await executor.wait_teachers_ready()
+
+        assert waited == ([executor.args] if waits else [])

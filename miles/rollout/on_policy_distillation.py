@@ -171,7 +171,8 @@ def _health_url(url: str) -> str:
 
 async def wait_teachers_ready(args: Namespace) -> None:
     """Block until every OPD teacher answers /health, so no scoring call reaches a teacher that is still loading."""
-    teacher_urls = set(parse_teacher_urls(args.opd_teacher_urls).values()) or {args.rm_url}
+    # a run that reaches its teacher through its own reward function may name no URL here
+    teacher_urls = set(parse_teacher_urls(args.opd_teacher_urls).values()) or {args.rm_url} - {None}
     deadline = time.monotonic() + _TEACHER_READY_TIMEOUT_SECS
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_TEACHER_READY_POLL_SECS)) as session:
         for health_url in sorted(_health_url(url) for url in teacher_urls):

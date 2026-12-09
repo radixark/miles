@@ -120,7 +120,8 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
     async def wait_teachers_ready(self) -> None:
         """Block until every OPD teacher server answers /health; a no-op for runs without one."""
-        if self.args.use_opd and self.args.opd_type == "sglang":
+        # replayed rollouts are never scored, so a replay runs without its teacher
+        if self.args.use_opd and self.args.opd_type == "sglang" and self.args.load_debug_rollout_data is None:
             await wait_teachers_ready(self.args)
 
     @init_once
