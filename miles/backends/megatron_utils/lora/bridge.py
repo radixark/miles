@@ -87,6 +87,12 @@ def _make_value_model_hook(hidden_size: int):
     return hook
 
 
+def _add_chess_value_head(model_chunks):
+    """Attach the trainable head after LoRA freezes the backbone, before DDP wraps it."""
+    assert len(model_chunks) == 1, "chess_value currently needs pipeline parallel size 1"
+    model_chunks[0].chess_value_head = torch.nn.Linear(2048, 128, bias=True)
+
+
 def _get_model_config_from_wrapped(model):
     return get_attr_wrapped_model(model, "config", allow_none=False)
 
@@ -251,6 +257,10 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
 
     provider.register_pre_wrap_hook(apply_lora_hook)
     provider.register_pre_wrap_hook(_install_model_companions)
+    if args.tinker_chess_value_head:
+        assert args.multi_lora_n_adapters == 1, "chess_value needs one adapter slot"
+        assert args.backend.tensor_model_parallel_size == 1 and args.backend.context_parallel_size == 1
+        provider.register_pre_wrap_hook(_add_chess_value_head)
 
     is_value_model = (
         "ForTokenClassification" in hf_config.architectures[0]

@@ -47,7 +47,7 @@ def _decode_forward_backward(message) -> dict:
                 raise UserInputError(f"unsupported model_input chunk type: {chunk.WhichOneof('chunk')}")
             tokens.extend(np.frombuffer(chunk.encoded_text.tokens, dtype=np.int32).tolist())
         inputs = {name: _decode_tensor(name, tensor) for name, tensor in datum.loss_fn_inputs.items()}
-        datums.append(build_datum(tokens, inputs, index))
+        datums.append(build_datum(tokens, inputs, index, message.loss_fn))
 
     loss_fn_config = dict(message.loss_fn_config)
     # Tinker SDK's v2 protobuf config supports both numeric and string values.

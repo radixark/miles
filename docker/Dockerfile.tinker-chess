@@ -1,0 +1,12 @@
+FROM us-central1-docker.pkg.dev/useful-memory-477923-v7/trajectory/miles-tinker-training@sha256:cf6b257c7198a5ab9131150681c4431c4ddc6416028812a62ca050129c8136f6
+
+ARG MILES_SOURCE_COMMIT
+LABEL org.opencontainers.image.revision="${MILES_SOURCE_COMMIT}"
+
+WORKDIR /root/miles
+COPY miles/ miles/
+COPY miles_plugins/ miles_plugins/
+COPY scripts/ scripts/
+COPY serve_tinker.py serve_tinker.py
+
+RUN python -m compileall -q miles/tinker miles/backends/megatron_utils/lora miles/backends/training_utils/loss/hub/tinker_losses.py serve_tinker.py

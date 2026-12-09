@@ -236,10 +236,38 @@ def dro_loss_function(
     return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
 
 
+def chess_value_loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    logits: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict]:
+    """HL-Gauss value loss for one 79-token chess position per datum."""
+    assert args.qkv_format == "thd" and get_parallel_state().cp.size == 1
+    assert logits.shape[-1] == 128, "chess_value needs a 128-output head"
+    lengths = batch["total_lengths"]
+    assert all(length == 79 for length in lengths)
+    positions = torch.as_tensor(lengths, device=logits.device).cumsum(0) - 1
+    scores = logits.reshape(-1, 128).index_select(0, positions).float()
+    values = torch.stack([value.flatten()[0] for value in batch["chess_values"]]).to(scores).reshape(-1, 1)
+    edges = torch.linspace(0, 1, 129, device=scores.device)
+    targets = torch.special.ndtr((edges - values) / (0.75 / 128)).diff(dim=-1)
+    targets = targets / targets.sum(dim=-1, keepdim=True)
+    per_datum_losses = -(targets * scores.log_softmax(-1)).sum(-1)
+    masks = torch.stack([mask[0] for mask in batch["loss_masks"]]).to(scores.device)
+    loss = (per_datum_losses * masks).sum() / batch["loss_fn_config"]["batch_size"]
+    outputs = [
+        {"sample_index": int(index), "logprobs": scores.new_empty(0), "loss": row.detach()}
+        for index, row in zip(batch["sample_indices"], per_datum_losses, strict=True)
+    ]
+    return loss, {"loss": loss.detach(), "per_datum": outputs}
+
+
 TINKER_LOSS_FUNCTIONS = {
     "cross_entropy": cross_entropy_loss_function,
     "importance_sampling": importance_sampling_loss_function,
     "ppo": ppo_loss_function,
     "cispo": cispo_loss_function,
     "dro": dro_loss_function,
+    "custom": chess_value_loss_function,
 }
