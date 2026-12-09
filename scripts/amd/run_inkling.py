@@ -12,9 +12,9 @@ Usage patterns:
        python scripts/amd/run_inkling.py train \
            --model-name Inkling-Small-4layer --num-nodes 1 --num-gpus-per-node 4
 
-  2. Individual steps (rsync shared -> node-local NVMe, then train):
-       python scripts/amd/run_inkling.py prepare-cp --model-name Inkling-Small-4layer
-       python scripts/amd/run_inkling.py train --model-name Inkling-Small-4layer ...
+  2. Individual steps (rsync shared -> node-local NVMe on --num-nodes nodes, then train on as many):
+       python scripts/amd/run_inkling.py prepare-cp --model-name Inkling-Small-4layer --num-nodes N
+       python scripts/amd/run_inkling.py train --model-name Inkling-Small-4layer --num-nodes N ...
 
   3. One-shot (prepare-cp when torch_dist_local differs, then train):
        python scripts/amd/run_inkling.py full-train --model-name Inkling-Small-4layer ...
@@ -270,7 +270,7 @@ def _prepare_cp(args: ScriptArgs):
 @app.command()
 @U.dataclass_cli
 def prepare_cp(args: ScriptArgs):
-    """Copy the shared torch_dist checkpoint to node-local NVMe (torch_dist_local)."""
+    """Copy the shared torch_dist checkpoint to node-local NVMe (torch_dist_local) on --num-nodes nodes."""
     _prepare_cp(args)
 
 

@@ -110,9 +110,9 @@ register_cuda_ci(
   it: the test runs on whichever backend the run picks
   (`cluster-backend-parity.md` says what passing on both takes). Declare
   `["kubernetes"]` only for a test that depends on a Kubernetes-only capability
-  (split deployment, hot restart, scaling), and `["ray"]` only for a test that
-  does not pass on Kubernetes, with a comment that names the cause and, when a
-  fix is tracked, its issue or PR.
+  (split deployment, hot restart, scaling) or checks the Kubernetes backend
+  itself, and `["ray"]` only for a test that does not pass on Kubernetes, with
+  a comment that names the cause and, when a fix is tracked, its issue or PR.
 
 ## Which PRs run it
 

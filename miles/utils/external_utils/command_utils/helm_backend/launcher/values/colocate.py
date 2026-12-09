@@ -78,4 +78,5 @@ def _assert_colocate_supported(
         f"A trainer pod holding {gpus_per_trainer_pod} of a node's {num_gpus_per_node} gpus is a sub-node pod, which "
         f"colocate does not support: the device plugin picks its cards at runtime, so a computed card index is the "
         f"trainer pod's only when it holds every card, and the 0-gpu inference pod leaves the rest free to be given away"
+        f"; if the nodes have fewer gpus than {num_gpus_per_node}, pass their count as --num-gpus-per-node"
     )
