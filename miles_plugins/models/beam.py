@@ -78,6 +78,12 @@ def _ssmax_positions(query, packed_seq_params, cp_group):
     return local_pos.float()
 
 
+def _apply_ssmax(query, positions):
+    scale = torch.exp(0.1 * torch.log1p((positions + 1) / 2048))
+    # FP32 product rounded once, as SGLang's apply_ssmax
+    return (query.float() * scale.view(query.shape[0], *([1] * (query.dim() - 1)))).to(query.dtype)
+
+
 class BeamDotProductAttention(TEDotProductAttention):
     def __init__(self, config, layer_number, *args, **kwargs):
         super().__init__(config, layer_number, *args, **kwargs)
@@ -98,9 +104,7 @@ class BeamDotProductAttention(TEDotProductAttention):
             cp_group = self.cp_group
             if packed_seq_params is not None and packed_seq_params.cp_group is not None:
                 cp_group = packed_seq_params.cp_group
-            positions = _ssmax_positions(query, packed_seq_params, cp_group)
-            scale = torch.exp(0.1 * torch.log1p((positions + 1) / 2048))
-            query = query * scale.view(query.shape[0], *([1] * (query.dim() - 1))).to(query.dtype)
+            query = _apply_ssmax(query, _ssmax_positions(query, packed_seq_params, cp_group))
         return super().forward(
             query,
             key,

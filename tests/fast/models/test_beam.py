@@ -51,6 +51,17 @@ def test_residual_gradients_are_the_depth_scales():
     assert torch.equal(residual.grad, torch.full_like(residual, scales[1]))
 
 
+def test_ssmax_scaling_matches_sglang_apply_ssmax():
+    sglang_beam = pytest.importorskip("sglang.srt.models.beam")
+    from miles_plugins.models.beam import _apply_ssmax
+
+    generator = torch.Generator(device="cpu").manual_seed(0)
+    query = (torch.randn(5120, 1, 6, 16, generator=generator) * 4).bfloat16()
+    positions = torch.arange(5120).float()
+    expected = sglang_beam.apply_ssmax(query.flatten(1), sglang_beam.compute_ssmax_scale(positions))
+    assert torch.equal(_apply_ssmax(query, positions).flatten(1), expected)
+
+
 def test_lora_targets_cover_every_beam_projection():
     from miles.utils.lora.hf_lora_targets import resolve_hf_lora_targets
     from miles.utils.lora.utils import matches_lora_target
