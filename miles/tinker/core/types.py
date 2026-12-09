@@ -100,11 +100,11 @@ class Command:
 class InflightState:
     """A model's kind="inflight" saves, and how far its one engine adapter has been brought to them."""
 
-    saved: int = 0  # the newest save's number; saves count from 1
+    latest_save: int = 0  # the newest save's number; saves count from 1
     # save number -> (tinker path, commit id) of each undeleted export; the tenant can reuse a deleted export's name
     exports_by_save: dict[int, tuple[str, str]] = field(default_factory=dict)
     # every engine holding the adapter holds this save or a newer one
-    published: int = 0
+    published_save: int = 0
     # the engines the last publication loaded the adapter on
     engine_keys: frozenset[str] = frozenset()
     publish_lock: asyncio.Lock = field(default_factory=asyncio.Lock)

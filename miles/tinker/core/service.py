@@ -521,8 +521,8 @@ class TinkerService:
         await self._set_expiry_after_commit(result["path"], written.commit_id, payload["ttl_seconds"])
         if payload["kind"] == "inflight":
             inflight = record.inflight
-            inflight.saved += 1
-            inflight.exports_by_save[inflight.saved] = (result["path"], written.commit_id)
+            inflight.latest_save += 1
+            inflight.exports_by_save[inflight.latest_save] = (result["path"], written.commit_id)
             await self._delete_published_inflight_exports(record)
             # the save is complete at the commit above; the engines catch up behind it
             task = asyncio.create_task(self._publish_inflight(record))
@@ -530,7 +530,7 @@ class TinkerService:
             task.add_done_callback(self._publish_tasks.discard)
             task.add_done_callback(self._observe_background_task)
             result["sampling_session_id"] = self._new_sampling_session(
-                record.tenant, record.session_id, None, inflight=(record, inflight.saved)
+                record.tenant, record.session_id, None, inflight=(record, inflight.latest_save)
             )
         elif payload.get("sampler_path") is None:
             # unnamed saves return a sampling session bound to the new version
@@ -543,7 +543,7 @@ class TinkerService:
         """Requires the trainer lock. Exports older than the published save: no engine loads or reloads them."""
         inflight = record.inflight
         async with self._expiry_lock:
-            for save in [save for save in inflight.exports_by_save if save < inflight.published]:
+            for save in [save for save in inflight.exports_by_save if save < inflight.published_save]:
                 tinker_path = inflight.exports_by_save[save][0]
                 try:
                     export = await self._resolve_inflight_export(record, save)
@@ -573,13 +573,13 @@ class TinkerService:
         or a newer save (None: the newest); the error if an engine fails.
 
         Saves reach an engine in order and only from here, so an engine holding the adapter never holds a save
-        older than ``published``."""
+        older than ``published_save``."""
         inflight = record.inflight
         async with inflight.publish_lock:
-            while inflight.published < (inflight.saved if floor is None else floor) or not (
+            while inflight.published_save < (inflight.latest_save if floor is None else floor) or not (
                 await self._engines_hold_inflight_adapter(inflight)
             ):
-                save = inflight.saved
+                save = inflight.latest_save
                 try:
                     export = await self._resolve_inflight_export(record, save)
                 except OSError as error:
@@ -592,7 +592,7 @@ class TinkerService:
                 if "error" in outcome:
                     logger.error(f"could not publish inflight save {save} of {record.model_id}: {outcome['error']}")
                     return outcome["error"]
-                inflight.published, inflight.engine_keys = save, outcome["engine_keys"]
+                inflight.published_save, inflight.engine_keys = save, outcome["engine_keys"]
         return None
 
     async def _engines_hold_inflight_adapter(self, inflight: InflightState) -> bool:
@@ -603,7 +603,7 @@ class TinkerService:
         """Sample the model's inflight adapter once every engine holding it holds ``save`` or a newer save."""
         inflight = record.inflight
         # a sample waits for its own save only; the background publication brings the engines to newer ones
-        if inflight.published < save and (error := await self._publish_inflight(record, floor=save)) is not None:
+        if inflight.published_save < save and (error := await self._publish_inflight(record, floor=save)) is not None:
             return {"error": error}
         engine_keys = inflight.engine_keys
         lora_name = inflight_lora_name(record.model_id)
@@ -841,7 +841,7 @@ class TinkerService:
         model_path = session.model_path
         if session.inflight is not None:
             inflight = session.inflight[0].inflight
-            model_path = inflight.exports_by_save[inflight.saved][0]
+            model_path = inflight.exports_by_save[inflight.latest_save][0]
         return {
             "sampler_id": sampling_session_id,
             "base_model": self.config.base_model,
@@ -873,7 +873,7 @@ class TinkerService:
                 return request_id, sequence_ids
             if model_path is None and sampling_session.inflight is not None:
                 record, save = sampling_session.inflight
-                inflight_sample = (record, sampling_session_id, save)
+                inflight_sample = dict(record=record, sampling_session_id=sampling_session_id, save=save)
         validate_sample_payload(payload, self.config)
         params = payload["sampling_params"]
         # the shared sampling/training window takes precedence over the requested generation maximum
@@ -910,13 +910,13 @@ class TinkerService:
         payload: dict,
         lora_name: str | None,
         lora_path: str | None = None,
-        inflight_sample: tuple[ModelRecord, str, int] | None = None,
+        inflight_sample: dict | None = None,
     ) -> None:
         try:
             if inflight_sample is None:
                 result = await self.backend.sample(payload, lora_name, lora_path)
             else:
-                result = await self._sample_inflight(payload, *inflight_sample)
+                result = await self._sample_inflight(payload, **inflight_sample)
         except asyncio.CancelledError:
             self.futures.fail(request_id, "cancelled", "user")
         except UserInputError as error:
