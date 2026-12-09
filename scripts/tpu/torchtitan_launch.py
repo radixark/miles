@@ -151,6 +151,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             )
         if self.true_on_policy and (self.rollout_fp8 or self.train_fp8):
             raise ValueError("--true-on-policy serves and trains unquantized; drop --rollout-fp8 / --train-fp8")
+        if self.true_on_policy and self.opd:
+            raise ValueError("--true-on-policy runs on one chip, which leaves no devices for the --opd teacher")
         if self.train_fp8 and not self.rollout_fp8:
             raise ValueError(
                 "--train-fp8 requires --rollout-fp8 (on both the sglang and train commands) so rollout and training "
