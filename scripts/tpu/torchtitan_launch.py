@@ -198,7 +198,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
     """Serve the policy on the engine's devices (4-7, or core 1 with --true-on-policy) in the foreground."""
     U = args.create_backend()
     _clear_chip_masks()
-    os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))
+    os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
     compile_cache_env, compile_cache_args = "", ""
     # the direct tracer's store hands back each warmup program it holds and traces, compiles and saves the rest;
     # under dynamo the flag loads a bundle saved beforehand, keyed by nothing, so a dynamo engine compiles cold
@@ -288,7 +288,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
     recipe = _RECIPES[args.recipe]
     _clear_chip_masks()
     # exported rather than passed as extra_env_vars so execute_train skips its nvidia-smi probe
-    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
+    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")  # backend-parity-exempt: the Ray backend reads it here
 
     model_path = f"{args.model_dir}/{model.name}"
     ckpt_args = f"--hf-checkpoint {model_path}"

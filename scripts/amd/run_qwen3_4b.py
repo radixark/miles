@@ -54,12 +54,12 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
 def execute(args: ScriptArgs):
     # keep Ray from blanking HIP/CUDA visibility for the job entrypoint
     U = args.create_backend()
-    os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES", "1")
-    os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
+    for name in ("RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES", "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"):
+        os.environ.setdefault(name, "1")  # backend-parity-exempt: ray start reads it
     if hip_visible_devices := os.environ.get("HIP_VISIBLE_DEVICES"):
-        os.environ["CUDA_VISIBLE_DEVICES"] = hip_visible_devices
+        os.environ["CUDA_VISIBLE_DEVICES"] = hip_visible_devices  # backend-parity-exempt: ray start reads it
     # exported rather than passed as extra_env_vars so execute_train skips its nvidia-smi probe
-    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
+    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")  # backend-parity-exempt: the Ray backend reads it here
 
     load_save_path = f"{args.output_dir}/checkpoints"
     ckpt_args = (

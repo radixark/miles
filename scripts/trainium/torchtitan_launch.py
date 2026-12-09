@@ -116,7 +116,7 @@ def execute_train(args: ScriptArgs, model: TitanNeuronModel, *, launcher_file: s
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
     # exported rather than passed as extra_env_vars so execute_train skips its nvidia-smi probe
-    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
+    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")  # backend-parity-exempt: the Ray backend reads it here
 
     rollout_args = (
         f"--prompt-data {args.data_dir}/dapo-math-17k/dapo-math-17k.jsonl "

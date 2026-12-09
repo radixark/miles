@@ -12,9 +12,9 @@ Usage patterns:
        python scripts/amd/run_inkling.py train \
            --model-name Inkling-Small-4layer --num-nodes 1 --num-gpus-per-node 4
 
-  2. Individual steps (rsync shared -> node-local NVMe, then train):
-       python scripts/amd/run_inkling.py prepare-cp --model-name Inkling-Small-4layer
-       python scripts/amd/run_inkling.py train --model-name Inkling-Small-4layer ...
+  2. Individual steps (rsync shared -> node-local NVMe on --num-nodes nodes, then train on as many):
+       python scripts/amd/run_inkling.py prepare-cp --model-name Inkling-Small-4layer --num-nodes N
+       python scripts/amd/run_inkling.py train --model-name Inkling-Small-4layer --num-nodes N ...
 
   3. One-shot (prepare-cp when torch_dist_local differs, then train):
        python scripts/amd/run_inkling.py full-train --model-name Inkling-Small-4layer ...
@@ -81,7 +81,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     def __post_init__(self):
         if (num_layers := _slice_num_layers(self.model_name)) is not None:
-            os.environ["MODEL_ARGS_NUM_LAYERS"] = str(num_layers)
+            os.environ["MODEL_ARGS_NUM_LAYERS"] = str(num_layers)  # backend-parity-exempt: model definition reads it
         if self.hf_checkpoint is None:
             self.hf_checkpoint = f"{self.model_dir}/{self.model_name}"
         if self.torch_dist is None:
@@ -263,14 +263,14 @@ def train(args: ScriptArgs):
 
 def _prepare_cp(args: ScriptArgs):
     args.create_backend().exec_command_multi_node(
-        U.rsync_cmd(path_src=args.torch_dist, path_dst=args.torch_dist_local)
+        U.rsync_cmd(path_src=args.torch_dist, path_dst=args.torch_dist_local), num_nodes=args.num_nodes
     )
 
 
 @app.command()
 @U.dataclass_cli
 def prepare_cp(args: ScriptArgs):
-    """Copy the shared torch_dist checkpoint to node-local NVMe (torch_dist_local)."""
+    """Copy the shared torch_dist checkpoint to node-local NVMe (torch_dist_local) on --num-nodes nodes."""
     _prepare_cp(args)
 
 

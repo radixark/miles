@@ -114,7 +114,7 @@ def prepare():
 
 def execute():
     U = command_utils.default_config().create_backend()
-    os.environ.setdefault("RAY_TMPDIR", "/tmp/ray")
+    os.environ.setdefault("RAY_TMPDIR", "/tmp/ray")  # backend-parity-exempt: ray start reads it
     te_precision_config_path = command_utils.encode_pseudo_file(TE_PRECISION_CONFIG)
 
     ckpt_args = f"--hf-checkpoint {MODEL_DIR}/{MODEL_NAME}-MXFP8/ " f"--ref-load {MODEL_DIR}/{MODEL_NAME}_torch_dist "
