@@ -373,6 +373,9 @@ class ServerCell:
     async def flush_cache(self):
         return await self.api_client.flush_cache()
 
+    async def upsert_lora_adapter(self, lora_name: str, lora_path: str):
+        return await self.api_client.load_lora_adapter(lora_name, lora_path, upsert=True)
+
     async def abort_all(self):
         return await self.api_client.abort_all_requests(timeout=ABORT_REQUEST_TIMEOUT_SECONDS)
 
