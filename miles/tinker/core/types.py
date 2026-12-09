@@ -101,7 +101,7 @@ class InflightState:
     """A model's kind="inflight" saves, and how far its one engine adapter has been brought to them."""
 
     latest_save: int = 0  # the newest save's number; saves count from 1
-    # save number -> (tinker path, commit id) of each undeleted export; the tenant can reuse a deleted export's name
+    # save number -> (tinker path, commit id); an entry outlives the tenant's delete_checkpoint, which frees the name
     exports_by_save: dict[int, tuple[str, str]] = field(default_factory=dict)
     # every engine holding the adapter holds this save or a newer one
     published_save: int = 0
