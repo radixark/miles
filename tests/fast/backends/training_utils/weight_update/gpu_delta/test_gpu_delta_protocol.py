@@ -197,6 +197,74 @@ def test_v41_fp32_trainer_gain_follows_hf_checkpoint_dtype(tmp_path, dtype):
     assert torch.equal(canonical.view(torch.uint8), exported.to(dtype).view(torch.uint8))
 
 
+def test_kimi_k3_narrowed_a_log_preserves_hf_tail_and_checkpoint_restore(tmp_path, single_rank, monkeypatch):
+    from safetensors.torch import save_file
+
+    name = "language_model.model.layers.0.self_attn.A_log"
+    hf_tensor = torch.tensor([1.0, 2.0, 3.0, 4.0, 99.5, -7.25], dtype=torch.float32)
+    save_file({name: hf_tensor}, tmp_path / "model.safetensors")
+    config = {
+        "architectures": ["KimiK3ForConditionalGeneration"],
+        "text_config": {"num_hidden_layers": 1, "linear_attn_config": {"num_heads": 4, "head_dim": 6}},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock)
+    monkeypatch.setattr(torch.cuda, "Stream", Mock)
+    monkeypatch.setattr(torch.cuda, "Event", Mock)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda *a: None)
+    monkeypatch.setattr(gpu_delta, "get_data_replica_rank_and_size", lambda *a: (0, 1))
+    monkeypatch.setattr(gpu_delta.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(gpu_delta.dist, "gather_object", lambda shard, shards, **kw: shards.__setitem__(0, shard))
+    monkeypatch.setattr(
+        gpu_delta_encoder,
+        "GpuBatchEncoder",
+        lambda device, codec, frame_bytes: Mock(
+            codec=codec, frame_bytes=frame_bytes, finalization_metrics={}, finish_device=Mock(return_value=[])
+        ),
+    )
+
+    def make_protocol():
+        protocol = gpu_delta.UpdateWeightFromGpuDelta(
+            Namespace(
+                hf_checkpoint=str(tmp_path),
+                run_uuid="run",
+                update_weight_transfer_mode="gpu-delta",
+                sglang=SimpleNamespace(models=[]),
+                update_weight_disk_dir=str(tmp_path / "delta"),
+                custom_update_weight_post_write_path=None,
+                update_weight_buffer_size=64,
+                update_weight_engine_request_timeout=1,
+                ft_components=[],
+                pause_generation_mode="retract",
+            )
+        )
+        protocol.is_sender = True
+        protocol.initialize_export(None, None)
+        return protocol
+
+    updated_heads = torch.tensor([10.0, 20.0, 30.0, 40.0], dtype=torch.float32)
+
+    def updated_buckets(materialize):
+        assert materialize
+        yield [(name, updated_heads)]
+
+    original = make_protocol()
+    checkpoint = tmp_path / "iter_0000001"
+    original.prepare_checkpoint(checkpoint, 1, 1, updated_buckets)
+    original.finalize_checkpoint()
+    # The active heads carry the update while the unused HF tail [4:6] stays bit-exact zero-delta.
+    expected = torch.cat((updated_heads, hf_tensor[4:]), dim=0).view(torch.uint8)
+    assert torch.equal(original._next_snapshot[name], expected)
+    xor_bytes = (checkpoint / "gpu_delta/owner-00000.bin").read_bytes()
+    assert xor_bytes[updated_heads.nbytes :] == b"\x00" * (hf_tensor.nbytes - updated_heads.nbytes)
+
+    resumed = make_protocol()
+    resumed.restore_checkpoint(checkpoint, 1, updated_buckets)
+    assert torch.equal(resumed._snapshot[name], expected)
+
+
 @pytest.mark.parametrize("duplicate_owner", [False, True])
 def test_pipeline_stage_inventory_requires_unique_owners_before_baseline_declaration(
     tmp_path, single_rank, monkeypatch, duplicate_owner
