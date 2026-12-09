@@ -742,6 +742,62 @@ class TestCreateTrainingModels:
 
         rollout_executor.load.assert_not_awaited()
 
+    @pytest.mark.parametrize(
+        ("adapter", "rollout_dirs", "debug_disable_optimizer", "expected"),
+        [
+            ("run/iter_0000009/adapter", ("run/rollout/9",), False, "run"),
+            ("run/trainers/alpha-actor/iter_0000009/adapter", ("run/rollout/9",), False, "run"),
+            ("other/iter_0000009/adapter", ("ckpt/rollout/9",), False, "ckpt"),
+            ("peft", (), False, "ckpt"),
+            ("run/iter_0000005/adapter", ("run/rollout/9",), False, "ckpt"),
+            ("run/iter_0000009/adapter", ("run/rollout/9",), True, "ckpt"),
+            ("run/iter_0000009/adapter", (), False, "run"),
+        ],
+        ids=[
+            "lora_adapter_dir",
+            "lora_named_trainer_adapter_dir",
+            "lora_relocated_adapter",
+            "lora_other_adapter_source",
+            "lora_mismatched_iter",
+            "lora_disabled_optimizer",
+            "lora_missing_rollout_state",
+        ],
+    )
+    async def test_the_rollout_side_resumes_the_save_the_trainer_resumed_its_step_from(
+        self, tmp_path, monkeypatch, adapter, rollout_dirs, debug_disable_optimizer, expected
+    ):
+        for rel in rollout_dirs:
+            (tmp_path / rel).mkdir(parents=True)
+        handles = self._patched(monkeypatch, [])
+        rollout_executor = self._rollout_executor()
+        args = self._args(tmp_path, "--load", str(tmp_path / "ckpt")).model_copy(
+            update={
+                "lora_adapter_path": str(tmp_path / adapter),
+                "debug_disable_optimizer": debug_disable_optimizer,
+            }
+        )
+        trainer_handles = self._handles(args)
+        handles[0].init = AsyncMock(return_value=[10])
+
+        await _create_training_models(args, rollout_executor, handles=trainer_handles)
+
+        rollout_executor.load.assert_awaited_once_with(9, load=str(tmp_path / expected))
+
+    async def test_a_zero_rollout_run_skips_restoring_rollout_state(self, tmp_path, monkeypatch):
+        """Adapter conversion and eval-only runs (--num-rollout 0) have no rollout loop and may lack rollout/<N>."""
+        handles = self._patched(monkeypatch, [])
+        rollout_executor = self._rollout_executor()
+        args = self._args(tmp_path, "--num-rollout", "0").model_copy(
+            update={"lora_adapter_path": str(tmp_path / "run/iter_0000009/adapter")}
+        )
+        assert args.load is None
+        trainer_handles = self._handles(args)
+        handles[0].init = AsyncMock(return_value=[10])
+
+        await _create_training_models(args, rollout_executor, handles=trainer_handles)
+
+        rollout_executor.load.assert_not_awaited()
+
     async def test_an_external_trainer_is_identified_and_driven_through_one_handle(self, tmp_path, monkeypatch):
         """A second handle would identify one connection and drive another, so the check would guard nothing."""
         handles = self._patched(monkeypatch, [])

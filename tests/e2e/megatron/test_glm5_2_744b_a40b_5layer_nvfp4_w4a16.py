@@ -200,15 +200,14 @@ def execute():
         "--weight-decay 0.1 "
         "--adam-beta1 0.9 "
         "--adam-beta2 0.98 "
-        "--optimizer-cpu-offload "
-        "--overlap-cpu-optimizer-d2h-h2d "
-        "--use-precision-aware-optimizer "
+        "--chunked-optimizer-state-offload "
+        "--optimizer-state-offload-chunk-size-mb 256 "
+        "--optimizer-state-offload-fraction 1.0 "
     )
 
     sglang_args = (
         "--sglang-mem-fraction-static 0.7 "
-        "--sglang-enable-dp-attention "
-        "--sglang-attention-backend nsa "
+        "--sglang-attention-backend dsa "
         "--sglang-dsa-decode-backend flashmla_kv "
         "--sglang-dsa-prefill-backend flashmla_sparse "
         "--sglang-dsa-topk-backend flashinfer "
@@ -218,7 +217,7 @@ def execute():
         "--sglang-moe-runner-backend flashinfer_cutedsl "
         "--sglang-moe-a2a-backend none "
         f"--sglang-ep-size {ROLLOUT_GPUS_PER_ENGINE} "
-        f"--sglang-dp-size {ROLLOUT_GPUS_PER_ENGINE} "
+        f"--sglang-attn-dp-size {ROLLOUT_GPUS_PER_ENGINE} "
         "--sglang-moe-dense-tp-size 1 "
         "--sglang-enable-dp-lm-head "
         "--sglang-enable-fp32-lm-head "

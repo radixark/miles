@@ -7,11 +7,14 @@ from tests.ci.metric_history import register_ci_gate
 
 
 register_cuda_ci(
-    est_time=1800,
+    est_time=800,
     suite="stage-c-8-gpu-h200",
     labels=["megatron", "model-scripts"],
     hardware=["hopper", "blackwell"],
     num_gpus=8,
+    # Ray only until scripts/run_qwen3_8_next.py stops passing PYTHONPATH in extra_env_vars,
+    # which the miles-run chart schema rejects (#5213).
+    cluster_backends=["ray"],
 )
 register_rocm_ci(
     est_time=600,

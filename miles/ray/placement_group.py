@@ -2,15 +2,17 @@ import asyncio
 import logging
 import socket
 from argparse import Namespace
+from pathlib import Path
 from typing import NamedTuple
 
 import ray
 from ray.util.placement_group import PlacementGroup, placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
-from miles.backends.megatron_utils.megatron_config import MegatronTrainerConfig
+from miles.backends.megatron_utils.megatron_config import TRAINER_CHECKPOINT_DIRNAME, MegatronTrainerConfig
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.ray.rollout.inference_controller import UpdatableEngines
+from miles.ray.rollout.rollout_executor import compute_rollout_checkpoint_dir
 from miles.ray.rollout.router_manager import resolve_router_addrs, wait_session_server_ready
 from miles.ray.specs.inference import (
     SESSION_SERVER_POOL_ID,
@@ -298,8 +300,31 @@ async def attach_trainers_to_rollout(
     args: OrchestratorConfig, rollout_executor: BaseWorkerHandle, actor_model: BaseWorkerHandle
 ) -> None:
     await rollout_executor.set_train_parallel_config(await actor_model.get_train_parallel_config())
-    if args.start_rollout_id > 0:
-        await rollout_executor.load(args.start_rollout_id - 1, load=args.load)
+    if args.start_rollout_id > 0 and args.num_rollout != 0:
+        rollout_id = args.start_rollout_id - 1
+        await rollout_executor.load(rollout_id, load=_resumed_checkpoint_root(args, rollout_id))
+
+
+def _resumed_checkpoint_root(args: OrchestratorConfig, rollout_id: int) -> str | None:
+    # a LoRA run's --load is its frozen base; a step resumed from {save}/iter_N/adapter
+    # (or {save}/trainers/{trainer_id}/iter_N/adapter for a named trainer) has its rollout side in {save}
+    if args.lora_adapter_path is None or args.debug_disable_optimizer:
+        return args.load
+    adapter = Path(args.lora_adapter_path)
+    if adapter.name != "adapter" or adapter.parent.name != f"iter_{rollout_id:07d}":
+        return args.load
+
+    adapter_root = adapter.parent.parent
+    save_root = adapter_root.parent.parent if adapter_root.parent.name == TRAINER_CHECKPOINT_DIRNAME else adapter_root
+    candidates = [
+        adapter_root,
+        *([save_root] if save_root != adapter_root else []),
+        *([Path(args.load)] if args.load is not None else []),
+    ]
+    for root in candidates:
+        if compute_rollout_checkpoint_dir(root, rollout_id=rollout_id).is_dir():
+            return str(root)
+    return str(save_root)
 
 
 # TODO: move (when reorganizing files)

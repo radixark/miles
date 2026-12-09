@@ -93,6 +93,7 @@ def _stages_for(registration: CIRegistry, run_policy: RunPolicy) -> set[str]:
             stage,
             dispatch_arches=run_policy.dispatch_arches,
             absorb=run_policy.absorb,
+            cluster_backend=run_policy.cluster_backend,
         )
     }
 
@@ -149,7 +150,11 @@ def _affected_stages(
         registered_files.add(registration.filename)
         for stage in PR_GPU_STAGES:
             if runs_in_stage(
-                registration, stage, dispatch_arches=run_policy.dispatch_arches, absorb=run_policy.absorb
+                registration,
+                stage,
+                dispatch_arches=run_policy.dispatch_arches,
+                absorb=run_policy.absorb,
+                cluster_backend=run_policy.cluster_backend,
             ):
                 stages_by_file.setdefault(registration.filename, set()).add(stage)
 

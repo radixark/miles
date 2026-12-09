@@ -227,7 +227,7 @@ def _execute_train(args: ScriptArgs):
         "--sglang-kv-cache-dtype fp8_e4m3 "
         "--sglang-dsa-decode-backend tilelang "
         "--sglang-dsa-prefill-backend tilelang "
-        "--sglang-attention-backend nsa "
+        "--sglang-attention-backend dsa "
         # SGLang turns its gfx950 fused DSA indexer on by default, but that path keeps one-time copies of
         # k_norm and rejects every online weight update, which training relies on.
         "--no-sglang-enable-dsa-fused-indexer "

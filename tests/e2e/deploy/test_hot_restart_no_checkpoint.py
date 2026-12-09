@@ -3,12 +3,15 @@ from tests.ci.ci_register import register_cuda_ci
 from tests.e2e.deploy.conftest_deploy.hot_restart.scenario_hot_restart_deterministic import NO_CHECKPOINT, run_ci
 
 register_cuda_ci(
-    est_time=6000,
+    est_time=1300,
     suite="stage-c-8-gpu-h200",
     labels=["deploy"],
-    hardware=["hopper", "blackwell"],
-    disabled="needs a Kubernetes cluster backend",
+    hardware=["hopper"],
+    # Nightly: together they add 45 minutes to the regular Kubernetes shard, which one runner runs serially.
+    nightly=True,
     num_gpus=8,
+    # Kubernetes only: hot restart exists only on the Kubernetes backend.
+    cluster_backends=["kubernetes"],
 )
 
 if __name__ == "__main__":

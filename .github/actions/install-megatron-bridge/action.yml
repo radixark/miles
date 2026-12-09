@@ -7,6 +7,13 @@ inputs:
   pr_body:
     description: 'PR description containing an optional ci-megatron-bridge-pr directive.'
     default: ''
+  install:
+    description: "'false' leaves the checkout at Megatron-Bridge/ for the caller to place."
+    default: 'true'
+outputs:
+  ref:
+    description: 'The resolved Bridge ref; empty when no override is set.'
+    value: ${{ steps.resolve.outputs.ref }}
 runs:
   using: composite
   steps:
@@ -41,7 +48,7 @@ runs:
         persist-credentials: false
 
     - name: Install and verify Bridge
-      if: steps.resolve.outputs.ref != ''
+      if: steps.resolve.outputs.ref != '' && inputs.install == 'true'
       shell: bash
       run: |
         git -C "$GITHUB_WORKSPACE/Megatron-Bridge" log -1 --format='Bridge commit: %H'

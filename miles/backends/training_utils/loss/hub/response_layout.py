@@ -65,7 +65,8 @@ _UNSUPPORTED_FEATURES: dict[str, Callable[[Namespace], bool]] = {
     "--allgather-cp": lambda args: args.allgather_cp,
     "--use-sampling-support-replay": lambda args: args.use_sampling_support_replay,
     "--use-opsm": lambda args: args.use_opsm,
-    "--use-tis": lambda args: args.use_tis,
+    "--use-tis with --custom-tis-function-path": lambda args: args.use_tis
+    and args.custom_tis_function_path is not None,
     "--get-mismatch-metrics": lambda args: args.get_mismatch_metrics,
     "--use-opd": lambda args: args.use_opd,
     "--custom-pg-loss-reducer-function-path": lambda args: args.custom_pg_loss_reducer_function_path is not None,

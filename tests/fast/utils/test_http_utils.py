@@ -44,6 +44,7 @@ from miles.utils import http_utils
 from miles.utils.args.component_rollout import InferenceRuntimeMutState
 from miles.utils.http_utils import (
     MILES_PREFER_IPV6_ENV,
+    NO_RETRY_HEADER,
     GeneralHttpClientProvider,
     resolve_ip,
     wait_for_server_ready,
@@ -71,6 +72,27 @@ async def test_post_does_not_retry_permanent_client_errors(status, streaming):
         with pytest.raises(httpx.HTTPStatusError, match=rf"{status}.*invalid request"):
             await http_utils._post(
                 client, "http://engine/generate", {}, response_decoder=_decode_json if streaming else None
+            )
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_post_does_not_retry_when_no_retry_header_is_set(streaming):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(
+            502,
+            headers={NO_RETRY_HEADER: "false"},
+            stream=_ResponseStream(b"backend lost"),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(httpx.HTTPStatusError, match=r"502.*backend lost"):
+            await http_utils._post(
+                client, "http://session/v1/chat/completions", {}, response_decoder=_decode_json if streaming else None
             )
     assert len(calls) == 1
 
@@ -851,6 +873,41 @@ async def test_cancelling_a_distributed_post_cancels_the_remote_actor_task(monke
     assert cancelled == [pending_ref]
 
 
+@pytest.mark.asyncio
+async def test_distributed_post_propagates_no_retry_status_error_without_local_fallback(monkeypatch):
+    actor = _run_init_ray_distributed_post(monkeypatch).actor_class(concurrency=1)
+    await actor._client.aclose()
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(502, headers={NO_RETRY_HEADER: "false"}, stream=_ResponseStream(b"backend lost"))
+
+    async def remote_do_post(*args, **kwargs):
+        try:
+            return await actor.do_post(*args, **kwargs)
+        except Exception as exc:
+            # Round-trip through Ray's exception serializer just like an out-of-process poster actor.
+            task_error = ray.exceptions.RayTaskError("do_post", str(exc), exc)
+            raise ray.exceptions.RayTaskError.from_bytes(task_error.to_bytes()).as_instanceof_cause() from None
+
+    def refuse_local_fallback():
+        pytest.fail("no-retry status error unexpectedly fell back to the local client")
+
+    monkeypatch.setattr(http_utils, "_distributed_post_enabled", True)
+    monkeypatch.setattr(http_utils, "_post_actors", [SimpleNamespace(do_post=SimpleNamespace(remote=remote_do_post))])
+    monkeypatch.setattr(http_utils, "_rollout_client", refuse_local_fallback)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        actor._client = client
+        with pytest.raises(httpx.HTTPStatusError, match=r"502.*backend lost") as exc_info:
+            await http_utils.post("http://session/v1/chat/completions", {"messages": []})
+    assert exc_info.value.response.status_code == 502
+    assert exc_info.value.response.headers.get(NO_RETRY_HEADER) == "false"
+    assert exc_info.value.response.text == "backend lost"
+    assert len(requests) == 1
+
+
 class TestPosterActorKeywordOnlyConstruction:
     def test_the_poster_actor_refuses_a_positional_concurrency(self, monkeypatch):
         """Constructing the poster actor positionally must fail so a later parameter cannot silently steal the slot."""
@@ -933,6 +990,42 @@ class TestInitHttpClientConcurrency:
     def test_no_client_without_gpus_or_snapshot_eval(self, monkeypatch):
         _, client = self._init(monkeypatch, self._args(eval_uses_snapshots=False))
         assert client is None
+
+
+class TestInitHttpClientRayFallback:
+    def _args(self, *, explicit: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            inference_runtime_mut_state=InferenceRuntimeMutState(engine_count=1, eval_engine_count=0),
+            eval_uses_snapshots=False,
+            sglang_server_concurrency=512,
+            use_distributed_post=True,
+            use_distributed_post_explicit=explicit,
+        )
+
+    def test_default_distributed_post_falls_back_to_local_when_ray_is_uninitialized(self, monkeypatch, caplog):
+        """A process without a Ray client keeps the local pool when distributed post came from the default."""
+        monkeypatch.setattr(ray, "is_initialized", lambda: False)
+        monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+        monkeypatch.setattr(
+            http_utils,
+            "_init_ray_distributed_post",
+            lambda _args: pytest.fail("should not initialize Ray poster actors without Ray"),
+        )
+
+        http_utils.init_http_client(self._args(explicit=False))
+
+        assert not http_utils._distributed_post_enabled
+        assert "Ray is not initialized" in caplog.text
+
+    def test_explicit_distributed_post_raises_when_ray_is_uninitialized(self, monkeypatch):
+        """An operator who explicitly asked for --use-distributed-post must fail rather than silently run locally."""
+        monkeypatch.setattr(ray, "is_initialized", lambda: False)
+        monkeypatch.setattr(http_utils, "_distributed_post_enabled", False)
+
+        with pytest.raises(RuntimeError, match="--use-distributed-post"):
+            http_utils.init_http_client(self._args(explicit=True))
+
+        assert not http_utils._distributed_post_enabled
 
 
 def test_http_utilities_import_without_router_logging_initialization() -> None:

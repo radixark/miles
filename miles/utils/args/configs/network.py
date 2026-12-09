@@ -19,3 +19,4 @@ class NetworkConfig(BaseConfig):
             ),
         ),
     ] = None
+    use_distributed_post_explicit: bool = False

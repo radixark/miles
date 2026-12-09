@@ -455,9 +455,12 @@ example `--train-env-vars '{"OPEN_TRAINING_BF16_STOCHASTIC_ROUNDING_FLAG": "1"}'
 rounds the masters into the BF16 weights stochastically after every optimizer
 step; rollout and training both use the rounded weights. It applies to `--bf16`
 training with the distributed optimizer, on the GPU or with
-`--optimizer-cpu-offload`. Miles refuses `--use-precision-aware-optimizer`
-without `--optimizer-cpu-offload` at startup, since TE FusedAdam then keeps the
-master weights and casts them itself.
+`--optimizer-cpu-offload`. Multi-LoRA slots also support the flag through each
+slot's `LayerWiseDistributedOptimizer` (Miles disables the distributed optimizer
+automatically with `use_distributed_optimizer = False` when
+`--multi-lora-n-adapters > 0`). Miles refuses
+`--use-precision-aware-optimizer` without `--optimizer-cpu-offload` at startup,
+since TE FusedAdam then keeps the master weights and casts them itself.
 
 The random bits are Transformer Engine's NVFP4 stochastic-rounding generator
 (Philox4x32-10) and depend only on the seed, the optimizer step, and the
