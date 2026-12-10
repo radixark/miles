@@ -99,6 +99,7 @@ def test_lora_changes_only_the_topology_the_schedule_and_the_adapter(recipe):
         ({"skip_evaluation": True}, "Initial evaluation requires"),
         ({"skip_evaluation": True, "eval_before_train": False, "eval_prompt_data": "x.jsonl"}, "evaluation data"),
         ({"split_json": "/records/split.json"}, "explicit evaluation data"),
+        ({"split_json": "/records/split.json", "eval_prompt_data": "x.jsonl"}, "explicit training data"),
         ({"context_parallel_size": 2, "attention_backend": "unfused"}, "requires flash"),
         ({"response_length": 70000}, "smaller than context length"),
     ],
