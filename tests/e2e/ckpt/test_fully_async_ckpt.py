@@ -9,7 +9,7 @@ from miles.utils.audit_utils.event_analyzer.analyzer import run_sample_ownership
 from miles.utils.audit_utils.event_analyzer.rules.sample_ownership.check import completed_actor_steps
 from miles.utils.audit_utils.event_analyzer.rules.sample_ownership.models import SampleOwnershipViolation
 from miles.utils.audit_utils.event_logger.logger import read_events
-from miles.utils.audit_utils.event_logger.models import DataSourceIssuedSamplesEvent
+from miles.utils.audit_utils.event_logger.models import DataSourceIssuedSamplesEvent, ExplicitlyDroppedSamplesEvent
 from miles.utils.external_utils import command_utils
 from miles.utils.simple_checkpointer import load_simple_checkpoint
 
@@ -194,6 +194,14 @@ def _assert_missing_sample(*, expected_missing: set[int]) -> None:
     steps = completed_actor_steps(events)
     assert steps, "the resumed run recorded no completed step"
     latest_completed_rollout_id = max(step.rollout_id for step in steps)
+    # The DP schedule drops rows that cannot change the gradient when the batch is first converted, before the save,
+    # so only the rows it kept are lost with the batch.
+    dropped = {
+        sample_index
+        for event in events
+        if isinstance(event, ExplicitlyDroppedSamplesEvent)
+        for sample_index in event.source_sample_indices
+    }
     expected_mature = {
         sample_index
         for event in events
@@ -201,7 +209,7 @@ def _assert_missing_sample(*, expected_missing: set[int]) -> None:
         and latest_completed_rollout_id - event.rollout_id >= SAMPLE_OWNERSHIP_GRACE_STEPS
         for group in event.groups
         for sample_index in group.sample_indices
-        if sample_index in expected_missing
+        if sample_index in expected_missing and sample_index not in dropped
     }
     assert expected_mature, "the resumed run failed before any injected missing sample matured"
 
