@@ -64,10 +64,10 @@ qualification (see the E2E test in the development guide).
 | --- | --- | --- |
 | `deepseek_v2.py` | `DeepseekV2ForCausalLM`, `DeepseekV3ForCausalLM`, `DeepseekV32ForCausalLM`, `GlmMoeDsaForCausalLM` | The DeepSeek-V2 runtime that DeepSeek and GLM DSA checkpoints share: canonical name mutation, unequal Q/KV-A fusion, indexer fusion and MLA consumer views; its MLA helpers also serve mappings of other `DeepseekV2AttentionMLA` subclasses |
 | `deepseek_v4.py` | `DeepseekV4ForCausalLM`, model type `deepseek_v41` only | DeepSeek-V4.1's BF16 dense projections, with fused rows bound as aliases, and ModelOpt NVFP4 routed experts |
-| `kimi_k3.py` | `KimiK3ForConditionalGeneration`, model type `kimi_k3` only | Kimi-K3's KDA and MLA layers, F32 `o_norm` and attention-residual scores as computed images, and compressed-tensors MXFP4 or ModelOpt NVFP4 routed experts |
+| `kimi_k3.py` | `KimiK3ForConditionalGeneration` (`kimi_k3`), `KimiK31ForConditionalGeneration` (`kimi_k31`) | Kimi-K3/K3.1 KDA and MLA layers, K3.1 DSA lightning indexer (with merged `_wk_gate_weight` views and lossless BF16->FP32 `k_norm`), F32 `o_norm` and attention-residual scores as computed images, and compressed-tensors MXFP4 or ModelOpt NVFP4 routed experts |
 
 Kimi-K3 NVFP4 W4A16 (with frozen DSPARK drafting) is exercised end-to-end by
-`tests/e2e/megatron/test_kimi_k3_4layer_nvfp4_w4a16.py`, while Kimi-K3 MXFP4 and
+`tests/e2e/megatron/test_kimi_k3_4layer_nvfp4_w4a16.py`, while Kimi-K3.1, Kimi-K3 MXFP4 and
 DeepSeek-V4.1 mirror SGLang main's loaders without end-to-end tests yet. GDN and other
 model mappings are not implemented.
 
@@ -103,7 +103,8 @@ through prepared affine views; local K/V caches refresh from the local KV-B shar
 This adds no apply-time all-gather or kernel specialization. Quantized replicated
 Q projections remain unsupported. On SGLang main the local Q projection is a view
 of its gathered image, so those rows take the XOR once, through that image, and
-the gathered, transposed V image (`w_vc_qrep`) is bound as an affine view.
+the gathered, transposed V image (`w_vc_qrep`) — and, when populated for DSA DCP
+pre-projection, `_dcp_v_weights` — are bound as affine views.
 Admission detects either tree's storage and rejects any other alias.
 
 Prefill CP reuses those module-owned partitions: CP partners may repeat attention

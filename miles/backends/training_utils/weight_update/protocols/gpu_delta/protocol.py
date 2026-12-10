@@ -226,7 +226,10 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             self._plan = {spec["name"]: spec for spec in plan}
             self._plan_digest = gpu_delta_publication.checkpoint_plan_digest(self.args.hf_checkpoint, plan)
             config = json.loads((Path(self.args.hf_checkpoint) / "config.json").read_text())
-            if (config.get("architectures") or [None])[0] == "KimiK3ForConditionalGeneration":
+            if (config.get("architectures") or [None])[0] in (
+                "KimiK3ForConditionalGeneration",
+                "KimiK31ForConditionalGeneration",
+            ):
                 linear_cfg = (config.get("text_config") or {}).get("linear_attn_config") or {}
                 num_heads = linear_cfg.get("num_heads")
                 self._kimi_k3_linear_num_heads = int(num_heads) if num_heads is not None else None

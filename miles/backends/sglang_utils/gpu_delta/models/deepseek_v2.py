@@ -159,11 +159,14 @@ def _dcp_layout(attn):
 def _kv_replicas(attn, binding):
     """The consumer snapshot and the DCP-gathered / contiguous local V images of one MLA layer's kv_b_proj."""
     layout = _dcp_layout(attn)
+    has_dcp_v = hasattr(
+        attn, "_dcp_v_weights"
+    )  # config-access-exempt: Only SGLang main's DeepseekMLAForwardMixin declares _dcp_v_weights.
     if layout == "main":
         value = attn.w_vc_qrep
 
         def read():
-            return (
+            base = (
                 attn.w_kc,
                 attn.w_vc,
                 attn.w_kc_qrep,
@@ -171,12 +174,14 @@ def _kv_replicas(attn, binding):
                 attn.q_b_proj_qrep_weight,
                 attn.q_b_proj_qrep,
             )
+            return (*base, attn._dcp_v_weights) if has_dcp_v else base
 
     elif layout == "companion":
         value = None
 
         def read():
-            return (attn.w_kc, attn.w_vc, attn.w_kc_qrep, attn.q_b_proj_qrep_weight, attn.q_b_proj_qrep)
+            base = (attn.w_kc, attn.w_vc, attn.w_kc_qrep, attn.q_b_proj_qrep_weight, attn.q_b_proj_qrep)
+            return (*base, attn._dcp_v_weights) if has_dcp_v else base
 
     else:
         raise ValueError(f"unsupported DCP replicated projection layout: {layout}")
@@ -188,6 +193,19 @@ def _kv_replicas(attn, binding):
         if attn.w_kc_qrep is None:
             raise ValueError("unsupported DCP replicated projection layout: a gathered V image without its K image")
         replicas.append(DcpReplica(value, rows_per_head, (nope, rows_per_head), transposed=True))
+    if has_dcp_v and attn._dcp_v_weights is not None:
+        dcp_v = attn._dcp_v_weights
+        dcp_v_key = _storage_key(dcp_v)
+        aliased = [replica for replica in replicas if _storage_key(replica.image) == dcp_v_key]
+        if not aliased:
+            replicas.append(DcpReplica(dcp_v, rows_per_head, (nope, rows_per_head), transposed=True))
+        elif any(
+            not replica.transposed
+            or replica.head_rows != (nope, rows_per_head)
+            or _tensor_identity(replica.image) != _tensor_identity(dcp_v)
+            for replica in aliased
+        ):
+            raise ValueError("unsupported DCP replicated projection alias")
     # When local w_vc is a separate BF16 buffer whose transpose(1, 2) is canonical-contiguous
     # (the standard SGLang w_vc = value.contiguous().transpose(1, 2) layout), fuse its XOR directly
     # into kv_b_proj's vectorized apply batch instead of refreshing it unoverlapped at pause tail.

@@ -1,22 +1,25 @@
-"""GPU-delta bindings for SGLang's Kimi-K3 model implementation (CUDA receiver only).
+"""GPU-delta bindings for SGLang's Kimi-K3 / Kimi-K3.1 model implementation (CUDA receiver only).
 
-Mirrors SGLang main's ``sglang/srt/models/kimi_k3.py``: ``KimiK3ForConditionalGeneration`` and its
-``hf_to_sglang_mapper``, which the gate pins, ``KimiK3LinearForCausalLM.load_weights`` and
-``post_load_weights``, and the attention-residual scores of ``layers/attn_residual.py``:
+Mirrors SGLang main's ``sglang/srt/models/kimi_k3.py``: ``KimiK3ForConditionalGeneration`` and
+``KimiK31ForConditionalGeneration`` and their ``hf_to_sglang_mapper``, which the gate pins,
+``KimiK3LinearForCausalLM.load_weights`` and ``post_load_weights``, and the attention-residual scores of
+``layers/attn_residual.py``:
 
 - KDA layers (``KimiK3DeltaAttention``): the fused [q, k, v, g] and [q, k, v] conv projections, the
   head-sharded ``dt_bias`` and ``A_log`` (the loader drops the canonical ``A_log`` tail beyond the
   heads), ``f_a``/``b`` served as views of ``_bfa_w``, the F32 ``o_norm`` the loader rounds to BF16
   (a canonical shadow and a computed image) and the fused-decode stash;
-- MLA layers (``KimiK3MLAAttention``) through the DeepSeek-V2 MLA helpers;
+- MLA layers (``KimiK3MLAAttention``) through the DeepSeek-V2 MLA helpers, plus on Kimi-K3.1 the DSA
+  lightning indexer (``wq_b``, BF16->FP32 ``k_norm`` weight/bias, and ``wk``/``weights_proj`` served as
+  views of ``_wk_gate_weight`` when ``prepare_merged_k_gate`` merges them);
 - the dense ``KimiK3MLP`` and the ``KimiK3MoE`` layers: the router, the latent down projection and the
   shared experts' gate/up served as views of ``_front_w``, the FP32 router correction bias pinned for
   TopK, and routed experts served through ``Mxfp4MoEMethod`` (compressed-tensors MXFP4) or
   ``ModelOptNvFp4FusedMoEMethod`` (ModelOpt NVFP4, ``kernel_backends/flashinfer.py``);
 - the attention-residual scores ``get_cw`` caches in BF16 and FP32, as computed images.
 
-Live classes match by exact type; SGLang is imported lazily. The admitted architecture is listed only in
-``models/__init__.py``. Kimi-K3.1 (``KimiK31ForConditionalGeneration``, K3 plus a DSA indexer) is not mapped.
+Live classes match by exact type; SGLang is imported lazily. Admitted architectures are listed only in
+``models/__init__.py``.
 """
 
 from __future__ import annotations
@@ -107,6 +110,11 @@ _ATTENTION_ROUTES = MappingProxyType(
                 "self_attn.q_b_proj.weight": "mla_projection",
                 "self_attn.kv_b_proj.weight": "mla_projection",
                 "self_attn.g_proj.weight": "dense",
+                "self_attn.indexer.wq_b.weight": "mla_indexer",
+                "self_attn.indexer.wk.weight": "mla_indexer_k_gate",
+                "self_attn.indexer.weights_proj.weight": "mla_indexer_k_gate",
+                "self_attn.indexer.k_norm.weight": "mla_indexer",
+                "self_attn.indexer.k_norm.bias": "mla_indexer",
             }
         ),
     }
@@ -197,6 +205,23 @@ def _classes():
     }
 
 
+@cache
+def _k31_classes():
+    """SGLang's Kimi-K3.1 wrapper and DSA indexer classes, imported lazily only for Kimi-K3.1 models."""
+    from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import Fp4Indexer
+    from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+    from sglang.srt.models.kimi_k3 import KimiK31ForConditionalGeneration
+
+    return {
+        cls.__name__: cls
+        for cls in (
+            Fp4Indexer,
+            Indexer,
+            KimiK31ForConditionalGeneration,
+        )
+    }
+
+
 class _Layer(NamedTuple):
     """One admitted decoder layer of the live model."""
 
@@ -209,25 +234,41 @@ class _Layer(NamedTuple):
 
 
 def _require_kimi_k3(model):
-    """The identity gate: the exact K3 wrapper class and its loader renames, model type kimi_k3 without a DSA
-    config, and K3's text layout. Kimi-K3.1's wrapper subclasses the K3 one and fails the exact class."""
-    if type(model) is not _classes()["KimiK3ForConditionalGeneration"]:
-        raise ValueError(f"unsupported Kimi-K3 runtime class: {type(model).__name__}")
+    """The identity gate: exact K3/K3.1 wrapper class and loader renames, matching model type and DSA config,
+    and K3's full-rank KDA text layout. Returns whether this is a Kimi-K3.1 (DSA) model."""
+    config = model.config
+    model_type = config.model_type
+    if model_type == "kimi_k3":
+        expected_class = _classes()["KimiK3ForConditionalGeneration"]
+        has_dsa = False
+    elif model_type == "kimi_k31":
+        expected_class = _k31_classes()["KimiK31ForConditionalGeneration"]
+        has_dsa = True
+    else:
+        raise ValueError(f"unsupported Kimi-K3 model_type: {model_type!r}")
+    if type(model) is not expected_class:
+        raise ValueError(
+            f"unsupported Kimi-K3 runtime class {type(model).__name__} for model_type {model_type!r}; "
+            f"expected {expected_class.__name__}"
+        )
     mapper = type(model).hf_to_sglang_mapper
     rules = (mapper.orig_to_new_prefix, mapper.orig_to_new_substr, mapper.orig_to_new_suffix)
     if tuple(tuple(rule.items()) for rule in rules) != _MAPPER:
         raise ValueError("SGLang Kimi-K3 loader name tables changed; update the GPU-delta mapping")
-    config = model.config
-    if config.model_type != "kimi_k3" or config.text_config.dsa_config is not None:
-        raise ValueError("KimiK3ForConditionalGeneration requires model_type 'kimi_k3' without a DSA config")
+    if (config.text_config.dsa_config is not None) != has_dsa:
+        raise ValueError(
+            f"{expected_class.__name__} ({model_type!r}) requires text_config.dsa_config "
+            f"to be {'set' if has_dsa else 'None'}"
+        )
     if model.language_model is None:
         raise ValueError("GPU delta requires the Kimi-K3 language model; encoder-only serving has no text weights")
     # KimiK3LinearForCausalLM.load_weights chooses the fused [q, k, v, g] layout by this flag, which every
-    # Kimi-K3 config.json sets; SGLang serves the low-rank gate layout without it, and an all-MLA text config
+    # Kimi-K3/K3.1 config.json sets; SGLang serves the low-rank gate layout without it, and an all-MLA text config
     # has no linear-attention config at all.
     linear_attn = config.text_config.linear_attn_config
     if linear_attn is None or "use_full_rank_gate" not in linear_attn or linear_attn["use_full_rank_gate"] is not True:
         raise ValueError("GPU delta maps only Kimi-K3's full-rank KDA gate layout")
+    return has_dsa
 
 
 def _attention_kind(attn):
@@ -313,6 +354,23 @@ def _kda_snapshot(attn):
     return ConsumerSnapshot(read)
 
 
+def _indexer_snapshot(indexer):
+    """Pin a Kimi-K3.1 DSA indexer's merged [wk | weights_proj] buffer and verify its views."""
+    k31 = _k31_classes()
+    if type(indexer) not in (k31["Indexer"], k31["Fp4Indexer"]):
+        raise ValueError(f"unsupported Kimi-K3.1 DSA indexer: {type(indexer).__name__}")
+    if indexer.use_dsa_indexer_fusion:
+        raise ValueError("GPU delta does not map Kimi-K3.1 with fused wk_weights_proj")
+    merged = indexer._wk_gate_weight
+    if merged is not None:
+        wk, gate = indexer.wk.weight, indexer.weights_proj.weight
+        if _tensor_identity(wk) != _tensor_identity(merged[: indexer.head_dim]) or _tensor_identity(
+            gate
+        ) != _tensor_identity(merged[indexer.head_dim :]):
+            raise ValueError("Kimi-K3.1 DSA indexer must serve wk and weights_proj as views of _wk_gate_weight")
+    return ConsumerSnapshot(lambda indexer=indexer: (indexer._wk_gate_weight,))
+
+
 def _moe_snapshot(mlp):
     """Pin a MoE layer's merged front: SGLang copies router and latent rows only into ``_front_block_w``."""
     classes = _classes()
@@ -362,10 +420,10 @@ def _stash_copies(prefix, attn):
 
 
 class KimiK3Mapping:
-    """Kimi-K3's KDA/MLA hybrid with latent MoE, served by ``KimiK3ForConditionalGeneration``."""
+    """Kimi-K3 / Kimi-K3.1 KDA+MLA(DSA) hybrid with latent MoE, served by ``KimiK3[1]ForConditionalGeneration``."""
 
     def __init__(self, model, shadows):
-        _require_kimi_k3(model)
+        self._has_dsa = _require_kimi_k3(model)
         self.parameters = ParameterBindings(model, (), shadows)
         self.consumers = []
         self.derived = []
@@ -403,6 +461,10 @@ class KimiK3Mapping:
             return self._bind_qkv_a(name, meta, layer, _leaf(live))
         elif kind == "mla_projection":
             return self._bind_mla_projection(name, meta, live)
+        elif kind == "mla_indexer":
+            return self._bind_indexer(name, meta, live, layer)
+        elif kind == "mla_indexer_k_gate":
+            return self._bind_indexer(name, meta, live, layer, k_gate=True)
         elif kind == "gate_up":
             return self._bind_gate_up(name, meta, layer, live, moe=False)
         elif kind == "shared_gate_up":
@@ -442,7 +504,12 @@ class KimiK3Mapping:
                     self._stashes[prefix] = attn
             elif attention == "mla":
                 # The kv_b_proj binding pins the MLA consumers (mla_projection_binding).
-                pass
+                if self._has_dsa:
+                    if attn.indexer is None:
+                        raise ValueError(f"Kimi-K3.1 MLA layer {index} has no DSA indexer")
+                    self.consumers.append(_indexer_snapshot(attn.indexer))
+                elif attn.indexer is not None:
+                    raise ValueError(f"Kimi-K3 MLA layer {index} unexpectedly instantiated a DSA indexer")
             else:
                 raise ValueError(f"unsupported Kimi-K3 attention kind: {attention}")
             if moe:
@@ -529,6 +596,20 @@ class KimiK3Mapping:
         if kv_layer is not None:
             self._mla_layers[kv_layer.prefix] = kv_layer
             self.consumers.append(kv_layer.snapshot)
+        return binding
+
+    def _bind_indexer(self, name, meta, live, layer, k_gate=False):
+        indexer = layer.attn.indexer
+        if not self._has_dsa or indexer is None:
+            raise ValueError(f"unclassified Kimi-K3 indexer tensor: {name}")
+        binding = self.parameters.bind(name, meta, live)
+        if k_gate and indexer._wk_gate_weight is not None:
+            self.parameters.aliases.declare(
+                name,
+                f"{layer.prefix}.self_attn.indexer._wk_gate_weight",
+                binding,
+                indexer._wk_gate_weight,
+            )
         return binding
 
     def _bind_gate_up(self, name, meta, layer, live, moe):
