@@ -7,9 +7,10 @@
   by `dispatch_targets` from the test's home suite plus the run's dispatch policy.
 * `CUDA_STAGES` is the single source of truth for the CUDA stage taxonomy;
   `run_suite.CI_SUITES` and `file_run.CUDA_SUITE_RUNS_ON` derive from it.
-* A stage's executor decides which cluster backends it can run. The run's
-  backend comes from `ci_policy.RunPolicy.cluster_backend`; a stage whose
-  executor cannot run it runs its only backend instead.
+* A stage's executor decides which cluster backends it can run. A test runs
+  on each backend the run asks for (`ci_policy.RunPolicy.cluster_backends`)
+  that its stage and the test both can, otherwise on a backend the two share
+  (`CudaStage.run_backends`), so no test is left out for its backend.
 * Stdlib only. `tests/ci/file_run.py` imports this chain on a bare hosted runner
   before any dependency install, so it cannot reach into `miles.*`.
 """
@@ -18,6 +19,7 @@ from dataclasses import dataclass
 
 __all__ = [
     "CLUSTER_BACKENDS",
+    "DEFAULT_CLUSTER_BACKEND",
     "KNOWN_ARCHES",
     "CUDA_STAGES",
     "CudaStage",
@@ -34,6 +36,9 @@ KNOWN_ARCHES: tuple[str, ...] = ("hopper", "blackwell")
 
 # Values of `--cluster-backend` / `MILES_SCRIPT_CLUSTER_BACKEND` a CI run can use.
 CLUSTER_BACKENDS: tuple[str, ...] = ("kubernetes", "ray")
+
+# The backend a run asks for when no `run-on-<backend>` label names one, and `/rerun-test`'s default.
+DEFAULT_CLUSTER_BACKEND = "kubernetes"
 
 # A host runner's job container and a B200 pool job run Ray in themselves; the Kubernetes runner's
 # driver either launches miles-run releases or holds the stage's GPUs and runs Ray (`_run-ci-k8s.yml`).
@@ -57,10 +62,14 @@ class CudaStage:
     def cluster_backends(self) -> tuple[str, ...]:
         return _EXECUTOR_CLUSTER_BACKENDS[self.executor]
 
-    def run_backend(self, requested: str) -> str:
-        """The cluster backend this stage runs when the run asks for `requested`."""
-        backends = self.cluster_backends
-        return requested if requested in backends else backends[0]
+    def run_backends(self, requested: tuple[str, ...], test_backends: tuple[str, ...]) -> tuple[str, ...]:
+        """The cluster backends this stage runs a test supporting `test_backends` on.
+
+        Each `requested` backend that the stage and the test both run; when none
+        is, the first backend they share. Empty when they share none.
+        """
+        shared = tuple(backend for backend in self.cluster_backends if backend in test_backends)
+        return tuple(backend for backend in shared if backend in requested) or shared[:1]
 
 
 CUDA_STAGES: dict[str, CudaStage] = {

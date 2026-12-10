@@ -10,7 +10,11 @@ import torch
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
-from miles.backends.training_utils.weight_update.protocol_registry import get_weight_transfer_protocol_path
+from miles.backends.training_utils.weight_update.protocol_registry import (
+    CUSTOM_MODE,
+    get_weight_transfer_protocol_path,
+)
+from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.function_registry import load_function
 
 if TYPE_CHECKING:
@@ -115,4 +119,8 @@ def get_weight_transfer_protocol_class(args: Namespace) -> type[WeightTransferPr
 
 
 def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:
-    return get_weight_transfer_protocol_class(args)(args)
+    protocol_class = get_weight_transfer_protocol_class(args)
+    if args.update_weight_transfer_mode == CUSTOM_MODE:
+        # Argument resolution moved the class's own flags off args, into the config of its path.
+        args = compute_custom_function_config(args, args.custom_weight_transfer_protocol_path)
+    return protocol_class(args)
