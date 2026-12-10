@@ -136,6 +136,8 @@ def _capture_baseline(protocol: UpdateWeightFromDiskDelta, tmp_path) -> None:
     protocol.args.hf_checkpoint = "/fake/hf"
     protocol._snapshot = {}
     protocol.is_sender = False
+    protocol._publishes = False
+    protocol._pinned_budget = 32 << 30
 
     with (
         patch(f"{_MODULE}.dist") as dist_mock,
@@ -184,6 +186,8 @@ def test_non_source_rank_waits_for_baseline_materialization(tmp_path):
     protocol.args.hf_checkpoint = "/fake/hf"
     protocol._snapshot = {}
     protocol.is_sender = False
+    protocol._publishes = False
+    protocol._pinned_budget = 32 << 30
 
     with (
         patch(f"{_MODULE}.dist") as dist_mock,
@@ -218,6 +222,8 @@ def test_initial_sync_encodes_loaded_trainer_from_hf_baseline(tmp_path, changed)
     calls = []
     protocol.rollout_engines = [_RecordingApiClient(calls)]
     protocol.is_sender = True
+    protocol._publishes = True
+    protocol._pinned_budget = 32 << 30
 
     def buckets(materialize):
         assert materialize

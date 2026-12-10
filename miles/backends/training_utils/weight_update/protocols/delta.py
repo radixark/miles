@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -30,6 +31,8 @@ from miles.utils.disk_delta import NUM_WORKERS, CheckpointIndex, checksum, overw
 from miles.utils.distributed_utils import get_gloo_group
 
 logger = logging.getLogger(__name__)
+
+_PINNED_BUDGET_BYTES = 32 << 30
 
 # Safetensors stores its own dtype codes in the file header but does not expose a
 # public torch-dtype encoder. Disk-delta needs the exact code because it patches
@@ -75,8 +78,10 @@ def _safetensors_dtype(dtype: torch.dtype) -> str:
 
 class UpdateWeightFromDiskDelta(WeightTransferProtocol):
     """
-    Delta weight sync over a shared filesystem. Source ranks diff each gathered HF tensor against
-    a CPU snapshot of the previous sync and publish the changes as a canonical HF checkpoint dir;
+    Delta weight sync over a shared filesystem. Every rank diffs its share of the gathered HF tensors
+    (all of them on one rank per data replica set where the iterator cannot spread them) and the routed
+    experts it holds against a CPU snapshot of the previous sync;
+    together they publish the changes as a canonical HF checkpoint dir;
     each engine's /pull_weights fans the apply out to every host it spans, then the engine reloads
     the patched local checkpoint via the ordinary update_weights_from_disk path. miles only ever
     talks to one endpoint per engine, so multi-node serving needs nothing extra.
@@ -86,6 +91,9 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
     # per-host flock behind /pull_weights and the reload pauses each engine itself, so
     # the sync never runs inside the pause/begin session frame.
     use_weight_update_session = False
+    # Each tensor is diffed and written on its own, so an expert never has to leave the rank that holds it, and
+    # the gathered tensors can be divided among the ranks that hold them.
+    required_placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, spread_across_replicas=True)
 
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)
@@ -128,8 +136,19 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
         self.rollout_engines = rollout_engines
         self.cell_updaters_of_cell_id = create_rollout_cell_updaters(self.args, self.rollout_engines, engine_cell_ids)
         self.group_name = "miles-disk-delta"
-        replica_rank, _ = get_data_replica_rank_and_size(parallel_state, placement)
-        self.is_sender = replica_rank == 0
+        if placement.spread_across_replicas:
+            # every rank takes the share of the gathered tensors the iterator gives it
+            self.is_sender = True
+        else:
+            # The gathered tensors are identical across a data replica set whether or not the experts are gathered.
+            replica_rank, _ = get_data_replica_rank_and_size(
+                parallel_state, dataclasses.replace(placement, gather_ep=True)
+            )
+            self.is_sender = replica_rank == 0
+        self._publishes = self.is_sender or not placement.gather_ep
+        every_rank_publishes = placement.spread_across_replicas or not placement.gather_ep
+        # Pinned staging buffers are sized from a host-memory budget; when every rank publishes, the ranks split it.
+        self._pinned_budget = _PINNED_BUDGET_BYTES // (dist.get_world_size() if every_rank_publishes else 1)
 
     def begin_sync(self, weight_version: int, iter_buckets) -> bool:
         # Capture the HF baseline before the first publication.
@@ -222,14 +241,14 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
         dist.barrier(group=get_gloo_group())
 
         local_error: ValueError | None = None
-        if self.is_sender:
+        if self._publishes:
             try:
                 self._checkpoint_index = CheckpointIndex(self.args.hf_checkpoint)
             except ValueError as error:
                 local_error = error
 
         for bucket in iter_buckets(materialize=self.is_sender):
-            if not self.is_sender or local_error is not None:
+            if not self._publishes or local_error is not None:
                 continue
             assert self._checkpoint_index is not None
             try:
@@ -239,7 +258,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                         raise ValueError(f"Trainer emitted {name!r} twice in baseline")
                     self._snapshot[name] = self._checkpoint_index.read(name)
             except ValueError as error:
-                # Source ranks read the checkpoint, but every rank drives the bucket iterator's
+                # Publishing ranks read the checkpoint, but every rank drives the bucket iterator's
                 # collectives. Defer the error until iteration finishes, then make every rank fail.
                 local_error = error
 
@@ -270,7 +289,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
         if self._pool is not None:
             self._pool.shutdown(wait=False, cancel_futures=True)
         self._version_dir = os.path.join(self.delta_dir, f"weight_v{self._snapshot_file_version:06d}")
-        if self.is_sender:
+        if self._publishes:
             os.makedirs(self._version_dir, exist_ok=True)
         self._delta: dict[str, np.ndarray] = {}  # changed tensor name -> compressed diff
         self._checksums: dict[str, str] = {}  # changed tensor name -> new-state checksum
@@ -286,7 +305,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
             self._free_q = queue.Queue()
             self._use_pinned = True
             try:
-                self._pool_size = max(4, min(2 * NUM_WORKERS, (32 << 30) // max(max_bytes, 1)))
+                self._pool_size = max(4, min(2 * NUM_WORKERS, self._pinned_budget // max(max_bytes, 1)))
                 for _ in range(self._pool_size):
                     self._free_q.put(torch.empty(max_bytes, dtype=torch.uint8, pin_memory=True))
             except RuntimeError as e:  # low memlock limit
