@@ -6,12 +6,13 @@ from torch.distributed._functional_collectives import AsyncCollectiveTensor
 
 from miles.backends.fsdp_utils.adaptations.specs import resolve_arch_adapter
 from miles.backends.fsdp_utils.dtensor import gather_full_param
-from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
+from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase, WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
 
 
 class FSDPHfWeightIterator(HfWeightIteratorBase):
-    forced_placement = None
+    # gather_full_param yields every tensor whole; there is no pipeline dim to keep local
+    forced_placement = WeightUpdatePlacement(gather_pp=False)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
