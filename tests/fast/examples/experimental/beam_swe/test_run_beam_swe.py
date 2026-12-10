@@ -119,3 +119,14 @@ def test_resume_refuses_an_output_dir_without_a_checkpoint(monkeypatch, tmp_path
     with pytest.raises(ValueError, match="existing Miles checkpoint"):
         call_entrypoint(recipe, "train", {"resume": True, "output_dir": str(tmp_path)}, sandbox=tmp_path)
     assert not recording.commands, "the launcher issued commands before refusing"
+
+
+def test_a_new_run_refuses_an_output_dir_with_a_checkpoint(monkeypatch, tmp_path, recipe):
+    """Until the new run's first save, --resume would load the checkpoint already there."""
+    freeze_environment(monkeypatch)
+    recording = install_command_recorder(monkeypatch)
+    (tmp_path / "checkpoints").mkdir()
+    (tmp_path / "checkpoints" / "latest_checkpointed_iteration.txt").write_text("200")
+    with pytest.raises(ValueError, match="holds a checkpoint"):
+        call_entrypoint(recipe, "train", {"output_dir": str(tmp_path)}, sandbox=tmp_path)
+    assert not recording.commands, "the launcher issued commands before refusing"

@@ -406,12 +406,16 @@ def train(args: ScriptArgs):
     """Submit the training job to the running Ray cluster."""
     if not args.openenv_env_url:
         raise ValueError("Set --openenv-env-url to the shared OpenEnv server")
+    checkpointed = (args.checkpoint_dir / "latest_checkpointed_iteration.txt").exists()
     # without the tracker Miles starts over from the HF checkpoint
-    if args.resume and not (args.checkpoint_dir / "latest_checkpointed_iteration.txt").is_file():
+    if args.resume and not checkpointed:
         raise ValueError(
             f"Cannot resume SWE training from {args.checkpoint_dir}: "
             "Resume requires an existing Miles checkpoint in output-dir"
         )
+    # until this run's first save, a --resume would load the checkpoint already there
+    if checkpointed and not args.resume:
+        raise ValueError(f"{args.checkpoint_dir} holds a checkpoint: pass --resume, or a new output-dir")
     if not os.environ.get("MASTER_ADDR"):
         raise ValueError("Set MASTER_ADDR for the existing Ray cluster")
     # the cluster is already up: start no Ray here
