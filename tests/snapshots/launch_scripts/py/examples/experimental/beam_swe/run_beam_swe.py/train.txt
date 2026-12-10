@@ -36,7 +36,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --use-checkpoint-opt-param-scheduler
   --save /root/shared_data/checkpoints
   --save-interval 5
-  --prompt-data /data/beam-swe/mypy-full245/train.jsonl
+  --prompt-data /root/datasets/beam-swe/mypy-full245/train.jsonl
   --input-key prompt
   --metadata-key metadata
   --num-rollout 500
@@ -63,7 +63,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --pause-generation-mode retract
   --use-session-server
   --fully-async
-  --eval-prompt-data swe-post-update /data/beam-swe/mypy-full245/heldout.jsonl
+  --eval-prompt-data swe-post-update /root/datasets/beam-swe/mypy-full245/heldout.jsonl
   --eval-interval 5
   --eval-input-key prompt
   --n-samples-per-eval-prompt 8
