@@ -76,10 +76,10 @@ def _assert_colocate_supported(
         f"node it is pinned to; colocate gives it the trainer's node, not a share of the next one as well"
     )
     assert gpus_per_trainer_pod == num_gpus_per_node, (
-        f"A trainer pod holding {gpus_per_trainer_pod} of a node's {num_gpus_per_node} gpus is a sub-node pod, which "
-        f"colocate does not support: the device plugin picks its cards at runtime, so a computed card index is the "
-        f"trainer pod's only when it holds every card, and the 0-gpu inference pod leaves the rest free to be given away"
-        f"; if the nodes have fewer gpus than {num_gpus_per_node}, pass their count as --num-gpus-per-node"
+        f"A trainer pod holding {gpus_per_trainer_pod} of {num_gpus_per_node} gpus would share its node slice with "
+        f"another trainer pod, and colocate pairs an engine with a trainer pod by the slice: on Kubernetes "
+        f"--num-gpus-per-node is the gpus each trainer pod holds, however many the machine has, so pass "
+        f"{gpus_per_trainer_pod} there"
     )
     # the pairing layout splits a gpu index into trainer pod and card by the trainer's count
     assert trainer_num_gpus_per_node == num_gpus_per_node, (

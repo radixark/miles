@@ -74,6 +74,7 @@ def _build_run_values(
             plan=plan,
             addresses=addresses,
             pairing_layout=layout_of_pool.get(spec.name),
+            colocated_trainer=colocate is not None and spec.name == colocate.trainer_pool_id,
             static_connections=static_connections,
             scaling=scaling,
         )

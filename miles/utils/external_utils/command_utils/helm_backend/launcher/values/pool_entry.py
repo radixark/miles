@@ -46,6 +46,7 @@ _BIND_HOST = "0.0.0.0"
 
 _SERVE_MODULE = "miles.utils.workers.serving.serve"
 _SUPERVISOR_MODULE = "miles.utils.workers.process_supervisor"
+_COLOCATE_DEVICES_MODULE = "miles.utils.external_utils.colocate_pairing.devices"
 
 
 def build_entry(
@@ -54,6 +55,7 @@ def build_entry(
     addresses: dict[str, dict[str, NamedHostAndPorts]],
     pairing_layout: PairingLayout | None = None,
     *,
+    colocated_trainer: bool = False,
     static_connections: StaticConnConfig,
     scaling: ScalingConfig,
 ) -> PoolEntry:
@@ -79,11 +81,16 @@ def build_entry(
         name=spec.name,
         object_name=naming.component_name(plan.release, spec.name),
         pool_id=spec.name,
-        command=_with_prepare_cmd(
-            _command_of_spec(spec, context, static_connections=static_connections, scaling=scaling),
-            spec,
-            plan=plan,
-            scaling=scaling,
+        # the trainer publishes its cards before its prepare command, so a pod recreated after a failed prepare
+        # replaces the file its engines wait on within seconds of starting
+        command=_with_colocate_devices(
+            _with_prepare_cmd(
+                _command_of_spec(spec, context, static_connections=static_connections, scaling=scaling),
+                spec,
+                plan=plan,
+                scaling=scaling,
+            ),
+            action=_colocate_devices_action(pairing_layout=pairing_layout, colocated_trainer=colocated_trainer),
         ),
         ports=[PortEntry(name=compute_port_name(port.name), port=port.static_port) for port in spec.port_infos],
         env=_with_default_omp_num_threads(
@@ -150,6 +157,23 @@ def _with_default_omp_num_threads(
     if OMP_NUM_THREADS_ENV_VAR in {**plan.infra_env, **plan.env, **env}:
         return env
     return {**env, OMP_NUM_THREADS_ENV_VAR: str(scheduling.default_omp_num_threads())}
+
+
+def _colocate_devices_action(*, pairing_layout: PairingLayout | None, colocated_trainer: bool) -> str | None:
+    assert not (colocated_trainer and pairing_layout is not None), "a pool is either the trainer or paired with it"
+    if colocated_trainer:
+        return "publish"
+    if pairing_layout is not None:
+        return "attach"
+    return None
+
+
+def _with_colocate_devices(command: list[str], *, action: str | None) -> list[str]:
+    # The device plugin picks a trainer pod's cards at runtime, so the paired inference pod learns them from the trainer
+    # pod itself, before either command starts; see the devices module.
+    if action is None:
+        return command
+    return [*python_argv_prefix(), "-m", _COLOCATE_DEVICES_MODULE, action, "--", *command]
 
 
 def _with_prepare_cmd(command: list[str], spec: BaseSpec, *, plan: LaunchPlan, scaling: ScalingConfig) -> list[str]:

@@ -145,17 +145,31 @@ class TestTheMooncakeMasterReachesEveryPayload:
         assert "--mooncake-store-init-kwargs" not in argv
 
 
+class TestTheRunsNodeIsTheCallsGpuCount:
+    def test_a_launch_that_names_no_node_size_takes_the_calls(self, monkeypatch):
+        """A 2-GPU test passes 2 to execute_train alone; the run would otherwise size an 8-GPU node."""
+        _, args = _compute_train_argv(monkeypatch, "", num_gpus_per_node=2)
+
+        assert args.num_gpus_per_node == 2
+
+    def test_a_launch_that_names_one_keeps_it(self, monkeypatch):
+        _, args = _compute_train_argv(monkeypatch, "--num-gpus-per-node 4", num_gpus_per_node=2)
+
+        assert args.num_gpus_per_node == 4
+
+
 def _compute_train_argv(
     monkeypatch: pytest.MonkeyPatch,
     train_args: str,
     *,
     installed_payload: dict[str, Any] | None = None,
     mooncake_plan: MooncakePlan | None = None,
+    num_gpus_per_node: int = 8,
 ) -> tuple[list[str], Any]:
     monkeypatch.setattr(entrypoint, "_compute_mooncake_plan", lambda args: mooncake_plan)
     request = ExecuteTrainRequest(
         train_args=f"--train-backend fsdp --rollout-batch-size 8 --num-rollout 1 --rollout-num-gpus 8 {train_args}",
-        num_gpus_per_node=8,
+        num_gpus_per_node=num_gpus_per_node,
         megatron_model_type=None,
         train_script="/repo/train.py",
         train_backend_fsdp=False,

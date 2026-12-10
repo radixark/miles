@@ -14,6 +14,5 @@ register_cuda_ci(
 )
 
 if __name__ == "__main__":
-    # a colocated trainer on Kubernetes holds whole nodes (.claude/rules/cluster-backend-parity.md):
-    # Qwen3-4B's tensor x context parallel 2 x 4 takes all eight cards, Qwen3-0.6B's one would not
+    # Qwen3-4B's tensor x context parallel 2 x 4 fills the stage's eight cards
     run_ci(num_gpus=8, model_name="Qwen3-4B")

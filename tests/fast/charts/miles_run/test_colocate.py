@@ -15,7 +15,7 @@ from tests.fast.charts.utils import (
 from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.values import utils as values_utils
 from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.values.utils import build_values_as_launched
 
-from miles.utils.external_utils.colocate_pairing.pods import _GATE_NAME, release_patch
+from miles.utils.external_utils.colocate_pairing.pods import _GATE_NAME, PAIRED_TRAINER_UID_ANNOTATION, release_patch
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.helm_values_types import (
     _PLATFORM_OWNED_ENV_VARS,
 )
@@ -23,6 +23,7 @@ from miles.utils.workers.env_vars import (
     BASE_GPU_ID_ENV_VAR,
     CELL_INDEX_ENV_VAR,
     NAMESPACE_ENV_VAR,
+    PAIRED_TRAINER_UID_ENV_VAR,
     PLATFORM_IDENTITY_ENV_VARS,
     POD_INDEX_ENV_VAR,
     POD_IP_ENV_VAR,
@@ -132,7 +133,7 @@ class TestColocatedEnginePool:
         assert {"name": "NVIDIA_VISIBLE_DEVICES", "value": "all"} in colocated_engine_pod()["containers"][0]["env"]
 
     def test_requests_no_gpus_of_its_own(self):
-        """The trainer requests the whole node, and two claims on one gpu would never both schedule."""
+        """The trainer pod requests the gpus they share, and two claims on one gpu would never both schedule."""
         assert colocated_engine_pod()["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == "0"
 
     def test_zeroes_a_gpu_request_the_pool_declared_for_itself(self):
@@ -284,6 +285,7 @@ class TestTheVariablesThePlatformOwns:
             POD_INDEX_ENV_VAR,
             POD_IP_ENV_VAR,
             BASE_GPU_ID_ENV_VAR,
+            PAIRED_TRAINER_UID_ENV_VAR,
             NAMESPACE_ENV_VAR,
             RELEASE_ENV_VAR,
         ],
@@ -313,6 +315,7 @@ class TestTheTwoListsOfPlatformVariables:
         assert reserved - identity == {
             "PYTHONPATH",
             BASE_GPU_ID_ENV_VAR,
+            PAIRED_TRAINER_UID_ENV_VAR,
             NAMESPACE_ENV_VAR,
             RELEASE_ENV_VAR,
             POD_IP_ENV_VAR,
@@ -343,13 +346,21 @@ class TestTheCardReachesTheEngineByOneNameAndOneKey:
         """Three producers of two strings: drift in any one leaves the engine reading an empty base gpu id."""
         argv = _sub_node_engine_argv()
         env = _env_entry(colocated_engine_pod()["containers"][0], BASE_GPU_ID_ENV_VAR)
-        patch = release_patch(node_name="gpu-3", base_gpu_id=4, gates=[_GATE_NAME], annotations={"a": "b"})
+        trainer_env = _env_entry(colocated_engine_pod()["containers"][0], PAIRED_TRAINER_UID_ENV_VAR)
+        patch = release_patch(
+            node_name="gpu-3", base_gpu_id=4, trainer_pod_uid="uid-t", gates=[_GATE_NAME], annotations={"a": "b"}
+        )
         annotation = DEFAULT_LABEL_KEYS.base_gpu_id_annotation
 
         assert argv[argv.index("--base-gpu-id") + 1] == f"$({BASE_GPU_ID_ENV_VAR})"
         assert env["valueFrom"]["fieldRef"]["fieldPath"] == f"metadata.annotations['{annotation}']"
+        assert (
+            trainer_env["valueFrom"]["fieldRef"]["fieldPath"]
+            == f"metadata.annotations['{PAIRED_TRAINER_UID_ANNOTATION}']"
+        )
         assert [operation["path"] for operation in patch if operation["path"].startswith("/metadata")] == [
-            f"/metadata/annotations/{annotation.replace('/', '~1')}"
+            f"/metadata/annotations/{annotation.replace('/', '~1')}",
+            f"/metadata/annotations/{PAIRED_TRAINER_UID_ANNOTATION.replace('/', '~1')}",
         ]
 
 
