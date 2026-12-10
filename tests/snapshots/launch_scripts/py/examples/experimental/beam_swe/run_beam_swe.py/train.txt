@@ -30,8 +30,8 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --moe-router-score-function sigmoid
   --moe-router-dtype fp32
   --moe-layer-freq '[0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]'
-  --hf-checkpoint /root/models/Beam
-  --load /root/models/Beam
+  --hf-checkpoint /root/models/Beam-1.0-501B-A23B
+  --load /root/models/Beam-1.0-501B-A23B
   --ckpt-format torch_dist
   --use-checkpoint-opt-param-scheduler
   --save /root/shared_data/checkpoints

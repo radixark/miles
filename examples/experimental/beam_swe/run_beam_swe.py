@@ -20,7 +20,10 @@ Args:
   --lora: Train a LoRA adapter on the 6-node topology.
   --resume: Load the latest checkpoint and rollout state from output-dir/checkpoints
       (full parameter only).
-  --model-dir: Beam HF checkpoint directory, including the tokenizer.
+  --model-id / --model-dir: The Beam HF checkpoint, tokenizer included, is read
+      from the directory under model-dir named after the model-id repository:
+      /root/models/Beam-1.0-501B-A23B by default, where scripts/run_beam.py
+      prepare puts it.
   --prompt-data / --eval-prompt-data: Training and held-out task records (jsonl).
   --split-json: Frozen split the agent checks every task against; empty for
       data/mypy-full-split.json. The same path must exist on every rollout worker.
@@ -37,7 +40,7 @@ Args:
 
 Example:
   MASTER_ADDR=10.0.0.1 python examples/experimental/beam_swe/run_beam_swe.py train \
-      --model-dir /root/models/Beam --prompt-data /data/swe/train.jsonl \
+      --model-dir /root/models --prompt-data /data/swe/train.jsonl \
       --eval-prompt-data /data/swe/heldout.jsonl \
       --openenv-env-url http://env-host:8003 --output-dir /data/swe/run
 """
@@ -62,7 +65,8 @@ DEFAULT_EVAL_DATA = "/data/beam-swe/mypy-full245/heldout.jsonl"
 class ScriptArgs(U.ExecuteTrainConfig):
     run_id: str = field(default_factory=U.create_run_id)
     resume: bool = False
-    model_dir: str = "/root/models/Beam"
+    model_id: str = "reflection/Beam-1.0-501B-A23B"
+    model_dir: str = "/root/models"
     megatron_path: str = "/root/Megatron-LM"
     num_nodes: int | None = None
     trainer_nodes: int | None = None
@@ -155,6 +159,10 @@ class ScriptArgs(U.ExecuteTrainConfig):
             raise ValueError("SWE context length must be at least 4096")
 
     @property
+    def hf_checkpoint(self) -> str:
+        return f"{self.model_dir}/{self.model_id.rsplit('/', 1)[-1]}"
+
+    @property
     def checkpoint_dir(self) -> Path:
         return Path(self.output_dir) / "checkpoints"
 
@@ -166,8 +174,8 @@ def _flags(group: dict) -> list[str]:
 def _checkpoint_args(args: ScriptArgs) -> list[str]:
     values = _flags(
         {
-            "hf-checkpoint": args.model_dir,
-            "load": args.checkpoint_dir if args.resume else args.model_dir,
+            "hf-checkpoint": args.hf_checkpoint,
+            "load": args.checkpoint_dir if args.resume else args.hf_checkpoint,
             "ckpt-format": "torch_dist",
         }
     )

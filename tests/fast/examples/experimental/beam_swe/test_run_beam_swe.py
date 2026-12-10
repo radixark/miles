@@ -53,10 +53,10 @@ def test_recipe_passes_argument_validation(monkeypatch, tmp_path, recipe, overri
     monkeypatch.setattr(
         "miles.backends.megatron_utils.lora.target_modules.check_fused_lora_selection", lambda *a, **k: None
     )
-    BeamConfig().save_pretrained(tmp_path)
     script_args = recipe.ScriptArgs(
         run_id="test", model_dir=str(tmp_path), output_dir=str(tmp_path / "out"), **overrides
     )
+    BeamConfig().save_pretrained(script_args.hf_checkpoint)
     monkeypatch.setattr(sys, "argv", ["train_async.py", *expand_model_args("beam"), *recipe._train_args(script_args)])
     args = parse_args()
     assert args.max_seq_len == script_args.context_length
@@ -106,9 +106,9 @@ def test_unsupported_configurations_are_refused(recipe, overrides, message):
 
 
 def test_resume_loads_and_saves_under_the_checkpoint_dir(recipe, tmp_path):
-    fresh = _values(recipe, model_dir="/models/beam", output_dir=str(tmp_path))
-    resumed = _values(recipe, model_dir="/models/beam", output_dir=str(tmp_path), resume=True)
-    assert fresh["load"] == "/models/beam"
+    fresh = _values(recipe, model_dir="/models", output_dir=str(tmp_path))
+    resumed = _values(recipe, model_dir="/models", output_dir=str(tmp_path), resume=True)
+    assert fresh["load"] == fresh["hf-checkpoint"] == "/models/Beam-1.0-501B-A23B"
     assert resumed["load"] == fresh["save"] == resumed["save"] == str(tmp_path / "checkpoints")
 
 

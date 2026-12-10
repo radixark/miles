@@ -50,7 +50,9 @@ head node: it submits the job to the Ray dashboard at `127.0.0.1:8265`, unless
 [Beam recipe page](../../../docs/models/reflection/beam.md).
 
 Follow [environment setup](SETUP.md) for the server and worker connections.
-Start from a verified original Beam checkpoint. Use new output directories
+Start from a verified original Beam checkpoint. The launcher reads it from
+`Beam-1.0-501B-A23B/` under `--model-dir`, where the Beam recipe's `prepare`
+puts it; `--model-id` names another directory. Use new output directories
 for preparation and training. Copy the required assets to each host when data
 preparation, the OpenEnv server, and training run on different machines.
 
@@ -171,7 +173,7 @@ to your installation:
 
 ```bash
 MASTER_ADDR=<ray-head-ip> python examples/experimental/beam_swe/run_beam_swe.py train \
-  --model-dir /model --num-nodes 12 --trainer-nodes 8 \
+  --model-dir /root/models --num-nodes 12 --trainer-nodes 8 \
   --prompt-data /data/beam-swe/mypy-full245/train.jsonl \
   --eval-prompt-data /data/beam-swe/mypy-full245/heldout.jsonl \
   --openenv-env-url http://127.0.0.1:8004 --openenv-max-turns 40 \
@@ -201,7 +203,7 @@ initial and periodic held-out evaluations.
 ```bash
 MASTER_ADDR=<ray-head-ip> python examples/experimental/beam_swe/run_beam_swe.py train \
   --lora --num-nodes 6 --trainer-nodes 2 \
-  --model-dir /model \
+  --model-dir /root/models \
   --prompt-data /data/beam-swe/mypy-full245/train.jsonl \
   --eval-prompt-data /data/beam-swe/mypy-full245/heldout.jsonl \
   --openenv-env-url http://env-host:8003 \

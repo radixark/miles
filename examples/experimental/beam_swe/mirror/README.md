@@ -145,7 +145,8 @@ example configures six nodes with eight H200 GPUs each: 16 training GPUs and
 two inference engines of 16 GPUs each. Start fresh adapters from the original
 Beam checkpoint and its native tokenizer, not from a trained adapter. Set
 `MODEL_DIR`, `RECORDS_DIR`, `OUTPUT_DIR`, `MASTER_ADDR`, and `OPENENV_URL` for
-your installation. Use a new output directory. The exact starting model revision
+your installation; `MODEL_DIR` is the directory that holds `Beam-1.0-501B-A23B/`.
+Use a new output directory. The exact starting model revision
 must be supplied separately; this recipe does not distribute the model.
 
 Set `WANDB_TEAM`, `WANDB_PROJECT`, and `WANDB_GROUP` to your destination and a
