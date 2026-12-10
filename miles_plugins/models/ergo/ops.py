@@ -1,7 +1,6 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from megatron.core.transformer.moe.moe_utils import unpermute
 
 from miles.backends.megatron_utils.fp32_param_utils import mark_param_dtype
 
@@ -120,10 +119,20 @@ def _permuted_probs(probs: torch.Tensor, routing_map: torch.Tensor) -> torch.Ten
     return probs.T.contiguous().masked_select(routing_map.T.contiguous())
 
 
+def _ordered_unpermute(weighted: torch.Tensor, indices: torch.Tensor, restore_shape) -> torch.Tensor:
+    """unpermute's per-token sum of the weighted rows without scatter_add's unordered atomics: a stable sort keeps the
+    dispatcher's expert-major row order within each token, and embedding_bag sums each token's rows in that order."""
+    if not indices.numel():
+        return weighted.new_zeros(restore_shape)
+    tokens, order = indices.sort(stable=True)
+    offsets = torch.searchsorted(tokens, torch.arange(restore_shape[0] + 1, device=tokens.device, dtype=tokens.dtype))
+    return F.embedding_bag(order, weighted, offsets, mode="sum", include_last_offset=True)
+
+
 class _UpcastCombine(torch.autograd.Function):
     """The alltoall dispatcher's combine of bf16 rows upcast to fp32. It weights the rows a chunk at a time and saves
-    the bf16 rows, so neither pass holds their fp32 copy, and runs unpermute's backward in row chunks instead of four
-    [rows, hidden] fp32 tensors."""
+    the bf16 rows, so neither pass holds their fp32 copy, sums each token's rows in a fixed order, and runs unpermute's
+    backward in row chunks instead of four [rows, hidden] fp32 tensors."""
 
     @staticmethod
     def forward(ctx, rows: torch.Tensor, probs: torch.Tensor, dispatcher) -> torch.Tensor:
@@ -136,14 +145,8 @@ class _UpcastCombine(torch.autograd.Function):
         weighted = rows.new_empty(rows.shape, dtype=torch.promote_types(torch.float32, probs.dtype))
         for start, end in _row_chunks(rows.shape[0], COMBINE_FORWARD_CHUNK_ROWS):
             torch.mul(rows[start:end].float(), permuted_probs[start:end], out=weighted[start:end])
-        # the rest of combine_postprocess; unpermute without probs scatter-adds the weighted rows as they are
-        output = unpermute(
-            weighted,
-            indices,
-            restore_shape=dispatcher.hidden_shape_before_permute,
-            routing_map=routing_map,
-            accumulate_in_fp32=dispatcher.config.moe_permute_accumulation_in_fp32,
-        )
+        # the rest of combine_postprocess, with the weighted rows summed per token in the dispatcher's row order
+        output = _ordered_unpermute(weighted, indices, dispatcher.hidden_shape_before_permute)
         del weighted
         dispatcher._release_routing_tensors()
         output = output.to(torch.float32).view(dispatcher.hidden_shape)
@@ -171,6 +174,6 @@ class _UpcastCombine(torch.autograd.Function):
 
 
 def upcast_combine(dispatcher, rows: torch.Tensor) -> torch.Tensor:
-    """dispatcher.combine_postprocess(rows.float()) of the unfused, dropless alltoall dispatcher, bitwise, without
-    building that fp32 copy or keeping it."""
+    """dispatcher.combine_postprocess(rows.float()) of the unfused, dropless alltoall dispatcher, without building that
+    fp32 copy or keeping it, and with each token's rows summed in the dispatcher's row order, so a rerun repeats it."""
     return _UpcastCombine.apply(rows, dispatcher.probs, dispatcher)
