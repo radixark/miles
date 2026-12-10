@@ -508,11 +508,15 @@ class SessionRegistry:
         sampling_support_replay: bool = False,
         extra_key: str | None = None,
         priority: int | None = None,
+        max_seq_len: int | None = None,
     ) -> str:
         assert extra_key is None, (
             f"session server v1 does not support the KV cache namespace {extra_key!r}; "
             f"run with --use-session-server v2"
         )
+        assert (
+            max_seq_len is None
+        ), f"session server v1 does not fit turns to max_seq_len={max_seq_len}. Run with --use-session-server v2"
         session_id = uuid.uuid4().hex
         self.sessions[session_id] = LinearTrajectory(
             evaluation=evaluation,

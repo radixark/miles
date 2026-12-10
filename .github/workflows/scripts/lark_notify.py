@@ -348,8 +348,8 @@ def ci_display_name(run: dict) -> str:
         return run["name"]
     scheduled_at = parse_time(run["created_at"])
     assert scheduled_at is not None
-    # PR Test runs weekly on Saturday UTC and nightly Sunday through Friday.
-    return "Weekly Test" if scheduled_at.weekday() == 5 else "Nightly Test"
+    # PR Test runs weekly on Saturday and Sunday UTC and nightly Monday through Friday.
+    return "Weekly Test" if scheduled_at.weekday() in (5, 6) else "Nightly Test"
 
 
 def plural(n: int, word: str) -> str:

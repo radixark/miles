@@ -19,7 +19,7 @@ Every command arrives as an `issue_comment` event on a pull request. The gateway
 |---|---|---|
 | `add_label_access` | `/run-ci-<x>`, `/bypass-fastfail` | live `write`/`admin`, or an explicit numeric user `id` entry |
 | `repo_write_access` | `/clear-labels` | live `write`/`admin` |
-| `prior_contributor_access` | `/rerun-test <test-file> [--hw rocm]`, `/rerun-failed-ci` | comment `author_association` in `OWNER`/`MEMBER`/`COLLABORATOR`/`CONTRIBUTOR`, an explicit numeric user `id` entry, or live `write`/`admin` |
+| `prior_contributor_access` | `/rerun-test <test-file> [--hw rocm \| --cluster-backend kubernetes\|ray]`, `/rerun-failed-ci` | comment `author_association` in `OWNER`/`MEMBER`/`COLLABORATOR`/`CONTRIBUTOR`, an explicit numeric user `id` entry, or live `write`/`admin` |
 
 `add_label_access` and `prior_contributor_access` each contain an independent `users` allowlist whose entries have the shape `{"id": 123, "login": "alice"}`. Authorization uses only the stable numeric `id`; `login` is a required display annotation and may be stale without changing access. These entries let workflow owners grant a specific user one existing command tier without granting repository write: the label list grants label commands, while the prior-contributor list grants CPU/CUDA and ROCm file runs and failed-job reruns. `repo_write_access` has no allowlist, so `/clear-labels` always requires live `write`/`admin`. GitHub reports the `maintain` role as legacy `write`; custom roles follow their base repository access.
 

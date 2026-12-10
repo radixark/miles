@@ -111,7 +111,7 @@ def execute(args: ScriptArgs):
     U = args.create_backend()
     if args.cuda_visible_devices:
         # exported rather than passed along: ray reads it when it starts the head
-        os.environ["CUDA_VISIBLE_DEVICES"] = args.cuda_visible_devices
+        os.environ["CUDA_VISIBLE_DEVICES"] = args.cuda_visible_devices  # backend-parity-exempt: ray start reads it
 
     ckpt_args = (
         f"--hf-checkpoint {args.model_dir}/{args.model_name} "
