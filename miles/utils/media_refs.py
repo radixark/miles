@@ -54,10 +54,12 @@ def _media_sources(part: Any) -> tuple[str, dict[str, Any]] | None:
         return None
     key, fields = _PART_TYPES[part_type]
     sources = {field: part[field] for field in fields if part.get(field) is not None}
-    extra = set(part) - {"type", *fields}
+    # A null key is absent: Arrow gives every part of a parquet content column every struct field.
+    extra = {name for name, value in part.items() if value is not None} - {"type", "detail", *fields}
     for field, source in sources.items():
         if isinstance(source, dict):
-            extra |= {f"{field}.{name}" for name in set(source) - _SOURCE_OBJECT_FIELDS}
+            names = {name for name, value in source.items() if value is not None}
+            extra |= {f"{field}.{name}" for name in names - _SOURCE_OBJECT_FIELDS}
     if extra:
         raise ValueError(
             f"Media part fields {sorted(extra)} are not supported: a media reference carries only its source, so "
@@ -186,7 +188,7 @@ def _data_url_bytes(url: str) -> bytes:
     if not comma or not header.endswith(";base64"):
         raise ValueError(f"Unsupported data URL, expected data:<type>;base64,<payload>: {url[:64]}")
     try:
-        return base64.b64decode(payload, validate=True)
+        return base64.b64decode("".join(payload.split()), validate=True)  # MIME encoders wrap lines
     except binascii.Error as e:
         raise ValueError(f"Invalid base64 in data URL: {e}") from e
 

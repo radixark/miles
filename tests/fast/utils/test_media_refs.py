@@ -248,6 +248,29 @@ def test_an_image_url_keeps_its_detail(tmp_path):
     assert collect_media_refs([{"role": "user", "content": [part]}], None) == {"images": [str(image)]}
 
 
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "input_image", "image_url": "<image>", "detail": "auto"},
+        {"type": "image", "text": None, "image": {"bytes": None, "path": "<image>", "max_pixels": None}},
+    ],
+    ids=["part-level-detail", "null-fields-of-a-parquet-row"],
+)
+def test_fields_that_carry_no_option_are_accepted(tmp_path, part):
+    image = tmp_path / "a.png"
+    image.write_bytes(_png_bytes("red"))
+    part = {k: (str(image) if v == "<image>" else v) for k, v in part.items()}
+    part = {k: ({**v, "path": str(image)} if isinstance(v, dict) else v) for k, v in part.items()}
+    assert collect_media_refs([{"role": "user", "content": [part]}], None) == {"images": [str(image)]}
+
+
+def test_a_line_wrapped_data_url_is_decoded(tmp_path):
+    wrapped = base64.encodebytes(_png_bytes("red") * 8).decode()
+    assert "\n" in wrapped
+    ref = materialize_media_ref("data:image/png;base64," + wrapped, media_dir=str(tmp_path))
+    assert Path(ref).read_bytes() == _png_bytes("red") * 8
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
 def test_a_file_that_cannot_be_read_is_refused(tmp_path):
     image = tmp_path / "locked.png"
