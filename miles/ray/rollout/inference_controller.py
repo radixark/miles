@@ -212,6 +212,14 @@ class InferenceController:
     async def flush_cache(self) -> None:
         await asyncio.gather(*[srv.flush_cache() for srv in self.servers.values()])
 
+    @with_lock
+    async def get_engine_keys(self, model_name: str) -> list[str]:
+        return self.servers[model_name].engine_keys()
+
+    @with_lock
+    async def upsert_lora_adapter(self, model_name: str, lora_name: str, lora_path: str) -> dict[str, str | None]:
+        return await self.servers[model_name].upsert_lora_adapter(lora_name, lora_path)
+
     # -------------------------- engine management -----------------------------
 
     @acquires_lock

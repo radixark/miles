@@ -102,5 +102,10 @@ def resolve_sampler_checkpoint(
     return lora_name, checkpoint_dir
 
 
+def inflight_lora_name(model_id: str) -> str:
+    """The engines' name of a model's one inflight adapter; no sampler export's name has an empty middle part."""
+    return f"{model_id}@@inflight"
+
+
 def tenant_digest(tenant: str) -> str:
     return hashlib.sha256(tenant.encode()).hexdigest()
