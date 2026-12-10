@@ -146,6 +146,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
             raise ValueError("Do not provide evaluation data when evaluation is disabled")
         if not self.skip_evaluation and not self.eval_prompt_data and self.split_json:
             raise ValueError("Custom splits require explicit evaluation data or disabled evaluation")
+        if not self.prompt_data and self.split_json:
+            raise ValueError("Custom splits require explicit training data")
         if not self.prompt_data:
             self.prompt_data = f"{self.data_dir}/{MYPY_RECORDS}/train.jsonl"
         if not self.skip_evaluation and not self.eval_prompt_data:
