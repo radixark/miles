@@ -378,3 +378,62 @@ def test_an_engine_failure_on_rank_0_stops_every_rank(membership):
         rank_0.send_bucket(bucket)
     [(flag,), _] = reduced.call_args
     assert flag.item() == 0
+
+
+def test_join_keeps_local_rank_and_world_size_node_local_on_multihost(monkeypatch, receiver_contract):
+    """On a multi-host slice, LOCAL_RANK stays in [0, devices_per_host) and LOCAL_WORLD_SIZE caps at devices_per_host."""
+    import os
+    import sys
+    from types import SimpleNamespace
+
+    seen_during_join: dict[str, str] = {}
+
+    class _FakeTpuDistributed:
+        @staticmethod
+        def global_device_id() -> int:
+            seen_during_join["RANK"] = os.environ["RANK"]
+            seen_during_join["LOCAL_RANK"] = os.environ["LOCAL_RANK"]
+            seen_during_join["WORLD_SIZE"] = os.environ["WORLD_SIZE"]
+            seen_during_join["LOCAL_WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"]
+            return 10
+
+        @staticmethod
+        def create_process_group(store, rank, size, timeout):
+            return SimpleNamespace(rank=rank, size=size)
+
+    class _FakeStore:
+        def __init__(self, host, port, size, is_master, timeout):
+            self.data = {f"device:{r}": str(r).encode() for r in range(size)}
+
+        def set(self, k, v):
+            self.data[k] = v.encode() if isinstance(v, str) else v
+
+        def get(self, k):
+            return self.data[k]
+
+    monkeypatch.setenv("TORCH_TPU_DEVICES_PER_HOST", "8")
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    monkeypatch.setitem(sys.modules, "torch_tpu", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "torch_tpu._internal", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules, "torch_tpu._internal.distributed", SimpleNamespace(tpu_distributed=_FakeTpuDistributed)
+    )
+
+    shared = tpu_shared_slice.SharedSlice(rank_offset=8, size=16, store_host="host0", store_port=30116)
+    with (
+        patch("torch.distributed.TCPStore", _FakeStore),
+        patch("miles.platforms.tpu_shared_slice.PrefixStore", side_effect=lambda prefix, store: store),
+        patch.object(tpu_shared_slice, "_membership", None),
+    ):
+        tpu_shared_slice.join(shared, job_rank=2, job_size=8)
+
+    assert seen_during_join == {
+        "RANK": "10",
+        "LOCAL_RANK": "2",
+        "WORLD_SIZE": "16",
+        "LOCAL_WORLD_SIZE": "8",
+    }
+    assert os.environ["RANK"] == "2"
+    assert os.environ["LOCAL_RANK"] == "2"
+    assert os.environ["WORLD_SIZE"] == "8"
+    assert os.environ["LOCAL_WORLD_SIZE"] == "8"

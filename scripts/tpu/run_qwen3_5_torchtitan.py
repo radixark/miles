@@ -99,6 +99,17 @@ _MODELS: dict[str, TitanTpuModel] = {
     ),
     # as Qwen3-30B-A3B: sglang serves EP 4, the trainer keeps every expert on each rank (EP 1) with Adam on the host;
     # the trainer replays the engine's expert routing
+    "Qwen3.5-35B-A3B": TitanTpuModel(
+        name="Qwen3.5-35B-A3B",
+        titan_model_name="qwen3_5",
+        titan_model_flavor="35B-A3B",
+        sglang_args=_ENGINE_ARGS + "--ep-size 4 ",
+        sglang_env=_ENGINE_ENV,
+        rollout_args=_ROLLOUT_ARGS,
+        eval_data=_EVAL_DATA,
+        train_args=_HOST_OPTIMIZER + "--sglang-ep-size 4 ",
+        routing_replay=True,
+    ),
     "Qwen3.6-35B-A3B": TitanTpuModel(
         name="Qwen3.6-35B-A3B",
         titan_model_name="qwen3_6",
@@ -128,7 +139,9 @@ _MODELS: dict[str, TitanTpuModel] = {
 
 @dataclass
 class Qwen35ScriptArgs(ScriptArgs):
-    model_name: Literal["Qwen3.5-2B", "Qwen3.5-4B", "Qwen3.5-27B", "Qwen3.6-35B-A3B", "Qwen3.8-27B"] = "Qwen3.5-4B"
+    model_name: Literal[
+        "Qwen3.5-2B", "Qwen3.5-4B", "Qwen3.5-27B", "Qwen3.5-35B-A3B", "Qwen3.6-35B-A3B", "Qwen3.8-27B"
+    ] = "Qwen3.5-4B"
 
     @property
     def model(self) -> TitanTpuModel:
