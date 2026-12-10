@@ -196,8 +196,10 @@ containers left by those sessions.
 ## Connect the training launcher
 
 Install the same pinned OpenEnv checkout in the Python environment used by
-Miles rollout workers, and include its `envs` directory in their `PYTHONPATH`
-so they can import `tbench2_env`. The server URL must be reachable from those
+Miles rollout workers, at the same path on each, and pass its `envs` directory
+to the launcher as `--extra-python-paths "$OPENENV_SRC/envs"` so the job can
+import `tbench2_env`. The launcher builds the job's `PYTHONPATH` itself, and
+that replaces a value exported on the workers. The server URL must be reachable from those
 workers, including WebSocket connections. Keep it on a trusted private network;
 the server controls Docker and must not be exposed publicly.
 

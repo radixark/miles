@@ -117,8 +117,8 @@ ulimit -n 65536
   --host 127.0.0.1 --port 8003
 ```
 
-Install the same pinned OpenEnv checkout on the workers and put its `envs`
-directory on their `PYTHONPATH`, as the
+Install the same pinned OpenEnv checkout on the workers and pass its `envs`
+directory to the launcher with `--extra-python-paths`, as the
 [setup guide](../SETUP.md#connect-the-training-launcher) describes. Set
 `OPENENV_URL` to the server address reachable from those
 workers. Follow the setup guide's network access precautions before exposing it.
