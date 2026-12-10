@@ -422,7 +422,8 @@ def train(args: ScriptArgs):
         )
     # until this run's first save, a --resume would load the checkpoint already there
     if checkpointed and not args.resume:
-        raise ValueError(f"{args.checkpoint_dir} holds a checkpoint: pass --resume, or a new output-dir")
+        remedy = "use a new output-dir" if args.lora else "pass --resume, or a new output-dir"
+        raise ValueError(f"{args.checkpoint_dir} holds a checkpoint: {remedy}")
     if not os.environ.get("MASTER_ADDR"):
         raise ValueError("Set MASTER_ADDR for the existing Ray cluster")
     # the cluster is already up: start no Ray here
