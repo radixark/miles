@@ -90,6 +90,11 @@ def rebuild_placeholder_token_ids(token_ids: list[int], records: list[SessionRec
 def lcp_len(a: list[int], b: list[int]) -> int:
     """Length of the longest common prefix of two token-ID lists."""
     n = min(len(a), len(b))
+    # Slices compare in C and settle the usual turns: one list extends the other, or the last token is re-rendered.
+    if a[:n] == b[:n]:
+        return n
+    if a[: n - 1] == b[: n - 1]:
+        return n - 1
     for i in range(n):
         if a[i] != b[i]:
             return i
