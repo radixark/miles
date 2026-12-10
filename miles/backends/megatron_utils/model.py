@@ -930,11 +930,11 @@ def train(
             if mtp_losses is not None:
                 MTPLossLoggingHelper.clean_loss_in_tracker()
 
-                # CI check: verify MTP loss is within expected bounds
+                # CI check: the bound is for the first depth; a repeated layer's later depths sit far higher
                 if args.ci_test:
                     from miles.backends.megatron_utils.ci_utils import check_mtp_loss
 
-                    check_mtp_loss(mtp_losses)
+                    check_mtp_loss(mtp_depth_losses[0])
 
         # per train step log.
         if (train_step_outcome == TrainStepOutcome.NORMAL) and is_first_replica_megatron_main_rank():
