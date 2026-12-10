@@ -64,7 +64,8 @@ def build_kimi_k3_spec(config, vp_stage=None, mla_attention=KimiK3Attention):
 
 def _check_cp_layout(args, config) -> None:
     # the KDA and DSA layers read zigzag CP shards; --allgather-cp would hand them contiguous ones
-    assert config.context_parallel_size == 1 or not args.allgather_cp, "Kimi K3 runs zigzag CP; drop --allgather-cp"
+    if config.context_parallel_size > 1:
+        assert not args.allgather_cp, "Kimi K3 runs zigzag CP; drop --allgather-cp"
 
 
 def get_kimi_k3_spec(args, config, vp_stage, mla_attention=KimiK3Attention):
