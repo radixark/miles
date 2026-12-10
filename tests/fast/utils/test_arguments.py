@@ -1303,6 +1303,8 @@ def _fused_lm_head_args(extra):
     args.use_sampling_support_replay = False  # derived by miles_validate_args
     args.overlap_moe_expert_parallel_comm = False  # Megatron flags
     args.defer_embedding_wgrad_compute = False
+    args.cross_entropy_loss_fusion = False
+    args.cross_entropy_fusion_impl = "native"
     return args
 
 
@@ -1374,6 +1376,15 @@ def test_fused_lm_head_backend_warns_once_that_mtp_heads_keep_their_logits(mtp_t
     with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
         validate_log_probs_backend_args(_fused_lm_head_args(extra))
     assert caplog.text.count("does not cover the MTP heads") == int(mtp_training)
+
+
+def test_fused_lm_head_backend_does_not_warn_when_the_mtp_loss_skips_its_logits(caplog):
+    args = _fused_lm_head_args(["--train-backend", "megatron", "--enable-mtp-training"])
+    args.cross_entropy_loss_fusion = True
+    args.cross_entropy_fusion_impl = "linear"
+    with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
+        validate_log_probs_backend_args(args)
+    assert "does not cover the MTP heads" not in caplog.text
 
 
 @pytest.mark.parametrize(
