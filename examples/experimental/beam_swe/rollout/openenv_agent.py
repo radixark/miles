@@ -39,13 +39,7 @@ _TOOLS = [
 ]
 
 
-def _validate_task(metadata):
-    split = metadata.get("split")
-    allowed = {"train"}
-    if os.getenv("BEAM_SWE_ALLOW_HELDOUT_EVAL") == "1":
-        allowed.add("heldout")
-    if split not in allowed:
-        raise ValueError("Task split is not enabled")
+def _frozen_split():
     split_path = os.getenv("BEAM_SWE_SPLIT_JSON")
     selection = json.loads(
         (Path(split_path) if split_path else Path(__file__).parents[1] / "data/mypy-full-split.json").read_text()
@@ -58,6 +52,17 @@ def _validate_task(metadata):
         groups.append(set(values))
     if groups[0] & groups[1] or groups[0] & groups[2] or groups[1] & groups[2]:
         raise ValueError("Frozen split memberships must be disjoint")
+    return selection
+
+
+def _validate_task(metadata):
+    split = metadata.get("split")
+    allowed = {"train"}
+    if os.getenv("BEAM_SWE_ALLOW_HELDOUT_EVAL") == "1":
+        allowed.add("heldout")
+    if split not in allowed:
+        raise ValueError("Task split is not enabled")
+    selection = _frozen_split()
     task = metadata.get("instance_id")
     if task not in selection["train" if split == "train" else "val"]:
         raise ValueError("Task is not in the frozen split")
@@ -180,6 +185,19 @@ async def _wait_for_openenv(url, timeout=120, retry_interval=2):
                 return
             except httpx.HTTPError:
                 await asyncio.sleep(retry_interval)
+
+
+async def preflight(args):
+    """Fail the run before its first rollout if no episode could start from this host."""
+    del args
+    from tbench2_env import Tbench2Action, Tbench2Env  # noqa: F401  # every episode imports them
+
+    _frozen_split()
+    url = os.environ["OPENENV_ENV_URL"]
+    try:
+        await _wait_for_openenv(url)
+    except TimeoutError:
+        raise RuntimeError(f"No healthy OpenEnv server at {url}") from None
 
 
 async def run(base_url, prompt, request_kwargs=None, metadata=None, **kwargs):

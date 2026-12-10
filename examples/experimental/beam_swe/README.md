@@ -192,11 +192,11 @@ Inspect the generated arguments before submission, then verify optimizer
 progress, reward integrity, token/log-probability provenance, loss masks, and
 weight publication. Keep held-out results separate from training rewards.
 
-A setup error on the rollout workers does not stop the job. A missing
-`tbench2_env`, an unreadable split file or an unreachable OpenEnv server aborts
-every episode; a group with an aborted episode never reaches training, so no
-batch completes and no optimizer step is logged. Run the smoke test from a
-rollout worker first, and check the first episodes in the rollout logs.
+Before the first rollout the adapter's `preflight` imports `tbench2_env`, reads
+the split file and waits up to two minutes for the OpenEnv server's `/health`,
+all from the rollout process; a failure stops the run there. An error that only
+some episodes hit, such as a task missing from the split, aborts those episodes
+only, and a group with an aborted episode never reaches training.
 
 ## H200 LoRA variant (48 GPUs)
 

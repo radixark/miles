@@ -1,6 +1,7 @@
 """Shared-server episodes preserve model turns and reject infrastructure failures."""
 
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -185,6 +186,44 @@ async def test_health_gate_waits_for_server_recovery():
         port = server.sockets[0].getsockname()[1]
         await openenv_agent._wait_for_openenv(f"http://127.0.0.1:{port}", timeout=5, retry_interval=0)
     assert list(responses) == []
+
+
+@pytest.fixture
+def working_setup(monkeypatch):
+    async def healthy(url):
+        return None
+
+    monkeypatch.setitem(sys.modules, "tbench2_env", SimpleNamespace(Tbench2Action=object, Tbench2Env=object))
+    monkeypatch.setenv("OPENENV_ENV_URL", "http://openenv.invalid:8003")
+    monkeypatch.delenv("BEAM_SWE_SPLIT_JSON", raising=False)
+    monkeypatch.setattr(openenv_agent, "_wait_for_openenv", healthy)
+
+
+@pytest.mark.asyncio
+async def test_preflight_accepts_a_working_setup(working_setup):
+    await openenv_agent.preflight(SimpleNamespace())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", ["client", "split", "server"])
+async def test_preflight_fails_the_run_on_a_setup_no_episode_can_use(working_setup, monkeypatch, tmp_path, broken):
+    """Without it every episode aborts and the rollout refills them without end."""
+    if broken == "client":
+        monkeypatch.setitem(sys.modules, "tbench2_env", None)
+        expected = ImportError
+    elif broken == "split":
+        (tmp_path / "split.json").write_text(json.dumps({"train": ["a"], "val": ["a"]}))
+        monkeypatch.setenv("BEAM_SWE_SPLIT_JSON", str(tmp_path / "split.json"))
+        expected = ValueError
+    else:
+
+        async def unhealthy(url):
+            raise TimeoutError
+
+        monkeypatch.setattr(openenv_agent, "_wait_for_openenv", unhealthy)
+        expected = RuntimeError
+    with pytest.raises(expected):
+        await openenv_agent.preflight(SimpleNamespace())
 
 
 @pytest.mark.asyncio
