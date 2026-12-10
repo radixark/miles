@@ -33,7 +33,12 @@ from miles.utils.lora.utils import matches_lora_target
 from tinker.types.topk_logprobs import MASK_LOGPROB
 
 # internal datum key -> trainer batch key
-DATUM_TO_BATCH_KEYS = {"weights": "loss_weights", "advantages": "advantages", "sampling_logprobs": "rollout_log_probs"}
+DATUM_TO_BATCH_KEYS = {
+    "weights": "loss_weights",
+    "advantages": "advantages",
+    "sampling_logprobs": "rollout_log_probs",
+    "chess_value": "chess_values",
+}
 
 
 def _pad_to_dp_multiple(slot_datums: list, dp_size: int) -> list:
@@ -167,7 +172,7 @@ def classify_lora_groups(target_modules, layout: HfLoraTargets) -> dict[str, boo
 
 
 class MilesBackend:
-    def __init__(self, trainer, router_url: str, lora_layout: HfLoraTargets, dp_size: int = 1) -> None:
+    def __init__(self, trainer, router_url: str | None, lora_layout: HfLoraTargets, dp_size: int = 1) -> None:
         self.trainer = trainer
         self.router_url = router_url
         self.lora_layout = lora_layout
@@ -200,7 +205,15 @@ class MilesBackend:
     ) -> list[dict] | dict:
         train_data = _build_train_data(_pad_to_dp_multiple(slot_datums, self.dp_size))
         train_data["loss_fn"] = loss_fn
-        train_data["loss_fn_config"] = loss_fn_config
+        train_data["loss_fn_config"] = (
+            {
+                "name": "chess_value",
+                "batch_size": sum(not datum.get("padding", False) for _, datum in slot_datums),
+                **({"return_distribution": 1} if loss_fn_config.get("return_distribution") else {}),
+            }
+            if loss_fn == "custom"
+            else loss_fn_config
+        )
         worker_results = await self._call_trainer(method, batch_id, train_data)
         by_index: dict[int, dict] = {}
         for worker_result in worker_results:
@@ -283,6 +296,8 @@ class MilesBackend:
     # -------- sampling --------
 
     async def sample(self, payload: dict, lora_name: str | None, lora_path: str | None = None) -> dict:
+        if self.router_url is None:
+            raise UserInputError("Sampling is unavailable on a training-only Miles service")
         request = self._generate_request(payload, lora_name, lora_path)
         try:
             responses = await asyncio.gather(

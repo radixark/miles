@@ -17,6 +17,7 @@ from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.utils import get_attr_wrapped_model
 
 from miles.backends.megatron_utils.lora.slots import create_multi_lora_instance
+from miles.backends.megatron_utils.lora.chess_value import add_chess_value_head
 from miles.backends.megatron_utils.lora.target_modules import resolve_megatron_lora_targets
 from miles.backends.megatron_utils.lora.utils import (
     create_lora_instance,
@@ -85,6 +86,12 @@ def _make_value_model_hook(hidden_size: int):
             )
 
     return hook
+
+
+def _add_chess_value_head(model_chunks):
+    """Attach the trainable head after LoRA freezes the backbone, before DDP wraps it."""
+    assert len(model_chunks) == 1, "chess_value currently needs pipeline parallel size 1"
+    add_chess_value_head(model_chunks[0])
 
 
 def _get_model_config_from_wrapped(model):
@@ -188,6 +195,9 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
     provider.bias_activation_fusion = args.backend.bias_swiglu_fusion
     provider.moe_router_dtype = args.backend.moe_router_dtype
     provider.moe_router_use_torch_mm = args.backend.moe_router_use_torch_mm
+    if args.tinker_chess_value_head and hf_config.model_type == "qwen4_moe":
+        assert not targets_expert_leaves(args.hf_lora_targets), "fused Qwen4 experts need frozen expert weights"
+        provider.use_transformer_engine_op_fuser = True
     provider.variable_seq_lengths = True
     provider.moe_token_dispatcher_type = "alltoall"
     provider.moe_router_load_balancing_type = "none"
@@ -251,6 +261,10 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
 
     provider.register_pre_wrap_hook(apply_lora_hook)
     provider.register_pre_wrap_hook(_install_model_companions)
+    if args.tinker_chess_value_head:
+        assert args.multi_lora_n_adapters == 1, "chess_value needs one adapter slot"
+        assert args.backend.tensor_model_parallel_size == 1 and args.backend.context_parallel_size == 1
+        provider.register_pre_wrap_hook(_add_chess_value_head)
 
     is_value_model = (
         "ForTokenClassification" in hf_config.architectures[0]

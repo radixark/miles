@@ -6,6 +6,7 @@ import logging
 
 import torch.nn as nn
 
+from miles.backends.megatron_utils.lora.chess_value import add_chess_value_head
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
 from miles.backends.megatron_utils.lora.native.hf_adapter import export_lora_hf_named, load_lora_adapter_hf
 from miles.backends.megatron_utils.lora.native.modules.linear import assert_every_adapter_slotted
@@ -21,6 +22,10 @@ logger = logging.getLogger(__name__)
 def apply_native_lora(model, args):
     """Attach native LoRA to one model chunk before Float16Module/DDP wrapping."""
     model_type, arch_spec = resolve_checkpoint_spec(args.hf_checkpoint)
+    if model_type == "qwen4_moe":
+        from miles_plugins.models.qwen3_8_next.model_provider import install_ple_context_hooks
+
+        install_ple_context_hooks(model)
     context = _resolve_attach_context(args, model.config, arch_spec)
     arch_spec.validate(context)
 
@@ -58,7 +63,10 @@ def wrap_model_provider_with_lora(provider_func, args):
     """Wrap a Miles model provider so every model chunk gets native LoRA."""
 
     def wrapped(*provider_args, **provider_kwargs):
-        return apply_native_lora(provider_func(*provider_args, **provider_kwargs), args)
+        model = apply_native_lora(provider_func(*provider_args, **provider_kwargs), args)
+        if args.tinker_chess_value_head:
+            add_chess_value_head(model)
+        return model
 
     return wrapped
 

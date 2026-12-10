@@ -80,6 +80,8 @@ def build_app(service: TinkerService) -> FastAPI:
         except json.JSONDecodeError:
             raise UserInputError("client/config needs a JSON body carrying sdk_version") from None
         validate_sdk_version(payload)
+        if service.config.chess_value_head:
+            return {"fwdbwd_max_chunk_len": 4096}
         return {}
 
     @app.post("/api/v1/client/dynamic_config")

@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 ROLLOUT_DATA_TENSOR_DTYPES = {
     "tokens": "int32",
     "target_tokens": "int32",
+    "chess_values": "float32",
     "loss_masks": "int32",
     "rollout_log_probs": "float32",
     "rollout_topk_token_ids": "int32",
@@ -548,6 +549,7 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
             "loss_weights",
             "advantages",
             "target_tokens",
+            "chess_values",
         ]:
             if key not in data:
                 continue

@@ -64,7 +64,8 @@ async def serve(args, *, disposer: Disposer):
         ckpt_load_config=ckpt_load_config,
     )
 
-    await resolve_router_addrs(args, router_providers=compute_router_providers(args, capability=capability))
+    if args.sglang.models:
+        await resolve_router_addrs(args, router_providers=compute_router_providers(args, capability=capability))
     inference_controller = create_inference_controller_handle(capability=capability)
     await inference_controller.init()
     disposer.add(inference_controller)
@@ -85,6 +86,9 @@ async def serve(args, *, disposer: Disposer):
         public_url=args.tinker_public_url,
         vocab_size=hf_config.vocab_size,
         exports_tinker_names=bool(lora_layout.tinker_name_renames),
+        chess_value_head=args.tinker_chess_value_head,
+        max_datums_per_request=4096 if args.tinker_chess_value_head else 1024,
+        batch_token_budget=4096 * 79 if args.tinker_chess_value_head else 262_144,
         max_tokens_per_datum=max_tokens_per_datum,
         max_tokens_per_sample=max_tokens_per_sample,
         lora_alpha=args.lora_alpha,
@@ -96,7 +100,7 @@ async def serve(args, *, disposer: Disposer):
         trains_mlp="mlp" in args.tinker_lora_groups,
         trains_unembed="unembed" in args.tinker_lora_groups,
     )
-    router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+    router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}" if args.sglang.models else None
     actor_world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
     dp_size = actor_world_size // (
         args.raw_megatron.base_args["tensor_model_parallel_size"]

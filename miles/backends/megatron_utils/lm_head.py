@@ -85,6 +85,13 @@ def lm_head_forward_kwargs(
 
     Empty unless ``--log-probs-backend fused_lm_head`` and the actor's model: the critic's value head keeps its output.
     """
+    if args.tinker_chess_value_head:
+        head = unwrap_model(model_chunks[0]).chess_value_head
+
+        def chess_value_output_processor(*, hidden_states: torch.Tensor, **_: Any) -> torch.Tensor:
+            return head(hidden_states).transpose(0, 1).contiguous()
+
+        return {"output_processor": chess_value_output_processor}, None
     if args.log_probs_backend != "fused_lm_head" or model_chunks[0].role != ACTOR_ROLE:
         return {}, None
     context = LMHeadContext()

@@ -27,7 +27,9 @@ def _find_ple_embedding(model):
     return None
 
 
-def _install_ple_context_hooks(model: GPTModel) -> None:
+def install_ple_context_hooks(model: GPTModel) -> None:
+    if getattr(model, "_ple_context_hooks_installed", False):
+        return
     ple_embedding = _find_ple_embedding(model)
     if ple_embedding is None:
         return
@@ -52,6 +54,7 @@ def _install_ple_context_hooks(model: GPTModel) -> None:
 
     model.register_forward_pre_hook(pre_hook, with_kwargs=True)
     model.register_forward_hook(post_hook)
+    model._ple_context_hooks_installed = True
     logger.info("PLE n-gram context hooks installed on the stage hosting the PLE layer")
 
 
@@ -65,5 +68,5 @@ def get_qwen3_8_next_model_provider(
     )
 
     model = base_provider(pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
-    _install_ple_context_hooks(model)
+    install_ple_context_hooks(model)
     return model

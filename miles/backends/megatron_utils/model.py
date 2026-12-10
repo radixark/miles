@@ -5,7 +5,7 @@ import gc
 import logging
 import math
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -20,7 +20,7 @@ from megatron.core.optimizer.muon import get_megatron_muon_optimizer
 from megatron.core.optimizer.optimizer import MegatronOptimizer
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.pipeline_parallel import get_forward_backward_func
-from megatron.core.utils import get_model_config
+from megatron.core.utils import get_model_config, unwrap_model
 from megatron.training.training import get_model
 
 from miles.backends.megatron_utils.ft.indep_dp import allreduce_grads_and_losses_across_replicas
@@ -77,6 +77,19 @@ from .model_provider import get_model_provider_func
 from .parallel import get_packed_seq_params
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _hide_chess_head_during_base_load(model, load_ctx):
+    """The HF base checkpoint has no chess head; keep Bridge's weight walk on the base model."""
+    modules = [unwrap_model(chunk) for chunk in model]
+    heads = [module._modules.pop("chess_value_head") for module in modules]
+    try:
+        with load_ctx:
+            yield
+    finally:
+        for module, head in zip(modules, heads, strict=True):
+            module.chess_value_head = head
 
 
 def _has_loadable_ckpt(load_dir: str | None) -> bool:
@@ -517,6 +530,7 @@ def run_forward_backward_pass(
                 "rollout_mask_sums",
                 "loss_weights",
                 "target_tokens",
+                "chess_values",
                 "sample_indices",
                 *sampling_mask_keys,
             ],
@@ -1041,7 +1055,7 @@ def build_model_and_optimizer(
 ) -> tuple[list[DDP], MegatronOptimizer | None, OptimizerParamScheduler | None]:
     model, optimizer, opt_param_scheduler = setup_model_and_optimizer(args, role)
     model[0].role = role
-    if args.log_probs_backend == "fused_lm_head":
+    if args.log_probs_backend == "fused_lm_head" or args.tinker_chess_value_head:
         check_model_takes_output_processor(model)
     clear_memory()
     return model, optimizer, opt_param_scheduler
@@ -1077,6 +1091,8 @@ def load_model_state(
         load_ctx = hide_adapters(model)
     else:
         load_ctx = nullcontext()
+    if args.tinker_chess_value_head:
+        load_ctx = _hide_chess_head_during_base_load(model, load_ctx)
 
     load_dir = args.backend.load
     # --load may be unset when pretrained weights or an in-memory checkpoint supplies the state.

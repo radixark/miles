@@ -29,7 +29,12 @@ class CommandOp(str, Enum):
 
 
 # wire loss_fn_inputs key -> internal datum key
-LOSS_INPUT_KEYS = {"weights": "weights", "advantages": "advantages", "logprobs": "sampling_logprobs"}
+LOSS_INPUT_KEYS = {
+    "weights": "weights",
+    "advantages": "advantages",
+    "logprobs": "sampling_logprobs",
+    "value": "chess_value",
+}
 
 # reject missing loss inputs before they enter a shared batch
 LOSS_FN_INPUTS = {
@@ -38,6 +43,7 @@ LOSS_FN_INPUTS = {
     "ppo": ("logprobs", "advantages"),
     "cispo": ("logprobs", "advantages"),
     "dro": ("logprobs", "advantages"),
+    "custom": ("value",),
 }
 
 
@@ -61,6 +67,7 @@ class GatewayConfig:
     vocab_size: int
     # the model family's official Tinker names were checked; save_weights_external is refused otherwise
     exports_tinker_names: bool
+    chess_value_head: bool = False
     max_datums_per_request: int = 1024
     max_tokens_per_datum: int = 32768
     max_tokens_per_sample: int = 32768

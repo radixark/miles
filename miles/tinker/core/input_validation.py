@@ -33,9 +33,17 @@ def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) 
         raise UserInputError("forward_backward with no data")
     if len(datums) > config.max_datums_per_request:
         raise UserInputError(f"{len(datums)} datums exceeds max_datums_per_request={config.max_datums_per_request}")
+    if config.chess_value_head != (payload["loss_fn"] == "custom"):
+        raise UserInputError("chess_value head requires loss_fn='custom'; other heads cannot use chess_value")
     required_inputs = LOSS_FN_INPUTS.get(payload["loss_fn"])
     if required_inputs is None:
         raise UserInputError(f"unknown loss_fn {payload['loss_fn']!r}; known: {sorted(LOSS_FN_INPUTS)}")
+    if payload["loss_fn"] == "custom":
+        loss_config = payload.get("loss_fn_config")
+        if loss_config not in ({"name": "chess_value"}, {"name": "chess_value", "return_distribution": 1}):
+            raise UserInputError("custom requires chess_value loss_fn_config")
+        if loss_config.get("return_distribution") and op != CommandOp.FORWARD_ONLY:
+            raise UserInputError("chess_value distribution is available only in forward_only")
     loss_fn_config = payload.get("loss_fn_config")
     if loss_fn_config is not None:
         if not isinstance(loss_fn_config, dict):
@@ -68,6 +76,10 @@ def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) 
                     f"datum {index}: loss_fn_inputs[{wire_key!r}] has {len(values)} values "
                     f"for {datum['target_len']} target tokens"
                 )
+        if payload["loss_fn"] == "custom":
+            value = datum["chess_value"][0]
+            if not math.isfinite(value) or not 0.0 <= value <= 1.0 or len(datum["tokens"]) != 79:
+                raise UserInputError(f"datum {index}: chess_value needs 79 tokens and one value in [0, 1]")
         unread = [
             wire_key
             for wire_key, datum_key in LOSS_INPUT_KEYS.items()

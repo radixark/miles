@@ -1,9 +1,12 @@
 from contextlib import ExitStack
 from pathlib import Path
 
+import torch.distributed as dist
+
 from miles.backends.megatron_utils.actor import MegatronTrainRayActor
 from miles.backends.megatron_utils.lora import checkpoint as lora_checkpoint
 from miles.backends.megatron_utils.lora import model as lora_model
+from miles.backends.megatron_utils.lora.chess_value import ChessValueHeadState
 from miles.backends.megatron_utils.lora.optimizer import SlotOptimizer
 from miles.backends.training_utils.checkpoint.adapter.adapter_dir import (
     save_adapter_dir,
@@ -20,6 +23,7 @@ from miles.utils.tracking_utils.structured_log import with_logs
 class MultiLoRATrainRayActor(MegatronTrainRayActor):
     def _init_training_state(self) -> None:
         self.slot_optimizers: dict[int, SlotOptimizer] = {}
+        self.chess_head = ChessValueHeadState(self.model) if self.args.tinker_chess_value_head else None
         self._init_weight_updater_and_publisher(update_weights=False, publish_snapshots=True)
 
     @with_logs
@@ -41,7 +45,13 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
     @with_logs
     def optim_step(self, adam_params_by_slot: dict[int, dict]) -> dict[int, dict]:
         self._heartbeat.bump()
-        return lora_model.optim_step(self.slot_optimizers, adam_params_by_slot)
+        outcomes = lora_model.optim_step(self.slot_optimizers, adam_params_by_slot)
+        if self.chess_head is not None and 0 in outcomes:
+            if "grad_norm" in outcomes[0]:
+                self.chess_head.step(adam_params_by_slot[0])
+            else:
+                self.chess_head.discard_grads()
+        return outcomes
 
     @with_logs
     def forward_only(self, batch_id: int, rollout_data_ref: StoreObjectRef) -> dict:
@@ -84,6 +94,8 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
             # load_state lands in the slot create_model claimed; it is claimed again at the source's alpha
             lora_model.unload_slot(self.adapter_slots, self.slot_optimizers.pop(slot))
         self.slot_optimizers[slot] = lora_model.load_slot(self.args, self.model, self.adapter_slots, slot, rank, alpha)
+        if self.chess_head is not None:
+            self.chess_head.reset()
         if source is not None:
             lora_checkpoint.load_slot(
                 self.model,
@@ -95,6 +107,8 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
                 source["load_optimizer"],
                 checked=checked,
             )
+            if self.chess_head is not None:
+                self.chess_head.load(Path(source["path"]), load_optimizer=source["load_optimizer"])
         return None
 
     @with_logs
@@ -102,7 +116,7 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
         self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
     ) -> UncommittedAdapterDir:
         """Write the slot's adapter state under ``root``, uncommitted; the gateway commits it."""
-        return save_adapter_dir(
+        written = save_adapter_dir(
             Path(root),
             name,
             self._checkpoint_members(),
@@ -110,6 +124,9 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
             self.adapter_slots.parametrization(**parametrization_fields),
             tenant_digest=tenant_digest,
         )
+        if self.chess_head is not None and dist.get_rank() == 0:
+            self.chess_head.save(written.path)
+        return written
 
     def _checkpoint_members(self) -> "lora_checkpoint.LayerWiseSlotMembers":
         return lora_checkpoint.LayerWiseSlotMembers(self.adapter_slots, self.slot_optimizers)
@@ -167,4 +184,6 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
     def unload_slot(self, slot: int) -> dict | None:
         slot_optimizer = self.slot_optimizers.pop(slot)
         lora_model.unload_slot(self.adapter_slots, slot_optimizer)
+        if self.chess_head is not None:
+            self.chess_head.reset()
         return None

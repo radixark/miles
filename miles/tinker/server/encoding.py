@@ -14,7 +14,7 @@ from tinker import types as tinker_types
 from tinker.types.topk_logprobs import MASK_LOGPROB
 
 # the SDK release whose request models and semantics this gateway is written and tested against
-TINKER_SDK_VERSION = "0.36.0"
+TINKER_SDK_VERSION = "0.39.0"
 
 # JSON-wire request models; forward_backward travels as protobuf and its datums
 # are checked in build_datum instead
@@ -131,7 +131,9 @@ def _decode_command(op: str, payload: dict, decoded: dict) -> tuple[str, dict]:
             for datum in fb_input["data"]
         ]
         decoded |= {
-            "datums": [build_datum(tokens, inputs, i) for i, (tokens, inputs) in enumerate(datums)],
+            "datums": [
+                build_datum(tokens, inputs, i, fb_input["loss_fn"]) for i, (tokens, inputs) in enumerate(datums)
+            ],
             "loss_fn": fb_input["loss_fn"],
             "loss_fn_config": fb_input.get("loss_fn_config") or {},
         }
@@ -178,7 +180,7 @@ def model_input_tokens(model_input: dict) -> list[int]:
     return tokens
 
 
-def build_datum(input_tokens: list[int], inputs: dict[str, list], index: int) -> dict:
+def build_datum(input_tokens: list[int], inputs: dict[str, list], index: int, loss_fn: str = "cross_entropy") -> dict:
     """One decoded datum (token list + loss_fn_inputs lists) -> internal datum."""
     unknown = set(inputs) - set(LOSS_INPUT_KEYS) - {"target_tokens"}
     if unknown:
@@ -188,12 +190,17 @@ def build_datum(input_tokens: list[int], inputs: dict[str, list], index: int) ->
             raise UserInputError(
                 f"datum {index}: loss_fn_inputs[{name!r}] must be 1-D; multi-target inputs are not supported"
             )
-    targets = list(inputs["target_tokens"])
-    if len(targets) != len(input_tokens):
-        raise UserInputError(
-            f"datum {index}: target_tokens length {len(targets)} != model_input length {len(input_tokens)}"
-        )
-    datum = {"tokens": input_tokens + targets[-1:], "target_len": len(targets), "target_tokens": targets}
+    if loss_fn == "custom":
+        if "target_tokens" in inputs:
+            raise UserInputError(f"datum {index}: chess_value does not use target_tokens")
+        datum = {"tokens": input_tokens, "target_len": 1, "target_tokens": []}
+    else:
+        targets = list(inputs["target_tokens"])
+        if len(targets) != len(input_tokens):
+            raise UserInputError(
+                f"datum {index}: target_tokens length {len(targets)} != model_input length {len(input_tokens)}"
+            )
+        datum = {"tokens": input_tokens + targets[-1:], "target_len": len(targets), "target_tokens": targets}
     for wire_key, datum_key in LOSS_INPUT_KEYS.items():
         if wire_key in inputs:
             datum[datum_key] = [float(value) for value in inputs[wire_key]]

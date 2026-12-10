@@ -19,9 +19,7 @@ from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
 def _grouped_linear(inputs: torch.Tensor, weights: torch.Tensor, tokens_per_expert) -> torch.Tensor:
     """Per-local-expert matmul over the permuted token buffer, one grouped GEMM."""
     if inputs.is_cuda:
-        offsets = torch.as_tensor(list(tokens_per_expert), device=inputs.device, dtype=torch.int32).cumsum(
-            0, dtype=torch.int32
-        )
+        offsets = torch.as_tensor(tokens_per_expert, device=inputs.device, dtype=torch.int32).cumsum(0)
         return F.grouped_mm(inputs, weights.transpose(1, 2), offs=offsets)
     segments = torch.split(inputs, list(tokens_per_expert), dim=0)
     return torch.cat([F.linear(segment, weights[idx]) for idx, segment in enumerate(segments)], dim=0)
