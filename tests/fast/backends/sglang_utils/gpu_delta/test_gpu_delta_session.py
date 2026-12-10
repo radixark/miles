@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from miles.backends.sglang_utils.gpu_delta import io as delta_io
 from miles.backends.sglang_utils.gpu_delta import scheduler as delta_scheduler
@@ -1057,3 +1058,190 @@ def test_nvtx_pause_ends_only_after_successful_unpause(make_session, monkeypatch
         assert events == [("start", "gpu_delta.pause"), ("resume", 1), ("end", 17)]
         assert session._update.nvtx_pause_id is None
     assert (session.status()["scheduler_timing"]["blocked_s"] is None) is (outcome == "apply_failed")
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["no_hicache", "hicache_idle", "hicache_write_through", "hicache_storage_buffer"],
+)
+def test_retract_drains_hicache_before_flush_without_non_hicache_overhead(make_session, monkeypatch, mode):
+    events = []
+    sleeps = []
+
+    class FakeTreeCache:
+        def __init__(self):
+            self.ongoing_write_through = {}
+            self.ongoing_load_back = {}
+            self.enable_storage = mode == "hicache_storage_buffer"
+            self.ongoing_prefetch = {}
+            self.ongoing_backup = {}
+            self._buffer_idle = True
+            self.buffer_pipeline = SimpleNamespace(is_idle=lambda: self._buffer_idle) if self.enable_storage else None
+            self.polls = 0
+
+        def _all_reduce(self, data, op):
+            events.append(("all_reduce", tuple(int(v) for v in data.tolist())))
+
+        def check_hicache_events(self):
+            self.polls += 1
+            events.append(("check_hicache_events", self.polls))
+            if self.ongoing_write_through:
+                self.ongoing_write_through.clear()
+                if self.enable_storage:
+                    self.ongoing_backup[7] = "node"
+                    self._buffer_idle = False
+            elif self.ongoing_backup:
+                self.ongoing_backup.clear()
+            elif not self._buffer_idle:
+                self._buffer_idle = True
+
+    tree_cache = FakeTreeCache()
+
+    def pause(obj):
+        events.append(("pause", obj.mode))
+        if mode in ("hicache_write_through", "hicache_storage_buffer"):
+            # Mimic overlap-tail process_batch_result enqueuing write_through DMA during retract.
+            tree_cache.ongoing_write_through[1] = "node"
+
+    def flush(empty_cache):
+        assert not empty_cache
+        idle = (
+            not tree_cache.ongoing_write_through
+            and not tree_cache.ongoing_load_back
+            and (
+                not tree_cache.enable_storage
+                or (
+                    not tree_cache.ongoing_prefetch
+                    and not tree_cache.ongoing_backup
+                    and tree_cache.buffer_pipeline.is_idle()
+                )
+            )
+        )
+        events.append(("flush", idle))
+        return idle
+
+    scheduler = SimpleNamespace(
+        pause_state=_pause_state(),
+        enable_hierarchical_cache=mode != "no_hicache",
+        tree_cache=tree_cache,
+        device_module=SimpleNamespace(synchronize=lambda: events.append("sync")),
+        pause_generation=pause,
+        flush_cache=flush,
+    )
+    control = GpuDeltaSchedulerControl(scheduler)
+    session, backend = make_session()
+    control.session = session
+    prepare_ready(session, backend)
+    monkeypatch.setattr(delta_scheduler.time, "sleep", sleeps.append)
+
+    result = control.handle(delta_io.ApplyGpuDeltaReqInput(session_id="publication-1", pause_mode="retract"))
+    assert result.success and result.participants[0]["state"] == "APPLIED"
+    if mode == "no_hicache":
+        assert events == ["sync", ("pause", "retract"), ("flush", True)]
+        assert tree_cache.polls == 0 and sleeps == []
+    elif mode == "hicache_idle":
+        assert events == ["sync", ("pause", "retract"), ("all_reduce", (0, 0)), ("flush", True)]
+        assert tree_cache.polls == 0 and sleeps == []
+    elif mode == "hicache_write_through":
+        # One post-retract sync + one check_hicache_events call drains local write_through with zero sleep.
+        assert events == [
+            "sync",
+            ("pause", "retract"),
+            ("all_reduce", (1, 0)),
+            "sync",
+            ("check_hicache_events", 1),
+            ("all_reduce", (0, 0)),
+            ("flush", True),
+        ]
+        assert tree_cache.polls == 1 and sleeps == []
+    else:
+        assert tree_cache.polls == 3
+        assert len(sleeps) == 2
+        assert events[-1] == ("flush", True)
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+def test_hicache_drain_agrees_across_divergent_ranks_and_timeout(make_session, monkeypatch, stuck):
+    monkeypatch.setattr(delta_scheduler, "_HICACHE_DRAIN_POLL_S", 0.0)
+    monkeypatch.setattr(delta_scheduler, "_HICACHE_DRAIN_TIMEOUT_S", 1.0)
+    real_monotonic = time.monotonic
+    clocks = (
+        {0: iter([0.0, 0.1, 0.2]), 1: iter([0.0, 0.1, 2.0])}
+        if stuck
+        else {0: iter([0.0, 0.1, 0.2, 0.3]), 1: iter([0.0, 0.1, 0.2, 0.3])}
+    )
+    rank_local = threading.local()
+
+    def fake_monotonic():
+        rank = getattr(rank_local, "rank", None)
+        return real_monotonic() if rank is None else next(clocks[rank])
+
+    monkeypatch.setattr(delta_scheduler.time, "monotonic", fake_monotonic)
+
+    barrier = threading.Barrier(2)
+    reduced_inputs = {}
+    poll_counts = {0: 0, 1: 0}
+    results = {}
+
+    class RankTreeCache:
+        def __init__(self, rank):
+            self.rank = rank
+            self.ongoing_write_through = {42: "node"} if rank == 1 else {}
+            self.ongoing_load_back = {}
+            self.enable_storage = False
+
+        def _all_reduce(self, data, op):
+            rank_local.rank = None
+            try:
+                reduced_inputs[self.rank] = data.clone()
+                barrier.wait(timeout=2.0)
+                merged = torch.maximum(reduced_inputs[0], reduced_inputs[1])
+                barrier.wait(timeout=2.0)
+                data.copy_(merged)
+            finally:
+                rank_local.rank = self.rank
+
+        def check_hicache_events(self):
+            poll_counts[self.rank] += 1
+            if not stuck and self.rank == 1 and poll_counts[self.rank] == 2:
+                self.ongoing_write_through.clear()
+
+    def run_rank(rank):
+        tree_cache = RankTreeCache(rank)
+        scheduler = SimpleNamespace(
+            pause_state=_pause_state(),
+            enable_hierarchical_cache=True,
+            tree_cache=tree_cache,
+            device_module=SimpleNamespace(synchronize=lambda: None),
+            pause_generation=lambda obj: None,
+            flush_cache=lambda empty_cache: not tree_cache.ongoing_write_through,
+        )
+        control = GpuDeltaSchedulerControl(scheduler)
+        session, backend = make_session()
+        control.session = session
+        prepare_ready(session, backend)
+        rank_local.rank = rank
+        try:
+            results[rank] = control.handle(
+                delta_io.ApplyGpuDeltaReqInput(session_id="publication-1", pause_mode="retract")
+            )
+        finally:
+            rank_local.rank = None
+
+    threads = [threading.Thread(target=run_rank, args=(rank,)) for rank in (0, 1)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+
+    assert poll_counts[0] == poll_counts[1]
+    if stuck:
+        # Rank 1 hits deadline on iteration 2 -> consensus terminates both ranks cleanly without deadlock.
+        assert poll_counts == {0: 1, 1: 1}
+        assert results[0].success
+        assert not results[1].success and results[1].participants[0]["state"] == "POISONED"
+    else:
+        # Rank 0 had nothing pending locally but still joined both check_hicache_events rounds with rank 1.
+        assert poll_counts == {0: 2, 1: 2}
+        assert results[0].success and results[1].success
