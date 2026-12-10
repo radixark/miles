@@ -5,6 +5,7 @@ from typing import Any
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.sglang_utils.sglang_router_api_client import SGLangRouterApiClient
+from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
 from miles.ray.rollout.serving_registry import ServingRegistry
 from miles.utils import async_utils
@@ -204,6 +205,17 @@ class RolloutServer:
             ]
         )
         return [(cell.meta, body) for cell, body in zip(cells, bodies, strict=True)]
+
+    @requires_lock
+    async def reload_weights_from_disk(self, checkpoint_dir: str, weight_version: str, cell_ids: list[str]) -> None:
+        cells = [cell for cell in self._addressable_cells() if cell.meta.cell_id in cell_ids]
+        results = await asyncio.gather(
+            *[
+                cell.api_client.update_weights_from_disk(model_path=checkpoint_dir, weight_version=weight_version)
+                for cell in cells
+            ]
+        )
+        check_weight_sync_results(results, is_lora=False)
 
     @requires_lock
     def _addressable_cells(self) -> list[ServerCell]:

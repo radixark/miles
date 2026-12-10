@@ -64,6 +64,7 @@ class TestReloadEnginesFailureTransitions:
         protocol._post_write_hook = None
         protocol._version_dir = "/shared/delta/v7"
         protocol._snapshot_file_version = 7
+        protocol._stream_id = "stream-of-v7"
         return protocol
 
     @pytest.mark.parametrize(
@@ -100,7 +101,9 @@ class _DeltaReceiver:
         self.transport_version = 0
         self.served_versions: list[str] = []
 
-    async def pull_weights(self, *, target_version: int, local_checkpoint_dir: str, source_dir: str) -> dict:
+    async def pull_weights(
+        self, *, target_version: int, local_checkpoint_dir: str, source_dir: str, stream_id: str
+    ) -> dict:
         import json
 
         import safetensors.numpy

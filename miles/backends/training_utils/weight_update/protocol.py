@@ -10,6 +10,8 @@ import torch
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
+from miles.backends.training_utils.weight_update.protocol_registry import get_weight_transfer_protocol_path
+from miles.utils.function_registry import load_function
 
 if TYPE_CHECKING:
     from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
@@ -29,6 +31,13 @@ class WeightTransferProtocol(ABC):
     # Opt in only when separate instances own independent transfer state.
     supports_receiver_pools: ClassVar[bool] = False
     use_weight_update_session: ClassVar[bool] = True
+    # A sync can target a subset of the rollout cells, and a cell that stops during it fails only itself.
+    supports_partial_target: ClassVar[bool] = False
+    # A sync that failed on one trainer cell can be sent again from another, whose protocol instance is new.
+    # False for a protocol whose receivers cannot be brought back to a point a new sender knows.
+    supports_sender_failover: ClassVar[bool] = True
+    # Core calls export_with_checkpoint at every checkpoint save only for a protocol that sets this.
+    exports_with_checkpoint: ClassVar[bool] = False
     needs_base_resync_for_lora: bool = False
 
     def __init__(self, args: Namespace) -> None:
@@ -38,6 +47,12 @@ class WeightTransferProtocol(ABC):
         self.group_name = "miles"
         self.update_weight_metrics: dict[str, float] = {}
         self.cell_updaters_of_cell_id: dict[str, _RolloutCellUpdater] = {}
+
+    @classmethod  # noqa: B027 — optional hook
+    def validate_args(cls, args: Namespace) -> None:
+        """Hook in argument validation: reject the argument combinations this protocol does not support.
+        ``args`` is the parsed namespace; for a ``--custom-weight-transfer-protocol-path`` class it carries
+        the flags of the class's ``config_class``."""
 
     @abstractmethod
     def connect(
@@ -72,44 +87,32 @@ class WeightTransferProtocol(ABC):
     def after_engines_resumed(self) -> None:  # noqa: B027 — optional hook
         """Hook once the engines have applied every bucket and resumed generation."""
 
+    def export_with_checkpoint(
+        self,
+        checkpoint_dir: str,
+        weight_version: int,
+        iter_buckets: Callable[..., Iterator[list[tuple[str, torch.Tensor]]]],
+    ) -> None:
+        """Hook on every rank when a checkpoint is saved, if ``exports_with_checkpoint``: write an export of the
+        saved weights next to it. Nothing reads it back on resume."""
+        raise NotImplementedError
+
+    def seal_checkpoint_export(self) -> None:  # noqa: B027 — optional hook
+        """Hook on every rank once the checkpoint's writer has drained: mark the pending export usable.
+        Also called with no export pending."""
+
     def pop_metrics(self) -> dict[str, float]:
         metrics, self.update_weight_metrics = self.update_weight_metrics, {}
         return metrics
 
 
+def get_weight_transfer_protocol_class(args: Namespace) -> type[WeightTransferProtocol]:
+    protocol_class = load_function(get_weight_transfer_protocol_path(args))
+    assert isinstance(protocol_class, type) and issubclass(
+        protocol_class, WeightTransferProtocol
+    ), f"{protocol_class!r} is not a WeightTransferProtocol subclass"
+    return protocol_class
+
+
 def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:
-    mode = args.update_weight_transfer_mode
-    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"):
-        raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
-    if mode == "broadcast_packed" and (args.train_backend != "megatron" or args.colocate):
-        raise ValueError("broadcast_packed requires Megatron non-colocated weight transfer")
-    if args.colocate:
-        from miles.backends.training_utils.weight_update.protocols.cuda_ipc import UpdateWeightFromTensor
-
-        return UpdateWeightFromTensor(args)
-    if mode in ("broadcast", "broadcast_packed"):
-        from miles.backends.training_utils.weight_update.protocols.broadcast import UpdateWeightFromDistributed
-
-        return UpdateWeightFromDistributed(args)
-    if mode == "disk-delta":
-        from miles.backends.training_utils.weight_update.protocols.delta import UpdateWeightFromDiskDelta
-
-        return UpdateWeightFromDiskDelta(args)
-    if mode == "ici":
-        from miles.backends.training_utils.weight_update.protocols.ici import UpdateWeightFromIci
-
-        return UpdateWeightFromIci(args)
-    if mode == "p2p":
-        from miles.backends.training_utils.weight_update.protocols.p2p import UpdateWeightP2P
-
-        return UpdateWeightP2P(args)
-    if mode == "http-lora":
-        from miles.backends.training_utils.weight_update.protocols.http_lora import (
-            UpdateWeightHttpLoraPath,
-            UpdateWeightHttpLoraTensors,
-        )
-
-        if args.http_lora_ship == "tensors":
-            return UpdateWeightHttpLoraTensors(args)
-        return UpdateWeightHttpLoraPath(args)
-    raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
+    return get_weight_transfer_protocol_class(args)(args)

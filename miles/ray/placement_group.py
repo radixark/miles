@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import os
+import shutil
 import socket
 from argparse import Namespace
 from pathlib import Path
@@ -419,23 +421,36 @@ async def update_weights(
         )
 
     info: UpdatableEngines = await inference_controller.start_update_weights(model_id=trainer_model_id)
+    replay_checkpoint_dir = None
     try:
         output: WeightUpdateOutput = await actor_model.update_weights(info=info, rollout_id=rollout_id)
+        if args.check_weight_update_replay_dir is not None and output.weight_version is not None:
+            replay_checkpoint_dir = os.path.join(
+                args.check_weight_update_replay_dir, f"weight_v{output.weight_version}"
+            )
+            # the id only names a default export path, which `path` overrides
+            await actor_model.export_hf(0 if rollout_id is None else rollout_id, replay_checkpoint_dir)
     except BaseException:
         await inference_controller.abort_update_weights()
         raise
-    checksum_results = await inference_controller.end_update_weights(
-        snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
-        failed_cell_ids=output.failed_cell_ids,
-        checksum_model_id=trainer_model_id,
-        collect_checksums=(
-            args.log_inference_engine_weight_checksums
-            and is_event_logger_initialized()
-            and not args.debug_train_only
-            and not args.debug_rollout_only
-            and output.weight_version is not None
-        ),
-    )
+    try:
+        checksum_results = await inference_controller.end_update_weights(
+            snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
+            failed_cell_ids=output.failed_cell_ids,
+            checksum_model_id=trainer_model_id,
+            collect_checksums=(
+                args.log_inference_engine_weight_checksums
+                and is_event_logger_initialized()
+                and not args.debug_train_only
+                and not args.debug_rollout_only
+                and output.weight_version is not None
+            ),
+            replay_checkpoint_dir=replay_checkpoint_dir,
+            replay_weight_version=None if replay_checkpoint_dir is None else str(output.weight_version),
+        )
+    finally:
+        if replay_checkpoint_dir is not None:
+            shutil.rmtree(replay_checkpoint_dir)
     _log_inference_engine_weight_checksums(
         args,
         checksum_results=checksum_results,

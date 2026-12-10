@@ -55,7 +55,7 @@ async def deterministic_index_reward(
 
 
 def _prepare_args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         run_id="prepare",
         model_name=_MODEL_NAME,
         dsv4_impl="miles",
@@ -96,7 +96,7 @@ def _run_args(
     extra_args: str,
     debug_train: bool,
 ) -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         run_id=run_id,
         model_name=_MODEL_NAME,
         dsv4_impl="miles",
