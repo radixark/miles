@@ -13,7 +13,7 @@ import yaml
 from tests.ci.ci_policy import resolve_policy
 from tests.ci.ci_register import CIRegistry, HWBackend, register_cpu_ci
 from tests.ci.file_run import CPU_SUITES, CUDA_SUITE_RUNS_ON, FileRunError, main, plan_file_run, resolve_file_run
-from tests.ci.hardware import CLUSTER_BACKENDS
+from tests.ci.hardware import CLUSTER_BACKENDS, CUDA_STAGES
 from tests.ci.rocm import main as rocm_main
 from tests.ci.run_suite import CI_SUITES
 
@@ -159,10 +159,13 @@ def test_kubernetes_stage_file_runs_on_the_backend_the_test_supports(cluster_bac
         expected_backend,
         json.dumps(["k8s"]),
     )
-    # run_suite.py resolves the same backend from the command, so it selects the file.
+    # run_suite.py resolves the same backend from the command.
     args = shlex.split(plan["execute_command"])
     labels = set(args[args.index("--labels") + 1 :]) if "--labels" in args else set()
-    assert resolve_policy("release", labels).cluster_backend == expected_backend
+    requested = resolve_policy("release", labels).cluster_backends
+    assert CUDA_STAGES["stage-c-8-gpu-h200"].run_backends(requested, cluster_backends) == (expected_backend,)
+    # A head whose run_suite.py still skips a test off the run's backend needs the label too.
+    assert labels == ({"run-on-ray"} if expected_backend == "ray" else set())
 
 
 @pytest.mark.parametrize(
@@ -180,7 +183,8 @@ def test_kubernetes_stage_file_runs_on_the_requested_backend(cluster_backends, r
     assert (plan["executor"], plan["cluster_backend"]) == ("k8s-workbench", requested)
     args = shlex.split(plan["execute_command"])
     labels = set(args[args.index("--labels") + 1 :]) if "--labels" in args else set()
-    assert resolve_policy("release", labels).cluster_backend == requested
+    run_backends = CUDA_STAGES["stage-c-8-gpu-h200"].run_backends
+    assert run_backends(resolve_policy("release", labels).cluster_backends, cluster_backends) == (requested,)
 
 
 @pytest.mark.parametrize(("registered", "requested"), [(("ray",), "kubernetes"), (("kubernetes",), "ray")])
