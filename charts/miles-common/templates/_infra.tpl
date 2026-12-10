@@ -114,6 +114,9 @@ emptyDir:
 {{- with .Values.infra.devShm -}}
 - name: dev-shm
   mountPath: {{ .mountPath | quote }}
+  {{- with .subPath }}
+  subPath: {{ . | quote }}
+  {{- end }}
 {{- end }}
 {{- end }}
 
