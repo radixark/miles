@@ -6,8 +6,8 @@ CUDA-only: the chart wraps a command in it only for the trainer and the gated in
 The device plugin may give the trainer pod any cards of its node, e.g. host cards 1 and 5. The inference pod holds
 no GPUs and sees the whole node, so its ``cuda:i`` is that card only if it limits CUDA to the trainer's cards in the
 trainer's order, since a CUDA IPC handle names its card by ordinal. ``publish`` runs in the trainer pod before its
-command: it waits until the previous tenant of its cards has left them, then writes their UUIDs in CUDA order to the
-node's shared ``/dev/shm``, which both pods mount for CUDA IPC anyway. ``attach`` runs in the inference pod before its
+command: it writes its cards' UUIDs in CUDA order to the node's shared ``/dev/shm``, which both pods mount for CUDA IPC
+anyway. ``attach`` runs in the inference pod before its
 command: it reads that file, sets ``CUDA_VISIBLE_DEVICES`` to the cards' host indices, and checks that CUDA now sees
 exactly them, in order. Both then exec the command.
 """
@@ -26,10 +26,6 @@ from miles.utils.workers.env_vars import PAIRED_TRAINER_UID_ENV_VAR, POD_UID_ENV
 
 _DEVICES_DIR = Path("/dev/shm/miles-colocate")
 
-# An idle H200 reports about 0.6 GiB used before any process opens a context on it; one CUDA context adds about
-# 0.6 GiB more, so a card above this still holds the previous tenant's process.
-IDLE_USED_BYTES = 1 << 30
-_FREE_TIMEOUT_SECONDS = 300.0
 _PUBLISH_TIMEOUT_SECONDS = 3600.0
 _POLL_SECONDS = 1.0
 
@@ -39,7 +35,6 @@ def devices_file(*, trainer_pod_uid: str) -> Path:
 
 
 def publish(*, trainer_pod_uid: str) -> list[str]:
-    _wait_until_idle(_used_bytes_of_visible_cards, timeout=_FREE_TIMEOUT_SECONDS)
     uuids = _cuda_uuids()
     path = devices_file(trainer_pod_uid=trainer_pod_uid)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -72,16 +67,6 @@ def visible_devices_env(uuids: Sequence[str], *, host_index_of: Callable[[str], 
     }
 
 
-def _wait_until_idle(used_bytes: Callable[[], list[int]], *, timeout: float) -> None:
-    deadline = time.monotonic() + timeout
-    while max(current := used_bytes()) > IDLE_USED_BYTES:
-        assert time.monotonic() < deadline, (
-            f"this pod's cards still hold {[used >> 20 for used in current]} MiB after {timeout:.0f}s: a process "
-            f"of the job that held them before, likely an inference pod that has not exited, is still on them"
-        )
-        time.sleep(_POLL_SECONDS)
-
-
 def _wait_for_file(path: Path, *, timeout: float) -> Path:
     deadline = time.monotonic() + timeout
     while not path.exists():
@@ -98,14 +83,6 @@ def _nvml() -> ModuleType:
 
     pynvml.nvmlInit()
     return pynvml
-
-
-def _used_bytes_of_visible_cards() -> list[int]:
-    nvml = _nvml()
-    return [
-        nvml.nvmlDeviceGetMemoryInfo(nvml.nvmlDeviceGetHandleByIndex(index)).used
-        for index in range(nvml.nvmlDeviceGetCount())
-    ]
 
 
 def _host_index_of(uuid: str) -> int:

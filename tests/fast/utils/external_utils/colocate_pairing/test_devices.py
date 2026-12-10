@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -13,10 +14,9 @@ _HOST_INDEX = {"GPU-aaaa": 5, "GPU-bbbb": 1}
 @pytest.fixture
 def devices_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(devices, "_DEVICES_DIR", tmp_path)
-    monkeypatch.setattr(devices, "_wait_until_idle", lambda used_bytes, *, timeout: None)
     monkeypatch.setattr(devices, "_host_index_of", _HOST_INDEX.__getitem__)
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
+    # attach writes the process env the command is exec'd with; a copy keeps that from leaking into later tests
+    monkeypatch.setattr(os, "environ", {k: v for k, v in os.environ.items() if not k.startswith("CUDA_")})
     return tmp_path
 
 
@@ -34,9 +34,9 @@ class TestPublishAndAttach:
         monkeypatch.setattr(devices, "_cuda_uuids", lambda: list(_TRAINER_CARDS))
 
         devices.publish(trainer_pod_uid="uid-t")
-        env = devices.attach(trainer_pod_uid="uid-t")
+        devices.attach(trainer_pod_uid="uid-t")
 
-        assert env["CUDA_VISIBLE_DEVICES"] == "5,1"
+        assert (os.environ["CUDA_DEVICE_ORDER"], os.environ["CUDA_VISIBLE_DEVICES"]) == ("PCI_BUS_ID", "5,1")
 
     def test_the_engine_refuses_to_start_when_cuda_sees_other_cards(self, devices_dir, monkeypatch):
         """A CUDA that started before attach, or ignores the variable, would hand the engine someone else's card."""
@@ -46,15 +46,3 @@ class TestPublishAndAttach:
 
         with pytest.raises(AssertionError, match="not the paired trainer's cards"):
             devices.attach(trainer_pod_uid="uid-t")
-
-
-class TestWaitUntilIdle:
-    def test_gives_up_on_a_card_the_previous_job_still_holds(self):
-        """Starting on a card another job still runs on is the bug this replaces; a clear failure is the fallback."""
-        held = [devices.IDLE_USED_BYTES + (1 << 30), 600 << 20]
-
-        with pytest.raises(AssertionError, match=r"still hold \[2048, 600\] MiB"):
-            devices._wait_until_idle(lambda: held, timeout=0)
-
-    def test_passes_cards_with_only_the_idle_driver_footprint(self):
-        devices._wait_until_idle(lambda: [613 << 20, 613 << 20], timeout=0)
