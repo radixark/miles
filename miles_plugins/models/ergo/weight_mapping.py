@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 import torch
 
+from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, quantize_mxfp4
+
 GLOBAL_NAMES = {
     "embedding.word_embeddings.weight": "tok_embeddings.weight",
     "decoder.final_layernorm.weight": "norm.weight",
@@ -66,6 +68,16 @@ def split_slab_name(name: str) -> tuple[str, slice | None]:
     if slab is None:
         return name, None
     return slab.group(1), slice(int(slab.group(2)), int(slab.group(3)))
+
+
+def expert_slab_to_mxfp4(hf_name: str, tensor: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
+    """An [experts, in, out] expert slab in the MXFP4 release's layout: packed E2M1 [experts, out, in / 2] and UE8M0
+    scales [experts, out, in / 32] under `<stack>_scale[first:end]`, both uint8."""
+    stack, slab = split_slab_name(hf_name)
+    if slab is None:
+        raise ValueError(f"Not an Ergo expert slab: {hf_name}")
+    packed, scale = quantize_mxfp4(tensor.transpose(1, 2).contiguous(), MXFP4_GROUP_SIZE)
+    return [(hf_name, packed), (f"{stack}_scale[{slab.start}:{slab.stop}]", scale)]
 
 
 def to_hf(megatron_name: str, tensor: torch.Tensor, shapes: ErgoShapes) -> torch.Tensor:
