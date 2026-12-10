@@ -32,7 +32,12 @@ from miles.backends.training_utils.loss.objective import (
     log_train_advantage_computation_event,
 )
 from miles.backends.training_utils.metrics import train_dump, train_token_reporter
-from miles.backends.training_utils.metrics.log_utils import log_cpu_memory, log_perf_data, log_rollout_data
+from miles.backends.training_utils.metrics.log_utils import (
+    log_cpu_memory,
+    log_perf_data,
+    log_rollout_data,
+    train_rollout_logprob_abs_diffs,
+)
 from miles.backends.training_utils.model_companion import (
     ModelCompanionInstallationUtils,
     ModelCompanionWeightVersionUtils,
@@ -205,6 +210,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 torch_memory_saver.memory_margin_bytes = x
             if args.offload_train_target == "disk":
                 _setup_disk_offload_reclaim(os.environ.get("TMS_DISK_BACKUP_DIR"))
+            elif args.offload_train_retain_host_backup:
+                torch_memory_saver.retain_cpu_backup = True
 
         if self.args.debug_rollout_only:
             return 0
@@ -808,6 +815,10 @@ class MegatronTrainRayActor(TrainRayActor):
                     blocks=stream_blocks(m.replays),
                 )
 
+        # Rows the schedule left out of training are scored after the trained ones (--score-untrained-samples).
+        num_score_only_microbatches = rollout_data.get("num_score_only_microbatches", 0)
+        scored_microbatches = num_microbatches + ([num_score_only_microbatches] if num_score_only_microbatches else [])
+
         with inverse_timer("train_wait"), timer("train"):
             if self.args.compute_advantages_and_returns:
                 if "ref" in self.weights_backuper.backup_tags:
@@ -816,7 +827,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     rollout_data.update(
                         self._compute_log_prob(
                             data_iterator,
-                            num_microbatches,
+                            scored_microbatches,
                             rollout_id=rollout_id,
                             store_prefix="ref_",
                         )
@@ -828,7 +839,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     rollout_data.update(
                         self._compute_log_prob(
                             data_iterator,
-                            num_microbatches,
+                            scored_microbatches,
                             rollout_id=rollout_id,
                             store_prefix="teacher_",
                         )
@@ -846,7 +857,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     rollout_data.update(
                         self._compute_log_prob(
                             data_iterator,
-                            num_microbatches,
+                            scored_microbatches,
                             rollout_id=rollout_id,
                             store_prefix="",
                         )
@@ -854,6 +865,9 @@ class MegatronTrainRayActor(TrainRayActor):
                     for m in all_replay_managers:
                         if self._use_rollout_replay(m):
                             m.clear_all_forward()
+                    # rollout log-probs are optional (a custom generate may return none)
+                    if self.args.score_untrained_samples and "rollout_log_probs" in rollout_data:
+                        rollout_data["train_rollout_logprob_abs_diff"] = train_rollout_logprob_abs_diffs(rollout_data)
 
                 if self.args.use_critic:
                     if external_data is not None and get_parallel_state().is_pp_last_stage:

@@ -90,11 +90,6 @@ def harbor_worker_env() -> dict[str, str]:
     Building it is also the credential and SDK preflight: the launcher raises
     with the provider's provision hint when either is missing.
     """
-    # bound each trial so the smoke stays a smoke: a looping agent would
-    # otherwise run to the engine's context limit. fix-git takes terminus
-    # well over 12 of its one-command turns, so the cap leaves room to solve.
-    os.environ.setdefault("AGENT_TRIAL_TIMEOUT", "1200")
-    os.environ.setdefault("HARBOR_AGENT_MAX_ITERATIONS", "30")
     args = SimpleNamespace(
         harbor_env_type=os.environ.get("HARBOR_ENV_TYPE", ""),
         harbor_env_kwargs=os.environ.get("HARBOR_ENV_KWARGS", ""),
@@ -105,7 +100,15 @@ def harbor_worker_env() -> dict[str, str]:
         # every registered provider's key-file argument, so a new backend needs no change here
         **{spec["arg_attr"]: os.environ.get(spec["file_env_var"], "") for spec in PROVIDER_CREDENTIALS.values()},
     )
-    return harbor_env_vars(args)
+    return {
+        # bound each trial so the smoke stays a smoke: a looping agent would
+        # otherwise run to the engine's context limit. fix-git takes terminus
+        # well over 12 of its one-command turns, so the cap leaves room to solve.
+        # harbor_env_vars forwards a value set in the environment over these.
+        "AGENT_TRIAL_TIMEOUT": "1200",
+        "HARBOR_AGENT_MAX_ITERATIONS": "30",
+        **harbor_env_vars(args),
+    }
 
 
 def probe_e2b_endpoint() -> None:
@@ -179,15 +182,12 @@ def execute(worker_env: dict[str, str]):
     )
     train_args = f"{ckpt_args} {rollout_args} {agent_args} {sglang_args} {command_utils.get_default_wandb_args(__file__)} {misc_args}"
 
-    extra_env_vars = {
-        "PYTHONPATH": ":".join([*agentic_pythonpath_dirs(), str(REPO)]),
-        **worker_env,
-    }
     U.execute_train(
         train_args=train_args,
         num_gpus_per_node=NUM_GPUS,
         megatron_model_type=None,
-        extra_env_vars=extra_env_vars,
+        extra_env_vars=worker_env,
+        extra_python_paths=agentic_pythonpath_dirs(),
     )
 
 
