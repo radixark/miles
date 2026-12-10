@@ -98,6 +98,8 @@ def _check_supported(blocks) -> None:
                 raise ValueError("true on-policy training on TPU covers Qwen3 attention (fused QKV, q/k norm, RoPE)")
         elif not isinstance(attention, Qwen35Attention):
             raise ValueError(f"true on-policy training on TPU does not cover {type(attention).__name__}")
+        if attention.inner_attention.window_size is not None:
+            raise ValueError("true on-policy training on TPU does not cover sliding-window attention")
         if attention.scaling is not None and abs(attention.scaling - attention.head_dim**-0.5) > 1e-9:
             raise ValueError("the engine's attention scales by head_dim**-0.5")
 

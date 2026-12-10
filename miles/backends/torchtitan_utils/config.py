@@ -144,6 +144,7 @@ class TpuFlashInnerAttention(InnerAttention):
         # which a compiled region cannot trace
         from miles.kernels.tpu import flash_attention
 
+        self.window_size = config.window_size
         self.flash_attention = (
             flash_attention.flash_attention
             if config.window_size is None

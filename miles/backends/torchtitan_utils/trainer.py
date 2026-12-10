@@ -291,10 +291,20 @@ class TitanTrainer(Configurable):
             return
         # a second length would otherwise make dynamo mark the dimension dynamic, which the backend rejects
         torch._dynamo.config.automatic_dynamic_shapes = False
+        # imported here: config imports this module
+        from miles.backends.torchtitan_utils.config import TpuFlashInnerAttention
+
         # blocks of one class share a forward, and a class can guard on a per-block flag (DeepSeek-V3-style dense
         # first layers before MoE ones), so each class may hold two graphs per pass; true on-policy blocks share one
-        # forward over three graphs: the first block, and the later ones with a gated-delta-net or an attention
-        num_graphs = (3 if self.config.true_on_policy else 2) * num_passes
+        # forward over three graphs: the first block, and the later ones with a gated-delta-net or an attention;
+        # each attention window (full or sliding) is another kernel, so another graph of the same forward
+        windows = {
+            module.window_size
+            for model in self.model_parts
+            for module in model.modules()
+            if isinstance(module, TpuFlashInnerAttention)
+        }
+        num_graphs = (3 if self.config.true_on_policy else 2) * max(len(windows), 1) * num_passes
         torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, num_graphs)
         if self.parallelism.ep_enabled:
             # RoutedExperts.forward pushes and pops the EP mesh on a Python list inside the compiled checkpointed
