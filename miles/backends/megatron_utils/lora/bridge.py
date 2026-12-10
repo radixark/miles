@@ -7,6 +7,7 @@ forward / backward / optimizer logic.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -195,9 +196,12 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
     provider.bias_activation_fusion = args.backend.bias_swiglu_fusion
     provider.moe_router_dtype = args.backend.moe_router_dtype
     provider.moe_router_use_torch_mm = args.backend.moe_router_use_torch_mm
+    use_grouped_mm = os.environ.get("MILES_CHESS_GROUPED_MM") == "1"
+    if use_grouped_mm:
+        assert args.tinker_chess_value_head and hf_config.model_type == "qwen4_moe"
     if args.tinker_chess_value_head and hf_config.model_type == "qwen4_moe":
         assert not targets_expert_leaves(args.hf_lora_targets), "fused Qwen4 experts need frozen expert weights"
-        provider.use_transformer_engine_op_fuser = True
+        provider.use_transformer_engine_op_fuser = not use_grouped_mm
     provider.variable_seq_lengths = True
     provider.moe_token_dispatcher_type = "alltoall"
     provider.moe_router_load_balancing_type = "none"
@@ -260,6 +264,10 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
         return transformed
 
     provider.register_pre_wrap_hook(apply_lora_hook)
+    if use_grouped_mm:
+        from miles.backends.megatron_utils.lora.frozen_grouped_experts import install_frozen_grouped_experts
+
+        provider.register_pre_wrap_hook(install_frozen_grouped_experts)
     provider.register_pre_wrap_hook(_install_model_companions)
     if args.tinker_chess_value_head:
         assert args.multi_lora_n_adapters == 1, "chess_value needs one adapter slot"
