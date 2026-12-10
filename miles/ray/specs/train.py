@@ -14,6 +14,7 @@ from miles.utils.environ import default_fp8_block_scaling_fp32_scales
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.math_utils import exact_div
 from miles.utils.megatron_args_utils import compute_trainer_num_cells
+from miles.utils.object_store_config import ObjectStoreBackend, read_mooncake_trainer_segment_bounds
 from miles.utils.workers.backend_capability.base import BackendCapability
 from miles.utils.workers.naming import (
     TRAINER_CONTROLLER_POOL_ID_PREFIX,
@@ -79,6 +80,15 @@ class TrainerControllerSpec(BaseServeSpec):
 
     def ctor_kwargs(self, ctx: WorkerCtorContext) -> dict[str, Any]:
         args = ctx.args
+        is_mooncake = ObjectStoreBackend(args.object_store_backend) is ObjectStoreBackend.MOONCAKE
+        is_split_ft_trainer = (
+            is_mooncake
+            and DeployComponent(args.deploy_component) is DeployComponent.TRAINER
+            and "train" in args.ft_components
+        )
+        total_segments, max_segments_per_cell = (
+            read_mooncake_trainer_segment_bounds(os.environ) if is_split_ft_trainer else (None, None)
+        )
         return dict(
             args=args,
             deployment_identity=DeploymentIdentity(
@@ -86,6 +96,9 @@ class TrainerControllerSpec(BaseServeSpec):
                 deploy_component=args.deploy_component,
                 deploy_instance_id=args.deploy_instance_id,
                 trainer_id=args.trainer_id,
+                mooncake_replica_num=args.mooncake_replica_num if is_mooncake else None,
+                mooncake_total_segments=total_segments,
+                mooncake_max_segments_per_cell=max_segments_per_cell,
             ),
             cell_provider=ctx.capability.dynamic_worker_provider(pool_ids=[compute_trainer_pool_id(args.trainer_id)]),
             cell_operations=ctx.capability.cell_operations(),
@@ -174,24 +187,7 @@ class TrainerSpec(BaseServeSpec):
 
     # TODO: support different sizes after the args refactor
     def scheduling(self, scaling: ScalingConfig) -> SchedulingSpec:
-        config = self.args
-        is_critic = config.trainer_role == CRITIC_ROLE
-        total_gpus = compute_trainer_total_gpus(scaling, role=config.trainer_role)
-        num_cells = compute_trainer_num_cells(config, total_gpus=total_gpus)
-        return SchedulingSpec(
-            num_cells=num_cells,
-            num_workers_per_cell=exact_div(total_gpus, num_cells),
-            num_gpus_per_worker=_NUM_GPUS_PER_TRAINER_WORKER,
-            num_cpus_per_worker=_NUM_GPUS_PER_TRAINER_WORKER,
-            num_gpu_slots_per_worker=1,
-            num_gpus_per_node=scaling.critic_num_gpus_per_node if is_critic else scaling.actor_num_gpus_per_node,
-            pg_name="actor",
-            pg_slot_offset=(
-                0
-                if (i := config.trainer_actor_index) is None
-                else i * scaling.actor_num_nodes * scaling.actor_num_gpus_per_node
-            ),
-        )
+        return compute_trainer_scheduling(self.args, scaling)
 
     def env_var(self, ctx: WorkerLaunchContext) -> dict[str, str]:
         return compute_trainer_env_vars(ctx.args, ctx, fp8_scales=self.fp8_block_scaling_fp32_scales)
@@ -204,6 +200,26 @@ class TrainerSpec(BaseServeSpec):
             role=ctx.args.trainer_role,
             cell_index=ctx.cell_index,
         )
+
+
+def compute_trainer_scheduling(config: Any, scaling: Any) -> SchedulingSpec:
+    is_critic = config.trainer_role == CRITIC_ROLE
+    total_gpus = compute_trainer_total_gpus(scaling, role=config.trainer_role)
+    num_cells = compute_trainer_num_cells(config, total_gpus=total_gpus)
+    return SchedulingSpec(
+        num_cells=num_cells,
+        num_workers_per_cell=exact_div(total_gpus, num_cells),
+        num_gpus_per_worker=_NUM_GPUS_PER_TRAINER_WORKER,
+        num_cpus_per_worker=_NUM_GPUS_PER_TRAINER_WORKER,
+        num_gpu_slots_per_worker=1,
+        num_gpus_per_node=scaling.critic_num_gpus_per_node if is_critic else scaling.actor_num_gpus_per_node,
+        pg_name="actor",
+        pg_slot_offset=(
+            0
+            if (i := config.trainer_actor_index) is None
+            else i * scaling.actor_num_nodes * scaling.actor_num_gpus_per_node
+        ),
+    )
 
 
 def compute_trainer_pool_id(trainer_id: str) -> str:

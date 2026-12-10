@@ -250,3 +250,75 @@ class TestTheAccountAPoolRunsUnder:
 
         with pytest.raises(AssertionError, match="renders a service account"):
             build_values_as_launched([spec], LAYOUT, scaling=SCALING).as_values()
+
+
+class TestSplitTrainerMooncakeSegmentEnv:
+    def test_split_ft_trainer_controller_receives_kubernetes_segment_bounds_in_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A split K8s FT trainer controller reports its pod segment bounds to primary via env."""
+        from megatron.training import arguments as megatron_arguments
+        from tests.fast.fixtures.args_fixtures import parse_megatron_test_config
+
+        from miles.ray.specs.train import TrainerControllerSpec
+        from miles.utils.object_store_config import (
+            MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV,
+            MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV,
+            mooncake_trainer_segment_env,
+        )
+
+        monkeypatch.setattr(megatron_arguments, "get_device_arch_version", lambda: 10)
+        args = parse_megatron_test_config(
+            "--cluster-backend",
+            "kubernetes",
+            "--deploy-component",
+            "trainer",
+            "--run-uuid",
+            "0123456789abcdef",
+            "--object-store-backend",
+            "mooncake",
+            "--mooncake-store-init-kwargs",
+            '{"master_server_address": "master:50051"}',
+            "--use-fault-tolerance",
+            "--ft-components",
+            "train",
+            "--use-dynamic-batch-size",
+            "--max-tokens-per-gpu",
+            "1024",
+            "--actor-num-nodes",
+            "4",
+            "--actor-num-gpus-per-node",
+            "8",
+            "--tensor-model-parallel-size",
+            "8",
+            "--pipeline-model-parallel-size",
+            "2",
+            "--num-layers",
+            "2",
+            "--num-attention-heads",
+            "8",
+            "--mooncake-replica-num",
+            "3",
+        )
+        [spec] = [TrainerControllerSpec.create(cfg) for cfg in TrainerControllerSpec.slice_configs(args)]
+        entry = pool_entry.build_entry(
+            spec,
+            plan=LAYOUT,
+            addresses={},
+            static_connections=StaticConnConfig(),
+            scaling=ScalingConfig.slice_from(args),
+        )
+        for key, expected in mooncake_trainer_segment_env(total_segments=4, max_segments_per_cell=2).items():
+            assert entry.env is not None and entry.env[key] == expected
+
+        unsplit = parse_megatron_test_config("--cluster-backend", "kubernetes")
+        [unsplit_spec] = [TrainerControllerSpec.create(cfg) for cfg in TrainerControllerSpec.slice_configs(unsplit)]
+        unsplit_entry = pool_entry.build_entry(
+            unsplit_spec,
+            plan=LAYOUT,
+            addresses={},
+            static_connections=StaticConnConfig(),
+            scaling=ScalingConfig.slice_from(unsplit),
+        )
+        assert MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV not in (unsplit_entry.env or {})
+        assert MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV not in (unsplit_entry.env or {})

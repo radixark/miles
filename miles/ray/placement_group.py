@@ -29,7 +29,8 @@ from miles.ray.specs.train import (
     external_trainer_controller_addrs,
 )
 from miles.ray.train.init_request import TrainerControllerInitRequest
-from miles.ray.train_actor import WeightUpdateOutput
+from miles.ray.train_actor import WeightUpdateOutput, get_local_gpu_id
+from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 from miles.utils.args.runtime import OrchestratorConfig
 from miles.utils.async_utils import Disposer, eager_create_task
 from miles.utils.audit_utils.checksum_utils import (
@@ -50,6 +51,7 @@ from miles.utils.hot_restart import (
     wait_trainers_idle,
     wait_until_worker_not_initialized,
 )
+from miles.utils.object_store_config import ObjectStoreBackend, assert_mooncake_segments_survive_cell_loss
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook_async
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.workers.backend_capability.base import BackendCapability
@@ -63,7 +65,7 @@ logger = logging.getLogger(__name__)
 @ray.remote(num_gpus=1)
 class InfoActor:
     def get_ip_and_gpu_id(self):
-        return ray.util.get_node_ip_address(), ray.get_gpu_ids()[0]
+        return ray.util.get_node_ip_address(), ray.get_gpu_ids()[0], get_local_gpu_id()
 
 
 def sort_key(x):
@@ -91,27 +93,30 @@ class PlacementGroupInfo(NamedTuple):
     pg: PlacementGroup
     pg_reordered_bundle_indices: list[int]
     pg_reordered_gpu_ids: list[int]
+    pg_reordered_local_gpu_ids: list[int] | None = None
 
 
 def _create_placement_group(num_gpus) -> PlacementGroupInfo:
     """Create a placement group with the specified number of GPUs."""
     if num_gpus == 0:
-        return None, [], []
+        return PlacementGroupInfo(None, [], [], [])
 
     bundles = [{"GPU": 1, "CPU": 1} for _ in range(num_gpus)]
     pg = placement_group(bundles, strategy="PACK")
     num_bundles = len(bundles)
 
     ray.get(pg.ready())
-    # use info actor to get the GPU id
+    # use info actor to get the GPU id and trainer-matching local GPU id
     info_actors = []
+    noset_env = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST}
     for i in range(num_bundles):
         info_actors.append(
             InfoActor.options(
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
                     placement_group=pg,
                     placement_group_bundle_index=i,
-                )
+                ),
+                runtime_env={"env_vars": noset_env},
             ).remote()
         )
     gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors])
@@ -121,8 +126,9 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
     bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
     sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
-    # Map from logical index -> physical GPU ID
+    # Map from logical index -> physical GPU ID and local GPU ID (matching TrainRayActor LOCAL_RANK)
     pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
+    pg_reordered_local_gpu_ids = [gpu_ids[info[0]][2] for info in sorted_bundle_infos]
 
     for i in range(num_bundles):
         actual_bundle_index = pg_reordered_bundle_indices[i]
@@ -131,7 +137,7 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
             f"node: {gpu_ids[actual_bundle_index][0]}, gpu: {gpu_ids[actual_bundle_index][1]}"
         )
 
-    return PlacementGroupInfo(pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids)
+    return PlacementGroupInfo(pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids, pg_reordered_local_gpu_ids)
 
 
 def _get_placement_group_layout(args) -> tuple[int, int]:
@@ -164,13 +170,23 @@ def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
     num_gpus, rollout_offset = _get_placement_group_layout(args)
 
     logger.info(f"Creating placement group with {num_gpus} GPUs...")
-    pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_placement_group(num_gpus)
+    actor_pg_info = _create_placement_group(num_gpus)
 
-    rollout_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[rollout_offset:]
-    rollout_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[rollout_offset:]
+    rollout_pg_reordered_bundle_indices = actor_pg_info.pg_reordered_bundle_indices[rollout_offset:]
+    rollout_pg_reordered_gpu_ids = actor_pg_info.pg_reordered_gpu_ids[rollout_offset:]
+    rollout_pg_reordered_local_gpu_ids = (
+        actor_pg_info.pg_reordered_local_gpu_ids[rollout_offset:]
+        if actor_pg_info.pg_reordered_local_gpu_ids is not None
+        else None
+    )
     ans = {
-        "actor": PlacementGroupInfo(pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids),
-        "rollout": PlacementGroupInfo(pg, rollout_pg_reordered_bundle_indices, rollout_pg_reordered_gpu_ids),
+        "actor": actor_pg_info,
+        "rollout": PlacementGroupInfo(
+            actor_pg_info.pg,
+            rollout_pg_reordered_bundle_indices,
+            rollout_pg_reordered_gpu_ids,
+            rollout_pg_reordered_local_gpu_ids,
+        ),
     }
     if args.use_critic:
         ans["critic"] = ans["actor"]
@@ -378,8 +394,10 @@ async def wait_external_trainers(args, *, handles: dict[str, BaseWorkerHandle]) 
     await wait_static_addrs_ready(addrs.values())
 
     identities = await asyncio.gather(*[handle.get_deployment_identity() for handle in handles.values()])
-    for trainer_id, identity in zip(handles, identities, strict=True):
+    trainer_identities = list(zip(handles, identities, strict=True))
+    for trainer_id, identity in trainer_identities:
         _assert_external_trainer_in_run(identity, args=args, trainer_id=trainer_id)
+    _assert_external_trainers_store_survives_a_lost_trainer(trainer_identities, args=args)
 
 
 def _assert_external_trainer_in_run(identity: DeploymentIdentity, *, args, trainer_id: str | None = None) -> None:
@@ -401,6 +419,46 @@ def _assert_external_trainer_in_run(identity: DeploymentIdentity, *, args, train
     assert (
         identity.trainer_id == trainer_id
     ), f"{TRAINER_CONTROLLER_ADDRS_FLAG} keys trainer {identity.trainer_id!r} under {trainer_id!r}"
+    if ObjectStoreBackend(args.object_store_backend) is ObjectStoreBackend.MOONCAKE:
+        trainer_label = f"trainer {trainer_id!r}" if trainer_id is not None else "the external trainer"
+        assert identity.mooncake_replica_num is not None, (
+            f"{trainer_label} did not report --mooncake-replica-num in its deployment identity: "
+            f"run every deployment of a split Mooncake run on a Miles revision that reports replica counts"
+        )
+        assert args.mooncake_replica_num >= identity.mooncake_replica_num, (
+            f"{trainer_label} uses --mooncake-replica-num {identity.mooncake_replica_num}, but this launch "
+            f"puts rollout data with --mooncake-replica-num {args.mooncake_replica_num}: pass "
+            f"--mooncake-replica-num {identity.mooncake_replica_num} or more here so stored rollout data keeps "
+            f"at least as many replicas as the trainer requires"
+        )
+
+
+def _assert_external_trainers_store_survives_a_lost_trainer(
+    trainer_identities: list[tuple[str, DeploymentIdentity]], *, args
+) -> None:
+    if ObjectStoreBackend(args.object_store_backend) is not ObjectStoreBackend.MOONCAKE:
+        return
+    train_ft = "train" in args.ft_components or any(
+        identity.mooncake_total_segments is not None or identity.mooncake_max_segments_per_cell is not None
+        for _, identity in trainer_identities
+    )
+    if not train_ft:
+        return
+
+    for trainer_id, identity in trainer_identities:
+        assert identity.mooncake_total_segments is not None and identity.mooncake_max_segments_per_cell is not None, (
+            f"trainer {trainer_id!r} did not report its Mooncake segment bounds in its deployment identity: "
+            f"run every trainer deployment of a split Mooncake FT run with --ft-components train on a Miles "
+            f"revision that reports segment bounds"
+        )
+
+    assert_mooncake_segments_survive_cell_loss(
+        mooncake_replica_num=args.mooncake_replica_num,
+        total_segments=sum(identity.mooncake_total_segments for _, identity in trainer_identities),
+        max_segments_per_cell=max(identity.mooncake_max_segments_per_cell for _, identity in trainer_identities),
+        context=f"split run with --ft-components train on --object-store-backend {ObjectStoreBackend.MOONCAKE.value}",
+        hint="add trainer cells or nodes across the run's trainer deployments so at least one segment sits outside any lost cell",
+    )
 
 
 # TODO: move (when reorganizing files)

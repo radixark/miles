@@ -27,7 +27,7 @@ from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfi
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
-from miles.ray.specs.train import external_trainer_controller_addrs
+from miles.ray.specs.train import compute_trainer_scheduling, external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
 from miles.router.backend import RouterKind
@@ -58,6 +58,7 @@ from miles.utils.megatron_args_utils import compute_megatron_world_size_except_d
 from miles.utils.object_store_config import (
     MOONCAKE_MASTER_ADDRESS_KEY,
     ObjectStoreBackend,
+    assert_mooncake_segments_survive_cell_loss,
     compute_mooncake_init_kwargs_from_env,
     compute_mooncake_init_kwargs_vanilla,
 )
@@ -862,17 +863,64 @@ def _validate_shared_object_store(args: argparse.Namespace, *, component: Deploy
     )
 
 
+def _kubernetes_mooncake_segment_bounds(args: argparse.Namespace) -> tuple[int, int]:
+    """Return `(total_segments, max_segments_per_cell)` for Kubernetes trainers this launch deploys.
+
+    On Kubernetes each trainer pod has one `LOCAL_RANK == 0` process, so each cell contributes
+    `scheduling.pods_per_cell()` Mooncake segments.
+    """
+    schedulings = [
+        compute_trainer_scheduling(
+            argparse.Namespace(
+                trainer_role=trainer.role,
+                trainer_actor_index=trainer.actor_index,
+                indep_dp=args.indep_dp,
+                tensor_model_parallel_size=trainer.overrides.get(
+                    "tensor_model_parallel_size", args.tensor_model_parallel_size
+                ),
+                pipeline_model_parallel_size=trainer.overrides.get(
+                    "pipeline_model_parallel_size", args.pipeline_model_parallel_size
+                ),
+                context_parallel_size=trainer.overrides.get("context_parallel_size", args.context_parallel_size),
+            ),
+            args,
+        )
+        for trainer in resolve_megatron_config(args, base_args={}).trainers
+    ]
+    total_segments = sum(scheduling.num_cells * scheduling.pods_per_cell() for scheduling in schedulings)
+    max_segments_per_cell = max(scheduling.pods_per_cell() for scheduling in schedulings)
+    return total_segments, max_segments_per_cell
+
+
 def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
     if (
         "train" not in args.ft_components
-        or ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE
+        or ObjectStoreBackend(args.object_store_backend) is not ObjectStoreBackend.MOONCAKE
     ):
         return
+    component = DeployComponent(args.deploy_component)
+    if ClusterBackend(args.cluster_backend) is ClusterBackend.KUBERNETES and component.selects(
+        DeployComponent.TRAINER
+    ):
+        total_segments, max_segments_per_cell = _kubernetes_mooncake_segment_bounds(args)
+        assert_mooncake_segments_survive_cell_loss(
+            mooncake_replica_num=args.mooncake_replica_num,
+            total_segments=total_segments if component is DeployComponent.ALL else None,
+            max_segments_per_cell=max_segments_per_cell,
+            context=(
+                f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} "
+                f"(which --cluster-backend {ClusterBackend.KUBERNETES.value} always uses)"
+            ),
+            hint="add trainer cells so at least one segment sits outside any lost cell",
+        )
+        return
+
+    # On Ray the realized node/GPU placement is only known after placement group creation
+    # (checked in validate_ray_mooncake_store_layout); non-trainer components also enforce >= 2 here.
     assert args.mooncake_replica_num >= 2, (
-        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} (which "
-        f"--cluster-backend {ClusterBackend.KUBERNETES.value} always uses) needs --mooncake-replica-num 2 or more: "
-        f"trainers contribute the store's segments, so a lost trainer takes the only copy of every object it held "
-        f"(got {args.mooncake_replica_num})"
+        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} needs "
+        f"--mooncake-replica-num 2 or more: trainers contribute the store's segments, so a single replica "
+        f"can be lost with a trainer (got {args.mooncake_replica_num})"
     )
 
 

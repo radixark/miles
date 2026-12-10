@@ -2045,14 +2045,169 @@ class TestIndepDpBatchSchedule:
         assert args.use_dynamic_batch_size
 
 
-def test_trainer_fault_tolerance_refuses_a_single_mooncake_replica():
-    """Trainers contribute the Mooncake segments, so a killed trainer would take the only copy of what it held."""
-    args = _parse_megatron_args(
-        ["--cluster-backend", "kubernetes", "--use-fault-tolerance", "--ft-components", "train"] + DYNAMIC_BATCH_ARGS
-    )
+class TestTrainerFaultToleranceMooncakeReplicas:
+    @staticmethod
+    def _parse(extra: list[str], *, tp: int = 2, pp: int = 1, cp: int = 1) -> argparse.Namespace:
+        args = _parse_megatron_args(["--use-fault-tolerance", "--ft-components", "train", *extra, *DYNAMIC_BATCH_ARGS])
+        args.tensor_model_parallel_size = tp
+        args.pipeline_model_parallel_size = pp
+        args.context_parallel_size = cp
+        return args
 
-    with pytest.raises(AssertionError, match="--mooncake-replica-num 2 or more"):
-        miles_validate_args(args)
+    def test_single_pod_per_cell_kubernetes_requires_two_replicas(self) -> None:
+        """One lost trainer pod drops its segment, so a single replica can lose stored rollout data."""
+        with pytest.raises(AssertionError, match="--mooncake-replica-num 2 or more"):
+            miles_validate_args(self._parse(["--cluster-backend", "kubernetes"]))
+
+        miles_validate_args(self._parse(["--cluster-backend", "kubernetes", "--mooncake-replica-num", "2"]))
+
+    def test_multi_pod_per_cell_kubernetes_requires_more_replicas_than_one_cell_holds(self) -> None:
+        """Mooncake spreads replicas across segments without cell awareness, so two replicas can both land in one two-pod cell."""
+        base = ["--cluster-backend", "kubernetes", "--actor-num-nodes", "4", "--actor-num-gpus-per-node", "8"]
+
+        with pytest.raises(AssertionError, match="--mooncake-replica-num 3 or more"):
+            miles_validate_args(self._parse([*base, "--mooncake-replica-num", "2"], tp=8, pp=2))
+
+        miles_validate_args(self._parse([*base, "--mooncake-replica-num", "3"], tp=8, pp=2))
+
+    def test_single_cell_kubernetes_is_refused_even_with_two_replicas(self) -> None:
+        """One cell holds every segment, so no replica count can keep a copy outside it."""
+        with pytest.raises(AssertionError, match="leaves no store segment outside a lost trainer cell"):
+            miles_validate_args(self._parse(["--cluster-backend", "kubernetes", "--mooncake-replica-num", "2"], tp=8))
+
+    def test_ray_with_mooncake_enforces_two_replica_floor_without_rejecting_small_or_partial_nodes(self) -> None:
+        """Ray node sizes and packing are only known after placement group creation, so parse time checks only >= 2."""
+        ray_small_nodes = [
+            "--cluster-backend",
+            "ray",
+            "--object-store-backend",
+            "mooncake",
+            "--actor-num-nodes",
+            "2",
+            "--actor-num-gpus-per-node",
+            "4",
+        ]
+        with pytest.raises(AssertionError, match="--mooncake-replica-num 2 or more") as exc_info:
+            miles_validate_args(self._parse(ray_small_nodes, tp=4))
+        assert "kubernetes always uses" not in str(exc_info.value)
+
+        # Default --num-gpus-per-node is 8 (a rollout knob), so 2x4 on 4-GPU or partially occupied 8-GPU nodes must pass parse time.
+        miles_validate_args(self._parse([*ray_small_nodes, "--mooncake-replica-num", "2"], tp=4))
+
+        with pytest.raises(AssertionError, match="kubernetes always uses"):
+            miles_validate_args(self._parse(["--cluster-backend", "kubernetes"]))
+
+    def test_multi_policy_kubernetes_sizes_replicas_for_the_widest_cell(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Losing one cell of the widest policy drops all of its pods, so replicas must clear that cell."""
+        from megatron.training import arguments as megatron_arguments
+
+        from miles.ray.specs.train import TrainerSpec
+        from miles.utils.args.configs.scaling import ScalingConfig
+        from miles.utils.arguments import _kubernetes_mooncake_segment_bounds
+
+        config_path = write_megatron_config_trainers(
+            tmp_path,
+            [
+                {
+                    "model_id": "wide",
+                    "overrides": {"tensor_model_parallel_size": 8, "pipeline_model_parallel_size": 2},
+                },
+                {
+                    "model_id": "narrow",
+                    "overrides": {"tensor_model_parallel_size": 4, "pipeline_model_parallel_size": 1},
+                },
+            ],
+        )
+        base = [
+            "--cluster-backend",
+            "kubernetes",
+            "--actor-num-nodes",
+            "4",
+            "--actor-num-gpus-per-node",
+            "8",
+            "--megatron-config",
+            config_path,
+        ]
+        with pytest.raises(AssertionError, match="--mooncake-replica-num 3 or more"):
+            miles_validate_args(self._parse([*base, "--mooncake-replica-num", "2"]))
+        valid = self._parse([*base, "--mooncake-replica-num", "3"])
+        miles_validate_args(valid)
+
+        # Parse-time bounds must match TrainerSpec.scheduling for the same multi-policy config.
+        monkeypatch.setattr(megatron_arguments, "get_device_arch_version", lambda: 10)
+        all_config = parse_megatron_test_config(
+            "--use-fault-tolerance",
+            "--ft-components",
+            "train",
+            *DYNAMIC_BATCH_ARGS,
+            *base,
+            "--num-layers",
+            "2",
+            "--num-attention-heads",
+            "8",
+            "--mooncake-replica-num",
+            "3",
+        )
+        scaling = ScalingConfig.slice_from(all_config)
+        spec_schedulings = [
+            TrainerSpec.create(cfg).scheduling(scaling) for cfg in TrainerSpec.slice_configs(all_config)
+        ]
+        assert _kubernetes_mooncake_segment_bounds(valid) == (
+            sum(s.num_cells * s.pods_per_cell() for s in spec_schedulings),
+            max(s.pods_per_cell() for s in spec_schedulings),
+        )
+
+    def test_split_primary_enforces_at_least_two_replicas_without_judging_unowned_trainer_nodes(self) -> None:
+        """Primary deploys no trainers itself, so its own node count must not reject a remote multi-node Ray trainer."""
+        base = [
+            *_RAY_RPC_ARGS,
+            *_PRIMARY_ARGS,
+            *_SHARED_STORE_ARGS,
+            *_SPLIT_RUN_UUID_ARGS,
+            "--api-server-port",
+            "0",
+        ]
+        with pytest.raises(AssertionError, match="--mooncake-replica-num 2 or more"):
+            miles_validate_args(self._parse(base))
+        miles_validate_args(self._parse([*base, "--mooncake-replica-num", "2"]))
+
+    def test_split_trainer_defers_total_segments_while_enforcing_per_cell_replicas(self) -> None:
+        """Sibling trainer deployments share one Mooncake master, so a single split trainer checks its per-cell bound only."""
+        split_ray = [
+            *_RAY_RPC_ARGS,
+            "--deploy-component",
+            "trainer",
+            *_SHARED_STORE_ARGS,
+            *_SPLIT_RUN_UUID_ARGS,
+        ]
+        with pytest.raises(AssertionError, match="--mooncake-replica-num 2 or more"):
+            miles_validate_args(self._parse(split_ray, tp=4))
+        miles_validate_args(self._parse([*split_ray, "--mooncake-replica-num", "2"], tp=4))
+
+        split_k8s_one_cell = [
+            "--cluster-backend",
+            "kubernetes",
+            "--deploy-component",
+            "trainer",
+            *_SHARED_STORE_ARGS,
+            *_SPLIT_RUN_UUID_ARGS,
+        ]
+        with pytest.raises(AssertionError, match="--mooncake-replica-num 2 or more"):
+            miles_validate_args(self._parse(split_k8s_one_cell, tp=8))
+        miles_validate_args(self._parse([*split_k8s_one_cell, "--mooncake-replica-num", "2"], tp=8))
+
+        split_k8s_two_pod_cell = [
+            *split_k8s_one_cell,
+            "--actor-num-nodes",
+            "2",
+            "--actor-num-gpus-per-node",
+            "8",
+        ]
+        with pytest.raises(AssertionError, match="--mooncake-replica-num 3 or more"):
+            miles_validate_args(self._parse([*split_k8s_two_pod_cell, "--mooncake-replica-num", "2"], tp=8, pp=2))
+        miles_validate_args(self._parse([*split_k8s_two_pod_cell, "--mooncake-replica-num", "3"], tp=8, pp=2))
 
 
 def test_rollout_fault_tolerance_rejects_a_dedicated_eval_fleet():

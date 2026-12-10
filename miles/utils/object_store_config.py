@@ -1,11 +1,13 @@
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
 MOONCAKE_MASTER_PORT = 50051
 MOONCAKE_MASTER_ADDRESS_KEY = "master_server_address"
+MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV = "MILES_MOONCAKE_TRAINER_TOTAL_SEGMENTS"
+MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV = "MILES_MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL"
 
 _GLOBAL_SEGMENT_SIZE_KEY = "global_segment_size"
 _MISSING = object()
@@ -14,6 +16,50 @@ _MISSING = object()
 class ObjectStoreBackend(Enum):
     RAY = "ray"
     MOONCAKE = "mooncake"
+
+
+def assert_mooncake_segments_survive_cell_loss(
+    *,
+    mooncake_replica_num: int,
+    total_segments: int | None,
+    max_segments_per_cell: int,
+    context: str,
+    hint: str = "",
+) -> None:
+    """Assert that Mooncake keeps at least one replica outside any lost trainer cell.
+
+    Pass ``total_segments=None`` on a split trainer launch where sibling trainer deployments
+    share the same Mooncake master; the primary launch checks the combined total at handshake.
+    """
+    if total_segments is not None:
+        assert total_segments > max_segments_per_cell, (
+            f"{context} leaves no store segment outside a lost trainer cell "
+            f"({total_segments} segment(s) total, up to {max_segments_per_cell} per cell): only LOCAL_RANK=0 "
+            f"trainer processes contribute segments, so losing that cell drops every stored object"
+            f"{f' ({hint})' if hint else ''}"
+        )
+    required_replicas = max(2, max_segments_per_cell + 1)
+    assert mooncake_replica_num >= required_replicas, (
+        f"{context} needs --mooncake-replica-num {required_replicas} or more: a trainer cell holds up to "
+        f"{max_segments_per_cell} store segment(s) and Mooncake spreads replicas across segments without "
+        f"cell awareness, so fewer replicas can all land in one lost cell (got {mooncake_replica_num})"
+    )
+
+
+def mooncake_trainer_segment_env(*, total_segments: int, max_segments_per_cell: int) -> dict[str, str]:
+    return {
+        MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV: str(total_segments),
+        MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV: str(max_segments_per_cell),
+    }
+
+
+def read_mooncake_trainer_segment_bounds(environ: Mapping[str, str]) -> tuple[int | None, int | None]:
+    total = environ.get(MOONCAKE_TRAINER_TOTAL_SEGMENTS_ENV)
+    max_per_cell = environ.get(MOONCAKE_TRAINER_MAX_SEGMENTS_PER_CELL_ENV)
+    return (
+        int(total) if total is not None else None,
+        int(max_per_cell) if max_per_cell is not None else None,
+    )
 
 
 def compute_mooncake_init_kwargs_vanilla(*, host: str = "127.0.0.1", master_port: int = MOONCAKE_MASTER_PORT) -> dict:
