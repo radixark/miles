@@ -851,7 +851,10 @@ class TestNonGenerationTime:
 
     def test_a_measured_zero_is_logged(self) -> None:
         args = make_args()
-        samples = [make_sample(response_length=4, non_generation_time=0.0), make_sample(response_length=8, non_generation_time=0.0)]
+        samples = [
+            make_sample(response_length=4, non_generation_time=0.0),
+            make_sample(response_length=8, non_generation_time=0.0),
+        ]
 
         metrics = _compute_perf_metrics_from_samples(args, samples, rollout_time=2)
 
