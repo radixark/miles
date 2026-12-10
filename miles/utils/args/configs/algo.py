@@ -291,6 +291,16 @@ class AlgoConfig(BaseConfig):
         bool,
         Arg(help="Replay indexer topk from rollout during training."),
     ] = False
+    keep_samples_without_gradient: A[
+        bool,
+        Arg(
+            help=(
+                "Train on every sample, including those that cannot change the gradient (no loss tokens, or a zero "
+                "advantage under a pure policy-gradient loss), which are otherwise left out of training. The "
+                "gradient is the same either way, but the micro-batches are not, so their bits are not."
+            )
+        ),
+    ] = False
     score_untrained_samples: A[
         bool,
         Arg(

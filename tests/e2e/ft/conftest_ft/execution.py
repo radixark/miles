@@ -134,6 +134,9 @@ def get_common_train_args(
         f"--global-batch-size 256 "
         "--delay-split-train-data-by-dp "
         "--use-dynamic-batch-size "
+        # The ft side keeps every sample (its witness ids are allocated before the delayed split), so the
+        # baseline must too, or the two pack different micro-batches and their bits stop matching.
+        "--keep-samples-without-gradient "
         f"--max-tokens-per-gpu {mode.max_tokens_per_gpu} "
         "--moe-token-dispatcher-type alltoall "
         "--advantage-estimator grpo "
