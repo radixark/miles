@@ -41,6 +41,8 @@ def _runtime_args(**overrides):
         "pipeline_model_parallel_layout": None,
         "moe_router_bias_update_rate": None,
         "moe_aux_loss_coeff": None,
+        "moe_router_load_balancing_type": None,
+        "moe_z_loss_coeff": None,
     }
     values.update(overrides)
     return SimpleNamespace(
