@@ -71,7 +71,7 @@ The PR-comment entrypoint is a command gateway rather than a label handler. Each
 
 After the CI App is enabled, post `/<label>` as the entire comment on an open PR to append that exact label. The label must be a supported `run-ci-*` label or `bypass-fastfail` and must be listed in `.github/workflows/policies/comment-command-access.json`; for example, `/run-ci-short` appends only `run-ci-short`, while `/bypass-fastfail` appends only `bypass-fastfail`.
 
-A label command permits leading and trailing whitespace only; it cannot include arguments, prose, or a second command. Only `/rerun-test` takes arguments: one test-file path and an optional `--hw rocm` suffix. If the label is already present, the request succeeds as a no-op and does not emit another `labeled` event or rerun CI.
+A label command permits leading and trailing whitespace only; it cannot include arguments, prose, or a second command. Only `/rerun-test` takes arguments: one test-file path and at most one suffix, `--hw rocm` or `--cluster-backend` followed by `kubernetes` or `ray`. If the label is already present, the request succeeds as a no-op and does not emit another `labeled` event or rerun CI.
 
 Who may run each command — the identity bindings, the access groups in `.github/workflows/policies/comment-command-access.json`, the tier constraints, and the fork containment rule — is specified in [Command Identity](/developer/ci/05-command-identity). One label-specific resource fact stays here: the policy's `commands.add_label.allowed_labels` array controls which exact labels can be added through comments, and adding a `KNOWN_LABELS` entry does not expose it automatically.
 
@@ -95,7 +95,15 @@ For AMD, post the whole command with the ROCm selector:
 /rerun-test tests/fast-gpu/kernels/position/test_rope.py --hw rocm
 ```
 
-The plain command uses the CPU/CUDA registration. A CUDA file runs on Kubernetes when its home stage can and the test supports it, otherwise on the [cluster backend](/developer/ci/00-stage#cluster-backend) the two share; PR labels such as `run-on-ray` do not reach it. With `--hw rocm`, the resolver uses the file's enabled ROCm registration, and its suite supplies the GPU count for Spur. A file with more than one enabled ROCm registration fails resolution with the suite names. ROCm file runs take their image from the PR body's `ci-rocm-image-tag:`, as ROCm PR CI does, and otherwise use its default image; `ci-image-tag:` applies to CUDA runs only. ROCm file requests use the same access group as CUDA single-file reruns. On pull requests, `run-ci-amd` also [plans file jobs for changed ROCm tests outside the selected regular suites](/developer/ci/platforms/rocm#stages-and-executors) within the changed-file limit.
+To run a CUDA file on a named [cluster backend](/developer/ci/00-stage#cluster-backend), post the command with `--cluster-backend`:
+
+```text
+/rerun-test tests/e2e/megatron/model_scripts/test_mimo_v2_6_flash_4layer_ci.py --cluster-backend ray
+```
+
+The plain command uses the CPU/CUDA registration. A CUDA file runs on Kubernetes when its home stage can and the test supports it, otherwise on the cluster backend the two share; PR labels such as `run-on-ray` do not reach it. With `--cluster-backend kubernetes` or `--cluster-backend ray` (or the `cluster_backend` input of a manual `Rerun Test` dispatch), the file runs on that backend; the resolver refuses the request, naming the command to post instead, when its home stage's executor or the file's `cluster_backends` registration does not run that backend, when the file is a CPU file, or in a manual dispatch that also selects ROCm.
+
+With `--hw rocm`, the resolver uses the file's enabled ROCm registration, and its suite supplies the GPU count for Spur. A file with more than one enabled ROCm registration fails resolution with the suite names. ROCm file runs take their image from the PR body's `ci-rocm-image-tag:`, as ROCm PR CI does, and otherwise use its default image; `ci-image-tag:` applies to CUDA runs only. ROCm file requests use the same access group as CUDA single-file reruns. On pull requests, `run-ci-amd` also [plans file jobs for changed ROCm tests outside the selected regular suites](/developer/ci/platforms/rocm#stages-and-executors) within the changed-file limit.
 
 Merging the PR cancels its unfinished `Rerun Test` runs, including runs waiting for a runner or queued behind another run of the same file. The trusted `cancel-merged-file-ci.yml` workflow matches the PR number in the file run's name; it leaves completed runs and other PRs alone. Closing without merging does not cancel file runs. While the PR is open, repeated requests for the same file retain their existing queue order.
 

@@ -64,6 +64,8 @@ class _RunnerSender:
 class UpdateWeightP2P(WeightTransferProtocol):
     """Write target and supported MTP draft weights to published GPU addresses over Mooncake or NIXL."""
 
+    supports_partial_target = True
+
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)
         if args.sglang.common_value("pp_size") != 1:

@@ -197,6 +197,13 @@ class WeightUpdater:
         protocol.after_engines_resumed()
         return True
 
+    @torch.no_grad()
+    def export_with_checkpoint(self, checkpoint_dir: str, weight_version: int) -> None:
+        self.protocol.export_with_checkpoint(checkpoint_dir, weight_version, self._iter_base_buckets)
+
+    def seal_checkpoint_export(self) -> None:
+        self.protocol.seal_checkpoint_export()
+
     def _iter_base_buckets(self, *, materialize: bool):
         return self._hf_weight_iterator.iter_hf_weights(self.weights_getter(), materialize=materialize)
 

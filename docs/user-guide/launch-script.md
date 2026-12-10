@@ -117,6 +117,7 @@ convention:
 | `--num-gpus-per-node` | 8 | GPUs used on each node |
 | `--extra-args` | empty | Extra flags appended to the `train.py` command line |
 | `--extra-env-vars` | empty | Extra env vars added to the Ray runtime env |
+| `--extra-python-paths` | empty | Absolute source trees, `:`-separated, put ahead of the launcher's own, the repo and Megatron-LM on the job's `PYTHONPATH`; one missing where the job runs is skipped |
 
 ### execute() — assembling the train.py flags from grouped blocks
 
@@ -195,10 +196,10 @@ commands you see in the log, in order:
 3. Runs the launcher's `before_ray_job_submit` hook, if it has one (used for the ssh
    fan-out below).
 4. Builds the Ray runtime env for the job: `PYTHONUNBUFFERED`,
-   `CUDA_DEVICE_MAX_CONNECTIONS=1`, `NCCL_NVLS_ENABLE` (your exported value if set,
-   otherwise probed with `nvidia-smi`), `MASTER_ADDR`, `no_proxy`, and a `PYTHONPATH`
-   containing the repo root and `--megatron-path`, plus anything from
-   `--extra-env-vars`.
+   `CUDA_DEVICE_MAX_CONNECTIONS=1`, `NCCL_NVLS_ENABLE` (taken from `extra_env_vars` /
+   `--extra-env-vars` or your exported value if set, otherwise probed with `nvidia-smi`),
+   `MASTER_ADDR`, `no_proxy`, and a `PYTHONPATH` containing `--extra-python-paths`, the
+   repo root and `--megatron-path`, plus anything from `--extra-env-vars`.
 5. Submits the job: `ray job submit -- python3 train.py <architecture flags>
    <recipe flags>`.
 
