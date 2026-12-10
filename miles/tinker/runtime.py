@@ -167,11 +167,17 @@ def classify_lora_groups(target_modules, layout: HfLoraTargets) -> dict[str, boo
 
 
 class MilesBackend:
-    def __init__(self, trainer, router_url: str, lora_layout: HfLoraTargets, dp_size: int = 1) -> None:
+    def __init__(self, trainer, router_url: str | None, lora_layout: HfLoraTargets, dp_size: int = 1) -> None:
         self.trainer = trainer
-        self.router_url = router_url
+        self._router_url = router_url
         self.lora_layout = lora_layout
         self.dp_size = dp_size
+
+    @property
+    def router_url(self) -> str:
+        if self._router_url is None:
+            raise UserInputError("Sampling is disabled by --tinker-training-only")
+        return self._router_url
 
     def lora_groups(self, target_modules) -> dict[str, bool]:
         return classify_lora_groups(target_modules, self.lora_layout)

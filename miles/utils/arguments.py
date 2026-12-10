@@ -1005,9 +1005,6 @@ def _validate_fused_lm_head_args(args) -> None:
         raise ValueError(
             f"--log-probs-backend fused_lm_head supports --loss-type policy_loss and sft_loss, got {args.loss_type}"
         )
-    # the raw flag: args.multi_lora is derived from it later, in validate_lora_args
-    if args.multi_lora_n_adapters > 0:
-        raise ValueError("--log-probs-backend fused_lm_head does not support multi-LoRA (--multi-lora-n-adapters)")
     # Megatron runs the combined 1F1B schedule only with this overlap, and that schedule takes no output_processor
     if args.overlap_moe_expert_parallel_comm:
         raise ValueError(
@@ -1030,7 +1027,7 @@ def _validate_fused_lm_head_lora_targets(args) -> None:
     if args.log_probs_backend != "fused_lm_head" or not is_lora_enabled(args):
         return
     adapted = unembed_lora_targets(args.hf_lora_targets, load_hf_config(args.hf_checkpoint).to_dict())
-    if adapted:
+    if adapted and not args.multi_lora_n_adapters:
         raise ValueError(
             f"--log-probs-backend fused_lm_head does not support LoRA on the output layer ({adapted}); "
             "leave it out of --target-modules, e.g. --target-modules attn,mlp"
@@ -1259,6 +1256,15 @@ def miles_validate_args(args):
     if args.custom_config_path:
         logger.warning("--custom-config-path is deprecated; use the custom function's declared CLI arguments instead.")
         _apply_custom_config(args, yaml.safe_load(resolve_file_arg(args.custom_config_path)) or {})
+
+    if args.tinker_training_only:
+        if args.entry != "serve":
+            raise ValueError("--tinker-training-only requires serve_tinker.py")
+        if args.eval_num_gpus:
+            raise ValueError("--tinker-training-only requires --eval-num-gpus 0")
+        if args.debug_rollout_only:
+            raise ValueError("--tinker-training-only conflicts with --debug-rollout-only")
+        args.debug_train_only = True
 
     validate_length_penalty_args(args)
     mode = args.update_weight_transfer_mode

@@ -39,6 +39,7 @@ async def serve(args, *, disposer: Disposer):
     full_hf_config = load_hf_config(args.hf_checkpoint)
     hf_config = full_hf_config.get_text_config()
     max_tokens_per_datum = hf_config.max_position_embeddings
+    trainer_token_limit = max_tokens_per_datum
     if args.max_tokens_per_gpu is not None:
         # The trainer pads each packed microbatch to this multiple.
         pad_size = args.raw_megatron.base_args["tensor_model_parallel_size"] * args.data_pad_size_multiplier
@@ -64,12 +65,15 @@ async def serve(args, *, disposer: Disposer):
         ckpt_load_config=ckpt_load_config,
     )
 
-    await resolve_router_addrs(args, router_providers=compute_router_providers(args, capability=capability))
-    inference_controller = create_inference_controller_handle(capability=capability)
-    await inference_controller.init()
-    disposer.add(inference_controller)
-    args.inference_runtime_mut_state.set_(await inference_controller.get_inference_runtime_immut_state())
-    init_http_client(args)
+    router_url = None
+    if args.starts_inference_engines:
+        await resolve_router_addrs(args, router_providers=compute_router_providers(args, capability=capability))
+        inference_controller = create_inference_controller_handle(capability=capability)
+        await inference_controller.init()
+        disposer.add(inference_controller)
+        args.inference_runtime_mut_state.set_(await inference_controller.get_inference_runtime_immut_state())
+        init_http_client(args)
+        router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
 
     trainer = create_trainer_handles(args, trainer_configs=trainer_configs, capability=capability)[
         actor_config.trainer_id
@@ -96,13 +100,15 @@ async def serve(args, *, disposer: Disposer):
         trains_mlp="mlp" in args.tinker_lora_groups,
         trains_unembed="unembed" in args.tinker_lora_groups,
     )
-    router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
     actor_world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
     dp_size = actor_world_size // (
         args.raw_megatron.base_args["tensor_model_parallel_size"]
         * args.raw_megatron.base_args["pipeline_model_parallel_size"]
         * args.raw_megatron.base_args["context_parallel_size"]
     )
+    if args.tinker_training_only:
+        config.batch_token_budget = trainer_token_limit * dp_size
+        config.max_tokens_per_request = max(config.max_tokens_per_request, config.batch_token_budget)
     service = TinkerService(MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size), config)
 
     server = uvicorn.Server(

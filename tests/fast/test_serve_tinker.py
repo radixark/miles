@@ -6,6 +6,7 @@ import pytest
 import serve_tinker
 from tests.fast.fixtures.serve_tinker_fakes import tinker_startup
 
+from miles.tinker.core.types import UserInputError
 from miles.tinker.runtime import MilesBackend, take_checkpoint_root
 from miles.utils import http_utils
 from miles.utils.async_utils import with_disposer
@@ -15,6 +16,48 @@ _ = tinker_startup
 
 
 class TestServe:
+    @pytest.mark.parametrize("per_gpu_budget,expected_batch_budget", [(4096, 8192), (8192, 16384)])
+    async def test_training_only_starts_trainer_without_inference(
+        self,
+        tinker_startup: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+        per_gpu_budget: int,
+        expected_batch_budget: int,
+    ) -> None:
+        tinker_startup.args.starts_inference_engines = False
+        tinker_startup.args.tinker_training_only = True
+        tinker_startup.args.max_tokens_per_gpu = per_gpu_budget
+        tinker_startup.args.data_pad_size_multiplier = 1
+        configs = []
+        original_service = serve_tinker.TinkerService
+
+        def capture_service(backend, config):
+            configs.append(config)
+            return original_service(backend, config)
+
+        monkeypatch.setattr(serve_tinker, "TinkerService", capture_service)
+
+        await with_disposer(serve_tinker.serve, tinker_startup.args)
+
+        assert tinker_startup.trainer.request is not None
+        assert not tinker_startup.controller.initialized
+        assert http_utils._client_concurrency == 0
+        assert configs[0].batch_token_budget == expected_batch_budget
+        assert configs[0].max_tokens_per_datum == 4096
+
+    async def test_training_only_rejects_sampling(self) -> None:
+        backend = MilesBackend(trainer=object(), router_url=None, lora_layout=None)
+        payload = {
+            "prompt_tokens": [1, 2],
+            "num_samples": 1,
+            "sampling_params": tinker_types.SamplingParams(max_tokens=1).model_dump(),
+            "prompt_logprobs": False,
+            "topk_prompt_logprobs": 0,
+        }
+
+        with pytest.raises(UserInputError, match="Sampling is disabled"):
+            await backend.sample(payload=payload, lora_name=None)
+
     async def test_observed_engines_initialize_a_client_that_can_sample(self, tinker_startup: SimpleNamespace) -> None:
         """A gateway starting with unknown topology can sample after its engines initialize."""
         args = tinker_startup.args
