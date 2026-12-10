@@ -192,6 +192,12 @@ Inspect the generated arguments before submission, then verify optimizer
 progress, reward integrity, token/log-probability provenance, loss masks, and
 weight publication. Keep held-out results separate from training rewards.
 
+A setup error on the rollout workers does not stop the job. A missing
+`tbench2_env`, an unreadable split file or an unreachable OpenEnv server aborts
+every episode; a group with an aborted episode never reaches training, so no
+batch completes and no optimizer step is logged. Run the smoke test from a
+rollout worker first, and check the first episodes in the rollout logs.
+
 ## H200 LoRA variant (48 GPUs)
 
 Pass `--lora` to use **six eight-GPU H200 nodes**: 16 trainers
@@ -241,8 +247,9 @@ will be produced.
 Start from the original HF base and a new output directory. This is a separate
 experiment, not a continuation of the full-parameter checkpoint. Checkpoints
 are adapters under `checkpoints/iter_*/adapter`; this launcher rejects
-`--resume` in LoRA mode because restoring the adapter alone does not restore
-the SWE rollout position. No GPU workload is launched by preparing this recipe.
+`--resume` in LoRA mode, since resuming an adapter has not been exercised with
+this recipe's fully asynchronous rollouts. No GPU workload is launched by
+preparing this recipe.
 
 ## Evaluation
 
@@ -260,7 +267,9 @@ metadata in the evaluation dump; only the final attempt counts toward the
 64 requested evaluation samples. Exhausted attempts remain aborted with no
 reward. Miles' standard aggregate logger counts missing rewards as zero, so
 inspect `eval/swe-post-update-none_reward_ratio` alongside the score.
-Unexpected exceptions and cancellation propagate.
+Cancellation and errors raised by Miles' own generator propagate. An exception
+inside the agent function does not: Miles logs it and the attempt stays
+unscored.
 
 Each OpenEnv attempt has a 5,400-second episode limit. Additional attempts can
 extend evaluation time during infrastructure failures.

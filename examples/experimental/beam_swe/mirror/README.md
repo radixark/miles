@@ -92,7 +92,8 @@ selection rather than recomputing it from updated results.
 Outputs:
 
 - `train.jsonl`, `heldout.jsonl`, and `split.json`: copy these to the same absolute
-  path on every Miles worker. Memberships are disjoint and checked by the launcher.
+  path on every Miles worker. Memberships are disjoint, and the rollout adapter
+  checks every task against them.
 - `tasks/`: keep these on the trusted OpenEnv server. Model
   sessions must not have access to verifier assets or reference solutions.
 - `train.json`, `test.json`, `excluded.json`, and `all.json`: records for inspection
@@ -116,8 +117,10 @@ ulimit -n 65536
   --host 127.0.0.1 --port 8003
 ```
 
-Install the same OpenEnv client on the workers and make its `src` and `envs`
-packages importable. Set `OPENENV_URL` to the server address reachable from those
+Install the same pinned OpenEnv checkout on the workers and put its `envs`
+directory on their `PYTHONPATH`, as the
+[setup guide](../SETUP.md#connect-the-training-launcher) describes. Set
+`OPENENV_URL` to the server address reachable from those
 workers. Follow the setup guide's network access precautions before exposing it.
 Start with two sessions, then measure resource usage before raising capacity.
 The pinned version can retain a Docker session while an operation continues after
