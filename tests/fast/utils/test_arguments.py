@@ -20,7 +20,11 @@ from tests.fast.fixtures.megatron_config_fixtures import encode_megatron_config,
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.backends.fsdp_utils.arguments import build_fsdp_parser
-from miles.backends.megatron_utils.megatron_config import MegatronConfig, get_megatron_arg_parser
+from miles.backends.megatron_utils.megatron_config import (
+    MegatronConfig,
+    MegatronTrainerConfig,
+    get_megatron_arg_parser,
+)
 from miles.backends.sglang_utils.arguments import add_sglang_arguments, collect_eval_sglang_overrides
 from miles.backends.sglang_utils.arguments import validate_args as validate_sglang_args
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
@@ -37,6 +41,7 @@ from miles.utils.arguments import (
     _check_stop_token_replace_streaming_session,
     _compute_custom_inference_engine_provider_path,
     _compute_rollout_external,
+    _disable_weight_update_check_on_trained_load,
     _maybe_apply_dumper_overrides,
     _resolve_api_server_port,
     _resolve_ft_components,
@@ -44,6 +49,7 @@ from miles.utils.arguments import (
     _resolve_rollout_functions,
     _resolve_run_uuid,
     _resolve_sample_ownership_check,
+    _resolve_skip_actor_forward_only,
     _validate_deploy_component,
     _validate_fused_lm_head_lora_targets,
     _validate_rematerialize_param_from_master_weight,
@@ -2758,6 +2764,32 @@ class TestAllowTruncatedContinuationResolution:
         assert args.allow_truncated_continuation is False
 
 
+class TestSessionFitMaxSeqLenValidation:
+    def _parse(self, extra):
+        parser = get_megatron_arg_parser()
+        return parser.parse_args(extra + ["--num-rollout", "1"] + REQUIRED_ARGS)
+
+    def test_it_is_accepted_with_session_server_v2_and_a_limit(self):
+        args = self._parse(["--use-session-server", "v2", "--max-seq-len", "4096", "--session-fit-max-seq-len"])
+
+        miles_validate_args(args)
+
+        assert args.session_fit_max_seq_len is True
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            ["--max-seq-len", "4096"],
+            ["--use-session-server", "--max-seq-len", "4096"],
+            ["--use-session-server", "v2"],
+        ],
+    )
+    def test_it_requires_session_server_v2_and_a_limit(self, extra):
+        args = self._parse([*extra, "--session-fit-max-seq-len"])
+        with pytest.raises(ValueError, match="requires --use-session-server v2 and --max-seq-len"):
+            miles_validate_args(args)
+
+
 class TestAllowStopTokenReplaceResolution:
     def _parse(self, extra):
         parser = get_megatron_arg_parser()
@@ -3636,8 +3668,9 @@ class TestValidateRematerializeParamFromMasterWeight:
 @pytest.mark.parametrize(
     ("extra_args", "expected"),
     [
-        ([], False),
+        ([], None),
         (["--skip-actor-forward-only"], True),
+        (["--no-skip-actor-forward-only"], False),
     ],
 )
 def test_skip_actor_forward_only_flag_is_parsed(extra_args, expected):
@@ -3708,6 +3741,96 @@ def _make_skip_actor_forward_only_args(**overrides) -> SimpleNamespace:
     )
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
+
+
+class TestResolveSkipActorForwardOnly:
+    @staticmethod
+    def _args(**overrides) -> SimpleNamespace:
+        return _make_skip_actor_forward_only_args(
+            **{
+                "skip_actor_forward_only": None,
+                "ci_test": False,
+                "ci_disable_logprobs_checker": False,
+                "debug_rollout_only": False,
+                "allow_partial_train_step": False,
+                "disable_rollout_trim_samples": False,
+                "custom_model_provider_path": None,
+                "custom_megatron_before_train_step_hook_path": None,
+                "rollout_data_postprocess_path": None,
+                **overrides,
+            }
+        )
+
+    def test_an_unset_flag_skips_the_pass_when_it_is_redundant(self):
+        """One optimizer step with nothing reading the pass: the training forward already yields its log-probs."""
+        assert _resolve_skip_actor_forward_only(self._args()) is True
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"num_steps_per_rollout": 2},
+            {"global_batch_size": 32},
+            {"kl_coef": 0.1},
+            {"hidden_dropout": 0.1},
+            {"use_rollout_entropy": True},
+            {"loss_type": "custom_loss"},
+            {"train_backend": "fsdp"},
+        ],
+    )
+    def test_an_unset_flag_keeps_the_pass_wherever_a_requested_skip_is_rejected(self, overrides):
+        """What rejects --skip-actor-forward-only must never be skipped silently."""
+        args = self._args(**overrides)
+
+        assert _resolve_skip_actor_forward_only(args) is False
+        with pytest.raises(AssertionError, match="--skip-actor-forward-only"):
+            validate_skip_actor_forward_only(args)
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"use_dynamic_global_batch_size": True},
+            {"multi_lora": True},
+            {"allow_partial_train_step": True},
+            {"disable_rollout_trim_samples": True},
+        ],
+    )
+    def test_an_unset_flag_keeps_the_pass_when_one_optimizer_step_is_not_fixed_by_the_arguments(self, overrides):
+        """An explicit request may rely on the trainer's runtime assert; an unrequested skip must not risk it."""
+        args = self._args(**overrides)
+
+        validate_skip_actor_forward_only(args)
+        assert _resolve_skip_actor_forward_only(args) is False
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"custom_model_provider_path": "pkg.model_provider"},
+            {"custom_megatron_before_train_step_hook_path": "pkg.hook"},
+            {"rollout_data_postprocess_path": "pkg.postprocess"},
+        ],
+    )
+    def test_an_unset_flag_keeps_the_pass_when_custom_code_reads_or_runs_the_forward(self, overrides):
+        """Only an explicit request vouches that custom code neither changes the training forward nor reads the pass."""
+        args = self._args(**overrides)
+
+        validate_skip_actor_forward_only(args)
+        assert _resolve_skip_actor_forward_only(args) is False
+
+    def test_an_unset_flag_keeps_the_pass_the_ci_log_prob_checker_reads(self):
+        """The checker compares rollout/log_probs and says nothing when that metric is missing."""
+        assert _resolve_skip_actor_forward_only(self._args(ci_test=True)) is False
+        assert _resolve_skip_actor_forward_only(self._args(ci_test=True, ci_disable_logprobs_checker=True)) is True
+
+    def test_an_unset_flag_resolves_to_no_skip_in_a_run_without_a_trainer(self):
+        assert _resolve_skip_actor_forward_only(self._args(debug_rollout_only=True)) is False
+
+    def test_an_explicit_choice_is_kept(self):
+        assert _resolve_skip_actor_forward_only(self._args(skip_actor_forward_only=False)) is False
+        assert _resolve_skip_actor_forward_only(self._args(skip_actor_forward_only=True, ci_test=True)) is True
+
+    def test_a_requested_skip_is_still_validated(self):
+        with pytest.raises(AssertionError, match="--num-steps-per-rollout 2"):
+            _resolve_skip_actor_forward_only(self._args(skip_actor_forward_only=True, num_steps_per_rollout=2))
 
 
 class TestValidateSkipActorForwardOnly:
@@ -4094,12 +4217,7 @@ class TestWeightTransferModeSelection:
         "body,extra,error",
         [
             ("update_weight_transfer_mode: typo\n", [], "Unknown --update-weight-transfer-mode"),
-            ("update_weight_transfer_mode: broadcast_packed\n", ["--colocate"], "requires Megatron non-colocated"),
-            (
-                "update_weight_transfer_mode: broadcast_packed\n",
-                ["--train-backend", "fsdp"],
-                "requires Megatron non-colocated",
-            ),
+            ("update_weight_transfer_mode: broadcast_packed\n", ["--colocate"], "non-colocated weight transfer"),
         ],
     )
     def test_yaml_cannot_bypass_mode_validation(self, tmp_path, body, extra, error):
@@ -4627,6 +4745,72 @@ def _compile_warmup_args(**overrides) -> SimpleNamespace:
         context_parallel_size=1,
     )
     return SimpleNamespace(**{**parser_defaults(), **defaults, **overrides})
+
+
+class TestWeightUpdateCheckOnTrainedLoad:
+    """The engines compare the first weight sync with the HF weights they load, which a trained checkpoint is not."""
+
+    @staticmethod
+    def _trainer(model_id: str | None = None) -> MegatronTrainerConfig:
+        return MegatronTrainerConfig(
+            trainer_id=model_id or "actor", model_id=model_id, role="actor", actor_index=0, overrides={}
+        )
+
+    @staticmethod
+    def _args(load: Path | None, **overrides) -> SimpleNamespace:
+        defaults = dict(
+            check_weight_update_equal=True,
+            requested_load=None if load is None else str(load),
+            ckpt_step=None,
+            lora_rank=0,
+            lora_adapter_path=None,
+            lora_train_only=False,
+            lora_sync_sends_base=True,
+        )
+        return SimpleNamespace(**(defaults | overrides))
+
+    def _check_enabled_after(
+        self, load: Path | None, *, trainers: list[MegatronTrainerConfig], ckpt_step=None
+    ) -> bool:
+        args = self._args(load, ckpt_step=ckpt_step)
+        _disable_weight_update_check_on_trained_load(args, trainers=trainers)
+        return args.check_weight_update_equal
+
+    @pytest.mark.parametrize("tracker", [None, "release"])
+    def test_a_trainer_starting_from_hf_weights_keeps_the_check(self, tmp_path: Path, tracker: str | None):
+        """No checkpoint yet, or a converted HF checkpoint, still loads the weights the engines hold."""
+        if tracker is not None:
+            (tmp_path / "latest_checkpointed_iteration.txt").write_text(tracker)
+
+        assert self._check_enabled_after(tmp_path, trainers=[self._trainer()])
+        assert self._check_enabled_after(None, trainers=[self._trainer()])
+
+    @pytest.mark.parametrize("ckpt_step", [None, 0])
+    def test_a_trainer_loading_a_training_checkpoint_turns_the_check_off(self, tmp_path: Path, ckpt_step):
+        if ckpt_step is None:
+            (tmp_path / "latest_checkpointed_iteration.txt").write_text("1")
+        else:
+            (tmp_path / f"iter_{ckpt_step:07d}").mkdir()
+
+        assert not self._check_enabled_after(tmp_path, trainers=[self._trainer()], ckpt_step=ckpt_step)
+
+    def test_one_resumed_policy_turns_the_check_off_for_the_run(self, tmp_path: Path):
+        """The engines snapshot and scramble at startup, before any trainer restores, so the flag is run-wide."""
+        resumed = tmp_path / "trainers" / "b"
+        resumed.mkdir(parents=True)
+        (resumed / "latest_checkpointed_iteration.txt").write_text("7")
+
+        assert self._check_enabled_after(tmp_path, trainers=[self._trainer("a")])
+        assert not self._check_enabled_after(tmp_path, trainers=[self._trainer("a"), self._trainer("b")])
+
+    def test_a_colocated_lora_sync_stops_resending_the_base_once_the_check_is_off(self, tmp_path: Path):
+        """The check made every sync rewrite the frozen base; without it the engines keep their own copy."""
+        (tmp_path / "latest_checkpointed_iteration.txt").write_text("1")
+        args = self._args(tmp_path, lora_rank=8, colocate=True, offload_rollout=True, lora_base_cpu_backup=True)
+
+        _disable_weight_update_check_on_trained_load(args, trainers=[self._trainer()])
+
+        assert not args.lora_sync_sends_base
 
 
 class TestValidateCompileWarmup:
