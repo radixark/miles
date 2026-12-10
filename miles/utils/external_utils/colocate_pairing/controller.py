@@ -75,7 +75,8 @@ class PairingController:
         if not gated_pods_and_base_gpu_ids:
             return
 
-        trainer_node_name = pods_by_coord[trainer_coord].spec.node_name
+        trainer_pod = pods_by_coord[trainer_coord]
+        trainer_node_name = trainer_pod.spec.node_name
         if not trainer_node_name:
             logger.info(
                 "Waiting for %s to be scheduled before releasing %s",
@@ -90,6 +91,7 @@ class PairingController:
                     inference_pod,
                     node_name=trainer_node_name,
                     base_gpu_id=base_gpu_id,
+                    trainer_pod_uid=trainer_pod.metadata.uid,
                     trainer_key=trainer_coord.key,
                 )
                 for inference_pod, base_gpu_id in gated_pods_and_base_gpu_ids
@@ -105,7 +107,9 @@ class PairingController:
                     exc_info=outcome,
                 )
 
-    async def _release(self, inference_pod: Pod, *, node_name: str, base_gpu_id: int, trainer_key: str) -> None:
+    async def _release(
+        self, inference_pod: Pod, *, node_name: str, base_gpu_id: int, trainer_pod_uid: str, trainer_key: str
+    ) -> None:
         logger.info(
             "Releasing %s onto gpu %s of %s, where %s runs",
             inference_pod.metadata.name,
@@ -119,6 +123,7 @@ class PairingController:
             body=release_patch(
                 node_name=node_name,
                 base_gpu_id=base_gpu_id,
+                trainer_pod_uid=trainer_pod_uid,
                 gates=gate_names(inference_pod),
                 annotations=inference_pod.metadata.annotations,
             ),

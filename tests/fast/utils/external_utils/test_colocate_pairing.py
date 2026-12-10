@@ -671,9 +671,9 @@ class TestAssertColocateSupported:
                 gpus_per_trainer_pod=8,
             )
 
-    def test_refuses_a_sub_node_trainer_pod(self):
-        """The device plugin hands the trainer arbitrary cards, so only a whole-node one owns every index."""
-        with pytest.raises(AssertionError, match="sub-node pod"):
+    def test_refuses_a_trainer_pod_narrower_than_the_node_the_run_declares(self):
+        """Engines pair with trainer pods by the declared node; a narrower trainer pod would split it with another."""
+        with pytest.raises(AssertionError, match="share its node slice"):
             _assert_colocate_supported(
                 num_gpus_per_node=GPUS_PER_NODE,
                 trainer_num_gpus_per_node=GPUS_PER_NODE,
@@ -741,12 +741,14 @@ def _release_patch(
     *,
     node_name: str = "gpu-7",
     base_gpu_id: int = 0,
+    trainer_pod_uid: str = "uid-trainer",
     gates: list[str] | None = None,
     annotations: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     return pairing_pods.release_patch(
         node_name=node_name,
         base_gpu_id=base_gpu_id,
+        trainer_pod_uid=trainer_pod_uid,
         gates=[pairing_pods._GATE_NAME] if gates is None else gates,
         annotations=_POD_ANNOTATIONS if annotations is None else annotations,
     )
@@ -770,7 +772,7 @@ class TestReleasePatch:
                 }
             },
         }
-        assert patch[2:] == [
+        assert patch[3:] == [
             {"op": "test", "path": "/spec/schedulingGates/0/name", "value": pairing_pods._GATE_NAME},
             {"op": "remove", "path": "/spec/schedulingGates/0"},
         ]
@@ -787,9 +789,19 @@ class TestReleasePatch:
 
     def test_writes_the_card_as_a_string_the_downward_api_can_serve(self):
         """A fieldRef reads an annotation, and an annotation value that is not a string is not valid."""
-        [operation] = [op for op in _release_patch(base_gpu_id=7) if str(op["path"]).startswith("/metadata")]
+        [operation] = [op for op in _release_patch(base_gpu_id=7) if op["path"].endswith("base-gpu-id")]
 
         assert operation["value"] == "7"
+
+    def test_names_the_trainer_pod_whose_cards_the_pod_takes(self):
+        """The device plugin picks the trainer pod's cards at runtime; the engine finds them under that pod's uid."""
+        patch = _release_patch(trainer_pod_uid="uid-1234")
+
+        assert patch[2] == {
+            "op": "add",
+            "path": "/metadata/annotations/miles.radixark.io~1paired-trainer-uid",
+            "value": "uid-1234",
+        }
 
     def test_never_replaces_the_map_of_a_pod_that_carries_annotations(self):
         """A whole-map add replaces it, dropping the chart's gpu meta and the platform's own bookkeeping."""
@@ -817,7 +829,7 @@ class TestReleasePatch:
 
         patch = _release_patch(gates=gates)
 
-        assert patch[2:] == [
+        assert patch[3:] == [
             {"op": "test", "path": "/spec/schedulingGates/1/name", "value": pairing_pods._GATE_NAME},
             {"op": "remove", "path": "/spec/schedulingGates/1"},
         ]
@@ -832,7 +844,7 @@ class TestReleasePatch:
         """A test op guards the whole patch, so a pod another pass released is never re-annotated."""
         patch = _release_patch(base_gpu_id=5)
 
-        assert [operation["op"] for operation in patch] == ["add", "add", "test", "remove"]
+        assert [operation["op"] for operation in patch] == ["add", "add", "add", "test", "remove"]
 
 
 class TestCoordinateOf:
@@ -925,8 +937,12 @@ def _controller(core_v1: Any, layout: PairingLayout | None = None) -> PairingCon
     return PairingController(config=_config(pools), core_v1=core_v1)
 
 
+def _trainer_uid(*coordinate: int) -> str:
+    return f"uid-{_pod_name(TRAINER_POOL_ID, *coordinate)}"
+
+
 def _base_gpu_id_written(body: list[dict[str, Any]]) -> str:
-    [operation] = [op for op in body if str(op["path"]).startswith("/metadata/annotations")]
+    [operation] = [op for op in body if str(op["path"]).endswith("base-gpu-id")]
     value = operation["value"]
     return value if isinstance(value, str) else value[BASE_GPU_ID_ANNOTATION]
 
@@ -942,7 +958,7 @@ class TestReconcile:
         assert core_v1.patched == [
             (
                 _pod_name(INFERENCE_POOL_ID, 0),
-                _release_patch(node_name="gpu-3"),
+                _release_patch(node_name="gpu-3", trainer_pod_uid=_trainer_uid(0)),
             )
         ]
 
@@ -960,7 +976,7 @@ class TestReconcile:
         assert core_v1.patched == [
             (
                 _pod_name(INFERENCE_POOL_ID, index),
-                _release_patch(node_name="gpu-3", base_gpu_id=index * 4),
+                _release_patch(node_name="gpu-3", base_gpu_id=index * 4, trainer_pod_uid=_trainer_uid(0, 0)),
             )
             for index in (0, 1)
         ]
@@ -1198,7 +1214,7 @@ class TestSeveralInferencePools:
         assert core_v1.patched == [
             (
                 _pod_name(DECODE_POOL_ID, 1),
-                _release_patch(node_name="gpu-4"),
+                _release_patch(node_name="gpu-4", trainer_pod_uid=_trainer_uid(0, 3)),
             )
         ]
 
@@ -1366,7 +1382,7 @@ class TestEventSequences:
             assert harness.core_v1.patched == [
                 (
                     _pod_name(INFERENCE_POOL_ID, 0),
-                    _release_patch(node_name="gpu-3"),
+                    _release_patch(node_name="gpu-3", trainer_pod_uid=_trainer_uid(0)),
                 ),
             ]
 
@@ -1380,7 +1396,7 @@ class TestEventSequences:
             assert harness.core_v1.patched == [
                 (
                     _pod_name(INFERENCE_POOL_ID, 1),
-                    _release_patch(node_name="gpu-9"),
+                    _release_patch(node_name="gpu-9", trainer_pod_uid=_trainer_uid(1)),
                 ),
             ]
 
