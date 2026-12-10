@@ -1633,6 +1633,30 @@ def miles_validate_args(args):
         )
 
     args.use_critic = args.advantage_estimator == "ppo"
+    if args.score_untrained_samples:
+        assert args.train_backend == "megatron" and not args.indep_dp, (
+            "--score-untrained-samples needs the micro-batch schedule computed on the rollout side, which only "
+            "the megatron backend without --indep-dp consumes"
+        )
+        assert all(trainer.pipeline_model_parallel_size == 1 for trainer in _trainer_args(args)), (
+            "--score-untrained-samples is unsupported with pipeline parallelism: only the last stage holds the "
+            "log-probs its metrics read, and the forward-only micro-batches are not grouped per virtual stage"
+        )
+        assert (
+            args.use_dynamic_batch_size
+        ), "--score-untrained-samples does nothing without --use-dynamic-batch-size, which alone leaves rows out"
+        # --skip-actor-forward-only, requested or resolved, is refused in _compute_skip_actor_forward_only_blockers
+        assert not args.use_rollout_logprobs or args.get_mismatch_metrics, (
+            "--score-untrained-samples does nothing for the actor under --use-rollout-logprobs without "
+            "--get-mismatch-metrics: the actor's forward-only pass is skipped"
+        )
+        assert (
+            args.advantage_estimator != "ppo"
+        ), "--score-untrained-samples is unsupported with a critic: its values cover only the trained samples"
+        assert not args.use_rollout_routing_replay and not args.use_rollout_indexer_replay, (
+            "--score-untrained-samples is untested with routing or indexer replay: the replayed decisions are "
+            "attached per training micro-batch"
+        )
     if args.use_critic:
         assert not args.indep_dp, (
             "Shared Actor/Critic PPO hands the critic outputs to a single trainer cell as external data; "
@@ -1770,12 +1794,16 @@ def miles_validate_args(args):
             getattr(hf_config, name, None)  # config-access-exempt: model families name the expert count differently
             for name in ("n_routed_experts", "num_experts", "num_local_experts")
         )
-        # trainer rank i sends only its own experts, so engine rank i of every engine must own exactly those
+        # trainer rank i sends only its own experts, so engine rank i % k of every engine must own exactly those: an
+        # engine is one expert shard group, all trainer ranks or, under HSDP, one replica's dp_shard ranks
         trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
-        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine == trainer_ranks, (
-            f"ICI weight transfer of a MoE model needs engines of {trainer_ranks} devices (one per trainer rank) "
-            f"with --sglang-ep-size {trainer_ranks}, got {args.rollout_num_gpus_per_engine} devices per engine and "
-            f"--sglang-ep-size {args.sglang_ep_size}; other expert splits would keep stale experts."
+        shard_group = trainer_ranks // args.dp_replicate_size
+        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine == shard_group, (
+            f"ICI weight transfer of a MoE model needs engines of {shard_group} devices (one per rank of the "
+            f"trainer's expert shard group: {trainer_ranks} trainer ranks / --dp-replicate-size "
+            f"{args.dp_replicate_size}) with --sglang-ep-size {shard_group}, got {args.rollout_num_gpus_per_engine} "
+            f"devices per engine and --sglang-ep-size {args.sglang_ep_size}; other expert splits would keep stale "
+            "experts."
         )
 
     if args.update_weight_transfer_mode == "http-lora":
@@ -2121,6 +2149,11 @@ def miles_validate_args(args):
 
     _resolve_event_logging(args)
     _resolve_sample_ownership_check(args)
+    # after the ownership checker is resolved, which they read; the rollout side splits every trainer's data with
+    # these, so they must hold under each trainer's overrides
+    trainer_args = _trainer_args(args)
+    args.sample_without_loss_has_no_gradient = all(map(_sample_without_loss_has_no_gradient, trainer_args))
+    args.zero_advantage_has_no_gradient = all(map(_zero_advantage_has_no_gradient, trainer_args))
 
     if args.use_rollout_indexer_replay:
         args.use_indexer_replay = True
@@ -2260,6 +2293,8 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
                 "sinkhorn" in args.moe_router_load_balancing_type,
             ),
             ("--use-rollout-entropy", args.use_rollout_entropy),
+            # only the forward-only pass scores the rows left out of training
+            ("--score-untrained-samples", args.score_untrained_samples),
             ("--true-on-policy-mode", args.true_on_policy_mode),
             ("--log-correct-samples", args.log_correct_samples),
             (
@@ -2556,3 +2591,64 @@ def _resolve_data_source_path(args: argparse.Namespace) -> None:
     if args.partial_rollout and args.data_source_path == _DEFAULT_DATA_SOURCE_PATH:
         args.data_source_path = "miles.rollout.data_source.LegacyRolloutDataSourceWithBuffer"
         logger.info("Partial rollout uses the legacy buffered data source by default")
+
+
+def _trainer_args(args) -> list[argparse.Namespace]:
+    if args.train_backend != "megatron" or args.megatron_config is None:
+        return [args]
+    return [
+        argparse.Namespace(**{**vars(args), **trainer.overrides})
+        for trainer in resolve_megatron_config(args, base_args={}).trainers
+    ]
+
+
+def _sample_without_loss_has_no_gradient(args) -> bool:
+    """Whether a sample whose loss is identically zero contributes exactly nothing to the update, so the trainer
+    can leave it out. Each condition below names something outside the loss that the sample's forward feeds, or
+    a count that leaving it out would change."""
+    if (
+        # the MTP heads train on every forwarded token, whatever its advantage or loss mask
+        args.enable_mtp_training
+        # a custom model or loss may add such terms
+        or args.custom_model_provider_path is not None
+        or args.loss_type == "custom_loss"
+        # the per-token loss is normalized by the tokens the trainer sees, and a fully masked sample counts as one
+        or args.calculate_per_token_loss
+        # witness ids and sample ownership are allocated for every row before the delayed split
+        or (args.delay_split_train_data_by_dp and (args.enable_witness or args.enable_sample_ownership_checker))
+    ):
+        return False
+    if args.train_backend != "megatron":
+        return True
+    aux_loss_coeffs = (
+        args.moe_aux_loss_coeff if isinstance(args.moe_aux_loss_coeff, list) else [args.moe_aux_loss_coeff]
+    )
+    # the router's auxiliary losses, its expert-bias update and the DSA indexer's KL loss count every
+    # forwarded token
+    return (
+        all(coeff == 0 for coeff in aux_loss_coeffs)
+        and not args.moe_z_loss_coeff
+        and not (args.moe_router_enable_expert_bias and args.moe_router_bias_update_rate != 0)
+        and not args.dsa_indexer_loss_coeff
+    )
+
+
+def _zero_advantage_has_no_gradient(args) -> bool:
+    """Whether a sample whose advantage is exactly zero contributes exactly nothing to the gradient, so the trainer
+    can leave it out. That holds only while the advantage is the per-sample reward itself and multiplies every
+    term of the loss; each condition below names a term or a rescaling that would break it."""
+    return (
+        _sample_without_loss_has_no_gradient(args)
+        and args.loss_type == "policy_loss"
+        # the advantage of every token is the sample's normalized reward
+        and args.advantage_estimator in ("grpo", "gspo")
+        and args.kl_coef == 0
+        and not args.use_opd
+        and not args.normalize_advantages
+        # loss terms that do not carry the advantage
+        and args.entropy_coef == 0
+        and not args.use_kl_loss
+        # user functions may add such terms
+        and args.custom_tis_function_path is None
+        and args.custom_pg_loss_reducer_function_path is None
+    )
