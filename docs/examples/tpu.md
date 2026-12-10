@@ -69,27 +69,3 @@ their mean accuracy.
 | mean response length (tokens) | 3,434 | 3,691 |
 
 Synchronous and fully async GRPO reach the same accuracy: AIME 2024 roughly doubles, from 0.20-0.23 to about 0.48-0.49.
-
-## Performance
-
-![Step time](https://raw.githubusercontent.com/radixark/miles/main/examples/tpu/qwen3_4b_step_time.png)
-
-Medians over every step after the first 10:
-
-| | GRPO, synchronous | GRPO, fully async + TIS |
-|---|---|---|
-| step time (s) | 88.7 | 56.9 |
-| trainer waiting for rollouts (s) | 68.9 | 37.0 |
-| log-probs (s) | 4.3 | 4.5 |
-| actor train (s) | 14.8 | 15.7 |
-| weight sync over ICI (s) | 0.94 | 0.97 |
-| actor train tokens/s, 4 devices | 31,210 | 31,699 |
-| actor train TFLOPS per device | 222 | 227 |
-| rollout tokens/s per device | 1,676 | 3,299 |
-| hours for the run | 29.4 | 19.9 |
-
-- **Rollouts bound both recipes.** The trainer spends 20 s a step on log-probs, the actor update and the weight sync,
-  and waits for samples the rest of the time. The actor update runs at about 220 TFLOPS per device, 19% of v7x's
-  1,153.5 bf16 TFLOPS per TensorCore (model FLOPs, not counting gradient-checkpointing recompute).
-- **Fully async cuts the step by 36%** (89 s to 57 s) at the same accuracy: the engine generates the next batch while the
-  trainer trains, so a step costs roughly the longer of the two instead of their sum.
