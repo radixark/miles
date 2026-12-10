@@ -5,6 +5,7 @@ import logging
 import os
 import queue
 import shutil
+import uuid
 from argparse import Namespace
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -97,6 +98,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
         self._checkpoint_index: CheckpointIndex | None = None
         self._baseline_captured = False
         self._snapshot_file_version = 0
+        self._stream_id: str | None = None  # set on rank 0, the only rank that asks engines to pull
         self._max_bytes = -1
         self._free_q: queue.Queue = queue.Queue()
         self._pool_size = 0
@@ -199,6 +201,8 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
         # a prior run's versions would apply against the wrong base; start the dir clean
         pulls = []
         if dist.get_rank() == 0:
+            # Version numbers restart here, so hosts must not compare them with a previous stream's.
+            self._stream_id = uuid.uuid4().hex
             shutil.rmtree(self.delta_dir, ignore_errors=True)
             os.makedirs(self.delta_dir, exist_ok=True)
             if self._post_write_hook is not None:
@@ -210,6 +214,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                         target_version=0,
                         local_checkpoint_dir=self.args.update_weight_local_checkpoint_dir,
                         source_dir=self.args.update_weight_disk_dir,
+                        stream_id=self._stream_id,
                     )
                 )
                 for client in self.rollout_engines
@@ -396,6 +401,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                             target_version=self._snapshot_file_version,
                             local_checkpoint_dir=self.args.update_weight_local_checkpoint_dir,
                             source_dir=self.args.update_weight_disk_dir,
+                            stream_id=self._stream_id,
                         )
                     )
                     for client in self.rollout_engines
