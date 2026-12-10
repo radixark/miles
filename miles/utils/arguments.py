@@ -2286,7 +2286,7 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
             ("--moe-router-force-biased", args.moe_router_force_biased is not None),
             (
                 "--moe-router-load-balancing-type sinkhorn",
-                "sinkhorn" in args.moe_router_load_balancing_type,
+                "sinkhorn" in (args.moe_router_load_balancing_type or ()),
             ),
             ("--use-rollout-entropy", args.use_rollout_entropy),
             # only the forward-only pass scores the rows left out of training

@@ -26,6 +26,8 @@ def test_bridge_provider_receives_backend_runtime_options_and_preserves_unset_ov
         decoder_last_pipeline_num_layers=7 if explicit_options else None,
         moe_router_bias_update_rate=0.125 if explicit_options else None,
         moe_aux_loss_coeff=0.25 if explicit_options else None,
+        moe_router_load_balancing_type="seq_aux_loss" if explicit_options else None,
+        moe_z_loss_coeff=0.001 if explicit_options else None,
         fp4="e2m1",
         fp4_param_gather=True,
         first_last_layers_bf16=True,
@@ -37,6 +39,8 @@ def test_bridge_provider_receives_backend_runtime_options_and_preserves_unset_ov
         num_layers_in_last_pipeline_stage=13,
         moe_router_bias_update_rate=0.5,
         moe_aux_loss_coeff=0.75,
+        moe_router_load_balancing_type="global_aux_loss",
+        moe_z_loss_coeff=None,
     )
     same_name_fields = set(vars(args.backend)) - {
         "dsa_kernel_backend",
@@ -45,6 +49,8 @@ def test_bridge_provider_receives_backend_runtime_options_and_preserves_unset_ov
         "pipeline_model_parallel_layout",
         "moe_router_bias_update_rate",
         "moe_aux_loss_coeff",
+        "moe_router_load_balancing_type",
+        "moe_z_loss_coeff",
         # renamed on the way to the provider, as in core_transformer_config_from_args
         "fp8_param_gather",
         "fp4_param_gather",
@@ -63,6 +69,8 @@ def test_bridge_provider_receives_backend_runtime_options_and_preserves_unset_ov
     assert provider.num_layers_in_last_pipeline_stage == (7 if explicit_options else 13)
     assert provider.moe_router_bias_update_rate == (0.125 if explicit_options else 0.5)
     assert provider.moe_aux_loss_coeff == (0.25 if explicit_options else 0.75)
+    assert provider.moe_router_load_balancing_type == ("seq_aux_loss" if explicit_options else "global_aux_loss")
+    assert provider.moe_z_loss_coeff == (0.001 if explicit_options else None)
     assert provider.dsa_kernel_backend == "cudnn"
 
 

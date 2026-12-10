@@ -3,6 +3,9 @@ from argparse import ArgumentParser
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.schema import A, Arg, BaseConfig
 
+# Megatron-LM's router-loss flags, which bridge mode forwards onto the provider only when stated.
+MOE_ROUTER_LOSS_ARGS = ("moe_router_load_balancing_type", "moe_aux_loss_coeff", "moe_z_loss_coeff")
+
 
 class CustomMegatronPluginsConfig(BaseConfig):
     """
@@ -22,6 +25,15 @@ class CustomMegatronPluginsConfig(BaseConfig):
         CustomFunctionConfig | None,
         Arg(),
     ] = None
+
+    @classmethod
+    def add_arguments(cls, parser: ArgumentParser) -> None:
+        super().add_arguments(parser=parser)
+        # Megatron-LM's defaults (aux_loss, 0.0, None) cannot be told from a stated value in bridge mode: left None,
+        # an omitted flag keeps the Bridge provider's router losses. set_default_megatron_args restores Megatron's
+        # default on the raw path.
+        dests = {action.dest for action in parser._actions}
+        parser.set_defaults(**{dest: None for dest in MOE_ROUTER_LOSS_ARGS if dest in dests})
 
 
 class Dsv4MegatronPluginsConfig(BaseConfig):
