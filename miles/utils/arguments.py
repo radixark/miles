@@ -2106,10 +2106,16 @@ def validate_skip_actor_forward_only(args) -> None:
 
 def _resolve_skip_actor_forward_only(args) -> bool:
     """Whether the run drops the actor's forward-only scoring pass. An explicit choice is kept (and a requested skip
-    validated); left unset, the pass is dropped exactly when these arguments show it recomputes what the training
-    forward already yields."""
+    validated); left unset, the pass is dropped when these arguments show it recomputes what the training forward
+    already yields."""
     if args.skip_actor_forward_only is None:
-        return not (_compute_unrequested_skip_blockers(args) or _compute_skip_actor_forward_only_blockers(args))
+        # short-circuit: a rollout-only run has no trainer arguments to ask about
+        blockers = _compute_unrequested_skip_blockers(args) or _compute_skip_actor_forward_only_blockers(args)
+        logger.info(
+            "--skip-actor-forward-only unset: "
+            + (f"the actor's forward-only pass runs: {blockers[0]}" if blockers else "the redundant pass is skipped")
+        )
+        return not blockers
     if args.skip_actor_forward_only:
         validate_skip_actor_forward_only(args)
     return args.skip_actor_forward_only
