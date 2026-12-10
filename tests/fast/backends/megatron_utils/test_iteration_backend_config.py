@@ -6,12 +6,14 @@ import pytest
 import torch
 from tests.fast.backends.megatron_utils.sdk_config_fixtures import _ModelSdk, _SdkModel, model_sdk
 from tests.fast.fixtures.args_fixtures import make_trainer_args
+from tests.fast.fixtures.hook_consumer_fixtures import _hook
 
 from miles.backends.training_utils.data.rollout import DataIterator
 from miles.backends.training_utils.types import TrainStepOutcome
 from miles.utils.audit_utils.event_logger import logger as event_logger_module
 from miles.utils.audit_utils.event_logger.logger import EventLogger
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
+from miles.utils.function_registry import function_registry
 
 __all__ = ["model_sdk"]
 
@@ -129,6 +131,75 @@ class TestBackendTrainLoopOptions:
         assert disable.call_count == collect.call_count == int(manual_gc)
         reduced.assert_called_once_with()
         cleaned.assert_called_once_with()
+
+    @staticmethod
+    def _train_with_after_train_step_hook(model_sdk: _ModelSdk, hook_metrics: dict[str, float]) -> list[tuple]:
+        hook = _hook()
+        args = make_trainer_args(
+            manual_gc=False,
+            calculate_per_token_loss=False,
+            overlap_grad_reduce=False,
+            overlap_param_gather=False,
+            align_param_gather=False,
+            use_distributed_optimizer=False,
+            debug_disable_optimizer=True,
+            enable_mtp_training=False,
+            reset_optimizer_states=False,
+            seq_length=8,
+            decoder_seq_length=8,
+            micro_batch_size=1,
+            enable_sample_ownership_checker=False,
+            enable_witness=False,
+            save_local_weight_checksum=False,
+            dumper_enable=False,
+            use_sampling_support_replay=False,
+            ci_test=False,
+            trainer_model_id=None,
+            custom_megatron_after_train_step_hook_path=hook,
+        )
+        calls = []
+
+        def after_train_step(
+            view, rollout_id, step_id, model, optimizer, opt_param_scheduler, num_microbatches, log_metrics
+        ):
+            calls.append(
+                (view.hook_marker, rollout_id, step_id, model, optimizer, opt_param_scheduler, num_microbatches)
+            )
+            log_metrics(hook_metrics)
+
+        with function_registry.temporary(hook.path, after_train_step):
+            model_sdk.module.train(
+                args=args,
+                rollout_id=2,
+                model=[model_sdk.model],
+                optimizer=None,
+                opt_param_scheduler=None,
+                data_iterator=[DataIterator({}, micro_batch_size=1)],
+                num_microbatches=[4],
+                num_rollouts=[8],
+                witness_info=None,
+                attempt=0,
+            )
+        return calls
+
+    def test_the_after_train_step_hook_runs_each_step_and_its_metrics_are_logged(
+        self, model_sdk: _ModelSdk, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The hook gets the step's operands and microbatch count, and what it passes to log_metrics is logged."""
+        event_logger = EventLogger(log_dir=tmp_path, source=SimpleProcessIdentity(component="main"))
+        monkeypatch.setattr(event_logger_module, "_event_logger", event_logger)
+
+        calls = self._train_with_after_train_step_hook(model_sdk, {"router_load_entropy": 0.75})
+
+        assert calls == [(41, 2, 0, [model_sdk.model], None, None, 4)]
+        records = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
+        [metric] = [record for record in records if record["type"] == "metric"]
+        assert metric["metrics"]["train/router_load_entropy"] == 0.75
+
+    @pytest.mark.parametrize("name", ["grad_norm", "step"])
+    def test_an_after_train_step_metric_miles_already_logs_is_refused(self, model_sdk: _ModelSdk, name: str) -> None:
+        with pytest.raises(ValueError, match=name):
+            self._train_with_after_train_step_hook(model_sdk, {name: 1.0})
 
     def test_negative_backend_manual_gc_interval_is_rejected_before_pipeline_execution(
         self, model_sdk: _ModelSdk
