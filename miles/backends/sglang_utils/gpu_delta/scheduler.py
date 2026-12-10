@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import os
 import socket
+import time
 import uuid
 from functools import partial
 
+import torch
 from sglang.srt.managers.io_struct import ContinueGenerationReqInput, PauseGenerationReqInput
-from torch.distributed import gather_object
+from torch.distributed import ReduceOp, gather_object
 
 from miles.backends.sglang_utils.gpu_delta import io as delta_io
 from miles.backends.sglang_utils.gpu_delta.session import DeltaSession
@@ -22,6 +24,29 @@ _FAILED_STATES = frozenset({"FAILED", "POISONED"})
 _SUCCEEDED_STATES = frozenset(
     {"IDLE", "CLEARED", "PREPARING", "PREPARED", "ABORTED", "APPLYING", "APPLIED", "RESUMING", "RESUMED"}
 )
+_HICACHE_DRAIN_TIMEOUT_S = 10.0
+_HICACHE_DRAIN_POLL_S = 0.001
+
+
+def _hicache_pending(tree_cache) -> bool:
+    if tree_cache.ongoing_write_through or tree_cache.ongoing_load_back:
+        return True
+    if tree_cache.enable_storage:
+        if tree_cache.ongoing_prefetch or tree_cache.ongoing_backup:
+            return True
+        pipeline = getattr(  # config-access-exempt: UnifiedRadixCache buffer_only mode exposes buffer_pipeline; HiRadixCache omits it
+            tree_cache, "buffer_pipeline", None
+        )
+        if pipeline is not None and not pipeline.is_idle():
+            return True
+    return False
+
+
+def _hicache_consensus(tree_cache, pending: bool, timed_out: bool) -> tuple[bool, bool]:
+    """Agree across tree_cache's collective group before entering check_hicache_events()."""
+    state = torch.tensor([int(pending), int(timed_out)], dtype=torch.int, device="cpu")
+    tree_cache._all_reduce(state, ReduceOp.MAX)
+    return bool(state[0].item()), bool(state[1].item())
 
 
 def _succeeded(state: str) -> bool:
@@ -215,6 +240,32 @@ class GpuDeltaSchedulerControl:
             raise ValueError(f"unknown GPU delta pause mode: {pause_mode}")
         return partial(self.scheduler.pause_generation, request)
 
+    def _drain_hicache(self) -> None:
+        tree_cache = self.scheduler.tree_cache
+        deadline = time.monotonic() + _HICACHE_DRAIN_TIMEOUT_S
+        synced = False
+        while True:
+            pending, timed_out = _hicache_consensus(
+                tree_cache, _hicache_pending(tree_cache), time.monotonic() >= deadline
+            )
+            if not pending or timed_out:
+                return
+            if not synced:
+                # pause_generation(retract) can enqueue write_through DMA while draining the
+                # overlap tail; sync once so completed local transfers clear on the first poll.
+                self.scheduler.device_module.synchronize()
+                synced = True
+            else:
+                time.sleep(_HICACHE_DRAIN_POLL_S)
+            tree_cache.check_hicache_events()
+
+    def _flush_cache(self) -> bool:
+        if getattr(  # config-access-exempt: lightweight test stubs omit SGLang's HiCache attribute
+            self.scheduler, "enable_hierarchical_cache", False
+        ):
+            self._drain_hicache()
+        return self.scheduler.flush_cache(empty_cache=False)
+
     def _resume_generation(self, request, version):
         # Serving model identity can differ from the delta stream sequence.
         self.scheduler.record_weight_version_change(
@@ -236,7 +287,7 @@ class GpuDeltaSchedulerControl:
                 request.session_id,
                 self._pause_and_fence,
                 self._pause_generation(request.pause_mode),
-                (lambda: self.scheduler.flush_cache(empty_cache=False)) if request.pause_mode == "retract" else None,
+                self._flush_cache if request.pause_mode == "retract" else None,
                 pause_mode=request.pause_mode,
             )
         elif isinstance(request, delta_io.ResumeGpuDeltaReqInput):
