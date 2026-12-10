@@ -196,7 +196,11 @@ def build_datum(input_tokens: list[int], inputs: dict[str, list], index: int) ->
     datum = {"tokens": input_tokens + targets[-1:], "target_len": len(targets), "target_tokens": targets}
     for wire_key, datum_key in LOSS_INPUT_KEYS.items():
         if wire_key in inputs:
-            datum[datum_key] = [float(value) for value in inputs[wire_key]]
+            datum[datum_key] = (
+                list(inputs[wire_key])
+                if wire_key == "answer_position"
+                else [float(value) for value in inputs[wire_key]]
+            )
     return datum
 
 
