@@ -2,6 +2,7 @@ import sys
 
 import pytest
 
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.launch_scripts.model_args_harness import expand_model_args
 from tests.fast.launch_scripts.py_harness import (
     REPO_ROOT,
@@ -10,6 +11,8 @@ from tests.fast.launch_scripts.py_harness import (
     import_launch_script,
     install_command_recorder,
 )
+
+register_cpu_ci(est_time=15, suite="stage-a-cpu", labels=[])
 
 
 @pytest.fixture
