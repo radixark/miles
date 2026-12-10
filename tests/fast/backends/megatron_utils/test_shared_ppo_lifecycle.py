@@ -1,4 +1,5 @@
 import importlib
+import inspect
 import sys
 from argparse import Namespace
 from collections.abc import Iterator
@@ -394,16 +395,29 @@ def test_update_weights_only_uses_temporary_process_groups_when_asleep(actor_mod
     worker.weight_updater.receiver_pool.assert_called_once_with("rollout")
 
 
-def _lifecycle_worker(actor_module, monkeypatch, asleep):
+def _lifecycle_worker(
+    actor_module, monkeypatch, asleep, *, lora_attached: bool = False, role: str = "actor", **args_overrides
+):
     worker = object.__new__(actor_module.MegatronTrainRayActor)
     worker._config_snapshot_train_recorded = True
-    worker.args = make_trainer_args(
+    worker.role = role
+    worker.with_ref = False
+    worker.with_opd_teacher = False
+    defaults = dict(
         offload_train=True,
+        offload_train_target="cpu",
+        colocate=False,
+        keep_old_actor=False,
+        lora_rank=0,
+        lora_adapter_path=None,
+        lora_train_only=False,
         rematerialize_param_from_master_weight=False,
         clear_quantized_weight_workspaces_on_offload=False,
     )
+    worker.args = make_trainer_args(**(defaults | args_overrides))
     worker._asleep = asleep
     worker._grad_buffer_paused = False
+    worker._lora_attached = lora_attached
     saver = Mock()
     reload_groups = Mock()
     monkeypatch.setattr(actor_module, "torch_memory_saver", saver)
@@ -412,7 +426,6 @@ def _lifecycle_worker(actor_module, monkeypatch, asleep):
     monkeypatch.setattr(actor_module, "destroy_process_groups", Mock())
     monkeypatch.setattr(actor_module, "reload_process_groups", reload_groups)
     monkeypatch.setattr(actor_module, "is_first_replica_megatron_main_rank", lambda: False)
-    monkeypatch.setattr(actor_module, "is_lora_enabled", lambda _args: False)
     return worker, saver, reload_groups
 
 
@@ -465,10 +478,18 @@ def test_wake_up_resumes_offloaded_model_once(actor_module, monkeypatch):
     assert worker._asleep is False
 
 
-def test_lora_sleep_pauses_the_grad_buffers_and_wake_up_resumes_them(actor_module, monkeypatch):
-    """The LoRA grad buffers have no host backup, so a sleep that leaves them out keeps them on the GPU."""
-    worker, saver, _ = _lifecycle_worker(actor_module, monkeypatch, asleep=False)
-    monkeypatch.setattr(actor_module, "lora_rollout_enabled", lambda _args: True)
+@pytest.mark.parametrize("lora_train_only", [False, True], ids=["rollout-lora", "train-only"])
+def test_lora_sleep_pauses_the_grad_buffers_and_wake_up_resumes_them(actor_module, monkeypatch, lora_train_only):
+    """LoRA adapter params live in the unbacked param_buffer region, so sleep() must pause only
+    grad_buffer and default (never tag=None) regardless of --lora-train-only."""
+    worker, saver, _ = _lifecycle_worker(
+        actor_module,
+        monkeypatch,
+        asleep=False,
+        lora_attached=True,
+        lora_rank=8,
+        lora_train_only=lora_train_only,
+    )
 
     worker.sleep()
     worker.wake_up()
@@ -477,10 +498,19 @@ def test_lora_sleep_pauses_the_grad_buffers_and_wake_up_resumes_them(actor_modul
     assert saver.resume.call_args_list == [call(tag="default"), call(tag="grad_buffer")]
 
 
-def test_offload_grad_buffer_frees_them_once_and_sleep_does_not_pause_them_again(actor_module, monkeypatch):
+@pytest.mark.parametrize("lora_train_only", [False, True], ids=["rollout-lora", "train-only"])
+def test_offload_grad_buffer_frees_them_once_and_sleep_does_not_pause_them_again(
+    actor_module, monkeypatch, lora_train_only
+):
     """offload_grad_buffer() and sleep() must pause the grad buffers exactly once between them."""
-    worker, saver, _ = _lifecycle_worker(actor_module, monkeypatch, asleep=False)
-    monkeypatch.setattr(actor_module, "lora_rollout_enabled", lambda _args: True)
+    worker, saver, _ = _lifecycle_worker(
+        actor_module,
+        monkeypatch,
+        asleep=False,
+        lora_attached=True,
+        lora_rank=8,
+        lora_train_only=lora_train_only,
+    )
 
     worker.offload_grad_buffer()
     worker.offload_grad_buffer()
@@ -490,6 +520,144 @@ def test_offload_grad_buffer_frees_them_once_and_sleep_does_not_pause_them_again
     assert saver.pause.call_args_list == [call(tag="grad_buffer"), call(tag="default")]
     assert saver.resume.call_args_list == [call(tag="default"), call(tag="grad_buffer")]
     assert worker._grad_buffer_paused is False
+
+
+@pytest.mark.parametrize("lora_train_only", [False, True], ids=["rollout-lora", "train-only"])
+def test_critic_with_lora_args_pauses_all_regions_and_rejects_offload_grad_buffer(
+    actor_module, monkeypatch, lora_train_only
+):
+    """A critic worker attaches no LoRA adapters (its param_buffer keeps a TMS host backup), so
+    sleep/wake must pause/resume all regions instead of keeping critic weights on GPU."""
+    worker, saver, _ = _lifecycle_worker(
+        actor_module,
+        monkeypatch,
+        asleep=False,
+        lora_attached=False,
+        role="critic",
+        lora_rank=8,
+        lora_train_only=lora_train_only,
+    )
+
+    with pytest.raises(AssertionError, match="only LoRA"):
+        worker.offload_grad_buffer()
+
+    worker.sleep()
+    worker.wake_up()
+
+    assert saver.pause.call_args_list == [call(tag=None)]
+    assert saver.resume.call_args_list == [call(tag=None)]
+
+
+def test_colocated_lora_train_only_disables_host_weight_backup_without_model_switches(actor_module, monkeypatch):
+    """Pins the existing backup invariant: colocated --lora-train-only without model switches reads
+    TMS backups for the frozen base and creates no TensorBackuper copy of the adapters, so sleep()
+    must not pause param_buffer."""
+    worker, _, _ = _lifecycle_worker(
+        actor_module,
+        monkeypatch,
+        asleep=False,
+        lora_attached=True,
+        colocate=True,
+        offload_train=True,
+        offload_train_target="cpu",
+        lora_rank=8,
+        lora_train_only=True,
+    )
+
+    assert worker._weight_sync_reads_tms_backup is True
+    assert worker._enable_weight_backup is False
+
+
+@pytest.mark.parametrize(
+    ("role", "lora_attached", "expected_pause_calls"),
+    [
+        ("actor", True, [call(tag="grad_buffer"), call(tag="default")]),
+        ("critic", False, [call(tag=None)]),
+    ],
+    ids=["lora-train-only-actor", "critic-with-lora-args"],
+)
+def test_init_derives_lora_attached_from_model_before_initial_sleep(
+    actor_module, monkeypatch, role, lora_attached, expected_pause_calls
+):
+    """init() must derive _lora_attached from is_lora_model(self.model) before its initial sleep()
+    so a --lora-train-only actor keeps param_buffer resident while a critic pauses all regions."""
+    args = make_trainer_args(
+        colocate=True,
+        offload_train=True,
+        offload_train_target="cpu",
+        keep_old_actor=False,
+        lora_rank=8,
+        lora_adapter_path=None,
+        lora_train_only=True,
+        rematerialize_param_from_master_weight=False,
+        clear_quantized_weight_workspaces_on_offload=False,
+        debug_train_only=True,
+        debug_rollout_only=False,
+        start_rollout_id=None,
+        vocab_size=32,
+        non_persistent_ckpt_type=None,
+    )
+    worker = object.__new__(actor_module.MegatronTrainRayActor)
+    worker._config_snapshot_train_recorded = True
+    worker.args = args
+    worker.role = role
+    worker.with_ref = False
+    worker.with_opd_teacher = False
+    worker._rank = 0
+    worker._last_rollout_id = None
+    worker._heartbeat = Mock()
+    worker.tokenizer = SimpleNamespace(vocab_size=32)
+    parallel = SimpleNamespace(
+        cp=SimpleNamespace(size=1),
+        train_parallel_config=lambda **_kw: None,
+    )
+    saver = Mock()
+    chunk = SimpleNamespace(lora_attached=lora_attached)
+
+    monkeypatch.setattr(actor_module.TrainRayActor, "_init_common", lambda *a, **kw: None)
+    monkeypatch.setattr(actor_module, "monkey_patch_torch_dist", lambda: None)
+    monkeypatch.setattr(actor_module, "all_replay_managers", [])
+    monkeypatch.setattr(actor_module, "routing_replay_manager", SimpleNamespace(enabled=False))
+    monkeypatch.setattr(actor_module, "init", lambda *a, **kw: None)
+    monkeypatch.setattr(actor_module, "fault_hook_controller", SimpleNamespace(configure=lambda **kw: None))
+    monkeypatch.setattr(actor_module, "is_first_replica_megatron_main_rank", lambda: False)
+    monkeypatch.setattr(actor_module, "TrainProfiler", lambda _args: SimpleNamespace(on_init_end=lambda: None))
+    monkeypatch.setattr(worker, "load_hf_assets", lambda: None)
+    monkeypatch.setattr(actor_module, "get_parallel_state", lambda: parallel)
+    monkeypatch.setattr(actor_module.dist, "barrier", lambda **kw: None)
+    monkeypatch.setattr(actor_module, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(actor_module, "build_model_and_optimizer", lambda *_a, **_kw: ([chunk], None, None))
+    monkeypatch.setattr(actor_module, "RandomState", SimpleNamespace(capture=lambda: None))
+    monkeypatch.setattr(actor_module, "verify_megatron_parallel_state", lambda _model: None)
+    monkeypatch.setattr(actor_module, "TensorBackuper", SimpleNamespace(create=lambda **_kw: Mock()))
+    monkeypatch.setattr(
+        worker,
+        "_load_state_core",
+        lambda **_kw: SimpleNamespace(start_rollout_id=0, loaded_from_ckpt=False),
+    )
+    monkeypatch.setattr(worker, "_load_auxiliary_checkpoints", lambda: None)
+    monkeypatch.setattr(worker, "_init_weight_updater_and_publisher", lambda **_kw: None)
+    monkeypatch.setattr(actor_module, "torch_memory_saver", saver)
+    monkeypatch.setattr(actor_module, "clear_memory", Mock())
+    monkeypatch.setattr(actor_module, "print_memory", Mock())
+    monkeypatch.setattr(actor_module, "destroy_process_groups", Mock())
+
+    ckpt_cfg = SimpleNamespace(
+        apply=lambda _backend: nullcontext(),
+        resume_from_ckpt=False,
+        adapter_no_load_optim=False,
+    )
+    inspect.unwrap(actor_module.MegatronTrainRayActor.init)(
+        worker,
+        args=args,
+        role=role,
+        ckpt_load_config=ckpt_cfg,
+        indep_dp_info=SimpleNamespace(quorum_id=0, cell_index=0),
+        indep_dp_store_addr=None,
+    )
+
+    assert worker._lora_attached is lora_attached
+    assert saver.pause.call_args_list == expected_pause_calls
 
 
 def _actor_train_args(**overrides):

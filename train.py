@@ -11,7 +11,7 @@ from miles.utils import checkpoint_decay
 from miles.utils.async_utils import Disposer, with_disposer
 from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
 from miles.utils.ft_utils.mini_ft_controller import maybe_start_mini_ft_controller
-from miles.utils.lora.utils import lora_rollout_enabled
+from miles.utils.lora.utils import is_lora_enabled
 from miles.utils.misc import should_run_periodic_action
 from miles.utils.orchestration_utils import (
     OrchestratorStartupInfo,
@@ -162,7 +162,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         if rollout_id + 1 < args.num_rollout or eval_due:
             if args.colocate_memory_peak_device == "gpu":
                 await actor_model.clear_memory()
-                if lora_rollout_enabled(args):
+                # Only Megatron LoRA actors keep unbacked grad buffers; TorchTitan has no offload_grad_buffer().
+                if is_lora_enabled(args) and args.train_backend == "megatron":
                     await actor_model.offload_grad_buffer()
                 await inference_controller.onload_weights()
                 await offload_train()

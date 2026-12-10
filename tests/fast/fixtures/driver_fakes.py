@@ -103,8 +103,14 @@ class FakeInferenceController:
     async def onload_kv(self) -> None:
         self.events.append("onload_kv")
 
+    async def offload_kv(self) -> None:
+        self.events.append("offload_kv")
+
     async def onload_weights(self) -> None:
         self.events.append("onload_weights")
+
+    async def offload_weights(self) -> None:
+        self.events.append("offload_weights")
 
     async def offload(self, tags: list[str]) -> None:
         self.events.append(f"offload:{','.join(tags)}")
@@ -148,6 +154,9 @@ class FakeTrainingModel:
 
     async def clear_memory(self) -> None:
         self.events.append(f"{self.role}_clear_memory")
+
+    async def offload_grad_buffer(self) -> None:
+        self.events.append(f"{self.role}_offload_grad_buffer")
 
     async def dispose(self) -> None:
         self.events.append(f"{self.role}_dispose")
