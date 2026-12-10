@@ -820,6 +820,31 @@ async def test_a_new_inflight_session_waits_for_its_own_save_not_for_saves_made_
     assert calls[-3:] == ["publish_adapter", "sample", "publish_adapter"], "save 3 is published behind the sample"
 
 
+async def test_samples_queued_behind_a_failed_inflight_publication_share_its_error(service, monkeypatch):
+    model_id = await created_model(service)
+    await _inflight_save(service, model_id, 1)
+    await asyncio.gather(*service._publish_tasks)
+    gate = asyncio.Event()
+
+    async def hanging_engine(lora_name, lora_path):
+        service.backend.calls.append(("publish_adapter", {"lora_name": lora_name, "lora_path": lora_path}))
+        await gate.wait()
+        return {"error": "engine-1 timed out"}
+
+    monkeypatch.setattr(service.backend, "publish_adapter", hanging_engine)
+    second = await _inflight_save(service, model_id, 2)
+    queued = [service.submit_sample("tenant", _sample_payload(second, seq_id))[0] for seq_id in range(3)]
+    await asyncio.sleep(0)
+    gate.set()
+
+    for request_id in queued:
+        future = await await_settled(service, "tenant", request_id)
+        assert future.state == FAILED and future.error == "engine-1 timed out"
+    assert len(service.backend.named("publish_adapter")) == 2, "one attempt for save 2, not one per queued sample"
+    assert (await _inflight_sample(service, second, 3)).state == FAILED, "a later sample tries again"
+    assert len(service.backend.named("publish_adapter")) == 3
+
+
 async def test_deleting_the_newest_inflight_export_fails_its_session_not_the_gateway(service):
     model_id = await created_model(service)
     session = await _inflight_save(service, model_id, 1)

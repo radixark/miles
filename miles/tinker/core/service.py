@@ -575,7 +575,10 @@ class TinkerService:
         Saves reach an engine in order and only from here, so an engine holding the adapter never holds a save
         older than ``published_save``."""
         inflight = record.inflight
+        attempts = inflight.publish_attempts
         async with inflight.publish_lock:
+            if inflight.publish_attempts != attempts and inflight.publish_error is not None:
+                return inflight.publish_error
             while inflight.published_save < (inflight.latest_save if floor is None else floor) or not (
                 await self._engines_hold_inflight_adapter(inflight)
             ):
@@ -592,10 +595,14 @@ class TinkerService:
                         outcome = {"error": f"inflight save {tinker_path!r} was deleted"}
                     else:
                         outcome = await self.backend.publish_adapter(inflight_lora_name(record.model_id), export[2])
-                if "error" in outcome:
+                inflight.publish_attempts += 1
+                inflight.publish_error = outcome.get("error")
+                if inflight.publish_error is not None:
                     # a background publication's error reaches no client
-                    logger.error(f"could not publish inflight save {save} of {record.model_id}: {outcome['error']}")
-                    return outcome["error"]
+                    logger.error(
+                        f"could not publish inflight save {save} of {record.model_id}: {inflight.publish_error}"
+                    )
+                    return inflight.publish_error
                 inflight.published_save, inflight.engine_keys = save, outcome["engine_keys"]
         return None
 

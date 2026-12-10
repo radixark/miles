@@ -108,6 +108,9 @@ class InflightState:
     # the engines the last publication loaded the adapter on
     engine_keys: frozenset[str] = frozenset()
     publish_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # callers queued behind a failed publication take its error instead of each repeating it
+    publish_attempts: int = 0
+    publish_error: str | None = None
 
 
 @dataclass
