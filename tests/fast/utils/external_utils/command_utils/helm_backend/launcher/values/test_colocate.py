@@ -199,7 +199,7 @@ class TestTheCommandsHandTheTrainerCardsOver:
         """A 2-gpu trainer pod may hold any 2 cards of an 8-gpu machine; its engines must open exactly those."""
         trainer_command, engine_command = self._commands(COLOCATE_LAYOUT)
 
-        assert f"-m {self._DEVICES_MODULE} publish -- " in " ".join(trainer_command)
+        assert trainer_command[1:5] == ["-m", self._DEVICES_MODULE, "publish", "--"]
         assert engine_command[1:5] == ["-m", self._DEVICES_MODULE, "attach", "--"]
 
     def test_a_run_that_does_not_colocate_runs_its_commands_bare(self):

@@ -81,14 +81,16 @@ def build_entry(
         name=spec.name,
         object_name=naming.component_name(plan.release, spec.name),
         pool_id=spec.name,
-        command=_with_prepare_cmd(
-            _with_colocate_devices(
+        # the trainer publishes its cards before its prepare command, so a pod recreated after a failed prepare
+        # replaces the file its engines wait on within seconds of starting
+        command=_with_colocate_devices(
+            _with_prepare_cmd(
                 _command_of_spec(spec, context, static_connections=static_connections, scaling=scaling),
-                action=_colocate_devices_action(pairing_layout=pairing_layout, colocated_trainer=colocated_trainer),
+                spec,
+                plan=plan,
+                scaling=scaling,
             ),
-            spec,
-            plan=plan,
-            scaling=scaling,
+            action=_colocate_devices_action(pairing_layout=pairing_layout, colocated_trainer=colocated_trainer),
         ),
         ports=[PortEntry(name=compute_port_name(port.name), port=port.static_port) for port in spec.port_infos],
         env=_with_default_omp_num_threads(
