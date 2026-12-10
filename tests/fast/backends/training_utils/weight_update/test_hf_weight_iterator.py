@@ -14,6 +14,7 @@ from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from miles.backends.training_utils.weight_update.hf_weight_iterator import (
@@ -42,6 +43,24 @@ class TestWeightUpdatePlacement:
         full = WeightUpdatePlacement(gather_pp=True)
         assert resolve_placement(keep_pp, full) == full
         assert resolve_placement(full, keep_pp) == full
+
+    @pytest.mark.parametrize(
+        "forced,spreads",
+        [
+            (WeightUpdatePlacement(gather_pp=False, spread_across_replicas=True), True),
+            (WeightUpdatePlacement(gather_pp=False), False),
+            (None, False),
+        ],
+    )
+    def test_gathered_tensors_are_spread_only_by_an_iterator_that_can(self, forced, spreads):
+        required = WeightUpdatePlacement(gather_pp=False, spread_across_replicas=True)
+
+        assert resolve_placement(required, forced).spread_across_replicas is spreads
+
+    def test_an_iterator_that_can_spread_does_not_unless_required(self):
+        forced = WeightUpdatePlacement(gather_pp=False, spread_across_replicas=True)
+
+        assert not resolve_placement(WeightUpdatePlacement(gather_pp=False), forced).spread_across_replicas
 
 
 class _StubIterator(HfWeightIteratorBase):
