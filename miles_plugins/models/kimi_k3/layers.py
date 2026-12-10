@@ -49,9 +49,11 @@ class KimiK3Attention(MegatronModule):
         cp_comm_type: str | None = None,
         pg_collection=None,
         name: str | None = None,
+        is_mtp_layer: bool = False,
+        **_kwargs,
     ) -> None:
         super().__init__(config=config)
-        del name  # build_module forwards the module path; K3 constructs its submodules directly
+        del name, is_mtp_layer, _kwargs  # build_module forwards extra kwargs; K3 constructs its submodules directly
         self.cp_comm_type = cp_comm_type
 
         if pg_collection is None:
@@ -258,8 +260,10 @@ class KimiK3KDAAttention(LinearAttentionLayer):
         cp_comm_type: str | None = None,
         pg_collection=None,
         name: str | None = None,
+        is_mtp_layer: bool = False,
+        **_kwargs,
     ) -> None:
-        del cp_comm_type, name
+        del cp_comm_type, name, is_mtp_layer, _kwargs
         if pg_collection is None:
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
         assert layer_number in config.kimi_kda_layers

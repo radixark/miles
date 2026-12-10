@@ -39,7 +39,7 @@ class TestBackendInitializationSdk:
             custom_megatron_init_path=None,
         )
 
-        def build_tokenizer(backend: MegatronArgsNamespace) -> None:
+        def build_tokenizer(_cfg, backend: MegatronArgsNamespace) -> None:
             assert backend is args.backend
             backend.padded_vocab_size = 321
 
@@ -47,7 +47,7 @@ class TestBackendInitializationSdk:
         initialization_sdk.module.init(args)
 
         initialization_sdk.installed_args.assert_called_once_with(args.backend)
-        initialization_sdk.tokenizer.assert_called_once_with(args.backend)
+        initialization_sdk.tokenizer.assert_called_once_with(None, args.backend)
         initialization_sdk.microbatches.assert_called_once_with(0, [4, 8, 16], 12, 3, 2, True)
         if experimental:
             initialization_sdk.experimental.assert_called_once_with(True)
@@ -112,5 +112,5 @@ class TestBackendInitializationSdk:
         else:
             initialization_sdk.module.init(args)
 
-        initialization_sdk.tokenizer.assert_called_once_with(args.backend)
+        initialization_sdk.tokenizer.assert_called_once_with(None, args.backend)
         initialization_sdk.microbatches.assert_called_once_with(0, [4, 8, 16], 12, 3, 2, True)

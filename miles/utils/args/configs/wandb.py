@@ -62,7 +62,7 @@ class WandbConfig(BaseConfig):
         bool,
         Arg(help="Explicitly log metrics for correct samples."),
     ] = False
-    wandb_run_id: A[str | None, Arg()] = None
+    wandb_run_id: A[str | None, Arg(reset=True)] = None
 
 
 class WandbRolloutOnlyConfig(BaseConfig):

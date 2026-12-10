@@ -229,6 +229,7 @@ def test_native_indexer_export_preserves_projected_rope_and_scores(
     indexer = SimpleNamespace(
         qk_pos_emb_head_dim=rope_dim,
         index_head_dim=128,
+        use_rope=True,
         config=SimpleNamespace(
             dsa_indexer_rope_interleaved=interleave,
             apply_rope_fusion=False,

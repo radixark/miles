@@ -29,6 +29,7 @@ class Glm5NextDSAAttention(DSAMLASelfAttention):
         model_comm_pgs=None,
         pg_collection=None,
         name: str | None = None,
+        **_kwargs,
     ):
         assert config.qk_pos_emb_head_dim == 0, "GLM-5.3 DSA skips rope; qk_pos_emb_head_dim must be 0"
         super().__init__(

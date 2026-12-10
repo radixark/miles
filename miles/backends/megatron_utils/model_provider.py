@@ -165,7 +165,9 @@ def get_model_provider_func(
             config: TransformerConfig | None = None,
             pg_collection=None,
         ) -> GPTModel:
-            assert config is None, "miles builds the config from args, so it expects config to be None"
+            # Megatron-LM 0.22+ get_model() passes cfg.model.transformer by default; miles builds
+            # custom/bridge/standard configs directly from args.
+            del config
             custom_model_provider = load_function(custom_model_provider_path)
             # Check if the custom provider supports vp_stage parameter
             parameters = inspect.signature(custom_model_provider).parameters
@@ -205,7 +207,9 @@ def get_model_provider_func(
             config: TransformerConfig | None = None,
             pg_collection=None,
         ) -> GPTModel:
-            assert config is None, "miles builds the config from args, so it expects config to be None"
+            # Megatron-LM 0.22+ get_model() passes cfg.model.transformer by default; miles builds
+            # custom/bridge/standard configs directly from args.
+            del config
             # PP>1 paths in megatron.bridge providers (e.g. mamba_provider) read
             # self._pg_collection.pp during provide(); without forwarding the
             # caller's pg_collection here, those code paths hit AttributeError.
@@ -251,8 +255,9 @@ def get_model_provider_func(
         """
         use_te = args.backend.transformer_impl == "transformer_engine"
 
-        # Experimental loading arguments from yaml
-        assert config is None, "miles builds the config from args, so it expects config to be None"
+        # Megatron-LM 0.22+ get_model() passes cfg.model.transformer by default; rebuild from
+        # args.backend so any post-init overrides stay authoritative.
+        del config
         config = core_transformer_config_from_args(args.backend)
 
         if args.backend.spec is not None:

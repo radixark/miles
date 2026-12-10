@@ -139,13 +139,11 @@ RUN if ls /tmp/wheels/fast_hadamard_transform-*.whl 2>/dev/null | grep -q .; the
       pip install "git+https://github.com/Dao-AILab/fast-hadamard-transform.git@e7706faf8d1c3b9f241e36860640ad1dac644ede" --no-build-isolation; \
     fi
 
-# required by Megatron's cuDNN DSA backend (--dsv4-impl megatron).
-# cudnn-frontend >= 1.28 ships the compact indexer forward + Top-K wrapper
-# (cudnn.DSA.indexer_forward_top_k_wrapper with `deterministic`) that upstream
-# Megatron #5992 requires on SM100; 1.26.0 has no compact wrapper and fails
-# TransformerConfig validation once that change is in miles-main. A floor, not a
-# pin: the base image may already ship a newer one.
-RUN pip install --no-deps "nvidia-cudnn-frontend>=1.28"
+# required by Megatron's cuDNN DSA backend (--dsv4-impl megatron) and TE 2.20.2.
+# cudnn-frontend >= 1.29 is a runtime dep of transformer-engine-torch 2.20.2 and
+# required by Megatron 0.22.0 DSv4 sparse-attention backward. A floor, not a pin:
+# the base image may already ship a newer one.
+RUN pip install --no-deps "nvidia-cudnn-frontend>=1.29"
 
 # Two FlashMLA builds, both packaged as `flash_mla`. SGLang pins sgl-flash-mla for decode
 # APIs the nv_dev build lacks; Megatron's CSA forward and miles' DSA kernel need nv_dev
@@ -178,11 +176,11 @@ RUN if ls /tmp/wheels/causal_conv1d-*.whl 2>/dev/null | grep -q . && \
 # imports onnxscript unconditionally (module/_common -> export -> onnx_extensions).
 RUN --mount=type=bind,source=docker/verify_transformer_engine.py,target=/tmp/verify_transformer_engine.py \
     set -- \
-      /tmp/wheels/transformer_engine-2.17.0+miles-py3-none-any.whl \
-      /tmp/wheels/transformer_engine_cu13-2.17.0+miles-py3-none-manylinux_2_28_*.whl \
-      /tmp/wheels/transformer_engine_torch-2.17.0+miles-cp312-cp312-linux_*.whl; \
+      /tmp/wheels/transformer_engine-2.20.2+miles-py3-none-any.whl \
+      /tmp/wheels/transformer_engine_cu13-2.20.2+miles-py3-none-manylinux_2_28_*.whl \
+      /tmp/wheels/transformer_engine_torch-2.20.2+miles-cp312-cp312-linux_*.whl; \
     if [ "$#" -ne 3 ] || [ ! -f "$1" ] || [ ! -f "$2" ] || [ ! -f "$3" ]; then \
-      echo "expected exactly one TransformerEngine 2.17.0+miles wheel for each component (transformer_engine_cu13)" >&2; exit 1; \
+      echo "expected exactly one TransformerEngine 2.20.2+miles wheel for each component (transformer_engine_cu13)" >&2; exit 1; \
     fi && \
     pip uninstall -y transformer-engine transformer-engine-cu13 transformer-engine-torch && \
     pip install --force-reinstall --no-deps "$@" && \
@@ -200,13 +198,15 @@ RUN git clone https://github.com/${MEGATRON_REPO}.git --recursive -b ${MEGATRON_
 # Muon optimizer support: megatron/core/optimizer/muon.py requires this for Newton-Schulz
 # orthogonalization; not on PyPI (only a dependency-confusion stub), so install from the
 # git source Megatron-LM itself pins in pyproject.toml.
-RUN pip install "git+https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git@v0.3.0"
+RUN pip install "git+https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git@v0.5.0"
 
 # torch_memory_saver's source build needs TMS_CUDA_MAJOR; take it from torch.
 RUN TMS_CUDA_MAJOR=$(python3 -c "import torch; print(torch.version.cuda.split('.')[0])") \
     pip install git+https://github.com/fzyzcjy/torch_memory_saver.git@118b09b3bc7b0cf386745db1eac2601d4aa7e681 --no-cache-dir --force-reinstall
 RUN pip install "nvidia-modelopt[torch]>=0.37.0" --no-build-isolation
-RUN pip install git+https://github.com/radixark/Megatron-Bridge.git@a0c6d6e09b0bd4d208c2d936608319d5ab456d87 --no-deps --no-build-isolation
+# Track radixark/Megatron-Bridge#62 (rebased onto upstream 85bd4012d for Megatron-LM 0.22.0);
+# flip repo back to radixark/Megatron-Bridge once PR #62 merges.
+RUN pip install git+https://github.com/modal-projects/Megatron-Bridge.git@ec9cb35ff --no-deps --no-build-isolation
 RUN pip install megatron-energon --no-deps
 RUN pip install multi-storage-client --no-deps
 

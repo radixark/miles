@@ -116,6 +116,8 @@ def test_bridge_provider_sets_every_precision_field() -> None:
     no_command_line_flag = {
         "fp8_dot_product_attention",
         "fp8_multi_head_attention",
+        "fp8_recipe_attrs",
+        "fp4_recipe_attrs",
         "use_kitchen",
         "use_kitchen_attention",
         "kitchen_attention_backend",

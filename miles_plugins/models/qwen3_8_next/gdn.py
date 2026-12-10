@@ -183,6 +183,8 @@ class ReplicatedGDNAttention(HuggingfaceAttention):
         cp_comm_type: str = "p2p",
         pg_collection=None,
         name: str | None = None,
+        is_mtp_layer: bool = False,
+        **_kwargs,
     ):
         super().__init__(
             args,
@@ -191,6 +193,7 @@ class ReplicatedGDNAttention(HuggingfaceAttention):
             cp_comm_type,
             pg_collection,
             name=name,
+            is_mtp_layer=is_mtp_layer,
         )
         # Qwen3.5 is a VLM model with nested text_config
         self.hf_config = _get_text_config(self.hf_config)

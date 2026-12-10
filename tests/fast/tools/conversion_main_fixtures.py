@@ -36,7 +36,7 @@ class _ConversionRuntime:
         model.vocab_size = 1
         return [model]
 
-    def save(self, *args: Any) -> None:
+    def save(self, *args: Any, **_kwargs: Any) -> None:
         assert self.backend is not None
         output = Path(self.backend.save) / "iter_0000001"
         output.mkdir(parents=True)
@@ -80,6 +80,8 @@ def conversion_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Conv
         return config
 
     monkeypatch.setattr(converter, "get_args", parsed_config)
+    monkeypatch.setattr(initialize, "pretrain_cfg_container_from_args", lambda backend: None)
+    monkeypatch.setattr(initialize, "set_run_config", lambda cfg: None)
     monkeypatch.setattr(initialize, "set_args", runtime.set_args)
     for name in (
         "_initialize_distributed",
@@ -91,7 +93,9 @@ def conversion_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Conv
         "init_num_microbatches_calculator",
     ):
         monkeypatch.setattr(initialize, name, lambda *args, **kwargs: None)
-    monkeypatch.setattr(initialize, "_build_tokenizer", lambda backend: setattr(backend, "padded_vocab_size", 128))
+    monkeypatch.setattr(
+        initialize, "_build_tokenizer", lambda _cfg, backend: setattr(backend, "padded_vocab_size", 128)
+    )
     monkeypatch.setattr(converter.dist, "init_process_group", lambda **kwargs: None)
     monkeypatch.setattr(converter.dist, "get_rank", lambda: 0)
     monkeypatch.setattr(converter.dist, "get_world_size", lambda: 1)

@@ -7,11 +7,11 @@ import torch
 import torch.distributed as dist
 from megatron.core.enums import ModelType
 from megatron.training.arguments import parse_args, validate_args
-from megatron.training.checkpointing import get_checkpoint_tracker_filename, save_checkpoint
+from megatron.training.checkpointing import get_checkpoint_tracker_filename
 from megatron.training.training import get_model
 
 from miles.backends.megatron_utils.arguments import set_default_megatron_args
-from miles.backends.megatron_utils.checkpoint import create_mbridge_for_model, publish_as_release
+from miles.backends.megatron_utils.checkpoint import create_mbridge_for_model, publish_as_release, save_checkpoint
 from miles.backends.megatron_utils.fp32_param_utils import enforce_marked_param_dtypes
 from miles.backends.megatron_utils.initialize import init
 from miles.backends.megatron_utils.megatron_config import MegatronArgsNamespace
@@ -177,7 +177,7 @@ def main():
     gc.collect()
     torch.cuda.empty_cache()
 
-    save_checkpoint(1, model, None, None, 0)
+    save_checkpoint(1, model, None, None, 0, save=args.backend.save)
 
     if dist.get_rank() == 0:
         publish_as_release(args.backend.save)

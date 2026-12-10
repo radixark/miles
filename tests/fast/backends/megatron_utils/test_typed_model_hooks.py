@@ -115,6 +115,8 @@ class TestTypedModelHooks:
             debug_deterministic_collective=False,
         )
         for name in (
+            "pretrain_cfg_container_from_args",
+            "set_run_config",
             "set_args",
             "_initialize_distributed",
             "create_indep_dp_group",
@@ -125,7 +127,9 @@ class TestTypedModelHooks:
             "init_num_microbatches_calculator",
         ):
             monkeypatch.setattr(initialize, name, lambda *args, **kwargs: None)
-        monkeypatch.setattr(initialize, "_build_tokenizer", lambda backend: setattr(backend, "padded_vocab_size", 128))
+        monkeypatch.setattr(
+            initialize, "_build_tokenizer", lambda _cfg, backend: setattr(backend, "padded_vocab_size", 128)
+        )
         monkeypatch.setattr(initialize.dist, "get_rank", lambda: 0)
         monkeypatch.setattr(initialize.dist, "get_world_size", lambda: 1)
         seen = []

@@ -267,6 +267,8 @@ def parse_args_and_get_parser(
     def add_miles_arguments_and_capture_parser(value: argparse.ArgumentParser) -> argparse.ArgumentParser:
         nonlocal parser
         training_backend_arg_names.update(action.dest for action in value._actions)
+        # Megatron-LM 0.22+ registers --wandb-run-id, which is owned by Miles's WandbConfig.
+        training_backend_arg_names.discard("wandb_run_id")
         parser = add_miles_arguments(value)
         return parser
 

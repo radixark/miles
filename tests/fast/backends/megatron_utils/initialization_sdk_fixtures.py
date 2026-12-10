@@ -38,6 +38,8 @@ def initialization_sdk(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Initializat
         deterministic=Mock(),
     )
     monkeypatch.setattr(shared_parallel, "_parallel_state", None)
+    monkeypatch.setattr(initialize, "pretrain_cfg_container_from_args", lambda backend: None)
+    monkeypatch.setattr(initialize, "set_run_config", lambda cfg: None)
     monkeypatch.setattr(initialize, "set_args", sdk.installed_args)
     monkeypatch.setattr(initialize, "_build_tokenizer", sdk.tokenizer)
     monkeypatch.setattr(initialize, "init_num_microbatches_calculator", sdk.microbatches)
@@ -97,6 +99,8 @@ def _initialization_args(**overrides: Any) -> Any:
         "use_gloo_process_groups": False,
         "enable_experimental": False,
         "tp_comm_overlap": False,
+        "tp_comm_overlap_cfg": None,
+        "seq_length": 4096,
         "deterministic_mode": False,
         "rank": 0,
         "seed": 71,

@@ -16,7 +16,6 @@ from megatron.core.distributed import finalize_model_grads
 from megatron.core.enums import ModelType
 from megatron.core.models.gpt import GPTModel
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
-from megatron.core.optimizer.muon import get_megatron_muon_optimizer
 from megatron.core.optimizer.optimizer import MegatronOptimizer
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.pipeline_parallel import get_forward_backward_func
@@ -122,6 +121,14 @@ def get_optimizer_param_scheduler(args: TrainerConfig, optimizer: MegatronOptimi
     else:
         lr_warmup_steps = args.backend.lr_warmup_iters * args.backend.global_batch_size
 
+    start_wd = args.backend.start_weight_decay
+    end_wd = args.backend.end_weight_decay
+    if args.backend.weight_decay_incr_style == "constant":
+        if start_wd is None:
+            start_wd = args.backend.weight_decay
+        if end_wd is None:
+            end_wd = args.backend.weight_decay
+
     opt_param_scheduler = OptimizerParamScheduler(
         optimizer,
         init_lr=args.backend.lr_warmup_init,
@@ -130,8 +137,8 @@ def get_optimizer_param_scheduler(args: TrainerConfig, optimizer: MegatronOptimi
         lr_warmup_steps=lr_warmup_steps,
         lr_decay_steps=lr_decay_steps,
         lr_decay_style=args.backend.lr_decay_style,
-        start_wd=args.backend.start_weight_decay,
-        end_wd=args.backend.end_weight_decay,
+        start_wd=start_wd,
+        end_wd=end_wd,
         wd_incr_steps=wd_incr_steps,
         wd_incr_style=args.backend.weight_decay_incr_style,
         use_checkpoint_opt_param_scheduler=args.backend.use_checkpoint_opt_param_scheduler,
@@ -206,6 +213,7 @@ def setup_model_and_optimizer(
                 args.backend, f.name
             )  # config-access-exempt: attribute selected at runtime from f.name
     config = OptimizerConfig(**kwargs)
+    config.finalize_optimizer_config()
     if args.stream_optimizer_state_to_disk and not _is_muon_optimizer(config.optimizer):
         config.defer_main_param_initialization = True
     config.timers = None
@@ -225,11 +233,10 @@ def setup_model_and_optimizer(
                     "Inkling fused qkvr detected: forcing muon_split_qkv=False " "(whole-matrix orthogonalization)."
                 )
             config.muon_split_qkv = False
-        optimizer = get_megatron_muon_optimizer(
+        optimizer = get_megatron_optimizer(
             config=config,
             model_chunks=model,
             use_gloo_process_groups=args.backend.use_gloo_process_groups,
-            layer_wise_distributed_optimizer="dist" in config.optimizer.lower(),
         )
     elif is_multi_lora_enabled(args):
         from miles.backends.megatron_utils.lora.optimizer import validate_multi_lora_optimizer_args
@@ -1022,6 +1029,7 @@ def save(
             preprocess_common_state_dict_fn=None,
             checkpointing_context=checkpointing_context,
             non_persistent_ckpt=non_persistent_ckpt,
+            save=args.backend.save,
         )
 
     if hashes is not None:
