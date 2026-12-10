@@ -223,7 +223,7 @@ def _agent_args(args: ScriptArgs) -> list[str]:
             "pause-generation-mode": "retract",
         }
     )
-    return values + ["--use-session-server", "--use-miles-router", "--fully-async"]
+    return values + ["--use-session-server", "--fully-async"]
 
 
 def _eval_args(args: ScriptArgs) -> list[str]:

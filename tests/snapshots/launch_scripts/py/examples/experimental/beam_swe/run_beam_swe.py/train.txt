@@ -62,7 +62,6 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --max-weight-staleness 4
   --pause-generation-mode retract
   --use-session-server
-  --use-miles-router
   --fully-async
   --eval-prompt-data swe-post-update /data/beam-swe/mypy-full245/heldout.jsonl
   --eval-interval 5
