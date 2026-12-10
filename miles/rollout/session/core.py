@@ -330,6 +330,7 @@ class SessionCore:
         sampling_defaults: dict | None = None,
         extra_key: str | None = None,
         priority: int | None = None,
+        max_seq_len: int | None = None,
     ) -> Response:
         session_id = self.registry.create_session(
             evaluation=evaluation,
@@ -337,6 +338,7 @@ class SessionCore:
             sampling_support_replay=not evaluation and self.config.use_sampling_support_replay,
             extra_key=extra_key,
             priority=priority,
+            max_seq_len=max_seq_len,
         )
         return Response(content=_render_json({"session_id": session_id}), status_code=200, media_type=JSON_MEDIA_TYPE)
 
