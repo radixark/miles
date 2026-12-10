@@ -122,7 +122,7 @@ def _client_response_body(response: dict, response_intent: ClientResponseIntent)
     one long reply very large. A client that never asked for them would still have to parse them.
     """
     omitted = {"meta_info"} if response_intent.logprobs else {"meta_info", "logprobs"}
-    if not response_intent.prompt_token_ids:
+    if not response_intent.return_prompt_token_ids:
         # The server asks for the expanded prompt of a request with media (token_space).
         omitted.add("prompt_token_ids")
     return {

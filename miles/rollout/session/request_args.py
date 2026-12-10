@@ -59,7 +59,7 @@ class ClientResponseIntent:
     stream: bool
     logprobs: bool
     # The server asks for the expanded prompt of a request with media (token_space).
-    prompt_token_ids: bool = False
+    return_prompt_token_ids: bool = False
 
 
 @dataclass
@@ -161,7 +161,7 @@ def resolve_request_args_by_config(
     """
     # the client's own value decides whether its reply carries logprobs
     client_logprobs = bool(request_args.get("logprobs"))
-    client_prompt_token_ids = bool(request_args.get("return_prompt_token_ids"))
+    client_return_prompt_token_ids = bool(request_args.get("return_prompt_token_ids"))
     # TITO needs these on every request: agent-side overrides would break token accumulation.
     request_args["logprobs"] = True
     request_args["return_meta_info"] = True
@@ -228,5 +228,5 @@ def resolve_request_args_by_config(
     if kwargs is not None and "tools" in kwargs:
         raise MessageValidationError("tools belongs at the top level of the request, not in chat_template_kwargs")
     return request_args, ClientResponseIntent(
-        stream=client_stream, logprobs=client_logprobs, prompt_token_ids=client_prompt_token_ids
+        stream=client_stream, logprobs=client_logprobs, return_prompt_token_ids=client_return_prompt_token_ids
     )
