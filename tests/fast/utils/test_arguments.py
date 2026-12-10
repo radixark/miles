@@ -88,9 +88,21 @@ _MEGATRON_PARALLEL_SIZES: dict[str, int] = {
 }
 
 
+# Megatron's defaults for the router arguments miles_validate_args reads, for parsers without Megatron's own.
+_MEGATRON_ROUTER_DEFAULTS: dict[str, float | bool | None] = {
+    "moe_aux_loss_coeff": 0.0,
+    "moe_z_loss_coeff": None,
+    "moe_router_enable_expert_bias": False,
+    "moe_router_bias_update_rate": 1e-3,
+    "dsa_indexer_loss_coeff": None,
+}
+
+
 def _set_megatron_parallel_sizes(args: argparse.Namespace) -> None:
     for name, size in _MEGATRON_PARALLEL_SIZES.items():
         setattr(args, name, size)
+    for name, value in _MEGATRON_ROUTER_DEFAULTS.items():
+        vars(args).setdefault(name, value)
 
 
 def _megatron_and_miles_parser() -> argparse.ArgumentParser:
@@ -2256,6 +2268,56 @@ def test_stream_optimizer_state_page_cache_mb_reaches_only_the_adam_store(extra,
         miles_validate_args(args)
 
 
+class TestScoreUntrainedSamplesValidation:
+    def _validate(self, extra):
+        args = get_megatron_arg_parser().parse_args(
+            ["--score-untrained-samples", "--num-rollout", "1"] + extra + REQUIRED_ARGS
+        )
+        _set_megatron_parallel_sizes(args)
+        miles_validate_args(args)
+        return args
+
+    def test_one_pipeline_stage_is_accepted(self):
+        assert self._validate(DYNAMIC_BATCH_ARGS).score_untrained_samples
+
+    @pytest.mark.parametrize(
+        "extra, match",
+        [
+            ([], "without --use-dynamic-batch-size"),
+            (DYNAMIC_BATCH_ARGS + ["--use-rollout-logprobs"], "forward-only pass is skipped"),
+            (DYNAMIC_BATCH_ARGS + ["--skip-actor-forward-only"], "incompatible with: .*--score-untrained-samples"),
+        ],
+    )
+    def test_a_run_where_the_flag_does_nothing_is_rejected(self, extra, match):
+        with pytest.raises(AssertionError, match=match):
+            self._validate(extra)
+
+    def test_pipeline_parallelism_is_rejected(self):
+        """Only the last stage holds the log-probs the forward-only micro-batches are scored against."""
+        args = get_megatron_arg_parser().parse_args(
+            ["--score-untrained-samples", "--num-rollout", "1"] + REQUIRED_ARGS
+        )
+        _set_megatron_parallel_sizes(args)
+        args.pipeline_model_parallel_size = 2
+
+        with pytest.raises(AssertionError, match="unsupported with pipeline parallelism"):
+            miles_validate_args(args)
+
+
+class TestRowsWithoutGradientValidation:
+    def test_the_checker_that_ci_test_turns_on_keeps_every_row_under_the_delayed_split(self):
+        """The delayed split may not drop rows the checker owns, and --ci-test turns the checker on by default."""
+        args = get_megatron_arg_parser().parse_args(
+            ["--ci-test", "--delay-split-train-data-by-dp", "--num-rollout", "1"] + DYNAMIC_BATCH_ARGS + REQUIRED_ARGS
+        )
+        _set_megatron_parallel_sizes(args)
+
+        miles_validate_args(args)
+
+        assert args.enable_sample_ownership_checker
+        assert not args.sample_without_loss_has_no_gradient
+
+
 class TestMtpTrainingValidation:
     """--mtp-num-layers describes the model; only --enable-mtp-training builds and trains the MTP layers."""
 
@@ -3665,6 +3727,7 @@ def _make_skip_actor_forward_only_args(**overrides) -> SimpleNamespace:
         num_steps_per_rollout=None,
         rollout_batch_size=8,
         save_debug_train_data=None,
+        score_untrained_samples=False,
         train_backend="megatron",
         true_on_policy_mode=False,
         use_dynamic_global_batch_size=False,
@@ -3711,6 +3774,7 @@ class TestResolveSkipActorForwardOnly:
             {"kl_coef": 0.1},
             {"hidden_dropout": 0.1},
             {"use_rollout_entropy": True},
+            {"score_untrained_samples": True},
             {"loss_type": "custom_loss"},
             {"train_backend": "fsdp"},
         ],
