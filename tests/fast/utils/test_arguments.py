@@ -3630,6 +3630,9 @@ class TestResolveSkipActorForwardOnly:
                 "debug_rollout_only": False,
                 "allow_partial_train_step": False,
                 "disable_rollout_trim_samples": False,
+                "custom_model_provider_path": None,
+                "custom_megatron_before_train_step_hook_path": None,
+                "rollout_data_postprocess_path": None,
                 **overrides,
             }
         )
@@ -3669,6 +3672,21 @@ class TestResolveSkipActorForwardOnly:
     )
     def test_an_unset_flag_keeps_the_pass_when_one_optimizer_step_is_not_fixed_by_the_arguments(self, overrides):
         """An explicit request may rely on the trainer's runtime assert; an unrequested skip must not risk it."""
+        args = self._args(**overrides)
+
+        validate_skip_actor_forward_only(args)
+        assert _resolve_skip_actor_forward_only(args) is False
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"custom_model_provider_path": "pkg.model_provider"},
+            {"custom_megatron_before_train_step_hook_path": "pkg.hook"},
+            {"rollout_data_postprocess_path": "pkg.postprocess"},
+        ],
+    )
+    def test_an_unset_flag_keeps_the_pass_when_custom_code_reads_or_runs_the_forward(self, overrides):
+        """Only an explicit request vouches that custom code neither changes the training forward nor reads the pass."""
         args = self._args(**overrides)
 
         validate_skip_actor_forward_only(args)

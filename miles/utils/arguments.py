@@ -2132,6 +2132,12 @@ def _compute_unrequested_skip_blockers(args) -> list[str]:
     # The CI log-prob checker compares the pass's rollout/log_probs metric and is silent without it.
     if args.ci_test and not args.ci_disable_logprobs_checker:
         blockers.append("the CI log-prob checker reads the pass's metric")
+    # An explicit request vouches that this code runs the training forward like the skipped one; nobody did here.
+    if args.custom_model_provider_path is not None or args.custom_megatron_before_train_step_hook_path is not None:
+        blockers.append("a custom model provider or before-train-step hook may make the two forwards differ")
+    # megatron hands the hook the batch after the pass, log_probs included
+    if args.rollout_data_postprocess_path is not None:
+        blockers.append("the rollout data postprocess hook may read the pass's log-probs")
     return blockers
 
 
