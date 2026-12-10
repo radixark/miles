@@ -32,6 +32,9 @@ def _args(**overrides):
         dsa_indexer_loss_coeff=None,
         miles_dsa_topk_backend="canonical",
         cp_comm_type=None,
+        moe_router_load_balancing_type="aux_loss",
+        moe_aux_loss_coeff=0.0,
+        moe_z_loss_coeff=None,
         true_on_policy_mode=False,
         debug_disable_optimizer=False,
         multi_lora_n_adapters=0,
@@ -162,6 +165,15 @@ def megatron_defaults(monkeypatch):
     )
     monkeypatch.setitem(
         sys.modules, "megatron.training.arguments", SimpleNamespace(parse_args=None, validate_args=None)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core.transformer.transformer_config",
+        SimpleNamespace(
+            TransformerConfig=SimpleNamespace(
+                moe_router_load_balancing_type="aux_loss", moe_aux_loss_coeff=0.0, moe_z_loss_coeff=None
+            )
+        ),
     )
     monkeypatch.setitem(
         sys.modules, "miles.utils.hf_utils.config", SimpleNamespace(load_hf_config=lambda path: _hf_config())
