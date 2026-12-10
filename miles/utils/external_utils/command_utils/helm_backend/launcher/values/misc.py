@@ -49,6 +49,7 @@ class LaunchPlan(FrozenStrictBaseModel):
     orchestrator_command: list[str]
     worker_argv: list[str]
     env: dict[str, str] = {}
+    extra_python_paths: tuple[str, ...] = ()
     # infra.env of the values files, which the chart gives every pod below the pool's own env
     infra_env: dict[str, str] = {}
     launch_record: str | None = None

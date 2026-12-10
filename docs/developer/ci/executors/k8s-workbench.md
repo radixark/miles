@@ -1,8 +1,8 @@
 ---
 title: k8s-workbench
-description: The executor of stage-c-8-gpu-h200 - a GPU-less runner pod that stages sources and drives each job from a workbench release, whichever cluster backend the run picks.
+description: The executor of stage-c-8-gpu-h200 - a GPU-less runner pod that stages sources and drives each job from a workbench release, on the cluster backend of the job's shard.
 ---
-`_run-ci-k8s.yml` runs `stage-c-8-gpu-h200`. Every job runs in pods on one Kubernetes node; the run's [cluster backend](/developer/ci/00-stage#cluster-backend) decides only how a test starts its processes there. Its runner is a pod without GPUs or a container runtime: it stages the sources on the storage every pod mounts, installs a workbench running the CI image as the job's driver, and runs `execute_command` in it. Its `cluster_backend` input changes only what that driver holds. This page answers the [executor slots](/developer/ci/07-execution#executor-slots) for it.
+`_run-ci-k8s.yml` runs `stage-c-8-gpu-h200`. Every job runs in pods on one Kubernetes node; the job's [cluster backend](/developer/ci/00-stage#cluster-backend) decides only how its tests start their processes there. Its runner is a pod without GPUs or a container runtime: it stages the sources on the storage every pod mounts, installs a workbench running the CI image as the job's driver, and runs `execute_command` in it. The job's backend changes only what that driver holds. This page answers the [executor slots](/developer/ci/07-execution#executor-slots) for it.
 
 ## Planning unit
 
@@ -20,7 +20,7 @@ The job copies the tested Miles tree and the resolved Megatron-LM and SGLang tre
 
 The CI image is a moving tag such as `dev`, and a node that already holds an older image under that tag can start pods from it: under `IfNotPresent` in the infra values, or behind a registry mirror that caches the tag. So the job asks Docker Hub for the tag's current digest and installs the driver with `<tag>@<digest>`; the runs the driver installs inherit it through its infra values, so every pod of the job runs that image. When the digest cannot be resolved (no answer from Docker Hub, or a runner pod without what [Operations](#operations) lists), the job warns and keeps the bare tag.
 
-`pr-test.yml` passes the run's backend from `resolve-ci-policy` and the stage's GPU count; the job's `run_suite.py` command resolves the same backend from the same labels and selects the tests that support it.
+`pr-test.yml` passes the stage's GPU count. Each job's plan runs its `run_suite.py` command with `--list-only`, which names the one backend its shard's tests run on ([Sharding](/developer/ci/00-stage#sharding)); the job installs the driver for that backend, and the same command selects the same tests in it.
 
 | [`cluster_backend`](https://github.com/radixark/miles/blob/main/.github/workflows/_run-ci-k8s.yml) | Driver | Where the tests' processes run |
 |---|---|---|
@@ -41,7 +41,7 @@ GitHub withholds repository secrets (`WANDB_API_KEY`, `NEON_DATABASE_URL`) on fo
 
 ## Single-file runs
 
-`/rerun-test` routes a file homed on this executor's stage to the same workflow, with `cluster_backend: kubernetes` when the test supports it and `ray` otherwise, and the resolver's `run_suite.py` command, which carries `run-on-ray` for a Ray run; see [Manage CI from PR comments](/developer/ci/01-label#manage-ci-from-pr-comments).
+`/rerun-test` routes a file homed on this executor's stage to the same workflow, with `cluster_backend: kubernetes` when the test supports it and `ray` otherwise, or the backend the command's `--cluster-backend` suffix names, and the resolver's `run_suite.py` command, which carries `run-on-ray` whenever the file runs on Ray; see [Manage CI from PR comments](/developer/ci/01-label#manage-ci-from-pr-comments).
 
 ## Operations
 
