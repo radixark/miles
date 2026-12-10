@@ -253,15 +253,21 @@ def chess_value_loss_function(
     edges = torch.linspace(0, 1, 129, device=scores.device)
     targets = torch.special.ndtr((edges - values) / (0.75 / 128)).diff(dim=-1)
     targets = targets / targets.sum(dim=-1, keepdim=True)
-    per_datum_losses = -(targets * scores.log_softmax(-1)).sum(-1)
+    logprobs = scores.log_softmax(-1)
+    per_datum_losses = -(targets * logprobs).sum(-1)
     masks = torch.stack([mask[0] for mask in batch["loss_masks"]]).to(scores.device)
     loss = (per_datum_losses * masks).sum() / batch["loss_fn_config"]["batch_size"]
     # Transfer all losses once; converting each GPU scalar separately stalls the device per datum.
     host_losses = per_datum_losses.detach().float().cpu().tolist()
+    host_logprobs = logprobs.detach().cpu() if batch["loss_fn_config"].get("return_distribution") else None
     empty_logprobs = torch.empty(0)
     outputs = [
-        {"sample_index": int(index), "logprobs": empty_logprobs, "loss": row}
-        for index, row in zip(batch["sample_indices"], host_losses, strict=True)
+        {
+            "sample_index": int(index),
+            "logprobs": host_logprobs[position] if host_logprobs is not None else empty_logprobs,
+            "loss": row,
+        }
+        for position, (index, row) in enumerate(zip(batch["sample_indices"], host_losses, strict=True))
     ]
     return loss, {"loss": loss.detach(), "per_datum": outputs}
 

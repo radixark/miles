@@ -206,7 +206,11 @@ class MilesBackend:
         train_data = _build_train_data(_pad_to_dp_multiple(slot_datums, self.dp_size))
         train_data["loss_fn"] = loss_fn
         train_data["loss_fn_config"] = (
-            {"name": "chess_value", "batch_size": sum(not datum.get("padding", False) for _, datum in slot_datums)}
+            {
+                "name": "chess_value",
+                "batch_size": sum(not datum.get("padding", False) for _, datum in slot_datums),
+                **({"return_distribution": 1} if loss_fn_config.get("return_distribution") else {}),
+            }
             if loss_fn == "custom"
             else loss_fn_config
         )

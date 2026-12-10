@@ -38,8 +38,12 @@ def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) 
     required_inputs = LOSS_FN_INPUTS.get(payload["loss_fn"])
     if required_inputs is None:
         raise UserInputError(f"unknown loss_fn {payload['loss_fn']!r}; known: {sorted(LOSS_FN_INPUTS)}")
-    if payload["loss_fn"] == "custom" and payload.get("loss_fn_config") != {"name": "chess_value"}:
-        raise UserInputError("custom requires loss_fn_config={'name': 'chess_value'}")
+    if payload["loss_fn"] == "custom":
+        loss_config = payload.get("loss_fn_config")
+        if loss_config not in ({"name": "chess_value"}, {"name": "chess_value", "return_distribution": 1}):
+            raise UserInputError("custom requires chess_value loss_fn_config")
+        if loss_config.get("return_distribution") and op != CommandOp.FORWARD_ONLY:
+            raise UserInputError("chess_value distribution is available only in forward_only")
     loss_fn_config = payload.get("loss_fn_config")
     if loss_fn_config is not None:
         if not isinstance(loss_fn_config, dict):
