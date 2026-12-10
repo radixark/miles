@@ -56,14 +56,14 @@ One launcher per model family, each with the same `prepare`, `sglang` and `train
 | Launcher | Model | Trainer |
 |---|---|---|
 | `run_qwen3_4b_torchtitan.py` | Qwen3-4B | Adam on the device |
-| `run_qwen3_30b_a3b_torchtitan.py` | Qwen3-30B-A3B | params, grads and Adam on the host (`--optimizer-cpu-offload`), ~120 GB of host RAM per trainer process |
+| `run_qwen3_30b_a3b_torchtitan.py` | Qwen3-30B-A3B | params and grads on the device, Adam on the host (`--optimizer-cpu-offload --titan-params-on-device`), ~120 GB of host RAM per trainer process |
 | `run_glm4_7_flash_4layer_torchtitan.py` | GLM-4.7-Flash cut to its first 4 layers (`tools/prune_hf_layers.py`) | Adam on the device |
 | `run_qwen3_5_torchtitan.py --model-name Qwen3.5-4B` (or `Qwen3.5-2B`) | Qwen3.5-4B / Qwen3.5-2B | Adam on the device |
-| `run_qwen3_5_torchtitan.py --model-name Qwen3.5-27B` or `Qwen3.8-27B` | Qwen3.5-27B / Qwen3.8-27B | params, grads and Adam on the host (`--optimizer-cpu-offload`), ~110 GB of host RAM per trainer process |
+| `run_qwen3_5_torchtitan.py --model-name Qwen3.5-27B` or `Qwen3.8-27B` | Qwen3.5-27B / Qwen3.8-27B | params, grads and Adam on the host (`--optimizer-cpu-offload`), ~110 GB of host RAM per trainer process; Qwen3.8-27B keeps params and grads on the device (`--titan-params-on-device`, ~95 of 103 GB HBM) |
 | `run_qwen3_5_torchtitan.py --model-name Qwen3.6-35B-A3B` | Qwen3.6-35B-A3B | params, grads and Adam on the host (`--optimizer-cpu-offload`); sglang serves EP 4; the trainer replays the engine's expert routing (`--use-rollout-routing-replay`) |
 
 The MoE trainers keep every expert on each rank (EP 1); sglang serves them with EP 4. The Qwen3-30B-A3B and GLM-4.7-Flash launchers run the
-smoke recipe end to end on one v7x 2x2x1 host (cold compile caches; steps 1-2): Qwen3-30B-A3B at 266-313 s a step
+smoke recipe end to end on one v7x 2x2x1 host (cold compile caches; steps 1-2): Qwen3-30B-A3B at 266-313 s a step (measured before `--titan-params-on-device`)
 with 14 s weight syncs, GLM-4.7-Flash 4-layer at 80-82 s with 0.6-0.9 s syncs. The GLM engine traces with dynamo:
 the direct tracer binds MLA's derived weights into its programs, so the engine refuses weight updates. Model and data
 default to `/root/models` and `/root/datasets` (`--model-dir`, `--data-dir`); `prepare` (and `train`, which runs

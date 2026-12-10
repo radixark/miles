@@ -11,6 +11,7 @@ import shlex
 import socket
 import string
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -25,6 +26,7 @@ from miles.utils.object_store_config import (
     compute_mooncake_init_kwargs_vanilla,
 )
 from miles.utils.test_utils.snapshot import SNAPSHOT_RECORD_DIR_ENV_VAR, SNAPSHOT_UPDATE_ENV_VAR
+from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV as CI_GATE_RECORD_DIR_ENV
 from miles.utils.workers.argv_utils import parse_declared_args
 from miles.utils.workers.worker_provider.kubernetes.helm.naming import CHART_NAME
 
@@ -36,8 +38,10 @@ logger = logging.getLogger(__name__)
 repo_base_dir = Path(os.path.abspath(__file__)).resolve().parents[4]
 
 
-def _pythonpath_with_sources(megatron_path: str, *additional_pythonpaths: str | None) -> str:
-    entries = [str(repo_base_dir), megatron_path]
+def _pythonpath_with_sources(
+    megatron_path: str, *additional_pythonpaths: str | None, leading: Sequence[str] = ()
+) -> str:
+    entries = [*leading, str(repo_base_dir), megatron_path]
     for pythonpath in (*additional_pythonpaths, os.environ.get("PYTHONPATH")):
         if pythonpath:
             entries.extend(pythonpath.split(os.pathsep))
@@ -80,6 +84,11 @@ def train_env_vars(
         **request.extra_env_vars,
         **_parse_extra_env_vars(config.extra_env_vars),
     }
+
+    # The CI harness names each test's metric record directory here. Ray workers inherit it from
+    # the node that started them; a Kubernetes run's pods only see the env handed to them.
+    if record_dir := os.environ.get(CI_GATE_RECORD_DIR_ENV):
+        env[CI_GATE_RECORD_DIR_ENV] = record_dir
 
     if SNAPSHOT_TESTING_ENABLED:
         env[SNAPSHOT_UPDATE_ENV_VAR] = os.environ.get(SNAPSHOT_UPDATE_ENV_VAR, "")

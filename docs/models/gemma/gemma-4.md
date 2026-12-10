@@ -122,7 +122,8 @@ The MoE recipe pins sglang to conservative kernels:
 --sglang-attention-backend triton
 --sglang-moe-runner-backend triton
 --sglang-disable-custom-all-reduce
---sglang-disable-cuda-graph
+--sglang-disable-decode-cuda-graph
+--sglang-disable-prefill-cuda-graph
 --sglang-disable-overlap-schedule
 --sglang-disable-radix-cache
 --use-rollout-routing-replay

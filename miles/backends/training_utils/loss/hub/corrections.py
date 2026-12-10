@@ -17,19 +17,23 @@ def vanilla_tis_function(
     `[tis_clip_low, tis_clip]` and multiply into `pg_loss`. `loss_masks` is
     passed through unchanged; metrics report the pre-clamp ratio.
     """
-    rollout_log_probs = torch.cat(rollout_log_probs, dim=0)
-    old_log_probs = torch.cat(train_log_probs, dim=0)
-    tis = torch.exp(old_log_probs - rollout_log_probs)
-    tis_abs = (torch.exp(old_log_probs - rollout_log_probs) - 1).abs()
+    log_ratio = torch.cat(train_log_probs, dim=0) - torch.cat(rollout_log_probs, dim=0)
+    pg_loss, metrics = truncated_importance_sampling(args, pg_loss=pg_loss, log_ratio=log_ratio)
+    return pg_loss, loss_masks, metrics
+
+
+def truncated_importance_sampling(
+    args: Namespace, *, pg_loss: torch.Tensor, log_ratio: torch.Tensor
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """`vanilla_tis_function` on per-token tensors of any layout, `log_ratio` being `train - rollout`."""
+    tis = torch.exp(log_ratio)
     tis_weights = torch.clamp(tis, min=args.tis_clip_low, max=args.tis_clip)
-    tis_clipfrac = (tis_weights != tis).float()
     metrics = {
         "tis": tis.clone().detach(),
-        "tis_clipfrac": tis_clipfrac.clone().detach(),
-        "tis_abs": tis_abs.clone().detach(),
+        "tis_clipfrac": (tis_weights != tis).float(),
+        "tis_abs": (tis - 1).abs().detach(),
     }
-    pg_loss = pg_loss * tis_weights
-    return pg_loss, loss_masks, metrics
+    return pg_loss * tis_weights, metrics
 
 
 def icepop_function(

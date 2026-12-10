@@ -76,7 +76,7 @@
 | `kill_rollout__dp2_tp2` | 1 | 4 + 4 | 2 | TP2 | 4 engines × 1 GPU | dense Qwen3-0.6B | `("rollout",)` | a receiving engine killed during the trainer's P2P send |
 | `kill_train__dp4_cp2_tp2_pp2_ep2_etp2__moe_full` | 4 train + 2 rollout | 32 + 16 | 4 | CP2 TP2 PP2 EP2 ETP2 | 2 engines × 8 GPU | full MoE | `("train",)` | full model, all parallelism; multi-node, so no CI entry |
 
-- **Batch shape**: `--rollout-batch-size 32 --n-samples-per-prompt 8 --global-batch-size 256` everywhere — 256 samples per rollout, divisible by both 2 and 4 cells. `scenario_trainer_with_failure` x `kill_train__dp4_cp2__fake_rollout__moe_5layer` trains the fault rollout on the 3 surviving cells, so the uneven 256-over-3 split is exercised there.
+- **Batch shape**: `--rollout-batch-size 32 --n-samples-per-prompt 8 --global-batch-size 256` everywhere — 256 samples per rollout, divisible by both 2 and 4 cells. `scenario_trainer_with_failure` x `kill_train__dp4_cp2__fake_rollout__moe_5layer` trains the fault rollout on the 3 surviving cells on ray, so the uneven 256-over-3 split is exercised there.
 - **Microbatch token budget**: `kill_train__dp2_cp2__moe_5layer` uses `--max-tokens-per-gpu 8192` on both comparison sides to bound backward memory on 80 GiB H100s. Other modes use 32768. The rollout and global batch sizes remain 256 samples.
 - **Model**: 1-node modes use the 5-layer MoE `Qwen3-30B-A3B-5layer`, except the five dense modes.
 
@@ -86,10 +86,10 @@
 
 - **Gating labels**: `run-ci-ft-short` for the comparison scenarios (minutes each), `run-ci-ft-long` for the soaks (tens of minutes to hours). Nothing here runs on an unlabelled PR.
 - **Broad scopes**: `run-ci-all` includes both; the nightly cadence includes `ft-short` but not `ft-long`; `run-ci-image` excludes both.
-- **Suite**: the enabled `test_trainer_no_failure__*` entries use `suite="stage-c-8-gpu-h100"`; every other entry uses `suite="stage-c-8-gpu-h200"`. Each runs in the job of the same name in `.github/workflows/pr-test.yml`.
-- **Hardware**: every entry declares `hardware=["hopper", "blackwell"]`.
+- **Suite**: the enabled `test_trainer_no_failure__*` entries use `suite="stage-c-8-gpu-h100"`; every other entry uses `suite="stage-c-8-gpu-h200"`, whose run picks the cluster backend; the two scaling soaks declare `cluster_backends=["kubernetes"]`, and the `p2p_send_receiver_fault` entry and the enabled `random_crash` and `realistic_gsm8k_fully_async` soaks declare `cluster_backends=["ray"]`, each with its reason in the registration. Each runs in the job of the same name in `.github/workflows/pr-test.yml`.
+- **Hardware**: every entry declares `hardware=["hopper", "blackwell"]`, except the two scaling soaks, which need a Kubernetes cluster backend and declare `hardware=["hopper"]`.
 - **Enabled ft-long entries**: `run-ci-ft-long` runs the sync and fully-async `random_crash` entries in mode `kill_train_rollout__dp2_cp2`. Other ft-long entries remain disabled; `tests/ci/run_suite.py` skips every test with a non-`None` `disabled`.
-- **Disabled reasons**: remaining disabled FT entries use `FT soak tests pending CI infra support` or `will enable in future FT delivery`; `tests/e2e/deploy/test_hot_restart_realistic_gsm8k.py` starts with `needs a Kubernetes cluster backend`.
+- **Disabled reasons**: remaining disabled FT entries, and `tests/e2e/deploy/test_hot_restart_realistic_gsm8k.py`, use `FT soak tests pending CI infra support` or `will enable in future FT delivery`.
 - **Add a `(scenario, mode)`**: copy an entry file, change `_MODE`.
 - **Add a label**: an entry in `tests/ci/labels.py` plus the matching `run-ci-<key>` GitHub label; the workflow needs no edit.
 
@@ -126,6 +126,7 @@ PYTHONPATH=. python tests/e2e/ft/conftest_ft/scenario_trainer_no_failure.py run 
 - **One config throughout**: the same `ExecuteTrainConfig` threads through `prepare()`, `run_training()` and `api_server_host()`; on kubernetes the api server lives on a pod named after its `run_id`, so a second config would aim the injector at a release that does not exist.
 - **Side-specific releases**: a comparison may provide `config_for_side`; the pipeline applies it once before the target context and launch, which both receive that same transformed config.
 - **Bounded side handoff**: after each kubernetes comparison side, including a failed one, the pipeline uninstalls its Helm release and waits at most five minutes for both the release and every release-labelled pod to disappear. The next side and the CPU comparison start only after that completes, so asynchronous chart cleanup cannot overlap their GPU reservations. Ray comparisons never call Helm.
+- **A second store replica**: `get_ft_args` passes `--mooncake-replica-num 2`. A kubernetes run always uses the Mooncake object store, whose segments only trainers contribute, so a killed trainer would take the only copy of every object it held, and `miles_validate_args` refuses trainer fault tolerance on Mooncake with fewer replicas. Ray runs keep the Ray object store, which ignores the flag.
 - **Unreachable is a failure, not a skip**: `create_backend_for_run()` asserts before handing back a backend, since exiting 0 would report green for a test that never ran.
 - **Namespaced probes only**: never a cluster-scoped CRD read, which the workbench's Role cannot do.
 
@@ -185,6 +186,7 @@ Compare: dumps rel <= 0.0085; metrics rtol=1e-2, atol=1e-8
 
 1. Baseline: normal DP on debug rollout data (real engines in a real-rollout mode)
 2. Target: the same arguments plus get_ft_args(mode), which is --use-fault-tolerance
+   --enable-event-analyzer --enable-witness --mooncake-replica-num 2
    --ft-components <the mode's ft_components> --api-server-port 0
 3. Real-rollout mode only, both sides: --debug-deterministic-collective --clip-grad 10.0, as in
    scenario_trainer_with_failure's kill_train__dp2_cp2 mode, so the weights stay bitwise equal
@@ -223,6 +225,9 @@ Phase B - target:
   4. Rollout 2, attempt 1: reconfigure to N-1 cells, commit on the degraded quorum
   5. After rollout 2: stop_cell(last) + start_cell(last) at trainer_controller_step_end
   6. Rollout 3: heal back to N cells, train with the healed cell
+  On kubernetes, no stop_cell / start_cell is set: the pod restarts the exited process itself. If it is
+  back before rollout 2, attempt 1 snapshots the cells, that attempt heals the last cell and commits on
+  N cells; otherwise steps 4 and 6 run as above
 
 Fault injection: --ci-fault-hooks, JSON list of FaultHookRequest {request_id, hook_name, action, target {cell_id, rank},
   rollout_id, attempt, weight_version, delay_ms}; the same requests can be set at runtime through the api server
@@ -236,11 +241,13 @@ Fault injection: --ci-fault-hooks, JSON list of FaultHookRequest {request_id, ho
 Healing witness: target phase_b event dir, exactly two CellReconfigureEvents
   rollout 2: shrink, alive N -> N-1
   rollout 3: heal, healed = last cell, ckpt src = cell 0, alive back to N
+  on kubernetes either the two above or exactly one: rollout 2: heal, healed = last cell, ckpt src = cell 0, alive N
   baseline and phase_a dirs: zero
 Dump-leaf witness: {fwd_bwd/rollout_<id> leaf dirs} == {rollouts the comparison loop walks}
 ```
 
 - **Why the healing witness**: without it the comparison degenerates into two fault-free runs that trivially agree; the shrink proves the injection fired.
+- **Why kubernetes accepts two sequences**: the pod restarts the exited process within about a minute, while the faulted attempt fails only once the surviving cells' allreduce times out, so the cell is usually back when rollout 2 retries and heals there. The retry snapshots cell states once, so a slower restart shrinks rollout 2 and heals at rollout 3. Either sequence heals the last cell from cell 0, which proves the injection fired there. Its cell operations cannot resume a cell, so the ray restart hooks would fail.
 - **Why the dump-leaf witness**: a newly added leaf dir would otherwise skip comparison unnoticed.
 
 Grad families with a `max_abs` floor (cancellation-dominated near-zero grads; real grads sit around `1e-2`):
@@ -529,12 +536,13 @@ Architecture (external fault injection, not inside the training loop):
   2. SoakRunner (tests/utils/soak/core/) iterates every 2s on one asyncio loop:
      a. Observe the targeted cells and append the snapshot to the event log
      b. Admit nothing until every earlier action has recovered
-     c. Collect kinds with an uncovered fault form or an expired random schedule; stop here if none
+     c. Collect the kinds with an uncovered fault form; if none, those whose random schedule expired;
+        stop here if none
      d. A due kind is ready only at a quiescent point: every expected replica present, Running and
         not failing its health check for 60 consecutive polls (~120s); a checker paused by a
         weight update reads Unknown, which is not a failure; every request resets its kind's streak
-     e. Prefer ready kinds with uncovered forms, then draw one of their unproven forms; once all
-        forms worked, draw from all ready kinds and forms. Choose a cell that form may hit:
+     e. Draw a ready kind, then one of its unproven forms; once all its forms worked, any of its
+        forms. Choose a cell that form may hit:
         all replicas ready, >= 2 of them when the form harms its target
      f. Record the request, apply it as its own task, and draw that kind's next injection
         time once the fault is applied
@@ -548,6 +556,8 @@ Architecture (external fault injection, not inside the training loop):
 Per-kind schedules: exponential, mean that kind's --*-crash-interval-seconds.
 Uncovered kinds bypass this random delay, but retain every recovery and quiescence gate;
 once their forms have all worked, their random schedule applies to further injections.
+Covered kinds wait while any kind is uncovered: a trainer fault restarts the engines it feeds,
+so repeated trainer faults could otherwise keep an uncovered rollout form from ever becoming ready.
 
 Witnesses, counted per kind:
   forms   -> every form the enabled components make available applied at least once

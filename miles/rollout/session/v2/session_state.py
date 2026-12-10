@@ -34,7 +34,12 @@ from miles.rollout.session.linear_trajectory import (
     assert_pretokenized_prefix,
     close_truncated_checkpoint,
 )
-from miles.rollout.session.request_args import PreparedChatRequest, prepare_chat_request
+from miles.rollout.session.request_args import (
+    PreparedChatRequest,
+    assert_room_for_reply,
+    fit_reply_to_max_seq_len,
+    prepare_chat_request,
+)
 from miles.rollout.session.store_refs import SessionStoreRefs
 from miles.rollout.session.types import SessionRecord
 from miles.rollout.session.v2.tree_trajectory import AttachPoint, SessionTree, TrajectoryNode
@@ -61,6 +66,9 @@ class SessionStateV2:
     sampling_defaults: dict[str, Any] = field(default_factory=dict)
     sampling_support_replay: bool = False
     extra_key: str | None = None
+    priority: int | None = None
+    # Each turn's prompt and reply must fit it. None = turns are not fitted.
+    max_seq_len: int | None = None
 
     def snapshot(self) -> "SessionStateV2":
         """Capture the committed tree for collection. Caller holds the lock."""
@@ -115,6 +123,10 @@ def prepare_token_ids_and_request_args(
         sampling_defaults=state.sampling_defaults,
         sampling_support_replay=state.sampling_support_replay,
     )
+    if parent is not None and state.max_seq_len is not None:
+        # A parent that fills the limit leaves no room whatever the request appends. Refuse it before the
+        # render, where a parent cut at the limit would get the truncated-continuation 409 instead.
+        assert_room_for_reply(prompt_len=len(parent.token_ids), max_seq_len=state.max_seq_len)
     prepared.body["input_ids"] = _render_token_ids(
         parent,
         request_messages,
@@ -122,6 +134,7 @@ def prepare_token_ids_and_request_args(
         tito_tokenizer=tito_tokenizer,
         allow_truncated_continuation=config.allow_truncated_continuation,
     )
+    fit_reply_to_max_seq_len(prepared.body, prompt_len=len(prepared.body["input_ids"]), max_seq_len=state.max_seq_len)
     return prepared, parent
 
 
@@ -250,6 +263,8 @@ class SessionRegistryV2(SessionRegistry):
         sampling_defaults: dict[str, Any] | None = None,
         sampling_support_replay: bool = False,
         extra_key: str | None = None,
+        priority: int | None = None,
+        max_seq_len: int | None = None,
     ) -> str:
         session_id = uuid.uuid4().hex
         self.sessions[session_id] = SessionStateV2(
@@ -257,6 +272,8 @@ class SessionRegistryV2(SessionRegistry):
             sampling_defaults=dict(sampling_defaults or {}),
             sampling_support_replay=sampling_support_replay,
             extra_key=extra_key,
+            priority=priority,
+            max_seq_len=max_seq_len,
         )
         return session_id
 

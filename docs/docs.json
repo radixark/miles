@@ -125,6 +125,7 @@
         "group": "Qwen",
         "pages": [
          "models/qwen/index",
+         "models/qwen/qwen4",
          {
           "group": "Qwen3.8",
           "pages": [
@@ -324,13 +325,33 @@
      {
       "group": "CI",
       "pages": [
-       "ci/00-stage",
-       "ci/01-label",
-       "ci/02-docker-build",
+       "developer/ci/00-stage",
+       "developer/ci/01-label",
+       "developer/ci/02-docker-build",
        "developer/ci/06-build-wheels",
-       "ci/03-metric-history-gate",
-       "ci/04-release",
-       "ci/05-command-identity"
+       "developer/ci/03-metric-history-gate",
+       "developer/ci/04-release",
+       "developer/ci/05-command-identity",
+       "developer/ci/07-execution",
+       {
+        "group": "Platforms",
+        "pages": [
+         "developer/ci/platforms/cuda",
+         "developer/ci/platforms/rocm",
+         "developer/ci/platforms/tpu"
+        ]
+       },
+       {
+        "group": "Executors",
+        "pages": [
+         "developer/ci/executors/hosted-cpu",
+         "developer/ci/executors/runner-partition",
+         "developer/ci/executors/k8s-workbench",
+         "developer/ci/executors/b200-pool",
+         "developer/ci/executors/spur",
+         "developer/ci/executors/kueue-jobset"
+        ]
+       }
       ]
      }
     ]

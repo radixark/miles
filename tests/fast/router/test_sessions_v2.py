@@ -53,6 +53,7 @@ def _serve_router(extra_args: dict | None = None):
             "allow_stop_token_replace": False,
             "allow_truncated_continuation": False,
             "use_rollout_routing_replay": False,
+            "use_rollout_routing_replay_forcing": False,
             "use_rollout_indexer_replay": False,
             "rollout_indexer_topk_num_streams": None,
             "replay_layer_splits": [],
@@ -600,7 +601,7 @@ class TestTruncationAndCompaction:
         assert nodes[1]["parent"] == nodes[0]["id"]
 
 
-# ── additional R3 (non-retract pause modes): request offsets on the tree ──
+# ── additional R3: request offsets on the tree ──
 
 
 class TestAdditionR3RequestOffsetV2:
@@ -610,7 +611,7 @@ class TestAdditionR3RequestOffsetV2:
         data = requests.get(f"{url}/sessions/{session_id}", timeout=5.0).json()
         return data["metadata"]["accumulated_token_ids"]
 
-    @pytest.mark.parametrize("mode", ["abort", "in_place"])
+    @pytest.mark.parametrize("mode", ["abort", "in_place", "retract"])
     def test_incremental_offsets_across_turns_and_branches(self, mode):
         with _serve_router({"use_rollout_routing_replay": True, "pause_generation_mode": mode}) as env:
             session_id = _create_session(env.url)
@@ -650,14 +651,6 @@ class TestAdditionR3RequestOffsetV2:
             branch_body = env.backend.request_log[-1]
             assert branch_body["routed_experts_start_len"] == len(checkpoint1) - 1
             assert len(checkpoint1) - 1 < len(checkpoint2) - 1
-
-    def test_retract_request_has_no_start_len(self):
-        with _serve_router({"use_rollout_routing_replay": True, "pause_generation_mode": "retract"}) as env:
-            session_id = _create_session(env.url)
-            assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 200
-            body = env.backend.request_log[-1]
-            assert body["return_routed_experts"] is True
-            assert "routed_experts_start_len" not in body
 
 
 class TestSessionExtraKey:
@@ -708,3 +701,82 @@ class TestSessionExtraKey:
 
         assert response.status_code == 200
         assert router_env.backend.request_log[-1]["extra_key"] == "mine"
+
+
+class TestSessionPriority:
+    def test_session_priority_overrides_client_priority(self, router_env):
+        session_id = _create_session(router_env.url, priority=3)
+        response = _post_chat(
+            router_env.url, session_id, {"messages": [{"role": "user", "content": "hi"}], "priority": 99}
+        )
+        assert response.status_code == 200
+        assert router_env.backend.request_log[-1]["priority"] == 3
+
+
+class TestSessionFitMaxSeqLen:
+    """A session created with max_seq_len fits each turn to it, and a prompt with no room is a 400."""
+
+    USER = {"role": "user", "content": "hi"}
+
+    def test_the_forwarded_max_tokens_fits_the_room_left(self, router_env):
+        session_id = _create_session(router_env.url, max_seq_len=10_000)
+
+        resp = _post_chat(router_env.url, session_id, {"messages": [self.USER], "max_tokens": 50_000})
+
+        assert resp.status_code == 200
+        forwarded = router_env.backend.request_log[-1]
+        assert forwarded["max_tokens"] == 10_000 - len(forwarded["input_ids"])
+
+    def test_a_session_without_a_limit_forwards_max_tokens_as_sent(self, router_env):
+        session_id = _create_session(router_env.url)
+
+        resp = _post_chat(router_env.url, session_id, {"messages": [self.USER], "max_tokens": 50_000})
+
+        assert resp.status_code == 200
+        assert router_env.backend.request_log[-1]["max_tokens"] == 50_000
+
+    def test_a_prompt_with_no_room_is_refused_without_reaching_the_backend_or_the_session(self, router_env):
+        session_id = _create_session(router_env.url, max_seq_len=1_000)
+        first = _post_chat(router_env.url, session_id, {"messages": [self.USER]})
+        assert first.status_code == 200
+        a1 = first.json()["choices"][0]["message"]
+        sent = len(router_env.backend.request_log)
+
+        too_long = {"role": "user", "content": "word " * 2_000}
+        refused = _post_chat(router_env.url, session_id, {"messages": [self.USER, a1, too_long]})
+
+        assert refused.status_code == 400
+        assert "Please reduce the length of the input messages" in refused.json()["error"]
+        assert len(router_env.backend.request_log) == sent
+        records = requests.get(f"{router_env.url}/sessions/{session_id}", timeout=5.0).json()["records"]
+        assert len(records) == 1
+        follow_up = _post_chat(
+            router_env.url, session_id, {"messages": [self.USER, a1, {"role": "user", "content": "ok"}]}
+        )
+        assert follow_up.status_code == 200
+
+    def test_a_reply_cut_at_the_limit_makes_the_next_turn_a_context_length_400_not_a_409(self, router_env):
+        # The limit is exactly the first turn, so its cap is the whole reply and the reply ends by length.
+        probe = _post_chat(router_env.url, _create_session(router_env.url), {"messages": [self.USER]})
+        usage = probe.json()["usage"]
+        session_id = _create_session(router_env.url, max_seq_len=usage["prompt_tokens"] + usage["completion_tokens"])
+        fixture_response = MockSGLangServer._compute_chat_completions_response
+
+        def length_finish(self, payload: dict) -> dict:
+            response = fixture_response(self, payload)
+            response["choices"][0]["finish_reason"] = "length"
+            return response
+
+        with patch.object(MockSGLangServer, "_compute_chat_completions_response", new=length_finish):
+            first = _post_chat(router_env.url, session_id, {"messages": [self.USER]})
+        assert first.status_code == 200
+        assert router_env.backend.request_log[-1]["max_tokens"] == usage["completion_tokens"]
+        a1 = first.json()["choices"][0]["message"]
+
+        # The router fixture has no truncated continuation, so the render alone would answer 409.
+        extend = _post_chat(
+            router_env.url, session_id, {"messages": [self.USER, a1, {"role": "user", "content": "ok"}]}
+        )
+
+        assert extend.status_code == 400
+        assert "Please reduce the length of the input messages" in extend.json()["error"]

@@ -14,6 +14,8 @@ from miles.backends.fsdp_utils.config import FsdpArgsNamespace
 from miles.backends.megatron_utils.megatron_config import (
     ACTOR_ROLE,
     CRITIC_ROLE,
+    MegatronTrainerConfig,
+    compute_trainer_checkpoint_dir,
     has_megatron_checkpoint,
     resolve_megatron_config,
     resolve_mtp_num_layers,
@@ -23,6 +25,7 @@ from miles.backends.sglang_utils.arguments import validate_args as sglang_valida
 from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
+from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
 from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
@@ -417,6 +420,7 @@ def parse_args_and_get_parser(
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
     sglang, sglang_scaling = SglangConfig.parse_args(args)
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
+    _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
     check_output_store_args(args, sglang=sglang, megatron=raw_megatron)
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
@@ -433,6 +437,37 @@ def parse_args_and_get_parser(
     }
     values.update(RouterConfig.from_args(args))
     return AllConfig.model_validate(values), parser
+
+
+def _disable_weight_update_check_on_trained_load(
+    args: argparse.Namespace, *, trainers: list[MegatronTrainerConfig]
+) -> None:
+    """The check compares the first sync with the HF weights the engines load, so it only holds for trainers that
+    start from those weights. Off for the whole run, so the engines neither snapshot nor scramble their weights."""
+    if not args.check_weight_update_equal:
+        return
+    load_dirs = {
+        (
+            compute_trainer_checkpoint_dir(base_dir=args.requested_load, trainer_id=trainer.trainer_id)
+            if trainer.model_id is not None
+            else args.requested_load
+        )
+        for trainer in trainers
+    }
+    if trained := sorted(d for d in load_dirs if _holds_training_checkpoint(d, ckpt_step=args.ckpt_step)):
+        logger.warning(
+            f"Turning off --check-weight-update-equal: the trainer loads trained weights from {trained}, not the "
+            "HF weights the engines compare the first weight sync against"
+        )
+        args.check_weight_update_equal = False
+        args.lora_sync_sends_base = lora_sync_sends_base(args)
+
+
+def _holds_training_checkpoint(load_dir: str | None, *, ckpt_step: int | None) -> bool:
+    # a converted HF checkpoint's tracker reads "release", which read_checkpoint_tracker_iteration ignores
+    return read_checkpoint_tracker_iteration(load_dir) is not None or (
+        ckpt_step is not None and load_dir is not None and Path(load_dir, f"iter_{ckpt_step:07d}").is_dir()
+    )
 
 
 def _validate_argument_ownership(
@@ -827,6 +862,20 @@ def _validate_shared_object_store(args: argparse.Namespace, *, component: Deploy
     )
 
 
+def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
+    if (
+        "train" not in args.ft_components
+        or ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE
+    ):
+        return
+    assert args.mooncake_replica_num >= 2, (
+        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} (which "
+        f"--cluster-backend {ClusterBackend.KUBERNETES.value} always uses) needs --mooncake-replica-num 2 or more: "
+        f"trainers contribute the store's segments, so a lost trainer takes the only copy of every object it held "
+        f"(got {args.mooncake_replica_num})"
+    )
+
+
 _FT_DEFAULT_COMPONENTS: list[str] = ["rollout", "weight_update"]
 
 
@@ -1100,6 +1149,14 @@ def _resolve_allow_truncated_continuation(args: argparse.Namespace) -> bool:
     return allowed
 
 
+def _validate_session_fit_max_seq_len(args: argparse.Namespace) -> None:
+    if not args.session_fit_max_seq_len:
+        return
+    # A dataset's max_seq_len may only lower --max-seq-len, so the run-wide limit is the one required.
+    if args.use_session_server != "v2" or args.max_seq_len is None:
+        raise ValueError("--session-fit-max-seq-len requires --use-session-server v2 and --max-seq-len")
+
+
 def _check_stop_token_replace_streaming_session(args: argparse.Namespace, *, sglang: SglangConfig) -> None:
     if args.allow_stop_token_replace and sglang.common_value("enable_streaming_session"):
         raise ValueError(
@@ -1181,6 +1238,21 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
     RolloutEngineProcessorArgs.from_sglang_config(sglang, hf_checkpoint=args.hf_checkpoint)
 
 
+def _validate_rollout_routing_replay_forcing(args) -> None:
+    """The Miles side of routing replay forcing; SGLang refuses at startup the engine settings it cannot honor."""
+    if not args.use_rollout_routing_replay_forcing:
+        return
+    if not args.use_rollout_routing_replay or args.use_session_server not in (True, "v1"):
+        raise ValueError(
+            "--use-rollout-routing-replay-forcing requires --use-rollout-routing-replay and --use-session-server v1"
+        )
+    if args.router == RouterKind.MILES or args.sglang_router_policy not in (None, "manual", "consistent_hashing"):
+        raise ValueError(
+            "--use-rollout-routing-replay-forcing needs a router policy that pins a session to one engine "
+            "(manual or consistent_hashing, with --router sglang)"
+        )
+
+
 def miles_validate_args(args):
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
@@ -1192,8 +1264,8 @@ def miles_validate_args(args):
     mode = args.update_weight_transfer_mode
     if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"):
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
-    if mode == "broadcast_packed" and (args.train_backend != "megatron" or args.colocate):
-        raise ValueError("broadcast_packed requires Megatron non-colocated weight transfer")
+    if mode == "broadcast_packed" and args.colocate:
+        raise ValueError("broadcast_packed is a non-colocated weight transfer; drop --colocate or pick another mode")
     # NCCL has no float8_e8m0fnu type; the packed mode sends the MXFP4 scales as raw bytes. It is the only
     # non-colocated mode validated with MXFP4 routed experts.
     if mode != "broadcast_packed" and not args.colocate and args.rollout_routed_expert_format == "mxfp4":
@@ -1279,12 +1351,16 @@ def miles_validate_args(args):
                 f"--use-session-server v2 does not support {', '.join(unsupported)}; v2 returns list[Sample]"
             )
 
-    if args.use_session_server and args.use_rollout_routing_replay and args.pause_generation_mode == "retract":
+    if (
+        args.use_session_server
+        and args.use_rollout_routing_replay
+        and args.pause_generation_mode == "retract"
+        and not args.use_rollout_routing_replay_forcing
+    ):
         logger.warning(
-            "--use-session-server with --use-rollout-routing-replay and "
-            "--pause-generation-mode=retract returns full R3 data on every turn; "
-            "R3 payloads can become very large. TODO: Retract-mode weight updates R3 "
-            "have known issues in SGLang and need to be fixed."
+            "--use-session-server with --use-rollout-routing-replay and --pause-generation-mode=retract: "
+            "earlier turns keep the routes they were decoded with, but a turn retracted while decoding "
+            "re-prefills with recomputed routes, so R3 replays those for the tokens it decoded before the retract."
         )
 
     if not 0.0 < args.rollout_top_p <= 1.0:
@@ -1337,6 +1413,7 @@ def miles_validate_args(args):
 
     args.allow_stop_token_replace = _resolve_allow_stop_token_replace(args)
     args.allow_truncated_continuation = _resolve_allow_truncated_continuation(args)
+    _validate_session_fit_max_seq_len(args)
 
     if args.debug_disable_optimizer:
         args.no_load_optim = True
@@ -1687,7 +1764,7 @@ def miles_validate_args(args):
             args.train_backend == "torchtitan"
         ), "ICI weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "ICI weight transfer needs the engine on its own devices of the shared slice."
-        assert args.prefill_num_servers is None, "ICI weight transfer pairs the trainer with one engine; PD runs two."
+        assert args.prefill_num_servers is None, "ICI weight transfer does not support prefill-decode disaggregation."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for ICI weight transfer."
         assert (
             not args.use_critic
@@ -1698,10 +1775,12 @@ def miles_validate_args(args):
             getattr(hf_config, name, None)  # config-access-exempt: model families name the expert count differently
             for name in ("n_routed_experts", "num_experts", "num_local_experts")
         )
-        # trainer rank i sends only its own experts, so engine rank i must own exactly those
-        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine, (
-            f"ICI weight transfer of a MoE model needs --sglang-ep-size {args.rollout_num_gpus_per_engine} (one EP "
-            f"rank per engine device), got {args.sglang_ep_size}; other expert splits would keep stale experts."
+        # trainer rank i sends only its own experts, so engine rank i of every engine must own exactly those
+        trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
+        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine == trainer_ranks, (
+            f"ICI weight transfer of a MoE model needs engines of {trainer_ranks} devices (one per trainer rank) "
+            f"with --sglang-ep-size {trainer_ranks}, got {args.rollout_num_gpus_per_engine} devices per engine and "
+            f"--sglang-ep-size {args.sglang_ep_size}; other expert splits would keep stale experts."
         )
 
     if args.update_weight_transfer_mode == "http-lora":
@@ -1851,9 +1930,10 @@ def miles_validate_args(args):
             "adapter into the model params without refreshing the streamed main params"
         )
         assert not args.optimizer_cpu_offload, "--stream-optimizer-state-to-disk excludes --optimizer-cpu-offload"
-        assert (
-            _muon_disk_state or not args.offload_optimizer_states
-        ), "--stream-optimizer-state-to-disk excludes --offload-optimizer-states"
+        assert _muon_disk_state or not (
+            args.offload_optimizer_states
+            or (args.chunked_optimizer_state_offload and args.optimizer_state_offload_fraction > 0.0)
+        ), "--stream-optimizer-state-to-disk excludes --chunked-optimizer-state-offload / --offload-optimizer-states"
         assert (
             not args.use_precision_aware_optimizer
         ), "--stream-optimizer-state-to-disk requires mcore to hold the fp32 main params"
@@ -1879,6 +1959,12 @@ def miles_validate_args(args):
             "--stream-optimizer-state-page-cache-mb caps the Megatron Adam bucket store; it needs "
             "--stream-optimizer-state-to-disk and is not supported on other backends"
         )
+
+    if args.enable_witness and args.train_backend == "megatron":
+        assert not (
+            (args.chunked_optimizer_state_offload or args.offload_optimizer_states)
+            and args.optimizer_state_offload_fraction > 0.0
+        ), "--enable-witness does not support --chunked-optimizer-state-offload (offloaded optimizer state lives on CPU)"
 
     if args.async_max_concurrent_samples is not None:
         assert args.async_max_concurrent_samples >= args.n_samples_per_prompt, (
@@ -2006,6 +2092,7 @@ def miles_validate_args(args):
 
     if args.use_rollout_routing_replay:
         args.use_routing_replay = True
+    _validate_rollout_routing_replay_forcing(args)
 
     args.rollout_external = _compute_rollout_external(args)
     args.custom_inference_engine_provider_path = _compute_custom_inference_engine_provider_path(args)
@@ -2021,10 +2108,6 @@ def miles_validate_args(args):
         assert (
             args.multi_lora_n_adapters == 0
         ), "--multi-lora-n-adapters drives RayWorkerManager, which --cluster-backend kubernetes does not use"
-        assert not args.use_output_store, (
-            "--use-output-store puts the store config in engine and session server commands, which --cluster-backend "
-            "kubernetes renders before it points Mooncake at the in-cluster master, with a 0.0.0.0 engine host"
-        )
         if ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE:
             logger.info(
                 f"Overriding --object-store-backend {args.object_store_backend} with "
@@ -2091,6 +2174,7 @@ def miles_validate_args(args):
     validate_score_centering_args(args)
 
     _maybe_apply_dumper_overrides(args)
+    _validate_store_survives_a_lost_trainer(args)
 
     args.api_server_port = _resolve_api_server_port(args)
     args.mini_ft_controller_enable = _resolve_mini_ft_controller_enable(args)

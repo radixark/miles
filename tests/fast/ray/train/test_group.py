@@ -2104,6 +2104,7 @@ class TestRuntimeCheckpointRequests:
                 no_load_rng=False,
                 finetune=False,
                 ckpt_step=step,
+                adapter_no_load_optim=False,
             )
             for path, step in [("/checkpoint/first", 3), ("/checkpoint/second", 9)]
         ]

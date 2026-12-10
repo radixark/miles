@@ -169,6 +169,10 @@ class LinearTrajectory:
     evaluation: bool = False
     sampling_defaults: dict[str, Any] = field(default_factory=dict)
     sampling_support_replay: bool = False
+    priority: int | None = None
+    forcing_refused_turns: int = 0
+    # Why a turn showed routing replay forcing is not wired; /samples fails with it too.
+    forcing_contract_error: str | None = None
 
     def snapshot(self) -> "LinearTrajectory":
         """Copy the mutable containers, sharing committed payloads read-only. Caller holds the lock."""
@@ -503,16 +507,22 @@ class SessionRegistry:
         sampling_defaults: dict[str, Any] | None = None,
         sampling_support_replay: bool = False,
         extra_key: str | None = None,
+        priority: int | None = None,
+        max_seq_len: int | None = None,
     ) -> str:
         assert extra_key is None, (
             f"session server v1 does not support the KV cache namespace {extra_key!r}; "
             f"run with --use-session-server v2"
         )
+        assert (
+            max_seq_len is None
+        ), f"session server v1 does not fit turns to max_seq_len={max_seq_len}. Run with --use-session-server v2"
         session_id = uuid.uuid4().hex
         self.sessions[session_id] = LinearTrajectory(
             evaluation=evaluation,
             sampling_defaults=dict(sampling_defaults or {}),
             sampling_support_replay=sampling_support_replay,
+            priority=priority,
         )
         return session_id
 

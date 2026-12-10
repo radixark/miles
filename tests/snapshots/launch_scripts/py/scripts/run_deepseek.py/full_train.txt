@@ -204,8 +204,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --sglang-mem-fraction-static 0.7
   --sglang-tp-size 4
   --sglang-ep-size 4
-  --sglang-enable-dp-attention
-  --sglang-dp-size 1
+  --sglang-attn-dp-size 1
   --sglang-moe-dense-tp-size 1
   --sglang-enable-dp-lm-head
   --sglang-moe-a2a-backend deepep

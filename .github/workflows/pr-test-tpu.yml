@@ -1,4 +1,5 @@
-# doc-dev: docs/developer/ci/00-stage.md
+# doc-dev: docs/developer/ci/platforms/tpu.md
+# doc-dev: docs/developer/ci/executors/kueue-jobset.md
 name: PR Test (TPU)
 
 # scripts/tpu launchers on TPU v7x; .github/tpu-ci/README.md has the triggers, their recipes and the cluster side.
@@ -83,8 +84,10 @@ jobs:
           set -euo pipefail
           # launcher -> JobSet deadline in minutes: download, both cold compiles and three steps;
           # <launcher>:<model-name> runs one row of a launcher's model table; a +true_on_policy suffix runs it with
-          # --true-on-policy (one chip) and fails on the first rollout whose trainer log-probs differ from the engine's
-          declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90)
+          # --true-on-policy (one chip) and fails on the first rollout whose trainer log-probs differ from the engine's;
+          # a +fp8 suffix runs it with --rollout-fp8 --train-fp8 (channelwise W8A8 FP8 on engine and trainer);
+          # a +ep suffix trains a MoE with --expert-model-parallel-size 4 (experts split over the trainer's devices)
+          declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90 [qwen3_4b+fp8]=120 [qwen3_30b_a3b+ep]=180)
           # the map is the one row list: nightly and run-ci-tpu run every row it has
           all="${!timeout[*]}"
           recipe=smoke
@@ -109,13 +112,17 @@ jobs:
           entries=()
           for entry in $selected; do
             [ -n "${timeout[$entry]:-}" ] || { echo "::error::unknown launcher '$entry' (known: $all)"; exit 1; }
-            row="${entry%+true_on_policy}"
+            row="${entry%+*}"
             true_on_policy=false
-            [ "$row" != "$entry" ] && true_on_policy=true
+            fp8=false
+            ep=false
+            [ "$entry" = "${row}+true_on_policy" ] && true_on_policy=true
+            [ "$entry" = "${row}+fp8" ] && fp8=true
+            [ "$entry" = "${row}+ep" ] && ep=true
             launcher="${row%%:*}"
             model_name=""
             [[ "$row" == *:* ]] && model_name="${row#*:}"
-            entries+=("{\"launcher\":\"${launcher}\",\"model_name\":\"${model_name}\",\"true_on_policy\":${true_on_policy},\"timeout_minutes\":${timeout[$entry]}}")
+            entries+=("{\"launcher\":\"${launcher}\",\"model_name\":\"${model_name}\",\"true_on_policy\":${true_on_policy},\"fp8\":${fp8},\"ep\":${ep},\"timeout_minutes\":${timeout[$entry]}}")
           done
           matrix="[$(IFS=,; echo "${entries[*]}")]"
           echo "TPU launchers: ${matrix}"
@@ -168,7 +175,7 @@ jobs:
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.matrix != '[]' &&
       needs.image-build.result != 'failure'
-    name: smoke (${{ matrix.launcher }}${{ matrix.model_name && format(' {0}', matrix.model_name) || '' }}${{ matrix.true_on_policy && ' true on-policy' || '' }})
+    name: smoke (${{ matrix.launcher }}${{ matrix.model_name && format(' {0}', matrix.model_name) || '' }}${{ matrix.true_on_policy && ' true on-policy' || '' }}${{ matrix.fp8 && ' fp8' || '' }}${{ matrix.ep && ' ep' || '' }})
     strategy:
       fail-fast: false
       matrix:
@@ -220,6 +227,8 @@ jobs:
           LAUNCHER: ${{ matrix.launcher }}
           MODEL_NAME: ${{ matrix.model_name }}
           TRUE_ON_POLICY: ${{ matrix.true_on_policy }}
+          FP8: ${{ matrix.fp8 }}
+          EP: ${{ matrix.ep }}
           TIMEOUT_MINUTES: ${{ matrix.timeout_minutes }}
           RECIPE: ${{ needs.plan.outputs.recipe }}
           COMPILE_CACHE_BUCKET: ${{ needs.plan.outputs.compile_cache_bucket }}
@@ -232,6 +241,8 @@ jobs:
             --launcher "$LAUNCHER" \
             --model-name "$MODEL_NAME" \
             --true-on-policy "$TRUE_ON_POLICY" \
+            --fp8 "$FP8" \
+            --ep "$EP" \
             --recipe "$RECIPE" \
             --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
             --deadline-s "$deadline_s" \

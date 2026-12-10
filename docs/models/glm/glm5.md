@@ -100,9 +100,8 @@ Always-on flags:
 
 ```bash
 --sglang-mem-fraction-static 0.70
---sglang-enable-dp-attention
 --sglang-ep-size <world_size>
---sglang-dp-size <world_size>
+--sglang-attn-dp-size <world_size>
 --sglang-moe-dense-tp-size 1
 --sglang-enable-dp-lm-head
 
@@ -110,7 +109,7 @@ Always-on flags:
 --sglang-page-size 64
 --sglang-dsa-decode-backend flashmla_sparse
 --sglang-dsa-prefill-backend flashmla_sparse
---sglang-attention-backend nsa
+--sglang-attention-backend dsa
 
 --sglang-max-running-requests 512
 --sglang-watchdog-timeout 3600

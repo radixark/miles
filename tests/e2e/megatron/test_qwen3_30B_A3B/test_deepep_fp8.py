@@ -32,8 +32,7 @@ CASE = CaseConfig(
     etp_size=2,
     rollout_num_gpus_per_engine=4,
     sglang_ep_size=4,
-    sglang_dp_size=4,
-    sglang_enable_dp_attention=True,
+    sglang_attn_dp_size=4,
 )
 
 
