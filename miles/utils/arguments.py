@@ -102,7 +102,9 @@ def driver_owns_generation_pause(args) -> bool:
 
 
 def supports_partial_target_weight_update(args) -> bool:
-    return not args.colocate and args.update_weight_transfer_mode == "p2p"
+    from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
+
+    return get_weight_transfer_protocol_class(args).supports_partial_target
 
 
 def _resolve_rollout_functions(args) -> None:
@@ -1257,10 +1259,8 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
 
 
 def miles_validate_args(args):
-    from miles.backends.training_utils.weight_update.protocol_registry import (
-        CUSTOM_MODE,
-        validate_weight_transfer_mode,
-    )
+    from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
+    from miles.backends.training_utils.weight_update.protocol_registry import validate_weight_transfer_mode
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
     if args.custom_config_path:
@@ -1281,12 +1281,13 @@ def miles_validate_args(args):
 
     args.ft_components = _resolve_ft_components(args)
     assert "rollout" not in args.ft_components or supports_partial_target_weight_update(args), (
-        "rollout fault tolerance needs a partial-target weight update (--update-weight-transfer-mode p2p, no "
-        "--colocate): a rollout cell may be stopped during a weight update"
+        "rollout fault tolerance needs a partial-target weight update (--update-weight-transfer-mode p2p or a "
+        "custom protocol that declares supports_partial_target, no --colocate): a rollout cell may be stopped "
+        "during a weight update"
     )
     assert "weight_update" not in args.ft_components or (
         args.train_backend == "megatron" and supports_partial_target_weight_update(args)
-    ), "weight_update FT requires Megatron, --update-weight-transfer-mode p2p, and no --colocate"
+    ), "weight_update FT requires Megatron, a partial-target weight update (see rollout FT), and no --colocate"
     assert not ("rollout" in args.ft_components and args.eval_num_gpus > 0), (
         "rollout fault tolerance does not support a dedicated eval fleet (--eval-num-gpus > 0): "
         "the eval fleet pins engine addresses once at startup, so a healed eval cell would make "
@@ -1828,8 +1829,7 @@ def miles_validate_args(args):
             "which only --http-lora-ship tensors uses; path mode has no checksum to compare against."
         )
 
-    if args.update_weight_transfer_mode == CUSTOM_MODE:
-        load_function(args.custom_weight_transfer_protocol_path).validate_args(args)
+    get_weight_transfer_protocol_class(args).validate_args(args)
 
     if args.colocate:
         if args.offload_train is None:

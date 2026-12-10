@@ -4268,6 +4268,23 @@ class TestWeightTransferModeSelection:
             with pytest.raises(ValueError, match="--plugin-frame-bytes 6 must be a multiple of 4"):
                 miles_validate_args(self._parse_custom(["--plugin-frame-bytes", "6"]))
 
+    def test_a_custom_protocol_that_declares_partial_targets_can_run_under_rollout_fault_tolerance(self):
+        """Fault-tolerance eligibility follows the protocol's declaration, not the mode name."""
+
+        class WholeTargetProtocol(WeightTransferProtocol):
+            pass
+
+        class PartialTargetProtocol(WeightTransferProtocol):
+            supports_partial_target = True
+
+        with function_registry.temporary("test:protocol", PartialTargetProtocol):
+            args = self._parse_custom(["--use-fault-tolerance"])
+            miles_validate_args(args)
+            assert args.ft_components == ["rollout", "weight_update"]
+        with function_registry.temporary("test:protocol", WholeTargetProtocol):
+            with pytest.raises(AssertionError, match="needs a partial-target weight update"):
+                miles_validate_args(self._parse_custom(["--use-fault-tolerance"]))
+
     @pytest.mark.parametrize(
         "extra",
         [
@@ -4500,7 +4517,12 @@ class TestSupportsPartialTargetWeightUpdate:
         self, colocate: bool, transfer_mode: str, expected: bool
     ) -> None:
         """A broadcast reaches every engine at once and cannot be cut per target, and a colocated run has one sender."""
-        args = SimpleNamespace(colocate=colocate, update_weight_transfer_mode=transfer_mode)
+        args = SimpleNamespace(
+            colocate=colocate,
+            update_weight_transfer_mode=transfer_mode,
+            train_backend="megatron",
+            custom_weight_transfer_protocol_path=None,
+        )
 
         assert supports_partial_target_weight_update(args) is expected
 
