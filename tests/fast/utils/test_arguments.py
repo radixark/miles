@@ -5192,3 +5192,118 @@ class TestNonGpuWholeHostArgValidation:
         )
         ici_config, _ = parse_args_and_get_parser()
         assert ici_config.update_weight_transfer_mode == "ici"
+
+    @pytest.mark.parametrize(
+        ("rollout_num_gpus", "yaml_body", "error_match"),
+        [
+            (
+                "16",
+                "sglang:\n"
+                "  - name: default\n"
+                "    server_groups:\n"
+                "      - worker_type: placeholder\n"
+                "        num_gpus: 4\n"
+                "      - worker_type: regular\n"
+                "        num_gpus: 8\n"
+                "        num_gpus_per_engine: 8\n"
+                "      - worker_type: placeholder\n"
+                "        num_gpus: 4\n",
+                r"server group 'default'\[0\] \(placeholder\) slots \(num_gpus=4, gpu_offset=0\)",
+            ),
+            (
+                "24",
+                "sglang:\n"
+                "  - name: default\n"
+                "    server_groups:\n"
+                "      - worker_type: regular\n"
+                "        num_gpus: 12\n"
+                "        num_gpus_per_engine: 8\n"
+                "      - worker_type: regular\n"
+                "        num_gpus: 12\n"
+                "        num_gpus_per_engine: 8\n",
+                r"server group 'default'\[0\] \(regular\) slots \(num_gpus=12, gpu_offset=0\)",
+            ),
+        ],
+    )
+    def test_full_parse_rejects_unaligned_sglang_config_groups_on_tpu_before_ray(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        rollout_num_gpus: str,
+        yaml_body: str,
+        error_match: str,
+    ) -> None:
+        from miles.utils import arguments as arguments_module
+
+        sglang_cfg = tmp_path / "sglang_unaligned.yaml"
+        sglang_cfg.write_text(yaml_body)
+        argv = self._disk_delta_argv(
+            tmp_path,
+            "--actor-num-nodes",
+            "1",
+            "--actor-num-gpus-per-node",
+            "8",
+            "--num-gpus-per-node",
+            "8",
+            "--rollout-num-gpus",
+            rollout_num_gpus,
+            "--rollout-num-gpus-per-engine",
+            "8",
+            "--sglang-config",
+            str(sglang_cfg),
+        )
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        monkeypatch.setattr(sys, "argv", argv)
+
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
+        with pytest.raises(ValueError, match=error_match):
+            parse_args_and_get_parser()
+
+        # On GPU, sub-host placeholder / non-whole-host layouts remain allowed.
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "GPU")
+        gpu_config, _ = parse_args_and_get_parser()
+        assert gpu_config.rollout_num_gpus == int(rollout_num_gpus)
+
+    def test_full_parse_accepts_whole_host_placeholder_sglang_config_on_tpu(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from miles.utils import arguments as arguments_module
+
+        sglang_cfg = tmp_path / "sglang_whole_host_placeholder.yaml"
+        sglang_cfg.write_text(
+            "sglang:\n"
+            "  - name: default\n"
+            "    server_groups:\n"
+            "      - worker_type: placeholder\n"
+            "        num_gpus: 8\n"
+            "        num_gpus_per_engine: 4\n"
+            "      - worker_type: regular\n"
+            "        num_gpus: 8\n"
+            "        num_gpus_per_engine: 8\n"
+        )
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            self._disk_delta_argv(
+                tmp_path,
+                "--actor-num-nodes",
+                "1",
+                "--actor-num-gpus-per-node",
+                "8",
+                "--num-gpus-per-node",
+                "8",
+                "--rollout-num-gpus",
+                "16",
+                "--rollout-num-gpus-per-engine",
+                "8",
+                "--sglang-config",
+                str(sglang_cfg),
+            ),
+        )
+
+        config, _ = parse_args_and_get_parser()
+        assert config.update_weight_transfer_mode == "disk-delta"
+        assert config.sglang_scaling.group(model_name="default", group_index=0).num_gpus == 8
+        assert config.sglang_scaling.group(model_name="default", group_index=1).gpu_offset == 8

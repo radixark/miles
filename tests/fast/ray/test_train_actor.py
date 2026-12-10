@@ -47,7 +47,7 @@ class TestConstructorSignature:
             TrainRayActor(SimpleNamespace(), 2, 1, "10.0.0.1:1234", "actor", 0)
 
     def test_local_rank_and_observer_gpus_derive_from_gpu_ids(self, monkeypatch: pytest.MonkeyPatch):
-        """Ray actors map LOCAL_RANK via _to_local_gpu_id(gpu_ids[0]) and report gpu_ids to observers."""
+        """Ray actors map LOCAL_RANK via to_local_gpu_id(gpu_ids[0]) and report gpu_ids to observers."""
         for env_var in ("WORLD_SIZE", "RANK", "LOCAL_RANK"):
             monkeypatch.setenv(env_var, "")
             monkeypatch.delenv(env_var)
