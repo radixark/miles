@@ -296,7 +296,9 @@ Three extension points override Megatron behavior without forking it:
 | `--custom-megatron-before-train-step-hook-path` | Before every training step |
 
 Typical uses: mixing in an auxiliary loss, instrumenting per-step metrics, clipping weights
-surgically. See [Customization](/user-guide/customization#megatron-hooks).
+surgically. See [Customization](/user-guide/customization#megatron-hooks). A metric of the
+step itself is logged with the step's from `--custom-megatron-train-step-log-function-path`
+([Logging](/user-guide/customization#logging)).
 
 ### Going deeper: bringing in a new architecture
 
