@@ -3628,6 +3628,8 @@ class TestResolveSkipActorForwardOnly:
                 "ci_test": False,
                 "ci_disable_logprobs_checker": False,
                 "debug_rollout_only": False,
+                "allow_partial_train_step": False,
+                "disable_rollout_trim_samples": False,
                 **overrides,
             }
         )
@@ -3656,7 +3658,15 @@ class TestResolveSkipActorForwardOnly:
         with pytest.raises(AssertionError, match="--skip-actor-forward-only"):
             validate_skip_actor_forward_only(args)
 
-    @pytest.mark.parametrize("overrides", [{"use_dynamic_global_batch_size": True}, {"multi_lora": True}])
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"use_dynamic_global_batch_size": True},
+            {"multi_lora": True},
+            {"allow_partial_train_step": True},
+            {"disable_rollout_trim_samples": True},
+        ],
+    )
     def test_an_unset_flag_keeps_the_pass_when_one_optimizer_step_is_not_fixed_by_the_arguments(self, overrides):
         """An explicit request may rely on the trainer's runtime assert; an unrequested skip must not risk it."""
         args = self._args(**overrides)

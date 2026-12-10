@@ -2121,7 +2121,13 @@ def _compute_unrequested_skip_blockers(args) -> list[str]:
     if args.debug_rollout_only:
         blockers.append("a rollout-only run has no trainer, so no pass to skip")
     # An explicit request trusts the rollout to fill one step and asserts it in the trainer; nobody asked here.
-    if args.use_dynamic_global_batch_size or args.multi_lora:
+    if (
+        args.use_dynamic_global_batch_size
+        or args.multi_lora
+        # both exist for a rollout whose row count is not one global batch, which trains as more than one step
+        or args.allow_partial_train_step
+        or args.disable_rollout_trim_samples
+    ):
         blockers.append("the arguments do not fix one optimizer step per rollout")
     # The CI log-prob checker compares the pass's rollout/log_probs metric and is silent without it.
     if args.ci_test and not args.ci_disable_logprobs_checker:
