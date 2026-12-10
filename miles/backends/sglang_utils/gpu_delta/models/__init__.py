@@ -24,6 +24,7 @@ _MODEL_MAPPINGS = {
     "DeepseekV32ForCausalLM": DeepseekV2Mapping,
     "GlmMoeDsaForCausalLM": DeepseekV2Mapping,
     "KimiK3ForConditionalGeneration": KimiK3Mapping,
+    "KimiK31ForConditionalGeneration": KimiK3Mapping,
     # SGLang serves DeepSeek-V4.1 checkpoints (DeepseekV41ForCausalLM) under this name; the mapping
     # admits model type deepseek_v41 only.
     "DeepseekV4ForCausalLM": DeepseekV4Mapping,

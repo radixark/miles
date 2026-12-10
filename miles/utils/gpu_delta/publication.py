@@ -201,6 +201,7 @@ _STATIC_POLICIES = MappingProxyType(
         "DeepseekV32ForCausalLM": _deepseek_v2_family_policy,
         "GlmMoeDsaForCausalLM": _deepseek_v2_family_policy,
         "KimiK3ForConditionalGeneration": _kimi_k3_policy,
+        "KimiK31ForConditionalGeneration": _kimi_k3_policy,
         "DeepseekV41ForCausalLM": _deepseek_v41_policy,
     }
 )
