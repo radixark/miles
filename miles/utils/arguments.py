@@ -1017,10 +1017,13 @@ def _validate_fused_lm_head_args(args) -> None:
     if args.defer_embedding_wgrad_compute:
         raise ValueError("--log-probs-backend fused_lm_head does not support --defer-embedding-wgrad-compute")
     # Megatron computes the MTP loss inside GPTModel's postprocess, before the output_processor runs
-    if args.enable_mtp_training:
+    if args.enable_mtp_training and not (
+        args.cross_entropy_loss_fusion and args.cross_entropy_fusion_impl == "linear"
+    ):
         logger.warning(
             "--log-probs-backend fused_lm_head does not cover the MTP heads: with --enable-mtp-training each MTP "
-            "layer's loss still materializes its fp32 logits, [tokens x vocab/TP] per layer"
+            "layer's loss still materializes its fp32 logits, [tokens x vocab/TP] per layer, unless "
+            "--cross-entropy-loss-fusion --cross-entropy-fusion-impl linear is set"
         )
 
 
