@@ -196,10 +196,10 @@ commands you see in the log, in order:
 3. Runs the launcher's `before_ray_job_submit` hook, if it has one (used for the ssh
    fan-out below).
 4. Builds the Ray runtime env for the job: `PYTHONUNBUFFERED`,
-   `CUDA_DEVICE_MAX_CONNECTIONS=1`, `NCCL_NVLS_ENABLE` (your exported value if set,
-   otherwise probed with `nvidia-smi`), `MASTER_ADDR`, `no_proxy`, and a `PYTHONPATH`
-   containing `--extra-python-paths`, the repo root and `--megatron-path`, plus anything
-   from `--extra-env-vars`.
+   `CUDA_DEVICE_MAX_CONNECTIONS=1`, `NCCL_NVLS_ENABLE` (taken from `extra_env_vars` /
+   `--extra-env-vars` or your exported value if set, otherwise probed with `nvidia-smi`),
+   `MASTER_ADDR`, `no_proxy`, and a `PYTHONPATH` containing `--extra-python-paths`, the
+   repo root and `--megatron-path`, plus anything from `--extra-env-vars`.
 5. Submits the job: `ray job submit -- python3 train.py <architecture flags>
    <recipe flags>`.
 
