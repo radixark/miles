@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from tests.fast.ray.rollout.conftest import make_args
 
@@ -14,7 +15,9 @@ from miles.utils.workers.worker_spec import NamedHostAndPorts
 
 class _RecordingCell:
     def __init__(self, *, cell_id: str, needs_offload: bool, addressable: bool = True):
-        self.meta = SimpleNamespace(needs_offload=needs_offload, cell_id=cell_id, num_gpus_per_engine=1, gpu_offset=0)
+        self.meta = SimpleNamespace(
+            needs_offload=needs_offload, cell_id=cell_id, num_gpus_per_engine=1, gpu_offset=0, workers_hash="h"
+        )
         self.is_pending_weights_or_serving = addressable
         self.calls: list[tuple[str, dict]] = []
 
@@ -37,6 +40,16 @@ class _RecordingCell:
 
     async def abort_all(self):
         self.calls.append(("abort_all", {}))
+
+    async def upsert_lora_adapter(self, lora_name, lora_path):
+        self.calls.append(("upsert_lora_adapter", dict(lora_name=lora_name, lora_path=lora_path)))
+
+
+class _RefusingCell(_RecordingCell):
+    async def upsert_lora_adapter(self, lora_name, lora_path):
+        request = httpx.Request("POST", "http://engine/load_lora_adapter")
+        response = httpx.Response(400, text="cannot load", request=request)
+        raise httpx.HTTPStatusError("400 Bad Request", request=request, response=response)
 
 
 class _StubProvider:
@@ -167,3 +180,21 @@ class TestAbortFanOut:
         async with srv.context_lock:
             with pytest.raises(TimeoutError):
                 await srv.abort_all()
+
+
+class TestLoraUpsertFanOut:
+    async def test_one_engines_refusal_is_its_value_and_every_other_addressable_engine_still_loads(self):
+        """The gateway records which engines hold the adapter; a raise would hide the ones that loaded it."""
+        loaded = _RecordingCell(cell_id="a", needs_offload=False)
+        refusing = _RefusingCell(cell_id="b", needs_offload=False)
+        gated = _RecordingCell(cell_id="c", needs_offload=False, addressable=False)
+        srv = _make_server([loaded, refusing, gated])
+
+        async with srv.context_lock:
+            errors = await srv.upsert_lora_adapter("m@@inflight", "/exports/m/3")
+            keys = srv.engine_keys()
+
+        assert keys == ["a@h", "b@h"]
+        assert set(errors) == {"a@h", "b@h"} and errors["a@h"] is None and "cannot load" in errors["b@h"]
+        assert loaded.calls == [("upsert_lora_adapter", dict(lora_name="m@@inflight", lora_path="/exports/m/3"))]
+        assert gated.calls == []

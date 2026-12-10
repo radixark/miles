@@ -73,6 +73,8 @@ def _common_extra_args(*, te_precision_config_path: Path, micro_batch_size: int)
         "--ci-test --no-enable-sample-ownership-checker "
         "--check-weight-update-allow-quant-error "
         "--ci-disable-logprobs-checker "
+        # the compared train-data log_probs come from the actor's forward-only pass
+        "--no-skip-actor-forward-only "
         "--wandb-mode disabled "
         "--num-rollout 1 "
         f"--rollout-batch-size {_NUM_PROMPTS} "
