@@ -78,6 +78,7 @@
 
 - **Batch shape**: `--rollout-batch-size 32 --n-samples-per-prompt 8 --global-batch-size 256` everywhere — 256 samples per rollout, divisible by both 2 and 4 cells. `scenario_trainer_with_failure` x `kill_train__dp4_cp2__fake_rollout__moe_5layer` trains the fault rollout on the 3 surviving cells on ray, so the uneven 256-over-3 split is exercised there.
 - **Microbatch token budget**: `kill_train__dp2_cp2__moe_5layer` uses `--max-tokens-per-gpu 8192` on both comparison sides to bound backward memory on 80 GiB H100s. Other modes use 32768. The rollout and global batch sizes remain 256 samples.
+- **Every sample is trained**: `get_common_train_args` passes `--keep-samples-without-gradient` to both comparison sides. The ft side cannot leave a sample out (its witness ids are allocated before the delayed split), so a baseline that left out its zero-advantage samples would pack different micro-batches, and the gradient bits would stop matching.
 - **Model**: 1-node modes use the 5-layer MoE `Qwen3-30B-A3B-5layer`, except the five dense modes.
 
 ## Running the code

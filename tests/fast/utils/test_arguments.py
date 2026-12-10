@@ -2286,6 +2286,7 @@ class TestScoreUntrainedSamplesValidation:
             ([], "without --use-dynamic-batch-size"),
             (DYNAMIC_BATCH_ARGS + ["--use-rollout-logprobs"], "forward-only pass is skipped"),
             (DYNAMIC_BATCH_ARGS + ["--skip-actor-forward-only"], "incompatible with: .*--score-untrained-samples"),
+            (DYNAMIC_BATCH_ARGS + ["--keep-samples-without-gradient"], "leaves none out"),
         ],
     )
     def test_a_run_where_the_flag_does_nothing_is_rejected(self, extra, match):
@@ -2316,6 +2317,21 @@ class TestRowsWithoutGradientValidation:
 
         assert args.enable_sample_ownership_checker
         assert not args.sample_without_loss_has_no_gradient
+
+    @pytest.mark.parametrize("keep", [False, True])
+    def test_keep_samples_without_gradient_keeps_every_row(self, keep):
+        args = get_megatron_arg_parser().parse_args(
+            ["--num-rollout", "1"]
+            + (["--keep-samples-without-gradient"] if keep else [])
+            + DYNAMIC_BATCH_ARGS
+            + REQUIRED_ARGS
+        )
+        _set_megatron_parallel_sizes(args)
+
+        miles_validate_args(args)
+
+        assert args.sample_without_loss_has_no_gradient is not keep
+        assert args.zero_advantage_has_no_gradient is not keep
 
 
 class TestMtpTrainingValidation:

@@ -1634,6 +1634,10 @@ def miles_validate_args(args):
 
     args.use_critic = args.advantage_estimator == "ppo"
     if args.score_untrained_samples:
+        assert not args.keep_samples_without_gradient, (
+            "--score-untrained-samples scores the samples left out of training, and --keep-samples-without-gradient "
+            "leaves none out"
+        )
         assert args.train_backend == "megatron" and not args.indep_dp, (
             "--score-untrained-samples needs the micro-batch schedule computed on the rollout side, which only "
             "the megatron backend without --indep-dp consumes"
@@ -2152,8 +2156,12 @@ def miles_validate_args(args):
     # after the ownership checker is resolved, which they read; the rollout side splits every trainer's data with
     # these, so they must hold under each trainer's overrides
     trainer_args = _trainer_args(args)
-    args.sample_without_loss_has_no_gradient = all(map(_sample_without_loss_has_no_gradient, trainer_args))
-    args.zero_advantage_has_no_gradient = all(map(_zero_advantage_has_no_gradient, trainer_args))
+    args.sample_without_loss_has_no_gradient = not args.keep_samples_without_gradient and all(
+        map(_sample_without_loss_has_no_gradient, trainer_args)
+    )
+    args.zero_advantage_has_no_gradient = args.sample_without_loss_has_no_gradient and all(
+        map(_zero_advantage_has_no_gradient, trainer_args)
+    )
 
     if args.use_rollout_indexer_replay:
         args.use_indexer_replay = True
