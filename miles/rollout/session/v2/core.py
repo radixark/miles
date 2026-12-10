@@ -200,12 +200,14 @@ class SessionCoreV2(SessionCore):
         if session.closing:
             raise SessionNotFoundError(f"session not found: session_id={session_id}")
 
+        # Decoding, hashing and writing the media would block every other session; the writes need no lock.
+        client_args = await asyncio.to_thread(lambda: self._store_message_media(parse_chat_request(body)))
+
         # --- Phase 1: prepare request (lock held briefly) ---
         async with session.lock:
             if session.closing:
                 raise SessionNotFoundError(f"session not found: session_id={session_id}")
 
-            client_args = self._store_message_media(parse_chat_request(body))
             prepared, attach_parent = prepare_token_ids_and_request_args(
                 session,
                 client_args,
