@@ -110,7 +110,10 @@ def download_tasks(output_dir: Path, records_json: Path | None = None, source_re
         (staging / "fingerprints.json").write_text(json.dumps(fingerprints, indent=2, sort_keys=True) + "\n")
         (staging / "source-revision.txt").write_text(f"{HARBOR_REVISION}/{revision}\n")
         shutil.rmtree(source)
-        shutil.rmtree(dependencies / ".venv")
+        venv = dependencies / ".venv"
+        # uv keeps the environment elsewhere under UV_PROJECT_ENVIRONMENT
+        if venv.exists():
+            shutil.rmtree(venv)
         staging.rename(output_dir)
     print(f"Prepared {expected_count} tasks in {output_dir / task_directory}")
 
