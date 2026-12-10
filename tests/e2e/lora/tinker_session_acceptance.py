@@ -74,6 +74,62 @@ async def execute(base_url, base_model, store_url):
         assert response.sequences[0].tokens
         assert len(response.sequences[0].tokens) == len(response.sequences[0].logprobs)
     print("capture acceptance passed: 6 samples from official store, 6 Datums, PPO step, updated-policy sampling")
+    await assert_inflight_replaces_old_clients(training, [sampler, updated_sampler], sampler.get_tokenizer())
+
+
+async def _score(client, prompt: list[int], target: int) -> float:
+    """logprob(target | prompt) by prefill: no sampling noise."""
+    response = await client.sample_async(
+        prompt=tinker.ModelInput.from_ints(prompt + [target]),
+        num_samples=1,
+        sampling_params=tinker.SamplingParams(max_tokens=1),
+        include_prompt_logprobs=True,
+    )
+    return response.prompt_logprobs[-1]
+
+
+async def _scores(client, probes) -> list[float]:
+    return [await _score(client, prompt, target) for prompt, target in probes]
+
+
+async def assert_inflight_replaces_old_clients(training, old_clients, tokenizer):
+    """An inflight client created at an earlier save samples the newest save once it is published.
+
+    Snapshots of the weights before and after training are the references: with the replacement a no-op, the old
+    clients would score like ``before``, which training moves by at least 1 nat, ten times the tolerance."""
+    target = tokenizer.encode(" zebra", add_special_tokens=False)[0]
+    # prompts the old clients never saw: their per-session prefix cache holds no KV from older weights
+    probes = [(tokenizer.encode(f"The secret word number {i} is", add_special_tokens=False), target) for i in range(4)]
+    before = await training.save_weights_and_get_sampling_client(kind="snapshot")
+    baseline = await _scores(before, probes)
+    datums = [
+        tinker.Datum(
+            model_input=tinker.ModelInput.from_ints(prompt),
+            loss_fn_inputs={"target_tokens": prompt[1:] + [target], "weights": [0.0] * (len(prompt) - 1) + [1.0]},
+        )
+        for prompt, target in probes
+    ]
+    for _ in range(10):
+        backward = await training.forward_backward_async(datums, loss_fn="cross_entropy")
+        step = await training.optim_step_async(tinker.types.AdamParams(learning_rate=1e-3))
+        await backward
+        await step
+    new_client = await training.save_weights_and_get_sampling_client(kind="inflight")
+    after = await training.save_weights_and_get_sampling_client(kind="snapshot")
+    expected = await _scores(after, probes)
+    # the new client waits for its save to reach every engine, so the old ones are measured after that
+    measured = {"new": await _scores(new_client, probes)}
+    for index, client in enumerate(old_clients):
+        measured[f"old{index}"] = await _scores(client, probes)
+    measured["before (unchanged)"] = await _scores(before, probes)
+    print(f"inflight replacement probes: baseline={baseline} expected={expected} {measured}")
+
+    assert min(e - b for e, b in zip(expected, baseline, strict=True)) >= 1.0, "training moved too little to tell"
+    for name, scores in measured.items():
+        reference = baseline if name.startswith("before") else expected
+        gaps = [abs(s - r) for s, r in zip(scores, reference, strict=True)]
+        assert max(gaps) < 0.1, f"{name} scores {scores}, expected {reference}"
+    print("inflight replacement passed: old inflight clients sample the newest save")
 
 
 if __name__ == "__main__":
