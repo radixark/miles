@@ -804,6 +804,14 @@ def setup_train_iteration_config(args, model, optimizer, disable_optimizer):
     return config
 
 
+def _mtp_depth_losses(tracker: dict, scale: float) -> list[float]:
+    """One loss per MTP depth from Megatron's reduced tracker; empty when it tracked none."""
+    for key in ("values", "loss_values"):
+        if key in tracker:
+            return (tracker[key] * scale).reshape(-1).tolist()
+    return []
+
+
 def train(
     args: TrainerConfig,
     rollout_id: int,
@@ -914,13 +922,10 @@ def train(
 
             mtp_loss_scale = 1.0 if args.backend.calculate_per_token_loss else 1 / num_microbatches[step_id]
             MTPLossLoggingHelper.reduce_loss_in_tracker()
-            tracker = MTPLossLoggingHelper.tracker
-            # One value per MTP depth; `mtp_loss` is their mean.
-            for key in ("values", "loss_values"):
-                if key in tracker:
-                    mtp_depth_losses = (tracker[key] * mtp_loss_scale).reshape(-1).tolist()
-                    mtp_losses = sum(mtp_depth_losses) / len(mtp_depth_losses)
-                    break
+            mtp_depth_losses = _mtp_depth_losses(MTPLossLoggingHelper.tracker, mtp_loss_scale)
+            if mtp_depth_losses:
+                # `mtp_loss` is the mean over depths.
+                mtp_losses = sum(mtp_depth_losses) / len(mtp_depth_losses)
 
             if mtp_losses is not None:
                 MTPLossLoggingHelper.clean_loss_in_tracker()
