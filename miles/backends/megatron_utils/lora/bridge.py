@@ -195,6 +195,9 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
     provider.bias_activation_fusion = args.backend.bias_swiglu_fusion
     provider.moe_router_dtype = args.backend.moe_router_dtype
     provider.moe_router_use_torch_mm = args.backend.moe_router_use_torch_mm
+    if args.tinker_chess_value_head and hf_config.model_type == "qwen4_moe":
+        assert not targets_expert_leaves(args.hf_lora_targets), "fused Qwen4 experts need frozen expert weights"
+        provider.use_transformer_engine_op_fuser = True
     provider.variable_seq_lengths = True
     provider.moe_token_dispatcher_type = "alltoall"
     provider.moe_router_load_balancing_type = "none"
