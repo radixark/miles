@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
 
-import ray
 import torch
 import torch.distributed as dist
 
@@ -36,7 +35,7 @@ from miles.utils.hf_utils.config import load_hf_config
 from miles.utils.init_once import InitOnce, init_once
 from miles.utils.logging_utils import configure_logger, rebind_env_reporting
 from miles.utils.memory_utils import clear_memory, print_memory
-from miles.utils.misc import NodeProbeMixin, get_current_node_ip, get_free_port
+from miles.utils.misc import NodeProbeMixin, _to_local_gpu_id, get_current_node_ip, get_free_port
 from miles.utils.object_store import StoreObjectRef
 from miles.utils.output_store.config import trainer_output_store
 from miles.utils.port_range import service_port_range
@@ -77,22 +76,17 @@ class WeightUpdateOutput:
         return cls(weight_version=weight_version, failed_cell_ids=tuple(failed_cell_ids))
 
 
-def _held_gpu_ids() -> list[int]:
+def _held_gpu_ids(gpu_ids: list[int]) -> list[int]:
     # a train rank in a Kubernetes pod runs outside any Ray worker, on the pod GPU of its index
     if CELL_INDEX_ENV_VAR in os.environ:
         return [read_worker_in_pod_index(os.environ)]
-    return ray.get_gpu_ids()
+    return list(gpu_ids)
 
 
-def get_local_gpu_id():
+def get_local_gpu_id(gpu_ids: list[int]) -> int:
     if CELL_INDEX_ENV_VAR in os.environ:
         return read_worker_in_pod_index(os.environ)
-
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES") or os.environ.get("HIP_VISIBLE_DEVICES")
-    if not cvd:
-        return ray.get_gpu_ids()[0]
-    else:
-        return cvd.split(",").index(str(ray.get_gpu_ids()[0]))
+    return _to_local_gpu_id(gpu_ids[0])
 
 
 def _get_nvml_pci_bus_id(device: int) -> str:
@@ -115,7 +109,7 @@ class TrainRayActor(NodeProbeMixin):
         rank: int,
         role: Literal["actor", "critic"],
         cell_index: int,
-        local_rank: int | None = None,
+        gpu_ids: list[int],
     ):
         self._init_once = InitOnce(type(self).__name__)
 
@@ -128,18 +122,7 @@ class TrainRayActor(NodeProbeMixin):
 
         os.environ["WORLD_SIZE"] = str(self._world_size)
         os.environ["RANK"] = str(self._rank)
-        # TODO: currently this doesn't work as ray has already set torch.cuda.device_count().
-        # os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-        # os.environ["LOCAL_RANK"] = str(ray.get_gpu_ids()[0])
-        use_non_gpu_local_rank = (
-            current_platform.ray_accelerator_resource != "GPU"
-            and CELL_INDEX_ENV_VAR not in os.environ
-            and not ray.get_gpu_ids()
-        )
-        resolved_local_rank = (
-            (self._rank if local_rank is None else local_rank) if use_non_gpu_local_rank else get_local_gpu_id()
-        )
-        os.environ["LOCAL_RANK"] = str(resolved_local_rank)
+        os.environ["LOCAL_RANK"] = str(get_local_gpu_id(gpu_ids))
         if args.update_weight_transfer_mode == "ici":
             # at construction, not in init(): the engine sharing the slice cannot finish starting (and be
             # discovered) until the trainer joins it, and init() runs after discovery
@@ -157,11 +140,7 @@ class TrainRayActor(NodeProbeMixin):
 
         object_store.init_instance(args)
         self.output_store = trainer_output_store(args)
-        observers.start_process(
-            "train",
-            rank=rank,
-            gpus=(lambda: [resolved_local_rank]) if use_non_gpu_local_rank else _held_gpu_ids,
-        )
+        observers.start_process("train", rank=rank, gpus=lambda: _held_gpu_ids(gpu_ids))
 
     @functools.cached_property
     def _model_flops(self) -> ModelFlops | None:

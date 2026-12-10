@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any, Generic, TypeVar
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
-from miles.platforms import current_platform
 from miles.utils import observers
 from miles.utils.args.configs.scaling import ScalingConfig
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
@@ -427,14 +426,12 @@ class _BaseActorManager(Generic[SpecT]):
         num_gpus = scheduling.num_gpus_per_worker
         if (pg_name := scheduling.pg_name) is not None:
             pg = self.manager.pgs[pg_name]
-            bundle_index = pg.pg_reordered_bundle_indices[self.gpu_slot_index]
             scheduling_strategy = PlacementGroupSchedulingStrategy(
                 placement_group=pg.pg,
                 placement_group_capture_child_tasks=True,
-                placement_group_bundle_index=bundle_index,
+                placement_group_bundle_index=pg.pg_reordered_bundle_indices[self.gpu_slot_index],
             )
-            if current_platform.ray_accelerator_resource != "GPU" and not pg.pg.bundle_specs[bundle_index].get("GPU"):
-                num_gpus = 0
+            num_gpus = scheduling.num_gpus_per_worker if pg.resource == "GPU" else 0
 
         remote_options = self._compute_remote_options()
         remote_class = ray.remote(**remote_options)(actor_class) if remote_options else ray.remote(actor_class)

@@ -24,29 +24,20 @@ class TestTrainerWorkerContext:
         assert kwargs["world_size"] == 2
         assert kwargs["rank"] == 1
         assert kwargs["cell_index"] == 3
-        assert kwargs["local_rank"] == 0
+        assert kwargs["gpu_ids"] == [0]
 
-    def test_local_rank_comes_from_the_contexts_device_id(self) -> None:
-        """Per-node local_rank is forwarded from ctx.gpu_ids (or None when unassigned)."""
+    def test_gpu_ids_are_forwarded_from_the_worker_context(self) -> None:
+        """Assigned device IDs from the placement group or pod identity are forwarded verbatim."""
         args = TrainerConfig.model_construct(trainer_role="actor")
         spec = TrainerSpec.model_construct()
 
-        with_gpu = WorkerCtorContext(
+        context = WorkerCtorContext(
             args=args,
             cell_index=0,
             worker_in_cell_index=9,
             num_workers_per_cell=16,
-            gpu_ids=[1],
-            capability=FakeBackendCapability(),
-        )
-        without_gpu = WorkerCtorContext(
-            args=args,
-            cell_index=0,
-            worker_in_cell_index=2,
-            num_workers_per_cell=4,
-            gpu_ids=[],
+            gpu_ids=[6],
             capability=FakeBackendCapability(),
         )
 
-        assert spec.ctor_kwargs(with_gpu)["local_rank"] == 1
-        assert spec.ctor_kwargs(without_gpu)["local_rank"] is None
+        assert spec.ctor_kwargs(context)["gpu_ids"] == [6]
