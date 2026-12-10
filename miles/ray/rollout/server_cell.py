@@ -158,6 +158,11 @@ class ServerCell:
         return isinstance(self._state, StatePendingWeights)
 
     @property
+    def is_drained(self) -> bool:
+        """A serving cell pulled out of the router for a weight update; it returns to service after it."""
+        return isinstance(self._state, StatePendingWeights) and self._state.resume_serving
+
+    @property
     def is_serving(self) -> bool:
         return isinstance(self._state, StateServing)
 
@@ -281,6 +286,16 @@ class ServerCell:
                 f"no routed_experts_forcing capability in /server_info (got {capability!r}); it needs an SGLang "
                 "with routed-experts forcing, launched with --enable-routed-experts-forcing"
             )
+
+    async def mark_updating(self) -> None:
+        """Pull a serving cell out of the router while its weights are replaced."""
+        assert isinstance(self._state, StateServing), f"{self._state=}"
+        await self._unregister_from_router()
+        self._change_state(
+            "mark_updating",
+            StateServing,
+            StatePendingWeights(addr_info=self._state.addr_info, resume_serving=True),
+        )
 
     async def _register_with_router(self, addr_info: CellAddrInfo) -> None:
         await self._registry.register(
