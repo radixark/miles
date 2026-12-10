@@ -838,6 +838,36 @@ class TestObservedGpuThroughput:
             assert "effective_tokens_per_gpu_per_sec" not in metrics
 
 
+class TestNonGenerationTime:
+    def test_unmeasured_samples_log_no_non_generation_time(self) -> None:
+        """A generate path that does not time env/tool steps leaves None, not a 0 that reads as measured."""
+        args = make_args()
+        samples = [make_sample(response_length=4), make_sample(response_length=8)]
+
+        metrics = _compute_perf_metrics_from_samples(args, samples, rollout_time=2)
+
+        assert samples[0].non_generation_time is None
+        assert not [key for key in metrics if "non_generation" in key]
+
+    def test_a_measured_zero_is_logged(self) -> None:
+        args = make_args()
+        samples = [make_sample(response_length=4, non_generation_time=0.0), make_sample(response_length=8, non_generation_time=0.0)]
+
+        metrics = _compute_perf_metrics_from_samples(args, samples, rollout_time=2)
+
+        assert metrics["non_generation_time/mean"] == 0.0
+        assert metrics["longest_sample_non_generation_time"] == 0.0
+
+    def test_unmeasured_samples_are_left_out_of_the_statistics(self) -> None:
+        args = make_args()
+        samples = [make_sample(response_length=4), make_sample(response_length=8, non_generation_time=1.0)]
+
+        metrics = _compute_perf_metrics_from_samples(args, samples, rollout_time=2)
+
+        assert metrics["non_generation_time/mean"] == 1.0
+        assert metrics["longest_sample_tokens_per_sec_without_non_generation"] == 8
+
+
 class TestDatasetMetrics:
     def test_each_mixed_dataset_gets_its_own_reward_length_and_truncation(self):
         samples = [
