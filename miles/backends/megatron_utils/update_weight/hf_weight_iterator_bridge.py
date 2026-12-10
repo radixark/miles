@@ -42,52 +42,55 @@ class HfWeightIteratorBridge(MegatronHfWeightIteratorBase):
         # sibling parameters through the live module, which colocate sleep() has
         # paused. Point those (tiny) params at resident copies for the export.
         swapped_params = []
-        for vp_stage, model_chunk in enumerate(self.model):
-            for param_name, param in model_chunk.named_parameters():
-                stripped = strip_param_name_prefix(param_name)
-                if "hyper_connection.alpha" not in stripped and "hc_head" not in stripped:
-                    continue
-                source = renamed_megatron_local_weights.get(f"vp_stages.{vp_stage}.{stripped}")
-                if source is None:
-                    continue
-                swapped_params.append((param, param.data))
-                param.data = source.detach().to(device="cuda", dtype=param.dtype)
-        with megatron_bridge_utils.patch_megatron_model(self.model):
-            conversion_tasks = self._bridge.get_conversion_tasks(self.model)
-            # Explicit per-parameter dtypes disable checkpoint requantization
-            # while preserving BF16 weights and FP32-only parameters on all PP ranks.
-            if "weight_dtype" in inspect.signature(self._bridge.export_hf_weights).parameters:
-                if self._export_dtypes is None:
-                    self._export_dtypes = _gather_export_dtypes(conversion_tasks)
-            conversion_tasks = _process_conversion_tasks(
-                conversion_tasks, renamed_megatron_local_weights, weight_dtypes=self._export_dtypes
-            )
-            named_weights = self._bridge.export_hf_weights(
-                self.model,
-                cpu=False,
-                conversion_tasks=conversion_tasks,
-                merge_adapter_weights=False,
-                **self._source_name_kwargs(self._bridge.export_hf_weights),
-            )
+        try:
+            for vp_stage, model_chunk in enumerate(self.model):
+                for param_name, param in model_chunk.named_parameters():
+                    stripped = strip_param_name_prefix(param_name)
+                    if "hyper_connection.alpha" not in stripped and "hc_head" not in stripped:
+                        continue
+                    source = renamed_megatron_local_weights.get(f"vp_stages.{vp_stage}.{stripped}")
+                    if source is None:
+                        continue
+                    resident = source.detach().to(device="cuda", dtype=param.dtype)
+                    swapped_params.append((param, param.data))
+                    param.data = resident
+            with megatron_bridge_utils.patch_megatron_model(self.model):
+                conversion_tasks = self._bridge.get_conversion_tasks(self.model)
+                # Explicit per-parameter dtypes disable checkpoint requantization
+                # while preserving BF16 weights and FP32-only parameters on all PP ranks.
+                if "weight_dtype" in inspect.signature(self._bridge.export_hf_weights).parameters:
+                    if self._export_dtypes is None:
+                        self._export_dtypes = _gather_export_dtypes(conversion_tasks)
+                conversion_tasks = _process_conversion_tasks(
+                    conversion_tasks, renamed_megatron_local_weights, weight_dtypes=self._export_dtypes
+                )
+                named_weights = self._bridge.export_hf_weights(
+                    self.model,
+                    cpu=False,
+                    conversion_tasks=conversion_tasks,
+                    merge_adapter_weights=False,
+                    **self._source_name_kwargs(self._bridge.export_hf_weights),
+                )
 
-            # Apply postprocess + quantization (when targeting a quantized rollout,
-            # e.g. FP8 sglang): base weights are quantized to match the rollout's
-            # storage format so update_weights_from_tensor lands real weight + scale
-            # pairs.
-            if not materialize:
-                # The export's internal TP collectives must still run on every rank.
-                for _ in named_weights:
-                    pass
-                return
+                # Apply postprocess + quantization (when targeting a quantized rollout,
+                # e.g. FP8 sglang): base weights are quantized to match the rollout's
+                # storage format so update_weights_from_tensor lands real weight + scale
+                # pairs.
+                if not materialize:
+                    # The export's internal TP collectives must still run on every rank.
+                    for _ in named_weights:
+                        pass
+                    return
 
-            named_weights = self._postprocess_and_quantize(named_weights, "base")
-            # Group by the (tuple of) source names so quantize's weight + scales land in one unit.
-            for _megatron_name, group in itertools.groupby(named_weights, key=lambda item: item[2]):
-                unit = [(h, w) for h, w, _m in group if not is_lora_weight_name(h)]
-                if unit:
-                    yield unit
-        for param, original_data in swapped_params:
-            param.data = original_data
+                named_weights = self._postprocess_and_quantize(named_weights, "base")
+                # Group by the (tuple of) source names so quantize's weight + scales land in one unit.
+                for _megatron_name, group in itertools.groupby(named_weights, key=lambda item: item[2]):
+                    unit = [(h, w) for h, w, _m in group if not is_lora_weight_name(h)]
+                    if unit:
+                        yield unit
+        finally:
+            for param, original_data in reversed(swapped_params):
+                param.data = original_data
         yield from _iter_mm_tower_units(self.args, materialize=materialize)
 
     def _export_pp_local_lora(self, adapter):
