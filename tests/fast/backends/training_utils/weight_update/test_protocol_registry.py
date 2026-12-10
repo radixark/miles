@@ -1,5 +1,3 @@
-from argparse import Namespace
-
 import pytest
 
 from miles.backends.training_utils.weight_update.protocol import (
@@ -8,6 +6,8 @@ from miles.backends.training_utils.weight_update.protocol import (
     get_weight_transfer_protocol_class,
 )
 from miles.utils.args.custom_function import CustomFunctionConfig
+from miles.utils.args.custom_view import ImmutableNamespace
+from miles.utils.args.schema import BaseConfig
 from miles.utils.function_registry import function_registry
 
 _PLUGIN_PATH = "test_plugins.PluginProtocol"
@@ -22,7 +22,7 @@ class _PluginProtocol(WeightTransferProtocol):
 
 
 def _args(mode, *, colocate=False, http_lora_ship="path", plugin=None):
-    return Namespace(
+    return ImmutableNamespace(
         train_backend="megatron",
         colocate=colocate,
         update_weight_transfer_mode=mode,
@@ -60,7 +60,22 @@ def test_custom_mode_builds_the_class_the_path_names():
         protocol = get_weight_transfer_protocol(args)
 
     assert type(protocol) is _PluginProtocol
-    assert protocol.args is args
+    assert protocol.args.update_weight_transfer_mode == "custom"
+
+
+def test_a_custom_protocol_reads_the_flags_its_config_class_declared():
+    """Argument resolution moves those flags off args, so the protocol must get them back with the run's args."""
+
+    class PluginConfig(BaseConfig):
+        plugin_frame_bytes: int = 4
+
+    plugin = CustomFunctionConfig(path=_PLUGIN_PATH, config=PluginConfig(plugin_frame_bytes=8))
+
+    with function_registry.temporary(_PLUGIN_PATH, _PluginProtocol):
+        protocol = get_weight_transfer_protocol(_args("custom", plugin=plugin))
+
+    assert protocol.args.plugin_frame_bytes == 8
+    assert protocol.args.train_backend == "megatron"
 
 
 @pytest.mark.parametrize(
