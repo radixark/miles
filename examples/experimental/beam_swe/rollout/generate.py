@@ -7,7 +7,8 @@ from miles.utils.types import Sample
 def apply_sandbox_outcome(samples):
     """Prevent partial tokens from a failed sandbox from reaching reward scoring."""
     for sample in samples:
-        if sample.metadata.get("status") == "sandbox_failed":
+        # an agent process that died mid-episode leaves no status at all
+        if sample.metadata.get("status") != "completed":
             sample.status = Sample.Status.ABORTED
             sample.reward = None
 
