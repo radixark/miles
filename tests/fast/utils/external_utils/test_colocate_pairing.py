@@ -132,8 +132,8 @@ class TestPairingLayout:
         """The fit check is in gpus now, so the pool's width is cells times pods times the pod's gpus."""
         assert _sub_node_layout().total_inference_gpus == 16
 
-    def test_counts_the_gpus_the_trainer_pool_holds_as_whole_nodes(self):
-        """A trainer pod is always a whole node, which is what the inference pool is measured against."""
+    def test_counts_the_gpus_the_trainer_pool_holds_pod_by_pod(self):
+        """Each trainer pod holds num_gpus_per_node gpus, which is what the inference pool is measured against."""
         assert _sub_node_layout().total_trainer_gpus == 16
 
     def test_refuses_an_unknown_field(self):
