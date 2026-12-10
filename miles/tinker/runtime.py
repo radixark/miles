@@ -167,8 +167,20 @@ def classify_lora_groups(target_modules, layout: HfLoraTargets) -> dict[str, boo
 
 
 class MilesBackend:
-    def __init__(self, trainer, router_url: str, lora_layout: HfLoraTargets, dp_size: int = 1) -> None:
+    def __init__(
+        self,
+        trainer,
+        router_url: str,
+        lora_layout: HfLoraTargets,
+        dp_size: int = 1,
+        *,
+        inference_controller,
+        model_name: str,
+    ) -> None:
         self.trainer = trainer
+        self.inference_controller = inference_controller
+        # the sglang model behind router_url; inflight adapters are loaded on its engines only
+        self.model_name = model_name
         self.router_url = router_url
         self.lora_layout = lora_layout
         self.dp_size = dp_size
@@ -282,8 +294,24 @@ class MilesBackend:
 
     # -------- sampling --------
 
-    async def sample(self, payload: dict, lora_name: str | None, lora_path: str | None = None) -> dict:
+    async def engine_keys(self) -> frozenset[str]:
+        return frozenset(await self.inference_controller.get_engine_keys(self.model_name))
+
+    async def publish_adapter(self, lora_name: str, lora_path: str) -> dict:
+        """Load the adapter on every engine, over the one already under that name."""
+        errors = await self.inference_controller.upsert_lora_adapter(self.model_name, lora_name, lora_path)
+        failed = {engine: error for engine, error in errors.items() if error is not None}
+        if failed:
+            return {"error": f"engines could not load {lora_name!r}: {failed}"}
+        return {"engine_keys": frozenset(errors)}
+
+    async def sample(
+        self, payload: dict, lora_name: str | None, lora_path: str | None = None, kv_namespace: str | None = None
+    ) -> dict:
         request = self._generate_request(payload, lora_name, lora_path)
+        if kv_namespace is not None:
+            # prefixes cached under this key are reused only by requests that carry it
+            request["extra_key"] = kv_namespace
         try:
             responses = await asyncio.gather(
                 *[
