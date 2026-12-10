@@ -568,7 +568,9 @@ class TinkerService:
             return None
         return root, name, files["path"]
 
-    async def _publish_inflight(self, record: ModelRecord, floor: int | None = None) -> str | None:
+    async def _publish_inflight(
+        self, record: ModelRecord, floor: int | None = None, *, check_engines: bool = True
+    ) -> str | None:
         """Load the newest inflight save over the model's adapter on every engine, until every engine holds ``floor``
         or a newer save (None: the newest); the error if an engine fails.
 
@@ -579,8 +581,8 @@ class TinkerService:
         async with inflight.publish_lock:
             if inflight.publish_attempts != attempts and inflight.publish_error is not None:
                 return inflight.publish_error
-            while inflight.published_save < (inflight.latest_save if floor is None else floor) or not (
-                await self._engines_hold_inflight_adapter(inflight)
+            while inflight.published_save < (inflight.latest_save if floor is None else floor) or (
+                check_engines and not await self._engines_hold_inflight_adapter(inflight)
             ):
                 save = inflight.latest_save
                 tinker_path = inflight.exports_by_save[save][0]
@@ -613,8 +615,12 @@ class TinkerService:
     async def _sample_inflight(self, payload: dict, record: ModelRecord, save: int) -> dict:
         """Sample the model's inflight adapter once every engine holding it holds ``save`` or a newer save."""
         inflight = record.inflight
-        # a sample waits for its own save only; the background publication brings the engines to newer ones
-        if inflight.published_save < save and (error := await self._publish_inflight(record, floor=save)) is not None:
+        # a sample waits for its own save only; the background publication brings the engines to newer ones. A new
+        # engine is left to the refusal below: checking for one here is a controller call for every waiting sample
+        if (
+            inflight.published_save < save
+            and (error := await self._publish_inflight(record, floor=save, check_engines=False)) is not None
+        ):
             return {"error": error}
         engine_keys = inflight.engine_keys
         lora_name = inflight_lora_name(record.model_id)

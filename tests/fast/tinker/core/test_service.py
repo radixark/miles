@@ -845,6 +845,34 @@ async def test_samples_queued_behind_a_failed_inflight_publication_share_its_err
     assert len(service.backend.named("publish_adapter")) == 3
 
 
+async def test_samples_waiting_for_a_publication_ask_the_controller_for_no_engine_set(service, monkeypatch):
+    model_id = await created_model(service)
+    gate = asyncio.Event()
+    publish = service.backend.publish_adapter
+
+    async def slow_engine(lora_name, lora_path):
+        await gate.wait()
+        return await publish(lora_name, lora_path)
+
+    engine_keys = service.backend.engine_keys
+    lookups = []
+
+    async def counted_engine_keys():
+        lookups.append(1)
+        return await engine_keys()
+
+    monkeypatch.setattr(service.backend, "publish_adapter", slow_engine)
+    monkeypatch.setattr(service.backend, "engine_keys", counted_engine_keys)
+    session = await _inflight_save(service, model_id, 1)
+    queued = [service.submit_sample("tenant", _sample_payload(session, seq_id))[0] for seq_id in range(3)]
+    await asyncio.sleep(0)
+    gate.set()
+
+    for request_id in queued:
+        assert (await await_settled(service, "tenant", request_id)).state == DONE
+    assert len(lookups) == 1, "only the background publication checks the engine set after loading"
+
+
 async def test_deleting_the_newest_inflight_export_fails_its_session_not_the_gateway(service):
     model_id = await created_model(service)
     session = await _inflight_save(service, model_id, 1)
