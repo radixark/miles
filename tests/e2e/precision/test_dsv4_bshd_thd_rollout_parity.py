@@ -189,6 +189,8 @@ def _run_train(
             )
             + f"--qkv-format {qkv_format} "
             + f"--ci-save-grad-norm {grad_norm_path} "
+            # the compared log_probs come from the actor's forward-only pass, which this config would otherwise skip
+            + "--no-skip-actor-forward-only "
         ),
     )
     _train(args)
