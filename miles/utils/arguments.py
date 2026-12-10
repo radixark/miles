@@ -2108,6 +2108,8 @@ def miles_validate_args(args):
                 "output layer and hidden states, so the MTP loss also trains the policy"
             )
     assert args.mtp_lr is None or args.enable_mtp_training, "--mtp-lr needs --enable-mtp-training"
+    # The MTP layers decay from --mtp-lr to the policy's --min-lr, so a lower --mtp-lr would rise instead.
+    assert args.mtp_lr is None or args.mtp_lr >= args.min_lr, "--mtp-lr must be at least --min-lr"
     resolve_mtp_num_layers(args)
 
     if args.use_rollout_routing_replay:

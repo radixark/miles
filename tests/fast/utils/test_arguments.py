@@ -447,6 +447,22 @@ class TestExternalRolloutValidation:
         assert args.rollout_external is False
 
 
+class TestMtpLrValidation:
+    @pytest.mark.parametrize(
+        ("extra", "message"),
+        [
+            (["--mtp-lr", "1e-5"], "--mtp-lr needs --enable-mtp-training"),
+            (["--enable-mtp-training", "--min-lr", "1e-5", "--mtp-lr", "1e-6"], "--mtp-lr must be at least --min-lr"),
+        ],
+    )
+    def test_an_mtp_lr_the_mtp_layers_cannot_follow_is_rejected(self, extra, message):
+        """Without MTP training nothing reads --mtp-lr, and below --min-lr its decay would run upward."""
+        args = get_megatron_arg_parser().parse_args(extra + REQUIRED_ARGS + ["--num-rollout", "1"])
+
+        with pytest.raises(AssertionError, match=message):
+            miles_validate_args(args)
+
+
 class TestEventDirectoryDefaults:
     @staticmethod
     def _parse(extra: list[str]) -> argparse.Namespace:
