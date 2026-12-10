@@ -1593,11 +1593,6 @@ def miles_validate_args(args):
             args.custom_tis_function_path is not None
         ), "custom_tis_function_path must be set when get_mismatch_metrics is set"
 
-        if args.use_rollout_logprobs and not args.skip_actor_forward_only:
-            logger.info(
-                "get_mismatch_metrics is set; For metrics calculation, the log probs will still be recomputed by training engine. One more forward pass will be applied."
-            )
-
     if args.use_dynamic_batch_size:
         assert args.max_tokens_per_gpu is not None, "max_tokens_per_gpu must be set when use_dynamic_batch_size is set"
 
@@ -2173,8 +2168,11 @@ def miles_validate_args(args):
             args.use_dynamic_batch_size is False
         ), "Dynamic batch size is not supported for bshd format. Please specify --micro-batch-size instead."
 
-    if args.skip_actor_forward_only:
-        validate_skip_actor_forward_only(args)
+    args.skip_actor_forward_only = _resolve_skip_actor_forward_only(args)
+    if args.get_mismatch_metrics and args.use_rollout_logprobs and not args.skip_actor_forward_only:
+        logger.info(
+            "get_mismatch_metrics is set; For metrics calculation, the log probs will still be recomputed by training engine. One more forward pass will be applied."
+        )
 
     if args.compile_warmup:
         validate_compile_warmup(args)
@@ -2194,10 +2192,64 @@ def miles_validate_args(args):
 
 
 def validate_skip_actor_forward_only(args) -> None:
+    blockers = _compute_skip_actor_forward_only_blockers(args)
+    assert not blockers, blockers[0]
+
+
+def _resolve_skip_actor_forward_only(args) -> bool:
+    """Whether the run drops the actor's forward-only scoring pass. An explicit choice is kept (and a requested skip
+    validated); left unset, the pass is dropped when these arguments show it recomputes what the training forward
+    already yields."""
+    if args.skip_actor_forward_only is None:
+        # short-circuit: a rollout-only run has no trainer arguments to ask about
+        blockers = _compute_unrequested_skip_blockers(args) or _compute_skip_actor_forward_only_blockers(args)
+        logger.info(
+            "--skip-actor-forward-only unset: "
+            + (f"the actor's forward-only pass runs: {blockers[0]}" if blockers else "the redundant pass is skipped")
+        )
+        return not blockers
+    if args.skip_actor_forward_only:
+        validate_skip_actor_forward_only(args)
+    return args.skip_actor_forward_only
+
+
+def _compute_unrequested_skip_blockers(args) -> list[str]:
+    """What keeps the pass in a run that did not ask to skip it, beyond what rejects an explicit request."""
+    blockers = []
+    if args.debug_rollout_only:
+        blockers.append("a rollout-only run has no trainer, so no pass to skip")
+    # An explicit request trusts the rollout to fill one step and asserts it in the trainer; nobody asked here.
+    if (
+        args.use_dynamic_global_batch_size
+        or args.multi_lora
+        # both exist for a rollout whose row count is not one global batch, which trains as more than one step
+        or args.allow_partial_train_step
+        or args.disable_rollout_trim_samples
+    ):
+        blockers.append("the arguments do not fix one optimizer step per rollout")
+    # The CI log-prob checker compares the pass's rollout/log_probs metric and is silent without it.
+    if args.ci_test and not args.ci_disable_logprobs_checker:
+        blockers.append("the CI log-prob checker reads the pass's metric")
+    # An explicit request vouches that this code runs the training forward like the skipped one; nobody did here.
+    if args.custom_model_provider_path is not None or args.custom_megatron_before_train_step_hook_path is not None:
+        blockers.append("a custom model provider or before-train-step hook may make the two forwards differ")
+    # megatron hands the hook the batch after the pass, log_probs included
+    if args.rollout_data_postprocess_path is not None:
+        blockers.append("the rollout data postprocess hook may read the pass's log-probs")
+    return blockers
+
+
+def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
+    """Why these arguments cannot skip the actor's forward-only pass; empty when they can."""
     option = "--skip-actor-forward-only"
-    assert args.train_backend == "megatron", f"{option} only supports --train-backend megatron"
-    assert args.loss_type == "policy_loss", f"{option} only supports --loss-type policy_loss"
-    assert args.compute_advantages_and_returns, f"{option} requires actor advantage computation"
+    if args.train_backend != "megatron":
+        # the options below are megatron's, so other backends are not asked about them
+        return [f"{option} only supports --train-backend megatron"]
+    blockers = []
+    if args.loss_type != "policy_loss":
+        blockers.append(f"{option} only supports --loss-type policy_loss")
+    if not args.compute_advantages_and_returns:
+        blockers.append(f"{option} requires actor advantage computation")
 
     incompatible_options = [
         name
@@ -2238,18 +2290,22 @@ def validate_skip_actor_forward_only(args) -> None:
         )
         if enabled
     ]
-    assert not incompatible_options, f"{option} is incompatible with: {', '.join(incompatible_options)}"
+    if incompatible_options:
+        blockers.append(f"{option} is incompatible with: {', '.join(incompatible_options)}")
 
-    assert args.num_steps_per_rollout in (None, 1), (
-        f"{option} requires exactly one optimizer step per rollout; "
-        f"got --num-steps-per-rollout {args.num_steps_per_rollout}"
-    )
+    if args.num_steps_per_rollout not in (None, 1):
+        blockers.append(
+            f"{option} requires exactly one optimizer step per rollout; "
+            f"got --num-steps-per-rollout {args.num_steps_per_rollout}"
+        )
     if not args.use_dynamic_global_batch_size and not args.multi_lora:
         samples_per_rollout = args.rollout_batch_size * args.n_samples_per_prompt
-        assert args.global_batch_size == samples_per_rollout, (
-            f"{option} requires exactly one optimizer step for {samples_per_rollout} rollout samples; "
-            f"got --global-batch-size {args.global_batch_size}"
-        )
+        if args.global_batch_size != samples_per_rollout:
+            blockers.append(
+                f"{option} requires exactly one optimizer step for {samples_per_rollout} rollout samples; "
+                f"got --global-batch-size {args.global_batch_size}"
+            )
+    return blockers
 
 
 def validate_compile_warmup(args) -> None:
