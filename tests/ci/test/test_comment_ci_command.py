@@ -622,6 +622,7 @@ def test_checked_in_policy_exposes_exact_labels_and_access_groups():
         "run-ci-blackwell-only",
         "run-on-hopper",
         "run-on-blackwell",
+        "run-on-kubernetes",
         "run-on-ray",
     }
     assert loaded["groups"]["add_label_access"] == {
