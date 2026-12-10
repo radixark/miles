@@ -81,7 +81,9 @@ def _part_refs(sources: dict[str, Any], media_dir: str | None, *, inline: bool) 
         )
         for field, source in sources.items()
     }
-    if len(set(refs.values())) > 1:
+    # Inline sources keep their own data URLs on the wire, so equal bytes under two headers are one media.
+    identities = {_data_url_bytes(ref) for ref in refs.values()} if inline else set(refs.values())
+    if len(identities) > 1:
         raise ValueError(f"A media part names different media in {sorted(refs)}; give it one source")
     return refs
 
@@ -117,11 +119,18 @@ def collect_media_refs(
 
 
 def stored_media_refs(messages: Iterable[dict[str, Any]]) -> dict[str, list[str]] | None:
-    """The references of messages ``materialize_message_media`` already rewrote, read without touching the media."""
+    """The references of messages ``materialize_message_media`` already rewrote.
+
+    A shared path is checked again, so a file gone since the request fails here, before the trainer reads it;
+    a data URL carries its bytes and was checked when stored.
+    """
     multimodal_inputs: dict[str, list[str]] = {}
     for key, sources in _media_parts(messages):
         source = next(iter(sources.values()))
-        multimodal_inputs.setdefault(key, []).append(source["url"] if isinstance(source, dict) else source)
+        ref = source["url"] if isinstance(source, dict) else source
+        multimodal_inputs.setdefault(key, []).append(
+            ref if ref.startswith("data:") else materialize_media_ref(ref, media_dir=None)
+        )
     return multimodal_inputs or None
 
 

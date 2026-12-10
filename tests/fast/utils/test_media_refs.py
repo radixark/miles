@@ -339,6 +339,10 @@ def test_inline_sources_of_a_part_must_name_the_same_media():
     red, blue = _data_url(_png_bytes("red")), _data_url(_png_bytes("blue"))
     same = {"type": "video_url", "video": red, "video_url": {"url": red}}
     assert collect_media_refs([{"role": "user", "content": [same]}], None, inline=True) == {"videos": [red]}
+    red_untyped = _data_url(_png_bytes("red"), "application/octet-stream")
+    same_bytes = {"type": "image", "image": red, "image_url": {"url": red_untyped}}
+    (message,) = materialize_message_media([{"role": "user", "content": [same_bytes]}], None, inline=True)
+    assert message["content"] == [same_bytes], "each field keeps the URL it was sent with"
     different = {"type": "image", "image": red, "image_url": {"url": blue}}
     with pytest.raises(ValueError, match="different media"):
         collect_media_refs([{"role": "user", "content": [different]}], None, inline=True)
@@ -369,7 +373,7 @@ def test_an_inline_file_that_cannot_be_read_is_refused(tmp_path):
 
 
 @pytest.mark.parametrize("inline", [False, True], ids=["shared", "inline"])
-def test_stored_refs_are_read_back_without_touching_the_media(tmp_path, inline):
+def test_stored_refs_are_read_back_as_the_request_stored_them(tmp_path, inline):
     image = tmp_path / "a.png"
     image.write_bytes(_png_bytes("red"))
     parts = [
@@ -377,8 +381,17 @@ def test_stored_refs_are_read_back_without_touching_the_media(tmp_path, inline):
         {"type": "audio", "audio": {"bytes": b"wav", "path": None}},
     ]
     stored = materialize_message_media([{"role": "user", "content": parts}], str(tmp_path / "media"), inline=inline)
-    expected = collect_media_refs(stored, None, inline=inline)
-    image.unlink()
 
-    assert stored_media_refs(stored) == expected
-    assert len(expected["images"]) == 1 and len(expected["audios"]) == 1
+    refs = stored_media_refs(stored)
+
+    assert refs == collect_media_refs(stored, None, inline=inline)
+    assert len(refs["images"]) == 1 and len(refs["audios"]) == 1
+
+
+def test_a_stored_shared_file_gone_before_collection_is_refused(tmp_path):
+    image = tmp_path / "a.png"
+    image.write_bytes(_png_bytes("red"))
+    stored = materialize_message_media([{"role": "user", "content": [{"type": "image", "image": str(image)}]}], None)
+    image.unlink()
+    with pytest.raises(FileNotFoundError):
+        stored_media_refs(stored)
