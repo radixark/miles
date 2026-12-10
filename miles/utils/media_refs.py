@@ -141,8 +141,8 @@ def materialize_message_media(
     """``messages`` with every media source replaced by its reference.
 
     The same content always gets the same path, and a data URL stays as sent, so a conversation that
-    resends its media on every turn resends the same references. Messages without media are returned as they are; the input
-    is not modified.
+    resends its media on every turn resends the same references. Messages without media are returned
+    as they are; the input is not modified.
     """
     out = []
     for message in messages:
