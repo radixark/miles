@@ -107,6 +107,7 @@ miles-managed path:
 | `broadcast_packed` | Pack each weight bucket into one byte buffer and issue one NCCL broadcast | Non-colocated runs with SGLang mixed-dtype flattened-bucket support; trades contiguous bucket storage for fewer collectives |
 | `p2p` | Convert and re-shard weights, then write them directly to rollout-rank memory over RDMA | miles-managed, in-cluster jobs with direct rank-to-rank connectivity; see [P2P Weight Transfer](/advanced/p2p-weight-transfer) |
 | `disk-delta` | Publish changed canonical checkpoint bytes to shared storage, let rollout hosts materialize them locally, then reload | Trainer and rollout cannot share an NCCL fabric, or model-sized full-weight transfer dominates the update |
+| `custom` | Whatever the `WeightTransferProtocol` subclass named by `--custom-weight-transfer-protocol-path` implements | A transport that lives outside miles |
 
 These are weight synchronization choices, not different rollout APIs. In the
 broadcast and P2P modes, miles transfers tensors into known engine ranks directly.
@@ -114,6 +115,18 @@ P2P RDMA is an in-cluster transfer optimization; it is not the external rollout
 service mechanism described later in this page. Disk-delta instead establishes
 a versioned publication boundary that can also be consumed by an external
 rollout system.
+
+### Custom transfer protocols
+
+`--update-weight-transfer-mode custom --custom-weight-transfer-protocol-path my_pkg.transfer.MyProtocol`
+runs a protocol class from outside miles. The class subclasses
+`miles.backends.training_utils.weight_update.protocol.WeightTransferProtocol` and
+receives the same calls as the built-in modes: `connect`, then per sync `begin_sync`,
+`send_bucket` for each bucket of HF-named tensors, `after_base_weights`, `finalize`
+and `after_engines_resumed`. Like any custom function, it declares its own CLI flags
+with a `config_class` attribute; its `validate_args(args)` classmethod runs during
+argument validation and rejects the flag combinations it does not support. `--colocate`
+always transfers over CUDA IPC, so it is rejected together with `custom`.
 
 ### Disk-delta publication and activation
 
