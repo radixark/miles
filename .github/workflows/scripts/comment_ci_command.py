@@ -41,7 +41,11 @@ COMMAND_MARKERS = (
 TEST_FILE_PATTERN = re.compile(
     r"tests/(?:e2e|fast|fast-gpu|ci)(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*/test_[A-Za-z0-9_][A-Za-z0-9_.-]*\.py"
 )
-RUN_FILE_COMMAND_PATTERN = re.compile(rf"/{RUN_FILE_COMMAND} +({TEST_FILE_PATTERN.pattern})(?: +--hw +(rocm))?")
+# At most one suffix: `--hw rocm`, or a cluster backend from `tests/ci/hardware.py::CLUSTER_BACKENDS`
+# for a CUDA file. The resolver decides whether the file can run there.
+RUN_FILE_COMMAND_PATTERN = re.compile(
+    rf"/{RUN_FILE_COMMAND} +({TEST_FILE_PATTERN.pattern})(?: +--hw +(rocm)| +--cluster-backend +(kubernetes|ray))?"
+)
 # PR-body dependency pins, mirroring the exact patterns the pr-test.yml
 # resolve steps grep for; each match is forwarded as one dispatch input.
 PR_BODY_PINS = (
@@ -117,6 +121,7 @@ class RerunFailedCI(NamedTuple):
 class RunTestFile(NamedTuple):
     test_file: str
     hw: str = "auto"
+    cluster_backend: str = "auto"
 
 
 class CommandSpec(NamedTuple):
@@ -287,11 +292,12 @@ def parse_command(body):
         return AddLabel(match.group(1))
     match = RUN_FILE_COMMAND_PATTERN.fullmatch(command)
     if match is not None:
-        return RunTestFile(match.group(1), match.group(2) or "auto")
+        return RunTestFile(match.group(1), match.group(2) or "auto", match.group(3) or "auto")
     if any(marker in command for marker in COMMAND_MARKERS):
         raise CommentCommandError(
-            "comment must contain one exact /<label>, /rerun-test <test-file> [--hw rocm], /clear-labels, "
-            "or /rerun-failed-ci command"
+            "comment must contain one exact /<label>, "
+            "/rerun-test <test-file> [--hw rocm | --cluster-backend kubernetes | --cluster-backend ray], "
+            "/clear-labels, or /rerun-failed-ci command"
         )
     return None
 
@@ -965,6 +971,8 @@ def _handle_run_test_file(context, request):
     }
     if request.hw != "auto":
         inputs["hw"] = request.hw
+    if request.cluster_backend != "auto":
+        inputs["cluster_backend"] = request.cluster_backend
     inputs.update(_pr_body_pins(context.body, ROCM_PR_BODY_PINS if request.hw == "rocm" else PR_BODY_PINS))
     workflow_run_url = context.api.create_workflow_dispatch(
         RUN_FILE_WORKFLOW,
