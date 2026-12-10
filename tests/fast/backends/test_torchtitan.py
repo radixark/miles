@@ -509,6 +509,7 @@ def test_lora_targets_bypass_megatrons_native_spec(monkeypatch):
         lora_alpha=None,
         lora_adapter_path=None,
         lora_adapter_convert_save=None,
+        debug_rollout_only=False,
         lora_type="lora",
         target_modules="q_proj",
         exclude_modules=None,
