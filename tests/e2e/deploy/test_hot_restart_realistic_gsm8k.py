@@ -6,9 +6,10 @@ register_cuda_ci(
     est_time=12000,
     suite="stage-c-8-gpu-h200",
     labels=["deploy", "ft-long"],
-    hardware=["hopper", "blackwell"],
-    disabled="needs a Kubernetes cluster backend; FT soak tests pending CI infra support",
+    hardware=["hopper"],
+    disabled="FT soak tests pending CI infra support",
     num_gpus=8,
+    cluster_backends=["kubernetes"],
 )
 
 if __name__ == "__main__":

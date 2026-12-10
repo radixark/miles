@@ -40,7 +40,12 @@ def test_main_cast_context_selects_backend_optimizer_copy_and_preserves_extras(
         ]
     )
     args = SimpleNamespace(
-        backend=SimpleNamespace(use_precision_aware_optimizer=precision_aware),
+        backend=SimpleNamespace(
+            use_precision_aware_optimizer=precision_aware,
+            chunked_optimizer_state_offload=False,
+            offload_optimizer_states=False,
+            optimizer_state_offload_fraction=1.0,
+        ),
         check_rematerialize_param_from_master_weight=True,
     )
 

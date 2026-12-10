@@ -590,7 +590,7 @@ class TestInferenceEngineEnvVars:
             fake_dumper_utils,
         )
 
-        envs = compute_inference_engine_env_vars(args, tp_size=1, pp_size=1, health_check_timeout_seconds=20)
+        envs = compute_inference_engine_env_vars(args, pp_size=1, health_check_timeout_seconds=20)
 
         assert get_sglang_env_calls == [args]
         assert envs["DUMPER_SERVER_PORT"] == "reuse"
@@ -601,7 +601,7 @@ class TestInferenceEngineEnvVars:
     def test_training_enforces_sampler_logprobs_on_workers(self, monkeypatch, loss_type):
         monkeypatch.setenv("SGLANG_RETURN_ORIGINAL_LOGPROB", "1")
         envs = compute_inference_engine_env_vars(
-            make_args(loss_type=loss_type), tp_size=1, pp_size=1, health_check_timeout_seconds=20
+            make_args(loss_type=loss_type), pp_size=1, health_check_timeout_seconds=20
         )
         assert envs["SGLANG_RETURN_ORIGINAL_LOGPROB"] == "0"
 
@@ -610,7 +610,7 @@ class TestInferenceEngineEnvVars:
         monkeypatch.setenv("SGLANG_JIT_DEEPGEMM_PRECOMPILE", "true")
         monkeypatch.setenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", "false")
 
-        envs = compute_inference_engine_env_vars(make_args(), tp_size=1, pp_size=1, health_check_timeout_seconds=20)
+        envs = compute_inference_engine_env_vars(make_args(), pp_size=1, health_check_timeout_seconds=20)
 
         assert envs["SGLANG_JIT_DEEPGEMM_PRECOMPILE"] == "true"
         assert envs["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "false"
@@ -621,14 +621,14 @@ class TestInferenceEngineEnvVars:
         args = make_args()
         args.sglang_pp_layer_partition = "10,8,12,8"
 
-        envs = compute_inference_engine_env_vars(args, tp_size=1, pp_size=pp_size, health_check_timeout_seconds=20)
+        envs = compute_inference_engine_env_vars(args, pp_size=pp_size, health_check_timeout_seconds=20)
 
         assert envs.get("SGLANG_PP_LAYER_PARTITION") == expected
 
     def test_the_engine_gets_the_health_check_budget_its_cell_probes_with(self, monkeypatch):
         monkeypatch.setenv("SGLANG_HEALTH_CHECK_TIMEOUT", "600")
 
-        envs = compute_inference_engine_env_vars(make_args(), tp_size=1, pp_size=8, health_check_timeout_seconds=160)
+        envs = compute_inference_engine_env_vars(make_args(), pp_size=8, health_check_timeout_seconds=160)
 
         assert envs["SGLANG_HEALTH_CHECK_TIMEOUT"] == "160"
 
@@ -638,27 +638,11 @@ class TestInferenceEngineEnvVars:
         monkeypatch.delenv("SGLANG_MEMORY_SAVER_CUDA_GRAPH", raising=False)
         monkeypatch.delenv("SGLANG_TIMEOUT_KEEP_ALIVE", raising=False)
 
-        envs = compute_inference_engine_env_vars(make_args(), tp_size=1, pp_size=1, health_check_timeout_seconds=20)
+        envs = compute_inference_engine_env_vars(make_args(), pp_size=1, health_check_timeout_seconds=20)
 
         assert envs["SGLANG_JIT_DEEPGEMM_PRECOMPILE"] == "false"
         assert envs["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"
         assert int(envs["SGLANG_TIMEOUT_KEEP_ALIVE"]) > GeneralHttpClientProvider._LIMITS.keepalive_expiry
-
-    def test_custom_all_reduce_v2_is_disabled_only_for_colocated_multi_gpu_engines(self, monkeypatch):
-        """Only a colocated engine spanning several gpus hits the v2 all-reduce conflict; disabling it elsewhere
-        silently gives up throughput."""
-        monkeypatch.delenv("SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2", raising=False)
-
-        def _value_for(*, colocate: bool, tp_size: int, pp_size: int = 1) -> str:
-            envs = compute_inference_engine_env_vars(
-                make_args(colocate=colocate), tp_size=tp_size, pp_size=pp_size, health_check_timeout_seconds=20
-            )
-            return envs["SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2"]
-
-        assert _value_for(colocate=True, tp_size=2) == "0"
-        assert _value_for(colocate=True, tp_size=1) == "1"
-        assert _value_for(colocate=True, tp_size=1, pp_size=2) == "1"
-        assert _value_for(colocate=False, tp_size=2) == "1"
 
 
 class TestSpecsInferenceEngine:
@@ -1635,7 +1619,7 @@ class TestTheEngineEnvironment:
     def test_every_engine_is_told_to_report_its_own_env_vars(self) -> None:
         """Without the gate the engine answers /server_info with no env_vars, and the audit is empty."""
         assert (
-            compute_inference_engine_env_vars(make_args(), tp_size=1, pp_size=1, health_check_timeout_seconds=20)[
+            compute_inference_engine_env_vars(make_args(), pp_size=1, health_check_timeout_seconds=20)[
                 "SGLANG_EXPOSE_OWN_ENV_VARS"
             ]
             == "1"
