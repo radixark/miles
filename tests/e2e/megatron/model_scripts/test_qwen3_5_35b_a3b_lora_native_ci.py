@@ -17,7 +17,7 @@ register_rocm_ci(est_time=1100, suite="stage-c-8-gpu-mi350", labels=["megatron",
 
 
 def _args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         model_name="Qwen3.5-35B-A3B",
         model_dir="/root/models",
         num_nodes=1,

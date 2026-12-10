@@ -38,7 +38,7 @@ A PR event starts jobs only when the PR's base is the default branch or the PR c
 |---|---|
 | `stage-a-cpu`, `stage-b-cpu` | [hosted-cpu](/developer/ci/executors/hosted-cpu) |
 | the H100 and H200 stages, except the one below | [runner-partition](/developer/ci/executors/runner-partition) |
-| `stage-c-8-gpu-h200` | [k8s-workbench](/developer/ci/executors/k8s-workbench), on the run's [cluster backend](/developer/ci/00-stage#cluster-backend) |
+| `stage-c-8-gpu-h200` | [k8s-workbench](/developer/ci/executors/k8s-workbench), on each test's [cluster backend](/developer/ci/00-stage#cluster-backend) |
 | `stage-c-4-gpu-b200`, `stage-c-8-gpu-b200` | [b200-pool](/developer/ci/executors/b200-pool) |
 
 The [stage roster](/developer/ci/00-stage#stage-roster) lists every stage. Each has one matching job in `pr-test.yml`, except the two B200 suites, which share `stage-c-b200` and plan per-file jobs through `_run-ci-b200.yml`.

@@ -138,11 +138,9 @@ def execute():
         extra_env_vars={
             "MILES_USE_LEGACY_ROLLOUT_V1": "1",
             "VF_LOG_LEVEL": "INFO",
-            "PYTHONPATH": (
-                f"{VERIFIERS_SITE_PACKAGES}:{CODE_GOLF_DIR}:{MEGATRON_PATH}:{ADAPTER_DIR}:{command_utils.repo_base_dir}"
-            ),
             "VERIFIERS_CONFIG": str(config_path),
         },
+        extra_python_paths=[str(VERIFIERS_SITE_PACKAGES), str(CODE_GOLF_DIR), str(ADAPTER_DIR)],
         megatron_path=str(MEGATRON_PATH),
     )
     verify(dump_dir)

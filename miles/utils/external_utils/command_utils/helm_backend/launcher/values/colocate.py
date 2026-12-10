@@ -51,7 +51,9 @@ def _compute_pairing_layout(*, inference: BaseSpec, trainer: BaseSpec, scaling: 
     inference_scheduling = inference.scheduling(scaling)
     trainer_scheduling = trainer.scheduling(scaling)
     _assert_colocate_supported(
-        num_gpus_per_node=trainer_scheduling.num_gpus_per_node,
+        # the run's --num-gpus-per-node: the trainer's own count is only the cards its ranks use
+        num_gpus_per_node=inference_scheduling.num_gpus_per_node,
+        trainer_num_gpus_per_node=trainer_scheduling.num_gpus_per_node,
         gpus_per_inference_pod=inference_scheduling.gpus_per_pod(),
         gpus_per_trainer_pod=trainer_scheduling.gpus_per_pod(),
     )
@@ -67,7 +69,7 @@ def _compute_pairing_layout(*, inference: BaseSpec, trainer: BaseSpec, scaling: 
 
 
 def _assert_colocate_supported(
-    *, num_gpus_per_node: int, gpus_per_inference_pod: int, gpus_per_trainer_pod: int
+    *, num_gpus_per_node: int, trainer_num_gpus_per_node: int, gpus_per_inference_pod: int, gpus_per_trainer_pod: int
 ) -> None:
     assert gpus_per_inference_pod <= num_gpus_per_node, (
         f"An inference pod holding {gpus_per_inference_pod} of a node's {num_gpus_per_node} gpus reaches past the "
@@ -77,4 +79,11 @@ def _assert_colocate_supported(
         f"A trainer pod holding {gpus_per_trainer_pod} of a node's {num_gpus_per_node} gpus is a sub-node pod, which "
         f"colocate does not support: the device plugin picks its cards at runtime, so a computed card index is the "
         f"trainer pod's only when it holds every card, and the 0-gpu inference pod leaves the rest free to be given away"
+        f"; if the nodes have fewer gpus than {num_gpus_per_node}, pass their count as --num-gpus-per-node"
+    )
+    # the pairing layout splits a gpu index into trainer pod and card by the trainer's count
+    assert trainer_num_gpus_per_node == num_gpus_per_node, (
+        f"The trainer places {trainer_num_gpus_per_node} gpus on each node (--actor-num-gpus-per-node) while the "
+        f"run's nodes have {num_gpus_per_node} (--num-gpus-per-node); colocate pairs an engine with a trainer pod "
+        f"and card by the node size, so the two must agree"
     )
