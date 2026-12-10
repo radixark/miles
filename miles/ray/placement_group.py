@@ -70,34 +70,24 @@ class InfoActor:
         return ray.util.get_node_ip_address(), os.environ.get(NODE_RANK_ENV_VAR), ray.get_gpu_ids()[0]
 
 
-def _node_order(nodes) -> dict[str, str]:
-    """IP -> its sort key: MILES_RAY_NODE_RANK (on every node or none, one distinct integer each), else the IP."""
-    ranks_of_ip: dict[str, set] = {}
-    for ip, rank in nodes:
+def _node_sort_keys(bundle_nodes) -> dict[str, str]:
+    """IP -> sort key: its MILES_RAY_NODE_RANK when any node sets one, else the IP."""
+    ranks_of_ip: dict[str, set[str | None]] = {}
+    for ip, rank in bundle_nodes:
         ranks_of_ip.setdefault(ip, set()).add(rank)
-    unset = sorted(ip for ip, ranks in ranks_of_ip.items() if None in ranks)
-    ranked = {ip: ranks - {None} for ip, ranks in ranks_of_ip.items() if ranks - {None}}
-    if not ranked:
+    if all(ranks == {None} for ranks in ranks_of_ip.values()):
         return {ip: ip for ip in ranks_of_ip}
-    if unset:
-        raise RuntimeError(
-            f"{NODE_RANK_ENV_VAR} is set on Ray nodes {sorted(ranked)} but not on {unset}; set it on every node or none"
-        )
-    bad = {
-        ip: sorted(ranks)
-        for ip, ranks in ranked.items()
-        if len(ranks) != 1 or not re.fullmatch("[0-9]+", next(iter(ranks)))
+    invalid = {
+        ip: ranks
+        for ip, ranks in ranks_of_ip.items()
+        if len(ranks) != 1 or not re.fullmatch("[0-9]+", next(iter(ranks)) or "")
     }
-    if bad:
-        raise RuntimeError(f"{NODE_RANK_ENV_VAR} must be one non-negative integer per Ray node, got {bad}")
-    order = {ip: str(int(next(iter(ranks)))) for ip, ranks in ranked.items()}
-    ips_of_rank: dict[str, list[str]] = {}
-    for ip, rank in order.items():
-        ips_of_rank.setdefault(rank, []).append(ip)
-    duplicates = {rank: sorted(ips) for rank, ips in ips_of_rank.items() if len(ips) > 1}
-    if duplicates:
-        raise RuntimeError(f"{NODE_RANK_ENV_VAR} names several Ray nodes with one rank: {duplicates}")
-    return order
+    if invalid:
+        raise RuntimeError(f"{NODE_RANK_ENV_VAR} must be one non-negative integer on every Ray node, got {invalid}")
+    rank_of_ip = {ip: str(int(next(iter(ranks)))) for ip, ranks in ranks_of_ip.items()}
+    if len(set(rank_of_ip.values())) < len(rank_of_ip):
+        raise RuntimeError(f"{NODE_RANK_ENV_VAR} gives several Ray nodes one rank: {rank_of_ip}")
+    return rank_of_ip
 
 
 def sort_key(x):
@@ -153,8 +143,8 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
         ray.kill(actor)
 
     # sort_key reads a bare integer as a one-field address, so a node rank orders the nodes as given
-    order = _node_order((ip, rank) for ip, rank, _ in node_infos)
-    gpu_ids = [(order[ip], gpu_id) for ip, _, gpu_id in node_infos]
+    node_keys = _node_sort_keys((ip, rank) for ip, rank, _ in node_infos)
+    gpu_ids = [(node_keys[ip], gpu_id) for ip, _, gpu_id in node_infos]
     bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
     sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
