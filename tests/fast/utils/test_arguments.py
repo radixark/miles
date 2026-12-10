@@ -2285,7 +2285,7 @@ class TestScoreUntrainedSamplesValidation:
         [
             ([], "without --use-dynamic-batch-size"),
             (DYNAMIC_BATCH_ARGS + ["--use-rollout-logprobs"], "forward-only pass is skipped"),
-            (DYNAMIC_BATCH_ARGS + ["--skip-actor-forward-only"], "forward-only pass is skipped"),
+            (DYNAMIC_BATCH_ARGS + ["--skip-actor-forward-only"], "incompatible with: --score-untrained-samples"),
         ],
     )
     def test_a_run_where_the_flag_does_nothing_is_rejected(self, extra, match):
@@ -3727,6 +3727,7 @@ def _make_skip_actor_forward_only_args(**overrides) -> SimpleNamespace:
         num_steps_per_rollout=None,
         rollout_batch_size=8,
         save_debug_train_data=None,
+        score_untrained_samples=False,
         train_backend="megatron",
         true_on_policy_mode=False,
         use_dynamic_global_batch_size=False,
@@ -3773,6 +3774,7 @@ class TestResolveSkipActorForwardOnly:
             {"kl_coef": 0.1},
             {"hidden_dropout": 0.1},
             {"use_rollout_entropy": True},
+            {"score_untrained_samples": True},
             {"loss_type": "custom_loss"},
             {"train_backend": "fsdp"},
         ],

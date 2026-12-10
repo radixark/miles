@@ -1645,9 +1645,10 @@ def miles_validate_args(args):
         assert (
             args.use_dynamic_batch_size
         ), "--score-untrained-samples does nothing without --use-dynamic-batch-size, which alone leaves rows out"
-        assert not args.skip_actor_forward_only and (not args.use_rollout_logprobs or args.get_mismatch_metrics), (
-            "--score-untrained-samples does nothing for the actor under --skip-actor-forward-only, or under "
-            "--use-rollout-logprobs without --get-mismatch-metrics: the actor's forward-only pass is skipped"
+        # --skip-actor-forward-only, requested or resolved, is refused in _compute_skip_actor_forward_only_blockers
+        assert not args.use_rollout_logprobs or args.get_mismatch_metrics, (
+            "--score-untrained-samples does nothing for the actor under --use-rollout-logprobs without "
+            "--get-mismatch-metrics: the actor's forward-only pass is skipped"
         )
         assert (
             args.advantage_estimator != "ppo"
@@ -2288,6 +2289,8 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
                 "sinkhorn" in args.moe_router_load_balancing_type,
             ),
             ("--use-rollout-entropy", args.use_rollout_entropy),
+            # only the forward-only pass scores the rows left out of training
+            ("--score-untrained-samples", args.score_untrained_samples),
             ("--true-on-policy-mode", args.true_on_policy_mode),
             ("--log-correct-samples", args.log_correct_samples),
             (
