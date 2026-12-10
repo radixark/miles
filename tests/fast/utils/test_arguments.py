@@ -31,8 +31,10 @@ from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
 from miles.backends.torchtitan_utils.arguments import build_torchtitan_parser
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
+from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.router.backend import RouterKind
 from miles.utils.args.configs.router import RouterConfig
+from miles.utils.args.schema import A, Arg, BaseConfig
 from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
 from miles.utils.arguments import (
     CAKE_BACKEND_ARGS,
@@ -2701,6 +2703,32 @@ class TestAllowTruncatedContinuationResolution:
         assert args.allow_truncated_continuation is False
 
 
+class TestSessionFitMaxSeqLenValidation:
+    def _parse(self, extra):
+        parser = get_megatron_arg_parser()
+        return parser.parse_args(extra + ["--num-rollout", "1"] + REQUIRED_ARGS)
+
+    def test_it_is_accepted_with_session_server_v2_and_a_limit(self):
+        args = self._parse(["--use-session-server", "v2", "--max-seq-len", "4096", "--session-fit-max-seq-len"])
+
+        miles_validate_args(args)
+
+        assert args.session_fit_max_seq_len is True
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            ["--max-seq-len", "4096"],
+            ["--use-session-server", "--max-seq-len", "4096"],
+            ["--use-session-server", "v2"],
+        ],
+    )
+    def test_it_requires_session_server_v2_and_a_limit(self, extra):
+        args = self._parse([*extra, "--session-fit-max-seq-len"])
+        with pytest.raises(ValueError, match="requires --use-session-server v2 and --max-seq-len"):
+            miles_validate_args(args)
+
+
 class TestAllowStopTokenReplaceResolution:
     def _parse(self, extra):
         parser = get_megatron_arg_parser()
@@ -4037,12 +4065,7 @@ class TestWeightTransferModeSelection:
         "body,extra,error",
         [
             ("update_weight_transfer_mode: typo\n", [], "Unknown --update-weight-transfer-mode"),
-            ("update_weight_transfer_mode: broadcast_packed\n", ["--colocate"], "requires Megatron non-colocated"),
-            (
-                "update_weight_transfer_mode: broadcast_packed\n",
-                ["--train-backend", "fsdp"],
-                "requires Megatron non-colocated",
-            ),
+            ("update_weight_transfer_mode: broadcast_packed\n", ["--colocate"], "non-colocated weight transfer"),
         ],
     )
     def test_yaml_cannot_bypass_mode_validation(self, tmp_path, body, extra, error):
@@ -4051,6 +4074,74 @@ class TestWeightTransferModeSelection:
         args = self._parse(["--custom-config-path", str(config), *extra])
         with pytest.raises(ValueError, match=error):
             miles_validate_args(args)
+
+    def test_the_replay_check_rejects_a_trainer_that_cannot_export_hf(self):
+        args = self._parse(["--check-weight-update-replay-dir", "/shared/replay", "--train-backend", "fsdp"])
+        with pytest.raises(AssertionError, match="only the Megatron trainer implements"):
+            miles_validate_args(args)
+
+    def test_the_replay_check_rejects_colocate_which_it_has_not_been_run_on(self):
+        args = self._parse(["--check-weight-update-replay-dir", "/shared/replay", "--colocate"])
+        _set_megatron_parallel_sizes(args)
+        with pytest.raises(AssertionError, match="untested with --colocate"):
+            miles_validate_args(args)
+
+    def _parse_custom(self, extra=()):
+        argv = ["--update-weight-transfer-mode", "custom", "--custom-weight-transfer-protocol-path", "test:protocol"]
+        with patch.object(sys, "argv", ["test", "--num-rollout", "1", *argv, *extra, *REQUIRED_ARGS]):
+            args = get_megatron_arg_parser().parse_args()
+        _set_megatron_parallel_sizes(args)
+        return args
+
+    def test_a_custom_protocol_declares_its_own_flags_and_validates_them(self):
+        """The plugin's validate_args is the only place that knows which of its flag values are unsupported."""
+
+        class PluginConfig(BaseConfig):
+            plugin_frame_bytes: A[int, Arg()] = 4
+
+        class PluginProtocol(WeightTransferProtocol):
+            config_class = PluginConfig
+
+            @classmethod
+            def validate_args(cls, args):
+                if args.plugin_frame_bytes % 4:
+                    raise ValueError(f"--plugin-frame-bytes {args.plugin_frame_bytes} must be a multiple of 4")
+
+        with function_registry.temporary("test:protocol", PluginProtocol):
+            miles_validate_args(self._parse_custom(["--plugin-frame-bytes", "8"]))
+            with pytest.raises(ValueError, match="--plugin-frame-bytes 6 must be a multiple of 4"):
+                miles_validate_args(self._parse_custom(["--plugin-frame-bytes", "6"]))
+
+    def test_a_custom_protocol_that_declares_partial_targets_can_run_under_rollout_fault_tolerance(self):
+        """Fault-tolerance eligibility follows the protocol's declaration, not the mode name."""
+
+        class WholeTargetProtocol(WeightTransferProtocol):
+            pass
+
+        class PartialTargetProtocol(WeightTransferProtocol):
+            supports_partial_target = True
+
+        with function_registry.temporary("test:protocol", PartialTargetProtocol):
+            args = self._parse_custom(["--use-fault-tolerance"])
+            miles_validate_args(args)
+            assert args.ft_components == ["rollout", "weight_update"]
+        with function_registry.temporary("test:protocol", WholeTargetProtocol):
+            with pytest.raises(AssertionError, match="needs a partial-target weight update"):
+                miles_validate_args(self._parse_custom(["--use-fault-tolerance"]))
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            ["--update-weight-transfer-mode", "custom"],
+            ["--custom-weight-transfer-protocol-path", "test:protocol"],
+        ],
+    )
+    def test_custom_mode_and_the_protocol_path_are_rejected_without_each_other(self, extra):
+        with function_registry.temporary("test:protocol", WeightTransferProtocol):
+            with patch.object(sys, "argv", ["test", "--num-rollout", "1", *extra, *REQUIRED_ARGS]):
+                args = get_megatron_arg_parser().parse_args()
+            with pytest.raises(ValueError, match="must be set together"):
+                miles_validate_args(args)
 
     @pytest.mark.parametrize("mode", ["broadcast", "p2p", "disk-delta"])
     def test_mxfp4_routed_experts_cross_nccl_only_in_packed_buckets(self, mode):
@@ -4136,8 +4227,8 @@ class TestMilesValidateArgsDiskDeltaResume:
         )
 
     @pytest.mark.parametrize("ckpt_step", [None, 0, 7])
-    def test_resuming_from_a_training_checkpoint_is_rejected(self, tmp_path, ckpt_step):
-        """Initial synchronization does not enable checkpoint recovery."""
+    def test_resuming_from_a_training_checkpoint_is_accepted(self, tmp_path, ckpt_step):
+        """The first sync of a resumed run starts a new stream against the HF base, like any first sync."""
         load_dir = tmp_path / "ckpt"
         load_dir.mkdir()
         if ckpt_step is None:
@@ -4147,8 +4238,7 @@ class TestMilesValidateArgsDiskDeltaResume:
         args = self._parse(load_dir, tmp_path)
         args.ckpt_step = ckpt_step
 
-        with pytest.raises(ValueError, match="cannot resume from a training checkpoint"):
-            miles_validate_args(args)
+        miles_validate_args(args)
 
     def test_a_load_directory_without_a_checkpoint_still_starts(self, tmp_path):
         """A fresh run points --load at a directory megatron has not written yet, and that is the supported shape."""
@@ -4270,7 +4360,12 @@ class TestSupportsPartialTargetWeightUpdate:
         self, colocate: bool, transfer_mode: str, expected: bool
     ) -> None:
         """A broadcast reaches every engine at once and cannot be cut per target, and a colocated run has one sender."""
-        args = SimpleNamespace(colocate=colocate, update_weight_transfer_mode=transfer_mode)
+        args = SimpleNamespace(
+            colocate=colocate,
+            update_weight_transfer_mode=transfer_mode,
+            train_backend="megatron",
+            custom_weight_transfer_protocol_path=None,
+        )
 
         assert supports_partial_target_weight_update(args) is expected
 

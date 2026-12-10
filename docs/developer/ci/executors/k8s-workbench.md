@@ -41,7 +41,7 @@ GitHub withholds repository secrets (`WANDB_API_KEY`, `NEON_DATABASE_URL`) on fo
 
 ## Single-file runs
 
-`/rerun-test` routes a file homed on this executor's stage to the same workflow, with `cluster_backend: kubernetes` when the test supports it and `ray` otherwise, and the resolver's `run_suite.py` command, which carries `run-on-ray` for a Ray run; see [Manage CI from PR comments](/developer/ci/01-label#manage-ci-from-pr-comments).
+`/rerun-test` routes a file homed on this executor's stage to the same workflow, with `cluster_backend: kubernetes` when the test supports it and `ray` otherwise, or the backend the command's `--cluster-backend` suffix names, and the resolver's `run_suite.py` command, which carries `run-on-ray` for a Ray run; see [Manage CI from PR comments](/developer/ci/01-label#manage-ci-from-pr-comments).
 
 ## Operations
 

@@ -56,7 +56,7 @@ What follows from them:
 - **Stage backend.** A stage runs the run's backend when its executor can, otherwise its only one, so every stage except `stage-c-8-gpu-h200` runs Ray in every run.
 - **Strict selection.** A stage runs a test only when the backend it runs is one the test supports, with no fallback: a Ray-only test does not run in a Kubernetes run, and a Kubernetes-only test does not run in a Ray run.
 - **Every cadence.** Strict selection holds for every cadence, release included, which runs Kubernetes. The coverage such a skip loses is accepted by design, and nothing records or compensates for it.
-- **Other entry points.** [PR GPU stage selection](#pr-gpu-stage-selection) and `/rerun-test` use the same rule.
+- **Other entry points.** [PR GPU stage selection](#pr-gpu-stage-selection) uses the same rule; `/rerun-test` has its own single-file backend rule and `--cluster-backend` selector in [Manage CI from PR comments](/developer/ci/01-label#manage-ci-from-pr-comments).
 - **Metric history.** The two backends' numbers stay apart in the [metric history](/developer/ci/03-metric-history-gate): a Kubernetes run of `stage-c-8-gpu-h200` records under the suite `stage-c-8-gpu-h200-k8s`, the name that stage had before the backend left its name.
 
 ## Sharding
