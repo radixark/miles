@@ -16,6 +16,7 @@ from tests.fast.fixtures.capability_fixtures import FakeBackendCapability
 from tests.fast.fixtures.megatron_config_fixtures import write_megatron_config, write_megatron_config_trainers
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.backends.sglang_utils.sglang_scaling_config import ServerGroupScalingConfig, SglangScalingConfig
 from miles.ray import placement_group as placement_group_module
 from miles.ray.placement_group import (
     attach_trainers_to_rollout,
@@ -773,8 +774,10 @@ class TestNonGpuPlacementGroups:
         with pytest.raises(ValueError, match=error_match):
             placement_group_module.create_placement_groups(args)
 
-    def test_create_placement_groups_ignores_mismatched_placeholder_entry(self, monkeypatch):
-        """Placeholder inference entries reserve slots without launching engines."""
+    def test_create_placement_groups_accepts_whole_host_placeholder_with_mismatched_engine_size(
+        self, monkeypatch, tmp_path
+    ):
+        """Whole-host placeholder entries reserve whole bundles and ignore num_gpus_per_engine."""
         non_gpu_calls: list[tuple[int, str, int]] = []
         monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", "TPU")
         monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: True)
@@ -789,6 +792,92 @@ class TestNonGpuPlacementGroups:
                 ),
             )[1],
         )
+        sglang_config_path = tmp_path / "sglang_whole_host_placeholder.yaml"
+        sglang_config_path.write_text(
+            "sglang:\n"
+            "  - name: default\n"
+            "    server_groups:\n"
+            "      - worker_type: placeholder\n"
+            "        num_gpus: 8\n"
+            "        num_gpus_per_engine: 4\n"
+            "      - worker_type: regular\n"
+            "        num_gpus: 8\n"
+            "        num_gpus_per_engine: 8\n"
+        )
+        args = TestCreatePlacementGroups._args(
+            use_critic=False,
+            actor_num_nodes=1,
+            actor_num_gpus_per_node=8,
+            rollout_num_gpus=16,
+            rollout_num_gpus_per_engine=8,
+            num_gpus_per_node=8,
+            sglang_config=str(sglang_config_path),
+        )
+
+        placement_group_module.create_placement_groups(args)
+        assert non_gpu_calls == [(24, "TPU", 8)]
+
+    @pytest.mark.parametrize(
+        ("rollout_num_gpus", "yaml_body", "error_match"),
+        [
+            (
+                16,
+                "sglang:\n"
+                "  - name: default\n"
+                "    server_groups:\n"
+                "      - worker_type: placeholder\n"
+                "        num_gpus: 4\n"
+                "      - worker_type: regular\n"
+                "        num_gpus: 8\n"
+                "        num_gpus_per_engine: 8\n"
+                "      - worker_type: placeholder\n"
+                "        num_gpus: 4\n",
+                r"server group 'default'\[0\] \(placeholder\) slots \(num_gpus=4, gpu_offset=0\)",
+            ),
+            (
+                24,
+                "sglang:\n"
+                "  - name: default\n"
+                "    server_groups:\n"
+                "      - worker_type: regular\n"
+                "        num_gpus: 12\n"
+                "        num_gpus_per_engine: 8\n"
+                "      - worker_type: regular\n"
+                "        num_gpus: 12\n"
+                "        num_gpus_per_engine: 8\n",
+                r"server group 'default'\[0\] \(regular\) slots \(num_gpus=12, gpu_offset=0\)",
+            ),
+        ],
+    )
+    def test_create_placement_groups_rejects_unaligned_sglang_server_groups(
+        self, monkeypatch, tmp_path, rollout_num_gpus, yaml_body, error_match
+    ):
+        """Sub-host placeholders and non-multiple regular groups would straddle whole-slice TPU bundles."""
+        monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: True)
+        monkeypatch.setattr(placement_group_module.ray, "cluster_resources", lambda: {"TPU": 32})
+        monkeypatch.setattr(
+            placement_group_module,
+            "placement_group",
+            lambda *a, **kw: pytest.fail("placement_group should not be called for unaligned server groups"),
+        )
+        sglang_config_path = tmp_path / "sglang_unaligned.yaml"
+        sglang_config_path.write_text(yaml_body)
+        args = TestCreatePlacementGroups._args(
+            use_critic=False,
+            actor_num_nodes=1,
+            actor_num_gpus_per_node=8,
+            rollout_num_gpus=rollout_num_gpus,
+            rollout_num_gpus_per_engine=8,
+            num_gpus_per_node=8,
+            sglang_config=str(sglang_config_path),
+        )
+
+        with pytest.raises(ValueError, match=error_match):
+            placement_group_module.create_placement_groups(args)
+
+    def test_resolve_non_gpu_bundle_size_rejects_unaligned_group_offset(self):
+        """A group whose gpu_offset does not land on a bundle boundary is rejected even if num_gpus is aligned."""
         args = TestCreatePlacementGroups._args(
             use_critic=False,
             actor_num_nodes=1,
@@ -797,11 +886,16 @@ class TestNonGpuPlacementGroups:
             rollout_num_gpus_per_engine=8,
             num_gpus_per_node=8,
         )
-        placeholder = SimpleNamespace(worker_type=WorkerType.PLACEHOLDER, num_gpus_per_engine=4)
-        args.sglang = SimpleNamespace(models=[SimpleNamespace(server_groups=[placeholder])])
+        args.sglang_scaling = SglangScalingConfig(
+            groups={"default": [ServerGroupScalingConfig(num_gpus=8, gpu_offset=4, engine_offset=0)]}
+        )
 
-        placement_group_module.create_placement_groups(args)
-        assert non_gpu_calls == [(24, "TPU", 8)]
+        with pytest.raises(
+            ValueError, match=r"server group 'default'\[0\] \(regular\) slots \(num_gpus=8, gpu_offset=4\)"
+        ):
+            placement_group_module.resolve_non_gpu_bundle_size(
+                args, num_devices=24, rollout_offset=8, resource_key="TPU"
+            )
 
     @pytest.mark.parametrize(
         ("overrides", "expected_call"),

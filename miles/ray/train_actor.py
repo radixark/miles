@@ -35,7 +35,7 @@ from miles.utils.hf_utils.config import load_hf_config
 from miles.utils.init_once import InitOnce, init_once
 from miles.utils.logging_utils import configure_logger, rebind_env_reporting
 from miles.utils.memory_utils import clear_memory, print_memory
-from miles.utils.misc import NodeProbeMixin, _to_local_gpu_id, get_current_node_ip, get_free_port
+from miles.utils.misc import NodeProbeMixin, get_current_node_ip, get_free_port, to_local_gpu_id
 from miles.utils.object_store import StoreObjectRef
 from miles.utils.output_store.config import trainer_output_store
 from miles.utils.port_range import service_port_range
@@ -86,7 +86,7 @@ def _held_gpu_ids(gpu_ids: list[int]) -> list[int]:
 def get_local_gpu_id(gpu_ids: list[int]) -> int:
     if CELL_INDEX_ENV_VAR in os.environ:
         return read_worker_in_pod_index(os.environ)
-    return _to_local_gpu_id(gpu_ids[0])
+    return to_local_gpu_id(gpu_ids[0])
 
 
 def _get_nvml_pci_bus_id(device: int) -> str:

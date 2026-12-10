@@ -52,23 +52,31 @@ def resolve_non_gpu_bundle_size(args, *, num_devices: int, rollout_offset: int, 
             f"to be a multiple of the per-host device count ({bundle_size})."
         )
     if has_rollout:
-        mismatched = [
-            entry.num_gpus_per_engine
-            for model in args.sglang.models
-            for entry in model.server_groups
-            if entry.worker_type != WorkerType.PLACEHOLDER and entry.num_gpus_per_engine != bundle_size
-        ]
-        if mismatched:
-            raise ValueError(
-                f"Whole-slice {resource_key} inference requires num_gpus_per_engine ({mismatched[0]}) "
-                f"== per-host device count ({bundle_size}); sub-slice and multi-host engines are not supported yet."
-            )
+        _validate_non_gpu_inference_groups(args, bundle_size=bundle_size, resource_key=resource_key)
     if num_devices <= 0 or num_devices % bundle_size != 0:
         raise ValueError(
             f"Whole-slice {resource_key} placement requires num_devices ({num_devices}) "
             f"to be a positive multiple of bundle_size ({bundle_size})."
         )
     return bundle_size
+
+
+def _validate_non_gpu_inference_groups(args, *, bundle_size: int, resource_key: str) -> None:
+    for model in args.sglang.models:
+        for group_index, entry in enumerate(model.server_groups):
+            if entry.worker_type != WorkerType.PLACEHOLDER and entry.num_gpus_per_engine != bundle_size:
+                raise ValueError(
+                    f"Whole-slice {resource_key} inference requires num_gpus_per_engine ({entry.num_gpus_per_engine}) "
+                    f"== per-host device count ({bundle_size}); sub-slice and multi-host engines are not supported yet."
+                )
+            group_scaling = args.sglang_scaling.group(model_name=model.name, group_index=group_index)
+            if group_scaling.num_gpus % bundle_size != 0 or group_scaling.gpu_offset % bundle_size != 0:
+                raise ValueError(
+                    f"Whole-slice {resource_key} inference requires server group {model.name!r}[{group_index}] "
+                    f"({entry.worker_type.value}) slots (num_gpus={group_scaling.num_gpus}, "
+                    f"gpu_offset={group_scaling.gpu_offset}) to be aligned to the per-host device count "
+                    f"({bundle_size})."
+                )
 
 
 def validate_non_gpu_whole_host_args(args, *, resource_key: str) -> None:
