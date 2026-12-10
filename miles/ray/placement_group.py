@@ -12,10 +12,11 @@ from ray.util.placement_group import PlacementGroup, placement_group, placement_
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from miles.backends.megatron_utils.megatron_config import TRAINER_CHECKPOINT_DIRNAME, MegatronTrainerConfig
-from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.platforms import current_platform
 from miles.platforms.tpu_shared_slice import NODE_RANK_ENV_VAR
+from miles.ray.placement_group_layout import get_placement_group_layout as _get_placement_group_layout
+from miles.ray.placement_group_layout import resolve_non_gpu_bundle_size
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.rollout.rollout_executor import compute_rollout_checkpoint_dir
 from miles.ray.rollout.router_manager import resolve_router_addrs, wait_session_server_ready
@@ -114,15 +115,16 @@ def sort_key(x):
 
 
 class PlacementGroupInfo(NamedTuple):
-    pg: PlacementGroup
+    pg: PlacementGroup | None
     pg_reordered_bundle_indices: list[int]
     pg_reordered_gpu_ids: list[int]
+    resource: str = "GPU"
 
 
 def _create_placement_group(num_gpus) -> PlacementGroupInfo:
     """Create a placement group with the specified number of GPUs."""
     if num_gpus == 0:
-        return None, [], []
+        return PlacementGroupInfo(None, [], [])
 
     bundles = [{"GPU": 1, "CPU": 1} for _ in range(num_gpus)]
     pg = placement_group(bundles, strategy="PACK")
@@ -163,29 +165,33 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
     return PlacementGroupInfo(pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids)
 
 
-def _resolve_non_gpu_resource() -> str | None:
-    """Return the platform's non-GPU Ray resource key, or None to use the GPU path.
+def _resolve_accelerator_resource() -> str:
+    """Return the Ray resource key for accelerator placement ("GPU" or the platform's key).
 
-    Falls back to None when the cluster advertises GPUs and no alive node advertises the
-    platform accelerator without GPUs (legacy single-host launchers that pass
-    ``ray start --num-gpus``, where Ray may still auto-detect the platform accelerator on
-    the same node). When both are zero (e.g., spot nodes scaling up), keep the platform
-    key so placement groups wait for it.
+    Legacy single-host TPU launchers pass ``ray start --num-gpus`` (which may coexist with
+    Ray auto-detected TPUs on the same node) and stay on the ``"GPU"`` path. Clusters
+    mixing GPU nodes with native non-GPU accelerator nodes are rejected. When neither
+    GPUs nor platform accelerators are currently advertised (e.g., spot nodes scaling up),
+    keep the platform key so placement groups wait for it.
     """
     key = current_platform.ray_accelerator_resource
     if key == "GPU":
-        return None
+        return "GPU"
     if not ray.is_initialized():
         ray.init()
     resources = ray.cluster_resources()
     if resources.get("GPU", 0) > 0:
-        if resources.get(key, 0) <= 0 or not any(
+        if resources.get(key, 0) > 0 and any(
             node.get("Alive")
             and node.get("Resources", {}).get(key, 0) > 0
             and node.get("Resources", {}).get("GPU", 0) <= 0
             for node in ray.nodes()
         ):
-            return None
+            raise ValueError(
+                f"Ray cluster mixes GPU nodes with native {key}-only nodes; "
+                f"use a homogeneous {key} cluster or a legacy --num-gpus launcher."
+            )
+        return "GPU"
     return key
 
 
@@ -227,69 +233,7 @@ def _create_non_gpu_placement_group(
             f"node: {node_ip}, {resource_key.lower()}: {dev_id}"
         )
 
-    return PlacementGroupInfo(pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids)
-
-
-def _get_placement_group_layout(args) -> tuple[int, int]:
-    selector = DeployComponent(args.deploy_component)
-    trainer_num_gpus = _compute_trainer_num_gpus(args) if selector.selects(DeployComponent.TRAINER) else 0
-    if args.debug_train_only:
-        eval_num_gpus = args.eval_num_gpus if selector.selects(DeployComponent.INFERENCE) else 0
-        return trainer_num_gpus + eval_num_gpus, trainer_num_gpus
-
-    rollout_num_gpus = (
-        (args.rollout_num_gpus or 0) + args.eval_num_gpus if selector.selects(DeployComponent.INFERENCE) else 0
-    )
-    if args.rollout_external:
-        return (0, 0) if args.debug_rollout_only else (trainer_num_gpus, trainer_num_gpus)
-    if args.debug_rollout_only:
-        return rollout_num_gpus, 0
-    if args.colocate:
-        return max(trainer_num_gpus, rollout_num_gpus), 0
-    return trainer_num_gpus + rollout_num_gpus, trainer_num_gpus
-
-
-def _compute_trainer_num_gpus(args) -> int:
-    num_policies = len([config for config in compute_trainer_configs(args) if config.role == ACTOR_ROLE])
-    return args.actor_num_nodes * args.actor_num_gpus_per_node * num_policies
-
-
-def _resolve_non_gpu_bundle_size(args, *, num_devices: int, rollout_offset: int, resource_key: str) -> int:
-    if args.colocate and not args.debug_train_only and not args.rollout_external and not args.debug_rollout_only:
-        raise ValueError(
-            f"Colocated {resource_key} placement (--colocate) is not supported; use non-colocated single-host slices."
-        )
-    has_trainer = rollout_offset > 0
-    has_rollout = rollout_offset < num_devices
-    if has_trainer and args.actor_num_nodes > 1:
-        raise ValueError(
-            f"Multi-host {resource_key} training (--actor-num-nodes={args.actor_num_nodes}) "
-            "is not supported yet; use single-host slices."
-        )
-    if has_trainer and has_rollout and args.actor_num_gpus_per_node != args.num_gpus_per_node:
-        raise ValueError(
-            f"Non-colocated {resource_key} placement requires --actor-num-gpus-per-node "
-            f"({args.actor_num_gpus_per_node}) == --num-gpus-per-node ({args.num_gpus_per_node})."
-        )
-    bundle_size = args.actor_num_gpus_per_node if has_trainer else args.num_gpus_per_node
-    if bundle_size <= 0 or rollout_offset % bundle_size != 0:
-        raise ValueError(
-            f"Whole-slice {resource_key} placement requires trainer slots ({rollout_offset}) "
-            f"to be a multiple of the per-host device count ({bundle_size})."
-        )
-    if has_rollout:
-        oversized = [
-            entry.num_gpus_per_engine
-            for model in args.sglang.models
-            for entry in model.server_groups
-            if entry.worker_type != WorkerType.PLACEHOLDER and entry.num_gpus_per_engine > bundle_size
-        ]
-        if oversized:
-            raise ValueError(
-                f"Multi-host {resource_key} inference (num_gpus_per_engine={oversized[0]} > {bundle_size}) "
-                "is not supported yet; use single-host slices."
-            )
-    return bundle_size
+    return PlacementGroupInfo(pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids, resource=resource_key)
 
 
 def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
@@ -297,23 +241,24 @@ def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
 
     num_gpus, rollout_offset = _get_placement_group_layout(args)
 
-    if num_gpus > 0 and (resource_key := _resolve_non_gpu_resource()) is not None:
-        bundle_size = _resolve_non_gpu_bundle_size(
-            args, num_devices=num_gpus, rollout_offset=rollout_offset, resource_key=resource_key
+    if num_gpus > 0 and (resource := _resolve_accelerator_resource()) != "GPU":
+        bundle_size = resolve_non_gpu_bundle_size(
+            args, num_devices=num_gpus, rollout_offset=rollout_offset, resource_key=resource
         )
-        logger.info(f"Creating placement group with {num_gpus} {resource_key}s...")
-        pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_non_gpu_placement_group(
-            num_gpus, resource_key=resource_key, bundle_size=bundle_size
-        )
+        logger.info(f"Creating placement group with {num_gpus} {resource}s...")
+        pg_info = _create_non_gpu_placement_group(num_gpus, resource_key=resource, bundle_size=bundle_size)
     else:
         logger.info(f"Creating placement group with {num_gpus} GPUs...")
-        pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_placement_group(num_gpus)
+        pg_info = _create_placement_group(num_gpus)
 
-    rollout_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[rollout_offset:]
-    rollout_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[rollout_offset:]
     ans = {
-        "actor": PlacementGroupInfo(pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids),
-        "rollout": PlacementGroupInfo(pg, rollout_pg_reordered_bundle_indices, rollout_pg_reordered_gpu_ids),
+        "actor": pg_info,
+        "rollout": PlacementGroupInfo(
+            pg_info.pg,
+            pg_info.pg_reordered_bundle_indices[rollout_offset:],
+            pg_info.pg_reordered_gpu_ids[rollout_offset:],
+            pg_info.resource,
+        ),
     }
     if args.use_critic:
         ans["critic"] = ans["actor"]

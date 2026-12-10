@@ -5003,3 +5003,192 @@ class TestMultimodalTokenSpaceProcessingArgs:
             _check_multimodal_token_space_processing_args(
                 args, sglang=SglangConfig(models=[actor], base_args=self._SUPPORTED)
             )
+
+
+class TestNonGpuWholeHostArgValidation:
+    """Whole-host non-GPU topology checks run at parse time for disk-delta so invalid runs fail before Ray starts."""
+
+    @staticmethod
+    def _disk_delta_argv(tmp_path: Path, *extra: str) -> list[str]:
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3", "num_hidden_layers": 2}))
+        return [
+            "test",
+            "--train-backend",
+            "torchtitan",
+            "--hf-checkpoint",
+            str(tmp_path),
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+            "--seq-length",
+            "4096",
+            "--update-weight-transfer-mode",
+            "disk-delta",
+            "--update-weight-disk-dir",
+            str(tmp_path / "shared"),
+            "--update-weight-local-checkpoint-dir",
+            str(tmp_path / "local"),
+            *extra,
+        ]
+
+    @pytest.mark.parametrize(
+        ("extra", "error_match"),
+        [
+            (
+                [
+                    "--actor-num-nodes",
+                    "2",
+                    "--actor-num-gpus-per-node",
+                    "8",
+                    "--num-gpus-per-node",
+                    "8",
+                    "--rollout-num-gpus",
+                    "8",
+                    "--rollout-num-gpus-per-engine",
+                    "8",
+                ],
+                "Multi-host TPU training",
+            ),
+            (
+                [
+                    "--actor-num-nodes",
+                    "1",
+                    "--actor-num-gpus-per-node",
+                    "8",
+                    "--num-gpus-per-node",
+                    "8",
+                    "--rollout-num-gpus",
+                    "8",
+                    "--rollout-num-gpus-per-engine",
+                    "4",
+                ],
+                "Whole-slice TPU inference",
+            ),
+            (
+                [
+                    "--actor-num-nodes",
+                    "1",
+                    "--actor-num-gpus-per-node",
+                    "4",
+                    "--num-gpus-per-node",
+                    "8",
+                    "--rollout-num-gpus",
+                    "8",
+                    "--rollout-num-gpus-per-engine",
+                    "8",
+                ],
+                "--actor-num-gpus-per-node",
+            ),
+        ],
+    )
+    def test_full_parse_rejects_invalid_tpu_disk_delta_layouts_before_ray(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, extra: list[str], error_match: str
+    ) -> None:
+        from miles.utils import arguments as arguments_module
+
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setattr(sys, "argv", self._disk_delta_argv(tmp_path, *extra))
+
+        with pytest.raises(ValueError, match=error_match):
+            parse_args_and_get_parser()
+
+    def test_full_parse_accepts_valid_tpu_disk_delta_whole_host_layout(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from miles.utils import arguments as arguments_module
+
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            self._disk_delta_argv(
+                tmp_path,
+                "--actor-num-nodes",
+                "1",
+                "--actor-num-gpus-per-node",
+                "8",
+                "--num-gpus-per-node",
+                "8",
+                "--rollout-num-gpus",
+                "8",
+                "--rollout-num-gpus-per-engine",
+                "8",
+            ),
+        )
+
+        config, _ = parse_args_and_get_parser()
+        assert config.update_weight_transfer_mode == "disk-delta"
+
+    def test_full_parse_skips_whole_host_checks_for_gpu_and_tpu_ici(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from miles.utils import arguments as arguments_module
+
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        # On GPU, sub-slice disk-delta engines remain allowed.
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "GPU")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            self._disk_delta_argv(
+                tmp_path,
+                "--actor-num-nodes",
+                "1",
+                "--actor-num-gpus-per-node",
+                "8",
+                "--num-gpus-per-node",
+                "8",
+                "--rollout-num-gpus",
+                "8",
+                "--rollout-num-gpus-per-engine",
+                "4",
+            ),
+        )
+        config, _ = parse_args_and_get_parser()
+        assert config.rollout_num_gpus_per_engine == 4
+
+        # On TPU with ICI shared-slice, sub-slice engines remain allowed.
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setenv("MILES_TPU_SHARED_SLICE", "0,8,localhost:30108")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "test",
+                "--train-backend",
+                "torchtitan",
+                "--hf-checkpoint",
+                str(tmp_path),
+                "--rollout-batch-size",
+                "2",
+                "--num-rollout",
+                "1",
+                "--micro-batch-size",
+                "1",
+                "--rollout-max-response-len",
+                "1024",
+                "--seq-length",
+                "4096",
+                "--update-weight-transfer-mode",
+                "ici",
+                "--actor-num-nodes",
+                "1",
+                "--actor-num-gpus-per-node",
+                "4",
+                "--num-gpus-per-node",
+                "4",
+                "--rollout-num-gpus",
+                "4",
+                "--rollout-num-gpus-per-engine",
+                "2",
+            ],
+        )
+        ici_config, _ = parse_args_and_get_parser()
+        assert ici_config.update_weight_transfer_mode == "ici"

@@ -46,16 +46,13 @@ class TestConstructorSignature:
         with pytest.raises(TypeError):
             TrainRayActor(SimpleNamespace(), 2, 1, "10.0.0.1:1234", "actor", 0)
 
-    def test_local_rank_falls_back_to_rank_only_on_non_gpu_platforms(self, monkeypatch: pytest.MonkeyPatch):
-        """Non-GPU Ray actors derive LOCAL_RANK and observer GPUs from local_rank/rank; GPU still fails fast."""
+    def test_local_rank_and_observer_gpus_derive_from_gpu_ids(self, monkeypatch: pytest.MonkeyPatch):
+        """Ray actors map LOCAL_RANK via _to_local_gpu_id(gpu_ids[0]) and report gpu_ids to observers."""
         for env_var in ("WORLD_SIZE", "RANK", "LOCAL_RANK"):
             monkeypatch.setenv(env_var, "")
             monkeypatch.delenv(env_var)
         monkeypatch.delenv(CELL_INDEX_ENV_VAR, raising=False)
-        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
         monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
-        monkeypatch.setattr(train_actor.current_platform, "ray_accelerator_resource", "GPU")
-        monkeypatch.setattr(train_actor.ray, "get_gpu_ids", lambda: [])
         monkeypatch.setattr(train_actor, "configure_logger", lambda *a, **kw: None)
         monkeypatch.setattr(train_actor.object_store, "init_instance", lambda *a, **kw: None)
         monkeypatch.setattr(train_actor, "trainer_output_store", lambda *a, **kw: None)
@@ -65,24 +62,34 @@ class TestConstructorSignature:
         )
 
         args = SimpleNamespace(update_weight_transfer_mode="disk-delta", trainer_model_id="actor")
+
+        # gpu_ids is required (no silent fallback to global rank).
+        with pytest.raises(TypeError):
+            _ActorWithoutReloadSupport(args=args, world_size=8, rank=5, role="actor", cell_index=0)
+
+        # Empty gpu_ids fails fast on the Ray path.
         with pytest.raises(IndexError):
-            _ActorWithoutReloadSupport(args=args, world_size=8, rank=5, role="actor", cell_index=0, local_rank=5)
+            _ActorWithoutReloadSupport(args=args, world_size=8, rank=5, role="actor", cell_index=0, gpu_ids=[])
 
-        monkeypatch.setattr(train_actor.current_platform, "ray_accelerator_resource", "TPU")
-        _ActorWithoutReloadSupport(args=args, world_size=8, rank=5, role="actor", cell_index=0)
-        assert os.environ["LOCAL_RANK"] == "5"
-        assert observed_gpus[-1] == [5]
+        # Under CUDA_VISIBLE_DEVICES, LOCAL_RANK is remapped while observers still hear the physical GPU ID.
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
+        _ActorWithoutReloadSupport(args=args, world_size=4, rank=2, role="actor", cell_index=0, gpu_ids=[6])
+        assert os.environ["LOCAL_RANK"] == "2"
+        assert observed_gpus[-1] == [6]
 
-        # Explicit per-node local_rank (including falsy 0) takes precedence over cell-wide global rank.
-        _ActorWithoutReloadSupport(args=args, world_size=16, rank=8, role="actor", cell_index=0, local_rank=0)
+        # A physical GPU ID outside the visibility mask fails fast.
+        with pytest.raises(RuntimeError, match="not valid under CUDA_VISIBLE_DEVICES"):
+            _ActorWithoutReloadSupport(args=args, world_size=4, rank=2, role="actor", cell_index=0, gpu_ids=[9])
+
+        # Without a visibility mask (e.g., native TPU bundle offsets or unmasked GPU), gpu_ids[0] passes through.
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        _ActorWithoutReloadSupport(args=args, world_size=16, rank=8, role="actor", cell_index=0, gpu_ids=[0])
         assert os.environ["LOCAL_RANK"] == "0"
         assert observed_gpus[-1] == [0]
 
-        # Legacy single-host TPU launchers that pass `ray start --num-gpus` still use Ray's GPU ID.
-        monkeypatch.setattr(train_actor.ray, "get_gpu_ids", lambda: [1])
-        _ActorWithoutReloadSupport(args=args, world_size=4, rank=3, role="actor", cell_index=0, local_rank=0)
-        assert os.environ["LOCAL_RANK"] == "1"
-        assert observed_gpus[-1] == [1]
+        _ActorWithoutReloadSupport(args=args, world_size=8, rank=5, role="actor", cell_index=0, gpu_ids=[5])
+        assert os.environ["LOCAL_RANK"] == "5"
+        assert observed_gpus[-1] == [5]
 
 
 class TestProposeMasterAddrAndPort:
@@ -281,49 +288,45 @@ class TestInitRunsExactlyOnce:
 
 
 class TestTheLocalGpuIsFoundWithoutRay:
-    def test_a_supervised_rank_reads_its_index_rather_than_asking_ray(self, monkeypatch):
-        """A served worker is a plain process, not an actor, so ray owns no assignment and answers []."""
+    def test_a_supervised_rank_reads_its_index_rather_than_using_gpu_ids(self, monkeypatch):
+        """A served worker in a Kubernetes pod uses its pod-local subprocess index."""
         monkeypatch.setenv(CELL_INDEX_ENV_VAR, "0")
         monkeypatch.setenv(SUBPROCESS_INDEX_ENV_VAR, "3")
         monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-        monkeypatch.setattr(train_actor.ray, "get_gpu_ids", lambda: [])
 
-        assert train_actor.get_local_gpu_id() == 3
+        assert train_actor.get_local_gpu_id([0]) == 3
 
     def test_a_pod_running_one_worker_needs_no_supervisor_to_know_its_card(self, monkeypatch):
         """A cell one worker wide is launched without the supervisor, so the index it would set is absent."""
         monkeypatch.setenv(CELL_INDEX_ENV_VAR, "0")
         monkeypatch.delenv(SUBPROCESS_INDEX_ENV_VAR, raising=False)
         monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-        monkeypatch.setattr(train_actor.ray, "get_gpu_ids", lambda: [])
 
-        assert train_actor.get_local_gpu_id() == 0
+        assert train_actor.get_local_gpu_id([0]) == 0
 
-    def test_a_ray_placed_actor_still_reads_its_assignment_from_ray(self, monkeypatch):
-        """Every existing run takes this path, where ray does own the assignment."""
+    def test_a_ray_placed_actor_maps_its_assigned_gpu_id_through_the_visibility_mask(self, monkeypatch):
+        """Ray actors map their placement-group GPU ID through CUDA_VISIBLE_DEVICES just like engines do."""
         monkeypatch.delenv(CELL_INDEX_ENV_VAR, raising=False)
         monkeypatch.delenv(SUBPROCESS_INDEX_ENV_VAR, raising=False)
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
-        monkeypatch.setattr(train_actor.ray, "get_gpu_ids", lambda: [6])
 
-        assert train_actor.get_local_gpu_id() == 2
+        assert train_actor.get_local_gpu_id([6]) == 2
 
-    def test_a_ray_actor_without_a_visible_device_list_still_reads_its_assignment(self, monkeypatch):
-        """The other ray shape: no mask, so the assignment is the id itself."""
+    def test_a_ray_actor_without_a_visible_device_list_passes_its_assigned_id_through(self, monkeypatch):
+        """Without a visibility mask (unmasked GPU or TPU bundle offset), the assigned ID is the local rank."""
         monkeypatch.delenv(CELL_INDEX_ENV_VAR, raising=False)
         monkeypatch.delenv(SUBPROCESS_INDEX_ENV_VAR, raising=False)
         monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-        monkeypatch.setattr(train_actor.ray, "get_gpu_ids", lambda: [5])
+        monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
 
-        assert train_actor.get_local_gpu_id() == 5
+        assert train_actor.get_local_gpu_id([5]) == 5
 
     def test_observers_hear_the_gpu_a_pod_rank_runs_on(self, monkeypatch):
-        """A pod rank is outside Ray, so asking Ray would report it on no GPU at all."""
+        """A pod rank is outside Ray, so observers report its pod-local subprocess index."""
         monkeypatch.setenv(CELL_INDEX_ENV_VAR, "0")
         monkeypatch.setenv(SUBPROCESS_INDEX_ENV_VAR, "3")
-        monkeypatch.setattr(train_actor.ray, "get_gpu_ids", lambda: [])
 
-        assert train_actor._held_gpu_ids() == [3]
+        assert train_actor._held_gpu_ids([0]) == [3]
 
 
 # PCI bus numbers of the eight GPUs on an HGX H200 board, in NVML (physical) index order.
