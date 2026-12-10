@@ -134,6 +134,19 @@ class DebugConfig(BaseConfig):
     ] = ["train_overall"]
     memory_recorder: A[str, Arg(choices=["torch", "memray"])] = "torch"
     check_weight_update_equal: A[bool, Arg()] = False
+    check_weight_update_replay_dir: A[
+        str | None,
+        Arg(
+            help=(
+                "Check every weight update against the engines' standard load path. After each update the "
+                "trainer exports the same weights as an HF checkpoint under this directory, every updated "
+                "engine reloads it from disk, and the raw bytes of everything the engine's kernels read "
+                "(parameters, buffers and tensors derived from them) must be identical before and after the "
+                "reload. The directory must be visible to the trainer, the rollout hosts and the driver; each "
+                "export is deleted once checked."
+            )
+        ),
+    ] = None
     check_weight_update_selector: A[
         str | None,
         Arg(

@@ -15,7 +15,11 @@ from miles.ray.rollout.router_manager import resolve_router_addrs
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
 from miles.utils import async_utils, observers
 from miles.utils.args.component_rollout import InferenceRuntimeImmutState
-from miles.utils.audit_utils.checksum_utils import ChecksumCollectionFailure
+from miles.utils.audit_utils.checksum_utils import (
+    ChecksumCollectionFailure,
+    diff_inference_engine_checksums,
+    merge_inference_engine_ranks,
+)
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.context_lock import (
     ContextLock,
@@ -267,14 +271,25 @@ class InferenceController:
         failed_cell_ids: Sequence[str],
         checksum_model_id: str | None = None,
         collect_checksums: bool = False,
+        replay_checkpoint_dir: str | None = None,
+        replay_weight_version: str | None = None,
     ) -> list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure:
+        updated_cell_ids = sorted(set(snapshot_cell_id_to_hashes) - set(failed_cell_ids))
+        if replay_checkpoint_dir is not None:
+            assert replay_weight_version is not None
+            await self._check_weight_update_replay(
+                model_id=checksum_model_id,
+                cell_ids=updated_cell_ids,
+                checkpoint_dir=replay_checkpoint_dir,
+                weight_version=replay_weight_version,
+            )
+
         checksum_results: list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure = []
         if collect_checksums:
             try:
                 async with asyncio.timeout(self.args.update_weight_engine_request_timeout):
                     checksum_results = await self._collect_update_checksums(
-                        model_id=checksum_model_id,
-                        cell_ids=sorted(set(snapshot_cell_id_to_hashes) - set(failed_cell_ids)),
+                        model_id=checksum_model_id, cell_ids=updated_cell_ids
                     )
             except Exception as error:
                 logger.exception("Could not collect inference engine checksum observation")
@@ -291,6 +306,48 @@ class InferenceController:
         await asyncio.gather(*[cell.mark_weights_ready() for _, cell in updated_cells if cell.is_pending_weights])
 
         return checksum_results
+
+    @requires_lock
+    async def _check_weight_update_replay(
+        self, *, model_id: str | None, cell_ids: list[str], checkpoint_dir: str, weight_version: str
+    ) -> None:
+        """Reload the version the trainer just synced through the engines' standard load path and require that
+        nothing their kernels read changes: the transfer protocol and the loader must produce the same bytes."""
+        srv = self._get_updatable_server(model_id=model_id)
+        assert srv is not None, "a weight-update replay check needs the engines that were updated"
+
+        async def kernel_state() -> dict[str, dict[str, str]]:
+            bodies = await srv.check_weights(
+                action="kernel_state_checksum", selector=self.args.check_weight_update_selector, cell_ids=cell_ids
+            )
+            return {meta.cell_id: merge_inference_engine_ranks(body) for meta, body in bodies}
+
+        synced = await kernel_state()
+        await srv.reload_weights_from_disk(checkpoint_dir, weight_version, cell_ids)
+        reloaded = await kernel_state()
+
+        assert (
+            synced.keys() == reloaded.keys()
+        ), f"cells changed during the replay: {sorted(synced)} -> {sorted(reloaded)}"
+        mismatches = {
+            cell_id: names
+            for cell_id in synced
+            if (names := diff_inference_engine_checksums(reloaded[cell_id], synced[cell_id]))
+        }
+        if mismatches:
+            raise RuntimeError(
+                f"Weight update to version {weight_version} left the engines with different bytes than a reload "
+                f"of the same weights from {checkpoint_dir}: "
+                + "; ".join(
+                    f"cell {cell_id}: {len(names)} tensors differ, e.g. {names[:20]}"
+                    for cell_id, names in mismatches.items()
+                )
+            )
+
+        logger.info(
+            f"Weight update replay check passed for version {weight_version}: "
+            f"{sum(len(checksums) for checksums in synced.values())} tensors on {len(synced)} cells"
+        )
 
     @requires_lock
     async def _collect_update_checksums(
