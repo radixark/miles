@@ -627,6 +627,14 @@ def train_one_step(
         optimizer.ensure_master_weights_for_pre_forward_param_sync()
         optimizer.start_param_sync_for_bucket_group_subset(force_sync=True)
         optimizer.offload_optimizer_state_for_forward()
+    # Absent only from a training-side split that left no row out; per-rollout metric means are taken over the
+    # trained rollouts.
+    num_trained_rollouts = data_iterator[0].rollout_data.get("num_trained_rollouts")
+    metric_num_rollouts = (
+        None
+        if args.backend.calculate_per_token_loss
+        else num_rollouts if num_trained_rollouts is None else num_trained_rollouts[step_id]
+    )
 
     if (x := args.custom_megatron_before_train_step_hook_path) is not None:
         from miles.utils.args.custom_view import compute_custom_function_config
@@ -658,7 +666,6 @@ def train_one_step(
 
         reach_fault_hook(FaultHookName.TRAINER_STEP_BEFORE_ALLREDUCE, rollout_id=rollout_id, attempt=attempt)
 
-        metric_num_rollouts = None if args.backend.calculate_per_token_loss else num_rollouts
         ok, indep_dp_loss_reduced = allreduce_grads_and_losses_across_replicas(
             args,
             model,
@@ -743,7 +750,6 @@ def train_one_step(
             witness_dump_and_clear_stale(model=model, witness_info=witness_info, optimizer=optimizer)
 
         if mpu.is_pipeline_last_stage(ignore_virtual=True):
-            metric_num_rollouts = None if args.backend.calculate_per_token_loss else num_rollouts
             loss_reduced = (
                 indep_dp_loss_reduced
                 if parallel_state.indep_dp.size > 1

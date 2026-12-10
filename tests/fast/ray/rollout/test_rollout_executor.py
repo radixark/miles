@@ -39,6 +39,7 @@ from miles.utils.audit_utils.event_logger.models import (
 )
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
+from miles.utils.dp_schedule import DPSchedule
 from miles.utils.init_once import InitOnce
 from miles.utils.object_store import _MooncakeStoreObjectRef
 from miles.utils.output_store import dropped
@@ -407,7 +408,15 @@ class TestOutputSnapshotReplay:
         monkeypatch.setattr(rollout_executor_module.object_store, "get_instance", Store)
         monkeypatch.setattr(
             "miles.ray.rollout.train_data_conversion.build_dp_schedule",
-            lambda *args, **kwargs: ([[0]], [[[0]]], 1, 1),
+            lambda *args, **kwargs: DPSchedule(
+                partitions=[[0]],
+                micro_batch_indices=[[[0]]],
+                num_microbatches=[1],
+                num_rollouts=[1],
+                num_trained_rollouts=[1],
+                num_score_only_microbatches=0,
+                num_scored_rollouts=1,
+            ),
         )
         event_logger = EventLogger(log_dir=event_dir, source=SimpleProcessIdentity(component="rollout_executor"))
         set_event_logger(event_logger)

@@ -605,7 +605,8 @@ def get_data_iterator(
     assert (
         global_batch_size % dp_size == 0
     ), f"global_batch_size ({global_batch_size}) must be divisible by dp_size ({dp_size}) for the training-side schedule"
-    num_local_gbs = global_batch_size // dp_size
+    # The rollout side sends fewer rows when it left out the ones that cannot change the gradient.
+    num_local_gbs = rollout_data.get("num_local_rows_per_step", global_batch_size // dp_size)
     num_steps_per_rollout = num_local_samples // num_local_gbs
 
     if global_batch_size != args.backend.global_batch_size:
@@ -653,10 +654,12 @@ def get_data_iterator(
             )
 
         if vpp_size > 1:
-            # vpp requies the number of microbatches to be divisible by vpp_size
+            # Megatron's interleaved schedule takes micro-batches in groups of microbatch_group_size_per_vp_stage.
+            # Round up: rounding down packs above the token cap and can leave fewer than one group.
+            mb_group = microbatch_group_size_per_vp_stage
             num_microbatches = torch.clamp(
-                num_microbatches // microbatch_group_size_per_vp_stage * microbatch_group_size_per_vp_stage,
-                min=1,
+                (num_microbatches + mb_group - 1) // mb_group * mb_group,
+                max=max(num_local_gbs // mb_group * mb_group, 1),
             )
 
         num_microbatches = num_microbatches.tolist()

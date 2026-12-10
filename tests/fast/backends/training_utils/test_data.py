@@ -47,6 +47,9 @@ def _scheduled_args() -> Namespace:
         allow_partial_train_step=False,
         multi_lora=False,
         enable_sample_ownership_checker=False,
+        sample_without_loss_has_no_gradient=False,
+        zero_advantage_has_no_gradient=False,
+        score_untrained_samples=False,
     )
 
 
@@ -83,6 +86,7 @@ class TestGetDataIteratorPrecomputedSchedule:
         args = _scheduled_args()
         raw = {
             "tokens": [[i] * ((i % 11) + 1) for i in range(256)],
+            "loss_masks": [[1] * ((i % 11) + 1) for i in range(256)],
             "sample_indices": list(range(256)),
             "rollout_ids": list(range(256)),
         }
@@ -138,6 +142,7 @@ class TestGetDataIteratorUnsupportedSchedule:
         args = _scheduled_args()
         raw = {
             "tokens": [[i] * ((i % 11) + 1) for i in range(256)],
+            "loss_masks": [[1] * ((i % 11) + 1) for i in range(256)],
             "sample_indices": list(range(256)),
             "rollout_ids": list(range(256)),
         }
