@@ -52,8 +52,9 @@ Kubernetes'.
   A trainer pod may hold any cards of a bigger machine, e.g. 2 of 8; its paired
   inference pods take those cards, in the trainer's order, from the trainer pod
   itself. So the trainer's GPUs per node (`--actor-num-gpus-per-node`) must
-  equal `--num-gpus-per-node`, which a 2-GPU test passes as 2 on an 8-GPU
-  machine; the launch refuses any other count.
+  equal `--num-gpus-per-node`; the launch refuses any other count. Where the
+  arguments leave it out, the launcher takes it from `execute_train`'s
+  `num_gpus_per_node`, so a 2-GPU test runs as one on an 8-GPU machine.
 - **A multi-node command on Ray needs a running cluster:** an external one
   (`MILES_SCRIPT_EXTERNAL_RAY=1`) or the one an earlier `execute_train`
   started.

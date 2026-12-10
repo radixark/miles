@@ -76,6 +76,7 @@ from miles.utils.workers.worker_spec import RPC_PORT_NAME
 logger = logging.getLogger(__name__)
 
 _RUN_UUID_FLAG = "--run-uuid"
+_NUM_GPUS_PER_NODE_FLAG = "--num-gpus-per-node"
 _ENV_REPORT_FLAG = "--env-report"
 _RUN_ID_PATTERN = re.compile(DNS_LABEL_PATTERN)
 _DEFAULT_LAUNCH_GUARD = LaunchGuard()
@@ -376,6 +377,9 @@ def _compute_train_argv(
         argv = ArgvManipulator.set(argv, CLUSTER_BACKEND_FLAG, ClusterBackend.KUBERNETES.value)
     if not ArgvManipulator.is_defined(argv, _RUN_UUID_FLAG):
         argv = ArgvManipulator.set(argv, _RUN_UUID_FLAG, run_uuid)
+    # On Ray the call's GPU count sizes `ray start`; here the run's node is the trainer pod, so the count is its size.
+    if not ArgvManipulator.is_defined(argv, _NUM_GPUS_PER_NODE_FLAG):
+        argv = ArgvManipulator.set(argv, _NUM_GPUS_PER_NODE_FLAG, str(request.num_gpus_per_node))
     if ci_event_root is not None and not ArgvManipulator.is_defined(argv, "--ci-event-root"):
         argv = ArgvManipulator.set(argv, "--ci-event-root", str(ci_event_root))
 
