@@ -331,6 +331,9 @@ class TestLastGetRolloutId:
         await asyncio.wait_for(get_task, timeout=5)
 
 
+_GET_TIMER_NAMES = ("rollout", "convert_train_data", "store_train_data")
+
+
 class TestRolloutTimerNaming:
     async def test_two_policies_may_be_generating_at_the_same_time(self, monkeypatch):
         """The rollout timer is a process singleton that refuses a second start under the same name."""
@@ -359,7 +362,9 @@ class TestRolloutTimerNaming:
             asyncio.gather(executor.get(0, trainer_model_id="a"), executor.get(0, trainer_model_id="b")), timeout=5
         )
 
-        assert sorted(Timer().log_dict()) == ["a/rollout", "b/rollout"]
+        assert sorted(Timer().log_dict()) == sorted(
+            f"{model_id}/{name}" for model_id in ("a", "b") for name in _GET_TIMER_NAMES
+        )
         assert sorted(logged) == ["a", "b"]
 
     async def test_a_single_policy_run_keeps_the_timer_and_metric_names_it_had(self, monkeypatch):
@@ -376,7 +381,7 @@ class TestRolloutTimerNaming:
 
         await executor.get(0)
 
-        assert list(Timer().log_dict()) == ["rollout"]
+        assert sorted(Timer().log_dict()) == sorted(_GET_TIMER_NAMES)
         assert logged == [None]
 
 
