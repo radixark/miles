@@ -1,4 +1,5 @@
 import logging
+import math
 from argparse import Namespace
 from collections.abc import Callable
 from math import isclose
@@ -168,6 +169,53 @@ def aggregate_forward_results(
     return rollout_data
 
 
+def _quantile_fractions(total_value, n_quantiles, data) -> dict:
+    assert n_quantiles > 1, f"n_quantiles({n_quantiles}) must be greater than 1."
+
+    quantiles = [((i + 1) / n_quantiles) for i in range(n_quantiles)]
+    cut_points = [total_value * q for q in quantiles]
+    cut_points[-1] = total_value
+
+    count = [0] * n_quantiles
+    for d in data:
+        for i, point in enumerate(cut_points):
+            if d <= point:
+                count[i] += 1
+                break
+
+    total = sum(count) + 1e-9
+    return {f"p{min(math.ceil(q * 100), 100)}": c / total for q, c in zip(quantiles, count, strict=True)}
+
+
+def _compute_correct_sample_metrics(args: Namespace, rollout_data: RolloutBatch) -> dict[str, tuple[float, int]]:
+    """Length and entropy metrics over this rank's correct samples, as ``(sum, count)`` entries.
+
+    ``raw_reward`` must hold this shard's rows in the same order as the other per-sample fields.
+    """
+    response_lengths = rollout_data["response_lengths"]
+    loss_masks = rollout_data["loss_masks"]
+    total_lengths = rollout_data["total_lengths"]
+    correct = [i for i, raw_reward in enumerate(rollout_data["raw_reward"]) if raw_reward == 1]
+    num_correct = len(correct)
+    if num_correct == 0:
+        return {}
+
+    correct_response_lengths = [response_lengths[i] for i in correct]
+    correct_total_lengths = [total_lengths[i] for i in correct]
+    correct_loss_masks = [loss_masks[i] for i in correct]
+    metrics = {"correct_response_lengths": (sum(correct_response_lengths), num_correct)}
+    percentiles = _quantile_fractions(args.rollout_max_response_len, 4, correct_response_lengths)
+    for p, val in percentiles.items():
+        metrics[f"correct_length/{p}"] = (val * num_correct, num_correct)
+    # per-sample mean over the correct subset, not per-rollout
+    sum_of_sample_mean = get_sum_of_sample_mean(
+        correct_total_lengths, correct_response_lengths, correct_loss_masks, denominators=None
+    )
+    entropy = sum_of_sample_mean(torch.cat([-rollout_data["log_probs"][i] for i in correct], dim=0))
+    metrics["correct_entropy"] = (entropy.item(), num_correct)
+    return metrics
+
+
 def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatch) -> None:
     """
     Summarize rollout fields and log reduced metrics on PP last stage, TP rank 0.
@@ -271,6 +319,8 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
         # retained samples, possibly with post-processed rewards, so log it separately.
         if "raw_reward" in log_dict:
             log_dict["raw_reward_filtered"] = log_dict.pop("raw_reward")
+        if args.log_correct_samples:
+            log_dict.update(_compute_correct_sample_metrics(args, rollout_data))
         reduced_log_dict = gather_log_data("rollout", args, rollout_id, log_dict)
         if args.ci_test and not args.ci_disable_logprobs_checker and reduced_log_dict is not None:
             reduced_log_dict = strip_metrics_namespace(reduced_log_dict, trainer_model_id=args.trainer_model_id)
@@ -321,65 +371,6 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
 
     if args.log_multi_turn:
         log_multi_turn_data(rollout_id, args, rollout_data)
-
-    if args.log_correct_samples:
-        if parallel_state.tp.rank == 0 and parallel_state.is_pp_last_stage:
-            cp_size = parallel_state.cp.size
-            log_dict = {}
-            response_lengths = rollout_data["response_lengths"]
-            loss_masks = rollout_data["loss_masks"]
-            total_lengths = rollout_data["total_lengths"]
-
-            def quantile(total_value, n_quantiles, data) -> dict:
-                import math
-
-                assert n_quantiles > 1, f"n_quantiles({n_quantiles}) must be greater than 1."
-
-                quantiles = [((i + 1) / n_quantiles) for i in range(n_quantiles)]
-                cut_points = [total_value * q for q in quantiles]
-                cut_points[-1] = total_value
-
-                count = [0] * n_quantiles
-                for d in data:
-                    for i, point in enumerate(cut_points):
-                        if d <= point:
-                            count[i] += 1
-                            break
-
-                total = sum(count) + 1e-9
-                percentile = [c / total for c in count]
-
-                percentile = {f"p{min(math.ceil(q*100),100)}": p for q, p in zip(quantiles, percentile, strict=True)}
-                return percentile
-
-            raw_rewards = rollout_data["raw_reward"]
-            # Additional metrics for correct cases are calculated separately below.
-            correct_response_lengths = []
-            correct_total_lengths = []
-            correct_loss_masks = []
-            correct_entropy = []
-            for i, raw_reward in enumerate(raw_rewards):
-                if raw_reward == 1:
-                    correct_response_lengths.append(response_lengths[i])
-                    correct_total_lengths.append(total_lengths[i])
-                    correct_loss_masks.append(loss_masks[i])
-                    correct_entropy.append(-rollout_data["log_probs"][i])
-            num_correct_responses = len(correct_total_lengths)
-            rollout_data["correct_response_lengths"] = correct_response_lengths
-            correct_response_length_percentile = quantile(
-                args.rollout_max_response_len, 4, rollout_data["correct_response_lengths"]
-            )
-            for p, val in correct_response_length_percentile.items():
-                rollout_data[f"correct_length/{p}"] = [val] * num_correct_responses
-            if len(correct_entropy) > 0:
-                # per-sample mean over the correct subset, not per-rollout
-                sum_of_sample_mean = get_sum_of_sample_mean(
-                    correct_total_lengths, correct_response_lengths, correct_loss_masks, denominators=None
-                )
-                correct_entropy = sum_of_sample_mean(torch.cat(correct_entropy, dim=0))
-                rollout_data["correct_entropy"] = [correct_entropy.item()] * num_correct_responses
-            else:
-                rollout_data["correct_entropy"] = [0] * num_correct_responses
 
 
 def log_multi_turn_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatch) -> None:

@@ -179,3 +179,35 @@ class TestLogRolloutDataCountShare:
         per_rank_sum, count = captured["log_dict"]["log_probs"]
         assert per_rank_sum == pytest.approx(-2.0)
         assert count == pytest.approx(256 / 3)
+
+
+def test_correct_sample_metrics_pair_rewards_with_the_shards_own_rows(monkeypatch):
+    monkeypatch.setattr(cp_utils, "get_parallel_state", lambda: SimpleNamespace(cp=SimpleNamespace(size=1)))
+    args = Namespace(rollout_max_response_len=8)
+    # Only the second local row is correct; its response is 2 tokens, the first row's is 8.
+    rollout_data = {
+        "raw_reward": [0, 1],
+        "response_lengths": [8, 2],
+        "total_lengths": [12, 6],
+        "loss_masks": [torch.ones(8), torch.ones(2)],
+        "log_probs": [torch.full((8,), -1.0), torch.full((2,), -3.0)],
+    }
+
+    metrics = log_utils._compute_correct_sample_metrics(args, rollout_data)
+
+    assert metrics["correct_response_lengths"] == (2, 1)
+    assert metrics["correct_length/p25"][0] == pytest.approx(1.0)
+    assert metrics["correct_entropy"][0] == pytest.approx(3.0)
+
+
+def test_correct_sample_metrics_empty_without_correct_rows():
+    args = Namespace(rollout_max_response_len=8)
+    rollout_data = {
+        "raw_reward": [0],
+        "response_lengths": [1],
+        "total_lengths": [2],
+        "loss_masks": [],
+        "log_probs": [],
+    }
+
+    assert log_utils._compute_correct_sample_metrics(args, rollout_data) == {}

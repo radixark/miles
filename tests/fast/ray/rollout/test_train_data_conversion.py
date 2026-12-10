@@ -906,7 +906,7 @@ class TestSplitTrainDataByDp:
         assert "round_number" in parts[0]
 
     def test_shared_keys_not_split(self):
-        """raw_reward, total_lengths, dynamic_global_batch_size are shared, not split."""
+        """total_lengths and dynamic_global_batch_size are shared; raw_reward follows each shard's rows."""
         args = make_args(balance_data=False)
         data = {
             "tokens": [[1], [2], [3], [4]],
@@ -922,7 +922,7 @@ class TestSplitTrainDataByDp:
             args=args, data=data, train_parallel_config=make_train_parallel_config(dp_size=2)
         )
         for p in parts:
-            assert p["raw_reward"] == [9.0, 8.0, 7.0, 6.0]
+            assert p["raw_reward"] == [data["raw_reward"][j] for j in p["partition"]]
             assert p["dynamic_global_batch_size"] == 4
 
     def test_weight_versions_survive_the_object_store_with_their_prefill_spans(self, ray_local_mode: None) -> None:
