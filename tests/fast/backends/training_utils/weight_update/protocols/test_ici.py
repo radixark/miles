@@ -111,12 +111,13 @@ def _connected_protocol(
     engine_gpu_counts: tuple[int, ...] = (4,),
     engine_gpu_offsets: tuple[int, ...] | None = None,
     sglang_ep_size: int = 1,
+    dp_replicate_size: int = 1,
 ) -> UpdateWeightFromIci:
     protocol = UpdateWeightFromIci(
         Namespace(
             update_weight_engine_request_timeout=10,
             ft_components=(),
-            backend=SimpleNamespace(titan_fp8_recipe=titan_fp8_recipe),
+            backend=SimpleNamespace(titan_fp8_recipe=titan_fp8_recipe, dp_replicate_size=dp_replicate_size),
             sglang=SimpleNamespace(actor_value={"ep_size": sglang_ep_size}.__getitem__),
         )
     )
@@ -283,6 +284,39 @@ def test_a_moe_engine_not_as_large_as_the_trainer_is_refused(membership):
     with pytest.raises(ValueError, match="every engine to have 4 devices"):
         _connected_protocol(_Engine(), rank=0, shared=shared, engine_gpu_counts=(4, 2), sglang_ep_size=4)
     _connected_protocol(_Engine(), rank=0, shared=shared, engine_gpu_counts=(4, 4), sglang_ep_size=4)
+
+
+@pytest.mark.parametrize(
+    "engine_gpu_counts, engine_gpu_offsets, accepted",
+    [
+        # HSDP 2 x 4 behind two EP4 engines: shard s of replica j feeds EP rank s of engine j
+        ((4, 4), (0, 4), True),
+        # a third engine fans out from replica 0, which holds the same experts in the same order
+        ((4, 4, 4), (0, 4, 8), True),
+        # one engine as large as the trainer would get each EP rank's experts from a 4-way split of 8
+        ((8,), (0,), False),
+        # an engine off the shard-group boundary pairs EP rank s with shard s + 2
+        ((4,), (2,), False),
+    ],
+)
+def test_a_moe_engine_under_hsdp_is_one_shard_group(membership, engine_gpu_counts, engine_gpu_offsets, accepted):
+    """Under HSDP each replica's shard group holds every expert once, so an engine of the shard group's size, starting
+    on a multiple of it, gets shard s's experts at EP rank s; anything else would keep experts stale."""
+    shared = tpu_shared_slice.SharedSlice(0, 20, "localhost", 29600)
+    connect = dict(
+        rank=0,
+        shared=shared,
+        trainer_size=8,
+        engine_gpu_counts=engine_gpu_counts,
+        engine_gpu_offsets=engine_gpu_offsets,
+        sglang_ep_size=4,
+        dp_replicate_size=2,
+    )
+    if accepted:
+        _connected_protocol(_Engine(), **connect)
+        return
+    with pytest.raises(ValueError, match="needs every engine to have 4 devices"):
+        _connected_protocol(_Engine(), **connect)
 
 
 def test_an_errored_engine_leaves_the_live_engines_on_their_slice_ranks(membership, receiver_contract):
