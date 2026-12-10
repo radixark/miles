@@ -30,6 +30,7 @@ from miles.tinker.core.types import (
     ModelRecord,
     NotFoundError,
     OwnershipError,
+    QueueFullError,
     SamplingSessionRecord,
     SessionRecord,
     UserInputError,
@@ -76,7 +77,7 @@ class TinkerService:
         self.backend = backend
         self.config = config
         self.futures = RequestFutureStore()
-        self.scheduler = RequestScheduler(config.batch_token_budget)
+        self.scheduler = RequestScheduler(config.batch_token_budget, config.max_batch_size)
         self.models: dict[str, ModelRecord] = {}
         self.sessions: dict[str, SessionRecord] = {}
         self.sampling_sessions: dict[str, SamplingSessionRecord] = {}
@@ -269,6 +270,11 @@ class TinkerService:
             request_id = self.futures.request_id_for_retry(record.request_id_by_seq[seq_id], model_id, tenant)
             record.request_id_by_seq[seq_id] = request_id
             return request_id
+
+        if op.is_batch() and self.config.max_queue_size is not None:
+            queued = self.scheduler.count_pending_datums()
+            if queued + len(payload["datums"]) > self.config.max_queue_size:
+                raise QueueFullError(f"training queue is full ({queued}/{self.config.max_queue_size} datums)")
 
         future = self.futures.create(model_id, tenant)
         record.request_id_by_seq[seq_id] = future.request_id

@@ -34,6 +34,7 @@ async def tinker_startup(monkeypatch: pytest.MonkeyPatch, tmp_path) -> AsyncIter
         hf_checkpoint="base-model",
         tinker_checkpoint_root=str(tmp_path / "checkpoints"),
         tinker_public_url=None,
+        starts_inference_engines=True,
         save=None,
         save_hf=None,
         max_tokens_per_gpu=None,

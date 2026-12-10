@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from miles.tinker.core.future import FAILED, PENDING
 from miles.tinker.core.service import TinkerService
-from miles.tinker.core.types import NotFoundError, OwnershipError, UserInputError
+from miles.tinker.core.types import NotFoundError, OwnershipError, QueueFullError, UserInputError
 from miles.tinker.server.encoding import (
     decode_command,
     decode_sample_request,
@@ -60,6 +60,10 @@ def build_app(service: TinkerService) -> FastAPI:
     @app.exception_handler(UserInputError)
     async def _user_error(request: Request, error: UserInputError):
         return JSONResponse(status_code=400, content={"error": str(error)})
+
+    @app.exception_handler(QueueFullError)
+    async def _queue_full(request: Request, error: QueueFullError):
+        return JSONResponse(status_code=429, content={"error": str(error)})
 
     @app.exception_handler(OwnershipError)
     async def _ownership_error(request: Request, error: OwnershipError):

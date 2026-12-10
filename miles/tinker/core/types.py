@@ -45,6 +45,10 @@ class UserInputError(Exception):
     """Rejected request content; fails the future with category user."""
 
 
+class QueueFullError(Exception):
+    """The in-memory training queue has reached its datum limit."""
+
+
 class NotFoundError(Exception):
     """A checkpoint, or a download URL's target, that does not exist (any more)."""
 
@@ -80,6 +84,8 @@ class GatewayConfig:
     public_url: str | None = None
     lease_timeout_s: float = 300.0  # sessions stale beyond this lose their sampling, models, and slots
     batch_token_budget: int = 262_144  # packing bound per BatchUnit
+    max_batch_size: int | None = None  # datum bound per BatchUnit
+    max_queue_size: int | None = None  # pending datums across all model queues
 
 
 @dataclass

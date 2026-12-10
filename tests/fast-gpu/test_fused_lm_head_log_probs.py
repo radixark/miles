@@ -61,7 +61,7 @@ def _run(op, hidden, weight, rows, targets, upstream, *, entropy_requires_grad=T
 
 def _lm_head(h, w, rows, targets, **kwargs):
     """The op with a plain matmul standing for the output layer."""
-    return fused_lm_head_log_probs_and_entropy(h, lambda rows_hidden: rows_hidden @ w.t(), rows, targets, **kwargs)
+    return fused_lm_head_log_probs_and_entropy(h, lambda rows_hidden, _: rows_hidden @ w.t(), rows, targets, **kwargs)
 
 
 def _materialized(h, w, rows, targets, **kwargs):

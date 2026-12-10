@@ -105,6 +105,37 @@ async def test_the_training_conversation(client):
     assert len((await _poll(client, sample["request_id"]))["sequences"]) == 2
 
 
+async def test_full_training_queue_answers_429_and_preserves_seq_id(client):
+    created = (await client.post("/api/v1/create_model", json=await _model_body(client), headers=_headers())).json()
+    await _poll(client, created["request_id"])
+    model_id = created["model_id"]
+    client.service.config.max_queue_size = 1
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    forward = client.service.backend.forward_backward
+
+    async def blocked_forward(*args):
+        started.set()
+        await release.wait()
+        return await forward(*args)
+
+    client.service.backend.forward_backward = blocked_forward
+    try:
+        first = await client.post("/api/v1/forward_backward", json=_fb_body(model_id, 1), headers=_headers())
+        await started.wait()
+        full = await client.post("/api/v1/forward_backward", json=_fb_body(model_id, 2), headers=_headers())
+        assert full.status_code == 429
+        assert "training queue is full" in full.json()["error"]
+    finally:
+        release.set()
+
+    await _poll(client, first.json()["request_id"])
+    retry = await client.post("/api/v1/forward_backward", json=_fb_body(model_id, 2), headers=_headers())
+    assert retry.status_code == 200
+    assert len((await _poll(client, retry.json()["request_id"]))["loss_fn_outputs"]) == 1
+
+
 async def test_bad_input_answers_400(client):
     body = _fb_body("model-missing", 1)
     body["forward_backward_input"]["data"][0]["loss_fn_inputs"]["target_tokens"] = [9, 9]
