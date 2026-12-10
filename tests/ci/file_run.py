@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 from tests.ci.ci_register import HWBackend, collect_tests, file_timeout
-from tests.ci.hardware import CLUSTER_BACKENDS, CUDA_STAGES
+from tests.ci.hardware import CLUSTER_BACKENDS, CUDA_STAGES, DEFAULT_CLUSTER_BACKEND
 from tests.ci.rocm import ROCM_FILE_RUN_LIMIT_SECONDS, ROCM_STAGES
 from tests.ci.rocm import container_image as rocm_container_image
 
@@ -167,7 +167,9 @@ def plan_file_run(
         "timeout_seconds": str(timeout),
     }
     if hw == "cuda":
-        # The run's backend reaches run_suite.py the way a stage run's does: as the `run-on-ray` label.
+        # The backend reaches run_suite.py the way a stage run's does: as its `run-on-<backend>` label,
+        # which only a backend other than the default needs. It is named even when the file supports
+        # no other, since a head older than this file may still skip a test off the run's backend.
         plan["executor"] = cuda_stage.executor
         plan["cluster_backend"] = cluster_backend
         plan["execute_command"] = shlex.join(
@@ -184,7 +186,12 @@ def plan_file_run(
                 "release",
                 "--timeout-per-file",
                 plan["timeout_seconds"],
-                *(["--labels", "run-on-ray"] if cuda_stage.run_backend("kubernetes") != cluster_backend else []),
+                *(
+                    ["--labels", f"run-on-{cluster_backend}"]
+                    if cluster_backend != DEFAULT_CLUSTER_BACKEND
+                    and DEFAULT_CLUSTER_BACKEND in cuda_stage.cluster_backends
+                    else []
+                ),
             ]
         )
     if hw == "rocm":
@@ -209,19 +216,19 @@ def plan_file_run(
 
 
 def _cuda_cluster_backend(registration, cuda_stage, requested: str) -> str:
-    """The backend a CUDA file run uses: the requested one, or else the first both sides support."""
-    shared = [b for b in cuda_stage.cluster_backends if b in registration.cluster_backends]
+    """The backend a CUDA file run uses: the requested one, or for AUTO the one a run without a backend label uses."""
+    default = cuda_stage.run_backends((DEFAULT_CLUSTER_BACKEND,), registration.cluster_backends)[0]
     if requested == "auto":
-        return shared[0]
+        return default
     if requested not in cuda_stage.cluster_backends:
         raise FileRunError(
             f"{registration.suite} runs only {list(cuda_stage.cluster_backends)} (its {cuda_stage.executor} executor), "
-            f"not {requested}. Post /rerun-test {registration.filename} to run it on {shared[0]}"
+            f"not {requested}. Post /rerun-test {registration.filename} to run it on {default}"
         )
     if requested not in registration.cluster_backends:
         raise FileRunError(
             f"{registration.filename} registers cluster_backends={list(registration.cluster_backends)}, "
-            f"not {requested}. Post /rerun-test {registration.filename} to run it on {shared[0]}"
+            f"not {requested}. Post /rerun-test {registration.filename} to run it on {default}"
         )
     return requested
 
