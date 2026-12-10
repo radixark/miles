@@ -212,6 +212,7 @@ class Dataset:
         apply_chat_template=False,
         apply_chat_template_kwargs=None,
         media_dir=None,
+        inline_media=False,
         token_space_processing=False,
     ):
         origin_samples = []
@@ -246,7 +247,7 @@ class Dataset:
             if token_space_processing and isinstance(prompt, list):
                 # Collected before the chat template turns the messages into text. SGLang expands the media
                 # placeholders and the trainer rebuilds the processor tensors from these references.
-                multimodal_inputs = collect_media_refs(prompt, media_dir)
+                multimodal_inputs = collect_media_refs(prompt, media_dir, inline=inline_media)
             elif processor and isinstance(prompt, list):
                 from miles.utils.processing_utils import process_vision_info
 

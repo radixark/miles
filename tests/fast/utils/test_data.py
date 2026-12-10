@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from argparse import Namespace
 from typing import Any
@@ -108,6 +109,31 @@ def test_token_space_dataset_keeps_ordered_media_refs_without_a_processor(tmp_pa
 
     assert dataset.samples[0].prompt == multimodal_prompt
     assert dataset.samples[0].multimodal_inputs == {"images": [str(second), str(first)]}
+
+
+def test_token_space_dataset_with_inline_media_carries_data_urls(tmp_path) -> None:
+    image = tmp_path / "a.png"
+    image.write_bytes(b"png bytes")
+    data_url = "data:image/jpeg;base64," + base64.b64encode(b"jpeg bytes").decode()
+    multimodal_prompt = [
+        {"role": "user", "content": [{"type": "image", "image": str(image)}, {"type": "image", "image": data_url}]}
+    ]
+    prompt_path = tmp_path / "prompts.jsonl"
+    prompt_path.write_text(json.dumps({"prompt": multimodal_prompt}) + "\n")
+
+    dataset = Dataset(
+        str(prompt_path),
+        tokenizer=None,
+        processor=None,
+        max_length=None,
+        prompt_key="prompt",
+        apply_chat_template=False,
+        inline_media=True,
+        token_space_processing=True,
+    )
+
+    inlined = "data:image/png;base64," + base64.b64encode(b"png bytes").decode()
+    assert dataset.samples[0].multimodal_inputs == {"images": [inlined, data_url]}
 
 
 def _ref(payload: Any) -> StoreObjectRef:

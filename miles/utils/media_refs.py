@@ -1,19 +1,22 @@
 """Media references shared between Miles and the rollout engine.
 
-A media reference is an absolute path on a filesystem that Miles and every SGLang
+A media reference is, by default, an absolute path on a filesystem that Miles and every SGLang
 engine mount. In token space ``Sample.multimodal_inputs`` holds one ordered list of
-references per modality for the whole conversation, requests carry these paths instead
-of the media bytes, and the trainer rebuilds the processor tensors from the same files.
+references per modality for the whole conversation, requests carry these references instead
+of the media bytes, and the trainer rebuilds the processor tensors from the same media.
 The Miles-side processor path keeps its own media handling and never sees a reference.
 
 Sources that are not already shared paths (data URLs, raw bytes, PIL images) are
-written once under ``media_dir``, named by content hash.
+written once under ``media_dir``, named by content hash. With ``inline`` (``--inline-media``)
+every reference is instead a ``data:<type>;base64,<payload>`` URL carrying the bytes, so
+nothing needs a shared filesystem.
 """
 
 import base64
 import binascii
 import hashlib
 import io
+import mimetypes
 import os
 from collections.abc import Iterable
 from pathlib import Path
@@ -68,13 +71,13 @@ def _media_sources(part: Any) -> tuple[str, dict[str, Any]] | None:
     return key, sources
 
 
-def _part_refs(sources: dict[str, Any], media_dir: str | None) -> dict[str, str]:
+def _part_refs(sources: dict[str, Any], media_dir: str | None, *, inline: bool) -> dict[str, str]:
     """Each source field's reference; the template and the engine may read different fields, so all must match."""
     if not sources:
         raise ValueError("A media part has no source")
     refs = {
         field: materialize_media_ref(
-            source["url"] if isinstance(source, dict) and "url" in source else source, media_dir
+            source["url"] if isinstance(source, dict) and "url" in source else source, media_dir, inline=inline
         )
         for field, source in sources.items()
     }
@@ -83,27 +86,42 @@ def _part_refs(sources: dict[str, Any], media_dir: str | None) -> dict[str, str]
     return refs
 
 
-def collect_media_refs(messages: Iterable[dict[str, Any]], media_dir: str | None) -> dict[str, list[str]] | None:
-    """Collect every media part of ``messages`` as a shared-path reference, in conversation order.
-
-    Args:
-        messages: Chat messages whose list contents may hold image, audio or video parts.
-        media_dir: Shared directory for sources that are not shared paths yet, or None.
-
-    Returns:
-        The references per modality in conversation order, or None for text-only messages.
-    """
-    multimodal_inputs: dict[str, list[str]] = {}
+def _media_parts(messages: Iterable[dict[str, Any]]) -> Iterable[tuple[str, dict[str, Any]]]:
     for message in messages:
         content = message.get("content")
         if not isinstance(content, list):
             continue
         for part in content:
-            if (media := _media_sources(part)) is None:
-                continue
-            key, sources = media
-            ref = next(iter(_part_refs(sources, media_dir).values()))
-            multimodal_inputs.setdefault(key, []).append(ref)
+            if (media := _media_sources(part)) is not None:
+                yield media
+
+
+def collect_media_refs(
+    messages: Iterable[dict[str, Any]], media_dir: str | None, *, inline: bool = False
+) -> dict[str, list[str]] | None:
+    """Collect every media part of ``messages`` as a reference, in conversation order.
+
+    Args:
+        messages: Chat messages whose list contents may hold image, audio or video parts.
+        media_dir: Shared directory for sources that are not shared paths yet, or None.
+        inline: Make every reference a base64 data URL instead (``--inline-media``).
+
+    Returns:
+        The references per modality in conversation order, or None for text-only messages.
+    """
+    multimodal_inputs: dict[str, list[str]] = {}
+    for key, sources in _media_parts(messages):
+        ref = next(iter(_part_refs(sources, media_dir, inline=inline).values()))
+        multimodal_inputs.setdefault(key, []).append(ref)
+    return multimodal_inputs or None
+
+
+def stored_media_refs(messages: Iterable[dict[str, Any]]) -> dict[str, list[str]] | None:
+    """The references of messages ``materialize_message_media`` already rewrote, read without touching the media."""
+    multimodal_inputs: dict[str, list[str]] = {}
+    for key, sources in _media_parts(messages):
+        source = next(iter(sources.values()))
+        multimodal_inputs.setdefault(key, []).append(source["url"] if isinstance(source, dict) else source)
     return multimodal_inputs or None
 
 
@@ -117,11 +135,13 @@ def has_message_media(messages: Iterable[dict[str, Any]]) -> bool:
     )
 
 
-def materialize_message_media(messages: list[dict[str, Any]], media_dir: str | None) -> list[dict[str, Any]]:
-    """``messages`` with every media source replaced by its shared-path reference.
+def materialize_message_media(
+    messages: list[dict[str, Any]], media_dir: str | None, *, inline: bool = False
+) -> list[dict[str, Any]]:
+    """``messages`` with every media source replaced by its reference.
 
-    The same content always gets the same path, so a conversation that resends its media on every
-    turn resends the same references. Messages without media are returned as they are; the input
+    The same content always gets the same path, and a data URL stays as sent, so a conversation that
+    resends its media on every turn resends the same references. Messages without media are returned as they are; the input
     is not modified.
     """
     out = []
@@ -137,7 +157,7 @@ def materialize_message_media(messages: list[dict[str, Any]], media_dir: str | N
                 continue
             _, sources = media
             part = dict(part)
-            for field, ref in _part_refs(sources, media_dir).items():
+            for field, ref in _part_refs(sources, media_dir, inline=inline).items():
                 source = sources[field]
                 part[field] = {**source, "url": ref} if isinstance(source, dict) and "url" in source else ref
             parts.append(part)
@@ -145,15 +165,16 @@ def materialize_message_media(messages: list[dict[str, Any]], media_dir: str | N
     return out
 
 
-def materialize_media_ref(source: Any, media_dir: str | None) -> str:
-    """Materialize one media source as an absolute shared path; one not yet a file is written under ``media_dir``.
+def materialize_media_ref(source: Any, media_dir: str | None, *, inline: bool = False) -> str:
+    """Materialize one media source as a reference the engines and the trainer can read.
 
     Args:
         source: A path or file:// URL, a data URL, raw bytes, a PIL image, or an HF {"bytes", "path"} feature.
         media_dir: Shared directory where non-path sources are written, or None to reject them.
+        inline: Return a base64 data URL instead, for every source; a data URL passes through as sent.
 
     Returns:
-        The absolute path of the media on the shared filesystem.
+        The absolute path of the media on the shared filesystem, or with ``inline`` its data URL.
     """
     if isinstance(source, dict):
         # A parquet HF Image/Audio feature arrives as {"bytes", "path"}; the bytes are authoritative.
@@ -161,22 +182,26 @@ def materialize_media_ref(source: Any, media_dir: str | None) -> str:
     if isinstance(source, Image.Image):
         buffer = io.BytesIO()
         source.save(buffer, format="PNG")
-        return _dump_media_by_hash(buffer.getvalue(), media_dir)
+        return _store_media_bytes(buffer.getvalue(), "image/png", media_dir, inline=inline)
     if isinstance(source, (bytes, bytearray)):
-        return _dump_media_by_hash(bytes(source), media_dir)
+        return _store_media_bytes(bytes(source), "application/octet-stream", media_dir, inline=inline)
     if not isinstance(source, str):
         raise TypeError(f"Unsupported media source type: {type(source).__name__}")
     if source.startswith("data:"):
-        return _dump_media_by_hash(_data_url_bytes(source), media_dir)
+        data = _data_url_bytes(source)
+        return source if inline else _dump_media_by_hash(data, media_dir)
     if source.startswith(("http://", "https://")):
         raise ValueError(
             f"Remote media URLs are not supported: {source}; download the media to a filesystem shared with every "
-            "SGLang engine and reference its path."
+            "SGLang engine and reference its path, or send it as a data URL."
         )
     # Not resolve(): engines and trainer ranks mount the path as written, not the target of a symlink on this node.
     path = Path(os.path.abspath(source.removeprefix("file://")))
     if not path.is_file():
         raise FileNotFoundError(f"Media file not found: {source}")
+    if inline:
+        mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        return _store_media_bytes(path.read_bytes(), mime_type, None, inline=True)
     with open(path, "rb") as f:
         if not f.read(1):
             raise ValueError(f"Media file is empty: {source}")
@@ -188,14 +213,25 @@ def _data_url_bytes(url: str) -> bytes:
     if not comma or not header.endswith(";base64"):
         raise ValueError(f"Unsupported data URL, expected data:<type>;base64,<payload>: {url[:64]}")
     try:
-        return base64.b64decode("".join(payload.split()), validate=True)  # MIME encoders wrap lines
+        data = base64.b64decode("".join(payload.split()), validate=True)  # MIME encoders wrap lines
     except binascii.Error as e:
         raise ValueError(f"Invalid base64 in data URL: {e}") from e
+    if not data:
+        raise ValueError("A media source is empty")
+    return data
 
 
 def rollout_media_payload(multimodal_inputs: dict[str, list[str]] | None) -> dict[str, list[str]]:
     """Request fields carrying every media reference of the conversation, in order."""
     return {_TO_SGLANG_MEDIA_FIELDS[key]: refs for key, refs in (multimodal_inputs or {}).items() if refs}
+
+
+def _store_media_bytes(data: bytes, mime_type: str, media_dir: str | None, *, inline: bool) -> str:
+    if not inline:
+        return _dump_media_by_hash(data, media_dir)
+    if not data:
+        raise ValueError("A media source is empty")
+    return f"data:{mime_type};base64,{base64.b64encode(data).decode('ascii')}"
 
 
 def _dump_media_by_hash(data: bytes, media_dir: str | None) -> str:
@@ -205,7 +241,7 @@ def _dump_media_by_hash(data: bytes, media_dir: str | None) -> str:
     if media_dir is None:
         raise ValueError(
             "This media source is not a shared file path; set --shared-media-dir to a directory "
-            "shared with every SGLang engine so Miles can write it there."
+            "shared with every SGLang engine so Miles can write it there, or --inline-media to send it inline."
         )
     digest = hashlib.sha256(data).hexdigest()
     path = Path(os.path.abspath(media_dir)) / digest[:2] / digest
