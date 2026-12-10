@@ -189,6 +189,7 @@ def _train(args: ScriptArgs):
 
     misc_args = (
         "--attention-dropout 0.0 --hidden-dropout 0.0 "
+        "--attention-softmax-in-fp32 "
         "--update-weight-buffer-size 536870912 "
         f"--actor-num-nodes 1 --actor-num-gpus-per-node {args.num_gpus_per_node} --colocate "
     )
