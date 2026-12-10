@@ -2,6 +2,7 @@
 
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -76,10 +77,59 @@ async def test_command_transport_failure_prevents_grading():
     assert environment.actions == ["exec"]
 
 
+class PartialCreditEnvironment(Environment):
+    async def step(self, action):
+        result = await super().step(action)
+        result.reward = 0.5
+        return result
+
+
 @pytest.mark.asyncio
-async def test_missing_canonical_verifier_rejects_reward():
-    with pytest.raises(RuntimeError, match="canonical verifier"):
-        await openenv_agent._episode(Policy(), Environment(harness="fallback"), SimpleNamespace, "task", {}, 3)
+@pytest.mark.parametrize(
+    "environment,violation",
+    [(Environment(harness="fallback"), "tests/test.sh"), (PartialCreditEnvironment(), "binary")],
+    ids=["other_harness", "non_binary_reward"],
+)
+async def test_a_grade_outside_the_verifier_contract_is_a_contract_violation(environment, violation):
+    """The task repeats it on every episode, so it must not pass for a sandbox failure."""
+    with pytest.raises(openenv_agent.ContractViolation, match=violation):
+        await openenv_agent._episode(Policy(), environment, SimpleNamespace, "task", {}, 3)
+
+
+class _Session:
+    def __init__(self, opened):
+        self.opened = opened
+
+    async def __aenter__(self):
+        return self.opened
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "environment,status",
+    [
+        (Environment(harness="fallback"), "contract_violation"),
+        (Environment(error="connection lost"), "sandbox_failed"),
+    ],
+    ids=["contract_violation", "sandbox_failure"],
+)
+async def test_run_reports_a_contract_violation_apart_from_a_sandbox_failure(
+    working_setup, monkeypatch, environment, status
+):
+    """Miles swallows an agent function's exception, so only the returned status can stop the run."""
+    monkeypatch.setitem(
+        sys.modules,
+        "tbench2_env",
+        SimpleNamespace(Tbench2Action=SimpleNamespace, Tbench2Env=lambda **kwargs: _Session(environment)),
+    )
+    monkeypatch.setattr(openenv_agent, "AsyncOpenAI", lambda **kwargs: _Session(Policy()))
+    split = json.loads((Path(openenv_agent.__file__).parents[1] / "data/mypy-full-split.json").read_text())
+    metadata = {"split": "train", "instance_id": split["train"][0]}
+    result = await openenv_agent.run("http://127.0.0.1:1/sessions/s", "", metadata=metadata)
+    assert result["status"] == status
 
 
 def test_task_outside_training_split_rejected():
@@ -164,7 +214,7 @@ class VerifierTimeoutEnvironment(Environment):
 
 @pytest.mark.asyncio
 async def test_verifier_timeout_remains_unscored():
-    with pytest.raises(RuntimeError, match="canonical verifier"):
+    with pytest.raises(RuntimeError, match="verifier execution"):
         await openenv_agent._episode(Policy(), VerifierTimeoutEnvironment(), SimpleNamespace, "task", {}, 3)
 
 
@@ -396,6 +446,6 @@ async def test_context_exhaustion_does_not_replace_missing_verifier_result():
         _budget_error("The input (65609 tokens) is longer than the model's context length (65536 tokens).")
     )
     environment = Environment(harness="fallback")
-    with pytest.raises(RuntimeError, match="canonical verifier"):
+    with pytest.raises(openenv_agent.ContractViolation, match="tests/test.sh"):
         await openenv_agent._episode(policy, environment, SimpleNamespace, "task", {}, 3)
     assert environment.actions == ["exec", "evaluate"]

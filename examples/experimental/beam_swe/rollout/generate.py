@@ -13,13 +13,26 @@ def apply_sandbox_outcome(samples):
             sample.reward = None
 
 
-async def generate(input):
+def _samples(output):
+    return output.samples if isinstance(output.samples, list) else [output.samples]
+
+
+async def _generate_episode(input):
     # The native generator needs serving dependencies unavailable to the CPU controller.
     from miles.rollout.generate_hub import agentic_tool_call
 
-    output = await generate_with_retries(input, agentic_tool_call.generate)
-    samples = output.samples if isinstance(output.samples, list) else [output.samples]
-    apply_sandbox_outcome(samples)
+    output = await agentic_tool_call.generate(input)
+    for sample in _samples(output):
+        # the task breaks it on every episode: a retry or an abort would only hide it
+        if sample.metadata.get("status") == "contract_violation":
+            task = sample.metadata["instance_id"]
+            raise RuntimeError(f"OpenEnv broke the verifier contract on {task}: {sample.metadata['error']}")
+    return output
+
+
+async def generate(input):
+    output = await generate_with_retries(input, _generate_episode)
+    apply_sandbox_outcome(_samples(output))
     return output
 
 

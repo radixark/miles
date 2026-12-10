@@ -198,6 +198,10 @@ all from the rollout process; a failure stops the run there. An error that only
 some episodes hit, such as a task missing from the split, aborts those episodes
 only, and a group with an aborted episode never reaches training.
 
+The exception is a grade outside the verifier contract: a task graded without
+its `tests/test.sh`, or a verifier reward other than 0 or 1. The task would
+repeat it on every episode, so the run stops on the first one and names it.
+
 ## H200 LoRA variant (48 GPUs)
 
 Pass `--lora` to use **six eight-GPU H200 nodes**: 16 trainers
