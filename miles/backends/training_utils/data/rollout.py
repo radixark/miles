@@ -654,10 +654,12 @@ def get_data_iterator(
             )
 
         if vpp_size > 1:
-            # vpp requies the number of microbatches to be divisible by vpp_size
+            # Megatron's interleaved schedule takes micro-batches in groups of microbatch_group_size_per_vp_stage.
+            # Round up: rounding down packs above the token cap and can leave fewer than one group.
+            mb_group = microbatch_group_size_per_vp_stage
             num_microbatches = torch.clamp(
-                num_microbatches // microbatch_group_size_per_vp_stage * microbatch_group_size_per_vp_stage,
-                min=1,
+                (num_microbatches + mb_group - 1) // mb_group * mb_group,
+                max=max(num_local_gbs // mb_group * mb_group, 1),
             )
 
         num_microbatches = num_microbatches.tolist()

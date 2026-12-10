@@ -114,3 +114,30 @@ class TestBackendRolloutSizes:
         assert get_num_rollouts(args=args, rollout_data=data, num_steps=1) == [8]
         rows = [iterator.get_next(["total_lengths"])["total_lengths"] for _ in range(2)]
         assert sorted(length for row in rows for length in row) == [4, 6, 6]
+
+    def test_vpp_rounds_the_micro_batch_count_up_to_a_full_group(
+        self, native_backend_owner_state: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Megatron's interleaved schedule rejects fewer micro-batches than microbatch_group_size_per_vp_stage, so
+        4 short rows that fit one micro-batch still give a group of 4."""
+        state = get_parallel_state()
+        state.vpp_size = 2
+        state.microbatch_group_size_per_vp_stage = 4
+        args = Namespace(
+            backend=Namespace(global_batch_size=4, micro_batch_size=1),
+            qkv_format="thd",
+            use_dynamic_global_batch_size=False,
+            use_dynamic_batch_size=True,
+            max_tokens_per_gpu=100,
+            multimodal_token_space_processing=False,
+        )
+        monkeypatch.setattr(type(rollout_module.current_platform), "current_device", lambda self: torch.device("cpu"))
+        monkeypatch.setattr(
+            rollout_module.GeneralPGUtil,
+            "create",
+            staticmethod(lambda group: SimpleNamespace(all_reduce=lambda *args, **kwargs: None)),
+        )
+
+        _, counts = get_data_iterator(args=args, model=None, rollout_data={"total_lengths": [3, 3, 3, 3]})
+
+        assert counts == [4]
