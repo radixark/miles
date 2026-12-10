@@ -18,6 +18,8 @@ def _runtime_args(**overrides):
         "context_parallel_size": 1,
         "calculate_per_token_loss": False,
         "variable_seq_lengths": True,
+        "cross_entropy_loss_fusion": False,
+        "cross_entropy_fusion_impl": "native",
         "attention_softmax_in_fp32": True,
         "gradient_accumulation_fusion": True,
         "fp32_residual_connection": False,

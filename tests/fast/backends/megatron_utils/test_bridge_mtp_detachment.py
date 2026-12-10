@@ -55,3 +55,16 @@ def test_bridge_mtp_repeated_layer(apply_bridge_runtime_config, runtime_args, re
     apply_bridge_runtime_config(provider, runtime_args)
 
     assert (provider.mtp_num_layers, provider.mtp_use_repeated_layer) == (3, repeated)
+
+
+@pytest.mark.parametrize(("asked", "expected"), [(True, (True, "linear")), (False, (True, "native"))])
+def test_bridge_forwards_the_cross_entropy_fusion_only_when_asked(
+    apply_bridge_runtime_config, runtime_args, asked: bool, expected: tuple[bool, str]
+) -> None:
+    """--cross-entropy-fusion-impl linear reaches a bridge-built model, and unasked the provider keeps its own."""
+    vars(runtime_args.backend).update(cross_entropy_loss_fusion=asked, cross_entropy_fusion_impl="linear")
+    provider = SimpleNamespace(cross_entropy_loss_fusion=True, cross_entropy_fusion_impl="native")
+
+    apply_bridge_runtime_config(provider, runtime_args)
+
+    assert (provider.cross_entropy_loss_fusion, provider.cross_entropy_fusion_impl) == expected

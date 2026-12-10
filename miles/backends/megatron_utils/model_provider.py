@@ -63,6 +63,11 @@ def _apply_bridge_runtime_config(provider, args: TrainerConfig) -> None:
     # loss / sequence handling
     provider.calculate_per_token_loss = args.backend.calculate_per_token_loss  # CP>1 VL models assert this
     provider.variable_seq_lengths = args.backend.variable_seq_lengths
+    # Forwarded only when set: the flag defaults to off, and copying that would disable the fusion
+    # Megatron-Bridge providers enable by default.
+    if args.backend.cross_entropy_loss_fusion:
+        provider.cross_entropy_loss_fusion = True
+        provider.cross_entropy_fusion_impl = args.backend.cross_entropy_fusion_impl
 
     # The non-bridge path reads it from args through core_transformer_config_from_args.
     provider.mtp_detach_heads = args.backend.mtp_detach_heads

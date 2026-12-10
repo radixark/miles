@@ -1017,10 +1017,13 @@ def _validate_fused_lm_head_args(args) -> None:
     if args.defer_embedding_wgrad_compute:
         raise ValueError("--log-probs-backend fused_lm_head does not support --defer-embedding-wgrad-compute")
     # Megatron computes the MTP loss inside GPTModel's postprocess, before the output_processor runs
-    if args.enable_mtp_training:
+    if args.enable_mtp_training and not (
+        args.cross_entropy_loss_fusion and args.cross_entropy_fusion_impl == "linear"
+    ):
         logger.warning(
             "--log-probs-backend fused_lm_head does not cover the MTP heads: with --enable-mtp-training each MTP "
-            "layer's loss still materializes its fp32 logits, [tokens x vocab/TP] per layer"
+            "layer's loss still materializes its fp32 logits, [tokens x vocab/TP] per layer, unless "
+            "--cross-entropy-loss-fusion --cross-entropy-fusion-impl linear is set"
         )
 
 
@@ -1794,12 +1797,16 @@ def miles_validate_args(args):
             getattr(hf_config, name, None)  # config-access-exempt: model families name the expert count differently
             for name in ("n_routed_experts", "num_experts", "num_local_experts")
         )
-        # trainer rank i sends only its own experts, so engine rank i of every engine must own exactly those
+        # trainer rank i sends only its own experts, so engine rank i % k of every engine must own exactly those: an
+        # engine is one expert shard group, all trainer ranks or, under HSDP, one replica's dp_shard ranks
         trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
-        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine == trainer_ranks, (
-            f"ICI weight transfer of a MoE model needs engines of {trainer_ranks} devices (one per trainer rank) "
-            f"with --sglang-ep-size {trainer_ranks}, got {args.rollout_num_gpus_per_engine} devices per engine and "
-            f"--sglang-ep-size {args.sglang_ep_size}; other expert splits would keep stale experts."
+        shard_group = trainer_ranks // args.dp_replicate_size
+        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine == shard_group, (
+            f"ICI weight transfer of a MoE model needs engines of {shard_group} devices (one per rank of the "
+            f"trainer's expert shard group: {trainer_ranks} trainer ranks / --dp-replicate-size "
+            f"{args.dp_replicate_size}) with --sglang-ep-size {shard_group}, got {args.rollout_num_gpus_per_engine} "
+            f"devices per engine and --sglang-ep-size {args.sglang_ep_size}; other expert splits would keep stale "
+            "experts."
         )
 
     if args.update_weight_transfer_mode == "http-lora":
