@@ -384,3 +384,16 @@ def test_weight_sync_keeps_the_global_selector_with_group_overrides(
     begins = [kwargs for _, name, kwargs in calls if name == "begin_weight_update"]
     assert len(begins) == _ENGINE_COUNT
     assert all(kwargs["selector"] == selector for kwargs in begins)
+
+
+@pytest.mark.parametrize("gather_ep,buckets_sent", [(True, 0), (False, 1)])
+def test_a_rank_that_does_not_send_gathered_tensors_still_sends_the_experts_only_it_holds(gather_ep, buckets_sent):
+    """Without the EP gather a bucket on a non-sender rank is that rank's own experts; dropping it would lose them."""
+    updater = _make_updater(_make_engines([]))
+    updater.protocol.is_sender = False
+    updater._hf_weight_iterator.placement = SimpleNamespace(gather_pp=False, gather_ep=gather_ep)
+    updater._hf_weight_iterator.iter_hf_weights.return_value = iter([[("experts.0.weight", MagicMock())]])
+
+    _run(updater, rank=1)
+
+    assert updater.protocol.send_bucket.call_count == buckets_sent

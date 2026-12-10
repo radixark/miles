@@ -26,8 +26,9 @@ class WeightUpdatePlacement:
     """
 
     gather_pp: bool
-    # Always gathered today; explicit so a future protocol can relax them.
+    # Always gathered today; explicit so a future protocol can relax it.
     gather_tp: bool = True
+    # False: each rank yields the routed experts it holds.
     gather_ep: bool = True
 
     @property
@@ -105,7 +106,8 @@ class HfWeightIteratorBase(ABC):
         ``weights``: backend-native named weights to read; None reads the live
         model parameters. ``adapters``: ``(lora_name, adapter_or_None)`` pairs
         whose tensors join the stream under ``{lora_name}:{hf_key}`` names.
-        ``materialize=False`` joins every collective but yields nothing.
+        ``materialize=False`` joins every collective but yields no gathered tensor;
+        a rank still yields the tensors of a non-gathered dim, which only it holds.
         """
 
         def prefixed_units(lora_name, adapter):
@@ -129,7 +131,8 @@ class HfWeightIteratorBase(ABC):
         """Backend hook: one unit per training-side parameter, holding every HF
         tensor it converted into (a weight, or weight + quant scales), honoring
         ``self.placement``. Collectives must run lockstep on every rank;
-        ``materialize=False`` joins them but yields nothing."""
+        ``materialize=False`` joins them and yields only this rank's own shard of
+        a non-gathered dim."""
 
     def _hf_atomic_update_groups(self) -> list[AtomicUpdateGroup]:
         """Backend hook: HF-namespace atomic groups for this model. Default none."""

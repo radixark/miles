@@ -173,11 +173,13 @@ class WeightUpdater:
                 adapters=adapters,
                 materialize=protocol.is_sender,
             ):
-                if protocol.is_sender:
+                # a rank that does not send the gathered tensors still sends the experts only it holds
+                if protocol.is_sender or not self._hf_weight_iterator.placement.gather_ep:
                     if checksums is not None and records_checksums:
                         record_lora_checksums(bucket, checksums)
                     protocol.send_bucket(bucket)
-                    pbar.update(1)
+                    if pbar is not None:
+                        pbar.update(1)
             protocol.after_base_weights()
             dist.barrier(group=get_gloo_group())
         if checksums is not None:
