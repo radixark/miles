@@ -39,6 +39,10 @@ _TOOLS = [
 ]
 
 
+class ContractViolation(Exception):
+    """The server graded an episode against this recipe's verifier contract; the task repeats it every time."""
+
+
 def _frozen_split():
     split_path = os.getenv("BEAM_SWE_SPLIT_JSON")
     selection = json.loads(
@@ -168,10 +172,15 @@ async def _episode(policy, environment, action_cls, task, request_kwargs, max_tu
                 output = result.observation.output or "(no output)"
             messages.append({"role": "tool", "tool_call_id": tool.id, "content": output[:20000]})
     result = await environment.step(action_cls(action_type="evaluate"))
-    if not result.observation.success or result.observation.info.get("harness") != "tests/test.sh":
-        raise RuntimeError("Missing successful canonical verifier execution")
+    if not result.observation.success:
+        raise RuntimeError("Missing successful verifier execution")
+    if result.observation.info.get("harness") != "tests/test.sh":
+        raise ContractViolation("The server graded the task without its tests/test.sh")
     output = {"status": "completed", "reward": result.reward, "tool_calls": tool_count, "end_reason": end_reason}
-    agent._reward(output)
+    try:
+        agent._reward(output)
+    except ValueError as error:
+        raise ContractViolation(str(error)) from None
     return output
 
 
@@ -226,6 +235,9 @@ async def run(base_url, prompt, request_kwargs=None, metadata=None, **kwargs):
                 return await asyncio.wait_for(
                     _episode(policy, environment, Tbench2Action, task, request_kwargs or {}, max_turns), timeout=5400
                 )
+        except ContractViolation as error:
+            # Miles logs an exception of the agent function and goes on, so the status carries it to generate.
+            return {"status": "contract_violation", "error": str(error)}
         except Exception as error:
             # Isolate an episode failure; never turn transport errors into a task reward.
             # Exception text can contain the disposable Miles session URL.
