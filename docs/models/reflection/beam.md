@@ -28,7 +28,7 @@ The Beam bridge loads only this BF16 checkpoint; the FP8 and NVFP4 releases are 
 
 ### 3.1 Checkpoint and data
 
-There is no separate download step: the `full-train` commands in section 4 fetch the checkpoint into `--model-dir` and DAPO-Math-17K and AIME25 into `--data-dir`, then train. Every node must see both at the same path, and the checkpoint needs no Megatron conversion — the trainer reads it through the Beam bridge at startup.
+There is no separate download step: the `full-train` commands in section 4 fetch the checkpoint into `Beam-1.0-501B-A23B/` under `--model-dir` and DAPO-Math-17K and AIME25 into `--data-dir`, then train. Every node must see both at the same path, and the checkpoint needs no Megatron conversion — the trainer reads it through the Beam bridge at startup.
 
 The fetch also writes `aime-2025/aime-2025-answer-format.jsonl`, the AIME25 problems wrapped in the training prompts' answer-format instruction, which the evals read.
 
@@ -67,7 +67,7 @@ Run the launcher on the head node: it submits the job to the Ray dashboard at `1
 
 ```bash
 MASTER_ADDR=<head ip> python scripts/run_beam.py full-train --num-rollout 100 \
-    --model-dir /root/models/Beam --data-dir /root/datasets \
+    --model-dir /root/models --data-dir /root/datasets \
     --output-dir /root/shared_data/beam-run
 ```
 
@@ -79,7 +79,7 @@ Training is asynchronous (`train_async.py`): the next rollout generates while th
 
 ```bash
 MASTER_ADDR=<head ip> python scripts/run_beam.py full-train --colocate --num-rollout 100 \
-    --model-dir /root/models/Beam --data-dir /root/datasets \
+    --model-dir /root/models --data-dir /root/datasets \
     --output-dir /root/shared_data/beam-colocate-run
 ```
 
@@ -89,7 +89,7 @@ MASTER_ADDR=<head ip> python scripts/run_beam.py full-train --colocate --num-rol
 
 ```bash
 MASTER_ADDR=<head ip> python scripts/run_beam_lora.py full-train --num-rollout 100 \
-    --model-dir /root/models/Beam --data-dir /root/datasets \
+    --model-dir /root/models --data-dir /root/datasets \
     --output-dir /root/shared_data/beam-lora-run
 ```
 

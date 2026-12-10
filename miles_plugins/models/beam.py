@@ -6,7 +6,6 @@ from functools import partial
 import torch
 import torch.nn.functional as F
 from megatron.core.extensions.transformer_engine import TEDotProductAttention, TENorm
-from megatron.core.jit import jit_fuser
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
 from megatron.core.transformer import ModuleSpec
@@ -46,12 +45,12 @@ class BeamSelfAttention(SelfAttention):
         for name in ("q_layernorm", "k_layernorm"):
             self.add_module(name, self._modules.pop(name))
 
-    @jit_fuser
     def _apply_output_gate(self, x, gate):
+        # eager and in the activation dtype: SGLang's gate rounds the sum, the sigmoid and the product
         bias = self.output_gate_bias.bias
-        gate = gate.contiguous().view(*x.shape).view(*x.shape[:-1], bias.numel(), -1).float()
-        gate = gate + bias.float().view(*([1] * (x.dim() - 1)), bias.numel(), 1)
-        return (x * torch.sigmoid(gate).view(*x.shape)).to(x.dtype)
+        gate = gate.contiguous().view(*x.shape).view(*x.shape[:-1], bias.numel(), -1)
+        gate = gate + bias.to(gate.dtype).view(*([1] * (x.dim() - 1)), bias.numel(), 1)
+        return x * torch.sigmoid(gate).view(*x.shape)
 
 
 def _ssmax_positions(query, packed_seq_params, cp_group):
@@ -78,6 +77,12 @@ def _ssmax_positions(query, packed_seq_params, cp_group):
     return local_pos.float()
 
 
+def _apply_ssmax(query, positions):
+    scale = torch.exp(0.1 * torch.log1p((positions + 1) / 2048))
+    # FP32 product rounded once, as SGLang's apply_ssmax
+    return (query.float() * scale.view(query.shape[0], *([1] * (query.dim() - 1)))).to(query.dtype)
+
+
 class BeamDotProductAttention(TEDotProductAttention):
     def __init__(self, config, layer_number, *args, **kwargs):
         super().__init__(config, layer_number, *args, **kwargs)
@@ -98,9 +103,7 @@ class BeamDotProductAttention(TEDotProductAttention):
             cp_group = self.cp_group
             if packed_seq_params is not None and packed_seq_params.cp_group is not None:
                 cp_group = packed_seq_params.cp_group
-            positions = _ssmax_positions(query, packed_seq_params, cp_group)
-            scale = torch.exp(0.1 * torch.log1p((positions + 1) / 2048))
-            query = query * scale.view(query.shape[0], *([1] * (query.dim() - 1))).to(query.dtype)
+            query = _apply_ssmax(query, _ssmax_positions(query, packed_seq_params, cp_group))
         return super().forward(
             query,
             key,

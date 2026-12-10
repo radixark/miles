@@ -34,7 +34,8 @@ Args:
       optimizer, LR scheduler and rollout position.
   --num-rollout: Total rollout count, including completed rollouts when resuming.
   --model-id: Hugging Face repository to download during prepare.
-  --model-dir: BeamForCausalLM HF checkpoint directory, including tokenizer.
+  --model-dir: Shared parent of the checkpoint directory, which is named after
+      the model-id repository: /root/models/Beam-1.0-501B-A23B by default.
   --data-dir: Parent of dapo-math-17k/ and aime-2025/ (see `prepare`).
   --output-dir: Shared checkpoint root (adapters under iter_*/adapter); dumps go
       to output-dir/dumps.
@@ -55,7 +56,7 @@ Examples:
   python scripts/run_beam_lora.py prepare --data-dir /data/datasets
 
   MASTER_ADDR=10.0.0.1 python scripts/run_beam_lora.py train --num-rollout 100 \
-      --model-dir /root/models/Beam --data-dir /data/datasets \
+      --model-dir /root/models --data-dir /data/datasets \
       --output-dir /root/shared_data/beam-lora-run
 """
 
@@ -86,7 +87,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     resume: bool = False
     num_rollout: int = 100
     model_id: str = "reflection/Beam-1.0-501B-A23B"
-    model_dir: str = "/root/models/Beam"
+    model_dir: str = "/root/models"
     data_dir: str = "/root/datasets"
     megatron_path: str = "/root/Megatron-LM"
     lora_rank: int = 16
@@ -106,6 +107,10 @@ class ScriptArgs(U.ExecuteTrainConfig):
         if self.rollout_batch_size * self.n_samples_per_prompt % self.global_batch_size:
             raise ValueError("global-batch-size must divide the rollout's responses so each is used once")
 
+    @property
+    def hf_checkpoint(self) -> str:
+        return f"{self.model_dir}/{self.model_id.rsplit('/', 1)[-1]}"
+
 
 def _flags(group: dict) -> list[str]:
     return [token for key, value in group.items() for token in ("--" + key, str(value))]
@@ -123,8 +128,8 @@ def _checkpoint_args(args: ScriptArgs) -> list[str]:
     # The frozen base always loads from the HF checkpoint; the adapter carries the training state.
     values = _flags(
         {
-            "hf-checkpoint": args.model_dir,
-            "load": args.model_dir,
+            "hf-checkpoint": args.hf_checkpoint,
+            "load": args.hf_checkpoint,
             "save": args.output_dir,
             "save-interval": args.save_interval,
             "ckpt-format": "torch_dist",
@@ -311,7 +316,7 @@ def _train_args(args: ScriptArgs) -> list[str]:
 
 def _prepare(args: ScriptArgs) -> None:
     backend = args.create_backend()
-    backend.exec_command_cpu(shlex.join(["hf", "download", args.model_id, "--local-dir", args.model_dir]))
+    backend.exec_command_cpu(shlex.join(["hf", "download", args.model_id, "--local-dir", args.hf_checkpoint]))
     backend.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
     backend.hf_download_dataset("zhuzilin/aime-2025", data_dir=args.data_dir)
     backend.exec_command_cpu(
@@ -323,7 +328,7 @@ def _prepare(args: ScriptArgs) -> None:
 @app.command()
 @U.dataclass_cli
 def prepare(args: ScriptArgs):
-    """Download the HF checkpoint into model-dir and both datasets into data-dir."""
+    """Download the HF checkpoint under model-dir and both datasets into data-dir."""
     _prepare(args)
 
 
