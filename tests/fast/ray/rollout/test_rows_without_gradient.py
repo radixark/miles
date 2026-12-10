@@ -5,9 +5,11 @@ import pytest
 from miles.ray.rollout.train_data_conversion import (
     _rows_of_training_side_schedule,
     _rows_without_gradient,
+    split_train_data_by_dp,
     split_train_data_by_dp_raw,
 )
 from miles.utils.arguments import _sample_without_loss_has_no_gradient, _trainer_args, _zero_advantage_has_no_gradient
+from miles.utils.dp_schedule import TrainParallelConfig
 
 
 def _policy_gradient_args(**overrides) -> SimpleNamespace:
@@ -195,18 +197,35 @@ class TestRowsOfTrainingSideSchedule:
     def test_zero_advantage_rows_leave_a_one_step_rollout(self) -> None:
         data = _training_side_data([1.0, 0.0, -1.0, 0.0, 0.0, 0.5, 0.0, -0.5])
 
-        assert _rows_of_training_side_schedule(_training_side_args(), data, dp_size=2) == [0, 2, 5, 7]
+        assert _rows_of_training_side_schedule(_training_side_args(), data, multiple_of=2) == [0, 2, 5, 7]
 
     def test_the_shortest_rows_stay_to_fill_every_rank(self) -> None:
         """3 rows carry a gradient and 2 ranks need equal counts, so the shortest zero-advantage row stays."""
         data = _training_side_data([1.0, 0.0, -1.0, 0.0, 0.0, 0.5, 0.0, 0.0], lengths=[4, 9, 4, 7, 3, 4, 8, 6])
 
-        assert _rows_of_training_side_schedule(_training_side_args(), data, dp_size=2) == [0, 2, 4, 5]
+        assert _rows_of_training_side_schedule(_training_side_args(), data, multiple_of=2) == [0, 2, 4, 5]
+
+    def test_split_keeps_a_micro_batch_group_per_rank_under_vpp(self) -> None:
+        """Megatron's interleaved schedule needs microbatch_group_size_per_vp_stage micro-batches per rank, so 1
+        row with gradient still keeps 2 ranks x 4 rows."""
+        data = _training_side_data([1.0] + [0.0] * 7, lengths=[9, 8, 7, 6, 5, 4, 3, 2])
+        config = TrainParallelConfig(
+            dp_size=2,
+            cp_size=1,
+            vpp_size=2,
+            microbatch_group_size_per_vp_stage=4,
+            independent_dp=True,
+            supports_precomputed_schedule=False,
+        )
+
+        shards = split_train_data_by_dp(_training_side_args(), data, config)
+
+        assert sorted(row for shard in shards for row in shard["partition"]) == list(range(8))
 
     def test_a_rollout_without_any_gradient_still_gives_every_rank_a_row(self) -> None:
         data = _training_side_data([0.0] * 8, lengths=[9, 8, 7, 6, 5, 4, 3, 2])
 
-        assert _rows_of_training_side_schedule(_training_side_args(), data, dp_size=2) == [6, 7]
+        assert _rows_of_training_side_schedule(_training_side_args(), data, multiple_of=2) == [6, 7]
 
     @pytest.mark.parametrize(
         "override",
@@ -220,13 +239,13 @@ class TestRowsOfTrainingSideSchedule:
     def test_every_row_stays_when_the_step_cannot_be_repacked_or_must_be_scored(self, override: dict) -> None:
         data = _training_side_data([1.0, 0.0, -1.0, 0.0, 0.0, 0.5, 0.0, -0.5])
 
-        assert _rows_of_training_side_schedule(_training_side_args(**override), data, dp_size=2) == list(range(8))
+        assert _rows_of_training_side_schedule(_training_side_args(**override), data, multiple_of=2) == list(range(8))
 
     def test_a_multi_lora_batch_keeps_every_row(self) -> None:
         data = _training_side_data([1.0, 0.0, -1.0, 0.0, 0.0, 0.5, 0.0, -0.5])
         data["adapter_slots"] = [0] * 8
 
-        assert _rows_of_training_side_schedule(_training_side_args(), data, dp_size=2) == list(range(8))
+        assert _rows_of_training_side_schedule(_training_side_args(), data, multiple_of=2) == list(range(8))
 
     def test_the_shards_tell_the_trainer_how_many_rows_a_step_holds(self) -> None:
         data = _training_side_data([1.0, 0.0, -1.0, 0.0, 0.0, 0.5, 0.0, -0.5], lengths=[1, 2, 3, 4, 5, 6, 7, 8])

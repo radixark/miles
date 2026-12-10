@@ -427,7 +427,12 @@ def split_train_data_by_dp(
                 "--use-dynamic-global-batch-size counts a compact batch in rollouts, which only the rollout-side "
                 "DP schedule trains; this batch is scheduled on the training side"
             )
-        shards = split_train_data_by_dp_raw(args, data, dp_size=train_parallel_config.dp_size)
+        shards = split_train_data_by_dp_raw(
+            args,
+            data,
+            dp_size=train_parallel_config.dp_size,
+            rows_multiple_of=train_parallel_config.micro_batch_alignment,
+        )
     return shards
 
 
@@ -532,12 +537,15 @@ def _log_dp_schedule_trim(*, args, data: dict[str, Any], partitions: list[list[i
     )
 
 
-def split_train_data_by_dp_raw(args, data: dict[str, Any], *, dp_size: int) -> list[dict[str, Any]]:
-    """Split the train data by data parallel size."""
+def split_train_data_by_dp_raw(
+    args, data: dict[str, Any], *, dp_size: int, rows_multiple_of: int | None = None
+) -> list[dict[str, Any]]:
+    """Split the train data by data parallel size. ``rows_multiple_of`` (default ``dp_size``) is the multiple the
+    trained row count keeps, so every rank still fills its micro-batch groups."""
     total_lengths = [len(t) for t in data["tokens"]]
     data["total_lengths"] = total_lengths
 
-    rows = _rows_of_training_side_schedule(args, data, dp_size=dp_size)
+    rows = _rows_of_training_side_schedule(args, data, multiple_of=rows_multiple_of or dp_size)
     if args.balance_data:
         partitions = get_seqlen_balanced_partitions([total_lengths[row] for row in rows], dp_size, equal_size=True)
     else:
@@ -565,11 +573,11 @@ def split_train_data_by_dp_raw(args, data: dict[str, Any], *, dp_size: int) -> l
     return shards
 
 
-def _rows_of_training_side_schedule(args: Any, data: dict[str, Any], *, dp_size: int) -> list[int]:
+def _rows_of_training_side_schedule(args: Any, data: dict[str, Any], *, multiple_of: int) -> list[int]:
     """Rows the trainers schedule themselves: every row, less the rows that cannot change the gradient.
 
     The trainer cuts its shard into steps of equal row counts, so rows only leave a rollout that is one
-    optimizer step, and the shortest of them stay to keep the count a multiple of ``dp_size``."""
+    optimizer step, and the shortest of them stay to keep the count a multiple of ``multiple_of``."""
     num_rows = len(data["tokens"])
     every_row = list(range(num_rows))
     if (
@@ -585,7 +593,10 @@ def _rows_of_training_side_schedule(args: Any, data: dict[str, Any], *, dp_size:
     ):
         return every_row
     left_out = rows_left_out(
-        every_row, _rows_without_gradient(args, data), lengths=[len(t) for t in data["tokens"]], multiple_of=dp_size
+        every_row,
+        _rows_without_gradient(args, data),
+        lengths=[len(t) for t in data["tokens"]],
+        multiple_of=multiple_of,
     )
     return [row for row in every_row if row not in left_out]
 
