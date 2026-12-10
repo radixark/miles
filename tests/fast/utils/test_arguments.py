@@ -4394,8 +4394,8 @@ class TestMilesValidateArgsDiskDeltaResume:
         )
 
     @pytest.mark.parametrize("ckpt_step", [None, 0, 7])
-    def test_resuming_from_a_training_checkpoint_is_rejected(self, tmp_path, ckpt_step):
-        """Initial synchronization does not enable checkpoint recovery."""
+    def test_resuming_from_a_training_checkpoint_is_accepted(self, tmp_path, ckpt_step):
+        """The first sync of a resumed run starts a new stream against the HF base, like any first sync."""
         load_dir = tmp_path / "ckpt"
         load_dir.mkdir()
         if ckpt_step is None:
@@ -4405,8 +4405,7 @@ class TestMilesValidateArgsDiskDeltaResume:
         args = self._parse(load_dir, tmp_path)
         args.ckpt_step = ckpt_step
 
-        with pytest.raises(ValueError, match="cannot resume from a training checkpoint"):
-            miles_validate_args(args)
+        miles_validate_args(args)
 
     def test_a_load_directory_without_a_checkpoint_still_starts(self, tmp_path):
         """A fresh run points --load at a directory megatron has not written yet, and that is the supported shape."""
