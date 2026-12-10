@@ -24,7 +24,9 @@ Args:
       from the directory under model-dir named after the model-id repository:
       /root/models/Beam-1.0-501B-A23B by default, where scripts/run_beam.py
       prepare puts it.
-  --prompt-data / --eval-prompt-data: Training and held-out task records (jsonl).
+  --prompt-data / --eval-prompt-data: Training and held-out task records (jsonl);
+      empty for train.jsonl and heldout.jsonl of beam-swe/mypy-full245 under
+      --data-dir.
   --split-json: Frozen split the agent checks every task against; empty for
       data/mypy-full-split.json. The same path must exist on every rollout worker.
   --openenv-env-url: Shared OpenEnv server, as the rollout workers reach it.
@@ -58,7 +60,7 @@ app = typer.Typer()
 
 NUM_GPUS_PER_NODE = 8
 ROLLOUT = "examples.experimental.beam_swe.rollout"
-DEFAULT_EVAL_DATA = "/data/beam-swe/mypy-full245/heldout.jsonl"
+MYPY_RECORDS = "beam-swe/mypy-full245"
 
 
 @dataclass
@@ -67,6 +69,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     resume: bool = False
     model_id: str = "reflection/Beam-1.0-501B-A23B"
     model_dir: str = "/root/models"
+    data_dir: str = "/root/datasets"
     megatron_path: str = "/root/Megatron-LM"
     num_nodes: int | None = None
     trainer_nodes: int | None = None
@@ -78,7 +81,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     n_samples_per_prompt: int = 8
     global_batch_size: int = 64
     max_weight_staleness: int = 4
-    prompt_data: str = "/data/beam-swe/mypy-full245/train.jsonl"
+    prompt_data: str = ""
     eval_prompt_data: str = ""
     split_json: str = ""
     openenv_env_url: str = "http://127.0.0.1:8004"
@@ -143,8 +146,10 @@ class ScriptArgs(U.ExecuteTrainConfig):
             raise ValueError("Do not provide evaluation data when evaluation is disabled")
         if not self.skip_evaluation and not self.eval_prompt_data and self.split_json:
             raise ValueError("Custom splits require explicit evaluation data or disabled evaluation")
+        if not self.prompt_data:
+            self.prompt_data = f"{self.data_dir}/{MYPY_RECORDS}/train.jsonl"
         if not self.skip_evaluation and not self.eval_prompt_data:
-            self.eval_prompt_data = DEFAULT_EVAL_DATA
+            self.eval_prompt_data = f"{self.data_dir}/{MYPY_RECORDS}/heldout.jsonl"
         if self.context_parallel_size not in (1, 2):
             raise ValueError("SWE supports context parallel sizes one and two")
         if self.attention_backend not in ("unfused", "flash"):
