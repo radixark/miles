@@ -114,10 +114,14 @@ GATE_DEFAULTS: dict[str, dict] = {
         "steps": "all",
         "constraint": {"rel_up": 0.5, "abs_floor_up": 0.02, "rel_down": 0.8, "abs_floor_down": 0.02},
     },
-    # Step 0 is the checkpoint's own MTP head on fresh rollouts, before any update: each
-    # depth's loss moves when the MTP weights, their loading or the MTP loss itself
-    # change. Later steps follow training and are not compared. The CI runs repeat one
-    # MTP layer at three depths.
+    # Step 0 is the checkpoint's own MTP head on fresh rollouts, before any update: the
+    # MTP loss (the mean over depths) and each depth's loss move when the MTP weights,
+    # their loading or the MTP loss itself change. Later steps follow training and are
+    # not compared. The CI runs repeat one MTP layer at three depths.
+    "train/mtp_loss": {
+        "steps": [0],
+        "constraint": {"rel_up": 0.3, "abs_floor_up": 0.05, "rel_down": 0.3, "abs_floor_down": 0.05},
+    },
     "train/mtp_loss_depth_1": {
         "steps": [0],
         "constraint": {"rel_up": 0.3, "abs_floor_up": 0.05, "rel_down": 0.3, "abs_floor_down": 0.05},

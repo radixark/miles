@@ -53,6 +53,7 @@ TARGET_METRIC_KEYS: tuple[str, ...] = (
     "train/ppo_kl",
     "train/train_rollout_logprob_abs_diff",
     "train/train_rollout_kl",
+    "train/mtp_loss",
     "train/mtp_loss_depth_1",
     "train/mtp_loss_depth_2",
     "train/mtp_loss_depth_3",
