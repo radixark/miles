@@ -21,7 +21,10 @@ Roles (run one command per host role; export the same `SGLANG_ADMIN_API_KEY` on 
 
 Args:
   --model-name: Qwen3-4B, Qwen3.5-0.8B, or Qwen3.5-35B-A3B; also the checkpoint directory under
-    --model-dir.
+    --model-dir. Note: Qwen3.5-0.8B on DAPO-Math-17k with max_resp=4096 hits ~90-97% truncation
+    (`grad_norm=0`) and is intended for fast connectivity/weight-sync smoke runs (`two_step` /
+    `smoke`); for 0.8B convergence runs, raise `--rollout-max-response-len` via `--extra-args` or
+    switch to an easier dataset (e.g. GSM8K).
   --recipe: two_step, smoke, bench, or full.
   --num-nodes: trainer slice host count (1 for 2x2x1, 2 for 2x2x2, 4 for 2x2x4, ...; inferred from
     --trainer-hosts when omitted, defaults to 1).
@@ -47,16 +50,22 @@ Args:
   --fully-async: launch `train_async.py` with `--fully-async`.
   --routing-replay: enable MoE rollout routing replay (`--enable-return-routed-experts` /
     `--use-rollout-routing-replay`).
-  --optimizer-cpu-offload: offload optimizer state to host RAM (`--optimizer-cpu-offload`).
+  --optimizer-cpu-offload: offload optimizer state to host RAM (`--optimizer-cpu-offload`). On
+    pre-2026-11-30 `torch_tpu` builds (e.g. `0.2.1.dev2026111702` in `radixark/miles:dev-tpu`),
+    pass `--optimizer-cpu-offload --extra-args "--titan-params-on-device"` for `Qwen3.5-35B-A3B` on
+    `2x2x4` (`FSDP=32`) to avoid a fused-AdamW crash on 0-element FSDP shards.
   --tpu-sync-parallelism / --tpu-sync-group-size / --tpu-sync-registration-timeout /
     --tpu-sync-release-staging-hbm: validated tpu-sync transfer flags forwarded to `train.py`.
   --discovery-timeout / --weight-update-timeout: forwarded as
     `--rollout-external-engine-discovery-timeout` and `--update-weight-engine-request-timeout`.
   --model-dir / --data-dir / --compile-cache-dir / --extra-args: checkpoint, dataset, compile
-    cache, and extra `train.py` flags. Note: when passing `--check-weight-update-equal` on Qwen3.5
-    models, also pass `--check-weight-update-skip-list visual. axis_map` (Qwen3.5 checkpoints carry
-    VLM `visual.*` weights that TorchTitan's text-only LM does not sync and non-persistent
-    `rotary_emb.axis_map` buffers, which `reset_tensors` zeroes without weight sync restoring them).
+    cache, and extra `train.py` flags. On multi-node trainers (`--num-nodes > 1`), `--data-dir`
+    (and pre-staged `--model-dir`) must be on shared storage visible to all trainer hosts since Ray
+    can schedule `RolloutExecutor` onto any worker node. Note: when passing
+    `--check-weight-update-equal` on Qwen3.5 models, also pass
+    `--check-weight-update-skip-list visual. axis_map` (Qwen3.5 checkpoints carry VLM `visual.*`
+    weights that TorchTitan's text-only LM does not sync and non-persistent `rotary_emb.axis_map`
+    buffers, which `reset_tensors` zeroes without weight sync restoring them).
 
 Examples:
   # 16c (1x 2x2x1 trainer + 1x 2x2x1 rollout) Qwen3-4B:
