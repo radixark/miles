@@ -80,6 +80,7 @@ def runtime_args() -> argparse.Namespace:
         attention_backend="auto",
         mtp_num_layers=1,
         mtp_detach_heads=True,
+        mtp_use_repeated_layer=False,
         moe_token_dispatcher_type="alltoall",
         decoder_first_pipeline_num_layers=None,
         decoder_last_pipeline_num_layers=None,

@@ -1,5 +1,6 @@
 import argparse
 import logging
+import math
 import os
 import re
 import tempfile
@@ -967,6 +968,14 @@ def validate_miles_ext_kernels_args(args) -> None:
         import miles_ext_kernels
 
         miles_ext_kernels.validate_args(args)
+
+
+def validate_external_engine_discovery_timeout(args) -> None:
+    timeout = args.rollout_external_engine_discovery_timeout
+    if not (math.isfinite(timeout) and timeout > 0):
+        raise ValueError(
+            f"--rollout-external-engine-discovery-timeout must be a positive, finite number of seconds, got {timeout}"
+        )
 
 
 def validate_log_probs_backend_args(args) -> None:
@@ -2128,6 +2137,7 @@ def miles_validate_args(args):
     args.worker_comm_backend = resolve_worker_comm_backend(
         cluster_backend=ClusterBackend(args.cluster_backend), requested=args.worker_comm_backend
     ).value
+    validate_external_engine_discovery_timeout(args)
 
     if ClusterBackend(args.cluster_backend) == ClusterBackend.KUBERNETES:
         assert (

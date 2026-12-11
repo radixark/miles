@@ -61,6 +61,7 @@ from miles.utils.arguments import (
     supports_partial_target_weight_update,
     validate_async_off_policy_correction,
     validate_compile_warmup,
+    validate_external_engine_discovery_timeout,
     validate_log_probs_backend_args,
     validate_miles_ext_kernels_args,
     validate_skip_actor_forward_only,
@@ -1293,6 +1294,17 @@ def test_fused_log_probs_backend_rejects_what_it_does_not_cover(extra, vocab_siz
 
     with pytest.raises(ValueError, match=message):
         validate_log_probs_backend_args(args)
+
+
+def _discovery_timeout_args(timeout: float) -> SimpleNamespace:
+    return SimpleNamespace(rollout_external_engine_discovery_timeout=timeout)
+
+
+@pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan"), float("inf")])
+def test_external_engine_discovery_timeout_must_be_positive_and_finite(timeout):
+    """0 would probe once, NaN would retry forever, inf never gives up; none of them is a deadline."""
+    with pytest.raises(ValueError, match="must be a positive, finite number of seconds"):
+        validate_external_engine_discovery_timeout(_discovery_timeout_args(timeout))
 
 
 def _fused_lm_head_args(extra):
