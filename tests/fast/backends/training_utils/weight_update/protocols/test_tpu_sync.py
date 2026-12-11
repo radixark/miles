@@ -13,6 +13,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
@@ -202,6 +203,9 @@ def test_fsdp_dim0_block(rank_1_of_4_mesh) -> None:
     assert _fsdp_dim0_block(_dtensor((8, 16), (2, 16), [Shard(0), Shard(0)], mesh_2d)) == (4, 1)
     assert _fsdp_dim0_block(_dtensor((256, 32, 16), (64, 32, 16), [Shard(0), Shard(0)], mesh_2d)) == (4, 1)
     assert _fsdp_dim0_block(_dtensor((6, 16), (1, 16), [Shard(0), Shard(0)], mesh_2d)) is None
+    # FSDP over EP-sharded experts: ep rank 1 holds rows 4-7, its edp_shard rank 0 the first half -> block 2 of 4
+    strided = [_StridedShard(0, split_factor=2), Shard(0)]
+    assert _fsdp_dim0_block(_dtensor((8, 16), (2, 16), strided, mesh_2d)) == (4, 2)
     assert _fsdp_dim0_block(_dtensor((8, 16), (4, 16), [Replicate(), Shard(0)], mesh_2d)) == (2, 1)
     assert _fsdp_dim0_block(_dtensor((8, 16), (4, 16), [Shard(0), Replicate()], mesh_2d)) == (2, 0)
     assert _fsdp_dim0_block(_dtensor((8, 16), (4, 8), [Shard(0), Shard(1)], mesh_2d)) is None
