@@ -118,6 +118,24 @@ async def test_post_still_retries_transient_responses(status, streaming, monkeyp
     assert len(calls) == 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("json_payload", [None, {"input_ids": [0]}])
+async def test_wait_http_ok_sends_the_headers_the_server_requires(json_payload, monkeypatch):
+    """A router that places requests by key answers 400 until the probe carries the key header."""
+
+    def respond(request):
+        return httpx.Response(200 if request.headers.get("X-SMG-Routing-Key") == "k" else 400)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(http_utils.httpx, "AsyncClient", lambda: real_client(transport=httpx.MockTransport(respond)))
+
+    await http_utils.wait_http_ok(
+        "http://router/generate", json_payload=json_payload, headers={"X-SMG-Routing-Key": "k"}, timeout=-1
+    )
+    with pytest.raises(TimeoutError, match="HTTP 400"):
+        await http_utils.wait_http_ok("http://router/generate", json_payload=json_payload, timeout=-1)
+
+
 class _ResponseStream(httpx.AsyncByteStream):
     def __init__(self, body: bytes):
         self.body = body
