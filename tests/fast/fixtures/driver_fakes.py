@@ -66,7 +66,7 @@ class FakeRolloutExecutor:
     async def _eval(self, rollout_id: int, **_kwargs: Any) -> None:
         self.events.append(f"eval:{rollout_id}")
 
-    async def _save(self, rollout_id: int) -> None:
+    async def _save(self, rollout_id: int, *, save_subdir: str | None = None) -> None:
         self.events.append(f"executor_save:{rollout_id}")
 
     async def _release(self, rollout_id: int) -> None:
@@ -133,7 +133,7 @@ class FakeTrainingModel:
         self.train_started[rollout_id].set()
         return self.train_outputs.get(rollout_id, f"{self.role}-values-{rollout_id}")
 
-    async def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
+    async def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
         self.events.append(f"{self.role}_save:{rollout_id}")
         self.saved.append(rollout_id)
 

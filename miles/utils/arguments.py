@@ -31,6 +31,7 @@ from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
 from miles.router.backend import RouterKind
+from miles.utils.args.checkpointer_args import prepare_checkpointer_args
 from miles.utils.args.configs.data import DataConfig
 from miles.utils.args.configs.fault_tolerance import _DEFAULT_FT_API_SERVER_PORT
 from miles.utils.args.configs.router import RouterConfig
@@ -352,6 +353,11 @@ def parse_args_and_get_parser(
 
     if backend == "megatron":
         previous_arg_names = set(vars(args))
+        if args.async_save and not args.use_persistent_ckpt_worker:
+            raise ValueError(
+                "--async-save requires --use-persistent-ckpt-worker; without it Megatron falls back to synchronous "
+                "saves with only a rank-0 warning."
+            )
         megatron_validate_args(args)
         validate_lora_args_after_megatron(args)
 
@@ -1515,6 +1521,7 @@ def miles_validate_args(args):
         if args.opd_teacher_urls:
             raise ValueError("--opd-teacher-urls is set but --use-opd is not enabled. Please add --use-opd flag.")
 
+    prepare_checkpointer_args(args)
     # TODO: refactor
     args.requested_load = args.load
 
@@ -1545,14 +1552,15 @@ def miles_validate_args(args):
     if args.keep_recent_checkpoints is not None:
         assert args.save is not None, "'--save' is required when keep_recent_checkpoints is set."
         assert args.keep_recent_checkpoints >= 1 and args.keep_checkpoint_every >= 1
-        # An async save is finalized only at the next save, so the newest complete step must survive this one.
-        assert (
-            not args.async_save or args.keep_recent_checkpoints >= 2
-        ), "--async-save needs --keep-recent-checkpoints >= 2: the newest step is not final until the next save."
         assert args.save_interval is not None and args.keep_checkpoint_every % args.save_interval == 0, (
             f"--keep-checkpoint-every {args.keep_checkpoint_every} must be a multiple of --save-interval "
             f"{args.save_interval}, or decay keeps fewer steps than asked."
         )
+    # decay of the in-place layout; an installed checkpointer handles decay for its own
+    if args.keep_recent_checkpoints is not None and args.custom_checkpointer_path is None:
+        assert (
+            not args.async_save or args.keep_recent_checkpoints >= 2
+        ), "--async-save needs --keep-recent-checkpoints >= 2: the newest step is not final until the next save."
         assert args.train_backend == "megatron", "--keep-recent-checkpoints relies on megatron's iter_N layout."
         assert args.save_retain_interval is None, (
             "--keep-recent-checkpoints cannot be combined with --save-retain-interval, which deletes checkpoints "

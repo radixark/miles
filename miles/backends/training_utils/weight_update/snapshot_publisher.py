@@ -1,6 +1,4 @@
 import json
-import logging
-import shutil
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -9,16 +7,7 @@ import torch
 import torch.distributed as dist
 
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
-
-logger = logging.getLogger(__name__)
-
-
-HF_WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".gguf")
-
-
-def _is_hf_metadata_file(path: Path) -> bool:
-    # The base checkpoint's weight index must not overwrite the exported shard mapping.
-    return path.is_file() and path.suffix not in HF_WEIGHT_SUFFIXES and not path.name.endswith(".index.json")
+from miles.utils.hf_utils.metadata_files import copy_hf_metadata_files
 
 
 class SnapshotPublisher:
@@ -56,12 +45,6 @@ class SnapshotPublisher:
             raise write_error
         if is_writer:
             assert weight_map, f"HF export to {path} produced no weights"
-            base_checkpoint = Path(hf_checkpoint)
-            if base_checkpoint.is_dir():
-                for meta_file in base_checkpoint.iterdir():
-                    if _is_hf_metadata_file(meta_file):
-                        shutil.copy2(meta_file, path / meta_file.name)
-            else:
-                logger.warning(f"hf_checkpoint {hf_checkpoint} is not a local dir; metadata not copied to {path}")
+            copy_hf_metadata_files(hf_checkpoint, path)
             index = {"metadata": {"total_size": total_size}, "weight_map": weight_map}
             (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=2))

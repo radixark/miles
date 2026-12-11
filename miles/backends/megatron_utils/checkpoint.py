@@ -19,6 +19,11 @@ from megatron.training.checkpointing import save_checkpoint
 from torch.serialization import safe_globals
 
 from miles.backends.megatron_utils.megatron_config import MegatronArgsNamespace, has_hf_checkpoint
+from miles.backends.training_utils.checkpoint.tracker import (
+    CHECKPOINT_TRACKER_FILENAME,
+    find_tracked_checkpoint,
+    tracked_checkpoint_dir,
+)
 from miles.backends.training_utils.model_companion import (
     ModelCompanionInstallationUtils,
     ModelCompanionSampleConsumptionUtils,
@@ -27,6 +32,7 @@ from miles.utils import megatron_bridge_utils
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
+from miles.utils.file_utils import fsync_path
 from miles_plugins.models.deepseek_v4.arguments import assert_checkpoint_is_current, is_dsv4_model
 
 from .model_provider import LinearForLastLayer
@@ -182,6 +188,18 @@ def load_checkpoint(
     return _CheckpointLoadResult(iteration=result_iteration, restored_trained_iteration=restored_trained_iteration)
 
 
+def fsync_save_metadata(save_root: str, iteration: int) -> None:
+    """Call on rank 0 once a save finished. Megatron's rank 0 writes the tracker and the iteration's small
+    files (metadata.json, the integrity manifest) without fsync; with --ckpt-format torch_dist the .distcp writers
+    fsync their own, other formats' shards are not fsynced."""
+    iteration_dir = Path(get_checkpoint_name(save_root, iteration, return_base_dir=True))
+    files = [path for path in iteration_dir.iterdir() if path.is_file() and path.suffix != ".distcp"]
+    for path in [*files, Path(save_root) / CHECKPOINT_TRACKER_FILENAME]:
+        fsync_path(path)
+    fsync_path(iteration_dir)
+    fsync_path(save_root)
+
+
 def publish_as_release(save_dir: str) -> None:
     """Rename this run's iteration directory to ``release``, replacing an earlier conversion.
 
@@ -207,11 +225,7 @@ def assert_linear_attn_checkpoint_is_current(load_dir: str) -> None:
     such a checkpoint would load scrambled or half-initialized instead of failing."""
     from torch.distributed.checkpoint import FileSystemReader
 
-    path = Path(load_dir)
-    step_file = path / "latest_checkpointed_iteration.txt"
-    if step_file.is_file():
-        step = step_file.read_text().strip()
-        path = path / (step if step == "release" else f"iter_{int(step):07d}")
+    path = tracked_checkpoint_dir(load_dir)
     if not path.is_dir():
         return
     if not any(
@@ -224,9 +238,7 @@ def assert_linear_attn_checkpoint_is_current(load_dir: str) -> None:
 
 
 def _is_megatron_checkpoint(path: str | Path) -> bool:
-    return (Path(path) / "latest_checkpointed_iteration.txt").is_file() or bool(
-        re.fullmatch(r"iter_\d{7}", Path(path).name)
-    )
+    return find_tracked_checkpoint(path) is not None or bool(re.fullmatch(r"iter_\d{7}", Path(path).name))
 
 
 @contextmanager

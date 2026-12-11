@@ -69,6 +69,19 @@ class TestAtomicWriteText:
         assert path.read_text() == "old"
         assert list(tmp_path.iterdir()) == [path]
 
+    def test_the_contents_are_synced_before_the_rename(self, tmp_path, monkeypatch):
+        """A rename over unsynced contents can leave an empty file under the new name after a power loss."""
+        path = tmp_path / "state.json"
+        events: list[str] = []
+        real_fsync, real_replace = os.fsync, os.replace
+        monkeypatch.setattr(os, "fsync", lambda fd: (events.append("fsync"), real_fsync(fd))[1])
+        monkeypatch.setattr(os, "replace", lambda *a: (events.append("replace"), real_replace(*a))[1])
+
+        atomic_write_text(path, "{}")
+
+        assert events == ["fsync", "replace"]
+        assert path.read_text() == "{}"
+
 
 def _raising(*args, **kwargs):
     raise RuntimeError("no rename today")

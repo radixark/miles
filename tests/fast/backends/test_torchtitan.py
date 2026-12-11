@@ -50,6 +50,7 @@ def _args(**overrides) -> Namespace:
         max_seq_len=8192,
         rollout_max_response_len=4096,
         ref_update_interval=None,
+        async_save=False,
         ci_test=False,
         use_routing_replay=False,
         use_rollout_routing_replay=False,
@@ -119,6 +120,13 @@ def test_the_sequence_must_cover_the_rotary_tables(monkeypatch):
     with pytest.raises(ValueError, match="no room for a prompt"):
         validate_torchtitan_args(_args(seq_length=8192, max_seq_len=None, rollout_max_response_len=8192))
     validate_torchtitan_args(_args(seq_length=16384, max_seq_len=None, rollout_max_response_len=8192))
+
+
+def test_an_async_save_of_lora_adapters_is_refused(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="drop --async-save"):
+        validate_torchtitan_args(_args(async_save=True, lora_rank=8))
+    validate_torchtitan_args(_args(async_save=True))
 
 
 _TPU_FACTS = (
@@ -551,6 +559,7 @@ def _config_args(**overrides: object) -> Namespace:
         titan_params_on_device=False,
         save=None,
         load=None,
+        async_save=False,
     )
     return Namespace(backend=TorchtitanArgsNamespace(**{**base, **overrides}), true_on_policy_mode=False)
 
@@ -887,8 +896,10 @@ def test_resume_reads_from_load_and_writes_to_save(tmp_path, single_gpu_dims):
 
     hf = _checkpoint_dir(tmp_path / "hf", tie_word_embeddings=False)
     load_root = tmp_path / "load"
-    for step in (3, 12):
+    for step in (3, 12, 15):
         (load_root / "torchtitan" / "actor" / "checkpoint" / f"step-{step}").mkdir(parents=True)
+    for step in (3, 12):  # step 15 is a half-written save without .metadata
+        (load_root / "torchtitan" / "actor" / "checkpoint" / f"step-{step}" / ".metadata").touch()
     save_root = tmp_path / "save"
 
     config = build_trainer_config(

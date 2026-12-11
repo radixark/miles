@@ -70,6 +70,27 @@ class AlgoConfig(BaseConfig):
             ),
         ),
     ] = None
+    custom_checkpointer_path: A[
+        CustomFunctionConfig | None,
+        Arg(
+            help=(
+                "Path to a factory that builds the driver's checkpointer, replacing the in-place save on the "
+                "--save-interval schedule. Signature: def factory(args, context: "
+                "miles.ray.checkpointer.CheckpointerContext) -> miles.ray.checkpointer.Checkpointer. The factory "
+                "may declare its own flags (a config_class), registered only when it is selected."
+            ),
+        ),
+    ] = None
+    save_finalize_timeout_s: A[
+        float,
+        Arg(
+            help=(
+                "Seconds an installed checkpointer waits on each finalize of a pending async save or engine weights "
+                "export, including time queued behind a train step. Past it, the trainer cell that wrote the save is "
+                "killed and the save is lost."
+            )
+        ),
+    ] = 3600.0
     num_critic_only_steps: A[
         int,
         Arg(

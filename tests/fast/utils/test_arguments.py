@@ -4650,6 +4650,12 @@ def test_checkpoint_decay_rejects_megatron_save_retain_interval() -> None:
         miles_validate_args(_parse_megatron_args(decay_args + ["--save-retain-interval", "20"]))
 
 
+def test_async_save_without_the_persistent_worker_is_refused() -> None:
+    """Megatron would silently turn async saving off, making every save block training."""
+    with pytest.raises(ValueError, match="--async-save requires --use-persistent-ckpt-worker"):
+        parse_megatron_test_config("--save", "/checkpoints/run", "--async-save")
+
+
 @pytest.mark.parametrize("backend", ["fsdp", "torchtitan"])
 @pytest.mark.parametrize("detach_heads", [True, False])
 def test_native_backends_own_the_mtp_detach_heads_argument(

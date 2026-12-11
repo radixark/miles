@@ -34,6 +34,7 @@ and the default it replaces.
 | **Logging** | `--custom-rollout-log-function-path` | Train-rollout logging |
 | | `--custom-eval-rollout-log-function-path` | Eval-rollout logging |
 | **Model** | `--custom-model-provider-path` | Megatron model factory |
+| **Checkpointing** | `--custom-checkpointer-path` | When and where checkpoints are saved |
 
 ---
 
@@ -285,6 +286,21 @@ The Megatron init, log-prob, and train-step hooks give access to the live model
 and optimizer, useful for custom probes, weight clipping, or surgical interventions.
 The post-save hook runs on rank 0 after checkpoint save completion and receives
 the saved checkpoint paths instead of live model objects.
+
+`--custom-checkpointer-path` replaces the driver's checkpointer, which by default saves in place every
+`--save-interval` rollouts. Signature: `def factory(args, context: CheckpointerContext) -> Checkpointer`, both in
+`miles/ray/checkpointer.py`. The training loop calls the checkpointer after every rollout's training and
+around its weight update; the context carries the function that saves rollout state and every trainer (into a
+subdirectory of each save root, if the checkpointer passes one) and the trainer handles, whose `finalize_save`
+finishes an async save. Like other hooks, the factory may declare its own flags. Two optional attributes run at
+argument validation, on the parsed namespace (the factory's own flags are plain attributes there):
+`prepare_args(args)` validates the arguments, and `resolve_load(request: LoadRequest) -> LoadRequest` points
+`--load`, `--critic-load` and `--ckpt-step` at the checkpoint to resume. A Kubernetes orchestrator calls
+`resolve_load` again at every start; since only a single Megatron actor without a critic takes its load from the
+orchestrator, other Kubernetes runs with `--load` are refused. A checkpointer that keeps its own layout under
+`--save` writes its path to `<save>/.miles-checkpointer` by its first commit (the first step it would resume
+from), and a run with another checkpointer refuses to save there. With a custom checkpointer,
+`--keep-recent-checkpoints` and `--keep-checkpoint-every` are the checkpointer's to honour.
 
 ---
 

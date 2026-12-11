@@ -10,6 +10,7 @@ from miles.backends.fsdp_utils import checkpoint
 from miles.backends.fsdp_utils.adaptations import routing_replay
 from miles.backends.fsdp_utils.config import FsdpArgsNamespace
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
+from miles.backends.training_utils.checkpoint.pending_save import PendingSave
 from miles.backends.training_utils.metrics import train_token_reporter
 from miles.backends.training_utils.parallel import get_parallel_state, set_parallel_state
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
@@ -146,6 +147,11 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
         self.global_step = 0
         self.micro_step = 0
+        self._async_save_groups = (
+            {dirname: dist.new_group(backend="gloo") for dirname in checkpoint.DCP_DIRNAMES}
+            if args.backend.async_save
+            else None
+        )
 
         checkpoint_payload = checkpoint.load(self)
 
@@ -306,8 +312,8 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
         return model
 
-    def _save_checkpoint(self, rollout_id: int) -> None:
-        checkpoint.save(self, rollout_id)
+    def _save_checkpoint(self, rollout_id: int, *, save_root: str) -> PendingSave | None:
+        return checkpoint.save(self, rollout_id, save_root=save_root, async_save_groups=self._async_save_groups)
 
     @contextmanager
     def _ref_context(self):

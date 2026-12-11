@@ -20,6 +20,7 @@ from miles.backends.training_utils.data.token_space_media_process import (
     build_trainer_processor,
 )
 from miles.backends.training_utils.types import TrainStepOutput
+from miles.backends.training_utils.weight_update.weights_export import WeightsExport
 from miles.platforms import current_platform, tpu_shared_slice
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.utils import object_store, observers
@@ -52,6 +53,8 @@ from miles.utils.workers.serving.worker_identity import read_worker_in_pod_index
 
 if TYPE_CHECKING:
     from radix_transfer_plugins import OutputStore
+
+    from miles.backends.training_utils.weight_update.updater import WeightUpdater
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +109,8 @@ class TrainRayActor(NodeProbeMixin):
     token_space_processor: TrainerProcessor | None = None
     # This worker's client of the SGLang output store; set in __init__ with --use-output-store.
     output_store: "OutputStore | None" = None
+    # built by a backend that pushes weights to rollout engines
+    weight_updater: "WeightUpdater | None" = None
 
     def __init__(
         self,
@@ -344,8 +349,17 @@ class TrainRayActor(NodeProbeMixin):
         raise NotImplementedError
 
     @abc.abstractmethod
-    def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
+    def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
+        """Save this trainer's state for ``rollout_id`` into its save root, or into ``<save root>/<save_subdir>``."""
         raise NotImplementedError
+
+    def _save_root(self, save_subdir: str | None) -> str:
+        save = self.args.backend.save
+        return save if save_subdir is None else os.path.join(save, save_subdir)
+
+    def finalize_save(self, wait: bool = False) -> bool:
+        """Finish the pending checkpoint save; False while it is still being written. Collective on every rank."""
+        return True
 
     def export_hf(self, rollout_id: int, path: str) -> None:
         """Export current weights as an HF checkpoint to ``path`` (eval snapshots)."""
@@ -353,9 +367,21 @@ class TrainRayActor(NodeProbeMixin):
 
     @abc.abstractmethod
     def update_weights(
-        self, info: UpdatableEngines, debug_weight_update_id: str, rollout_id: int | None
+        self,
+        info: UpdatableEngines,
+        debug_weight_update_id: str,
+        rollout_id: int | None,
+        export_dir: str | None = None,
     ) -> WeightUpdateOutput:
+        """Push the weights to the rollout engines; with ``export_dir``, also write them there as an HF checkpoint
+        in the background (finalize_weights_export)."""
         raise NotImplementedError
+
+    def finalize_weights_export(self, export_dir: str, *, wait: bool = False) -> WeightsExport | None:
+        """This rank's share of the weights export into ``export_dir``; None when it did not run here."""
+        if self.weight_updater is None:
+            return None
+        return self.weight_updater.finalize_weights_export(export_dir, wait=wait)
 
     @abc.abstractmethod
     def _get_parallel_config(self):
