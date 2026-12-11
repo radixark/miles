@@ -22,17 +22,13 @@ from miles.backends.megatron_utils.lora.utils import (
     create_lora_instance,
     patch_param_grad_buffer_for_colocate_mode_lora,
 )
+from miles.backends.megatron_utils.model_provider import _apply_bridge_runtime_config
 from miles.backends.training_utils.model_companion import ModelCompanionInstallationUtils
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.hf_utils.config import load_hf_config
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.lora.utils import is_multi_lora_enabled, targets_expert_leaves
-from miles.utils.megatron_bridge_utils import (
-    apply_dsa_backend_args,
-    apply_pipeline_layout,
-    apply_precision_args,
-    load_auto_bridge,
-)
+from miles.utils.megatron_bridge_utils import load_auto_bridge
 
 logger = logging.getLogger(__name__)
 
@@ -167,20 +163,11 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
     bridge = load_auto_bridge(args.hf_checkpoint)
     provider = bridge.to_megatron_provider(load_weights=False)
 
-    provider.tensor_model_parallel_size = args.backend.tensor_model_parallel_size
-    provider.pipeline_model_parallel_size = args.backend.pipeline_model_parallel_size
-    provider.expert_model_parallel_size = args.backend.expert_model_parallel_size
-    provider.expert_tensor_parallel_size = args.backend.expert_tensor_parallel_size
-    provider.sequence_parallel = args.backend.sequence_parallel
+    # the launch args of the full-parameter Bridge path; what follows is LoRA's own
+    _apply_bridge_runtime_config(provider, args)
+    # Bridge's builder takes it from the provider
     provider.virtual_pipeline_model_parallel_size = args.backend.virtual_pipeline_model_parallel_size
-    provider.context_parallel_size = args.backend.context_parallel_size
-    provider.gradient_accumulation_fusion = args.backend.gradient_accumulation_fusion
-    provider.recompute_granularity = args.backend.recompute_granularity
-    provider.recompute_method = args.backend.recompute_method
-    provider.recompute_num_layers = args.backend.recompute_num_layers
-    provider.recompute_modules = args.backend.recompute_modules
-    provider.distribute_saved_activations = args.backend.distribute_saved_activations
-    provider.attention_backend = args.backend.attention_backend
+    # TODO: the full-parameter path leaves these four to the provider
     provider.apply_rope_fusion = args.backend.apply_rope_fusion
     # Custom providers can bypass GPTModelProvider.provide() and its fusion checks.
     if not validate_rope_fusion_compatibility(provider):
@@ -188,7 +175,6 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
     provider.bias_activation_fusion = args.backend.bias_swiglu_fusion
     provider.moe_router_dtype = args.backend.moe_router_dtype
     provider.moe_router_use_torch_mm = args.backend.moe_router_use_torch_mm
-    provider.variable_seq_lengths = True
     provider.moe_token_dispatcher_type = "alltoall"
     provider.moe_router_load_balancing_type = "none"
     # The HF config can carry MTP layers; LoRA trains none and SGLang serves no MTP draft with LoRA, so build none.
@@ -205,9 +191,6 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
                 "dispatcher's permutation, which the fused kernel does not expose"
             )
         provider.moe_permute_fusion = False
-    apply_pipeline_layout(provider, args)
-    apply_dsa_backend_args(provider, args)
-    apply_precision_args(provider, args)
     provider.finalize()
 
     if is_multi_lora_enabled(args):
