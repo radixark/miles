@@ -555,6 +555,70 @@ class TestNonGpuPlacementGroups:
         assert info.pg_reordered_gpu_ids == list(range(4)) + list(range(4))
         assert info.resource == "TPU"
 
+    @pytest.mark.parametrize(
+        ("node_resources", "expected_host_amount"),
+        [
+            # Stock Ray advertises chips: a v7x 2x2x1 host is TPU:4 while torch_tpu sees 8 devices.
+            ([{"TPU": 4.0, "CPU": 48.0}, {"TPU": 4.0, "CPU": 48.0}], 4.0),
+            # A cluster that overrides the TPU resource to the device count.
+            ([{"TPU": 8.0, "CPU": 48.0}, {"TPU": 8.0, "CPU": 48.0}], 8.0),
+            # No TPU host alive yet (spot scale-up): request the device count and wait.
+            ([{"CPU": 12.0}], 8),
+        ],
+    )
+    def test_create_non_gpu_placement_group_reserves_what_each_host_advertises(
+        self, monkeypatch, node_resources, expected_host_amount
+    ):
+        """Each whole-slice bundle demands the host's Ray TPU amount, decoupled from the per-host device slots."""
+        created_bundles: list[list[dict]] = []
+
+        class _FakePG:
+            def ready(self):
+                return "ready-ref"
+
+        monkeypatch.setattr(
+            placement_group_module,
+            "placement_group",
+            lambda bundles, strategy="PACK": (created_bundles.append(bundles), _FakePG())[1],
+        )
+        monkeypatch.setattr(placement_group_module.ray, "get", lambda x: x)
+        monkeypatch.setattr(
+            placement_group_module,
+            "placement_group_table",
+            lambda pg: {"bundles_to_node_id": {0: "node-0", 1: "node-1"}},
+        )
+        nodes = [
+            {"NodeID": f"node-{i}", "NodeManagerAddress": f"10.4.{i}.6", "Alive": True, "Resources": resources}
+            for i, resources in enumerate(node_resources)
+        ]
+        nodes.append({"NodeID": "dead", "NodeManagerAddress": "10.4.9.6", "Alive": False, "Resources": {"TPU": 2.0}})
+        monkeypatch.setattr(placement_group_module.ray, "nodes", lambda: nodes)
+
+        info = placement_group_module._create_non_gpu_placement_group(16, resource_key="TPU", bundle_size=8)
+
+        assert created_bundles == [[{"TPU": expected_host_amount, "CPU": 8}] * 2]
+        assert info.pg_reordered_bundle_indices == [0] * 8 + [1] * 8
+        assert info.pg_reordered_gpu_ids == list(range(8)) + list(range(8))
+
+    def test_create_non_gpu_placement_group_rejects_hosts_advertising_different_amounts(self, monkeypatch):
+        """Whole-host bundles need one per-host amount; a mixed-size TPU cluster fails instead of hanging."""
+        monkeypatch.setattr(
+            placement_group_module,
+            "placement_group",
+            lambda *a, **kw: pytest.fail("placement_group should not be called for mixed TPU hosts"),
+        )
+        monkeypatch.setattr(
+            placement_group_module.ray,
+            "nodes",
+            lambda: [
+                {"Alive": True, "Resources": {"TPU": 4.0}},
+                {"Alive": True, "Resources": {"TPU": 8.0}},
+            ],
+        )
+
+        with pytest.raises(ValueError, match=r"same TPU amount, got \[4.0, 8.0\]"):
+            placement_group_module._create_non_gpu_placement_group(16, resource_key="TPU", bundle_size=8)
+
     @pytest.mark.parametrize(("num_devices", "bundle_size"), [(12, 8), (8, 0), (0, 8)])
     def test_create_non_gpu_placement_group_rejects_misaligned_device_counts(
         self, monkeypatch, num_devices, bundle_size
