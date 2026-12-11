@@ -28,10 +28,12 @@ ARG WHEELS_REPO=radixark/miles-wheels
 ARG WHEELS_TAG=cu130-torch214-x86_64
 # torch_tpu main + docker/tpu_patch/torch_tpu_job_local_worlds.patch (--update-weight-transfer-mode ici)
 # + docker/tpu_patch/torch_tpu_chunk_cat.patch (FSDP2's reduce-scatter copy-in)
-ARG TORCH_TPU_WHEELS_TAG=torch-tpu-e8468781a-pr6110-pr6728-v2
-ARG TORCH_TPU_WHEEL=torch_tpu-0.2.1.dev2026111702-cp312-cp312-manylinux_2_31_x86_64.whl
-# google/tpu-sync 742977dc built for torch 2.14 against that torch_tpu (--update-weight-transfer-mode tpu-sync); the
-# PyPI nightlies stop at torch 2.13 until google/tpu-sync#1737
+# + docker/tpu_patch/torch_tpu_empty_buffer_donation.patch (fused AdamW on empty FSDP shards)
+ARG TORCH_TPU_WHEELS_TAG=torch-tpu-e8468781a-pr6110-pr6728-ad9aef807
+ARG TORCH_TPU_WHEEL=torch_tpu-0.2.1.dev2026121101-cp312-cp312-manylinux_2_31_x86_64.whl
+# google/tpu-sync 742977dc built for torch 2.14 (--update-weight-transfer-mode tpu-sync) against torch_tpu
+# 0.2.1.dev2026111702, which differs from the wheel above only by ad9aef807; the PyPI nightlies stop at torch 2.13
+# until google/tpu-sync#1737
 ARG TPU_SYNC_WHEELS_TAG=tpu-sync-742977dc-torch214
 ARG TPU_SYNC_WHEEL=tpu_sync_torch-0.1.2.dev20261209010000-cp312-cp312-manylinux_2_31_x86_64.whl
 ARG TARGETARCH
@@ -59,9 +61,10 @@ print("\n".join(d for d in deps if re.match(r"[\w.-]+", d)[0].lower().replace("_
 
 # torch_tpu with job-local worlds (google-pytorch/torch_tpu#6110), so a trainer and an engine can share one slice
 # (ICI weight sync), and a _chunk_cat.out kernel (google-pytorch/torch_tpu#6728), without which the trainer's first
-# backward spends ~100 s compiling FSDP2's gradient copy-in per vocabulary-sized unit; same libtpu as the release.
+# backward spends ~100 s compiling FSDP2's gradient copy-in per vocabulary-sized unit, and upstream ad9aef807, without
+# which fused AdamW fails on its second step on ranks whose FSDP shard is empty; same libtpu as the release.
 # Rebuild: bazel build --config=wheel_release --config=no_rbe //ci/wheel:torch_tpu_wheel on google-pytorch/torch_tpu
-# e8468781a (main, 2026-11-03) with both patches applied in that order.
+# e8468781a (main, 2026-11-03) with the three patches applied in that order.
 RUN curl -fsSL -o "/tmp/${TORCH_TPU_WHEEL}" \
     "https://github.com/${WHEELS_REPO}/releases/download/${TORCH_TPU_WHEELS_TAG}/${TORCH_TPU_WHEEL}" && \
     pip install --no-deps --force-reinstall "/tmp/${TORCH_TPU_WHEEL}" && rm "/tmp/${TORCH_TPU_WHEEL}"
