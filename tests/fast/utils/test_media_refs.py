@@ -27,6 +27,7 @@ from miles.utils.media_refs import (
     has_message_media,
     materialize_media_ref,
     materialize_message_media,
+    media_identity,
     release_run_media,
     rollout_media_payload,
     run_media_dir,
@@ -445,3 +446,10 @@ def test_runs_without_a_shared_media_dir_have_no_run_media():
     args = _driver_args()
     assert run_media_dir(args) is None
     release_run_media(args)
+
+
+def test_a_media_identity_names_inline_bytes_whatever_their_header(tmp_path):
+    red, blue = _png_bytes("red"), _png_bytes("blue")
+    assert media_identity(_data_url(red)) == media_identity(_data_url(red, "application/octet-stream"))
+    assert media_identity(_data_url(red)) != media_identity(_data_url(blue))
+    assert media_identity(str(tmp_path / "a.png")) == str(tmp_path / "a.png")

@@ -12,6 +12,7 @@ from miles.rollout.session.samples.merge import (
     truncate_samples_by_total_tokens,
 )
 from miles.rollout.session.v2.session_state import SessionRegistryV2, SessionStateV2
+from miles.utils.media_refs import media_identity, stored_media_refs
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,8 @@ def build_leaf_material(
     already computed for its path, so that path is not re-rendered and re-tokenized.
     """
     material: list[Sample] = []
+    media_ids_by_node: dict[int, dict[str, list[str]] | None] = {}
+    identities: dict[str, str] = {}
     for leaf in state.tree.leaves():
         path = leaf.path_nodes()
         records = [node.record for node in path]
@@ -99,6 +102,9 @@ def build_leaf_material(
                 "response_id": leaf.response_id,
             },
         }
+        prompt_media_ids = {str(node.seq): _prompt_media_ids(node, media_ids_by_node, identities) for node in path}
+        if any(prompt_media_ids.values()):
+            flat["prompt_media_ids"] = prompt_media_ids
         if computed_mismatch is not None and leaf.seq in computed_mismatch:
             mismatch = computed_mismatch[leaf.seq]
         else:
@@ -112,3 +118,14 @@ def build_leaf_material(
         sample.metadata = {**(sample.metadata or {}), **flat}
         material.append(sample)
     return material
+
+
+def _prompt_media_ids(node, by_node: dict, identities: dict[str, str]) -> dict[str, list[str]] | None:
+    """The node's prompt media as identities, so an inline image's data URL is neither kept nor hashed twice."""
+    if node.seq not in by_node:
+        refs = stored_media_refs(node.record.request.get("messages") or []) or {}
+        by_node[node.seq] = {
+            key: [identities.get(ref) or identities.setdefault(ref, media_identity(ref)) for ref in values]
+            for key, values in refs.items()
+        } or None
+    return by_node[node.seq]
