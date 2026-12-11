@@ -100,6 +100,7 @@ def _tpu_sync_args(**overrides) -> Namespace:
         tpu_sync_group_size=16,
         tpu_sync_registration_timeout=120.0,
         tpu_sync_release_staging_hbm=True,
+        tpu_sync_num_groups=1,
     )
     defaults.update(overrides)
     return Namespace(**defaults)
@@ -324,7 +325,7 @@ def test_fault_tolerance_skips_errored_engine_and_excludes_from_dst_units() -> N
         protocol.transfer(iterator)
         assert not protocol.cell_updaters_of_cell_id["cell-0"].is_errored
         assert protocol.cell_updaters_of_cell_id["cell-1"].is_errored
-        assert ctrl.transfers[-1]["dst_units"] == [f"engine-cell-0/{r}" for r in range(4)]
+        assert ctrl.transfers[-1]["dst_units"] == [f"engine-cell-0-g0/{r}" for r in range(4)]
         assert [h for h, _ in eng0.calls] == ["tpu_sync.prepare_receive", "tpu_sync.install"]
         assert eng1.calls == []
 
@@ -332,6 +333,59 @@ def test_fault_tolerance_skips_errored_engine_and_excludes_from_dst_units() -> N
         fail_handlers[0].add("tpu_sync.prepare_receive")
         with pytest.raises(RuntimeError, match="failed on all rollout engines"):
             protocol.transfer(iterator)
+
+
+def test_layer_groups_keep_a_layer_together_and_put_unlayered_weights_first() -> None:
+    names = ["lm_head.weight", "model.layers.0.a", "model.layers.0.b", "model.layers.1.a", "model.layers.3.a"]
+    weights = [(name, torch.empty(1), None) for name in names]
+    groups = proto_mod._split_into_layer_groups(weights, 2)
+    assert [[name for name, _, _ in group] for group in groups] == [
+        ["lm_head.weight", "model.layers.0.a", "model.layers.0.b", "model.layers.1.a"],
+        ["model.layers.3.a"],
+    ]
+    # more groups than layers leaves no empty transfer round
+    assert len(proto_mod._split_into_layer_groups(weights, 8)) == 3
+
+
+def test_each_layer_group_is_its_own_transfer_to_its_own_receivers() -> None:
+    """An engine stages one group at a time: each group registers, transfers and installs on its own job."""
+    ctrl = _FakeController()
+    eng = _FakeEngine(ctrl)
+    protocol = UpdateWeightTpuSync(_tpu_sync_args(tpu_sync_num_groups=2))
+    protocol.connect(
+        rollout_engines=[eng],
+        engine_gpu_counts=[4],
+        engine_gpu_offsets=[0],
+        engine_cell_ids=["cell-0"],
+        parallel_state=None,
+        placement=None,
+        selector="all",
+    )
+    weights = [(f"model.layers.{i}.weight", torch.ones(4, 8, dtype=torch.bfloat16), (2, 0)) for i in range(2)]
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+        protocol.transfer(_FakeIterator(weights))
+        protocol.transfer(_FakeIterator(weights))
+
+    inits = [payload for handler, payload in eng.calls if handler == "tpu_sync.init_receiver"]
+    assert [(p["job_name"], list(p["weight_shapes"])) for p in inits] == [
+        ("engine-cell-0-g0", ["model.layers.0.weight"]),
+        ("engine-cell-0-g1", ["model.layers.1.weight"]),
+    ]
+    installs = [(p["job_name"], p["sync_uuid"]) for handler, p in eng.calls if handler == "tpu_sync.install"]
+    assert installs == [
+        ("engine-cell-0-g0", 2),
+        ("engine-cell-0-g1", 3),
+        ("engine-cell-0-g0", 4),
+        ("engine-cell-0-g1", 5),
+    ]
+    assert [t["uuid"] for t in ctrl.transfers] == [2, 3, 4, 5]
+    assert [t["src_units"] for t in ctrl.transfers[:2]] == [["trainer-g0/0"], ["trainer-g1/0"]]
+    # one trainer synchronizer per group, each bound only during its own round
+    assert [ws.events for ws in created_ws] == [["unbind", "bind", "unbind"], ["unbind", "bind", "unbind"]]
 
 
 def test_fail_fast_raises_on_single_engine_rejection_without_ft() -> None:

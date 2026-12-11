@@ -410,6 +410,16 @@ class RolloutRelatedConfig(BaseConfig):
         int,
         Arg(help="Tree broadcast group size for tpu-sync DCN weight transfer."),
     ] = 16
+    tpu_sync_num_groups: A[
+        int,
+        Arg(
+            help=(
+                "Transfer rounds per tpu-sync weight sync, each a contiguous range of layers. An engine stages one "
+                "round's weights in HBM at a time, so more rounds lower its staging peak; a model whose staging does "
+                "not fit next to its weights needs several."
+            )
+        ),
+    ] = 1
     tpu_sync_registration_timeout: A[
         float,
         Arg(help="Seconds to wait for trainer and rollout units to register with the tpu-sync controller."),

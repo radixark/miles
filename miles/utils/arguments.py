@@ -1758,6 +1758,7 @@ def miles_validate_args(args):
     ), f"--update-weights-timeout must be positive, got {args.update_weights_timeout!r}"
     assert args.tpu_sync_parallelism > 0, f"--tpu-sync-parallelism must be positive, got {args.tpu_sync_parallelism!r}"
     assert args.tpu_sync_group_size > 0, f"--tpu-sync-group-size must be positive, got {args.tpu_sync_group_size!r}"
+    assert args.tpu_sync_num_groups > 0, f"--tpu-sync-num-groups must be positive, got {args.tpu_sync_num_groups!r}"
     assert (
         args.tpu_sync_registration_timeout > 0
     ), f"--tpu-sync-registration-timeout must be positive, got {args.tpu_sync_registration_timeout!r}"
