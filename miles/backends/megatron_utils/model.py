@@ -888,6 +888,8 @@ def train(
     if parallel_state.indep_dp.size > 1:
         assert num_steps_per_rollout == 1, "indep_dp is incompatible with num_steps_per_rollout>1 currently"
 
+    after_train_step_hook = _load_after_train_step_hook(args)
+
     # Run training iterations till done.
     for step_id in range(num_steps_per_rollout):
 
@@ -914,6 +916,20 @@ def train(
                 enable_forward_pre_hook(model)
                 config.param_sync_func = param_sync_func
                 pre_hook_enabled = True
+
+        # On every rank, since the hook may run collectives; what it passes to log_metrics is logged with the step
+        # by the rank that logs it, and dropped elsewhere.
+        hook_metrics: dict[str, float] = {}
+        if after_train_step_hook is not None:
+            after_train_step_hook(
+                rollout_id,
+                step_id,
+                model,
+                optimizer,
+                opt_param_scheduler,
+                num_microbatches[step_id],
+                hook_metrics.update,
+            )
 
         mtp_losses = None
         mtp_depth_losses: list[float] = []
@@ -954,6 +970,9 @@ def train(
             if not disable_optimizer:
                 for param_group_id, param_group in enumerate(optimizer.param_groups):
                     extra_metrics[f"lr-pg_{param_group_id}"] = opt_param_scheduler.get_lr(param_group)
+            if clash := hook_metrics.keys() & (loss_dict.keys() | extra_metrics.keys() | {"grad_norm", "step"}):
+                raise ValueError(f"--custom-megatron-after-train-step-hook-path logged metrics miles logs: {clash}")
+            extra_metrics.update(hook_metrics)
 
             log_dict = log_train_step(
                 args=args,
@@ -990,6 +1009,15 @@ def train(
         optimizer.offload_optimizer_state_for_forward()
 
     return train_step_outcome
+
+
+def _load_after_train_step_hook(args: TrainerConfig) -> Callable[..., None] | None:
+    if (x := args.custom_megatron_after_train_step_hook_path) is None:
+        return None
+    from miles.utils.args.custom_view import compute_custom_function_config
+    from miles.utils.function_registry import load_function
+
+    return partial(load_function(x), compute_custom_function_config(args, x))
 
 
 def save(

@@ -287,13 +287,14 @@ the next run. Requires `--save`.
 
 ### 6. Hooking into the loop
 
-Three extension points override Megatron behavior without forking it:
+Four extension points override Megatron behavior without forking it:
 
 | Flag | Runs |
 |---|---|
 | `--custom-megatron-init-path` | After Megatron initialization |
 | `--custom-megatron-before-log-prob-hook-path` | Before every log-probability computation |
 | `--custom-megatron-before-train-step-hook-path` | Before every training step |
+| `--custom-megatron-after-train-step-hook-path` | After every training step |
 
 Typical uses: mixing in an auxiliary loss, instrumenting per-step metrics, clipping weights
 surgically. See [Customization](/user-guide/customization#megatron-hooks).
