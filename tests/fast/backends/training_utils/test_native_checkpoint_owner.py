@@ -14,6 +14,7 @@ def _make_actor(*, save: str | None = None, load: str | None = None) -> TorchNat
     actor.args = SimpleNamespace(
         debug_rollout_only=False,
         debug_train_only=False,
+        debug_skip_weight_update=False,
         ci_test=False,
         backend=SimpleNamespace(save=save, load=load, async_save=False),
     )
