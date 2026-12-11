@@ -203,19 +203,31 @@ async def test_command_timeout_keeps_episode_usable():
     assert "Command exceeded 90 seconds" in policy.requests[1]["messages"][3]["content"]
 
 
-class VerifierTimeoutEnvironment(Environment):
+class UnscoredEnvironment(Environment):
+    def __init__(self, *, success, error):
+        super().__init__()
+        self.evaluate_success, self.evaluate_error = success, error
+
     async def step(self, action):
         result = await super().step(action)
         if action.action_type == "evaluate":
-            result.observation.success = False
+            result.observation.success = self.evaluate_success
+            result.observation.error = self.evaluate_error
             result.reward = None
         return result
 
 
 @pytest.mark.asyncio
-async def test_verifier_timeout_remains_unscored():
+@pytest.mark.parametrize(
+    "success,error",
+    [(False, "verifier timed out"), (True, "verifier timed out"), (True, "")],
+    ids=["failed", "error_reported", "reward_missing"],
+)
+async def test_an_evaluate_without_a_verdict_remains_unscored(success, error):
+    """A scoring step that failed once is a sandbox failure; calling it a contract violation would stop the run."""
+    environment = UnscoredEnvironment(success=success, error=error)
     with pytest.raises(RuntimeError, match="verifier execution"):
-        await openenv_agent._episode(Policy(), VerifierTimeoutEnvironment(), SimpleNamespace, "task", {}, 3)
+        await openenv_agent._episode(Policy(), environment, SimpleNamespace, "task", {}, 3)
 
 
 @pytest.mark.asyncio

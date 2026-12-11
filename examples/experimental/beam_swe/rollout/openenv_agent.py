@@ -172,7 +172,8 @@ async def _episode(policy, environment, action_cls, task, request_kwargs, max_tu
                 output = result.observation.output or "(no output)"
             messages.append({"role": "tool", "tool_call_id": tool.id, "content": output[:20000]})
     result = await environment.step(action_cls(action_type="evaluate"))
-    if not result.observation.success:
+    # no verdict: the scoring step itself failed, which another episode may not repeat
+    if not result.observation.success or result.observation.error or result.reward is None:
         raise RuntimeError("Missing successful verifier execution")
     if result.observation.info.get("harness") != "tests/test.sh":
         raise ContractViolation("The server graded the task without its tests/test.sh")
