@@ -647,7 +647,6 @@ def main() -> None:
             "0.9",
             "--adam-beta2",
             adam_beta2,
-            "--rollout-external",
             "--rollout-external-engine-addrs",
             *engine_urls,
             "--rollout-external-engine-discovery-timeout",
