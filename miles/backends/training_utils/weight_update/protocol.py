@@ -29,6 +29,7 @@ class WeightTransferProtocol(ABC):
     # Opt in only when separate instances own independent transfer state.
     supports_receiver_pools: ClassVar[bool] = False
     use_weight_update_session: ClassVar[bool] = True
+    streams_buckets: ClassVar[bool] = True
     needs_base_resync_for_lora: bool = False
 
     def __init__(self, args: Namespace) -> None:
@@ -63,6 +64,10 @@ class WeightTransferProtocol(ABC):
     @abstractmethod
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None: ...
 
+    def transfer(self, hf_weight_iterator) -> None:
+        """Transfer all base weights directly when ``streams_buckets`` is False."""
+        raise NotImplementedError
+
     def after_base_weights(self) -> None:  # noqa: B027 — optional hook
         """Hook after the base-weight stream completes (e.g. await in-flight writes)."""
 
@@ -79,7 +84,7 @@ class WeightTransferProtocol(ABC):
 
 def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:
     mode = args.update_weight_transfer_mode
-    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"):
+    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "tpu-sync"):
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
     if mode == "broadcast_packed" and args.colocate:
         raise ValueError("broadcast_packed is a non-colocated weight transfer; drop --colocate or pick another mode")
@@ -99,6 +104,10 @@ def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:
         from miles.backends.training_utils.weight_update.protocols.ici import UpdateWeightFromIci
 
         return UpdateWeightFromIci(args)
+    if mode == "tpu-sync":
+        from miles.backends.training_utils.weight_update.protocols.tpu_sync import UpdateWeightTpuSync
+
+        return UpdateWeightTpuSync(args)
     if mode == "p2p":
         from miles.backends.training_utils.weight_update.protocols.p2p import UpdateWeightP2P
 
