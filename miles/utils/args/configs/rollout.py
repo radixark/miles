@@ -248,6 +248,15 @@ class RolloutRelatedConfig(BaseConfig):
             )
         ),
     ] = False
+    rollout_external_engine_discovery_timeout: A[
+        float,
+        Arg(
+            help=(
+                "Seconds to wait for each external rollout engine (--rollout-external-engine-addrs) to answer "
+                "/server_info during startup discovery."
+            )
+        ),
+    ] = 600.0
     custom_inference_engine_provider_path: A[
         CustomFunctionConfig | None,
         Arg(
