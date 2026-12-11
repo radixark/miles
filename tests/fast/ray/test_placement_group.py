@@ -469,6 +469,17 @@ class TestNonGpuPlacementGroups:
         return calls
 
     @staticmethod
+    def _tpu_args(**overrides) -> Namespace:
+        return TestCreatePlacementGroups._args(
+            **{
+                "use_critic": False,
+                "eval_num_gpus": 0,
+                "update_weight_transfer_mode": "disk-delta",
+                **overrides,
+            }
+        )
+
+    @staticmethod
     def _args_with_server_groups(
         groups: list[tuple[WorkerType, int, int, int]],
         *,
@@ -476,14 +487,12 @@ class TestNonGpuPlacementGroups:
         actor_num_gpus_per_node: int = 8,
         num_gpus_per_node: int = 8,
     ) -> Namespace:
-        args = TestCreatePlacementGroups._args(
-            use_critic=False,
+        args = TestNonGpuPlacementGroups._tpu_args(
             actor_num_nodes=1,
             actor_num_gpus_per_node=actor_num_gpus_per_node,
             rollout_num_gpus=rollout_num_gpus,
             rollout_num_gpus_per_engine=num_gpus_per_node,
             num_gpus_per_node=num_gpus_per_node,
-            eval_num_gpus=0,
         )
         args.sglang = SglangConfig(
             models=[
@@ -529,7 +538,7 @@ class TestNonGpuPlacementGroups:
                 ],
                 "TPU",
             ),
-            # Spot TPU nodes temporarily scaled to 0: wait for TPU rather than requesting nonexistent GPUs.
+            # No GPU nodes alive: stay on the platform key so whole-slice placement requires alive TPU hosts.
             ("TPU", [{"Alive": True, "Resources": {"CPU": 12}}], "TPU"),
             # Legacy single-host TPU launcher (`ray start --head --num-gpus 4`) advertises GPUs only.
             ("TPU", [{"Alive": True, "Resources": {"GPU": 4, "CPU": 48}}], "GPU"),
@@ -616,22 +625,19 @@ class TestNonGpuPlacementGroups:
         assert info.resource == "TPU"
 
     @pytest.mark.parametrize(
-        ("node_resources", "expected_host_amount", "expect_warning"),
+        ("node_resources", "expected_host_amount"),
         [
             # Stock Ray advertises chips (4.0 on v7x 2x2x1) alongside a CPU-only head and a zero-TPU node.
             (
                 [{"CPU": 12.0}, {"TPU": 0.0, "CPU": 12.0}, {"TPU": 4.0, "CPU": 48.0}, {"TPU": 4.0, "CPU": 48.0}],
                 4.0,
-                False,
             ),
             # A cluster that overrides the TPU resource to the device count.
-            ([{"CPU": 12.0}, {"TPU": 8.0, "CPU": 48.0}, {"TPU": 8.0, "CPU": 48.0}], 8.0, False),
-            # No TPU host alive yet (spot scale-up): warn, request the device count, and wait.
-            ([{"CPU": 12.0}], 8, True),
+            ([{"CPU": 12.0}, {"TPU": 8.0, "CPU": 48.0}, {"TPU": 8.0, "CPU": 48.0}], 8.0),
         ],
     )
     def test_create_non_gpu_placement_group_reserves_what_each_host_advertises(
-        self, monkeypatch, caplog, node_resources, expected_host_amount, expect_warning
+        self, monkeypatch, node_resources, expected_host_amount
     ):
         """Each whole-slice bundle demands the host's Ray TPU amount, decoupled from the per-host device slots."""
         nodes = [
@@ -643,35 +649,43 @@ class TestNonGpuPlacementGroups:
             monkeypatch, nodes=nodes, bundles_to_node_id={0: "node-0", 1: "node-1"}
         )
 
-        with caplog.at_level(logging.WARNING, logger="miles.ray.placement_group"):
-            info = placement_group_module._create_non_gpu_placement_group(16, resource_key="TPU", bundle_size=8)
+        info = placement_group_module._create_non_gpu_placement_group(16, resource_key="TPU", bundle_size=8)
 
         assert created_bundles == [([{"TPU": expected_host_amount, "CPU": 8}] * 2, "STRICT_SPREAD")]
         assert info.pg_reordered_bundle_indices == [0] * 8 + [1] * 8
         assert info.pg_reordered_gpu_ids == list(range(8)) + list(range(8))
-        warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
-        if expect_warning:
-            assert any("No alive Ray node advertises TPU" in msg and "never schedules" in msg for msg in warnings)
-        else:
-            assert warnings == []
 
-    def test_create_non_gpu_placement_group_rejects_hosts_advertising_different_amounts(self, monkeypatch):
-        """Whole-host bundles need one per-host amount; a mixed-size TPU cluster fails instead of hanging."""
+    @pytest.mark.parametrize(
+        ("nodes", "error_match"),
+        [
+            (
+                [
+                    {"Alive": True, "Resources": {"TPU": 4.0}},
+                    {"Alive": True, "Resources": {"TPU": 8.0}},
+                ],
+                r"same TPU amount, got \[4.0, 8.0\]",
+            ),
+            (
+                [
+                    {"Alive": True, "Resources": {"CPU": 12.0}},
+                    {"Alive": False, "Resources": {"TPU": 4.0}},
+                ],
+                r"No alive Ray node advertises TPU; start the TPU hosts first",
+            ),
+        ],
+    )
+    def test_create_non_gpu_placement_group_rejects_missing_or_mixed_host_amounts(
+        self, monkeypatch, nodes, error_match
+    ):
+        """Whole-host bundles fail fast when no alive host advertises TPU or hosts advertise differing amounts."""
         monkeypatch.setattr(
             placement_group_module,
             "placement_group",
-            lambda *a, **kw: pytest.fail("placement_group should not be called for mixed TPU hosts"),
+            lambda *a, **kw: pytest.fail("placement_group should not be called when host amounts are invalid"),
         )
-        monkeypatch.setattr(
-            placement_group_module.ray,
-            "nodes",
-            lambda: [
-                {"Alive": True, "Resources": {"TPU": 4.0}},
-                {"Alive": True, "Resources": {"TPU": 8.0}},
-            ],
-        )
+        monkeypatch.setattr(placement_group_module.ray, "nodes", lambda: nodes)
 
-        with pytest.raises(ValueError, match=r"same TPU amount, got \[4.0, 8.0\]"):
+        with pytest.raises(ValueError, match=error_match):
             placement_group_module._create_non_gpu_placement_group(16, resource_key="TPU", bundle_size=8)
 
     @pytest.mark.parametrize(("num_devices", "bundle_size"), [(12, 8), (8, 0), (0, 8)])
@@ -704,14 +718,12 @@ class TestNonGpuPlacementGroups:
         monkeypatch.setattr(placement_group_module, "_create_placement_group", _fake_gpu_create)
 
         self._patch_tpu_ray(monkeypatch, nodes=[{"Alive": True, "Resources": {"TPU": 8}}])
-        args = TestCreatePlacementGroups._args(
-            use_critic=False,
+        args = self._tpu_args(
             actor_num_nodes=1,
             actor_num_gpus_per_node=8,
             rollout_num_gpus=16,
             rollout_num_gpus_per_engine=8,
             num_gpus_per_node=8,
-            eval_num_gpus=0,
         )
         pgs = placement_group_module.create_placement_groups(args)
 
@@ -724,16 +736,29 @@ class TestNonGpuPlacementGroups:
         assert pgs["rollout"].pg_reordered_bundle_indices == [1] * 8 + [2] * 8
         assert pgs["rollout"].pg_reordered_gpu_ids == list(range(8)) + list(range(8))
 
+        # Native TPU cluster rejects --update-weight-transfer-mode ici before allocating STRICT_SPREAD bundles.
         non_gpu_calls.clear()
+        ici_args = self._tpu_args(
+            update_weight_transfer_mode="ici",
+            actor_num_nodes=1,
+            actor_num_gpus_per_node=8,
+            rollout_num_gpus=8,
+            rollout_num_gpus_per_engine=8,
+            num_gpus_per_node=8,
+        )
+        with pytest.raises(ValueError, match=r"requires --update-weight-transfer-mode disk-delta, got 'ici'"):
+            placement_group_module.create_placement_groups(ici_args)
+        assert non_gpu_calls == []
+        assert gpu_calls == []
+
         self._patch_tpu_ray(monkeypatch, nodes=[{"Alive": True, "Resources": {"GPU": 4}}])
-        legacy_args = TestCreatePlacementGroups._args(
-            use_critic=False,
+        legacy_args = self._tpu_args(
+            update_weight_transfer_mode="ici",
             rollout_external=True,
             actor_num_nodes=1,
             actor_num_gpus_per_node=4,
             num_gpus_per_node=4,
             rollout_num_gpus=0,
-            eval_num_gpus=0,
         )
         legacy_pgs = placement_group_module.create_placement_groups(legacy_args)
         assert gpu_calls == [4]
@@ -760,6 +785,32 @@ class TestNonGpuPlacementGroups:
     @pytest.mark.parametrize(
         ("overrides", "layout_override", "error_match"),
         [
+            # Shared-slice ICI cannot run on STRICT_SPREAD whole-slice bundles.
+            (
+                dict(
+                    update_weight_transfer_mode="ici",
+                    actor_num_nodes=1,
+                    actor_num_gpus_per_node=8,
+                    rollout_num_gpus=8,
+                    rollout_num_gpus_per_engine=8,
+                    num_gpus_per_node=8,
+                ),
+                None,
+                r"requires --update-weight-transfer-mode disk-delta, got 'ici'",
+            ),
+            # Other non-disk-delta weight transfer modes are rejected on whole-slice placement.
+            (
+                dict(
+                    update_weight_transfer_mode="broadcast",
+                    actor_num_nodes=1,
+                    actor_num_gpus_per_node=8,
+                    rollout_num_gpus=8,
+                    rollout_num_gpus_per_engine=8,
+                    num_gpus_per_node=8,
+                ),
+                None,
+                r"requires --update-weight-transfer-mode disk-delta, got 'broadcast'",
+            ),
             # Multi-host training is out of scope for single-host slices.
             (
                 dict(actor_num_nodes=2, actor_num_gpus_per_node=8, rollout_num_gpus=8, num_gpus_per_node=8),
@@ -849,8 +900,8 @@ class TestNonGpuPlacementGroups:
         ],
     )
     def test_resolve_non_gpu_bundle_size_rejects_invalid_layouts(self, overrides, layout_override, error_match):
-        """Non-GPU layout validation fails fast on invalid topologies, colocation, or non-whole-host engines."""
-        args = TestCreatePlacementGroups._args(**{"use_critic": False, "eval_num_gpus": 0, **overrides})
+        """Non-GPU layout validation fails fast on invalid transfer modes, topologies, colocation, or engines."""
+        args = self._tpu_args(**overrides)
         num_devices, rollout_offset = layout_override or get_placement_group_layout(args)
 
         with pytest.raises(ValueError, match=error_match):
@@ -949,9 +1000,7 @@ class TestNonGpuPlacementGroups:
         self._patch_tpu_ray(monkeypatch, nodes=[{"Alive": True, "Resources": {"TPU": 8}}])
         non_gpu_calls = self._record_non_gpu_create(monkeypatch)
 
-        args = TestCreatePlacementGroups._args(
-            **{"use_critic": False, "actor_num_nodes": 1, "eval_num_gpus": 0, **overrides}
-        )
+        args = self._tpu_args(**{"actor_num_nodes": 1, **overrides})
         placement_group_module.create_placement_groups(args)
 
         assert non_gpu_calls == [expected_call]

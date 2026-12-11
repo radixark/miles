@@ -29,6 +29,11 @@ def get_placement_group_layout(args) -> tuple[int, int]:
 
 
 def resolve_non_gpu_bundle_size(args, *, num_devices: int, rollout_offset: int, resource_key: str) -> int:
+    if args.update_weight_transfer_mode != "disk-delta":
+        raise ValueError(
+            f"Whole-slice {resource_key} placement requires --update-weight-transfer-mode disk-delta, "
+            f"got {args.update_weight_transfer_mode!r}."
+        )
     if args.colocate and not args.debug_train_only and not args.rollout_external and not args.debug_rollout_only:
         raise ValueError(
             f"Colocated {resource_key} placement (--colocate) is not supported; use non-colocated single-host slices."

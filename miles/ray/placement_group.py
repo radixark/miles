@@ -170,9 +170,9 @@ def _resolve_accelerator_resource() -> tuple[str, list[dict]]:
 
     Legacy single-host TPU launchers pass ``ray start --num-gpus`` (which may coexist with
     Ray auto-detected TPUs on the same node) and stay on the ``"GPU"`` path. Clusters
-    mixing GPU nodes with native non-GPU accelerator nodes are rejected. When neither
-    GPUs nor platform accelerators are currently advertised (e.g., spot nodes scaling up),
-    keep the platform key so placement groups wait for it.
+    mixing GPU nodes with native non-GPU accelerator nodes are rejected. When no node
+    advertises GPUs, keep the platform key so whole-slice placement resolves (or requires)
+    the advertised host amount.
     """
     key = current_platform.ray_accelerator_resource
     if key == "GPU":
@@ -190,14 +190,12 @@ def _resolve_accelerator_resource() -> tuple[str, list[dict]]:
     return key, alive_resources
 
 
-def _resolve_host_accelerator_amount(resource_key: str, *, bundle_size: int, alive_resources: list[dict]) -> float:
+def _resolve_host_accelerator_amount(resource_key: str, *, alive_resources: list[dict]) -> float:
     """Return the amount of ``resource_key`` that Ray advertises on one whole host.
 
     Ray's per-host accelerator count is not Miles' per-host device count: stock Ray counts TPU
     chips (4 on a v7x 2x2x1 host) while torch_tpu exposes one device per TensorCore (8 there).
     A whole-host bundle therefore demands what the host advertises, not ``bundle_size``.
-    When no alive node advertises the key yet (e.g., spot nodes scaling up), fall back to
-    ``bundle_size`` so the placement group waits for the hosts to appear.
     """
     amounts = {resources[resource_key] for resources in alive_resources if resources.get(resource_key, 0) > 0}
     if len(amounts) > 1:
@@ -206,12 +204,10 @@ def _resolve_host_accelerator_amount(resource_key: str, *, bundle_size: int, ali
             f"{resource_key} amount, got {sorted(amounts)}."
         )
     if not amounts:
-        logger.warning(
-            f"No alive Ray node advertises {resource_key}; requesting {bundle_size} {resource_key} per host "
-            f"(--num-gpus-per-node) and waiting for hosts. If your hosts advertise fewer {resource_key} "
-            f"(e.g., Ray counts chips, not devices), this never schedules: start the {resource_key} hosts first."
+        raise ValueError(
+            f"No alive Ray node advertises {resource_key}; start the {resource_key} hosts first "
+            f"so whole-slice placement can determine the per-host {resource_key} resource amount."
         )
-        return bundle_size
     return amounts.pop()
 
 
@@ -229,9 +225,7 @@ def _create_non_gpu_placement_group(
     )
     if alive_resources is None:
         alive_resources = [node.get("Resources", {}) for node in ray.nodes() if node.get("Alive")]
-    host_amount = _resolve_host_accelerator_amount(
-        resource_key, bundle_size=bundle_size, alive_resources=alive_resources
-    )
+    host_amount = _resolve_host_accelerator_amount(resource_key, alive_resources=alive_resources)
     num_bundles = num_devices // bundle_size
     # each bundle reserves a whole host's accelerators, while `bundle_size` worker slots address its devices
     bundles = [{resource_key: host_amount, "CPU": bundle_size} for _ in range(num_bundles)]
