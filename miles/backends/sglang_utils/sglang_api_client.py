@@ -515,6 +515,12 @@ class SGLangApiClient:
         adapter-only session (no quant unpack; base tensors rejected)."""
         return await self._make_request("begin_weight_update", {"selector": selector, "sync_base": sync_base})
 
+    async def plugin_weight_update(self, handler: str, payload: dict, flush_cache: bool = False):
+        """Invoke a platform weight-update handler registered via /plugin_weight_update."""
+        return await self._make_request(
+            "plugin_weight_update", {"handler": handler, "payload": payload, "flush_cache": flush_cache}
+        )
+
     async def end_weight_update(self, expected_lora_checksums=None):
         """Close the weight-update session: re-finalize base weights (sync_base
         sessions) and apply the streamed LoRA stash."""
