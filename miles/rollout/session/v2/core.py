@@ -50,6 +50,7 @@ class SessionCoreV2(SessionCore):
         *,
         use_addition_r3=False,
         output_store=None,
+        image_token_counter=None,
     ):
         super().__init__(
             backend,
@@ -58,6 +59,7 @@ class SessionCoreV2(SessionCore):
             session_server_instance_id,
             use_addition_r3=use_addition_r3,
             output_store=output_store,
+            image_token_counter=image_token_counter,
         )
         # Import-path only in production: function_registry is process-local.
         self.sample_picker = load_function(config.session_sample_picker_path, sync_required=True)
@@ -248,7 +250,7 @@ class SessionCoreV2(SessionCore):
         )
         await self._take_store_ref(session, request_body, result)
 
-        completion = extract_flagged_completion(session, request_body, result)
+        completion = extract_flagged_completion(session, request_body, result, self.image_token_counter)
         # Non-200 (e.g. 400 context too long) passes through unrecorded so the
         # agent can retry or handle the error.
         if completion is None:

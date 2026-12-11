@@ -32,6 +32,7 @@ from miles.rollout.session.errors import (
     UpstreamGenerationAbortedError,
     UpstreamResponseError,
 )
+from miles.rollout.session.image_expansion import ImageTokenCounter, assert_engine_expansion_matches
 from miles.rollout.session.linear_trajectory import LinearTrajectory, SessionRegistry
 from miles.rollout.session.request_args import ClientResponseIntent, filter_turn_args, parse_chat_request
 from miles.rollout.session.samples.codec import COMPUTED_FIELDS, ROLLOUT_SAMPLING_MASK_FIELDS, encode_samples
@@ -243,7 +244,9 @@ def _check_routed_experts_forcing_honored(meta_info: dict) -> None:
         )
 
 
-def extract_flagged_completion(session, request_body: dict, result: dict) -> tuple | None:
+def extract_flagged_completion(
+    session, request_body: dict, result: dict, image_token_counter: ImageTokenCounter | None = None
+) -> tuple | None:
     completion = None
     try:
         if result["status_code"] == 200:
@@ -252,6 +255,8 @@ def extract_flagged_completion(session, request_body: dict, result: dict) -> tup
             if "routed_experts_session_key" in request_body:
                 _check_routed_experts_forcing_honored(choice["meta_info"])
             adopt_token_space_prompt(request_body, choice)
+            if image_token_counter is not None:
+                assert_engine_expansion_matches(request_body, image_token_counter)
     except Exception:
         _record_model_call(session, failed=True)
         raise
@@ -275,6 +280,7 @@ class SessionCore:
         *,
         use_addition_r3=False,
         output_store=None,
+        image_token_counter: ImageTokenCounter | None = None,
     ):
         self.backend = backend
         self.registry = registry
@@ -285,6 +291,8 @@ class SessionCore:
         self.use_addition_r3 = use_addition_r3
         # The output store client deleting what this server's sessions did not hand over; None without one.
         self._output_store = output_store
+        # Counts each new image's tokens to check the engine's expansion; None where the family cannot be counted.
+        self.image_token_counter = image_token_counter
 
     async def _take_store_ref(self, session, request_body: dict, result: dict) -> None:
         """Record the output store ref of a proxied response before anything can drop the response."""
@@ -546,7 +554,7 @@ class SessionCore:
         await self._take_store_ref(session, request_body, result)
 
         try:
-            completion = extract_flagged_completion(session, request_body, result)
+            completion = extract_flagged_completion(session, request_body, result, self.image_token_counter)
         except RoutingReplayForcingRefusedError as exc:
             logger.error(f"Session {session_id}: {exc}; its sample will be aborted")
             async with session.lock:

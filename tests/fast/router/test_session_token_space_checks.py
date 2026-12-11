@@ -66,8 +66,9 @@ def user_turn(payload: bytes | None, text: str, mime_type: str = "image/png") ->
 class TokenSpaceChatBackend:
     """An engine that expands each image placeholder after mm_token_expansion_start_len as its processor does."""
 
-    def __init__(self, vlm):
+    def __init__(self, vlm, *, count_bias_on_call: dict[int, int] | None = None):
         self.vlm = vlm
+        self.count_bias_on_call = count_bias_on_call or {}
         self.calls: list[dict[str, Any]] = []
         self.host = "127.0.0.1"
         self.port = find_available_port(32000)
@@ -108,7 +109,8 @@ class TokenSpaceChatBackend:
         start = payload["mm_token_expansion_start_len"]
         images = (stored_media_refs(payload["messages"]) or {}).get("images", [])
         tail = prompt[start:]
-        counts = iter([self._count(path) for path in images[len(images) - tail.count(self.vlm.pad_id) :]])
+        bias = self.count_bias_on_call.get(len(self.calls) - 1, 0)
+        counts = iter([self._count(path) + bias for path in images[len(images) - tail.count(self.vlm.pad_id) :]])
         expanded = []
         for token_id in tail:
             expanded.extend([token_id] * next(counts) if token_id == self.vlm.pad_id else [token_id])
@@ -175,8 +177,8 @@ def server_args(shared_media_dir: Path, **extra) -> dict[str, Any]:
 
 
 @contextmanager
-def session_server(vlm, shared_media_dir: Path, *, backend: TokenSpaceChatBackend | None = None, **extra):
-    backend = backend or TokenSpaceChatBackend(vlm)
+def session_server(vlm, shared_media_dir: Path, *, count_bias_on_call: dict[int, int] | None = None, **extra):
+    backend = TokenSpaceChatBackend(vlm, count_bias_on_call=count_bias_on_call)
     backend.start()
     args = SimpleNamespace(**server_args(shared_media_dir, **extra))
     try:
@@ -210,6 +212,46 @@ SHOT1_TWIN = png(120, 80, (200, 190, 180))
 
 
 INLINE = {"inline_media": True}
+
+
+class TestEngineExpansionCheck:
+    @pytest.mark.parametrize("media", [{}, INLINE], ids=["shared", "inline"])
+    def test_matching_expansions_pass_across_turns(self, vlm, tmp_path, media):
+        with session_server(vlm, tmp_path, **media) as env:
+            session_id = _create_session(env.url)
+            first = [user_turn(SHOT1, "one")]
+            response = chat(env, session_id, first)
+            assert response.status_code == 200, response.content
+            second = first + [response.json()["choices"][0]["message"], user_turn(SHOT2, "two")]
+            assert chat(env, session_id, second).status_code == 200
+            (sample,) = collect(env, session_id)
+            assert len(sample.multimodal_inputs["images"]) == 2
+
+    @pytest.mark.parametrize("media", [{}, INLINE], ids=["shared", "inline"])
+    def test_a_first_turn_expanded_differently_fails(self, vlm, tmp_path, media):
+        with session_server(vlm, tmp_path, count_bias_on_call={0: 1}, **media) as env:
+            session_id = _create_session(env.url)
+            response = chat(env, session_id, [user_turn(SHOT1, "one")])
+            assert response.status_code == 502
+            assert b"expanded prompt differs" in response.content
+
+    @pytest.mark.parametrize("media", [{}, INLINE], ids=["shared", "inline"])
+    def test_a_new_image_expanded_differently_after_the_prefix_fails(self, vlm, tmp_path, media):
+        with session_server(vlm, tmp_path, count_bias_on_call={1: -1}, **media) as env:
+            session_id = _create_session(env.url)
+            first = [user_turn(SHOT1, "one")]
+            response = chat(env, session_id, first)
+            assert response.status_code == 200, response.content
+            second = first + [response.json()["choices"][0]["message"], user_turn(SHOT2, "two")]
+            response = chat(env, session_id, second)
+            assert response.status_code == 502
+            assert b"expanded prompt differs" in response.content
+
+    @pytest.mark.parametrize("media", [{}, INLINE], ids=["shared", "inline"])
+    def test_families_it_cannot_count_keep_the_prefix_check(self, vlm, tmp_path, media):
+        with session_server(vlm, tmp_path, count_bias_on_call={0: 1}, tito_model="default", **media) as env:
+            session_id = _create_session(env.url)
+            assert chat(env, session_id, [user_turn(SHOT1, "one")]).status_code == 200
 
 
 class TestScreenshotFolding:
