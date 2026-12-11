@@ -3,11 +3,6 @@ title: Beam 1.0
 sidebarTitle: Beam 1.0
 description: Launch recipes for Reflection's Beam 1.0 (501B MoE, 23B active) — full-parameter BF16 GRPO on 96 or 64 H200 GPUs, and LoRA on 32.
 ---
-The complete Beam RL implementation is open at the Miles pull request:
-[`radixark/miles#4149`](https://github.com/radixark/miles/pull/4149), branch
-[`beam-support`](https://github.com/radixark/miles/tree/beam-support). The scripts and image
-below come from that branch.
-
 ## 1. Model Introduction
 
 [Beam-1.0-501B-A23B](https://huggingface.co/reflection/Beam-1.0-501B-A23B) is Reflection's 501B-parameter MoE model (23B active) with a 1M-token context window, released in BF16, FP8 and NVFP4. miles trains the BF16 checkpoint, either the full model or a LoRA adapter on the frozen base, and loads it straight from HF through Megatron-Bridge, with no offline `torch_dist` conversion.
@@ -33,29 +28,27 @@ The Beam bridge loads only this BF16 checkpoint; the FP8 and NVFP4 releases are 
 
 ### 3.1 Checkpoint and data
 
-There is no separate download step: the `full-train` commands in section 4 fetch the checkpoint into `--model-dir` and DAPO-Math-17K and AIME25 into `--data-dir`, then train. Every node must see both at the same path, and the checkpoint needs no Megatron conversion — the trainer reads it through the Beam bridge at startup.
+There is no separate download step: the `full-train` commands in section 4 fetch the checkpoint into `Beam-1.0-501B-A23B/` under `--model-dir` and DAPO-Math-17K and AIME25 into `--data-dir`, then train. Every node must see both at the same path, and the checkpoint needs no Megatron conversion — the trainer reads it through the Beam bridge at startup.
 
 The fetch also writes `aime-2025/aime-2025-answer-format.jsonl`, the AIME25 problems wrapped in the training prompts' answer-format instruction, which the evals read.
 
 To stage the download on its own — to finish it before claiming the cluster, or to share one copy between the recipes — `prepare` does that part alone, and `run_beam_lora.py prepare` is identical.
 
-### 3.2 SGLang
+### 3.2 Image
 
-The engine needs the Beam support on SGLang's [`beam-miles`](https://github.com/sgl-project/sglang/tree/beam-miles) branch.
-
-The `radixark/miles:beam` image (multi-arch, built on `radixark/miles:v0.1.2` by `docker/Dockerfile.beam`) carries it and the recipe code:
+Use the `radixark/miles:dev` image. Its `sglang-miles` build serves Beam in BF16, with LoRA adapters on the Triton MoE runner:
 
 ```bash
-docker pull radixark/miles:beam
+docker pull radixark/miles:dev
 ```
 
 ## 4. Launch
 
 ### 4.1 Bring up the Ray cluster
 
-Run `radixark/miles:beam` on every node, with the checkpoint, the datasets and `--output-dir` on shared storage.
+Run `radixark/miles:dev` on every node, with the checkpoint, the datasets and `--output-dir` on shared storage.
 
-Pass `--join-ray-workers` and the launcher builds the cluster itself, ssh-ing every host in `--ray-hostfile` (default `/root/mpi_rack_hostfile`) into it before submitting the job; skip the rest of this section. Without that flag the launchers only submit, so bring the cluster up yourself:
+Pass `--join-ray-workers` and the launcher builds the cluster itself, ssh-ing every host in `--ray-hostfile` (default `/root/mpi_rack_hostfile`) into it before submitting the job; skip the rest of this section. Without that flag the launchers start no Ray, so bring the cluster up yourself:
 
 ```bash
 # on the head node
@@ -66,13 +59,15 @@ ray start --address=${MASTER_ADDR}:6379 --node-ip-address ${WORKER_IP} --num-gpu
 
 `ray status` on the head must list 96, 64 or 32 GPUs before launching, for 4.2, 4.3 and 4.4 respectively.
 
+Run the launcher on the head node: it submits the job to the Ray dashboard at `127.0.0.1:8265`, unless `RAY_ADDRESS` names another address.
+
 ### 4.2 Full parameter, 12 nodes
 
-`full-train` downloads the checkpoint and datasets if they are not already in place, then runs on twelve 8×H200 nodes: eight train and four host two rollout engines. Each trainer node needs at least 2 TB free on node-local NVMe for the optimizer state, at `/scratch/beam-optimizer` by default (`--optimizer-disk-dir`):
+`full-train` downloads the checkpoint and datasets if they are not already in place, then runs on twelve 8×H200 nodes: eight train and four host two rollout engines. Each trainer node keeps about 0.5 TB of optimizer state on node-local NVMe (8 bytes per parameter), at `/scratch/beam-optimizer` by default (`--optimizer-disk-dir`):
 
 ```bash
 MASTER_ADDR=<head ip> python scripts/run_beam.py full-train --num-rollout 100 \
-    --model-dir /root/models/Beam --data-dir /root/datasets \
+    --model-dir /root/models --data-dir /root/datasets \
     --output-dir /root/shared_data/beam-run
 ```
 
@@ -84,7 +79,7 @@ Training is asynchronous (`train_async.py`): the next rollout generates while th
 
 ```bash
 MASTER_ADDR=<head ip> python scripts/run_beam.py full-train --colocate --num-rollout 100 \
-    --model-dir /root/models/Beam --data-dir /root/datasets \
+    --model-dir /root/models --data-dir /root/datasets \
     --output-dir /root/shared_data/beam-colocate-run
 ```
 
@@ -94,9 +89,13 @@ MASTER_ADDR=<head ip> python scripts/run_beam.py full-train --colocate --num-rol
 
 ```bash
 MASTER_ADDR=<head ip> python scripts/run_beam_lora.py full-train --num-rollout 100 \
-    --model-dir /root/models/Beam --data-dir /root/datasets \
+    --model-dir /root/models --data-dir /root/datasets \
     --output-dir /root/shared_data/beam-lora-run
 ```
+
+### 4.5 Resume
+
+`--resume` continues a run from the last checkpoint in its `--output-dir`: `run_beam.py` from the latest full checkpoint, `run_beam_lora.py` from the highest-numbered `iter_*/adapter`. Both restore the optimizer, the LR schedule and the rollout position, so `--num-rollout` stays the total. Give a new run a fresh `--output-dir`: the launchers refuse one that already holds a checkpoint.
 
 ## 5. Recipe Configuration
 
@@ -139,7 +138,7 @@ The engines serve BF16 with Triton attention and MoE. Each engine takes its shar
 --sglang-chunked-prefill-size 8192
 --sglang-max-running-requests 128      # 256 / engines: 128, colocated 64, LoRA 256
 --sglang-cuda-graph-max-bs-decode 128  # same as max-running-requests
---update-weight-transfer-mode broadcast
+--update-weight-transfer-mode broadcast  # not used with --colocate (CUDA IPC)
 --update-weights-interval 1
 ```
 
@@ -152,10 +151,12 @@ The engines serve BF16 with Triton attention and MoE. Each engine takes its shar
 --expert-model-parallel-size 16
 --expert-tensor-parallel-size 1        # expert LoRA is wrong under expert-TP > 1 in Megatron-Bridge
 --lr 1e-4 --min-lr 1e-5 --lr-decay-style cosine --lr-warmup-iters 10 --lr-decay-iters 400
---use-rollout-routing-replay --use-miles-router
+--use-rollout-routing-replay
 ```
 
 The adapter's optimizer state stays on the GPUs, so the NVMe flags of 5.3 are dropped, and each weight update sends only the adapter (~8.7 GiB).
+
+Under LoRA, `--calculate-per-token-loss` does not normalize over a step's tokens: miles' Megatron-Bridge LoRA setup does not pass the flag on to the model, so with the recipe's one response per microbatch, each response's loss is averaged over its own tokens, and then over the responses.
 
 ## 6. Pairs Well With
 

@@ -68,6 +68,19 @@ def test_fused_selection_cannot_silently_expand():
     assert adapter_targets == ["decoder.layers.*.self_attention.linear_q"]
 
 
+def test_canonical_lora_refuses_a_projection_its_fused_module_cannot_split():
+    """An attention gate_proj fused into linear_qkv would otherwise be named as the MLP's linear_fc1_gate, a
+    module the attention block does not have, and train with no adapter."""
+    projections = ("q", "gate", "k", "v")
+    qgkv = _mapping(
+        "decoder.layers.*.self_attention.linear_qkv.weight",
+        *(f"model.layers.*.self_attn.{p}_proj.weight" for p in projections),
+    )
+    targets = [f"model.layers.*.self_attn.{p}_proj" for p in projections]
+    with pytest.raises(AssertionError, match="no split adapter for .*gate_proj.* in linear_qkv"):
+        _resolve(targets, [qgkv], ["decoder.layers.0.self_attention.linear_qkv.weight"], canonical=True)
+
+
 @pytest.mark.parametrize("grouped", [True, False], ids=["grouped", "sequential"])
 def test_expert_representations_are_alternatives(grouped):
     target = "model.layers.*.mlp.experts.*.down_proj"

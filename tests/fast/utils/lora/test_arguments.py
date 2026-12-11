@@ -156,6 +156,31 @@ def _single_lora_args(**overrides):
     return Namespace(**(args | overrides))
 
 
+@pytest.mark.parametrize(
+    "targets,debug_rollout_only,refused",
+    [
+        (["model.layers.*.self_attn.o_proj", "lm_head"], False, True),
+        (["model.layers.*.self_attn.o_proj"], False, False),
+        (["lm_head"], True, False),
+    ],
+    ids=["head_adapter", "no_head_adapter", "rollout_only"],
+)
+def test_beam_training_refuses_an_adapter_on_the_output_layer(monkeypatch, targets, debug_rollout_only, refused):
+    """Beam's trainer would add a head adapter after the logit softcap and SGLang before it, with no error."""
+    hf_config = SimpleNamespace(model_type="beam", to_dict=lambda: {"model_type": "beam"})
+    monkeypatch.setattr(lora_arguments, "load_hf_config", lambda path: hf_config)
+    monkeypatch.setattr(lora_arguments, "_resolve_lora_targets", lambda args, config: targets)
+    monkeypatch.setattr(
+        "miles.backends.megatron_utils.lora.target_modules.check_fused_lora_selection", lambda *a, **k: None
+    )
+    args = _single_lora_args(debug_rollout_only=debug_rollout_only, experts_shared_outer_loras=False)
+    if refused:
+        with pytest.raises(ValueError, match="softcaps the logits"):
+            validate_lora_args(args)
+    else:
+        validate_lora_args(args)
+
+
 def test_a_relative_adapter_path_is_made_absolute_before_alpha_is_resolved(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "source").mkdir()

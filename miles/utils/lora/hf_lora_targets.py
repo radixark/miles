@@ -42,6 +42,8 @@ class _HfLoraModelSpec:
     tinker_name_renames: tuple[tuple[str, str], ...] = ()
     component_rows_by_fused_module: Callable[[dict], tuple[tuple[str, tuple[int, ...]], ...]] = lambda config: ()
     packed_expert_gate_up_layout: str | None = None
+    # set when the trainer cannot adapt the output layer as SGLang serves it; the value is the reason
+    unembed_refusal: str | None = None
 
 
 # official Tinker exports (checked against SDK 0.36 exports): HF names except the head and the stacked 3D experts
@@ -283,6 +285,17 @@ def _mimo_v2_targets(config):
     return _QKVO_ATTENTION, tuple(mlp)
 
 
+def _beam_targets(config):
+    # The attention output gate is a separate HF projection, fused with q/k/v in Megatron's linear_qkv.
+    attention = _prefix_paths("self_attn", "q_proj", "k_proj", "v_proj", "gate_proj", "o_proj")
+    mlp = []
+    if "dense" in config["mlp_layer_types"]:
+        mlp.extend(_DENSE_MLP)
+    if "sparse" in config["mlp_layer_types"]:
+        mlp.extend(_ROUTED_EXPERTS)
+    return attention, tuple(mlp)
+
+
 _HF_LORA_MODELS = {
     "llama": _HfLoraModelSpec(_dense_targets),
     "qwen2": _HfLoraModelSpec(_dense_targets),
@@ -350,6 +363,11 @@ _HF_LORA_MODELS = {
         _glm5_next_targets, layer_prefix="model.language_model.layers.*", unwrap_text_config=True
     ),
     "mimo_v2": _HfLoraModelSpec(_mimo_v2_targets),
+    "beam": _HfLoraModelSpec(
+        _beam_targets,
+        unembed_refusal="the trainer softcaps the logits inside the output layer, so its adapter would be added "
+        "after the cap, while SGLang caps after the adapter",
+    ),
     "inkling_text": _HfLoraModelSpec(_inkling_targets, default_train_unembed=True),
     "inkling_model": _HfLoraModelSpec(_inkling_targets, default_train_unembed=True),
     "inkling_mm_model": _HfLoraModelSpec(
@@ -390,6 +408,16 @@ def unembed_lora_targets(targets: list[str], hf_config: dict) -> list[str]:
     spec = _HF_LORA_MODELS.get(hf_config["model_type"])
     unembed = spec.unembed if spec is not None else _HfLoraModelSpec.unembed
     return [target for target in targets if matches_lora_target(unembed, target)]
+
+
+def assert_unembed_lora_is_supported(targets: list[str], hf_config: dict) -> None:
+    spec = _HF_LORA_MODELS.get(hf_config["model_type"])
+    adapted = unembed_lora_targets(targets, hf_config)
+    if adapted and spec is not None and spec.unembed_refusal is not None:
+        raise ValueError(
+            f"LoRA on the output layer ({adapted}) is not supported for {hf_config['model_type']}: "
+            f"{spec.unembed_refusal}; leave it out of --target-modules, e.g. --target-modules attn,mlp"
+        )
 
 
 def resolve_hf_lora_targets(
