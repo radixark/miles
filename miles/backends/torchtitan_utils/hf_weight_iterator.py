@@ -12,6 +12,7 @@ import safetensors
 import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor.placement_types import _StridedShard
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 from miles.backends.fsdp_utils.dtensor import gather_full_param
@@ -296,9 +297,11 @@ def _fsdp_dim0_block(param: torch.Tensor) -> tuple[int, int] | None:
     """Return ``(count, index)`` if this rank holds even dim-0 block ``index`` of ``count``, else ``None``."""
     if not isinstance(param, DTensor) or param.ndim < 2:
         return None
-    if any(not (isinstance(p, Replicate) or (type(p) is Shard and p.dim == 0)) for p in param.placements):
+    # FSDP over EP-sharded experts shards dim 0 again as a _StridedShard, which is still a contiguous dim-0 block
+    dim0 = [isinstance(p, (Shard, _StridedShard)) and p.dim == 0 for p in param.placements]
+    if any(not (isinstance(p, Replicate) or is_dim0) for p, is_dim0 in zip(param.placements, dim0, strict=True)):
         return None
-    count = math.prod(param.device_mesh.size(d) for d, p in enumerate(param.placements) if type(p) is Shard)
+    count = math.prod(param.device_mesh.size(d) for d, is_dim0 in enumerate(dim0) if is_dim0)
     if count <= 1 or param.shape[0] % count != 0:
         return None
     if param.device_mesh.ndim == 1:

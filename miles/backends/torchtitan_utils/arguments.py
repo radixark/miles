@@ -244,7 +244,7 @@ def _validate_platform_args(args) -> None:
     # ranks (efsdp = 1) puts EP shard i % k, whole, on rank i; a smaller EP group splits each shard over efsdp
     num_trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
     replica_ranks = num_trainer_ranks // args.dp_replicate_size
-    if args.expert_model_parallel_size not in (1, replica_ranks):
+    if args.update_weight_transfer_mode == "ici" and args.expert_model_parallel_size not in (1, replica_ranks):
         raise ValueError(
             f"--expert-model-parallel-size {args.expert_model_parallel_size} must be 1 or {replica_ranks} (the "
             f"trainer's {num_trainer_ranks} ranks / --dp-replicate-size {args.dp_replicate_size}) on "
