@@ -18,6 +18,7 @@ from miles.rollout.session.core import (
     proxy_result_to_response,
 )
 from miles.rollout.session.errors import OutputStoreContractError, SessionNotFoundError, TokenizationError
+from miles.rollout.session.image_replay import validate_image_response
 from miles.rollout.session.request_args import filter_turn_args, parse_chat_request
 from miles.rollout.session.samples.codec import COMPUTED_FIELDS_V2, ROLLOUT_SAMPLING_MASK_FIELDS, encode_samples
 from miles.rollout.session.types import GetSessionResponse, SessionRecord
@@ -216,6 +217,10 @@ class SessionCoreV2(SessionCore):
             response_intent = prepared.response_intent
             request_messages = request_body.get("messages", [])
             prompt_token_ids = request_body["input_ids"]
+            image_adapter = tito_tokenizer.multimodal_adapter
+            if image_adapter is not None:
+                # Launch-selected preprocessing owns this backend contract, overriding client defaults.
+                request_body.update(image_adapter.backend_request_args(request_messages))
             logger.debug("Using TITO input_ids: %d tokens", len(prompt_token_ids))
 
             checkpoint_token_ids = attach_parent.token_ids if attach_parent is not None else []
@@ -245,6 +250,7 @@ class SessionCoreV2(SessionCore):
             return proxy_result_to_response(result)
 
         response, choice, assistant_message, completion_token_ids = extract_completion(result)
+        validate_image_response(image_adapter, messages=request_messages, tokens=prompt_token_ids, response=response)
         assistant_message = tito_tokenizer.postprocess_completion(
             choice=choice,
             assistant_message=assistant_message,

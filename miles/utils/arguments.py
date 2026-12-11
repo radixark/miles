@@ -1417,6 +1417,8 @@ def miles_validate_args(args):
     args.allow_stop_token_replace = _resolve_allow_stop_token_replace(args)
     args.allow_truncated_continuation = _resolve_allow_truncated_continuation(args)
     _validate_session_fit_max_seq_len(args)
+    if args.session_multimodal_adapter_path and args.use_session_server != "v2":
+        raise ValueError("--session-multimodal-adapter-path requires --use-session-server v2")
 
     if args.debug_disable_optimizer:
         args.no_load_optim = True

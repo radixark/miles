@@ -1,6 +1,8 @@
 import logging
 from typing import Any
 
+from pydantic import model_serializer
+
 from miles.router.backend import make_router_backend
 from miles.utils.output_store.config import output_store_backend_config
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
@@ -48,6 +50,15 @@ class SessionServerConfig(FrozenStrictBaseModel):
     output_store_backend_config: dict[str, Any] | None
     # Sent with each output store request; see pp_layer_splits.
     replay_layer_splits: list[int]
+    session_multimodal_adapter_path: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        # Old launch records and chart snapshots have no adapter key. Keep their wire form unchanged.
+        if self.session_multimodal_adapter_path is None:
+            data.pop("session_multimodal_adapter_path", None)
+        return data
 
 
 def compute_session_server_config(
@@ -90,6 +101,9 @@ def compute_session_server_config(
         ),  # config-access-exempt: legacy session inputs omit rollout_temperature
         output_store_backend_config=(output_store_backend_config(args) if args.use_output_store else None),
         replay_layer_splits=args.replay_layer_splits,
+        session_multimodal_adapter_path=getattr(
+            args, "session_multimodal_adapter_path", None
+        ),  # config-access-exempt: legacy session fixtures omit this optional adapter
     )
 
 

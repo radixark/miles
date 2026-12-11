@@ -102,6 +102,13 @@ class SessionConfig(BaseConfig):
             ),
         ),
     ] = False
+    session_multimodal_adapter_path: A[
+        str | None,
+        Arg(
+            help="Opt-in v2 session adapter factory(hf_checkpoint, tokenizer) for tensor-backed image replay. "
+            "Requires a compatible pretokenized-image backend and training model provider."
+        ),
+    ] = None
     session_message_matcher: A[
         str,
         Arg(

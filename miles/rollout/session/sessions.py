@@ -43,6 +43,7 @@ from miles.rollout.session.anthropic_adapter import _validate_anthropic_features
 from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.core import JSON_MEDIA_TYPE, SessionCore, _render_json
 from miles.rollout.session.errors import SessionError
+from miles.rollout.session.image_replay import create_image_adapter
 from miles.rollout.session.linear_trajectory import SessionRegistry
 from miles.rollout.session.types import CreateSessionRequest
 from miles.utils.chat_template_utils import get_tito_tokenizer
@@ -60,6 +61,8 @@ def setup_session_routes(app, backend, config: SessionServerConfig, *, use_addit
     if not config.hf_checkpoint:
         logger.info("[session] Skipping session routes (hf_checkpoint not set).")
         return
+    if config.session_multimodal_adapter_path and config.output_store_backend_config is not None:
+        raise ValueError("Tensor-backed session images do not support --use-output-store yet")
 
     message_matcher_selector = config.session_message_matcher
     message_matcher = resolve_session_message_matcher(message_matcher_selector)
@@ -74,6 +77,12 @@ def setup_session_routes(app, backend, config: SessionServerConfig, *, use_addit
         tokenizer_type=config.tito_model,
         chat_template_kwargs=config.apply_chat_template_kwargs,
         allow_stop_token_replace=config.allow_stop_token_replace,
+    )
+    tito_tokenizer.multimodal_adapter = create_image_adapter(
+        config.session_multimodal_adapter_path,
+        hf_checkpoint=config.hf_checkpoint,
+        tokenizer=tokenizer,
+        version=config.use_session_server,
     )
     logger.info(
         "[session] tito_model=%r allow_stop_token_replace=%s", config.tito_model, config.allow_stop_token_replace

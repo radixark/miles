@@ -37,6 +37,7 @@ _ARGS_TO_CONFIG_FIELD = {
     "pause_generation_mode": "pause_generation_mode",
     "session_sample_picker_path": "session_sample_picker_path",
     "session_sample_postprocessor_path": "session_sample_postprocessor_path",
+    "session_multimodal_adapter_path": "session_multimodal_adapter_path",
     "rollout_top_logprobs_num": "rollout_top_logprobs_num",
     "rollout_sampling_logprobs_mode": "rollout_sampling_logprobs_mode",
     "rollout_temperature": "rollout_temperature",
@@ -73,6 +74,7 @@ _DISTINCT_ARGS_VALUES = dict(
     pause_generation_mode="in_place",
     session_sample_picker_path="fake.picker",
     session_sample_postprocessor_path="fake.postprocessor",
+    session_multimodal_adapter_path="fake.image_adapter",
     rollout_top_logprobs_num=32,
     rollout_sampling_logprobs_mode="support",
     rollout_temperature=0.7,
@@ -213,6 +215,7 @@ _COMPLETE_CONFIG_KWARGS = dict(
     pause_generation_mode=None,
     session_sample_picker_path=None,
     session_sample_postprocessor_path=None,
+    session_multimodal_adapter_path=None,
     rollout_top_logprobs_num=0,
     rollout_sampling_logprobs_mode="selected",
     rollout_temperature=1.0,
@@ -222,6 +225,19 @@ _COMPLETE_CONFIG_KWARGS = dict(
 
 
 class TestSessionServerConfig:
+    def test_disabled_image_adapter_keeps_the_previous_config_wire(self):
+        config = SessionServerConfig(**_COMPLETE_CONFIG_KWARGS)
+        assert "session_multimodal_adapter_path" not in config.model_dump()
+        assert (
+            SessionServerConfig.model_validate_json(config.model_dump_json()).session_multimodal_adapter_path is None
+        )
+
+    def test_enabled_image_adapter_is_serialized(self):
+        config = SessionServerConfig(
+            **{**_COMPLETE_CONFIG_KWARGS, "session_multimodal_adapter_path": "package.adapter"}
+        )
+        assert config.model_dump()["session_multimodal_adapter_path"] == "package.adapter"
+
     def test_complete_kwargs_cover_every_field(self):
         """The per-field omission cases are only meaningful if the full kwargs validate."""
         assert set(_COMPLETE_CONFIG_KWARGS) == set(SessionServerConfig.model_fields)
@@ -254,8 +270,11 @@ class TestSessionServerConfig:
 
     @pytest.mark.parametrize("missing", sorted(SessionServerConfig.model_fields))
     def test_every_field_is_required(self, missing: str):
-        """Omitting any single field must fail, so none can be silently defaulted."""
+        """Existing fields remain required; the optional adapter preserves old launch configs."""
         kwargs = {name: value for name, value in _COMPLETE_CONFIG_KWARGS.items() if name != missing}
+        if missing == "session_multimodal_adapter_path":
+            assert SessionServerConfig(**kwargs).session_multimodal_adapter_path is None
+            return
         with pytest.raises(ValidationError):
             SessionServerConfig(**kwargs)
 
