@@ -98,8 +98,8 @@ rank `i % world_size`) from host memory in the background. The step commits once
 parts and the export are both done. A failed export loses only that part: the step commits with
 `"engine_weights": "failed"` and the error in its manifest. LoRA runs are refused and
 `--hf-checkpoint` must be a local directory. The weight transfer must give every rank every
-bucket (a full gather, as colocated runs do); otherwise every export fails and its steps commit
-without weights, which is not yet refused at startup.
+bucket (a full gather: colocated runs, `ici`, or Megatron's `bridge` iterator); other runs are
+refused at startup.
 
 An eval service:
 
@@ -152,7 +152,8 @@ At startup the service checks the credentials, uploads, reads back and deletes a
 and reads the bucket's lifecycle rules: an expiration rule over the prefix fails the run, a
 missing `AbortIncompleteMultipartUpload` rule (S3) is a warning. It refuses SSO and long-term user
 credentials, which expire during a long run, unless `--save-upload-allow-user-credentials`. The
-S3 (`boto3[crt]`) and GCS (`google-cloud-storage`) SDKs come with `requirements.txt`.
+S3 (`boto3[crt]`) and GCS (`google-cloud-storage`) SDKs are an extra:
+`pip install 'miles[checkpoint-upload]'`.
 
 **Remote resume.** Pass the URI as `--load` with `--load-download-dir`: the service downloads the
 newest committed step (or `--ckpt-step`), verifies every file's size and checksum, renames it into

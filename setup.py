@@ -29,6 +29,12 @@ setup(
         "mlflow": [
             "mlflow>=2.0",
         ],
+        # the checkpoint service's S3 and GCS stores, imported only with --save-upload-uri or an s3:// / gs:// --load;
+        # awscrt computes S3's CRC64NVME full-object checksums (boto3 1.36+)
+        "checkpoint-upload": [
+            "boto3[crt]>=1.36",
+            "google-cloud-storage>=2.7",
+        ],
         # the openenv e2b sandbox backend, imported only when that backend is
         # selected. 2.12 is the first release that sends the template name in
         # the `name` field, which self-hosted AgentENV reads; older ones send

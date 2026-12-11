@@ -165,6 +165,8 @@ def _validate_engine_weights_export_args(args: Namespace) -> None:
             "--save-engine-weights-interval does not support LoRA: the export would hold the base weights without "
             "the adapter."
         )
+    if (refusal := _engine_weights_export_refusal(args)) is not None:
+        raise ValueError(f"--save-engine-weights-interval: {refusal}.")
     # --load-debug-rollout-data sets --debug-train-only only after this check
     for flag, enabled in [
         ("--debug-train-only", args.debug_train_only),
@@ -174,6 +176,21 @@ def _validate_engine_weights_export_args(args: Namespace) -> None:
     ]:
         if enabled:
             raise ValueError(f"--save-engine-weights-interval writes during weight updates; {flag} runs none.")
+
+
+def _engine_weights_export_refusal(args: Namespace) -> str | None:
+    """WeightUpdater._export_refusal, decided from the flags: every rank must stream every bucket."""
+    mode = args.update_weight_transfer_mode
+    # colocated (cuda_ipc) and ici updates gather the pipeline stages; Megatron's bridge iterator always does
+    megatron_bridge = args.train_backend == "megatron" and args.megatron_to_hf_mode == "bridge"
+    if not (args.colocate or mode == "ici" or megatron_bridge):
+        return (
+            f"non-colocated {mode!r} weight transfer leaves each pipeline stage its own buckets, so every export "
+            "would fail; use --colocate, or --megatron-to-hf-mode bridge on Megatron"
+        )
+    if args.train_backend == "torchtitan" and mode == "ici":
+        return "'ici' weight transfer on torchtitan streams each rank's own experts, so a split export drops experts"
+    return None
 
 
 def _validate_checkpoint_upload_args(args: Namespace) -> None:

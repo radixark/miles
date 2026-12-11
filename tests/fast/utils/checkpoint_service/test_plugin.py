@@ -126,6 +126,9 @@ def _validation_args(**overrides) -> SimpleNamespace:
             "load_debug_rollout_data": None,
             "debug_rollout_only": False,
             "debug_skip_weight_update": False,
+            "colocate": True,
+            "update_weight_transfer_mode": "broadcast",
+            "megatron_to_hf_mode": "raw",
             **overrides,
         }
     )
@@ -180,6 +183,30 @@ class TestPrepareArgs:
         with pytest.raises(ValueError, match=flag):
             prepare_args(_validation_args(save_engine_weights_interval=2, hf_checkpoint=str(tmp_path), **overrides))
 
+    @pytest.mark.parametrize(
+        "overrides, message",
+        [
+            ({"colocate": False}, "non-colocated 'broadcast'"),
+            ({"colocate": False, "update_weight_transfer_mode": "p2p"}, "non-colocated 'p2p'"),
+            ({"colocate": False, "train_backend": "megatron"}, "non-colocated 'broadcast'"),
+            ({"train_backend": "torchtitan", "update_weight_transfer_mode": "ici"}, "drops experts"),
+        ],
+    )
+    def test_an_engine_weights_export_the_weight_update_cannot_produce_is_refused(self, tmp_path, overrides, message):
+        """Each export would fail at runtime: a long run would commit every step without engine weights."""
+        with pytest.raises(ValueError, match=message):
+            prepare_args(_validation_args(save_engine_weights_interval=2, hf_checkpoint=str(tmp_path), **overrides))
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"colocate": False, "train_backend": "megatron", "megatron_to_hf_mode": "bridge"},
+            {"colocate": False, "train_backend": "fsdp", "update_weight_transfer_mode": "ici"},
+        ],
+    )
+    def test_a_full_gather_without_colocation_passes(self, tmp_path, overrides):
+        prepare_args(_validation_args(save_engine_weights_interval=2, hf_checkpoint=str(tmp_path), **overrides))
+
     def test_a_supported_run_passes(self, tmp_path):
         prepare_args(_validation_args(save_engine_weights_interval=2, hf_checkpoint=str(tmp_path)))
 
@@ -215,6 +242,7 @@ def test_the_plugin_flags_parse_and_point_the_load_at_the_newest_committed_step(
         "2",
         "--hf-checkpoint",
         str(hf_checkpoint),
+        "--colocate",
     )
 
     assert config.custom_checkpointer_path.config.save_engine_weights_interval == 2
