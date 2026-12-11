@@ -7,6 +7,7 @@ import pytest
 
 from miles.rollout.inference_rollout import inference_rollout_train
 from miles.utils.output_store.plan import StorePlanError
+from miles.utils.types import Sample
 
 
 class TestAbort:
@@ -66,6 +67,7 @@ class TestGroupErrors:
             rollout_batch_size=1,
             n_samples_per_prompt=1,
             over_sampling_batch_size=1,
+            sglang=SimpleNamespace(common_value=lambda name: False),
         )
         submitted: list[asyncio.Task] = []
 
@@ -100,3 +102,95 @@ class TestGroupErrors:
         with pytest.raises(StorePlanError):
             await inference_rollout_train.generate_rollout_async(SimpleNamespace(args=args), 0, lambda n: [[None]])
         assert len(submitted) == 1
+
+
+class TestOverSamplingSelection:
+    @pytest.mark.parametrize(
+        "deterministic_inference, expected_kept, expected_dropped",
+        [(True, [0, 1], [2, 3]), (False, [2, 3], [])],
+        ids=["deterministic_inference", "default"],
+    )
+    async def test_deterministic_inference_keeps_the_lowest_indices_not_the_first_finished(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        deterministic_inference: bool,
+        expected_kept: list[int],
+        expected_dropped: list[int],
+    ) -> None:
+        """Four over-sampled groups finish in reverse index order and two are needed.
+
+        By default the first two to finish win; under deterministic inference the kept set depends only on the data.
+        """
+        args = Namespace(
+            rollout_global_dataset=True,
+            dynamic_sampling_filter_path=None,
+            rollout_sample_filter_path=None,
+            rollout_all_samples_process_path=None,
+            rollout_batch_size=2,
+            n_samples_per_prompt=1,
+            over_sampling_batch_size=4,
+            enable_sample_ownership_checker=False,
+            sglang_router_ip="router",
+            sglang_router_port=30000,
+            sglang=SimpleNamespace(common_value=lambda name: deterministic_inference),
+        )
+        dropped: list[int] = []
+
+        async def finish(group: list[Sample], *, num_yields: int) -> list[Sample]:
+            # asyncio runs ready tasks in FIFO order, so the yield count fixes the finishing order
+            for _ in range(num_yields):
+                await asyncio.sleep(0)
+            return group
+
+        def fake_submit(state, samples, callback) -> list[asyncio.Task]:
+            return [
+                asyncio.ensure_future(finish(group, num_yields=10 * (len(samples) - 1 - group[0].index)))
+                for group in samples
+            ]
+
+        class Scheduler:
+            sample_done_callback = None
+            num_submits = 0
+
+            def has_capacity(self, *, pending_groups: int, group_budget: int) -> bool:
+                return self.num_submits == 0
+
+            def on_submit(self, samples) -> None:
+                self.num_submits += 1
+
+            async def wait_for_progress(self, pendings):
+                return await asyncio.wait(pendings, return_when=asyncio.FIRST_COMPLETED)
+
+        async def no_dumper(args) -> None:
+            pass
+
+        async def fake_abort(state, pendings, rollout_id) -> list:
+            for task in pendings:
+                task.cancel()
+            return []
+
+        async def no_recompute(*args, **kwargs) -> None:
+            pass
+
+        monkeypatch.setattr(inference_rollout_train.dumper_utils, "configure_sglang", no_dumper)
+        monkeypatch.setattr(inference_rollout_train, "load_function", lambda path: None)
+        monkeypatch.setattr(inference_rollout_train, "make_submission_scheduler", lambda args, default: Scheduler())
+        monkeypatch.setattr(inference_rollout_train, "submit_generate_tasks", fake_submit)
+        monkeypatch.setattr(
+            inference_rollout_train, "apply_preput_filters", lambda *args, **kwargs: SimpleNamespace(keep=True)
+        )
+        monkeypatch.setattr(
+            inference_rollout_train, "record_dropped_samples", lambda group: dropped.extend(s.index for s in group)
+        )
+        monkeypatch.setattr(inference_rollout_train, "abort", fake_abort)
+        monkeypatch.setattr(inference_rollout_train, "recompute_samples_rollout_logprobs_via_prefill", no_recompute)
+
+        state = SimpleNamespace(args=args, sampling_params={}, reset=lambda: None)
+        output, _ = await inference_rollout_train.generate_rollout_async(
+            state,
+            0,
+            lambda n: [[Sample(index=i, prompt="p", response="r", label="l", reward=1.0)] for i in range(n)],
+        )
+
+        assert [group[0].index for group in output.samples] == expected_kept
+        assert sorted(dropped) == expected_dropped
