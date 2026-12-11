@@ -314,3 +314,68 @@ def test_only_events_some_observer_implements_are_heard(install):
 
     assert observers.hears("metrics")
     assert not observers.hears("rollout_samples")
+
+
+def _parallel_state():
+    from miles.backends.training_utils import parallel
+    from miles.utils.ft_utils.process_group_utils import GroupInfo
+
+    group = lambda rank, size: GroupInfo(rank=rank, size=size, group=None)  # noqa: E731
+    return parallel.ParallelState(
+        intra_dp=group(1, 4),
+        intra_dp_cp=group(3, 8),
+        cp=group(1, 2),
+        tp=group(2, 4),
+        pp=group(0, 2),
+        ep=group(0, 1),
+        etp=group(0, 1),
+        indep_dp=group(0, 1),
+    )
+
+
+def test_setting_the_parallel_state_reports_each_dimension(install, monkeypatch):
+    from miles.backends.training_utils import parallel
+
+    class _Layouts(Observer):
+        def __init__(self):
+            self.layouts = []
+
+        def parallel_layout(self, layout):
+            self.layouts.append(layout)
+
+    recorder = _Layouts()
+    install(recorder)
+    monkeypatch.setattr(parallel, "_parallel_state", None)
+
+    parallel.set_parallel_state(_parallel_state())
+
+    assert recorder.layouts == [
+        {
+            "dp": {"rank": 1, "size": 4},
+            "cp": {"rank": 1, "size": 2},
+            "tp": {"rank": 2, "size": 4},
+            "pp": {"rank": 0, "size": 2},
+            "ep": {"rank": 0, "size": 1},
+            "etp": {"rank": 0, "size": 1},
+        }
+    ]
+
+
+def test_an_observer_without_parallel_layout_is_not_called(install, monkeypatch, caplog):
+    """An observer written before the event (matching the interface by name) gets no call and logs no warning."""
+    from miles.backends.training_utils import parallel
+
+    class _ByName:
+        def enabled(self):
+            return True
+
+        def start_process(self, process):
+            pass
+
+    install(_ByName())
+    monkeypatch.setattr(parallel, "_parallel_state", None)
+
+    with caplog.at_level(logging.WARNING):
+        parallel.set_parallel_state(_parallel_state())
+
+    assert "parallel_layout" not in caplog.text
