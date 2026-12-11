@@ -554,12 +554,25 @@ class RolloutRelatedRolloutOnlyConfig(BaseConfig):
             help=(
                 "Maximum allowed gap between a group's oldest generated-token weight version and the current "
                 "engine weight version. Prompt KV weight staleness is not considered. "
-                "Groups exceeding this threshold are recycled back to "
-                "the data buffer instead of being sent to training. Only effective in fully "
-                "async mode. None (default) disables staleness filtering."
+                "Groups exceeding this threshold are handled according to --max-weight-staleness-strategy "
+                "(by default, dropped or recycled via --async-unused-samples-handler). Only effective in fully "
+                "async mode. None (default) disables staleness enforcement."
             )
         ),
     ] = None
+    max_weight_staleness_strategy: A[
+        str,
+        Arg(
+            choices=["drop", "wait"],
+            help=(
+                "How fully-async rollout enforces --max-weight-staleness: 'drop' (default) discards or recycles "
+                "completed groups whose staleness exceeds --max-weight-staleness at drain time; 'wait' applies "
+                "backpressure instead of dropping completed trajectories — pausing excess submissions and draining "
+                "in-flight groups at or beyond the staleness limit before advancing weights, prioritizing the "
+                "oldest completed groups first so long-tail reasoning chains are retained without deadlock."
+            ),
+        ),
+    ] = "drop"
     async_submit_within_staleness: A[
         bool,
         Arg(

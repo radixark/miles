@@ -103,6 +103,7 @@ def _make_args() -> Namespace:
             custom_async_data_buffer_path_per_model=None,
             dynamic_sampling_filter_path=None,
             max_weight_staleness=None,
+            max_weight_staleness_strategy="drop",
             megatron_config=encode_megatron_config("solver", "verifier"),
             reward_key=None,
             rollout_batch_size=1,
@@ -164,6 +165,8 @@ def _make_single_policy_args(**overrides) -> Namespace:
         dynamic_sampling_filter_path=None,
         enable_sample_ownership_checker=False,
         max_weight_staleness=None,
+        max_weight_staleness_strategy="drop",
+        async_submit_within_staleness=False,
         reward_key=None,
         rollout_batch_size=1,
         rollout_seed=0,
@@ -335,6 +338,123 @@ class TestStalenessFiltering:
 
         await _get_one(under_test.buffer, current_version=20)
         assert under_test.buffer.get_metrics()["rollout/fully_async/buffer_max_staleness"] == 12
+
+
+class TestStalenessBackpressureWait:
+    async def test_wait_strategy_keeps_completed_stale_group_instead_of_dropping(self) -> None:
+        under_test = _make_buffer(max_weight_staleness=2, max_weight_staleness_strategy="wait")
+        stale = _make_finished_group(1, weight_version=5)
+        await _put(under_test.buffer, stale)
+
+        entry = await _get_one(under_test.buffer, current_version=10)
+        assert entry.group is stale
+        assert under_test.unused == []
+        metrics = under_test.buffer.get_metrics()
+        assert metrics["rollout/fully_async/stale_groups_filtered"] == 0
+        assert metrics["rollout/fully_async/stale_groups_kept"] == 1
+        assert metrics["rollout/fully_async/avg_staleness"] == 5
+        assert metrics["rollout/fully_async/max_staleness"] == 5
+
+    @pytest.mark.parametrize("selection", ["fifo", "random"])
+    async def test_wait_strategy_prioritizes_oldest_due_groups_before_fresh_groups(self, selection: str) -> None:
+        under_test = _make_buffer(
+            rollout_batch_size=2,
+            max_weight_staleness=2,
+            max_weight_staleness_strategy="wait",
+            async_data_buffer_selection=selection,
+        )
+        fresh1 = _make_finished_group(1, weight_version=10)
+        fresh2 = _make_finished_group(2, weight_version=10)
+        due = _make_finished_group(3, weight_version=8)  # staleness == 2 (at limit)
+        overdue = _make_finished_group(4, weight_version=6)  # staleness == 4 (oldest)
+        for g in (fresh1, fresh2, due, overdue):
+            await _put(under_test.buffer, g)
+
+        entries = await under_test.buffer.get(num_groups=2, current_version=10)
+        assert {e.group[0].group_index for e in entries} == {3, 4}
+        assert under_test.unused == []
+        metrics = under_test.buffer.get_metrics()
+        assert metrics["rollout/fully_async/stale_groups_kept"] == 1
+        assert metrics["rollout/fully_async/stale_groups_filtered"] == 0
+
+    async def test_wait_strategy_drains_stale_inflight_even_when_buffer_at_capacity(self) -> None:
+        """Consumer wait must unblock put() on a full buffer so in-flight stragglers can finish without deadlock."""
+        under_test = _make_buffer(
+            rollout_batch_size=2,
+            async_data_buffer_capacity_factor=1.0,  # capacity == 2
+            max_weight_staleness=2,
+            max_weight_staleness_strategy="wait",
+        )
+        await _put(under_test.buffer, _make_finished_group(1, weight_version=10))
+        await _put(under_test.buffer, _make_finished_group(2, weight_version=10))
+        # Buffer is now full (2/2), while a slow group from version 8 is still in flight.
+        under_test.buffer.on_group_submit(task_id=42, weight_version=8)
+
+        get_task = asyncio.create_task(under_test.buffer.get(num_groups=2, current_version=10))
+        await _settle()
+        assert not get_task.done()  # waiting for task 42 (lag == 2 >= limit)
+
+        straggler = _make_finished_group(99, weight_version=8)
+        await asyncio.wait_for(_put(under_test.buffer, straggler), timeout=2.0)
+        await under_test.buffer.on_group_complete(42)
+
+        entries = await asyncio.wait_for(get_task, timeout=2.0)
+        assert any(e.group is straggler for e in entries)
+        assert len(entries) == 2
+        metrics = under_test.buffer.get_metrics()
+        assert metrics["rollout/fully_async/backpressure_events"] == 1
+        assert metrics["rollout/fully_async/backpressure_wait_s"] >= 0.0
+        assert metrics["rollout/fully_async/stale_groups_filtered"] == 0
+
+    def test_wait_strategy_admits_pauses_excess_submissions_without_serializing_batch(self) -> None:
+        under_test = _make_buffer(
+            rollout_batch_size=4,
+            max_weight_staleness=2,
+            max_weight_staleness_strategy="wait",
+        )
+        buf = under_test.buffer
+        buf._current_version = 2
+        buf.on_group_submit(task_id=1, weight_version=0)  # lag == 2 == limit
+        # Still below one batch (in_flight=1 < 4): allow filling the current batch in parallel.
+        assert buf.admits(in_flight=1) is True
+        assert buf.admits(in_flight=3) is True
+        # At or above one full batch while oldest_lag == limit: pause excess lookahead.
+        assert buf.admits(in_flight=4) is False
+        # Already over-stale (lag == 3 > limit): pause all new submissions until straggler finishes.
+        buf._current_version = 3
+        assert buf.admits(in_flight=1) is False
+
+    async def test_wait_strategy_admits_bounds_buffered_plus_inflight_to_staleness_window(self) -> None:
+        """Even without an old in-flight task, admissions stay inside (limit + get_pending) * batch_size."""
+        under_test = _make_buffer(
+            rollout_batch_size=4,
+            max_weight_staleness=1,
+            max_weight_staleness_strategy="wait",
+        )
+        buf = under_test.buffer
+        for i in range(4):
+            await _put(buf, _make_finished_group(i + 1, weight_version=0))
+        # Buffer already holds 1 batch (4 == limit * batch_size) while no get() is pending.
+        assert buf.admits(in_flight=0) is False
+        # While a get() is pending, window expands by 1 batch (to 8) so a full batch can be produced in parallel.
+        buf._get_pending = True
+        assert buf.admits(in_flight=3) is True
+        assert buf.admits(in_flight=4) is False
+
+        # limit=0 still admits a full batch when get() is pending so it cannot deadlock.
+        zero_buf = _make_buffer(
+            rollout_batch_size=4,
+            max_weight_staleness=0,
+            max_weight_staleness_strategy="wait",
+        ).buffer
+        assert zero_buf.admits(in_flight=0) is False
+        zero_buf._get_pending = True
+        assert zero_buf.admits(in_flight=3) is True
+        assert zero_buf.admits(in_flight=4) is False
+
+    def test_unknown_staleness_strategy_is_rejected(self) -> None:
+        with pytest.raises(AssertionError, match="Unsupported max_weight_staleness_strategy"):
+            _make_buffer(max_weight_staleness_strategy="invalid")
 
 
 # ============================== batched get ===============================
