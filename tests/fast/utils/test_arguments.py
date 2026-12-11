@@ -53,6 +53,7 @@ from miles.utils.arguments import (
     _validate_deploy_component,
     _validate_fused_lm_head_lora_targets,
     _validate_rematerialize_param_from_master_weight,
+    _validate_weight_sync_before_offload,
     get_miles_extra_args_provider,
     hf_validate_args,
     miles_validate_args,
@@ -3565,6 +3566,41 @@ class TestValidateAsyncOffPolicyCorrection:
 
     def test_non_ppo_estimators_are_unaffected(self):
         validate_async_off_policy_correction(_make_async_ppo_args(use_critic=False))
+
+
+class TestValidateWeightSyncBeforeOffload:
+    @staticmethod
+    def _make_args(**overrides):
+        args = argparse.Namespace(
+            weight_sync_before_offload=True,
+            colocate=True,
+            offload_train=True,
+            offload_rollout=True,
+            colocate_memory_peak_device="cpu",
+            lora_rank=0,
+            lora_adapter_path=None,
+        )
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        return args
+
+    def test_accepts_the_colocated_offload_handoff(self):
+        _validate_weight_sync_before_offload(self._make_args())
+
+    @pytest.mark.parametrize(
+        "overrides,match",
+        [
+            ({"colocate": False}, "needs --colocate"),
+            ({"offload_train": False}, "needs --colocate"),
+            ({"offload_rollout": False}, "needs --colocate"),
+            ({"colocate_memory_peak_device": "gpu"}, "--colocate-memory-peak-device gpu"),
+            ({"lora_rank": 8}, "LoRA"),
+        ],
+        ids=["not-colocated", "no-offload-train", "no-offload-rollout", "gpu-peak", "lora"],
+    )
+    def test_rejects_handoffs_it_does_not_reorder(self, overrides, match):
+        with pytest.raises(AssertionError, match=match):
+            _validate_weight_sync_before_offload(self._make_args(**overrides))
 
 
 class TestValidateRematerializeParamFromMasterWeight:
