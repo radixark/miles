@@ -46,18 +46,13 @@ def resolve_non_gpu_bundle_size(args, *, num_devices: int, rollout_offset: int, 
             f"({args.actor_num_gpus_per_node}) == --num-gpus-per-node ({args.num_gpus_per_node})."
         )
     bundle_size = args.actor_num_gpus_per_node if has_trainer else args.num_gpus_per_node
-    if bundle_size <= 0 or rollout_offset % bundle_size != 0:
+    if bundle_size <= 0 or num_devices <= 0 or rollout_offset % bundle_size != 0 or num_devices % bundle_size != 0:
         raise ValueError(
-            f"Whole-slice {resource_key} placement requires trainer slots ({rollout_offset}) "
-            f"to be a multiple of the per-host device count ({bundle_size})."
+            f"Whole-slice {resource_key} placement requires num_devices ({num_devices}) and trainer slots "
+            f"({rollout_offset}) to be multiples of a positive per-host device count ({bundle_size})."
         )
     if has_rollout:
         _validate_non_gpu_inference_groups(args, bundle_size=bundle_size, resource_key=resource_key)
-    if num_devices <= 0 or num_devices % bundle_size != 0:
-        raise ValueError(
-            f"Whole-slice {resource_key} placement requires num_devices ({num_devices}) "
-            f"to be a positive multiple of bundle_size ({bundle_size})."
-        )
     return bundle_size
 
 
@@ -77,11 +72,3 @@ def _validate_non_gpu_inference_groups(args, *, bundle_size: int, resource_key: 
                     f"gpu_offset={group_scaling.gpu_offset}) to be aligned to the per-host device count "
                     f"({bundle_size})."
                 )
-
-
-def validate_non_gpu_whole_host_args(args, *, resource_key: str) -> None:
-    num_devices, rollout_offset = get_placement_group_layout(args)
-    if num_devices > 0:
-        resolve_non_gpu_bundle_size(
-            args, num_devices=num_devices, rollout_offset=rollout_offset, resource_key=resource_key
-        )

@@ -165,8 +165,8 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
     return PlacementGroupInfo(pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids)
 
 
-def _resolve_accelerator_resource() -> str:
-    """Return the Ray resource key for accelerator placement ("GPU" or the platform's key).
+def _resolve_accelerator_resource() -> tuple[str, list[dict]]:
+    """Return ``(resource_key, alive_node_resources)`` for accelerator placement.
 
     Legacy single-host TPU launchers pass ``ray start --num-gpus`` (which may coexist with
     Ray auto-detected TPUs on the same node) and stay on the ``"GPU"`` path. Clusters
@@ -176,26 +176,21 @@ def _resolve_accelerator_resource() -> str:
     """
     key = current_platform.ray_accelerator_resource
     if key == "GPU":
-        return "GPU"
+        return "GPU", []
     if not ray.is_initialized():
         ray.init()
-    resources = ray.cluster_resources()
-    if resources.get("GPU", 0) > 0:
-        if resources.get(key, 0) > 0 and any(
-            node.get("Alive")
-            and node.get("Resources", {}).get(key, 0) > 0
-            and node.get("Resources", {}).get("GPU", 0) <= 0
-            for node in ray.nodes()
-        ):
+    alive_resources = [node.get("Resources", {}) for node in ray.nodes() if node.get("Alive")]
+    if any(resources.get("GPU", 0) > 0 for resources in alive_resources):
+        if any(resources.get(key, 0) > 0 and resources.get("GPU", 0) <= 0 for resources in alive_resources):
             raise ValueError(
                 f"Ray cluster mixes GPU nodes with native {key}-only nodes; "
                 f"use a homogeneous {key} cluster or a legacy --num-gpus launcher."
             )
-        return "GPU"
-    return key
+        return "GPU", []
+    return key, alive_resources
 
 
-def _resolve_host_accelerator_amount(resource_key: str, *, bundle_size: int) -> float:
+def _resolve_host_accelerator_amount(resource_key: str, *, bundle_size: int, alive_resources: list[dict]) -> float:
     """Return the amount of ``resource_key`` that Ray advertises on one whole host.
 
     Ray's per-host accelerator count is not Miles' per-host device count: stock Ray counts TPU
@@ -204,11 +199,7 @@ def _resolve_host_accelerator_amount(resource_key: str, *, bundle_size: int) -> 
     When no alive node advertises the key yet (e.g., spot nodes scaling up), fall back to
     ``bundle_size`` so the placement group waits for the hosts to appear.
     """
-    amounts = {
-        node["Resources"][resource_key]
-        for node in ray.nodes()
-        if node.get("Alive") and node.get("Resources", {}).get(resource_key, 0) > 0
-    }
+    amounts = {resources[resource_key] for resources in alive_resources if resources.get(resource_key, 0) > 0}
     if len(amounts) > 1:
         raise ValueError(
             f"Whole-slice {resource_key} placement requires every {resource_key} host to advertise the same "
@@ -218,7 +209,7 @@ def _resolve_host_accelerator_amount(resource_key: str, *, bundle_size: int) -> 
         logger.warning(
             f"No alive Ray node advertises {resource_key}; requesting {bundle_size} {resource_key} per host "
             f"(--num-gpus-per-node) and waiting for hosts. If your hosts advertise fewer {resource_key} "
-            f"(Ray counts TPU chips, not devices), this never schedules: start the TPU hosts first."
+            f"(e.g., Ray counts chips, not devices), this never schedules: start the {resource_key} hosts first."
         )
         return bundle_size
     return amounts.pop()
@@ -229,17 +220,21 @@ def _create_non_gpu_placement_group(
     *,
     resource_key: str,
     bundle_size: int,
+    alive_resources: list[dict] | None = None,
 ) -> PlacementGroupInfo:
     """Create a placement group with whole-slice non-GPU accelerator bundles."""
-    if num_devices <= 0 or bundle_size <= 0 or num_devices % bundle_size != 0:
-        raise ValueError(
-            f"Whole-slice {resource_key} placement requires num_devices ({num_devices}) "
-            f"to be a positive multiple of bundle_size ({bundle_size})."
-        )
-    step = bundle_size
-    host_amount = _resolve_host_accelerator_amount(resource_key, bundle_size=bundle_size)
-    # each bundle reserves a whole host's accelerators, while `step` worker slots address its devices
-    bundles = [{resource_key: host_amount, "CPU": step} for _ in range(num_devices // step)]
+    assert num_devices > 0 and bundle_size > 0 and num_devices % bundle_size == 0, (
+        f"Whole-slice {resource_key} placement requires num_devices ({num_devices}) "
+        f"to be a positive multiple of bundle_size ({bundle_size})."
+    )
+    if alive_resources is None:
+        alive_resources = [node.get("Resources", {}) for node in ray.nodes() if node.get("Alive")]
+    host_amount = _resolve_host_accelerator_amount(
+        resource_key, bundle_size=bundle_size, alive_resources=alive_resources
+    )
+    num_bundles = num_devices // bundle_size
+    # each bundle reserves a whole host's accelerators, while `bundle_size` worker slots address its devices
+    bundles = [{resource_key: host_amount, "CPU": bundle_size} for _ in range(num_bundles)]
     pg = placement_group(bundles, strategy="STRICT_SPREAD")
     ray.get(pg.ready())
 
@@ -247,21 +242,19 @@ def _create_non_gpu_placement_group(
     node_ip_by_id = {node["NodeID"]: node["NodeManagerAddress"] for node in ray.nodes()}
     bundle_nodes = sorted(
         (
-            (i, node_ip_by_id.get(bundles_to_node_id[i], bundles_to_node_id[i]), bundles_to_node_id[i])
-            for i in range(len(bundles))
+            (i, node_ip_by_id.get(node_id, node_id), node_id)
+            for i in range(num_bundles)
+            for node_id in (bundles_to_node_id[i],)
         ),
-        key=lambda entry: (sort_key((entry[0], entry[1], 0)), entry[2]),
+        key=lambda entry: (sort_key((0, entry[1], 0)), entry[2]),
     )
-    sorted_bundle_infos = [
-        (bundle_idx, node_ip, offset) for bundle_idx, node_ip, _ in bundle_nodes for offset in range(step)
-    ]
-    pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
-    pg_reordered_gpu_ids = [info[2] for info in sorted_bundle_infos]
+    pg_reordered_bundle_indices = [bundle_idx for bundle_idx, _, _ in bundle_nodes for _ in range(bundle_size)]
+    pg_reordered_gpu_ids = list(range(bundle_size)) * num_bundles
 
-    for i, (actual_bundle_index, node_ip, dev_id) in enumerate(sorted_bundle_infos):
+    for i, (actual_bundle_index, node_ip, _) in enumerate(bundle_nodes):
         logger.info(
-            f"  bundle {i:4}, actual_bundle_index: {actual_bundle_index:4}, "
-            f"node: {node_ip}, {resource_key.lower()}: {dev_id}"
+            f"  slice {i:4}, actual_bundle_index: {actual_bundle_index:4}, "
+            f"node: {node_ip}, {resource_key.lower()}s: 0..{bundle_size - 1}"
         )
 
     return PlacementGroupInfo(pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids, resource=resource_key)
@@ -272,12 +265,15 @@ def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
 
     num_gpus, rollout_offset = _get_placement_group_layout(args)
 
-    if num_gpus > 0 and (resource := _resolve_accelerator_resource()) != "GPU":
+    if num_gpus > 0 and (resolved := _resolve_accelerator_resource())[0] != "GPU":
+        resource, alive_resources = resolved
         bundle_size = resolve_non_gpu_bundle_size(
             args, num_devices=num_gpus, rollout_offset=rollout_offset, resource_key=resource
         )
         logger.info(f"Creating placement group with {num_gpus} {resource}s...")
-        pg_info = _create_non_gpu_placement_group(num_gpus, resource_key=resource, bundle_size=bundle_size)
+        pg_info = _create_non_gpu_placement_group(
+            num_gpus, resource_key=resource, bundle_size=bundle_size, alive_resources=alive_resources
+        )
     else:
         logger.info(f"Creating placement group with {num_gpus} GPUs...")
         pg_info = _create_placement_group(num_gpus)
