@@ -144,8 +144,9 @@ next to the code that reads it.
 Harbor's `computer-1` screenshot agent trains with Qwen3-VL when the launcher
 passes `agentic_train_args(..., tito_model="qwen3_vl", session_images=True)`,
 which selects `--use-session-server v2 --multimodal-token-space-processing`, and also passes
-the `--sglang-enable-token-space-processor`, `--shared-media-dir` and
-`--use-miles-router` that session images require. Qwen3-VL clicks on a 0-999 grid while
+the `--sglang-enable-token-space-processor` that session images require, and the `--shared-media-dir` they write media to
+(or `--inline-media` instead, where Miles, the engines and the trainer ranks share no filesystem).
+Qwen3-VL clicks on a 0-999 grid while
 computer-1's generic provider reads pixels, so set `HARBOR_CUA_COORDINATE_SPACE=normalized_0_999`,
 which patches that provider to prompt for and rescale a 0-999 grid. Other computer-1 settings,
 such as the desktop size, go in `HARBOR_AGENT_KWARGS`.
