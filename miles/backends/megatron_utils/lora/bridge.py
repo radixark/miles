@@ -188,6 +188,7 @@ def _setup_lora_model_via_bridge(args: TrainerConfig) -> list:
     provider.bias_activation_fusion = args.backend.bias_swiglu_fusion
     provider.moe_router_dtype = args.backend.moe_router_dtype
     provider.moe_router_use_torch_mm = args.backend.moe_router_use_torch_mm
+    provider.use_fused_weighted_squared_relu = args.backend.use_fused_weighted_squared_relu
     provider.variable_seq_lengths = True
     provider.moe_token_dispatcher_type = "alltoall"
     provider.moe_router_load_balancing_type = "none"
