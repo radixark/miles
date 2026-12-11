@@ -4,6 +4,7 @@ import inspect
 import logging
 import os
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
 from types import ModuleType
@@ -23,7 +24,13 @@ from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base import BaseModel
 from torchtitan.models.common.activation import SwiGLU
-from torchtitan.models.common.attention import FlexInnerAttention, GQAttention, InnerAttention, MLAAttention
+from torchtitan.models.common.attention import (
+    FlexInnerAttention,
+    GQAttention,
+    InnerAttention,
+    MLAAttention,
+    SlidingWindowFlexInnerAttention,
+)
 from torchtitan.models.common.attention.cp_attention import AllGatherKVFlexInnerAttention, Ulysses
 from torchtitan.models.common.attention.gdn import InnerGDN
 from torchtitan.models.common.linear import Linear
@@ -120,21 +127,29 @@ class _SegmentIdsConfig(InnerAttention.Config):
 
 
 class TpuFlashInnerAttention(InnerAttention):
-    """torchtitan's inner attention on miles.kernels.tpu; its metadata is each token's segment id."""
+    """torchtitan's inner attention on miles.kernels.tpu, causal or with a sliding window (`window_size` tokens, the
+    current one included); its metadata is each token's segment id, shared by the full and sliding-window layers."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(_SegmentIdsConfig):
+        window_size: int | None = None
+
         @property
         def is_full_attention(self) -> bool:
-            return True
+            return self.window_size is None
 
     def __init__(self, config: Config) -> None:
         super().__init__()
         # imported here, eagerly and on TPU only: it needs jax and torch_tpu, and registers its torch ops at import,
         # which a compiled region cannot trace
-        from miles.kernels.tpu.flash_attention import flash_attention
+        from miles.kernels.tpu import flash_attention
 
-        self.flash_attention = flash_attention
+        self.window_size = config.window_size
+        self.flash_attention = (
+            flash_attention.flash_attention
+            if config.window_size is None
+            else flash_attention.sliding_window_flash_attention(config.window_size)
+        )
 
     def forward(
         self,
@@ -380,13 +395,16 @@ def _use_neuron_routed_experts(model: BaseModel.Config, *, seq_len: int) -> None
 
 def _replace_inner_attention(model: BaseModel.Config) -> None:
     """Swap in inner attentions keyed on segment ids, for platforms without sparse FlexAttention or attn_gym."""
-    replacements: dict[type[InnerAttention.Config], type[InnerAttention.Config]] = (
+    replacements: dict[type[InnerAttention.Config], Callable[[InnerAttention.Config], InnerAttention.Config]] = (
         {
-            FlexInnerAttention.Config: TpuFlashInnerAttention.Config,
-            InnerGDN.Config: TpuGatedDeltaInnerAttention.Config,
+            FlexInnerAttention.Config: lambda _: TpuFlashInnerAttention.Config(),
+            SlidingWindowFlexInnerAttention.Config: lambda inner: TpuFlashInnerAttention.Config(
+                window_size=inner.window_size
+            ),
+            InnerGDN.Config: lambda _: TpuGatedDeltaInnerAttention.Config(),
         }
         if platforms.IS_TPU
-        else {FlexInnerAttention.Config: NeuronFlashInnerAttention.Config}
+        else {FlexInnerAttention.Config: lambda _: NeuronFlashInnerAttention.Config()}
     )
     for layer in model.layers:
         for _, inner, parent, field_name in layer.traverse(InnerAttention.Config, recurse=True):
@@ -399,7 +417,7 @@ def _replace_inner_attention(model: BaseModel.Config) -> None:
                     f"on {platforms.current_platform.device_type} {type(inner).__qualname__} has no replacement; "
                     f"only {', '.join(c.__qualname__ for c in replacements)} do"
                 )
-            setattr(parent, field_name, replacement())
+            setattr(parent, field_name, replacement(inner))
 
 
 def _without_multimodal_encoders(model: BaseModel.Config) -> BaseModel.Config:

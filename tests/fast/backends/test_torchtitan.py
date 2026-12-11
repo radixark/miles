@@ -144,6 +144,8 @@ def on_tpu(monkeypatch):
     spec.loader.exec_module(module)
     for fact in _TPU_FACTS:
         monkeypatch.setattr(platforms.current_platform, fact, getattr(module.TpuPlatform, fact))
+    # the inner-attention swap still picks the TPU kernels by IS_TPU
+    monkeypatch.setattr(platforms, "IS_TPU", True)
     # TPU trainers sync weights over ICI, which needs the slice they share with the engine
     monkeypatch.setenv("MILES_TPU_SHARED_SLICE", "0,8,localhost:29600")
 
@@ -302,11 +304,13 @@ def test_compiled_blocks_share_one_graph_across_layers():
 def test_a_static_shape_platform_compiles_static_graphs_for_every_pass_and_bucket(monkeypatch):
     """Each pass with its own guards compiles once per bucket, and none may turn dynamic, which TPU rejects."""
     pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.config import TpuFlashInnerAttention
     from miles.backends.torchtitan_utils.trainer import TitanTrainer
 
     trainer = SimpleNamespace(
         config=SimpleNamespace(training=SimpleNamespace(max_context_length=8192), true_on_policy=False),
         parallelism=SimpleNamespace(ep_enabled=False),
+        model_parts=[],
     )
 
     def configure_fixed_shape_compile(*, num_passes):
@@ -331,6 +335,14 @@ def test_a_static_shape_platform_compiles_static_graphs_for_every_pass_and_bucke
         trainer.config.true_on_policy = True
         configure_fixed_shape_compile(num_passes=3)
         assert torch._dynamo.config.recompile_limit == 3 * 3
+        # a sliding-window layer runs another kernel than a full-attention one in the same forward
+        attentions = [object.__new__(TpuFlashInnerAttention) for _ in range(3)]
+        for attention, window_size in zip(attentions, (None, 128, 128), strict=True):
+            torch.nn.Module.__init__(attention)
+            attention.window_size = window_size
+        trainer.model_parts = [torch.nn.Sequential(*attentions)]
+        configure_fixed_shape_compile(num_passes=3)
+        assert torch._dynamo.config.recompile_limit == 3 * 2 * 3
         assert not torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint
         # RoutedExperts pushes the EP mesh inside the compiled checkpointed block
         trainer.parallelism.ep_enabled = True
@@ -691,6 +703,28 @@ def test_gated_delta_layers_get_the_tpu_gated_delta_and_attention_layers_tpu_fla
     )
     inner = [type(layer.attention.inner_attention) for layer in model.layers]
     assert set(inner) == {TpuGatedDeltaInnerAttention.Config, TpuFlashInnerAttention.Config}
+
+
+def test_sliding_window_layers_get_tpu_flash_attention_with_their_window(on_tpu):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.config.transform.base import convert_config_type
+
+    from miles.backends.torchtitan_utils.config import (
+        TpuFlashInnerAttention,
+        UlyssesTpuFlashInnerAttention,
+        build_model_config,
+    )
+
+    # gpt-oss: sliding windows of 128 tokens on the even layers, full attention on the odd ones
+    model = build_model_config(
+        _config_args(titan_model_name="gpt_oss", titan_model_flavor="debugmodel"), parallelism=ParallelismConfig()
+    )
+    inner = [layer.attention.inner_attention for layer in model.layers]
+    assert {type(config) for config in inner} == {TpuFlashInnerAttention.Config}
+    assert [config.window_size for config in inner] == [128 if i % 2 == 0 else None for i in range(len(inner))]
+    assert model.first_full_attention is model.layers[1].attention
+    assert convert_config_type(inner[0], UlyssesTpuFlashInnerAttention).window_size == 128
 
 
 @pytest.mark.parametrize("tpu", [True, False], ids=["tpu", "gpu"])
