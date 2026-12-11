@@ -310,7 +310,9 @@ def setup_session_routes(app, backend, config: SessionServerConfig, *, use_addit
             return _responses_error_response(500, "internal error")
 
         if core_response.status_code != 200:
-            return _responses_error_response(core_response.status_code, _responses_error_message(core_response.body))
+            return _responses_error_response(
+                core_response.status_code, _responses_error_message(core_response.body), dict(core_response.headers)
+            )
 
         try:
             response = _chat_to_response(json.loads(core_response.body), responses_request, custom_names)

@@ -12,7 +12,7 @@ from tests.fast.fixtures.session_fixtures import make_session_server_config
 
 from miles.rollout.session import responses_adapter
 from miles.rollout.session.server import SessionServer
-from miles.utils.http_utils import find_available_port
+from miles.utils.http_utils import NO_RETRY_HEADER, find_available_port
 from miles.utils.test_utils.mock_sglang_server import MockSGLangServer, ProcessResult, with_mock_server
 from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
 
@@ -281,6 +281,23 @@ class TestResponsesRoute:
         assert resp.status_code == 400
         assert resp.json()["error"]["message"] == "Requested token count exceeds"
         assert resp.json()["error"]["type"] == "invalid_request_error"
+
+    def test_a_turn_lost_in_transport_keeps_the_no_retry_header(self, env):
+        async def lose_the_turn(self, request, path, *, body, headers):
+            return {
+                "request_body": body,
+                "response_body": b'{"error": "backend transport error: TimeoutError"}',
+                "status_code": 502,
+                "headers": {"content-type": "application/json"},
+                "transport_error": None,
+            }
+
+        session_id = _create_session(env.url)
+        with patch.object(SessionServer, "do_proxy", lose_the_turn):
+            resp = _post(env.url, session_id, {"model": "m", "input": "hello"})
+
+        assert (resp.status_code, resp.headers.get(NO_RETRY_HEADER)) == (502, "false")
+        assert resp.json()["error"]["type"] == "server_error"
 
     def test_unknown_session_wears_responses_error(self, env):
         resp = _post(env.url, "missing", {"model": "m", "input": "hello"})

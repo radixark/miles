@@ -23,6 +23,7 @@ except ImportError:
     label_developer_content = None
 
 from miles.rollout.session.core import JSON_MEDIA_TYPE, _render_json
+from miles.utils.http_utils import NO_RETRY_HEADER
 
 _RESPONSES_TEXT_PART_TYPES = ("input_text", "output_text", "text")
 
@@ -31,10 +32,13 @@ def responses_adapter_available() -> bool:
     return encode_reasoning_state is not None
 
 
-def _responses_error_response(status_code: int, message: str) -> Response:
+def _responses_error_response(status_code: int, message: str, headers: dict | None = None) -> Response:
     error_type = "invalid_request_error" if status_code < 500 else "server_error"
     body = {"error": {"message": message, "type": error_type, "param": None, "code": None}}
-    return Response(content=_render_json(body), status_code=status_code, media_type=JSON_MEDIA_TYPE)
+    kept_headers = {k: v for k, v in (headers or {}).items() if k.lower() == NO_RETRY_HEADER}
+    return Response(
+        content=_render_json(body), status_code=status_code, headers=kept_headers, media_type=JSON_MEDIA_TYPE
+    )
 
 
 def _responses_error_message(body: bytes) -> str:
