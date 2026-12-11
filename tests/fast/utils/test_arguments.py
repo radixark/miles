@@ -3388,13 +3388,12 @@ class TestMultiLoRAValidation:
 
         miles_validate_args(args)
 
-    def test_rejects_allgather_cp(self):
-        # get_batch cannot route adapter slots under the allgather CP layout; fail at launch.
+    def test_accepts_allgather_cp(self):
+        # get_batch computes per-CP-rank adapter token spans for thd allgather CP.
         args = self._parse([])
         args.context_parallel_size = 2
         args.allgather_cp = True
-        with pytest.raises(AssertionError, match="--allgather-cp"):
-            miles_validate_args(args)
+        miles_validate_args(args)
 
     def test_rejects_pipeline_parallelism(self):
         # Adapter routing is not recompute-safe under a pipelined schedule.

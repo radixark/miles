@@ -120,7 +120,11 @@ def _sum_loss_and_outputs(
     if any(log_prob.numel() for log_prob in log_probs):
         loss = torch.stack(per_datum_losses).sum()
     else:
-        loss = logits[..., :0].sum(dtype=torch.float32)  # zero, but still connected to logits for backward
+        # Keep both logits (detached empty chunks) and log_probs (allgather_cp all-reduce) in backward.
+        loss = sum(
+            (log_prob.sum(dtype=torch.float32) * 0.0 for log_prob in log_probs),
+            logits[..., :0].sum(dtype=torch.float32),
+        )
     per_datum = _gather_per_datum_outputs(args, batch, log_probs, per_datum_losses)
     return loss, {"loss": loss.detach(), "per_datum": per_datum}
 
