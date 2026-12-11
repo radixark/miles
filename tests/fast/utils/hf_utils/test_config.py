@@ -147,3 +147,23 @@ class TestDeepseekV32Alias:
             f"{type(cfg).__name__} not registered with AutoModelForCausalLM — "
             f"AutoModelForCausalLM.from_config(cfg) will raise ValueError."
         )
+
+
+class TestQwen4MoeAlias:
+    def test_qwen4_moe_text_config_keeps_its_fields(self, tmp_path):
+        """A qwen4_moe checkpoint's nested text_config must load as Qwen4ExpTextConfig with its own sizes."""
+        pytest.importorskip("transformers.models.qwen4_exp.configuration_qwen4_exp")
+        from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
+
+        from miles.utils.hf_utils.config import load_hf_config
+
+        base_dict = Qwen4ExpConfig().to_dict()
+        base_dict["model_type"] = "qwen4_moe"
+        base_dict["architectures"] = ["Qwen4MoeForConditionalGeneration"]
+        base_dict["text_config"].update(model_type="qwen4_moe_text", hidden_size=2048, num_experts=256)
+        _write_config_json(str(tmp_path), base_dict)
+
+        cfg = load_hf_config(str(tmp_path))
+        assert cfg.model_type == "qwen4_moe"
+        assert isinstance(cfg.text_config, Qwen4ExpTextConfig)
+        assert (cfg.text_config.hidden_size, cfg.text_config.num_experts) == (2048, 256)

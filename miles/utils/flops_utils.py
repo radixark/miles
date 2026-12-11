@@ -28,6 +28,7 @@ _GATED_QUERY_MODEL_TYPES = (
     "qwen3_5_moe_text",
     "qwen4_exp",
     "qwen4_exp_text",
+    "qwen4_moe",
     "muse_spark",
     "muse_spark_text",
 )
