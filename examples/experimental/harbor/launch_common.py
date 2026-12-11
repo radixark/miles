@@ -80,7 +80,8 @@ def harbor_env_vars(args, *, agent_worker: bool = False) -> dict[str, str]:
         raise ValueError(
             "docker needs a Docker daemon next to Trial.run(); use examples/swe-agent-harbor-docker (agent server) for it"
         )
-    preflight_aenv(env_type)
+    if not agent_worker:  # the trials' tools are then the worker host's
+        preflight_aenv(env_type)
     try:
         import harbor  # noqa: F401  # the fork branch, see README
     except ImportError as e:

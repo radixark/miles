@@ -160,6 +160,8 @@ reports and verdict come back to the rollout, and cancelling the rollout's call 
   name. A recipe whose agent or verifier reads its own vars, such as `LITE_*`, declares them there:
   `WORKER_ENV = ("LITE_*",)` beside its verifier class. Name the vars whose value differs on the worker host, such as
   the task dir and key file paths, in the worker's `--keep-env`.
+- **Startup checks.** Neither the launcher nor the rollout host checks the key, the `aenv` CLI or the task dirs, since
+  the trials use the worker host's. A setup that is wrong there shows up as aborted samples.
 - **Imports.** The worker host needs this checkout and the agent and verifier modules on its `PYTHONPATH`. It needs no
   torch, sglang or ray. The rollout host needs harbor and the modules those two vars name as well: it imports them to
   read their `WORKER_ENV`, and a module that does not import there stops the rollout with an error naming it.

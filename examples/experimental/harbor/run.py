@@ -224,7 +224,8 @@ def execute(args: ScriptArgs):
         f"{perf_args}{sglang_args}{agent_args}{misc_args}{debug_args}{args.extra_args} "
     )
 
-    preflight_task_dirs(args.prompt_data, args.harbor_tasks_dir)
+    if not args.agent_worker:  # the worker host reads its own task dirs
+        preflight_task_dirs(args.prompt_data, args.harbor_tasks_dir)
     extra_env_vars = {
         "PYTHONPATH": ":".join([args.megatron_path, *agentic_pythonpath_dirs(), str(command_utils.repo_base_dir)]),
         **harbor_env_vars(args, agent_worker=bool(args.agent_worker)),

@@ -159,6 +159,16 @@ def test_with_an_agent_worker_no_local_provider_key_is_needed(monkeypatch):
     assert "E2B_API_KEY_FILE" not in env and "E2B_API_KEY" not in env
 
 
+def test_with_an_agent_worker_the_launcher_needs_no_aenv(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("E2B_API_URL", "https://sandbox-service.example")
+    monkeypatch.setenv("E2B_SANDBOX_URL", "http://sandbox-service")
+
+    env = launch_common.harbor_env_vars(_args(harbor_env_type="agentenv"), agent_worker=True)
+
+    assert env["HARBOR_ENV_TYPE"] == "agentenv"
+
+
 def test_an_agent_worker_selects_the_worker_mode():
     args = launch_common.agentic_train_args(
         tito_model="qwen3", session_server_workers=4, agent_worker="http://w:11100"
