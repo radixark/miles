@@ -244,12 +244,15 @@ def test_the_triton_log_prob_kernel_is_refused_on_tpu(monkeypatch, on_tpu):
         validate_torchtitan_args(_tpu_args(log_probs_backend="fused"))
 
 
-def test_tpu_weights_reach_disaggregated_engines_over_ici_only(monkeypatch, on_tpu):
+def test_tpu_weights_reach_disaggregated_engines_over_supported_modes(monkeypatch, on_tpu):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     for unsupported in (dict(update_weight_transfer_mode="broadcast"), dict(colocate=True)):
-        with pytest.raises(ValueError, match="update-weight-transfer-mode ici"):
+        with pytest.raises(ValueError, match="update-weight-transfer-mode ici or tpu-sync"):
             validate_torchtitan_args(_args(**{"update_weight_transfer_mode": "ici", **unsupported}))
     validate_torchtitan_args(_tpu_args())
+    # tpu-sync operates across independent slices and does not require MILES_TPU_SHARED_SLICE.
+    monkeypatch.delenv("MILES_TPU_SHARED_SLICE", raising=False)
+    validate_torchtitan_args(_args(update_weight_transfer_mode="tpu-sync"))
 
 
 def test_gpu_validation_ignores_the_tpu_limits(monkeypatch):
@@ -484,6 +487,108 @@ def test_ici_sends_moe_experts_only_to_engines_of_one_expert_shard_group(
         parse_args_and_get_parser()
         return
     with pytest.raises(AssertionError, match="trainer's expert shard group"):
+        parse_args_and_get_parser()
+
+
+@pytest.mark.parametrize(
+    "is_moe, model_name, accepted",
+    [
+        (False, "qwen3", True),
+        (True, "qwen3_5", True),
+        (True, "qwen3", False),
+        (True, "deepseek_v3", False),
+    ],
+)
+def test_tpu_sync_rejects_non_grouped_moe_models(tmp_path, monkeypatch, is_moe, model_name, accepted):
+    """tpu-sync requires every trainer rank to emit the same HF manifest; non-grouped MoE splits experts per rank."""
+    from transformers import Qwen3Config, Qwen3MoeConfig
+
+    cfg = Qwen3MoeConfig(num_hidden_layers=1, num_experts=8) if is_moe else Qwen3Config(num_hidden_layers=1)
+    cfg.save_pretrained(tmp_path)
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "test",
+            "--train-backend",
+            "torchtitan",
+            "--titan-model-name",
+            model_name,
+            "--hf-checkpoint",
+            str(tmp_path),
+            "--update-weight-transfer-mode",
+            "tpu-sync",
+            "--actor-num-gpus-per-node",
+            "4",
+            "--rollout-num-gpus",
+            "4",
+            "--rollout-num-gpus-per-engine",
+            "4",
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+        ],
+    )
+    if accepted:
+        args, _ = parse_args_and_get_parser()
+        assert args.tpu_sync_parallelism == 8
+        assert args.tpu_sync_group_size == 16
+        assert args.tpu_sync_registration_timeout == 120.0
+        assert args.tpu_sync_release_staging_hbm is True
+        return
+    with pytest.raises(AssertionError, match="grouped HF expert tensors"):
+        parse_args_and_get_parser()
+
+
+@pytest.mark.parametrize(
+    "bad_flag, bad_value",
+    [
+        ("--tpu-sync-parallelism", "0"),
+        ("--tpu-sync-group-size", "-1"),
+        ("--tpu-sync-registration-timeout", "0"),
+    ],
+)
+def test_tpu_sync_launch_args_reject_non_positive_values(tmp_path, monkeypatch, bad_flag, bad_value):
+    from transformers import Qwen3Config
+
+    Qwen3Config(num_hidden_layers=1).save_pretrained(tmp_path)
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "test",
+            "--train-backend",
+            "torchtitan",
+            "--hf-checkpoint",
+            str(tmp_path),
+            "--update-weight-transfer-mode",
+            "tpu-sync",
+            bad_flag,
+            bad_value,
+            "--actor-num-gpus-per-node",
+            "4",
+            "--rollout-num-gpus",
+            "4",
+            "--rollout-num-gpus-per-engine",
+            "4",
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+        ],
+    )
+    with pytest.raises(AssertionError, match=bad_flag):
         parse_args_and_get_parser()
 
 
@@ -1498,3 +1603,44 @@ def test_titan_iterator_skips_checkpoint_towers_owned_by_other_pp_rank(tmp_path)
     assert [name for name, _ in emitted_first] == ["audio.encoder.weight"]
     assert [name for name, _ in emitted_second] == ["audio.encoder.weight"]
     assert mock_all_gather.call_count == 1
+
+
+def test_fsdp_dim0_block(rank_1_of_4_mesh):
+    def _dtensor(shape: tuple[int, ...], local_shape: tuple[int, ...], placements, mesh=rank_1_of_4_mesh) -> DTensor:
+        return DTensor.from_local(
+            torch.zeros(local_shape),
+            mesh,
+            placements,
+            shape=shape,
+            stride=torch.empty(shape).stride(),
+            run_check=False,
+        )
+
+    # Non-DTensor and 1D tensors always gather whole (None).
+    assert titan_weight_iterator._fsdp_dim0_block(torch.zeros(8, 16)) is None
+    assert titan_weight_iterator._fsdp_dim0_block(_dtensor((8,), (2,), [Shard(0)])) is None
+
+    # 1D mesh (4,) on rank 1: even dim-0 split vs. uneven split vs. non-dim-0 placements.
+    assert titan_weight_iterator._fsdp_dim0_block(_dtensor((8, 16), (2, 16), [Shard(0)])) == (4, 1)
+    assert titan_weight_iterator._fsdp_dim0_block(_dtensor((6, 16), (2, 16), [Shard(0)])) is None
+    assert titan_weight_iterator._fsdp_dim0_block(_dtensor((8, 16), (8, 16), [Replicate()])) is None
+    assert titan_weight_iterator._fsdp_dim0_block(_dtensor((8, 16), (8, 4), [Shard(1)])) is None
+    assert titan_weight_iterator._fsdp_dim0_block(_dtensor((8, 4), (8, 1), [Shard(1)])) is None
+
+    # 2D mesh (edp_shard=2, ep=2) on rank 1 -> mesh coordinate (0, 1).
+    mesh_2d = init_device_mesh("cpu", (2, 2), mesh_dim_names=("edp_shard", "ep"))
+    assert titan_weight_iterator._fsdp_dim0_block(_dtensor((8, 16), (2, 16), [Shard(0), Shard(0)], mesh_2d)) == (4, 1)
+    assert titan_weight_iterator._fsdp_dim0_block(
+        _dtensor((256, 32, 16), (64, 32, 16), [Shard(0), Shard(0)], mesh_2d)
+    ) == (4, 1)
+    assert titan_weight_iterator._fsdp_dim0_block(_dtensor((6, 16), (1, 16), [Shard(0), Shard(0)], mesh_2d)) is None
+    assert titan_weight_iterator._fsdp_dim0_block(_dtensor((8, 16), (4, 16), [Replicate(), Shard(0)], mesh_2d)) == (
+        2,
+        1,
+    )
+    assert titan_weight_iterator._fsdp_dim0_block(_dtensor((8, 16), (4, 16), [Shard(0), Replicate()], mesh_2d)) == (
+        2,
+        0,
+    )
+    assert titan_weight_iterator._fsdp_dim0_block(_dtensor((8, 16), (4, 8), [Shard(0), Shard(1)], mesh_2d)) is None
+    assert titan_weight_iterator._fsdp_dim0_block(_dtensor((8, 16), (8, 8), [Replicate(), Shard(1)], mesh_2d)) is None
