@@ -92,7 +92,8 @@ class InklingResponseParser:
         unfinished message stays in ``content_blocks`` as sampled, so the
         stored message renders the cut turn followed by its closer
         (``InklingTruncation``).  An unfinished tool call is stored with its
-        recipient and partial JSON and is not a call.
+        recipient and partial JSON and is not a call; so is a complete one whose
+        JSON is malformed, so the stored turn still renders every sampled message.
         """
         blocks: list[dict[str, Any]] = []
         visible_parts: list[str] = []
@@ -145,11 +146,13 @@ class InklingResponseParser:
                     payload = None
                 if not isinstance(payload, dict):
                     fail("tool_payload_not_object")
+                    blocks.append({"type": "tool_call", "recipient": recipient, "raw_json": text})
                 else:
                     name = payload.get("name")
                     arguments = payload.get("args")
                     if not isinstance(name, str) or not isinstance(arguments, dict):
                         fail("invalid_tool_payload_shape")
+                        blocks.append({"type": "tool_call", "recipient": recipient, "raw_json": text})
                     else:
                         call_index = len(tool_calls)
                         tool_calls.append(
