@@ -28,7 +28,7 @@ from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer, extrac
 from miles.utils.lora.utils import LORA_ADAPTER_NAME, lora_rollout_enabled
 from miles.utils.output_store.plan import FIELDS, OUTPUT_STORE_REQUEST_KEY, REPLAY_LAYER_SPLITS_KEY
 
-DEFAULT_TURN_ARGS_DROP_KEYS = ("input_ids", "messages")
+DEFAULT_TURN_ARGS_DROP_KEYS = ("input_ids", "messages", "mm_placeholder_suffix")
 
 
 def filter_turn_args(
@@ -58,6 +58,8 @@ class ClientResponseIntent:
 
     stream: bool
     logprobs: bool
+    # The server asks for the expanded prompt of a request with media (token_space).
+    return_prompt_token_ids: bool = False
 
 
 @dataclass
@@ -189,6 +191,7 @@ def resolve_request_args_by_config(
     """
     # the client's own value decides whether its reply carries logprobs
     client_logprobs = bool(request_args.get("logprobs"))
+    client_return_prompt_token_ids = bool(request_args.get("return_prompt_token_ids"))
     # TITO needs these on every request: agent-side overrides would break token accumulation.
     request_args["logprobs"] = True
     request_args["return_meta_info"] = True
@@ -234,6 +237,12 @@ def resolve_request_args_by_config(
             "the session server"
         )
     request_args.pop("routed_experts_session_key", None)
+    for key in ("mm_token_expansion_start_len", "mm_placeholder_suffix"):
+        if (value := request_args.get(key)) is not None:
+            raise MessageValidationError(
+                f"{key}={value!r} is not accepted: media expansion fields are set by the session server"
+            )
+        request_args.pop(key, None)
     if (value := request_args.get("logprob_start_len")) is not None:
         raise MessageValidationError(
             f"logprob_start_len={value!r} is not accepted: not supported on the session chat path"
@@ -248,4 +257,6 @@ def resolve_request_args_by_config(
         raise MessageValidationError("chat_template_kwargs must be an object")
     if kwargs is not None and "tools" in kwargs:
         raise MessageValidationError("tools belongs at the top level of the request, not in chat_template_kwargs")
-    return request_args, ClientResponseIntent(stream=client_stream, logprobs=client_logprobs)
+    return request_args, ClientResponseIntent(
+        stream=client_stream, logprobs=client_logprobs, return_prompt_token_ids=client_return_prompt_token_ids
+    )

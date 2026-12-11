@@ -61,6 +61,7 @@ from miles.utils.arguments import (
     supports_partial_target_weight_update,
     validate_async_off_policy_correction,
     validate_compile_warmup,
+    validate_external_engine_discovery_timeout,
     validate_log_probs_backend_args,
     validate_miles_ext_kernels_args,
     validate_skip_actor_forward_only,
@@ -1333,6 +1334,17 @@ def test_fused_log_probs_backend_rejects_what_it_does_not_cover(extra, vocab_siz
         validate_log_probs_backend_args(args)
 
 
+def _discovery_timeout_args(timeout: float) -> SimpleNamespace:
+    return SimpleNamespace(rollout_external_engine_discovery_timeout=timeout)
+
+
+@pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan"), float("inf")])
+def test_external_engine_discovery_timeout_must_be_positive_and_finite(timeout):
+    """0 would probe once, NaN would retry forever, inf never gives up; none of them is a deadline."""
+    with pytest.raises(ValueError, match="must be a positive, finite number of seconds"):
+        validate_external_engine_discovery_timeout(_discovery_timeout_args(timeout))
+
+
 def _fused_lm_head_args(extra):
     parser = argparse.ArgumentParser()
     get_miles_extra_args_provider()(parser)
@@ -1341,6 +1353,8 @@ def _fused_lm_head_args(extra):
     args.use_sampling_support_replay = False  # derived by miles_validate_args
     args.overlap_moe_expert_parallel_comm = False  # Megatron flags
     args.defer_embedding_wgrad_compute = False
+    args.cross_entropy_loss_fusion = False
+    args.cross_entropy_fusion_impl = "native"
     return args
 
 
@@ -1412,6 +1426,15 @@ def test_fused_lm_head_backend_warns_once_that_mtp_heads_keep_their_logits(mtp_t
     with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
         validate_log_probs_backend_args(_fused_lm_head_args(extra))
     assert caplog.text.count("does not cover the MTP heads") == int(mtp_training)
+
+
+def test_fused_lm_head_backend_does_not_warn_when_the_mtp_loss_skips_its_logits(caplog):
+    args = _fused_lm_head_args(["--train-backend", "megatron", "--enable-mtp-training"])
+    args.cross_entropy_loss_fusion = True
+    args.cross_entropy_fusion_impl = "linear"
+    with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
+        validate_log_probs_backend_args(args)
+    assert "does not cover the MTP heads" not in caplog.text
 
 
 @pytest.mark.parametrize(
