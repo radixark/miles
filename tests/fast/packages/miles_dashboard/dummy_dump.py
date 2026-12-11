@@ -35,12 +35,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
+from tests.fast.train_parallel_config_utils import make_train_parallel_config
 
 from miles.backends.training_utils.metrics.train_dump import save_debug_train_data_for_rank
 from miles.ray.rollout.debug_data import save_debug_rollout_data
 from miles.ray.rollout.train_data_conversion import (
     convert_samples_to_train_data,
     process_rollout_data_shard,
+    split_train_data_by_dp,
     split_train_data_by_dp_raw,
 )
 from miles.utils.types import Sample, WeightVersionSpan, WeightVersionsPerCall
@@ -130,6 +132,43 @@ def dump_dummy_run(
     return truth
 
 
+def dump_scheduled_step(
+    dump_dir: Path,
+    *,
+    samples_per_rollout: tuple[int, ...],
+    rewards: list[float],
+    share_index: bool = False,
+    rollout_ids: list[int | None] | None = None,
+    leave_out_rows_without_gradient: bool = False,
+) -> list[Sample]:
+    """Dump one step of groups of two rollouts, rollout i returning ``samples_per_rollout[i]`` samples, split by the
+    rollout-side DP schedule."""
+    args = _make_args(dump_dir, num_prompts=len(rewards) // 2, n_samples_per_prompt=2)
+    args.enable_witness = args.allow_partial_train_step = False
+    args.use_dynamic_batch_size, args.max_tokens_per_gpu, args.balance_by_flops = True, 64, False
+    args.score_untrained_samples = False
+    args.sample_without_loss_has_no_gradient = leave_out_rows_without_gradient
+    args.zero_advantage_has_no_gradient = leave_out_rows_without_gradient
+
+    rng, samples = random.Random(0), []
+    for rollout, count in enumerate(samples_per_rollout):
+        for _ in range(count):
+            index = rollout if share_index else len(samples)
+            sample = _make_sample(rng, index=index, group_index=rollout // 2, max_response_len=16)
+            sample.rollout_id = 100 + rollout if rollout_ids is None else rollout_ids[rollout]
+            sample.reward = rewards[rollout]
+            samples.append(sample)
+    save_debug_rollout_data(args, samples, rollout_id=0, evaluation=False)
+    data = convert_samples_to_train_data(args, samples, {}, None, None)
+    config = make_train_parallel_config(dp_size=2, supports_precomputed_schedule=True)
+    for rank, shard in enumerate(split_train_data_by_dp(args, data, config)):
+        shard = process_rollout_data_shard(args, shard)
+        _apply_dummy_actor_columns(shard, torch.Generator().manual_seed(rank), with_entropy=True)
+        save_debug_train_data_for_rank(args, rollout_id=0, rollout_data=shard, rank=rank)
+    age_files(dump_dir)
+    return samples
+
+
 def _dummy_messages(sample) -> list[dict]:
     return [
         {"role": "system", "content": "You are a helpful assistant."},
@@ -160,6 +199,7 @@ def _make_args(dump_dir: Path, *, num_prompts: int, n_samples_per_prompt: int) -
         grpo_std_normalization=True,
         rollout_batch_size=num_prompts,
         n_samples_per_prompt=n_samples_per_prompt,
+        global_batch_size=num_prompts * n_samples_per_prompt,
         reward_key=None,
         length_penalty_coeff=0.0,
         length_penalty_min_tokens=1,
@@ -170,6 +210,7 @@ def _make_args(dump_dir: Path, *, num_prompts: int, n_samples_per_prompt: int) -
         use_rollout_routing_replay=False,
         use_rollout_indexer_replay=False,
         use_output_store=False,
+        multi_lora=False,
     )
 
 

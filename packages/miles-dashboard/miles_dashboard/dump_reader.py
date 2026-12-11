@@ -351,6 +351,7 @@ class JoinedRollout:
     rollout_id: int
     evaluation: bool
     samples: list[Sample]
+    raw_rewards: list[float | None]
     # TITO leaves can share Sample.index; occurrence keeps each row distinct.
     train_rows: dict[SampleKey, TrainRow]  # empty for eval dumps
 
@@ -368,7 +369,7 @@ class DumpReader:
     FRESH_SECONDS: ClassVar[float] = 60.0
 
     # bump to invalidate summary parquet caches when their columns change
-    SUMMARY_VERSION: ClassVar[int] = 9  # v9: prefill_lag is the per-call maximum
+    SUMMARY_VERSION: ClassVar[int] = 10  # v10: rollout key; raw_reward of samples without a train row
 
     # Column order of summary(). Only needed to give a step with no samples the
     # same shape as any other step; with rows present the schema comes from
@@ -377,6 +378,7 @@ class DumpReader:
     SUMMARY_COLUMNS: ClassVar[tuple[str, ...]] = (
         "sample_index",
         "sample_occurrence",
+        "rollout",
         "group_index",
         "status",
         "remove_sample",
@@ -422,7 +424,7 @@ class DumpReader:
         self._trajectory_cache: OrderedDict[tuple[int, bool], dict[SampleKey, dict]] = OrderedDict()
         self._tokenizer = None
         self._tokenizer_loaded = False
-        self._columns_locks: dict[str, threading.Lock] = {}
+        self._cache_locks: dict[str, threading.Lock] = {}
 
     def rollout_ids(self) -> RolloutIds:
         ids = RolloutIds(train=[], eval=[])
@@ -451,11 +453,11 @@ class DumpReader:
         # position in the rollout dump, not by shard row.
         sample_indices = {key[0] for key in sample_keys}
 
+        raw_reward_column = None
         train_rows: dict[SampleKey, TrainRow] = {}
         if not evaluation:
             handles: list[dict] = []
             index: dict[int, list[tuple[int, int]]] = {}
-            raw_reward_column = None
             for shard, path in enumerate(self._train_paths(rollout_id)):
                 rank_pack = self._torch_load(path)
                 columns = rank_pack["rollout_data"]
@@ -494,7 +496,13 @@ class DumpReader:
                     raw_reward=None if raw_reward_column is None else raw_reward_column[position],
                 )
 
-        return JoinedRollout(rollout_id=rollout_id, evaluation=evaluation, samples=samples, train_rows=train_rows)
+        return JoinedRollout(
+            rollout_id=rollout_id,
+            evaluation=evaluation,
+            samples=samples,
+            raw_rewards=[None] * len(samples) if raw_reward_column is None else list(raw_reward_column),
+            train_rows=train_rows,
+        )
 
     def joined(self, rollout_id: int, *, evaluation: bool = False) -> JoinedRollout:
         """LRU-cached :meth:`load_joined`. A completed rollout's dumps never
@@ -527,6 +535,11 @@ class DumpReader:
     def summary(self, rollout_id: int, *, evaluation: bool = False) -> pl.DataFrame:
         """Per-sample summary table (one row per Sample), parquet-cached under
         ``cache_dir`` and invalidated on source mtime or SUMMARY_VERSION change."""
+        # the Rollouts page requests a step's summary and groups together
+        with self._cache_locks.setdefault(f"{rollout_id}-{evaluation}", threading.Lock()):
+            return self._cached_summary(rollout_id, evaluation=evaluation)
+
+    def _cached_summary(self, rollout_id: int, *, evaluation: bool) -> pl.DataFrame:
         stem = f"rollout_{'eval_' if evaluation else ''}{rollout_id}"
         cache_path = self.cache_dir / f"{stem}.parquet"
         sources_path = self.cache_dir / f"{stem}.sources.json"
@@ -541,8 +554,11 @@ class DumpReader:
                 joined.train_rows.get(key),
                 rollout_id=rollout_id,
                 sample_occurrence=key[1],
+                raw_reward=raw_reward,
             )
-            for sample, key in zip(joined.samples, _sample_keys(joined.samples), strict=True)
+            for sample, key, raw_reward in zip(
+                joined.samples, _sample_keys(joined.samples), joined.raw_rewards, strict=True
+            )
         ]
         # A step can be dumped with no samples at all (aborted before any
         # generation landed). Inferring the schema from an empty row list gives
@@ -561,20 +577,29 @@ class DumpReader:
         sources_path.write_text(json.dumps(sources))
         return df
 
+    def _rewards(self, rollout_id: int, *, evaluation: bool) -> pl.DataFrame:
+        """``group_index`` and ``reward``: one row per rollout of a train step, per sample of an eval step."""
+        df = self.summary(rollout_id, evaluation=evaluation)
+        if evaluation:
+            return df.select("group_index", "reward")  # datasets reuse sample indices
+        return df.group_by("group_index", "rollout").agg(reward=pl.col("raw_reward").mean())
+
     def groups(self, rollout_id: int, *, evaluation: bool = False) -> pl.DataFrame:
         """Per-GRPO-group aggregates; ``zero_std`` flags degenerate groups
         (all samples got the same reward, so advantages vanish)."""
-        reward_column = "reward" if evaluation else "raw_reward"
-        return (
+        samples = (
             self.summary(rollout_id, evaluation=evaluation)
             .group_by("group_index")
             .agg(
-                n=pl.len(),
-                reward_mean=pl.col(reward_column).mean(),
-                reward_std=pl.col(reward_column).std(),
                 response_length_mean=pl.col("response_length").mean(),
                 truncated_frac=pl.col("truncated").cast(pl.Float64).mean(),
             )
+        )
+        return (
+            self._rewards(rollout_id, evaluation=evaluation)
+            .group_by("group_index")
+            .agg(n=pl.len(), reward_mean=pl.col("reward").mean(), reward_std=pl.col("reward").std())
+            .join(samples, on="group_index", nulls_equal=True)
             # a null mean is absent reward data (train dumps missing), not a
             # degenerate group; a null std with a mean present is a 1-sample
             # group, which IS degenerate
@@ -591,12 +616,13 @@ class DumpReader:
         for rollout_id in self.rollout_ids().train:
             df = self.summary(rollout_id)
             groups = self.groups(rollout_id)
+            rewards = self._rewards(rollout_id, evaluation=False)["reward"]
             rows.append(
                 dict(
                     rollout_id=rollout_id,
                     n_samples=df.height,
-                    reward_mean=df["raw_reward"].mean(),
-                    reward_std=df["raw_reward"].std(),
+                    reward_mean=rewards.mean(),
+                    reward_std=rewards.std(),
                     response_length_mean=df["response_length"].mean(),
                     truncated_frac=df["truncated"].cast(pl.Float64).mean(),
                     zero_std_group_frac=groups["zero_std"].cast(pl.Float64).mean(),
@@ -680,7 +706,7 @@ class DumpReader:
         # a rerun can rewrite the .pt
         stamp = {"mtime": source.stat().st_mtime, "columns": list(self.ROLLOUT_COLUMNS)}
         # concurrent request handlers: build each step's mirror once, without holding up other steps
-        with self._columns_locks.setdefault(path.name, threading.Lock()):
+        with self._cache_locks.setdefault(path.name, threading.Lock()):
             if not path.exists() or _read_stamp(stamp_path) != stamp:
                 pack = self._torch_load(source)
                 save_dashboard_columns([Sample.from_dict(data) for data in pack["samples"]], path)
@@ -816,7 +842,15 @@ class DumpReader:
         paths = [rollout_path] + ([] if evaluation else self._train_paths(rollout_id))
         return {"_summary_version": self.SUMMARY_VERSION, **{p.name: p.stat().st_mtime for p in paths}}
 
-    def _summary_row(self, sample: Sample, row: TrainRow | None, *, rollout_id: int, sample_occurrence: int) -> dict:
+    def _summary_row(
+        self,
+        sample: Sample,
+        row: TrainRow | None,
+        *,
+        rollout_id: int,
+        sample_occurrence: int,
+        raw_reward: float | None = None,
+    ) -> dict:
         spec = sample.spec_info
         cache_info = sample.prefix_cache_info
         versions, turns = _weight_version_summary(sample)
@@ -824,6 +858,8 @@ class DumpReader:
         entry = dict(
             sample_index=sample.index,
             sample_occurrence=sample_occurrence,
+            # a rollout id may equal another sample's index
+            rollout=f"sample {sample.index}" if sample.rollout_id is None else f"rollout {sample.rollout_id}",
             group_index=sample.group_index,
             status=sample.status.value,
             remove_sample=sample.remove_sample,
@@ -849,7 +885,7 @@ class DumpReader:
         )
         if row is None:
             return entry | dict(
-                raw_reward=None,
+                raw_reward=None if raw_reward is None else float(raw_reward),
                 normalized_reward=None,
                 truncated=sample.status == Sample.Status.TRUNCATED,
                 dumped_rank=None,

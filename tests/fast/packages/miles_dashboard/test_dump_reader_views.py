@@ -1,11 +1,19 @@
 import json
 import os
 import statistics
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import polars as pl
 import pytest
-from tests.fast.packages.miles_dashboard.dummy_dump import blank_samples, dump_dummy_run
+import torch
+from tests.fast.packages.miles_dashboard.dummy_dump import (
+    age_files,
+    blank_samples,
+    dump_dummy_run,
+    dump_scheduled_step,
+)
 
 from miles.utils.types import Sample, WeightVersionSpan, WeightVersionsPerCall
 from miles_dashboard.dump_reader import DumpReader, _weight_version_summary
@@ -107,6 +115,75 @@ def test_step_aggregates(reader):
         assert entry["n_samples"] == df.height
         assert entry["reward_mean"] == pytest.approx(df["raw_reward"].mean())
         assert entry["mean_abs_lp_diff"] is not None
+
+
+@pytest.mark.parametrize("share_index", [False, True], ids=["own_index", "shared_index"])
+def test_rewards_count_a_rollout_of_several_samples_once(tmp_path, share_index):
+    dump_scheduled_step(
+        tmp_path, samples_per_rollout=(3, 1, 2, 2), rewards=[1.0, 0.0, 0.25, 0.75], share_index=share_index
+    )
+    reader = DumpReader(tmp_path)
+    groups = reader.groups(0)
+    assert groups["n"].to_list() == [2, 2]
+    assert groups["reward_mean"].to_list() == [0.5, 0.5]
+    assert groups["reward_std"].to_list() == pytest.approx(
+        [statistics.stdev([1.0, 0.0]), statistics.stdev([0.25, 0.75])]
+    )
+
+    aggregates = reader.step_aggregates().row(0, named=True)
+    assert aggregates["n_samples"] == 8
+    assert aggregates["reward_mean"] == 0.5
+    assert aggregates["reward_std"] == pytest.approx(statistics.stdev([1.0, 0.0, 0.25, 0.75]))
+
+
+def test_a_rollout_id_equal_to_another_samples_index_is_another_rollout(tmp_path):
+    dump_scheduled_step(
+        tmp_path, samples_per_rollout=(1, 1, 1, 1), rewards=[1.0, 1.0, 0.0, 0.0], rollout_ids=[1, None, None, None]
+    )
+    reader = DumpReader(tmp_path)
+    assert reader.groups(0)["n"].to_list() == [2, 2]
+    assert reader.step_aggregates()["reward_mean"].to_list() == [0.5]
+
+
+def test_samples_left_out_of_training_keep_their_raw_reward(tmp_path):
+    """Both rollouts of group 0 got 1.0, so its zero-advantage rows are in no train shard."""
+    dump_scheduled_step(
+        tmp_path,
+        samples_per_rollout=(1, 1, 1, 1),
+        rewards=[1.0, 1.0, 0.0, 1.0],
+        leave_out_rows_without_gradient=True,
+    )
+    reader = DumpReader(tmp_path)
+    assert sorted(reader.load_joined(0).train_rows) == [(2, 0), (3, 0)]
+    assert reader.summary(0)["raw_reward"].to_list() == [1.0, 1.0, 0.0, 1.0]
+    assert reader.groups(0)["reward_mean"].to_list() == [1.0, 0.5]
+    assert reader.groups(0)["zero_std"].to_list() == [True, False]
+    assert reader.step_aggregates()["reward_mean"].to_list() == [0.75]
+
+
+def test_eval_datasets_that_reuse_sample_indices_stay_apart(tmp_path):
+    dump_dummy_run(tmp_path, steps=1)
+    path = tmp_path / "rollout_data" / "eval_0.pt"
+    pack = torch.load(path, weights_only=False)
+    pack["samples"] = [dict(pack["samples"][0], reward=reward) for reward in (0.0, 1.0)]
+    torch.save(pack, path)
+    age_files(tmp_path)
+    groups = DumpReader(tmp_path).groups(0, evaluation=True)
+    assert groups.select("n", "reward_mean").rows() == [(2, 0.5)]
+
+
+def test_views_opened_together_on_an_uncached_step(tmp_path):
+    dump_dummy_run(tmp_path, steps=1)
+    for trial in range(20):
+        reader = DumpReader(tmp_path, cache_dir=tmp_path / f"cache{trial}")
+        barrier = threading.Barrier(2)
+
+        def open_view(view, reader=reader, barrier=barrier):
+            barrier.wait()
+            return getattr(reader, view)(0).height
+
+        with ThreadPoolExecutor(2) as pool:
+            assert list(pool.map(open_view, ("summary", "groups"))) == [8, 4]
 
 
 def test_tokens_full_range(reader):
@@ -263,6 +340,7 @@ def test_groups_null_rewards_are_not_zero_std(tmp_path):
     reader = DumpReader(tmp_path)
     reader.summary = lambda rollout_id, evaluation=False: pl.DataFrame(
         {
+            "rollout": [0, 1, 2, 3],
             "group_index": [0, 0, 1, 1],
             "raw_reward": pl.Series([None] * 4, dtype=pl.Float64),
             "response_length": [1, 2, 3, 4],
@@ -567,7 +645,7 @@ class TestSummaryCacheVersioning:
 
         assert rebuilt.equals(expected)
         assert pl.read_parquet(cache_path).equals(expected)
-        assert json.loads(sources_path.read_text())["_summary_version"] == 9
+        assert json.loads(sources_path.read_text())["_summary_version"] == 10
 
     def test_summary_invalidates_a_v8_cache_whose_prefill_lag_paired_calls(self, reader):
         """A v8 cache computed prefill_lag across calls, so it must be rebuilt rather than served."""
@@ -582,7 +660,7 @@ class TestSummaryCacheVersioning:
         rebuilt = reader.summary(0)
 
         assert rebuilt.equals(expected)
-        assert json.loads(sources_path.read_text())["_summary_version"] == 9
+        assert json.loads(sources_path.read_text())["_summary_version"] == 10
 
 
 def test_pre_span_dump_survives_the_full_reader_pipeline(tmp_path):
