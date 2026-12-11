@@ -131,3 +131,28 @@ def test_bshd_cp2_tokens_are_single_sliced(monkeypatch):
         ]
     )
     assert torch.equal(out["tokens"], expected)
+
+
+@pytest.mark.parametrize("cp_rank", [0, 1])
+def test_thd_allgather_cp2_adapter_token_counts(monkeypatch, cp_rank):
+    # Global concatenated stream: LENGTHS = [7, 13, 5, 9, 4] -> sum=38, padded to 48 (2 * pad_multiplier=8).
+    # CP=2 contiguous chunks: rank 0 owns [0, 24) (slot 0: 20, slot 1: 4),
+    # rank 1 owns [24, 48) (slot 1: 1, slot 2: 13 + 10 trailing pad = 23).
+    state = _parallel_state(cp_rank, cp_size=2)
+    _patch_state(monkeypatch, state)
+
+    out = get_batch(
+        _FakeIterator(_make_batch(), N_ADAPTERS),
+        KEYS,
+        pad_multiplier=8,
+        qkv_format="thd",
+        allgather_cp=True,
+    )
+
+    counts = out["adapter_token_counts"]
+    local_total = out["tokens"].numel()
+    assert counts.dtype == torch.int32
+    assert local_total == 24
+    expected = [20, 4, 0, 0] if cp_rank == 0 else [0, 1, 23, 0]
+    assert counts.tolist() == expected
+    assert int(counts.sum()) == local_total

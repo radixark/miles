@@ -357,9 +357,6 @@ def validate_multi_lora_args(args: Any) -> None:
         args.lora_adapter_path is None
     ), "Multi-LoRA loads adapters into its slots through the Tinker gateway; --lora-adapter-path is single LoRA only"
     assert args.train_backend == "megatron", "Multi-LoRA currently requires --train-backend megatron"
-    assert (
-        not args.allgather_cp
-    ), "Multi-LoRA does not support --allgather-cp: per-adapter token spans assume the zigzag CP layout."
     # Adapter routing is only recompute-safe without pipelining; enforce at launch.
     assert args.pipeline_model_parallel_size == 1, (
         "Multi-LoRA requires --pipeline-model-parallel-size 1: a pipelined schedule would "

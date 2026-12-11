@@ -1,6 +1,7 @@
 import logging
 from argparse import Namespace
 from collections.abc import Sequence
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 import torch
@@ -311,7 +312,6 @@ def get_batch(
         cp_rank = parallel_state.cp.rank
 
         if allgather_cp:
-            assert batch.get("adapter_slots") is None, "allgather CP is currently not supported with multi-LoRA: "
             # DSA mode: concatenate all sequences first, then slice once with CP.
             # We also pad the *global* concatenated stream to make per-rank batches equal.
             cu_seqlens_list: list[int] = [0]
@@ -331,6 +331,12 @@ def get_batch(
             cu_seqlens_host = tuple(cu_seqlens_list)
             cu_seqlens = torch.tensor(cu_seqlens_list, dtype=torch.int, device=current_platform.current_device())
             tokens = tokens.chunk(cp_size, dim=0)[cp_rank]
+            piece_start = cp_rank * tokens.size(0)
+            piece_end = piece_start + tokens.size(0)
+            sample_token_lengths = [
+                max(0, min(end, piece_end) - max(start, piece_start))
+                for start, end in pairwise(cu_seqlens_list[: len(batch["unconcat_tokens"]) + 1])
+            ]
         else:
             tokens = [slice_with_cp(t, pad_token_id, qkv_format) for t in tokens]
             sample_token_lengths = [t.size(0) for t in tokens]
@@ -363,7 +369,6 @@ def get_batch(
         raise ValueError(f"Unsupported qkv_format: {qkv_format}")
 
     # Multi-LoRA: compute per-adapter token counts from post-CP per-sample lengths.
-    # NOTE: allgather CP is currently not supported
     adapter_slots = batch.get("adapter_slots")
     if adapter_slots is not None:
         assert all(
