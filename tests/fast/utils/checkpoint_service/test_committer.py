@@ -95,6 +95,8 @@ def _committer(args, trainer, *, async_save: bool, awake: bool = True) -> tuple[
     async def save_parts(rollout_id: int, force_sync: bool, save_subdir: str) -> None:
         saves.append((rollout_id, force_sync))
         trainer.attempts.append(save_subdir.split("/")[1])
+        for root in [args.save, *([args.critic_save] if args.use_critic else [])]:
+            (Path(root) / save_subdir).mkdir(parents=True)
         trainer.writing = async_save and not force_sync
 
     return _new_committer(args, save_parts, trainers=[trainer], awake=awake), saves
@@ -421,8 +423,6 @@ class TestRetention:
         committer, _ = _committer(args, trainer, async_save=False)
         for rollout_id in range(4):
             await committer.after_train(rollout_id)
-            for root in (args.save, args.critic_save):
-                (Path(root) / f"step_{rollout_id:09d}" / trainer.attempts[-1]).mkdir(parents=True)
 
         assert committed_steps(args.save) == [2, 3]
         for root in (args.save, args.critic_save):
@@ -437,7 +437,6 @@ class TestUncommittedAttempts:
         committer, _ = _committer(args, trainer, async_save=True)
         await committer.after_train(4)
         lost_attempt = Path(args.save) / "step_000000004" / trainer.attempts[-1]
-        lost_attempt.mkdir(parents=True)
 
         trainer.lost = True
         await committer.after_train(5)

@@ -265,6 +265,12 @@ def test_a_listing_error_inside_the_attempt_fails_the_commit(tmp_path, monkeypat
         make_attempt_durable(tmp_path, step=3, attempt="run-000")
 
 
+def test_an_attempt_the_driver_cannot_see_is_never_committed(tmp_path):
+    """A --save on a trainer node's local disk would otherwise commit the step with no files, unverifiable."""
+    with pytest.raises(FileNotFoundError, match="storage every node"):
+        make_attempt_durable(tmp_path, step=3, attempt="run-000")
+
+
 def test_new_directories_on_the_way_to_a_record_are_made_durable(tmp_path, monkeypatch):
     synced = []
     monkeypatch.setattr(manifest_module, "fsync_path", lambda path: synced.append(Path(path)))

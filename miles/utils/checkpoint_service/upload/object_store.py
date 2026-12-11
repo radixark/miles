@@ -87,11 +87,12 @@ def transfer_read_timeout_s(num_bytes: int) -> float:
 
 def open_object_store(uri: str, *, retrier: Retrier) -> ObjectStore:
     scheme, bucket, prefix = split_uri(uri)
-    # imported here: runs that upload nowhere skip loading the cloud SDKs
-    if scheme == "s3":
-        from miles.utils.checkpoint_service.upload.s3_store import S3ObjectStore
-
-        return S3ObjectStore(bucket=bucket, prefix=prefix, retrier=retrier)
-    from miles.utils.checkpoint_service.upload.gcs_store import GcsObjectStore
-
-    return GcsObjectStore(bucket=bucket, prefix=prefix, retrier=retrier)
+    # imported here: the cloud SDKs are an optional extra
+    try:
+        if scheme == "s3":
+            from miles.utils.checkpoint_service.upload.s3_store import S3ObjectStore as store_class
+        else:
+            from miles.utils.checkpoint_service.upload.gcs_store import GcsObjectStore as store_class
+    except ImportError as error:
+        raise ImportError(f"{uri} needs the cloud storage SDKs: pip install 'miles[checkpoint-upload]'") from error
+    return store_class(bucket=bucket, prefix=prefix, retrier=retrier)

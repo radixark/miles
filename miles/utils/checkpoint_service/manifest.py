@@ -79,7 +79,11 @@ def make_attempt_durable(part_root: str | Path, *, step: int, attempt: str) -> N
     fsyncs the rollout state, and trainer rank 0 fsyncs the published weight version."""
     attempt_dir = compute_attempt_dir(part_root, step=step, attempt=attempt)
     if not attempt_dir.is_dir():
-        return  # this part wrote nothing into the step
+        # every part root gets a part of every step: a missing attempt is a root the driver cannot see
+        raise FileNotFoundError(
+            f"{attempt_dir} is missing after the trainers saved step {step}: the checkpoint service needs "
+            "--save and --critic-save on storage every node, the driver included, sees"
+        )
     fsync_tree(attempt_dir)
     fsync_path(attempt_dir.parent)
     fsync_path(part_root)

@@ -3,9 +3,7 @@ aiohttp  # session-server backend proxy; also an sglang dependency
 backports.strenum; python_version < "3.11"
 blake3==1.0.9  # disk-delta weight sync (checksum)
 blobfile
-boto3[crt]>=1.36  # checkpoint upload to S3; awscrt computes the CRC64NVME full-object checksums (1.36+)
 datasets
-google-cloud-storage  # checkpoint upload to GCS
 httpx[http2]
 hypothesis>=5.40
 kubernetes_asyncio
