@@ -4,6 +4,7 @@ A multi-LoRA slot's LayerWiseDistributedOptimizer keeps each parameter whole on 
 fp32 master (a Float16 child's ``fp32_from_float16_groups``) and its Adam state; ``step`` lives per param group.
 """
 
+import gc
 import json
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, replace
@@ -292,6 +293,16 @@ class DistributedOptimizerMembers:
             sub.load_parameter_state_from_dp_zero(gathered)
             _set_distributed_optimizer_step(sub, step)
         _build_cast_main_to_params_fn(self._optimizer, precision_aware=self._precision_aware)()
+        # Return PyTorch's cached blocks (left by the base load and the scatter above) before the first parameter
+        # all-gather: NCCL sets up that collective's buffers on first use with its own CUDA allocation, which fails
+        # when the cache holds the free memory (resuming Inkling 2 Small LoRA on 16 H200 GPUs: "NCCL WARN Cuda failure
+        # 'out of memory'" here on all 16 ranks). A fresh run reaches its first all-gather after load_model_state's
+        # clear_memory(). Not clear_memory() itself: its device synchronize fails when no device is visible, while
+        # empty_cache() only returns blocks that are already free and does nothing before the allocator is first used
+        # (CPU tests).
+        del pieces_by_param
+        gc.collect()
+        torch.accelerator.empty_cache()
         for chunk in self._model:
             chunk.start_param_sync(force_sync=True)
 
