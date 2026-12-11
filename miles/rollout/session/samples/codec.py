@@ -51,6 +51,7 @@ SAMPLES_VALUE_SPEC: dict[str, ValueSpec] = {
     "spec_info": ValueSpec("json"),
     "prefix_cache_info": ValueSpec("json"),
     "metadata": ValueSpec("json"),
+    "multimodal_train_inputs": ValueSpec("tensor_dict"),
 }
 
 # Tree-serving v2 adds `Sample.reward` to the wire.
@@ -66,7 +67,8 @@ COMPUTED_FIELDS = tuple(field for field in SAMPLES_VALUE_SPEC if field not in RO
 COMPUTED_FIELDS_V2 = tuple(field for field in SAMPLES_VALUE_SPEC_V2 if field not in ROLLOUT_SAMPLING_MASK_FIELDS)
 
 assert all(
-    spec.codec in ("tensor", "tensor_list", "sampling_mask", "json") for spec in SAMPLES_VALUE_SPEC_V2.values()
+    spec.codec in ("tensor", "tensor_list", "sampling_mask", "tensor_dict", "json")
+    for spec in SAMPLES_VALUE_SPEC_V2.values()
 ), "unknown codec in SAMPLES_VALUE_SPEC"
 
 _TENSOR_FIELDS = frozenset(field for field, spec in SAMPLES_VALUE_SPEC_V2.items() if spec.codec != "json")
@@ -164,6 +166,20 @@ def encode_samples(
         for field in fields:
             spec = SAMPLES_VALUE_SPEC_V2[field]
             value = getattr(sample, field)  # config-access-exempt: attribute selected at runtime from field
+            if spec.codec == "tensor_dict":
+                if value is None:
+                    continue  # Keep the existing text-only wire representation byte-identical.
+                keys = sorted(value)
+                sample_meta[field] = keys
+                for key in keys:
+                    if not isinstance(key, str) or not key.isidentifier():
+                        raise ValueError("Multimodal tensor keys must be Python identifiers")
+                    tensor = value[key]
+                    arr = tensor.detach().cpu().numpy() if isinstance(tensor, torch.Tensor) else np.asarray(tensor)
+                    if arr.dtype not in (np.dtype(np.float32), np.dtype(np.int64)):
+                        raise ValueError(f"Unsupported image tensor dtype: {arr.dtype}")
+                    tensors[f"{field}.{key}.{sample_index}"] = np.ascontiguousarray(arr)
+                continue
             if spec.codec == "json":
                 if field == "status":
                     value = value.value
@@ -238,6 +254,23 @@ def decode_samples_and_merge_input_sample(
             raise ValueError(f"null markers reference non-tensor fields: {sorted(nulls - _TENSOR_FIELDS)}")
         for field in fields:
             spec = SAMPLES_VALUE_SPEC_V2[field]
+            if spec.codec == "tensor_dict":
+                keys = sample_meta.get(field)
+                if keys is None:
+                    sample.multimodal_train_inputs = None
+                    continue
+                if not isinstance(keys, list) or any(not isinstance(k, str) or not k.isidentifier() for k in keys):
+                    raise ValueError("Invalid multimodal tensor key list")
+                if len(set(keys)) != len(keys):
+                    raise ValueError("Duplicate multimodal tensor keys")
+                decoded = {}
+                for key in keys:
+                    arr = tensors.pop(f"{field}.{key}.{sample_index}")
+                    if arr.dtype not in (np.dtype(np.float32), np.dtype(np.int64)):
+                        raise ValueError(f"Unsupported image tensor dtype: {arr.dtype}")
+                    decoded[key] = torch.from_numpy(arr)
+                setattr(sample, field, decoded)
+                continue
             if spec.codec == "json":
                 if field == "rollout_store_plan":
                     # No key means no plan; the server's plan replaces the input sample's.

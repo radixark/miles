@@ -160,6 +160,7 @@ class TITOTokenizer:
         special_token_ids: set[int] | None = None,
     ):
         self.tokenizer = tokenizer
+        self.multimodal_adapter = None
         self.chat_template_kwargs = dict(chat_template_kwargs or {})
         self._assistant_start_str = assistant_start_str
         self.allowed_append_roles = self.FIXED_TEMPLATE.allowed_append_roles
@@ -290,13 +291,17 @@ class TITOTokenizer:
         # TODO: Use the unified kwargs resolver for launch and request arguments once
         # available, then check whether callers still need this default fallback.
         args = self.chat_template_kwargs if template_args is None else template_args
-        return template.apply_chat_template(
+        rendered = template.apply_chat_template(
             messages,
             tokenizer=self.tokenizer,
-            tokenize=tokenize,
+            tokenize=tokenize and self.multimodal_adapter is None,
             add_generation_prompt=add_generation_prompt,
             **args,
         )
+        if self.multimodal_adapter is None:
+            return rendered
+        rendered = self.multimodal_adapter.expand_images(rendered, messages)
+        return self._encode_text(rendered) if tokenize else rendered
 
     def postprocess_completion(
         self,

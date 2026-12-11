@@ -16,10 +16,55 @@ stateless `/generate` interface.
 
 <Warning>
 
-**No VLM support yet.** Currently the TITO session path cannot carry image or video inputs. For vision-language models, use the
-[Generate Endpoint](/user-guide/generate-endpoint) path instead.
+The default TITO session path does not carry images or video. An opt-in v2
+[tensor-backed image adapter](#tensor-backed-image-replay-v2) can replay images
+with a compatible backend and training model. For the standard vision-language
+rollout path, use the [Generate Endpoint](/user-guide/generate-endpoint).
 
 </Warning>
+
+## Tensor-backed image replay (v2)
+
+`--session-multimodal-adapter-path` selects a trusted synchronous factory with the
+signature `factory(hf_checkpoint, tokenizer) -> SessionImageAdapter`. The protocol
+lives in `miles/rollout/session/image_replay.py`. It extends image placeholders
+during template rendering without re-tokenizing generated text, checks the
+backend's expanded prompt before committing a turn, and attaches processed image
+tensors to the retained leaf sample. Truncation uses the last included prompt,
+not images from discarded turns.
+
+The samples endpoint carries `multimodal_train_inputs` as a safetensors tensor
+dictionary. The existing rollout-to-trainer path forwards it with the batch. A
+model provider must consume these tensors and insert visual features at the
+matching image positions; a text-only provider is not sufficient.
+
+The included Qwen adapter can be selected with:
+
+```bash
+--use-session-server v2 \
+--session-multimodal-adapter-path miles_plugins.session.qwen_images.create_adapter
+```
+
+This is a separate, opt-in transport contract, not the token-space media-reference
+path. The Qwen adapter is qualified for Qwen3.5-style checkpoints (including
+Qwen3.8-27B checkpoints with that model configuration). It requires a serving
+backend that processes message images alongside `input_ids`, preserves every
+non-image token ID, and returns the complete expanded prompt IDs under
+`sglext.input_ids` when `return_input_ids_in_sglext=True`. This integration does not patch
+SGLang or claim that a stock SGLang version satisfies that contract: a backend
+that omits the IDs or expands images differently receives a session error before
+the turn is committed. Check this contract before a training run.
+
+Qwen image messages must use self-contained base64 `image_url` parts. The adapter
+uses the checkpoint's image processor and the serving runtime's RGB normalizer;
+it refuses external URLs, per-image processing options, audio and video. Each
+image is limited to 32 MiB decoded and 16 megapixels. Processed CPU tensors are
+cached for up to eight images per session-server process; training samples get
+copies so transforms cannot alter later turns' cached inputs.
+
+Only float32 and int64 image tensors cross this samples wire. The feature is v2
+only and currently refuses `--use-output-store`. With no adapter, text-only
+sample payloads remain byte-identical to the previous samples allowlist.
 
 ## Configure the wrapper
 

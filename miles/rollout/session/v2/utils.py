@@ -4,6 +4,7 @@ from typing import Any
 
 from miles.rollout.generate_utils.sample_utils import merge_samples
 from miles.rollout.session.errors import TokenizationError
+from miles.rollout.session.image_replay import attach_image_tensors
 from miles.rollout.session.request_args import filter_turn_args
 from miles.rollout.session.samples.merge import (
     adopt_session_records,
@@ -88,6 +89,7 @@ def build_leaf_material(
             sample = merge_samples_with_addition_r3(args, turns, records, registry.tokenizer)
         else:
             sample = merge_samples(turns, registry.tokenizer)
+        attach_image_tensors(sample, records, registry.tito_tokenizer.multimodal_adapter)
         adopt_session_records(sample, records)
         flat: dict[str, Any] = {
             "accumulated_token_ids": list(leaf.token_ids),
