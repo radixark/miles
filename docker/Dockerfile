@@ -85,6 +85,12 @@ RUN pip install /tmp/wheels/flash_attn-*.whl
 # re-runs @torch.library.custom_op("flash_attn_3::...") and double-registers.
 RUN pip install /tmp/wheels/flash_attn_3-*.whl
 
+# FlashAttention-4 (flash_attn.cute), with its backward: the FSDP backend's --attn-implementation flash_attention_4,
+# the Inkling attention ops and the Qwen3.5 vision tower on SM100 import it. The lmsysorg/sglang v0.5.23 base
+# installed this version; v1.0.0 instead vendors its own fork inside SGLang, which has no backward. Its dependencies
+# (nvidia-cutlass-dsl, quack-kernels, apache-tvm-ffi, torch-c-dlpack-ext) come with the base image.
+RUN pip install --no-deps flash-attn-4==4.0.0b37
+
 RUN pip install git+https://github.com/ISEEKYAN/mbridge.git@89eb10887887bc74853f89a4de258c0702932a1c --no-deps
 
 # fla 0.5.2 computes BK = triton.next_power_of_2(K) inside a @triton.jit KDA kernel, which this triton
