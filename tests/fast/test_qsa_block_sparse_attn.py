@@ -154,3 +154,85 @@ def test_tile_index_pair_is_consistent_both_ways():
     forward = {(qt, int(klist[qt, i])) for qt in range(kcnt.numel()) for i in range(int(kcnt[qt]))}
     backward = {(int(qlist[kt, i]), kt) for kt in range(qcnt.numel()) for i in range(int(qcnt[kt]))}
     assert forward == backward
+
+
+@pytest.mark.parametrize("T", [92682, 140000])
+def test_block_sparse_attention_long_seq_int64_offsets(T):
+    """Regression test: SEL indexing [T, ceil(T/BLK)] must not overflow int32 when T > 92,681."""
+    nb = -(-T // BLK)
+    assert T * nb > (1 << 31) - 1
+    free_bytes, _ = torch.cuda.mem_get_info()
+    # SEL alone is T*nb bytes (~2.1-4.9 GiB); skip only on small GPUs.
+    if free_bytes < T * nb * 2 + (1 << 30):
+        pytest.skip(f"insufficient GPU memory for T={T} regression test")
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    q = torch.randn(T, HQ, D, device="cuda", dtype=torch.bfloat16, generator=g, requires_grad=True)
+    k = torch.randn(T, HKV, D, device="cuda", dtype=torch.bfloat16, generator=g, requires_grad=True)
+    v = torch.randn(T, HKV, D, device="cuda", dtype=torch.bfloat16, generator=g, requires_grad=True)
+    sel = torch.zeros((T, nb), dtype=torch.uint8, device="cuda")
+    rows = torch.arange(T, device="cuda")
+    sel[rows, 0] = 1
+    sel[rows, rows // BLK] = 1
+    lo = torch.zeros(T, dtype=torch.int32, device="cuda")
+    hi = rows.to(torch.int32)
+    zeros = torch.zeros(T, dtype=torch.int32, device="cuda")
+    block_first = torch.arange(nb, dtype=torch.int32, device="cuda") * BLK
+    block_last = (block_first + BLK).clamp_max(T) - 1
+
+    out = qsa_block_sparse_attention(q, k, v, sel, lo, hi, zeros, zeros, block_first, block_last, SCALE, BLK)
+    assert torch.isfinite(out).all()
+
+    # Check exact forward accuracy on tail rows past the int32 wrap point (row * nb > INT32_MAX).
+    tail = slice(T - 16, T)
+    q_tail = q.detach()[tail].double()
+    for off, row_idx in enumerate(range(T - 16, T)):
+        b0 = (row_idx // BLK) * BLK
+        keys = sorted(set(range(0, BLK)) | set(range(b0, row_idx + 1)))
+        kt = k.detach()[keys, 0].double()
+        vt = v.detach()[keys, 0].double()
+        s = (q_tail[off] @ kt.t()) * SCALE
+        ref_row = torch.softmax(s, dim=-1) @ vt
+        assert (out[row_idx].double() - ref_row).abs().max().item() < 5e-2
+
+    gout = torch.randn_like(out)
+    out.backward(gout)
+    for name, grad in (("dq", q.grad), ("dk", k.grad), ("dv", v.grad)):
+        assert grad is not None and torch.isfinite(grad).all(), name
+    assert q.grad[tail].float().abs().max().item() < 50.0
+
+
+def test_sparse_attention_long_seq_int64_offsets():
+    """Regression test: gather QSA indexing must not overflow int32 on long sequences."""
+    T = 132000
+    topk = 4
+    hq = 128
+    free_bytes, _ = torch.cuda.mem_get_info()
+    # q, out, dq, gout at [132000, 128, 128] bf16/fp32 need ~20 GiB total.
+    if free_bytes < 28 * (1 << 30):
+        pytest.skip("insufficient GPU memory for sparse_attention int64 regression test")
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    q = torch.randn(T, hq, D, device="cuda", dtype=torch.bfloat16, generator=g, requires_grad=True)
+    k = torch.randn(T, HKV, D, device="cuda", dtype=torch.bfloat16, generator=g, requires_grad=True)
+    v = torch.randn(T, HKV, D, device="cuda", dtype=torch.bfloat16, generator=g, requires_grad=True)
+    # Local sliding indices avoid atomic_add contention on a single key row while also exercising large K/V offsets.
+    rows = torch.arange(T, device="cuda", dtype=torch.int32)[:, None]
+    idx = (rows - torch.arange(topk, device="cuda", dtype=torch.int32)[None, :]).clamp_min(0).contiguous()
+    out = qsa_sparse_attention(q, k, v, idx, SCALE)
+    assert torch.isfinite(out).all()
+
+    # Check exact forward accuracy on tail rows past the int32 wrap point (row * hq * D > INT32_MAX).
+    group = hq // HKV
+    for row_idx in (T - 2, T - 1):
+        k_idx = idx[row_idx].long()
+        qr = q.detach()[row_idx].double()
+        for h in (0, hq - 1):
+            kr = k.detach()[k_idx, h // group].double()
+            vr = v.detach()[k_idx, h // group].double()
+            ref = torch.softmax((qr[h : h + 1] @ kr.t()) * SCALE, dim=-1) @ vr
+            assert (out[row_idx, h].double() - ref.squeeze(0)).abs().max().item() < 5e-2
+
+    out.backward(torch.randn_like(out))
+    for name, grad in (("dq", q.grad), ("dk", k.grad), ("dv", v.grad)):
+        assert grad is not None and torch.isfinite(grad).all(), name
