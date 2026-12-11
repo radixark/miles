@@ -73,3 +73,85 @@ def test_triton_on_rocm_loads_eager_then_activates_the_bridge(monkeypatch):
             ALL_ATTENTION_FUNCTIONS.pop("triton", None)
         else:
             ALL_ATTENTION_FUNCTIONS["triton"] = previous
+
+
+def _causal_attention(q, k, v):
+    """Reference causal attention for one sequence; q [L, H, D], k / v [L, H_kv, D], computed in fp32."""
+    group = q.shape[1] // k.shape[1]
+    q, k, v = q.float(), k.float().repeat_interleave(group, dim=1), v.float().repeat_interleave(group, dim=1)
+    scores = torch.einsum("qhd,khd->hqk", q, k) / q.shape[-1] ** 0.5
+    causal = torch.ones(q.shape[0], q.shape[0], dtype=torch.bool).tril()
+    probs = scores.masked_fill(~causal, float("-inf")).softmax(dim=-1)
+    return torch.einsum("hqk,khd->qhd", probs, v)
+
+
+def _fake_extend_attention_fwd_unified(q, o, k_buffer, v_buffer, *, qo_indptr, max_len_extend, **_):
+    """Stands in for the SGLang kernel on CPU: each request attends causally within its own qo_indptr span."""
+    bounds = qo_indptr.tolist()
+    for start, end in zip(bounds[:-1], bounds[1:], strict=True):
+        assert end - start <= max_len_extend
+        o[start:end] = _causal_attention(q[start:end], k_buffer[start:end], v_buffer[start:end]).to(o.dtype)
+
+
+def _fake_dense_attention_backward(q, k, v, o, do, B, S):
+    """Stands in for the Triton backward on CPU: the gradient of causal attention over each of the B rows."""
+    grads = []
+    for row in range(B):
+        seg = slice(row * S, (row + 1) * S)
+        leaves = [t[seg].detach().float().requires_grad_() for t in (q, k, v)]
+        with torch.enable_grad():  # autograd runs backward with grad mode off
+            _causal_attention(*leaves).backward(do[seg].float())
+        grads.append([leaf.grad for leaf in leaves])
+    return tuple(torch.cat(parts).to(t.dtype) for parts, t in zip(zip(*grads, strict=True), (q, k, v), strict=True))
+
+
+def test_triton_bridge_keeps_packed_documents_apart(monkeypatch):
+    import sglang.kernels.ops.attention.extend_attention as sglang_extend_attention
+
+    import miles.kernels.attention.dense.backward as dense_backward
+    from miles.backends.fsdp_utils.sglang_attn_bridge.hf_sglang_triton_patch import _sglang_triton_attention
+
+    monkeypatch.setattr(sglang_extend_attention, "extend_attention_fwd_unified", _fake_extend_attention_fwd_unified)
+    monkeypatch.setattr(dense_backward, "dense_attention_backward", _fake_dense_attention_backward)
+
+    num_heads, num_kv_heads, head_dim = 4, 2, 8
+    doc_lens = [3, 5, 4]
+    num_pad = 2
+    # Miles' packing: one segment per document, then one single-token segment per pad position
+    boundaries = [0]
+    for length in doc_lens + [1] * num_pad:
+        boundaries.append(boundaries[-1] + length)
+    total = boundaries[-1]
+
+    generator = torch.Generator().manual_seed(0)
+    query = torch.randn(1, num_heads, total, head_dim, generator=generator)
+    key = torch.randn(1, num_kv_heads, total, head_dim, generator=generator)
+    value = torch.randn(1, num_kv_heads, total, head_dim, generator=generator)
+    upstream_grad = torch.randn(1, total, num_heads, head_dim, generator=generator)
+
+    def run(q, k, v, grad, **packing_kwargs):
+        leaves = [t.clone().requires_grad_() for t in (q, k, v)]
+        out, _ = _sglang_triton_attention(None, *leaves, attention_mask=None, scaling=head_dim**-0.5, **packing_kwargs)
+        out.backward(grad.to(out.dtype))
+        return out, *(leaf.grad for leaf in leaves)
+
+    packed = run(
+        query,
+        key,
+        value,
+        upstream_grad,
+        cu_seq_lens_q=torch.tensor(boundaries, dtype=torch.int32),
+        max_length_q=max(doc_lens),
+    )
+
+    for start, end in zip(boundaries[:-1], boundaries[1:], strict=True):
+        alone = run(
+            query[:, :, start:end],
+            key[:, :, start:end],
+            value[:, :, start:end],
+            upstream_grad[:, start:end],
+        )
+        # the output is [B, S, H, D]; q / k / v and their gradients are [B, H, S, D]
+        torch.testing.assert_close(packed[0][:, start:end], alone[0])
+        for packed_grad, alone_grad in zip(packed[1:], alone[1:], strict=True):
+            torch.testing.assert_close(packed_grad[:, :, start:end], alone_grad)
