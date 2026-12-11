@@ -4576,9 +4576,11 @@ class TestRolloutFaultToleranceNeedsAPartialTargetWeightUpdate:
 
 
 class TestWeightUpdateFaultToleranceSupport:
-    def test_megatron_p2p_accepts_explicit_weight_update_ft(self) -> None:
-        """Weight-update fault tolerance can be selected without either cell-healing component."""
+    @pytest.mark.parametrize("backend", ["megatron", "fsdp", "torchtitan"])
+    def test_p2p_accepts_explicit_weight_update_ft(self, backend: str) -> None:
+        """Weight-update fault tolerance can be selected without either cell-healing component, on any trainer."""
         args = _parse_megatron_args(["--use-fault-tolerance", "--ft-components", "weight_update", *_P2P_ARGS])
+        args.train_backend = backend
 
         miles_validate_args(args)
 
@@ -4586,16 +4588,16 @@ class TestWeightUpdateFaultToleranceSupport:
 
     @pytest.mark.parametrize(
         "backend,colocate,transfer",
-        [("fsdp", False, "p2p"), ("megatron", True, "p2p"), ("megatron", False, "broadcast")],
+        [("megatron", True, "p2p"), ("megatron", False, "broadcast"), ("fsdp", False, "broadcast")],
     )
     def test_unsupported_weight_update_ft_is_rejected(self, backend: str, colocate: bool, transfer: str) -> None:
-        """Unsupported transports and trainers must reject partial-target failure handling."""
+        """Transports that cannot drop one target must reject partial-target failure handling."""
         args = _parse_megatron_args(["--use-fault-tolerance", "--ft-components", "weight_update", *_P2P_ARGS])
         args.train_backend = backend
         args.colocate = colocate
         args.update_weight_transfer_mode = transfer
 
-        with pytest.raises(AssertionError, match="weight_update FT requires Megatron"):
+        with pytest.raises(AssertionError, match="weight_update FT requires --update-weight-transfer-mode p2p"):
             miles_validate_args(args)
 
 
