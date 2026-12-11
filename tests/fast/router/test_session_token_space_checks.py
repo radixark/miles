@@ -301,8 +301,12 @@ class TestEngineExpansionCheck:
             assert response.status_code == 200, response.content
             assert env.backend.calls[-1]["input_ids"].count(vlm.video_pad_id) == 1
 
-    def test_images_are_counted_with_the_engines_image_settings(self, vlm, tmp_path):
-        image = {"min_pixels": 4096, "max_pixels": 16384}
+    @pytest.mark.parametrize(
+        "image",
+        [{"min_pixels": 4096, "max_pixels": 16384}, {"size": {"shortest_edge": 4096, "longest_edge": 16384}}],
+        ids=["pixels", "size"],
+    )
+    def test_images_are_counted_with_the_engines_image_settings(self, vlm, tmp_path, image):
         shot = tmp_path / "shot2.png"
         shot.write_bytes(SHOT2)
         engine = TokenSpaceChatBackend(vlm, image_kwargs=image)
