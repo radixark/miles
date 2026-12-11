@@ -115,6 +115,7 @@ def execute():
         "--actor-num-nodes 1 "
         f"--actor-num-gpus-per-node {NUM_GPUS} "
         "--colocate "
+        "--train-gc-freeze "
     )
 
     train_args = (

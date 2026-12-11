@@ -273,6 +273,16 @@ class ClusterConfig(BaseConfig):
             ),
         ),
     ] = False
+    train_gc_freeze: A[
+        bool,
+        Arg(
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "Megatron: gc.freeze() once the actor is built, so every later full collection (each offload runs "
+                "one) skips the model, optimizer and kernel caches built at init."
+            ),
+        ),
+    ] = False
     colocate_memory_peak_device: A[
         str,
         Arg(
