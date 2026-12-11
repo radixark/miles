@@ -163,3 +163,4 @@ Under LoRA, `--calculate-per-token-loss` does not normalize over a step's tokens
 - [LoRA Training and Serving](/advanced/lora)
 - [Rollout Routing Replay (R3)](/advanced/miles-router)
 - [Disk Offload](/advanced/disk-offload)
+- [SWE training through OpenEnv](https://github.com/radixark/miles/tree/main/examples/experimental/beam_swe), an experimental example

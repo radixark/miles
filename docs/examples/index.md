@@ -46,6 +46,7 @@ data and weights around.
 Not fully verified — for experimental and development use.
 
 - **[agentenv](https://github.com/radixark/miles/tree/main/examples/experimental/agentenv)**: Rollouts against AgentENV, a self-hosted platform running agent sandboxes on Firecracker microVMs.
+- **[beam_swe](https://github.com/radixark/miles/tree/main/examples/experimental/beam_swe)**: Beam SWE training through OpenEnv, with a shared Docker server and verification inside each task container.
 - **[bpo](https://github.com/radixark/miles/tree/main/examples/experimental/bpo)**: Custom loss plugin implementing Bellman Policy Optimization (BPO) via `--loss-type custom_loss`.
 - **[DrGRPO](https://github.com/radixark/miles/tree/main/examples/experimental/DrGRPO)**: Custom reducer for Dr.GRPO algorithm.
 - **[eval](https://github.com/radixark/miles/tree/main/examples/experimental/eval)**: Documentation and setup for evaluation environments using NeMo-Skills.

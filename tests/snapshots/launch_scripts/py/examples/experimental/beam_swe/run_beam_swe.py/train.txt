@@ -1,0 +1,149 @@
+### 0
+pkill -9 sglang; sleep 3; pkill -9 miles; sleep 3; pkill -9 miles; pkill -9 redis; true; 
+
+### 1
+export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
+  --address="http://127.0.0.1:8265"
+  --runtime-env-json='{"env_vars": {"PYTHONUNBUFFERED": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_NVLS_ENABLE": "0", "no_proxy": "127.0.0.1,127.0.0.1", "MASTER_ADDR": "127.0.0.1", "OPENENV_ENV_URL": "http://127.0.0.1:8004", "OPENENV_MESSAGE_TIMEOUT_S": "2100", "OPENENV_MAX_TURNS": "40", "BEAM_SWE_CONCURRENCY": "64", "BEAM_SWE_SPLIT_JSON": "", "BEAM_SWE_ALLOW_HELDOUT_EVAL": "1", "NCCL_CUMEM_ENABLE": "1", "NCCL_ALGO": "allreduce:tree", "NCCL_MIN_NCHANNELS": "8", "NCCL_MAX_NCHANNELS": "8", "PYTHONPATH": "<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath"}}'
+  -- python3 <REPO_ROOT>/train_async.py
+  --num-layers 52
+  --hidden-size 5120
+  --ffn-hidden-size 20480
+  --num-attention-heads 48
+  --group-query-attention
+  --num-query-groups 8
+  --kv-channels 128
+  --disable-bias-linear
+  --normalization RMSNorm
+  --norm-epsilon 1e-6
+  --swiglu
+  --position-embedding-type rope
+  --rotary-base 10000
+  --rotary-percent 1.0
+  --untie-embeddings-and-output-weights
+  --vocab-size 151936
+  --padded-vocab-size 151936
+  --make-vocab-size-divisible-by 8
+  --num-experts 256
+  --moe-ffn-hidden-size 2560
+  --moe-router-topk 8
+  --moe-router-score-function sigmoid
+  --moe-router-dtype fp32
+  --moe-layer-freq '[0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]'
+  --hf-checkpoint /root/models/Beam-1.0-501B-A23B
+  --load /root/models/Beam-1.0-501B-A23B
+  --ckpt-format torch_dist
+  --use-checkpoint-opt-param-scheduler
+  --save /root/shared_data/checkpoints
+  --save-interval 5
+  --prompt-data /root/datasets/beam-swe/mypy-full245/train.jsonl
+  --input-key prompt
+  --metadata-key metadata
+  --num-rollout 500
+  --rollout-batch-size 8
+  --n-samples-per-prompt 8
+  --global-batch-size 64
+  --rollout-max-response-len 16000
+  --rollout-max-prompt-len 49536
+  --max-seq-len 65536
+  --rollout-temperature 0.7
+  --rollout-top-p 1.0
+  --rollout-top-k -1
+  --rollout-seed 42
+  --rollout-shuffle
+  --balance-data
+  --custom-generate-function-path examples.experimental.beam_swe.rollout.generate.generate
+  --custom-agent-function-path examples.experimental.beam_swe.rollout.openenv_agent.run
+  --custom-rm-path examples.experimental.beam_swe.rollout.agent.reward
+  --dynamic-sampling-filter-path miles.rollout.filter_hub.common_filters.apply_reward_nonzero_std_filter
+  --tito-model default
+  --session-server-workers 1
+  --async-max-concurrent-samples 64
+  --max-weight-staleness 4
+  --pause-generation-mode retract
+  --use-session-server
+  --fully-async
+  --eval-prompt-data swe-post-update /root/datasets/beam-swe/mypy-full245/heldout.jsonl
+  --eval-interval 5
+  --eval-input-key prompt
+  --n-samples-per-eval-prompt 8
+  --eval-max-response-len 16000
+  --swe-eval-max-retries 2
+  --train-backend megatron
+  --megatron-to-hf-mode bridge
+  --actor-num-nodes 8
+  --actor-num-gpus-per-node 8
+  --num-gpus-per-node 8
+  --rollout-num-gpus 32
+  --rollout-num-gpus-per-engine 8
+  --tensor-model-parallel-size 8
+  --pipeline-model-parallel-size 1
+  --expert-model-parallel-size 8
+  --expert-tensor-parallel-size 8
+  --context-parallel-size 1
+  --micro-batch-size 1
+  --qkv-format bshd
+  --attention-backend flash
+  --seq-length 65536
+  --data-pad-size-multiplier 1
+  --recompute-granularity full
+  --recompute-method uniform
+  --recompute-num-layers 1
+  --moe-token-dispatcher-type alltoall
+  --moe-router-bias-update-rate 0
+  --moe-aux-loss-coeff 0
+  --attention-dropout 0.0
+  --hidden-dropout 0.0
+  --bf16
+  --sequence-parallel
+  --advantage-estimator grpo
+  --eps-clip 0.2
+  --eps-clip-high 0.28
+  --eps-clip-c 10.0
+  --kl-coef 0.0
+  --kl-loss-coef 0.0
+  --entropy-coef 0.0
+  --calculate-per-token-loss
+  --use-tis
+  --optimizer adam
+  --lr 2e-06
+  --min-lr 2e-06
+  --lr-decay-style constant
+  --weight-decay 0.0
+  --adam-beta1 0.9
+  --adam-beta2 0.999
+  --adam-eps 1e-08
+  --clip-grad 1.0
+  --use-distributed-optimizer
+  --grad-reduce-in-bf16
+  --no-gradient-accumulation-fusion
+  --sglang-dtype bfloat16
+  --sglang-attention-backend triton
+  --sglang-moe-runner-backend triton
+  --sglang-moe-a2a-backend none
+  --sglang-ep-size 1
+  --sglang-pp-size 1
+  --sglang-context-length 65536
+  --sglang-chunked-prefill-size 8192
+  --sglang-max-running-requests 64
+  --sglang-cuda-graph-max-bs-decode 64
+  --sglang-mem-fraction-static 0.85
+  --sglang-dist-timeout 7200
+  --sglang-weight-loader-prefetch-num-threads 2
+  --sglang-reasoning-parser beam
+  --sglang-tool-call-parser beam
+  --update-weight-transfer-mode broadcast
+  --update-weight-buffer-size 268435456
+  --update-weights-interval 1
+  --seed 1234
+  --sglang-disable-custom-all-reduce
+  --sglang-weight-loader-prefetch-checkpoints
+  --save-debug-rollout-data '/root/shared_data/dumps/rollout/{rollout_id}.pt'
+  --save-debug-train-data '/root/shared_data/dumps/train/{rollout_id}_{rank}.pt'
+  --save-debug-event-data /root/shared_data/events
+  --use-wandb
+  --wandb-project miles-run_beam_swe
+  --wandb-group 260101-000000-000
+  --wandb-key frozen-wandb-api-key
+  --disable-wandb-random-suffix
+  --deploy-component all
