@@ -1,9 +1,10 @@
-"""Qwen-family TITO tokenizers: Qwen3, Qwen3.5, Qwen3.6, Qwen3.8 Small, and Qwen3-Next."""
+"""Qwen-family TITO tokenizers: Qwen3, Qwen3.5, Qwen3.6, Qwen3.8 Small, Qwen3-Next, and Qwen3-VL."""
 
 from __future__ import annotations
 
 from typing import Any
 
+from miles.utils.chat_template_utils.message_matcher_hub import assert_messages_append_only_with_allowed_role
 from miles.utils.chat_template_utils.tito_tokenizer.base import FixedTemplate, TITOTokenizer
 from miles.utils.chat_template_utils.truncation import MarkerPair, TruncationGrammar
 from miles.utils.reasoning import REASONING_DELIMITERS
@@ -140,3 +141,22 @@ class QwenNextTITOTokenizer(Qwen3TITOTokenizer):
         extra_kwargs={"clear_thinking": False},
         truncation_closer=_QWEN_TRUNCATION,
     )
+
+
+class Qwen3VLTITOTokenizer(Qwen3TITOTokenizer):
+    FIXED_TEMPLATE = FixedTemplate(consistant_kwargs=["add_vision_id"])
+
+    def tokenize_additional_messages(
+        self,
+        old_messages: list[dict[str, Any]],
+        new_messages: list[dict[str, Any]],
+        *,
+        template_args: dict[str, Any] | None = None,
+    ) -> list[int]:
+        assert_messages_append_only_with_allowed_role(old_messages, new_messages, self.allowed_append_roles)
+        return self._tokenize_rendered_suffix(
+            old_messages,
+            new_messages[len(old_messages) :],
+            template_args=template_args,
+            add_generation_prompt=True,
+        )

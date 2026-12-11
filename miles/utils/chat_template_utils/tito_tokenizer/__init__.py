@@ -43,6 +43,7 @@ from miles.utils.chat_template_utils.tito_tokenizer.muse_spark import MuseSparkT
 from miles.utils.chat_template_utils.tito_tokenizer.nemotron import Nemotron3TITOTokenizer
 from miles.utils.chat_template_utils.tito_tokenizer.qwen import (
     Qwen3TITOTokenizer,
+    Qwen3VLTITOTokenizer,
     Qwen35TITOTokenizer,
     Qwen36TITOTokenizer,
     Qwen38SmallTITOTokenizer,
@@ -69,6 +70,7 @@ __all__ = [
     "Qwen36TITOTokenizer",
     "Qwen38SmallTITOTokenizer",
     "Qwen3TITOTokenizer",
+    "Qwen3VLTITOTokenizer",
     "QwenNextTITOTokenizer",
     "TEMPLATE_DIR",
     "TITOTokenizer",
@@ -95,6 +97,7 @@ class TITOTokenizerType(StrEnum):
     QWEN38_SMALL = "qwen38small"
     QWEN4_EXP = "qwen4exp"
     QWENNEXT = "qwennext"
+    QWEN3_VL = "qwen3_vl"
     GLM47 = "glm47"
     GLM53 = "glm53"
     NEMOTRON3 = "nemotron3"
@@ -125,6 +128,8 @@ class TITOTokenizerType(StrEnum):
                 return Qwen38SmallTITOTokenizer
             case cls.QWENNEXT:
                 return QwenNextTITOTokenizer
+            case cls.QWEN3_VL:
+                return Qwen3VLTITOTokenizer
             case cls.GLM47:
                 return GLM47TITOTokenizer
             case cls.GLM53:
