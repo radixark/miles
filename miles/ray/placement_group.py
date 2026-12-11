@@ -217,7 +217,8 @@ def _resolve_host_accelerator_amount(resource_key: str, *, bundle_size: int) -> 
     if not amounts:
         logger.warning(
             f"No alive Ray node advertises {resource_key}; requesting {bundle_size} {resource_key} per host "
-            f"(--num-gpus-per-node) and waiting for hosts."
+            f"(--num-gpus-per-node) and waiting for hosts. If your hosts advertise fewer {resource_key} "
+            f"(Ray counts TPU chips, not devices), this never schedules: start the TPU hosts first."
         )
         return bundle_size
     return amounts.pop()
