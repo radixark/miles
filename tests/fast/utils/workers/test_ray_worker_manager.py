@@ -1295,6 +1295,72 @@ class TestPgActorResources:
 
         assert fake_ray_cluster.handles[0].options["scheduling_strategy"].placement_group_capture_child_tasks is True
 
+    @pytest.mark.parametrize(("resource", "expected_num_gpus"), [("TPU", 0), ("GPU", 0.2)])
+    async def test_non_gpu_pg_omits_actor_gpu_request(
+        self, fake_ray_cluster: FakeRayCluster, resource: str, expected_num_gpus: float
+    ):
+        """Non-GPU placement groups schedule actors with num_gpus=0, while GPU placement groups keep num_gpus."""
+        pg_handle = f"pg-{resource.lower()}"
+        pgs = {
+            "rollout": PlacementGroupInfo(
+                pg=pg_handle,
+                pg_reordered_bundle_indices=[0] * 4 + [1] * 4,
+                pg_reordered_gpu_ids=[0, 1, 2, 3, 0, 1, 2, 3],
+                resource=resource,
+            )
+        }
+        spec = _make_spec(
+            "engine",
+            num_cells=2,
+            num_workers_per_cell=1,
+            num_gpus_per_worker=0.2,
+            num_gpu_slots_per_worker=4,
+            pg_name="rollout",
+        )
+        await _launch([spec], pgs)
+
+        assert [handle.options["num_gpus"] for handle in fake_ray_cluster.handles] == [expected_num_gpus] * 2
+        assert all("resources" not in handle.options for handle in fake_ray_cluster.handles)
+        strategies = [handle.options["scheduling_strategy"] for handle in fake_ray_cluster.handles]
+        assert [s.placement_group for s in strategies] == [pg_handle, pg_handle]
+        assert [s.placement_group_bundle_index for s in strategies] == [0, 1]
+
+    async def test_non_gpu_pg_places_multiple_trainer_workers_on_one_slice_bundle(
+        self, fake_ray_cluster: FakeRayCluster
+    ):
+        """Multiple trainer ranks sharing one whole-slice TPU bundle get num_gpus=0 and distinct local device IDs."""
+        recorder = _LaunchRecorder()
+        pgs = {
+            "actor": PlacementGroupInfo(
+                pg="pg-tpu",
+                pg_reordered_bundle_indices=[0, 0, 0, 0],
+                pg_reordered_gpu_ids=[0, 1, 2, 3],
+                resource="TPU",
+            )
+        }
+        spec = _make_spec(
+            "trainer",
+            num_cells=1,
+            num_workers_per_cell=4,
+            num_gpus_per_worker=1,
+            num_gpu_slots_per_worker=1,
+            pg_name="actor",
+            launch_command=recorder.command,
+        )
+        await _launch([spec], pgs)
+
+        assert [handle.options["num_gpus"] for handle in fake_ray_cluster.handles] == [0, 0, 0, 0]
+        assert all("resources" not in handle.options for handle in fake_ray_cluster.handles)
+        assert [
+            handle.options["scheduling_strategy"].placement_group_bundle_index for handle in fake_ray_cluster.handles
+        ] == [0, 0, 0, 0]
+        assert [recorder.context_of(cell_index=0, worker_in_cell_index=i).gpu_ids for i in range(4)] == [
+            [0],
+            [1],
+            [2],
+            [3],
+        ]
+
 
 class TestPgFailureModes:
     async def test_a_spec_pointing_at_an_unknown_placement_group_fails(self, fake_ray_cluster: FakeRayCluster):

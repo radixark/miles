@@ -1,3 +1,8 @@
+import importlib.util
+import sys
+from pathlib import Path
+from types import ModuleType
+
 import pytest
 
 from miles import platforms
@@ -21,3 +26,18 @@ def test_a_dynamic_helper_runs_eager_where_the_platform_compiles_static_shapes_o
 
     monkeypatch.setattr(platforms.current_platform, "dynamic_shapes", True)
     assert platforms.torch_compile(dynamic=True)(helper) is not helper
+
+
+def test_tpu_platform_exposes_non_colocated_capabilities(monkeypatch):
+    """TpuPlatform declares TPU Ray resources and supports both ICI and disk-delta weight sync."""
+    monkeypatch.setitem(sys.modules, "torch_tpu", ModuleType("torch_tpu"))
+    spec = importlib.util.spec_from_file_location(
+        "_test_tpu_platform_caps", Path(platforms.__file__).with_name("tpu.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    tpu = module.TpuPlatform
+
+    assert platforms.Platform.ray_accelerator_resource == "GPU"
+    assert tpu.ray_accelerator_resource == "TPU"
+    assert tpu.weight_transfer_modes == frozenset({"ici", "disk-delta"})

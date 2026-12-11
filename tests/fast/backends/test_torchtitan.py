@@ -244,12 +244,15 @@ def test_the_triton_log_prob_kernel_is_refused_on_tpu(monkeypatch, on_tpu):
         validate_torchtitan_args(_tpu_args(log_probs_backend="fused"))
 
 
-def test_tpu_weights_reach_disaggregated_engines_over_ici_only(monkeypatch, on_tpu):
+def test_tpu_weights_reach_disaggregated_engines_over_supported_modes_only(monkeypatch, on_tpu):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     for unsupported in (dict(update_weight_transfer_mode="broadcast"), dict(colocate=True)):
-        with pytest.raises(ValueError, match="update-weight-transfer-mode ici"):
+        with pytest.raises(ValueError, match="update-weight-transfer-mode disk-delta or ici"):
             validate_torchtitan_args(_args(**{"update_weight_transfer_mode": "ici", **unsupported}))
     validate_torchtitan_args(_tpu_args())
+    # disk-delta syncs across independent TPU slices and needs no shared-slice env
+    monkeypatch.delenv("MILES_TPU_SHARED_SLICE", raising=False)
+    validate_torchtitan_args(_args(update_weight_transfer_mode="disk-delta"))
 
 
 def test_gpu_validation_ignores_the_tpu_limits(monkeypatch):

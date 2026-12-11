@@ -423,6 +423,7 @@ class _BaseActorManager(Generic[SpecT]):
     def _create_actor(self, actor_class: type, **ctor_kwargs) -> ray.actor.ActorHandle:
         scheduling = self.spec.scheduling(self.manager.scaling)
         scheduling_strategy = None
+        num_gpus = scheduling.num_gpus_per_worker
         if (pg_name := scheduling.pg_name) is not None:
             pg = self.manager.pgs[pg_name]
             scheduling_strategy = PlacementGroupSchedulingStrategy(
@@ -430,13 +431,14 @@ class _BaseActorManager(Generic[SpecT]):
                 placement_group_capture_child_tasks=True,
                 placement_group_bundle_index=pg.pg_reordered_bundle_indices[self.gpu_slot_index],
             )
+            num_gpus = scheduling.num_gpus_per_worker if pg.resource == "GPU" else 0
 
         remote_options = self._compute_remote_options()
         remote_class = ray.remote(**remote_options)(actor_class) if remote_options else ray.remote(actor_class)
 
         return remote_class.options(
             num_cpus=scheduling.num_cpus_per_worker,
-            num_gpus=scheduling.num_gpus_per_worker,
+            num_gpus=num_gpus,
             **(dict(scheduling_strategy=s) if (s := scheduling_strategy) is not None else {}),
             runtime_env={"env_vars": {**self.manager.worker_env, **self.spec.env_var(self.launch_context)}},
             **(compute_ray_pin_head_options() if scheduling.pin_to_head else {}),
