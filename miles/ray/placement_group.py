@@ -195,6 +195,34 @@ def _resolve_accelerator_resource() -> str:
     return key
 
 
+def _resolve_host_accelerator_amount(resource_key: str, *, bundle_size: int) -> float:
+    """Return the amount of ``resource_key`` that Ray advertises on one whole host.
+
+    Ray's per-host accelerator count is not Miles' per-host device count: stock Ray counts TPU
+    chips (4 on a v7x 2x2x1 host) while torch_tpu exposes one device per TensorCore (8 there).
+    A whole-host bundle therefore demands what the host advertises, not ``bundle_size``.
+    When no alive node advertises the key yet (e.g., spot nodes scaling up), fall back to
+    ``bundle_size`` so the placement group waits for the hosts to appear.
+    """
+    amounts = {
+        node["Resources"][resource_key]
+        for node in ray.nodes()
+        if node.get("Alive") and node.get("Resources", {}).get(resource_key, 0) > 0
+    }
+    if len(amounts) > 1:
+        raise ValueError(
+            f"Whole-slice {resource_key} placement requires every {resource_key} host to advertise the same "
+            f"{resource_key} amount, got {sorted(amounts)}."
+        )
+    if not amounts:
+        logger.warning(
+            f"No alive Ray node advertises {resource_key}; requesting {bundle_size} {resource_key} per host "
+            f"(--num-gpus-per-node) and waiting for hosts."
+        )
+        return bundle_size
+    return amounts.pop()
+
+
 def _create_non_gpu_placement_group(
     num_devices: int,
     *,
@@ -208,7 +236,9 @@ def _create_non_gpu_placement_group(
             f"to be a positive multiple of bundle_size ({bundle_size})."
         )
     step = bundle_size
-    bundles = [{resource_key: step, "CPU": step} for _ in range(num_devices // step)]
+    host_amount = _resolve_host_accelerator_amount(resource_key, bundle_size=bundle_size)
+    # each bundle reserves a whole host's accelerators, while `step` worker slots address its devices
+    bundles = [{resource_key: host_amount, "CPU": step} for _ in range(num_devices // step)]
     pg = placement_group(bundles, strategy="STRICT_SPREAD")
     ray.get(pg.ready())
 
