@@ -149,7 +149,7 @@ def materialize_message_media(
 ) -> list[dict[str, Any]]:
     """``messages`` with every media source replaced by its reference.
 
-    The same content always gets the same path, and a data URL stays as sent, so a conversation that
+    The same content always gets the same path, and a data URL stays as sent but unwrapped, so a conversation that
     resends its media on every turn resends the same references. Messages without media are returned
     as they are; the input is not modified.
     """
@@ -180,7 +180,7 @@ def materialize_media_ref(source: Any, media_dir: str | None, *, inline: bool = 
     Args:
         source: A path or file:// URL, a data URL, raw bytes, a PIL image, or an HF {"bytes", "path"} feature.
         media_dir: Shared directory where non-path sources are written, or None to reject them.
-        inline: Return a base64 data URL instead, for every source; a data URL passes through as sent.
+        inline: Return a base64 data URL instead, for every source; a data URL passes through, unwrapped.
 
     Returns:
         The absolute path of the media on the shared filesystem, or with ``inline`` its data URL.
@@ -198,7 +198,10 @@ def materialize_media_ref(source: Any, media_dir: str | None, *, inline: bool = 
         raise TypeError(f"Unsupported media source type: {type(source).__name__}")
     if source.startswith("data:"):
         data = _data_url_bytes(source)
-        return source if inline else _dump_media_by_hash(data, media_dir)
+        if not inline:
+            return _dump_media_by_hash(data, media_dir)
+        header, _, payload = source.partition(",")
+        return f"{header},{''.join(payload.split())}"  # SGLang refuses the line breaks MIME encoders add
     if source.startswith(("http://", "https://")):
         raise ValueError(
             f"Remote media URLs are not supported: {source}; download the media to a filesystem shared with every "

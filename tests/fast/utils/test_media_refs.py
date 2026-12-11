@@ -335,6 +335,18 @@ def test_an_inline_data_url_passes_through_as_sent():
     assert collect_media_refs([message], None, inline=True) == {"images": [url]}
 
 
+def test_an_inline_line_wrapped_data_url_reaches_the_engine_unwrapped():
+    data = _png_bytes("red") * 8
+    part = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.encodebytes(data).decode()}}
+
+    messages = [{"role": "user", "content": [part]}]
+
+    (message,) = materialize_message_media(messages, None, inline=True)
+
+    assert message["content"][0]["image_url"]["url"] == _data_url(data), "SGLang decodes with validate=True"
+    assert collect_media_refs(messages, None, inline=True) == {"images": [_data_url(data)]}
+
+
 def test_inline_sources_of_a_part_must_name_the_same_media():
     red, blue = _data_url(_png_bytes("red")), _data_url(_png_bytes("blue"))
     same = {"type": "video_url", "video": red, "video_url": {"url": red}}

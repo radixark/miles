@@ -147,8 +147,8 @@ class DataConfig(BaseConfig):
         Arg(
             help="Token space only: carry media as base64 data URLs in engine requests and samples instead of "
             "shared file paths, for setups where Miles, the SGLang engines and the trainer ranks share no "
-            "filesystem. Data URLs pass through as sent; other sources, file paths included, are read and inlined. "
-            "Excludes --shared-media-dir."
+            "filesystem. Data URLs pass through as sent, with line breaks removed; other sources, file paths "
+            "included, are read and inlined. Excludes --shared-media-dir."
         ),
     ] = False
     metadata_key: A[str, Arg(help="JSON dataset key")] = "metadata"
