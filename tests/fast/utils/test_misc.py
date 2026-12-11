@@ -125,6 +125,12 @@ class TestGetGpuUuids:
         assert get_gpu_uuids([0, 1]) == [None, None]
 
 
+@pytest.fixture
+def unreserved_ports(monkeypatch):
+    """A test that fakes the port probe expects a fixed port, which a real reservation hands out once per process."""
+    monkeypatch.setattr(misc, "reserve_port_block", lambda first_port, count: True)
+
+
 class TestNodeProbeMixin:
     def test_get_node_external_ip_is_absent_until_the_node_sets_it(self, monkeypatch):
         """A node without the env var reports None, which keeps its placed address in use."""
@@ -159,7 +165,7 @@ class TestNodeProbeMixin:
                     )
                     available_socket.bind(("", port))
 
-    def test_the_scan_wraps_instead_of_walking_past_the_last_port(self, monkeypatch):
+    def test_the_scan_wraps_instead_of_walking_past_the_last_port(self, monkeypatch, unreserved_ports):
         """The allocator cursor only grows, so an unbounded scan spun forever and wedged its caller."""
         free_port = 20005
         monkeypatch.setattr(misc, "is_port_available", lambda port: port == free_port)
@@ -187,21 +193,23 @@ class TestNodeProbeMixin:
         with pytest.raises(RuntimeError, match=r"consecutive free ports in \[2000, 8999\]"):
             get_free_port(start_port=8990, consecutive=1, port_range=(2000, 8999))
 
-    def test_a_ranged_scan_wraps_to_the_start_of_its_range(self, monkeypatch):
+    def test_a_ranged_scan_wraps_to_the_start_of_its_range(self, monkeypatch, unreserved_ports):
         """With a range, running off its end continues from its start, not from 20000."""
         monkeypatch.setattr(misc, "is_port_available", lambda port: port == 2005)
 
         assert get_free_port(start_port=8990, consecutive=1, port_range=(2000, 8999)) == 2005
 
     @pytest.mark.parametrize("cursor", [None, 1500, 20000, 8998])
-    def test_a_block_probe_without_a_usable_cursor_starts_at_the_range_start(self, monkeypatch, cursor):
+    def test_a_block_probe_without_a_usable_cursor_starts_at_the_range_start(
+        self, monkeypatch, cursor, unreserved_ports
+    ):
         """A new node, a cursor outside the node's range, or one with no room left for the block starts over."""
         monkeypatch.setattr(misc, "service_port_range", lambda: (2000, 8999))
         monkeypatch.setattr(misc, "is_port_available", lambda port: True)
 
         assert NodeProbeMixin._get_free_port_block(start_port=cursor, count=4) == 2000
 
-    def test_a_block_probe_continues_from_a_cursor_inside_the_range(self, monkeypatch):
+    def test_a_block_probe_continues_from_a_cursor_inside_the_range(self, monkeypatch, unreserved_ports):
         """Resetting early would hand out ports that are still in use by live cells."""
         monkeypatch.setattr(misc, "service_port_range", lambda: (2000, 8999))
         monkeypatch.setattr(misc, "is_port_available", lambda port: True)

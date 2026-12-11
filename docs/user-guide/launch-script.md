@@ -238,6 +238,9 @@ bind then fails with "Address already in use". Miles keeps the three apart:
   `--min-worker-port 0 --max-worker-port 0`. Ray then picks no port, and each worker
   binds a free port the kernel assigns at that moment, which no connection can take
   first.
+- A picked service port stays reserved on its node until the actor it was picked for
+  exits. Jobs that share a node, such as the Ray clusters of two deployments, therefore
+  never pick the same port, although each scans the same range from its start.
 
 If the ephemeral range covers every port from 1024 to 65535, as in some containers,
 nothing lies outside it: Miles logs a warning and picks service ports from 20000-65535,
