@@ -44,7 +44,6 @@ from tests.utils.soak.ft.entrypoint import run_cell_soak
 from tests.utils.soak.ft.types import FaultTrigger
 
 from miles.utils.external_utils import command_utils
-from miles.utils.workers.types import ClusterBackend
 
 app: typer.Typer = typer.Typer()
 
@@ -103,7 +102,7 @@ def run_ci(
 
     prepare(ft_mode, config=config)
     train_args = _build_train_args(
-        ft_mode, config=config, dump_dir=dump_dir, num_steps=num_steps, fully_async=fully_async
+        ft_mode, dump_dir=dump_dir, num_steps=num_steps, fully_async=fully_async
     ) + fault_triggers.compute_hook_train_args(triggers)
 
     injector = _run_soak(
@@ -131,9 +130,7 @@ def run_ci(
     print(f"Random failure soak test PASSED ({test_name}, mode={mode}, seed={seed}, steps={num_steps})")
 
 
-def _build_train_args(
-    ft_mode: FTTestMode, *, config: command_utils.ExecuteTrainConfig, dump_dir: str, num_steps: int, fully_async: bool
-) -> str:
+def _build_train_args(ft_mode: FTTestMode, *, dump_dir: str, num_steps: int, fully_async: bool) -> str:
     debug_rollout_data_dir = None if ft_mode.has_real_rollout else materialize_cyclic_debug_rollout_data(num_steps)
     train_args = (
         get_common_train_args(
@@ -145,17 +142,16 @@ def _build_train_args(
         + get_fully_async_args(fully_async=fully_async)
         + "--mini-ft-controller-enable "
     )
-    if "train" in ft_mode.ft_components and config.cluster_backend is ClusterBackend.RAY:
+    if "train" in ft_mode.ft_components:
         train_args += "--trainer-heartbeat-checker-first-wait 0 "
-    if ft_mode.has_real_rollout and config.cluster_backend is ClusterBackend.RAY:
+    if ft_mode.has_real_rollout:
         train_args += (
             f"--eval-interval {num_steps} --skip-eval-before-train "
             f"--eval-prompt-data gsm8k {DATA_DIR}/gsm8k/test.parquet "
             "--n-samples-per-eval-prompt 1 --eval-max-response-len 200 --eval-top-k 1 "
+            "--update-weight-transfer-mode p2p "
+            "--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine "
         )
-    if ft_mode.has_real_rollout:
-        train_args += "--update-weight-transfer-mode p2p "
-        train_args += "--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine "
     assert_fresh_dump_dir(Path(dump_dir))
     return train_args
 

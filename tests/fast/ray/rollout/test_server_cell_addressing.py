@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import httpx
 import pytest
 from tests.fast.ray.rollout.conftest import make_args, track_server_cell
 
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata, compute_nodes_per_engine
+from miles.utils.workers import launch_gate
 from miles.utils.workers.worker_spec import HostAndPort
 
 pytestmark = pytest.mark.usefixtures("dispose_tracked_server_cells")
@@ -128,6 +130,44 @@ class TestComputeAddrInfo:
 
         assert addr_info.server_url == "http://[fd00::1]:30000"
         assert addr_info.gate_url == "http://[fd00::1]:13000"
+
+
+class TestInitAfterThePodIsRecreated:
+    async def test_the_gate_and_the_cell_follow_the_pod_to_its_new_address(self, monkeypatch):
+        """Kubernetes recreates a crashed engine's pod at a new ip; the old ip never answers its gate again."""
+
+        class _RecreatedPodProvider:
+            host = "10.0.0.1"
+
+            async def get_addrs(self, worker_name: str) -> dict[str, HostAndPort]:
+                return dict(
+                    primary=HostAndPort(host=self.host, port=30000), gate=HostAndPort(host=self.host, port=13000)
+                )
+
+        class _GateClient:
+            def __init__(self, provider: _RecreatedPodProvider):
+                self._provider = provider
+                self.posted_urls: list[str] = []
+
+            async def post(self, url: str, json: dict, timeout: float) -> httpx.Response:
+                if url in self.posted_urls:
+                    raise RuntimeError(f"{url} was retried after its pod was recreated")
+                self.posted_urls.append(url)
+                if "10.0.0.1" in url:
+                    self._provider.host = "10.0.0.2"
+                    raise httpx.ConnectError("the pod is being recreated")
+                return httpx.Response(200, request=httpx.Request("POST", url))
+
+        provider = _RecreatedPodProvider()
+        client = _GateClient(provider)
+        monkeypatch.setattr(launch_gate.GeneralHttpClientProvider, "client", staticmethod(lambda: client))
+        monkeypatch.setattr(launch_gate, "_INITIAL_DELAY_SECONDS", 0.001)
+        cell = _make_cell(provider)
+
+        await cell.init()
+
+        assert client.posted_urls == ["http://10.0.0.1:13000/gate/activate", "http://10.0.0.2:13000/gate/activate"]
+        assert cell.server_url == "http://10.0.0.2:30000"
 
 
 class TestComputeNodesPerEngine:
