@@ -495,7 +495,9 @@ def extract_answer(passage: str) -> str:
 
 
 def grade_answer_verl(solution_str, ground_truth):
-    if not ground_truth:
+    # A JSONL label keeps its JSON type, so a problem whose answer is 0 has the label 0 or 0.0, not a missing one.
+    is_json_zero = (type(ground_truth) is int or type(ground_truth) is float) and ground_truth == 0
+    if not ground_truth and not is_json_zero:
         return False
     ground_truth = str(ground_truth)
     if has_boxed(ground_truth):
