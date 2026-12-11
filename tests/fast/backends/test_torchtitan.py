@@ -888,6 +888,58 @@ def test_the_engine_reads_the_checkpoint_through_an_adapter_for_its_layout(monke
     assert engine.state_dict_adapter.model == "language model and encoders"
 
 
+def test_the_checkpointer_reads_the_rollout_of_the_checkpoint_it_loaded(tmp_path):
+    """The latest one under its own folder, though another is named and only that one records its rollout."""
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.components import TiedCheckpointManager
+
+    class _State(dict):
+        def state_dict(self):
+            return dict(self)
+
+        def load_state_dict(self, state):
+            self.update(state)
+
+    def build(folder, load=None):
+        config = TiedCheckpointManager.Config(
+            last_save_model_only=False, initial_load_path=load and str(load), initial_load_model_only=False
+        )
+        state = _State(step=torch.zeros(1))
+        manager = config.build(
+            model_parts=[torch.nn.Linear(2, 2)],
+            optimizers=_State(),
+            lr_schedulers=_State(),
+            ema=None,
+            extra_states={"train_state": state},
+            sd_adapter=None,
+            base_folder=str(tmp_path / folder),
+        )
+        return manager, state
+
+    def save(folder, *, value, rollout_id=None):
+        manager, state = build(folder)
+        state["step"] = torch.full((1,), value)
+        if rollout_id is not None:
+            manager.record_rollout_id(rollout_id, step=6)
+        assert manager.save(6, last_step=True)
+        return Path(manager.folder) / "step-6"
+
+    dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1)
+    try:
+        named = save("source", value=1.0, rollout_id=4)
+        save("run", value=2.0)
+
+        manager, state = build("fresh", named)
+        assert manager.load() and state["step"].item() == 1.0
+        assert manager.loaded_rollout_id() == 4
+
+        manager, state = build("run", named)
+        assert manager.load() and state["step"].item() == 2.0
+        assert manager.loaded_rollout_id() is None
+    finally:
+        dist.destroy_process_group()
+
+
 def test_tpu_gated_delta_layers_refuse_tensor_parallelism(on_tpu):
     """The TPU gated delta-net replacement runs unsharded, so TP would compute each layer on a share of its heads."""
     pytest.importorskip("torchtitan")

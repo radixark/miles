@@ -444,12 +444,18 @@ def can_precompute_dp_schedule(
         return False
     if is_multi_lora_enabled(args):
         return False
-    if "multimodal_train_inputs" in data or "multimodal_inputs" in data:
+    if _media_expands_on_trainer(data):
         return False
     if "rollout_ids" not in data:
         return False
     global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
     return len(set(data["rollout_ids"])) >= global_batch_size
+
+
+def _media_expands_on_trainer(data: dict[str, Any]) -> bool:
+    """Kimi-VL and Inkling samples reach their trained length only in ``expand_multimodal_rollout_data_in_place``."""
+    keys = {"grid_thws", "mm_vision_num_patches", "mm_audio_num_tokens"}
+    return any(mm is not None and not keys.isdisjoint(mm) for mm in data.get("multimodal_train_inputs", ()))
 
 
 def split_train_data_by_dp_scheduled_raw(
@@ -545,6 +551,7 @@ def split_train_data_by_dp_raw(
     total_lengths = [len(t) for t in data["tokens"]]
     data["total_lengths"] = total_lengths
 
+    num_rollouts = _num_rollouts_of_single_step(args, data)
     rows = _rows_of_training_side_schedule(args, data, multiple_of=rows_multiple_of or dp_size)
     if args.balance_data:
         partitions = get_seqlen_balanced_partitions([total_lengths[row] for row in rows], dp_size, equal_size=True)
@@ -570,7 +577,31 @@ def split_train_data_by_dp_raw(
             shard["num_local_rows_per_step"] = len(rows) // dp_size
             shard["num_trained_rollouts"] = [len(rows)]
             shard["trained_seq_lens"] = [total_lengths[row] for row in rows]
+    if num_rollouts is not None:
+        for shard in shards:
+            shard["num_rollouts"] = [num_rollouts]
+            shard["num_scored_rollouts"] = len({data["rollout_ids"][row] for row in rows})
+            shard["num_trained_rollouts"] = [shard["num_scored_rollouts"]]
     return shards
+
+
+def _num_rollouts_of_single_step(args: Any, data: dict[str, Any]) -> int | None:
+    """The rollout count of a batch that is one optimizer step, or None when every rollout is one sample.
+
+    The trainer cuts its shard into steps of --global-batch-size samples, so any other batch could split a rollout
+    between steps."""
+    num_samples, num_rollouts = len(data["tokens"]), len(set(data.get("rollout_ids", ())))
+    if num_rollouts in (0, num_samples) or is_multi_lora_enabled(args):
+        return None
+    if args.global_batch_size != num_samples:
+        raise ValueError(
+            f"{num_rollouts} rollouts arrived as {num_samples} samples, and the training-side DP schedule counts "
+            f"--global-batch-size ({args.global_batch_size}) in samples: it would cut rollouts across optimizer "
+            "steps and average the loss over samples. Return the same number of samples from every rollout and set "
+            "--global-batch-size to the round's sample count, or train where the rollout-side schedule applies, "
+            "with at least --global-batch-size rollouts a round."
+        )
+    return num_rollouts
 
 
 def _rows_of_training_side_schedule(args: Any, data: dict[str, Any], *, multiple_of: int) -> list[int]:

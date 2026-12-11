@@ -168,8 +168,9 @@ def get_lr_scheduler(args, optimizer: torch.optim.Optimizer) -> FSDPLRScheduler:
         FSDPLRScheduler: Initialized scheduler bound to ``optimizer``.
     """
     with args.backend.mutable():
-        args.backend.train_iters = (
-            args.num_rollout * args.rollout_batch_size * args.n_samples_per_prompt // args.backend.global_batch_size
+        # at least one step a round: the global batch counts samples, and a rollout can return several
+        args.backend.train_iters = args.num_rollout * max(
+            args.rollout_batch_size * args.n_samples_per_prompt // args.backend.global_batch_size, 1
         )
         if args.backend.lr_decay_iters is None:
             args.backend.lr_decay_iters = args.backend.train_iters

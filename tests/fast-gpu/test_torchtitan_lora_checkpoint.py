@@ -633,7 +633,11 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
         configure_fixed_shape_compile=lambda *, num_passes: None,
         has_last_stage=lambda: True,
         parallelism=SimpleNamespace(get_optional_mesh=lambda name: None),
-        engine=SimpleNamespace(load_checkpoint=lambda: None, save_checkpoint=MagicMock()),
+        engine=SimpleNamespace(
+            load_checkpoint=lambda: None,
+            save_checkpoint=MagicMock(),
+            checkpointer=SimpleNamespace(loaded_rollout_id=lambda: None),
+        ),
     )
     for name, value in {
         "compat": SimpleNamespace(install=lambda: None),

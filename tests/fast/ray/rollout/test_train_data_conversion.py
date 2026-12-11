@@ -1109,16 +1109,23 @@ class TestCanPrecomputeDpSchedule:
             args=args, data=_make_split_data(8), train_parallel_config=FULL_SCHEDULE_CONFIG
         )
 
-    def test_rejects_multimodal(self):
+    @pytest.mark.parametrize(
+        "media",
+        [
+            {"multimodal_train_inputs": [None, {"image_grid_thw": torch.tensor([[1, 2, 2]])}] * 4},
+            {"multimodal_inputs": [None, {"images": ["/shared/0.png"]}] * 4},
+        ],
+        ids=["tensors", "token_space_refs"],
+    )
+    def test_accepts_media_that_arrives_at_its_trained_length(self, media: dict[str, list]):
         args = make_args(balance_data=False, micro_batch_size=1, multi_lora=False)
-        data = _make_split_data(8)
-        data["multimodal_train_inputs"] = [None] * 8
-        assert not can_precompute_dp_schedule(args=args, data=data, train_parallel_config=FULL_SCHEDULE_CONFIG)
+        data = _make_split_data(8) | media
+        assert can_precompute_dp_schedule(args=args, data=data, train_parallel_config=FULL_SCHEDULE_CONFIG)
 
-    def test_rejects_token_space_media_refs(self):
+    @pytest.mark.parametrize("key", ["grid_thws", "mm_vision_num_patches", "mm_audio_num_tokens"])
+    def test_rejects_media_the_trainer_expands(self, key: str):
         args = make_args(balance_data=False, micro_batch_size=1, multi_lora=False)
-        data = _make_split_data(8)
-        data["multimodal_inputs"] = [None] * 8
+        data = _make_split_data(8) | {"multimodal_train_inputs": [None] * 7 + [{key: torch.ones(1)}]}
         assert not can_precompute_dp_schedule(args=args, data=data, train_parallel_config=FULL_SCHEDULE_CONFIG)
 
     def test_rejects_fewer_rollouts_than_gbs(self):
@@ -1139,6 +1146,51 @@ class TestCanPrecomputeDpSchedule:
         data = _make_split_data(6)
         data["dynamic_global_batch_size"] = 6
         assert can_precompute_dp_schedule(args=args, data=data, train_parallel_config=FULL_SCHEDULE_CONFIG)
+
+
+class TestTrainingSideSplitOfSeveralSampleRollouts:
+    ROLLOUT_IDS = [0, 0, 0, 1, 2, 2, 3, 3]
+
+    def _split(self, data: dict, **overrides) -> list[dict]:
+        overrides = {"global_batch_size": 8, "balance_data": False, "multi_lora": False} | overrides
+        return split_train_data_by_dp_raw(make_args(**overrides), data, dp_size=2)
+
+    def test_a_batch_of_one_step_carries_its_rollout_count(self):
+        for shard in self._split(_make_split_data(8, rollout_ids=self.ROLLOUT_IDS)):
+            assert (shard["num_rollouts"], shard["num_trained_rollouts"], shard["num_scored_rollouts"]) == (
+                [4],
+                [4],
+                4,
+            )
+
+    def test_rollouts_left_out_of_training_count_only_in_the_loss(self):
+        data = _make_split_data(8, rollout_ids=self.ROLLOUT_IDS)
+        data["rewards"] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+        shards = self._split(
+            data,
+            use_dynamic_batch_size=True,
+            sample_without_loss_has_no_gradient=True,
+            zero_advantage_has_no_gradient=True,
+        )
+        assert sorted(row for shard in shards for row in shard["sample_indices"]) == [4, 5, 6, 7]
+        for shard in shards:
+            assert (shard["num_rollouts"], shard["num_trained_rollouts"], shard["num_scored_rollouts"]) == (
+                [4],
+                [2],
+                2,
+            )
+
+    @pytest.mark.parametrize("global_batch_size", [2, 4, 16])
+    def test_any_other_batch_size_is_refused(self, global_batch_size: int):
+        with pytest.raises(ValueError, match="4 rollouts arrived as 8 samples"):
+            self._split(_make_split_data(8, rollout_ids=self.ROLLOUT_IDS), global_batch_size=global_batch_size)
+
+    def test_one_sample_rollouts_and_adapter_batches_stay_as_they_were(self):
+        for shard in self._split(_make_split_data(8), global_batch_size=4):
+            assert "num_rollouts" not in shard
+        adapters = _make_split_data(8, rollout_ids=self.ROLLOUT_IDS) | {"adapter_slots": [0] * 8}
+        for shard in self._split(adapters, global_batch_size=4, multi_lora=True, multi_lora_n_adapters=1):
+            assert "num_rollouts" not in shard
 
 
 class TestSplitTrainDataByDpScheduled:

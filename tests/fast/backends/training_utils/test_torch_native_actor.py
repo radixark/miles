@@ -11,6 +11,7 @@ from tests.ci.ci_register import register_cpu_ci
 from tests.fast.backends.training_utils.loss.loss_test_utils import make_args
 from tests.fast.dist_utils import init_gloo, run_multiprocess
 from tests.fast.fixtures.fsync_recorder import record_fsyncs
+from tests.fast.ray.rollout.conftest import make_args as make_rollout_args
 
 from miles.backends.training_utils.checkpoint.pending_save import PendingSave
 from miles.backends.training_utils.data.rollout import DataIterator
@@ -20,6 +21,11 @@ from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRay
 from miles.backends.training_utils.torch_native.offload import _map_optimizer_state
 from miles.backends.training_utils.torch_native.step_runner import LinearStepRunner, StepMetrics
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
+from miles.ray.rollout.train_data_conversion import (
+    _compute_rollout_mask_sums,
+    process_rollout_data_shard,
+    split_train_data_by_dp,
+)
 from miles.utils.timer import Timer
 
 register_cpu_ci(est_time=25, suite="stage-a-cpu", labels=[])
@@ -112,7 +118,7 @@ def step(monkeypatch):
     monkeypatch.setattr(
         TorchNativeTrainRayActor,
         "_optimizer_steps",
-        lambda self, runner, it, n, rollout_id: calls["steps"].append(runner),
+        lambda self, runner, it, n, rollout_id, **counts: calls["steps"].append((runner, counts)),
     )
     monkeypatch.setattr(
         base_module, "compute_advantages_and_returns", lambda args, data, **_kwargs: data.update(adv=True)
@@ -126,7 +132,8 @@ def test_the_rollout_step_runs_ref_then_actor_then_optimizer_under_the_right_sta
     actor = _Provider()
     actor.ref_runner = object()
     actor._ref_context = lambda: _recording(step["stages"], "ref")
-    rollout_data = {}
+    counts = {"num_rollouts": [4], "num_trained_rollouts": [3]}
+    rollout_data = dict(counts)
 
     actor._train_core(rollout_id=3, rollout_data=rollout_data)
 
@@ -143,8 +150,8 @@ def test_the_rollout_step_runs_ref_then_actor_then_optimizer_under_the_right_sta
         "exit:replay_backward",
     ]
     assert step["log_probs"] == [(actor.ref_runner, "ref_"), (actor.runner, "")]
-    assert step["steps"] == [actor.runner]
-    assert rollout_data == {"ref_log_probs": [1], "log_probs": [1], "adv": True}
+    assert step["steps"] == [(actor.runner, counts)]
+    assert rollout_data == counts | {"ref_log_probs": [1], "log_probs": [1], "adv": True}
     assert step["replay"].attach.call_args.kwargs["align"] is actor.align_token_side_channel
 
 
@@ -212,7 +219,7 @@ def _cpu_batch(data_iterator, keys, *_args, **_kwargs) -> dict:
     return {**batch, "unconcat_tokens": batch["tokens"]}
 
 
-def _train_one_dp_rank(rank: int, world_size: int, port: int) -> None:
+def _init_dp(rank: int, world_size: int, port: int) -> None:
     init_gloo(rank, world_size, port=port)
     trivial = GroupInfo(rank=0, size=1, group=None)
     dp = GroupInfo(rank=rank, size=world_size, group=dist.group.WORLD)
@@ -229,6 +236,10 @@ def _train_one_dp_rank(rank: int, world_size: int, port: int) -> None:
             is_pp_last_stage=True,
         )
     )
+
+
+def _train_one_dp_rank(rank: int, world_size: int, port: int) -> None:
+    _init_dp(rank, world_size, port)
     torch.manual_seed(0)
     model = torch.nn.Embedding(_VOCAB_SIZE, _VOCAB_SIZE)
     step_grads = []
@@ -261,7 +272,7 @@ def _train_one_dp_rank(rank: int, world_size: int, port: int) -> None:
     )
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(base_module, "get_batch", _cpu_batch)
-        patch.setattr(base_module, "aggregate_train_losses", lambda losses: {})
+        patch.setattr(base_module, "aggregate_train_losses", lambda losses, num_rollouts: {})
         patch.setattr(base_module, "log_train_step", lambda **kwargs: None)
         # the gloo ranks have no accelerator to reduce the token counts on
         patch.setattr(base_module.platforms.current_platform, "current_device", lambda: torch.device("cpu"))
@@ -322,6 +333,108 @@ def test_the_compile_warmup_runs_the_step_passes_but_leaves_the_weights_logs_and
 def test_per_token_loss_gradient_is_the_mean_over_every_token_of_the_step():
     """Torch-native per-token gradients match Megatron's: the step's DP-global token mean, not a token sum."""
     run_multiprocess(_train_one_dp_rank)
+
+
+# rollout 0 returned samples 0 to 2, rollout 1 the rest; sample i is (prompt length, response length)
+_ROLLOUT_IDS = [0, 0, 0, 1]
+_SAMPLE_LENGTHS = [(1, 2), (1, 3), (1, 2), (1, 2)]
+
+
+def _train_one_round_of_split_rollouts(rank: int, world_size: int, port: int) -> None:
+    _init_dp(rank, world_size, port)
+    # two rollouts a step on the rollout-side schedule, then the round's four samples a step on the trainer's own
+    for global_batch_size in (2, 4):
+        _check_one_round_of_split_rollouts(rank, world_size, global_batch_size)
+
+
+def _check_one_round_of_split_rollouts(rank: int, world_size: int, global_batch_size: int) -> None:
+    actor = _Provider()
+    actor.args = make_args(
+        loss_type="sft_loss",
+        calculate_per_token_loss=False,
+        global_batch_size=global_batch_size,
+        use_sampling_support_replay=False,
+        data_pad_size_multiplier=1,
+        ci_test=False,
+        use_dynamic_global_batch_size=False,
+        micro_batch_size=1,
+    )
+    generator = torch.Generator().manual_seed(0)
+    tokens = [torch.randint(_VOCAB_SIZE, (prompt + n,), generator=generator) for prompt, n in _SAMPLE_LENGTHS]
+    masks = [[1] * n for _, n in _SAMPLE_LENGTHS]
+    data = {
+        "tokens": tokens,
+        "loss_masks": masks,
+        "response_lengths": [n for _, n in _SAMPLE_LENGTHS],
+        "rollout_ids": _ROLLOUT_IDS,
+        "rollout_mask_sums": _compute_rollout_mask_sums(_ROLLOUT_IDS, masks),
+    }
+    split_args = make_rollout_args(
+        global_batch_size=global_batch_size,
+        use_dynamic_batch_size=False,
+        micro_batch_size=1,
+        multi_lora=False,
+        balance_data=False,
+    )
+    model = torch.nn.Embedding(_VOCAB_SIZE, _VOCAB_SIZE)
+    dist.broadcast(model.weight.data, src=0)
+    step_grads, reported = [], []
+
+    def average_grads_over_dp() -> StepMetrics:
+        dist.all_reduce(model.weight.grad)
+        step_grads.append(model.weight.grad / world_size)
+        return StepMetrics(grad_norm=0.0)
+
+    runner = LinearStepRunner(
+        lambda batch: model(torch.cat(batch["tokens"])).unsqueeze(0),
+        lambda: model.zero_grad(set_to_none=True),
+        average_grads_over_dp,
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(base_module, "get_batch", _cpu_batch)
+        patch.setattr(base_module, "log_train_step", lambda **kwargs: reported.append(kwargs["loss_dict"]["loss"]))
+        patch.setattr(base_module.platforms.current_platform, "current_device", lambda: torch.device("cpu"))
+        shard = split_train_data_by_dp(split_args, data, actor.train_parallel_config)[rank]
+        shard = process_rollout_data_shard(split_args, shard)
+        shard["loss_masks"] = [torch.tensor(mask) for mask in shard["loss_masks"]]
+        shard["rollout_mask_sums"] = torch.tensor(shard["rollout_mask_sums"], dtype=torch.float32)
+        actor._optimizer_steps(
+            runner,
+            DataIterator(shard, micro_batch_size=1),
+            [len(shard["tokens"])],
+            rollout_id=0,
+            num_rollouts=shard["num_rollouts"],
+            num_trained_rollouts=shard["num_trained_rollouts"],
+        )
+
+    samples = [(t, torch.tensor(mask)) for t, mask in zip(tokens, masks, strict=True)]
+    # _per_token_mean_nll of several samples is the token mean of their rollout
+    expected = (_per_token_mean_nll(model, samples[:3]) + _per_token_mean_nll(model, samples[3:])) / 2
+    torch.testing.assert_close(step_grads, [torch.autograd.grad(expected, model.weight)[0]])
+    assert reported == pytest.approx([expected.item()])
+
+
+def test_per_sample_loss_is_the_mean_over_rollouts_however_many_samples_they_return():
+    run_multiprocess(_train_one_round_of_split_rollouts)
+
+
+@pytest.mark.parametrize(
+    "dynamic_shapes,pp_size,max_samples,supported",
+    [(True, 1, None, True), (False, 1, None, False), (True, 2, None, False), (True, 1, 7, False)],
+)
+def test_only_a_step_free_to_choose_its_microbatches_takes_the_rollout_side_schedule(
+    monkeypatch, dynamic_shapes, pp_size, max_samples, supported
+):
+    state = SimpleNamespace(
+        pp=SimpleNamespace(size=pp_size),
+        train_parallel_config=lambda *, supports_precomputed_schedule: supports_precomputed_schedule,
+    )
+    monkeypatch.setattr(base_module, "get_parallel_state", lambda: state)
+    monkeypatch.setattr(base_module.platforms, "current_platform", SimpleNamespace(dynamic_shapes=dynamic_shapes))
+    actor = _Provider()
+    actor.max_samples_per_microbatch = max_samples
+
+    assert actor.train_parallel_config is supported
 
 
 def test_moving_optimizer_state_does_not_grow_state_for_parameters_that_have_none():
