@@ -229,7 +229,9 @@ inference engines, with the same `args` as `abort` below, and an exception there
 fails the run. During the run, an exception from the agent function aborts only
 its own sample, so check here what every sample needs, such as a tool on `PATH`
 or a readable credential; otherwise a broken setup shows up only as every sample
-aborting. The hook is optional.
+aborting. Under `--custom-agent-function-mode worker` Miles does not call it, since
+the agents run on the worker, and nothing checks the worker in its place: try one
+episode there before a run. The hook is optional.
 
 See [`harbor_agent_function.preflight`](https://github.com/radixark/miles/blob/main/examples/experimental/harbor/harbor_agent_function.py)
 for an implementation.
