@@ -319,6 +319,8 @@ async def create_components(
             await asyncio.gather(*pending, return_exceptions=True)
             raise failed[0].exception()
         components, (actor_model, critic_model) = rollout.result(), trainers.result()
+    # only now: a teacher in a TPU shared slice loads once the trainers and engines started above have joined it
+    await components.rollout_executor.wait_teachers_ready()
     await attach_trainers_to_rollout(args, components.rollout_executor, actor_model)
     return components, actor_model, critic_model
 

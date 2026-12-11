@@ -689,6 +689,7 @@ async def eval_rollout_single_dataset(
             sample.index = sample_index
             sample_index += 1
             sample.metadata = dataset_cfg.inject_metadata(sample.metadata)
+            sample.reward_spec = dataset_cfg.reward_spec
             sample.generate_function_path = x.path if (x := dataset_cfg.custom_generate_function_path) else None
             if router_routes_by_key(args):
                 sample.routing_key = str(uuid.uuid4())

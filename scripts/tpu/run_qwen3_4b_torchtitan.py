@@ -17,11 +17,21 @@ Args:
   --no-compile-warmup: compile the first step's programs in step 0 instead of while the engine starts.
   --rollout-fp8 / --train-fp8 / --titan-fp8-recipe: channelwise W8A8 FP8 on sglang and/or the trainer.
   --extra-args: more train.py flags, appended last.
+  --opd: on-policy distillation from --opd-teacher, which `opd-teacher` serves TP2 on devices 6-7; the trainer
+    takes devices 0-1 and the policy engine TP4 devices 2-5. Pass it to `sglang` and `train`.
+  --opd-teacher / --opd-teacher-port: the teacher checkpoint's directory under --model-dir (Qwen3-8B), its port.
+  --async-train: train_async.py, which generates rollout N+1 while training on N (samples one update old).
 
 Examples:
   python scripts/tpu/run_qwen3_4b_torchtitan.py prepare
   python scripts/tpu/run_qwen3_4b_torchtitan.py sglang
   python scripts/tpu/run_qwen3_4b_torchtitan.py train --recipe full
+
+  # on-policy distillation from Qwen3-8B (prepare --opd also downloads it), each command in its own shell
+  python scripts/tpu/run_qwen3_4b_torchtitan.py prepare --opd
+  python scripts/tpu/run_qwen3_4b_torchtitan.py sglang --opd
+  python scripts/tpu/run_qwen3_4b_torchtitan.py opd-teacher
+  python scripts/tpu/run_qwen3_4b_torchtitan.py train --recipe smoke --opd
 """
 
 import typer
@@ -30,6 +40,7 @@ from scripts.tpu.torchtitan_launch import (
     TitanTpuModel,
     execute_train,
     prepare_model_and_data,
+    serve_opd_teacher,
     serve_sglang,
 )
 
@@ -37,7 +48,11 @@ from miles.utils.external_utils import command_utils
 
 # a dense 4B fits its fully gathered params and grads
 MODEL = TitanTpuModel(
-    name="Qwen3-4B", titan_model_name="qwen3", titan_model_flavor="4B", train_args="--titan-fsdp-gather-once "
+    name="Qwen3-4B",
+    titan_model_name="qwen3",
+    titan_model_flavor="4B",
+    train_args="--titan-fsdp-gather-once ",
+    opd_eval_rm_type="math",
 )
 
 app = typer.Typer()
@@ -46,12 +61,20 @@ app = typer.Typer()
 @app.command()
 @command_utils.dataclass_cli
 def sglang(args: ScriptArgs):
-    """Serve the policy on devices 4-7 in the foreground."""
+    """Serve the policy on devices 4-7 (2-5 with --opd) in the foreground."""
     serve_sglang(args, MODEL)
 
 
+@app.command()
+@command_utils.dataclass_cli
+def opd_teacher(args: ScriptArgs):
+    """Serve the OPD teacher (--opd-teacher) on devices 6-7 in the foreground."""
+    serve_opd_teacher(args)
+
+
 def _prepare(args: ScriptArgs) -> None:
-    prepare_model_and_data(args, [f"hf download Qwen/{MODEL.name} --local-dir {args.model_dir}/{MODEL.name}"])
+    names = [MODEL.name, args.opd_teacher] if args.opd else [MODEL.name]
+    prepare_model_and_data(args, [f"hf download Qwen/{name} --local-dir {args.model_dir}/{name}" for name in names])
 
 
 @app.command()
@@ -64,7 +87,7 @@ def prepare(args: ScriptArgs):
 @app.command()
 @command_utils.dataclass_cli
 def train(args: ScriptArgs):
-    """Prepare as `prepare` does, then train on devices 0-3 against the sglang server."""
+    """Prepare as `prepare` does, then train on devices 0-3 (0-1 with --opd) against the sglang server."""
     _prepare(args)
     execute_train(args, MODEL, launcher_file=__file__)
 

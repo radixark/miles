@@ -68,7 +68,6 @@ _UNSUPPORTED_FEATURES: dict[str, Callable[[Namespace], bool]] = {
     "--use-tis with --custom-tis-function-path": lambda args: args.use_tis
     and args.custom_tis_function_path is not None,
     "--get-mismatch-metrics": lambda args: args.get_mismatch_metrics,
-    "--use-opd": lambda args: args.use_opd,
     "--custom-pg-loss-reducer-function-path": lambda args: args.custom_pg_loss_reducer_function_path is not None,
     "--dump-details": lambda args: args.dump_details is not None,
     "multi-LoRA": is_multi_lora_enabled,

@@ -13,6 +13,7 @@ from miles.rollout.on_policy_distillation import (
     parse_teacher_urls,
     reward_func,
 )
+from miles.utils.args.runtime import RolloutConfig
 from miles.utils.types import Sample
 
 register_cpu_ci(est_time=10, suite="stage-b-cpu", labels=["rollout"])
@@ -306,3 +307,123 @@ def test_routing_missing_name_without_default_raises():
     args = _routing_args(urls=["math=http://h1/generate"])
     with pytest.raises(ValueError, match="missing teacher key"):
         _teacher_url_for_sample(args, _tagged_sample({}))
+
+
+class _HealthSession:
+    """aiohttp.ClientSession stand-in: each URL fails `failures[url]` health probes, then answers 200."""
+
+    def __init__(self, failures: dict[str, int]):
+        self.failures = dict(failures)
+        self.probes: list[str] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    def get(self, url):
+        self.probes.append(url)
+        if self.failures.get(url, 0) > 0:
+            self.failures[url] -= 1
+            key = Namespace(host="localhost", port=30010, ssl=False)
+            raise on_policy_distillation.aiohttp.ClientConnectorError(key, ConnectionRefusedError(111, "refused"))
+        return _StatusResponse(200)
+
+
+class _StatusResponse:
+    def __init__(self, status: int):
+        self.status = status
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+
+def _install_health_session(monkeypatch: pytest.MonkeyPatch, failures: dict[str, int]) -> _HealthSession:
+    session = _HealthSession(failures)
+    monkeypatch.setattr(on_policy_distillation.aiohttp, "ClientSession", lambda **_kw: session)
+    monkeypatch.setattr(on_policy_distillation, "_TEACHER_READY_POLL_SECS", 0)
+    return session
+
+
+async def test_wait_teachers_ready_polls_each_teacher_health_until_it_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _install_health_session(monkeypatch, {"http://h1:30001/health": 2})
+    args = _routing_args(urls=["math=http://h1:30001/generate", "code=http://h2:30002/generate"])
+
+    await on_policy_distillation.wait_teachers_ready(args)
+
+    assert session.probes == ["http://h1:30001/health"] * 3 + ["http://h2:30002/health"]
+
+
+async def test_wait_teachers_ready_uses_rm_url_without_teacher_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _install_health_session(monkeypatch, {})
+    args = Namespace(opd_teacher_urls=None, rm_url="http://localhost:30010/generate")
+
+    await on_policy_distillation.wait_teachers_ready(args)
+
+    assert session.probes == ["http://localhost:30010/health"]
+
+
+async def test_wait_teachers_ready_has_nothing_to_wait_for_without_teacher_urls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _install_health_session(monkeypatch, {})
+
+    await on_policy_distillation.wait_teachers_ready(Namespace(opd_teacher_urls=None, rm_url=None))
+    await on_policy_distillation.wait_teachers_ready(Namespace(opd_teacher_urls=None, rm_url=""))
+
+    assert session.probes == []
+
+
+async def test_wait_teachers_ready_fails_after_the_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_health_session(monkeypatch, {"http://localhost:30010/health": 10**9})
+    monkeypatch.setattr(on_policy_distillation, "_TEACHER_READY_TIMEOUT_SECS", -1)
+    args = Namespace(opd_teacher_urls=None, rm_url="http://localhost:30010/generate")
+
+    with pytest.raises(RuntimeError, match="not healthy"):
+        await on_policy_distillation.wait_teachers_ready(args)
+
+
+@pytest.mark.parametrize(
+    ("url", "health_url"),
+    [
+        ("http://localhost:30010/generate", "http://localhost:30010/health"),
+        ("http://gw/teacher/generate?token=x", "http://gw/teacher/health?token=x"),
+        ("http://localhost:30010", "http://localhost:30010/health"),
+        ("http://localhost:30010/generate/", "http://localhost:30010/health"),
+    ],
+)
+def test_health_url_keeps_the_path_prefix_and_query(url: str, health_url: str) -> None:
+    assert on_policy_distillation._health_url(url) == health_url
+
+
+def test_the_rollout_config_holds_every_field_the_teacher_wait_reads() -> None:
+    assert {"use_opd", "opd_type", "opd_teacher_urls", "rm_url"} <= RolloutConfig.model_fields.keys()
+
+
+class _StatusSequenceSession(_HealthSession):
+    """Answers each probe with the next status in `statuses`."""
+
+    def __init__(self, statuses: list[int]):
+        super().__init__({})
+        self.statuses = list(statuses)
+
+    def get(self, url):
+        self.probes.append(url)
+        return _StatusResponse(self.statuses.pop(0))
+
+
+async def test_wait_teachers_ready_takes_any_answer_below_500_as_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A loading server answers 503; a custom reward server without a /health route answers 404 once it is up."""
+    session = _StatusSequenceSession([503, 404])
+    monkeypatch.setattr(on_policy_distillation.aiohttp, "ClientSession", lambda **_kw: session)
+    monkeypatch.setattr(on_policy_distillation, "_TEACHER_READY_POLL_SECS", 0)
+
+    await on_policy_distillation.wait_teachers_ready(
+        Namespace(opd_teacher_urls=None, rm_url="http://rm-host:8000/reward")
+    )
+
+    assert session.probes == ["http://rm-host:8000/health"] * 2

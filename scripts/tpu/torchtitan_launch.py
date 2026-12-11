@@ -3,10 +3,13 @@
 The host's 8 TensorCores form one slice that the two jobs share. sglang serves the policy on devices 4-7 (chips 2-3);
 the torchtitan trainer runs as 4 ranks on devices 0-3 (chips 0-1) and drives that server as an external rollout
 engine. Weights reach the server device to device over ICI (`--update-weight-transfer-mode ici`). With
-`--true-on-policy` the two jobs share one chip instead: the trainer on core 0, a TP1 engine on core 1.
+`--true-on-policy` the two jobs share one chip instead: the trainer on core 0, a TP1 engine on core 1. With `--opd`
+a third job joins the slice: the trainer on devices 0-1, a TP4 engine on 2-5 and a TP2 teacher on 6-7.
 scripts/tpu/README.md describes the environment both expect.
 """
 
+import dataclasses
+import json
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -21,20 +24,26 @@ SEQ_LEN = 8192
 
 @dataclass(frozen=True)
 class _Layout:
-    """Which devices of the host the two jobs take; together they form the shared slice."""
+    """Which devices of the host each job takes; together they form the shared slice."""
 
     trainer_devices: int
     engine_devices: int
     # TORCH_TPU_TOPOLOGY of the slice; v7x adds a cores-per-chip dimension
     topology: str
+    # the OPD teacher's devices, after the engine's; it joins the slice but never receives weights
+    teacher_devices: int = 0
 
     @property
     def slice_size(self) -> int:
-        return self.trainer_devices + self.engine_devices
+        return self.trainer_devices + self.engine_devices + self.teacher_devices
 
     @property
     def engine_base_device(self) -> int:
         return self.trainer_devices
+
+    @property
+    def teacher_base_device(self) -> int:
+        return self.trainer_devices + self.engine_devices
 
 
 # the whole host: trainer on devices 0-3, a TP4 engine on devices 4-7
@@ -42,6 +51,8 @@ _WHOLE_HOST = _Layout(trainer_devices=4, engine_devices=4, topology="2,2,1,2")
 # one chip: trainer on core 0, a TP1 engine on core 1. True on-policy serves TP1 only (a TP split rounds partial
 # sums), and ICI weight sync pairs trainer rank i with engine TP rank i.
 _ONE_CHIP = _Layout(trainer_devices=1, engine_devices=1, topology="1,1,1,2")
+# on-policy distillation: trainer on devices 0-1, a TP4 student engine on 2-5, a TP2 teacher on 6-7
+_OPD = _Layout(trainer_devices=2, engine_devices=4, topology="2,2,1,2", teacher_devices=2)
 # TpuPlatform.weight_transfer_modes; the launcher does not import torch_tpu to read it
 WEIGHT_TRANSFER_MODE = "ici"
 
@@ -66,6 +77,9 @@ class TitanTpuModel:
     rollout_args: str = "--rm-type math "
     # the AIME eval set's directory under --data-dir, graded like the rollouts
     eval_data: str = "aime-2024"
+    # the grader an --opd run gives the eval set itself, since the run's reward hook asks the teacher; a model
+    # without one has no --opd recipe
+    opd_eval_rm_type: str | None = None
     train_args: str = ""
     # MoE: replay the engine's expert routing (R3)
     routing_replay: bool = False
@@ -120,6 +134,13 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     # matching dynamic rowwise W8A8 FP8 GEMMs on the torchtitan trainer (--titan-fp8-recipe)
     train_fp8: bool = False
     titan_fp8_recipe: TitanFp8Recipe | None = None
+    # on-policy distillation from --opd-teacher (a checkpoint directory under --model-dir) in the _OPD layout; the
+    # reward is the teacher's sampled-token reverse KL only
+    opd: bool = False
+    opd_teacher: str = "Qwen3-8B"
+    opd_teacher_port: int = 30010
+    # train_async.py: generates rollout N+1 while training on N, so samples are one weight update old
+    async_train: bool = False
 
     def __post_init__(self) -> None:
         if self.titan_fp8_recipe is not None and not self.train_fp8:
@@ -130,6 +151,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             )
         if self.true_on_policy and (self.rollout_fp8 or self.train_fp8):
             raise ValueError("--true-on-policy serves and trains unquantized; drop --rollout-fp8 / --train-fp8")
+        if self.true_on_policy and self.opd:
+            raise ValueError("--true-on-policy runs on one chip, which leaves no devices for the --opd teacher")
         if self.train_fp8 and not self.rollout_fp8:
             raise ValueError(
                 "--train-fp8 requires --rollout-fp8 (on both the sglang and train commands) so rollout and training "
@@ -160,7 +183,9 @@ _TRAINER_LIBTPU_ARGS = _SCAN_EMITTER_OFF
 
 
 def _layout(args: ScriptArgs) -> _Layout:
-    return _ONE_CHIP if args.true_on_policy else _WHOLE_HOST
+    if args.true_on_policy:
+        return _ONE_CHIP
+    return _OPD if args.opd else _WHOLE_HOST
 
 
 def _shared_slice(args: ScriptArgs, rank_offset: int) -> str:
@@ -194,8 +219,53 @@ def _slice_env(args: ScriptArgs, libtpu_args: str) -> dict[str, str]:
     }
 
 
+def _engine_flags(args: ScriptArgs, compile_tracer: str) -> str:
+    """The server flags the student engine and the OPD teacher share."""
+    return (
+        "--device tpu "
+        "--dtype bfloat16 "
+        "--grammar-backend none "
+        # disables the piecewise prefill graph, which TPU does not implement
+        "--enable-torch-compile "
+        f"--tpu-compile-tracer {compile_tracer} "
+        # pallas_tpu_rpa_batched needs pages of at least 256 tokens
+        "--attention-backend pallas_tpu_rpa_batched "
+        "--page-size 256 "
+        f"--kv-cache-dtype {args.kv_cache_dtype} "
+        f"--context-length {SEQ_LEN} "
+        "--chunked-prefill-size 2048 "
+    )
+
+
+def serve_opd_teacher(args: ScriptArgs) -> None:
+    """Serve the --opd-teacher checkpoint on the teacher's devices (6-7) of the shared slice in the foreground.
+
+    It answers prefill-only scoring requests, so it needs prompt log-probs, which sglang-torchtpu serves only behind
+    SGLANG_TPU_ENABLE_PROMPT_LOGPROB.
+    """
+    args = dataclasses.replace(args, opd=True)  # the teacher exists only in the --opd layout
+    U = args.create_backend()
+    _clear_chip_masks()
+    os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
+    layout = _layout(args)
+    U.exec_command_cpu(
+        f"source {args.sglang_env_script} && "
+        f"SGLANG_TPU_SHARED_SLICE={_shared_slice(args, rank_offset=layout.teacher_base_device)} "
+        "SGLANG_TPU_ENABLE_PROMPT_LOGPROB=1 "
+        "SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1 "
+        "python3 -m sglang.launch_server "
+        f"--model-path {args.model_dir}/{args.opd_teacher} "
+        f"{_engine_flags(args, compile_tracer='direct')}"
+        f"--tp-size {layout.teacher_devices} "
+        f"--base-gpu-id {layout.teacher_base_device} "
+        "--gpu-id-step 1 "
+        "--mem-fraction-static 0.7 "
+        f"--host 0.0.0.0 --port {args.opd_teacher_port}"
+    )
+
+
 def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
-    """Serve the policy on the engine's devices (4-7, or core 1 with --true-on-policy) in the foreground."""
+    """Serve the policy in the foreground on devices 4-7 (2-5 with --opd, core 1 with --true-on-policy)."""
     U = args.create_backend()
     _clear_chip_masks()
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
@@ -217,22 +287,11 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         f"{compile_cache_env}"
         "python3 -m sglang.launch_server "
         f"--model-path {args.model_dir}/{model.name} "
-        "--device tpu "
-        "--dtype bfloat16 "
-        "--grammar-backend none "
-        # disables the piecewise prefill graph, which TPU does not implement
-        "--enable-torch-compile "
-        f"--tpu-compile-tracer {model.compile_tracer} "
-        # pallas_tpu_rpa_batched needs pages of at least 256 tokens
-        "--attention-backend pallas_tpu_rpa_batched "
-        "--page-size 256 "
-        f"--kv-cache-dtype {args.kv_cache_dtype} "
-        f"--context-length {SEQ_LEN} "
-        "--chunked-prefill-size 2048 "
+        f"{_engine_flags(args, model.compile_tracer)}"
         f"--tp-size {_layout(args).engine_devices} "
         f"--base-gpu-id {_layout(args).engine_base_device} "
         "--gpu-id-step 1 "
-        # the engine has devices 4-7 to itself; the rest of HBM holds XLA's program buffers
+        # no other job shares the engine's devices; the rest of HBM holds XLA's program buffers
         "--mem-fraction-static 0.7 "
         # the bench and full recipes generate 128 samples per rollout: decode them all at once
         "--max-running-requests 128 "
@@ -284,8 +343,32 @@ def _trainer_env(args: ScriptArgs) -> dict[str, str]:
     }
 
 
+def _opd_args(args: ScriptArgs) -> str:
+    """Sampled-token on-policy distillation: the teacher scores each rollout, the reward is its reverse KL only."""
+    return (
+        "--use-opd --opd-type sglang --opd-kl-coef 1.0 "
+        "--custom-rm-path miles.rollout.on_policy_distillation.reward_func "
+        "--custom-reward-post-process-path miles.rollout.on_policy_distillation.post_process_rewards "
+        f"--rm-url http://localhost:{args.opd_teacher_port}/generate "
+    )
+
+
+def _opd_eval_config(eval_data: str, rm_type: str) -> str:
+    """The eval set graded by its rm_type: its own custom_rm_path opts it out of the run's OPD reward hook."""
+    dataset = {
+        "name": "aime",
+        "path": eval_data,
+        "rm_type": rm_type,
+        "custom_rm_path": "miles.rollout.rm_hub.rule_based_rm",
+    }
+    config = {"eval": {"datasets": [dataset]}}
+    return f"--eval-config {command_utils.encode_pseudo_file(json.dumps(config))} "
+
+
 def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str) -> None:
-    """Train on the trainer's devices (0-3, or core 0 with --true-on-policy) against the sglang server."""
+    """Train on the trainer's devices (0-3; 0-1 with --opd; core 0 with --true-on-policy) against the sglang server."""
+    if args.opd and model.opd_eval_rm_type is None:
+        raise ValueError(f"--opd has no recipe for {model.name}: its launcher sets no opd_eval_rm_type")
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
     _clear_chip_masks()
@@ -301,7 +384,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         # thinking off: a thinking response often runs out of tokens before its answer, so every reward is 0
         """--apply-chat-template-kwargs '{"enable_thinking":false}' """
         "--rollout-shuffle "
-        f"{model.rollout_args}"
+        f"{_opd_args(args) if args.opd else model.rollout_args}"
         f"--num-rollout {recipe.num_rollout} "
         f"--rollout-batch-size {recipe.rollout_batch_size} "
         f"--n-samples-per-prompt {recipe.n_samples_per_prompt} "
@@ -314,9 +397,15 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
 
     eval_args = ""
     if recipe.enable_eval:
+        eval_data = f"{args.data_dir}/{model.eval_data}/{model.eval_data}.jsonl"
+        eval_set = (
+            _opd_eval_config(eval_data, model.opd_eval_rm_type)
+            if args.opd
+            else f"--eval-prompt-data aime {eval_data} "
+        )
         eval_args = (
             "--eval-interval 10 "
-            f"--eval-prompt-data aime {args.data_dir}/{model.eval_data}/{model.eval_data}.jsonl "
+            f"{eval_set}"
             "--n-samples-per-eval-prompt 4 "
             f"--eval-max-response-len {recipe.max_response_len} "
             "--eval-top-p 1 "
@@ -351,7 +440,8 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         "--micro-batch-size 1 "
         "--gradient-checkpointing "
         "--distributed-backend tpu_dist "
-        f"{'--compile-warmup ' if args.compile_warmup else ''}"
+        # the warmup's synthetic batch carries no teacher log-probs, so train.py refuses it with --use-opd
+        f"{'--compile-warmup ' if args.compile_warmup and not args.opd else ''}"
         f"{'--use-rollout-routing-replay ' if model.routing_replay else ''}"
         "--use-dynamic-batch-size "
         f"--max-tokens-per-gpu {SEQ_LEN} "
@@ -382,6 +472,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
     U.execute_train(
         train_args=train_args,
         num_gpus_per_node=_layout(args).trainer_devices,
+        train_script="train_async.py" if args.async_train else "train.py",
         megatron_model_type=None,
         extra_env_vars=_trainer_env(args),
     )

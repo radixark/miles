@@ -1109,7 +1109,9 @@ class TestCreateComponents:
     def _install(monkeypatch, *, rollout_turns: int = 3, hot_restart: bool = False):
         events: list[str] = []
         executor = SimpleNamespace(
-            set_train_parallel_config=AsyncMock(side_effect=lambda config: events.append("attach")), load=AsyncMock()
+            set_train_parallel_config=AsyncMock(side_effect=lambda config: events.append("attach")),
+            load=AsyncMock(),
+            wait_teachers_ready=AsyncMock(side_effect=lambda: events.append("teachers")),
         )
         controller = SimpleNamespace(is_initialized=AsyncMock(return_value=hot_restart))
         components = placement_group_module.RolloutComponents(
@@ -1166,6 +1168,7 @@ class TestCreateComponents:
             "trainers_start",
             "trainers_done",
             "rollout_done",
+            "teachers",
             "attach",
         ]
         # once the executor's gate passes, every worker reaches the disposer before either side can fail
@@ -1193,7 +1196,14 @@ class TestCreateComponents:
 
         # only a run that could overlap probes the workers; the others never touch them before the rollout side does
         gate = ["executor_gate"] if hot_restart else []
-        assert events == gate + ["rollout_start", "rollout_done", "trainers_start", "trainers_done", "attach"]
+        assert events == gate + [
+            "rollout_start",
+            "rollout_done",
+            "trainers_start",
+            "trainers_done",
+            "teachers",
+            "attach",
+        ]
         assert controller.is_initialized.await_count == (1 if hot_restart else 0)
         # the workers reach the disposer only once the rollout side has taken them
         assert disposer.added == [components.inference_controller, components.rollout_executor, None, actor]
