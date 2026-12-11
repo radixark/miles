@@ -1,0 +1,158 @@
+"""Unit tests for scripts/tpu/run_multislice_tpu_sync.py."""
+
+from __future__ import annotations
+
+import os
+import shlex
+
+import pytest
+from tests.fast.launch_scripts.py_harness import freeze_environment, import_launch_script, install_command_recorder
+from tests.fast.launch_scripts.sh_harness import REPO_ROOT
+
+_LAUNCHER_PATH = REPO_ROOT / "scripts/tpu/run_multislice_tpu_sync.py"
+
+
+def _load_launcher(monkeypatch: pytest.MonkeyPatch):
+    freeze_environment(monkeypatch)
+    rec = install_command_recorder(monkeypatch)
+    return import_launch_script(_LAUNCHER_PATH), rec
+
+
+def test_multihost_35b_fp8_async_train_and_sglang_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "test-admin-key")
+
+    kwargs = dict(
+        model_name="Qwen3.5-35B-A3B",
+        recipe="bench",
+        num_nodes=4,
+        head_ip="10.0.0.1",
+        trainer_hosts="10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4",
+        rollout_hosts="10.0.1.1,10.0.1.2",
+        fully_async=True,
+    )
+    launcher.sglang(**kwargs)
+    assert len(rec.commands) == 1
+    sglang_cmd = rec.commands[0]
+    # 8 devices / TP=2 => 4 independent engines sharing the 2x2x1 rollout host with fail-fast wait -n.
+    assert "SGLANG_TPU_SHARED_SLICE=0,8,127.0.0.1:30108" in sglang_cmd
+    assert "SGLANG_TPU_SHARED_SLICE=6,8,127.0.0.1:30108" in sglang_cmd
+    assert "wait -n; rc=$?;" in sglang_cmd
+    assert "exec python3 -m sglang.launch_server" in sglang_cmd
+    assert "--ep-size 2" in sglang_cmd
+    assert "--quantization fp8 --tpu-fp8-runtime channelwise" in sglang_cmd
+    assert "--mem-fraction-static 0.32" in sglang_cmd
+    assert "--port 30000" in sglang_cmd and "--port 30030" in sglang_cmd
+
+    rec.commands.clear()
+    launcher.train(**kwargs)
+    assert os.environ["MASTER_ADDR"] == "10.0.0.1"
+    assert os.environ["MILES_RAY_NODE_RANK"] == "0"
+    submit_cmds = [c for c in rec.commands if "ray job submit" in c]
+    assert len(submit_cmds) == 1
+    submit = submit_cmds[0]
+    assert "train_async.py" in submit
+    assert "--fully-async" in submit
+    assert "--rollout-external " not in submit
+    assert "--rollout-external-engine-addrs http://10.0.1.1:30000" in submit
+    assert "http://10.0.1.2:30030" in submit
+    assert "--rollout-num-gpus 16" in submit
+    assert "--rollout-num-gpus-per-engine 2" in submit
+    assert "--sglang-ep-size 2" in submit
+    assert "--rollout-external-engine-discovery-timeout 1800.0" in submit
+    assert "--update-weight-transfer-mode tpu-sync" in submit
+    assert "--update-weight-engine-request-timeout 600.0" in submit
+    assert "--update-weights-timeout 1920.0" in submit
+    assert "--tpu-sync-parallelism 8" in submit
+    assert "--tpu-sync-group-size 16" in submit
+    assert "--tpu-sync-release-staging-hbm" in submit
+    assert "--actor-num-nodes 4" in submit
+    assert "--actor-num-gpus-per-node 8" in submit
+    assert "--num-gpus-per-node 8" in submit
+    assert '"TORCH_TPU_TOPOLOGY": "2,2,4,2"' in submit
+    assert "10.0.0.4:30107" in submit
+    assert "MILES_TPU_SHARED_SLICE" not in submit
+    assert any("ray status" in c for c in rec.commands)
+
+
+def test_external_ray_skips_ray_start_and_worker_derives_node_rank(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+    monkeypatch.setenv("MILES_SCRIPT_EXTERNAL_RAY", "1")
+
+    launcher.train(model_name="Qwen3.5-0.8B", recipe="two_step", head_ip="10.0.0.1", rollout_hosts="10.0.1.1")
+    assert not any("ray start --head" in c for c in rec.commands)
+    submit = [c for c in rec.commands if "ray job submit" in c][0]
+    assert "train.py" in submit
+    assert "--rm-type dapo" in submit
+    assert "--num-rollout 2" in submit
+
+    # Worker derives both head_ip and rank from --trainer-hosts (no redundant --head-ip, --num-nodes, or --node-rank).
+    rec.commands.clear()
+    monkeypatch.setattr(launcher, "_resolve_local_ip", lambda _head_ip: "10.0.0.3")
+    launcher.worker(trainer_hosts="10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4")
+    ray_worker = rec.commands[-1]
+    assert "PYTHONUNBUFFERED=1 MILES_RAY_NODE_RANK=2" in ray_worker
+    assert "ray start --address=10.0.0.1:6379 --num-gpus=8" in ray_worker
+    assert any("socket.create_connection((sys.argv[1], 6379)" in c and "10.0.0.1" in c for c in rec.commands)
+
+    # Explicit --worker-ip and matching --node-rank are accepted.
+    rec.commands.clear()
+    launcher.worker(
+        head_ip="10.0.0.1",
+        trainer_hosts="10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4",
+        worker_ip="10.0.0.4",
+        node_rank=3,
+    )
+    assert "PYTHONUNBUFFERED=1 MILES_RAY_NODE_RANK=3" in rec.commands[-1]
+
+    # Explicit --node-rank without --trainer-hosts also works.
+    rec.commands.clear()
+    launcher.worker(head_ip="10.0.0.1", node_rank=2)
+    assert "PYTHONUNBUFFERED=1 MILES_RAY_NODE_RANK=2" in rec.commands[-1]
+
+
+def test_validation_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, _ = _load_launcher(monkeypatch)
+    with pytest.raises(ValueError, match="--trainer-hosts"):
+        launcher.ScriptArgs(num_nodes=4)
+    with pytest.raises(ValueError, match="--trainer-hosts"):
+        launcher.ScriptArgs(num_nodes=2, head_ip="10.0.0.1", trainer_hosts="10.0.0.1")
+    with pytest.raises(ValueError, match="must match --head-ip"):
+        launcher.ScriptArgs(head_ip="10.0.0.1", trainer_hosts="10.0.0.2,10.0.0.1")
+    with pytest.raises(ValueError, match="duplicate"):
+        launcher.ScriptArgs(head_ip="10.0.0.1", trainer_hosts="10.0.0.1,10.0.0.1")
+    with pytest.raises(ValueError, match="--trainer-topology"):
+        launcher.ScriptArgs(num_nodes=3, head_ip="10.0.0.1", trainer_hosts="10.0.0.1,10.0.0.2,10.0.0.3")
+    with pytest.raises(ValueError, match="--ep-size"):
+        launcher.ScriptArgs(model_name="Qwen3-4B", tp_size=4, ep_size=2)
+    with pytest.raises(ValueError, match="--train-fp8 requires --rollout-fp8"):
+        launcher.ScriptArgs(model_name="Qwen3-4B", rollout_fp8=False, train_fp8=True)
+    with pytest.raises(ValueError, match="--update-weights-timeout"):
+        launcher.ScriptArgs(update_weights_timeout=0.0)
+    with pytest.raises(ValueError, match="Pass --head-ip or --trainer-hosts"):
+        launcher.train(model_name="Qwen3-4B", rollout_hosts="10.0.1.1")
+    with pytest.raises(ValueError, match="Pass --head-ip or --trainer-hosts"):
+        launcher.worker(node_rank=1)
+    with pytest.raises(ValueError, match="train requires --rollout-hosts"):
+        launcher.train(model_name="Qwen3-4B", head_ip="10.0.0.1")
+    with pytest.raises(ValueError, match="worker requires --trainer-hosts"):
+        launcher.worker(head_ip="10.0.0.1")
+    with pytest.raises(ValueError, match="worker --node-rank"):
+        launcher.worker(head_ip="10.0.0.1", node_rank=0)
+    with pytest.raises(ValueError, match="run `train` here, not `worker`"):
+        launcher.worker(head_ip="10.0.0.1", trainer_hosts="10.0.0.1,10.0.0.2", worker_ip="10.0.0.1")
+    with pytest.raises(ValueError, match="disagrees with --trainer-hosts index"):
+        launcher.worker(head_ip="10.0.0.1", trainer_hosts="10.0.0.1,10.0.0.2", worker_ip="10.0.0.2", node_rank=2)
+    with pytest.raises(ValueError, match="not in --trainer-hosts"):
+        launcher.worker(head_ip="10.0.0.1", trainer_hosts="10.0.0.1,10.0.0.2", worker_ip="10.0.0.9")
+
+
+def test_sglang_command_parses_cleanly_for_single_tp8_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+
+    launcher.sglang(model_name="Qwen3-4B", tp_size=8, ep_size=1)
+    assert len(rec.commands) == 1
+    cmd = rec.commands[0]
+    assert "SGLANG_TPU_SHARED_SLICE" not in cmd
+    assert "wait -n" not in cmd
+    assert "--tp-size 8" in shlex.join(shlex.split(cmd))
