@@ -29,7 +29,7 @@ except ImportError:
     pq = None
 
 from miles.utils import chat_template_utils
-from miles.utils.media_refs import collect_media_refs
+from miles.utils.media_refs import collect_media_refs, materialize_message_media, stored_media_refs
 from miles.utils.types import MultimodalTypes, Sample
 
 __all__ = ["Dataset"]
@@ -244,7 +244,11 @@ class Dataset:
             else:
                 output_prompt = prompt
 
-            if token_space_processing and isinstance(prompt, list):
+            if token_space_processing and isinstance(prompt, list) and inline_media and not apply_chat_template:
+                # An agent forwards these messages to a session server that may not mount this node's files.
+                output_prompt = materialize_message_media(prompt, None, inline=True)
+                multimodal_inputs = stored_media_refs(output_prompt)
+            elif token_space_processing and isinstance(prompt, list):
                 # Collected before the chat template turns the messages into text. SGLang expands the media
                 # placeholders and the trainer rebuilds the processor tensors from these references.
                 multimodal_inputs = collect_media_refs(prompt, media_dir, inline=inline_media)

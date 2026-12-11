@@ -134,6 +134,8 @@ def test_token_space_dataset_with_inline_media_carries_data_urls(tmp_path) -> No
 
     inlined = "data:image/png;base64," + base64.b64encode(b"png bytes").decode()
     assert dataset.samples[0].multimodal_inputs == {"images": [inlined, data_url]}
+    content = dataset.samples[0].prompt[0]["content"]
+    assert [part["image"] for part in content] == [inlined, data_url], "an agent forwards the prompt, not the refs"
 
 
 def _ref(payload: Any) -> StoreObjectRef:
