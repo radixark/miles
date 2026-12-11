@@ -141,7 +141,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
 _SCAN_EMITTER_OFF = "--xla_tpu_use_associative_scan_emitter=false"
 # sglang-torchtpu's benchmark/tpu/common_env.sh flags (exporting LIBTPU_INIT_ARGS replaces them there), with scoped
 # VMEM at the v7x maximum
-_ENGINE_LIBTPU_ARGS = (
+ENGINE_LIBTPU_ARGS = (
     "--xla_tpu_scoped_vmem_limit_kib=65472 "
     "--xla_tpu_enable_async_collective_fusion=true "
     "--xla_tpu_overlap_compute_collective_tc=true "
@@ -156,7 +156,7 @@ _ENGINE_LIBTPU_ARGS = (
     f"{_SCAN_EMITTER_OFF}"
 )
 # the engine's other flags change neither the trainer's compile time nor its step time
-_TRAINER_LIBTPU_ARGS = _SCAN_EMITTER_OFF
+TRAINER_LIBTPU_ARGS = _SCAN_EMITTER_OFF
 
 
 def _layout(args: ScriptArgs) -> _Layout:
@@ -169,22 +169,26 @@ def _shared_slice(args: ScriptArgs, rank_offset: int) -> str:
     return f"{rank_offset},{size},localhost:{args.slice_port_base + size}"
 
 
-def _clear_chip_masks() -> None:
-    # both jobs address the whole host's slice; a chip mask hangs libtpu's session setup
+def clear_chip_masks() -> None:
+    """Clear host chip masks so libtpu addresses the full slice; a stray mask hangs libtpu's session setup."""
     for key in ("TPU_VISIBLE_CHIPS", "TPU_CHIPS_PER_HOST_BOUNDS", "TPU_HOST_BOUNDS"):
         os.environ.pop(key, None)
 
 
-def _slice_env(args: ScriptArgs, libtpu_args: str) -> dict[str, str]:
-    """What both jobs share: one topology and the slice builders; each job brings its own libtpu flags."""
+def tpu_slice_env(
+    *,
+    topology: str,
+    slicebuilder_addresses: str,
+    libtpu_args: str,
+    tier2_cache: str = "disabled",
+) -> dict[str, str]:
+    """Shared TPU slice environment: topology, slice builders, libtpu flags, inductor cache, and log levels."""
     return {
-        "TORCH_TPU_TOPOLOGY": _layout(args).topology,
-        "TORCH_TPU_SLICEBUILDER_ADDRESSES": ",".join(
-            f"localhost:{args.slice_port_base + index}" for index in range(_layout(args).slice_size)
-        ),
+        "TORCH_TPU_TOPOLOGY": topology,
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES": slicebuilder_addresses,
         "LIBTPU_INIT_ARGS": os.environ.get("LIBTPU_INIT_ARGS", libtpu_args),  # a caller's flag set wins
-        # the engine compiles each program itself; the trainer shares its programs across ranks (_trainer_env)
-        "TORCH_TPU_TIER2_COMPILATION_CACHE": "disabled",
+        # the engine compiles each program itself; the trainer shares its programs across ranks (tpu_trainer_env)
+        "TORCH_TPU_TIER2_COMPILATION_CACHE": tier2_cache,
         # these store torch_tpu programs without their devices: a 4-rank job would load the 8-device engine's
         "TORCHINDUCTOR_FX_GRAPH_CACHE": "0",
         "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
@@ -194,11 +198,57 @@ def _slice_env(args: ScriptArgs, libtpu_args: str) -> dict[str, str]:
     }
 
 
+def tpu_trainer_env(
+    *,
+    topology: str,
+    slicebuilder_addresses: str,
+    compile_cache_dir: str = "",
+    shared_slice: str | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Shared TorchTitan TPU trainer environment for both single-slice ICI and multi-slice tpu-sync launchers."""
+    compile_cache = {"TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": compile_cache_dir} if compile_cache_dir else {}
+    shared_slice_env = {"MILES_TPU_SHARED_SLICE": shared_slice} if shared_slice is not None else {}
+    sglang_admin_key = (
+        {"SGLANG_ADMIN_API_KEY": admin_api_key} if (admin_api_key := os.environ.get("SGLANG_ADMIN_API_KEY")) else {}
+    )
+    base = tpu_slice_env(
+        topology=topology,
+        slicebuilder_addresses=slicebuilder_addresses,
+        libtpu_args=TRAINER_LIBTPU_ARGS,
+        # one rank compiles each program and the others load it; torch_tpu's tier-3 cache needs this tier on
+        tier2_cache="miles_trainer",
+    )
+    return {
+        **base,
+        **compile_cache,
+        "MILES_ACCELERATOR": "tpu",
+        **shared_slice_env,
+        # wandb's system-stats sampler polls the node's TPU device plugin, whose restarts kill TPU sessions
+        "WANDB_X_DISABLE_STATS": "true",
+        # no NVLink on a TPU host; naming it spares execute_train's nvidia-smi probe
+        "NCCL_NVLS_ENABLE": "0",
+        **sglang_admin_key,
+        **(extra_env or {}),
+    }
+
+
+def _slice_env(args: ScriptArgs, libtpu_args: str) -> dict[str, str]:
+    """What both jobs share: one topology and the slice builders; each job brings its own libtpu flags."""
+    return tpu_slice_env(
+        topology=_layout(args).topology,
+        slicebuilder_addresses=",".join(
+            f"localhost:{args.slice_port_base + index}" for index in range(_layout(args).slice_size)
+        ),
+        libtpu_args=libtpu_args,
+    )
+
+
 def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
     """Serve the policy on the engine's devices (4-7, or core 1 with --true-on-policy) in the foreground."""
     U = args.create_backend()
-    _clear_chip_masks()
-    os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
+    clear_chip_masks()
+    os.environ.update(_slice_env(args, ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
     compile_cache_env, compile_cache_args = "", ""
     # the direct tracer's store hands back each warmup program it holds and traces, compiles and saves the rest;
     # under dynamo the flag loads a bundle saved beforehand, keyed by nothing, so a dynamo engine compiles cold
@@ -263,32 +313,21 @@ def prepare_model_and_data(
 
 
 def _trainer_env(args: ScriptArgs) -> dict[str, str]:
-    compile_cache = (
-        {"TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": args.compile_cache_dir} if args.compile_cache_dir else {}
+    return tpu_trainer_env(
+        topology=_layout(args).topology,
+        slicebuilder_addresses=",".join(
+            f"localhost:{args.slice_port_base + index}" for index in range(_layout(args).slice_size)
+        ),
+        compile_cache_dir=args.compile_cache_dir,
+        shared_slice=_shared_slice(args, rank_offset=0),
     )
-    sglang_admin_key = (
-        {"SGLANG_ADMIN_API_KEY": admin_api_key} if (admin_api_key := os.environ.get("SGLANG_ADMIN_API_KEY")) else {}
-    )
-    return {
-        **_slice_env(args, _TRAINER_LIBTPU_ARGS),
-        # one rank compiles each program and the others load it; torch_tpu's tier-3 cache needs this tier on
-        "TORCH_TPU_TIER2_COMPILATION_CACHE": "miles_trainer",
-        **compile_cache,
-        "MILES_ACCELERATOR": "tpu",
-        "MILES_TPU_SHARED_SLICE": _shared_slice(args, rank_offset=0),
-        # wandb's system-stats sampler polls the node's TPU device plugin, whose restarts kill TPU sessions
-        "WANDB_X_DISABLE_STATS": "true",
-        # no NVLink on a TPU host; naming it spares execute_train's nvidia-smi probe
-        "NCCL_NVLS_ENABLE": "0",
-        **sglang_admin_key,
-    }
 
 
 def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str) -> None:
     """Train on the trainer's devices (0-3, or core 0 with --true-on-policy) against the sglang server."""
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
-    _clear_chip_masks()
+    clear_chip_masks()
 
     model_path = f"{args.model_dir}/{model.name}"
     ckpt_args = f"--hf-checkpoint {model_path}"

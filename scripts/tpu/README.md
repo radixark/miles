@@ -142,6 +142,40 @@ python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --rollout-fp8 --train-fp8 -
   in BF16) with 0.163 s ICI engine weight reloads (zero `direct_compile` recompiles), and `train/train_rollout_kl`
   stays at 0.0027-0.0042 (`abs_diff` 0.025-0.036).
 
+## Multi-slice (`tpu-sync`)
+
+For runs spanning independent trainer and rollout TPU slices (weights transferred over DCN via
+`--update-weight-transfer-mode tpu-sync`), run `scripts/tpu/run_multislice_tpu_sync.py` from the repo
+root with `PYTHONPATH=.` and one role command per host (`prepare`, `sglang`, `worker`, `train`):
+
+```bash
+# Shared storage once:
+python3 scripts/tpu/run_multislice_tpu_sync.py prepare --model-name Qwen3.5-35B-A3B
+
+# Each 2x2x1 rollout host (serves 8 // tp_size engines, e.g. 4x TP2/EP2 online FP8):
+SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py sglang --model-name Qwen3.5-35B-A3B
+
+# Trainer worker hosts (pass the same --trainer-hosts in TORCH_TPU_SLICEBUILDER_ADDRESSES order
+# so each worker derives both head_ip (index 0) and its own 1-based MILES_RAY_NODE_RANK from local IP):
+SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py worker \
+  --trainer-hosts <t0>,<t1>,<t2>,<t3>
+
+# Trainer head host (node_rank 0; --head-ip defaults to --trainer-hosts[0]):
+SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py train --model-name Qwen3.5-35B-A3B \
+  --trainer-hosts <t0>,<t1>,<t2>,<t3> --rollout-hosts <r0>,<r1>,<r2>,<r3> --recipe full
+```
+
+When using an already-running Ray cluster (`MILES_SCRIPT_EXTERNAL_RAY=1`), `InfoActor` reads
+`MILES_RAY_NODE_RANK` from each node's raylet process environment rather than the submitted job
+environment — export `MILES_RAY_NODE_RANK=<0..num_nodes-1>` (matching `--trainer-hosts` order,
+head = `0`) on every trainer host *before* running `ray start`.
+
+Supported `--model-name` presets: `Qwen3-4B`, `Qwen3.5-0.8B`, and `Qwen3.5-35B-A3B`. Add `--fully-async`
+to submit `train_async.py`. When validating initial weight sync with `--extra-args "--check-weight-update-equal"`
+on Qwen3.5 presets, also include `--check-weight-update-skip-list visual. axis_map`: Qwen3.5 checkpoints carry
+VLM `visual.*` weights (not synced by TorchTitan's text-only LM) and non-persistent `rotary_emb.axis_map`
+buffers, which `reset_tensors` zeroes without weight sync restoring them.
+
 ## Notes
 
 - **Restart sglang with every training run.** Trainer rank 0 hosts the slice's TPU controller, so when a
