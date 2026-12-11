@@ -349,7 +349,7 @@ contract, session behavior, and model-family selection.
 | `--mtp-num-layers` | int | – | MTP layers the model has; built only with `--enable-mtp-training`. |
 | `--enable-mtp-training` | flag | off | Build and train the MTP layers alongside the policy (Megatron only). |
 | `--mtp-loss-scaling-factor` | float | `0.2` | Weight of MTP loss. |
-| `--mtp-lr` | float | `--lr` | Peak learning rate of the MTP layers, on the policy's schedule. Needs `--enable-mtp-training`. |
+| `--mtp-lr` | float | `--lr` | Peak learning rate of the MTP layers, on the policy's schedule. Needs `--enable-mtp-training` and `--optimizer adam`. |
 
 ### Fault tolerance
 

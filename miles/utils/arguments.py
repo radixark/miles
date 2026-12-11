@@ -2110,6 +2110,16 @@ def miles_validate_args(args):
     assert args.mtp_lr is None or args.enable_mtp_training, "--mtp-lr needs --enable-mtp-training"
     # The MTP layers decay from --mtp-lr to the policy's --min-lr, so a lower --mtp-lr would rise instead.
     assert args.mtp_lr is None or args.mtp_lr >= args.min_lr, "--mtp-lr must be at least --min-lr"
+    # --mtp-lr makes MTP param groups that differ from the policy's only in LR, and Megatron pairs a checkpoint's
+    # groups with the run's by a key that leaves the LR out. The distributed optimizer still loads, and
+    # load_model_state puts the LRs back. Every other optimizer fails to load. Lift this once the pinned Megatron's
+    # key carries the LR (NVIDIA/Megatron-LM#4705).
+    if args.mtp_lr is not None and not args.debug_disable_optimizer:
+        assert args.use_distributed_optimizer, (
+            "--mtp-lr needs Megatron's distributed optimizer, which miles uses for --optimizer adam without "
+            f"multi-LoRA, got --optimizer {args.optimizer}: any other optimizer fails to load the run's own "
+            "checkpoint at the first resume"
+        )
     resolve_mtp_num_layers(args)
 
     if args.use_rollout_routing_replay:

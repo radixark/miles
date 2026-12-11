@@ -20,7 +20,7 @@ class MtpTrainingConfig(BaseConfig):
         Arg(
             help=(
                 "Peak learning rate of the MTP layers, on the policy's own schedule. Default: the policy's --lr. "
-                "Needs --enable-mtp-training."
+                "Needs --enable-mtp-training and --optimizer adam."
             )
         ),
     ] = None
