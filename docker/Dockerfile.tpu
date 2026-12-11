@@ -30,13 +30,17 @@ ARG WHEELS_TAG=cu130-torch214-x86_64
 # + docker/tpu_patch/torch_tpu_chunk_cat.patch (FSDP2's reduce-scatter copy-in)
 ARG TORCH_TPU_WHEELS_TAG=torch-tpu-e8468781a-pr6110-pr6728-v2
 ARG TORCH_TPU_WHEEL=torch_tpu-0.2.1.dev2026111702-cp312-cp312-manylinux_2_31_x86_64.whl
+# google/tpu-sync 742977dc built for torch 2.14 against that torch_tpu (--update-weight-transfer-mode tpu-sync); the
+# PyPI nightlies stop at torch 2.13 until google/tpu-sync#1737
+ARG TPU_SYNC_WHEELS_TAG=tpu-sync-742977dc-torch214
+ARG TPU_SYNC_WHEEL=tpu_sync_torch-0.1.2.dev20261209010000-cp312-cp312-manylinux_2_31_x86_64.whl
 ARG TARGETARCH
 
 # ====================================== Install sglang-torchtpu ============================================
 
 # The base image's /sgl-workspace/sglang is a source tree without git history, installed editable. The reinstall
 # takes the commit's python/pyproject_tpu.toml dependencies except its TPU stack (torch, torch_tpu, libtpu,
-# tpu-sync-torch), which stays the release's until the torch step below replaces torch and torch_tpu.
+# tpu-sync-torch), which stays the release's until the torch steps below replace torch, torch_tpu and tpu-sync-torch.
 RUN SGLANG_VERSION=$(python3 -c 'import importlib.metadata as m; print(m.version("sglang"))') && \
     SGLANG_TPU_VERSION=$(python3 -c 'import importlib.metadata as m; print(m.version("sglang-tpu"))') && \
     rm -rf /sgl-workspace/sglang && git init -q /sgl-workspace/sglang && cd /sgl-workspace/sglang && \
@@ -69,6 +73,10 @@ RUN TORCH_TPU_PIN=$(python3 -c 'import importlib.metadata as m; print(m.version(
         > /opt/torch-constraints.txt && \
     pip install --extra-index-url https://download.pytorch.org/whl/cpu -c /opt/torch-constraints.txt \
         "torch==${TORCH_VERSION}" "torchvision==${TORCHVISION_VERSION}"
+
+RUN curl -fsSL -o "/tmp/${TPU_SYNC_WHEEL}" \
+    "https://github.com/${WHEELS_REPO}/releases/download/${TPU_SYNC_WHEELS_TAG}/${TPU_SYNC_WHEEL}" && \
+    pip install -c /opt/torch-constraints.txt "/tmp/${TPU_SYNC_WHEEL}" && rm "/tmp/${TPU_SYNC_WHEEL}"
 
 # ====================================== Install torchtitan ============================================
 
