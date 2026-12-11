@@ -133,27 +133,27 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             units = gather(units, device=device)
         return units
 
-    def _export_pp_local_lora(self, adapter):
-        started = time.perf_counter()
-        if adapter is None:
-            exported = export_lora_hf_named(iter_adapters(self.model))
-        else:
-            exported = [
-                (name, slice_lora_to_rank(name, tensor, adapter.rank))
-                for name, tensor in export_lora_hf_named(iter_slot_adapters(self.model, adapter.slot))
-            ]
-        if not dist.is_initialized() or dist.get_rank() == 0:
-            peak_b = max(
-                (tensor.abs().max().item() for name, tensor in exported if name.endswith("lora_B.weight")),
-                default=0.0,
-            )
+    def _iter_pp_local_lora(self, adapter):
+        modules = iter_adapters(self.model) if adapter is None else iter_slot_adapters(self.model, adapter.slot)
+        log_stats = not dist.is_initialized() or dist.get_rank() == 0
+        elapsed = peak_b = 0.0
+        count = 0
+        for module in modules:
+            started = time.perf_counter()
+            exported = export_lora_hf_named([module])
+            if adapter is not None:
+                exported = [(name, slice_lora_to_rank(name, tensor, adapter.rank)) for name, tensor in exported]
+            if log_stats:
+                count += len(exported)
+                for name, tensor in exported:
+                    if name.endswith("lora_B.weight"):
+                        peak_b = max(peak_b, tensor.abs().max().item())
+                elapsed += time.perf_counter() - started
+            yield exported
+        if log_stats:
             logger.info(
-                "[lora-native] exported %d adapter tensors in %.1f ms (max|lora_B|=%.3e)",
-                len(exported),
-                (time.perf_counter() - started) * 1e3,
-                peak_b,
+                "[lora-native] exported %d adapter tensors in %.1f ms (max|lora_B|=%.3e)", count, elapsed * 1e3, peak_b
             )
-        return exported
 
     def _convert_to_hf_param_units(self, named_params: Sequence[tuple[str, torch.Tensor]]):
         for name, param in named_params:
