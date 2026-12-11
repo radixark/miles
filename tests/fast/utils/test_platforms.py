@@ -38,5 +38,6 @@ def test_tpu_platform_exposes_non_colocated_capabilities(monkeypatch):
     spec.loader.exec_module(module)
     tpu = module.TpuPlatform
 
+    assert platforms.Platform.ray_accelerator_resource == "GPU"
     assert tpu.ray_accelerator_resource == "TPU"
     assert tpu.weight_transfer_modes == frozenset({"ici", "disk-delta"})

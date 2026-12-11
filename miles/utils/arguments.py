@@ -28,7 +28,7 @@ from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespa
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
 from miles.platforms import current_platform
-from miles.ray.placement_group_layout import validate_non_gpu_whole_host_args
+from miles.ray.placement_group_layout import get_placement_group_layout, resolve_non_gpu_bundle_size
 from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
@@ -446,7 +446,11 @@ def parse_args_and_get_parser(
 def _check_non_gpu_whole_host_args(args: AllConfig) -> None:
     resource_key = current_platform.ray_accelerator_resource
     if resource_key != "GPU" and args.update_weight_transfer_mode == "disk-delta":
-        validate_non_gpu_whole_host_args(args, resource_key=resource_key)
+        num_devices, rollout_offset = get_placement_group_layout(args)
+        if num_devices > 0:
+            resolve_non_gpu_bundle_size(
+                args, num_devices=num_devices, rollout_offset=rollout_offset, resource_key=resource_key
+            )
 
 
 def _disable_weight_update_check_on_trained_load(

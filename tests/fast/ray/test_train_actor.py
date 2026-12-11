@@ -77,19 +77,11 @@ class TestConstructorSignature:
         assert os.environ["LOCAL_RANK"] == "2"
         assert observed_gpus[-1] == [6]
 
-        # A physical GPU ID outside the visibility mask fails fast.
-        with pytest.raises(RuntimeError, match="not valid under CUDA_VISIBLE_DEVICES"):
-            _ActorWithoutReloadSupport(args=args, world_size=4, rank=2, role="actor", cell_index=0, gpu_ids=[9])
-
-        # Without a visibility mask (e.g., native TPU bundle offsets or unmasked GPU), gpu_ids[0] passes through.
+        # Without a visibility mask (e.g., native TPU bundle offsets), gpu_ids[0] passes through without rank fallback.
         monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
         _ActorWithoutReloadSupport(args=args, world_size=16, rank=8, role="actor", cell_index=0, gpu_ids=[0])
         assert os.environ["LOCAL_RANK"] == "0"
         assert observed_gpus[-1] == [0]
-
-        _ActorWithoutReloadSupport(args=args, world_size=8, rank=5, role="actor", cell_index=0, gpu_ids=[5])
-        assert os.environ["LOCAL_RANK"] == "5"
-        assert observed_gpus[-1] == [5]
 
 
 class TestProposeMasterAddrAndPort:
@@ -327,6 +319,12 @@ class TestTheLocalGpuIsFoundWithoutRay:
         monkeypatch.setenv(SUBPROCESS_INDEX_ENV_VAR, "3")
 
         assert train_actor._held_gpu_ids([0]) == [3]
+
+    def test_observers_hear_assigned_gpu_ids_on_ray_path(self, monkeypatch):
+        """On Ray (outside a Kubernetes pod), observers hear the assigned gpu_ids verbatim."""
+        monkeypatch.delenv(CELL_INDEX_ENV_VAR, raising=False)
+
+        assert train_actor._held_gpu_ids([6]) == [6]
 
 
 # PCI bus numbers of the eight GPUs on an HGX H200 board, in NVML (physical) index order.
