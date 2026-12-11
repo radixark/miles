@@ -120,6 +120,9 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     # matching dynamic rowwise W8A8 FP8 GEMMs on the torchtitan trainer (--titan-fp8-recipe)
     train_fp8: bool = False
     titan_fp8_recipe: TitanFp8Recipe | None = None
+    # score centering (--loss-type score_centering) on both commands: the engine serves an fp32 LM head and returns
+    # each token's top candidates, whose log-probs the trainer's loss scores
+    score_centering: bool = False
 
     def __post_init__(self) -> None:
         if self.titan_fp8_recipe is not None and not self.train_fp8:
@@ -240,6 +243,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         f"{model.sglang_args}"
         f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if args.rollout_fp8 else ''}"
         f"{'--enable-return-routed-experts ' if model.routing_replay else ''}"
+        f"{'--enable-fp32-lm-head ' if args.score_centering else ''}"
         f"{compile_cache_args}"
         f"--host 0.0.0.0 --port {args.sglang_port}"
     )
@@ -351,7 +355,8 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         "--micro-batch-size 1 "
         "--gradient-checkpointing "
         "--distributed-backend tpu_dist "
-        f"{'--compile-warmup ' if args.compile_warmup else ''}"
+        # the warmup refuses rollout top-k log-probs
+        f"{'--compile-warmup ' if args.compile_warmup and not args.score_centering else ''}"
         f"{'--use-rollout-routing-replay ' if model.routing_replay else ''}"
         "--use-dynamic-batch-size "
         f"--max-tokens-per-gpu {SEQ_LEN} "
@@ -376,6 +381,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         f"{train_backend_args} "
         f"{misc_args} "
         f"{'--true-on-policy-mode ' if args.true_on_policy else ''}"
+        f"{'--loss-type score_centering --rollout-top-logprobs-num 128 ' if args.score_centering else ''}"
         f"{args.extra_args} "
     )
 
