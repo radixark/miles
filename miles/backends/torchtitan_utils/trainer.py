@@ -67,6 +67,8 @@ class TitanTrainer(Configurable):
         compile_backend: str | None = None
         # --true-on-policy-mode: the forward runs the rollout engine's batch-invariant ops (true_on_policy.py)
         true_on_policy: bool = False
+        # --multimodal-token-space-processing: media rows come from the frozen vision tower (frozen_vision_tower.py)
+        frozen_vision_tower: bool = False
         # --titan-params-on-device: fp32 params and grads stay on the device; the AdamW update runs on the host
         # (host_adamw.py)
         params_on_device: bool = False
@@ -97,6 +99,12 @@ class TitanTrainer(Configurable):
         self.engine.initialize(hf_assets_path=config.hf_assets_path)
         self.parallelism = self.engine.parallelism_context
         self.model_parts = self.engine.model_parts
+        if config.frozen_vision_tower:
+            from miles.backends.torchtitan_utils.frozen_vision_tower import attach_frozen_vision_tower
+
+            for model in self.model_parts:
+                if model.tok_embeddings is not None:
+                    attach_frozen_vision_tower(model, hf_checkpoint=config.hf_assets_path, device=self.engine.device)
         if not platforms.current_platform.premul_sum_reduce:
             _force_sum_reduction(self.model_parts)
         if config.true_on_policy:
@@ -176,6 +184,7 @@ class TitanTrainer(Configurable):
                 "input": tokens.to(self.device),
                 "labels": torch.full_like(tokens, index, dtype=torch.long, device=self.device),
                 "positions": positions.to(self.device),
+                **self._multimodal_inputs(batch, num_tokens=tokens.shape[0]),
             }
             with self.parallelism.activate_spmd():
                 prepared.append(
@@ -192,6 +201,39 @@ class TitanTrainer(Configurable):
     def _bypass_schedule_probe(self, *, has_backward: bool) -> None:
         if self._pipeline_will_infer_metadata(has_backward=has_backward):
             routing_replay.bypass_schedule_initialization(self.model_parts)
+
+    def _multimodal_inputs(self, batch: dict, *, num_tokens: int) -> dict[str, torch.Tensor]:
+        """The token-space media tensors and mRoPE positions as Qwen3.5's model inputs, padded to `num_tokens`."""
+        inputs = {}
+        if (mrope_positions := batch.get("mrope_position_ids")) is not None:
+            mrope_positions = mrope_positions.squeeze(1).T  # [3, 1, T] -> [T, 3]
+            pad = num_tokens - mrope_positions.shape[0]
+            # padding is its own document, as in the 1D positions
+            pad_positions = torch.arange(pad, device=mrope_positions.device, dtype=mrope_positions.dtype)
+            inputs["mrope_positions"] = torch.cat([mrope_positions, pad_positions[:, None].expand(pad, 3)]).to(
+                self.device
+            )
+        media = batch.get("multimodal_train_inputs") or {}
+        for patches_key, grid_key, rows_key, model_grid_key, bank_indices_key in (
+            ("pixel_values", "image_grid_thw", "mm_image_positions", "grid_thw", "image_vision_bank_indices_T"),
+            (
+                "pixel_values_videos",
+                "video_grid_thw",
+                "mm_video_positions",
+                "grid_thw_videos",
+                "video_vision_bank_indices_T",
+            ),
+        ):
+            if patches_key not in media:
+                continue
+            # the tower's i-th row replaces the token at rows[i]; -1 keeps the text embedding
+            rows = media[rows_key]
+            bank_indices = torch.full((num_tokens,), -1, dtype=torch.int32, device=rows.device)
+            bank_indices[rows] = torch.arange(rows.numel(), dtype=torch.int32, device=rows.device)
+            inputs[patches_key] = media[patches_key].to(self.device)
+            inputs[model_grid_key] = media[grid_key].to(self.device)
+            inputs[bank_indices_key] = bank_indices.to(self.device)
+        return inputs
 
     def _pipeline_will_infer_metadata(self, *, has_backward: bool) -> bool:
         schedule = self.engine.pp_schedule
