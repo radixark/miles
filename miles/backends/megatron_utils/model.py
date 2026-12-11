@@ -15,7 +15,13 @@ from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.distributed import finalize_model_grads
 from megatron.core.enums import ModelType
 from megatron.core.models.gpt import GPTModel
-from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+from megatron.core.optimizer import (
+    OptimizerConfig,
+    ParamGroupOverride,
+    ParamKey,
+    get_megatron_optimizer,
+    get_standard_config_overrides,
+)
 from megatron.core.optimizer.muon import get_megatron_muon_optimizer
 from megatron.core.optimizer.optimizer import MegatronOptimizer
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
@@ -228,6 +234,7 @@ def setup_model_and_optimizer(
         optimizer = get_megatron_muon_optimizer(
             config=config,
             model_chunks=model,
+            config_overrides=_mtp_lr_overrides(args, config),
             use_gloo_process_groups=args.backend.use_gloo_process_groups,
             layer_wise_distributed_optimizer="dist" in config.optimizer.lower(),
         )
@@ -241,6 +248,7 @@ def setup_model_and_optimizer(
         optimizer = get_megatron_optimizer(
             config=config,
             model_chunks=model,
+            config_overrides=_mtp_lr_overrides(args, config),
             use_gloo_process_groups=args.backend.use_gloo_process_groups,
         )
 
@@ -256,6 +264,34 @@ def setup_model_and_optimizer(
 
     opt_param_scheduler = get_optimizer_param_scheduler(args, optimizer)
     return model, optimizer, opt_param_scheduler
+
+
+def _mtp_lr_overrides(args: TrainerConfig, config: OptimizerConfig) -> dict[ParamKey, ParamGroupOverride] | None:
+    # --mtp-lr: the MTP layers' own peak learning rate. Overrides given to Megatron replace its standard ones
+    # (no weight decay on biases and norms, --decoupled-lr), so the MTP override extends them.
+    if args.mtp_lr is None:
+        return None
+    return {**get_standard_config_overrides(config), ParamKey(name="*mtp.*"): ParamGroupOverride(max_lr=args.mtp_lr)}
+
+
+def _param_group_lrs(optimizer: MegatronOptimizer) -> list[dict[str, float]]:
+    # Megatron gives every param group its own max_lr and min_lr.
+    return [{"max_lr": group["max_lr"], "min_lr": group["min_lr"]} for group in optimizer.param_groups]
+
+
+def _restore_param_group_lrs(
+    optimizer: MegatronOptimizer,
+    opt_param_scheduler: OptimizerParamScheduler | None,
+    built_lrs: list[dict[str, float]],
+) -> None:
+    # A distributed-optimizer checkpoint load gives each of this run's param groups the max_lr and min_lr of the saved
+    # group Megatron pairs it with. The pairing key, param_group_identifier_keys, leaves the LR out, so with --mtp-lr
+    # each MTP group shares a key with a policy group, and one of the two resumes at the other's LR.
+    for group, lrs in zip(optimizer.param_groups, built_lrs, strict=True):
+        group.update(lrs)
+    if opt_param_scheduler is not None:
+        # the scheduler set each group's lr from the loaded max_lr and min_lr
+        opt_param_scheduler.step(increment=0)
 
 
 # ---------------------------------------------------------------------------
@@ -1122,6 +1158,9 @@ def load_model_state(
     else:
         load_ctx = nullcontext()
 
+    # --mtp-lr: a load can swap the LRs of MTP and policy param groups, which _restore_param_group_lrs undoes
+    built_lrs = _param_group_lrs(optimizer) if optimizer is not None and args.mtp_lr is not None else None
+
     load_dir = args.backend.load
     # --load may be unset when pretrained weights or an in-memory checkpoint supplies the state.
     assert (
@@ -1167,6 +1206,9 @@ def load_model_state(
             iteration = adapter_iteration
             restored_trained_iteration = True
             scheduler_restored = restored.scheduler_restored
+
+    if built_lrs is not None:
+        _restore_param_group_lrs(optimizer, opt_param_scheduler, built_lrs)
 
     if optimizer is not None and is_chunked_optimizer_state_offload_enabled(args):
         optimizer.offload_optimizer_state_for_forward()
