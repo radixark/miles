@@ -67,6 +67,17 @@ class Platform:
         """Keep the compiler from fusing producer/consumer layouts across `tensor` where needed."""
         return tensor
 
+    def profiler_activities(self) -> list[torch.profiler.ProfilerActivity] | None:
+        """--use-pytorch-profiler's torch.profiler activities; None: torch.profiler's default (CPU, and CUDA here)."""
+        return None
+
+    def profiler_experimental_config(self, args, rank: int) -> torch.profiler._ExperimentalConfig | None:
+        """--use-pytorch-profiler's torch.profiler experimental_config for this rank; None: none."""
+        return None
+
+    def validate_profiler_args(self, args) -> None:
+        """Refuse --use-pytorch-profiler setups this platform's tracer cannot record; CUDA takes them all."""
+
 
 def _select_platform() -> Platform:
     device_type = os.environ.get("MILES_ACCELERATOR", "cuda")
