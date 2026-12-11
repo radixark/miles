@@ -47,6 +47,8 @@ class DPSchedule(NamedTuple):
     num_score_only_microbatches: int
     # rollouts with at least one row in any micro-batch, which the per-rollout rollout/* means average over
     num_scored_rollouts: int
+    # (num_ranks,): positions in partitions[rank] that repeat a row only to fill a micro-batch; their loss must be masked
+    filler_rows: list[list[int]]
 
 
 @functools.cache
@@ -86,13 +88,17 @@ def build_dp_schedule(
     rollout_indices: list[int],
     rows_without_gradient: Collection[int] = (),
     score_rows_without_gradient: bool = False,
+    repeat_rows_to_align: bool = False,
 ) -> DPSchedule:
     """Compute ``DPSchedule``;
     ``global_batch_size`` counts rollouts, not training samples.
 
     ``rows_without_gradient`` are samples whose loss cannot change the gradient. They stay in their step's
     rollout count, which normalizes the loss, and are left out of its micro-batches; with
-    ``score_rows_without_gradient`` they come back as forward-only micro-batches after the last step."""
+    ``score_rows_without_gradient`` they come back as forward-only micro-batches after the last step.
+
+    With ``repeat_rows_to_align``, a step with too few rows for an aligned micro-batch count repeats its shortest one.
+    """
     dp_size = train_parallel_config.dp_size
     cp_size = train_parallel_config.cp_size
     vpp_size = train_parallel_config.vpp_size or 1
@@ -135,6 +141,7 @@ def build_dp_schedule(
     num_microbatches: list[int] = []
     num_trained_rollouts: list[int] = []
     untrained_indices: list[int] = []
+    filler_rows: list[list[int]] = [[] for _ in range(dp_size)]
 
     step_start = 0
     for step_i, step_num_rollouts in enumerate(num_rollouts):
@@ -150,6 +157,7 @@ def build_dp_schedule(
             untrained_indices += [pos for pos in sample_indices if pos in left_out]
             sample_indices = [pos for pos in sample_indices if pos not in left_out]
         num_trained_rollouts.append(len({rollout_indices[pos] for pos in sample_indices}))
+        num_rows = len(sample_indices)
         step_lengths = [total_lengths[i] for i in sample_indices]
         assert len(sample_indices) >= dp_size, (
             f"step of {step_num_rollouts} rollouts has {len(sample_indices)} samples < dp_size {dp_size}; "
@@ -175,6 +183,12 @@ def build_dp_schedule(
             target = max((len(step_micro_batches) + align_to - 1) // align_to * align_to, align_to)
             if target != len(step_micro_batches):
                 expand_bins_by_splitting(step_micro_batches, target, step_lengths)
+                if repeat_rows_to_align:
+                    shortest = min(range(num_rows), key=step_lengths.__getitem__)
+                    for _ in range(target - len(step_micro_batches)):
+                        step_micro_batches.append([len(sample_indices)])
+                        for column in (sample_indices, step_lengths, *([workloads] if workloads else [])):
+                            column.append(column[shortest])
                 assert len(step_micro_batches) == target, (
                     f"dynamic path: could only produce {len(step_micro_batches)} micro-batches after maximal "
                     f"splitting; need {target}. step {step_i} has {len(sample_indices)} samples, below the "
@@ -216,6 +230,7 @@ def build_dp_schedule(
                 micro_batch = step_micro_batches[k]
                 local_start = len(partitions[rank])
                 partitions[rank].extend(sample_indices[i] for i in micro_batch)
+                filler_rows[rank] += [local_start + j for j, i in enumerate(micro_batch) if i >= num_rows]
                 micro_batch_indices[rank].append(list(range(local_start, local_start + len(micro_batch))))
 
     num_score_only_microbatches = 0
@@ -243,4 +258,5 @@ def build_dp_schedule(
         num_trained_rollouts=num_trained_rollouts,
         num_score_only_microbatches=num_score_only_microbatches,
         num_scored_rollouts=len({rollout_indices[pos] for partition in partitions for pos in partition}),
+        filler_rows=filler_rows,
     )

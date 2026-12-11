@@ -269,6 +269,12 @@ def _cp_widths_match(widths: list[int], total_length: int, response_length: int,
     return True
 
 
+def _sample_rows(columns: dict) -> list[tuple[int, int]]:
+    """A shard's ``(row, Sample.index)`` pairs, without the rows that repeat a sample only to fill a micro-batch."""
+    filler_rows = set(columns.get("filler_rows", ()))
+    return [(row, int(index)) for row, index in enumerate(columns["sample_indices"]) if row not in filler_rows]
+
+
 def _build_train_row(handles: list[dict], locations: list[tuple[int, int]], *, raw_reward) -> TrainRow:
     """One sample's train row: per-token fields resolve per field, since PP decides
     who computed a field and CP who holds which slice."""
@@ -468,11 +474,11 @@ class DumpReader:
                         f"(expected {len(samples)} entries, got {len(raw_rewards)})"
                     )
                     raw_reward_column = raw_rewards
-                for row, sample_index in enumerate(columns["sample_indices"]):
+                for row, sample_index in _sample_rows(columns):
                     assert (
-                        int(sample_index) in sample_indices
+                        sample_index in sample_indices
                     ), f"{path} references sample_index {sample_index} absent from the rollout dump"
-                    index.setdefault(int(sample_index), []).append((shard, row))
+                    index.setdefault(sample_index, []).append((shard, row))
                 handles.append(rank_pack)
             for position, (sample, key) in enumerate(zip(samples, sample_keys, strict=True)):
                 locations = index.get(key[0], [])
@@ -735,8 +741,8 @@ class DumpReader:
             index: dict[int, list[tuple[int, int]]] = {}
             for shard_no, path in enumerate(self._train_paths(rollout_id)):
                 pack = self._torch_load(path, mmap=True)
-                for row_no, si in enumerate(pack["rollout_data"]["sample_indices"]):
-                    index.setdefault(int(si), []).append((shard_no, row_no))
+                for row_no, sample_index_of_row in _sample_rows(pack["rollout_data"]):
+                    index.setdefault(sample_index_of_row, []).append((shard_no, row_no))
                 handles.append(pack)
             self._shard_cache[rollout_id] = (handles, index)
             while len(self._shard_cache) > 4:

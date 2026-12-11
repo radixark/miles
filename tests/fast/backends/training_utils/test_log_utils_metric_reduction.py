@@ -138,10 +138,8 @@ def test_log_multi_turn_data_passes_explicit_extrema_reductions(monkeypatch):
     assert captured["reduction_by_key"] == log_utils._MULTI_TURN_REDUCTION_BY_KEY
 
 
-class TestLogRolloutDataCountShare:
-    def test_the_count_share_divides_by_the_effective_dp_size(self, monkeypatch):
-        """Independent cells gather over effective_dp_cp, so the per-cell count must be the scored rollouts / live
-        cells."""
+class TestLogRolloutData:
+    def _log(self, monkeypatch: pytest.MonkeyPatch, rollout_data: dict) -> dict:
         captured = {}
         parallel_state = SimpleNamespace(
             tp=SimpleNamespace(rank=0),
@@ -156,28 +154,49 @@ class TestLogRolloutDataCountShare:
             "gather_log_data",
             lambda metric_name, args, rollout_id, log_dict: captured.setdefault("log_dict", log_dict),
         )
-        rollout_data = {
-            "tokens": [torch.tensor([1, 2, 3])],
-            "total_lengths": [3],
-            "response_lengths": [2],
-            "loss_masks": [torch.tensor([1, 1], dtype=torch.int32)],
-            "log_probs": [torch.tensor([-1.0, -3.0])],
-            "num_rollouts": [256],
-            "num_scored_rollouts": 192,
-        }
+        args = Namespace(
+            ci_test=False, qkv_format="thd", log_multi_turn=False, log_passrate=False, log_correct_samples=False
+        )
+        log_utils.log_rollout_data(0, args, rollout_data)
+        return captured["log_dict"]
 
-        log_utils.log_rollout_data(
-            0,
-            Namespace(
-                ci_test=False,
-                qkv_format="thd",
-                log_multi_turn=False,
-                log_passrate=False,
-                log_correct_samples=False,
-            ),
-            rollout_data,
+    def test_the_count_share_divides_by_the_effective_dp_size(self, monkeypatch):
+        """Independent cells gather over effective_dp_cp, so the per-cell count must be the scored rollouts / live
+        cells."""
+        log_dict = self._log(
+            monkeypatch,
+            {
+                "tokens": [torch.tensor([1, 2, 3])],
+                "total_lengths": [3],
+                "response_lengths": [2],
+                "loss_masks": [torch.tensor([1, 1], dtype=torch.int32)],
+                "log_probs": [torch.tensor([-1.0, -3.0])],
+                "num_rollouts": [256],
+                "num_scored_rollouts": 192,
+            },
         )
 
-        per_rank_sum, count = captured["log_dict"]["log_probs"]
+        per_rank_sum, count = log_dict["log_probs"]
         assert per_rank_sum == pytest.approx(-2.0)
         assert count == pytest.approx(192 / 3)
+        assert set(log_dict) == {"total_lengths", "response_lengths", "log_probs"}
+
+    def test_a_row_repeated_to_fill_a_micro_batch_counts_once(self, monkeypatch):
+        log_dict = self._log(
+            monkeypatch,
+            {
+                "total_lengths": [3, 5, 3],
+                "response_lengths": [2, 4, 2],
+                "loss_masks": [torch.ones(2), torch.ones(4), torch.zeros(2)],
+                "rewards": [1.0, 0.0, 1.0],
+                "raw_reward": [1.0, 0.0, 0.0, 0.0],
+                "filler_rows": [2],
+            },
+        )
+
+        assert log_dict == {
+            "total_lengths": (8, 2),
+            "response_lengths": (6, 2),
+            "rewards": (1.0, 2),
+            "raw_reward_filtered": (1.0, 4),
+        }

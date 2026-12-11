@@ -40,10 +40,11 @@ def train_token_rows(
     # score-only micro-batches come last and are never trained on
     num_score_only = rollout_data.get("num_score_only_microbatches", 0)
     score_only_micro_batches = rollout_data["micro_batch_indices"][-num_score_only:] if num_score_only else []
-    score_only_rows = {i for micro_batch in score_only_micro_batches for i in micro_batch}
+    skipped_rows = {i for micro_batch in score_only_micro_batches for i in micro_batch}
+    skipped_rows.update(rollout_data.get("filler_rows", ()))
     rows = []
     for i, sample_index in enumerate(rollout_data["sample_indices"]):
-        if i in score_only_rows:
+        if i in skipped_rows:
             continue
         total_length = int(rollout_data["total_lengths"][i])
         response_length = int(rollout_data["response_lengths"][i])

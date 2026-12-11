@@ -1,9 +1,10 @@
 from argparse import Namespace
 
+import pytest
 import torch
 from tests.fast.backends.training_utils.backend_owner_fixtures import native_backend_owner_state, policy_backend_args
 
-from miles.backends.training_utils.loss.objective import loss_function
+from miles.backends.training_utils.loss.objective import compute_advantages_and_returns, loss_function
 
 __all__ = ["native_backend_owner_state", "policy_backend_args"]
 
@@ -74,3 +75,41 @@ class TestZeroAdvantageGradient:
 
         assert with_every_row.abs().sum() > 0
         torch.testing.assert_close(with_every_row, without_zero_advantage_rows, rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("estimator", ["grpo", "gspo", "ppo", "reinforce_plus_plus_baseline"])
+def test_a_repeated_row_without_loss_keeps_the_other_advantages(
+    native_backend_owner_state: None, monkeypatch: pytest.MonkeyPatch, estimator: str
+) -> None:
+    """``_can_repeat_rows`` lets the DP schedule repeat a row under these estimators, whitening included."""
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)  # one process
+    args = Namespace(
+        advantage_estimator=estimator,
+        normalize_advantages=True,
+        kl_coef=0,
+        gamma=0.9,
+        lambd=0.8,
+        qkv_format="thd",
+        use_opd=False,
+        use_rollout_logprobs=False,
+        skip_actor_forward_only=False,
+    )
+
+    def advantages(rows: list[int], masks: list[int]) -> list[torch.Tensor]:
+        lengths = [_RESPONSE_LENGTHS[row] for row in rows]
+        rollout_data = {
+            "log_probs": [torch.zeros(length) for length in lengths],
+            "values": [torch.linspace(0.0, 1.0, length) for length in lengths],
+            "rewards": [_ADVANTAGES[row] for row in rows],
+            "response_lengths": lengths,
+            "total_lengths": [length + 1 for length in lengths],
+            "loss_masks": [torch.full((length,), float(mask)) for length, mask in zip(lengths, masks, strict=True)],
+        }
+        compute_advantages_and_returns(args, rollout_data)
+        return rollout_data["advantages"]
+
+    alone = advantages([0, 1, 2], [1, 1, 1])
+    with_repeat = advantages([0, 1, 2, 2], [1, 1, 1, 0])
+
+    for expected, actual in zip(alone, with_repeat[:3], strict=True):
+        torch.testing.assert_close(actual, expected)

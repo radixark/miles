@@ -88,15 +88,19 @@ def test_rows_without_context_parallelism_cover_the_whole_response():
     assert rows[0]["advantages"] is None
 
 
-def test_rows_only_scored_are_not_reported_as_trained():
+@pytest.mark.parametrize(
+    "marks",
+    [dict(micro_batch_indices=[[0], [1]], num_score_only_microbatches=1), dict(filler_rows=[1])],
+    ids=["only_scored", "repeated_to_fill_a_micro_batch"],
+)
+def test_rows_without_a_training_loss_are_not_reported_as_trained(marks):
     rollout_data = dict(
         sample_indices=[4, 9],
         total_lengths=[6, 5],
         response_lengths=[3, 2],
         rewards=[0.5, 0.0],
         loss_masks=[torch.tensor([1, 1, 0]), torch.tensor([1, 1])],
-        micro_batch_indices=[[0], [1]],
-        num_score_only_microbatches=1,
+        **marks,
     )
 
     rows = train_token_rows(rollout_data, rank=0, cp_rank=0, cp_size=1, qkv_format="thd")
