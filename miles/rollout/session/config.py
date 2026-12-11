@@ -46,9 +46,11 @@ class SessionServerConfig(FrozenStrictBaseModel):
     rollout_temperature: float
     # The run's output store with --use-output-store, else None; the server resolves its own local_hostname.
     output_store_backend_config: dict[str, Any] | None
-    # Media on the session path: SGLang expands the placeholders, sources are written to shared_media_dir.
+    # Media on the session path: SGLang expands the placeholders, sources are written to shared_media_dir,
+    # or with inline_media sent as data URLs.
     multimodal_token_space_processing: bool
     shared_media_dir: str | None
+    inline_media: bool
     # Sent with each output store request; see pp_layer_splits.
     replay_layer_splits: list[int]
 
@@ -94,6 +96,7 @@ def compute_session_server_config(
         output_store_backend_config=(output_store_backend_config(args) if args.use_output_store else None),
         multimodal_token_space_processing=args.multimodal_token_space_processing,
         shared_media_dir=args.shared_media_dir,
+        inline_media=args.inline_media,
         replay_layer_splits=args.replay_layer_splits,
     )
 

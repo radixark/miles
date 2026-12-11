@@ -1202,6 +1202,12 @@ def _apply_custom_config(args, data: dict) -> None:
 
 def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig) -> None:
     """Reject launch settings under which the trainer cannot rebuild the rollout engines' media features."""
+    if args.inline_media and not args.multimodal_token_space_processing:
+        raise ValueError(
+            "--inline-media carries token-space media references; set --multimodal-token-space-processing"
+        )
+    if args.inline_media and args.shared_media_dir is not None:
+        raise ValueError("--inline-media and --shared-media-dir are alternatives: pick one way to carry media")
     if not args.multimodal_token_space_processing:
         return
     if args.train_backend != "megatron":
