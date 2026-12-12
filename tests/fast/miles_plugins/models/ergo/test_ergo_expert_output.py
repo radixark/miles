@@ -1,6 +1,7 @@
 """Ergo's routed experts hand the combine their bf16 rows, and ErgoMoELayer upcasts them after the all-to-all.
 Neither the expert norm nor the fp32 combine keeps or builds an fp32 copy of every routed row, the layer frees the
-dispatch buffers it has consumed, and outputs and gradients stay bitwise equal to the fp32-copy computation."""
+dispatch buffers it has consumed, the combine sums each token's rows in a fixed order, and outputs and gradients stay
+bitwise equal to the fp32-copy computation."""
 
 from types import SimpleNamespace
 
@@ -220,6 +221,42 @@ def test_the_combine_upcasts_one_chunk_of_rows_at_a_time(megatron_combine, monke
     monkeypatch.setattr(ops, "COMBINE_FORWARD_CHUNK_ROWS", chunk)
     _, _, upcast_rows = megatron_combine(0, combine_fn)
     assert upcast_rows == max(end - start for start, end in ops._row_chunks(ROWS, chunk))
+
+
+class _OpNames(TorchDispatchMode):
+    """Names of the aten ops run under it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.names = set()
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        self.names.add(func.__name__.split(".")[0])
+        return func(*args, **(kwargs or {}))
+
+
+# aten ops that may accumulate rows with CUDA atomics, whose order changes from run to run
+_ATOMIC_ACCUMULATIONS = {
+    "scatter_add",
+    "scatter_add_",
+    "index_add",
+    "index_add_",
+    "index_put",
+    "index_put_",
+    "scatter_reduce",
+    "scatter_reduce_",
+}
+
+
+@COMBINE_FNS
+def test_the_combine_sums_each_tokens_rows_without_atomics(megatron_combine, combine_fn) -> None:
+    """A recompute or a rerun repeats the combine's sums bit for bit."""
+    with _OpNames() as reference_ops:
+        megatron_combine(0, _reference_combine)
+    assert reference_ops.names & _ATOMIC_ACCUMULATIONS, "Megatron's unpermute scatter-adds the rows"
+    with _OpNames() as combine_ops:
+        megatron_combine(0, combine_fn)
+    assert not combine_ops.names & _ATOMIC_ACCUMULATIONS, combine_ops.names & _ATOMIC_ACCUMULATIONS
 
 
 def _norm_reference(norm, rows, split, experts):
