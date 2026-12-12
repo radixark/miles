@@ -56,7 +56,7 @@ class _DataIterator:
 
 
 class _Provider(TorchNativeTrainRayActor):
-    def __init__(self):
+    def __init__(self, *, skip_actor_forward_only: bool = False):
         self.args = SimpleNamespace(
             micro_batch_size=1,
             offload_train=False,
@@ -66,6 +66,7 @@ class _Provider(TorchNativeTrainRayActor):
             ci_test=False,
             use_sampling_support_replay=False,
             save_debug_train_data=None,
+            skip_actor_forward_only=skip_actor_forward_only,
         )
         self.model_parts = [MagicMock()]
         self.optimizers = [object()]
@@ -141,6 +142,48 @@ def test_the_rollout_step_runs_ref_then_actor_then_optimizer_under_the_right_sta
     assert step["steps"] == [actor.runner]
     assert rollout_data == {"ref_log_probs": [1], "log_probs": [1], "adv": True}
     assert step["replay"].attach.call_args.kwargs["align"] is actor.align_token_side_channel
+
+
+def test_skip_actor_forward_only_drops_actor_log_probs_and_keeps_ref_and_replay(step):
+    """Skipping the actor pass keeps ref scoring, replay attachment, advantage computation, and training."""
+    actor = _Provider(skip_actor_forward_only=True)
+    actor.ref_runner = object()
+    actor._ref_context = lambda: _recording(step["stages"], "ref")
+    rollout_data = {}
+
+    actor._train_core(rollout_id=3, rollout_data=rollout_data)
+
+    assert step["stages"] == [
+        "attach",
+        "enter:fallthrough",
+        "enter:ref",
+        "exit:ref",
+        "exit:fallthrough",
+        "enter:replay_backward",
+        "exit:replay_backward",
+    ]
+    assert step["log_probs"] == [(actor.ref_runner, "ref_")]
+    assert step["steps"] == [actor.runner]
+    assert rollout_data == {"ref_log_probs": [1], "adv": True}
+
+
+def test_skip_actor_forward_only_rejects_multiple_optimizer_steps(step, monkeypatch):
+    monkeypatch.setattr(
+        base_module, "get_data_iterator", lambda args, parts, data, max_samples_per_microbatch: ([object()], [1, 1])
+    )
+    actor = _Provider(skip_actor_forward_only=True)
+
+    with pytest.raises(AssertionError, match="--skip-actor-forward-only requires 1 optimizer step, got 2"):
+        actor._train_core(rollout_id=0, rollout_data={})
+
+
+def test_skip_actor_forward_only_rejects_prepopulated_actor_log_probs(step):
+    actor = _Provider(skip_actor_forward_only=True)
+
+    with pytest.raises(
+        AssertionError, match="--skip-actor-forward-only requires rollout data without actor log probs"
+    ):
+        actor._train_core(rollout_id=0, rollout_data={"log_probs": [torch.zeros(2)]})
 
 
 @pytest.mark.parametrize("dumps_train_data", [True, False])
@@ -312,6 +355,29 @@ def test_the_compile_warmup_runs_the_step_passes_but_leaves_the_weights_logs_and
     assert actor.runner.zero_grad.call_count == 2
     assert step["log_probs"] == [(actor.ref_runner, "ref_"), (actor.runner, "")]
     assert Timer().timers == {"train_wait": 1.0}
+
+
+def test_the_compile_warmup_also_skips_actor_log_probs_when_skip_actor_forward_only_is_set(step, monkeypatch):
+    actor = _Provider(skip_actor_forward_only=True)
+    actor.ref_runner = object()
+    actor._ref_context = lambda: _recording(step["stages"], "ref")
+    actor.runner = MagicMock()
+    actor.runner.forward_backward_step.return_value = []
+    monkeypatch.setattr(
+        base_module,
+        "get_data_iterator",
+        lambda args, parts, data, max_samples_per_microbatch: ([_DataIterator()], [1]),
+    )
+    monkeypatch.setattr(base_module, "_count_step_loss_tokens", lambda it, n: [None] * len(n))
+    monkeypatch.setattr(base_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(base_module, "response_layout_type", lambda args: SimpleNamespace(sample_device=None))
+    monkeypatch.setattr(base_module, "process_rollout_data_shard", lambda args, shard: dict(shard))
+    monkeypatch.setattr(base_module, "prepare_rollout_data", lambda args, shard, *, sample_device: shard)
+
+    actor._compile_warmup_passes({"bucket": 2048})
+
+    assert step["log_probs"] == [(actor.ref_runner, "ref_")]
+    assert actor.runner.forward_backward_step.call_count == 1
 
 
 def test_per_token_loss_gradient_is_the_mean_over_every_token_of_the_step():
