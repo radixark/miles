@@ -336,8 +336,9 @@ CUDA-resident; shadows are freed only with the process. Other downcasts and
 numerical casts are not supported.
 
 One engine-host creator reads and optionally SHA256-checks owner files in parallel
-into retained tmpfs slices. Source identity/extent is checked across each read;
-all tasks drain before READY or failure. Namespace/publication records bind the
+into retained tmpfs slices, pipelining file reads with SHA-256 hashing on large shards.
+Shared prepared tmpfs storage is NUMA-interleaved across online nodes when available.
+Source identity/extent is checked across each read; all tasks drain before READY or failure. Namespace/publication records bind the
 original cohort, stream, path, digest, session, versions and hash policy. Mapped
 encoded bytes remain owned until every submitted worker drains.
 
@@ -395,11 +396,14 @@ CUDA, one compute stream decodes and applies while a copy stream prefetches the 
 batch's compressed input into one of two slots. `receiver.py` documents the ordering.
 
 Only omitted frame gaps/tails are zeroed. A fully covered batch skips zeroing; one
-status kernel checks native sizes/statuses before each grouped XOR. Source binding
+status kernel checks decoder sizes/statuses before each grouped XOR. Source binding
 requires 16-byte aligned decoded slots, patches the prepared pointer slab and uploads
 it once; a misaligned slot is rejected because there is no fallback descriptor path.
-Derived consumer copies are gated by the sticky error. Computed images run in the
-same phase, after the prepared calibration copies. No image reads another derived
+Batched CUDA input staging gathers disjoint compressed spans in one Triton kernel when
+a batch spans more than four host ranges.
+Derived consumer copies (2D/3D transposes and calibration copies) and tagged computed
+images run in batched Triton kernels behind the sticky error gate; remaining images fall
+back to per-image refreshes in the same phase. No image reads another derived
 destination; a computed image reads only canonical-bound storage and never overlaps
 a canonical binding.
 Completion joins transfer, decode and apply before scratch release; failed cleanup

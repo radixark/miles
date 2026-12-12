@@ -3,7 +3,12 @@
 import os
 
 from miles.backends.sglang_utils.arguments import collect_eval_sglang_overrides
-from miles.utils.gpu_delta.publication import ADMITTED_LOAD_FORMATS, configured_codec, configured_skip_payload_hash
+from miles.utils.gpu_delta.publication import (
+    ADMITTED_LOAD_FORMATS,
+    configured_codec,
+    configured_frame_bytes,
+    configured_skip_payload_hash,
+)
 
 
 def _validate_load_formats(load_format, draft_load_format=None):
@@ -41,6 +46,7 @@ def validate_gpu_delta_args(args):
     ), "GPU delta requires a shared publication directory and a local canonical HF checkpoint"
     configured_codec()
     configured_codec(initial_sync=True)
+    configured_frame_bytes()
     # The writer records this policy in every publication, and requesters follow the publication.
     configured_skip_payload_hash()
     assert not args.mtp_num_layers, "GPU delta requires a static receiver MTP draft"

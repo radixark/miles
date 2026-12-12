@@ -391,7 +391,7 @@ def _score_image(stem, proj, norm, cached):
         return tuple(score.to(dtype) for dtype in _SCORE_DTYPES)
 
     destinations = tuple(cached[dtype] for dtype in _SCORE_DTYPES)
-    return ComputedImage(f"{stem}_cw", (norm.weight, proj.weight), destinations, compute)
+    return ComputedImage(f"{stem}_cw", (norm.weight, proj.weight), destinations, compute, batch_op="mul_bf16_fp32")
 
 
 def _o_norm_image(prefix, attn, shadow):
@@ -399,14 +399,16 @@ def _o_norm_image(prefix, attn, shadow):
     name, weight = f"{prefix}.self_attn.o_norm.weight", attn.o_norm.weight
     stash = attn.attn._k3_fused_decode_args
     if stash is None:
-        return ComputedImage(name, (shadow,), (weight,), lambda value: (value.to(torch.bfloat16),))
+        return ComputedImage(
+            name, (shadow,), (weight,), lambda value: (value.to(torch.bfloat16),), batch_op="cast_bf16_fp32"
+        )
     else:
 
         def compute(value):
             served = value.to(torch.bfloat16)
             return served, served.float()
 
-        return ComputedImage(name, (shadow,), (weight, stash[5]), compute)
+        return ComputedImage(name, (shadow,), (weight, stash[5]), compute, batch_op="cast_bf16_fp32")
 
 
 def _stash_copies(prefix, attn):

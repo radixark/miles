@@ -11,7 +11,7 @@ import pytest
 import torch
 import zstandard as zstd
 
-from miles.utils.gpu_delta import codec, memory, nvcomp
+from miles.utils.gpu_delta import codec, encoder, memory, nvcomp
 from miles.utils.gpu_delta.host_worker import HostPayloadPool, validate_codec
 
 P, S = ctypes.c_void_p, ctypes.c_size_t
@@ -432,6 +432,123 @@ def test_host_input_plans_reject_invalid_geometry_before_device_work(monkeypatch
         with pytest.raises(ValueError, match=error):
             plan.bind_outputs(slots)
         assert not plan.decoded_slots
+
+
+def test_direct_apply_decoder_hook_validates_and_scatters_without_decoded_bounds(monkeypatch):
+    launches = []
+
+    class DirectStubDecoder(codec.NvcompDecoder):
+        supports_direct_apply = True
+
+        def __init__(self):
+            self.device = torch.device("cpu")
+            self.inner_codec = "stub"
+            self.backend = "cuda"
+            self.hardware = False
+            self.maximum_chunk_bytes = codec._INT64_MAX
+            self.alignments = nvcomp._Alignments(1, 16, 1)
+            self._options = None
+
+        def temporary_bytes(self, geometry, cuda_stream):
+            return 0
+
+        def _record_stream(self, tensor, stream):
+            pass
+
+        def _check(self, status):
+            assert status == 0
+
+        def _decode(self, *args):
+            launches.append(("decode", args))
+            return 0
+
+        def _validate(self, *args):
+            launches.append(("validate", args))
+
+        def _scatter(self, *args):
+            launches.append(("scatter", args))
+
+    decoder = DirectStubDecoder()
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    stream = SimpleNamespace(device=decoder.device, cuda_stream=9)
+    all_direct_table, all_direct_counts = _frame_table([[(0, 8, 64, 0), (16, 4, 48, 0)]])
+    assert decoder._frame_geometry(all_direct_table, all_direct_counts, 0, 64, direct_counts=[2])[1:] == (
+        [0],
+        [None],
+    )
+    plan = decoder.prepare_batches(
+        all_direct_table, all_direct_counts, torch.zeros(64, dtype=torch.uint8), stream, direct_counts=[2]
+    )
+    batches = plan.bind_outputs([torch.empty(0, dtype=torch.uint8)])
+    batches[0].enqueue()
+    direct_jobs = torch.tensor([[0, 1], [4096, 8192], [0, 0], [0, 0]], dtype=torch.int64)
+    descriptors = torch.tensor([0, 0, 64, 1, 64, 64, 1], dtype=torch.int64)
+    error = torch.zeros(1, dtype=torch.int32)
+    batches[0].direct_apply(direct_jobs, descriptors, error)
+    assert [kind for kind, _ in launches] == ["validate", "scatter"]
+    rows = batches[0].metadata
+    assert launches[0][1] == (
+        rows[0].data_ptr(),
+        rows[1].data_ptr(),
+        batches[0].expected_sizes.data_ptr(),
+        batches[0].actual_sizes.data_ptr(),
+        2,
+        batches[0].statuses.data_ptr(),
+        9,
+    )
+    assert launches[1][1] == (
+        rows[0].data_ptr(),
+        rows[1].data_ptr(),
+        direct_jobs[0].data_ptr(),
+        direct_jobs[1].data_ptr(),
+        direct_jobs[2].data_ptr(),
+        direct_jobs[3].data_ptr(),
+        descriptors.data_ptr(),
+        error.data_ptr(),
+        2,
+        9,
+    )
+    # Mixed batch launches dense decode for the fallback prefix and validate/scatter for the direct suffix.
+    launches.clear()
+    mixed_table, mixed_counts = _frame_table(
+        [[(0, 8, 64, 0), (16, 4, 48, 0)], [(32, 8, 64, 0), (48, 12, 32, 0), (64, 4, 16, 0)]]
+    )
+    mixed_plan = decoder.prepare_batches(
+        mixed_table, mixed_counts, torch.zeros(128, dtype=torch.uint8), stream, direct_counts=[2, 2]
+    )
+    mixed_batches = mixed_plan.bind_outputs([torch.empty(64, dtype=torch.uint8)])
+    for batch in mixed_batches:
+        batch.enqueue()
+    mixed_batches[1].direct_apply(direct_jobs, descriptors, error)
+    assert [kind for kind, _ in launches] == ["validate", "decode", "validate", "scatter"]
+    # Base NvcompDecoder rejects direct frame counts.
+    nvcomp_decoder = object.__new__(codec.NvcompDecoder)
+    nvcomp_decoder.hardware = False
+    nvcomp_decoder.maximum_chunk_bytes = codec._INT64_MAX
+    nvcomp_decoder.alignments = nvcomp._Alignments(1, 16, 1)
+    with pytest.raises(ValueError, match="Direct frame apply is not supported"):
+        nvcomp_decoder._frame_geometry(all_direct_table, all_direct_counts, 0, 64, direct_counts=[2])
+
+
+def test_unchanged_frames_are_dropped_whatever_their_inner_output():
+    tensors = [(torch.zeros(48, dtype=torch.uint8), torch.zeros(48, dtype=torch.uint8))]
+    frames = list(torch.zeros(48, dtype=torch.uint8).split(16))
+    owners = [(0, 0), (0, 16), (0, 32)]
+    output = torch.arange(32, dtype=torch.uint8)
+    batch = SimpleNamespace(outputs=[output[:0], output[:8], output[16:20]])
+    descriptions, groups, changed = encoder._select_payloads(tensors, frames, owners, batch, [0, 8, 4], [0, 2, 1])
+    assert descriptions == [
+        [
+            dict(decoded_offset=16, decoded_bytes=16, encoded_bytes=8),
+            dict(decoded_offset=32, decoded_bytes=16, encoded_bytes=4),
+        ]
+    ]
+    assert [payload.data_ptr() for payload in groups[0]] == [output.data_ptr(), output.data_ptr() + 16]
+    assert changed == [3]
+    for sizes, counts in (([0, 0, 4], [0, 2, 1]), ([0, 8, 4], [0, 17, 1]), ([0, 9, 4], [0, 2, 1])):
+        with pytest.raises(RuntimeError, match="outside the frame"):
+            encoder._select_payloads(tensors, frames, owners, batch, sizes, counts)
 
 
 def test_cuda_input_packing_preserves_frame_bytes_and_alignment():

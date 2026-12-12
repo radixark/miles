@@ -1312,5 +1312,40 @@ def test_direct_zstd_worker_process_roundtrip_and_corrupt_rejection(tmp_path, mo
         cpu_worker.close()
 
 
+def test_pipelined_read_verify_payloads_checks_bytes_and_hash(tmp_path):
+    """Pipelined read+SHA256 matches backing bytes, rejects corrupt digests, and preserves metrics."""
+    payload = bytes(range(251)) * ((5 << 20) // 251)
+    file_path = tmp_path / "shard.bin"
+    file_path.write_bytes(payload)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_bytes(b"{}")
+    good_sha = hashlib.sha256(payload).hexdigest()
+    definitions = {"shard.bin": {"name": "shard.bin", "nbytes": len(payload), "sha256": good_sha}}
+    spans = np.array([[0, len(payload)]], dtype=np.int64)
+    backing = bytearray(len(payload))
+    pool = HostPayloadPool(workers=4)
+    try:
+        metrics = worker.new_metrics()
+        worker._read_verify_payloads(manifest, memoryview(backing), spans, definitions, pool, metrics, False)
+        assert bytes(backing) == payload
+        assert metrics["host_encoded_cache_read_worker_sum_s"] > 0
+        assert metrics["host_encoded_cache_sha256_worker_sum_s"] > 0
+
+        bad_defs = {"shard.bin": {"name": "shard.bin", "nbytes": len(payload), "sha256": "0" * 64}}
+        with pytest.raises(ValueError, match="SHA256 mismatch"):
+            worker._read_verify_payloads(
+                manifest, memoryview(backing), spans, bad_defs, pool, worker.new_metrics(), False
+            )
+    finally:
+        pool.close()
+
+
+def test_parse_online_nodes():
+    assert worker._parse_online_nodes("0") == [0]
+    assert worker._parse_online_nodes("0-3") == [0, 1, 2, 3]
+    assert worker._parse_online_nodes("0,2-3,5") == [0, 2, 3, 5]
+    assert worker._parse_online_nodes("") == []
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

@@ -22,6 +22,7 @@ import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -55,64 +56,186 @@ from miles.utils.gpu_delta.publication import (
     validate_frame_bytes,
 )
 
-# Same rollout topology/precision/MTP as the GLM5.2 W4A16 recipe. CuTe DSL + no
-# MoE A2A is deliberate: this public branch does not require MegaMoE integration.
-SERVER_ARGS = {
-    "dtype": "bfloat16",
-    "kv_cache_dtype": "fp8_e4m3",
-    "tp_size": 8,
-    "attn_dp_size": 8,
-    "ep_size": 8,
-    "pp_size": 1,
-    "enable_dp_lm_head": True,
-    "enable_fp32_lm_head": True,
-    "attention_backend": "dsa",
-    "dsa_prefill_backend": "flashmla_sparse",
-    "dsa_decode_backend": "flashmla_kv",
-    "dsa_topk_backend": "flashinfer",
-    "moe_runner_backend": "flashinfer_cutedsl",
-    "moe_a2a_backend": "none",
-    "moe_dense_tp_size": 1,
-    "disable_shared_experts_fusion": True,
-    "mem_fraction_static": 0.83,
-    "max_running_requests": 128,
-    "page_size": 64,
-    "chunked_prefill_size": 32768,
-    "max_prefill_tokens": 32768,
-    "cuda_graph_backend_prefill": "disabled",
-    "disable_flashinfer_autotune": True,
-    "cuda_graph_backend_decode": "full",
-    "cuda_graph_bs_decode": [1],
-    "cuda_graph_max_bs_decode": 1,
-    "reasoning_parser": "glm45",
-    "speculative_algorithm": "EAGLE",
-    "speculative_num_steps": 3,
-    "speculative_eagle_topk": 1,
-    "speculative_num_draft_tokens": 4,
-    "speculative_moe_runner_backend": "triton",
-    "speculative_moe_a2a_backend": "none",
-    "speculative_dsa_topk_backend": "sgl-kernel",
-    "speculative_draft_model_quantization": "unquant",
-    "enable_draft_weights_cpu_backup": True,
-    "tokenizer_worker_num": 1,
-    "weight_cache_mode": "off",
-    "model_loader_extra_config": '{"enable_multithread_load":true,"num_threads":64}',
-    "trust_remote_code": True,
-    "skip_server_warmup": True,
-}
-SERVER_ENV = {
-    "SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN": "0",
-    "SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16": "1",
-    "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION": "0",
-    "SGLANG_DSA_FUSE_TOPK": "1",
-    "SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD": "0",
-    "SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK": "large",
-    "INDEXER_ROPE_NEOX_STYLE": "0",
-    "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
-    "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
-    "SGLANG_RUST_BUILD_MODE": "never",
-    "SGLANG_BUILD_RUST_EXTS": "none",
-    "PYTHONUNBUFFERED": "1",
+
+@dataclass(frozen=True)
+class BenchmarkConfig:
+    """First-class rollout serving configuration for GPU-delta end-to-end benchmarking."""
+
+    name: str
+    description: str
+    default_ports: tuple[int, ...]
+    allowed_engine_counts: tuple[int, ...]
+    dp_attention: bool
+    scale_parallel_keys: tuple[str, ...]
+    default_draft_self: bool
+    server_args: dict[str, object]
+    draft_args: dict[str, object]
+    server_env: dict[str, str]
+
+
+BENCHMARK_CONFIGS: dict[str, BenchmarkConfig] = {
+    # GLM-5.2 NVFP4 W4A16 recipe (CuTe DSL + no MoE A2A avoids MegaMoE dependency on public branches).
+    "glm5.2": BenchmarkConfig(
+        name="glm5.2",
+        description="GLM-5.2 NVFP4 W4A16 (2x EP4/DP4 or 1x EP8/DP8, FlashMLA DSA, EAGLE MTP)",
+        default_ports=(31000, 31100),
+        allowed_engine_counts=(1, 2),
+        dp_attention=True,
+        scale_parallel_keys=("tp_size", "attn_dp_size", "ep_size"),
+        default_draft_self=True,
+        server_args={
+            "dtype": "bfloat16",
+            "kv_cache_dtype": "fp8_e4m3",
+            "tp_size": 8,
+            "attn_dp_size": 8,
+            "ep_size": 8,
+            "pp_size": 1,
+            "enable_dp_lm_head": True,
+            "enable_fp32_lm_head": True,
+            "attention_backend": "dsa",
+            "dsa_prefill_backend": "flashmla_sparse",
+            "dsa_decode_backend": "flashmla_kv",
+            "dsa_topk_backend": "flashinfer",
+            "moe_runner_backend": "flashinfer_cutedsl",
+            "moe_a2a_backend": "none",
+            "moe_dense_tp_size": 1,
+            "disable_shared_experts_fusion": True,
+            "mem_fraction_static": 0.83,
+            "max_running_requests": 128,
+            "page_size": 64,
+            "chunked_prefill_size": 32768,
+            "max_prefill_tokens": 32768,
+            "cuda_graph_backend_prefill": "disabled",
+            "disable_flashinfer_autotune": True,
+            "cuda_graph_backend_decode": "full",
+            "cuda_graph_bs_decode": [1],
+            "cuda_graph_max_bs_decode": 1,
+            "reasoning_parser": "glm45",
+            "tokenizer_worker_num": 1,
+            "weight_cache_mode": "off",
+            "model_loader_extra_config": '{"enable_multithread_load":true,"num_threads":64}',
+            "trust_remote_code": True,
+            "skip_server_warmup": True,
+        },
+        draft_args={
+            "speculative_algorithm": "EAGLE",
+            "speculative_num_steps": 3,
+            "speculative_eagle_topk": 1,
+            "speculative_num_draft_tokens": 4,
+            "speculative_moe_runner_backend": "triton",
+            "speculative_moe_a2a_backend": "none",
+            "speculative_dsa_topk_backend": "sgl-kernel",
+            "speculative_draft_model_quantization": "unquant",
+            "enable_draft_weights_cpu_backup": True,
+        },
+        server_env={
+            "SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN": "0",
+            "SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16": "1",
+            "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION": "0",
+            "SGLANG_DSA_FUSE_TOPK": "1",
+            "SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD": "0",
+            "SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK": "large",
+            "INDEXER_ROPE_NEOX_STYLE": "0",
+            "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
+            "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
+            "SGLANG_RUST_BUILD_MODE": "never",
+            "SGLANG_BUILD_RUST_EXTS": "none",
+            "PYTHONUNBUFFERED": "1",
+        },
+    ),
+    # Kimi-K3.1-Pro NVFP4 W4A16 RL recipe (TP8 / EP2xETP4 / DCP8, HiCache write_through, lean bs=[8] CG).
+    "k3.1": BenchmarkConfig(
+        name="k3.1",
+        description="Kimi-K3.1-Pro NVFP4 W4A16 (1x TP8 / EP2xETP4 / DCP8, FlashInfer CuTe DSL, HiCache)",
+        default_ports=(31000,),
+        allowed_engine_counts=(1,),
+        dp_attention=False,
+        scale_parallel_keys=(),
+        default_draft_self=False,
+        server_args={
+            "dtype": "bfloat16",
+            "kv_cache_dtype": "fp8_e4m3",
+            "quantization": "modelopt_fp4",
+            "tp_size": 8,
+            "ep_size": 2,
+            "pp_size": 1,
+            "dcp_size": 8,
+            "dcp_comm_backend": "fi_a2a",
+            "dcp_replicate_q_proj": True,
+            "moe_runner_backend": "flashinfer_cutedsl",
+            "moe_a2a_backend": "none",
+            "moe_dense_tp_size": 8,
+            "enable_shared_experts_attn_tp": True,
+            "disable_shared_experts_fusion": True,
+            "language_only": True,
+            "enable_fp32_lm_head": True,
+            "bf16_gemm_backend": "cutedsl",
+            "disable_flashinfer_autotune": True,
+            "context_length": 1_047_552,
+            "dsa_prefill_backend": "flashmla_kv",
+            "dsa_decode_backend": "flashmla_kv",
+            "dsa_topk_backend": "sgl-kernel",
+            "linear_attn_prefill_backend": "triton",
+            "mem_fraction_static": 0.89,
+            "mamba_radix_cache_strategy": "extra_buffer_lazy",
+            "mamba_full_memory_ratio": 2.2,
+            "mamba_ssm_dtype": "float32",
+            "max_running_requests": 64,
+            "enable_hierarchical_cache": True,
+            "hicache_ratio": 4.0,
+            "hicache_write_policy": "write_through",
+            "reasoning_parser": "kimi_k3",
+            "tool_call_parser": "kimi_k3",
+            "model_loader_extra_config": '{"enable_multithread_load":true,"num_threads":64}',
+            "cuda_graph_backend_prefill": "disabled",
+            "cuda_graph_backend_decode": "full",
+            "cuda_graph_bs_decode": [8],
+            "cuda_graph_max_bs_decode": 8,
+            "tokenizer_worker_num": 1,
+            "weight_cache_mode": "off",
+            "trust_remote_code": True,
+            "skip_server_warmup": True,
+        },
+        draft_args={
+            "speculative_algorithm": "DFLASH",
+            "speculative_dflash_block_size": 8,
+            "speculative_draft_kv_cache_dtype": "fp8_e4m3",
+            "speculative_draft_attention_backend": "cutedsl_mla",
+            "speculative_draft_load_format": "auto",
+            "enable_linear_replayssm_spec": True,
+            "speculative_draft_model_quantization": "unquant",
+            "speculative_moe_runner_backend": "triton",
+        },
+        server_env={
+            "SGLANG_JIT_ROUTE_RADIX": "1",
+            "SGLANG_K3_SHARDED_MOE": "0",
+            "SGLANG_RAGGED_VERIFY_MODE": "static",
+            "SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN": "0",
+            "NVSHMEM_DISABLE_NCCL": "1",
+            "SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD": "0",
+            "SGLANG_DSA_FUSE_TOPK": "1",
+            "SGLANG_OPT_USE_TOPK_V2": "1",
+            "SGLANG_TOPK_V2_MODE": "2",
+            "SGLANG_ENABLE_DSA_DCP_FUSED_TOPK": "0",
+            "SGLANG_OPT_USE_PREFILL_LITE_TOPK": "0",
+            "FLASHINFER_NVFP4_4OVER6": "1",
+            "FLASHINFER_NVFP4_4OVER6_E4M3_USE_256": "1",
+            "FLASHINFER_NVFP4_4OVER6_ERR_MODE": "MSE",
+            "FLASHINFER_NVFP4_4OVER6_ERR_USE_FAST_MATH": "1",
+            "TRTLLM_DISABLE_FP4_QUANT_FAST_MATH": "1",
+            "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH": "1",
+            "SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16": "1",
+            "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION": "0",
+            "HASHINFER_DISABLE_PRESETS": "0",
+            "SGLANG_MOE_NVFP4_DISPATCH": "0",
+            "SGLANG_FLASHINFER_MOE_FUSED_FINALIZE": "0",
+            "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
+            "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
+            "SGLANG_RUST_BUILD_MODE": "never",
+            "SGLANG_BUILD_RUST_EXTS": "none",
+            "PYTHONUNBUFFERED": "1",
+        },
+    ),
 }
 
 
@@ -135,15 +258,16 @@ def _engine_specs(ports):
     ]
 
 
-def _validate_identities(identities, engine_count):
+def _validate_identities(identities, engine_count, config: BenchmarkConfig):
     size = 8 // engine_count
     if sum(len(group) for group in identities.participants) != 8 or len(identities.participants) != engine_count:
         raise ValueError("Expected eight original participants across the requested engines")
+    expected_dp = set(range(size)) if config.dp_attention else {0}
     for engine, participants in enumerate(identities.participants):
         if (
             len(participants) != size
             or identities.engine_ids[engine] != f"engine-{engine:05d}"
-            or {p["dp_rank"] for p in participants} != set(range(size))
+            or {p["dp_rank"] for p in participants} != expected_dp
             or {p["tp_rank"] for p in participants} != set(range(size))
             or any(p["pp_rank"] != 0 for p in participants)
         ):
@@ -208,12 +332,48 @@ def _calibrate(plan, seed, target_ratio):
     return (low + high) / 2
 
 
+def _sample_positions(rng, length, density):
+    """Exact i.i.d. Bernoulli(density) byte offsets via geometric inter-arrival gaps (sorted, unique)."""
+    if length <= 0 or density <= 0.0:
+        return np.empty(0, dtype=np.int64)
+    if density >= 1.0:
+        return np.arange(length, dtype=np.int64)
+    chunks, cursor = [], 0
+    while cursor < length:
+        remaining = length - cursor
+        expected = max(64, int(math.ceil(remaining * density * 1.15)) + 64)
+        gaps = rng.geometric(density, size=expected)
+        pos = cursor + np.cumsum(gaps, dtype=np.int64) - 1
+        if pos[-1] >= length:
+            pos = pos[: int(np.searchsorted(pos, length, side="left"))]
+            if pos.size:
+                chunks.append(pos)
+            break
+        chunks.append(pos)
+        cursor = int(pos[-1]) + 1
+    if not chunks:
+        return np.empty(0, dtype=np.int64)
+    return chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+
+
 def _prepared_settings(args):
     files = []
     for path in sorted(args.model.iterdir()):
         if path.is_file() and path.suffix in {".json", ".py", ".model", ".tiktoken", ".safetensors"}:
             stat = path.stat()
             files.append({"path": path.name, "nbytes": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+    if args.changed_density is not None:
+        return {
+            "mode": "synthetic_density",
+            "model": str(args.model.resolve()),
+            "base_files": files,
+            "seed": args.seed,
+            "changed_density": args.changed_density,
+            "encode_versions": 1 if args.repeat_single_delta else args.versions,
+            "sampler_sha256": sha256(
+                (inspect.getsource(_sample_positions) + inspect.getsource(_fill_synthetic_batch)).encode()
+            ),
+        }
     return {
         "model": str(args.model.resolve()),
         "base_files": files,
@@ -270,6 +430,30 @@ def _prepare_inputs(args):
             raise ValueError(f"Inventory/checkpoint mismatch: {tensor['name']}")
         index[tensor["name"]] = spec | {"prepared_offset": canonical_bytes}
         canonical_bytes += spec["nbytes"]
+    if args.changed_density is not None:
+        if (cache / "READY.json").exists():
+            raise ValueError(f"Prepared input cache already contains data; use a new directory: {cache}")
+        paths = [inventory_path]
+        for path in paths:
+            with path.open("rb") as file:
+                os.fsync(file.fileno())
+        manifest = {
+            "settings": settings,
+            "rate": args.changed_density,
+            "plan_digest": digest,
+            "canonical_bytes": canonical_bytes,
+            "files": [{"path": str(path.relative_to(cache)), "nbytes": path.stat().st_size} for path in paths],
+            "preparation_wall_s": time.monotonic() - started,
+        }
+        pending = cache / "READY.json.pending"
+        with pending.open("x") as file:
+            json.dump(manifest, file, indent=2, allow_nan=False)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.link(pending, cache / "READY.json")
+        pending.unlink()
+        return manifest
     data, target = cache / "data", cache / "target-checkpoint"
     if (cache / "READY.json").exists() or target.exists() or (data.exists() and any(data.iterdir())):
         raise ValueError(f"Prepared input cache already contains data; use a new directory: {cache}")
@@ -477,15 +661,202 @@ def _encode_version(args, owner, index, encoder, metadata, version):
         if batch:
             pending.extend(encoder.encode_device(batch))
         batch = []
-        for tensor, (frames, payload, outer, count, metrics) in zip(
-            matrix_plan, encoder.finish_device(pending), strict=True
-        ):
+        finalized = encoder.finish_device(pending)
+        for _, _, _, count, metrics in finalized:
             batch_wall_s += metrics["encode_wall_s"]
-            writing = time.monotonic()
-            writer.add_encoded_tensor(tensor["name"], frames, payload, outer, count, tensor)
-            publication_write_s += time.monotonic() - writing
             changed += count
         writing = time.monotonic()
+        slab = encoder.take_last_slab()
+        if slab is not None and matrix_plan:
+            slab_view, slab_offsets = slab
+            writer.add_encoded_slab(
+                (
+                    (tensor["name"], result[0], slab_offset, result[2], result[3], tensor)
+                    for tensor, result, slab_offset in zip(matrix_plan, finalized, slab_offsets, strict=True)
+                ),
+                slab_view,
+            )
+        else:
+            for tensor, (frames, payload, outer, count, _) in zip(matrix_plan, finalized, strict=True):
+                writer.add_encoded_tensor(tensor["name"], frames, payload, outer, count, tensor)
+        shard = writer.finish_shard()
+        publication_write_s += time.monotonic() - writing
+    finally:
+        writer.close()
+    finalization = encoder.finalization_metrics
+    metrics = {key: owner[key] for key in ("owner", "gpu", "groups", "canonical_bytes")}
+    metrics.update(
+        pid=os.getpid(),
+        batch_wall_s=batch_wall_s,
+        finalization=finalization,
+        publication_write_s=publication_write_s,
+        compression_and_publication_s=batch_wall_s + finalization["finalize_wall_s"] + publication_write_s,
+        matrix_hash_write_s=writer.payload_metrics["matrix_hash_write_s"],
+        payload_checksum_format=writer.metadata["payload_checksum_format"],
+        input_read_s=input_read_s,
+        owner_elapsed_s=time.monotonic() - started,
+    )
+    return {"version": version, "changed_bytes": changed, "shard": shard, "metrics": metrics}
+
+
+def _fill_synthetic_batch(rng, after_np, spans, density):
+    """Synthesize deterministic sparse XOR masks into ``after_np`` and return touched offsets.
+
+    Packed FP4/int8 weights (U8/I8) draw uniform nonzero bytes (1..255) at exact Bernoulli(density).
+    FP8 block scales (F8_*) flip only the sign bit (0x80) so finite checkpoint scales can never
+    XOR into NaN/Inf during real-checkpoint generation checks. Multi-byte float matrices
+    (BF16/F16/F32) perturb only the least-significant mantissa byte (1..15) at element rate
+    ``itemsize * density``, preserving both the requested changed-byte fraction and finite values.
+    """
+    touched = []
+    byte_run_start = byte_run_end = None
+
+    def flush_byte_run():
+        nonlocal byte_run_start, byte_run_end
+        if byte_run_start is not None:
+            pos = _sample_positions(rng, byte_run_end - byte_run_start, density)
+            if pos.size:
+                pos = pos + byte_run_start
+                after_np[pos] = rng.integers(1, 256, size=pos.size, dtype=np.uint8)
+                touched.append(pos)
+            byte_run_start = byte_run_end = None
+
+    for offset, nbytes, dtype in spans:
+        itemsize = DTYPE_BYTES[dtype]
+        if itemsize == 1 and not dtype.startswith("F8_"):
+            if byte_run_start is None:
+                byte_run_start = offset
+            byte_run_end = offset + nbytes
+        elif itemsize == 1:
+            flush_byte_run()
+            pos = _sample_positions(rng, nbytes, density)
+            if pos.size:
+                pos = pos + offset
+                after_np[pos] = np.uint8(0x80)
+                touched.append(pos)
+        else:
+            flush_byte_run()
+            elem_count = nbytes // itemsize
+            elem_rate = min(1.0, density * itemsize)
+            elems = _sample_positions(rng, elem_count, elem_rate)
+            if elems.size:
+                pos = offset + elems * itemsize
+                after_np[pos] = rng.integers(1, 16, size=pos.size, dtype=np.uint8)
+                touched.append(pos)
+    flush_byte_run()
+    if not touched:
+        return np.empty(0, dtype=np.int64)
+    return touched[0] if len(touched) == 1 else np.concatenate(touched)
+
+
+def _encode_version_synthetic(args, owner, encoder, metadata, version):
+    """Encode one owner's full canonical shard from deterministic sparse deltas without disk copies."""
+    import torch
+
+    density = args.changed_density
+    # Seed is independent of codec/arm so every codec encodes the exact same byte-for-byte delta.
+    seed_bytes = hashlib.sha256(f"{args.seed}:{version}:{owner['owner']}:{density!r}".encode()).digest()
+    rng = np.random.default_rng(int.from_bytes(seed_bytes[:8], "little"))
+    raw_plan, matrix_plan = [], []
+    max_matrix_bytes = 0
+    for tensor in owner["tensors"]:
+        nbytes = math.prod(tensor["shape"]) * DTYPE_BYTES[tensor["dtype"]]
+        if tensor["encoding"] == "xor_raw_bytes":
+            raw_plan.append((tensor, nbytes))
+        elif tensor["encoding"] == "xor_bytes":
+            matrix_plan.append((tensor, nbytes))
+            if nbytes > max_matrix_bytes:
+                max_matrix_bytes = nbytes
+        else:
+            raise ValueError(f"Unsupported GPU-delta encoding {tensor['encoding']!r} for {tensor['name']!r}")
+    writer = PublicationWriter(
+        args.output / metadata["codec"] / f"v{version}",
+        **metadata,
+        owner=owner["owner"],
+        base_version=version - 1,
+        target_version=version,
+        publication_id=f"{metadata['stream_id']}:{version}",
+    )
+    started, changed, input_read_s = time.monotonic(), 0, 0.0
+    batch_wall_s, publication_write_s = 0.0, 0.0
+    batch_limit = 512 * 1024**2
+    slab_cap = max(batch_limit, max_matrix_bytes)
+    before_slab = torch.zeros(slab_cap, dtype=torch.uint8, pin_memory=True) if matrix_plan else None
+    after_slab = torch.zeros(slab_cap, dtype=torch.uint8, pin_memory=True) if matrix_plan else None
+    after_np = after_slab.numpy() if after_slab is not None else None
+    pending, prev_touched = [], np.empty(0, dtype=np.int64)
+    zero_4 = np.zeros(4, dtype=np.uint8)
+    lsb_4 = np.array([1, 0, 0, 0], dtype=np.uint8)
+    try:
+        # Raw tensors: mutate 1D norms/vectors (>= 1 LSB byte) so every derived/computed refresh
+        # path fires, and mutate scalar weight_scale_2 entries at Bernoulli(density).
+        if raw_plan:
+            scalar_draws = rng.random(len(raw_plan))
+            for idx, (tensor, nbytes) in enumerate(raw_plan):
+                reading = time.monotonic()
+                if nbytes == 4:
+                    mask = lsb_4 if scalar_draws[idx] < density else zero_4
+                elif nbytes == 0:
+                    mask = np.empty(0, dtype=np.uint8)
+                else:
+                    mask = np.zeros(nbytes, dtype=np.uint8)
+                    itemsize = DTYPE_BYTES[tensor["dtype"]]
+                    count = nbytes // itemsize
+                    if count:
+                        n = min(count, max(1, round(density * nbytes)))
+                        positions = rng.choice(count, size=n, replace=False) * itemsize
+                        mask[positions] = np.uint8(1)
+                input_read_s += time.monotonic() - reading
+                writing = time.monotonic()
+                entry = writer.add_raw_xor_tensor(tensor["name"], mask, tensor)
+                publication_write_s += time.monotonic() - writing
+                changed += entry["changed_bytes"]
+
+        # Matrix tensors: synthesize batches directly into reusable pinned slabs, then run the
+        # exact production GpuBatchEncoder.encode_device / finish_device / add_encoded_slab chain.
+        batch_spans, batch_pairs, batch_bytes = [], [], 0
+
+        def flush_batch():
+            nonlocal batch_spans, batch_pairs, batch_bytes, prev_touched, input_read_s
+            if not batch_spans:
+                return
+            reading = time.monotonic()
+            if prev_touched.size:
+                after_np[prev_touched] = 0
+            prev_touched = _fill_synthetic_batch(rng, after_np, batch_spans, density)
+            input_read_s += time.monotonic() - reading
+            pending.extend(encoder.encode_device(batch_pairs))
+            batch_spans, batch_pairs, batch_bytes = [], [], 0
+
+        for tensor, nbytes in matrix_plan:
+            if batch_spans and batch_bytes + nbytes > batch_limit:
+                flush_batch()
+            offset = batch_bytes
+            batch_spans.append((offset, nbytes, tensor["dtype"]))
+            batch_pairs.append((before_slab[offset : offset + nbytes], after_slab[offset : offset + nbytes]))
+            batch_bytes += nbytes
+            if batch_bytes >= batch_limit:
+                flush_batch()
+        flush_batch()
+
+        finalized = encoder.finish_device(pending)
+        for _, _, _, count, metrics in finalized:
+            batch_wall_s += metrics["encode_wall_s"]
+            changed += count
+        writing = time.monotonic()
+        slab = encoder.take_last_slab()
+        if slab is not None and matrix_plan:
+            slab_view, slab_offsets = slab
+            writer.add_encoded_slab(
+                (
+                    (tensor["name"], result[0], slab_offset, result[2], result[3], tensor)
+                    for (tensor, _), result, slab_offset in zip(matrix_plan, finalized, slab_offsets, strict=True)
+                ),
+                slab_view,
+            )
+        else:
+            for (tensor, _), (frames, payload, outer, count, _) in zip(matrix_plan, finalized, strict=True):
+                writer.add_encoded_tensor(tensor["name"], frames, payload, outer, count, tensor)
         shard = writer.finish_shard()
         publication_write_s += time.monotonic() - writing
     finally:
@@ -513,13 +884,17 @@ def _encode_owner(args, owner, index, metadata):
     from miles.utils.gpu_delta.encoder import GpuBatchEncoder
 
     results = []
+    encode_versions = 1 if args.repeat_single_delta else args.versions
     try:
         torch.cuda.set_device(owner["gpu"])
         encoder = GpuBatchEncoder(
             torch.device("cuda", owner["gpu"]), codec=metadata["codec"], frame_bytes=args.frame_bytes
         )
-        for version in range(1, args.versions + 1):
-            result = _encode_version(args, owner, index, encoder, metadata, version)
+        for version in range(1, encode_versions + 1):
+            if args.changed_density is not None:
+                result = _encode_version_synthetic(args, owner, encoder, metadata, version)
+            else:
+                result = _encode_version(args, owner, index, encoder, metadata, version)
             (args.output / f"owner-{owner['owner']:05d}-v{version}.json").write_bytes(
                 orjson.dumps(result, option=orjson.OPT_SERIALIZE_NUMPY | orjson.OPT_APPEND_NEWLINE)
             )
@@ -536,7 +911,7 @@ def _fixture(args):
     codec = configured_codec()
     inventory = json.loads(args.inventory.read_text())
     plan, digest = inventory["tensors"], inventory["plan_digest"]
-    index = _read(args.prepared_inputs / "data" / "index.json")
+    index = None if args.changed_density is not None else _read(args.prepared_inputs / "data" / "index.json")
     visible = torch.cuda.device_count()
     owner_count = visible if args.sender_gpus is None else args.sender_gpus
     if not 0 < owner_count <= visible:
@@ -566,13 +941,16 @@ def _fixture(args):
 def _seal_fixture(args, plan, metadata, assignments, results):
     codec = metadata["codec"]
     denominator = sum(math.prod(t["shape"]) * DTYPE_BYTES[t["dtype"]] for t in plan)
+    encode_versions = 1 if args.repeat_single_delta else args.versions
     report = {
         "plan_digest": metadata["plan_digest"],
         "rate": args.mutation_rate,
-        "requested_zstd_ratio": args.ratio,
+        "requested_zstd_ratio": None if args.changed_density is not None else args.ratio,
+        "changed_density": args.changed_density,
+        "repeat_single_delta": args.repeat_single_delta,
         "seed": args.seed,
         "stream_id": metadata["stream_id"],
-        "target_checkpoint": str(args.target.resolve()),
+        "target_checkpoint": None if args.changed_density is not None else str(args.target.resolve()),
         "input_cache_id": args.input_cache_id,
         "rounds": [],
         "codec": codec,
@@ -581,7 +959,7 @@ def _seal_fixture(args, plan, metadata, assignments, results):
         "sender_owners": assignments,
         "owner_plan": "owner-plan.json",
     }
-    for version in range(1, args.versions + 1):
+    for version in range(1, encode_versions + 1):
         records = [owner[version - 1] for owner in results]
         started = time.monotonic()
         publication = seal_publication(args.output / codec / f"v{version}", [record["shard"] for record in records])
@@ -609,8 +987,22 @@ def _seal_fixture(args, plan, metadata, assignments, results):
 def _record_producer(args):
     """The producer spec that a --reuse-fixtures replay names with its reviewed SHA256."""
     argv = [str(Path(__file__).resolve())]
-    for name in ("model", "output", "prepared_inputs", "versions", "seed", "ratio", "frame_bytes", "sender_gpus"):
+    for name in (
+        "config",
+        "model",
+        "output",
+        "prepared_inputs",
+        "versions",
+        "seed",
+        "ratio",
+        "frame_bytes",
+        "sender_gpus",
+    ):
         argv.extend(["--" + name.replace("_", "-"), str(getattr(args, name))])
+    if args.changed_density is not None:
+        argv.extend(["--changed-density", str(args.changed_density)])
+    if args.repeat_single_delta:
+        argv.append("--repeat-single-delta")
     argv.extend(["--codecs", *args.codecs, "--hashing", *args.hashing])
     spec = {"argv": argv, "cache_files": {f"{args.prepared_inputs.name}/READY.json": args.input_cache_id}}
     with (args.output / "producer-spec.json").open("x") as output:
@@ -623,8 +1015,8 @@ def _saved_fixtures(args):
 
     The reviewed SHA256 pins only the spec: the producer's argv, whose --output must be the saved run, and the
     SHA256 of these prepared inputs' READY.json. Each arm's fixture.json is checked, not pinned: it must cover
-    versions 1 through --versions at this frame size with payload hashing on. Receivers authenticate each
-    manifest and, with hashing on, every payload file before applying it.
+    versions 1 through --versions (or version 1 under --repeat-single-delta) at this frame size with payload
+    hashing on. Receivers authenticate each manifest and, with hashing on, every payload file before applying it.
     """
     data = args.reuse_producer_spec.read_bytes()
     spec = json.loads(data)
@@ -636,6 +1028,8 @@ def _saved_fixtures(args):
     ):
         raise ValueError("Producer spec differs from its reviewed SHA256, the saved run or the prepared inputs")
     producer = {"spec": {"path": str(args.reuse_producer_spec), "sha256": args.reuse_producer_spec_sha256}}
+    expected_versions = 1 if args.repeat_single_delta else args.versions
+    expected_target = None if args.changed_density is not None else str(args.prepared_inputs / "target-checkpoint")
     references = {}
     for arm in args.arms:
         directory = args.reuse_fixtures / "arms" / arm["name"] / "fixture"
@@ -646,8 +1040,8 @@ def _saved_fixtures(args):
         ]
         if (
             fixture["input_cache_id"] != args.input_cache_id
-            or fixture["target_checkpoint"] != str(args.prepared_inputs / "target-checkpoint")
-            or rounds != [(version, args.frame_bytes, "sha256") for version in range(1, args.versions + 1)]
+            or fixture["target_checkpoint"] != expected_target
+            or rounds != [(version, args.frame_bytes, "sha256") for version in range(1, expected_versions + 1)]
         ):
             raise ValueError(f"Saved fixture differs from this run's inputs, versions, frames or hashing: {directory}")
         references[arm["name"]] = {"mode": "saved_delta_apply", "path": str(directory), "producer": producer}
@@ -677,7 +1071,12 @@ class _BenchmarkClient:
             response = await self.http.post(endpoint, json=payload, timeout=httpx.Timeout(1200.0, read=None))
         else:
             response = await self.http.post(endpoint, json=payload)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as error:
+            if response.text:
+                error.add_note(response.text)
+            raise
         return response.json() if response.content else None
 
 
@@ -715,7 +1114,8 @@ def _group_alive(pgid):
 
 def _stop_engine(process):
     # Drain the owned group even if its launcher exited before its workers.
-    for sig, timeout in ((signal.SIGTERM, 30), (signal.SIGKILL, 10)):
+    # Large HiCache + 8-GPU CUDA context teardowns can stay in kernel mmput() for >60s.
+    for sig, timeout in ((signal.SIGTERM, 30), (signal.SIGKILL, 120)):
         try:
             os.killpg(process.pid, sig)
         except ProcessLookupError:
@@ -735,6 +1135,7 @@ def _stop_engine(process):
 async def _engines(args, model):
     processes, logs, clients = [], [], []
     commands = []
+    cfg = BENCHMARK_CONFIGS[args.config]
     try:
         specs = _engine_specs(args.ports)
         for engine, spec in enumerate(specs):
@@ -743,21 +1144,20 @@ async def _engines(args, model):
                 # Match the server's reuse policy when a previous arm leaves TIME_WAIT sockets.
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind(("127.0.0.1", port))
-            config = SERVER_ARGS | {
-                "tp_size": spec["parallel_size"],
-                "attn_dp_size": spec["parallel_size"],
-                "ep_size": spec["parallel_size"],
+            server_args = cfg.server_args | {
+                **{key: spec["parallel_size"] for key in cfg.scale_parallel_keys},
                 "model_path": str(model),
-                "speculative_draft_model_path": str(args.model),
                 "host": "127.0.0.1",
                 "port": port,
                 "random_seed": 1238,
             }
+            if args.draft_model is not None:
+                server_args |= cfg.draft_args | {"speculative_draft_model_path": str(args.draft_model)}
             config_path = args.output / f"engine-{engine}.json"
-            _save(config_path, config)
+            _save(config_path, server_args)
             code = "import json,sys; from sglang.srt.server_args import ServerArgs; from sglang.srt.entrypoints.http_server import launch_server; launch_server(ServerArgs(**json.load(open(sys.argv[1]))))"
             command = [sys.executable, "-c", code, str(config_path)]
-            env = os.environ | SERVER_ENV | {"CUDA_VISIBLE_DEVICES": spec["gpu_ids"]}
+            env = os.environ | cfg.server_env | {"CUDA_VISIBLE_DEVICES": spec["gpu_ids"]}
             log = (args.output / f"engine-{engine}.log").open("x")
             process = subprocess.Popen(
                 command,
@@ -774,6 +1174,7 @@ async def _engines(args, model):
         _save(
             args.output / "launch.json",
             {
+                "config": cfg.name,
                 "engines": commands,
                 "receiver_validate_payload_hash": not configured_skip_payload_hash(),
                 "feature_env": {
@@ -783,6 +1184,7 @@ async def _engines(args, model):
                         "GPU_DELTA_LAYERS_PER_BATCH",
                         "GPU_DELTA_CPU_WORKERS",
                         "GPU_DELTA_HOST_CACHE_DIR",
+                        "GPU_DELTA_FRAME_BYTES",
                         "SGLANG_ENABLE_NVTX_OPERATIONS",
                     )
                 },
@@ -818,17 +1220,19 @@ async def _engines(args, model):
                     log.close()
 
 
-async def _generation(clients):
+async def _generation(clients, config: BenchmarkConfig):
     records = []
     engine_ids = [f"engine-{i:05d}" for i in range(len(clients))]
-    for dp_rank in range(8 // len(clients)):
+    dp_count = 8 // len(clients) if config.dp_attention else 1
+    for dp_rank in range(dp_count):
         payload = {
             "text": "Explain why water freezes at low temperatures in one sentence.",
-            "routed_dp_rank": dp_rank,
             "return_logprob": True,
             "logprob_start_len": 0,
             "sampling_params": {"temperature": 0, "max_new_tokens": 32},
         }
+        if config.dp_attention:
+            payload["routed_dp_rank"] = dp_rank
         values = await asyncio.gather(*[client._make_request("generate", payload) for client in clients])
         records.append({"dp_rank": dp_rank, "engine_ids": engine_ids, "engines": values})
     return records
@@ -844,48 +1248,58 @@ def _capture_range(enabled):
 
 
 async def _run(args, *, oracle):
+    cfg = BENCHMARK_CONFIGS[args.config]
     codec = configured_codec()
     fixture = json.loads((args.fixture / "fixture.json").read_text()) if args.fixture else None
     model = Path(fixture["target_checkpoint"]) if oracle else args.model
     async with _engines(args, model) as clients:
         if oracle:
-            _save(args.output / "target-generation.json", await _generation(clients))
+            _save(args.output / "target-generation.json", await _generation(clients, cfg))
             return
         descriptions = await asyncio.gather(
             *[get_gpu_delta_info(c, engine_id=f"engine-{i:05d}") for i, c in enumerate(clients)]
         )
         identities = engine_identities(descriptions)
         digest = fixture["plan_digest"]
-        _validate_identities(identities, len(clients))
+        _validate_identities(identities, len(clients), cfg)
         _save(args.output / "inventory.json", {"descriptions": descriptions, "plan_digest": digest})
-        _save(args.output / "base-generation.json", await _generation(clients))
-        for version in fixture["rounds"]:
-            profiled = args.nsys and version["version"] == args.profile_version
+        _save(args.output / "base-generation.json", await _generation(clients, cfg))
+        if args.repeat_single_delta:
+            round_v1 = fixture["rounds"][0]
+            steps = [(step, round_v1, step % 2 == 0) for step in range(1, args.versions + 1)]
+        else:
+            steps = [(row["version"], row, False) for row in fixture["rounds"]]
+        for step, version_row, reverse in steps:
+            profiled = args.nsys and step == args.profile_version
             started = time.monotonic()
             try:
                 with _capture_range(profiled):
                     if profiled:
                         await asyncio.sleep(0.2)  # Let nsys start collecting the engine processes.
                         started = time.monotonic()
-                    receipt = await activate_publication(clients, identities, version["publications"][codec])
+                    receipt = await activate_publication(
+                        clients, identities, version_row["publications"][codec], reverse=reverse
+                    )
                 result = {
-                    "version": version["version"],
+                    "version": step,
+                    "publication_version": version_row["version"],
+                    "reverse": reverse,
                     "coordinator_s": time.monotonic() - started,
                     "codec": codec,
-                    "measurement_phase": "first-use-allocation" if version["version"] == 1 else "warm-update",
+                    "measurement_phase": "first-use-allocation" if step == 1 else "warm-update",
                     "receipt": receipt,
                     "profiled": profiled,
                 }
-                _save(args.output / f"update-{version['version']}.json", result)
+                _save(args.output / f"update-{step}.json", result)
             except Exception as error:
                 _save(
-                    args.output / f"update-{version['version']}-failed.json",
+                    args.output / f"update-{step}-failed.json",
                     {"error": repr(error), "elapsed_s": time.monotonic() - started},
                 )
                 raise
             # Untimed functional check; exact storage checks belong to primitive
             # tests. Generation equality alone does not prove every weight byte.
-            _save(args.output / f"generation-{version['version']}.json", await _generation(clients))
+            _save(args.output / f"generation-{step}.json", await _generation(clients, cfg))
         cleared = await asyncio.gather(*[clear_gpu_delta_state(client) for client in clients])
         _save(args.output / "clear-state.json", cleared)
         if any(not reply["success"] for reply in cleared):
@@ -902,14 +1316,15 @@ def _seconds(value):
     return value
 
 
-def _generations(records, routes, version=None):
+def _generations(records, routes, version=None, dp_attention=True):
     selected = {}
     for record in records:
         rank = record["dp_rank"]
         for engine, response in zip(record["engine_ids"], record["engines"], strict=True):
             route = (engine, rank)
             meta, tokens = response["meta_info"], response["output_ids"]
-            if route in selected or meta["dp_rank"] != rank:
+            actual_dp = meta.get("dp_rank")
+            if route in selected or (actual_dp != rank if dp_attention else actual_dp not in (None, rank)):
                 raise ValueError("Duplicate or incorrectly routed generation")
             output = meta["output_token_logprobs"]
             if not tokens or len(tokens) != meta["completion_tokens"] or len(output) != len(tokens):
@@ -977,6 +1392,7 @@ def _apply_metrics(timings):
 
 def _rank_rows(update, publication, identities):
     receipt = update["receipt"]
+    reverse = bool(update.get("reverse", False))
     stages = []
     for key, state in (("receipts", "APPLIED"), ("resumed_receipts", "RESUMED")):
         by_rank = {row["identity"]["rank_id"]: row for row in receipt[key]}
@@ -987,6 +1403,8 @@ def _rank_rows(update, publication, identities):
                 raise ValueError("Rank identity or apply/resume state differs")
             if row["session_id"] != receipt["session_id"]:
                 raise ValueError("Rank session differs")
+            if bool(row.get("reverse", False)) != reverse:
+                raise ValueError("Rank reverse flag differs from update request")
             for field in (
                 "manifest_sha256",
                 "stream_id",
@@ -1019,12 +1437,29 @@ def _rank_rows(update, publication, identities):
                 "plain_copy_s": _seconds(metrics["host_rank_encoded_copy_s"]),
                 "prepare_s": _seconds(metrics["host_prepare_s"]),
                 "pause_s": pause,
+                "encoded_cache_build_s": _seconds(metrics.get("host_encoded_cache_build_s", 0.0)),
+                "prepared_cache_layout_s": _seconds(metrics.get("host_prepared_cache_layout_s", 0.0)),
+                "prepared_cache_build_s": _seconds(metrics.get("host_prepared_cache_build_s", 0.0)),
+                "plan_validate_s": _seconds(metrics.get("host_plan_validate_s", 0.0)),
+                "tensor_prepare_s": _seconds(metrics.get("host_tensor_prepare_s", 0.0)),
+                "raw_pack_s": _seconds(metrics.get("host_raw_pack_s", 0.0)),
+                "metadata_prepare_s": _seconds(metrics.get("host_metadata_prepare_s", 0.0)),
+                "apply_identity_s": _seconds(metrics.get("host_apply_identity_s", 0.0)),
+                "matrix_enqueue_s": _seconds(metrics.get("host_matrix_enqueue_s", 0.0)),
+                "refresh_images_s": _seconds(metrics.get("host_refresh_images_s", 0.0)),
+                "apply_completion_wait_s": _seconds(metrics.get("host_apply_completion_wait_s", 0.0)),
+                "decoded_buffers": _seconds(metrics.get("decoded_buffers", 0)),
+                "decoded_scratch_bytes": _seconds(metrics.get("decoded_scratch_bytes", 0)),
+                "compressed_input_h2d_bytes": _seconds(metrics.get("compressed_input_h2d_bytes", 0)),
+                "decoder_metadata_h2d_bytes": _seconds(metrics.get("decoder_metadata_h2d_bytes", 0)),
                 "skip_payload_hash": metrics["host_encoded_cache_skip_payload_hash"],
                 "receipt": resumed,
                 **_apply_metrics(metrics),
             }
         )
-    return sorted(rows, key=lambda row: (row["identity"]["engine_id"], row["identity"]["dp_rank"]))
+    return sorted(
+        rows, key=lambda row: (row["identity"]["engine_id"], row["identity"]["dp_rank"], row["identity"]["tp_rank"])
+    )
 
 
 def _owner_compression(metrics):
@@ -1083,11 +1518,13 @@ def _markdown(summary):
             "Codec",
             "Frame KiB",
             "SHA",
-            "Version",
+            "Step",
             "Sender timing origin",
             "Compression s",
+            "Seal s",
             "Prepare s",
             "Pause ms",
+            "Scratch MiB",
             "Inner GiB",
             "Outer GiB",
             "Payload GiB",
@@ -1097,11 +1534,13 @@ def _markdown(summary):
                 arm["codec"],
                 row["frame_bytes"] / 1024,
                 "off" if arm["skip_payload_hash"] else "on",
-                f"{row['version']}{' (profiled)' if row['profiled'] else ''}",
+                f"{row['version']}{' (rev)' if row.get('reverse') else ''}{' (profiled)' if row['profiled'] else ''}",
                 row["compression"]["measurement_scope"],
                 _format(row["compression"]["owner_max"]["compression_and_publication_s"]),
+                _format(row["compression"]["seal_s"]),
                 _format(row["receiver_max"]["prepare_s"]),
                 _format(row["receiver_max"]["pause_s"], scale=1000),
+                _format(row["receiver_max"]["decoded_scratch_bytes"], scale=1 / 2**20),
                 _format(row["accounting"]["encoded_frame_bytes"], scale=1 / 2**30),
                 (
                     "absent"
@@ -1116,7 +1555,7 @@ def _markdown(summary):
     return "\n".join(lines) + "\n"
 
 
-def _arm_report(output, arm, oracle_records):
+def _arm_report(output, arm, oracle_records, config: BenchmarkConfig, total_versions=None):
     fixture_directory, reuse = _resolve_fixture(output)
     fixture = _read(fixture_directory / "fixture.json")
     codec = arm["codec"]
@@ -1127,24 +1566,45 @@ def _arm_report(output, arm, oracle_records):
     original = [rank["identity"] for engine in inventory["descriptions"] for rank in engine["participants"]]
     identities = {identity["rank_id"]: identity for identity in original}
     routes = {(identity["engine_id"], identity["dp_rank"]) for identity in original}
-    if not identities or len(identities) != len(original) or len(routes) != len(original):
+    expected_routes = len(original) if config.dp_attention else len(inventory["descriptions"])
+    if not identities or len(identities) != len(original) or len(routes) != expected_routes:
         raise ValueError("Missing or duplicate receiver identities/routes")
+    repeat_single = bool(fixture.get("repeat_single_delta", False))
+    if repeat_single:
+        step_count = (
+            total_versions if total_versions is not None else len(list((output / "receiver").glob("update-*.json")))
+        )
+        step_rows = [(step, fixture["rounds"][0]) for step in range(1, step_count + 1)]
+    else:
+        step_rows = [(row["version"], row) for row in fixture["rounds"]]
     versions = []
-    for row in fixture["rounds"]:
-        version = row["version"]
+    selected = None
+    for step, row in step_rows:
         publication = row["publications"][codec]
         if publication["payload_checksum_format"] != checksum:
             raise ValueError("Sender publication hash policy differs from arm")
-        update = _read(output / "receiver" / f"update-{version}.json")
+        update = _read(output / "receiver" / f"update-{step}.json")
         ranks = _rank_rows(update, publication, identities)
         if any(rank["skip_payload_hash"] != arm["skip_payload_hash"] for rank in ranks):
             raise ValueError("Receiver hash policy differs from arm")
         compression = _compression(row)
-        compression["measurement_scope"] = "historical_saved_fixture" if reuse else "current_run"
-        selected = _generations(_read(output / "receiver" / f"generation-{version}.json"), routes, version)
+        compression["measurement_scope"] = (
+            "historical_saved_fixture"
+            if reuse
+            else ("reused_v1_delta" if repeat_single and step > 1 else "current_run")
+        )
+        expected_gen_ver = 0 if update.get("reverse") else publication["target_version"]
+        selected = _generations(
+            _read(output / "receiver" / f"generation-{step}.json"),
+            routes,
+            expected_gen_ver,
+            dp_attention=config.dp_attention,
+        )
         versions.append(
             {
-                "version": version,
+                "version": step,
+                "publication_version": row["version"],
+                "reverse": bool(update.get("reverse", False)),
                 "frame_bytes": publication["frame_bytes"],
                 "sender_payload_checksum_format": checksum,
                 "receiver_skip_payload_hash": arm["skip_payload_hash"],
@@ -1160,6 +1620,21 @@ def _arm_report(output, arm, oracle_records):
                         "plain_copy_s",
                         "prepare_s",
                         "pause_s",
+                        "encoded_cache_build_s",
+                        "prepared_cache_layout_s",
+                        "prepared_cache_build_s",
+                        "plan_validate_s",
+                        "tensor_prepare_s",
+                        "raw_pack_s",
+                        "metadata_prepare_s",
+                        "apply_identity_s",
+                        "matrix_enqueue_s",
+                        "refresh_images_s",
+                        "apply_completion_wait_s",
+                        "decoded_buffers",
+                        "decoded_scratch_bytes",
+                        "compressed_input_h2d_bytes",
+                        "decoder_metadata_h2d_bytes",
                         "kernel_prepare_s",
                         "kernel_cache_misses",
                         "kernel_cache_reused",
@@ -1176,7 +1651,7 @@ def _arm_report(output, arm, oracle_records):
     if not versions:
         raise ValueError("No fixture updates")
     comparison = (
-        _compare(selected, _generations(oracle_records, routes))
+        _compare(selected, _generations(oracle_records, routes, dp_attention=config.dp_attention))
         if oracle_records is not None
         else {"status": "NOT_RUN", "reason": "Final target oracle disabled; use --validate-final-target"}
     )
@@ -1197,9 +1672,18 @@ def _arm_report(output, arm, oracle_records):
     }
 
 
-def _write_report(output: Path, arms, validate_final_target=True):
+def _write_report(output: Path, arms, config: BenchmarkConfig, validate_final_target=True, total_versions=None):
     oracle = _read(output / "oracle" / "target-generation.json") if validate_final_target else None
-    reports = [_arm_report(output / "arms" / arm["name"], arm, oracle) for arm in arms]
+    reports = [
+        _arm_report(
+            output / "arms" / arm["name"],
+            arm,
+            oracle,
+            config=config,
+            total_versions=total_versions,
+        )
+        for arm in arms
+    ]
     status = (
         ("PASS" if all(arm["status"] == "PASS" for arm in reports) else "FAILED")
         if validate_final_target
@@ -1326,7 +1810,13 @@ def _end_to_end(args):
     else:
         records.append({"phase": "oracle", "status": "NOT_RUN", "reason": "--validate-final-target not selected"})
         _save(args.output / "workflow.json", {"arms": args.arms, "phases": records})
-    _write_report(args.output, args.arms, validate_final_target=args.validate_final_target)
+    _write_report(
+        args.output,
+        args.arms,
+        config=BENCHMARK_CONFIGS[args.config],
+        validate_final_target=args.validate_final_target,
+        total_versions=args.versions,
+    )
     print((args.output / "REPORT.md").read_text(), flush=True)
 
 
@@ -1365,7 +1855,19 @@ def _run_nsys(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    config_help = "; ".join(f"{name}: {cfg.description}" for name, cfg in BENCHMARK_CONFIGS.items())
+    parser.add_argument(
+        "--config",
+        choices=tuple(BENCHMARK_CONFIGS),
+        default="glm5.2",
+        help=f"Rollout serving config ({config_help})",
+    )
     parser.add_argument("--model", type=Path, required=True, help="Existing NVFP4 HF serving checkpoint")
+    parser.add_argument(
+        "--draft-model",
+        type=Path,
+        help="Optional speculative draft checkpoint (defaults to --model when config enables self-draft; omitted otherwise)",
+    )
     parser.add_argument("--output", type=Path, help="New output directory; generated automatically if omitted")
     parser.add_argument(
         "--prepared-inputs", type=Path, help="Create or reuse a completed input cache; defaults to OUTPUT/inputs"
@@ -1394,6 +1896,16 @@ def main():
     )
     parser.add_argument("--versions", type=int, default=3)
     parser.add_argument(
+        "--changed-density",
+        type=float,
+        help="Synthesize deterministic sparse XOR deltas directly at this changed-byte fraction (e.g. 0.008)",
+    )
+    parser.add_argument(
+        "--repeat-single-delta",
+        action="store_true",
+        help="Encode one publication (v1) and replay it across --versions consecutive receiver steps via reverse toggles",
+    )
+    parser.add_argument(
         "--nsys",
         action="store_true",
         help="Launch Nsight Systems with CPU/GIL/CUDA tracing for one warm receiver update",
@@ -1410,10 +1922,23 @@ def main():
         "--ratio", type=float, default=0.002, help="CPU Zstd calibration target for synthetic mutation rate"
     )
     parser.add_argument(
-        "--ports", type=int, nargs="+", default=[31000, 31100], help="Two ports: two EP4 engines; one port: EP8"
+        "--ports",
+        type=int,
+        nargs="+",
+        help="Engine TCP port(s); defaults to the selected --config's default ports",
     )
     parser.add_argument("--startup-timeout", type=float, default=3600)
     args = parser.parse_args()
+    cfg = BENCHMARK_CONFIGS[args.config]
+    if args.ports is None:
+        args.ports = list(cfg.default_ports)
+    if len(args.ports) not in cfg.allowed_engine_counts:
+        allowed = ", ".join(str(count) for count in cfg.allowed_engine_counts)
+        parser.error(f"--config {cfg.name} requires {allowed} engine port(s)")
+    if args.changed_density is not None and not 0 < args.changed_density <= 1.0:
+        parser.error("--changed-density must be in (0, 1]")
+    if args.validate_final_target and (args.changed_density is not None or args.repeat_single_delta):
+        parser.error("--validate-final-target requires full prepared inputs and distinct versions")
     if args.reuse_fixtures:
         if not (args.prepared_inputs and args.reuse_producer_spec and args.reuse_producer_spec_sha256):
             parser.error("--reuse-fixtures requires --prepared-inputs and both --reuse-producer-spec options")
@@ -1424,6 +1949,10 @@ def main():
     elif args.reuse_producer_spec or args.reuse_producer_spec_sha256:
         parser.error("--reuse-producer-spec options require --reuse-fixtures")
     args.model = args.model.resolve(strict=True)
+    if args.draft_model is not None:
+        args.draft_model = args.draft_model.resolve(strict=True)
+    elif cfg.default_draft_self:
+        args.draft_model = args.model
     args.output = (
         args.output or Path("gpu-delta-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f"))
     ).resolve()

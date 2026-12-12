@@ -16,6 +16,7 @@ These `GPU_DELTA_*` variables are development/debug controls, not a stable confi
 | --- | --- |
 | `GPU_DELTA_CODEC=bitcomp-zstd` | Trainer codec for ordinary learned updates, one of the [user guide's codecs](../../../docs/advanced/gpu-delta-weight-transfer.md#usage). Read once at launch; receivers take the codec from each authenticated publication. |
 | `GPU_DELTA_INITIAL_SYNC_CODEC=bitcomp-zstd` | Trainer codec for initial sync, engine recovery, checkpoint companions and eval snapshots. |
+| `GPU_DELTA_FRAME_BYTES=1048576` | Trainer inner frame size in bytes (integer in `(0, 4 MiB]`, default 1 MiB). Receivers read the publication's `frame_bytes` from each authenticated manifest. |
 | `GPU_DELTA_SKIP_PAYLOAD_HASH=0` | `1` makes the trainer write publications without owner-file SHA256 (`payload_checksum_format="none"`), which [requesters follow](../../../docs/advanced/gpu-delta-weight-transfer.md#activation-and-failures). A trainer-only variable: launch validation and each trainer reject values other than `0` and `1`. See the receiver's [payload verification](../../../miles/backends/sglang_utils/gpu_delta/README.md#configuration-and-observations). |
 
 Receiver variables are in the receiver's
@@ -56,22 +57,49 @@ See [NVIDIA's DE requirements](https://docs.nvidia.com/cuda/nvcomp/decompression
 
 ## End-to-end benchmark from an HF base
 
-The benchmark needs only an existing NVFP4 serving checkpoint with bundled MTP, which it
-never modifies:
+`tests/manual/gpu_delta/bench_gpu_delta.py` ships two first-class rollout configs selected via
+`--config` (`BENCHMARK_CONFIGS`):
+
+| `--config` | Topology & defaults | Draft model |
+| --- | --- | --- |
+| `glm5.2` (default) | Two TP4/attention-DP4/EP4 engines (or one TP8/DP8/EP8 engine with one `--ports` value), FlashMLA DSA, CuTe DSL NVFP4 W4A16, lean decode CG (`bs=[1]`) | Bundled EAGLE MTP from `--model` (override via `--draft-model`) |
+| `k3.1` | One TP8 / EP2×ETP4 / DCP8 engine, FlashMLA DSA, FlashInfer CuTe DSL NVFP4 W4A16, HiCache (`write_through`), lean decode CG (`bs=[8]`) | Disabled by default (pass `--draft-model` to enable DFLASH2) |
+
+Each config needs only an existing NVFP4 serving checkpoint, which the benchmark never modifies:
 
 ```bash
 export PYTHONPATH=/workspace/sglang/python:/workspace/miles
-python tests/manual/gpu_delta/bench_gpu_delta.py --model /models/GLM5.2-NVFP4 \
-  --output /data/gpu-delta/new-run --prepared-inputs /data/gpu-delta/prepared-inputs
+
+# GLM-5.2 (default config)
+python tests/manual/gpu_delta/bench_gpu_delta.py \
+  --config glm5.2 \
+  --model /models/GLM5.2-NVFP4 \
+  --output /data/gpu-delta/glm5-run \
+  --prepared-inputs /data/gpu-delta/glm5-inputs
+
+# Kimi-K3.1-Pro (0.8% synthetic RL update density, single delta replayed across 3 steps)
+python tests/manual/gpu_delta/bench_gpu_delta.py \
+  --config k3.1 \
+  --model /models/Kimi-K3.1-Pro-NVFP4-W4A16-e4m3-256 \
+  --changed-density 0.008 \
+  --repeat-single-delta \
+  --versions 3 \
+  --codecs bitcomp-zstd \
+  --hashing on \
+  --output /data/gpu-delta/k31-run
 ```
 
 - `--output` must be new. `--prepared-inputs` (default `OUTPUT/inputs`) builds or reuses
   the inventory and cumulative versions; three versions take two canonical copies plus one
-  full checkpoint. Codec, hashing, frame size and sender GPUs can change without a rebuild.
-- Defaults: two serial Bitcomp-Zstd arms with payload hashing on and off, 1 MiB frames,
-  three versions and two TP4/attention-DP4/EP4 engines (one `--ports` value: one TP8
-  engine), set by `--codecs`, `--hashing`, `--frame-bytes`, `--versions` and `--ports`.
-  Versions are deterministic mantissa/packed-FP4 mutations calibrated by `--ratio`.
+  full checkpoint (or only `inventory.json` with `--changed-density`). Codec, hashing,
+  frame size and sender GPUs can change without a rebuild.
+- Defaults: two serial `bitcomp-zstd` arms with payload hashing on and off, 1 MiB frames,
+  and three versions, controlled by `--codecs`, `--hashing`, `--frame-bytes`, `--versions`
+  and `--ports`. Versions are deterministic mantissa/packed-FP4 mutations calibrated by
+  `--ratio`, or exact sparse XOR masks at a target changed-byte density via
+  `--changed-density` (seeded identically across codec arms). `--repeat-single-delta`
+  encodes one publication (`v1`) and replays it across `--versions` consecutive steps via
+  XOR `reverse` toggles (`False`, `True`, `False`).
 - Arms encode with the production `GpuBatchEncoder` and `PublicationWriter` over simple HF
   ownership on `--sender-gpus` (no Megatron export or distributed gather); fresh receivers
   then prepare, apply and resume each version. `--validate-final-target` compares final
@@ -85,7 +113,7 @@ python tests/manual/gpu_delta/bench_gpu_delta.py --model /models/GLM5.2-NVFP4 \
 on fresh receivers; fresh encoding remains the mode for sender performance:
 
 ```bash
-python tests/manual/gpu_delta/bench_gpu_delta.py --model /models/GLM5.2-NVFP4 \
+python tests/manual/gpu_delta/bench_gpu_delta.py --config glm5.2 --model /models/GLM5.2-NVFP4 \
   --prepared-inputs /data/gpu-delta/prepared-inputs --output /data/gpu-delta/new-replay \
   --reuse-fixtures /data/gpu-delta/original-run --reuse-producer-spec-sha256 REVIEWED_SHA256 \
   --reuse-producer-spec /data/gpu-delta/original-run/producer-spec.json --codecs bitcomp-zstd --hashing on
@@ -110,7 +138,7 @@ update time excludes the lead-in. Capture stops without terminating the benchmar
 the remaining updates and cleanup. Keep profiled timings separate from ordinary measurements:
 
 ```bash
-python tests/manual/gpu_delta/bench_gpu_delta.py --model /models/GLM5.2-NVFP4 \
+python tests/manual/gpu_delta/bench_gpu_delta.py --config glm5.2 --model /models/GLM5.2-NVFP4 \
   --prepared-inputs /data/gpu-delta/prepared-inputs --output /data/gpu-delta/new-profile \
   --reuse-fixtures /data/gpu-delta/original-run --reuse-producer-spec-sha256 REVIEWED_SHA256 \
   --reuse-producer-spec /data/gpu-delta/original-run/producer-spec.json \

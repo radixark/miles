@@ -104,6 +104,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         super().__init__(args)
         self._update_codec = gpu_delta_publication.configured_codec()
         self._initial_sync_codec = gpu_delta_publication.configured_codec(initial_sync=True)
+        self._frame_bytes = gpu_delta_publication.configured_frame_bytes()
         # Trainer-only (--train-env-vars) values never reach driver admission; reject them before baseline capture.
         gpu_delta_publication.configured_skip_payload_hash()
         self.codec = self._initial_sync_codec
@@ -240,9 +241,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         if codec not in self._gpu_encoders:
             with _collective_phase("nvCOMP producer admission"):
                 device = torch.device("cuda", torch.cuda.current_device())
-                encoder = gpu_delta_encoder.GpuBatchEncoder(
-                    device, frame_bytes=gpu_delta_publication.FRAME_BYTES, codec=codec
-                )
+                encoder = gpu_delta_encoder.GpuBatchEncoder(device, frame_bytes=self._frame_bytes, codec=codec)
             self._gpu_encoders[codec] = encoder
         return self._gpu_encoders[codec]
 

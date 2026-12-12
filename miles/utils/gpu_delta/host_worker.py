@@ -15,6 +15,8 @@ import json
 import math
 import mmap
 import os
+import platform
+import queue
 import re
 import select
 import signal
@@ -56,9 +58,88 @@ TENSOR_DTYPE = np.dtype(
 _NATURAL_SPLIT = re.compile(r"(\d+)")
 # 512 KiB chunks keep each read slice L2-resident for immediate incremental SHA-256 without a second DRAM pass.
 _READ_HASH_CHUNK_BYTES = 512 << 10
+# Larger 2 MiB chunks for pipelined read+hash amortize readinto syscalls while staying LLC-resident.
+_READ_HASH_PIPELINE_CHUNK_BYTES = 2 << 20
+_READ_HASH_PIPELINE_MIN_BYTES = 4 << 20
 _GIL_RELEASE_COPY_BYTES = 256 << 10
 _ZSTD_DIRECT_MIN_BYTES = 1 << 20
 _PR_SET_PDEATHSIG = 1
+_MPOL_DEFAULT = 0
+_MPOL_INTERLEAVE = 3
+_SET_MEMPOLICY_SYSCALL = {"x86_64": 238, "aarch64": 237}
+_NUMA_INTERLEAVE_STATE = None
+
+
+def _parse_online_nodes(spec: str) -> list[int]:
+    """Parse Linux sysfs node list strings such as ``'0-3'`` or ``'0,2-3'`` into sorted node IDs."""
+    nodes = []
+    for part in spec.strip().split(","):
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            nodes.extend(range(int(lo), int(hi) + 1))
+        else:
+            nodes.append(int(part))
+    return nodes
+
+
+def _numa_interleave_config():
+    """Return ``(libc, sysno, nodemask_array, maxnode)`` on multi-NUMA Linux, else ``None``."""
+    global _NUMA_INTERLEAVE_STATE
+    if _NUMA_INTERLEAVE_STATE is not None:
+        return _NUMA_INTERLEAVE_STATE or None
+    if sys.platform != "linux":
+        _NUMA_INTERLEAVE_STATE = False
+        return None
+    sysno = _SET_MEMPOLICY_SYSCALL.get(platform.machine())
+    if sysno is None:
+        _NUMA_INTERLEAVE_STATE = False
+        return None
+    try:
+        nodes = _parse_online_nodes(Path("/sys/devices/system/node/online").read_text())
+        if len(nodes) < 2:
+            _NUMA_INTERLEAVE_STATE = False
+            return None
+        word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
+        n_words = max(nodes) // word_bits + 1
+        mask = (ctypes.c_ulong * n_words)()
+        for node in nodes:
+            mask[node // word_bits] |= 1 << (node % word_bits)
+        libc = ctypes.CDLL(None, use_errno=True)
+        _NUMA_INTERLEAVE_STATE = (libc, sysno, mask, n_words * word_bits)
+        return _NUMA_INTERLEAVE_STATE
+    except (OSError, ValueError, AttributeError):
+        _NUMA_INTERLEAVE_STATE = False
+        return None
+
+
+@contextlib.contextmanager
+def _numa_interleave():
+    """Temporarily interleave tmpfs page allocation across all online NUMA nodes.
+
+    On multi-NUMA GPU hosts, default ``posix_fallocate`` places the entire shared ``prepared``
+    arena on one NUMA node, forcing remote GPUs over inter-socket links and saturating a single
+    memory controller during pause H2D. Interleaving balances H2D across all DRAM controllers
+    while keeping ``posix_fallocate``'s upfront ``ENOSPC`` reservation. Falls back silently if
+    mempolicy syscalls are unavailable or blocked by seccomp.
+    """
+    config = _numa_interleave_config()
+    if config is None:
+        yield
+        return
+    libc, sysno, mask, maxnode = config
+    applied = False
+    try:
+        applied = libc.syscall(sysno, _MPOL_INTERLEAVE, ctypes.byref(mask), ctypes.c_ulong(maxnode)) == 0
+    except (OSError, AttributeError):
+        applied = False
+    try:
+        yield
+    finally:
+        if applied:
+            with contextlib.suppress(OSError, AttributeError):
+                libc.syscall(sysno, _MPOL_DEFAULT, None, ctypes.c_ulong(0))
 
 
 def retryable_prepare_errno(error):
@@ -203,8 +284,12 @@ def _reserve_cache(directory, previous, size, metrics, kind):
     with path.open("xb+") as target:
         if capacity:
             # Reserve pages once per capacity generation; fitting updates never
-            # truncate or resize the retained cache inode.
-            os.posix_fallocate(target.fileno(), 0, capacity)
+            # truncate or resize the retained cache inode. Interleave the shared
+            # prepared arena across online NUMA nodes so all local GPUs see uniform
+            # H2D memory bandwidth during pause.
+            policy = _numa_interleave() if kind == "prepared" else contextlib.nullcontext()
+            with policy:
+                os.posix_fallocate(target.fileno(), 0, capacity)
         identity = _identity(os.fstat(target.fileno()))
     metrics[f"host_{kind}_cache_allocation_s"] += time.perf_counter() - started
     metrics[f"host_{kind}_cache_allocation_calls"] += 1
@@ -217,73 +302,127 @@ def _reserve_cache(directory, previous, size, metrics, kind):
     }
 
 
+@annotate("gpu_delta.host.sha256_worker")
+def _hash_stream_worker(destination, chunk_queue, expected_sha256):
+    digest = hashlib.sha256()
+    hash_s = 0.0
+    while True:
+        item = chunk_queue.get()
+        if item is None:
+            break
+        start, end = item
+        t0 = time.perf_counter()
+        digest.update(destination[start:end])
+        hash_s += time.perf_counter() - t0
+    if digest.hexdigest() != expected_sha256:
+        raise ValueError("delta payload SHA256 mismatch")
+    return hash_s
+
+
 @annotate("gpu_delta.host.read_verify_worker")
-def _read_verify_payload(source, destination, expected, skip_payload_hash):
+def _read_verify_payload(source, destination, expected, skip_payload_hash, chunk_queue=None):
     read_s = 0.0
     hash_s = 0.0
-    digest = None if skip_payload_hash else hashlib.sha256()
-    with source.open("rb", buffering=0) as incoming:
-        before = os.fstat(incoming.fileno())
-        if before.st_size != expected["nbytes"]:
-            raise ValueError("delta payload size mismatch")
-        total = len(destination)
-        position = 0
-        if digest is None:
-            started = time.perf_counter()
-            while position < total:
-                count = incoming.readinto(destination[position:])
-                if not count:
-                    raise ValueError("truncated delta payload")
-                position += count
-            read_s = time.perf_counter() - started
-        else:
-            # Hash each retained slice while it is still L2-hot, never rereading the source file.
-            while position < total:
-                end = min(position + _READ_HASH_CHUNK_BYTES, total)
-                t0 = time.perf_counter()
-                count = incoming.readinto(destination[position:end])
-                t1 = time.perf_counter()
-                read_s += t1 - t0
-                if not count:
-                    raise ValueError("truncated delta payload")
-                digest.update(destination[position : position + count])
-                hash_s += time.perf_counter() - t1
-                position += count
-        t0 = time.perf_counter()
-        after = _stat_key(os.fstat(incoming.fileno()))
-        trailing = incoming.read(1)
-        read_s += time.perf_counter() - t0
-        if trailing or _stat_key(before) != after:
-            raise ValueError("delta payload size mismatch or source changed")
-    if digest is not None and digest.hexdigest() != expected["sha256"]:
-        raise ValueError("delta payload SHA256 mismatch")
-    return read_s, hash_s
+    digest = None if (skip_payload_hash or chunk_queue is not None) else hashlib.sha256()
+    try:
+        with source.open("rb", buffering=0) as incoming:
+            before = os.fstat(incoming.fileno())
+            if before.st_size != expected["nbytes"]:
+                raise ValueError("delta payload size mismatch")
+            total = len(destination)
+            position = 0
+            if chunk_queue is not None:
+                while position < total:
+                    end = min(position + _READ_HASH_PIPELINE_CHUNK_BYTES, total)
+                    t0 = time.perf_counter()
+                    count = incoming.readinto(destination[position:end])
+                    read_s += time.perf_counter() - t0
+                    if not count:
+                        raise ValueError("truncated delta payload")
+                    chunk_queue.put((position, position + count))
+                    position += count
+            elif digest is None:
+                started = time.perf_counter()
+                while position < total:
+                    count = incoming.readinto(destination[position:])
+                    if not count:
+                        raise ValueError("truncated delta payload")
+                    position += count
+                read_s = time.perf_counter() - started
+            else:
+                # Hash each retained slice while it is still L2-hot, never rereading the source file.
+                while position < total:
+                    end = min(position + _READ_HASH_CHUNK_BYTES, total)
+                    t0 = time.perf_counter()
+                    count = incoming.readinto(destination[position:end])
+                    t1 = time.perf_counter()
+                    read_s += t1 - t0
+                    if not count:
+                        raise ValueError("truncated delta payload")
+                    digest.update(destination[position : position + count])
+                    hash_s += time.perf_counter() - t1
+                    position += count
+            t0 = time.perf_counter()
+            after = _stat_key(os.fstat(incoming.fileno()))
+            trailing = incoming.read(1)
+            read_s += time.perf_counter() - t0
+            if trailing or _stat_key(before) != after:
+                raise ValueError("delta payload size mismatch or source changed")
+        if digest is not None and digest.hexdigest() != expected["sha256"]:
+            raise ValueError("delta payload SHA256 mismatch")
+        return read_s, hash_s
+    finally:
+        if chunk_queue is not None:
+            chunk_queue.put(None)
 
 
 @annotate("gpu_delta.host.read_verify")
 def _read_verify_payloads(publication, backing, file_spans, definitions, pool, metrics, skip_payload_hash):
     started = time.perf_counter()
-    futures = []
+    # Pipeline file reads with SHA-256 on paired worker threads only when the pool has headroom
+    # for both readers and hashers concurrently (guaranteed deadlock-free).
+    can_pipeline = not skip_payload_hash and len(definitions) > 0 and 2 * len(definitions) <= pool.workers
+    read_futures = []
+    hash_futures = []
+    all_futures = []
     try:
         for (name, record), (start, size) in zip(definitions.items(), file_spans, strict=True):
             source = (publication.parent / name).resolve(strict=True)
             if source.parent != publication.parent:
                 raise ValueError("delta payload escapes immutable publication")
-            futures.append(
-                pool.executor.submit(
+            target_view = backing[start : start + size]
+            if can_pipeline and size >= _READ_HASH_PIPELINE_MIN_BYTES:
+                chunk_queue = queue.Queue(maxsize=4)
+                rf = pool.executor.submit(
                     _read_verify_payload,
                     source,
-                    backing[start : start + size],
+                    target_view,
+                    record,
+                    skip_payload_hash,
+                    chunk_queue,
+                )
+                hf = pool.executor.submit(_hash_stream_worker, target_view, chunk_queue, record["sha256"])
+                read_futures.append(rf)
+                hash_futures.append(hf)
+                all_futures.extend((rf, hf))
+            else:
+                rf = pool.executor.submit(
+                    _read_verify_payload,
+                    source,
+                    target_view,
                     record,
                     skip_payload_hash,
                 )
-            )
-        for future in futures:
+                read_futures.append(rf)
+                all_futures.append(rf)
+        for future in read_futures:
             read_s, hash_s = future.result()
             metrics["host_encoded_cache_read_worker_sum_s"] += read_s
             metrics["host_encoded_cache_sha256_worker_sum_s"] += hash_s
+        for future in hash_futures:
+            metrics["host_encoded_cache_sha256_worker_sum_s"] += future.result()
     except BaseException:
-        wait(futures)  # Submitted readers own views into backing until they finish.
+        wait(all_futures)  # Submitted readers and hashers own views into backing until they finish.
         raise
     metrics["host_encoded_cache_read_hash_s"] = time.perf_counter() - started
 
@@ -1123,7 +1262,7 @@ class HostBuilder(_MetadataMapping):
             for key in ("base_stream_id", "base_version", "stream_id", "target_version", "plan_digest")
         ):
             raise ValueError("publication header differs from prepare request")
-        index["publication"] = expected | {"codec": manifest["codec"]}
+        index["publication"] = expected | {"codec": manifest["codec"], "frame_bytes": manifest["frame_bytes"]}
         definitions = {}
         for record in manifest["files"]:
             if record["nbytes"] < 0:

@@ -349,6 +349,19 @@ def configured_codec(initial_sync: bool = False) -> str:
     return codec
 
 
+def configured_frame_bytes() -> int:
+    """Configured inner frame size for trainer encoders, defaulting to 1 MiB."""
+    raw = os.environ.get("GPU_DELTA_FRAME_BYTES")
+    if raw is None:
+        return FRAME_BYTES
+    try:
+        frame_bytes = int(raw)
+    except ValueError as error:
+        raise ValueError("GPU_DELTA_FRAME_BYTES must be a positive integer at most 4 MiB") from error
+    validate_frame_bytes(frame_bytes)
+    return frame_bytes
+
+
 def configured_skip_payload_hash() -> bool:
     value = os.environ.get("GPU_DELTA_SKIP_PAYLOAD_HASH", "0")
     if value == "0":
@@ -447,6 +460,7 @@ class PublicationWriter:
         self._offset = 0
         self._lock = threading.Lock()
         self._entries: dict[str, dict] = {}
+        self._hash_pool: ThreadPoolExecutor | None = None
 
     def add_raw_xor_tensor(self, name, mask, spec):
         """Write an uncompressed scalar/vector XOR mask, omitting all-zero masks."""
@@ -516,9 +530,18 @@ class PublicationWriter:
                 self._hash.update(padding)
             self._offset += pad
         offset = self._offset
-        self._file.write(payload)
-        if self._hash is not None:
-            self._hash.update(payload)
+        if self._hash is not None and len(payload) >= (4 << 20):
+            if self._hash_pool is None:
+                self._hash_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-delta-sha256")
+            hash_future = self._hash_pool.submit(self._hash.update, payload)
+            try:
+                self._file.write(payload)
+            finally:
+                hash_future.result()
+        else:
+            self._file.write(payload)
+            if self._hash is not None:
+                self._hash.update(payload)
         self._offset = offset + len(payload)
         return offset
 
@@ -528,6 +551,9 @@ class PublicationWriter:
             os.fsync(self._file.fileno())
             size = self._offset
             self._file.close()
+            if self._hash_pool is not None:
+                self._hash_pool.shutdown(wait=True)
+                self._hash_pool = None
             entries = sorted(self._entries.values(), key=lambda entry: entry["name"])
             self._entries.clear()
             shard = {
@@ -551,6 +577,9 @@ class PublicationWriter:
     def close(self) -> None:
         with self._lock:
             self._file.close()
+            if self._hash_pool is not None:
+                self._hash_pool.shutdown(wait=True)
+                self._hash_pool = None
 
 
 @dataclass(frozen=True)

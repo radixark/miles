@@ -53,9 +53,9 @@ The codecs are `snappy-zstd`, `lz4-zstd`, `lz4`, `bitcomp-zstd` (default) and `b
 `lz4` and `bitcomp` skip both outer stages. Bitcomp always uses the sparse algorithm with
 lossless U8 bytes and no quantization; LZ4 uses byte input with bitshuffle disabled.
 Neither adds a weight-layout transform. Scalars and vectors carry uncompressed XOR masks;
-the `overwrite` encoding belongs to disk-delta. The trainer reads `GPU_DELTA_CODEC` and
-`GPU_DELTA_INITIAL_SYNC_CODEC` once at launch (see the development guide); receivers take
-the codec from each authenticated manifest. GPU-delta does not require Blackwell: only
+the `overwrite` encoding belongs to disk-delta. The trainer reads `GPU_DELTA_CODEC`, `GPU_DELTA_INITIAL_SYNC_CODEC` and `GPU_DELTA_FRAME_BYTES`
+once at launch (see the development guide); receivers take the codec and frame size from each
+authenticated manifest. GPU-delta does not require Blackwell: only
 Snappy and LZ4 decoding use the SM100/SM103 decompression engine, and model or backend
 kernels keep their own hardware requirements.
 
@@ -115,8 +115,8 @@ fallback.
 `--update-weight-buffer-size` bounds each canonical input batch; a larger single tensor
 stands alone. An owner's complete compact inner-codec payload must fit in HBM through
 finalization, and host snapshots must fit in RAM; there is no out-of-memory fallback.
-Inner frames are 1 MiB; the receiver checks actual encoded and decoded lengths against
-its device limit.
+Inner frames default to 1 MiB (configurable via `GPU_DELTA_FRAME_BYTES` up to 4 MiB); the
+receiver checks actual encoded and decoded lengths against its device limit.
 
 ## Publication format
 

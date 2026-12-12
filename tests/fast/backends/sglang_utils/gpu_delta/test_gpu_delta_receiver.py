@@ -156,15 +156,15 @@ class TestCanonicalPlanCache(unittest.TestCase):
 
 class TestReceiverPreparation(unittest.TestCase):
     def test_matrix_pipelines_fence_each_slot_before_its_apply_and_reuse(self):
-        # Both branches of _apply_matrices, with recording streams.
-        for hardware in (False, True):
-            with self.subTest(hardware=hardware):
-                self._check_matrix_pipeline(hardware)
+        # All branches of _apply_matrices, with recording streams.
+        for hardware, direct in ((False, False), (False, True), (True, False)):
+            with self.subTest(hardware=hardware, direct=direct):
+                self._check_matrix_pipeline(hardware, direct)
 
-    def _check_matrix_pipeline(self, hardware):
+    def _check_matrix_pipeline(self, hardware, direct=False):
         # The io stream copies inputs for CUDA decode on the compute stream, or decodes on the DE engine itself.
         # It fills each slot; the compute stream waits for that before the batch's status gate, and a refill
-        # waits for the release two batches later.
+        # waits for the release two batches later. Direct-apply decoders keep the input slot until direct_apply finishes.
         events = []
 
         class Stream:
@@ -199,19 +199,23 @@ class TestReceiverPreparation(unittest.TestCase):
                 zero_ranges=[],
                 check_status=lambda i=i: events.append(("status", i)),
                 apply=lambda i=i: events.append(("apply", i)),
+                direct_apply=(lambda i=i: events.append(("direct", i))) if direct else None,
             )
             for i in range(4)
         ]
         with patch.object(torch.cuda, "stream", return_value=nullcontext()):
             prepared._apply_matrices()
         self.assertEqual(events[0], ("io", "wait", "compute"))
-        filled, released = ("decode", "apply") if hardware else ("copy", "decode")
+        filled = "decode" if hardware else "copy"
+        released = "apply" if hardware else ("direct" if direct else "decode")
         for i in range(4):
             slot, fill = i % 2, events.index((filled, i))
             ready = events.index(("io", "record", f"ready{slot}"), fill)
             self.assertLess(events.index(("compute", "wait", f"ready{slot}"), ready), events.index(("status", i)))
             self.assertLess(events.index(("decode", i)), events.index(("status", i)))
             self.assertLess(events.index(("status", i)), events.index(("apply", i)))
+            if direct:
+                self.assertLess(events.index(("apply", i)), events.index(("direct", i)))
             if i < 3:  # The next copy is queued before this decode; the next DE decode after this apply.
                 first, then = (("apply", i), ("decode", i + 1)) if hardware else (("copy", i + 1), ("decode", i))
                 self.assertLess(events.index(first), events.index(then))

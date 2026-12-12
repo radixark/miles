@@ -52,6 +52,7 @@ async def activate_publication(
     fault_tolerant=False,
     request_timeout=None,
     pause_mode: str | None = None,
+    reverse: bool = False,
 ):
     """Activate engines independently; settle all before advancing the trainer.
 
@@ -69,7 +70,14 @@ async def activate_publication(
     responses = await asyncio.gather(
         *[
             activate_engine(
-                client, publication, participants, session_id, weight_version, request_timeout, pause_mode=pause_mode
+                client,
+                publication,
+                participants,
+                session_id,
+                weight_version,
+                request_timeout,
+                pause_mode=pause_mode,
+                reverse=reverse,
             )
             for client, participants in zip(clients, identities.participants, strict=True)
         ],

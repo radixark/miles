@@ -382,6 +382,7 @@ class ComputedImage:
     sources: tuple[torch.Tensor, ...]
     destinations: tuple[torch.Tensor, ...]
     compute: Callable[..., tuple[torch.Tensor, ...]]
+    batch_op: str | None = None
 
     def values(self):
         with torch.no_grad():

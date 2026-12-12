@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from miles.utils.gpu_delta.transfer import resident_ctas as _resident_ctas
+
 BLOCK = 2048
 PACKED_BLOCK = 4096
 WARPS = 4
@@ -26,20 +28,11 @@ _MAX_TILES = (1 << 31) - 1
 _FAMILIES = ("packed", "word_affine", "general", "blocked_2d")
 
 
-@lru_cache(maxsize=None, typed=True)
-def _resident_ctas(kernel, device_index):
-    """One resource-residency wave, cached per loaded kernel and CUDA device."""
-    from cuda.bindings import driver
-
-    with torch.cuda.device(device_index):
-        status, blocks = driver.cuOccupancyMaxActiveBlocksPerMultiprocessor(
-            driver.CUfunction(int(kernel.function)),
-            kernel.metadata.num_warps * 32,
-            kernel.metadata.shared,
-        )
-        if status != driver.CUresult.CUDA_SUCCESS or blocks <= 0:
-            raise RuntimeError(f"CUDA occupancy query failed: status={status}, blocks={blocks}")
-        return blocks * torch.cuda.get_device_properties(device_index).multi_processor_count
+def _upload_i64_rows(rows, device):
+    """Stage a sequence of equal-length int64 row tuples into pinned memory and upload asynchronously."""
+    host = torch.empty((len(rows), len(rows[0])), dtype=torch.int64, pin_memory=True)
+    host.numpy()[:] = rows
+    return host.to(device, non_blocking=True), host
 
 
 @triton.jit(
@@ -505,8 +498,8 @@ def _xor_blocked_2d(
 
 
 @triton.jit
-def _batched_transpose_2d(pointers, metadata, error, TILE: tl.constexpr):
-    """Batched 2D-tiled bitwise 16-bit transpose-copy for CUDA 3D DerivedImages, gated on sticky error."""
+def _batched_transpose_2d(pointers, metadata, error, TILE: tl.constexpr, ELEM_BYTES: tl.constexpr):
+    """Batched 2D/3D bitwise 16-bit/32-bit transpose-copy for CUDA DerivedImages, gated on sticky error."""
     if tl.load(error) != 0:
         return
     tile = tl.program_id(0).to(tl.int64)
@@ -514,6 +507,7 @@ def _batched_transpose_2d(pointers, metadata, error, TILE: tl.constexpr):
     groups = tl.load(metadata)
     total = tl.load(metadata + groups)
     offs = tl.arange(0, TILE).to(tl.int64)
+    DTYPE: tl.constexpr = tl.uint16 if ELEM_BYTES == 2 else tl.uint32
 
     while tile < total:
         low = tl.full((), 0, tl.int64)
@@ -553,8 +547,8 @@ def _batched_transpose_2d(pointers, metadata, error, TILE: tl.constexpr):
             rt = rem2 // c_tiles
             ct = rem2 - rt * c_tiles
 
-            src = tl.load(pointers + pos + item).to(tl.pointer_type(tl.uint16))
-            dst = tl.load(pointers + pos + count + item).to(tl.pointer_type(tl.uint16))
+            src = tl.load(pointers + pos + item).to(tl.pointer_type(DTYPE))
+            dst = tl.load(pointers + pos + count + item).to(tl.pointer_type(DTYPE))
             r0 = (rt * TILE).to(tl.int64)
             c0 = (ct * TILE).to(tl.int64)
             rr = r0 + offs
@@ -570,14 +564,15 @@ def _batched_transpose_2d(pointers, metadata, error, TILE: tl.constexpr):
 
 
 @lru_cache(maxsize=None, typed=True)
-def _compiled_transpose(device_index):
-    """Load one batched 2D transpose-copy kernel per CUDA device."""
+def _compiled_transpose(device_index, elem_bytes=2):
+    """Load one batched 2D transpose-copy kernel per (CUDA device, element width)."""
     with torch.cuda.device(device_index):
         kernel = _batched_transpose_2d.warmup(
             torch.int64,
             torch.int64,
             torch.int32,
             TRANSPOSE_TILE,
+            elem_bytes,
             grid=(1, 1, 1),
             num_warps=TRANSPOSE_WARPS,
         )
@@ -585,12 +580,164 @@ def _compiled_transpose(device_index):
         return kernel
 
 
+def _launch_group(calls):
+    for call in calls:
+        call()
+
+
 def prepare_derived_transpose(images, error, cache=None):
-    """Partition 3D transposed 16-bit CUDA DerivedImages into one batched Triton launch.
+    """Partition 2D/3D transposed 16-bit and 32-bit CUDA DerivedImages into batched Triton launches.
 
     Returns ``(launch_callable_or_None, fallback_images, cache_entry_or_None)``.
     """
-    grouped = {}
+    grouped_by_width = {}
+    fallback = []
+    device = None
+    for image in images:
+        src = image.source
+        dst = image.destination
+        elem = src.element_size()
+        if (
+            src.device.type == "cuda"
+            and dst.device == src.device
+            and elem in (2, 4)
+            and dst.element_size() == elem
+            and src.ndim in (2, 3)
+            and dst.ndim == src.ndim
+            and src.shape == dst.shape
+            and src.numel() > 0
+            and (device is None or src.device == device)
+        ):
+            if src.ndim == 2:
+                s0, s1 = src.stride()
+                d0, d1 = dst.stride()
+                if s1 == 1 and d0 == 1:
+                    H, R, C = 1, src.shape[0], src.shape[1]
+                    key = (H, R, C, 0, s0, 0, d1)
+                elif s0 == 1 and d1 == 1:
+                    # Dual transpose orientation (e.g. KDA conv1d stash copies: src=segment.t(), dst contiguous).
+                    H, R, C = 1, src.shape[1], src.shape[0]
+                    key = (H, R, C, 0, s1, 0, d0)
+                else:
+                    fallback.append(image)
+                    continue
+            else:
+                s0, s1, s2 = src.stride()
+                d0, d1, d2 = dst.stride()
+                if s2 == 1 and d1 == 1:
+                    H, R, C = src.shape
+                    key = (H, R, C, s0, s1, d0, d2)
+                elif s1 == 1 and d2 == 1:
+                    H, C, R = src.shape
+                    key = (H, R, C, s0, s2, d0, d1)
+                else:
+                    fallback.append(image)
+                    continue
+            device = src.device
+            bucket = grouped_by_width.setdefault(elem, {})
+            bucket.setdefault(key, ([], []))[0].append(src.data_ptr())
+            bucket[key][1].append(dst.data_ptr())
+        else:
+            fallback.append(image)
+    if not grouped_by_width:
+        return None, fallback, cache
+
+    cache_key = (
+        device.index,
+        error.data_ptr(),
+        tuple(
+            (elem, tuple((key, tuple(srcs), tuple(dsts)) for key, (srcs, dsts) in grouped.items()))
+            for elem, grouped in sorted(grouped_by_width.items())
+        ),
+    )
+    if cache is not None and cache[0] == cache_key:
+        return cache[1], fallback, cache
+
+    calls = []
+    retained = []
+    for elem, grouped in sorted(grouped_by_width.items()):
+        pointers_list = []
+        records = []
+        pos = 0
+        first = 0
+        for (H, R, C, src_h, src_r, dst_h, dst_c), (srcs, dsts) in grouped.items():
+            count = len(srcs)
+            r_tiles = triton.cdiv(R, TRANSPOSE_TILE)
+            c_tiles = triton.cdiv(C, TRANSPOSE_TILE)
+            end = first + count * H * r_tiles * c_tiles
+            if end > _MAX_TILES:
+                return None, list(images), cache
+            records.append((count, pos, first, end, H, R, C, src_h, src_r, dst_h, dst_c, r_tiles, c_tiles))
+            pointers_list.extend(srcs)
+            pointers_list.extend(dsts)
+            pos += 2 * count
+            first = end
+        meta_values = [len(records)] + [0] * (2 * len(records))
+        for i, rec in enumerate(records):
+            meta_values[1 + i] = rec[3]
+            meta_values[1 + len(records) + i] = len(meta_values)
+            meta_values.extend(rec)
+        host_ptrs = torch.tensor(pointers_list, dtype=torch.int64, pin_memory=True)
+        host_meta = torch.tensor(meta_values, dtype=torch.int64, pin_memory=True)
+        dev_ptrs = host_ptrs.to(device, non_blocking=True)
+        dev_meta = host_meta.to(device, non_blocking=True)
+        kernel = _compiled_transpose(device.index, elem)
+        calls.append(partial(kernel[(first, 1, 1)], dev_ptrs, dev_meta, error))
+        retained.extend((dev_ptrs, dev_meta, host_ptrs, host_meta))
+    launch = calls[0] if len(calls) == 1 else partial(_launch_group, tuple(calls))
+    return launch, fallback, (cache_key, launch, tuple(retained))
+
+
+@triton.jit(do_not_specialize=["srcs", "dsts", "nbytes", "error", "count"])
+def _batched_gated_copy(srcs, dsts, nbytes, error, count, BLOCK: tl.constexpr):
+    """Copy contiguous CUDA PreparedCopy buffers in one launch behind the sticky error gate."""
+    if tl.load(error) != 0:
+        return
+    pid = tl.program_id(0)
+    if pid < count:
+        src_addr = tl.load(srcs + pid)
+        dst_addr = tl.load(dsts + pid)
+        length = tl.load(nbytes + pid)
+        src_u8 = src_addr.to(tl.pointer_type(tl.uint8))
+        dst_u8 = dst_addr.to(tl.pointer_type(tl.uint8))
+        if ((src_addr & 3) == 0) & ((dst_addr & 3) == 0) & ((length & 3) == 0):
+            words = length // 4
+            src_u32 = tl.multiple_of(src_addr.to(tl.pointer_type(tl.uint32)), 4)
+            dst_u32 = tl.multiple_of(dst_addr.to(tl.pointer_type(tl.uint32)), 4)
+            offs = tl.arange(0, BLOCK)
+            for base in range(0, words, BLOCK):
+                idx = base + offs
+                mask = idx < words
+                tl.store(dst_u32 + idx, tl.load(src_u32 + idx, mask, other=0), mask)
+        else:
+            offs = tl.arange(0, BLOCK)
+            for base in range(0, length, BLOCK):
+                idx = base + offs
+                mask = idx < length
+                tl.store(dst_u8 + idx, tl.load(src_u8 + idx, mask, other=0), mask)
+
+
+@lru_cache(maxsize=None, typed=True)
+def _compiled_gated_copy(device_index):
+    with torch.cuda.device(device_index):
+        kernel = _batched_gated_copy.warmup(
+            torch.int64,
+            torch.int64,
+            torch.int64,
+            torch.int32,
+            1,
+            BLOCK=512,
+            grid=(1, 1, 1),
+            num_warps=4,
+        )
+        _ = kernel.run
+        return kernel
+
+
+def prepare_gated_copies(images, error):
+    """Batch contiguous CUDA PreparedCopy / DerivedImage refreshes into one error-gated Triton launch."""
+    srcs, dsts, lengths = [], [], []
+    kept_sources = []
     fallback = []
     device = None
     for image in images:
@@ -599,62 +746,208 @@ def prepare_derived_transpose(images, error, cache=None):
         if (
             src.device.type == "cuda"
             and dst.device == src.device
-            and src.element_size() == 2
-            and dst.element_size() == 2
-            and src.ndim == 3
-            and dst.ndim == 3
+            and src.dtype == dst.dtype
             and src.shape == dst.shape
-            and src.stride(2) == 1
-            and dst.stride(1) == 1
+            and src.is_contiguous()
+            and dst.is_contiguous()
             and src.numel() > 0
             and (device is None or src.device == device)
         ):
             device = src.device
-            H, R, C = src.shape
-            key = (H, R, C, src.stride(0), src.stride(1), dst.stride(0), dst.stride(2))
-            grouped.setdefault(key, ([], []))[0].append(src.data_ptr())
-            grouped[key][1].append(dst.data_ptr())
+            srcs.append(src.data_ptr())
+            dsts.append(dst.data_ptr())
+            lengths.append(src.numel() * src.element_size())
+            kept_sources.append(src)
         else:
             fallback.append(image)
-    if not grouped:
+    if len(srcs) < 2:
+        return None, list(images), None
+    count = len(srcs)
+    dev, host = _upload_i64_rows((srcs, dsts, lengths), device)
+    kernel = _compiled_gated_copy(device.index)
+    launch = partial(kernel[(count, 1, 1)], dev[0], dev[1], dev[2], error, count)
+    return launch, fallback, (dev, host, tuple(kept_sources))
+
+
+@triton.jit(do_not_specialize=["norms", "projs", "dst_bf16s", "dst_fp32s", "lengths", "error", "count"])
+def _batched_score_mul(
+    norms,
+    projs,
+    dst_bf16s,
+    dst_fp32s,
+    lengths,
+    error,
+    count,
+    NORM_BF16: tl.constexpr,
+    PROJ_BF16: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Batched Kimi-K3 attention-residual score refresh: (norm.float() * proj.float()) -> (bf16, fp32)."""
+    if tl.load(error) != 0:
+        return
+    pid = tl.program_id(0)
+    if pid < count:
+        norm_dtype: tl.constexpr = tl.bfloat16 if NORM_BF16 else tl.float32
+        proj_dtype: tl.constexpr = tl.bfloat16 if PROJ_BF16 else tl.float32
+        n_ptr = tl.load(norms + pid).to(tl.pointer_type(norm_dtype))
+        p_ptr = tl.load(projs + pid).to(tl.pointer_type(proj_dtype))
+        b_ptr = tl.load(dst_bf16s + pid).to(tl.pointer_type(tl.bfloat16))
+        f_ptr = tl.load(dst_fp32s + pid).to(tl.pointer_type(tl.float32))
+        length = tl.load(lengths + pid)
+        offs = tl.arange(0, BLOCK)
+        for base in range(0, length, BLOCK):
+            idx = base + offs
+            mask = idx < length
+            score = tl.load(n_ptr + idx, mask, other=0).to(tl.float32) * tl.load(p_ptr + idx, mask, other=0).to(
+                tl.float32
+            )
+            tl.store(b_ptr + idx, score.to(tl.bfloat16), mask)
+            tl.store(f_ptr + idx, score, mask)
+
+
+@triton.jit(do_not_specialize=["srcs", "dst_bf16s", "dst_fp32s", "lengths", "error", "count"])
+def _batched_cast_bf16_fp32(srcs, dst_bf16s, dst_fp32s, lengths, error, count, BLOCK: tl.constexpr):
+    """Batched Kimi-K3 o_norm refresh: shadow.to(bf16) -> dst_bf16, and optional dst_fp32 = dst_bf16.float()."""
+    if tl.load(error) != 0:
+        return
+    pid = tl.program_id(0)
+    if pid < count:
+        s_ptr = tl.load(srcs + pid).to(tl.pointer_type(tl.float32))
+        b_ptr = tl.load(dst_bf16s + pid).to(tl.pointer_type(tl.bfloat16))
+        f_addr = tl.load(dst_fp32s + pid)
+        has_fp32 = f_addr != 0
+        f_ptr = f_addr.to(tl.pointer_type(tl.float32))
+        length = tl.load(lengths + pid)
+        offs = tl.arange(0, BLOCK)
+        for base in range(0, length, BLOCK):
+            idx = base + offs
+            mask = idx < length
+            served = tl.load(s_ptr + idx, mask, other=0).to(tl.bfloat16)
+            tl.store(b_ptr + idx, served, mask)
+            if has_fp32:
+                tl.store(f_ptr + idx, served.to(tl.float32), mask)
+
+
+@lru_cache(maxsize=None, typed=True)
+def _compiled_score_mul(device_index, norm_bf16, proj_bf16):
+    with torch.cuda.device(device_index):
+        kernel = _batched_score_mul.warmup(
+            torch.int64,
+            torch.int64,
+            torch.int64,
+            torch.int64,
+            torch.int64,
+            torch.int32,
+            1,
+            NORM_BF16=norm_bf16,
+            PROJ_BF16=proj_bf16,
+            BLOCK=1024,
+            grid=(1, 1, 1),
+            num_warps=4,
+        )
+        _ = kernel.run
+        return kernel
+
+
+@lru_cache(maxsize=None, typed=True)
+def _compiled_cast_bf16_fp32(device_index):
+    with torch.cuda.device(device_index):
+        kernel = _batched_cast_bf16_fp32.warmup(
+            torch.int64,
+            torch.int64,
+            torch.int64,
+            torch.int64,
+            torch.int32,
+            1,
+            BLOCK=256,
+            grid=(1, 1, 1),
+            num_warps=4,
+        )
+        _ = kernel.run
+        return kernel
+
+
+def prepare_computed_images(images, error, cache=None):
+    """Batch eligible CUDA ComputedImages into error-gated Triton launches, cached across warm updates."""
+    mul_groups = {}  # (norm_bf16, proj_bf16) -> [(n_ptr, p_ptr, b_ptr, f_ptr, length)]
+    cast_rows = []  # (s_ptr, b_ptr, f_ptr_or_0, length)
+    fallback = []
+    device = None
+    for image in images:
+        op = image.batch_op
+        if op == "mul_bf16_fp32" and len(image.sources) == 2 and len(image.destinations) == 2:
+            norm, proj = image.sources
+            dst_bf16, dst_fp32 = image.destinations
+            n = norm.numel()
+            if (
+                n > 0
+                and norm.device.type == "cuda"
+                and (device is None or norm.device == device)
+                and norm.dtype in (torch.bfloat16, torch.float32)
+                and proj.dtype in (torch.bfloat16, torch.float32)
+                and dst_bf16.dtype == torch.bfloat16
+                and dst_fp32.dtype == torch.float32
+                and all(
+                    t.device == norm.device and t.is_contiguous() and t.numel() == n
+                    for t in (norm, proj, dst_bf16, dst_fp32)
+                )
+            ):
+                device = norm.device
+                key = (norm.dtype == torch.bfloat16, proj.dtype == torch.bfloat16)
+                mul_groups.setdefault(key, []).append(
+                    (norm.data_ptr(), proj.data_ptr(), dst_bf16.data_ptr(), dst_fp32.data_ptr(), n)
+                )
+                continue
+        elif op == "cast_bf16_fp32" and len(image.sources) == 1 and len(image.destinations) in (1, 2):
+            (src,) = image.sources
+            dst_bf16 = image.destinations[0]
+            dst_fp32 = image.destinations[1] if len(image.destinations) == 2 else None
+            n = src.numel()
+            check_tensors = (src, dst_bf16) if dst_fp32 is None else (src, dst_bf16, dst_fp32)
+            if (
+                n > 0
+                and src.device.type == "cuda"
+                and (device is None or src.device == device)
+                and src.dtype == torch.float32
+                and dst_bf16.dtype == torch.bfloat16
+                and (dst_fp32 is None or dst_fp32.dtype == torch.float32)
+                and all(t.device == src.device and t.is_contiguous() and t.numel() == n for t in check_tensors)
+            ):
+                device = src.device
+                cast_rows.append(
+                    (src.data_ptr(), dst_bf16.data_ptr(), 0 if dst_fp32 is None else dst_fp32.data_ptr(), n)
+                )
+                continue
+        fallback.append(image)
+
+    if not mul_groups and not cast_rows:
         return None, fallback, cache
 
     cache_key = (
         device.index,
         error.data_ptr(),
-        tuple((key, tuple(srcs), tuple(dsts)) for key, (srcs, dsts) in grouped.items()),
+        tuple((key, tuple(rows)) for key, rows in sorted(mul_groups.items())),
+        tuple(cast_rows),
     )
     if cache is not None and cache[0] == cache_key:
         return cache[1], fallback, cache
 
-    pointers_list = []
-    records = []
-    pos = 0
-    first = 0
-    for (H, R, C, src_h, src_r, dst_h, dst_c), (srcs, dsts) in grouped.items():
-        count = len(srcs)
-        r_tiles = triton.cdiv(R, TRANSPOSE_TILE)
-        c_tiles = triton.cdiv(C, TRANSPOSE_TILE)
-        end = first + count * H * r_tiles * c_tiles
-        if end > _MAX_TILES:
-            return None, list(images), cache
-        records.append((count, pos, first, end, H, R, C, src_h, src_r, dst_h, dst_c, r_tiles, c_tiles))
-        pointers_list.extend(srcs)
-        pointers_list.extend(dsts)
-        pos += 2 * count
-        first = end
-    meta_values = [len(records)] + [0] * (2 * len(records))
-    for i, rec in enumerate(records):
-        meta_values[1 + i] = rec[3]
-        meta_values[1 + len(records) + i] = len(meta_values)
-        meta_values.extend(rec)
-    host_ptrs = torch.tensor(pointers_list, dtype=torch.int64, pin_memory=True)
-    host_meta = torch.tensor(meta_values, dtype=torch.int64, pin_memory=True)
-    dev_ptrs = host_ptrs.to(device, non_blocking=True)
-    dev_meta = host_meta.to(device, non_blocking=True)
-    kernel = _compiled_transpose(device.index)
-    launch = partial(kernel[(first, 1, 1)], dev_ptrs, dev_meta, error)
-    return launch, fallback, (cache_key, launch, dev_ptrs, dev_meta, host_ptrs, host_meta)
+    calls = []
+    retained = []
+    for (norm_bf16, proj_bf16), rows in sorted(mul_groups.items()):
+        count = len(rows)
+        dev, host = _upload_i64_rows(list(zip(*rows, strict=True)), device)
+        kernel = _compiled_score_mul(device.index, norm_bf16, proj_bf16)
+        calls.append(partial(kernel[(count, 1, 1)], dev[0], dev[1], dev[2], dev[3], dev[4], error, count))
+        retained.extend((dev, host))
+    if cast_rows:
+        count = len(cast_rows)
+        dev, host = _upload_i64_rows(list(zip(*cast_rows, strict=True)), device)
+        kernel = _compiled_cast_bf16_fp32(device.index)
+        calls.append(partial(kernel[(count, 1, 1)], dev[0], dev[1], dev[2], dev[3], error, count))
+        retained.extend((dev, host))
+    launch = calls[0] if len(calls) == 1 else partial(_launch_group, tuple(calls))
+    return launch, fallback, (cache_key, launch, tuple(retained))
 
 
 @lru_cache(maxsize=None, typed=True)
