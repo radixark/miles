@@ -21,7 +21,7 @@ from miles.utils.workers.env_vars import POD_UID_ENV_VAR
 from miles.utils.workers.rpc.client import call as rpc_client_module
 from miles.utils.workers.rpc.client import handle as rpc_handle_module
 from miles.utils.workers.rpc.client import misc as rpc_misc_module
-from miles.utils.workers.rpc.client.handle import RpcWorkerHandle
+from miles.utils.workers.rpc.client.handle import RpcWorkerHandle, try_build_shared_rpc_calls
 from miles.utils.workers.rpc.client.misc import RpcProtocolError, RpcWorkerCallError, ServerRestartedError
 from miles.utils.workers.rpc.common.protocol import (
     BOOT_UUID_HEADER,
@@ -1581,3 +1581,64 @@ class TestWaitIdle:
                 await handle.wait_idle(timeout=5.0)
 
                 assert transport.requests >= 3
+
+
+class TestSharedRpcFanout:
+    async def test_shared_fanout_encodes_query_once_across_matching_handles(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Fanning out identical kwargs to N workers of the same class validates and JSON-encodes the query once."""
+        item = _Item(name="weights", value=42)
+        encode_calls = 0
+        original_encode_rpc_query = rpc_handle_module.encode_rpc_query
+
+        def counting_encode_rpc_query(spec: Any, kwargs: dict[str, Any]) -> Any:
+            nonlocal encode_calls
+            encode_calls += 1
+            return original_encode_rpc_query(spec, kwargs)
+
+        monkeypatch.setattr(rpc_handle_module, "encode_rpc_query", counting_encode_rpc_query)
+
+        async with (
+            _running_app(_Worker()) as app0,
+            _running_app(_Worker()) as app1,
+            _running_app(_Worker()) as app2,
+        ):
+            transports = [_HookTransport(app0), _HookTransport(app1), _HookTransport(app2)]
+            async with (
+                _handle_over(transports[0], require_stable_boot_uuid=True) as h0,
+                _handle_over(transports[1], require_stable_boot_uuid=True) as h1,
+                _handle_over(transports[2], require_stable_boot_uuid=True) as h2,
+            ):
+                calls = try_build_shared_rpc_calls([h0, h1, h2], "demo_model", {"item": item})
+                assert calls is not None
+                results = await asyncio.gather(*calls)
+
+        assert results == [item, item, item]
+        assert encode_calls == 1
+        submitted_call_ids = []
+        for transport in transports:
+            assert transport.seen[0].method == "GET" and str(transport.seen[0].url).endswith(HEALTH_PATH)
+            [submit] = [r for r in transport.seen if r.method == "POST"]
+            assert submit.headers["content-type"] == "application/json"
+            payload = json.loads(submit.content)
+            assert payload["query"] == {"item": {"name": "weights", "value": 42}}
+            submitted_call_ids.append(payload["call_id"])
+        assert len(set(submitted_call_ids)) == 3
+
+    async def test_shared_fanout_returns_none_when_handles_cannot_share_one_spec(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Mixed handle types, distinct worker classes, instance overrides, or unknown methods fall back cleanly."""
+        async with _running_app(_Worker()) as app0, _running_app(_WiderWorker()) as app1:
+            async with (
+                _handle_over(httpx.ASGITransport(app=app0), worker_cls=_Worker) as h0,
+                _handle_over(httpx.ASGITransport(app=app1), worker_cls=_WiderWorker) as h1,
+            ):
+                assert try_build_shared_rpc_calls([], "demo_default_arg", {"a": 1}) is None
+                assert try_build_shared_rpc_calls([h0, h1], "demo_default_arg", {"a": 1}) is None
+                assert try_build_shared_rpc_calls([h0], "missing_method", {}) is None
+                assert try_build_shared_rpc_calls([h0, object()], "demo_default_arg", {"a": 1}) is None  # type: ignore[list-item]
+
+                monkeypatch.setattr(h0, "demo_default_arg", lambda **_kw: None)
+                assert try_build_shared_rpc_calls([h0], "demo_default_arg", {"a": 1}) is None
