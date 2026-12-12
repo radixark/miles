@@ -239,12 +239,17 @@ def _validate_platform_args(args) -> None:
             f"({args.seq_length} / {args.context_parallel_size} = "
             f"{args.seq_length // args.context_parallel_size}) to be a multiple of 16 for torch._scaled_mm"
         )
+    # ICI weight sync sends engine EP rank i % k the whole experts of trainer rank i, k = one replica's ranks (all of
+    # them without HSDP). torchtitan's sparse mesh (pp, dp_replicate, efsdp, ep) keeps ep innermost, so EP over the k
+    # ranks (efsdp = 1) puts EP shard i % k, whole, on rank i; a smaller EP group splits each shard over efsdp
     num_trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
-    if args.expert_model_parallel_size not in (1, num_trainer_ranks):
+    replica_ranks = num_trainer_ranks // args.dp_replicate_size
+    if args.expert_model_parallel_size not in (1, replica_ranks):
         raise ValueError(
-            f"--expert-model-parallel-size {args.expert_model_parallel_size} must be 1 or the trainer's "
-            f"{num_trainer_ranks} ranks on {platform.device_type}: ICI weight sync sends each engine EP rank the "
-            "whole experts of one trainer rank, which a smaller EP group splits further over FSDP"
+            f"--expert-model-parallel-size {args.expert_model_parallel_size} must be 1 or {replica_ranks} (the "
+            f"trainer's {num_trainer_ranks} ranks / --dp-replicate-size {args.dp_replicate_size}) on "
+            f"{platform.device_type}: ICI weight sync sends each engine EP rank the whole experts of one trainer rank, "
+            "which an EP group smaller than one replica's ranks splits further over FSDP"
         )
     if args.use_dynamic_batch_size and args.max_tokens_per_gpu > args.seq_length:
         raise ValueError(

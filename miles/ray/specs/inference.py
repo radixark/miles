@@ -332,7 +332,6 @@ class InferenceEngineSpec(BaseCommandSpec):
     def env_var(self, ctx: WorkerLaunchContext) -> dict[str, str]:
         envs = compute_inference_engine_env_vars(
             ctx.args,
-            tp_size=self.server_group_config.tp_size,
             pp_size=self.server_group_config.pp_size,
             health_check_timeout_seconds=self.partial_static_meta.values["health_check_timeout_seconds"],
         )
@@ -480,9 +479,7 @@ def _compute_spec_inference_engine(
     )
 
 
-def compute_inference_engine_env_vars(
-    args, *, tp_size: int, pp_size: int, health_check_timeout_seconds: int
-) -> dict[str, str]:
+def compute_inference_engine_env_vars(args, *, pp_size: int, health_check_timeout_seconds: int) -> dict[str, str]:
     env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
         key: os.environ.get(key, default_val)
         for key, default_val in {
@@ -492,7 +489,6 @@ def compute_inference_engine_env_vars(
             "SGLANG_DG_CACHE_DIR_PER_PROCESS": "1",
             "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "false",
             "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
-            "SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2": "0" if args.colocate and tp_size > 1 else "1",
             "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
             "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
             "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",

@@ -89,7 +89,7 @@ def execute(mode: str = "", ckpt_step: int | None = None):
         "--kl-loss-coef 0.00 "
         "--kl-loss-type k1 "
         "--kl-coef 0.00 "
-        "--entropy-coef 0.00 "
+        "--entropy-coef 0.01 "  # moves the weights even at reward 0, so the resumed weights differ from HF
         "--eps-clip 0.2 "
     )
 

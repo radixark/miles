@@ -248,6 +248,15 @@ class RolloutRelatedConfig(BaseConfig):
             )
         ),
     ] = False
+    rollout_external_engine_discovery_timeout: A[
+        float,
+        Arg(
+            help=(
+                "Seconds to wait for each external engine's /server_info (with --rollout-external-engine-addrs), "
+                "capped by the 3600 s init() RPC under --worker-comm-backend rpc."
+            )
+        ),
+    ] = 600.0
     custom_inference_engine_provider_path: A[
         CustomFunctionConfig | None,
         Arg(

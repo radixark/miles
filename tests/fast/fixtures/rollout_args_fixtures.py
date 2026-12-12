@@ -47,6 +47,8 @@ def make_args(**overrides: Any) -> Namespace:
         wandb_always_use_train_step=False,
         disable_rollout_trim_samples=False,
         balance_data=False,
+        sample_without_loss_has_no_gradient=False,
+        zero_advantage_has_no_gradient=False,
         delay_split_train_data_by_dp=False,
         # object store
         object_store_backend="ray",
@@ -129,6 +131,7 @@ def make_args(**overrides: Any) -> Namespace:
         rollout_external=False,
         rollout_external_engine_addrs=None,
         rollout_external_router_pd=False,
+        rollout_external_engine_discovery_timeout=600.0,
         custom_inference_engine_provider_path="miles.ray.specs.inference.backend_inference_engine_provider",
         # offload / fault tolerance
         offload_rollout=False,
