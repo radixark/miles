@@ -1,5 +1,4 @@
 from collections.abc import AsyncIterator
-from functools import partial
 from types import SimpleNamespace
 
 import httpx
@@ -106,7 +105,13 @@ async def tinker_startup(monkeypatch: pytest.MonkeyPatch, tmp_path) -> AsyncIter
         )
 
     monkeypatch.setattr(
-        http_utils.httpx, "AsyncClient", partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+        http_utils,
+        "_create_rollout_http_client",
+        lambda *, max_connections: httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=max_connections),
+            timeout=httpx.Timeout(None),
+            transport=httpx.MockTransport(respond),
+        ),
     )
     try:
         yield SimpleNamespace(
