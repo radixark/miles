@@ -186,9 +186,10 @@ export async function renderRollout(view, meta, route) {
   }
 
   // -------- headline stats --------
-  // a train group's n counts rollouts, each of which can span several rows
-  const rewards = (evaluation ? rows.map((r) => r.reward) : groups.rows.flatMap((g) => Array(g.n).fill(g.reward_mean)))
-    .filter((v) => v !== null);
+  // a train group's mean is over its rollouts with a reward, each of which can span several rows
+  const rewards = evaluation
+    ? rows.map((r) => r.reward).filter((v) => v !== null)
+    : groups.rows.flatMap((g) => (g.reward_mean === null ? [] : Array(g.n_rewarded).fill(g.reward_mean)));
   const mean = (vs) => (vs.length ? vs.reduce((a, b) => a + b, 0) / vs.length : null);
   const zeroStdGroups = groups.rows.filter((g) => g.zero_std).length;
   const stats = el("div", { class: "statgrid" }, [

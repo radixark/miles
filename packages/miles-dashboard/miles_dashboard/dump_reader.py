@@ -598,7 +598,12 @@ class DumpReader:
         return (
             self._rewards(rollout_id, evaluation=evaluation)
             .group_by("group_index")
-            .agg(n=pl.len(), reward_mean=pl.col("reward").mean(), reward_std=pl.col("reward").std())
+            .agg(
+                n=pl.len(),
+                n_rewarded=pl.col("reward").count(),
+                reward_mean=pl.col("reward").mean(),
+                reward_std=pl.col("reward").std(),
+            )
             .join(samples, on="group_index", nulls_equal=True)
             # a null mean is absent reward data (train dumps missing), not a
             # degenerate group; a null std with a mean present is a 1-sample

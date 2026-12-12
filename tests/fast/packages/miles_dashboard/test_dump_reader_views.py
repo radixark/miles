@@ -136,6 +136,21 @@ def test_rewards_count_a_rollout_of_several_samples_once(tmp_path, share_index):
     assert aggregates["reward_std"] == pytest.approx(statistics.stdev([1.0, 0.0, 0.25, 0.75]))
 
 
+def test_the_group_means_weighted_by_rewarded_rollouts_give_the_step_mean(tmp_path):
+    """The rollout view's headline mean, from the groups, matches the step series however many rewards are missing."""
+    dump_scheduled_step(tmp_path, samples_per_rollout=(1, 1, 1, 1), rewards=[1.0, 0.0, 0.0, 0.0])
+    reader = DumpReader(tmp_path)
+    summary = reader.summary
+    reader.summary = lambda rollout_id, evaluation=False: summary(rollout_id, evaluation=evaluation).with_columns(
+        raw_reward=pl.when(pl.col("rollout") == "rollout 101").then(None).otherwise(pl.col("raw_reward"))
+    )
+    groups = reader.groups(0)
+    assert groups.select("n", "n_rewarded", "reward_mean").rows() == [(2, 1, 1.0), (2, 2, 0.0)]
+
+    headline = (groups["n_rewarded"] * groups["reward_mean"]).sum() / groups["n_rewarded"].sum()
+    assert headline == reader.step_aggregates()["reward_mean"].item() == pytest.approx(1 / 3)
+
+
 def test_a_rollout_id_equal_to_another_samples_index_is_another_rollout(tmp_path):
     dump_scheduled_step(
         tmp_path, samples_per_rollout=(1, 1, 1, 1), rewards=[1.0, 1.0, 0.0, 0.0], rollout_ids=[1, None, None, None]
