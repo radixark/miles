@@ -22,6 +22,7 @@ from miles.rollout.generate_utils.tool_call_utils import (
 from miles.utils.function_registry import load_function
 from miles.utils.http_utils import post
 from miles.utils.lifecycle import TrajectoryLifecycle
+from miles.utils.routed_experts import num_forwarded_rows
 
 
 async def generate(input: GenerateFnInput) -> GenerateFnOutput:
@@ -59,9 +60,8 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             evaluation=input.evaluation,
             kv_cache_namespace=sample.kv_cache_namespace,
             request_priority=sample.request_priority,
-            routed_experts_start_len=(
-                0 if sample.rollout_routed_experts is None else len(sample.rollout_routed_experts)
-            ),
+            # padded tool-observation rows are left for this forward to fill
+            routed_experts_start_len=num_forwarded_rows(sample.rollout_routed_experts),
         )
         if payload is None:
             sample.status = halt_status

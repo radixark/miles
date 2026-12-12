@@ -31,8 +31,14 @@ from tests.e2e.conftest_dumper import (
 
 from miles.utils.external_utils import command_utils
 
+# Its Kubernetes run outgrows the regular per-test budget, so it runs nightly.
 register_cuda_ci(
-    est_time=900, suite="stage-c-8-gpu-h200", labels=["short"], hardware=["hopper", "blackwell"], num_gpus=8
+    est_time=900,
+    suite="stage-c-8-gpu-h200",
+    labels=["short"],
+    hardware=["hopper", "blackwell"],
+    nightly=True,
+    num_gpus=8,
 )
 register_rocm_ci(est_time=1800, suite="stage-c-8-gpu-mi350", labels=["short"])
 

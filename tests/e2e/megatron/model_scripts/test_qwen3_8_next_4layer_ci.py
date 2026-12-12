@@ -7,7 +7,7 @@ from tests.ci.metric_history import register_ci_gate
 
 
 register_cuda_ci(
-    est_time=1800,
+    est_time=800,
     suite="stage-c-8-gpu-h200",
     labels=["megatron", "model-scripts"],
     hardware=["hopper", "blackwell"],
@@ -52,8 +52,6 @@ def _args() -> ScriptArgs:
 
 def prepare(args: ScriptArgs):
     U = args.create_backend()
-    os.environ["CONVERT_KEEP_PP1"] = "1"
-    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
     U.exec_command_cpu(f"mkdir -p {args.model_dir} {args.ckpt_dir} {args.data_dir}")
     U.exec_command_cpu(f"hf download {_MODEL_ORG}/{args.model_name} --local-dir {args.hf_checkpoint}")
     U.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
@@ -65,6 +63,7 @@ def prepare(args: ScriptArgs):
         hf_checkpoint=args.hf_checkpoint,
         megatron_path=args.megatron_path,
         extra_args="--tensor-model-parallel-size 2 --pipeline-model-parallel-size 1",
+        command_env_vars={"CONVERT_KEEP_PP1": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1"},
     )
 
 

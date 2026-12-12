@@ -92,6 +92,16 @@ class SessionConfig(BaseConfig):
             ),
         ),
     ] = None
+    session_fit_max_seq_len: A[
+        bool,
+        Arg(
+            help=(
+                "v2 only. Have the session server lower each turn's max_tokens so prompt and reply fit the "
+                "sample's limit (--max-seq-len, or its dataset's lower max_seq_len), and refuse with HTTP 400 "
+                "a turn whose prompt leaves no room for a reply."
+            ),
+        ),
+    ] = False
     session_message_matcher: A[
         str,
         Arg(

@@ -520,6 +520,30 @@ class TestInitStartsCommands:
                 )["primary"]
                 assert ctx.self_addrs["primary"] == expected
 
+    async def test_each_worker_is_told_its_own_node_as_the_host_its_peers_reach(
+        self, fake_ray_cluster: FakeRayCluster
+    ):
+        """A follower's master port carries its leader's host, so only reachable_host names the follower's own node."""
+        fake_ray_cluster.use_node_ips("10.0.0.1", "10.0.0.2")
+        recorder = _LaunchRecorder()
+        spec = _make_spec(
+            "engine",
+            num_workers_per_cell=2,
+            launch_command=recorder.command,
+            port_infos=[
+                PortInfo(name="primary", static_port=8000, allow_dynamic=True),
+                PortInfo(name="dist_init", static_port=9000, mode="master", allow_dynamic=True),
+            ],
+        )
+        await _launch([spec])
+
+        follower = recorder.context_of(cell_index=0, worker_in_cell_index=1)
+        assert follower.self_addrs["dist_init"].host == "10.0.0.1"
+        reachable_hosts = [
+            recorder.context_of(cell_index=0, worker_in_cell_index=index).reachable_host for index in range(2)
+        ]
+        assert reachable_hosts == ["10.0.0.1", "10.0.0.2"]
+
 
 class TestSpecEnvVars:
     async def test_each_spec_contributes_its_own_env_to_its_own_workers(self, fake_ray_cluster: FakeRayCluster):

@@ -18,7 +18,7 @@ register_cuda_ci(
 
 
 def _args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         model_name="Kimi-K2.5-2layer",
         model_dir="/root/models",
         num_nodes=1,

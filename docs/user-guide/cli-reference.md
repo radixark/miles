@@ -259,6 +259,7 @@ Sections mirror the launch-script argument groups.
 | `--use-tis` | flag | off | Truncated Importance Sampling. |
 | `--use-routing-replay` | flag | off | Forward/backward routing consistency. |
 | `--use-rollout-routing-replay` | flag | off | R3 — capture inference-side expert routing and replay it during training. |
+| `--use-rollout-routing-replay-forcing` | flag | off | Session R3 (v1): engines reuse first-computed routes on re-prefill; see [routing replay forcing](/advanced/miles-router#experimental-routing-replay-forcing). |
 | `--calculate-per-token-loss` | flag | off | Per-token loss reduction. |
 | `--no-check-for-nan-in-loss-and-grad` | flag | off | Skip NaN/Inf guard (Megatron flag, debug only). |
 | `--true-on-policy-mode` | flag | off | Strict on-policy: reject samples from a prior policy. |
@@ -331,6 +332,7 @@ contract, session behavior, and model-family selection.
 | `--tito-model` | enum | `default` | TITO model family. Named families load their registered fixed template; `default` is best-effort with a checkpoint-native or custom template. |
 | `--allow-stop-token-replace` / `--no-allow-stop-token-replace` | bool | family default | Whether the session server may replace the sampled stop token with the first token of the appended render (GLM stopping at `<\|observation\|>` before a non-tool message). Allowed replacements log a warning; otherwise the request gets HTTP 400. Allowed by default only for `glm47` and `glm53`. Allowing it cannot be combined with `--sglang-enable-streaming-session`. |
 | `--allow-truncated-continuation` / `--no-allow-truncated-continuation` | bool | family default | Whether the session server continues a turn that ended with `finish_reason=length` by first closing its open reasoning and tool-call blocks; otherwise the request gets HTTP 409. Allowed by default for every family that declares a closer; `default` declares none and cannot allow it. |
+| `--session-fit-max-seq-len` | flag | off | The session server lowers each turn's `max_tokens` so its prompt and reply fit the sample's limit (`--max-seq-len`, or its dataset's lower `max_seq_len`), and refuses a turn whose prompt leaves no room for a reply with HTTP 400. Requires `--use-session-server v2` and `--max-seq-len`. See [Choose the session behavior](/user-guide/agentic-rollout#choose-the-session-behavior). |
 | `--session-server-ip` | str | router IP | Session-server bind address. |
 | `--session-server-external-host` | str | – | Host that peers outside the cluster reach every session server on. Keeps the session servers on the head node. Leave unset when each node sets `MILES_NODE_EXTERNAL_IP`. |
 | `--session-server-port` | int | auto | First port for standalone session-server instances. When unset, each worker port is auto-allocated. |
