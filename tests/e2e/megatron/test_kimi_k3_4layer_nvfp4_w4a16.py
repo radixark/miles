@@ -123,11 +123,15 @@ def _prepare_dspark_4layer_draft():
     """
     src_dir = Path(MODEL_DIR) / DSPARK_MODEL_NAME
     dst_dir = Path(MODEL_DIR) / DSPARK_4LAYER_MODEL_NAME
-    dst_weights = dst_dir / "model.safetensors"
-    dst_config = dst_dir / "config.json"
-    if dst_weights.exists() and dst_config.exists():
-        return
+    done = Path(f"{dst_dir}.done")
+    with command_utils.exclusive_path_lock(str(dst_dir)):
+        if done.exists():
+            return
+        _write_dspark_4layer_draft(src_dir, dst_dir)
+        done.touch()
 
+
+def _write_dspark_4layer_draft(src_dir: Path, dst_dir: Path):
     dst_dir.mkdir(parents=True, exist_ok=True)
     with open(src_dir / "config.json") as f:
         config = json.load(f)
@@ -138,7 +142,7 @@ def _prepare_dspark_4layer_draft():
     dflash_config = dict(config.get("dflash_config") or {})
     dflash_config["target_layer_ids"] = list(DSPARK_TARGET_LAYER_IDS)
     config["dflash_config"] = dflash_config
-    with open(dst_config, "w") as f:
+    with open(dst_dir / "config.json", "w") as f:
         json.dump(config, f, indent=2)
 
     for src_file in src_dir.iterdir():
@@ -156,7 +160,7 @@ def _prepare_dspark_4layer_draft():
             if name == "fc.weight":
                 tensor = tensor[:, : num_taps * hidden_size].contiguous()
             tensors[name] = tensor
-    save_file(tensors, dst_weights, metadata=metadata)
+    save_file(tensors, dst_dir / "model.safetensors", metadata=metadata)
 
 
 def prepare():
