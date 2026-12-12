@@ -1,6 +1,8 @@
 import functools
 import glob
 import json
+import logging
+import math
 import os
 import re
 from collections.abc import Iterator
@@ -9,7 +11,8 @@ from dataclasses import dataclass, replace
 import safetensors
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor.placement_types import _StridedShard
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 from miles.backends.fsdp_utils.dtensor import gather_full_param
@@ -23,6 +26,8 @@ from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_t
 )
 from miles.platforms import current_platform
 from miles.utils.hf_utils.config import load_hf_config
+
+logger = logging.getLogger(__name__)
 
 
 class TitanHfWeightIterator(HfWeightIteratorBase):
@@ -81,6 +86,50 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
         if self.placement.gather_pp:
             return groups
         return [replace(group, optional=True) for group in groups]
+
+    def iter_local_weights(self) -> Iterator[tuple[str, torch.Tensor, tuple[int, int] | None]]:
+        """Yield ``(hf_name, local_tensor, dim0_block)`` for tpu-sync resharding.
+
+        Even FSDP dim-0 shards and 3D grouped MoE expert dim-0 shards stay local
+        with ``block=(count, index)`` (avoiding full-model All-Gather); anything
+        else is gathered whole with ``block=None``.
+        """
+        trainer = self.model
+        if trainer.parallelism.get_optional_mesh("pp") is not None:
+            raise NotImplementedError("tpu-sync local weight export does not support PP yet")
+        device = current_platform.current_device()
+        sd_adapter = _state_dict_adapter(trainer)
+        state = {
+            k: v
+            for part in trainer.model_parts
+            for k, v in part.state_dict().items()
+            if not lora_names.is_adapter_key(k)
+        }
+        dense = {k: _on_device(v, device) for k, v in state.items() if _GROUPED_EXPERTS not in k}
+        experts = {k: _on_device(v, device) for k, v in state.items() if _GROUPED_EXPERTS in k}
+        converted = dict(sd_adapter.to_hf(dense))
+        for key in sorted(experts):
+            converted.update(sd_adapter.to_hf({key: experts[key]}))
+        for name, tensor in sorted(converted.items()):
+            block = _fsdp_dim0_block(tensor)
+            if block is None and isinstance(tensor, DTensor) and tensor.ndim >= 2 and tensor.numel() >= 1_000_000:
+                logger.warning(
+                    "[tpu-sync] %s (shape=%s, placements=%s) fell back to full-tensor gather instead of local dim-0 shard export",
+                    name,
+                    tuple(tensor.shape),
+                    tensor.placements,
+                )
+            local = tensor.to_local() if block is not None else gather_full_param(tensor)
+            local = self._to_engine_dtype(name, local).to(device).contiguous()
+            if block is None or local._base is not None or local.storage_offset() != 0:
+                # FSDP2 unpad on gather_full_param (e.g. dim0 < FSDP world_size such as
+                # Qwen3.5 GDN A_log [16] on 32 cores) can leave a padded base storage
+                # buffer with local._base=None; copy into a fresh exact-shape tensor so
+                # raw tpu-sync buffers match logical tensor sizes.
+                fresh = torch.empty_like(local)
+                fresh.copy_(local)
+                local = fresh
+            yield name, local, block
 
     def _iter_hf_adapter_units(self, adapter, *, materialize):
         assert adapter is None, "the torchtitan backend trains a single LoRA adapter"
@@ -242,6 +291,33 @@ def _per_expert(name: str, local_experts: torch.Tensor, *, first_expert: int) ->
     for offset, expert in enumerate(local_experts):
         for projection, weight in zip(projections, expert.chunk(len(projections)), strict=True):
             yield f"{experts_name}.{first_expert + offset}.{projection}.weight", weight
+
+
+def _fsdp_dim0_block(param: torch.Tensor) -> tuple[int, int] | None:
+    """Return ``(count, index)`` if this rank holds even dim-0 block ``index`` of ``count``, else ``None``."""
+    if not isinstance(param, DTensor) or param.ndim < 2:
+        return None
+    # FSDP over EP-sharded experts shards dim 0 again as a _StridedShard, which is still a contiguous dim-0 block
+    dim0 = [isinstance(p, (Shard, _StridedShard)) and p.dim == 0 for p in param.placements]
+    if any(not (isinstance(p, Replicate) or is_dim0) for p, is_dim0 in zip(param.placements, dim0, strict=True)):
+        return None
+    count = math.prod(param.device_mesh.size(d) for d, is_dim0 in enumerate(dim0) if is_dim0)
+    if count <= 1 or param.shape[0] % count != 0:
+        return None
+    if param.device_mesh.ndim == 1:
+        return count, param.device_mesh.get_local_rank(0)
+    # 2D/ND mesh (e.g. HSDP / FSDP+EP): check whether local slice is an even dim-0 block.
+    local_shape, global_offset = compute_local_shape_and_global_offset(
+        param.shape, param.device_mesh, param.placements
+    )
+    expected_dim0 = param.shape[0] // count
+    if (
+        local_shape[0] == expected_dim0
+        and tuple(local_shape[1:]) == tuple(param.shape[1:])
+        and global_offset[0] % expected_dim0 == 0
+    ):
+        return count, global_offset[0] // expected_dim0
+    return None
 
 
 def _grouped_expert_name(name: str) -> str:

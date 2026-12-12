@@ -19,8 +19,8 @@ class TpuPlatform(Platform):
     rooted_reduce = False
     # tpu_dist has no PREMUL_SUM
     premul_sum_reduce = False
-    # device to device over the slice's ICI links; a TPU engine shares neither NCCL nor CUDA IPC with the trainer
-    weight_transfer_modes = frozenset({"ici"})
+    # ICI within a shared slice or tpu-sync over DCN across independent slices; TPU engines use neither NCCL nor CUDA IPC
+    weight_transfer_modes = frozenset({"ici", "tpu-sync"})
     # sglang-torchtpu has no --enable-prefill-weight-versions, so its server args lack the key
     prefill_weight_versions = False
     # the tpu compile backend takes static shapes only
