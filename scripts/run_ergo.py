@@ -8,8 +8,9 @@ Args:
     --model-name: Ergo, Ergo-4layer or Ergo-4layer-64experts
     --recipe: dapo-math-lora (the day-0 example: LoRA r32/a64 on dapo-math, AIME eval every 10 steps, 100 steps)
     --hf-checkpoint: the bf16 export, default {model_dir}/{model_name}
-    --train-mode: full, or lora (attention wqkv/wo and the shared expert); --lora-train-only keeps serving the base
-    --lora-routed-experts: also adapt the routed experts (per-expert A and B)
+    --train-mode: full, or lora (attention wqkv/wo, the shared expert and the routed experts); --lora-train-only keeps
+        serving the base
+    --no-lora-routed-experts: adapt attention and the shared expert only, without per-expert A and B
     --rollout-bf16 / --no-rollout-fp32-lm-head: serve the experts unquantized / the lm head in bf16
     --mode: debug_minimal trains with SGD on a few short samples
     --tp-size-override / --ep-size-override / --pipeline-parallel-size / --context-parallel-size: the trainer layout;
@@ -139,12 +140,13 @@ class ScriptArgs(U.ExecuteTrainConfig):
     eval_interval: int | None = None
     skip_saving: bool = False
 
-    # adapters on attention wqkv/wo and the shared expert, the projections the engine serves LoRA on
+    # adapters on attention wqkv/wo, the shared expert and the routed experts, the projections the engine serves LoRA on
     lora_rank: int | None = None
     lora_alpha: int | None = None
     # train the adapter but keep serving the frozen base, the unserved leg of a served/unserved A/B
     lora_train_only: bool = False
-    lora_routed_experts: bool = False
+    # None: on for LoRA, the routed-expert adapter the day-0 recipe is validated with
+    lora_routed_experts: bool | None = None
 
     # None: on for the full-parameter toy, whose base sync every rollout can afford to verify
     check_weight_update_equal: bool | None = None
@@ -180,6 +182,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
             self.lr = 1e-5 if self.is_lora else 1e-6
         if self.check_weight_update_equal is None:
             self.check_weight_update_equal = self.is_4layer and not self.is_lora
+        if self.lora_routed_experts is None:
+            self.lora_routed_experts = self.is_lora
         if self.check_lora_weight_equal is None:
             self.check_lora_weight_equal = self.is_lora and not self.lora_train_only
         if self.lora_train_only and not self.is_lora:
