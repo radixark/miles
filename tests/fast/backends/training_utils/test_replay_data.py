@@ -23,8 +23,9 @@ from miles.utils.replay_base import BaseReplayManager
 
 
 class _Replay:
-    def __init__(self, stream_idx=None):
+    def __init__(self, stream_idx=None, supports_zigzag_cp=False):
         self.stream_idx = stream_idx
+        self.supports_zigzag_cp = supports_zigzag_cp
         self.recorded = []
 
     @property
@@ -255,7 +256,7 @@ def _fill_thd_cp2(monkeypatch, *, cp_rank, allgather_cp, lengths, data_pad_size_
         "tokens": [torch.arange(length) for length in lengths],
         "max_seq_lens": None,
     }
-    replay = _Replay()
+    replay = _Replay(supports_zigzag_cp=indexer)
     _attach(
         _manager([replay], indexer=indexer),
         args=args,
@@ -272,8 +273,8 @@ def _fill_thd_cp2(monkeypatch, *, cp_rank, allgather_cp, lengths, data_pad_size_
         # Sample 0 (T = 5) is padded to 8 in chunks of 2: rank 0 holds chunks 0 and 3, rank 1 chunks 1 and 2.
         # Sample 1 (T = 3) is padded to 4 in chunks of 1. The micro batch is then padded to a multiple of 4.
         (False, [[10, 11, -1, -1, 20, -1, -1, -1], [12, 13, -1, -1, 21, -1, -1, -1]]),
-        # Indexer positions of sample 1 are shifted by sample 0's 4 local rows.
-        (True, [[10, 11, -1, -1, 24, -1, -1, -1], [12, 13, -1, -1, 25, -1, -1, -1]]),
+        # Indexer positions of sample 1 are shifted by sample 0's 8 global rows.
+        (True, [[10, 11, -1, -1, 28, -1, -1, -1], [12, 13, -1, -1, 29, -1, -1, -1]]),
     ],
     ids=["moe", "indexer"],
 )
@@ -515,7 +516,7 @@ def _attach_both(
         "tokens": [torch.arange(n) for n in lengths],
         "max_seq_lens": [max_seq_len] * len(lengths),
     }
-    replays = [_Replay(stream_idx=stream) for stream in streams]
+    replays = [_Replay(stream_idx=stream, supports_zigzag_cp=indexer) for stream in streams]
     manager = manager or _manager(replays, indexer=indexer, kept_in_train_dump=dump)
     manager.replays = replays
     _attach(
@@ -814,3 +815,50 @@ def test_fill_replay_widens_narrow_rollout_ids_to_int32_with_padding(monkeypatch
     recorded = replay.recorded[0][:, 0]
     assert recorded.dtype == torch.int32
     torch.testing.assert_close(recorded, torch.tensor([0, 255, -1, 7, 9, -1], dtype=torch.int32))
+
+
+def _fill_token_positions(rollout_data, replay):
+    _attach(
+        _manager([replay], indexer=True),
+        args=_THD_ARGS,
+        data_iterator=[DataIterator(rollout_data, micro_batch_size=len(rollout_data["tokens"]))],
+        num_microbatches=[1],
+        rollout_data=rollout_data,
+    )
+
+
+@pytest.mark.parametrize("cp_size", [2, 4])
+def test_fill_replay_thd_zigzag_cp_rebases_onto_the_global_stream(monkeypatch, cp_size):
+    """Token-position rows land on global packed positions: a sample starts at cp_size times its local offset."""
+    lengths = [7, 5]
+    halves = [-(-n // (2 * cp_size)) for n in lengths]  # each rank holds two zigzag chunks of a sample
+    starts = [2 * cp_size * sum(halves[:i]) for i in range(len(lengths))]
+    for cp_rank in range(cp_size):
+        state = SimpleNamespace(cp=SimpleNamespace(size=cp_size, rank=cp_rank), tp=SimpleNamespace(size=1, rank=0))
+        monkeypatch.setattr(parallel, "_parallel_state", state)
+        # row q of every sample attends its own position q
+        rollout_data = {
+            "routes": [torch.arange(n - 1).reshape(n - 1, 1, 1) for n in lengths],
+            "tokens": [torch.arange(n) for n in lengths],
+            "max_seq_lens": None,
+        }
+        replay = _Replay(supports_zigzag_cp=True)
+        _fill_token_positions(rollout_data, replay)
+        expected = []
+        for n, half, start in zip(lengths, halves, starts, strict=True):
+            back = 2 * cp_size - 1 - cp_rank
+            for q in [*range(cp_rank * half, (cp_rank + 1) * half), *range(back * half, (back + 1) * half)]:
+                expected.append(start + q if q < n - 1 else -1)
+        torch.testing.assert_close(replay.recorded[0][:, 0], torch.tensor(expected))
+
+
+def test_fill_replay_thd_zigzag_cp_rejects_models_without_global_positions(monkeypatch):
+    state = SimpleNamespace(cp=SimpleNamespace(size=2, rank=0), tp=SimpleNamespace(size=1, rank=0))
+    monkeypatch.setattr(parallel, "_parallel_state", state)
+    rollout_data = {
+        "routes": [torch.zeros(7, 1, 1, dtype=torch.long)],
+        "tokens": [torch.arange(8)],
+        "max_seq_lens": None,
+    }
+    with pytest.raises(AssertionError, match="zigzag CP"):
+        _fill_token_positions(rollout_data, _Replay())
