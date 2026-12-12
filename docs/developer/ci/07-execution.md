@@ -23,13 +23,17 @@ Rules that hold across platforms (or across [`registered`](#test-unit-strategies
 
 ## Execution contract
 
-Reusable sharded GPU workflows (`_run-ci.yml`, `_run-ci-k8s.yml`, `_run-ci-rocm.yml`) own planning, checkout, environment setup, and test execution; callers supply `execute_command`, `ref`, `runs_on`, and `container_image` (plus `num_gpus` for ROCm). Per-file workflows (`_run-ci-b200.yml`) instead take policy inputs and generate per-file commands and `runs_on`. Planning uses only Python's standard library and runs before GPU container startup or dependency installation.
+Reusable sharded GPU workflows (`_run-ci.yml`, `_run-ci-k8s.yml`, `_run-ci-rocm.yml`) own planning, checkout, environment setup, and test execution; callers supply `execute_command`, `ref`, `runs_on`, and `container_image` (plus `num_gpus` for ROCm and `_run-ci-k8s.yml`, whose callers that skip its planning also pass `cluster_backend`). Per-file workflows (`_run-ci-b200.yml`) instead take policy inputs and generate per-file commands and `runs_on`. Planning uses only Python's standard library and runs before GPU container startup or dependency installation.
+
+### Cluster backends
+
+An executor runs one or more [cluster backends](/developer/ci/00-stage#cluster-backend); `tests/ci/hardware.py` records which. An executor that runs only Ray runs it in the job's own container. An executor that runs both starts, for each job, the backend that job's plan names for its shard's tests, so the backend it starts and the tests it runs cannot disagree; a caller that skips the planning passes that backend as `cluster_backend`. Its page states, in **Launch and time budget**, what each backend changes.
 
 ### Planning strategies
 
 An executor names one of these in its **Planning unit** slot.
 
-- **`sharded`.** The suite job runs its exact `--list-only` command on `ubuntu-latest`, including cadence, labels, disabled tests, partition arguments, and (for CUDA) generation dispatch, and publishes `has_tests` via `--github-output`. For GPU executors, only a successful plan with `has_tests=true` allocates a GPU runner, which checks out the planned commit; empty suites and shards skip GPU execution. Hosted CPU runs planning and execution in one job and skips environment setup on empty shards. Planning errors fail the workflow. Shards are balanced as described under [Sharding](/developer/ci/00-stage#sharding).
+- **`sharded`.** The suite job runs its exact `--list-only` command on `ubuntu-latest`, including cadence, labels, disabled tests, partition arguments, and (for CUDA) generation dispatch, and publishes `has_tests` (and, for CUDA, the shard's `cluster_backend`) via `--github-output`. For GPU executors, only a successful plan with `has_tests=true` allocates a GPU runner, which checks out the planned commit; empty suites and shards skip GPU execution. Hosted CPU runs planning and execution in one job and skips environment setup on empty shards. Planning errors fail the workflow. Shards are balanced as described under [Sharding](/developer/ci/00-stage#sharding).
 - **`per-file`.** The executor plans one job per selected test file. Its page specifies batching and limits.
 - **`per-launcher`.** The executor plans one job per matrix row (a launcher, optionally with model or mode flags) of a [`launcher`](#test-unit-strategies) platform.
 

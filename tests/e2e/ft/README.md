@@ -86,10 +86,10 @@
 
 - **Gating labels**: `run-ci-ft-short` for the comparison scenarios (minutes each), `run-ci-ft-long` for the soaks (tens of minutes to hours). Nothing here runs on an unlabelled PR.
 - **Broad scopes**: `run-ci-all` includes both; the nightly cadence includes `ft-short` but not `ft-long`; `run-ci-image` excludes both.
-- **Suite**: the enabled `test_trainer_no_failure__*` entries use `suite="stage-c-8-gpu-h100"`; `test_trainer_with_failure__kill_train__dp4_cp2__fake_rollout__moe_5layer.py` and the two scaling soaks use `suite="stage-c-8-gpu-h200-k8s"`; every other entry uses `suite="stage-c-8-gpu-h200"`. Each runs in the job of the same name in `.github/workflows/pr-test.yml`.
+- **Suite**: the enabled `test_trainer_no_failure__*` entries use `suite="stage-c-8-gpu-h100"`; every other entry uses `suite="stage-c-8-gpu-h200"`, whose run picks the cluster backend; the two scaling soaks declare `cluster_backends=["kubernetes"]`, and the `p2p_send_receiver_fault` entry and the enabled `random_crash` and `realistic_gsm8k_fully_async` soaks declare `cluster_backends=["ray"]`, each with its reason in the registration. Each runs in the job of the same name in `.github/workflows/pr-test.yml`.
 - **Hardware**: every entry declares `hardware=["hopper", "blackwell"]`, except the two scaling soaks, which need a Kubernetes cluster backend and declare `hardware=["hopper"]`.
 - **Enabled ft-long entries**: `run-ci-ft-long` runs the sync and fully-async `random_crash` entries in mode `kill_train_rollout__dp2_cp2`. Other ft-long entries remain disabled; `tests/ci/run_suite.py` skips every test with a non-`None` `disabled`.
-- **Disabled reasons**: remaining disabled FT entries use `FT soak tests pending CI infra support` or `will enable in future FT delivery`; `tests/e2e/deploy/test_hot_restart_realistic_gsm8k.py` starts with `needs a Kubernetes cluster backend`.
+- **Disabled reasons**: remaining disabled FT entries, and `tests/e2e/deploy/test_hot_restart_realistic_gsm8k.py`, use `FT soak tests pending CI infra support` or `will enable in future FT delivery`.
 - **Add a `(scenario, mode)`**: copy an entry file, change `_MODE`.
 - **Add a label**: an entry in `tests/ci/labels.py` plus the matching `run-ci-<key>` GitHub label; the workflow needs no edit.
 
@@ -184,7 +184,9 @@ Type: comparison (baseline=normal DP, target=indep_dp)
 Steps: 2 (NUM_STEPS)
 Compare: dumps rel <= 0.0085; metrics rtol=1e-2, atol=1e-8
 
-1. Baseline: normal DP on debug rollout data (real engines in a real-rollout mode)
+1. Baseline: normal DP on debug rollout data (real engines in a real-rollout mode), plus --enable-witness:
+   the target's witness keeps every row in training under the delayed split, so the baseline must too, or it
+   leaves the zero-advantage rows out and trains a differently packed batch
 2. Target: the same arguments plus get_ft_args(mode), which is --use-fault-tolerance
    --enable-event-analyzer --enable-witness --mooncake-replica-num 2
    --ft-components <the mode's ft_components> --api-server-port 0

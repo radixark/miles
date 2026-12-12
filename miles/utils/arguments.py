@@ -1,5 +1,6 @@
 import argparse
 import logging
+import math
 import os
 import re
 import tempfile
@@ -14,6 +15,8 @@ from miles.backends.fsdp_utils.config import FsdpArgsNamespace
 from miles.backends.megatron_utils.megatron_config import (
     ACTOR_ROLE,
     CRITIC_ROLE,
+    MegatronTrainerConfig,
+    compute_trainer_checkpoint_dir,
     has_megatron_checkpoint,
     resolve_megatron_config,
     resolve_mtp_num_layers,
@@ -23,6 +26,7 @@ from miles.backends.sglang_utils.arguments import validate_args as sglang_valida
 from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
+from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
 from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
@@ -417,6 +421,7 @@ def parse_args_and_get_parser(
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
     sglang, sglang_scaling = SglangConfig.parse_args(args)
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
+    _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
     check_output_store_args(args, sglang=sglang, megatron=raw_megatron)
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
@@ -433,6 +438,37 @@ def parse_args_and_get_parser(
     }
     values.update(RouterConfig.from_args(args))
     return AllConfig.model_validate(values), parser
+
+
+def _disable_weight_update_check_on_trained_load(
+    args: argparse.Namespace, *, trainers: list[MegatronTrainerConfig]
+) -> None:
+    """The check compares the first sync with the HF weights the engines load, so it only holds for trainers that
+    start from those weights. Off for the whole run, so the engines neither snapshot nor scramble their weights."""
+    if not args.check_weight_update_equal:
+        return
+    load_dirs = {
+        (
+            compute_trainer_checkpoint_dir(base_dir=args.requested_load, trainer_id=trainer.trainer_id)
+            if trainer.model_id is not None
+            else args.requested_load
+        )
+        for trainer in trainers
+    }
+    if trained := sorted(d for d in load_dirs if _holds_training_checkpoint(d, ckpt_step=args.ckpt_step)):
+        logger.warning(
+            f"Turning off --check-weight-update-equal: the trainer loads trained weights from {trained}, not the "
+            "HF weights the engines compare the first weight sync against"
+        )
+        args.check_weight_update_equal = False
+        args.lora_sync_sends_base = lora_sync_sends_base(args)
+
+
+def _holds_training_checkpoint(load_dir: str | None, *, ckpt_step: int | None) -> bool:
+    # a converted HF checkpoint's tracker reads "release", which read_checkpoint_tracker_iteration ignores
+    return read_checkpoint_tracker_iteration(load_dir) is not None or (
+        ckpt_step is not None and load_dir is not None and Path(load_dir, f"iter_{ckpt_step:07d}").is_dir()
+    )
 
 
 def _validate_argument_ownership(
@@ -934,6 +970,14 @@ def validate_miles_ext_kernels_args(args) -> None:
         miles_ext_kernels.validate_args(args)
 
 
+def validate_external_engine_discovery_timeout(args) -> None:
+    timeout = args.rollout_external_engine_discovery_timeout
+    if not (math.isfinite(timeout) and timeout > 0):
+        raise ValueError(
+            f"--rollout-external-engine-discovery-timeout must be a positive, finite number of seconds, got {timeout}"
+        )
+
+
 def validate_log_probs_backend_args(args) -> None:
     """Reject settings the fused log-prob ops do not cover, at startup rather than mid-run."""
     backend = args.log_probs_backend
@@ -982,10 +1026,13 @@ def _validate_fused_lm_head_args(args) -> None:
     if args.defer_embedding_wgrad_compute:
         raise ValueError("--log-probs-backend fused_lm_head does not support --defer-embedding-wgrad-compute")
     # Megatron computes the MTP loss inside GPTModel's postprocess, before the output_processor runs
-    if args.enable_mtp_training:
+    if args.enable_mtp_training and not (
+        args.cross_entropy_loss_fusion and args.cross_entropy_fusion_impl == "linear"
+    ):
         logger.warning(
             "--log-probs-backend fused_lm_head does not cover the MTP heads: with --enable-mtp-training each MTP "
-            "layer's loss still materializes its fp32 logits, [tokens x vocab/TP] per layer"
+            "layer's loss still materializes its fp32 logits, [tokens x vocab/TP] per layer, unless "
+            "--cross-entropy-loss-fusion --cross-entropy-fusion-impl linear is set"
         )
 
 
@@ -1114,6 +1161,14 @@ def _resolve_allow_truncated_continuation(args: argparse.Namespace) -> bool:
     return allowed
 
 
+def _validate_session_fit_max_seq_len(args: argparse.Namespace) -> None:
+    if not args.session_fit_max_seq_len:
+        return
+    # A dataset's max_seq_len may only lower --max-seq-len, so the run-wide limit is the one required.
+    if args.use_session_server != "v2" or args.max_seq_len is None:
+        raise ValueError("--session-fit-max-seq-len requires --use-session-server v2 and --max-seq-len")
+
+
 def _check_stop_token_replace_streaming_session(args: argparse.Namespace, *, sglang: SglangConfig) -> None:
     if args.allow_stop_token_replace and sglang.common_value("enable_streaming_session"):
         raise ValueError(
@@ -1221,8 +1276,8 @@ def miles_validate_args(args):
     mode = args.update_weight_transfer_mode
     if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"):
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
-    if mode == "broadcast_packed" and (args.train_backend != "megatron" or args.colocate):
-        raise ValueError("broadcast_packed requires Megatron non-colocated weight transfer")
+    if mode == "broadcast_packed" and args.colocate:
+        raise ValueError("broadcast_packed is a non-colocated weight transfer; drop --colocate or pick another mode")
     # NCCL has no float8_e8m0fnu type; the packed mode sends the MXFP4 scales as raw bytes. It is the only
     # non-colocated mode validated with MXFP4 routed experts.
     if mode != "broadcast_packed" and not args.colocate and args.rollout_routed_expert_format == "mxfp4":
@@ -1370,6 +1425,7 @@ def miles_validate_args(args):
 
     args.allow_stop_token_replace = _resolve_allow_stop_token_replace(args)
     args.allow_truncated_continuation = _resolve_allow_truncated_continuation(args)
+    _validate_session_fit_max_seq_len(args)
 
     if args.debug_disable_optimizer:
         args.no_load_optim = True
@@ -1541,11 +1597,6 @@ def miles_validate_args(args):
             args.custom_tis_function_path is not None
         ), "custom_tis_function_path must be set when get_mismatch_metrics is set"
 
-        if args.use_rollout_logprobs and not args.skip_actor_forward_only:
-            logger.info(
-                "get_mismatch_metrics is set; For metrics calculation, the log probs will still be recomputed by training engine. One more forward pass will be applied."
-            )
-
     if args.use_dynamic_batch_size:
         assert args.max_tokens_per_gpu is not None, "max_tokens_per_gpu must be set when use_dynamic_batch_size is set"
 
@@ -1594,6 +1645,30 @@ def miles_validate_args(args):
         )
 
     args.use_critic = args.advantage_estimator == "ppo"
+    if args.score_untrained_samples:
+        assert args.train_backend == "megatron" and not args.indep_dp, (
+            "--score-untrained-samples needs the micro-batch schedule computed on the rollout side, which only "
+            "the megatron backend without --indep-dp consumes"
+        )
+        assert all(trainer.pipeline_model_parallel_size == 1 for trainer in _trainer_args(args)), (
+            "--score-untrained-samples is unsupported with pipeline parallelism: only the last stage holds the "
+            "log-probs its metrics read, and the forward-only micro-batches are not grouped per virtual stage"
+        )
+        assert (
+            args.use_dynamic_batch_size
+        ), "--score-untrained-samples does nothing without --use-dynamic-batch-size, which alone leaves rows out"
+        # --skip-actor-forward-only, requested or resolved, is refused in _compute_skip_actor_forward_only_blockers
+        assert not args.use_rollout_logprobs or args.get_mismatch_metrics, (
+            "--score-untrained-samples does nothing for the actor under --use-rollout-logprobs without "
+            "--get-mismatch-metrics: the actor's forward-only pass is skipped"
+        )
+        assert (
+            args.advantage_estimator != "ppo"
+        ), "--score-untrained-samples is unsupported with a critic: its values cover only the trained samples"
+        assert not args.use_rollout_routing_replay and not args.use_rollout_indexer_replay, (
+            "--score-untrained-samples is untested with routing or indexer replay: the replayed decisions are "
+            "attached per training micro-batch"
+        )
     if args.use_critic:
         assert not args.indep_dp, (
             "Shared Actor/Critic PPO hands the critic outputs to a single trainer cell as external data; "
@@ -1731,12 +1806,16 @@ def miles_validate_args(args):
             getattr(hf_config, name, None)  # config-access-exempt: model families name the expert count differently
             for name in ("n_routed_experts", "num_experts", "num_local_experts")
         )
-        # trainer rank i sends only its own experts, so engine rank i of every engine must own exactly those
+        # trainer rank i sends only its own experts, so engine rank i % k of every engine must own exactly those: an
+        # engine is one expert shard group, all trainer ranks or, under HSDP, one replica's dp_shard ranks
         trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node
-        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine == trainer_ranks, (
-            f"ICI weight transfer of a MoE model needs engines of {trainer_ranks} devices (one per trainer rank) "
-            f"with --sglang-ep-size {trainer_ranks}, got {args.rollout_num_gpus_per_engine} devices per engine and "
-            f"--sglang-ep-size {args.sglang_ep_size}; other expert splits would keep stale experts."
+        shard_group = trainer_ranks // args.dp_replicate_size
+        assert not is_moe or args.sglang_ep_size == args.rollout_num_gpus_per_engine == shard_group, (
+            f"ICI weight transfer of a MoE model needs engines of {shard_group} devices (one per rank of the "
+            f"trainer's expert shard group: {trainer_ranks} trainer ranks / --dp-replicate-size "
+            f"{args.dp_replicate_size}) with --sglang-ep-size {shard_group}, got {args.rollout_num_gpus_per_engine} "
+            f"devices per engine and --sglang-ep-size {args.sglang_ep_size}; other expert splits would keep stale "
+            "experts."
         )
 
     if args.update_weight_transfer_mode == "http-lora":
@@ -2056,6 +2135,7 @@ def miles_validate_args(args):
     args.worker_comm_backend = resolve_worker_comm_backend(
         cluster_backend=ClusterBackend(args.cluster_backend), requested=args.worker_comm_backend
     ).value
+    validate_external_engine_discovery_timeout(args)
 
     if ClusterBackend(args.cluster_backend) == ClusterBackend.KUBERNETES:
         assert (
@@ -2082,6 +2162,11 @@ def miles_validate_args(args):
 
     _resolve_event_logging(args)
     _resolve_sample_ownership_check(args)
+    # after the ownership checker is resolved, which they read; the rollout side splits every trainer's data with
+    # these, so they must hold under each trainer's overrides
+    trainer_args = _trainer_args(args)
+    args.sample_without_loss_has_no_gradient = all(map(_sample_without_loss_has_no_gradient, trainer_args))
+    args.zero_advantage_has_no_gradient = all(map(_zero_advantage_has_no_gradient, trainer_args))
 
     if args.use_rollout_indexer_replay:
         args.use_indexer_replay = True
@@ -2121,8 +2206,11 @@ def miles_validate_args(args):
             args.use_dynamic_batch_size is False
         ), "Dynamic batch size is not supported for bshd format. Please specify --micro-batch-size instead."
 
-    if args.skip_actor_forward_only:
-        validate_skip_actor_forward_only(args)
+    args.skip_actor_forward_only = _resolve_skip_actor_forward_only(args)
+    if args.get_mismatch_metrics and args.use_rollout_logprobs and not args.skip_actor_forward_only:
+        logger.info(
+            "get_mismatch_metrics is set; For metrics calculation, the log probs will still be recomputed by training engine. One more forward pass will be applied."
+        )
 
     if args.compile_warmup:
         validate_compile_warmup(args)
@@ -2142,10 +2230,64 @@ def miles_validate_args(args):
 
 
 def validate_skip_actor_forward_only(args) -> None:
+    blockers = _compute_skip_actor_forward_only_blockers(args)
+    assert not blockers, blockers[0]
+
+
+def _resolve_skip_actor_forward_only(args) -> bool:
+    """Whether the run drops the actor's forward-only scoring pass. An explicit choice is kept (and a requested skip
+    validated); left unset, the pass is dropped when these arguments show it recomputes what the training forward
+    already yields."""
+    if args.skip_actor_forward_only is None:
+        # short-circuit: a rollout-only run has no trainer arguments to ask about
+        blockers = _compute_unrequested_skip_blockers(args) or _compute_skip_actor_forward_only_blockers(args)
+        logger.info(
+            "--skip-actor-forward-only unset: "
+            + (f"the actor's forward-only pass runs: {blockers[0]}" if blockers else "the redundant pass is skipped")
+        )
+        return not blockers
+    if args.skip_actor_forward_only:
+        validate_skip_actor_forward_only(args)
+    return args.skip_actor_forward_only
+
+
+def _compute_unrequested_skip_blockers(args) -> list[str]:
+    """What keeps the pass in a run that did not ask to skip it, beyond what rejects an explicit request."""
+    blockers = []
+    if args.debug_rollout_only:
+        blockers.append("a rollout-only run has no trainer, so no pass to skip")
+    # An explicit request trusts the rollout to fill one step and asserts it in the trainer; nobody asked here.
+    if (
+        args.use_dynamic_global_batch_size
+        or args.multi_lora
+        # both exist for a rollout whose row count is not one global batch, which trains as more than one step
+        or args.allow_partial_train_step
+        or args.disable_rollout_trim_samples
+    ):
+        blockers.append("the arguments do not fix one optimizer step per rollout")
+    # The CI log-prob checker compares the pass's rollout/log_probs metric and is silent without it.
+    if args.ci_test and not args.ci_disable_logprobs_checker:
+        blockers.append("the CI log-prob checker reads the pass's metric")
+    # An explicit request vouches that this code runs the training forward like the skipped one; nobody did here.
+    if args.custom_model_provider_path is not None or args.custom_megatron_before_train_step_hook_path is not None:
+        blockers.append("a custom model provider or before-train-step hook may make the two forwards differ")
+    # megatron hands the hook the batch after the pass, log_probs included
+    if args.rollout_data_postprocess_path is not None:
+        blockers.append("the rollout data postprocess hook may read the pass's log-probs")
+    return blockers
+
+
+def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
+    """Why these arguments cannot skip the actor's forward-only pass; empty when they can."""
     option = "--skip-actor-forward-only"
-    assert args.train_backend == "megatron", f"{option} only supports --train-backend megatron"
-    assert args.loss_type == "policy_loss", f"{option} only supports --loss-type policy_loss"
-    assert args.compute_advantages_and_returns, f"{option} requires actor advantage computation"
+    if args.train_backend != "megatron":
+        # the options below are megatron's, so other backends are not asked about them
+        return [f"{option} only supports --train-backend megatron"]
+    blockers = []
+    if args.loss_type != "policy_loss":
+        blockers.append(f"{option} only supports --loss-type policy_loss")
+    if not args.compute_advantages_and_returns:
+        blockers.append(f"{option} requires actor advantage computation")
 
     incompatible_options = [
         name
@@ -2164,6 +2306,8 @@ def validate_skip_actor_forward_only(args) -> None:
                 "sinkhorn" in args.moe_router_load_balancing_type,
             ),
             ("--use-rollout-entropy", args.use_rollout_entropy),
+            # only the forward-only pass scores the rows left out of training
+            ("--score-untrained-samples", args.score_untrained_samples),
             ("--true-on-policy-mode", args.true_on_policy_mode),
             ("--log-correct-samples", args.log_correct_samples),
             (
@@ -2186,18 +2330,22 @@ def validate_skip_actor_forward_only(args) -> None:
         )
         if enabled
     ]
-    assert not incompatible_options, f"{option} is incompatible with: {', '.join(incompatible_options)}"
+    if incompatible_options:
+        blockers.append(f"{option} is incompatible with: {', '.join(incompatible_options)}")
 
-    assert args.num_steps_per_rollout in (None, 1), (
-        f"{option} requires exactly one optimizer step per rollout; "
-        f"got --num-steps-per-rollout {args.num_steps_per_rollout}"
-    )
+    if args.num_steps_per_rollout not in (None, 1):
+        blockers.append(
+            f"{option} requires exactly one optimizer step per rollout; "
+            f"got --num-steps-per-rollout {args.num_steps_per_rollout}"
+        )
     if not args.use_dynamic_global_batch_size and not args.multi_lora:
         samples_per_rollout = args.rollout_batch_size * args.n_samples_per_prompt
-        assert args.global_batch_size == samples_per_rollout, (
-            f"{option} requires exactly one optimizer step for {samples_per_rollout} rollout samples; "
-            f"got --global-batch-size {args.global_batch_size}"
-        )
+        if args.global_batch_size != samples_per_rollout:
+            blockers.append(
+                f"{option} requires exactly one optimizer step for {samples_per_rollout} rollout samples; "
+                f"got --global-batch-size {args.global_batch_size}"
+            )
+    return blockers
 
 
 def validate_compile_warmup(args) -> None:
@@ -2456,3 +2604,64 @@ def _resolve_data_source_path(args: argparse.Namespace) -> None:
     if args.partial_rollout and args.data_source_path == _DEFAULT_DATA_SOURCE_PATH:
         args.data_source_path = "miles.rollout.data_source.LegacyRolloutDataSourceWithBuffer"
         logger.info("Partial rollout uses the legacy buffered data source by default")
+
+
+def _trainer_args(args) -> list[argparse.Namespace]:
+    if args.train_backend != "megatron" or args.megatron_config is None:
+        return [args]
+    return [
+        argparse.Namespace(**{**vars(args), **trainer.overrides})
+        for trainer in resolve_megatron_config(args, base_args={}).trainers
+    ]
+
+
+def _sample_without_loss_has_no_gradient(args) -> bool:
+    """Whether a sample whose loss is identically zero contributes exactly nothing to the update, so the trainer
+    can leave it out. Each condition below names something outside the loss that the sample's forward feeds, or
+    a count that leaving it out would change."""
+    if (
+        # the MTP heads train on every forwarded token, whatever its advantage or loss mask
+        args.enable_mtp_training
+        # a custom model or loss may add such terms
+        or args.custom_model_provider_path is not None
+        or args.loss_type == "custom_loss"
+        # the per-token loss is normalized by the tokens the trainer sees, and a fully masked sample counts as one
+        or args.calculate_per_token_loss
+        # witness ids and sample ownership are allocated for every row before the delayed split
+        or (args.delay_split_train_data_by_dp and (args.enable_witness or args.enable_sample_ownership_checker))
+    ):
+        return False
+    if args.train_backend != "megatron":
+        return True
+    aux_loss_coeffs = (
+        args.moe_aux_loss_coeff if isinstance(args.moe_aux_loss_coeff, list) else [args.moe_aux_loss_coeff]
+    )
+    # the router's auxiliary losses, its expert-bias update and the DSA indexer's KL loss count every
+    # forwarded token
+    return (
+        all(coeff == 0 for coeff in aux_loss_coeffs)
+        and not args.moe_z_loss_coeff
+        and not (args.moe_router_enable_expert_bias and args.moe_router_bias_update_rate != 0)
+        and not args.dsa_indexer_loss_coeff
+    )
+
+
+def _zero_advantage_has_no_gradient(args) -> bool:
+    """Whether a sample whose advantage is exactly zero contributes exactly nothing to the gradient, so the trainer
+    can leave it out. That holds only while the advantage is the per-sample reward itself and multiplies every
+    term of the loss; each condition below names a term or a rescaling that would break it."""
+    return (
+        _sample_without_loss_has_no_gradient(args)
+        and args.loss_type == "policy_loss"
+        # the advantage of every token is the sample's normalized reward
+        and args.advantage_estimator in ("grpo", "gspo")
+        and args.kl_coef == 0
+        and not args.use_opd
+        and not args.normalize_advantages
+        # loss terms that do not carry the advantage
+        and args.entropy_coef == 0
+        and not args.use_kl_loss
+        # user functions may add such terms
+        and args.custom_tis_function_path is None
+        and args.custom_pg_loss_reducer_function_path is None
+    )

@@ -55,7 +55,7 @@ async def deterministic_index_reward(
 
 
 def _prepare_args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         run_id="prepare",
         model_name=_MODEL_NAME,
         dsv4_impl="miles",
@@ -73,6 +73,8 @@ def _common_extra_args(*, te_precision_config_path: Path, micro_batch_size: int)
         "--ci-test --no-enable-sample-ownership-checker "
         "--check-weight-update-allow-quant-error "
         "--ci-disable-logprobs-checker "
+        # the compared train-data log_probs come from the actor's forward-only pass
+        "--no-skip-actor-forward-only "
         "--wandb-mode disabled "
         "--num-rollout 1 "
         f"--rollout-batch-size {_NUM_PROMPTS} "
@@ -96,7 +98,7 @@ def _run_args(
     extra_args: str,
     debug_train: bool,
 ) -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         run_id=run_id,
         model_name=_MODEL_NAME,
         dsv4_impl="miles",
