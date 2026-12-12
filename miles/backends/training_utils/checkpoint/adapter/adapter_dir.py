@@ -108,7 +108,8 @@ class AdapterCheckpointMembers(Protocol):
     head_rows: HeadRows | None
 
     def export_bf16_adapter(self, slot: int) -> Iterable[tuple[str, torch.Tensor]]:
-        """Collective; whole tensors on rank 0, nothing elsewhere. Any float dtype; the exports cast to bf16."""
+        """Collective; whole tensors on rank 0, nothing elsewhere. Every rank must exhaust the iterator in lockstep.
+        Any float dtype; the exports cast to bf16."""
 
     def get_local_shard_specs(self, slot: int) -> list[LocalShardSpec]: ...
 
@@ -249,8 +250,20 @@ def _write_bf16_export(
     write: Callable[..., None],
 ) -> None:
     with agree_on_failure_context():
-        # the gathered adapter leaves the GPU before rank 0 splits and copies it
-        named_tensors = [(key, tensor.cpu()) for key, tensor in members.export_bf16_adapter(slot)]
+        # the gathered adapter leaves the GPU before rank 0 splits and copies it;
+        # keep draining the collective stream on a rank-0 CPU copy failure so peers never hang
+        named_tensors: list[tuple[str, torch.Tensor]] = []
+        copy_error: Exception | None = None
+        for key, tensor in members.export_bf16_adapter(slot):
+            if copy_error is not None:
+                continue
+            try:
+                named_tensors.append((key, tensor.cpu()))
+            except Exception as exc:
+                named_tensors.clear()
+                copy_error = exc
+        if copy_error is not None:
+            raise copy_error
         if is_rank0():
             weights = _hf_keyed_bf16_adapter(named_tensors, members, parametrization, targets)
             # Bridge names experts as its checkpoint stores them; native always stacks them, so the family decides
