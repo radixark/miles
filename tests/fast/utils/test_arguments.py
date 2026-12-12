@@ -457,32 +457,30 @@ class TestMtpLrValidation:
         ("extra", "message"),
         [
             (["--mtp-lr", "1e-5"], "--mtp-lr needs --enable-mtp-training"),
-            (["--enable-mtp-training", "--min-lr", "1e-5", "--mtp-lr", "1e-6"], "--mtp-lr must be at least --min-lr"),
+            (["--enable-mtp-training", "--min-lr", "1e-5", "--mtp-lr", "1e-6"], "--mtp-lr 1e-06 must be at least"),
+            (
+                ["--enable-mtp-training", "--lr-warmup-init", "1e-5", "--mtp-lr", "1e-6"],
+                "--mtp-lr 1e-06 must be at least",
+            ),
         ],
     )
     def test_an_mtp_lr_the_mtp_layers_cannot_follow_is_rejected(self, extra, message):
-        """Without MTP training nothing reads --mtp-lr, and below --min-lr its decay would run upward."""
+        """Without MTP training nothing reads --mtp-lr, and below the warmup start or --min-lr its LR would run
+        backwards."""
         args = get_megatron_arg_parser().parse_args(extra + REQUIRED_ARGS + ["--num-rollout", "1"])
 
         with pytest.raises(AssertionError, match=message):
             miles_validate_args(args)
 
-    @pytest.mark.parametrize("optimizer", ["muon", "dist_muon", "sgd"])
-    def test_mtp_lr_with_an_optimizer_that_cannot_resume_is_rejected(self, optimizer):
-        """Only Adam gets Megatron's distributed optimizer, the one that loads param groups differing only in LR."""
-        with pytest.raises(AssertionError, match="--mtp-lr needs Megatron's distributed optimizer"):
-            parse_megatron_test_config(*_MTP_TRAINING_ARGS, "--mtp-lr", "1e-5", "--optimizer", optimizer)
-
     @pytest.mark.parametrize(
         "extra",
         [
             ["--mtp-lr", "1e-5"],
-            ["--mtp-lr", "1e-5", "--optimizer", "muon", "--debug-disable-optimizer"],
-            ["--optimizer", "muon"],
+            ["--mtp-lr", "1e-5", "--optimizer", "muon"],
         ],
     )
-    def test_mtp_training_whose_resume_cannot_fail_is_accepted(self, extra):
-        """Adam resumes with --mtp-lr, a disabled optimizer saves no state, and Muon without --mtp-lr is unaffected."""
+    def test_an_mtp_lr_with_any_optimizer_is_accepted(self, extra):
+        """Megatron pairs saved and live param groups by their max_lr too, so every optimizer resumes with --mtp-lr."""
         parse_megatron_test_config(*_MTP_TRAINING_ARGS, *extra)
 
 
