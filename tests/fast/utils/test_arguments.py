@@ -3789,6 +3789,30 @@ class TestResolveSkipActorForwardOnly:
         """One optimizer step with nothing reading the pass: the training forward already yields its log-probs."""
         assert _resolve_skip_actor_forward_only(self._args()) is True
 
+    def test_torchtitan_without_megatron_attrs_skips_by_default_and_validates(self):
+        """TorchTitan args omit Megatron-only options (dropout, MoE router jitter); resolution must not touch them."""
+        args = self._args(train_backend="torchtitan", use_tis=True)
+        for megatron_only in (
+            "hidden_dropout",
+            "attention_dropout",
+            "moe_input_jitter_eps",
+            "moe_router_force_load_balancing",
+            "moe_router_force_biased",
+            "moe_router_load_balancing_type",
+        ):
+            delattr(args, megatron_only)
+
+        validate_skip_actor_forward_only(args)
+        assert _resolve_skip_actor_forward_only(args) is True
+        args.use_routing_replay = True
+        args.use_rollout_routing_replay = True
+        validate_skip_actor_forward_only(args)
+        assert _resolve_skip_actor_forward_only(args) is True
+        args.use_rollout_routing_replay = False
+        assert _resolve_skip_actor_forward_only(args) is False
+        with pytest.raises(AssertionError, match="--use-routing-replay"):
+            validate_skip_actor_forward_only(args)
+
     @pytest.mark.parametrize(
         "overrides",
         [

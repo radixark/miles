@@ -261,6 +261,11 @@ class TorchNativeTrainRayActor(TrainRayActor):
             self.args, self.model_parts, rollout_data, max_samples_per_microbatch=self.max_samples_per_microbatch
         )
         assert num_microbatches, f"empty microbatch schedule for micro_batch_size={self.args.micro_batch_size}"
+        skip_actor_forward_only = self.args.skip_actor_forward_only
+        if skip_actor_forward_only:
+            option = "--skip-actor-forward-only"
+            assert len(num_microbatches) == 1, f"{option} requires 1 optimizer step, got {len(num_microbatches)}"
+            assert rollout_data.get("log_probs") is None, f"{option} requires rollout data without actor log probs"
         routing_replay.attach(
             self.args,
             data_iterators,
@@ -274,9 +279,10 @@ class TorchNativeTrainRayActor(TrainRayActor):
         if self.ref_runner is not None:
             with routing_replay.stage(routing_replay.FALLTHROUGH), self._ref_context():
                 rollout_data.update(self._log_probs(self.ref_runner, data_iterator, num_microbatches, "ref_"))
-        with routing_replay.stage(routing_replay.log_prob_stage(self.args)):
-            rollout_data.update(self._log_probs(runner, data_iterator, num_microbatches))
-        routing_replay.rewind()
+        if not skip_actor_forward_only:
+            with routing_replay.stage(routing_replay.log_prob_stage(self.args)):
+                rollout_data.update(self._log_probs(runner, data_iterator, num_microbatches))
+            routing_replay.rewind()
 
         # PaddedRows keeps the per-sample tensors on the host, so their whitening reduces over the gloo group
         on_host = response_layout_type(self.args).sample_device is not None

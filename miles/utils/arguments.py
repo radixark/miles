@@ -2280,56 +2280,57 @@ def _compute_unrequested_skip_blockers(args) -> list[str]:
 def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
     """Why these arguments cannot skip the actor's forward-only pass; empty when they can."""
     option = "--skip-actor-forward-only"
-    if args.train_backend != "megatron":
-        # the options below are megatron's, so other backends are not asked about them
-        return [f"{option} only supports --train-backend megatron"]
+    if args.train_backend not in ("megatron", "torchtitan"):
+        return [f"{option} only supports --train-backend megatron or torchtitan"]
     blockers = []
     if args.loss_type != "policy_loss":
         blockers.append(f"{option} only supports --loss-type policy_loss")
     if not args.compute_advantages_and_returns:
         blockers.append(f"{option} requires actor advantage computation")
 
-    incompatible_options = [
-        name
-        for name, enabled in (
-            ("--keep-old-actor", args.keep_old_actor),
-            ("--kl-coef", args.kl_coef != 0),
-            ("--use-opd", args.use_opd),
-            ("--hidden-dropout", args.hidden_dropout != 0),
-            ("--attention-dropout", args.attention_dropout != 0),
-            ("--lora-dropout", args.lora_dropout != 0),
-            ("--moe-input-jitter-eps", args.moe_input_jitter_eps not in (None, 0)),
-            ("--moe-router-force-load-balancing", args.moe_router_force_load_balancing),
-            ("--moe-router-force-biased", args.moe_router_force_biased is not None),
-            (
-                "--moe-router-load-balancing-type sinkhorn",
-                "sinkhorn" in args.moe_router_load_balancing_type,
-            ),
-            ("--use-rollout-entropy", args.use_rollout_entropy),
-            # only the forward-only pass scores the rows left out of training
-            ("--score-untrained-samples", args.score_untrained_samples),
-            ("--true-on-policy-mode", args.true_on_policy_mode),
-            ("--log-correct-samples", args.log_correct_samples),
-            (
-                "--custom-megatron-before-log-prob-hook-path",
-                args.custom_megatron_before_log_prob_hook_path is not None,
-            ),
-            (
-                "--dumper-source-patcher-config-train",
-                args.dumper_source_patcher_config_train is not None,
-            ),
-            ("--save-debug-train-data", args.save_debug_train_data is not None and args.dump_details is None),
-            (
-                "--use-routing-replay",
-                args.use_routing_replay and not args.use_rollout_routing_replay,
-            ),
-            (
-                "--use-indexer-replay",
-                args.use_indexer_replay and not args.use_rollout_indexer_replay,
-            ),
-        )
-        if enabled
+    checks = [
+        ("--keep-old-actor", args.keep_old_actor),
+        ("--kl-coef", args.kl_coef != 0),
+        ("--use-opd", args.use_opd),
+        ("--lora-dropout", args.lora_dropout != 0),
+        ("--use-rollout-entropy", args.use_rollout_entropy),
+        # only the forward-only pass scores the rows left out of training
+        ("--score-untrained-samples", args.score_untrained_samples),
+        ("--true-on-policy-mode", args.true_on_policy_mode),
+        ("--log-correct-samples", args.log_correct_samples),
+        (
+            "--custom-megatron-before-log-prob-hook-path",
+            args.custom_megatron_before_log_prob_hook_path is not None,
+        ),
+        (
+            "--dumper-source-patcher-config-train",
+            args.dumper_source_patcher_config_train is not None,
+        ),
+        ("--save-debug-train-data", args.save_debug_train_data is not None and args.dump_details is None),
+        (
+            "--use-routing-replay",
+            args.use_routing_replay and not args.use_rollout_routing_replay,
+        ),
+        (
+            "--use-indexer-replay",
+            args.use_indexer_replay and not args.use_rollout_indexer_replay,
+        ),
     ]
+    if args.train_backend == "megatron":
+        checks.extend(
+            (
+                ("--hidden-dropout", args.hidden_dropout != 0),
+                ("--attention-dropout", args.attention_dropout != 0),
+                ("--moe-input-jitter-eps", args.moe_input_jitter_eps not in (None, 0)),
+                ("--moe-router-force-load-balancing", args.moe_router_force_load_balancing),
+                ("--moe-router-force-biased", args.moe_router_force_biased is not None),
+                (
+                    "--moe-router-load-balancing-type sinkhorn",
+                    "sinkhorn" in args.moe_router_load_balancing_type,
+                ),
+            )
+        )
+    incompatible_options = [name for name, enabled in checks if enabled]
     if incompatible_options:
         blockers.append(f"{option} is incompatible with: {', '.join(incompatible_options)}")
 
