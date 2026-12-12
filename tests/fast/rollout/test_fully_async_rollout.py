@@ -140,7 +140,7 @@ def train_input(**overrides) -> RolloutFnTrainInput:
     return RolloutFnTrainInput(**{"weight_version": 0, **overrides})
 
 
-def make_fn(monkeypatch, args, data_source, generate=None, *, inference_controller_provider=None):
+def make_fn(monkeypatch, args, data_source, generate=None):
     async def default_generate(state, group, sampling_params, evaluation=False, sample_done_callback=None):
         await asyncio.sleep(0)
         for sample in group:
@@ -149,11 +149,7 @@ def make_fn(monkeypatch, args, data_source, generate=None, *, inference_controll
 
     monkeypatch.setattr(fully_async, "GenerateState", FakeGenerateState)
     monkeypatch.setattr(fully_async, "generate_and_rm_group", generate or default_generate)
-    return fully_async.FullyAsyncRolloutFn(
-        RolloutFnConstructorInput(
-            args=args, data_source=data_source, inference_controller_provider=inference_controller_provider
-        )
-    )
+    return fully_async.FullyAsyncRolloutFn(RolloutFnConstructorInput(args=args, data_source=data_source))
 
 
 async def test_drain_collects_batch_sorted_with_metrics(monkeypatch):
@@ -1619,11 +1615,9 @@ class TestRolloutFnContract:
         """The base stores it as constructor_input; skipping super().__init__ leaves the
         attribute missing on every path that reads it."""
         data_source = FakeDataSource()
-        provider = object()
-        fn = make_fn(monkeypatch, make_args(rollout_batch_size=1), data_source, inference_controller_provider=provider)
+        fn = make_fn(monkeypatch, make_args(rollout_batch_size=1), data_source)
 
         assert fn.constructor_input.data_source is data_source
-        assert fn.state.inference_controller_provider is provider
 
 
 async def test_worker_bounds_in_flight_groups(monkeypatch):

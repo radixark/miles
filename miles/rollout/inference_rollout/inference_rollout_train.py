@@ -37,10 +37,20 @@ async def abort(state: GenerateState, pendings: set, rollout_id: int) -> list[li
     if args.dynamo_config is not None and provider is None:
         raise ValueError("Dynamo abort requires the inference-controller provider")
     if provider is not None:
+        # Match the router actually used by generation, which may differ from the trainer model.
+        if args.sglang_model_routers is None:
+            raise ValueError("Dynamo abort requires resolved per-model routers")
+        router = (args.sglang_router_ip, args.sglang_router_port)
+        model_ids = [name for name, address in args.sglang_model_routers.items() if address == router]
+        if len(model_ids) != 1:
+            raise ValueError(f"Dynamo abort requires one model for rollout router {router!r}; got {model_ids}")
+        model_id = model_ids[0]
         try:
-            await provider.get_handle(inference_controller_worker_name()).abort_all()
+            await provider.get_handle(inference_controller_worker_name()).abort_model(model_id=model_id)
+        except ValueError:
+            raise
         except Exception as error:
-            logger.warning(f"Failed to abort all inference workers: {error}")
+            logger.warning(f"Failed to abort inference model {model_id!r}: {error}")
         urls = []
     else:
         urls = await get_worker_urls(args)

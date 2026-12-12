@@ -10,7 +10,6 @@ from miles.rollout.generate_utils.generate_endpoint_utils import (
     update_sample_from_response,
 )
 from miles.router.dynamo.api_client import post_generate
-from miles.utils.http_utils import post
 from miles.utils.media_refs import has_media
 from miles.utils.types import Sample
 
@@ -57,10 +56,7 @@ async def generate(input: GenerateFnInput, url: str | None = None) -> GenerateFn
         return GenerateFnOutput(samples=sample)
 
     headers = compute_routing_headers(args, sample)
-    if args.dynamo_config is not None:
-        output = await post_generate(args, url, payload, headers=headers)
-    else:
-        output = await post(url, payload, headers=headers)
+    output = await post_generate(args, url, payload, headers=headers)
     await update_sample_from_response(args, sample, payload=payload, output=output, tokenizer=input.state.tokenizer)
 
     return GenerateFnOutput(samples=sample)
