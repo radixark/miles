@@ -11,7 +11,6 @@ from tests.fast.fixtures.megatron_config_fixtures import encode_megatron_config
 
 from miles.backends.megatron_utils.megatron_config import resolve_megatron_config
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
-from miles.rollout.generate_hub import single_turn
 from miles.utils.types import Sample
 
 SOLVER_URL = "http://solver-host:1111/generate"
@@ -352,7 +351,7 @@ class TestGeneratePayloads:
             payloads.append((url, payload))
             return {"text": responses[url], "meta_info": {"finish_reason": {"type": "stop"}}}
 
-        monkeypatch.setattr(single_turn, "post", fake_post)
+        monkeypatch.setattr("miles.router.dynamo.api_client.post", fake_post)
         generate_input = _make_input(prompt=[dict(role="user", content="What is 9 + 9?")], label="#### 18")
         generate_input.sample.kv_cache_namespace = "train:-:7"
         generate_input.sample.request_priority = 0
