@@ -219,6 +219,7 @@ def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str)
         "NVSHMEM_DISABLE_NCCL": os.environ.get("NVSHMEM_DISABLE_NCCL", "1"),
         "NVTE_FP8_BLOCK_SCALING_FP32_SCALES": fp8_scales,
         **{name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST},
+        **_compute_deterministic_mode_env_vars(args),
         **args.train_env_vars,
     }
 
@@ -248,6 +249,17 @@ def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str)
             env_vars["TMS_INIT_ENABLE_CPU_BACKUP"] = "1"
 
     return env_vars
+
+
+def _compute_deterministic_mode_env_vars(args) -> dict[str, str]:
+    """Megatron refuses --deterministic-mode while Transformer Engine may pick a nondeterministic attention algorithm.
+
+    It raises at startup unless NVTE_ALLOW_NONDETERMINISTIC_ALGO=0, so the flag alone is unusable; set the variable for
+    the trainer. A value in the launcher environment or in --train-env-vars still wins, and Megatron then reports it.
+    """
+    if args.train_backend != "megatron" or not args.backend.deterministic_mode:
+        return {}
+    return {"NVTE_ALLOW_NONDETERMINISTIC_ALGO": os.environ.get("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")}
 
 
 def _compute_fp8_block_scaling_fp32_scales() -> str:
