@@ -214,7 +214,9 @@ class TestGetRolloutDataParallelWiring:
         monkeypatch.setattr(data_utils.current_platform, "current_device", lambda: data_utils.torch.device("cpu"))
         args = Namespace(enable_witness=False, multimodal_token_space_processing=False, qkv_format="thd")
         timers = Timer()
-        timers.reset()
+        # the Timer is a process-wide singleton that earlier tests may leave with timers running
+        monkeypatch.setattr(timers, "timers", {})
+        monkeypatch.setattr(timers, "start_time", {})
 
         data_utils.get_rollout_data(args=args, rollout_data_ref=object(), train_parallel_config=config)
 
