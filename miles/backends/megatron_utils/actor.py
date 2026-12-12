@@ -331,7 +331,7 @@ class MegatronTrainRayActor(TrainRayActor):
         quantization_config = getattr(
             self.hf_config, "quantization_config", None
         )  # config-access-exempt: model-family schemas differ in optional quantization_config metadata
-        if "inkling2" in model_name:
+        if "inkling2" in model_name.lower():
             # The engine serves the experts in the checkpoint's precision (hf_quant_config.json).
             quantization_config = inkling2_quantization_config(args.hf_checkpoint)
         self.weight_updater = None

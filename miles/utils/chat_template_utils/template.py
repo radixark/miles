@@ -168,12 +168,12 @@ def apply_chat_template(
             **kwargs,
         )
 
-    if inkling.is_inkling(tokenizer) or inkling.is_inkling2(tokenizer):
+    inkling2 = inkling.is_inkling2(tokenizer)
+    if inkling.is_inkling(tokenizer) or inkling2:
         # the fixed template needs parsed tool-call arguments and handles the
         # thinking-effort line, tool_calls, and the end-sampling token itself;
         # Inkling2 renders no generation prefix (the model emits its own message header)
         # and, like SGLang's Inkling2 renderer, no inferred function name on tool-call or tool-result headers
-        inkling2 = inkling.is_inkling2(tokenizer)
         return tokenizer.apply_chat_template(
             normalize_tool_arguments(messages, "dict"),
             chat_template=inkling.fixed_chat_template(),
