@@ -29,25 +29,37 @@ class DynamoServingRegistry:
         address = (await self.provider.get_addrs(worker_name=self.worker_name))["dynamo_system"]
         return Address(host=address.host.strip("[]"), port=address.port).url
 
-    async def _post(self, endpoint: str, action: str, payload: dict) -> dict:
-        while True:
-            try:
-                response = await GeneralHttpClientProvider.client().post(
-                    f"{endpoint}/engine/admission/{action}", json=payload, timeout=self.timeout_seconds
-                )
-                response.raise_for_status()
-                break
-            except httpx.HTTPStatusError as error:
-                # The listener can precede route registration. Only the initial read-only
-                # handshake treats 404 as readiness; the enclosing control deadline still applies.
-                if error.response.status_code == 404 and action == "status" and self._session is None:
-                    pass
-                elif error.response.status_code not in (408, 429, 500, 502, 503, 504):
-                    raise
-            except httpx.TransportError:
-                pass
-            # Retrying a mutation preserves its session/revision; it cannot grant a new incarnation.
-            await asyncio.sleep(0.1)
+    async def _post(self, endpoint: str, action: str, payload: dict, *, deadline: asyncio.Timeout) -> dict:
+        last_error = None
+        try:
+            while True:
+                try:
+                    response = await GeneralHttpClientProvider.client().post(
+                        f"{endpoint}/engine/admission/{action}", json=payload, timeout=self.timeout_seconds
+                    )
+                    response.raise_for_status()
+                    break
+                except httpx.HTTPStatusError as error:
+                    last_error = httpx.HTTPStatusError(
+                        f"Dynamo admission {action}: {error}; response: {error.response.text[:2000]}",
+                        request=error.request,
+                        response=error.response,
+                    )
+                    status = error.response.status_code
+                    # Legacy sidecars also report permanent protocol rejections as 500.
+                    # Only read-only status queries retry that ambiguous response.
+                    retryable = status in (408, 429, 502, 503, 504) or (status == 500 and action == "status")
+                    initial_route = status == 404 and action == "status" and self._session is None
+                    if not (retryable or initial_route):
+                        raise last_error from error
+                except httpx.TransportError as error:
+                    last_error = error
+                # Exact retries preserve session/revision, including when a mutation's reply was lost.
+                await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            if deadline.expired() and last_error is not None:
+                raise TimeoutError(f"Dynamo admission {action} timed out; last failure: {last_error}") from last_error
+            raise
         result = response.json()
         if result.get("status") != "ok" or result.get("shutting_down"):
             raise RuntimeError(f"sidecar admission {action} failed: {result}")
@@ -58,9 +70,9 @@ class DynamoServingRegistry:
         return result
 
     async def _change_admission(self, *, admit: bool, expected_version: str | None = None) -> None:
-        async with asyncio.timeout(self.timeout_seconds):
+        async with asyncio.timeout(self.timeout_seconds) as deadline:
             endpoint = await self._endpoint()
-            status = await self._post(endpoint, "status", {})
+            status = await self._post(endpoint, "status", {}, deadline=deadline)
             if admit:
                 while (
                     not status.get("engine_ready")
@@ -68,16 +80,16 @@ class DynamoServingRegistry:
                     or status["observed"]["weight_version"] != expected_version
                 ):
                     await asyncio.sleep(0.1)
-                    status = await self._post(endpoint, "status", {})
+                    status = await self._post(endpoint, "status", {}, deadline=deadline)
                 observed = status["observed"]
                 if status["admitted"] and status["published"] is True and status["expected"] == observed:
                     return
             command = {"session": status["session"], "revision": status["revision"] + 1}
             if admit:
                 command["expected"] = {**observed, "weight_version": expected_version}
-            await self._post(endpoint, "admit" if admit else "withdraw", command)
+            await self._post(endpoint, "admit" if admit else "withdraw", command, deadline=deadline)
             while True:
-                status = await self._post(endpoint, "status", {})
+                status = await self._post(endpoint, "status", {}, deadline=deadline)
                 if status["session"] != command["session"] or status["revision"] != command["revision"]:
                     raise RuntimeError("sidecar restarted or admission command was superseded")
                 if status.get("last_error"):
@@ -115,8 +127,8 @@ class DynamoServingRegistry:
         await self.register(worker_url=worker_url, worker_type=WorkerType.REGULAR, bootstrap_port=None)
 
     async def check_health(self, *, worker_url: str, serving: bool) -> None:
-        async with asyncio.timeout(self.timeout_seconds):
-            status = await self._post(await self._endpoint(), "status", {})
+        async with asyncio.timeout(self.timeout_seconds) as deadline:
+            status = await self._post(await self._endpoint(), "status", {}, deadline=deadline)
         if not status["engine_ready"]:
             raise RuntimeError("sidecar lost its healthy engine observation")
         if serving and (not status["admitted"] or status["published"] is not True):

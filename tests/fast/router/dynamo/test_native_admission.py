@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import json
 from unittest.mock import AsyncMock
@@ -246,3 +247,91 @@ async def test_initial_authentication_failure_is_not_route_readiness(admission, 
         await registry.prepare_update(worker_url="http://engine:8000")
     assert error.value.response.status_code == 401
     assert registry._session is None
+
+
+@pytest.mark.parametrize("action", ["admit", "withdraw"])
+@pytest.mark.parametrize("code", [400, 409, 500])
+@pytest.mark.asyncio
+async def test_mutation_rejections_fail_once_with_the_server_reason(admission, monkeypatch, action, code):
+    registry, status, calls = admission
+    client = GeneralHttpClientProvider.client()
+    original_post = client.post
+    commands = []
+
+    async def reject(url, **kwargs):
+        if url.endswith(f"/{action}"):
+            commands.append(copy.deepcopy(kwargs["json"]))
+            return httpx.Response(
+                code, json={"message": "sidecar session mismatch"}, request=httpx.Request("POST", url)
+            )
+        return await original_post(url, **kwargs)
+
+    monkeypatch.setattr(client, "post", reject)
+    with pytest.raises(httpx.HTTPStatusError, match="sidecar session mismatch") as error:
+        await registry._change_admission(admit=action == "admit", expected_version="5")
+    assert error.value.response.status_code == code
+    assert len(commands) == 1
+    assert registry._session == "sidecar-1"
+
+
+@pytest.mark.parametrize("failure", ["status-500", "mutation-503", "lost-mutation-response"])
+@pytest.mark.asyncio
+async def test_safe_retries_keep_the_original_command(admission, monkeypatch, failure):
+    registry, status, calls = admission
+    registry.timeout_seconds = 1
+    client = GeneralHttpClientProvider.client()
+    original_post = client.post
+    attempts = []
+    failed = False
+
+    async def transient(url, **kwargs):
+        nonlocal failed
+        action = url.rsplit("/", 1)[1]
+        if action == "withdraw":
+            attempts.append(copy.deepcopy(kwargs["json"]))
+        if not failed and action == ("status" if failure == "status-500" else "withdraw"):
+            failed = True
+            if failure == "lost-mutation-response":
+                # The command reached the sidecar, but its response did not reach Miles.
+                await original_post(url, **kwargs)
+                raise httpx.ReadError("reply lost")
+            return httpx.Response(500 if action == "status" else 503, request=httpx.Request("POST", url))
+        if failure == "lost-mutation-response" and action == "withdraw":
+            return httpx.Response(200, json=copy.deepcopy(status), request=httpx.Request("POST", url))
+        return await original_post(url, **kwargs)
+
+    monkeypatch.setattr(client, "post", transient)
+    await registry.prepare_update(worker_url="http://engine:8000")
+    expected = {"session": "sidecar-1", "revision": 1}
+    assert attempts == [expected] * (1 if failure == "status-500" else 2)
+
+
+@pytest.mark.asyncio
+async def test_control_deadline_retains_last_server_error(admission, monkeypatch):
+    registry, status, calls = admission
+    registry.timeout_seconds = 0.01
+
+    async def unavailable(url, **kwargs):
+        return httpx.Response(503, text="admission is shutting down", request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(GeneralHttpClientProvider.client(), "post", unavailable)
+    with pytest.raises(TimeoutError, match="admission is shutting down") as error:
+        await registry.prepare_update(worker_url="http://engine:8000")
+    assert isinstance(error.value.__cause__, httpx.HTTPStatusError)
+
+
+@pytest.mark.asyncio
+async def test_external_cancellation_is_not_replaced_with_a_timeout(admission, monkeypatch):
+    registry, status, calls = admission
+    waiting = asyncio.Event()
+
+    async def cancelled(url, **kwargs):
+        waiting.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(GeneralHttpClientProvider.client(), "post", cancelled)
+    task = asyncio.create_task(registry.prepare_update(worker_url="http://engine:8000"))
+    await asyncio.wait_for(waiting.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
