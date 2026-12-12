@@ -10,7 +10,7 @@
 # release for the current arch picked from TARGETARCH — WHEELS_TAG_X86 on amd64,
 # WHEELS_TAG_ARM64 on arm64.
 
-ARG SGLANG_IMAGE_TAG=v0.5.23
+ARG SGLANG_IMAGE_TAG=v1.0.0
 FROM lmsysorg/sglang:${SGLANG_IMAGE_TAG} AS sglang
 
 # ======================================== Arguments =============================================
@@ -90,11 +90,16 @@ RUN pip install git+https://github.com/ISEEKYAN/mbridge.git@89eb10887887bc74853f
 # fla 0.5.2 computes BK = triton.next_power_of_2(K) inside a @triton.jit KDA kernel, which this triton
 # rejects at the first GLM-5.3-Flash trainer forward. Fixed upstream by
 # https://github.com/fla-org/flash-linear-attention/pull/1108; drop the patch once a release has it.
+# fla 0.5.2 computes short-conv row offsets (row * D) in int32, which wraps once T * D >= 2**31: GLM-5.3-Flash KDA
+# (D = 3 * 64 * 128 = 24576) reads and writes out of bounds from row 87382 on. Fixed upstream in
+# flash-linear-attention 0.6.0; drop the patch with the bump.
 COPY docker/patch/fla_kda_hoist_next_power_of_2.patch /tmp/fla_kda_hoist_next_power_of_2.patch
+COPY docker/patch/fla_conv_int64_row_offsets.patch /tmp/fla_conv_int64_row_offsets.patch
 RUN pip install flash-linear-attention==0.5.2 && \
     FLA_DIR=$(python3 -c 'import importlib.util; print(importlib.util.find_spec("fla").submodule_search_locations[0])') && \
     patch --fuzz=0 -p1 -d "$FLA_DIR" < /tmp/fla_kda_hoist_next_power_of_2.patch && \
-    rm /tmp/fla_kda_hoist_next_power_of_2.patch
+    patch --fuzz=0 -p1 -d "$FLA_DIR" < /tmp/fla_conv_int64_row_offsets.patch && \
+    rm /tmp/fla_kda_hoist_next_power_of_2.patch /tmp/fla_conv_int64_row_offsets.patch
 # required for DeepSeek V4
 RUN pip install tilelang==0.1.14 apache-tvm-ffi==0.1.11
 # TileLang fp16 256-bit store fix on Blackwell: https://github.com/tile-ai/tilelang/pull/3158. Drop with TileLang > 0.1.14.
@@ -277,7 +282,7 @@ ARG SGL_ROUTER_BRANCH=main
 RUN --mount=type=cache,target=/root/.cache/pip \
     set -eux; \
     if [ "${SGL_ROUTER_USE_WHEELS}" = "1" ]; then \
-      pip install --force-reinstall /tmp/wheels/sglang_router-*.whl && \
+      pip install --force-reinstall --no-deps /tmp/wheels/sglang_router-*.whl && \
       tar xzf /tmp/wheels/sgl-model-gateway-linux-*.tar.gz -C /usr/local/bin/ && \
       chmod +x /usr/local/bin/sgl-model-gateway; \
     elif [ "${SGL_ROUTER_USE_WHEELS}" = "0" ]; then \
@@ -292,7 +297,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
       cargo build --release --bin sgl-model-gateway --features vendored-openssl && \
       cp target/release/sgl-model-gateway /usr/local/bin/sgl-model-gateway && \
       chmod +x /usr/local/bin/sgl-model-gateway && \
-      pip install --force-reinstall /build/gateway_wheels/sglang_router-*.whl && \
+      pip install --force-reinstall --no-deps /build/gateway_wheels/sglang_router-*.whl && \
       rm -rf /root/.cargo /root/.rustup /build/sgl-model-gateway /build/gateway_wheels; \
     fi
 
@@ -326,6 +331,11 @@ assert 'map_dataclass_to_tuple' in p, \
   'apache-tvm-ffi resolves to a build too old for nvidia-cutlass-dsl 4.6.0: %s' % list(p)"
 
 RUN rm -rf /tmp/wheels
+
+# ==================== Image smoke check ====================
+# The image must import its OpenTelemetry SDK as built: the dev images of 2026-12-04/05 shipped
+# opentelemetry-api 1.46 with sdk 1.45, which fails Ray's dashboard and with it `ray start`, and nothing caught it.
+RUN python3 -c "import opentelemetry.sdk.metrics, opentelemetry.sdk.trace"
 
 # The cu130 sglang base ships its baked Rust toolchain outside the default PATH.
 ENV PATH="/root/.cargo/bin:${PATH}"

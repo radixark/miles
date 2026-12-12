@@ -9,13 +9,16 @@ from dataclasses import dataclass, replace
 import safetensors
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor import DTensor
+from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.torchtitan_utils import lora_names
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
 from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_groups import get_hf_atomic_update_groups
 from miles.backends.training_utils.weight_update.hf_weight_iterator.checkpoint_towers import (
+    has_checkpoint_towers,
+    is_tower_key,
     iter_checkpoint_tower_units,
 )
 from miles.platforms import current_platform
@@ -37,16 +40,34 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
             getattr(text_config, "q_lora_rank", None)
             or None  # config-access-exempt: HF models without query LoRA omit q_lora_rank
         )
+        self._owned_towers: set[str] | None = None
 
     def _iter_hf_param_units(self, weights, *, materialize):
         # an engine sharing the slice over ICI takes each EP rank's experts from the paired trainer rank
         local_experts = self.args.update_weight_transfer_mode == "ici"
+        engine_size = self.args.rollout_num_gpus_per_engine if local_experts else None
+        owned_towers: set[str] | None = set() if self._owned_towers is None else None
         for name, tensor in hf_weights(
-            self.model, complete_across_pp=self.placement.gather_pp, local_experts=local_experts
+            self.model,
+            complete_across_pp=self.placement.gather_pp,
+            local_experts=local_experts,
+            engine_size=engine_size,
         ):
+            if owned_towers is not None and is_tower_key(name):
+                owned_towers.add(name)
             if materialize:
                 yield [(name, self._to_engine_dtype(name, tensor))]
-        yield from iter_checkpoint_tower_units(self.args.hf_checkpoint, materialize=materialize)
+        if not has_checkpoint_towers(self.args.hf_checkpoint):
+            return
+        if self._owned_towers is None:
+            if not self.placement.gather_pp and dist.is_initialized() and dist.get_world_size() > 1:
+                gathered: list[set[str] | None] = [None] * dist.get_world_size()
+                dist.all_gather_object(gathered, owned_towers)
+                owned_towers = set().union(*gathered)
+            self._owned_towers = owned_towers
+        yield from iter_checkpoint_tower_units(
+            self.args.hf_checkpoint, materialize=materialize, skip=self._owned_towers
+        )
 
     def _to_engine_dtype(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
         # experts split out of a grouped checkpoint tensor take its dtype
@@ -69,7 +90,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
 
 
 def hf_weights(
-    trainer, *, complete_across_pp: bool = True, local_experts: bool = False
+    trainer, *, complete_across_pp: bool = True, local_experts: bool = False, engine_size: int | None = None
 ) -> Iterator[tuple[str, torch.Tensor]]:
     # FSDP2 CPU offload keeps the shards on the host; gather_full_param moves one tensor at a time
     offloaded = (
@@ -80,7 +101,9 @@ def hf_weights(
         for part in trainer.model_parts:
             part.to(current_platform.current_device())
     try:
-        yield from _hf_weights_on_device(trainer, complete_across_pp=complete_across_pp, local_experts=local_experts)
+        yield from _hf_weights_on_device(
+            trainer, complete_across_pp=complete_across_pp, local_experts=local_experts, engine_size=engine_size
+        )
     finally:
         if offloaded:
             for part in trainer.model_parts:
@@ -115,7 +138,7 @@ _GROUPED_EXPERTS = ".routed_experts."
 
 
 def _hf_weights_on_device(
-    trainer, *, complete_across_pp: bool, local_experts: bool
+    trainer, *, complete_across_pp: bool, local_experts: bool, engine_size: int | None = None
 ) -> Iterator[tuple[str, torch.Tensor]]:
     sd_adapter = _state_dict_adapter(trainer)
     state = {
@@ -128,7 +151,8 @@ def _hf_weights_on_device(
 
     mine = sorted(k for k in state if _GROUPED_EXPERTS in k)
     if local_experts:
-        yield from _local_experts(sd_adapter, state, mine)
+        assert engine_size is not None, "local experts go to a rank of an engine; pass the engine's size"
+        yield from _local_experts(sd_adapter, state, mine, engine_size=engine_size)
         return
     everyone: list = [None] * layout.world
     dist.all_gather_object(everyone, mine)
@@ -136,9 +160,14 @@ def _hf_weights_on_device(
         yield from layout.stream(sd_adapter.to_hf({key: gather_full_param(state[key])}) if key in state else {})
 
 
-def _local_experts(sd_adapter, state, keys: list[str]) -> Iterator[tuple[str, torch.Tensor]]:
-    """This rank's experts as whole HF tensors on its device, named by their global expert ids."""
-    rank, world = dist.get_rank(), dist.get_world_size()
+def _local_experts(sd_adapter, state, keys: list[str], *, engine_size: int) -> Iterator[tuple[str, torch.Tensor]]:
+    """This rank's experts as whole HF tensors on its device, named by their global expert ids.
+
+    Trainer rank i feeds TP rank i % k of an engine of k = ``engine_size`` devices (ICI pairs engine slice rank d with
+    trainer rank (d - trainer ranks) % trainer ranks), which loads only EP shard i % k of k. So rank i must hold
+    exactly that shard: FSDP over one engine's worth of ranks (k = trainer ranks), or HSDP whose shard group is one
+    engine (experts Shard(0) along dp_shard = k, replicated along dp_replicate). Any other split is refused below."""
+    rank, world = dist.get_rank() % engine_size, engine_size
     device = current_platform.current_device()
     for key in keys:
         # under FSDP CPU offload the shards live on the host; the bucket goes out from the device
@@ -159,7 +188,7 @@ def _local_experts(sd_adapter, state, keys: list[str]) -> Iterator[tuple[str, to
         assert (start, end) == (
             rank * num_experts // world,
             (rank + 1) * num_experts // world,
-        ), f"rank {rank} holds experts [{start}, {end}) of {key}, not the engine's even split over {world} ranks"
+        ), f"EP rank {rank} holds experts [{start}, {end}) of {key}, not the engine's even split over {world} ranks"
         yield from converted.items()
 
 
@@ -179,15 +208,25 @@ def _grouped_experts_by_id(
     rank's Shard(0) slice still as a DTensor. The engine's grouped loader indexes all E experts, so this rank's experts
     go out under the per-expert names the engine also loads (experts.{id}.gate_proj.weight).
 
-    Trainer EP = 1 only: FSDP alone shards the experts, so rank r holds the engine EP rank r's experts. Trainer EP > 1
-    is refused at startup on TPU, and its expert layout (EP and FSDP shards combined) is not handled here."""
+    ``rank`` is the EP rank of ``world`` that the engine rank fed by this trainer rank loads, and this rank must hold
+    its experts, whole: FSDP alone (trainer EP = 1), trainer EP over every rank, or HSDP whose shard group is one
+    engine all put them there."""
     for name, grouped in converted.items():
-        assert (
-            isinstance(grouped, DTensor) and grouped.placements == (Shard(0),) and grouped.device_mesh.size() == world
-        ), f"{name} is not FSDP's Shard(0) over all {world} ranks; grouped experts need trainer EP = 1"
+        assert isinstance(grouped, DTensor), f"{name} is not a DTensor sharded over the {world} ranks"
         num_experts = grouped.shape[0]
-        # the engine skips experts it does not own, so an uneven split would leave some stale silently
-        assert num_experts % world == 0, f"{num_experts} experts of {name} do not split evenly over {world} ranks"
+        local_shape, global_offset = compute_local_shape_and_global_offset(
+            grouped.shape, grouped.device_mesh, grouped.placements
+        )
+        # the engine skips experts it does not own, so any other split would leave some stale silently
+        assert (
+            local_shape == (num_experts // world, *grouped.shape[1:])
+            and global_offset[0] == rank * num_experts // world
+            and num_experts % world == 0
+        ), (
+            f"this rank feeds engine EP rank {rank} of {world} but holds rows {global_offset[0]}+{local_shape} of "
+            f"{name} ({grouped.placements} over mesh {tuple(grouped.device_mesh.shape)}), not whole experts of an "
+            "even split"
+        )
         # the per-expert split takes rows of torchtitan's [E, out, in] layout (w13 [E, 2, F, D] -> [E, 2F, D]);
         # an adapter that transposes them (gpt-oss: [E, D, 2F]) would send wrong per-expert tensors
         rows_by_columns = (titan_shape[1:-1].numel(), titan_shape[-1])

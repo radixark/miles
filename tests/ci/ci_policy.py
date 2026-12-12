@@ -8,15 +8,19 @@ import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
-from tests.ci.hardware import CUDA_STAGES, KNOWN_ARCHES
+from tests.ci.hardware import CLUSTER_BACKENDS, CUDA_STAGES, DEFAULT_CLUSTER_BACKEND, KNOWN_ARCHES
 from tests.ci.labels import KNOWN_LABELS, PERF_LABEL
 
 _RUN_CI_PREFIX = "run-ci-"
-# `run-on-<arch>` lacks the `run-ci-` prefix, so membership here is what
+# `run-on-<arch>` and `run-on-<backend>` lack the `run-ci-` prefix, so membership here is what
 # admits it past `_SAFE_RUN_CI_LABEL` and keeps `strip_run_ci_prefix` quiet.
 # `run-ci-blackwell-only` matches the prefix regex already and, being absent
 # from KNOWN_LABELS, is dropped from the domain set like any other scope label.
-_WORKFLOW_ONLY_LABELS = {"nightly", "bypass-fastfail"} | {f"run-on-{arch}" for arch in KNOWN_ARCHES}
+_WORKFLOW_ONLY_LABELS = (
+    {"nightly", "bypass-fastfail"}
+    | {f"run-on-{backend}" for backend in CLUSTER_BACKENDS}
+    | {f"run-on-{arch}" for arch in KNOWN_ARCHES}
+)
 
 # Scope label selecting the tests that only run on Blackwell. Distinct from
 # `run-on-blackwell`: this one runs the Blackwell-exclusive set, that one
@@ -33,11 +37,23 @@ WEEKLY_CADENCE = "weekly"
 RELEASE_CADENCE = "release"
 CI_CADENCES = frozenset({REGULAR_CADENCE, NIGHTLY_CADENCE, WEEKLY_CADENCE, RELEASE_CADENCE})
 
+# Stages whose executor cannot run Kubernetes: they run Ray in every run.
+_RAY_ONLY_STAGES = tuple(
+    sorted(name for name, stage in CUDA_STAGES.items() if "kubernetes" not in stage.cluster_backends)
+)
+
 # A scheduled trigger has no policy by itself. Each configured cron must map
 # explicitly so a future cadence cannot silently inherit nightly behavior.
-SCHEDULE_POLICIES: dict[str, tuple[str, tuple[str, ...]]] = {
-    "0 15 * * 0-5": (NIGHTLY_CADENCE, ()),
-    "0 15 * * 6": (WEEKLY_CADENCE, ()),
+# Each row is (cadence, raw labels, skipped stages). The cluster backend alternates
+# by day through the label a PR would carry. Sunday's weekly
+# pass exists only to give the stages that can run Kubernetes their other backend, so
+# the Ray-only stages run weekly scope once, on Saturday; a test supporting one backend
+# runs on it both days.
+SCHEDULE_POLICIES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
+    "0 15 * * 1,3,5": (NIGHTLY_CADENCE, ("run-on-kubernetes",), ()),
+    "0 15 * * 2,4": (NIGHTLY_CADENCE, ("run-on-ray",), ()),
+    "0 15 * * 6": (WEEKLY_CADENCE, ("run-on-ray",), ()),
+    "0 15 * * 0": (WEEKLY_CADENCE, ("run-on-kubernetes",), _RAY_ONLY_STAGES),
 }
 
 
@@ -51,8 +67,11 @@ class RunPolicy:
     # Arches this run executes on; empty means "each test on its own default".
     dispatch_arches: frozenset[str] = frozenset()
     # Whether a test may execute outside its home stage. Only an explicit
-    # `run-on-*` sets this, so every other run selects exactly what it does today.
+    # `run-on-<arch>` sets this, so every other run selects exactly what it does today.
     absorb: bool = False
+    # The cluster backends this run asks for. A test runs on each one it and its stage both can,
+    # otherwise on a backend the two share (`hardware.CudaStage.run_backends`).
+    cluster_backends: tuple[str, ...] = (DEFAULT_CLUSTER_BACKEND,)
 
 
 @dataclass(frozen=True)
@@ -61,6 +80,7 @@ class WorkflowPolicy:
     raw_labels: tuple[str, ...]
     bypass_fastfail: bool
     skipped_stages: tuple[str, ...]
+    needs_stage_b_cpu: bool = True
 
 
 def strip_run_ci_prefix(raw_labels: Iterable[str]) -> set[str]:
@@ -113,6 +133,10 @@ def resolve_policy(cadence: str, raw_labels: set[str]) -> RunPolicy:
     explicit request always wins over a scope subtraction. A subtraction is
     not a per-test veto: a test carrying a subtracted label still runs when
     another of its labels is included.
+
+    The run asks for each cluster backend a `run-on-<backend>` raw label names,
+    and for `DEFAULT_CLUSTER_BACKEND` when none does: a PR carries these as
+    labels, a schedule row in `SCHEDULE_POLICIES` as its raw labels.
     """
     if cadence not in CI_CADENCES:
         raise ValueError(f"Unknown CI cadence {cadence!r}; expected one of {sorted(CI_CADENCES)}")
@@ -151,6 +175,10 @@ def resolve_policy(cadence: str, raw_labels: set[str]) -> RunPolicy:
         write_baseline=cadence in {NIGHTLY_CADENCE, WEEKLY_CADENCE},
         dispatch_arches=dispatch_arches,
         absorb=absorb,
+        cluster_backends=(
+            tuple(backend for backend in CLUSTER_BACKENDS if f"run-on-{backend}" in raw_labels)
+            or (DEFAULT_CLUSTER_BACKEND,)
+        ),
     )
 
 
@@ -181,8 +209,35 @@ def _canonical_pr_labels(pr_labels_json: str) -> tuple[str, ...]:
     )
 
 
+def _dispatch_labels(labels: str) -> tuple[str, ...]:
+    names = tuple(labels.replace(",", " ").split())
+    selecting = (
+        _WORKFLOW_ONLY_LABELS
+        | {"run-ci-all", "run-ci-image", _BLACKWELL_ONLY_LABEL}
+        | {_RUN_CI_PREFIX + label for label in KNOWN_LABELS}
+    )
+    if unknown := [name for name in names if name not in selecting]:
+        raise ValueError(
+            f"Dispatch labels {unknown} select nothing; use a workflow label, a scope label, "
+            "or run-ci-<label> for a label in tests/ci/labels.py"
+        )
+    return names
+
+
+def _dispatch_skipped_stages(stages: str) -> tuple[str, ...]:
+    names = set(stages.replace(",", " ").split())
+    if unknown := sorted(names - set(CUDA_STAGES)):
+        raise ValueError(f"Dispatch stages {unknown} are not CUDA stages; choose from {sorted(CUDA_STAGES)}")
+    return tuple(sorted(set(CUDA_STAGES) - names)) if names else ()
+
+
 def resolve_workflow_inputs(
-    event_name: str, schedule: str, pr_labels_json: str, cadence_override: str = ""
+    event_name: str,
+    schedule: str,
+    pr_labels_json: str,
+    cadence_override: str = "",
+    dispatch_labels: str = "",
+    dispatch_stages: str = "",
 ) -> WorkflowPolicy:
     """Adapt GitHub trigger facts to the workflow's stable policy outputs.
 
@@ -191,28 +246,39 @@ def resolve_workflow_inputs(
     trigger inference: a called workflow inherits the *caller's* event_name, so
     inferring from the trigger would silently degrade a release run to
     `regular` scope.
+
+    A manual dispatch's `labels` input selects as a PR carrying those labels
+    would, and its `stages` input skips every CUDA stage it does not name.
     """
+    skipped_stages: tuple[str, ...] = ()
     if cadence_override:
         cadence, raw_labels = cadence_override, ()
-    elif event_name == "pull_request":
-        raw_labels = _canonical_pr_labels(pr_labels_json)
+    elif event_name in ("pull_request", "workflow_dispatch"):
+        if event_name == "pull_request":
+            raw_labels = _canonical_pr_labels(pr_labels_json)
+        else:
+            raw_labels = _dispatch_labels(dispatch_labels)
+            skipped_stages = _dispatch_skipped_stages(dispatch_stages)
         cadence = NIGHTLY_CADENCE if "nightly" in raw_labels else REGULAR_CADENCE
     elif event_name == "schedule":
         try:
-            cadence, raw_labels = SCHEDULE_POLICIES[schedule]
+            cadence, raw_labels, skipped_stages = SCHEDULE_POLICIES[schedule]
         except KeyError as exc:
             raise ValueError(f"No CI policy is defined for schedule: {schedule}") from exc
-    elif event_name == "workflow_dispatch":
-        cadence, raw_labels = REGULAR_CADENCE, ()
     else:
         raise ValueError(f"Unsupported PR Test trigger: {event_name}")
 
     run_policy = resolve_policy(cadence, set(raw_labels))
+    if event_name == "workflow_dispatch" and not run_policy.include_labels:
+        raise ValueError(
+            f"Dispatch labels {list(raw_labels)} choose no test domain; "
+            "add nightly, run-ci-all (every label), or run-ci-<label> for a label in tests/ci/labels.py"
+        )
     return WorkflowPolicy(
         cadence=cadence,
         raw_labels=raw_labels,
         bypass_fastfail=run_policy.bypass_fastfail,
-        skipped_stages=(),
+        skipped_stages=skipped_stages,
     )
 
 
@@ -221,15 +287,18 @@ def _write_github_outputs(policy: WorkflowPolicy, output_path: str) -> None:
     bypass_fastfail = str(policy.bypass_fastfail).lower()
     skipped_stages = json.dumps(policy.skipped_stages, separators=(",", ":"))
     needs_cuda_image = str(bool(CUDA_STAGES.keys() - set(policy.skipped_stages))).lower()
+    needs_stage_b_cpu = str(policy.needs_stage_b_cpu).lower()
     with open(output_path, "a", encoding="utf-8") as output:
         output.write(f"cadence={policy.cadence}\n")
         output.write(f"raw_labels={raw_labels}\n")
         output.write(f"bypass_fastfail={bypass_fastfail}\n")
         output.write(f"skipped_stages={skipped_stages}\n")
         output.write(f"needs_cuda_image={needs_cuda_image}\n")
+        output.write(f"needs_stage_b_cpu={needs_stage_b_cpu}\n")
     print(
         f"Resolved CI policy: cadence={policy.cadence} labels=[{raw_labels}] "
-        f"bypass_fastfail={bypass_fastfail} skipped_stages={skipped_stages}"
+        f"bypass_fastfail={bypass_fastfail} "
+        f"skipped_stages={skipped_stages} needs_stage_b_cpu={needs_stage_b_cpu}"
     )
 
 
@@ -241,23 +310,38 @@ def main() -> int:
             schedule=os.environ.get("SCHEDULE", ""),
             pr_labels_json=os.environ.get("PR_LABELS_JSON", ""),
             cadence_override=os.environ.get("CADENCE_OVERRIDE", ""),
+            dispatch_labels=os.environ.get("DISPATCH_LABELS", ""),
+            dispatch_stages=os.environ.get("DISPATCH_STAGES", ""),
         )
         if event_name == "pull_request":
-            from tests.ci.ci_register import collect_tests, discover_ci_files
+            from tests.ci.ci_register import HWBackend, collect_tests, discover_ci_files
             from tests.ci.stage_selection import read_changed_files, select_skipped_gpu_stages
 
             changed_files = read_changed_files(os.environ.get("CHANGED_FILES_PATH", ""))
             if changed_files is None:
                 print("Changed-file diff is unavailable or empty; all selected GPU stages are treated as affected.")
+            registrations = collect_tests(discover_ci_files(), sanity_check=True)
             run_policy = resolve_policy(policy.cadence, set(policy.raw_labels))
             skipped_stages = select_skipped_gpu_stages(
                 event_name=event_name,
                 changed_files=changed_files,
-                registrations=collect_tests(discover_ci_files(), sanity_check=True),
+                registrations=registrations,
                 run_policy=run_policy,
                 raw_labels=policy.raw_labels,
             )
-            policy = replace(policy, skipped_stages=skipped_stages)
+            needs_stage_b_cpu = any(
+                reg.backend == HWBackend.CPU
+                and reg.suite == "stage-b-cpu"
+                and reg.disabled is None
+                and registration_matches_selection(
+                    reg.labels,
+                    reg.nightly,
+                    admit_nightly_tests=run_policy.admit_nightly_tests,
+                    include_labels=run_policy.include_labels,
+                )
+                for reg in registrations
+            )
+            policy = replace(policy, skipped_stages=skipped_stages, needs_stage_b_cpu=needs_stage_b_cpu)
     except ValueError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1

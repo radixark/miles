@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from tests.fast.fixtures.bridge_precision_fixtures import BRIDGE_PRECISION_ARG_DEFAULTS
 
 from miles.utils.args.runtime import TrainerConfig
 
@@ -54,6 +55,7 @@ def apply_bridge_runtime_config() -> Callable:
 @pytest.fixture
 def runtime_args() -> argparse.Namespace:
     backend = argparse.Namespace(
+        **BRIDGE_PRECISION_ARG_DEFAULTS,
         tensor_model_parallel_size=1,
         pipeline_model_parallel_size=1,
         expert_model_parallel_size=1,
@@ -62,6 +64,8 @@ def runtime_args() -> argparse.Namespace:
         context_parallel_size=1,
         calculate_per_token_loss=True,
         variable_seq_lengths=True,
+        cross_entropy_loss_fusion=False,
+        cross_entropy_fusion_impl="native",
         attention_softmax_in_fp32=False,
         gradient_accumulation_fusion=False,
         fp32_residual_connection=False,
@@ -73,11 +77,10 @@ def runtime_args() -> argparse.Namespace:
         cpu_offloading_num_layers=0,
         distribute_saved_activations=False,
         tp_comm_overlap=False,
-        fp8=None,
-        fp8_recipe=None,
         attention_backend="auto",
         mtp_num_layers=1,
         mtp_detach_heads=True,
+        mtp_use_repeated_layer=False,
         moe_token_dispatcher_type="alltoall",
         decoder_first_pipeline_num_layers=None,
         decoder_last_pipeline_num_layers=None,

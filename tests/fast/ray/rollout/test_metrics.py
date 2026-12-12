@@ -210,6 +210,17 @@ class TestComputeZeroStdMetrics:
         assert out["zero_std/count_1.0"] == 1
         assert not any(key.startswith("zero_std/count_None") for key in out)
 
+    def test_non_numeric_reward_group_gets_no_reward_bucket(self):
+        """sglang OPD keeps the teacher's response dict as the reward; with one sample per prompt it crashed."""
+        args = make_args(advantage_estimator="grpo", reward_key=None)
+        teacher_response = {"meta_info": {"input_token_logprobs": [[-0.1, 1, None]]}}
+        samples = [make_sample(group_index=0, reward=teacher_response), make_sample(group_index=1, reward=1.0)]
+
+        out = _compute_zero_std_metrics(args, samples)
+
+        assert out["zero_std/count_1.0"] == 1
+        assert [key for key in out if key.startswith("zero_std/count_")] == ["zero_std/count_1.0"]
+
     def test_returns_empty_for_ppo_regardless_of_reward_distribution(self):
         args = make_args(advantage_estimator="ppo")
         out = _compute_zero_std_metrics(args, make_samples_grouped(2, 4, rewards=[1.0] * 8))
@@ -512,6 +523,27 @@ class TestComputePassrateFromSamples:
             "pass@2": pytest.approx(1.0),
             "pass@4": pytest.approx(1.0),
         }
+
+
+class TestR3Metrics:
+    @staticmethod
+    def _turn(retractions: int, forced_tokens: int | None = None) -> dict:
+        segment = {"t1": 1.0, "turn": 1, "num_retractions": retractions}
+        if forced_tokens is not None:
+            segment["routed_experts_forcing"] = dict(held_tokens=forced_tokens, forced_tokens=forced_tokens)
+        return segment
+
+    def test_turn_rates_count_every_turn_of_merged_and_single_turn_samples(self):
+        samples = [
+            make_sample(index=0, metadata={"lifecycle": [self._turn(0, 0), self._turn(1, 30), self._turn(0, 50)]}),
+            make_sample(index=1, metadata={"lifecycle": self._turn(0, 0)}),
+            make_sample(index=2, metadata={"lifecycle": [self._turn(2)]}),  # an unkeyed turn has no forcing counters
+        ]
+
+        out = _compute_metrics_from_samples(make_args(use_rollout_routing_replay=True), samples)
+
+        assert (out["r3/retracted_turn_frac"], out["r3/forced_turn_frac"]) == (0.4, 0.5)
+        assert not any(key.startswith("r3/") for key in _compute_metrics_from_samples(make_args(), samples))
 
 
 class TestWeightVersionMetrics:

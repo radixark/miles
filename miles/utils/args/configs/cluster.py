@@ -261,6 +261,18 @@ class ClusterConfig(BaseConfig):
             )
         ),
     ] = 256
+    offload_train_retain_host_backup: A[
+        bool,
+        Arg(
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "Megatron with --offload-train to cpu: keep torch_memory_saver's pinned host backup allocated across "
+                "offloads. By default every offload allocates and page-locks a fresh host buffer for the whole "
+                "trainer state and every onload frees it, which caps the copies at a few GiB/s; a retained buffer "
+                "moves at the link rate. Holds the trainer state's size in pinned host memory for the whole run."
+            ),
+        ),
+    ] = False
     colocate_memory_peak_device: A[
         str,
         Arg(

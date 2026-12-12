@@ -42,6 +42,18 @@ class TestBuildValues:
 
         assert built["run"]["orchestrator"] == {"command": ["python", "train.py"]}
 
+    def test_hands_the_chart_the_import_paths_the_run_adds(self):
+        """The chart alone sets PYTHONPATH, so this key is a run's only way to put a tree on it."""
+        plan = LAYOUT.model_copy(update={"extra_python_paths": ("/root/sglang/python", "/root/verifiers")})
+
+        built = build_values_as_launched([], plan, scaling=SCALING).as_values()
+
+        assert built["run"]["extraPythonPaths"] == ["/root/sglang/python", "/root/verifiers"]
+
+    def test_a_run_that_adds_no_import_path_leaves_the_chart_its_own(self):
+        """An empty list would still render a leading `:` onto every pod's PYTHONPATH."""
+        assert "extraPythonPaths" not in build_values_as_launched([], LAYOUT, scaling=SCALING).as_values()["run"]
+
     def test_hands_the_orchestrator_the_restart_stamp_the_plan_carries(self):
         """This is the only path from the plan to the annotation whose change rolls the orchestrator pod."""
         built = build_values_as_launched([], _stamped(naming.ORCHESTRATOR_COMPONENT), scaling=SCALING).as_values()
@@ -151,11 +163,11 @@ class TestBuildValues:
 
         assert [port["name"] for port in built["ports"]] == ["primary", "dist-init", "engine-info-boo"]
 
-    def test_a_served_pool_carries_no_environment_of_its_own(self):
+    def test_a_served_pool_carries_only_the_thread_default(self):
         """A trainer worker's env depends on which worker it is, which no values entry can know."""
         built = build_values_as_launched([trainer()], LAYOUT, scaling=SCALING).as_values()["run"]["trainerEngines"][0]
 
-        assert "env" not in built
+        assert built["env"] == {"OMP_NUM_THREADS": "1"}
         assert "--config" in built["command"]
 
     def test_refuses_a_command_pool_whose_environment_depends_on_its_rank(self):
@@ -169,14 +181,44 @@ class TestBuildValues:
         """An engine's env is the same for every cell, so the chart may carry it."""
         built = build_values_as_launched([engine()], LAYOUT, scaling=SCALING).as_values()["run"]["inferenceEngines"][0]
 
-        assert built["env"] == {"NVSHMEM_DISABLE_NCCL": "1"}
+        assert built["env"] == {"NVSHMEM_DISABLE_NCCL": "1", "OMP_NUM_THREADS": "1"}
 
     def test_omits_an_empty_environment(self):
         """An empty env block in the values would render an empty env list into the pod."""
+        plan = LAYOUT.model_copy(update={"env": {"OMP_NUM_THREADS": "4"}})
+
         assert (
             "env"
-            not in build_values_as_launched([router()], LAYOUT, scaling=SCALING).as_values()["run"]["staticWorkers"][0]
+            not in build_values_as_launched([router()], plan, scaling=SCALING).as_values()["run"]["staticWorkers"][0]
         )
+
+    @pytest.mark.parametrize(
+        "num_cpus_per_worker, spec_env, plan_update, expected",
+        [
+            pytest.param(0, {}, {}, "1", id="no-cpu"),
+            pytest.param(0.4, {}, {}, "1", id="fraction"),
+            pytest.param(2.5, {}, {}, "2", id="whole-cpus"),
+            pytest.param(0.4, {"OMP_NUM_THREADS": "3"}, {}, "3", id="pool-env-wins"),
+            pytest.param(0.4, {}, {"env": {"OMP_NUM_THREADS": "3"}}, None, id="run-env-wins"),
+            pytest.param(0.4, {}, {"infra_env": {"OMP_NUM_THREADS": "3"}}, None, id="infra-env-wins"),
+        ],
+    )
+    def test_gives_each_pool_the_thread_count_ray_would(self, num_cpus_per_worker, spec_env, plan_update, expected):
+        """Ray caps an actor's OpenMP threads at its CPUs unless its env already sets them; an uncapped torch
+        process takes every core of the node, and the ranks sharing it slow each other down many times over."""
+        spec = router().model_copy(
+            update={
+                "env_vars": lambda ctx: spec_env,
+                "fixed_scheduling": router().fixed_scheduling.model_copy(
+                    update={"num_cpus_per_worker": num_cpus_per_worker}
+                ),
+            }
+        )
+        plan = LAYOUT.model_copy(update=plan_update)
+
+        built = build_values_as_launched([spec], plan, scaling=SCALING).as_values()["run"]["staticWorkers"][0]
+
+        assert built.get("env", {}).get("OMP_NUM_THREADS") == expected
 
     def test_rejects_a_cell_that_is_not_a_whole_number_of_nodes(self):
         """Such a cell would leave its trailing ranks with no pod to run in."""

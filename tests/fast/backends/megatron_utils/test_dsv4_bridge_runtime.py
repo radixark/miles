@@ -2,12 +2,14 @@ import dataclasses
 from types import SimpleNamespace
 
 import pytest
+from tests.fast.fixtures.bridge_precision_fixtures import BRIDGE_PRECISION_ARG_DEFAULTS
 
 from miles.backends.megatron_utils.model_provider import _apply_bridge_runtime_config
 
 
 def _runtime_args(**overrides):
     values = {
+        **BRIDGE_PRECISION_ARG_DEFAULTS,
         "tensor_model_parallel_size": 1,
         "pipeline_model_parallel_size": 8,
         "expert_model_parallel_size": 4,
@@ -16,6 +18,8 @@ def _runtime_args(**overrides):
         "context_parallel_size": 1,
         "calculate_per_token_loss": False,
         "variable_seq_lengths": True,
+        "cross_entropy_loss_fusion": False,
+        "cross_entropy_fusion_impl": "native",
         "attention_softmax_in_fp32": True,
         "gradient_accumulation_fusion": True,
         "fp32_residual_connection": False,
@@ -33,6 +37,7 @@ def _runtime_args(**overrides):
         "dsa_kernel_backend": "cudnn",
         "mtp_num_layers": None,
         "mtp_detach_heads": True,
+        "mtp_use_repeated_layer": False,
         "moe_token_dispatcher_type": "alltoall",
         "decoder_first_pipeline_num_layers": 4,
         "decoder_last_pipeline_num_layers": 3,

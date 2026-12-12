@@ -742,6 +742,62 @@ class TestCreateTrainingModels:
 
         rollout_executor.load.assert_not_awaited()
 
+    @pytest.mark.parametrize(
+        ("adapter", "rollout_dirs", "debug_disable_optimizer", "expected"),
+        [
+            ("run/iter_0000009/adapter", ("run/rollout/9",), False, "run"),
+            ("run/trainers/alpha-actor/iter_0000009/adapter", ("run/rollout/9",), False, "run"),
+            ("other/iter_0000009/adapter", ("ckpt/rollout/9",), False, "ckpt"),
+            ("peft", (), False, "ckpt"),
+            ("run/iter_0000005/adapter", ("run/rollout/9",), False, "ckpt"),
+            ("run/iter_0000009/adapter", ("run/rollout/9",), True, "ckpt"),
+            ("run/iter_0000009/adapter", (), False, "run"),
+        ],
+        ids=[
+            "lora_adapter_dir",
+            "lora_named_trainer_adapter_dir",
+            "lora_relocated_adapter",
+            "lora_other_adapter_source",
+            "lora_mismatched_iter",
+            "lora_disabled_optimizer",
+            "lora_missing_rollout_state",
+        ],
+    )
+    async def test_the_rollout_side_resumes_the_save_the_trainer_resumed_its_step_from(
+        self, tmp_path, monkeypatch, adapter, rollout_dirs, debug_disable_optimizer, expected
+    ):
+        for rel in rollout_dirs:
+            (tmp_path / rel).mkdir(parents=True)
+        handles = self._patched(monkeypatch, [])
+        rollout_executor = self._rollout_executor()
+        args = self._args(tmp_path, "--load", str(tmp_path / "ckpt")).model_copy(
+            update={
+                "lora_adapter_path": str(tmp_path / adapter),
+                "debug_disable_optimizer": debug_disable_optimizer,
+            }
+        )
+        trainer_handles = self._handles(args)
+        handles[0].init = AsyncMock(return_value=[10])
+
+        await _create_training_models(args, rollout_executor, handles=trainer_handles)
+
+        rollout_executor.load.assert_awaited_once_with(9, load=str(tmp_path / expected))
+
+    async def test_a_zero_rollout_run_skips_restoring_rollout_state(self, tmp_path, monkeypatch):
+        """Adapter conversion and eval-only runs (--num-rollout 0) have no rollout loop and may lack rollout/<N>."""
+        handles = self._patched(monkeypatch, [])
+        rollout_executor = self._rollout_executor()
+        args = self._args(tmp_path, "--num-rollout", "0").model_copy(
+            update={"lora_adapter_path": str(tmp_path / "run/iter_0000009/adapter")}
+        )
+        assert args.load is None
+        trainer_handles = self._handles(args)
+        handles[0].init = AsyncMock(return_value=[10])
+
+        await _create_training_models(args, rollout_executor, handles=trainer_handles)
+
+        rollout_executor.load.assert_not_awaited()
+
     async def test_an_external_trainer_is_identified_and_driven_through_one_handle(self, tmp_path, monkeypatch):
         """A second handle would identify one connection and drive another, so the check would guard nothing."""
         handles = self._patched(monkeypatch, [])
@@ -1200,3 +1256,38 @@ class TestCreateComponents:
             await driver
 
         assert sorted(cancelled) == ["rollout", "trainers"]
+
+
+class TestNodeSortKeys:
+    """A launcher that sets MILES_RAY_NODE_RANK on every node orders the bundles by it; IPs sort as before."""
+
+    def test_node_ranks_sort_numerically_then_by_device(self):
+        nodes = [(1, 7), (0, 3), (1, 0), (0, 0), (7, 2), (10, 1)]
+        bundles = [(index, str(node), gpu) for index, (node, gpu) in enumerate(nodes)]
+        ordered = sorted(bundles, key=placement_group_module.sort_key)
+        assert [(int(node), gpu) for _, node, gpu in ordered] == [(0, 0), (0, 3), (1, 0), (1, 7), (7, 2), (10, 1)]
+
+    def test_ips_sort_by_address_then_by_device(self):
+        bundles = [(0, "10.0.0.9", 1), (1, "10.0.0.2", 0), (2, "10.0.0.9", 0)]
+        ordered = sorted(bundles, key=placement_group_module.sort_key)
+        assert [bundle[1:] for bundle in ordered] == [("10.0.0.2", 0), ("10.0.0.9", 0), ("10.0.0.9", 1)]
+
+    def test_node_ranks_or_ips_identify_the_nodes(self):
+        nodes = [("10.0.0.9", "1"), ("10.0.0.2", "0"), ("10.0.0.9", "1")]
+        assert placement_group_module._node_sort_keys(nodes) == {"10.0.0.9": "1", "10.0.0.2": "0"}
+        nodes = [("10.0.0.9", None), ("10.0.0.2", None)]
+        assert placement_group_module._node_sort_keys(nodes) == {"10.0.0.9": "10.0.0.9", "10.0.0.2": "10.0.0.2"}
+
+    def test_a_node_rank_on_some_nodes_only_is_refused(self):
+        with pytest.raises(RuntimeError, match="on every Ray node, got \\{'10.0.0.9': \\{None\\}\\}"):
+            placement_group_module._node_sort_keys([("10.0.0.1", "0"), ("10.0.0.9", None), ("10.0.0.3", "1")])
+
+    def test_two_nodes_with_one_rank_are_refused(self):
+        """Equal node keys would sort the two hosts' bundles by GPU id alone, interleaving their devices."""
+        with pytest.raises(RuntimeError, match="gives several Ray nodes one rank"):
+            placement_group_module._node_sort_keys([("10.0.0.1", "1"), ("10.0.0.2", "1")])
+
+    @pytest.mark.parametrize("rank", ["host-1", "-1", "3 ", ""])
+    def test_a_node_rank_that_is_not_a_non_negative_integer_is_refused(self, rank):
+        with pytest.raises(RuntimeError, match="must be one non-negative integer on every Ray node"):
+            placement_group_module._node_sort_keys([("10.0.0.1", "0"), ("10.0.0.2", rank)])

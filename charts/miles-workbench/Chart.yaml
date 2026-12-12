@@ -1,6 +1,6 @@
 apiVersion: v2
 name: miles-workbench
-description: In-cluster operator seat for Miles - a long-lived CPU pod with the training image, shared storage and the RBAC needed to install miles-run releases.
+description: In-cluster operator seat for Miles - a long-lived pod with the training image, shared storage and the RBAC needed to install miles-run releases; it holds GPUs only when its resources ask for them.
 type: application
 version: 0.1.0
 appVersion: "0.1.0"

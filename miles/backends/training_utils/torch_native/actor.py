@@ -1,7 +1,9 @@
 import logging
+import os
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
+from pathlib import Path
 from typing import Any, ClassVar
 
 import torch
@@ -84,6 +86,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
     align_token_side_channel: Callable[[torch.Tensor, int], torch.Tensor] | None = None
     # every rank holds its own slice of the rollout; a backend whose CP peers share one sets this on one of them
     dumps_train_data: bool = True
+    # the most samples one microbatch may pack; a backend whose step holds a fixed number of sequences sets it
+    max_samples_per_microbatch: int | None = None
 
     def _step_runner(self) -> StepRunner:
         raise NotImplementedError
@@ -102,7 +106,6 @@ class TorchNativeTrainRayActor(TrainRayActor):
         return get_parallel_state().train_parallel_config(supports_precomputed_schedule=False)
 
     def _build_weight_updater(self, model, iterator_factory: Callable) -> WeightUpdater:
-        self._published_weight_version = 0
         model_name = self.args.model_name
         if model_name is None:
             model_name = type(self.hf_config).__name__.lower()
@@ -127,7 +130,28 @@ class TorchNativeTrainRayActor(TrainRayActor):
         if self.args.debug_rollout_only or self.args.backend.save is None:
             return
         assert not self.args.backend.async_save, f"{type(self).__name__} does not support async_save yet."
+        if dist.get_rank() == 0:
+            _write_published_weight_version(
+                self.args.backend.save, rollout_id=rollout_id, weight_version=self._published_weight_version
+            )
         self._save_checkpoint(rollout_id)
+
+    def _restore_published_weight_version(self, start_rollout_id: int) -> None:
+        """Continue the version counter of the checkpoint the resumed rollout state was saved with."""
+        self._published_weight_version = 0
+        if self.args.backend.load is None or start_rollout_id == 0:
+            return
+        path = _published_weight_version_path(self.args.backend.load, rollout_id=start_rollout_id - 1)
+        if not path.exists():
+            # only checkpoints saved before the version was persisted lack the whole directory
+            assert not path.parent.exists(), (
+                f"{path} is missing although {path.parent} exists: the checkpoint was saved with a published "
+                "weight version, and resuming without it would tag new weights below the restored samples"
+            )
+            logger.warning(f"{path.parent} not found: the published weight version restarts at 0")
+            return
+        self._published_weight_version = int(path.read_text())
+        logger.info(f"Restored the published weight version {self._published_weight_version} from {path}")
 
     def _save_checkpoint(self, rollout_id: int) -> None:
         raise NotImplementedError
@@ -233,7 +257,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
 
     def _score_rollout(self, runner: StepRunner, rollout_data: dict) -> tuple[DataIterator, list[int]]:
         """The passes before the optimizer steps: ref and actor log-probs, then advantages."""
-        data_iterators, num_microbatches = get_data_iterator(self.args, self.model_parts, rollout_data)
+        data_iterators, num_microbatches = get_data_iterator(
+            self.args, self.model_parts, rollout_data, max_samples_per_microbatch=self.max_samples_per_microbatch
+        )
         assert num_microbatches, f"empty microbatch schedule for micro_batch_size={self.args.micro_batch_size}"
         routing_replay.attach(
             self.args,
@@ -381,6 +407,18 @@ class TorchNativeTrainRayActor(TrainRayActor):
             )
         clear_memory()
         return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=())
+
+
+def _published_weight_version_path(directory: str, *, rollout_id: int) -> Path:
+    return Path(directory) / "published_weight_version" / str(rollout_id)
+
+
+def _write_published_weight_version(directory: str, *, rollout_id: int, weight_version: int) -> None:
+    path = _published_weight_version_path(directory, rollout_id=rollout_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    tmp_path.write_text(str(weight_version))
+    tmp_path.replace(path)
 
 
 def _count_step_loss_tokens(data_iterator: DataIterator, num_microbatches: list[int]) -> torch.Tensor:

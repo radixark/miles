@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 
 from miles.rollout.generate_utils.openai_endpoint_utils import OpenAIEndpointTracer
-from miles.rollout.session.errors import OutputStoreContractError
+from miles.rollout.session.errors import SessionContractError
 from miles.rollout.session.samples.codec import (
     COMPUTED_FIELDS,
     COMPUTED_FIELDS_V2,
@@ -30,7 +30,7 @@ from miles.rollout.session.samples.codec import (
 )
 from miles.rollout.session.types import SessionServerInstance
 from miles.utils.http_utils import PostStatusError, post_buffer_no_retry
-from miles.utils.output_store.plan import StorePlanError
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample
 
 
@@ -197,14 +197,18 @@ class TestOpenAIEndpointTracerCreate:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("extra_key", "expected_body"),
-        [(None, {"evaluation": False}), ("train:-:7", {"evaluation": False, "extra_key": "train:-:7"})],
-        ids=["unkeyed", "keyed"],
+        ("extra_key", "priority", "expected_body"),
+        [
+            (None, None, {"evaluation": False}),
+            ("train:-:7", None, {"evaluation": False, "extra_key": "train:-:7"}),
+            (None, 0, {"evaluation": False, "priority": 0}),
+        ],
+        ids=["defaults", "extra_key", "priority"],
     )
     async def test_create_posts_the_extra_key_for_the_server_to_lock_on_the_session(
-        self, monkeypatch, extra_key, expected_body
+        self, monkeypatch, extra_key, priority, expected_body
     ):
-        """The extra key travels in the POST /sessions body, and no key posts {} so the server stores none."""
+        """Optional extra_key and priority travel in POST /sessions only when set."""
         bodies = self._capture_session_posts(monkeypatch)
 
         await OpenAIEndpointTracer.create(
@@ -215,6 +219,35 @@ class TestOpenAIEndpointTracerCreate:
                 rollout_temperature=1.0,
             ),
             extra_key=extra_key,
+            priority=priority,
+        )
+
+        assert bodies == [expected_body]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fit", "max_seq_len", "expected_body"),
+        [
+            (True, 4096, {"evaluation": False, "max_seq_len": 4096}),
+            (False, 4096, {"evaluation": False}),
+            (True, None, {"evaluation": False}),
+        ],
+        ids=["fitted", "flag_off", "no_limit"],
+    )
+    async def test_create_posts_the_sample_limit_only_under_session_fit_max_seq_len(
+        self, monkeypatch, fit, max_seq_len, expected_body
+    ):
+        bodies = self._capture_session_posts(monkeypatch)
+
+        await OpenAIEndpointTracer.create(
+            SimpleNamespace(
+                session_server_instances=[SessionServerInstance(addr="127.0.0.1:12345")],
+                use_sampling_support_replay=False,
+                use_session_server="v2",
+                session_fit_max_seq_len=fit,
+                rollout_temperature=1.0,
+            ),
+            max_seq_len=max_seq_len,
         )
 
         assert bodies == [expected_body]
@@ -402,11 +435,11 @@ async def test_collect_samples_decoding_does_not_block_event_loop(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "expected_error"),
-    [(422, PostStatusError), (OutputStoreContractError.status_code, StorePlanError)],
-    ids=["assembly-error", "store-contract"],
+    [(422, PostStatusError), (SessionContractError.status_code, NonRetryableError)],
+    ids=["assembly-error", "session-contract"],
 )
 async def test_collect_samples_non_2xx_raises_with_body_and_still_deletes(monkeypatch, status, expected_error):
-    """A broken store contract comes back as StorePlanError, which stops the rollout; other errors cost the sample."""
+    """A broken session contract comes back as NonRetryableError, which stops the rollout; other errors cost the sample."""
     url = "http://127.0.0.1:12345/sessions/sid-1/samples"
     calls = _CollectCalls(monkeypatch, post_outcome=PostStatusError(url, status, "trim_count 2 exceeds allowed=1"))
     with pytest.raises(expected_error, match="trim_count 2 exceeds allowed=1"):

@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType
+from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType, resolve_admin_api_key
 from miles.backends.sglang_utils.sglang_engine import SGLANG_DEFAULT_HEALTH_CHECK_TIMEOUT_SECONDS
 from miles.utils.http_utils import wrap_ipv6
 from miles.utils.retry_utils import retry_until_deadline
@@ -18,8 +18,6 @@ from miles.utils.workers.worker_provider.base import BaseWorkerProvider, CellInf
 from miles.utils.workers.worker_spec import HostAndPort, NamedHostAndPorts
 
 logger = logging.getLogger(__name__)
-
-DISCOVERY_TIMEOUT_SECONDS = 600.0
 
 _EXTERNAL_ENGINE_POOL_ID = "external-inference-engine-0"
 _EXTERNAL_MODEL_ID = "default"
@@ -48,7 +46,11 @@ class StaticInferenceEngineWorkerProvider(BaseWorkerProvider):
 
     async def init(self) -> None:
         urls = _compute_external_engine_urls(self._args)
-        engines = await _discover_external_engines(urls, api_key=self._args.sglang.base_args["api_key"])
+        engines = await _discover_external_engines(
+            urls,
+            api_key=self._args.sglang.base_args["api_key"],
+            timeout_seconds=self._args.rollout_external_engine_discovery_timeout,
+        )
         _assert_engines_match_args(self._args, engines=engines)
 
         self._cells = _compute_cells(args=self._args, engines=engines)
@@ -121,6 +123,7 @@ class _ExternalEngineInfo:
 def _compute_cells(*, args: Any, engines: list[_ExternalEngineInfo]) -> dict[str, _ExternalCell]:
     cells: dict[str, _ExternalCell] = {}
     gpu_offset = 0
+    admin_api_key = resolve_admin_api_key(args.sglang.base_args["admin_api_key"])
     for cell_index, engine in enumerate(engines):
         cell_id = compute_cell_id(pool_id=_EXTERNAL_ENGINE_POOL_ID, cell_index=cell_index)
         worker_name = compute_worker_name(pool_id=_EXTERNAL_ENGINE_POOL_ID, cell_index=cell_index)
@@ -137,6 +140,7 @@ def _compute_cells(*, args: Any, engines: list[_ExternalEngineInfo]) -> dict[str
                     num_gpus_per_engine=engine.num_gpus,
                     gpu_offset=gpu_offset,
                     sglang_api_key=args.sglang.base_args["api_key"],
+                    sglang_admin_api_key=admin_api_key,
                     needs_offload=False,
                     update_weights=True,
                     # The engine's own SGLANG_HEALTH_CHECK_TIMEOUT is not reported, so assume SGLang's default
@@ -212,13 +216,19 @@ def _canonicalize_host(hostname: str) -> str:
 # ================================= discovery ==================================
 
 
-async def _discover_external_engines(urls: list[str], *, api_key: str | None) -> list[_ExternalEngineInfo]:
-    return list(await asyncio.gather(*[_discover_external_engine(url, api_key=api_key) for url in urls]))
+async def _discover_external_engines(
+    urls: list[str], *, api_key: str | None, timeout_seconds: float
+) -> list[_ExternalEngineInfo]:
+    return list(
+        await asyncio.gather(
+            *[_discover_external_engine(url, api_key=api_key, timeout_seconds=timeout_seconds) for url in urls]
+        )
+    )
 
 
-async def _discover_external_engine(url: str, *, api_key: str | None) -> _ExternalEngineInfo:
+async def _discover_external_engine(url: str, *, api_key: str | None, timeout_seconds: float) -> _ExternalEngineInfo:
     addr = _parse_external_engine_url(url)
-    server_info = await _fetch_server_info_with_retry(url, api_key=api_key)
+    server_info = await _fetch_server_info_with_retry(url, api_key=api_key, timeout_seconds=timeout_seconds)
 
     return _ExternalEngineInfo(
         url=url,
@@ -233,9 +243,7 @@ async def _discover_external_engine(url: str, *, api_key: str | None) -> _Extern
     )
 
 
-async def _fetch_server_info_with_retry(
-    url: str, *, api_key: str | None, timeout_seconds: float = DISCOVERY_TIMEOUT_SECONDS
-) -> dict[str, Any]:
+async def _fetch_server_info_with_retry(url: str, *, api_key: str | None, timeout_seconds: float) -> dict[str, Any]:
     async def _attempt(_remaining_seconds: float) -> dict[str, Any]:
         return await SGLangApiClient(server_url=url, api_key=api_key).get_server_info()
 

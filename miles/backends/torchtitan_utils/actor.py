@@ -17,6 +17,7 @@ from miles.backends.torchtitan_utils.parallel import create_titan_parallel_state
 from miles.backends.torchtitan_utils.routing_replay import install as install_routing_replay
 from miles.backends.torchtitan_utils.routing_replay import router_top_k
 from miles.backends.torchtitan_utils.trainer import TitanTrainer
+from miles.backends.training_utils.checkpoint.adapter.adapter_dir import read_training_state
 from miles.backends.training_utils.parallel import get_parallel_state, set_parallel_state
 from miles.backends.training_utils.replay.routing_replay import enable as enable_routing_replay
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
@@ -104,6 +105,11 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         cp_mesh = self.trainer.parallelism.get_optional_mesh("cp")
         cp_rank0 = cp_mesh is None or dist.get_rank(cp_mesh.get_group()) == 0
         self.dumps_train_data = cp_rank0
+        if args.true_on_policy_mode:
+            from miles.backends.torchtitan_utils import true_on_policy
+
+            # the trainer pads each microbatch's tail, which is one more sequence
+            self.max_samples_per_microbatch = true_on_policy.MAX_SEQUENCES - 1
         if cp_rank0 and get_parallel_state().is_metrics_rank:
             init_tracking(args, primary=False)
 
@@ -131,8 +137,10 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         clear_memory()
         if args.offload_train:
             self.sleep()
+        start_rollout_id = args.start_rollout_id if args.start_rollout_id is not None else start_rollout_id
+        self._restore_published_weight_version(start_rollout_id)
         self.prof.on_init_end()
-        return args.start_rollout_id if args.start_rollout_id is not None else start_rollout_id
+        return start_rollout_id
 
     def _move_train_state(self, *, to_host: bool) -> None:
         if not self.args.backend.optimizer_cpu_offload:
@@ -188,8 +196,23 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
                 part.cpu()
             torch.accelerator.empty_cache()
 
+    def _restore_published_weight_version(self, start_rollout_id: int) -> None:
+        # the rollout side resumes from the adapter's save, which --load may not be
+        training_state = (
+            None if self.args.lora_adapter_path is None else read_training_state(self.args.lora_adapter_path)
+        )
+        # adapters saved before the version was recorded lack it
+        if (
+            training_state is not None
+            and "weight_version" in training_state
+            and training_state["iteration"] == start_rollout_id - 1
+        ):
+            self._published_weight_version = training_state["weight_version"]
+            return
+        super()._restore_published_weight_version(start_rollout_id)
+
     def _save_checkpoint(self, rollout_id: int) -> None:
         if is_lora_enabled(self.args):
-            self._lora_checkpoint.save(rollout_id)
+            self._lora_checkpoint.save(rollout_id, weight_version=self._published_weight_version)
         else:
             self.trainer.engine.save_checkpoint(last_step=True)

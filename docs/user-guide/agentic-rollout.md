@@ -16,8 +16,14 @@ stateless `/generate` interface.
 
 <Warning>
 
-**No VLM support yet.** Currently the TITO session path cannot carry image or video inputs. For vision-language models, use the
-[Generate Endpoint](/user-guide/generate-endpoint) path instead.
+**Media need `--multimodal-token-space-processing`.** With it, a chat request may carry images, audio or video
+parts (data URLs or shared paths). The server writes each item once under `--shared-media-dir`, named by content,
+and stores the path in the session. TITO renders one placeholder per item. The session keeps each turn as the
+expanded IDs SGLang returned for it, merges the next turn onto them, sets `mm_token_expansion_start_len` to the
+length it keeps, and SGLang expands the placeholders after it. The collected sample carries the expanded tokens and the media paths
+(`multimodal_inputs`); the trainer rebuilds the processor inputs from them. Without the flag, a request with
+media is refused with a 400. Needs an SGLang whose chat endpoint keeps the message media of an `input_ids`
+request at `mm_token_expansion_start_len` 0.
 
 </Warning>
 
@@ -170,6 +176,8 @@ sequence, trims model-specific boundary tokens, and builds the training sample.
 
 **Do not set TITO control fields.** Leave `input_ids`, `routed_experts_start_len`, and `logprob_start_len` unset. The server selects `lora_path` and rejects conflicting control values with HTTP 400. It forces `logprobs=True`, `return_meta_info=True`, and the response metadata needed for TITO.
 
+**Do not send server-only message keys.** The server keeps extra keys on the assistant turns it stores (Inkling `content_blocks`, Muse Spark `truncated_turn`, DeepSeek-V4 `content_leading_whitespace`) and restores them when a request replays those turns. A message the request adds must not carry them; such a request gets HTTP 400 and leaves the session unchanged.
+
 </Warning>
 
 Chat responses from both session-server versions omit `choices[*].meta_info`. Ordinary JSON replies retain the message and `usage`, and carry standard `logprobs` only when the request set `logprobs`. On training sessions that record score-centering candidates, their `top_logprobs` lists are empty: the candidates travel as arrays in `meta_info`. The server keeps the full metadata and logprobs in session records for training sample collection and inspection through `GET /sessions/{id}`. Streaming chunks omit both.
@@ -202,10 +210,11 @@ History handling depends on the selected server version:
   (`--session-sample-picker-path`).
 
 Both versions can extend a turn that ended with `finish_reason=length`. The
-server first appends tokens that close the turn's open reasoning and tool-call
-blocks and end the turn; they train with loss mask 0, and partial tool-call
-arguments stay as sampled. A family that declares no closer (`default`,
-`inkling`, `muse_spark`) returns HTTP 409 instead, as does any run started with
+server first appends tokens that close what the turn left open (reasoning, a
+tool-call block, or for Inkling and Muse Spark an unfinished message) and end
+the turn; they train with loss mask 0, and partial tool-call arguments stay as
+sampled. A family that declares no closer (`default`) returns HTTP 409 instead,
+as does any run started with
 `--no-allow-truncated-continuation`.
 
 Whether a replayed message counts as "the same" as the stored one is decided by
@@ -214,20 +223,32 @@ Whether a replayed message counts as "the same" as the stored one is decided by
 
 The v1 wrapper returns one `Sample`. The v2 wrapper returns a `list[Sample]`, one
 for each selected tree leaf. Both versions reject `--partial-rollout`. With R3
-replay, every pause mode except `retract` requests only additional R3 rows.
-`retract` returns full R3 data on every turn and emits a warning because the
-payloads can become very large.
+replay, every pause mode requests only additional R3 rows, so earlier turns keep
+the routes they were decoded with even when a `retract` weight sync makes a later
+turn re-prefill them. A turn retracted while it is decoding still re-prefills with
+recomputed routes, and R3 replays those for the tokens it decoded before the retract,
+unless v1 runs with
+[routing replay forcing](/advanced/miles-router#experimental-routing-replay-forcing),
+which makes the engine reuse the first-computed routes.
 
-The session server leaves the harness's control flow alone. It never lowers a turn's
-`max_tokens`, refuses a turn for its length, or cuts a turn short: how long an episode runs
-is the harness's decision. A request the session cannot serve, such as one that sets
+By default the session server leaves the harness's control flow alone. It never lowers a
+turn's `max_tokens`, refuses a turn for its length, or cuts a turn short: how long an episode
+runs is the harness's decision. A request the session cannot serve, such as one that sets
 `input_ids`, fails loud with an HTTP error.
 
-`--max-seq-len` follows this rule. Miles passes it to your agent as
-`metadata["max_seq_len"]` and truncates each collected trajectory to it after the episode,
-so samples fit training memory. It does not stop the agent: a harness that reads the value
-can end the episode there, and one that does not runs on past it. The agentic generator
-logs a warning once when the limit is set.
+`--max-seq-len` follows this rule. Miles passes the sample's limit (`--max-seq-len`, or its
+dataset's lower `max_seq_len`) to your agent as `metadata["max_seq_len"]` and truncates each
+collected trajectory to it after the episode, so samples fit training memory. It does not stop
+the agent: a harness that reads the value can end the episode there, and one that does not runs
+on past it. The agentic generator logs a warning once when the limit is set.
+
+`--session-fit-max-seq-len` (v2 only) is the exception. The agentic generator creates each
+session with `max_seq_len` set to the sample's limit, and the session server lowers each turn's
+`max_tokens` and `max_completion_tokens` to the room the rendered prompt leaves, or sets
+`max_tokens` to it when the request carries no cap. A larger `min_tokens` is lowered to the same
+room. A turn whose prompt leaves no room gets HTTP 400 with OpenAI's context-length message
+before it reaches SGLang, and the session is unchanged. A harness that stops on that error ends
+its episode at the limit instead of looping on replies SGLang auto-truncated.
 
 ### Pick your `--tito-model`
 

@@ -13,6 +13,7 @@ from miles.rollout.session.errors import (
 )
 from miles.rollout.session.request_args import PreparedChatRequest, prepare_chat_request
 from miles.rollout.session.store_refs import SessionStoreRefs
+from miles.rollout.session.token_space import rebuild_placeholder_token_ids
 from miles.rollout.session.types import SessionRecord
 from miles.utils.chat_template_utils.message_matcher_hub import (
     SessionMessageMatcher,
@@ -86,6 +87,23 @@ def assert_continuation_roles(
             )
 
 
+def assert_no_server_message_keys(messages: list[dict[str, Any]], tito_tokenizer: TITOTokenizer) -> None:
+    """Refuse a client message that carries a key only the server writes (``SERVER_MESSAGE_KEYS``).
+
+    The fixed template renders those keys as stored, so a client-supplied one
+    would put text into the prompt that the message's own fields do not show.
+    *messages* are the ones the request adds; a replayed stored message gets
+    its keys from the store. Shared verbatim by the v1 render and the v2 render.
+    """
+    for index, message in enumerate(messages):
+        forged = sorted(key for key in tito_tokenizer.SERVER_MESSAGE_KEYS if key in message)
+        if forged:
+            raise MessageValidationError(
+                f"new message {index} (role={message.get('role')!r}) carries server-only keys {forged}; "
+                "the session server writes them and a request must not"
+            )
+
+
 def close_truncated_checkpoint(
     token_ids: list[int], *, completion_start: int, tito_tokenizer: TITOTokenizer, allowed: bool
 ) -> list[int]:
@@ -152,6 +170,10 @@ class LinearTrajectory:
     evaluation: bool = False
     sampling_defaults: dict[str, Any] = field(default_factory=dict)
     sampling_support_replay: bool = False
+    priority: int | None = None
+    forcing_refused_turns: int = 0
+    # Why a turn showed routing replay forcing is not wired; /samples fails with it too.
+    forcing_contract_error: str | None = None
 
     def snapshot(self) -> "LinearTrajectory":
         """Copy the mutable containers, sharing committed payloads read-only. Caller holds the lock."""
@@ -251,6 +273,7 @@ class LinearTrajectory:
 
         token_ids = self.trajectory_token_ids[checkpoint_index] if checkpoint_index >= 0 else []
         if not token_ids:
+            assert_no_server_message_keys(request_messages, tito_tokenizer)
             return tito_tokenizer.apply_chat_template(
                 request_messages,
                 add_generation_prompt=True,
@@ -271,6 +294,7 @@ class LinearTrajectory:
                 f"{e}; the selected TITO fixed template does not support appending this role"
             ) from e
 
+        assert_no_server_message_keys(request_messages[len(stored_messages) :], tito_tokenizer)
         effective_messages = stored_messages + request_messages[len(stored_messages) :]
         assert_continuation_roles(
             effective_messages, appended_from=len(stored_messages), fixed_template=tito_tokenizer.FIXED_TEMPLATE
@@ -484,16 +508,22 @@ class SessionRegistry:
         sampling_defaults: dict[str, Any] | None = None,
         sampling_support_replay: bool = False,
         extra_key: str | None = None,
+        priority: int | None = None,
+        max_seq_len: int | None = None,
     ) -> str:
         assert extra_key is None, (
             f"session server v1 does not support the KV cache namespace {extra_key!r}; "
             f"run with --use-session-server v2"
         )
+        assert (
+            max_seq_len is None
+        ), f"session server v1 does not fit turns to max_seq_len={max_seq_len}. Run with --use-session-server v2"
         session_id = uuid.uuid4().hex
         self.sessions[session_id] = LinearTrajectory(
             evaluation=evaluation,
             sampling_defaults=dict(sampling_defaults or {}),
             sampling_support_replay=sampling_support_replay,
+            priority=priority,
         )
         return session_id
 
@@ -522,10 +552,12 @@ class SessionRegistry:
                 tokenize=True,
                 template_args=extract_template_args(session.turn_args),
             )
+            token_ids = rebuild_placeholder_token_ids(session.token_ids, session.records)
+            completion_len = len(session.token_ids) - session.completion_starts[-1]
             token_ids = self._comparable_token_ids(
-                session.token_ids,
+                token_ids,
                 truncated=session.finish_reasons[-1] == "length",
-                completion_start=session.completion_starts[-1],
+                completion_start=len(token_ids) - completion_len,
             )
             mismatches = self.comparator.compare_sequences(expected_ids, token_ids)
             return [m.to_dict() for m in mismatches]

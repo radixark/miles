@@ -30,11 +30,18 @@ from miles.rollout.session.errors import MessageValidationError, TokenizationErr
 from miles.rollout.session.linear_trajectory import (
     SessionRegistry,
     assert_continuation_roles,
+    assert_no_server_message_keys,
     assert_pretokenized_prefix,
     close_truncated_checkpoint,
 )
-from miles.rollout.session.request_args import PreparedChatRequest, prepare_chat_request
+from miles.rollout.session.request_args import (
+    PreparedChatRequest,
+    assert_room_for_reply,
+    fit_reply_to_max_seq_len,
+    prepare_chat_request,
+)
 from miles.rollout.session.store_refs import SessionStoreRefs
+from miles.rollout.session.token_space import rebuild_placeholder_token_ids
 from miles.rollout.session.types import SessionRecord
 from miles.rollout.session.v2.tree_trajectory import AttachPoint, SessionTree, TrajectoryNode
 from miles.utils.chat_template_utils.message_matcher_hub import SessionMessageMatcher
@@ -60,6 +67,9 @@ class SessionStateV2:
     sampling_defaults: dict[str, Any] = field(default_factory=dict)
     sampling_support_replay: bool = False
     extra_key: str | None = None
+    priority: int | None = None
+    # Each turn's prompt and reply must fit it. None = turns are not fitted.
+    max_seq_len: int | None = None
 
     def snapshot(self) -> "SessionStateV2":
         """Capture the committed tree for collection. Caller holds the lock."""
@@ -114,6 +124,10 @@ def prepare_token_ids_and_request_args(
         sampling_defaults=state.sampling_defaults,
         sampling_support_replay=state.sampling_support_replay,
     )
+    if parent is not None and state.max_seq_len is not None:
+        # A parent that fills the limit leaves no room whatever the request appends. Refuse it before the
+        # render, where a parent cut at the limit would get the truncated-continuation 409 instead.
+        assert_room_for_reply(prompt_len=len(parent.token_ids), max_seq_len=state.max_seq_len)
     prepared.body["input_ids"] = _render_token_ids(
         parent,
         request_messages,
@@ -121,6 +135,7 @@ def prepare_token_ids_and_request_args(
         tito_tokenizer=tito_tokenizer,
         allow_truncated_continuation=config.allow_truncated_continuation,
     )
+    fit_reply_to_max_seq_len(prepared.body, prompt_len=len(prepared.body["input_ids"]), max_seq_len=state.max_seq_len)
     return prepared, parent
 
 
@@ -143,6 +158,7 @@ def _render_token_ids(
       new prompt and the stored snapshot keeps only sampled tokens.
     """
     if parent is None:
+        assert_no_server_message_keys(request_messages, tito_tokenizer)
         return tito_tokenizer.apply_chat_template(
             request_messages,
             add_generation_prompt=True,
@@ -152,6 +168,7 @@ def _render_token_ids(
 
     stored = parent.path_messages()
     _validate_suffix_roles(request_messages[len(stored) :], tito_tokenizer)
+    assert_no_server_message_keys(request_messages[len(stored) :], tito_tokenizer)
     effective_messages = stored + request_messages[len(stored) :]
     assert_continuation_roles(
         effective_messages, appended_from=len(stored), fixed_template=tito_tokenizer.FIXED_TEMPLATE
@@ -247,6 +264,8 @@ class SessionRegistryV2(SessionRegistry):
         sampling_defaults: dict[str, Any] | None = None,
         sampling_support_replay: bool = False,
         extra_key: str | None = None,
+        priority: int | None = None,
+        max_seq_len: int | None = None,
     ) -> str:
         session_id = uuid.uuid4().hex
         self.sessions[session_id] = SessionStateV2(
@@ -254,6 +273,8 @@ class SessionRegistryV2(SessionRegistry):
             sampling_defaults=dict(sampling_defaults or {}),
             sampling_support_replay=sampling_support_replay,
             extra_key=extra_key,
+            priority=priority,
+            max_seq_len=max_seq_len,
         )
         return session_id
 
@@ -271,8 +292,10 @@ class SessionRegistryV2(SessionRegistry):
                 tokenize=True,
                 template_args=extract_template_args(leaf.turn_args),
             )
+            token_ids = rebuild_placeholder_token_ids(leaf.token_ids, [node.record for node in leaf.path_nodes()])
+            completion_len = leaf.completion_span[1] - leaf.completion_span[0]
             token_ids = self._comparable_token_ids(
-                leaf.token_ids, truncated=leaf.truncated, completion_start=leaf.completion_span[0]
+                token_ids, truncated=leaf.truncated, completion_start=len(token_ids) - completion_len
             )
             mismatches = self.comparator.compare_sequences(expected_ids, token_ids)
             return [m.to_dict() for m in mismatches]

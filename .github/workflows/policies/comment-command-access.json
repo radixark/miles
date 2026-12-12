@@ -32,6 +32,7 @@
       "allowed_labels": [
         "bypass-fastfail",
         "run-ci-agentic",
+        "run-ci-algorithm",
         "run-ci-amd",
         "run-ci-blackwell-only",
         "run-ci-ckpt",
@@ -63,7 +64,9 @@
         "run-ci-tpu",
         "run-ci-weight-update",
         "run-on-blackwell",
-        "run-on-hopper"
+        "run-on-hopper",
+        "run-on-kubernetes",
+        "run-on-ray"
       ]
     },
     "clear_labels": {

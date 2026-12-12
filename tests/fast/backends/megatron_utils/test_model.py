@@ -204,6 +204,21 @@ class TestMtpGradientGate:
             )
 
 
+@pytest.mark.parametrize(
+    ("tracker", "expected"),
+    [
+        ({"values": torch.tensor([0.4, 0.6, 0.8])}, [0.2, 0.3, 0.4]),
+        ({"loss_values": torch.tensor([0.4])}, [0.2]),
+        ({}, []),
+    ],
+)
+def test_mtp_depth_losses_reads_one_loss_per_depth(tracker: dict, expected: list[float]) -> None:
+    """Three repeated MTP depths track three losses, which a scalar read cannot convert."""
+    from miles.backends.megatron_utils.model import _mtp_depth_losses
+
+    assert _mtp_depth_losses(tracker, scale=0.5) == pytest.approx(expected)
+
+
 class TestTrainOneStepFaultHook:
     @pytest.fixture
     def allreduce_log(self, train_one_step_env: TrainOneStepEnv, monkeypatch: pytest.MonkeyPatch) -> list[object]:
