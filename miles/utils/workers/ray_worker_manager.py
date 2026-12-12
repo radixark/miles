@@ -517,6 +517,7 @@ class _CommandActorManager(_BaseActorManager[BaseCommandSpec]):
             reachable_host=self.node_ip,
             pool_addrs=self.manager.get_addrs(),
             local_gpu_ids=self.local_gpu_ids,
+            cell_index_in_command=str(self.launch_context.cell_index),
         )
         launch_cmd = self.spec.launch_command(ctx)
         # exec lets the command replace /bin/sh, so parent death and Ray's child cleanup kill the

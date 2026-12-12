@@ -45,6 +45,7 @@ def test_miles_allocates_and_launches_sidecar_with_engine(config, monkeypatch):
         args=args,
         scaling=scaling,
         cell_index=0,
+        cell_index_in_command="0",
         worker_in_cell_index=0,
         num_workers_per_cell=1,
         gpu_ids=[4, 5],
