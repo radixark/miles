@@ -10,6 +10,8 @@ import socket
 import subprocess
 import time
 import urllib.parse
+from contextlib import asynccontextmanager
+from typing import Any
 
 import aiohttp
 import httpx
@@ -239,10 +241,213 @@ class GeneralHttpClientProvider:
         return client
 
 
+def _build_httpx_status_error(
+    method: str,
+    url: str,
+    status_code: int,
+    headers,
+    content: bytes,
+) -> httpx.HTTPStatusError:
+    request = httpx.Request(method, url)
+    safe_headers = [(k, v) for k, v in headers.items() if k.lower() != "content-encoding"]
+    response = httpx.Response(status_code, headers=safe_headers, content=content, request=request)
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        return exc
+    raise AssertionError(f"Expected HTTPStatusError for status_code={status_code}")
+
+
+class _AiohttpResponse:
+    """Lightweight response wrapper exposing the httpx.Response surface used by _post() and get()."""
+
+    __slots__ = ("_method", "_url", "status_code", "headers", "content")
+
+    def __init__(self, *, method: str, url: str, status_code: int, headers, content: bytes) -> None:
+        self._method = method
+        self._url = url
+        self.status_code = status_code
+        self.headers = headers
+        self.content = content
+
+    @property
+    def is_success(self) -> bool:
+        return 200 <= self.status_code < 300
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8", errors="replace")
+
+    def json(self) -> Any:
+        return json.loads(self.content)
+
+    def raise_for_status(self) -> None:
+        if not self.is_success:
+            raise _build_httpx_status_error(self._method, self._url, self.status_code, self.headers, self.content)
+
+
+class _AiohttpStreamResponse:
+    """Streaming response wrapper exposing the httpx.Response surface used by response_decoder callers."""
+
+    def __init__(self, *, method: str, url: str, resp: aiohttp.ClientResponse) -> None:
+        self._method = method
+        self._url = url
+        self._resp = resp
+        self._content: bytes | None = None
+
+    @property
+    def status_code(self) -> int:
+        return self._resp.status
+
+    @property
+    def headers(self):
+        return self._resp.headers
+
+    @property
+    def is_success(self) -> bool:
+        return 200 <= self._resp.status < 300
+
+    @property
+    def text(self) -> str:
+        if self._content is None:
+            raise RuntimeError("Response content has not been read; call aread() first.")
+        return self._content.decode("utf-8", errors="replace")
+
+    def json(self) -> Any:
+        if self._content is None:
+            raise RuntimeError("Response content has not been read; call aread() first.")
+        return json.loads(self._content)
+
+    async def aread(self) -> bytes:
+        try:
+            self._content = await self._resp.read()
+        except aiohttp.ServerTimeoutError as exc:
+            raise httpx.ReadTimeout(str(exc)) from exc
+        except aiohttp.ClientError as exc:
+            raise httpx.ReadError(str(exc)) from exc
+        return self._content
+
+    async def aiter_bytes(self):
+        try:
+            async for chunk in self._resp.content.iter_any():
+                yield chunk
+        except aiohttp.ServerTimeoutError as exc:
+            raise httpx.ReadTimeout(str(exc)) from exc
+        except aiohttp.ClientError as exc:
+            raise httpx.ReadError(str(exc)) from exc
+
+    def raise_for_status(self) -> None:
+        if not self.is_success:
+            raise _build_httpx_status_error(
+                self._method, self._url, self.status_code, self.headers, self._content or b""
+            )
+
+
+class _AiohttpRolloutClient:
+    """High-concurrency aiohttp client for rollout traffic.
+
+    httpcore's AsyncConnectionPool scans its connection list in O(N^2)/O(N^3) per request,
+    which stalls RolloutExecutor's single-threaded event loop for tens of seconds at thousands
+    of concurrent rollout requests. aiohttp's TCPConnector pools connections in O(1) deques
+    while preserving Miles's httpx error and streaming contracts.
+    """
+
+    def __init__(self, *, max_connections: int) -> None:
+        if max_connections < 1:
+            raise ValueError(f"max_connections must be >= 1, got {max_connections}")
+        self._max_connections = max_connections
+        self._session: aiohttp.ClientSession | None = None
+        self._closed = False
+
+    @property
+    def max_connections(self) -> int:
+        return self._max_connections
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed or (self._session is not None and self._session.closed)
+
+    def _ensure_session(self) -> aiohttp.ClientSession:
+        if self._closed:
+            raise RuntimeError("Cannot send a request, as the client has been closed.")
+        if self._session is None or self._session.closed:
+            connector = aiohttp.TCPConnector(limit=self._max_connections, limit_per_host=0)
+            self._session = aiohttp.ClientSession(
+                connector=connector,
+                timeout=aiohttp.ClientTimeout(total=None),
+                cookie_jar=aiohttp.DummyCookieJar(),
+            )
+        return self._session
+
+    async def _request(
+        self, method: str, url: str, *, json: Any = None, headers: dict[str, str] | None = None
+    ) -> _AiohttpResponse:
+        session = self._ensure_session()
+        try:
+            async with session.request(method, url, json=json, headers=headers, allow_redirects=False) as resp:
+                content = await resp.read()
+                return _AiohttpResponse(
+                    method=method,
+                    url=url,
+                    status_code=resp.status,
+                    headers=resp.headers,
+                    content=content,
+                )
+        except aiohttp.ClientConnectorError as exc:
+            raise httpx.ConnectError(str(exc)) from exc
+        except aiohttp.ServerTimeoutError as exc:
+            raise httpx.ReadTimeout(str(exc)) from exc
+        except aiohttp.ClientError as exc:
+            raise httpx.ReadError(str(exc)) from exc
+
+    async def post(self, url: str, *, json: Any = None, headers: dict[str, str] | None = None) -> _AiohttpResponse:
+        return await self._request("POST", url, json=json, headers=headers)
+
+    async def get(self, url: str, *, headers: dict[str, str] | None = None) -> _AiohttpResponse:
+        return await self._request("GET", url, headers=headers)
+
+    async def delete(self, url: str, *, headers: dict[str, str] | None = None) -> _AiohttpResponse:
+        return await self._request("DELETE", url, headers=headers)
+
+    async def put(self, url: str, *, json: Any = None, headers: dict[str, str] | None = None) -> _AiohttpResponse:
+        return await self._request("PUT", url, json=json, headers=headers)
+
+    async def patch(self, url: str, *, json: Any = None, headers: dict[str, str] | None = None) -> _AiohttpResponse:
+        return await self._request("PATCH", url, json=json, headers=headers)
+
+    @asynccontextmanager
+    async def stream(self, method: str, url: str, *, json: Any = None, headers: dict[str, str] | None = None):
+        session = self._ensure_session()
+        try:
+            async with session.request(method, url, json=json, headers=headers, allow_redirects=False) as resp:
+                yield _AiohttpStreamResponse(method=method, url=url, resp=resp)
+        except aiohttp.ClientConnectorError as exc:
+            raise httpx.ConnectError(str(exc)) from exc
+        except aiohttp.ServerTimeoutError as exc:
+            raise httpx.ReadTimeout(str(exc)) from exc
+        except aiohttp.ClientError as exc:
+            raise httpx.ReadError(str(exc)) from exc
+
+    async def aclose(self) -> None:
+        self._closed = True
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+
+    async def __aenter__(self) -> "_AiohttpRolloutClient":
+        return self
+
+    async def __aexit__(self, *_exc_info) -> None:
+        await self.aclose()
+
+
+def _create_rollout_http_client(*, max_connections: int) -> _AiohttpRolloutClient:
+    return _AiohttpRolloutClient(max_connections=max_connections)
+
+
 # TODO: the client below is not general — it carries a rollout-specific connection limit and an
 # optional ray-distributed POST path. Rename it (or fold it into GeneralHttpClientProvider with the
 # limit as an argument) once the rollout request path is reworked.
-_http_clients: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
+_http_clients: dict[asyncio.AbstractEventLoop, _AiohttpRolloutClient | httpx.AsyncClient] = {}
 _client_concurrency: int = 0
 
 # Optional Ray-based distributed POST dispatch
@@ -450,11 +655,8 @@ def _init_ray_distributed_post(args):
     @ray.remote
     class _HttpPosterActor:
         def __init__(self, *, concurrency: int):
-            # Lazy creation to this actor's event loop
-            self._client = httpx.AsyncClient(
-                limits=httpx.Limits(max_connections=max(1, concurrency)),
-                timeout=httpx.Timeout(None),
-            )
+            # Lazy session creation binds to this actor's event loop on first request
+            self._client = _create_rollout_http_client(max_connections=max(1, concurrency))
 
         async def do_post(
             self,
@@ -499,17 +701,14 @@ def _init_ray_distributed_post(args):
     _post_actors = created
 
 
-def _rollout_client() -> httpx.AsyncClient:
+def _rollout_client() -> _AiohttpRolloutClient | httpx.AsyncClient:
     # a process where init_http_client never ran, such as a subproc agent call, gets a default client
     if _client_concurrency == 0:
         return GeneralHttpClientProvider.client()
 
     loop = asyncio.get_running_loop()
     if (client := _http_clients.get(loop)) is None:
-        client = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=_client_concurrency),
-            timeout=httpx.Timeout(None),
-        )
+        client = _create_rollout_http_client(max_connections=_client_concurrency)
         _http_clients[loop] = client
     return client
 
