@@ -161,7 +161,6 @@ def _prepare_dspark_4layer_draft():
 
 def prepare():
     U = command_utils.default_config().create_backend()
-    os.environ.update(NVFP4_ENV)
     U.exec_command_cpu(f"mkdir -p {MODEL_DIR} {DATA_DIR}")
     U.exec_command_cpu(f"hf download {MODEL_ORG}/{MODEL_NAME} --local-dir {MODEL_DIR}/{MODEL_NAME}")
     U.exec_command_cpu(f"hf download {DSPARK_ORG}/{DSPARK_MODEL_NAME} --local-dir {MODEL_DIR}/{DSPARK_MODEL_NAME}")
@@ -183,6 +182,8 @@ def prepare():
         f"--save-dir {MODEL_DIR}/{NVFP4_MODEL_NAME} "
         f"{_extra_high_precision_layers_hf_args()}",
         f"{MODEL_DIR}/{NVFP4_MODEL_NAME}",
+        # the quantizer reads the NVFP4 recipe from its env
+        command_env_vars=NVFP4_ENV,
     )
 
     U.convert_checkpoint(
@@ -201,15 +202,13 @@ def prepare():
         dir_dst=MODEL_DIR,
         hf_checkpoint=f"{MODEL_DIR}/{BF16_MODEL_NAME}",
         megatron_path=MEGATRON_PATH,
+        command_env_vars=NVFP4_ENV,
     )
 
 
 def execute():
     U = command_utils.default_config().create_backend()
-    os.environ.update(NVFP4_ENV)
-    os.environ.update(BF16_SR_ENV)
-    os.environ.update(KIMI_K3_ENV)
-    os.environ.setdefault("RAY_TMPDIR", "/tmp/ray")
+    os.environ.setdefault("RAY_TMPDIR", "/tmp/ray")  # backend-parity-exempt: ray start reads it
     te_precision_config_path = command_utils.encode_pseudo_file(TE_PRECISION_CONFIG)
 
     ckpt_args = (
