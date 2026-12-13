@@ -1,5 +1,6 @@
 import argparse
 import logging
+import math
 import os
 import re
 import tempfile
@@ -969,6 +970,14 @@ def validate_miles_ext_kernels_args(args) -> None:
         miles_ext_kernels.validate_args(args)
 
 
+def validate_external_engine_discovery_timeout(args) -> None:
+    timeout = args.rollout_external_engine_discovery_timeout
+    if not (math.isfinite(timeout) and timeout > 0):
+        raise ValueError(
+            f"--rollout-external-engine-discovery-timeout must be a positive, finite number of seconds, got {timeout}"
+        )
+
+
 def validate_log_probs_backend_args(args) -> None:
     """Reject settings the fused log-prob ops do not cover, at startup rather than mid-run."""
     backend = args.log_probs_backend
@@ -1277,6 +1286,8 @@ def miles_validate_args(args):
             f"not {mode!r}; use --update-weight-transfer-mode broadcast_packed."
         )
     validate_miles_ext_kernels_args(args)
+    if args.train_gc_freeze and args.train_backend != "megatron":
+        raise ValueError(f"--train-gc-freeze supports --train-backend megatron only, not {args.train_backend}")
 
     args.ft_components = _resolve_ft_components(args)
     assert "rollout" not in args.ft_components or supports_partial_target_weight_update(args), (
@@ -2126,6 +2137,7 @@ def miles_validate_args(args):
     args.worker_comm_backend = resolve_worker_comm_backend(
         cluster_backend=ClusterBackend(args.cluster_backend), requested=args.worker_comm_backend
     ).value
+    validate_external_engine_discovery_timeout(args)
 
     if ClusterBackend(args.cluster_backend) == ClusterBackend.KUBERNETES:
         assert (
