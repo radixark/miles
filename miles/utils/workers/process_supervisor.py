@@ -62,10 +62,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=f"python -m {spec.name}" if spec is not None else None,
         description=(
-            "Run several copies of one command as the PID 1 of a container and tie their lifetimes together. "
+            "Run several copies of one command as a container's entrypoint and tie their lifetimes together. "
             f"Every copy runs in its own session and gets {SUBPROCESS_INDEX_ENV_VAR} set to its index. "
             "The first copy to fail takes down all the others, and the supervisor exits with its exit code. "
-            "When the supervisor itself dies, the container's PID namespace takes every remaining process with it."
+            "When the supervisor itself dies, the container ends and takes every remaining process with it."
         ),
     )
     parser.add_argument("--num-subprocesses", type=int, required=True, help="How many copies of the command to run")
@@ -101,7 +101,9 @@ def supervise(
         )
     except SignalException as received:
         _stop_reacting_to_forwarded_signals()
-        logger.info("Received %s while still spawning, leaving the rest to the pid namespace", received.sigval.name)
+        logger.info(
+            "Received %s while still spawning, leaving the rest to the container's teardown", received.sigval.name
+        )
         return 128 + received.sigval
 
     try:
