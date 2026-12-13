@@ -27,7 +27,7 @@ Ray workers do not inherit the submitting shell: use `runtime_env`,
 ## Five-layer E2E
 
 `tests/e2e/megatron/test_glm5_2_744b_a40b_5layer_nvfp4_w4a16.py` serves the primary recipe on two TP2
-CuTe DSL engines (DCP2 with a replicated Q projection) after the required initial sync, for five
+CuTe DSL engines (DCP2 with a replicated Q projection) after the required initial sync, for three
 deterministic-reward rollouts with checkpoint companions. It fails if every learned publication is a no-op
 and enforces the warm-update limits stated in the file; receiver recovery is not covered. It takes no
 options:

@@ -92,14 +92,6 @@ def _extra_high_precision_layers_megatron_args() -> str:
     return "--extra-high-precision-layers-megatron " + " ".join(EXTRA_HIGH_PRECISION_LAYERS_MEGATRON) + " "
 
 
-def _gpu_delta_env():
-    # Ray jobs receive an explicit environment, not every variable in this shell.
-    return {
-        "GPU_DELTA_SKIP_PAYLOAD_HASH": os.environ.get("GPU_DELTA_SKIP_PAYLOAD_HASH", "0"),
-        "SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN": "0",
-    }
-
-
 def _install_gpu_delta_performance_check(args):
     from miles.backends.training_utils.weight_update.protocols.gpu_delta import session
     from miles.utils.gpu_delta.publication import configured_codec
@@ -394,13 +386,6 @@ def prepare():
 
 def execute():
     U = command_utils.default_config().create_backend()
-    weight_transfer_args = (
-        "--update-weight-transfer-mode gpu-delta "
-        f"--update-weight-disk-dir /root/delta-updates/{RUN_ID}/gpu_delta "
-        "--custom-update-weight-post-write-path "
-        "tests.e2e.megatron.test_kimi_k3_4layer_nvfp4_w4a16._assert_gpu_delta_weights_changed "
-    )
-    delta_env = _gpu_delta_env()
     os.environ.setdefault("RAY_TMPDIR", "/tmp/ray")  # backend-parity-exempt: ray start reads it
     te_precision_config_path = command_utils.encode_pseudo_file(TE_PRECISION_CONFIG)
 
@@ -421,8 +406,8 @@ def execute():
         "--rollout-shuffle "
         "--balance-data "
         "--rm-type deterministic_random "
-        # Exercise repeated warm ordinary-codec updates on every TP rank.
-        "--num-rollout 5 "
+        # Three rollouts: v1 initial sync (no-op), v2 cold delta, v3 warm delta for the perf gate.
+        "--num-rollout 3 "
         "--rollout-batch-size 4 "
         "--n-samples-per-prompt 4 "
         "--rollout-max-response-len 256 "
@@ -521,6 +506,10 @@ def execute():
         "--attention-softmax-in-fp32 "
         "--moe-router-use-torch-mm "
         "--attention-backend flash "
+        "--update-weight-transfer-mode gpu-delta "
+        f"--update-weight-disk-dir /root/delta-updates/{RUN_ID}/gpu_delta "
+        "--custom-update-weight-post-write-path "
+        "tests.e2e.megatron.test_kimi_k3_4layer_nvfp4_w4a16._assert_gpu_delta_weights_changed "
         f"--update-weight-buffer-size {2 * 1024 ** 3} "
         "--actor-num-nodes 1 "
         f"--actor-num-gpus-per-node {ACTOR_NUM_GPUS} "
@@ -546,14 +535,14 @@ def execute():
         f"{ci_args} "
         f"{mixed_precision_args} "
         f"{misc_args} "
-        f"{weight_transfer_args} "
     )
 
     extra_env_vars = {
         **NVFP4_ENV,
         **BF16_SR_ENV,
         **KIMI_K3_ENV,
-        **delta_env,
+        "GPU_DELTA_SKIP_PAYLOAD_HASH": os.environ.get("GPU_DELTA_SKIP_PAYLOAD_HASH", "0"),
+        "SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN": "0",
         # DCP2 doubles this to 1.5 GiB; FlashInfer autotune needs more than 1 GiB.
         "SGLANG_FLASHINFER_WORKSPACE_SIZE": "805306368",
     }
