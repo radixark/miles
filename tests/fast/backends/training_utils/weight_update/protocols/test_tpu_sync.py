@@ -622,5 +622,5 @@ def test_bind_registration_failure_unbinds_and_does_not_cache_signature() -> Non
             _run_sync(protocol, buckets)
 
     assert created_ws[0].events == ["unbind"]
-    assert protocol._signature is None
+    assert protocol._groups[0].signature is None
     assert protocol._collected_weights == []
