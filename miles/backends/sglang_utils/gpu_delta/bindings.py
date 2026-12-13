@@ -36,7 +36,6 @@ _DTYPES = {
 }
 
 _TORCH_DTYPES = {name: dtype for dtype, name in _DTYPES.items()}
-_CANONICAL_DTYPE_NAMES = frozenset(_DTYPES.values())
 _LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _EXPERT_RE = re.compile(r"(.+\.experts)\.(\d+)\.(gate|up|down)_proj\.(.+)")
 
@@ -45,7 +44,7 @@ REMOTE_EXPERT = "expert projection owned by another EP/TP rank"
 
 
 def _dtype_name(dtype):
-    return _DTYPES.get(dtype, str(dtype))
+    return _DTYPES.get(dtype) or str(dtype)
 
 
 def _full_slices(shape):
@@ -53,7 +52,7 @@ def _full_slices(shape):
 
 
 def _require_canonical_dtype(meta):
-    if meta["dtype"] not in _CANONICAL_DTYPE_NAMES:
+    if meta["dtype"] not in _TORCH_DTYPES:
         raise _DtypeMismatch(f"unsupported checkpoint dtype: {meta['dtype']}")
 
 
@@ -89,10 +88,10 @@ class TensorBinding:
             # prepare_raw_xor XORs one typed target with the payload on its device.
             raise ValueError(f"a raw-mask binding targets one typed tensor: {self.name}")
         self.raw_ue8m0 = self.format == "fp8-block128-ue8m0" and self.dtype == "U8"
-        self._selection = tuple(slice(start, stop) for start, stop in self.slices)
-        self._full_selection = all(
+        full = all(
             start == 0 and stop == extent for (start, stop), extent in zip(self.slices, self.shape, strict=True)
         )
+        self._selection = () if full else tuple(slice(start, stop) for start, stop in self.slices)
         self._canonical_nbytes = math.prod(self.shape) * self.torch_dtype.itemsize
         layer = _LAYER_RE.search(self.name)
         self.layer = int(layer[1]) if layer else None
@@ -103,10 +102,6 @@ class TensorBinding:
 
     def apply_bindings(self):
         """Return receiver-local byte-layout pieces of one canonical tensor."""
-        return self._apply_views
-
-    @cached_property
-    def _apply_views(self):
         if not self.segments:
             return (self,)
         return tuple(
@@ -124,9 +119,10 @@ class TensorBinding:
         value = canonical_bytes.view(self.torch_dtype).reshape(self.shape)
         # Keep column-sharded selections as views of reusable decoded scratch.
         # The decoder fills this storage after preparation; never cache a copy.
-        return _byte_view(value[self._selection])
+        return _byte_view(value[self._selection] if self._selection else value)
 
 
+@torch.no_grad()
 def prepare_raw_xor(items, derived_targets=()):
     """Materialize small physical XOR masks before pausing, without live writes.
 
@@ -140,7 +136,7 @@ def prepare_raw_xor(items, derived_targets=()):
         (target,) = binding.storage
         mask = (
             payload
-            if binding._full_selection
+            if not binding._selection
             and payload.ndim == 1
             and payload.dtype == torch.uint8
             and payload.is_contiguous()
@@ -155,36 +151,36 @@ def prepare_raw_xor(items, derived_targets=()):
     for (canonical_dtype, target_dtype, ue8m0, _), members in groups.items():
         targets, masks = zip(*members, strict=True)
         mask = torch.cat(masks)
+        native = not ue8m0 and canonical_dtype == target_dtype
+        if native and all(target.ndim == 0 for target in targets):
+            # Stack and unbind all expert scales together. Their original masks
+            # already match storage, so only the predicted values need splitting.
+            old = torch.stack(targets)
+            new = old.view(torch.uint8).bitwise_xor(mask).view(target_dtype)
+            prepared.extend(zip(targets, masks, new.unbind(), strict=True))
+            continue
         if canonical_dtype == torch.bfloat16 and target_dtype == torch.float32:
             # Lossless BF16 widening embeds its bits in the upper FP32 half.
             # Widen the XOR mask directly: no live read or numerical round trip.
             physical_mask = (mask.view(torch.int16).to(torch.int32) << 16).view(torch.uint8)
             new = None
             if any(id(target) in derived_targets for target in targets):
-                old = torch.cat([target.detach().reshape(-1) for target in targets])
+                old = torch.cat([target.reshape(-1) for target in targets])
                 new = old.view(torch.uint8).bitwise_xor(physical_mask).view(target_dtype)
-        elif (ue8m0 and canonical_dtype == torch.uint8 and target_dtype == torch.float32) or (
-            not ue8m0 and canonical_dtype == target_dtype
-        ):
-            old = torch.cat([target.detach().reshape(-1) for target in targets])
-            canonical = old.to(torch.float8_e8m0fnu if ue8m0 else canonical_dtype)
+        elif (ue8m0 and canonical_dtype == torch.uint8 and target_dtype == torch.float32) or native:
+            old = torch.cat([target.reshape(-1) for target in targets])
+            canonical = old.to(torch.float8_e8m0fnu) if ue8m0 else old
             updated = canonical.view(torch.uint8).bitwise_xor(mask)
             new = updated.view(canonical.dtype).to(target_dtype)
             physical_mask = old.view(torch.uint8).bitwise_xor(new.view(torch.uint8)) if ue8m0 else mask
         else:
             raise ValueError(f"unsupported raw XOR representation: {canonical_dtype} -> {target_dtype}")
-        offset = 0
-        for target in targets:
-            count = target.numel()
-            byte_start, byte_stop = offset * target.element_size(), (offset + count) * target.element_size()
-            prepared.append(
-                (
-                    target,
-                    physical_mask[byte_start:byte_stop],
-                    None if new is None else new[offset : offset + count].view(target.shape),
-                )
-            )
-            offset += count
+        counts = [target.numel() for target in targets]
+        if not native:
+            masks = physical_mask.split([count * target_dtype.itemsize for count in counts])
+        predictions = new.split(counts) if new is not None else (None,) * len(targets)
+        for target, physical, value in zip(targets, masks, predictions, strict=True):
+            prepared.append((target, physical, None if value is None else value.view(target.shape)))
     return prepared
 
 
@@ -288,26 +284,32 @@ def _moe_binding(name, meta, layer, expert, projection, suffix, layout):
         local_shape,
         meta["dtype"],
     )
-    segments = tuple(
-        DestinationSegment(
-            tuple(
-                (start + origin, stop + origin)
-                for (start, stop), (origin, _) in zip(segment.slices, slices, strict=True)
-            ),
-            segment.destinations,
+    # Local coordinates are already canonical unless TP offsets this shard.
+    if any(start for start, _ in slices):
+        segments = tuple(
+            DestinationSegment(
+                tuple(
+                    (start + origin, stop + origin)
+                    for (start, stop), (origin, _) in zip(segment.slices, slices, strict=True)
+                ),
+                segment.destinations,
+            )
+            for segment in segments
         )
-        for segment in segments
-    )
-    storage = {}
-    for segment in segments:
-        for target in segment.destinations:
-            storage.setdefault(_storage_key(target), target)
+    if len(segments) == 1 and len(segments[0].destinations) == 1:
+        storage = segments[0].destinations
+    else:
+        unique = {}
+        for segment in segments:
+            for target in segment.destinations:
+                unique.setdefault(_storage_key(target), target)
+        storage = tuple(unique.values())
     return TensorBinding(
         name,
         meta["dtype"],
         tuple(meta["shape"]),
         slices,
-        tuple(storage.values()),
+        storage,
         segments=segments,
         format=layout.format,
     )
@@ -404,19 +406,15 @@ class ComputedImage:
             bits = _bits(destination)
             torch.where(ok, _bits(value), bits, out=bits)
 
-    def verification_predicates(self):
+    def verification_checks(self):
+        message = (
+            f"computed image {self.name} does not reproduce its live consumer; "
+            "the engine must serve the immutable checkpoint"
+        )
         return [
-            torch.eq(_bits(value), _bits(destination)).all()
+            (torch.eq(_bits(value), _bits(destination)).all(), message)
             for destination, value in zip(self.destinations, self.values(), strict=True)
         ]
-
-    def verify(self):
-        for destination, value in zip(self.destinations, self.values(), strict=True):
-            if not torch.equal(_bits(value), _bits(destination)):
-                raise ValueError(
-                    f"computed image {self.name} does not reproduce its live consumer; "
-                    "the engine must serve the immutable checkpoint"
-                )
 
 
 def _tensor_identity(tensor):
@@ -493,11 +491,7 @@ class ConsumerSnapshot:
     def __init__(self, read):
         self.read = read
         self.objects = read()
-        self.tensors = [
-            (index, _tensor_identity(value))
-            for index, value in enumerate(self.objects)
-            if isinstance(value, torch.Tensor)
-        ]
+        self.tensors = tuple(value for value in self.objects if isinstance(value, torch.Tensor))
 
     def check_objects(self):
         current = self.read()

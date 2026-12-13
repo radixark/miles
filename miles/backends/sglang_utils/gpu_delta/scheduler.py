@@ -213,14 +213,7 @@ class GpuDeltaSchedulerControl:
             raise ValueError("receiver incarnation belongs to another engine")
         elif self.session.backend is None:
             self.session.reattach(make_backend)
-        stream_id, version = self.session.committed
-        return {
-            "identity": self.session.identity,
-            "state": self.session.status()["state"],
-            "stream_id": stream_id,
-            "version": version,
-            "plan_digest": self.session.plan_digest,
-        }
+        return self.session.status(describe=True)
 
     def _pause_and_fence(self):
         # DeltaSession.apply calls this only for its PREPARED transaction. The pause flag
@@ -230,15 +223,9 @@ class GpuDeltaSchedulerControl:
 
     def _pause_generation(self, pause_mode):
         """SGLang's own generation pause in the requested mode, run after the reader fence."""
-        if pause_mode == "retract":
-            # Drains the overlap result, requeues running requests and frees their KV: a flush can follow.
-            request = PauseGenerationReqInput(mode="retract")
-        elif pause_mode == "in_place":
-            # Running batches, their KV and the overlap result stay; the normal loop resumes them.
-            request = PauseGenerationReqInput(mode="in_place")
-        else:
+        if pause_mode not in ("retract", "in_place"):
             raise ValueError(f"unknown GPU delta pause mode: {pause_mode}")
-        return partial(self.scheduler.pause_generation, request)
+        return partial(self.scheduler.pause_generation, PauseGenerationReqInput(mode=pause_mode))
 
     def _drain_hicache(self) -> None:
         tree_cache = self.scheduler.tree_cache
@@ -260,9 +247,7 @@ class GpuDeltaSchedulerControl:
             tree_cache.check_hicache_events()
 
     def _flush_cache(self) -> bool:
-        if getattr(  # config-access-exempt: lightweight test stubs omit SGLang's HiCache attribute
-            self.scheduler, "enable_hierarchical_cache", False
-        ):
+        if self.scheduler.enable_hierarchical_cache:
             self._drain_hicache()
         return self.scheduler.flush_cache(empty_cache=False)
 
@@ -283,6 +268,7 @@ class GpuDeltaSchedulerControl:
         elif isinstance(request, delta_io.ReleaseGpuDeltaCacheReqInput):
             return self.session.release_cache() if self.session is not None else {"identity": None, "state": "CLEARED"}
         elif isinstance(request, delta_io.ApplyGpuDeltaReqInput):
+            # Only retraction requeues running requests and frees their KV before the flush.
             return self.session.apply(
                 request.session_id,
                 self._pause_and_fence,
@@ -329,8 +315,8 @@ class GpuDeltaSchedulerControl:
             if receipt["state"] == "POISONED":
                 self.scheduler.pause_state.pause()
             success, message = False, f"{type(exc).__name__}: {exc}"
-        receipt["generation_paused"] = self.scheduler.pause_state.paused
         if isinstance(request, delta_io.PrepareGpuDeltaReqInput):
             self._reply_prepare(request, receipt, success, message)
             return None
+        receipt["generation_paused"] = self.scheduler.pause_state.paused
         return self._gather_replies(request, [(success, message, receipt)])

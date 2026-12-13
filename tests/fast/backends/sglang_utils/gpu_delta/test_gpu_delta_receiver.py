@@ -74,9 +74,19 @@ class TestCanonicalPlanCache(unittest.TestCase):
         }
 
     def test_warm_plan_reuses_admitted_digest_with_fresh_payloads(self):
+        backend, publication = self.publication()
+        definitions = [{"name": name, **metadata} for name, metadata in backend.layout.inventory.items()]
+        foreign = publication_view(publication | {"plan_digest": receiver.plan_digest(definitions, "b" * 64)})
+        with (
+            patch.object(foreign, "read_catalog", side_effect=AssertionError("foreign prior admitted")),
+            self.assertRaisesRegex(ValueError, "checkpoint bytes"),
+        ):
+            receiver._qualify_canonical_plan(backend, foreign)
+        self.assertIsNone(backend.binding_table)
+
         # One canonical catalog admits every rank-local slice cold, without per-rank views.
         for slices in ([[0, 2], [2, 4]], [[0, 2], [0, 4]], [[0, 2], [0, 2]]):
-            backend, publication = self.publication()
+            backend.binding_table = None
             backend.layout.bindings[0].slices = slices
             admitted, reused = receiver._qualify_canonical_plan(backend, publication_view(publication))
             self.assertFalse(reused)
@@ -93,19 +103,8 @@ class TestCanonicalPlanCache(unittest.TestCase):
         self.assertTrue(reused)
         self.assertIs(entries, admitted)
         with self.assertRaisesRegex(ValueError, "checkpoint bytes"):
-            receiver._qualify_canonical_plan(backend, publication_view(publication | {"plan_digest": "changed"}))
-
-    def test_foreign_base_bytes_reject_before_reading_catalog(self):
-        backend, publication = self.publication()
-        definitions = [{"name": name, **metadata} for name, metadata in backend.layout.inventory.items()]
-        publication["plan_digest"] = receiver.plan_digest(definitions, "b" * 64)
-        view = publication_view(publication)
-        with (
-            patch.object(view, "read_catalog", side_effect=AssertionError("foreign prior admitted")),
-            self.assertRaisesRegex(ValueError, "checkpoint bytes"),
-        ):
-            receiver._qualify_canonical_plan(backend, view)
-        self.assertIsNone(backend.binding_table)
+            receiver._qualify_canonical_plan(backend, foreign)
+        self.assertIs(backend.binding_table, admitted)
 
     def test_compact_scale_format_matches_the_checkpoint_prior(self):
         backend, publication = self.publication()
@@ -204,6 +203,9 @@ class TestReceiverPreparation(unittest.TestCase):
             for i in range(4)
         ]
         with patch.object(torch.cuda, "stream", return_value=nullcontext()):
+            if not hardware:
+                prepared.io_stream.wait_stream(prepared.stream)
+                prepared._copy_decoder(prepared.batches[0].decoder, 0)
             prepared._apply_matrices()
         self.assertEqual(events[0], ("io", "wait", "compute"))
         filled = "decode" if hardware else "copy"

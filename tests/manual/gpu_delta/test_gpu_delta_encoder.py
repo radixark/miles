@@ -139,24 +139,24 @@ def test_owner_batches_roundtrip_exact_immutable_bytes_with_one_final_transfer(
     old, current, inputs = _snapshots(frame_bytes)
     pointers = [(before.data_ptr(), after.data_ptr()) for before, after in inputs]
     compress, original_copy = encoder.compressor.compress, gpu_delta_encoder._copy_payload_slab
-    original_outer = encoder.outer_compressor.compress if encoder.outer_compressor is not None else None
+    original_outer = encoder.outer_compressor.compress_spans if encoder.outer_compressor is not None else None
     calls, outer_calls, copies = [], [], []
 
     def capture_batch(frames, stream, **kwargs):
         calls.append([frame.numel() for frame in frames])
         return compress(frames, stream, **kwargs)
 
-    def capture_outer(frames, stream, **kwargs):
-        outer_calls.append([frame.numel() for frame in frames])
-        return original_outer(frames, stream, **kwargs)
+    def capture_outer(ptrs, lengths, stream, **kwargs):
+        outer_calls.append(lengths.tolist())
+        return original_outer(ptrs, lengths, stream, **kwargs)
 
-    def capture_copy(packed, transfer):
+    def capture_copy(packed, transfer, alloc_host):
         copies.append(packed.numel())
-        return original_copy(packed, transfer)
+        return original_copy(packed, transfer, alloc_host)
 
     monkeypatch.setattr(encoder.compressor, "compress", capture_batch)
     if encoder.outer_compressor is not None:
-        monkeypatch.setattr(encoder.outer_compressor, "compress", capture_outer)
+        monkeypatch.setattr(encoder.outer_compressor, "compress_spans", capture_outer)
     monkeypatch.setattr(gpu_delta_encoder, "_copy_payload_slab", capture_copy)
     caller_stream = torch.cuda.Stream(device=device)
     with torch.device(device), torch.cuda.stream(caller_stream):
@@ -310,16 +310,18 @@ def test_tiled_xor_counts_each_wire_frame_and_partial_tile_exactly():
 def test_failed_batch_status_drains_stream_and_keeps_snapshots(stage, codec, monkeypatch):
     encoder = gpu_delta_encoder.GpuBatchEncoder(torch.device("cuda", torch.cuda.current_device()), codec=codec)
     compressor = encoder.compressor if stage == "inner" else encoder.outer_compressor
-    compress, pending = compressor.compress, torch.cuda.Event()
+    compress = compressor.compress if stage == "inner" else compressor.compress_spans
+    pending = torch.cuda.Event()
 
-    def failed_status(frames, stream, **kwargs):
-        batch = compress(frames, stream, **kwargs)
-        batch.statuses.fill_(1)
+    def failed_status(*args, **kwargs):
+        batch = compress(*args, **kwargs)
+        statuses = batch.statuses if stage == "inner" else batch[4]
+        statuses.fill_(1)
         torch.cuda._sleep(30_000_000)
         pending.record()
         return batch
 
-    monkeypatch.setattr(compressor, "compress", failed_status)
+    monkeypatch.setattr(compressor, compress.__name__, failed_status)
     old, current, inputs = _snapshots()
     inputs[0] = (inputs[0][0], inputs[0][1].to(encoder.device))
     encoder.stream.wait_stream(torch.cuda.current_stream())
@@ -531,37 +533,21 @@ def test_finish_device_reuse_host_slab_and_recovery_immutability(codec):
     assert bytes(imm_b[0][1]) == bytes(res_b[0][1])
 
 
-def test_fast_outer_spans_matches_reference_finish():
-    """Verify array-based outer Zstd + GPU span pack matches the reference finish_device path bit-for-bit."""
+def test_coalesced_and_unaligned_snapshots_roundtrip_through_packed_slab():
     device = torch.device("cuda", torch.cuda.current_device())
-    rng = np.random.default_rng(777)
-    # Mix: empty tensor, unchanged tensor, multi-frame >1 MiB inner payload (multi outer Zstd frames), odd-sized tensor.
-    pairs = []
-    for size, mode in ((0, "empty"), (65536, "zero"), (FRAME_BYTES * 2 + 137, "dense"), (513, "odd")):
-        old_np = np.zeros(size, dtype=np.uint8)
-        cur_np = old_np.copy()
-        if mode == "dense":
-            # Incompressible random bytes guarantee inner payload exceeds 1 MiB -> multiple outer Zstd frames.
-            cur_np[:] = rng.integers(1, 256, size=size, dtype=np.uint8)
-        elif mode == "odd":
-            cur_np[[0, 17, 512]] = [3, 99, 255]
-        pairs.append((_pinned(old_np), _pinned(cur_np)))
+    encoder = gpu_delta_encoder.GpuBatchEncoder(device, codec="bitcomp-zstd")
+    # Exercise both coalesced and unaligned members, with enough changed frames
+    # for the GPU packer and a dense inner payload spanning multiple outer chunks.
+    sizes = [0, 65536, 2 * FRAME_BYTES + 137] + [64, 513] * 9
+    before = _pinned(np.zeros(sum(sizes), dtype=np.uint8))
+    after = _pinned(np.random.default_rng(777).integers(1, 256, size=sum(sizes), dtype=np.uint8))
+    after[:65536].zero_()
+    pairs = list(zip(before.split(sizes), after.split(sizes), strict=True))
 
-    fast_enc = gpu_delta_encoder.GpuBatchEncoder(device, codec="bitcomp-zstd")
-    ref_enc = gpu_delta_encoder.GpuBatchEncoder(device, codec="bitcomp-zstd")
-    # Force reference _compress_outer + _pack_device_arenas path via an instance attribute override.
-    ref_enc.outer_compressor.compress = ref_enc.outer_compressor.compress
-
-    fast_fin = fast_enc.finish_device(fast_enc.encode_device(pairs))
-    ref_fin = ref_enc.finish_device(ref_enc.encode_device(pairs))
-    assert fast_enc.finalization_metrics["outer_zstd_frames"] >= 3
-    assert fast_enc.finalization_metrics["outer_zstd_frames"] == ref_enc.finalization_metrics["outer_zstd_frames"]
-    for f_res, r_res in zip(fast_fin, ref_fin, strict=True):
-        assert f_res[0] == r_res[0]
-        assert bytes(f_res[1]) == bytes(r_res[1])
-        assert f_res[2] == r_res[2]
-        assert f_res[3] == r_res[3]
-    fast_slab, fast_offs = fast_enc.take_last_slab()
-    ref_slab, ref_offs = ref_enc.take_last_slab()
-    assert fast_offs == ref_offs
-    assert bytes(fast_slab) == bytes(ref_slab)
+    results = encoder.finish_device(encoder.encode_device(pairs))
+    slab, offsets = encoder.take_last_slab()
+    assert len(results[2][2]["frames"]) >= 2
+    for (old, current), result, offset in zip(pairs, results, offsets, strict=True):
+        frames, payload, outer, _, _ = result
+        assert slab[offset : offset + len(payload)] == payload
+        np.testing.assert_array_equal(_decode(frames, payload, outer, old.numpy(), encoder.codec), current.numpy())

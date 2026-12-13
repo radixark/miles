@@ -324,6 +324,9 @@ def test_prepared_stream_scratch_and_slot_status_ownership(monkeypatch):
     for index, batch in enumerate(plan.batches):
         slot = index % 2
         assert batch.stream is stream
+        if not counts[index]:
+            batch.enqueue()  # Empty metadata must not call the native decoder.
+            continue
         assert batch._arguments[-1] == stream.cuda_stream
         assert batch._arguments[5:7] == (
             workspace.temporary.data_ptr(),
@@ -333,8 +336,6 @@ def test_prepared_stream_scratch_and_slot_status_ownership(monkeypatch):
         assert batch.actual_sizes.storage_offset() == slot * 3
         assert batch._arguments[3] == batch.actual_sizes.data_ptr()
         assert batch._arguments[9] == batch.statuses.data_ptr()
-        if not counts[index]:
-            batch.enqueue()  # Empty metadata must not call the native decoder.
     outputs = [torch.empty(128, dtype=torch.uint8) for _ in range(2)]
     assert plan.bind_outputs(outputs) is plan.batches
     consumer = SimpleNamespace(device=decoder.device, cuda_stream=2)
@@ -554,19 +555,23 @@ def test_unchanged_frames_are_dropped_whatever_their_inner_output():
 def test_cuda_input_packing_preserves_frame_bytes_and_alignment():
     # Reordered, duplicate and disjoint frames must share merged H2D spans
     # without copying large holes in the persistent host arena.
-    inputs = np.array([160, 0, 16, 160, 1 << 20], dtype=np.int64)
-    sizes = np.array([8, 7, 20, 8, 9], dtype=np.int64)
-    offsets, ranges, capacity = codec._pack_inputs(inputs, sizes, 16)
-    assert ranges == ((0, 0, 36), (160, 48, 8), (1 << 20, 64, 9))
-    assert capacity == 73
-    assert offsets.tolist() == [48, 0, 16, 48, 64]
+    inputs = np.array([48, 64, 160, 0, 16, 160, 1 << 20, 0], dtype=np.int64)
+    sizes = np.array([12, 6, 8, 7, 20, 8, 9, 1], dtype=np.int64)
+    counts = [2, 0, 5, 1]
+    offsets, spans, capacities = codec._pack_inputs_batches(inputs, sizes, counts, 16)
+    assert list(zip(*spans[2], strict=True)) == [(0, 0, 36), (160, 48, 8), (1 << 20, 64, 9)]
+    assert capacities == [22, 0, 73, 1]
+    assert offsets.tolist() == [0, 16, 48, 0, 16, 48, 64, 0]
     source = np.arange((1 << 20) + 9, dtype=np.uint8)
-    destination = np.zeros(capacity, dtype=np.uint8)
-    for start, offset, length in ranges:
-        destination[offset : offset + length] = source[start : start + length]
-    for start, offset, size in zip(inputs, offsets, sizes, strict=False):
-        np.testing.assert_array_equal(destination[offset : offset + size], source[start : start + size])
-    assert codec._pack_inputs(np.array([], dtype=np.int64), np.array([], dtype=np.int64), 16)[1:] == ((), 0)
+    index = 0
+    for batch, capacity, count in zip(spans, capacities, counts, strict=True):
+        destination = np.zeros(capacity, dtype=np.uint8)
+        for start, offset, length in zip(*batch, strict=True):
+            destination[offset : offset + length] = source[start : start + length]
+        for _ in range(count):
+            start, offset, size = inputs[index], offsets[index], sizes[index]
+            np.testing.assert_array_equal(destination[offset : offset + size], source[start : start + size])
+            index += 1
 
 
 class TestOuterZstd(unittest.TestCase):
@@ -590,40 +595,6 @@ class TestOuterZstd(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "GPU delta requires"),
             ):
                 validate_codec(admitted | patch_value)
-
-    def test_gpu_outer_chunks_decode_directly_to_one_destination(self):
-        values = [bytes(range(256)) * 4096, bytes(range(19))]
-        pool = HostPayloadPool(2)
-        self.addCleanup(pool.close)
-        for known_size in (False, True):
-            payload, chunks = bytearray(), []
-            for index, value in enumerate(values):
-                payload.extend(bytes((-len(payload)) % 16))
-                compressed = zstd.ZstdCompressor(level=1, write_content_size=known_size).compress(value)
-                chunks.append(
-                    dict(
-                        encoded_offset=len(payload),
-                        encoded_bytes=len(compressed),
-                        decoded_offset=index * (1 << 20),
-                        decoded_bytes=len(value),
-                    )
-                )
-                payload.extend(compressed)
-            target = bytearray(sum(map(len, values)))
-            pool.executor.submit(
-                pool.decode_zstd,
-                zstd.BufferWithSegments(
-                    payload,
-                    np.asarray(
-                        [[chunk["encoded_offset"], chunk["encoded_bytes"]] for chunk in chunks],
-                        dtype=np.uint64,
-                    ),
-                ),
-                [chunk["decoded_bytes"] for chunk in chunks],
-                [chunk["decoded_offset"] for chunk in chunks],
-                memoryview(target),
-            ).result()
-            self.assertEqual(target, b"".join(values))
 
     def test_invalid_frames_fail_without_publishing_a_decoded_result(self):
         raw = bytes(range(64)) * 128

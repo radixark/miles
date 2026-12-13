@@ -389,18 +389,20 @@ fixed Triton apply kernels (`miles/utils/gpu_delta/apply.py`); no model geometry
 their compilation-cache keys, and there is no online autotuning or pause-time scratch
 fitting.
 
-After the reader fence, two largest-batch decoded HBM slots are allocated when
-compressed work exists, and small XOR updates run first on the apply stream, which owns
-the sticky error gate. DE decodes one slot while the apply stream consumes the other; on
-CUDA, one compute stream decodes and applies while a copy stream prefetches the next
-batch's compressed input into one of two slots. `receiver.py` documents the ordering.
+After the reader fence, small XOR updates run first on the apply stream, which owns
+the sticky error gate. DE alternates between two decoded HBM slots so decoding can
+overlap apply. CUDA uses one decoded slot on the compute stream and two compressed
+input slots so a separate stream can prefetch the next batch. Both small masks and
+matrix batches reuse their descriptor and pointer tables while membership is stable.
+Each update binds fresh source addresses and any paused CPU mirrors.
 
 Only omitted frame gaps/tails are zeroed. A fully covered batch skips zeroing; one
 status kernel checks decoder sizes/statuses before each grouped XOR. Source binding
 requires 16-byte aligned decoded slots, patches the prepared pointer slab and uploads
 it once; a misaligned slot is rejected because there is no fallback descriptor path.
-Batched CUDA input staging gathers disjoint compressed spans in one Triton kernel when
-a batch spans more than four host ranges.
+For more than four pinned host ranges, CUDA staging uses batched DMA when available
+for up to 128 spans averaging at least 1 MiB. Other large span lists use one Triton
+gather launch.
 Derived consumer copies (2D/3D transposes and calibration copies) and tagged computed
 images run in batched Triton kernels behind the sticky error gate; remaining images fall
 back to per-image refreshes in the same phase. No image reads another derived

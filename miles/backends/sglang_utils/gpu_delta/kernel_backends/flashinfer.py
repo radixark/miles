@@ -164,7 +164,9 @@ def identify_layout(layer, backend):
     if name == "UnquantizedFusedMoEMethod":
         if backend != "trtllm" or not method.use_flashinfer_trtllm_moe:
             raise ValueError("no native FlashInfer BF16 expert path for this backend")
-        layout = FlashInferLayout("bf16", backend, gated, up_first=method.load_up_proj_weight_first)
+        # FusedMoE swaps w1/w3 for TRTLLM BF16 and FP8 before _load_w13
+        # applies the method's own ordering. ModelOpt NVFP4 skips that swap.
+        layout = FlashInferLayout("bf16", backend, gated, up_first=not method.load_up_proj_weight_first)
     elif name == "ModelOptNvFp4FusedMoEMethod":
         if not method.quant_config.is_checkpoint_nvfp4_serialized:
             raise ValueError("GPU delta does not admit on-load NVFP4 quantization")
@@ -231,7 +233,7 @@ def identify_layout(layer, backend):
         if method.use_mxfp8:
             if not config.is_checkpoint_fp8_serialized:
                 raise ValueError("GPU delta requires serialized MXFP8 weights")
-            layout = FlashInferLayout("mxfp8", backend, gated)
+            layout = FlashInferLayout("mxfp8", backend, gated, up_first=backend == "trtllm")
         elif method.is_fp4_expert:
             if backend != "megamoe":
                 raise ValueError("native FP4 TRTLLM experts require its MXFP4 method")
@@ -243,7 +245,7 @@ def identify_layout(layer, backend):
             and config.weight_block_size == [128, 128]
             and config.is_checkpoint_fp8_serialized
         ):
-            layout = FlashInferLayout("fp8-block128-ue8m0", backend, gated)
+            layout = FlashInferLayout("fp8-block128-ue8m0", backend, gated, up_first=True)
         else:
             raise ValueError("unsupported FlashInfer expert format; native UE8M0 is required")
     else:
@@ -392,6 +394,9 @@ class FlashInferLayout:
             raise ValueError(f"unsupported FlashInfer expert layout: {self.backend}/{self.format}")
         return pair
 
+    def _w13_half(self, projection):
+        return int((projection == "up") != self.up_first)
+
     def expert_scale_target(self, layer, local_expert, projection, canonical_shape):
         """Existing FP32 API storage for lossless block-128 UE8M0 expansion.
 
@@ -409,7 +414,7 @@ class FlashInferLayout:
             if target.shape[0] % 2:
                 raise ValueError("invalid block-128 gate/up scale geometry")
             half_rows = target.shape[0] // 2
-            start = half_rows if projection == "up" else 0
+            start = self._w13_half(projection) * half_rows
             if rows > half_rows:
                 raise ValueError("block-128 scale projection exceeds its half")
             target = target[start : start + rows]
@@ -467,7 +472,7 @@ class FlashInferLayout:
         if projection == "down" or not self.gated:
             group, half = 0, 0
         else:
-            group, half = pair.group, int((projection == "up") != self.up_first)
+            group, half = pair.group, self._w13_half(projection)
 
         def mapped(row):
             return _row_map(row, group, half, pair.shuffle)
@@ -514,7 +519,7 @@ class FlashInferLayout:
             if cols * element_size > physical_cols:
                 raise ValueError("canonical weight exceeds FlashInfer column storage")
             if self.format == "fp8-block128-ue8m0":
-                start = half_rows if self.gated and projection == "up" else 0
+                start = half * half_rows
                 return (
                     DestinationSegment(((0, rows), (0, cols)), (_byte_view(weight[start : start + rows, :cols]),)),
                 )

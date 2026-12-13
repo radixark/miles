@@ -93,7 +93,7 @@ def _block_scale_layer():
 def test_block_scale_prior_is_identical_on_local_and_foreign_ranks(
     checkpoint_dtype,
 ):
-    layout = FlashInferLayout("fp8-block128-ue8m0", "trtllm", True)
+    layout = FlashInferLayout("fp8-block128-ue8m0", "trtllm", True, up_first=True)
     layer = _block_scale_layer()
     local, foreign = ({"dtype": checkpoint_dtype, "shape": [17, 15]} for _ in range(2))
     binding = _moe_binding("scale", local, layer, 2, "down", "weight_scale_inv", layout)
@@ -502,7 +502,7 @@ def _secondary_layer(method, *, gated=True, scale_inv=None, gate_up_interleaved=
 
 
 def _bf16(gated=True):
-    # load_up_proj_weight_first follows FlashInfer CUTLASS, so TRTLLM's BF16 experts load gate first.
+    # TRTLLM swaps w1 and w3 before _load_w13 even though the CUTLASS flag is false.
     return _secondary_layer(
         "UnquantizedFusedMoEMethod", gated=gated, use_flashinfer_trtllm_moe=True, load_up_proj_weight_first=False
     )
@@ -586,13 +586,13 @@ def test_secondary_rows_identify_or_fail_closed(monkeypatch):
             identify(layer, runner, official_shuffle)
 
     # One row per admitted secondary storage.
-    admits(_bf16(), "flashinfer_trtllm", FlashInferLayout("bf16", "trtllm", True))
-    admits(_bf16(gated=False), "flashinfer_trtllm", FlashInferLayout("bf16", "trtllm", False))
-    admits(_fp8(block128=True), "flashinfer_trtllm", FlashInferLayout("fp8-block128-ue8m0", "trtllm", True))
+    admits(_bf16(gated=False), "flashinfer_trtllm", FlashInferLayout("bf16", "trtllm", False, up_first=True))
     for runner in ("flashinfer_trtllm", "flashinfer_trtllm_routed"):
+        admits(_bf16(), runner, FlashInferLayout("bf16", "trtllm", True, up_first=True))
+        admits(_fp8(block128=True), runner, FlashInferLayout("fp8-block128-ue8m0", "trtllm", True, up_first=True))
+        admits(_fp8(use_mxfp8=True), runner, FlashInferLayout("mxfp8", "trtllm", True, up_first=True))
         admits(_nvfp4(), runner, FlashInferLayout("nvfp4", "trtllm", True, "w4a4", True))
     admits(_nvfp4(gated=False), "flashinfer_cutedsl", FlashInferLayout("nvfp4", "cutedsl", False, "w4a4", True))
-    admits(_fp8(use_mxfp8=True), "flashinfer_trtllm", FlashInferLayout("mxfp8", "trtllm", True))
     admits(_fp8(use_mxfp8=True), "flashinfer_megamoe", FlashInferLayout("mxfp8", "megamoe", True))
     # MXFP4: the companion tree keeps the loader's FP32 scales beside its kernel images; SGLang main writes the kernel
     # image in their place.
@@ -754,9 +754,9 @@ def test_trtllm_tp_preserves_padded_loader_offsets(projection, suffix, tp_rank, 
     "fmt,backend,group,up_first",
     [
         ("nvfp4", "trtllm", 1, False),
-        ("mxfp8", "trtllm", 1, False),
+        ("mxfp8", "trtllm", 1, True),
         ("mxfp4", "trtllm", 1, True),
-        ("bf16", "trtllm", 1, False),
+        ("bf16", "trtllm", 1, True),
         ("nvfp4", "megamoe", 16, False),
         ("mxfp8", "megamoe", 32, False),
     ],
@@ -925,11 +925,11 @@ def test_block128_complete_scale_view_and_consumer_snapshot():
         _flashinfer_trtllm_gemm1_beta=None,
         _flashinfer_trtllm_gemm1_clamp_limit=None,
     )
-    layout = fi.FlashInferLayout("fp8-block128-ue8m0", "trtllm", True)
+    layout = fi.FlashInferLayout("fp8-block128-ue8m0", "trtllm", True, up_first=True)
     target = layout.expert_scale_target(layer, 0, "up", (2, 2))
     target.fill_(3)
-    assert torch.equal(layer.w13_weight_scale_inv[0, :2], torch.ones((2, 2)))
-    assert torch.equal(layer.w13_weight_scale_inv[0, 2:], torch.full((2, 2), 3.0))
+    assert torch.equal(layer.w13_weight_scale_inv[0, :2], torch.full((2, 2), 3.0))
+    assert torch.equal(layer.w13_weight_scale_inv[0, 2:], torch.ones((2, 2)))
     before = tuple(map(id, layout.consumer_objects(layer)))
     layer._flashinfer_trtllm_gemm1_beta = torch.ones(1)
     assert tuple(map(id, layout.consumer_objects(layer))) != before

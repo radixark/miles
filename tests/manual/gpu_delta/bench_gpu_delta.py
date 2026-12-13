@@ -54,6 +54,7 @@ from miles.utils.gpu_delta.publication import (
     seal_publication,
     sha256,
     validate_frame_bytes,
+    write_encoded_batch,
 )
 
 
@@ -674,19 +675,11 @@ def _encode_version(args, owner, index, encoder, metadata, version):
             batch_wall_s += metrics["encode_wall_s"]
             changed += count
         writing = time.monotonic()
-        slab = encoder.take_last_slab()
-        if slab is not None and matrix_plan:
-            slab_view, slab_offsets = slab
-            writer.add_encoded_slab(
-                (
-                    (tensor["name"], result[0], slab_offset, result[2], result[3], tensor)
-                    for tensor, result, slab_offset in zip(matrix_plan, finalized, slab_offsets, strict=True)
-                ),
-                slab_view,
-            )
-        else:
-            for tensor, (frames, payload, outer, count, _) in zip(matrix_plan, finalized, strict=True):
-                writer.add_encoded_tensor(tensor["name"], frames, payload, outer, count, tensor)
+        write_encoded_batch(
+            writer,
+            ((tensor["name"], result, tensor) for tensor, result in zip(matrix_plan, finalized, strict=True)),
+            encoder.take_last_slab(),
+        )
         shard = writer.finish_shard()
         publication_write_s += time.monotonic() - writing
     finally:
@@ -855,19 +848,11 @@ def _encode_version_synthetic(args, owner, encoder, metadata, version):
             batch_wall_s += metrics["encode_wall_s"]
             changed += count
         writing = time.monotonic()
-        slab = encoder.take_last_slab()
-        if slab is not None and matrix_plan:
-            slab_view, slab_offsets = slab
-            writer.add_encoded_slab(
-                (
-                    (tensor["name"], result[0], slab_offset, result[2], result[3], tensor)
-                    for (tensor, _), result, slab_offset in zip(matrix_plan, finalized, slab_offsets, strict=True)
-                ),
-                slab_view,
-            )
-        else:
-            for (tensor, _), (frames, payload, outer, count, _) in zip(matrix_plan, finalized, strict=True):
-                writer.add_encoded_tensor(tensor["name"], frames, payload, outer, count, tensor)
+        write_encoded_batch(
+            writer,
+            ((tensor["name"], result, tensor) for (tensor, _), result in zip(matrix_plan, finalized, strict=True)),
+            encoder.take_last_slab(),
+        )
         shard = writer.finish_shard()
         publication_write_s += time.monotonic() - writing
     finally:

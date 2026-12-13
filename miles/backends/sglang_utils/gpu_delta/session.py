@@ -57,6 +57,18 @@ class _Transaction:
         self.state = "POISONED"
         self.message = f"GPU-delta resource release failed: {type(error).__name__}: {error}; restart required"
 
+    def release(self, executor: ThreadPoolExecutor) -> None:
+        # An in-flight prepare owns its own late discard on cancellation. Leave
+        # its completion future in place so clear() waits for that drain.
+        if self.prepared is None:
+            return
+        try:
+            self.release_future = executor.submit(self.prepared.close, self.state == "RESUMED")
+        except BaseException as exc:
+            self.poison_release(exc)
+            raise
+        self.prepared = None
+
 
 class DeltaSession:
     """One original process following the prepare/apply/resume sequence.
@@ -83,15 +95,19 @@ class DeltaSession:
         self._lock = threading.RLock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-delta")
 
-    def status(self) -> dict:
+    def status(self, describe=False) -> dict:
         with self._lock:
             transaction = self._update
             stream_id, version = self.committed
-            receipt = {"identity": self.identity, "committed_stream_id": stream_id, "version": version}
             if transaction is None or transaction.state == "CLEARED":
-                receipt["state"] = "IDLE" if self.backend is not None else "CLEARED"
+                state = "IDLE" if self.backend is not None else "CLEARED"
             else:
-                receipt["state"] = transaction.state
+                state = transaction.state
+            receipt = {"identity": self.identity, "state": state, "version": version}
+            if describe:
+                # Info reads the committed stream, independent of any in-flight publication.
+                return receipt | {"stream_id": stream_id, "plan_digest": self.plan_digest}
+            receipt["committed_stream_id"] = stream_id
             if transaction is None:
                 return receipt
             if transaction.retryable_prepare_error is not None and transaction.state in {"FAILED", "ABORTED"}:
@@ -259,10 +275,9 @@ class DeltaSession:
             elif profiling.ENABLED:
                 profiling.nvtx.mark("gpu_delta.pause.retained")
             transaction.state = "RESUMED"
-            prepared, transaction.prepared = transaction.prepared, None
             # Keep host release I/O off the scheduler; this FIFO executor runs
             # it before the next prepare. Resume follows the all-rank apply barrier.
-            transaction.release_future = self._executor.submit(prepared.close, True)
+            transaction.release(self._executor)
             return self.status()
 
     def abort(self, session_id: str) -> dict:
@@ -282,9 +297,7 @@ class DeltaSession:
             # Wake ranks waiting for their shared preparation owner, including
             # when that owner failed before reaching host-cache construction.
             transaction.cancelled.set()
-            if transaction.prepared is not None:
-                prepared, transaction.prepared = transaction.prepared, None
-                transaction.release_future = self._executor.submit(prepared.close)
+            transaction.release(self._executor)
             return self.status()
 
     def clear(self) -> dict:

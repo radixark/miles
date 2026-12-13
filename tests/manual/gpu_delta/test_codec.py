@@ -253,7 +253,7 @@ def test_cuda_decode_overlaps_h2d_and_reuses_double_buffer(algorithm, monkeypatc
         ]
         # Run the production H2D/decode/apply double-buffer schedule.
         h2d.wait_stream(compute)
-        prepared._copy_batch(prepared.batches[0], 0)
+        prepared._copy_decoder(prepared.batches[0].decoder, 0)
         prepared._apply_cuda_batches()
     compute.synchronize()
     h2d.synchronize()

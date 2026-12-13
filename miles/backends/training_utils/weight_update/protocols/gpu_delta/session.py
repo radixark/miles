@@ -83,19 +83,15 @@ async def activate_publication(
         ],
         return_exceptions=True,
     )
-    failures = {
-        # format_exception_only keeps the client's note with the receiver's 409 body (its typed message).
-        engine_id: "".join(traceback.format_exception_only(response)).strip()
-        for engine_id, response in zip(identities.engine_ids, responses, strict=True)
-        if isinstance(response, BaseException)
-    }
+    failures, completed = {}, []
+    for engine_id, response in zip(identities.engine_ids, responses, strict=True):
+        if isinstance(response, BaseException):
+            # Preserve the client note with the receiver's typed 409 body.
+            failures[engine_id] = "".join(traceback.format_exception_only(response)).strip()
+        else:
+            completed.append((engine_id, response))
     if failures and not fault_tolerant:
         raise RuntimeError(f"GPU-delta activation requires receiver recovery: {failures}")
-    completed = [
-        (engine_id, response)
-        for engine_id, response in zip(identities.engine_ids, responses, strict=True)
-        if not isinstance(response, BaseException)
-    ]
     return {
         "coordinator_timings": {"activation_s": time.monotonic() - started},
         "engine_timings": [{"engine_id": engine_id, **response["timings"]} for engine_id, response in completed],

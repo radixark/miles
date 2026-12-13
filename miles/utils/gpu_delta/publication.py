@@ -407,6 +407,22 @@ def _spec_metadata(name, spec, encoding):
     return tensor_metadata(name, spec["dtype"], spec["shape"], encoding=encoding, **optional)
 
 
+def write_encoded_batch(writer, items, slab):
+    """Publish finalized (name, encoder result, spec) rows, including unchanged tensors."""
+    if slab is None:
+        for name, result, spec in items:
+            writer.add_encoded_tensor(name, *result[:4], spec)
+    else:
+        payload, offsets = slab
+        writer.add_encoded_slab(
+            (
+                (name, frames, offset, outer, changed, spec)
+                for (name, (frames, _, outer, changed, _), spec), offset in zip(items, offsets, strict=True)
+            ),
+            payload,
+        )
+
+
 class PublicationWriter:
     """One owner's append-only payload; manifest is sealed after all owners finish.
 
@@ -591,7 +607,6 @@ class CachedCatalog:
     """Reusable static catalog serialization and merge order for fixed owner inventories."""
 
     plan_digest: str
-    names: tuple[str, ...]
     shard_counts: tuple[int, ...]
     order: np.ndarray | None
     catalog_bytes: bytes
@@ -613,7 +628,7 @@ def build_cached_catalog(plan_digest: str, shards: Iterable[Mapping]) -> CachedC
         tensors = [tensors[index] for index in order_list]
         order = np.asarray(order_list, dtype=np.intp)
     catalog_bytes = orjson.dumps({"plan_digest": plan_digest, "tensors": tensors}, option=orjson.OPT_SORT_KEYS)
-    return CachedCatalog(plan_digest, names, shard_counts, order, catalog_bytes, sha256(catalog_bytes))
+    return CachedCatalog(plan_digest, shard_counts, order, catalog_bytes, sha256(catalog_bytes))
 
 
 def seal_publication(directory, shards: Iterable[Mapping], *, cached_catalog: CachedCatalog | None = None) -> dict:
@@ -625,42 +640,28 @@ def seal_publication(directory, shards: Iterable[Mapping], *, cached_catalog: Ca
     if any(s["metadata"] != metadata for s in shards):
         raise ValueError("Owner publication identities differ")
     if cached_catalog is None:
-        tensors = [t for shard in shards for t in shard["tensors"]]
-        names = [tensor["name"] for tensor in tensors]
-        if len(set(names)) != len(names):
-            raise ValueError("Duplicate canonical tensor ownership")
+        cached_catalog = build_cached_catalog(metadata["plan_digest"], shards)
+    elif cached_catalog.plan_digest != metadata["plan_digest"]:
+        raise ValueError("Cached catalog plan_digest differs from shard metadata")
+    shard_counts = tuple(len(shard["columns"]["tensors.changed_bytes"]) for shard in shards)
+    if shard_counts != cached_catalog.shard_counts:
+        raise ValueError(
+            f"Cached catalog shard row counts {cached_catalog.shard_counts} differ from merged shards {shard_counts}"
+        )
     files = [f for shard in shards for f in shard["files"]]
     if len({f["name"] for f in files}) != len(files):
         raise ValueError("Duplicate owner payload path")
     files.sort(key=lambda entry: entry["name"])
     file_ids = {entry["name"]: index for index, entry in enumerate(files)}
-    if cached_catalog is not None:
-        if cached_catalog.plan_digest != metadata["plan_digest"]:
-            raise ValueError("Cached catalog plan_digest differs from shard metadata")
-        shard_counts = tuple(len(shard["columns"]["tensors.changed_bytes"]) for shard in shards)
-        if shard_counts != cached_catalog.shard_counts:
-            raise ValueError(
-                f"Cached catalog shard row counts {cached_catalog.shard_counts} differ from merged shards {shard_counts}"
-            )
-        if len(shards) == 1:
-            columns = shards[0]["columns"]
-        else:
-            if cached_catalog.order is None or sum(shard_counts) != len(cached_catalog.order):
-                raise ValueError("Cached catalog merge order size differs from merged shard rows")
-            columns = _merge_columns(shards, file_ids, cached_catalog.order)
-        catalog_bytes, catalog_sha256 = cached_catalog.catalog_bytes, cached_catalog.catalog_sha256
+    if len(shards) == 1:
+        columns = shards[0]["columns"]
     else:
-        if len(shards) == 1:
-            columns = shards[0]["columns"]
-        else:
-            order = sorted(range(len(names)), key=names.__getitem__)
-            tensors = [tensors[index] for index in order]
-            columns = _merge_columns(shards, file_ids, np.asarray(order, dtype=np.intp))
-        catalog_bytes = orjson.dumps(
-            {"plan_digest": metadata["plan_digest"], "tensors": tensors}, option=orjson.OPT_SORT_KEYS
-        )
-        catalog_sha256 = sha256(catalog_bytes)
-    return _write_publication_metadata(Path(directory), metadata, files, catalog_bytes, catalog_sha256, columns)
+        if cached_catalog.order is None:
+            raise ValueError("Missing cached catalog merge order for multiple shards")
+        columns = _merge_columns(shards, file_ids, cached_catalog.order)
+    return _write_publication_metadata(
+        Path(directory), metadata, files, cached_catalog.catalog_bytes, cached_catalog.catalog_sha256, columns
+    )
 
 
 _CATALOG_FIELDS = ("name", "dtype", "shape", "nbytes", "encoding", "byte_order", "format", "checkpoint_dtype")

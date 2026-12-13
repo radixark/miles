@@ -407,26 +407,22 @@ class HostArena(_MetadataMapping):
         staging_bytes = 0
         offsets = tensors["prepared_offset"]
         if hardware:
+            selected = selected[tensors["prepared_nbytes"][selected] != 0]
             selected = selected[np.argsort(offsets[selected], kind="stable")]
-            positions, size = arena_layout(tensors["prepared_nbytes"][selected])
+            s_off = offsets[selected]
+            lens = tensors["prepared_nbytes"][selected]
+            d_off, size = arena_layout(lens)
             offsets = np.zeros(len(tensors), dtype=np.int64)
-            offsets[selected] = positions
+            offsets[selected] = d_off
         else:
             size = int(tensors["prepared_nbytes"][selected].sum())
         timings["host_rank_layout_s"] = time.perf_counter() - layout_started
         if hardware:
             self._reserve_rank_arena(size, timings)
             prepare_started = time.perf_counter()
-            src_view = self.shared_allocation.view
-            dst_view = self.mapping
-            src_offsets = tensors["prepared_offset"][selected]
-            nbytes_sel = tensors["prepared_nbytes"][selected]
-            dst_offsets = offsets[selected]
-            nonempty = nbytes_sel != 0
-            if np.any(nonempty):
-                s_off = src_offsets[nonempty]
-                d_off = dst_offsets[nonempty]
-                lens = nbytes_sel[nonempty]
+            if size:
+                src_view = self.shared_allocation.view
+                dst_view = self.mapping
                 # Coalesce adjacent runs whose source and destination gaps match (e.g. contiguous 16B-padded tensors).
                 contiguous = (s_off[1:] - s_off[:-1]) == (d_off[1:] - d_off[:-1])
                 contiguous &= (s_off[1:] - (s_off[:-1] + lens[:-1])) <= 15

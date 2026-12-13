@@ -31,54 +31,50 @@ class GpuDeltaCommunicator:
         self._send = send
         self._fan_out = fan_out
         self._lock = asyncio.Lock()
-        self._rid = self._event = self._results = self._expected = None
-        self._pending_ranks = None
-        self._prepare_ranks = None
+        self._collect = None
 
     async def __call__(self, request):
         async with self._lock:
-            request.rid = self._rid = uuid.uuid4().hex
-            self._event = asyncio.Event()
-            self._results = []
-            self._expected = self._fan_out
-            self._pending_ranks = (
+            request.rid = rid = uuid.uuid4().hex
+            done, replies = asyncio.Event(), []
+            fan_out = self._fan_out
+            participants = (
                 {rank["rank_id"] for rank in request.participants}
                 if isinstance(request, PrepareGpuDeltaReqInput)
                 else None
             )
-            self._prepare_ranks = self._pending_ranks.copy() if self._pending_ranks is not None else None
+            pending = participants.copy() if participants is not None else None
+
+            def collect(reply):
+                # A canceled request can still reply after the next control was sent.
+                if reply.rid != rid:
+                    return
+                if pending is not None and reply.success:
+                    ranks = {row["identity"]["rank_id"] for row in reply.participants}
+                    if not ranks or not ranks.issubset(participants):
+                        reply.success = False
+                        reply.message = "delta prepare replied from another receiver incarnation"
+                    elif ranks.isdisjoint(pending):
+                        return
+                    else:
+                        pending.difference_update(ranks)
+                replies.append(reply)
+                # Prepare fails fast. Other controls gather every route.
+                complete = len(replies) == fan_out if pending is None else not reply.success or not pending
+                if complete:
+                    done.set()
+
+            self._collect = collect
             try:
                 self._send(request)
-                await self._event.wait()
-                return self._results
+                await done.wait()
+                return replies
             finally:
-                self._rid = self._event = self._results = self._expected = None
-                self._pending_ranks = None
-                self._prepare_ranks = None
+                self._collect = None
 
     def handle_recv(self, reply):
-        # Canceled requests can still reply after the next control was sent.
-        if self._event is None or reply.rid != self._rid:
-            return
-        if self._pending_ranks is not None:
-            if not reply.success:
-                self._results.append(reply)
-                self._event.set()
-                return
-            ranks = {row["identity"]["rank_id"] for row in reply.participants}
-            if not ranks or not ranks.issubset(self._prepare_ranks):
-                reply.success = False
-                reply.message = "delta prepare replied from another receiver incarnation"
-                self._results.append(reply)
-                self._event.set()
-                return
-            if not ranks.intersection(self._pending_ranks):
-                return
-            self._pending_ranks.difference_update(ranks)
-        self._results.append(reply)
-        complete = not self._pending_ranks if self._pending_ranks is not None else len(self._results) == self._expected
-        if complete:
-            self._event.set()
+        if self._collect is not None:
+            self._collect(reply)
 
     def set_fan_out(self, fan_out: int):
         self._fan_out = fan_out

@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
+from functools import cache
 from multiprocessing.connection import Connection
 from pathlib import Path
 
@@ -67,7 +68,6 @@ _PR_SET_PDEATHSIG = 1
 _MPOL_DEFAULT = 0
 _MPOL_INTERLEAVE = 3
 _SET_MEMPOLICY_SYSCALL = {"x86_64": 238, "aarch64": 237}
-_NUMA_INTERLEAVE_STATE = None
 
 
 def _parse_online_nodes(spec: str) -> list[int]:
@@ -84,22 +84,17 @@ def _parse_online_nodes(spec: str) -> list[int]:
     return nodes
 
 
+@cache
 def _numa_interleave_config():
     """Return ``(libc, sysno, nodemask_array, maxnode)`` on multi-NUMA Linux, else ``None``."""
-    global _NUMA_INTERLEAVE_STATE
-    if _NUMA_INTERLEAVE_STATE is not None:
-        return _NUMA_INTERLEAVE_STATE or None
     if sys.platform != "linux":
-        _NUMA_INTERLEAVE_STATE = False
         return None
     sysno = _SET_MEMPOLICY_SYSCALL.get(platform.machine())
     if sysno is None:
-        _NUMA_INTERLEAVE_STATE = False
         return None
     try:
         nodes = _parse_online_nodes(Path("/sys/devices/system/node/online").read_text())
         if len(nodes) < 2:
-            _NUMA_INTERLEAVE_STATE = False
             return None
         word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
         n_words = max(nodes) // word_bits + 1
@@ -107,10 +102,8 @@ def _numa_interleave_config():
         for node in nodes:
             mask[node // word_bits] |= 1 << (node % word_bits)
         libc = ctypes.CDLL(None, use_errno=True)
-        _NUMA_INTERLEAVE_STATE = (libc, sysno, mask, n_words * word_bits)
-        return _NUMA_INTERLEAVE_STATE
+        return libc, sysno, mask, n_words * word_bits
     except (OSError, ValueError, AttributeError):
-        _NUMA_INTERLEAVE_STATE = False
         return None
 
 
@@ -384,36 +377,23 @@ def _read_verify_payload(source, destination, expected, skip_payload_hash, chunk
             total = len(destination)
             position = 0
             if chunk_queue is not None:
-                while position < total:
-                    end = min(position + _READ_HASH_PIPELINE_CHUNK_BYTES, total)
-                    t0 = time.perf_counter()
-                    count = incoming.readinto(destination[position:end])
-                    read_s += time.perf_counter() - t0
-                    if not count:
-                        raise ValueError("truncated delta payload")
-                    chunk_queue.put((position, position + count))
-                    position += count
-            elif digest is None:
-                started = time.perf_counter()
-                while position < total:
-                    count = incoming.readinto(destination[position:])
-                    if not count:
-                        raise ValueError("truncated delta payload")
-                    position += count
-                read_s = time.perf_counter() - started
+                chunk_bytes = _READ_HASH_PIPELINE_CHUNK_BYTES
             else:
-                # Hash each retained slice while it is still L2-hot, never rereading the source file.
-                while position < total:
-                    end = min(position + _READ_HASH_CHUNK_BYTES, total)
-                    t0 = time.perf_counter()
-                    count = incoming.readinto(destination[position:end])
-                    t1 = time.perf_counter()
-                    read_s += t1 - t0
-                    if not count:
-                        raise ValueError("truncated delta payload")
+                chunk_bytes = _READ_HASH_CHUNK_BYTES if digest is not None else total
+            while position < total:
+                t0 = time.perf_counter()
+                count = incoming.readinto(destination[position : position + chunk_bytes])
+                t1 = time.perf_counter()
+                read_s += t1 - t0
+                if not count:
+                    raise ValueError("truncated delta payload")
+                if chunk_queue is not None:
+                    chunk_queue.put((position, position + count))
+                elif digest is not None:
+                    # Hash the retained slice while it is still L2-hot.
                     digest.update(destination[position : position + count])
                     hash_s += time.perf_counter() - t1
-                    position += count
+                position += count
             t0 = time.perf_counter()
             after = _stat_key(os.fstat(incoming.fileno()))
             trailing = incoming.read(1)
@@ -436,37 +416,21 @@ def _read_verify_payloads(publication, backing, file_spans, definitions, pool, m
     can_pipeline = not skip_payload_hash and len(definitions) > 0 and 2 * len(definitions) <= pool.workers
     read_futures = []
     hash_futures = []
-    all_futures = []
     try:
         for (name, record), (start, size) in zip(definitions.items(), file_spans, strict=True):
             source = (publication.parent / name).resolve(strict=True)
             if source.parent != publication.parent:
                 raise ValueError("delta payload escapes immutable publication")
             target_view = backing[start : start + size]
+            read_args = (source, target_view, record, skip_payload_hash)
             if can_pipeline and size >= _READ_HASH_PIPELINE_MIN_BYTES:
                 chunk_queue = queue.Queue(maxsize=4)
-                rf = pool.executor.submit(
-                    _read_verify_payload,
-                    source,
-                    target_view,
-                    record,
-                    skip_payload_hash,
-                    chunk_queue,
+                read_futures.append(pool.executor.submit(_read_verify_payload, *read_args, chunk_queue))
+                hash_futures.append(
+                    pool.executor.submit(_hash_stream_worker, target_view, chunk_queue, record["sha256"])
                 )
-                hf = pool.executor.submit(_hash_stream_worker, target_view, chunk_queue, record["sha256"])
-                read_futures.append(rf)
-                hash_futures.append(hf)
-                all_futures.extend((rf, hf))
             else:
-                rf = pool.executor.submit(
-                    _read_verify_payload,
-                    source,
-                    target_view,
-                    record,
-                    skip_payload_hash,
-                )
-                read_futures.append(rf)
-                all_futures.append(rf)
+                read_futures.append(pool.executor.submit(_read_verify_payload, *read_args))
         for future in read_futures:
             read_s, hash_s = future.result()
             metrics["host_encoded_cache_read_worker_sum_s"] += read_s
@@ -474,7 +438,8 @@ def _read_verify_payloads(publication, backing, file_spans, definitions, pool, m
         for future in hash_futures:
             metrics["host_encoded_cache_sha256_worker_sum_s"] += future.result()
     except BaseException:
-        wait(all_futures)  # Submitted readers and hashers own views into backing until they finish.
+        # Submitted readers and hashers own views into backing until they finish.
+        wait(read_futures + hash_futures)
         raise
     metrics["host_encoded_cache_read_hash_s"] = time.perf_counter() - started
 
@@ -500,8 +465,6 @@ def _load_libzstd():
             ctypes.c_size_t,
         ]
         lib.ZSTD_decompressDCtx.restype = ctypes.c_size_t
-        lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
-        lib.ZSTD_isError.restype = ctypes.c_uint
     except (OSError, AttributeError):
         return None
     return lib
@@ -548,7 +511,6 @@ def _zstd_helper_loop(directory, lib, cmd_fd, res_fd):
     if not dctx:
         os._exit(2)
     decompress = lib.ZSTD_decompressDCtx
-    is_error = lib.ZSTD_isError
     enc_mm = enc_key = None
     enc_base = 0
     prep_mm = prep_key = None
@@ -600,7 +562,8 @@ def _zstd_helper_loop(directory, lib, cmd_fd, res_fd):
             ok = 1
             for s0, enc_n, d0, dec_n in zip(ss, sl, do, dl, strict=True):
                 result = decompress(dctx, prep_base + d0, dec_n, enc_base + s0, enc_n)
-                if is_error(result) or result != dec_n:
+                # Zstd errors are negative codes returned as size_t, outside the bounded frame size.
+                if result != dec_n:
                     ok = 0
                     break
             decode_us = int((time.perf_counter() - t0) * 1e6)
@@ -688,10 +651,15 @@ class _ZstdDirectPool:
             with contextlib.suppress(FileNotFoundError):
                 (self.directory / old_file).unlink()
 
-    def decode(self, encoded_alloc, prepared_alloc, src_start, src_size, dst_off, dst_size):
+    def plan(self, encoded_bytes, prepared_bytes, src_start, src_size, dst_off, dst_size):
+        """Build the shared work table alongside payload I/O. Do not dispatch readers yet."""
         n_frames = len(src_start)
         if not n_frames:
-            return 0.0
+            return [0]
+        if np.any((src_start < 0) | (src_start > encoded_bytes - src_size)):
+            raise ValueError("delta payload span escapes encoded cache")
+        if np.any((dst_off < 0) | (dst_size < 0) | (dst_off > prepared_bytes - dst_size)):
+            raise ValueError("delta decoded span escapes prepared cache")
         self._ensure_work(n_frames)
         table = np.ndarray((4, n_frames), dtype="<i8", buffer=self._work_mm)
         table[0] = src_start
@@ -702,7 +670,11 @@ class _ZstdDirectPool:
         n_workers = min(len(self._pipes), n_frames)
         cum = np.cumsum(dst_size)
         total_b = int(cum[-1])
-        cuts = [0] + [int(np.searchsorted(cum, (i * total_b) // n_workers)) for i in range(1, n_workers)] + [n_frames]
+        # A frame ending on a boundary belongs to the preceding worker.
+        targets = np.arange(1, n_workers, dtype=np.int64) * total_b // n_workers
+        return [0, *np.searchsorted(cum, targets, side="right").tolist(), n_frames]
+
+    def decode(self, encoded_alloc, prepared_alloc, cuts):
         base_task = {
             "enc_file": encoded_alloc["file"],
             "enc_cap": encoded_alloc["capacity"],
@@ -710,11 +682,10 @@ class _ZstdDirectPool:
             "prep_cap": prepared_alloc["capacity"],
             "work_file": self._work_file,
             "work_cap": self._work_cap,
-            "n": n_frames,
+            "n": cuts[-1],
         }
         dispatched = []
-        for idx in range(n_workers):
-            a, b = cuts[idx], cuts[idx + 1]
+        for idx, (a, b) in enumerate(zip(cuts[:-1], cuts[1:], strict=True)):
             if a >= b:
                 continue
             p_rd, p_wr = self._pipes[idx]
@@ -817,31 +788,41 @@ _PREPARE_METRICS = (
 )
 
 
-@annotate("gpu_delta.host.outer_zstd_worker")
-def _decode_zstd_group(jobs, destination, backing, file_spans, columns, tensors, pool):
-    from zstandard import BufferWithSegments
-
+def _outer_frames(jobs, file_spans, columns, tensors):
+    """Expand canonical tensor IDs into byte spans for either Zstd backend."""
     ends = columns["tensors.outer_end"]
     starts = np.where(jobs == 0, 0, ends[np.maximum(jobs - 1, 0)])
     counts = ends[jobs] - starts
-    rows = np.repeat(starts - (np.cumsum(counts) - counts), counts) + np.arange(int(counts.sum()))
     owners = np.repeat(jobs, counts)
+    rows = np.repeat(ends[jobs] - np.cumsum(counts), counts) + np.arange(len(owners))
     files = file_spans[columns["tensors.payload_file"][owners]]
     start = columns["tensors.payload_offset"][owners] + columns["outer_frames.encoded_offset"][rows]
     size = columns["outer_frames.encoded_bytes"][rows]
-    if np.any((start < 0) | (size < 0) | (start + size > files[:, 1])):
+    if np.any((start < 0) | (size < 0) | (start > files[:, 1] - size)):
         raise ValueError("delta payload span escapes declared file")
-    segments = np.column_stack((files[:, 0] + start, size)).astype("<u8", copy=False)
-    sizes = columns["outer_frames.decoded_bytes"][rows]
+    decoded = columns["outer_frames.decoded_bytes"][rows]
     offsets = tensors["prepared_offset"][owners] + columns["outer_frames.decoded_offset"][rows]
-    decode_s = pool.decode_zstd(BufferWithSegments(backing, segments.tobytes()), sizes, offsets, destination)
+    return files[:, 0] + start, size, offsets, decoded
+
+
+def _zstd_metrics(jobs, columns, n_frames, decode_s):
     return {
         "host_rank_outer_zstd_worker_decode_sum_s": decode_s,
         "host_rank_outer_zstd_encoded_bytes": int(columns["tensors.payload_nbytes"][jobs].sum()),
         "host_rank_outer_zstd_decoded_bytes": int(columns["tensors.inner_nbytes"][jobs].sum()),
         "host_rank_outer_zstd_tensors": len(jobs),
-        "host_rank_outer_zstd_frames": len(rows),
+        "host_rank_outer_zstd_frames": n_frames,
     }
+
+
+@annotate("gpu_delta.host.outer_zstd_worker")
+def _decode_zstd_group(jobs, destination, backing, file_spans, columns, tensors, pool):
+    from zstandard import BufferWithSegments
+
+    starts, lengths, offsets, sizes = _outer_frames(jobs, file_spans, columns, tensors)
+    segments = np.column_stack((starts, lengths)).astype("<u8", copy=False)
+    decode_s = pool.decode_zstd(BufferWithSegments(backing, segments.tobytes()), sizes, offsets, destination)
+    return _zstd_metrics(jobs, columns, len(sizes), decode_s)
 
 
 def _copy_tensor(ordinal, destination, backing, file_spans, columns, tensors):
@@ -871,96 +852,57 @@ def _copy_group(jobs, destination, backing, file_spans, columns, tensors, pool):
     }
 
 
+def _arena_jobs(tensors, raw, order):
+    active = order[tensors["prepared_nbytes"][order] != 0]
+    is_raw = raw[active]
+    return active[is_raw], active[~is_raw]
+
+
 @annotate("gpu_delta.host.prepare_arena")
 def _prepare_arena(
     destination,
     tensors,
-    raw,
+    jobs,
     backing,
     file_spans,
     columns,
-    order,
     pool,
     metrics,
     codec,
     *,
+    cuts=None,
     zstd_pool=None,
     encoded_alloc=None,
     prepared_alloc=None,
 ):
     started = time.perf_counter()
-    futures = []
-    active = order[tensors["prepared_nbytes"][order] != 0]
-    jobs = active[~raw[active]]
+    raw_jobs, encoded_jobs = jobs
     if codec in {"lz4", "bitcomp"}:
         worker, phase = _copy_group, "host_rank_encoded_copy_s"
     elif codec in {"snappy-zstd", "lz4-zstd", "bitcomp-zstd"}:
         worker, phase = _decode_zstd_group, "host_rank_outer_zstd_decode_s"
     else:
         raise ValueError(f"unsupported GPU-delta codec: {codec}")
-    try:
-        for ordinal in active[raw[active]]:
-            _copy_tensor(ordinal, destination, backing, file_spans, columns, tensors)
-        use_direct = (
-            worker is _decode_zstd_group
-            and zstd_pool is not None
-            and zstd_pool.active
-            and encoded_alloc is not None
-            and prepared_alloc is not None
-            and len(jobs) > 0
-            and getattr(pool.decode_zstd, "__func__", None)
-            is HostPayloadPool.decode_zstd  # config-access-exempt: Preserve unit-test mocks of pool.decode_zstd.
-        )
-        if use_direct:
-            decoded_total = int(columns["tensors.inner_nbytes"][jobs].sum())
-            use_direct = decoded_total >= _ZSTD_DIRECT_MIN_BYTES
-        if use_direct:
-            ends = columns["tensors.outer_end"]
-            starts = np.where(jobs == 0, 0, ends[np.maximum(jobs - 1, 0)])
-            counts = ends[jobs] - starts
-            n_rows = int(counts.sum())
-            if n_rows:
-                rows = np.repeat(starts - (np.cumsum(counts) - counts), counts) + np.arange(n_rows)
-                owners = np.repeat(jobs, counts)
-                files = file_spans[columns["tensors.payload_file"][owners]]
-                rel_start = columns["tensors.payload_offset"][owners] + columns["outer_frames.encoded_offset"][rows]
-                src_size = columns["outer_frames.encoded_bytes"][rows]
-                if np.any((rel_start < 0) | (src_size < 0) | (rel_start + src_size > files[:, 1])):
-                    raise ValueError("delta payload span escapes declared file")
-                src_start = files[:, 0] + rel_start
-                dst_off = tensors["prepared_offset"][owners] + columns["outer_frames.decoded_offset"][rows]
-                dst_size = columns["outer_frames.decoded_bytes"][rows]
-                if np.any((src_start < 0) | (src_start + src_size > encoded_alloc["capacity"])):
-                    raise ValueError("delta payload span escapes encoded cache")
-                if np.any((dst_off < 0) | (dst_size < 0) | (dst_off + dst_size > prepared_alloc["capacity"])):
-                    raise ValueError("delta decoded span escapes prepared cache")
-                decode_s = zstd_pool.decode(encoded_alloc, prepared_alloc, src_start, src_size, dst_off, dst_size)
-                metrics["host_rank_outer_zstd_worker_decode_sum_s"] += decode_s
-                metrics["host_rank_outer_zstd_encoded_bytes"] += int(columns["tensors.payload_nbytes"][jobs].sum())
-                metrics["host_rank_outer_zstd_decoded_bytes"] += decoded_total
-                metrics["host_rank_outer_zstd_tensors"] += len(jobs)
-                metrics["host_rank_outer_zstd_frames"] += n_rows
-        else:
-            count = min(4 * pool.workers, len(jobs))
+    for ordinal in raw_jobs:
+        _copy_tensor(ordinal, destination, backing, file_spans, columns, tensors)
+    if cuts is not None:
+        decode_s = zstd_pool.decode(encoded_alloc, prepared_alloc, cuts)
+        metrics.update(_zstd_metrics(encoded_jobs, columns, cuts[-1], decode_s))
+    else:
+        futures = []
+        count = min(4 * pool.workers, len(encoded_jobs))
+        try:
             for start in range(count):
+                group = encoded_jobs[start::count]
                 futures.append(
-                    pool.executor.submit(
-                        worker,
-                        jobs[start::count],
-                        destination,
-                        backing,
-                        file_spans,
-                        columns,
-                        tensors,
-                        pool,
-                    )
+                    pool.executor.submit(worker, group, destination, backing, file_spans, columns, tensors, pool)
                 )
             for future in futures:
                 for key, value in future.result().items():
                     metrics[key] += value
-    except BaseException:
-        wait(futures)  # Finish all writes before the shared destination can be released.
-        raise
+        except BaseException:
+            wait(futures)  # Finish all writes before the shared destination can be released.
+            raise
     metrics[phase] = time.perf_counter() - started
 
 
@@ -1166,42 +1108,30 @@ class HostBuilder(_MetadataMapping):
             self._prepared_view = memoryview(_map_cache(self.directory, allocation))
             self._prepared_capacity = allocation
 
-    def _catalog(self, publication, manifest, previous, prefetched_catalog=None):
+    def _catalog(self, manifest, previous, raw):
         source = manifest["catalog"]
         descriptor = source | {"file": "catalog.json"}
         if previous is not None:
             if descriptor != previous["catalog"]:
                 raise ValueError("publication canonical catalog changed")
             return descriptor
-        raw = prefetched_catalog if prefetched_catalog is not None else _read_sidecar(publication, source)
         catalog = orjson.loads(raw)
         if catalog["plan_digest"] != manifest["plan_digest"]:
             raise ValueError("publication catalog plan changed")
         with (self.directory / "catalog.json").open("xb") as target:
             target.write(raw)
         entries = catalog["tensors"]
-        self._raw = np.array([_is_raw(entry["encoding"]) for entry in entries], dtype=bool)
-        raw_list = self._raw.tolist()
-        keys = [(raw_list[i], natural_key(entry["name"])) for i, entry in enumerate(entries)]
-        self._shared_order = np.array(sorted(range(len(entries)), key=keys.__getitem__), dtype=np.int64)
+        raw_flags = [_is_raw(entry["encoding"]) for entry in entries]
+        self._raw = np.array(raw_flags, dtype=bool)
+        order = sorted(range(len(entries)), key=lambda i: (raw_flags[i], natural_key(entries[i]["name"])))
+        self._shared_order = np.array(order, dtype=np.int64)
         return descriptor
 
     @annotate("gpu_delta.host.tensor_layout")
-    def _prepare_metadata(
-        self,
-        publication,
-        manifest,
-        previous,
-        metrics,
-        prefetched_metadata=None,
-        prefetched_catalog=None,
-    ):
-        catalog = self._catalog(publication, manifest, previous, prefetched_catalog=prefetched_catalog)
-        raw_metadata = (
-            prefetched_metadata
-            if prefetched_metadata is not None
-            else _read_sidecar(publication, manifest["metadata"])
-        )
+    def _prepare_metadata(self, index, previous, manifest, file_spans, metrics, raw_metadata=None, raw_catalog=None):
+        catalog = self._catalog(manifest, previous, raw_catalog)
+        if raw_metadata is None:
+            raw_metadata = _read_sidecar(Path(index["publication"]["manifest_path"]), manifest["metadata"])
         columns = load_columns(raw_metadata)
         count = len(self._raw)
         if any(len(value) != count for key, value in columns.items() if key.startswith("tensors.")):
@@ -1222,54 +1152,51 @@ class HostBuilder(_MetadataMapping):
         self._attach_metadata(allocation)
         tensors, frames, gaps = _metadata_views(self._metadata_mapping, counts)
         tensors["changed_bytes"] = columns["tensors.changed_bytes"]
-        frame_ends = columns["tensors.frame_end"]
-        frame_starts = np.empty_like(frame_ends)
-        if len(frame_ends):
-            frame_starts[0] = 0
-            frame_starts[1:] = frame_ends[:-1]
-        frame_counts = frame_ends - frame_starts
-        tensors["frame_count"] = frame_counts
-        tensors["frame_start"] = frame_starts
-        gap_ends = columns["tensors.gap_end"]
-        gap_starts = np.empty_like(gap_ends)
-        if len(gap_ends):
-            gap_starts[0] = 0
-            gap_starts[1:] = gap_ends[:-1]
-        gap_counts = gap_ends - gap_starts
-        tensors["gap_count"] = gap_counts
-        tensors["gap_start"] = gap_starts
+        for kind in ("frame", "gap"):
+            ends = columns[f"tensors.{kind}_end"]
+            starts = tensors[f"{kind}_start"]
+            starts[:1] = 0
+            starts[1:] = ends[:-1]
+            np.subtract(ends, starts, out=tensors[f"{kind}_count"])
         tensors["prepared_nbytes"] = np.where(
             self._raw,
             columns["tensors.payload_nbytes"],
-            np.where(frame_counts != 0, columns["tensors.inner_nbytes"], 0),
+            np.where(tensors["frame_count"] != 0, columns["tensors.inner_nbytes"], 0),
         )
         sizes = tensors["prepared_nbytes"][self._shared_order]
         offsets, prepared_size = arena_layout(sizes)
         tensors["prepared_offset"][self._shared_order] = offsets
         tensors["prepared_offset"][tensors["prepared_nbytes"] == 0] = -1
-        for index, field in enumerate(("encoded_offset", "encoded_bytes", "decoded_bytes", "decoded_offset")):
-            frames[index] = columns["frames." + field]
+        for i, field in enumerate(("encoded_offset", "encoded_bytes", "decoded_bytes", "decoded_offset")):
+            frames[i] = columns["frames." + field]
         gaps[:, 0], gaps[:, 1] = columns["gaps.offset"], columns["gaps.nbytes"]
-        return catalog, allocation, counts, columns, tensors, prepared_size, size
+        index.update(
+            catalog=catalog,
+            metadata=allocation,
+            metadata_counts=counts,
+            metadata_size=size,
+            prepared_size=prepared_size,
+        )
+        jobs = _arena_jobs(tensors, self._raw, self._shared_order)
+        cuts = None
+        if (
+            self._zstd_pool is not None
+            and self._zstd_pool.active
+            and manifest["codec"].endswith("-zstd")
+            and columns["tensors.inner_nbytes"][jobs[1]].sum() >= _ZSTD_DIRECT_MIN_BYTES
+        ):
+            spans = _outer_frames(jobs[1], file_spans, columns, tensors)
+            cuts = self._zstd_pool.plan(index["encoded"]["capacity"], prepared_size, *spans)
+        return columns, tensors, jobs, cuts
 
     @annotate("gpu_delta.host.prepare_shared")
-    def _prepare_shared_arena(self, index, previous, backing, file_spans, manifest, metrics, prepared_metadata=None):
-        layout_started = time.perf_counter()
-        if prepared_metadata is None:
-            catalog, metadata, counts, columns, tensors, size, metadata_size = self._prepare_metadata(
-                Path(index["publication"]["manifest_path"]),
-                manifest,
-                previous,
-                metrics,
-            )
-            metrics["host_prepared_cache_layout_s"] = time.perf_counter() - layout_started
-        else:
-            catalog, metadata, counts, columns, tensors, size, metadata_size, layout_wait_s = prepared_metadata
-            metrics["host_prepared_cache_layout_s"] = layout_wait_s
+    def _prepare_shared_arena(self, index, previous, file_spans, metrics, prepared_metadata):
+        started = time.perf_counter()
+        columns, tensors, jobs, cuts = prepared_metadata
         prepared = _reserve_cache(
             self.directory,
             previous["prepared"] if previous else None,
-            size,
+            index["prepared_size"],
             metrics,
             "prepared",
         )
@@ -1277,27 +1204,19 @@ class HostBuilder(_MetadataMapping):
         _prepare_arena(
             self._prepared_view,
             tensors,
-            self._raw,
-            backing,
+            jobs,
+            self._encoded_view,
             file_spans,
             columns,
-            self._shared_order,
             self.pool,
             metrics,
             index["publication"]["codec"],
+            cuts=cuts,
             zstd_pool=self._zstd_pool,
             encoded_alloc=index["encoded"],
             prepared_alloc=prepared,
         )
-        index.update(
-            catalog=catalog,
-            metadata=metadata,
-            metadata_counts=counts,
-            metadata_size=metadata_size,
-            prepared=prepared,
-            prepared_size=size,
-            prepared_build_s=time.perf_counter() - layout_started,
-        )
+        index.update(prepared=prepared, prepared_build_s=time.perf_counter() - started)
 
     @annotate("gpu_delta.host.build_publication")
     def _build(self, index, previous, metrics):
@@ -1337,11 +1256,10 @@ class HostBuilder(_MetadataMapping):
         file_spans = _file_spans(definitions)
         # On warm updates, overlap full metadata preparation with payload read+hash.
         # On cold updates, overlap only GIL-free sidecar reads+SHA256 so Python catalog sorting never stalls readers.
-        meta_metrics = new_metrics()
+        # Metadata and payload readers update disjoint metrics. Only dispatch decode after both have finished.
+        metadata_args = (index, previous, manifest, file_spans, metrics)
         if previous is not None:
-            metadata_future = self.pool.executor.submit(
-                self._prepare_metadata, publication, manifest, previous, meta_metrics
-            )
+            metadata_future = self.pool.executor.submit(self._prepare_metadata, *metadata_args)
             sidecar_futures = (metadata_future,)
         else:
             catalog_future = self.pool.executor.submit(_read_sidecar, publication, manifest["catalog"])
@@ -1368,34 +1286,10 @@ class HostBuilder(_MetadataMapping):
         layout_wait_started = time.perf_counter()
         if metadata_future is not None:
             meta_result = metadata_future.result()
-            layout_wait_s = time.perf_counter() - layout_wait_started
-            for key in (
-                "host_metadata_cache_allocation_s",
-                "host_metadata_cache_allocation_calls",
-                "host_metadata_cache_allocation_bytes",
-            ):
-                metrics[key] += meta_metrics[key]
         else:
-            raw_catalog = catalog_future.result()
-            raw_metadata = meta_raw_future.result()
-            meta_result = self._prepare_metadata(
-                publication,
-                manifest,
-                previous,
-                metrics,
-                prefetched_metadata=raw_metadata,
-                prefetched_catalog=raw_catalog,
-            )
-            layout_wait_s = time.perf_counter() - layout_wait_started
-        self._prepare_shared_arena(
-            index,
-            previous,
-            backing,
-            file_spans,
-            manifest,
-            metrics,
-            prepared_metadata=(*meta_result, layout_wait_s),
-        )
+            meta_result = self._prepare_metadata(*metadata_args, meta_raw_future.result(), catalog_future.result())
+        metrics["host_prepared_cache_layout_s"] = time.perf_counter() - layout_wait_started
+        self._prepare_shared_arena(index, previous, file_spans, metrics, meta_result)
         release_started = time.perf_counter()
         del manifest, content, meta_result
         metrics["host_rank_metadata_release_s"] = time.perf_counter() - release_started

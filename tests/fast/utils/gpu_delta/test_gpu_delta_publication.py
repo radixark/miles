@@ -116,6 +116,7 @@ def test_framed_publication_preserves_payload_ranges_and_final_file_hash(tmp_pat
             payload
         )
         for tensor in manifest["tensors"]:
+            assert "views" not in tensor
             if tensor["name"] in ("empty", "unchanged"):
                 assert not tensor["frames"] and "outer" not in tensor and tensor["changed_bytes"] == 0
         with pytest.raises(FileExistsError):
@@ -127,31 +128,6 @@ def test_framed_publication_preserves_payload_ranges_and_final_file_hash(tmp_pat
     hashed["payload_checksum_format"] = "none"
     hashed["files"][0]["sha256"] = None
     assert unhashed == hashed
-
-
-def test_configured_codec_and_frame_bytes_read_env(monkeypatch):
-    monkeypatch.delenv("GPU_DELTA_CODEC", raising=False)
-    monkeypatch.delenv("GPU_DELTA_INITIAL_SYNC_CODEC", raising=False)
-    monkeypatch.delenv("GPU_DELTA_FRAME_BYTES", raising=False)
-    assert publication.configured_codec() == "bitcomp-zstd"
-    assert publication.configured_codec(initial_sync=True) == "bitcomp-zstd"
-    assert publication.configured_frame_bytes() == publication.FRAME_BYTES
-    monkeypatch.setenv("GPU_DELTA_CODEC", "lz4-zstd")
-    monkeypatch.setenv("GPU_DELTA_INITIAL_SYNC_CODEC", "bitcomp")
-    monkeypatch.setenv("GPU_DELTA_FRAME_BYTES", str(1 << 16))
-    assert publication.configured_codec() == "lz4-zstd"
-    assert publication.configured_codec(initial_sync=True) == "bitcomp"
-    assert publication.configured_frame_bytes() == 1 << 16
-    for variable, initial_sync in (("GPU_DELTA_CODEC", False), ("GPU_DELTA_INITIAL_SYNC_CODEC", True)):
-        monkeypatch.setenv(variable, "unknown-codec")
-        with pytest.raises(ValueError, match=variable):
-            publication.configured_codec(initial_sync=initial_sync)
-        monkeypatch.delenv(variable)
-    for bad in ("0", "-1", str((4 << 20) + 1), "abc"):
-        monkeypatch.setenv("GPU_DELTA_FRAME_BYTES", bad)
-        with pytest.raises(ValueError, match="frame_bytes|GPU_DELTA_FRAME_BYTES"):
-            publication.configured_frame_bytes()
-    monkeypatch.delenv("GPU_DELTA_FRAME_BYTES")
 
 
 def test_overlapped_write_and_hash_matches_direct_sha256(tmp_path):
@@ -195,7 +171,7 @@ def test_concurrent_shards_merge_interleaved_tensor_and_frame_rows(tmp_path):
                 {"dtype": "U8", "shape": [1, size + 11]},
             ),
             pool.submit(last.add_raw_xor_tensor, "d.unchanged", bytes(2), {"dtype": "U8", "shape": [2]}),
-            pool.submit(first.add_raw_xor_tensor, "b.raw", b"ab", {"dtype": "U8", "shape": [2]}),
+            pool.submit(first.add_raw_xor_tensor, "b.层.é", b"ab", {"dtype": "U8", "shape": [2]}),
         ]
         expected = sorted((future.result() for future in futures), key=lambda tensor: tensor["name"])
     shards = [writer.finish_shard() for writer in (last, empty, first)]
@@ -276,22 +252,6 @@ def test_seal_publication_cached_catalog_matches_cold_and_rejects_drift(tmp_path
     file_ids = {s["files"][0]["name"]: i for i, s in enumerate(warm_shards)}
     with pytest.raises(ValueError, match="merge order length"):
         publication._merge_columns(warm_shards, file_ids, np.arange(3, dtype=np.intp))
-
-
-def test_unicode_manifest_authenticates_written_bytes_without_changing_plan_json(tmp_path):
-    name = "层.é.weight_scale"
-    plan = {"name": name}
-    expected_plan_bytes = b'{"name":"\\u5c42.\\u00e9.weight_scale"}'
-    assert publication.canonical_json(plan) == expected_plan_bytes
-    writer = _writer(tmp_path)
-    writer.add_raw_xor_tensor(name, b"1234", {"dtype": "F32", "shape": []})
-    descriptor = writer.finish()
-    manifest_bytes = (tmp_path / "manifest.json").read_bytes()
-    manifest = publication.read_publication_metadata(tmp_path / "manifest.json")
-    assert manifest["tensors"][0]["name"] == name
-    assert "views" not in manifest["tensors"][0]
-    assert descriptor["manifest_sha256"] == hashlib.sha256(manifest_bytes).hexdigest()
-    assert publication.canonical_json(plan) == expected_plan_bytes
 
 
 @pytest.mark.parametrize(
@@ -416,6 +376,12 @@ def test_checkpoint_prior_is_receiver_independent_and_keeps_frozen_tensors_out(t
     ]
     digest = publication.checkpoint_plan_digest(tmp_path, plan)
     assert digest == publication.checkpoint_plan_digest(tmp_path, plan[::-1])
+    # Non-ASCII names must retain the original escaped JSON used for plan identities.
+    unicode_plan = [{"name": "层.é.weight_scale"}]
+    assert (
+        publication.plan_digest(unicode_plan, "base")
+        == hashlib.sha256(b'["base",[{"name":"\\u5c42.\\u00e9.weight_scale"}]]').hexdigest()
+    )
 
 
 def test_base_digest_tracks_bytes_and_reuses_one_hash_across_ranks(tmp_path, monkeypatch):
@@ -620,6 +586,12 @@ def test_unsupported_launch_configuration_fails_before_startup(tmp_path, monkeyp
     with pytest.raises(ValueError, match="SKIP_PAYLOAD_HASH"):
         validate_gpu_delta_args(_admission_args(tmp_path))
     monkeypatch.setenv("GPU_DELTA_SKIP_PAYLOAD_HASH", "1")
-    monkeypatch.setenv("GPU_DELTA_INITIAL_SYNC_CODEC", "invalid")
-    with pytest.raises(ValueError, match="CODEC"):
-        validate_gpu_delta_args(_admission_args(tmp_path))
+    for variable in ("GPU_DELTA_CODEC", "GPU_DELTA_INITIAL_SYNC_CODEC"):
+        monkeypatch.setenv(variable, "unknown-codec")
+        with pytest.raises(ValueError, match=variable):
+            validate_gpu_delta_args(_admission_args(tmp_path))
+        monkeypatch.delenv(variable)
+    for bad in ("0", "-1", str((4 << 20) + 1), "abc"):
+        monkeypatch.setenv("GPU_DELTA_FRAME_BYTES", bad)
+        with pytest.raises(ValueError, match="frame_bytes|GPU_DELTA_FRAME_BYTES"):
+            validate_gpu_delta_args(_admission_args(tmp_path))

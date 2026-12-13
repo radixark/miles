@@ -328,13 +328,12 @@ def test_gpu_delta_cached_owners_select_one_tp_replica_and_reconstruct_current_v
     monkeypatch.setitem(sys.modules, bridge.__name__, bridge)
     from miles.backends.megatron_utils.update_weight.hf_weight_iterator import get_hf_weight_iterator
 
-    iterator = get_hf_weight_iterator(
-        args,
-        [],
-        required_placement=WeightUpdatePlacement(gather_pp=False),
-        model_name="test",
-        quantization_config=None,
-    )
+    # A full snapshot still takes the direct path, even during a GPU-delta run.
+    full = WeightUpdatePlacement(gather_pp=True)
+    snapshot = get_hf_weight_iterator(args, [], required_placement=full, model_name="test", quantization_config=None)
+    assert type(snapshot) is direct_module.HfWeightIteratorDirect and snapshot.placement == full
+    local = WeightUpdatePlacement(gather_pp=False)
+    iterator = get_hf_weight_iterator(args, [], required_placement=local, model_name="test", quantization_config=None)
     assert isinstance(iterator, gpu_delta_module.HfWeightIteratorGpuDelta)
     assert {info.name: batch.owner for batch in iterator._non_expert_batches for info in batch.param_infos} == {
         name: owner for name, owner in expected_owners.items() if owner in tp_ranks
@@ -538,31 +537,6 @@ def test_checkpoint_target_reuse_skips_all_weight_export(
     assert len(buckets) == len(exports) == int(requires_export)
     if requires_export:
         assert exports == [({"w": 1}, {"include_base": True, "adapters": [], "materialize": True})]
-
-
-def test_gpu_delta_full_snapshot_uses_direct_factory(direct_module, gpu_delta_module, monkeypatch):
-    from miles.backends.megatron_utils.update_weight.hf_weight_iterator import get_hf_weight_iterator
-    from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
-
-    bridge = types.ModuleType("miles.backends.megatron_utils.update_weight.hf_weight_iterator_bridge")
-    bridge.HfWeightIteratorBridge = object
-    monkeypatch.setitem(sys.modules, bridge.__name__, bridge)
-    captured = {}
-
-    def initialize(self, args, model, placement, model_name, quantization_config):
-        captured["placement"] = placement
-
-    monkeypatch.setattr(direct_module.HfWeightIteratorDirect, "__init__", initialize)
-    full = WeightUpdatePlacement(gather_pp=True)
-    iterator = get_hf_weight_iterator(
-        Namespace(megatron_to_hf_mode="raw", update_weight_transfer_mode="gpu-delta"),
-        [],
-        required_placement=full,
-        model_name="test",
-        quantization_config=None,
-    )
-    assert type(iterator) is direct_module.HfWeightIteratorDirect
-    assert captured["placement"] == full
 
 
 @pytest.mark.parametrize("expert", [False, True])

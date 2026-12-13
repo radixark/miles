@@ -161,20 +161,15 @@ class TestCanonicalCheckpointHeaders(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.read()
 
-    def test_index_selects_shards_and_excludes_duplicate_consolidated_file(self):
-        self.save("shard.safetensors", {"weight": torch.zeros(2, 3)})
+    def test_index_excludes_duplicate_weights_and_admits_only_the_bundled_mtp_draft(self):
+        self.save("shard.safetensors", {"target": torch.zeros(2, 3)})
         self.save(
             "consolidated.safetensors",
-            {"weight": torch.zeros(7), "unused": torch.zeros(1)},
+            {"target": torch.zeros(7), "unused": torch.zeros(1)},
         )
-        self.index({"weight": "shard.safetensors"})
-        self.assertEqual(self.read(), {"weight": {"shape": [2, 3], "dtype": "F32"}})
-
-    def test_unindexed_bundled_mtp_follows_existing_loader_rule(self):
-        self.save("shard.safetensors", {"target": torch.zeros(1)})
         self.save("mtp.safetensors", {"model.layers.9.mtp.weight": torch.zeros(2)})
         self.index({"target": "shard.safetensors"})
-        self.assertEqual(set(self.read()), {"target"})
+        self.assertEqual(self.read(), {"target": {"shape": [2, 3], "dtype": "F32"}})
         self.runner.model_config.hf_config.num_nextn_predict_layers = 1
         admitted = checkpoint.read_canonical_checkpoint(self.runner)
         self.assertEqual(set(admitted.inventory), {"target", "model.layers.9.mtp.weight"})

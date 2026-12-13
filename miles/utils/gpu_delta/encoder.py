@@ -17,20 +17,24 @@ import triton
 import triton.language as tl
 
 from miles.utils.gpu_delta.nvcomp import NvcompCompressor
-from miles.utils.gpu_delta.publication import CODECS, FRAME_BYTES, PublicationWriter, validate_frame_bytes
+from miles.utils.gpu_delta.publication import (
+    CODECS,
+    FRAME_BYTES,
+    PublicationWriter,
+    validate_frame_bytes,
+    write_encoded_batch,
+)
 from miles.utils.gpu_delta.transfer import (
-    BATCH_MEMCPY_MAX_SPANS,
-    BATCH_MEMCPY_MIN_MEAN_SPAN_BYTES,
     GATHER_MAX_CTAS,
     PinnedByteBuffer,
     PinnedInt64Buffer,
     batch_memcpy_h2d_async,
-    batch_memcpy_h2d_available,
     compiled_gather_h2d,
     compiled_pack_gpu,
     preferred_device_numa,
     split_copy_spans,
     stage_span_table,
+    use_batch_memcpy_h2d,
 )
 
 _PACK_KERNEL_MIN_SLICES = 16
@@ -100,91 +104,55 @@ def _validate_snapshots(tensors, device):
 
 
 def _upload_snapshots(items, device, stream, keepalive_list, alloc_pinned=None):
-    """Upload pinned CPU snapshots with contiguous-span coalescing and 1-launch Triton gather fallback.
-
-    Already-CUDA tensors pass through untouched (recording ``stream``). Adjacent CPU tensors that
-    share one contiguous pinned slab coalesce into a single ``cudaMemcpyAsync``; when many disjoint
-    pinned CPU tensors remain (> ``_H2D_GATHER_MIN_SPANS``), one Triton kernel gathers all of them
-    into a single 16-byte-aligned device buffer at full PCIe line rate.
-    """
+    """Upload pinned spans together, keeping every device view 16-byte aligned."""
     result = [None] * len(items)
-    cpu_indices = []
+    spans = []
     for idx, tensor in enumerate(items):
         if tensor.device.type == "cuda":
             tensor.record_stream(stream)
             result[idx] = tensor
-        elif tensor.numel() == 0:
+            continue
+        nbytes = tensor.numel()
+        if not nbytes:
             result[idx] = torch.empty(0, dtype=torch.uint8, device=device)
-        else:
-            cpu_indices.append(idx)
-    if not cpu_indices:
-        return result
-
-    # Coalesce adjacent CPU tensors that sit back-to-back in the same pinned storage.
-    spans = []  # (storage_key, base_ptr, total_len, [(result_idx, rel_off, length, tensor), ...])
-    for idx in cpu_indices:
-        t = items[idx]
-        ptr = t.data_ptr()
-        nbytes = t.numel()
-        skey = t.untyped_storage().data_ptr()
-        if spans and spans[-1][0] == skey and spans[-1][1] + spans[-1][2] == ptr:
-            prev_skey, prev_ptr, prev_len, members = spans[-1]
-            members.append((idx, prev_len, nbytes, t))
-            spans[-1] = (prev_skey, prev_ptr, prev_len + nbytes, members)
-        else:
-            spans.append((skey, ptr, nbytes, [(idx, 0, nbytes, t)]))
+            continue
+        # Only coalesce adjacent views of one pinned storage when the next
+        # member will start at an aligned offset in the uploaded slab.
+        ptr = tensor.data_ptr()
+        storage = tensor.untyped_storage().data_ptr()
+        if spans:
+            last_storage, base, length, members = spans[-1]
+            if storage == last_storage and ptr == base + length and length % 16 == 0:
+                members.append((idx, length, nbytes))
+                spans[-1] = (storage, base, length + nbytes, members)
+                continue
+        spans.append((storage, ptr, nbytes, [(idx, 0, nbytes)]))
 
     if len(spans) <= _H2D_GATHER_MIN_SPANS:
-        for _, base_ptr, total_len, members in spans:
+        for _, _, total_len, members in spans:
+            first = members[0][0]
             if len(members) == 1:
-                idx, _, _, t = members[0]
-                result[idx] = t.to(device, non_blocking=True)
+                result[first] = items[first].to(device, non_blocking=True)
             else:
-                first_t = members[0][3]
-                storage = first_t.untyped_storage()
-                rel_start = base_ptr - storage.data_ptr()
-                slab_view = torch.empty(0, dtype=torch.uint8, device="cpu").set_(
-                    storage, rel_start, (total_len,), (1,)
-                )
-                keepalive_list.append(slab_view)
-                # Ensure 16-byte alignment for every member view if any member starts unaligned.
-                if all(rel_off % 16 == 0 for _, rel_off, _, _ in members):
-                    gpu_slab = slab_view.to(device, non_blocking=True)
-                    for idx, rel_off, nbytes, _ in members:
-                        result[idx] = gpu_slab[rel_off : rel_off + nbytes]
-                else:
-                    for idx, _, _, t in members:
-                        result[idx] = t.to(device, non_blocking=True)
+                slab = items[first].as_strided((total_len,), (1,))
+                keepalive_list.append(slab)
+                uploaded = slab.to(device, non_blocking=True)
+                for idx, offset, nbytes in members:
+                    result[idx] = uploaded[offset : offset + nbytes]
         return result
 
-    # Many disjoint pinned CPU tensors: gather into one 16-byte-aligned device buffer via 1 Triton launch.
+    # Gather disjoint spans in one batch copy or Triton launch.
     raw_srcs, raw_dsts, raw_lens = [], [], []
-    locations = []
     total = 0
-    for _, base_ptr, total_len, members in spans:
-        if all(rel_off % 16 == 0 for _, rel_off, _, _ in members):
-            dst_start = (total + 15) // 16 * 16
-            raw_srcs.append(base_ptr)
-            raw_dsts.append(dst_start)
-            raw_lens.append(total_len)
-            for idx, rel_off, nbytes, _ in members:
-                locations.append((idx, dst_start + rel_off, nbytes))
-            total = dst_start + total_len
-        else:
-            for idx, _, nbytes, t in members:
-                dst_start = (total + 15) // 16 * 16
-                raw_srcs.append(t.data_ptr())
-                raw_dsts.append(dst_start)
-                raw_lens.append(nbytes)
-                locations.append((idx, dst_start, nbytes))
-                total = dst_start + nbytes
+    for _, base_ptr, total_len, _ in spans:
+        dst_start = (total + 15) // 16 * 16
+        raw_srcs.append(base_ptr)
+        raw_dsts.append(dst_start)
+        raw_lens.append(total_len)
+        total = dst_start + total_len
 
     gpu_buf = torch.empty(total, dtype=torch.uint8, device=device)
-    if (
-        batch_memcpy_h2d_available()
-        and len(raw_lens) <= BATCH_MEMCPY_MAX_SPANS
-        and total >= BATCH_MEMCPY_MIN_MEAN_SPAN_BYTES * len(raw_lens)
-    ):
+    if use_batch_memcpy_h2d(len(raw_lens), total):
         dst_ptrs = np.asarray(raw_dsts, dtype=np.uint64) + np.uint64(gpu_buf.data_ptr())
         src_ptrs = np.asarray(raw_srcs, dtype=np.uint64)
         sizes_arr = np.asarray(raw_lens, dtype=np.uint64)
@@ -204,19 +172,30 @@ def _upload_snapshots(items, device, stream, keepalive_list, alloc_pinned=None):
             len(l_arr),
             stream=stream.cuda_stream,
         )
-    for idx, dst_off, nbytes in locations:
-        result[idx] = gpu_buf[dst_off : dst_off + nbytes]
+    for dst, (_, _, _, members) in zip(raw_dsts, spans, strict=True):
+        for idx, offset, nbytes in members:
+            start = dst + offset
+            result[idx] = gpu_buf[start : start + nbytes]
     return result
 
 
 def _xor_frames(previous_gpu, current_gpu, frame_bytes, keepalive, alloc_pinned=None):
-    frames, owners, new_frames = [], [], []
+    frames, owners, current_ptrs = [], [], []
     for index, (previous, current) in enumerate(zip(previous_gpu, current_gpu, strict=True)):
-        old_parts = list(previous.split(frame_bytes)) if previous.numel() else []
-        new_parts = list(current.split(frame_bytes)) if current.numel() else []
-        new_frames.extend(new_parts)
-        frames.extend(old_parts)
-        owners.extend((index, offset * frame_bytes) for offset in range(len(old_parts)))
+        if not previous.numel():
+            continue
+        # Only the old scratch needs frame views for the compressor. The XOR
+        # kernel reads the contiguous target directly from its byte addresses.
+        ptr = current.data_ptr()
+        if previous.numel() <= frame_bytes:
+            frames.append(previous)
+            owners.append((index, 0))
+            current_ptrs.append(ptr)
+        else:
+            frames.extend(previous.split(frame_bytes))
+            for offset in range(0, previous.numel(), frame_bytes):
+                owners.append((index, offset))
+                current_ptrs.append(ptr + offset)
     lengths = [frame.numel() for frame in frames]
     parameters = (
         alloc_pinned((3, len(frames)))
@@ -225,7 +204,7 @@ def _xor_frames(previous_gpu, current_gpu, frame_bytes, keepalive, alloc_pinned=
     )
     parameters.numpy()[:] = [
         [frame.data_ptr() for frame in frames],
-        [frame.data_ptr() for frame in new_frames],
+        current_ptrs,
         lengths,
     ]
     keepalive["host"] = parameters
@@ -249,13 +228,12 @@ def _select_payloads(tensors, frames, owners, batch, sizes, counts):
         changed[owner] += count
         if count == 0:
             continue
-        payload = output[:size]
-        groups[owner].append(payload)
+        groups[owner].append(output)
         descriptions[owner].append(
             {
                 "decoded_offset": offset,
                 "decoded_bytes": frame.numel(),
-                "encoded_bytes": payload.numel(),
+                "encoded_bytes": size,
             }
         )
     return descriptions, groups, changed
@@ -304,16 +282,13 @@ class DeviceEncodedTensor:
     metrics: dict
 
 
-def _pack_spans_gpu(src_ptrs, dst_offs, lens, total, device, stream, keepalive=None, alloc_pinned=None):
+def _pack_spans_gpu(src_ptrs, dst_offs, lens, total, stream, keepalive, alloc_pinned):
     """Pack disjoint GPU spans directly from NumPy pointer/offset/length arrays into one aligned arena."""
+    device = stream.device
     arena = torch.empty(total, dtype=torch.uint8, device=device)
-    if not len(lens):
-        return arena
     s_arr, d_arr, l_arr = split_copy_spans(src_ptrs, dst_offs, lens)
     staged, dev_spans = stage_span_table(s_arr, d_arr, l_arr, device, alloc_pinned=alloc_pinned)
-    if keepalive is not None:
-        keepalive.extend((staged, dev_spans))
-    active_stream = stream if stream is not None else torch.cuda.current_stream(device)
+    keepalive.extend((staged, dev_spans))
     kernel = compiled_pack_gpu(device.index)
     kernel[(len(l_arr), 1, 1)](
         arena.data_ptr(),
@@ -322,84 +297,50 @@ def _pack_spans_gpu(src_ptrs, dst_offs, lens, total, device, stream, keepalive=N
         dev_spans[1].data_ptr(),
         dev_spans[2].data_ptr(),
         len(l_arr),
-        stream=active_stream.cuda_stream,
+        stream=stream.cuda_stream,
     )
     return arena
 
 
-def _pack_device_arenas(groups, zero, stream=None, keepalive=None, alloc_pinned=None):
-    """Compact aligned tensor arenas in one GPU copy, with no trailing padding.
-
-    Returned views retain only the selected bytes, so large canonical scratch and
-    worst-case compression outputs can be released before the next input batch.
-    """
-    payloads, src_ptrs, dst_offs, lens = [], [], [], []
-    locations, frame_offsets, total = [], [], 0
-    for group in groups:
-        offsets = []
-        if not group:
-            locations.append((total, 0))
-            frame_offsets.append(offsets)
-            continue
+def _device_results(tensors, descriptions, groups, changed, padding, metrics, stream, keepalive, alloc_pinned):
+    """Pack changed frames into one aligned arena and record offsets relative to each tensor."""
+    sources, offsets, sizes = [], [], []
+    locations = []
+    total = 0
+    for entries, outputs in zip(descriptions, groups, strict=True):
         start = (total + 15) // 16 * 16
-        total = start
-        for payload in group:
+        for entry, output in zip(entries, outputs, strict=True):
             offset = (total + 15) // 16 * 16
-            nbytes = payload.numel()
-            if nbytes:
-                payloads.append(payload)
-                src_ptrs.append(payload.data_ptr())
-                dst_offs.append(offset)
-                lens.append(nbytes)
-            offsets.append(offset - start)
-            total = offset + nbytes
-        locations.append((start, total - start))
-        frame_offsets.append(offsets)
-    if not payloads:
-        return [None] * len(groups), frame_offsets, None
-    if len(payloads) == 1:
-        arena = payloads[0].clone()
-        return [arena[start : start + size] if size else None for start, size in locations], frame_offsets, arena
-    if len(payloads) <= _PACK_KERNEL_MIN_SLICES:
-        pieces, pos = [], 0
-        for payload, offset in zip(payloads, dst_offs, strict=True):
-            if offset > pos:
-                pieces.append(zero[: offset - pos])
-            pieces.append(payload)
-            pos = offset + payload.numel()
-        arena = torch.cat(pieces)
-        return [arena[start : start + size] if size else None for start, size in locations], frame_offsets, arena
+            size = entry["encoded_bytes"]
+            entry["encoded_offset"] = offset - start
+            sources.append(output)
+            offsets.append(offset)
+            sizes.append(size)
+            total = offset + size
+        locations.append((start, total) if entries else (0, 0))
 
-    device = zero.device
-    arena = torch.empty(total, dtype=torch.uint8, device=device)
-    s_arr, d_arr, l_arr = split_copy_spans(src_ptrs, dst_offs, lens)
-    staged, dev_spans = stage_span_table(s_arr, d_arr, l_arr, device, alloc_pinned=alloc_pinned)
-    if keepalive is not None:
-        keepalive.extend((staged, dev_spans, payloads))
-    active_stream = stream if stream is not None else torch.cuda.current_stream(device)
-    kernel = compiled_pack_gpu(device.index)
-    kernel[(len(l_arr), 1, 1)](
-        arena.data_ptr(),
-        total,
-        dev_spans[0].data_ptr(),
-        dev_spans[1].data_ptr(),
-        dev_spans[2].data_ptr(),
-        len(l_arr),
-        stream=active_stream.cuda_stream,
-    )
-    return [arena[start : start + size] if size else None for start, size in locations], frame_offsets, arena
+    if not sources:
+        arenas = [None] * len(groups)
+    else:
+        keepalive.append(sources)
+        if len(sources) == 1:
+            arena = sources[0][: sizes[0]].clone()
+        elif len(sources) <= _PACK_KERNEL_MIN_SLICES:
+            pieces, pos = [], 0
+            for source, offset, size in zip(sources, offsets, sizes, strict=True):
+                if offset > pos:
+                    pieces.append(padding[: offset - pos])
+                pieces.append(source[:size])
+                pos = offset + size
+            arena = torch.cat(pieces)
+        else:
+            # The pointer packer consumes sizes directly. Avoid a tensor slice per frame.
+            arena = _pack_spans_gpu(
+                [source.data_ptr() for source in sources], offsets, sizes, total, stream, keepalive, alloc_pinned
+            )
+        arenas = [arena[start:end] if end else None for start, end in locations]
 
-
-def _device_results(
-    tensors, descriptions, groups, changed, padding, metrics, stream=None, keepalive=None, alloc_pinned=None
-):
-    arenas, offsets, _ = _pack_device_arenas(
-        groups, padding, stream=stream, keepalive=keepalive, alloc_pinned=alloc_pinned
-    )
     result = _tensor_metrics(tensors, metrics)
-    for entries, locations in zip(descriptions, offsets, strict=True):
-        for entry, offset in zip(entries, locations, strict=True):
-            entry["encoded_offset"] = offset
     return [
         DeviceEncodedTensor(frames, arena, count, item_metrics)
         for frames, arena, count, item_metrics in zip(descriptions, arenas, changed, result, strict=True)
@@ -520,8 +461,9 @@ class GpuBatchEncoder:
                     keepalive=pack_keepalive,
                     alloc_pinned=self._next_pack_metadata_buffer,
                 )
-            # Keep pinned metadata and source payloads referenced until the next sync on self.stream.
-            self._pending_keepalive.append((previous_gpu, batch.keepalive, pack_keepalive))
+            # The metadata fence completed XOR and compression. Only the pack
+            # sources and pointer tables must survive until the next stream fence.
+            self._pending_keepalive = pack_keepalive
             return results
         except Exception:
             # All pinned inputs, metadata, slab owners and nvCOMP pointer tables
@@ -530,11 +472,16 @@ class GpuBatchEncoder:
             self._pending_keepalive.clear()
             raise
 
-    def _compress_outer(self, groups, frames):
+    def _compress_outer(self, ptrs, lengths):
+        """Return the array of Zstd frame addresses and sizes after the metadata fence."""
         try:
             with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
-                batch = self.outer_compressor.compress(frames, self.stream, compact_outputs=True)
-                metadata = torch.stack((batch.sizes, batch.statuses.to(torch.int64)))
+                out_arena, out_offsets, out_bounds, sizes_dev, statuses_dev, _keepalive = (
+                    self.outer_compressor.compress_spans(
+                        ptrs, lengths, self.stream, alloc_pinned=self._outer_params.view
+                    )
+                )
+                metadata = torch.stack((sizes_dev, statuses_dev.to(torch.int64)))
                 host = self._host_meta.view(metadata.shape)
                 host.copy_(metadata, non_blocking=True)
                 self._event.record(self.stream)
@@ -542,32 +489,31 @@ class GpuBatchEncoder:
             self._event.synchronize()
             self._pending_keepalive.clear()
             metadata_wait = time.monotonic() - waiting
-            sizes, statuses = host.tolist()
-            if any(status != 0 for status in statuses):
-                raise RuntimeError(f"nvCOMP outer Zstd compression failed: statuses={statuses}")
-            if any(not 0 < size <= output.numel() for size, output in zip(sizes, batch.outputs, strict=True)):
+            host_np = host.numpy()
+            sizes_np = host_np[0]
+            statuses_np = host_np[1]
+            if np.any(statuses_np != 0):
+                raise RuntimeError(f"nvCOMP outer Zstd compression failed: statuses={statuses_np.tolist()}")
+            if np.any((sizes_np <= 0) | (sizes_np > out_bounds)):
                 raise RuntimeError("nvCOMP outer Zstd output size is outside the allocation")
-            cursor, encoded_groups = 0, []
-            for group in groups:
-                encoded_groups.append(
-                    [
-                        output[:size]
-                        for output, size in zip(
-                            batch.outputs[cursor : cursor + len(group)],
-                            sizes[cursor : cursor + len(group)],
-                            strict=True,
-                        )
-                    ]
-                )
-                cursor += len(group)
-            return encoded_groups, metadata_wait
+            return out_offsets + out_arena.data_ptr(), sizes_np, metadata_wait, out_arena
         except Exception:
-            # Keep metadata, outputs and temporary work alive until drained.
+            # Hold the source pointer tables and scratch through partial submissions.
             self.stream.synchronize()
+            self._pending_keepalive.clear()
             raise
 
-    def _finish_wrapped_spans(self, tensors, started, reuse_host_slab):
-        """Fast array-based outer Zstd + GPU pack path avoiding per-frame Python Tensor views."""
+    def finish_device(self, tensors: list[DeviceEncodedTensor], reuse_host_slab: bool = False):
+        """Optionally Zstd-wrap, then pack all owner tensors into one pinned slab.
+
+        Set ``reuse_host_slab=True`` only when the caller writes and discards the returned slab
+        before the next ``finish_device`` call on this encoder (e.g., learned updates). Keep the
+        default ``False`` when the returned slab must stay immutable across steps (e.g.,
+        ``RecoveryPayload``).
+        """
+        self._last_slab = None
+        started = time.monotonic()
+        wrapped = self.outer_compressor is not None
         in_ptrs = []
         in_lens = []
         tensor_frame_counts = []
@@ -584,17 +530,16 @@ class GpuBatchEncoder:
             nbytes = payload.numel()
             ptr = payload.data_ptr()
             tensor_inner_bytes.append(nbytes)
-            if nbytes <= FRAME_BYTES:
+            # Keep unwrapped inner arenas intact. Outer chunks never span tensors.
+            if not wrapped or nbytes <= FRAME_BYTES:
                 in_ptrs.append(ptr)
                 in_lens.append(nbytes)
                 tensor_frame_counts.append(1)
             else:
-                count = 0
                 for off in range(0, nbytes, FRAME_BYTES):
                     in_ptrs.append(ptr + off)
                     in_lens.append(min(FRAME_BYTES, nbytes - off))
-                    count += 1
-                tensor_frame_counts.append(count)
+                tensor_frame_counts.append((nbytes + FRAME_BYTES - 1) // FRAME_BYTES)
         n_frames = len(in_lens)
         if not n_frames:
             self.finalization_metrics = {
@@ -607,58 +552,37 @@ class GpuBatchEncoder:
             }
             return [(item.frames, memoryview(b""), None, item.changed, item.metrics) for item in tensors]
 
-        in_ptrs_np = np.asarray(in_ptrs, dtype=np.int64)
-        in_lens_np = np.asarray(in_lens, dtype=np.int64)
+        ptrs = np.asarray(in_ptrs, dtype=np.int64)
+        sizes = np.asarray(in_lens, dtype=np.int64)
         transfer = {}
-        try:
+        pack_keepalive = []
+        compression_wall = metadata_wait = 0.0
+        if wrapped:
             compression_started = time.monotonic()
-            with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
-                out_arena, out_offsets, out_bounds, sizes_dev, statuses_dev, outer_keepalive = (
-                    self.outer_compressor.compress_spans(
-                        in_ptrs_np, in_lens_np, self.stream, alloc_pinned=self._outer_params.view
-                    )
-                )
-                metadata = torch.stack((sizes_dev, statuses_dev.to(torch.int64)))
-                host = self._host_meta.view(metadata.shape)
-                host.copy_(metadata, non_blocking=True)
-                self._event.record(self.stream)
-            waiting = time.monotonic()
-            self._event.synchronize()
-            self._pending_keepalive.clear()
-            metadata_wait = time.monotonic() - waiting
-            host_np = host.numpy()
-            sizes_np = host_np[0].copy()
-            statuses_np = host_np[1]
-            if np.any(statuses_np != 0):
-                raise RuntimeError(f"nvCOMP outer Zstd compression failed: statuses={statuses_np.tolist()}")
-            if np.any((sizes_np <= 0) | (sizes_np > out_bounds)):
-                raise RuntimeError("nvCOMP outer Zstd output size is outside the allocation")
+            ptrs, sizes, metadata_wait, outer_arena = self._compress_outer(ptrs, sizes)
+            pack_keepalive.append(outer_arena)
             compression_wall = time.monotonic() - compression_started
 
+        try:
             pack_started = time.monotonic()
-            aligned_sizes = (sizes_np + 15) // 16 * 16
+            aligned_sizes = (sizes + 15) // 16 * 16
             frame_dst_offs = np.cumsum(aligned_sizes) - aligned_sizes
-            total_packed = int(frame_dst_offs[-1] + sizes_np[-1])
-            src_frame_ptrs = out_offsets + out_arena.data_ptr()
-            pack_keepalive = [outer_keepalive]
+            total_packed = int(frame_dst_offs[-1] + sizes[-1])
             with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
                 packed = _pack_spans_gpu(
-                    src_frame_ptrs,
+                    ptrs,
                     frame_dst_offs,
-                    sizes_np,
+                    sizes,
                     total_packed,
-                    self.device,
                     self.stream,
                     keepalive=pack_keepalive,
                     alloc_pinned=self._next_pack_metadata_buffer,
                 )
-                if reuse_host_slab:
-                    _copy_payload_slab(packed, transfer, self._host_slab.view)
-                else:
-                    _copy_payload_slab(packed, transfer)
+                _copy_payload_slab(packed, transfer, self._host_slab.view if reuse_host_slab else None)
                 self._event.record(self.stream)
             waiting = time.monotonic()
             self._event.synchronize()
+            self._pending_keepalive.clear()
             payload_wait = time.monotonic() - waiting
             pack_wall = time.monotonic() - pack_started
         except Exception:
@@ -668,7 +592,7 @@ class GpuBatchEncoder:
 
         self.finalization_metrics = {
             "finalize_wall_s": time.monotonic() - started,
-            "outer_zstd_frames": n_frames,
+            "outer_zstd_frames": n_frames if wrapped else 0,
             "outer_zstd_wall_s": compression_wall,
             "pack_d2h_wall_s": pack_wall,
             "resident_inner_hbm_bytes": sum(resident.values()),
@@ -681,95 +605,10 @@ class GpuBatchEncoder:
             tensor_frame_counts,
             tensor_inner_bytes,
             in_lens,
-            sizes_np.tolist(),
+            sizes.tolist() if wrapped else in_lens,
             frame_dst_offs.tolist(),
             transfer,
-        )
-        self._last_slab = (slab, slab_offsets)
-        return results
-
-    def finish_device(self, tensors: list[DeviceEncodedTensor], reuse_host_slab: bool = False):
-        """Optionally Zstd-wrap, then pack all owner tensors into one pinned slab.
-
-        Set ``reuse_host_slab=True`` only when the caller writes and discards the returned slab
-        before the next ``finish_device`` call on this encoder (e.g., learned updates). Keep the
-        default ``False`` when the returned slab must stay immutable across steps (e.g.,
-        ``RecoveryPayload``).
-        """
-        self._last_slab = None
-        started = time.monotonic()
-        wrapped = self.outer_compressor is not None
-        use_fast_outer = (
-            wrapped
-            and type(self.outer_compressor) is NvcompCompressor
-            and "compress" not in self.outer_compressor.__dict__
-        )
-        if use_fast_outer:
-            return self._finish_wrapped_spans(tensors, started, reuse_host_slab)
-        transfer = {}
-        # Unwrapped codecs already have aligned inner arenas; preserve them intact.
-        # Wrapped codecs split only within natural tensor boundaries.
-        groups = [
-            (list(item.payload.split(FRAME_BYTES)) if wrapped else [item.payload]) if item.payload is not None else []
-            for item in tensors
-        ]
-        frames = [frame for group in groups for frame in group]
-        resident = {
-            item.payload.untyped_storage().data_ptr(): item.payload.untyped_storage().nbytes()
-            for item in tensors
-            if item.payload is not None
-        }
-        if not frames:
-            self.finalization_metrics = {
-                "finalize_wall_s": time.monotonic() - started,
-                "outer_zstd_frames": 0,
-                "resident_inner_hbm_bytes": 0,
-                "final_payload_d2h_bytes": 0,
-                "outer_zstd_wall_s": 0.0,
-                "pack_d2h_wall_s": 0.0,
-            }
-            return [(item.frames, memoryview(b""), None, item.changed, item.metrics) for item in tensors]
-        try:
-            compression_started = time.monotonic()
-            encoded_groups, metadata_wait = self._compress_outer(groups, frames) if wrapped else (groups, 0.0)
-            compression_wall = time.monotonic() - compression_started if wrapped else 0.0
-            pack_started = time.monotonic()
-            pack_keepalive = []
-            with torch.cuda.device(self.device), torch.cuda.stream(self.stream):
-                arenas, offsets, packed = _pack_device_arenas(
-                    encoded_groups,
-                    self._alignment_padding,
-                    stream=self.stream,
-                    keepalive=pack_keepalive,
-                    alloc_pinned=self._next_pack_metadata_buffer,
-                )
-                # Retain alignment and perform only one owner-wide D2H.
-                if reuse_host_slab:
-                    _copy_payload_slab(packed, transfer, self._host_slab.view)
-                else:
-                    _copy_payload_slab(packed, transfer)
-                self._event.record(self.stream)
-            waiting = time.monotonic()
-            self._event.synchronize()
-            self._pending_keepalive.clear()
-            payload_wait = time.monotonic() - waiting
-            pack_wall = time.monotonic() - pack_started
-        except Exception:
-            self.stream.synchronize()
-            self._pending_keepalive.clear()
-            raise
-        self.finalization_metrics = {
-            "finalize_wall_s": time.monotonic() - started,
-            "outer_zstd_frames": len(frames) if wrapped else 0,
-            "outer_zstd_wall_s": compression_wall,
-            "pack_d2h_wall_s": pack_wall,
-            "resident_inner_hbm_bytes": sum(resident.values()),
-            "final_payload_d2h_bytes": transfer["host"].numel(),
-            "outer_zstd_metadata_wait_s": metadata_wait,
-            "payload_d2h_wait_s": payload_wait,
-        }
-        results, slab, slab_offsets = _finished_results(
-            tensors, groups, encoded_groups, arenas, offsets, transfer, wrapped
+            wrapped,
         )
         self._last_slab = (slab, slab_offsets)
         return results
@@ -783,6 +622,7 @@ def _finished_results_from_spans(
     out_sizes,
     frame_dst_offs,
     transfer,
+    wrapped,
 ):
     storage = memoryview(transfer["host"].numpy())
     cursor = 0
@@ -802,14 +642,18 @@ def _finished_results_from_spans(
             outer = {
                 "encoded_bytes": size,
                 "decoded_bytes": inner_nbytes,
-                "frames": [
-                    {
-                        "encoded_offset": 0,
-                        "encoded_bytes": size,
-                        "decoded_offset": 0,
-                        "decoded_bytes": in_lens[f_cursor],
-                    }
-                ],
+                "frames": (
+                    [
+                        {
+                            "encoded_offset": 0,
+                            "encoded_bytes": size,
+                            "decoded_offset": 0,
+                            "decoded_bytes": in_lens[f_cursor],
+                        }
+                    ]
+                    if wrapped
+                    else []
+                ),
             }
             f_cursor += 1
         else:
@@ -834,41 +678,6 @@ def _finished_results_from_spans(
         transfer_bytes = start + size - cursor
         cursor = start + size
         slab_offsets.append(start)
-        metrics = dict(item.metrics, encoded_d2h_bytes=transfer_bytes)
-        results.append((item.frames, payload, outer, item.changed, metrics))
-    return results, storage, slab_offsets
-
-
-def _finished_results(tensors, groups, encoded_groups, arenas, offsets, transfer, wrapped):
-    storage, cursor, results, slab_offsets = memoryview(transfer["host"].numpy()), 0, [], []
-    device_base = transfer["device"].data_ptr()
-    for item, inputs, outputs, arena, starts in zip(tensors, groups, encoded_groups, arenas, offsets, strict=True):
-        size = arena.numel() if arena is not None else 0
-        start = arena.data_ptr() - device_base if arena is not None else cursor
-        payload, outer = storage[start : start + size], None
-        transfer_bytes = start + size - cursor
-        cursor = start + size
-        slab_offsets.append(start)
-        if arena is not None:
-            outer = dict(
-                encoded_bytes=size,
-                decoded_bytes=item.payload.numel(),
-                frames=(
-                    [
-                        dict(
-                            encoded_offset=frame_start,
-                            encoded_bytes=output.numel(),
-                            decoded_offset=index * FRAME_BYTES,
-                            decoded_bytes=original.numel(),
-                        )
-                        for index, (original, output, frame_start) in enumerate(
-                            zip(inputs, outputs, starts, strict=True)
-                        )
-                    ]
-                    if wrapped
-                    else []
-                ),
-            )
         metrics = dict(item.metrics, encoded_d2h_bytes=transfer_bytes)
         results.append((item.frames, payload, outer, item.changed, metrics))
     return results, storage, slab_offsets
@@ -903,36 +712,20 @@ class RecoveryPayload:
             ]
             encoded.extend(encoder.encode_device(pairs))
         finalized = encoder.finish_device(encoded)
-        slab = (
-            encoder.take_last_slab()
-            if isinstance(GpuBatchEncoder, type) and isinstance(encoder, GpuBatchEncoder)
-            else None
-        )
         return cls(
             list(zip(names, finalized, strict=True)),
             {name: np.bitwise_xor(base[name].numpy(), target[name].numpy()).tobytes() for name in raw_names},
             encoder.codec,
             encoder.frame_bytes,
-            slab=slab,
+            slab=encoder.take_last_slab(),
         )
 
-    def write(self, directory, metadata, owner, plan):
+    def write(self, directory, metadata, owner, plan, include_tensors=True):
         writer = PublicationWriter(directory, owner=owner, codec=self.codec, frame_bytes=self.frame_bytes, **metadata)
         try:
-            if self.slab is not None:
-                slab_view, slab_offsets = self.slab
-                writer.add_encoded_slab(
-                    (
-                        (name, result[0], slab_offset, result[2], result[3], plan[name])
-                        for (name, result), slab_offset in zip(self.matrices, slab_offsets, strict=True)
-                    ),
-                    slab_view,
-                )
-            else:
-                for name, result in self.matrices:
-                    writer.add_encoded_tensor(name, *result[:4], plan[name])
+            write_encoded_batch(writer, ((name, result, plan[name]) for name, result in self.matrices), self.slab)
             for name, value in self.raw.items():
                 writer.add_raw_xor_tensor(name, value, plan[name])
-            return writer.finish_shard()
+            return writer.finish_shard(include_tensors=include_tensors)
         finally:
             writer.close()

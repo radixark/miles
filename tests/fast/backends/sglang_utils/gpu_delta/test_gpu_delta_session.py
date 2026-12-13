@@ -216,7 +216,8 @@ def test_prepare_and_status_do_not_wait_for_file_io(make_session, abort_state, d
     cleanup = []
     close_payload, close_backend = backend.payload.close, backend.close
 
-    def drain():
+    def drain(reuse_host=False):
+        assert not reuse_host
         assert not backend.closed
         cleanup.append("drain")
         if drain_failure:
@@ -754,7 +755,7 @@ def test_clear_cannot_discard_an_unsettled_update(make_session, state):
     assert not backend.payload.closed.is_set()
 
 
-@pytest.mark.parametrize("next_operation", ["clear", "prepare"])
+@pytest.mark.parametrize("next_operation", ["submit", "clear", "prepare"])
 def test_failed_async_release_prevents_resource_reuse(make_session, next_operation):
     session, backend = make_session()
     applied(session, backend)
@@ -764,7 +765,13 @@ def test_failed_async_release_prevents_resource_reuse(make_session, next_operati
         raise OSError("state release failed")
 
     backend.payload.close = fail_release
-    session.resume("publication-1", lambda _: None)
+    if next_operation == "submit":
+        session._executor.shutdown(wait=True)
+        with pytest.raises(RuntimeError, match="shutdown"):
+            session.resume("publication-1", lambda _: None)
+        assert session._update.prepared is backend.payload
+    else:
+        session.resume("publication-1", lambda _: None)
     following = request([session.identity]) | dict(
         session_id="publication-2", base_stream_id="run-1", base_version=1, target_version=2
     )
@@ -773,7 +780,7 @@ def test_failed_async_release_prevents_resource_reuse(make_session, next_operati
             session.clear()
         with pytest.raises(ValueError, match="unsettled"):
             session.prepare(following)
-    else:
+    elif next_operation == "prepare":
         backend.started.clear()
         session.prepare(following)
         receipt = wait_state(session, "POISONED")
@@ -800,7 +807,7 @@ def test_update_owns_pause_fence_cache_and_resume_order(
     from sglang.srt.utils.common import TypeBasedDispatcher
 
     events = []
-    scheduler = SimpleNamespace(pause_state=_pause_state())
+    scheduler = SimpleNamespace(pause_state=_pause_state(), enable_hierarchical_cache=False)
 
     def fence():
         assert scheduler.pause_state.paused

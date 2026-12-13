@@ -43,13 +43,15 @@ def _initialized_protocol(updater):
     return updater.protocol, updater._iter_base_buckets
 
 
+def _checkpoint_updater(actor):
+    updater = getattr(actor, "weight_updater", None)  # config-access-exempt: actor stubs may omit weight_updater
+    return updater if updater is not None and is_gpu_delta_mode(actor.args) else None
+
+
 def restore_checkpoint(actor, ckpt_load_config, load_output, indep_dp_info) -> None:
-    updater = getattr(
-        actor, "weight_updater", None
-    )  # config-access-exempt: lightweight actor stubs may omit weight_updater
+    updater = _checkpoint_updater(actor)
     if (
         updater is None
-        or not is_gpu_delta_mode(actor.args)
         or ckpt_load_config.load is None
         or load_output.start_rollout_id != load_output.loaded_rollout_id + 1
     ):
@@ -69,10 +71,8 @@ def restore_checkpoint(actor, ckpt_load_config, load_output, indep_dp_info) -> N
 
 
 def prepare_checkpoint(actor, rollout_id: int) -> None:
-    updater = getattr(
-        actor, "weight_updater", None
-    )  # config-access-exempt: lightweight actor stubs may omit weight_updater
-    if actor.role != "actor" or updater is None or not is_gpu_delta_mode(actor.args):
+    updater = _checkpoint_updater(actor)
+    if actor.role != "actor" or updater is None:
         return
     from megatron.training.checkpointing import get_checkpoint_name
 
@@ -98,10 +98,8 @@ def export_hf_eval_snapshot(actor, rollout_id: int) -> None:
 
 
 def finalize_checkpoint(actor) -> None:
-    updater = getattr(
-        actor, "weight_updater", None
-    )  # config-access-exempt: lightweight actor stubs may omit weight_updater
-    if updater is not None and is_gpu_delta_mode(actor.args):
+    updater = _checkpoint_updater(actor)
+    if updater is not None:
         updater.protocol.finalize_checkpoint()
 
 

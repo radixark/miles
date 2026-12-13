@@ -8,7 +8,7 @@ import torch
 
 from miles.backends.sglang_utils.gpu_delta.bindings import ComputedImage, ConsumerSnapshot, DerivedImage, _dtype_name
 from miles.backends.sglang_utils.gpu_delta.byte_views import _DtypeMismatch, _storage_key
-from miles.backends.sglang_utils.gpu_delta.derived import plan_updates
+from miles.backends.sglang_utils.gpu_delta.derived import _validate_checks, plan_updates
 from miles.backends.sglang_utils.gpu_delta.kernel_backends import admits_moe_dispatcher
 from miles.backends.sglang_utils.gpu_delta.models import model_mapping
 from miles.utils.gpu_delta import profiling
@@ -120,36 +120,23 @@ class GpuDeltaLayout:
     def _prepare_identity_checks(self):
         # Deduplicate geometry once, not in the per-update validation loop.
         # Separate views sharing storage still require separate geometry checks.
-        unique = {}
-        for _, _, tensor in self._parameter_roots:
-            tid = id(tensor)
-            if tid not in unique:
-                unique[tid] = (
-                    tensor,
-                    tensor.data_ptr(),
-                    tensor.storage_offset(),
-                    tensor.shape,
-                    tensor.stride(),
-                    tensor.dtype,
-                    tensor.device,
-                    "parameter identity",
-                )
+        unique = {id(tensor): (tensor, "parameter identity") for _, _, tensor in self._parameter_roots}
         for consumer in self._consumers:
-            for index, _ in consumer.tensors:
-                tensor = consumer.objects[index]
-                tid = id(tensor)
-                if tid not in unique:
-                    unique[tid] = (
-                        tensor,
-                        tensor.data_ptr(),
-                        tensor.storage_offset(),
-                        tensor.shape,
-                        tensor.stride(),
-                        tensor.dtype,
-                        tensor.device,
-                        "consumer storage",
-                    )
-        self._tensor_checks = tuple(unique.values())
+            for tensor in consumer.tensors:
+                unique.setdefault(id(tensor), (tensor, "consumer storage"))
+        self._tensor_checks = tuple(
+            (
+                tensor,
+                tensor.data_ptr(),
+                tensor.storage_offset(),
+                tensor.shape,
+                tensor.stride(),
+                tensor.dtype,
+                tensor.device,
+                kind,
+            )
+            for tensor, kind in unique.values()
+        )
 
     @profiling.annotate("gpu_delta.check_identity")
     def check_identity(self):
@@ -179,6 +166,8 @@ class GpuDeltaLayout:
         for name, tensor in shadowed.items():
             if _storage_key(tensor) not in read:
                 raise ValueError(f"canonical shadow {name} feeds no computed image")
+        if not self.derived and not self.computed:
+            return
         bound = {pointer for binding in self.bindings for pointer in binding.storage_pointers}
         written = {_storage_key(image.destination) for image in self.derived}
         written.update(_storage_key(tensor) for image in self.computed for tensor in image.destinations)
@@ -193,9 +182,7 @@ class GpuDeltaLayout:
                     raise ValueError(f"{kind} {image.name} reads storage no canonical binding owns")
         # A replaced, pinned consumer fails the identity check; an unpinned one would go stale silently.
         pinned = {_storage_key(tensor) for _, _, tensor in self._parameter_roots}
-        pinned.update(
-            _storage_key(consumer.objects[index]) for consumer in self._consumers for index, _ in consumer.tensors
-        )
+        pinned.update(_storage_key(tensor) for consumer in self._consumers for tensor in consumer.tensors)
         for image in self.derived:
             if _storage_key(image.destination) not in pinned:
                 raise ValueError(f"derived image {image.name} writes an unpinned consumer")
@@ -207,21 +194,9 @@ class GpuDeltaLayout:
             if any(tensor.device.type != "cuda" for tensor in (*image.sources, *image.destinations)):
                 raise ValueError(f"computed images require CUDA-resident storage: {image.name}")
         if self.computed:
-            tensors = [tensor for image in self.computed for tensor in (*image.sources, *image.destinations)]
+            tensors = (tensor for image in self.computed for tensor in (*image.sources, *image.destinations))
             with _side_stream(tensors):
-                checks = [(image, image.verification_predicates()) for image in self.computed]
-                preds = [pred for _, image_preds in checks for pred in image_preds]
-                if preds:
-                    results = torch.stack(preds).cpu().tolist()
-                    offset = 0
-                    for image, image_preds in checks:
-                        count = len(image_preds)
-                        if not all(results[offset : offset + count]):
-                            raise ValueError(
-                                f"computed image {image.name} does not reproduce its live consumer; "
-                                "the engine must serve the immutable checkpoint"
-                            )
-                        offset += count
+                _validate_checks([check for image in self.computed for check in image.verification_checks()])
 
     def _reject_overlaps(self, aliases):
         # Routed experts share their layer's allocations through disjoint byte maps; the served name classifies
@@ -230,8 +205,7 @@ class GpuDeltaLayout:
         owners = {}
         for binding in self.bindings:
             served = binding.live_name or binding.name
-            for tensor in binding.storage:
-                key = _storage_key(tensor)
+            for key in binding.storage_pointers:
                 prior = owners.get(key)
                 if prior and prior[0] != binding.name:
                     pair = (prior[0], binding.name)
@@ -275,13 +249,13 @@ def _side_stream(tensors):
 
 
 def _check_direct_dtype(binding):
-    allowed = {binding.dtype}
-    if binding.dtype == "BF16" and len(binding.shape) <= 1:
-        # prepare_raw_xor widens BF16 scalar/vector masks into FP32 storage losslessly.
-        allowed.add("F32")
+    # prepare_raw_xor widens BF16 scalar/vector masks into FP32 storage losslessly.
+    widen = binding.torch_dtype == torch.bfloat16 and len(binding.shape) <= 1
+    if all(t.dtype == binding.torch_dtype or (widen and t.dtype == torch.float32) for t in binding.storage):
+        return
+    allowed = [binding.dtype, "F32"] if widen else [binding.dtype]
     served = list(dict.fromkeys(_dtype_name(target.dtype) for target in binding.storage))
-    if any(dtype not in allowed for dtype in served):
-        raise _DtypeMismatch(f"served={served}, allowed_served={sorted(allowed)}, shape={list(binding.shape)}")
+    raise _DtypeMismatch(f"served={served}, allowed_served={allowed}, shape={list(binding.shape)}")
 
 
 def _require_fixed_moe_topology(moe):

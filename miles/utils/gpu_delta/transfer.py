@@ -83,6 +83,15 @@ def batch_memcpy_h2d_available() -> bool:
     return _batch_memcpy_loader() is not None
 
 
+def use_batch_memcpy_h2d(count: int, total_bytes: int) -> bool:
+    """Use copy engines for a bounded number of large spans, SM gather otherwise."""
+    return (
+        0 < count <= BATCH_MEMCPY_MAX_SPANS
+        and total_bytes >= BATCH_MEMCPY_MIN_MEAN_SPAN_BYTES * count
+        and batch_memcpy_h2d_available()
+    )
+
+
 @cache
 def _h2d_batch_attrs(device_index: int) -> _CUmemcpyAttributes:
     return _CUmemcpyAttributes(
@@ -111,21 +120,9 @@ def batch_memcpy_h2d_async(
     if loaded is None:
         raise RuntimeError("cuMemcpyBatchAsync_v2 is unavailable on this driver")
     fn, zero_idx = loaded
-    dst_arr = (
-        dst_ptrs
-        if dst_ptrs.dtype == np.uint64 and dst_ptrs.flags.c_contiguous
-        else np.ascontiguousarray(dst_ptrs, dtype=np.uint64)
-    )
-    src_arr = (
-        src_ptrs
-        if src_ptrs.dtype == np.uint64 and src_ptrs.flags.c_contiguous
-        else np.ascontiguousarray(src_ptrs, dtype=np.uint64)
-    )
-    len_arr = (
-        sizes
-        if sizes.dtype == np.uint64 and sizes.flags.c_contiguous
-        else np.ascontiguousarray(sizes, dtype=np.uint64)
-    )
+    dst_arr = np.ascontiguousarray(dst_ptrs, dtype=np.uint64)
+    src_arr = np.ascontiguousarray(src_ptrs, dtype=np.uint64)
+    len_arr = np.ascontiguousarray(sizes, dtype=np.uint64)
     attrs = _h2d_batch_attrs(device_index)
     stream_handle = stream if isinstance(stream, int) else int(stream.cuda_stream)
     status = fn(

@@ -1261,9 +1261,16 @@ class ApplyProgram:
     resident_ctas: int
 
 
-def _launch_prebound(calls):
-    for call in calls:
-        call()
+def checked_source_pointer(scratch, limit, max_offset):
+    """Validate one scratch slot against the combined bounds of its apply groups."""
+    origin = scratch.data_ptr()
+    if scratch.numel() < limit:
+        raise ValueError("GPU delta apply source exceeds decoded scratch")
+    if type(origin) is not int or not 0 <= origin <= _INT64_MAX - max_offset or (limit and not origin):
+        raise ValueError("invalid GPU delta apply source pointer")
+    if origin % 16:
+        raise ValueError("GPU delta apply source must be 16-byte aligned")
+    return origin
 
 
 @dataclass
@@ -1354,7 +1361,7 @@ class ByteApplyGroup:
     def _launch_cpu_bound(self, calls):
         if not self._cpu_bound:
             raise RuntimeError("CPU delta destinations have not been bound to CUDA mirrors")
-        _launch_prebound(calls)
+        _launch_group(calls)
 
     def bind(self, scratch):
         """Validate actual scratch against the prepared geometry.
@@ -1364,17 +1371,7 @@ class ByteApplyGroup:
         """
         if self._prepared_device is None:
             raise RuntimeError("GPU delta apply kernel must be prepared before pause")
-        origin = scratch.data_ptr()
-        if scratch.numel() < self.source_limit:
-            raise ValueError("GPU delta apply source exceeds decoded scratch")
-        if (
-            type(origin) is not int
-            or not 0 <= origin <= _INT64_MAX
-            or (self.sources and (origin == 0 or origin + self.source_max_offset > _INT64_MAX))
-        ):
-            raise ValueError("invalid GPU delta apply source pointer")
-        if origin % 16:
-            raise ValueError("GPU delta apply source must be 16-byte aligned")
+        return checked_source_pointer(scratch, self.source_limit, self.source_max_offset)
 
     def _plan_binding(self, alignments):
         """Build descriptors and launch programs once, before pause."""
@@ -1435,7 +1432,7 @@ class ByteApplyGroup:
         )
         if not calls:
             return None
-        return partial(self._launch_cpu_bound if self.cpu_targets else _launch_prebound, calls)
+        return partial(self._launch_cpu_bound if self.cpu_targets else _launch_group, calls)
 
 
 def _piece(source, source_offset, target, cpu_storage_views):

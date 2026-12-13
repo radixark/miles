@@ -307,7 +307,7 @@ def test_preplanned_slab_all_families_status_and_leases():
     assert [p.family for p in group.programs] == ["packed", "word_affine", "general"]
     cache = _compiled.cache_info()
     prepared = owner([group], device="cuda")
-    prebound = prepared.apply_bindings[0]
+    prebound = prepared.apply_slab.apply_bindings[0]
     prepared_descriptors = tuple(group.metadata_rows)
     buffers = [torch.randint(256, (524320,), dtype=torch.uint8, device="cuda") for _ in range(2)]
     buffer_before = [b.clone() for b in buffers]
@@ -323,7 +323,6 @@ def test_preplanned_slab_all_families_status_and_leases():
             expected.append(storage.clone())
             storage.fill_(0x5A)
         calls = prepared._bind_apply_metadata()
-        prepared.apply_metadata.copy_(prepared.apply_host_metadata, non_blocking=True)
         prepared.error.fill_(1)
         calls[0]()
         for storage, original in zip(storage_rows, before, strict=False):
@@ -340,7 +339,7 @@ def test_preplanned_slab_all_families_status_and_leases():
     torch.cuda.synchronize()
     del calls, prebound
     prepared._release_gpu()
-    assert prepared.apply_host_view is None and prepared.apply_bindings == []
+    assert prepared.apply_slab is None
 
 
 def test_prebound_launch_graph_replay_keeps_status_gate_and_prepared_leases():
@@ -355,7 +354,6 @@ def test_prebound_launch_graph_replay_keeps_status_gate_and_prepared_leases():
         prepared = owner([group], device="cuda")
         prepared.decoded = [source, source]
         calls = prepared._bind_apply_metadata()
-        prepared.apply_metadata.copy_(prepared.apply_host_metadata, non_blocking=True)
         prepared.error.zero_()
         calls[0]()
         target.copy_(before)

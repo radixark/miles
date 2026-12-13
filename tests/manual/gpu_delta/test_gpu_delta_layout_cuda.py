@@ -99,7 +99,7 @@ def _raw_backend(device, items):
     entries = {binding.name: (i, {"nbytes": mask.numel()}) for i, (binding, mask) in enumerate(items)}
     table = _BindingTable(layout, entries)
     assert table.plan_batches([], ()) == []
-    return SimpleNamespace(device=device, binding_table=table, raw_plan=None)
+    return SimpleNamespace(device=device, binding_table=table, raw_slab_cache=None)
 
 
 @pytest.mark.parametrize("kind", ["ue8m0", "bf16-norm"])
@@ -146,20 +146,24 @@ def test_converted_small_xor_uses_prebound_kernel_and_is_exactly_reversible(kind
     host_mask = torch.tensor([3, 5], dtype=torch.uint8)
     backend = _raw_backend(device, [(binding, mask), (host_binding, host_mask)])
     assert set(backend.binding_table.raw_pieces) == {id(target), id(host)}
-    for items, wanted, host_expected in (
-        ([(binding, mask)], expected, [1, 2]),
-        ([(host_binding, host_mask), (binding, mask)], original, [2, 7]),
-        ([(host_binding, host_mask)], original, [1, 2]),
+    error = torch.zeros(1, dtype=torch.int32, device=device)
+    mixed = [(host_binding, host_mask), (binding, mask)]
+    for items, wanted, host_expected, reuse in (
+        ([(binding, mask)], expected, [1, 2], False),
+        (mixed, original, [2, 7], False),
+        (mixed, expected, [1, 2], True),
+        (mixed, original, [2, 7], True),
+        ([(host_binding, host_mask)], original, [1, 2], False),
     ):
         prepared = PreparedDelta(backend)
         prepared.stream = torch.cuda.current_stream()
         prepared.timings["raw_h2d_bytes"] = 0
-        prepared.error = torch.zeros(1, dtype=torch.int32, device=device)
+        prepared.error = error
         before = target.clone()
         include_host = any(item[0] is host_binding for item in items)
         updates = prepare_raw_xor(items)
         with patch.object(apply, "raw_geometry", side_effect=AssertionError("raw layout was re-planned")):
-            prepared._prepare_raw_apply(updates)
+            assert prepared._prepare_raw_apply(updates) is reuse
         assert torch.equal(target, before)
         assert bool(prepared.cpu_storages) == include_host
         if include_host:
@@ -717,9 +721,12 @@ def _matrix_loader_reference(values, layout, hidden, intermediate):
     def bind(name, value):
         setattr(layer, name, torch.nn.Parameter(value, requires_grad=False))
 
+    # Loader reference independent of layout.up_first. TRTLLM stores [up, gate]
+    # before preprocessing, via shard ID swap (BF16/FP8) or _load_w13 (NVFP4).
+    first, second = ("up", "gate") if layout.backend == "trtllm" else ("gate", "up")
     for suffix in ("weight",) if layout.format == "bf16" else ("weight", "scale"):
         name = "weight" if suffix == "weight" else scale_name
-        bind("w13_" + name, torch.cat([values["gate", suffix], values["up", suffix]], 1))
+        bind("w13_" + name, torch.cat([values[first, suffix], values[second, suffix]], 1))
         bind("w2_" + name, values["down", suffix].clone())
     if layout.backend == "megamoe":
         from flashinfer.moe_ep import (
@@ -767,13 +774,10 @@ def _matrix_loader_reference(values, layout, hidden, intermediate):
     elif layout.format == "nvfp4":
         from sglang.srt.layers.quantization.utils import prepare_static_weights_for_trtllm_fp4_moe
 
-        # The current ModelOpt loader stores TRTLLM weights/scales [Up, Gate].
-        w13_input = torch.cat([values["up", "weight"], values["gate", "weight"]], 1)
-        s13_input = torch.cat([values["up", "scale"], values["gate", "scale"]], 1)
         w13, s13, w2, s2 = prepare_static_weights_for_trtllm_fp4_moe(
-            w13_input,
+            layer.w13_weight,
             layer.w2_weight,
-            s13_input,
+            layer.w13_weight_scale,
             layer.w2_weight_scale,
             hidden,
             intermediate,
@@ -823,7 +827,7 @@ def test_flashinfer_matrix_matches_native_preprocessing(format, backend, interme
         backend,
         True,
         quant_mode,
-        up_first=format == "nvfp4" and backend == "trtllm",
+        up_first=backend == "trtllm",
     )
     old, new = (_matrix_canonical(format, seed, hidden, intermediate * tp_size) for seed in (17, 43))
     local_values = []
