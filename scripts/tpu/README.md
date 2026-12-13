@@ -177,16 +177,18 @@ Operational notes for multi-slice runs:
 - **Shared storage on multi-node trainers (`--num-nodes > 1`):** Ray can schedule `RolloutExecutor`
   onto any trainer worker node, not only host `0`. Point `--data-dir` (and pre-staged `--model-dir`)
   to shared storage mounted on every trainer host.
-- **Presets & async mode:** Supported `--model-name` presets are `Qwen3-4B`, `Qwen3.5-0.8B`, and
-  `Qwen3.5-35B-A3B`; add `--fully-async` to submit `train_async.py`. Note that `Qwen3.5-0.8B` uses
-  DAPO-Math-17k with `max_resp=4096` (which truncates ~90–97% of 0.8B responses and yields
-  `grad_norm=0`), so it is intended for fast connectivity / weight-sync smoke tests (`two_step` /
-  `smoke`); for 0.8B convergence runs, raise `--rollout-max-response-len` via `--extra-args` or use
-  an easier math dataset such as GSM8K.
-- **`Qwen3.5-35B-A3B` on pre-`2026-11-30` `torch_tpu` images:** On `torch_tpu` builds prior to the
-  0-element FSDP shard fused-AdamW fix (including `radixark/miles:dev-tpu`'s `0.2.1.dev2026111702`),
-  pass `--optimizer-cpu-offload --extra-args "--titan-params-on-device"` on `2x2x4` (`FSDP=32`) to
-  run `HostAdamW` (params and grads stay on device; optimizer states offload to host RAM).
+- **Presets, recipes & overrides:** Supported `--model-name` presets are `Qwen3-4B`, `Qwen3.5-0.8B`,
+  and `Qwen3.5-35B-A3B`; add `--fully-async` to submit `train_async.py`, `--recipe epoch` for one
+  pass over `dapo-math-17k` (`--num-epoch 1`, matching the single-host Qwen3-4B ICI recipe), and
+  `--max-running-requests` / `--sglang-extra-args` to tune `sglang.launch_server`. Note that
+  `Qwen3.5-0.8B` uses DAPO-Math-17k with `max_resp=4096` (which truncates ~90–97% of 0.8B responses
+  and yields `grad_norm=0`), so it is intended for fast connectivity / weight-sync smoke tests
+  (`two_step` / `smoke`); for 0.8B convergence runs, raise `--rollout-max-response-len` via
+  `--extra-args` or use an easier math dataset such as GSM8K.
+- **Optimizer offload (`--optimizer-cpu-offload`):** `radixark/miles:dev-tpu` (#5332) includes the
+  `torch_tpu` fix for fused AdamW on 0-element FSDP shards; `--optimizer-cpu-offload` (optionally
+  with `--extra-args "--titan-params-on-device"` for `HostAdamW`) remains available when extra
+  trainer HBM headroom is needed on large models or older `torch_tpu` builds.
 - **`--check-weight-update-equal` on Qwen3.5:** Also pass
   `--check-weight-update-skip-list visual. axis_map` in `--extra-args`: Qwen3.5 checkpoints carry
   VLM `visual.*` weights (not synced by TorchTitan's text-only LM) and non-persistent

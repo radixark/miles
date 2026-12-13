@@ -25,7 +25,8 @@ Args:
     (`grad_norm=0`) and is intended for fast connectivity/weight-sync smoke runs (`two_step` /
     `smoke`); for 0.8B convergence runs, raise `--rollout-max-response-len` via `--extra-args` or
     switch to an easier dataset (e.g. GSM8K).
-  --recipe: two_step, smoke, bench, or full.
+  --recipe: two_step, smoke, bench, full (100 rollouts + eval), or epoch (one pass over dapo-math-17k
+    with `--num-epoch 1` + eval, matching the single-host Qwen3-4B ICI recipe).
   --num-nodes: trainer slice host count (1 for 2x2x1, 2 for 2x2x2, 4 for 2x2x4, ...; inferred from
     --trainer-hosts when omitted, defaults to 1).
   --head-ip: IP of trainer host 0 (Ray head and torch.distributed MASTER_ADDR); defaults to
@@ -38,22 +39,23 @@ Args:
   --trainer-hosts: comma-separated unique trainer host IPs in physical TPU slice order, starting with
     --head-ip (required when --num-nodes > 1; defaults to --head-ip when --num-nodes == 1).
   --trainer-topology: TORCH_TPU_TOPOLOGY for the trainer slice (defaults to 2,2,1,2 / 2,2,2,2 /
-    2,2,4,2 for 1 / 2 / 4 hosts).
-  --rollout-hosts: comma-separated IPs of the `2x2x1` rollout hosts (required by `train` unless
+    2,2,4,2 for 1 / 2 / 4 hosts; validated against `num_nodes * num_gpus_per_node`).
+  --rollout-hosts: comma-separated unique IPs of the `2x2x1` rollout hosts (required by `train` unless
     --rollout-engine-addrs is given; each host serves `8 // tp_size` engines starting at --sglang-port
     with stride --sglang-port-stride).
   --rollout-engine-addrs: optional explicit space- or comma-separated `http://host:port` list
     overriding the addresses derived from --rollout-hosts.
   --tp-size / --ep-size: per-engine TP / EP size (defaults per model; ep_size must be 1 or tp_size).
+  --max-running-requests / --sglang-extra-args: optional overrides for `--max-running-requests` /
+    `--torch-compile-max-bs` and extra flags appended to `sglang.launch_server`.
   --rollout-fp8 / --train-fp8 / --titan-fp8-recipe: online channelwise W8A8 FP8 on rollout and/or
     trainer (rollout_fp8 defaults to True for Qwen3.5-35B-A3B, False for dense models).
   --fully-async: launch `train_async.py` with `--fully-async`.
   --routing-replay: enable MoE rollout routing replay (`--enable-return-routed-experts` /
     `--use-rollout-routing-replay`).
-  --optimizer-cpu-offload: offload optimizer state to host RAM (`--optimizer-cpu-offload`). On
-    pre-2026-11-30 `torch_tpu` builds (e.g. `0.2.1.dev2026111702` in `radixark/miles:dev-tpu`),
-    pass `--optimizer-cpu-offload --extra-args "--titan-params-on-device"` for `Qwen3.5-35B-A3B` on
-    `2x2x4` (`FSDP=32`) to avoid a fused-AdamW crash on 0-element FSDP shards.
+  --optimizer-cpu-offload: offload optimizer state to host RAM (`--optimizer-cpu-offload`). Combine
+    with `--extra-args "--titan-params-on-device"` to keep params/grads on device under `HostAdamW`
+    when extra HBM headroom is needed (fused AdamW on 0-element FSDP shards is fixed in `dev-tpu` via #5332).
   --tpu-sync-parallelism / --tpu-sync-group-size / --tpu-sync-registration-timeout /
     --tpu-sync-release-staging-hbm: validated tpu-sync transfer flags forwarded to `train.py`.
   --discovery-timeout / --weight-update-timeout: forwarded as
@@ -68,11 +70,11 @@ Args:
     buffers, which `reset_tensors` zeroes without weight sync restoring them).
 
 Examples:
-  # 16c (1x 2x2x1 trainer + 1x 2x2x1 rollout) Qwen3-4B:
+  # 16c (1x 2x2x1 trainer + 1x 2x2x1 rollout) Qwen3-4B (1-epoch parity with single-host ICI):
   python3 scripts/tpu/run_multislice_tpu_sync.py prepare --model-name Qwen3-4B
   SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py sglang --model-name Qwen3-4B
   SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py train --model-name Qwen3-4B \
-      --head-ip <trainer0_ip> --rollout-hosts <rollout0_ip> --recipe full
+      --head-ip <trainer0_ip> --rollout-hosts <rollout0_ip> --recipe epoch
 
   # 64c (1x 2x2x4 trainer + 4x 2x2x1 rollout) Qwen3.5-35B-A3B online FP8:
   SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py sglang --model-name Qwen3.5-35B-A3B
@@ -82,6 +84,7 @@ Examples:
       --trainer-hosts <t0>,<t1>,<t2>,<t3> --rollout-hosts <r0>,<r1>,<r2>,<r3> --recipe full
 """
 
+import math
 import os
 import shlex
 import socket
@@ -200,7 +203,8 @@ _MODELS: dict[str, _MultiSliceModel] = {
 
 @dataclass(frozen=True)
 class _Recipe:
-    num_rollout: int
+    # None: one pass over the prompt set (--num-epoch 1)
+    num_rollout: int | None
     rollout_batch_size: int | None
     n_samples_per_prompt: int | None
     enable_eval: bool
@@ -211,6 +215,7 @@ _RECIPES: dict[str, _Recipe] = {
     "smoke": _Recipe(3, 8, 4, enable_eval=False),
     "bench": _Recipe(4, None, None, enable_eval=False),
     "full": _Recipe(100, None, None, enable_eval=True),
+    "epoch": _Recipe(None, None, None, enable_eval=True),
 }
 
 
@@ -218,11 +223,29 @@ def _split_csv(raw: str) -> list[str]:
     return [item.strip() for item in raw.replace(",", " ").split() if item.strip()]
 
 
+def _validate_topology_devices(topology: str, expected_devices: int) -> None:
+    parts = [part.strip() for part in topology.split(",") if part.strip()]
+    try:
+        dims = [int(part) for part in parts]
+    except ValueError as err:
+        raise ValueError(
+            f"--trainer-topology {topology!r} must be comma-separated positive integers (e.g. '2,2,4,2')"
+        ) from err
+    if not dims or any(d <= 0 for d in dims):
+        raise ValueError(f"--trainer-topology {topology!r} must be comma-separated positive integers (e.g. '2,2,4,2')")
+    devices = math.prod(dims)
+    if devices != expected_devices:
+        raise ValueError(
+            f"--trainer-topology {topology!r} has {devices} devices, expected {expected_devices} "
+            f"(num_nodes * num_gpus_per_node)"
+        )
+
+
 @dataclass
 class ScriptArgs(command_utils.ExecuteTrainConfig):
     run_id: str = field(default_factory=lambda: command_utils.create_run_id())
     model_name: Literal["Qwen3-4B", "Qwen3.5-0.8B", "Qwen3.5-35B-A3B"] = "Qwen3-4B"
-    recipe: Literal["two_step", "smoke", "bench", "full"] = "full"
+    recipe: Literal["two_step", "smoke", "bench", "full", "epoch"] = "full"
     model_dir: str = "/root/models"
     data_dir: str = "/root/datasets"
     num_nodes: int | None = None
@@ -242,8 +265,10 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     nccl_port_base: int = 31000
     slice_port_base: int = 30100
     mem_fraction_static: float | None = None
+    max_running_requests: int | None = None
     kv_cache_dtype: str = "bfloat16"
     sglang_env_script: str = "/sgl-workspace/sglang/benchmark/tpu/common_env.sh"
+    sglang_extra_args: str = ""
     compile_cache_dir: str = ""
     compile_warmup: bool = True
     rollout_fp8: bool | None = None
@@ -304,6 +329,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             raise ValueError(f"--update-weights-timeout must be positive, got {self.update_weights_timeout}")
         if self.sglang_port_stride <= 0:
             raise ValueError(f"--sglang-port-stride must be positive, got {self.sglang_port_stride}")
+        if self.max_running_requests is not None and self.max_running_requests <= 0:
+            raise ValueError(f"--max-running-requests must be positive, got {self.max_running_requests}")
 
         hosts = _split_csv(self.trainer_hosts)
         if hosts:
@@ -319,11 +346,16 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
         elif self.effective_num_nodes > 1:
             raise ValueError("--trainer-hosts must list all --num-nodes trainer hosts in slice order")
 
+        rhosts = _split_csv(self.rollout_hosts)
+        if rhosts and len(set(rhosts)) != len(rhosts):
+            raise ValueError(f"--rollout-hosts contains duplicate entries: {rhosts}")
+
         if not self.trainer_topology and self.effective_num_nodes not in _DEFAULT_TRAINER_TOPOLOGIES:
             raise ValueError(
                 f"--trainer-topology is required for --num-nodes {self.effective_num_nodes} "
                 f"(built-in defaults cover {sorted(_DEFAULT_TRAINER_TOPOLOGIES)})"
             )
+        _validate_topology_devices(self.resolved_trainer_topology, self.effective_num_nodes * self.num_gpus_per_node)
 
     @property
     def effective_num_nodes(self) -> int:
@@ -351,6 +383,10 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     @property
     def effective_mem_fraction_static(self) -> float:
         return self.model.default_mem_fraction_static if self.mem_fraction_static is None else self.mem_fraction_static
+
+    @property
+    def effective_max_running_requests(self) -> int:
+        return self.model.max_running_requests if self.max_running_requests is None else self.max_running_requests
 
     @property
     def effective_update_weights_timeout(self) -> float:
@@ -418,6 +454,7 @@ def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = Fal
     ep_size = args.effective_ep_size
     rollout_fp8 = args.effective_rollout_fp8
     engines = args.engines_per_rollout_host
+    max_reqs = args.effective_max_running_requests
     port = args.sglang_port + slot * args.sglang_port_stride
     nccl_port = args.nccl_port_base + slot * 100
     base_gpu_id = slot * tp_size
@@ -449,6 +486,8 @@ def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = Fal
     if rollout_fp8 and model.sglang_fp8_env:
         env_parts.append(model.sglang_fp8_env.strip())
 
+    extra_sglang = f"{args.sglang_extra_args.strip()} " if args.sglang_extra_args.strip() else ""
+
     cmd = (
         f"{' '.join(env_parts)} "
         f"{'exec ' if exec_python else ''}python3 -m sglang.launch_server "
@@ -469,13 +508,14 @@ def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = Fal
         f"--base-gpu-id {base_gpu_id} "
         "--gpu-id-step 1 "
         f"--mem-fraction-static {args.effective_mem_fraction_static} "
-        f"--max-running-requests {model.max_running_requests} "
-        f"--torch-compile-max-bs {model.max_running_requests} "
+        f"--max-running-requests {max_reqs} "
+        f"--torch-compile-max-bs {max_reqs} "
         f"{model.sglang_args}"
         f"{f'--ep-size {ep_size} ' if ep_size > 1 else ''}"
         f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if rollout_fp8 else ''}"
         f"{'--enable-return-routed-experts ' if args.routing_replay else ''}"
         f"{f'--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/engine_slot{slot} ' if args.compile_cache_dir else ''}"
+        f"{extra_sglang}"
         f"--host 0.0.0.0 --port {port} --nccl-port {nccl_port}"
     )
     return cmd
@@ -551,6 +591,7 @@ def _wait_for_head_port(args: ScriptArgs) -> None:
             return
         print(f"waiting for head {head_ip}:6379 ...")
         U.exec_command_cpu("sleep 5")
+    raise TimeoutError(f"Timed out waiting for Ray head {head_ip}:6379 after 300s")
 
 
 def _wait_for_ray_gpus(args: ScriptArgs, expected_gpus: int) -> None:
@@ -650,7 +691,7 @@ def train(args: ScriptArgs) -> None:
         """--apply-chat-template-kwargs '{"enable_thinking":false}' """
         "--rollout-shuffle "
         f"{model.rollout_args}"
-        f"--num-rollout {recipe.num_rollout} "
+        f"{'--num-epoch 1 ' if recipe.num_rollout is None else f'--num-rollout {recipe.num_rollout} '}"
         f"--rollout-batch-size {rollout_bs} "
         f"--n-samples-per-prompt {n_samples} "
         f"--rollout-max-response-len {model.default_max_resp} "
