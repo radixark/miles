@@ -359,7 +359,8 @@ def _scalar_candidates(*, action: argparse.Action, default_value: object) -> lis
     if action.type in (str, None):
         return ["other-sweep-value" if default_value == "sweep-value" else "sweep-value"]
 
-    return [1, "sweep-value", 1.0]
+    # last, because 1 == True: a value-taking bool option (e.g. sglang's tri-state --enable-strict-thinking)
+    return [1, "sweep-value", 1.0, not bool(default_value)]
 
 
 def test_the_sweep_leaves_the_environment_as_it_found_it():
