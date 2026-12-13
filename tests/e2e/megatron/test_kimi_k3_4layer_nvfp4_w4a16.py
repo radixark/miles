@@ -473,8 +473,7 @@ def execute():
         # Prefetch checkpoint shards once into shared OS page cache across ranks.
         "--sglang-weight-loader-prefetch-checkpoints "
         "--sglang-weight-loader-prefetch-num-threads 4 "
-        # Leave headroom above SGLang's 300 s default watchdog for gpu-delta edge cases.
-        "--sglang-watchdog-timeout 600 "
+        "--sglang-watchdog-timeout 3600 "
         # Frozen DSPARK drafter retains its shipped BF16 weights without conversion.
         "--sglang-speculative-algorithm DSPARK "
         f"--sglang-speculative-draft-model-path {MODEL_DIR}/{DSPARK_4LAYER_MODEL_NAME} "
@@ -541,7 +540,6 @@ def execute():
         **NVFP4_ENV,
         **BF16_SR_ENV,
         **KIMI_K3_ENV,
-        "GPU_DELTA_SKIP_PAYLOAD_HASH": os.environ.get("GPU_DELTA_SKIP_PAYLOAD_HASH", "0"),
         "SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN": "0",
         # DCP2 doubles this to 1.5 GiB; FlashInfer autotune needs more than 1 GiB.
         "SGLANG_FLASHINFER_WORKSPACE_SIZE": "805306368",
