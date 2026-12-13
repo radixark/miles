@@ -77,14 +77,6 @@ async def train_multi_policy(startup_info: OrchestratorStartupInfo, *, disposer:
             inference_controller,
             trainer_model_id=model_id,
         )
-        if args.check_weight_update_equal:
-            await inference_controller.check_weights(
-                action="compare",
-                allow_quant_error=args.check_weight_update_allow_quant_error,
-                selector=args.check_weight_update_selector,
-                skip_list=args.check_weight_update_skip_list,
-                model_id=model_id,
-            )
 
     leader_start_rollout_id = trainers[megatron_config.leader_model_id].start_rollout_id
     if args.eval_interval is not None and leader_start_rollout_id == 0 and not args.skip_eval_before_train:
