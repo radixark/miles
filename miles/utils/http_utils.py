@@ -346,10 +346,11 @@ class _AiohttpStreamResponse:
 class _AiohttpRolloutClient:
     """High-concurrency aiohttp client for rollout traffic.
 
-    httpcore's AsyncConnectionPool scans its connection list in O(N^2)/O(N^3) per request,
-    which stalls RolloutExecutor's single-threaded event loop for tens of seconds at thousands
-    of concurrent rollout requests. aiohttp's TCPConnector pools connections in O(1) deques
-    while preserving Miles's httpx error and streaming contracts.
+    httpcore's AsyncConnectionPool scans its connection list in O(N^2) per pool transition
+    (O(N^3) across a wave of N concurrent requests), which stalls RolloutExecutor's single-threaded
+    event loop for tens of seconds at thousands of concurrent rollout requests. aiohttp's
+    TCPConnector pools connections in O(1) deques while preserving Miles's httpx error and
+    streaming contracts.
     """
 
     def __init__(self, *, max_connections: int) -> None:
