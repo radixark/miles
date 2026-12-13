@@ -250,6 +250,10 @@ class ForwardSegments(Segments):
         # Ref-less rows until the next forward replaces them; range_reads pads them with -1, as inline.
         return type(self)(self.segs + (Seg(None, 0, n),)) if n else self
 
+    def num_forwarded_rows(self) -> int:
+        """Leading rows a forward produced, stopping before any ref-less rows no forward ran yet."""
+        return sum(seg.end - seg.start for seg in itertools.takewhile(lambda seg: seg.ref is not None, self.segs))
+
     @classmethod
     def _row_specs(cls, specs: Mapping[str, Any]) -> list[Any]:
         # Every part holds every row.

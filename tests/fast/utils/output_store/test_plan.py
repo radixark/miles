@@ -221,6 +221,15 @@ class TestEdits:
         with pytest.raises(StorePlanError, match="continues from row 6, past rows no forward ran"):
             before.append_response(later)
 
+    def test_num_forwarded_rows_stops_before_ref_less_rows(self):
+        assert RoutedExpertsSegments().num_forwarded_rows() == 0
+        assert seq_rows_of(R3, ("a", 0, 4)).num_forwarded_rows() == 4
+        assert seq_rows_of(R3, ("a", 0, 4), (None, 0, 3)).num_forwarded_rows() == 4
+        assert seq_rows_of(R3, ("a", 0, 4), ("b", 0, 5), (None, 0, 2), (None, 0, 1)).num_forwarded_rows() == 9
+        assert seq_rows_of(R3, (None, 0, 3)).num_forwarded_rows() == 0
+        assert seq_rows_of(R3, (None, 0, 4), ("b", 0, 6)).num_forwarded_rows() == 0
+        assert seq_rows_of(R3, ("a", 0, 4), (None, 0, 2), ("b", 0, 3)).num_forwarded_rows() == 4
+
     def test_session_merge_puts_forced_rows_between_turns_and_keeps_the_later_forward(self):
         turn1 = response("a", prompt=3, output=2)
         turn2 = response("b", prompt=8, output=1)  # 3 prompt + 2 output + 3 observation tokens

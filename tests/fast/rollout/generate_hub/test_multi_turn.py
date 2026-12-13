@@ -10,6 +10,7 @@ import pytest
 from sglang.srt.state_capturer.routed_experts_codec import BASE64_INT32, ZSTD, RoutedExpertsEncoder
 from tests.ci.ci_register import register_cpu_ci
 from tests.fast.fixtures.generation_fixtures import GenerateEnv, generation_env, listify, make_sample, run_generate
+from tests.fast.utils.output_store.test_plan import Ref, fake_store_refs, part, segs
 
 from miles.rollout.session.types import SessionServerInstance
 from miles.utils.chat_template_utils import TITOTokenizerType, get_tito_tokenizer
@@ -782,6 +783,86 @@ class TestRoutedExpertsMultiTurn:
         np.testing.assert_array_equal(sample.rollout_routed_experts, rows)
         assert sample.rollout_routed_experts.dtype == np.uint8
         sample.validate()
+
+    @pytest.mark.parametrize("variant", ["multi_turn"])
+    @pytest.mark.parametrize(
+        "generation_env", [{"args_kwargs": {"use_rollout_routing_replay": True, "num_layers": 2}}], indirect=True
+    )
+    def test_output_store_multi_turn_requests_incremental_routed_experts(self, variant, generation_env, monkeypatch):
+        """With --use-output-store, later turns ask only for rows after earlier forwarded turns."""
+        fake_store_refs(monkeypatch)
+        S = ThreeTurnStub
+        rows_1 = len(S.FIRST_PROMPT_TOKEN_IDS) + token_len(S.FIRST_RESPONSE) - 1
+        rows_2 = len(S.SECOND_PROMPT_TOKEN_IDS) + token_len(S.SECOND_RESPONSE) - 1
+        rows_3 = len(S.THIRD_PROMPT_TOKEN_IDS) + token_len(S.THIRD_RESPONSE) - 1
+
+        turns = {
+            S.FIRST_PROMPT: (S.FIRST_RESPONSE, "turn1", rows_1),
+            S.SECOND_PROMPT: (S.SECOND_RESPONSE, "turn2", rows_2 - rows_1),
+            S.THIRD_PROMPT: (S.THIRD_RESPONSE, "turn3", rows_3 - rows_2),
+        }
+
+        def process_fn(prompt: str) -> ProcessResult:
+            text, key, num_rows = turns[prompt]
+            store_ref = Ref(key, (part("routed_experts", (num_rows, 2, 4)),)).to_builtins()
+            return ProcessResult(
+                text=text,
+                finish_reason="stop",
+                meta_info=ProcessResultMetaInfo(output_store_ref=store_ref),
+            )
+
+        generation_env.mock_server.process_fn = process_fn
+        env = replace(generation_env, args=generation_env.args.model_copy(update={"use_output_store": True}))
+        result = _run_generate(variant, env, make_sample(prompt=S.PROMPT), DEFAULT_SAMPLING_PARAMS)
+
+        assert [req.get("routed_experts_start_len") for req in result.requests] == [None, rows_1, rows_2]
+        assert all(req["return_outputs_via_store"] is True for req in result.requests)
+        sample = result.sample
+        assert sample.rollout_routed_experts is None
+        assert segs(sample.rollout_store_plan, "routed_experts") == [
+            ("turn1", 0, rows_1),
+            ("turn2", 0, rows_2 - rows_1),
+            ("turn3", 0, rows_3 - rows_2),
+        ]
+        sample.validate()
+
+    @pytest.mark.parametrize("variant", ["multi_turn"])
+    def test_output_store_without_routed_experts_omits_start_len(self, variant, generation_env, monkeypatch):
+        """A store plan holding another field (e.g. indexer_topk) leaves routed_experts_start_len unset."""
+        fake_store_refs(monkeypatch)
+        S = TwoTurnStub
+        turns = {
+            S.FIRST_PROMPT: (
+                S.FIRST_RESPONSE,
+                "turn1",
+                len(S.FIRST_PROMPT_TOKEN_IDS) + token_len(S.FIRST_RESPONSE) - 1,
+            ),
+            S.SECOND_PROMPT: (
+                S.SECOND_RESPONSE,
+                "turn2",
+                len(S.SECOND_PROMPT_TOKEN_IDS) + token_len(S.SECOND_RESPONSE) - 1,
+            ),
+        }
+
+        def process_fn(prompt: str) -> ProcessResult:
+            text, key, num_rows = turns[prompt]
+            store_ref = Ref(key, (part("indexer_topk", (num_rows, 2, 4)),)).to_builtins()
+            return ProcessResult(
+                text=text,
+                finish_reason="stop",
+                meta_info=ProcessResultMetaInfo(output_store_ref=store_ref),
+            )
+
+        generation_env.mock_server.process_fn = process_fn
+        env = replace(
+            generation_env,
+            args=generation_env.args.model_copy(update={"use_output_store": True, "use_rollout_indexer_replay": True}),
+        )
+        result = _run_generate(variant, env, make_sample(prompt=S.PROMPT), DEFAULT_SAMPLING_PARAMS)
+
+        assert [req.get("routed_experts_start_len") for req in result.requests] == [None, None]
+        assert "routed_experts" not in result.sample.rollout_store_plan.fields
+        result.sample.validate()
 
 
 _AGENTIC_VARIANTS = ["agentic_tool_call"]

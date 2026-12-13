@@ -5,6 +5,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -24,6 +25,7 @@ class ProcessResultMetaInfo:
     weight_versions: list[dict[str, str | int]] | None = None
     prefill_weight_versions: list[dict[str, str | int]] | None = None
     routed_experts: str | None = None
+    output_store_ref: dict[str, Any] | None = None
     spec_num_correct_drafts: int | None = None
     spec_num_proposed_drafts: int | None = None
     spec_verify_ct: int | None = None
