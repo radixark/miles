@@ -64,7 +64,8 @@ def observe_processes(*, pod_uid: str, pattern: str) -> ProcessTarget:
             command = (path / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
             if matcher.search(command) and _start_ticks(int(path.name)) == start_ticks:
                 processes.append(ProcessIdentity(pid=int(path.name), start_ticks=start_ticks))
-        except FileNotFoundError:
+        # A process reaped mid-scan: ENOENT before its /proc files open, ESRCH after
+        except (FileNotFoundError, ProcessLookupError):
             continue
     _log(f"Observed pids {sorted(process.pid for process in processes)} matching {pattern!r} in pod {pod_uid}")
     return ProcessTarget(

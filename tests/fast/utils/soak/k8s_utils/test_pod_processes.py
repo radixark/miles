@@ -1,10 +1,11 @@
 import signal
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 from pydantic import ValidationError
 from tests.fast.utils.soak.k8s_utils.pod_fakes import _FakeProcKernel
+from tests.utils.soak.k8s_utils import pod_processes
 from tests.utils.soak.k8s_utils.pod_processes import (
     ProcessIdentity,
     ProcessSignal,
@@ -126,6 +127,23 @@ class TestObserveProcesses:
         """A /proc entry disappearing mid-scan is skipped rather than failing the observation."""
         kernel.add(50, cmdline="sglang::scheduler")
         (kernel.root / "proc" / "60").mkdir()
+
+        assert [process.pid for process in observe_processes(pod_uid="uid-pod-a", pattern=_PATTERN).processes] == [50]
+
+    def test_a_process_reaped_between_open_and_read_is_skipped(
+        self, kernel: _FakeProcKernel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Under hostPID the scan covers every process on the node, so a read hitting a reaped task is routine."""
+        kernel.add(50, cmdline="sglang::scheduler")
+        kernel.add(60, cmdline="sglang::scheduler")
+        read_cgroup = pod_processes._cgroup
+
+        def reaped_after_open(pid: str) -> PurePosixPath:
+            if pid == "60":
+                raise ProcessLookupError(3, "No such process")
+            return read_cgroup(pid)
+
+        monkeypatch.setattr(pod_processes, "_cgroup", reaped_after_open)
 
         assert [process.pid for process in observe_processes(pod_uid="uid-pod-a", pattern=_PATTERN).processes] == [50]
 
