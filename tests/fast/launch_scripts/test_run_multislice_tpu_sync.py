@@ -121,8 +121,20 @@ def test_validation_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
         launcher.ScriptArgs(head_ip="10.0.0.1", trainer_hosts="10.0.0.2,10.0.0.1")
     with pytest.raises(ValueError, match="duplicate"):
         launcher.ScriptArgs(head_ip="10.0.0.1", trainer_hosts="10.0.0.1,10.0.0.1")
+    with pytest.raises(ValueError, match="duplicate"):
+        launcher.ScriptArgs(model_name="Qwen3-4B", rollout_hosts="10.0.1.1,10.0.1.1")
     with pytest.raises(ValueError, match="--trainer-topology"):
         launcher.ScriptArgs(num_nodes=3, head_ip="10.0.0.1", trainer_hosts="10.0.0.1,10.0.0.2,10.0.0.3")
+    with pytest.raises(ValueError, match="has 16 devices, expected 32"):
+        launcher.ScriptArgs(
+            model_name="Qwen3-4B",
+            trainer_hosts="10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4",
+            trainer_topology="2,2,2,2",
+        )
+    with pytest.raises(ValueError, match="--tp-size"):
+        launcher.ScriptArgs(model_name="Qwen3-4B", tp_size=16, ep_size=1)
+    with pytest.raises(ValueError, match="--max-running-requests"):
+        launcher.ScriptArgs(model_name="Qwen3-4B", max_running_requests=0)
     with pytest.raises(ValueError, match="--ep-size"):
         launcher.ScriptArgs(model_name="Qwen3-4B", tp_size=4, ep_size=2)
     with pytest.raises(ValueError, match="--train-fp8 requires --rollout-fp8"):
@@ -156,3 +168,44 @@ def test_sglang_command_parses_cleanly_for_single_tp8_engine(monkeypatch: pytest
     assert "SGLANG_TPU_SHARED_SLICE" not in cmd
     assert "wait -n" not in cmd
     assert "--tp-size 8" in shlex.join(shlex.split(cmd))
+
+
+def test_epoch_recipe_and_sglang_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+    launcher.sglang(
+        model_name="Qwen3.5-35B-A3B",
+        max_running_requests=256,
+        sglang_extra_args="--enable-fp32-lm-head",
+    )
+    cmd = rec.commands[0]
+    assert "--max-running-requests 256 --torch-compile-max-bs 256" in cmd
+    assert "--enable-fp32-lm-head" in cmd
+
+    rec.commands.clear()
+    launcher.train(
+        model_name="Qwen3-4B",
+        recipe="epoch",
+        head_ip="10.0.0.1",
+        rollout_hosts="10.0.1.1",
+    )
+    submit = [c for c in rec.commands if "ray job submit" in c][0]
+    assert "--num-epoch 1" in submit
+    assert "--num-rollout" not in submit
+    assert "--eval-interval 10" in submit
+
+
+def test_wait_for_head_port_times_out_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
+    from miles.utils.external_utils.command_utils.base_backend import BaseCommandBackend
+
+    launcher, _ = _load_launcher(monkeypatch)
+    seen: list[str] = []
+
+    def fake_exec(self, cmd: str, capture_output: bool = False, **kwargs) -> str | None:
+        seen.append(cmd)
+        return "1" if capture_output else None
+
+    monkeypatch.setattr(BaseCommandBackend, "exec_command_cpu", fake_exec)
+    with pytest.raises(TimeoutError, match="10.0.0.1:6379"):
+        launcher.worker(head_ip="10.0.0.1", node_rank=1)
+    assert not any("ray start" in cmd for cmd in seen)
+    assert sum(1 for cmd in seen if "socket.create_connection" in cmd) == 60
