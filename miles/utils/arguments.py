@@ -1274,7 +1274,7 @@ def miles_validate_args(args):
 
     validate_length_penalty_args(args)
     mode = args.update_weight_transfer_mode
-    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"):
+    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "tpu-sync"):
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
     if mode == "broadcast_packed" and args.colocate:
         raise ValueError("broadcast_packed is a non-colocated weight transfer; drop --colocate or pick another mode")
@@ -1747,6 +1747,11 @@ def miles_validate_args(args):
     assert (
         args.update_weights_timeout > 0
     ), f"--update-weights-timeout must be positive, got {args.update_weights_timeout!r}"
+    assert args.tpu_sync_parallelism > 0, f"--tpu-sync-parallelism must be positive, got {args.tpu_sync_parallelism!r}"
+    assert args.tpu_sync_group_size > 0, f"--tpu-sync-group-size must be positive, got {args.tpu_sync_group_size!r}"
+    assert (
+        args.tpu_sync_registration_timeout > 0
+    ), f"--tpu-sync-registration-timeout must be positive, got {args.tpu_sync_registration_timeout!r}"
     if args.update_weight_transfer_mode == "p2p":
         assert not args.colocate, (
             "P2P weight transfer mode is not compatible with --colocate. "
@@ -1791,6 +1796,20 @@ def miles_validate_args(args):
                 "--update-weight-transfer-mode=disk-delta cannot resume from a training checkpoint: "
                 f"Requested --load={args.requested_load}."
             )
+
+    if args.update_weight_transfer_mode == "tpu-sync":
+        assert (
+            args.train_backend == "torchtitan"
+        ), "tpu-sync weight transfer is implemented for the torchtitan trainer only."
+        assert not args.colocate, "tpu-sync weight transfer needs disaggregated engines; drop --colocate."
+        assert args.prefill_num_servers is None, "tpu-sync weight transfer does not support PD yet."
+        assert args.lora_rank <= 0, "LoRA weight sync is not supported for tpu-sync weight transfer."
+        assert (
+            args.pipeline_model_parallel_size == 1
+        ), "tpu-sync weight transfer does not support pipeline parallelism yet."
+        assert (
+            not args.sglang_speculative_algorithm and not args.enable_mtp_training
+        ), "tpu-sync weight transfer does not support speculative decoding / MTP yet."
 
     if args.update_weight_transfer_mode == "ici":
         assert (
