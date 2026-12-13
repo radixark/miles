@@ -140,6 +140,39 @@ def test_token_space_dataset_with_inline_media_carries_data_urls(tmp_path) -> No
     assert [part["image"] for part in content] == [inlined, data_url], "an agent forwards the prompt, not the refs"
 
 
+@pytest.mark.parametrize("inline_media", [False, True], ids=["shared", "inline"])
+def test_a_token_space_chat_template_renders_the_media_parts_as_given(tmp_path, inline_media) -> None:
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    image = tmp_path / "a.png"
+    image.write_bytes(b"png bytes")
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]")))
+    tokenizer.chat_template = (
+        "{% for m in messages %}{% for item in m.content %}"
+        "{% if item.type == 'image' %}<image {{ item.image.path }}>{% else %}{{ item.text }}{% endif %}"
+        "{% endfor %}{% endfor %}"
+    )
+    content = [{"type": "image", "image": {"bytes": None, "path": str(image)}}, {"type": "text", "text": "what?"}]
+    prompt_path = tmp_path / "prompts.jsonl"
+    prompt_path.write_text(json.dumps({"prompt": [{"role": "user", "content": content}]}) + "\n")
+
+    dataset = Dataset(
+        str(prompt_path),
+        tokenizer=tokenizer,
+        processor=None,
+        max_length=None,
+        prompt_key="prompt",
+        apply_chat_template=True,
+        inline_media=inline_media,
+        token_space_processing=True,
+    )
+
+    assert dataset.samples[0].prompt == f"<image {image}>what?"
+    (ref,) = dataset.samples[0].multimodal_inputs["images"]
+    assert ref.startswith("data:image/png;base64,") if inline_media else ref == str(image)
+
+
 def _ref(payload: Any) -> StoreObjectRef:
     return _MooncakeStoreObjectRef(payload=payload)
 
