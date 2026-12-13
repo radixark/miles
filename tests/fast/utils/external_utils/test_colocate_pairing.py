@@ -1323,7 +1323,7 @@ class PairingHarness:
         self.loop = ReconcileLoop(
             source=self.source,
             reconcile=self.controller.reconcile,
-            key_map=self.controller.key_of,
+            key_map=lambda pod: frozenset({self.controller.key_of(pod)}),
             clock=self.clock,
             resync_period=60.0,
         )
