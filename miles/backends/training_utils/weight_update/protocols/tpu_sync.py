@@ -1,32 +1,36 @@
 """Weight sync over tpu-sync: trainer FSDP/EP local shards -> rollout TP/EP slices over DCN.
 
-Rank 0 hosts an in-process tpu-sync RaidenController; each trainer rank binds its
-local FSDP / EP dim-0 shards (zero full-model All-Gather), registers once, and
-rank 0 coordinates one resharded transfer to all connected SGLang-TorchTPU engines
-via /plugin_weight_update (tpu_sync.init_receiver / prepare_receive / install).
+Rank 0 hosts an in-process tpu-sync RaidenController; each trainer rank collects its
+local FSDP / EP dim-0 shards from ``iter_hf_weights`` (zero full-model All-Gather),
+binds them in ``after_base_weights()``, registers once, and rank 0 coordinates one
+resharded transfer to all connected SGLang-TorchTPU engines via /plugin_weight_update
+(tpu_sync.init_receiver / prepare_receive / install).
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-import os
+import math
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 
 import torch
 import torch.distributed as dist
+from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
+from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+from miles.backends.training_utils.checkpoint.adapter.adapter_state import agree_on_failure_context
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
+from miles.platforms import current_platform
 from miles.utils import async_utils
 from miles.utils.distributed_utils import get_gloo_group
-from miles.utils.http_utils import MILES_HOST_IP_ENV
-from miles.utils.misc import get_current_node_ip
+from miles.utils.misc import NodeProbeMixin
 
 logger = logging.getLogger(__name__)
 
@@ -36,24 +40,37 @@ def _sync_accelerator() -> None:
         torch.accelerator.synchronize()
 
 
-@contextlib.contextmanager
-def _fail_on_every_rank(stage: str) -> Iterator[None]:
-    """Propagate any rank's exception to all ranks so no rank hangs at the next collective."""
-    exc: BaseException | None = None
-    try:
-        yield
-    except BaseException as err:  # noqa: BLE001
-        exc = err
-    rank = dist.get_rank()
-    world = dist.get_world_size()
-    errors: list[str | None] = [None] * world
-    msg = f"rank {rank}: {type(exc).__name__}: {exc}" if exc is not None else None
-    dist.all_gather_object(errors, msg, group=get_gloo_group())
-    if exc is not None:
-        raise exc
-    peer_errors = [e for e in errors if e is not None]
-    if peer_errors:
-        raise RuntimeError(f"{stage} failed on peer rank(s): {' | '.join(peer_errors)}")
+def _fsdp_dim0_block(param: torch.Tensor) -> tuple[int, int] | None:
+    """Return ``(count, index)`` if this rank holds even dim-0 block ``index`` of ``count``, else ``None``."""
+    if not isinstance(param, DTensor) or param.ndim < 2:
+        return None
+    if any(not (isinstance(p, Replicate) or (type(p) is Shard and p.dim == 0)) for p in param.placements):
+        return None
+    count = math.prod(param.device_mesh.size(d) for d, p in enumerate(param.placements) if type(p) is Shard)
+    if count <= 1 or param.shape[0] % count != 0:
+        return None
+    if param.device_mesh.ndim == 1:
+        return count, param.device_mesh.get_local_rank(0)
+    # 2D/ND mesh (e.g. HSDP / FSDP+EP): check whether local slice is an even dim-0 block.
+    local_shape, global_offset = compute_local_shape_and_global_offset(
+        param.shape, param.device_mesh, param.placements
+    )
+    expected_dim0 = param.shape[0] // count
+    if (
+        local_shape[0] == expected_dim0
+        and tuple(local_shape[1:]) == tuple(param.shape[1:])
+        and global_offset[0] % expected_dim0 == 0
+    ):
+        return count, global_offset[0] // expected_dim0
+    return None
+
+
+def _has_oversized_base(tensor: torch.Tensor) -> bool:
+    """Whether ``tensor`` is a view into a larger or nested base tensor (beyond DTensor.to_local's same-shape alias)."""
+    base = tensor._base
+    return base is not None and (
+        base.numel() != tensor.numel() or base.dtype != tensor.dtype or base._base is not None
+    )
 
 
 # (HF name, local tensor, (count, index) of a dim-0 FSDP/EP shard or None for whole tensor)
@@ -63,7 +80,7 @@ _LocalWeight = tuple[str, torch.Tensor, tuple[int, int] | None]
 class UpdateWeightTpuSync(WeightTransferProtocol):
     """Cross-slice DCN weight transfer protocol powered by google/tpu-sync."""
 
-    streams_buckets = False
+    required_placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, gather_fsdp=False)
 
     def __init__(self, args) -> None:
         super().__init__(args)
@@ -73,12 +90,15 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self._release_staging_hbm = args.tpu_sync_release_staging_hbm
 
         self._synchronizer = None
+        self._weights_bound = False
         self._signature: list[tuple] | None = None
         self._controller_address: str | None = None
         self._controller = None
         self._controller_server = None
         self._receivers_registered = False
         self._sync_counter = 0
+        self._collected_weights: list[_LocalWeight] = []
+        self._iter_t0: float | None = None
 
     def connect(
         self,
@@ -97,21 +117,55 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self._engine_tp_sizes = dict(zip(engine_cell_ids, engine_gpu_counts or (), strict=True))
         self._receivers_registered = False
 
+    def begin_sync(
+        self,
+        weight_version: int,
+        iter_buckets: Callable[..., Iterator[list[tuple[str, torch.Tensor]]]],
+    ) -> bool:
+        self._collected_weights = []
+        self._iter_t0 = None
+        return True
+
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
-        raise NotImplementedError("tpu-sync transfers all base weights inside transfer()")
+        if self._iter_t0 is None:
+            self._iter_t0 = time.perf_counter()
+        device = current_platform.current_device()
+        for name, tensor in bucket:
+            block = _fsdp_dim0_block(tensor)
+            if block is None and isinstance(tensor, DTensor) and tensor.ndim >= 2 and tensor.numel() >= 1_000_000:
+                logger.warning(
+                    "[tpu-sync] %s (shape=%s, placements=%s) fell back to full-tensor gather instead of local "
+                    "dim-0 shard export",
+                    name,
+                    tuple(tensor.shape),
+                    tensor.placements,
+                )
+            raw = tensor.to_local() if block is not None else gather_full_param(tensor)
+            local = raw.detach().to(device).contiguous()
+            if block is None or _has_oversized_base(raw) or local.storage_offset() != 0:
+                # FSDP2 unpad on gather_full_param (e.g. dim0 < FSDP world_size such as
+                # Qwen3.5 GDN A_log [16] on 32 cores) or views into larger tensors can
+                # leave oversized backing storage; copy into a fresh exact-shape tensor
+                # so raw tpu-sync buffers match logical tensor sizes.
+                fresh = torch.empty_like(local)
+                fresh.copy_(local)
+                local = fresh
+            self._collected_weights.append((name, local, block))
 
-    def transfer(self, hf_weight_iterator) -> None:
-        t0 = time.perf_counter()
-        local_weights = list(hf_weight_iterator.iter_local_weights())
-        _sync_accelerator()
-        t_iter = time.perf_counter()
-
-        weight_shapes, weight_dtypes = _gather_and_validate_manifest(local_weights)
-
-        self._ensure_controller()
-        with _fail_on_every_rank("[tpu-sync] bind weights"):
-            self._bind(local_weights)
+    def after_base_weights(self) -> None:
+        t0 = self._iter_t0 if self._iter_t0 is not None else time.perf_counter()
         try:
+            # Sort by HF name so trainer layer_idx matches TpuSyncReceiver's sorted(weight_shapes),
+            # even when atomic groups, experts, and checkpoint towers arrive in separate stream segments.
+            local_weights = sorted(self._collected_weights, key=lambda item: item[0])
+            _sync_accelerator()
+            t_iter = time.perf_counter()
+
+            weight_shapes, weight_dtypes = _gather_and_validate_manifest(local_weights)
+
+            self._ensure_controller()
+            with agree_on_failure_context(context="[tpu-sync] bind weights"):
+                self._bind(local_weights)
             # Ensure every trainer rank has finished bind_weights() before rank 0 triggers start_transfer().
             dist.barrier(group=get_gloo_group())
             t_bind = time.perf_counter()
@@ -119,7 +173,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             self._sync_counter += 1
             sync_uuid = self._sync_counter
             transfer_timings: dict[str, float] = {}
-            with _fail_on_every_rank("[tpu-sync] transfer"):
+            with agree_on_failure_context(context="[tpu-sync] transfer"):
                 if dist.get_rank() == 0:
                     transfer_timings = self._push(
                         weight_shapes=weight_shapes,
@@ -130,7 +184,11 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             t_push = time.perf_counter()
         finally:
             # Release trainer HBM holds immediately after the transfer completes (or fails).
-            self._synchronizer.unbind_weights()
+            if self._weights_bound and self._synchronizer is not None:
+                self._synchronizer.unbind_weights()
+                self._weights_bound = False
+            self._collected_weights.clear()
+            self._iter_t0 = None
         t_end = time.perf_counter()
 
         if dist.get_rank() == 0:
@@ -160,13 +218,13 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
     def _ensure_controller(self) -> None:
         if self._controller_address is not None:
             return
-        with _fail_on_every_rank("[tpu-sync] start controller"):
+        with agree_on_failure_context(context="[tpu-sync] start controller"):
             if dist.get_rank() == 0:
                 module = _controller_module()
                 self._controller = module.RaidenController(port=0)
                 self._controller_server = module.RaidenControllerServer(self._controller)
                 port = self._controller_server.start()
-                self._controller_address = f"{_local_ip()}:{port}"
+                self._controller_address = f"{NodeProbeMixin._get_node_ip()}:{port}"
                 logger.info("[tpu-sync] RaidenController started at %s", self._controller_address)
         address = [self._controller_address]
         dist.broadcast_object_list(address, src=0, group=get_gloo_group())
@@ -177,10 +235,11 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         tensors = [[t] for _, t, _ in local_weights]
         if signature == self._signature:
             self._synchronizer.bind_weights(tensors)
+            self._weights_bound = True
             return
-        bind_ip = _local_ip()
+        bind_ip = NodeProbeMixin._get_node_ip()
         self._synchronizer = _new_weight_synchronizer(tensors, parallelism=self._parallelism, bind_ip=bind_ip)
-        self._signature = signature
+        self._weights_bound = True
         fsdp_size = max([1] + [block[0] for _, _, block in local_weights if block is not None])
         data_addr = _pick_data_endpoint(self._synchronizer, bind_ip, dist.get_rank())
         _controller_module().RaidenControllerClientFacade(
@@ -193,6 +252,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             variables=[_trainer_variable(i, name, t, block) for i, (name, t, block) in enumerate(local_weights)],
             mesh_axes=["fsdp", "tp"],
         )
+        self._signature = signature
 
     def _push(
         self,
@@ -264,6 +324,8 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                 f"[tpu-sync] transfer sync#{sync_uuid} timed out after "
                 f"{self.args.update_weight_engine_request_timeout}s"
             )
+            # RaidenController.start_transfer returns one aggregate RaidenFuture without per-unit status,
+            # so mark every participating engine errored to avoid installing partial/mixed weight versions.
             for updater in updaters:
                 if not updater.is_errored:
                     updater.mark_errored(err)
@@ -384,13 +446,10 @@ def _wait_for_registration(controller, units: list, *, timeout_s: float = 120.0)
 
 
 def _pick_data_endpoint(ws, fallback_ip: str, rank: int) -> str:
-    try:
-        eps = ws.get_local_endpoints()
-        endpoints = [ep["endpoint"] for ep in eps if ep.get("endpoint")]
-        if endpoints:
-            return endpoints[rank % len(endpoints)]
-    except Exception:
-        pass
+    eps = ws.get_local_endpoints()
+    endpoints = [ep["endpoint"] for ep in eps if ep.get("endpoint")]
+    if endpoints:
+        return endpoints[rank % len(endpoints)]
     return f"{fallback_ip}:{ws.local_port}"
 
 
@@ -422,7 +481,3 @@ def _unit_id(job_name: str, rank: int):
 
 def _engine_job_name(cell_id: str) -> str:
     return f"engine-{cell_id}"
-
-
-def _local_ip() -> str:
-    return (os.environ.get(MILES_HOST_IP_ENV) or os.environ.get("POD_IP") or get_current_node_ip()).strip("[]")

@@ -1,4 +1,4 @@
-"""CPU unit tests for UpdateWeightTpuSync protocol, factory dispatch, and arg validation."""
+"""CPU unit tests for UpdateWeightTpuSync protocol, factory dispatch, and DTensor collection."""
 
 from __future__ import annotations
 
@@ -10,13 +10,21 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.testing._internal.distributed.fake_pg import FakeStore
 
+from miles.backends.training_utils.checkpoint.adapter.adapter_state import RanksFailedError
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol
 from miles.backends.training_utils.weight_update.protocols import tpu_sync as proto_mod
 from miles.backends.training_utils.weight_update.protocols.tpu_sync import (
     UpdateWeightTpuSync,
+    _fsdp_dim0_block,
     _full_shape,
     _gather_and_validate_manifest,
+    _pick_data_endpoint,
 )
 
 
@@ -82,14 +90,6 @@ class _FakeEngine:
         return {"success": True}
 
 
-class _FakeIterator:
-    def __init__(self, weights) -> None:
-        self._weights = weights
-
-    def iter_local_weights(self):
-        return iter(self._weights)
-
-
 def _tpu_sync_args(**overrides) -> Namespace:
     defaults = dict(
         update_weight_transfer_mode="tpu-sync",
@@ -105,12 +105,105 @@ def _tpu_sync_args(**overrides) -> Namespace:
     return Namespace(**defaults)
 
 
+def _run_sync(protocol: UpdateWeightTpuSync, buckets: list[list[tuple[str, torch.Tensor]]], version: int = 1) -> None:
+    assert protocol.begin_sync(version, lambda **_: iter(()))
+    for bucket in buckets:
+        protocol.send_bucket(bucket)
+    protocol.after_base_weights()
+
+
+def _patch_protocol_runtime(
+    ctrl: _FakeController,
+    created_ws: list[_FakeSynchronizer],
+    *,
+    registered_vars: list | None = None,
+):
+    class _FakeFacade:
+        def __init__(self, address: str, name_resolver=None) -> None:
+            self.address = address
+
+        def register_work_unit(self, unit_id, *_args, variables=None, **_kwargs) -> None:
+            ctrl.registered.add(unit_id)
+            if registered_vars is not None and variables is not None:
+                registered_vars.extend(variables)
+
+    def _make_ws(tensors, *, parallelism: int, bind_ip: str) -> _FakeSynchronizer:
+        ws = _FakeSynchronizer(tensors, parallelism=parallelism, bind_ip=bind_ip)
+        created_ws.append(ws)
+        return ws
+
+    fake_ctrl_module = SimpleNamespace(
+        RaidenController=lambda port=0: ctrl,
+        RaidenControllerServer=_FakeControllerServer,
+        RaidenControllerClientFacade=_FakeFacade,
+        RaidenMemoryType=SimpleNamespace(DRAM="DRAM"),
+    )
+    return (
+        patch.object(proto_mod, "_controller_module", return_value=fake_ctrl_module),
+        patch.object(proto_mod, "_new_weight_synchronizer", side_effect=_make_ws),
+        patch.object(proto_mod, "_unit_id", side_effect=lambda job, rank: f"{job}/{rank}"),
+        patch.object(proto_mod, "_trainer_variable", side_effect=lambda i, n, t, b: (i, n, tuple(t.shape), b)),
+        patch.object(proto_mod.NodeProbeMixin, "_get_node_ip", return_value="127.0.0.1"),
+        patch.object(proto_mod.current_platform, "current_device", return_value=torch.device("cpu")),
+        patch("miles.backends.fsdp_utils.dtensor.current_platform.current_device", return_value=torch.device("cpu")),
+        patch.object(proto_mod, "get_gloo_group", return_value=None),
+        patch("miles.backends.training_utils.checkpoint.adapter.adapter_state.gloo_group", return_value=None),
+        patch("torch.distributed.get_rank", return_value=0),
+        patch("torch.distributed.get_world_size", return_value=1),
+        patch("torch.distributed.barrier"),
+        patch("torch.distributed.all_gather_object", side_effect=lambda out, obj, group=None: out.__setitem__(0, obj)),
+        patch("torch.distributed.broadcast_object_list"),
+    )
+
+
+@pytest.fixture
+def rank_1_of_4_mesh():
+    dist.init_process_group("fake", rank=1, world_size=4, store=FakeStore())
+    try:
+        yield init_device_mesh("cpu", (4,))
+    finally:
+        dist.destroy_process_group()
+
+
 def test_factory_dispatches_tpu_sync() -> None:
     args = _tpu_sync_args()
     protocol = get_weight_transfer_protocol(args)
     assert isinstance(protocol, UpdateWeightTpuSync)
-    assert protocol.streams_buckets is False
+    assert protocol.required_placement == WeightUpdatePlacement(gather_pp=False, gather_ep=False, gather_fsdp=False)
     assert protocol.use_weight_update_session is True
+
+
+def test_fsdp_dim0_block(rank_1_of_4_mesh) -> None:
+    def _dtensor(shape: tuple[int, ...], local_shape: tuple[int, ...], placements, mesh=rank_1_of_4_mesh) -> DTensor:
+        return DTensor.from_local(
+            torch.zeros(local_shape),
+            mesh,
+            placements,
+            shape=shape,
+            stride=torch.empty(shape).stride(),
+            run_check=False,
+        )
+
+    # Non-DTensor and 1D tensors always gather whole (None).
+    assert _fsdp_dim0_block(torch.zeros(8, 16)) is None
+    assert _fsdp_dim0_block(_dtensor((8,), (2,), [Shard(0)])) is None
+
+    # 1D mesh (4,) on rank 1: even dim-0 split vs. uneven split vs. non-dim-0 placements.
+    assert _fsdp_dim0_block(_dtensor((8, 16), (2, 16), [Shard(0)])) == (4, 1)
+    assert _fsdp_dim0_block(_dtensor((6, 16), (2, 16), [Shard(0)])) is None
+    assert _fsdp_dim0_block(_dtensor((8, 16), (8, 16), [Replicate()])) is None
+    assert _fsdp_dim0_block(_dtensor((8, 16), (8, 4), [Shard(1)])) is None
+    assert _fsdp_dim0_block(_dtensor((8, 4), (8, 1), [Shard(1)])) is None
+
+    # 2D mesh (edp_shard=2, ep=2) on rank 1 -> mesh coordinate (0, 1).
+    mesh_2d = init_device_mesh("cpu", (2, 2), mesh_dim_names=("edp_shard", "ep"))
+    assert _fsdp_dim0_block(_dtensor((8, 16), (2, 16), [Shard(0), Shard(0)], mesh_2d)) == (4, 1)
+    assert _fsdp_dim0_block(_dtensor((256, 32, 16), (64, 32, 16), [Shard(0), Shard(0)], mesh_2d)) == (4, 1)
+    assert _fsdp_dim0_block(_dtensor((6, 16), (1, 16), [Shard(0), Shard(0)], mesh_2d)) is None
+    assert _fsdp_dim0_block(_dtensor((8, 16), (4, 16), [Replicate(), Shard(0)], mesh_2d)) == (2, 1)
+    assert _fsdp_dim0_block(_dtensor((8, 16), (4, 16), [Shard(0), Replicate()], mesh_2d)) == (2, 0)
+    assert _fsdp_dim0_block(_dtensor((8, 16), (4, 8), [Shard(0), Shard(1)], mesh_2d)) is None
+    assert _fsdp_dim0_block(_dtensor((8, 16), (8, 8), [Replicate(), Shard(1)], mesh_2d)) is None
 
 
 def test_full_shape_and_manifest_preserve_mixed_dtypes() -> None:
@@ -138,83 +231,98 @@ def test_full_shape_and_manifest_preserve_mixed_dtypes() -> None:
     }
 
 
-def test_transfer_lifecycle_sync1_and_sync2_with_release_hbm() -> None:
-    protocol = UpdateWeightTpuSync(
-        _tpu_sync_args(
-            tpu_sync_release_staging_hbm=True,
-            update_weight_engine_request_timeout=45.0,
-        )
-    )
-
-    created_controllers: list[_FakeController] = []
-    created_ws: list[_FakeSynchronizer] = []
-
-    class _FakeFacade:
-        def __init__(self, address: str, name_resolver=None) -> None:
-            self.address = address
-
-        def register_work_unit(self, unit_id, *_args, **_kwargs) -> None:
-            created_controllers[-1].registered.add(unit_id)
-
-    def _make_controller(port: int = 0) -> _FakeController:
-        c = _FakeController(port=port)
-        created_controllers.append(c)
-        return c
-
-    def _make_ws(tensors, *, parallelism: int, bind_ip: str) -> _FakeSynchronizer:
-        ws = _FakeSynchronizer(tensors, parallelism=parallelism, bind_ip=bind_ip)
-        created_ws.append(ws)
-        return ws
-
-    fake_ctrl_module = SimpleNamespace(
-        RaidenController=_make_controller,
-        RaidenControllerServer=_FakeControllerServer,
-        RaidenControllerClientFacade=_FakeFacade,
-        RaidenMemoryType=SimpleNamespace(DRAM="DRAM"),
-    )
-
-    # Pre-create controller reference for engine mock registration.
-    placeholder_ctrl = _make_controller()
-    engine = _FakeEngine(placeholder_ctrl)
-    created_controllers.clear()
-
-    def _reuse_controller(port: int = 0) -> _FakeController:
-        created_controllers.append(placeholder_ctrl)
-        return placeholder_ctrl
-
-    fake_ctrl_module.RaidenController = _reuse_controller
-
+def test_send_bucket_keeps_dim0_shards_local_and_sorts_for_layer_idx(rank_1_of_4_mesh) -> None:
+    """Dim-0 sharded DTensors stay local (no full gather), and buckets are sorted by name before bind."""
+    ctrl = _FakeController()
+    engine = _FakeEngine(ctrl)
+    protocol = UpdateWeightTpuSync(_tpu_sync_args())
     protocol.connect(
         rollout_engines=[engine],
         engine_gpu_counts=[4],
         engine_gpu_offsets=[0],
         engine_cell_ids=["cell-0"],
         parallel_state=None,
-        placement=None,
+        placement=protocol.required_placement,
         selector="all",
     )
 
-    weights = [
-        ("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16), (2, 0)),
-        ("model.layers.0.linear_attn.A_log", torch.ones(16, dtype=torch.float32), None),
-    ]
-    iterator = _FakeIterator(weights)
+    sharded_weight = DTensor.from_local(
+        torch.ones(2, 8, dtype=torch.bfloat16),
+        rank_1_of_4_mesh,
+        [Shard(0)],
+        shape=(8, 8),
+        stride=(8, 1),
+        run_check=False,
+    )
+    plain_tower = torch.ones(4, dtype=torch.float32)
+    gathered_calls: list[str] = []
 
-    with (
-        patch.object(proto_mod, "_controller_module", return_value=fake_ctrl_module),
-        patch.object(proto_mod, "_new_weight_synchronizer", side_effect=_make_ws),
-        patch.object(proto_mod, "_unit_id", side_effect=lambda job, rank: f"{job}/{rank}"),
-        patch.object(proto_mod, "_trainer_variable", side_effect=lambda i, n, t, b: (i, n, tuple(t.shape), b)),
-        patch.object(proto_mod, "_local_ip", return_value="127.0.0.1"),
-        patch.object(proto_mod, "get_gloo_group", return_value=None),
-        patch("torch.distributed.get_rank", return_value=0),
-        patch("torch.distributed.get_world_size", return_value=1),
-        patch("torch.distributed.barrier"),
-        patch("torch.distributed.all_gather_object", side_effect=lambda out, obj, group=None: out.__setitem__(0, obj)),
-        patch("torch.distributed.broadcast_object_list"),
-    ):
+    def _fake_gather(t):
+        gathered_calls.append(str(tuple(t.shape)))
+        return t
+
+    created_ws: list[_FakeSynchronizer] = []
+    registered_vars: list = []
+    # Deliver buckets out of alphabetical order (tower first, then model weight).
+    buckets = [
+        [("visual.blocks.0.norm.weight", plain_tower)],
+        [("model.layers.0.weight", sharded_weight)],
+    ]
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws, registered_vars=registered_vars):
+            stack.enter_context(ctx)
+        stack.enter_context(patch.object(proto_mod, "gather_full_param", side_effect=_fake_gather))
+        _run_sync(protocol, buckets)
+
+    # Only the plain tower went through gather_full_param; the dim-0 DTensor stayed local.
+    assert gathered_calls == ["(4,)"]
+    assert registered_vars == [
+        (0, "model.layers.0.weight", (2, 8), (4, 1)),
+        (1, "visual.blocks.0.norm.weight", (4,), None),
+    ]
+    assert engine.calls[0][1]["weight_shapes"] == {
+        "model.layers.0.weight": [8, 8],
+        "visual.blocks.0.norm.weight": [4],
+    }
+    assert engine.calls[0][1]["weight_dtypes"] == {
+        "model.layers.0.weight": "bfloat16",
+        "visual.blocks.0.norm.weight": "float32",
+    }
+    assert protocol._collected_weights == []
+
+
+def test_transfer_lifecycle_sync1_and_sync2_with_release_hbm() -> None:
+    ctrl = _FakeController()
+    engine = _FakeEngine(ctrl)
+    protocol = UpdateWeightTpuSync(
+        _tpu_sync_args(
+            tpu_sync_release_staging_hbm=True,
+            update_weight_engine_request_timeout=45.0,
+        )
+    )
+    protocol.connect(
+        rollout_engines=[engine],
+        engine_gpu_counts=[4],
+        engine_gpu_offsets=[0],
+        engine_cell_ids=["cell-0"],
+        parallel_state=None,
+        placement=protocol.required_placement,
+        selector="all",
+    )
+
+    buckets = [
+        [("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))],
+        [("model.layers.0.linear_attn.A_log", torch.ones(16, dtype=torch.float32))],
+    ]
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+
         # Sync #1: init_receiver -> start_transfer -> install -> unbind.
-        protocol.transfer(iterator)
+        _run_sync(protocol, buckets, version=1)
         assert [h for h, _ in engine.calls] == [
             "tpu_sync.init_receiver",
             "tpu_sync.install",
@@ -225,7 +333,7 @@ def test_transfer_lifecycle_sync1_and_sync2_with_release_hbm() -> None:
 
         engine.calls.clear()
         # Sync #2: prepare_receive -> start_transfer -> install -> unbind.
-        protocol.transfer(iterator)
+        _run_sync(protocol, buckets, version=2)
         assert [h for h, _ in engine.calls] == [
             "tpu_sync.prepare_receive",
             "tpu_sync.install",
@@ -235,46 +343,12 @@ def test_transfer_lifecycle_sync1_and_sync2_with_release_hbm() -> None:
 
         engine.calls.clear()
         # Sync #3: same steady-state cycle.
-        protocol.transfer(iterator)
+        _run_sync(protocol, buckets, version=3)
         assert [h for h, _ in engine.calls] == [
             "tpu_sync.prepare_receive",
             "tpu_sync.install",
         ]
-        assert len(placeholder_ctrl.transfers) == 3
-
-
-def _patch_protocol_runtime(ctrl: _FakeController, created_ws: list[_FakeSynchronizer]):
-    class _FakeFacade:
-        def __init__(self, address: str, name_resolver=None) -> None:
-            self.address = address
-
-        def register_work_unit(self, unit_id, *_args, **_kwargs) -> None:
-            ctrl.registered.add(unit_id)
-
-    def _make_ws(tensors, *, parallelism: int, bind_ip: str) -> _FakeSynchronizer:
-        ws = _FakeSynchronizer(tensors, parallelism=parallelism, bind_ip=bind_ip)
-        created_ws.append(ws)
-        return ws
-
-    fake_ctrl_module = SimpleNamespace(
-        RaidenController=lambda port=0: ctrl,
-        RaidenControllerServer=_FakeControllerServer,
-        RaidenControllerClientFacade=_FakeFacade,
-        RaidenMemoryType=SimpleNamespace(DRAM="DRAM"),
-    )
-    return (
-        patch.object(proto_mod, "_controller_module", return_value=fake_ctrl_module),
-        patch.object(proto_mod, "_new_weight_synchronizer", side_effect=_make_ws),
-        patch.object(proto_mod, "_unit_id", side_effect=lambda job, rank: f"{job}/{rank}"),
-        patch.object(proto_mod, "_trainer_variable", side_effect=lambda i, n, t, b: (i, n, tuple(t.shape), b)),
-        patch.object(proto_mod, "_local_ip", return_value="127.0.0.1"),
-        patch.object(proto_mod, "get_gloo_group", return_value=None),
-        patch("torch.distributed.get_rank", return_value=0),
-        patch("torch.distributed.get_world_size", return_value=1),
-        patch("torch.distributed.barrier"),
-        patch("torch.distributed.all_gather_object", side_effect=lambda out, obj, group=None: out.__setitem__(0, obj)),
-        patch("torch.distributed.broadcast_object_list"),
-    )
+        assert len(ctrl.transfers) == 3
 
 
 def test_fault_tolerance_skips_errored_engine_and_excludes_from_dst_units() -> None:
@@ -303,10 +377,10 @@ def test_fault_tolerance_skips_errored_engine_and_excludes_from_dst_units() -> N
         engine_gpu_offsets=[0, 4],
         engine_cell_ids=["cell-0", "cell-1"],
         parallel_state=None,
-        placement=None,
+        placement=protocol.required_placement,
         selector="all",
     )
-    iterator = _FakeIterator([("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16), (2, 0))])
+    buckets = [[("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))]]
     created_ws: list[_FakeSynchronizer] = []
 
     with contextlib.ExitStack() as stack:
@@ -314,14 +388,14 @@ def test_fault_tolerance_skips_errored_engine_and_excludes_from_dst_units() -> N
             stack.enter_context(ctx)
 
         # Sync #1: both engines healthy -> 8 dst_units.
-        protocol.transfer(iterator)
+        _run_sync(protocol, buckets, version=1)
         assert len(ctrl.transfers[-1]["dst_units"]) == 8
 
         # Sync #2: cell-1 fails during prepare_receive -> skipped and omitted from dst_units.
         eng0.calls.clear()
         eng1.calls.clear()
         fail_handlers[1].add("tpu_sync.prepare_receive")
-        protocol.transfer(iterator)
+        _run_sync(protocol, buckets, version=2)
         assert not protocol.cell_updaters_of_cell_id["cell-0"].is_errored
         assert protocol.cell_updaters_of_cell_id["cell-1"].is_errored
         assert ctrl.transfers[-1]["dst_units"] == [f"engine-cell-0/{r}" for r in range(4)]
@@ -330,8 +404,8 @@ def test_fault_tolerance_skips_errored_engine_and_excludes_from_dst_units() -> N
 
         # Sync #3: if the last remaining healthy engine also fails, transfer raises.
         fail_handlers[0].add("tpu_sync.prepare_receive")
-        with pytest.raises(RuntimeError, match="failed on all rollout engines"):
-            protocol.transfer(iterator)
+        with pytest.raises(RanksFailedError, match="failed on all rollout engines"):
+            _run_sync(protocol, buckets, version=3)
 
 
 def test_fail_fast_raises_on_single_engine_rejection_without_ft() -> None:
@@ -351,17 +425,17 @@ def test_fail_fast_raises_on_single_engine_rejection_without_ft() -> None:
         engine_gpu_offsets=[0, 4],
         engine_cell_ids=["cell-0", "cell-1"],
         parallel_state=None,
-        placement=None,
+        placement=protocol.required_placement,
         selector="all",
     )
-    iterator = _FakeIterator([("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16), (2, 0))])
+    buckets = [[("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))]]
     created_ws: list[_FakeSynchronizer] = []
 
     with contextlib.ExitStack() as stack:
         for ctx in _patch_protocol_runtime(ctrl, created_ws):
             stack.enter_context(ctx)
-        with pytest.raises(RuntimeError, match="rejected by cell cell-1"):
-            protocol.transfer(iterator)
+        with pytest.raises(RanksFailedError, match="rejected by cell cell-1"):
+            _run_sync(protocol, buckets)
 
 
 def test_cross_rank_manifest_mismatch_raises_before_bind() -> None:
@@ -375,12 +449,10 @@ def test_cross_rank_manifest_mismatch_raises_before_bind() -> None:
         engine_gpu_offsets=[0],
         engine_cell_ids=["cell-0"],
         parallel_state=None,
-        placement=None,
+        placement=protocol.required_placement,
         selector="all",
     )
-    rank0_weights = [
-        ("model.layers.0.mlp.experts.0.gate_proj.weight", torch.ones(4, 8, dtype=torch.bfloat16), None),
-    ]
+    rank0_buckets = [[("model.layers.0.mlp.experts.0.gate_proj.weight", torch.ones(4, 8, dtype=torch.bfloat16))]]
     rank1_manifest = [
         ("model.layers.0.mlp.experts.1.gate_proj.weight", [4, 8], "bfloat16"),
     ]
@@ -396,9 +468,10 @@ def test_cross_rank_manifest_mismatch_raises_before_bind() -> None:
         stack.enter_context(patch("torch.distributed.get_world_size", return_value=2))
         stack.enter_context(patch("torch.distributed.all_gather_object", side_effect=_fake_all_gather))
         with pytest.raises(ValueError, match="weight manifest mismatch between rank 0 and rank 1"):
-            protocol.transfer(_FakeIterator(rank0_weights))
+            _run_sync(protocol, rank0_buckets)
     assert created_ws == []
     assert eng.calls == []
+    assert protocol._collected_weights == []
 
 
 @pytest.mark.parametrize("enable_ft", [False, True])
@@ -423,22 +496,72 @@ def test_transfer_wait_timeout_marks_cells_errored_or_raises(enable_ft: bool) ->
         engine_gpu_offsets=[0, 4],
         engine_cell_ids=["cell-0", "cell-1"],
         parallel_state=None,
-        placement=None,
+        placement=protocol.required_placement,
         selector="all",
     )
-    iterator = _FakeIterator([("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16), (2, 0))])
+    buckets = [[("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))]]
     created_ws: list[_FakeSynchronizer] = []
 
     with contextlib.ExitStack() as stack:
         for ctx in _patch_protocol_runtime(ctrl, created_ws):
             stack.enter_context(ctx)
         if enable_ft:
-            protocol.transfer(iterator)
+            _run_sync(protocol, buckets)
             assert protocol.cell_updaters_of_cell_id["cell-0"].is_errored
             assert protocol.cell_updaters_of_cell_id["cell-1"].is_errored
             assert [h for h, _ in eng0.calls] == ["tpu_sync.init_receiver"]
             assert [h for h, _ in eng1.calls] == ["tpu_sync.init_receiver"]
         else:
-            with pytest.raises(TimeoutError, match="timed out after 0.05s"):
-                protocol.transfer(iterator)
+            with pytest.raises(RanksFailedError, match="timed out after 0.05s") as exc_info:
+                _run_sync(protocol, buckets)
+            assert isinstance(exc_info.value.__cause__, TimeoutError)
     assert created_ws[0].events == ["unbind"]
+    assert protocol._collected_weights == []
+
+
+def test_pick_data_endpoint_raises_on_error_and_falls_back_when_empty() -> None:
+    ws_ok = SimpleNamespace(
+        local_port=41000,
+        get_local_endpoints=lambda: [{"endpoint": "10.0.0.1:5000"}, {"endpoint": "10.0.0.2:5001"}],
+    )
+    assert _pick_data_endpoint(ws_ok, "127.0.0.1", rank=0) == "10.0.0.1:5000"
+    assert _pick_data_endpoint(ws_ok, "127.0.0.1", rank=3) == "10.0.0.2:5001"
+
+    ws_empty = SimpleNamespace(local_port=41000, get_local_endpoints=lambda: [])
+    assert _pick_data_endpoint(ws_empty, "127.0.0.1", rank=0) == "127.0.0.1:41000"
+
+    def _boom():
+        raise RuntimeError("NIC probe failed")
+
+    ws_broken = SimpleNamespace(local_port=41000, get_local_endpoints=_boom)
+    with pytest.raises(RuntimeError, match="NIC probe failed"):
+        _pick_data_endpoint(ws_broken, "127.0.0.1", rank=0)
+
+
+def test_bind_registration_failure_unbinds_and_does_not_cache_signature() -> None:
+    """If get_local_endpoints or register_work_unit fails after WeightSynchronizer creation, unbind and retry cleanly."""
+    ctrl = _FakeController()
+    eng = _FakeEngine(ctrl)
+    protocol = UpdateWeightTpuSync(_tpu_sync_args())
+    protocol.connect(
+        rollout_engines=[eng],
+        engine_gpu_counts=[4],
+        engine_gpu_offsets=[0],
+        engine_cell_ids=["cell-0"],
+        parallel_state=None,
+        placement=protocol.required_placement,
+        selector="all",
+    )
+    buckets = [[("model.layers.0.weight", torch.ones(4, 8, dtype=torch.bfloat16))]]
+    created_ws: list[_FakeSynchronizer] = []
+
+    with contextlib.ExitStack() as stack:
+        for ctx in _patch_protocol_runtime(ctrl, created_ws):
+            stack.enter_context(ctx)
+        stack.enter_context(patch.object(proto_mod, "_pick_data_endpoint", side_effect=RuntimeError("endpoint boom")))
+        with pytest.raises(RanksFailedError, match="endpoint boom"):
+            _run_sync(protocol, buckets)
+
+    assert created_ws[0].events == ["unbind"]
+    assert protocol._signature is None
+    assert protocol._collected_weights == []

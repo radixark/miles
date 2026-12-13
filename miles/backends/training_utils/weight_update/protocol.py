@@ -29,7 +29,6 @@ class WeightTransferProtocol(ABC):
     # Opt in only when separate instances own independent transfer state.
     supports_receiver_pools: ClassVar[bool] = False
     use_weight_update_session: ClassVar[bool] = True
-    streams_buckets: ClassVar[bool] = True
     needs_base_resync_for_lora: bool = False
 
     def __init__(self, args: Namespace) -> None:
@@ -63,10 +62,6 @@ class WeightTransferProtocol(ABC):
 
     @abstractmethod
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None: ...
-
-    def transfer(self, hf_weight_iterator) -> None:
-        """Transfer all base weights directly when ``streams_buckets`` is False."""
-        raise NotImplementedError
 
     def after_base_weights(self) -> None:  # noqa: B027 — optional hook
         """Hook after the base-weight stream completes (e.g. await in-flight writes)."""

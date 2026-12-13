@@ -1265,17 +1265,6 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
         )
 
 
-_TPU_SYNC_GROUPED_MOE_MODELS = frozenset({"qwen3_5", "qwen3_6", "qwen3_8"})
-
-
-def _is_moe_hf_config(hf_checkpoint: str) -> bool:
-    hf_config = load_hf_config(hf_checkpoint).get_text_config()
-    return any(
-        getattr(hf_config, name, None)  # config-access-exempt: model families name the expert count differently
-        for name in ("n_routed_experts", "num_experts", "num_local_experts")
-    )
-
-
 def miles_validate_args(args):
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
@@ -1821,12 +1810,6 @@ def miles_validate_args(args):
         assert (
             not args.sglang_speculative_algorithm and not args.enable_mtp_training
         ), "tpu-sync weight transfer does not support speculative decoding / MTP yet."
-        is_moe = _is_moe_hf_config(args.hf_checkpoint)
-        assert not is_moe or args.titan_model_name in _TPU_SYNC_GROUPED_MOE_MODELS, (
-            f"tpu-sync weight transfer currently supports MoE models with grouped HF expert tensors "
-            f"({', '.join(sorted(_TPU_SYNC_GROUPED_MOE_MODELS))}) only; got --titan-model-name "
-            f"{args.titan_model_name!r}, whose adapter splits experts per rank."
-        )
 
     if args.update_weight_transfer_mode == "ici":
         assert (
@@ -1839,7 +1822,11 @@ def miles_validate_args(args):
             not args.use_critic
         ), "ICI weight transfer joins one trainer job to the slice; a critic would be a second."
         assert not args.use_fault_tolerance, "ICI weight transfer cannot reconnect a restarted engine to the slice."
-        is_moe = _is_moe_hf_config(args.hf_checkpoint)
+        hf_config = load_hf_config(args.hf_checkpoint).get_text_config()
+        is_moe = any(
+            getattr(hf_config, name, None)  # config-access-exempt: model families name the expert count differently
+            for name in ("n_routed_experts", "num_experts", "num_local_experts")
+        )
         # trainer rank i sends only its own experts, so engine rank i % k of every engine must own exactly those: an
         # engine is one expert shard group, all trainer ranks or, under HSDP, one replica's dp_shard ranks
         trainer_ranks = args.actor_num_nodes * args.actor_num_gpus_per_node

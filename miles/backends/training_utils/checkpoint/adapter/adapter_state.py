@@ -94,7 +94,7 @@ class RanksFailedError(RuntimeError):
     pass
 
 
-def raise_if_any_rank_failed(error: BaseException | None) -> None:
+def raise_if_any_rank_failed(error: BaseException | None, *, context: str = "adapter checkpoint") -> None:
     if isinstance(error, RanksFailedError):
         # every rank raised it from the same agreement; gathering it again would nest N copies of it
         raise error
@@ -110,21 +110,21 @@ def raise_if_any_rank_failed(error: BaseException | None) -> None:
         if e is not None:
             ranks_by_error.setdefault(str(e), []).append(str(rank))
     if ranks_by_error:
-        message = "adapter checkpoint failed: " + "; ".join(
+        message = f"{context} failed: " + "; ".join(
             f"rank {','.join(ranks)}: {e}" for e, ranks in ranks_by_error.items()
         )
         raise RanksFailedError(message) from error
 
 
 @contextmanager
-def agree_on_failure_context():
+def agree_on_failure_context(*, context: str = "adapter checkpoint"):
     """Every rank leaves together: a failure on any rank raises ``RanksFailedError`` on all of them."""
     error = None
     try:
         yield
     except Exception as exc:
         error = exc
-    raise_if_any_rank_failed(error)
+    raise_if_any_rank_failed(error, context=context)
 
 
 def _agree_on_step(step: int | None) -> int:
