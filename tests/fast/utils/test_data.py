@@ -80,15 +80,16 @@ def test_mixed_dataset_uses_processor_only_for_structured_prompts(tmp_path) -> N
     assert processor.prompts == [multimodal_prompt]
 
 
-def test_token_space_dataset_keeps_ordered_media_refs_without_a_processor(tmp_path) -> None:
+def test_token_space_dataset_keeps_ordered_media_refs_without_a_processor(tmp_path, monkeypatch) -> None:
     first, second = tmp_path / "first.png", tmp_path / "second.png"
     first.write_bytes(b"first")
     second.write_bytes(b"second")
+    monkeypatch.chdir(tmp_path)
     multimodal_prompt = [
         {
             "role": "user",
             "content": [
-                {"type": "image", "image": str(second)},
+                {"type": "image", "image": "second.png"},
                 {"type": "text", "text": "Compare it with"},
                 {"type": "image", "image": f"file://{first}"},
             ],
@@ -107,7 +108,8 @@ def test_token_space_dataset_keeps_ordered_media_refs_without_a_processor(tmp_pa
         token_space_processing=True,
     )
 
-    assert dataset.samples[0].prompt == multimodal_prompt
+    content = dataset.samples[0].prompt[0]["content"]
+    assert [part.get("image") for part in content] == [str(second), None, str(first)]
     assert dataset.samples[0].multimodal_inputs == {"images": [str(second), str(first)]}
 
 
