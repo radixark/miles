@@ -65,6 +65,8 @@ KIMI_K3_ENV = {
     # Kimi-K3 DCP + DSPARK requires static ragged verify mode.
     "SGLANG_RAGGED_VERIFY_MODE": "static",
     "NVSHMEM_DISABLE_NCCL": "1",
+    # Copy rank-local MoE slices into contiguous CPU buffers before H2D during weight loading.
+    "SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D": "1",
 }
 
 # Fake QDQ supplies NVFP4 expert weights; TE runs BF16 forward and backward GEMMs.
@@ -483,7 +485,11 @@ def execute():
         "--sglang-cuda-graph-max-bs-decode 256 "
         "--sglang-max-running-requests 64 "
         f"--sglang-chunked-prefill-size {2048 * ROLLOUT_GPUS_PER_ENGINE} "
-        "--sglang-watchdog-timeout 3600 "
+        # Prefetch checkpoint shards once into shared OS page cache across ranks.
+        "--sglang-weight-loader-prefetch-checkpoints "
+        "--sglang-weight-loader-prefetch-num-threads 4 "
+        # Leave headroom above SGLang's 300 s default watchdog for gpu-delta edge cases.
+        "--sglang-watchdog-timeout 600 "
         # Frozen DSPARK drafter retains its shipped BF16 weights without conversion.
         "--sglang-speculative-algorithm DSPARK "
         f"--sglang-speculative-draft-model-path {MODEL_DIR}/{DSPARK_4LAYER_MODEL_NAME} "
