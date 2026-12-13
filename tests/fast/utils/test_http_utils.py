@@ -1144,3 +1144,25 @@ class TestAiohttpRolloutClient:
             assert all(r == {"ok": True} for r in results)
         finally:
             await runner.cleanup()
+
+    async def test_json_serialization_matches_httpx_compact_utf8_and_rejects_nan(self) -> None:
+        """Matches httpx's compact non-ASCII JSON encoding and allow_nan=False contract."""
+        received_bodies: list[bytes] = []
+
+        async def handle_echo(request: web.Request) -> web.Response:
+            received_bodies.append(await request.read())
+            return web.json_response({"ok": True})
+
+        app = web.Application()
+        app.router.add_post("/echo", handle_echo)
+        runner, base_url = await self._start_server(app)
+        try:
+            async with http_utils._AiohttpRolloutClient(max_connections=8) as client:
+                payload = {"tokens": [1, 2, 3], "text": "你好"}
+                resp = await client.post(f"{base_url}/echo", json=payload)
+                assert resp.is_success
+                assert received_bodies == [b'{"tokens":[1,2,3],"text":"\xe4\xbd\xa0\xe5\xa5\xbd"}']
+                with pytest.raises(ValueError):
+                    await client.post(f"{base_url}/echo", json={"bad": float("nan")})
+        finally:
+            await runner.cleanup()

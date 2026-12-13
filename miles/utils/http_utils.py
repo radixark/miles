@@ -11,6 +11,7 @@ import subprocess
 import time
 import urllib.parse
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import Any
 
 import aiohttp
@@ -25,6 +26,7 @@ NO_RETRY_HEADER = "x-should-retry"
 
 _CONNECT_ATTEMPT_TIMEOUT_SECONDS = 1.0
 _CONNECT_RETRY_INTERVAL_SECONDS = 0.5
+_ROLLOUT_JSON_SERIALIZE = partial(json.dumps, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 class ResponseDecodeError(ValueError):
@@ -346,11 +348,11 @@ class _AiohttpStreamResponse:
 class _AiohttpRolloutClient:
     """High-concurrency aiohttp client for rollout traffic.
 
-    httpcore's AsyncConnectionPool scans its connection list in O(N^2) per pool transition
-    (O(N^3) across a wave of N concurrent requests), which stalls RolloutExecutor's single-threaded
-    event loop for tens of seconds at thousands of concurrent rollout requests. aiohttp's
-    TCPConnector pools connections in O(1) deques while preserving Miles's httpx error and
-    streaming contracts.
+    httpcore's AsyncConnectionPool scans its connection list in worst-case O(N^2) per pool
+    transition (worst-case O(N^3) / empirically ~N^2 per wave of N concurrent requests), which
+    stalls RolloutExecutor's single-threaded event loop for tens of seconds at thousands of
+    concurrent rollout requests. aiohttp's TCPConnector pools connections in O(1) deques while
+    preserving Miles's httpx error, JSON serialization, and streaming contracts.
     """
 
     def __init__(self, *, max_connections: int) -> None:
@@ -377,6 +379,7 @@ class _AiohttpRolloutClient:
                 connector=connector,
                 timeout=aiohttp.ClientTimeout(total=None),
                 cookie_jar=aiohttp.DummyCookieJar(),
+                json_serialize=_ROLLOUT_JSON_SERIALIZE,
             )
         return self._session
 
