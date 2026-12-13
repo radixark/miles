@@ -149,11 +149,6 @@ _GROUPED_EXPERTS = ".routed_experts."
 
 def adapter_splits_experts_per_rank(sd_adapter) -> bool:
     """Whether ``sd_adapter`` converts grouped routed experts into per-expert HF keys (which differ per rank)."""
-    declared = getattr(
-        sd_adapter, "splits_experts_per_rank", None
-    )  # config-access-exempt: optional capability flag on a StateDictAdapter
-    if declared is not None:
-        return bool(declared)
     from_hf_map = (
         getattr(sd_adapter, "from_hf_map", None) or {}
     )  # config-access-exempt: StateDictAdapter subclasses expose from_hf_map

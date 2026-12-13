@@ -543,19 +543,6 @@ def test_adapter_splits_experts_per_rank():
     )
     assert titan_weight_iterator.adapter_splits_experts_per_rank(split_adapter) is True
     assert titan_weight_iterator.adapter_splits_experts_per_rank(grouped_adapter) is False
-    # An explicit capability declaration on the adapter takes precedence over map inspection.
-    assert (
-        titan_weight_iterator.adapter_splits_experts_per_rank(
-            SimpleNamespace(splits_experts_per_rank=False, from_hf_map=split_adapter.from_hf_map)
-        )
-        is False
-    )
-    assert (
-        titan_weight_iterator.adapter_splits_experts_per_rank(
-            SimpleNamespace(splits_experts_per_rank=True, from_hf_map=grouped_adapter.from_hf_map)
-        )
-        is True
-    )
 
 
 @pytest.mark.parametrize(

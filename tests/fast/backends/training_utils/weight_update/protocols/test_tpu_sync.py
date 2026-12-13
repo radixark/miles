@@ -15,7 +15,6 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
-from miles.backends.training_utils.checkpoint.adapter.adapter_state import RanksFailedError
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol
 from miles.backends.training_utils.weight_update.protocols import tpu_sync as proto_mod
@@ -26,6 +25,7 @@ from miles.backends.training_utils.weight_update.protocols.tpu_sync import (
     _gather_and_validate_manifest,
     _pick_data_endpoint,
 )
+from miles.utils.distributed_utils import RanksFailedError
 
 
 class _FakeTransfer:
@@ -147,7 +147,7 @@ def _patch_protocol_runtime(
         patch.object(proto_mod.current_platform, "current_device", return_value=torch.device("cpu")),
         patch("miles.backends.fsdp_utils.dtensor.current_platform.current_device", return_value=torch.device("cpu")),
         patch.object(proto_mod, "get_gloo_group", return_value=None),
-        patch("miles.backends.training_utils.checkpoint.adapter.adapter_state.gloo_group", return_value=None),
+        patch("miles.utils.distributed_utils.get_gloo_group", return_value=None),
         patch("torch.distributed.get_rank", return_value=0),
         patch("torch.distributed.get_world_size", return_value=1),
         patch("torch.distributed.barrier"),

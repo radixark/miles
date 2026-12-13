@@ -22,14 +22,13 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 
 from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
-from miles.backends.training_utils.checkpoint.adapter.adapter_state import agree_on_failure_context
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
 from miles.platforms import current_platform
 from miles.utils import async_utils
-from miles.utils.distributed_utils import get_gloo_group
+from miles.utils.distributed_utils import agree_on_failure_context, get_gloo_group
 from miles.utils.misc import NodeProbeMixin
 
 logger = logging.getLogger(__name__)
