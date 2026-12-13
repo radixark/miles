@@ -131,8 +131,8 @@ def test_validation_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
             trainer_hosts="10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4",
             trainer_topology="2,2,2,2",
         )
-    with pytest.raises(ValueError, match="--tp-size"):
-        launcher.ScriptArgs(model_name="Qwen3-4B", tp_size=16, ep_size=1)
+    with pytest.raises(ValueError, match="multiple of 8"):
+        launcher.ScriptArgs(model_name="Qwen3-4B", tp_size=12, ep_size=1)
     with pytest.raises(ValueError, match="--max-running-requests"):
         launcher.ScriptArgs(model_name="Qwen3-4B", max_running_requests=0)
     with pytest.raises(ValueError, match="--ep-size"):
@@ -209,3 +209,157 @@ def test_wait_for_head_port_times_out_loudly(monkeypatch: pytest.MonkeyPatch) ->
         launcher.worker(head_ip="10.0.0.1", node_rank=1)
     assert not any("ray start" in cmd for cmd in seen)
     assert sum(1 for cmd in seen if "socket.create_connection" in cmd) == 60
+
+
+def test_multihost_tp16_qwen3_4b_engine_and_train(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "test-admin-key")
+
+    # 2 multi-host TP=16/EP=1 engines across 4 rollout hosts; inspect node 1 of the second engine.
+    launcher.sglang(
+        model_name="Qwen3-4B",
+        tp_size=16,
+        ep_size=1,
+        rollout_hosts="10.0.1.1,10.0.1.2,10.0.1.3,10.0.1.4",
+        worker_ip="10.0.1.4",
+        compile_cache_dir="/shared/cache",
+        sglang_extra_args="--enable-fp32-lm-head",
+    )
+    assert len(rec.commands) == 1
+    cmd = rec.commands[0]
+    # Multi-host strips Megascale/task GKE vars while preserving TPU_HOST_BOUNDS /
+    # TPU_CHIPS_PER_HOST_BOUNDS / TPU_WORKER_ID.
+    assert (
+        "unset TPU_VISIBLE_CHIPS TPU_NAME MEGASCALE_COORDINATOR_ADDRESS "
+        "MEGASCALE_NUM_SLICES MEGASCALE_PORT MEGASCALE_SLICE_ID CLOUD_TPU_TASK_ID &&" in cmd
+    )
+    assert "TPU_HOST_BOUNDS" not in cmd
+    assert "TORCH_TPU_TOPOLOGY" not in cmd
+    assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in cmd
+    assert "SGLANG_TPU_SHARED_SLICE" not in cmd
+    assert "TPU_WORKER_HOSTNAMES=10.0.1.3,10.0.1.4" in cmd
+    assert "TPU_TOPOLOGY=2x2x2" in cmd
+    assert "TPU_DISABLE_DIAGNOSTIC_COORDINATOR=1" in cmd
+    assert "TPU_ENABLE_TELEMETRY=0" in cmd
+    assert 'if [ -n "${TPU_WORKER_ID:-}" ] && [ "$TPU_WORKER_ID" != "1" ]' in cmd
+    assert "--tp-size 16" in cmd
+    assert "--ep-size" not in cmd
+    assert "--base-gpu-id 0" in cmd
+    assert "--nnodes 2 --node-rank 1 --dist-init-addr 10.0.1.3:10011 --no-tpu-node-normalization" in cmd
+    assert "--enable-fp32-lm-head" in cmd
+    assert "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT=/shared/cache/engine_node1" in cmd
+
+    # Explicit node_rank=0 with custom --rollout-topology and --sglang-dist-port.
+    rec.commands.clear()
+    launcher.sglang(
+        model_name="Qwen3-4B",
+        tp_size=16,
+        ep_size=1,
+        rollout_hosts="10.0.1.1,10.0.1.2",
+        node_rank=0,
+        rollout_topology="2x4x1",
+        sglang_dist_port=10022,
+        max_running_requests=256,
+    )
+    node0_cmd = rec.commands[0]
+    assert "TPU_TOPOLOGY=2x4x1" in node0_cmd
+    assert "--nnodes 2 --node-rank 0 --dist-init-addr 10.0.1.1:10022 --no-tpu-node-normalization" in node0_cmd
+    assert "--max-running-requests 256 --torch-compile-max-bs 256" in node0_cmd
+
+    # Train registers HTTP endpoints only for node 0 of each multi-host engine (10.0.1.1 and 10.0.1.3).
+    rec.commands.clear()
+    launcher.train(
+        model_name="Qwen3-4B",
+        tp_size=16,
+        ep_size=1,
+        head_ip="10.0.0.1",
+        rollout_hosts="10.0.1.1,10.0.1.2,10.0.1.3,10.0.1.4",
+        recipe="two_step",
+    )
+    submit = [c for c in rec.commands if "ray job submit" in c][0]
+    assert "--rollout-external-engine-addrs http://10.0.1.1:30000 http://10.0.1.3:30000" in submit
+    assert "10.0.1.2" not in submit and "10.0.1.4" not in submit
+    assert "--rollout-num-gpus 32" in submit
+    assert "--rollout-num-gpus-per-engine 16" in submit
+    assert "--sglang-ep-size" not in submit
+
+
+def test_multihost_tp16_ep16_35b_command_rendering(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+    monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "test-admin-key")
+
+    # Exercises the EP > 1 branch on a 2-host TP=16/EP=16 rollout engine (matching #5323 run22 layout).
+    launcher.sglang(
+        model_name="Qwen3.5-35B-A3B",
+        tp_size=16,
+        ep_size=16,
+        rollout_hosts="10.0.1.1,10.0.1.2",
+        node_rank=1,
+        routing_replay=True,
+    )
+    cmd = rec.commands[0]
+    assert "TPU_WORKER_HOSTNAMES=10.0.1.1,10.0.1.2" in cmd
+    assert "TPU_TOPOLOGY=2x2x2" in cmd
+    assert "--tp-size 16" in cmd
+    assert "--ep-size 16" in cmd
+    assert "--quantization fp8 --tpu-fp8-runtime channelwise" in cmd
+    assert "--enable-return-routed-experts" in cmd
+    assert "--nnodes 2 --node-rank 1 --dist-init-addr 10.0.1.1:10011 --no-tpu-node-normalization" in cmd
+
+    rec.commands.clear()
+    launcher.train(
+        model_name="Qwen3.5-35B-A3B",
+        tp_size=16,
+        ep_size=16,
+        trainer_hosts="10.0.0.1,10.0.0.2",
+        rollout_hosts="10.0.1.1,10.0.1.2",
+        recipe="two_step",
+        routing_replay=True,
+    )
+    submit = [c for c in rec.commands if "ray job submit" in c][0]
+    assert "--rollout-external-engine-addrs http://10.0.1.1:30000" in submit
+    assert "10.0.1.2" not in submit
+    assert "--rollout-num-gpus 16" in submit
+    assert "--rollout-num-gpus-per-engine 16" in submit
+    assert "--sglang-ep-size 16" in submit
+    assert "--use-rollout-routing-replay" in submit
+
+
+def test_multihost_validation_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, _ = _load_launcher(monkeypatch)
+    with pytest.raises(ValueError, match="not divisible by hosts_per_engine=2"):
+        launcher.ScriptArgs(
+            model_name="Qwen3-4B",
+            tp_size=16,
+            ep_size=1,
+            rollout_hosts="10.0.1.1,10.0.1.2,10.0.1.3",
+        )
+    with pytest.raises(ValueError, match="requires --rollout-hosts"):
+        launcher.sglang(model_name="Qwen3-4B", tp_size=16, ep_size=1)
+    with pytest.raises(ValueError, match="--node-rank must be in 0..1"):
+        launcher.sglang(
+            model_name="Qwen3-4B",
+            tp_size=16,
+            ep_size=1,
+            rollout_hosts="10.0.1.1,10.0.1.2",
+            node_rank=2,
+        )
+    with pytest.raises(ValueError, match="disagrees with engine node rank"):
+        launcher.sglang(
+            model_name="Qwen3-4B",
+            tp_size=16,
+            ep_size=1,
+            rollout_hosts="10.0.1.1,10.0.1.2,10.0.1.3,10.0.1.4",
+            worker_ip="10.0.1.4",
+            node_rank=0,
+        )
+    with pytest.raises(ValueError, match="--sglang-dist-port"):
+        launcher.ScriptArgs(model_name="Qwen3-4B", sglang_dist_port=0)
+    with pytest.raises(ValueError, match="has 16 chips \\(32 devices.*expected --tp-size 16"):
+        launcher.ScriptArgs(model_name="Qwen3-4B", tp_size=16, ep_size=1, rollout_topology="2x2x4")
+    with pytest.raises(ValueError, match="'x'-separated positive integers"):
+        launcher.ScriptArgs(model_name="Qwen3-4B", tp_size=16, ep_size=1, rollout_topology="2,2,2")
+    with pytest.raises(ValueError, match="'x'-separated positive integers"):
+        launcher.ScriptArgs(model_name="Qwen3-4B", tp_size=16, ep_size=1, rollout_topology="2x0x2")
+    with pytest.raises(ValueError, match="--rollout-topology is only used for multi-host"):
+        launcher.ScriptArgs(model_name="Qwen3-4B", tp_size=4, ep_size=1, rollout_topology="2x2x1")

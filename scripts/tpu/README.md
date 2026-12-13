@@ -177,14 +177,19 @@ Operational notes for multi-slice runs:
 - **Shared storage on multi-node trainers (`--num-nodes > 1`):** Ray can schedule `RolloutExecutor`
   onto any trainer worker node, not only host `0`. Point `--data-dir` (and pre-staged `--model-dir`)
   to shared storage mounted on every trainer host.
-- **Presets, recipes & overrides:** Supported `--model-name` presets are `Qwen3-4B`, `Qwen3.5-0.8B`,
-  and `Qwen3.5-35B-A3B`; add `--fully-async` to submit `train_async.py`, `--recipe epoch` for one
-  pass over `dapo-math-17k` (`--num-epoch 1`, matching the single-host Qwen3-4B ICI recipe), and
-  `--max-running-requests` / `--sglang-extra-args` to tune `sglang.launch_server`. Note that
-  `Qwen3.5-0.8B` uses DAPO-Math-17k with `max_resp=4096` (which truncates ~90–97% of 0.8B responses
-  and yields `grad_norm=0`), so it is intended for fast connectivity / weight-sync smoke tests
-  (`two_step` / `smoke`); for 0.8B convergence runs, raise `--rollout-max-response-len` via
-  `--extra-args` or use an easier math dataset such as GSM8K.
+- **Presets, multi-host engines, recipes & overrides:** Supported `--model-name` presets are
+  `Qwen3-4B`, `Qwen3.5-0.8B`, and `Qwen3.5-35B-A3B`; add `--fully-async` to submit `train_async.py`,
+  `--recipe epoch` for one pass over `dapo-math-17k` (`--num-epoch 1`, matching the single-host
+  Qwen3-4B ICI recipe), and `--max-running-requests` / `--sglang-extra-args` to tune
+  `sglang.launch_server`. When `--tp-size > 8` (multiples of 8, e.g. `Qwen3-4B --tp-size 16 --ep-size 1`
+  over a 2-host `2x2x2` rollout slice), pass `--rollout-hosts` to `sglang` in `TPU_WORKER_ID` order
+  so each slice launches one multi-host engine (`--nnodes`, `--node-rank`, `--dist-init-addr`,
+  `--no-tpu-node-normalization`), stripping `MEGASCALE_*` / `TPU_NAME` / `CLOUD_TPU_TASK_ID` while
+  preserving GKE's `TPU_HOST_BOUNDS` / `TPU_CHIPS_PER_HOST_BOUNDS` / `TPU_WORKER_ID`; `train`
+  registers HTTP endpoints only for node 0 of each engine. Note that `Qwen3.5-0.8B` uses DAPO-Math-17k with `max_resp=4096` (which truncates
+  ~90–97% of 0.8B responses and yields `grad_norm=0`), so it is intended for fast connectivity /
+  weight-sync smoke tests (`two_step` / `smoke`); for 0.8B convergence runs, raise
+  `--rollout-max-response-len` via `--extra-args` or use an easier math dataset such as GSM8K.
 - **Optimizer offload (`--optimizer-cpu-offload`):** `radixark/miles:dev-tpu` (#5332) includes the
   `torch_tpu` fix for fused AdamW on 0-element FSDP shards; `--optimizer-cpu-offload` (optionally
   with `--extra-args "--titan-params-on-device"` for `HostAdamW`) remains available when extra

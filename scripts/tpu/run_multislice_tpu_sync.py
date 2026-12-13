@@ -1,14 +1,18 @@
 """Multi-slice TPU v7x GRPO launcher: TorchTitan trainer + SGLang-TorchTPU rollout over tpu-sync.
 
 Runs independent physical TPU slices for the TorchTitan trainer (`--num-nodes` hosts, 8 TensorCores
-each) and SGLang-TorchTPU external rollout servers (`--rollout-hosts`, each running
-`8 // tp_size` engines). Weights move across slices over DCN via `--update-weight-transfer-mode
-tpu-sync` (`radixark/miles#5282` + `sgl-project/sglang-torchtpu#2731`) with zero full-model
-All-Gather on the trainer and zero resident staging HBM during generation.
+each) and SGLang-TorchTPU external rollout servers (`--rollout-hosts`). For `tp_size <= 8`, each
+`2x2x1` rollout host serves `8 // tp_size` independent engines; for `tp_size > 8` (multiples of 8,
+e.g. `TP=16` over a 2-host `2x2x2` rollout slice), each contiguous slice of `tp_size // 8` rollout
+hosts runs one multi-host engine (`--nnodes`, `--node-rank`, `--dist-init-addr`,
+`--no-tpu-node-normalization`) with HTTP served on node 0. Weights move across slices over DCN via
+`--update-weight-transfer-mode tpu-sync` (`radixark/miles#5282` + `sgl-project/sglang-torchtpu#2731`)
+with zero full-model All-Gather on the trainer and zero resident staging HBM during generation.
 
 Roles (run one command per host role; export the same `SGLANG_ADMIN_API_KEY` on every host):
   * `prepare`: download the HF checkpoint and DAPO / AIME datasets once onto shared storage.
-  * `sglang`: run on each `2x2x1` rollout host; serves `8 // tp_size` SGLang engines in the foreground.
+  * `sglang`: run on each rollout host; serves `8 // tp_size` independent engines when `tp_size <= 8`,
+    or joins one multi-host engine (`--rollout-hosts` required in TPU worker order) when `tp_size > 8`.
   * `worker`: run on trainer worker hosts; pass `--trainer-hosts` (recommended: derives rank from local
     IP and rejects rank 0 or order mismatches) or an explicit `--node-rank 1 .. num_nodes-1`, joins Ray
     with `MILES_RAY_NODE_RANK`, and blocks.
@@ -32,20 +36,27 @@ Args:
   --head-ip: IP of trainer host 0 (Ray head and torch.distributed MASTER_ADDR); defaults to
     --trainer-hosts[0] when --trainer-hosts is set (required by `train` and `worker` unless
     --trainer-hosts is given; must match --trainer-hosts[0] when both are given).
-  --node-rank: optional explicit 1-based slice position for `worker` hosts (`train` always uses rank 0);
-    when --trainer-hosts is also passed, validated against the local host's index in --trainer-hosts.
-  --worker-ip: optional local IP override for matching this host against --trainer-hosts in `worker`
-    (auto-detected on the route to --head-ip when omitted).
+  --node-rank: optional explicit rank (1-based slice position for `worker` hosts; 0-based engine node
+    rank for multi-host `sglang` when `tp_size > 8`). Validated against local IP when `--trainer-hosts`
+    / `--rollout-hosts` is passed.
+  --worker-ip: optional local IP override for matching this host against `--trainer-hosts` (`worker`)
+    or `--rollout-hosts` (multi-host `sglang`); auto-detected on the route to rank 0 when omitted.
   --trainer-hosts: comma-separated unique trainer host IPs in physical TPU slice order, starting with
     --head-ip (required when --num-nodes > 1; defaults to --head-ip when --num-nodes == 1).
   --trainer-topology: TORCH_TPU_TOPOLOGY for the trainer slice (defaults to 2,2,1,2 / 2,2,2,2 /
     2,2,4,2 for 1 / 2 / 4 hosts; validated against `num_nodes * num_gpus_per_node`).
-  --rollout-hosts: comma-separated unique IPs of the `2x2x1` rollout hosts (required by `train` unless
-    --rollout-engine-addrs is given; each host serves `8 // tp_size` engines starting at --sglang-port
-    with stride --sglang-port-stride).
+  --rollout-hosts: comma-separated unique rollout host IPs. Required by `train` (unless
+    `--rollout-engine-addrs` is given) and by multi-host `sglang` (`tp_size > 8`). For `tp_size <= 8`,
+    each host serves `8 // tp_size` engines starting at `--sglang-port` with stride `--sglang-port-stride`.
+    For `tp_size > 8`, consecutive groups of `tp_size // 8` hosts form each multi-host engine in
+    `TPU_WORKER_ID` order, with node 0 of each group serving HTTP on `--sglang-port`.
+  --rollout-topology: `TPU_TOPOLOGY` for multi-host rollout engines (`tp_size > 8`; defaults to
+    `2x2x<hosts_per_engine>`, e.g. `2x2x2` for `TP=16`; validated so chip count × 2 == `tp_size`).
+  --sglang-dist-port: torch.distributed rendezvous port on node 0 of a multi-host engine (default 10011).
   --rollout-engine-addrs: optional explicit space- or comma-separated `http://host:port` list
     overriding the addresses derived from --rollout-hosts.
-  --tp-size / --ep-size: per-engine TP / EP size (defaults per model; ep_size must be 1 or tp_size).
+  --tp-size / --ep-size: per-engine TP / EP size (defaults per model; `tp_size` must be 1, 2, 4, 8, or
+    a positive multiple of 8 for multi-host engines; `ep_size` must be 1 or `tp_size`).
   --max-running-requests / --sglang-extra-args: optional overrides for `--max-running-requests` /
     `--torch-compile-max-bs` and extra flags appended to `sglang.launch_server`.
   --rollout-fp8 / --train-fp8 / --titan-fp8-recipe: online channelwise W8A8 FP8 on rollout and/or
@@ -82,6 +93,13 @@ Examples:
       --trainer-hosts <t0>,<t1>,<t2>,<t3>
   SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py train --model-name Qwen3.5-35B-A3B \
       --trainer-hosts <t0>,<t1>,<t2>,<t3> --rollout-hosts <r0>,<r1>,<r2>,<r3> --recipe full
+
+  # Multi-host TP=16 rollout engine (1x 2x2x1 trainer + 1x 2x2x2 rollout slice, Qwen3-4B):
+  SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py sglang --model-name Qwen3-4B \
+      --tp-size 16 --ep-size 1 --rollout-hosts <r0>,<r1>
+  SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py train --model-name Qwen3-4B \
+      --tp-size 16 --ep-size 1 --head-ip <trainer0_ip> --rollout-hosts <r0>,<r1> --recipe two_step \
+      --extra-args "--check-weight-update-equal"
 """
 
 import math
@@ -104,6 +122,20 @@ from scripts.tpu.torchtitan_launch import (
 from miles.utils.external_utils import command_utils
 
 _V7X_DEVICES_PER_HOST = 8
+_V7X_DEVICES_PER_CHIP = 2
+_DEFAULT_ENGINE_DIST_PORT = 10011
+# GKE TPU env vars stripped before multi-host sglang launch so libtpu does not inherit trainer/JobSet
+# Megascale coordinator or stale task state; TPU_HOST_BOUNDS, TPU_CHIPS_PER_HOST_BOUNDS, and
+# TPU_WORKER_ID are preserved, while TPU_WORKER_HOSTNAMES and TPU_TOPOLOGY are set explicitly.
+_MULTIHOST_UNSET_ENV_VARS = (
+    "TPU_VISIBLE_CHIPS",
+    "TPU_NAME",
+    "MEGASCALE_COORDINATOR_ADDRESS",
+    "MEGASCALE_NUM_SLICES",
+    "MEGASCALE_PORT",
+    "MEGASCALE_SLICE_ID",
+    "CLOUD_TPU_TASK_ID",
+)
 _DEFAULT_TRAINER_TOPOLOGIES: dict[int, str] = {
     1: "2,2,1,2",
     2: "2,2,2,2",
@@ -241,6 +273,25 @@ def _validate_topology_devices(topology: str, expected_devices: int) -> None:
         )
 
 
+def _validate_rollout_topology(topology: str, expected_tp_size: int) -> None:
+    parts = [part.strip() for part in topology.lower().split("x")]
+    try:
+        dims = [int(part) for part in parts]
+    except ValueError as err:
+        raise ValueError(
+            f"--rollout-topology {topology!r} must be 'x'-separated positive integers (e.g. '2x2x2')"
+        ) from err
+    if not dims or any(d <= 0 for d in dims):
+        raise ValueError(f"--rollout-topology {topology!r} must be 'x'-separated positive integers (e.g. '2x2x2')")
+    chips = math.prod(dims)
+    devices = chips * _V7X_DEVICES_PER_CHIP
+    if devices != expected_tp_size:
+        raise ValueError(
+            f"--rollout-topology {topology!r} has {chips} chips ({devices} devices at "
+            f"{_V7X_DEVICES_PER_CHIP} devices/chip), expected --tp-size {expected_tp_size}"
+        )
+
+
 @dataclass
 class ScriptArgs(command_utils.ExecuteTrainConfig):
     run_id: str = field(default_factory=lambda: command_utils.create_run_id())
@@ -250,18 +301,20 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     data_dir: str = "/root/datasets"
     num_nodes: int | None = None
     head_ip: str = ""
-    # Optional explicit 1-based rank for `worker`; derived/verified from `--trainer-hosts` when set.
+    # Optional explicit rank: 1-based for `worker`, 0-based for multi-host `sglang`; validated against host list.
     node_rank: int | None = None
     worker_ip: str = ""
     num_gpus_per_node: int = _V7X_DEVICES_PER_HOST
     trainer_hosts: str = ""
     trainer_topology: str = ""
     rollout_hosts: str = ""
+    rollout_topology: str = ""
     rollout_engine_addrs: str = ""
     tp_size: int | None = None
     ep_size: int | None = None
     sglang_port: int = 30000
     sglang_port_stride: int = 10
+    sglang_dist_port: int = _DEFAULT_ENGINE_DIST_PORT
     nccl_port_base: int = 31000
     slice_port_base: int = 30100
     mem_fraction_static: float | None = None
@@ -298,13 +351,14 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             raise ValueError(
                 f"--num-gpus-per-node must be in 1..{_V7X_DEVICES_PER_HOST}, got {self.num_gpus_per_node}"
             )
-        if self.effective_tp_size not in (1, 2, 4, 8):
-            raise ValueError(f"--tp-size must be one of (1, 2, 4, 8), got {self.effective_tp_size}")
-        if self.effective_ep_size not in (1, self.effective_tp_size):
+        tp = self.effective_tp_size
+        if tp not in (1, 2, 4, 8) and not (tp > _V7X_DEVICES_PER_HOST and tp % _V7X_DEVICES_PER_HOST == 0):
             raise ValueError(
-                f"--ep-size must be 1 or --tp-size ({self.effective_tp_size}) for tpu-sync, "
-                f"got {self.effective_ep_size}"
+                f"--tp-size must be one of (1, 2, 4, 8) or a positive multiple of {_V7X_DEVICES_PER_HOST} "
+                f"for multi-host engines, got {tp}"
             )
+        if self.effective_ep_size not in (1, tp):
+            raise ValueError(f"--ep-size must be 1 or --tp-size ({tp}) for tpu-sync, got {self.effective_ep_size}")
         if self.titan_fp8_recipe is not None and not self.train_fp8:
             raise ValueError("--titan-fp8-recipe requires --train-fp8")
         if self.titan_fp8_recipe is not None and self.titan_fp8_recipe not in get_args(TitanFp8Recipe):
@@ -329,6 +383,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             raise ValueError(f"--update-weights-timeout must be positive, got {self.update_weights_timeout}")
         if self.sglang_port_stride <= 0:
             raise ValueError(f"--sglang-port-stride must be positive, got {self.sglang_port_stride}")
+        if self.sglang_dist_port <= 0:
+            raise ValueError(f"--sglang-dist-port must be positive, got {self.sglang_dist_port}")
         if self.max_running_requests is not None and self.max_running_requests <= 0:
             raise ValueError(f"--max-running-requests must be positive, got {self.max_running_requests}")
 
@@ -347,8 +403,22 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             raise ValueError("--trainer-hosts must list all --num-nodes trainer hosts in slice order")
 
         rhosts = _split_csv(self.rollout_hosts)
-        if rhosts and len(set(rhosts)) != len(rhosts):
-            raise ValueError(f"--rollout-hosts contains duplicate entries: {rhosts}")
+        if rhosts:
+            if len(set(rhosts)) != len(rhosts):
+                raise ValueError(f"--rollout-hosts contains duplicate entries: {rhosts}")
+            if self.hosts_per_engine > 1 and len(rhosts) % self.hosts_per_engine != 0:
+                raise ValueError(
+                    f"--rollout-hosts has {len(rhosts)} host(s), which is not divisible by "
+                    f"hosts_per_engine={self.hosts_per_engine} (--tp-size {tp})"
+                )
+
+        if self.hosts_per_engine > 1:
+            _validate_rollout_topology(self.resolved_rollout_topology, tp)
+        elif self.rollout_topology.strip():
+            raise ValueError(
+                f"--rollout-topology is only used for multi-host engines (--tp-size > {_V7X_DEVICES_PER_HOST}), "
+                f"got --tp-size {tp}"
+            )
 
         if not self.trainer_topology and self.effective_num_nodes not in _DEFAULT_TRAINER_TOPOLOGIES:
             raise ValueError(
@@ -396,8 +466,16 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
         return 3.0 * self.weight_update_timeout + self.tpu_sync_registration_timeout
 
     @property
+    def hosts_per_engine(self) -> int:
+        return max(1, self.effective_tp_size // _V7X_DEVICES_PER_HOST)
+
+    @property
     def engines_per_rollout_host(self) -> int:
-        return _V7X_DEVICES_PER_HOST // self.effective_tp_size
+        return 1 if self.hosts_per_engine > 1 else _V7X_DEVICES_PER_HOST // self.effective_tp_size
+
+    @property
+    def resolved_rollout_topology(self) -> str:
+        return self.rollout_topology.strip() or f"2x2x{self.hosts_per_engine}"
 
     @property
     def resolved_head_ip(self) -> str:
@@ -422,9 +500,13 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     def resolved_engine_addrs(self) -> list[str]:
         if self.rollout_engine_addrs:
             return _split_csv(self.rollout_engine_addrs)
+        rhosts = _split_csv(self.rollout_hosts)
+        if self.hosts_per_engine > 1:
+            # Only node 0 of each multi-host engine serves HTTP.
+            return [f"http://{host}:{self.sglang_port}" for host in rhosts[:: self.hosts_per_engine]]
         return [
             f"http://{host}:{self.sglang_port + slot * self.sglang_port_stride}"
-            for host in _split_csv(self.rollout_hosts)
+            for host in rhosts
             for slot in range(self.engines_per_rollout_host)
         ]
 
@@ -448,16 +530,64 @@ def _trainer_env(args: ScriptArgs) -> dict[str, str]:
     )
 
 
-def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = False) -> str:
+def _resolve_sglang_multihost_placement(args: ScriptArgs) -> tuple[list[str], int]:
+    """Resolve (engine_hosts, engine_node_rank) for a host joining a multi-host engine (tp_size > 8)."""
+    rhosts = _split_csv(args.rollout_hosts)
+    hosts_per_engine = args.hosts_per_engine
+    if not rhosts:
+        raise ValueError(
+            f"Multi-host sglang (--tp-size {args.effective_tp_size}, {hosts_per_engine} hosts/engine) "
+            "requires --rollout-hosts in TPU worker order"
+        )
+    if args.worker_ip.strip():
+        local_ip = args.worker_ip.strip()
+        if local_ip not in rhosts:
+            raise ValueError(f"--worker-ip {local_ip!r} is not in --rollout-hosts ({rhosts})")
+        host_idx = rhosts.index(local_ip)
+    elif args.node_rank is not None and len(rhosts) == hosts_per_engine:
+        if args.node_rank < 0 or args.node_rank >= hosts_per_engine:
+            raise ValueError(
+                f"multi-host sglang --node-rank must be in 0..{hosts_per_engine - 1}, got {args.node_rank}"
+            )
+        host_idx = args.node_rank
+    else:
+        local_ip = _resolve_local_ip(rhosts[0])
+        if local_ip not in rhosts:
+            raise ValueError(
+                f"Local IP {local_ip!r} is not in --rollout-hosts ({rhosts}); "
+                "pass --worker-ip (or --node-rank when --rollout-hosts lists one engine)"
+            )
+        host_idx = rhosts.index(local_ip)
+
+    first = host_idx - (host_idx % hosts_per_engine)
+    engine_hosts = rhosts[first : first + hosts_per_engine]
+    engine_node_rank = host_idx - first
+    if args.node_rank is not None and args.node_rank != engine_node_rank:
+        raise ValueError(
+            f"--node-rank ({args.node_rank}) disagrees with engine node rank ({engine_node_rank}) "
+            f"in --rollout-hosts slice {engine_hosts}"
+        )
+    return engine_hosts, engine_node_rank
+
+
+def _sglang_slot_command(
+    args: ScriptArgs,
+    slot: int,
+    *,
+    exec_python: bool = False,
+    engine_hosts: list[str] | None = None,
+    engine_node_rank: int = 0,
+) -> str:
     model = args.model
     tp_size = args.effective_tp_size
     ep_size = args.effective_ep_size
     rollout_fp8 = args.effective_rollout_fp8
     engines = args.engines_per_rollout_host
     max_reqs = args.effective_max_running_requests
+    multihost = engine_hosts is not None and len(engine_hosts) > 1
     port = args.sglang_port + slot * args.sglang_port_stride
     nccl_port = args.nccl_port_base + slot * 100
-    base_gpu_id = slot * tp_size
+    base_gpu_id = 0 if multihost else slot * tp_size
     sb_addrs = ",".join(f"127.0.0.1:{args.slice_port_base + dev}" for dev in range(_V7X_DEVICES_PER_HOST))
 
     slice_env = tpu_slice_env(
@@ -465,27 +595,46 @@ def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = Fal
         slicebuilder_addresses=sb_addrs,
         libtpu_args=ENGINE_LIBTPU_ARGS,
     )
+    if multihost:
+        # sglang-torchtpu derives multi-host slice builders and topology from GKE's TPU_HOST_BOUNDS,
+        # TPU_CHIPS_PER_HOST_BOUNDS, TPU_WORKER_ID, plus TPU_WORKER_HOSTNAMES and TPU_TOPOLOGY.
+        slice_env.pop("TORCH_TPU_TOPOLOGY")
+        slice_env.pop("TORCH_TPU_SLICEBUILDER_ADDRESSES")
+        slice_env["TPU_WORKER_HOSTNAMES"] = ",".join(engine_hosts)
+        slice_env["TPU_TOPOLOGY"] = args.resolved_rollout_topology
     env_parts = [
         *(f"{key}={shlex.quote(value)}" for key, value in slice_env.items()),
         # Independent rollout slices declare their own slice builders instead of querying GCE metadata.
         "TPU_SKIP_MDS_QUERY=true",
+        *(("TPU_DISABLE_DIAGNOSTIC_COORDINATOR=1", "TPU_ENABLE_TELEMETRY=0") if multihost else ()),
         # the batched ragged paged attention reads this KV layout fastest; the cache stays bf16
         "SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1",
     ]
-    if engines > 1:
+    if not multihost and engines > 1:
         env_parts.append(
             f"SGLANG_TPU_SHARED_SLICE={base_gpu_id},{_V7X_DEVICES_PER_HOST},"
             f"127.0.0.1:{args.slice_port_base + _V7X_DEVICES_PER_HOST}"
         )
+    cache_subdir = f"engine_node{engine_node_rank}" if multihost else f"engine_slot{slot}"
     if args.compile_cache_dir:
         # the store keys the environment; these two are new on every launch, so keyed, no run would find another's
         env_parts.append("SGLANG_TPU_LOWERED_GRAPH_UNKEYED_ENV=SGLANG_ADMIN_API_KEY,TORCH_TPU_INTERNAL_TOPMOST_PID")
-        env_parts.append(f"TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT={args.compile_cache_dir}/engine_slot{slot}")
+        env_parts.append(f"TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT={args.compile_cache_dir}/{cache_subdir}")
     if model.sglang_env:
         env_parts.append(model.sglang_env.strip())
     if rollout_fp8 and model.sglang_fp8_env:
         env_parts.append(model.sglang_fp8_env.strip())
 
+    multihost_args = ""
+    if multihost:
+        # GKE pods report host-relative chip coordinates, so multi-host engines disable node normalization
+        # and align --node-rank with TPU_WORKER_ID.
+        multihost_args = (
+            f"--nnodes {len(engine_hosts)} "
+            f"--node-rank {engine_node_rank} "
+            f"--dist-init-addr {engine_hosts[0]}:{args.sglang_dist_port} "
+            "--no-tpu-node-normalization "
+        )
     extra_sglang = f"{args.sglang_extra_args.strip()} " if args.sglang_extra_args.strip() else ""
 
     cmd = (
@@ -510,11 +659,12 @@ def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = Fal
         f"--mem-fraction-static {args.effective_mem_fraction_static} "
         f"--max-running-requests {max_reqs} "
         f"--torch-compile-max-bs {max_reqs} "
+        f"{multihost_args}"
         f"{model.sglang_args}"
         f"{f'--ep-size {ep_size} ' if ep_size > 1 else ''}"
         f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if rollout_fp8 else ''}"
         f"{'--enable-return-routed-experts ' if args.routing_replay else ''}"
-        f"{f'--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/engine_slot{slot} ' if args.compile_cache_dir else ''}"
+        f"{f'--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/{cache_subdir} ' if args.compile_cache_dir else ''}"
         f"{extra_sglang}"
         f"--host 0.0.0.0 --port {port} --nccl-port {nccl_port}"
     )
@@ -619,8 +769,23 @@ def prepare(args: ScriptArgs) -> None:
 @app.command()
 @command_utils.dataclass_cli
 def sglang(args: ScriptArgs) -> None:
-    """Serve `8 // tp_size` SGLang-TorchTPU engines on an independent `2x2x1` rollout host."""
+    """Serve SGLang-TorchTPU engines (`8 // tp_size` per host when `tp_size <= 8`, or 1 multi-host engine)."""
     U = args.create_backend()
+    if args.hosts_per_engine > 1:
+        engine_hosts, engine_node_rank = _resolve_sglang_multihost_placement(args)
+        # Strip Megascale / task-scoped GKE vars while preserving TPU_HOST_BOUNDS,
+        # TPU_CHIPS_PER_HOST_BOUNDS, and TPU_WORKER_ID for the multi-host rollout slice.
+        unset_vars = " ".join(_MULTIHOST_UNSET_ENV_VARS)
+        worker_guard = (
+            f'if [ -n "${{TPU_WORKER_ID:-}}" ] && [ "$TPU_WORKER_ID" != "{engine_node_rank}" ]; then '
+            f'echo "ERROR: TPU_WORKER_ID=$TPU_WORKER_ID does not match engine node rank {engine_node_rank}; '
+            f'pass --rollout-hosts in TPU worker order" >&2; exit 1; fi && '
+        )
+        preamble = f"unset {unset_vars} && {worker_guard}source {args.sglang_env_script} && "
+        U.exec_command_cpu(
+            preamble + _sglang_slot_command(args, slot=0, engine_hosts=engine_hosts, engine_node_rank=engine_node_rank)
+        )
+        return
     engines = args.engines_per_rollout_host
     unset_masks = "unset TPU_VISIBLE_CHIPS TPU_CHIPS_PER_HOST_BOUNDS TPU_HOST_BOUNDS && "
     preamble = f"{unset_masks}source {args.sglang_env_script} && "
