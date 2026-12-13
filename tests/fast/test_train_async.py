@@ -50,6 +50,7 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         num_critic_only_steps=0,
         num_rollout=0,
         offload_train=False,
+        weight_sync_before_offload=False,
         save_hf=None,
         save_interval=None,
         keep_recent_checkpoints=None,

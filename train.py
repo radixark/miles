@@ -160,17 +160,22 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         # One predicate for both blocks: the handoff below exists to feed this eval on the last rollout.
         eval_due = should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout)
         if rollout_id + 1 < args.num_rollout or eval_due:
-            if args.colocate_memory_peak_device == "gpu":
-                await actor_model.clear_memory()
-                if lora_rollout_enabled(args):
-                    await actor_model.offload_grad_buffer()
+            if args.weight_sync_before_offload:
                 await inference_controller.onload_weights()
+                await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
                 await offload_train()
             else:
-                await offload_train()
-                if args.offload_rollout:
+                if args.colocate_memory_peak_device == "gpu":
+                    await actor_model.clear_memory()
+                    if lora_rollout_enabled(args):
+                        await actor_model.offload_grad_buffer()
                     await inference_controller.onload_weights()
-            await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
+                    await offload_train()
+                else:
+                    await offload_train()
+                    if args.offload_rollout:
+                        await inference_controller.onload_weights()
+                await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
             if args.offload_rollout:
                 await inference_controller.onload_kv()
 

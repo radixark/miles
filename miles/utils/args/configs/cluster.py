@@ -261,6 +261,18 @@ class ClusterConfig(BaseConfig):
             )
         ),
     ] = 256
+    weight_sync_before_offload: A[
+        bool,
+        Arg(
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "Colocated runs: after training, wake the engines' weights and sync them while the trainer state is "
+                "still on the device, then offload the trainer. The default offloads first, so a backend that "
+                "syncs from device parameters has to bring them back for the sync. Both sides' weights coexist on "
+                "the GPU during the sync, next to whatever trainer state the backend keeps resident."
+            ),
+        ),
+    ] = False
     offload_train_retain_host_backup: A[
         bool,
         Arg(
