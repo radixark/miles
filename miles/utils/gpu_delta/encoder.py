@@ -28,6 +28,8 @@ from miles.utils.gpu_delta.transfer import (
 
 _PACK_KERNEL_MIN_SLICES = 16
 _H2D_GATHER_MIN_SPANS = 8
+_XOR_TILE_BYTES = 1 << 16
+_XOR_BLOCK = 4096
 
 
 def _create_inner_compressor(inner_codec: str, device: torch.device, frame_bytes: int):
@@ -60,14 +62,12 @@ def _xor_count_kernel(parameters, counts, nframes, TILE: tl.constexpr, BLOCK: tl
 def _compiled_xor_count(device_index: int):
     """Precompile the XOR+count kernel once per device outside timed sync."""
     with torch.cuda.device(device_index):
-        i64 = torch.empty(1, dtype=torch.int64, device=device_index)
-        i32 = torch.empty(1, dtype=torch.int32, device=device_index)
         kernel = _xor_count_kernel.warmup(
-            i64,
-            i32,
+            torch.int64,
+            torch.int32,
             1,
-            TILE=1 << 16,
-            BLOCK=4096,
+            TILE=_XOR_TILE_BYTES,
+            BLOCK=_XOR_BLOCK,
             grid=(1, 1, 1),
             num_warps=4,
         )
@@ -212,14 +212,12 @@ def _xor_frames(previous_gpu, current_gpu, frame_bytes, keepalive, alloc_pinned=
     ]
     keepalive["host"] = parameters
     keepalive["device"] = parameters.to(previous_gpu[0].device, non_blocking=True)
-    tile_bytes = 1 << 16
-    tiles = (max(lengths) + tile_bytes - 1) // tile_bytes
+    tiles = (max(lengths) + _XOR_TILE_BYTES - 1) // _XOR_TILE_BYTES
     counts = torch.empty((len(frames), tiles), dtype=torch.int32, device=previous_gpu[0].device)
     # Mutate only uploaded old scratch. Parallel 64 KiB tiles reduce counts in
     # registers, avoiding a model-sized count buffer or another host fence.
-    _xor_count_kernel[(len(frames), tiles)](
-        keepalive["device"], counts, len(frames), TILE=tile_bytes, BLOCK=4096, num_warps=4
-    )
+    kernel = _compiled_xor_count(previous_gpu[0].device.index)
+    kernel[(len(frames), tiles, 1)](keepalive["device"], counts, len(frames))
     return frames, owners, counts.sum(dim=1, dtype=torch.int64)
 
 

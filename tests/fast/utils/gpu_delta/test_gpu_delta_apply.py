@@ -53,6 +53,9 @@ def planner(monkeypatch):
     monkeypatch.setattr(module, "_xor_batch", SimpleNamespace(warmup=warmup))
     monkeypatch.setattr(module, "_xor_blocked_2d", SimpleNamespace(warmup=warmup))
     monkeypatch.setattr(module, "_batched_transpose_2d", SimpleNamespace(warmup=warmup))
+    monkeypatch.setattr(module, "_batched_gated_copy", SimpleNamespace(warmup=warmup))
+    monkeypatch.setattr(module, "_batched_score_mul", SimpleNamespace(warmup=warmup))
+    monkeypatch.setattr(module, "_batched_cast_bf16_fp32", SimpleNamespace(warmup=warmup))
     monkeypatch.setattr(module, "_check_decode", SimpleNamespace(warmup=warmup))
     monkeypatch.setattr(module, "_resident_ctas", lambda *args: 2)
     monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
@@ -461,3 +464,111 @@ def test_slab_patch_rejects_bad_slots_and_rebinds_fresh_owners_from_cache(planne
     assert second.backend.apply_slab_cache.device_metadata[: g.metadata_size].tolist() == list(template)
     del calls, prebound
     second._release_gpu()
+
+
+def _fake_cuda_tensor(shape, strides=None, dtype=torch.float32, device_index=0, ptr=4096):
+    if strides is None:
+        strides = []
+        step = 1
+        for dim in reversed(shape):
+            strides.append(step)
+            step *= dim
+        strides = tuple(reversed(strides))
+    contiguous = True
+    expected = 1
+    for dim, step in zip(reversed(shape), reversed(strides), strict=True):
+        if dim != 1 and step != expected:
+            contiguous = False
+            break
+        expected *= dim
+    size = math.prod(shape)
+    strides_tuple = tuple(strides)
+    return SimpleNamespace(
+        device=torch.device("cuda", device_index),
+        dtype=dtype,
+        shape=tuple(shape),
+        ndim=len(shape),
+        stride=lambda s=strides_tuple: s,
+        numel=lambda n=size: n,
+        element_size=lambda e=dtype.itemsize: e,
+        is_contiguous=lambda c=contiguous: c,
+        data_ptr=lambda p=ptr: p,
+    )
+
+
+def test_prewarm_receiver_kernels_covers_full_layout_and_reuses_modules(planner):
+    m = planner
+    dev0 = torch.device("cuda", 0)
+    # 3D bf16 transpose + 2D dual-orientation fp32 transpose + 1 static contiguous copy.
+    t16_src = _fake_cuda_tensor((4, 32, 64), (2048, 64, 1), torch.bfloat16, ptr=0x1000)
+    t16_dst = _fake_cuda_tensor((4, 32, 64), (2048, 1, 32), torch.bfloat16, ptr=0x2000)
+    t32_src = _fake_cuda_tensor((16, 8), (1, 16), torch.float32, ptr=0x3000)
+    t32_dst = _fake_cuda_tensor((16, 8), (8, 1), torch.float32, ptr=0x4000)
+    c_src = _fake_cuda_tensor((8,), dtype=torch.float32, ptr=0x5000)
+    c_dst = _fake_cuda_tensor((8,), dtype=torch.float32, ptr=0x6000)
+    derived = [
+        SimpleNamespace(source=t16_src, destination=t16_dst),
+        SimpleNamespace(source=t32_src, destination=t32_dst),
+        SimpleNamespace(source=c_src, destination=c_dst),
+    ]
+    # Single static contiguous copy (<2) warms only decode status, not gated_copy, until a DerivedUpdate brings total >= 2.
+    m.prewarm_receiver_kernels(0, [derived[2]], (), ())
+    assert len(m.warmed) == 1
+
+    # A DerivedUpdate with empty sources or wrong device is ignored; an active CUDA update triggers gated_copy.
+    inactive_update = SimpleNamespace(compute_device=dev0, destinations=(_fake_cuda_tensor((8,)),))
+    other_dev_update = SimpleNamespace(
+        compute_device=torch.device("cuda", 1),
+        destinations=(_fake_cuda_tensor((8,), device_index=1),),
+    )
+    active_update = SimpleNamespace(
+        compute_device=dev0,
+        destinations=(_fake_cuda_tensor((8,), ptr=0x7000), _fake_cuda_tensor((8,), ptr=0x8000)),
+    )
+    derived_updates = (
+        (inactive_update, ()),
+        (other_dev_update, (("src", ()),)),
+        (active_update, (("src", ()),)),
+    )
+    mul_bf16 = SimpleNamespace(
+        batch_op="mul_bf16_fp32",
+        sources=(
+            _fake_cuda_tensor((16,), dtype=torch.bfloat16, ptr=0x9000),
+            _fake_cuda_tensor((16,), dtype=torch.bfloat16, ptr=0xA000),
+        ),
+        destinations=(
+            _fake_cuda_tensor((16,), dtype=torch.bfloat16, ptr=0xB000),
+            _fake_cuda_tensor((16,), dtype=torch.float32, ptr=0xC000),
+        ),
+    )
+    mul_mixed = SimpleNamespace(
+        batch_op="mul_bf16_fp32",
+        sources=(
+            _fake_cuda_tensor((16,), dtype=torch.float32, ptr=0xD000),
+            _fake_cuda_tensor((16,), dtype=torch.bfloat16, ptr=0xE000),
+        ),
+        destinations=(
+            _fake_cuda_tensor((16,), dtype=torch.bfloat16, ptr=0xF000),
+            _fake_cuda_tensor((16,), dtype=torch.float32, ptr=0x10000),
+        ),
+    )
+    cast_img = SimpleNamespace(
+        batch_op="cast_bf16_fp32",
+        sources=(_fake_cuda_tensor((16,), dtype=torch.float32, ptr=0x11000),),
+        destinations=(_fake_cuda_tensor((16,), dtype=torch.bfloat16, ptr=0x12000),),
+    )
+    computed = (mul_bf16, mul_mixed, cast_img)
+
+    m.prewarm_receiver_kernels(0, derived, derived_updates, computed)
+    # 1 decode status + 2 transpose widths (2, 4) + 1 gated_copy + 2 score_mul combos + 1 cast_bf16_fp32 = 7 modules.
+    assert len(m.warmed) == 7
+    # Subsequent lookups on any active subset reuse the prewarmed modules with 0 extra compilations.
+    m.prewarm_receiver_kernels(0, derived[:1], derived_updates, computed[:1])
+    assert m._compiled_status(0) is m._compiled_status(0)
+    assert m._compiled_transpose(0, 2) is m._compiled_transpose(0, 2)
+    assert m._compiled_transpose(0, 4) is m._compiled_transpose(0, 4)
+    assert m._compiled_gated_copy(0) is m._compiled_gated_copy(0)
+    assert m._compiled_score_mul(0, True, True) is m._compiled_score_mul(0, True, True)
+    assert m._compiled_score_mul(0, False, True) is m._compiled_score_mul(0, False, True)
+    assert m._compiled_cast_bf16_fp32(0) is m._compiled_cast_bf16_fp32(0)
+    assert len(m.warmed) == 7

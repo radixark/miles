@@ -19,12 +19,24 @@ from miles.utils.gpu_delta.apply import (
     PACKED_BLOCK,
     RESIDENT_WAVES,
     ByteApplyGroup,
+    _batched_cast_bf16_fp32,
+    _batched_gated_copy,
+    _batched_score_mul,
+    _batched_transpose_2d,
     _compiled,
+    _compiled_cast_bf16_fp32,
+    _compiled_gated_copy,
+    _compiled_score_mul,
     _compiled_status,
+    _compiled_transpose,
     _packed_row_start,
+    _xor_blocked_2d,
     plan_apply,
+    prepare_computed_images,
     prepare_derived_transpose,
+    prepare_gated_copies,
     prepare_status_check,
+    prewarm_receiver_kernels,
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -431,6 +443,25 @@ def test_blocked_2d_family_exactness_tail_masking_and_error_gate():
     launch()
     for storage, exp in zip(storages, expected, strict=True):
         torch.testing.assert_close(storage, exp, rtol=0, atol=0)
+    # Varying active contract subsets (including 0-delta layers leaving 1 or 2 contracts) must not recompile.
+    misses = _compiled.cache_info().misses
+    dev = scratch.device.index
+    jit_count = len(_xor_blocked_2d.device_caches[dev][0])
+    for subset in ((0,), (1, 2), (0, 2)):
+        sub_group = ByteApplyGroup(
+            [offsets[i] for i in subset],
+            [targets[i].data_ptr() for i in subset],
+            tuple(contracts[i] for i in subset),
+        )
+        sub_group.prepare_metadata(dev)
+        sub_group.bind(scratch)
+        for i in subset:
+            storages[i].fill_(0x5A)
+        _launch(sub_group, scratch, error)()
+        for i in subset:
+            torch.testing.assert_close(storages[i], expected[i], rtol=0, atol=0)
+    assert _compiled.cache_info().misses == misses
+    assert len(_xor_blocked_2d.device_caches[dev][0]) == jit_count
     assert PACKED_BLOCK == 4096
 
 
@@ -470,3 +501,289 @@ def test_batched_derived_transpose_exactness_cache_and_error_gate():
     launch()
     torch.testing.assert_close(dst1, src1, rtol=0, atol=0)
     torch.testing.assert_close(dst2, src2, rtol=0, atol=0)
+
+
+def test_refresh_kernels_varying_active_subsets_odd_counts_and_zero_recompilation():
+    """Simulates real RL updates where subsets of layers/experts receive 0 delta.
+
+    Prewarming the full layout once must keep every refresh Triton kernel free of
+    recompilation across empty steps, single-item fallbacks, odd counts (where
+    int64 metadata rows have 8-byte alignment), and changing active subsets.
+    """
+    from miles.backends.sglang_utils.gpu_delta.bindings import ComputedImage, DerivedImage
+    from miles.backends.sglang_utils.gpu_delta.derived import DerivedUpdate, PreparedCopy
+
+    dev = torch.cuda.current_device()
+    device = torch.device("cuda", dev)
+
+    # 1. Transposed DerivedImages across both widths (elem=2 bf16, elem=4 fp32) and both orientations.
+    kv16 = torch.randn((3 * 48, 37), dtype=torch.bfloat16, device=device)
+    t16_src = kv16.unflatten(0, (3, 48))[:, :29, :]
+    t16_dst_phys = torch.full((3, 37, 29), -1.0, dtype=torch.bfloat16, device=device)
+    t16_dst = t16_dst_phys.transpose(1, 2)
+
+    seg32 = torch.randn((19, 35), dtype=torch.float32, device=device)
+    t32_src = seg32.t()
+    t32_dst = torch.full((35, 19), -2.0, dtype=torch.float32, device=device)
+
+    derived_all = [
+        DerivedImage("t16", t16_dst, t16_src),
+        DerivedImage("t32_dual", t32_dst, t32_src),
+    ]
+
+    # 2. Contiguous PreparedCopies matching NVFP4 DerivedUpdate (5 destinations per active MoE layer),
+    # plus mixed odd/unaligned byte lengths (1, 3, 4, 7, 16, 4099) to exercise both u32 and u8 loops.
+    copy_lengths = [1, 3, 4, 7, 16, 4099] + [64] * 11  # 17 total -> exercises counts 0, 1, 3, 5, 16, 17
+    copy_srcs = [torch.randint(1, 250, (n,), dtype=torch.uint8, device=device) for n in copy_lengths]
+    copy_dsts = [torch.zeros(n, dtype=torch.uint8, device=device) for n in copy_lengths]
+    copy_images = [PreparedCopy(dst, src) for dst, src in zip(copy_dsts, copy_srcs, strict=True)]
+    derived_update = DerivedUpdate(
+        sources=(torch.ones(1, dtype=torch.float32, device=device),),
+        destinations=tuple(copy_dsts[:5]),
+        compute=lambda vals: tuple(vals[0].new_zeros(d.shape, dtype=d.dtype) for d in copy_dsts[:5]),
+    )
+    derived_updates = ((derived_update, ((derived_update.sources[0], derived_update.sources),)),)
+
+    # 3. ComputedImages across both mul_bf16_fp32 dtype pairs and 1-/2-destination cast_bf16_fp32.
+    mul_cases = []
+    for idx, (n_dtype, p_dtype, length) in enumerate(
+        (
+            (torch.bfloat16, torch.bfloat16, 17),
+            (torch.bfloat16, torch.bfloat16, 2049),
+            (torch.float32, torch.bfloat16, 33),
+            (torch.float32, torch.bfloat16, 1025),
+            (torch.float32, torch.bfloat16, 513),
+        )
+    ):
+        norm = torch.randn(length, dtype=n_dtype, device=device)
+        proj = torch.randn(length, dtype=p_dtype, device=device)
+        dst_b = torch.full((length,), -3.0, dtype=torch.bfloat16, device=device)
+        dst_f = torch.full((length,), -3.0, dtype=torch.float32, device=device)
+        img = ComputedImage(
+            f"mul_{idx}",
+            (norm, proj),
+            (dst_b, dst_f),
+            lambda n, p: ((n.float() * p.float()).to(torch.bfloat16), n.float() * p.float()),
+            batch_op="mul_bf16_fp32",
+        )
+        mul_cases.append((img, norm, proj, dst_b, dst_f))
+
+    cast_cases = []
+    for idx, (two_dst, length) in enumerate(((False, 19), (True, 257), (True, 513))):
+        src = torch.randn(length, dtype=torch.float32, device=device)
+        dst_b = torch.full((length,), -4.0, dtype=torch.bfloat16, device=device)
+        dst_f = torch.full((length,), -4.0, dtype=torch.float32, device=device) if two_dst else None
+        dsts = (dst_b, dst_f) if two_dst else (dst_b,)
+        img = ComputedImage(
+            f"cast_{idx}",
+            (src,),
+            dsts,
+            lambda s, two=two_dst: (
+                (s.to(torch.bfloat16), s.to(torch.bfloat16).float()) if two else (s.to(torch.bfloat16),)
+            ),
+            batch_op="cast_bf16_fp32",
+        )
+        cast_cases.append((img, src, dst_b, dst_f))
+
+    computed_all = [c[0] for c in mul_cases] + [c[0] for c in cast_cases]
+
+    # Prewarm once for the full static layout, then snapshot every cache.
+    prewarm_receiver_kernels(dev, derived_all, derived_updates, computed_all)
+    lru_caches = (
+        _compiled_transpose,
+        _compiled_gated_copy,
+        _compiled_score_mul,
+        _compiled_cast_bf16_fp32,
+    )
+    jit_fns = (
+        _batched_transpose_2d,
+        _batched_gated_copy,
+        _batched_score_mul,
+        _batched_cast_bf16_fp32,
+    )
+    misses_before = [fn.cache_info().misses for fn in lru_caches]
+    jit_before = [len(fn.device_caches[dev][0]) for fn in jit_fns]
+
+    error = torch.zeros(1, dtype=torch.int32, device=device)
+    t_cache = c_cache = None
+
+    # Vary active transpose subsets: empty -> width-2 only -> width-4 only -> both.
+    for subset in ([], [derived_all[0]], [derived_all[1]], derived_all):
+        t16_dst_phys.fill_(-1.0)
+        t32_dst.fill_(-2.0)
+        launch, fallback, t_cache = prepare_derived_transpose(subset, error, t_cache)
+        assert fallback == []
+        if not subset:
+            assert launch is None
+            continue
+        error.fill_(1)
+        launch()
+        assert bool(torch.all(t16_dst_phys == -1.0)) and bool(torch.all(t32_dst == -2.0))
+        error.zero_()
+        launch()
+        if derived_all[0] in subset:
+            torch.testing.assert_close(t16_dst, t16_src, rtol=0, atol=0)
+        if derived_all[1] in subset:
+            torch.testing.assert_close(t32_dst, t32_src, rtol=0, atol=0)
+
+    # Vary active gated_copy counts: 0, 1 (<2 fallback), 2, 3 (odd -> 8B dev[1]), 5 (odd), 16, 17 (odd).
+    for count in (0, 1, 2, 3, 5, 16, 17):
+        subset = copy_images[:count]
+        for dst in copy_dsts:
+            dst.zero_()
+        launch, fallback, _ = prepare_gated_copies(subset, error)
+        if count < 2:
+            assert launch is None and len(fallback) == count
+            continue
+        assert launch is not None and fallback == []
+        error.fill_(1)
+        launch()
+        for i in range(count):
+            assert bool(torch.all(copy_dsts[i] == 0))
+        error.zero_()
+        launch()
+        for i in range(count):
+            torch.testing.assert_close(copy_dsts[i], copy_srcs[i], rtol=0, atol=0)
+
+    # Vary active computed subsets: empty -> odd mul only -> odd cast only -> mixed -> all.
+    computed_subsets = [
+        [],
+        [mul_cases[0][0]],
+        [cast_cases[0][0]],
+        [mul_cases[2][0], mul_cases[3][0], mul_cases[4][0], cast_cases[0][0], cast_cases[1][0], cast_cases[2][0]],
+        computed_all,
+    ]
+    for subset in computed_subsets:
+        for _, _, _, dst_b, dst_f in mul_cases:
+            dst_b.fill_(-3.0)
+            dst_f.fill_(-3.0)
+        for _, _, dst_b, dst_f in cast_cases:
+            dst_b.fill_(-4.0)
+            if dst_f is not None:
+                dst_f.fill_(-4.0)
+        launch, fallback, c_cache = prepare_computed_images(subset, error, c_cache)
+        assert fallback == []
+        if not subset:
+            assert launch is None
+            continue
+        error.fill_(1)
+        launch()
+        for _, _, _, dst_b, dst_f in mul_cases:
+            assert bool(torch.all(dst_b == -3.0)) and bool(torch.all(dst_f == -3.0))
+        error.zero_()
+        launch()
+        for img, norm, proj, dst_b, dst_f in mul_cases:
+            if img in subset:
+                expected_f = norm.float() * proj.float()
+                torch.testing.assert_close(dst_b, expected_f.to(torch.bfloat16), rtol=0, atol=0)
+                torch.testing.assert_close(dst_f, expected_f, rtol=0, atol=0)
+        for img, src, dst_b, dst_f in cast_cases:
+            if img in subset:
+                expected_b = src.to(torch.bfloat16)
+                torch.testing.assert_close(dst_b, expected_b, rtol=0, atol=0)
+                if dst_f is not None:
+                    torch.testing.assert_close(dst_f, expected_b.float(), rtol=0, atol=0)
+
+    torch.cuda.synchronize()
+    assert [fn.cache_info().misses for fn in lru_caches] == misses_before
+    assert [len(fn.device_caches[dev][0]) for fn in jit_fns] == jit_before
+
+
+def test_transfer_and_encoder_kernels_varying_counts_and_zero_recompilation():
+    """Verify H2D gather, GPU arena pack, and encoder XOR+count never recompile across varying counts."""
+    from miles.utils.gpu_delta import encoder, transfer
+
+    dev = torch.cuda.current_device()
+    device = torch.device("cuda", dev)
+
+    gather_kernel = transfer.compiled_gather_h2d(dev)
+    pack_kernel = transfer.compiled_pack_gpu(dev)
+    xor_kernel = encoder._compiled_xor_count(dev)
+
+    # total_bytes in _pack_gpu_slices_kernel must lower as i64 so >=2 GiB arenas never truncate.
+    pack_sig = [line for line in pack_kernel.asm["ttir"].splitlines() if "tt.func" in line][0]
+    assert "%total_bytes: i64" in pack_sig
+
+    lru_caches = (transfer.compiled_gather_h2d, transfer.compiled_pack_gpu, encoder._compiled_xor_count)
+    jit_fns = (transfer._gather_h2d_kernel, transfer._pack_gpu_slices_kernel, encoder._xor_count_kernel)
+    misses_before = [fn.cache_info().misses for fn in lru_caches]
+    jit_before = [len(fn.device_caches[dev][0]) for fn in jit_fns]
+
+    # 1. compiled_gather_h2d across odd/even span counts and aligned/unaligned offsets/lengths.
+    host_arena = torch.randint(1, 250, (65536,), dtype=torch.uint8, pin_memory=True)
+    span_specs = [(0, 1), (3, 7), (16, 16), (37, 13), (64, 4099)] + [(4200 + i * 73, 64 + (i % 7)) for i in range(12)]
+    for count in (1, 3, 5, 16, 17):
+        srcs = [s for s, _ in span_specs[:count]]
+        lens = [length for _, length in span_specs[:count]]
+        dsts, total = [], 0
+        for length in lens:
+            dsts.append(total)
+            total += length + (1 if length % 2 else 0)
+        dev_buf = torch.zeros(total, dtype=torch.uint8, device=device)
+        staged, dev_spans = transfer.stage_span_table(srcs, dsts, lens, device)
+        gather_kernel[(count, 1, 1)](
+            host_arena.data_ptr(),
+            dev_buf.data_ptr(),
+            dev_spans[0].data_ptr(),
+            dev_spans[1].data_ptr(),
+            dev_spans[2].data_ptr(),
+            count,
+        )
+        torch.cuda.synchronize()
+        del staged, dev_spans
+        out_cpu = dev_buf.cpu()
+        for src, dst, length in zip(srcs, dsts, lens, strict=True):
+            torch.testing.assert_close(out_cpu[dst : dst + length], host_arena[src : src + length], rtol=0, atol=0)
+
+    # 2. compiled_pack_gpu across odd/even slice counts, checking bytes and zeroed 16B alignment padding.
+    slice_lengths = [1, 3, 15, 16, 17, 4099] + [33 + i for i in range(11)]
+    gpu_slices = [torch.randint(1, 250, (n,), dtype=torch.uint8, device=device) for n in slice_lengths]
+    for count in (1, 3, 5, 16, 17):
+        active = gpu_slices[:count]
+        src_ptrs, dst_offs, lens, total = [], [], [], 0
+        for s in active:
+            off = (total + 15) // 16 * 16
+            src_ptrs.append(s.data_ptr())
+            dst_offs.append(off)
+            lens.append(s.numel())
+            total = off + s.numel()
+        arena = torch.full((total,), 0xEE, dtype=torch.uint8, device=device)
+        staged, dev_spans = transfer.stage_span_table(src_ptrs, dst_offs, lens, device)
+        pack_kernel[(count, 1, 1)](
+            arena.data_ptr(),
+            total,
+            dev_spans[0].data_ptr(),
+            dev_spans[1].data_ptr(),
+            dev_spans[2].data_ptr(),
+            count,
+        )
+        torch.cuda.synchronize()
+        del staged, dev_spans
+        for idx, (s, off, length) in enumerate(zip(active, dst_offs, lens, strict=True)):
+            torch.testing.assert_close(arena[off : off + length], s, rtol=0, atol=0)
+            if idx + 1 < count:
+                pad_end = dst_offs[idx + 1]
+                if pad_end > off + length:
+                    assert bool(torch.all(arena[off + length : pad_end] == 0))
+
+    # 3. encoder._xor_frames across varying frame counts (odd/even), empty tensors, and 0-delta / multi-tile frames.
+    frame_bytes = 1 << 17  # 128 KiB -> 2 tiles of 64 KiB
+    sizes = [17, 0, 4096, frame_bytes + 19, 2 * frame_bytes + 3]
+    for n_tensors in (1, 2, 3, 4, 5):
+        prev_list = [torch.randint(0, 256, (sz,), dtype=torch.uint8, device=device) for sz in sizes[:n_tensors]]
+        curr_list = [t.clone() for t in prev_list]
+        for idx, curr in enumerate(curr_list):
+            if curr.numel() and idx % 2 == 0:
+                curr[::7] ^= 0x5A
+        expected_deltas = [p ^ c for p, c in zip(prev_list, curr_list, strict=True)]
+        keepalive = {}
+        frames, owners, counts = encoder._xor_frames(prev_list, curr_list, frame_bytes, keepalive)
+        torch.cuda.synchronize()
+        for (owner_idx, offset), frame, count in zip(owners, frames, counts.tolist(), strict=True):
+            exp = expected_deltas[owner_idx][offset : offset + frame.numel()]
+            torch.testing.assert_close(frame, exp, rtol=0, atol=0)
+            assert count == int((exp != 0).sum().item())
+
+    assert [fn.cache_info().misses for fn in lru_caches] == misses_before
+    assert [len(fn.device_caches[dev][0]) for fn in jit_fns] == jit_before
+    assert xor_kernel is encoder._compiled_xor_count(dev)

@@ -585,6 +585,39 @@ def _launch_group(calls):
         call()
 
 
+def _transpose_key(src, dst, device=None):
+    elem = src.element_size()
+    if not (
+        src.device.type == "cuda"
+        and dst.device == src.device
+        and elem in (2, 4)
+        and dst.element_size() == elem
+        and src.ndim in (2, 3)
+        and dst.ndim == src.ndim
+        and src.shape == dst.shape
+        and src.numel() > 0
+        and (device is None or src.device == device)
+    ):
+        return None
+    if src.ndim == 2:
+        s0, s1 = src.stride()
+        d0, d1 = dst.stride()
+        if s1 == 1 and d0 == 1:
+            return elem, (1, src.shape[0], src.shape[1], 0, s0, 0, d1)
+        if s0 == 1 and d1 == 1:
+            # Dual transpose orientation (e.g. KDA conv1d stash copies: src=segment.t(), dst contiguous).
+            return elem, (1, src.shape[1], src.shape[0], 0, s1, 0, d0)
+        return None
+    s0, s1, s2 = src.stride()
+    d0, d1, d2 = dst.stride()
+    if s2 == 1 and d1 == 1:
+        return elem, (*src.shape, s0, s1, d0, d2)
+    if s1 == 1 and d2 == 1:
+        H, C, R = src.shape
+        return elem, (H, R, C, s0, s2, d0, d1)
+    return None
+
+
 def prepare_derived_transpose(images, error, cache=None):
     """Partition 2D/3D transposed 16-bit and 32-bit CUDA DerivedImages into batched Triton launches.
 
@@ -596,43 +629,9 @@ def prepare_derived_transpose(images, error, cache=None):
     for image in images:
         src = image.source
         dst = image.destination
-        elem = src.element_size()
-        if (
-            src.device.type == "cuda"
-            and dst.device == src.device
-            and elem in (2, 4)
-            and dst.element_size() == elem
-            and src.ndim in (2, 3)
-            and dst.ndim == src.ndim
-            and src.shape == dst.shape
-            and src.numel() > 0
-            and (device is None or src.device == device)
-        ):
-            if src.ndim == 2:
-                s0, s1 = src.stride()
-                d0, d1 = dst.stride()
-                if s1 == 1 and d0 == 1:
-                    H, R, C = 1, src.shape[0], src.shape[1]
-                    key = (H, R, C, 0, s0, 0, d1)
-                elif s0 == 1 and d1 == 1:
-                    # Dual transpose orientation (e.g. KDA conv1d stash copies: src=segment.t(), dst contiguous).
-                    H, R, C = 1, src.shape[1], src.shape[0]
-                    key = (H, R, C, 0, s1, 0, d0)
-                else:
-                    fallback.append(image)
-                    continue
-            else:
-                s0, s1, s2 = src.stride()
-                d0, d1, d2 = dst.stride()
-                if s2 == 1 and d1 == 1:
-                    H, R, C = src.shape
-                    key = (H, R, C, s0, s1, d0, d2)
-                elif s1 == 1 and d2 == 1:
-                    H, C, R = src.shape
-                    key = (H, R, C, s0, s2, d0, d1)
-                else:
-                    fallback.append(image)
-                    continue
+        matched = _transpose_key(src, dst, device)
+        if matched is not None:
+            elem, key = matched
             device = src.device
             bucket = grouped_by_width.setdefault(elem, {})
             bucket.setdefault(key, ([], []))[0].append(src.data_ptr())
@@ -734,6 +733,19 @@ def _compiled_gated_copy(device_index):
         return kernel
 
 
+def _is_gated_copy_eligible(src, dst, device=None):
+    return (
+        src.device.type == "cuda"
+        and dst.device == src.device
+        and src.dtype == dst.dtype
+        and src.shape == dst.shape
+        and src.is_contiguous()
+        and dst.is_contiguous()
+        and src.numel() > 0
+        and (device is None or src.device == device)
+    )
+
+
 def prepare_gated_copies(images, error):
     """Batch contiguous CUDA PreparedCopy / DerivedImage refreshes into one error-gated Triton launch."""
     srcs, dsts, lengths = [], [], []
@@ -743,16 +755,7 @@ def prepare_gated_copies(images, error):
     for image in images:
         src = image.source
         dst = image.destination
-        if (
-            src.device.type == "cuda"
-            and dst.device == src.device
-            and src.dtype == dst.dtype
-            and src.shape == dst.shape
-            and src.is_contiguous()
-            and dst.is_contiguous()
-            and src.numel() > 0
-            and (device is None or src.device == device)
-        ):
+        if _is_gated_copy_eligible(src, dst, device):
             device = src.device
             srcs.append(src.data_ptr())
             dsts.append(dst.data_ptr())
@@ -867,6 +870,102 @@ def _compiled_cast_bf16_fp32(device_index):
         return kernel
 
 
+def _computed_image_kind(image, device=None):
+    op = image.batch_op
+    if op == "mul_bf16_fp32" and len(image.sources) == 2 and len(image.destinations) == 2:
+        norm, proj = image.sources
+        dst_bf16, dst_fp32 = image.destinations
+        n = norm.numel()
+        if (
+            n > 0
+            and norm.device.type == "cuda"
+            and (device is None or norm.device == device)
+            and norm.dtype in (torch.bfloat16, torch.float32)
+            and proj.dtype in (torch.bfloat16, torch.float32)
+            and dst_bf16.dtype == torch.bfloat16
+            and dst_fp32.dtype == torch.float32
+            and all(
+                t.device == norm.device and t.is_contiguous() and t.numel() == n
+                for t in (norm, proj, dst_bf16, dst_fp32)
+            )
+        ):
+            return (
+                "mul_bf16_fp32",
+                norm.device,
+                (norm.dtype == torch.bfloat16, proj.dtype == torch.bfloat16),
+                (norm.data_ptr(), proj.data_ptr(), dst_bf16.data_ptr(), dst_fp32.data_ptr(), n),
+            )
+    elif op == "cast_bf16_fp32" and len(image.sources) == 1 and len(image.destinations) in (1, 2):
+        (src,) = image.sources
+        dst_bf16 = image.destinations[0]
+        dst_fp32 = image.destinations[1] if len(image.destinations) == 2 else None
+        n = src.numel()
+        check_tensors = (src, dst_bf16) if dst_fp32 is None else (src, dst_bf16, dst_fp32)
+        if (
+            n > 0
+            and src.device.type == "cuda"
+            and (device is None or src.device == device)
+            and src.dtype == torch.float32
+            and dst_bf16.dtype == torch.bfloat16
+            and (dst_fp32 is None or dst_fp32.dtype == torch.float32)
+            and all(t.device == src.device and t.is_contiguous() and t.numel() == n for t in check_tensors)
+        ):
+            return (
+                "cast_bf16_fp32",
+                src.device,
+                None,
+                (src.data_ptr(), dst_bf16.data_ptr(), 0 if dst_fp32 is None else dst_fp32.data_ptr(), n),
+            )
+    return None
+
+
+def prewarm_receiver_kernels(device_index, derived, derived_updates, computed):
+    """Precompile decode-status and layout-eligible refresh Triton kernels on the first nonempty update.
+
+    Prevents a cold-cache Triton JIT stall on a later warm step when a derived
+    update, computed image, or compressed batch first becomes active (for
+    example when a per-expert scale changes for the first time).
+    """
+    _compiled_status(device_index)
+    device = torch.device("cuda", device_index)
+    transpose_widths = set()
+    gated_copy_count = 0
+    for image in derived:
+        matched = _transpose_key(image.source, image.destination, device)
+        if matched is not None:
+            transpose_widths.add(matched[0])
+        elif _is_gated_copy_eligible(image.source, image.destination, device):
+            gated_copy_count += 1
+    for update, sources in derived_updates:
+        if not sources or update.compute_device != device:
+            continue
+        for dst in update.destinations:
+            if dst.device != device or dst.numel() <= 0:
+                continue
+            if dst.is_contiguous():
+                gated_copy_count += 1
+            elif dst.ndim in (2, 3) and dst.element_size() in (2, 4) and dst.stride()[-2] == 1:
+                transpose_widths.add(dst.element_size())
+    for elem in sorted(transpose_widths):
+        _compiled_transpose(device_index, elem)
+    if gated_copy_count >= 2:
+        _compiled_gated_copy(device_index)
+    score_mul_keys = set()
+    need_cast = False
+    for image in computed:
+        matched = _computed_image_kind(image, device)
+        if matched is None:
+            continue
+        if matched[0] == "mul_bf16_fp32":
+            score_mul_keys.add(matched[2])
+        elif matched[0] == "cast_bf16_fp32":
+            need_cast = True
+    for norm_bf16, proj_bf16 in sorted(score_mul_keys):
+        _compiled_score_mul(device_index, norm_bf16, proj_bf16)
+    if need_cast:
+        _compiled_cast_bf16_fp32(device_index)
+
+
 def prepare_computed_images(images, error, cache=None):
     """Batch eligible CUDA ComputedImages into error-gated Triton launches, cached across warm updates."""
     mul_groups = {}  # (norm_bf16, proj_bf16) -> [(n_ptr, p_ptr, b_ptr, f_ptr, length)]
@@ -874,50 +973,15 @@ def prepare_computed_images(images, error, cache=None):
     fallback = []
     device = None
     for image in images:
-        op = image.batch_op
-        if op == "mul_bf16_fp32" and len(image.sources) == 2 and len(image.destinations) == 2:
-            norm, proj = image.sources
-            dst_bf16, dst_fp32 = image.destinations
-            n = norm.numel()
-            if (
-                n > 0
-                and norm.device.type == "cuda"
-                and (device is None or norm.device == device)
-                and norm.dtype in (torch.bfloat16, torch.float32)
-                and proj.dtype in (torch.bfloat16, torch.float32)
-                and dst_bf16.dtype == torch.bfloat16
-                and dst_fp32.dtype == torch.float32
-                and all(
-                    t.device == norm.device and t.is_contiguous() and t.numel() == n
-                    for t in (norm, proj, dst_bf16, dst_fp32)
-                )
-            ):
-                device = norm.device
-                key = (norm.dtype == torch.bfloat16, proj.dtype == torch.bfloat16)
-                mul_groups.setdefault(key, []).append(
-                    (norm.data_ptr(), proj.data_ptr(), dst_bf16.data_ptr(), dst_fp32.data_ptr(), n)
-                )
-                continue
-        elif op == "cast_bf16_fp32" and len(image.sources) == 1 and len(image.destinations) in (1, 2):
-            (src,) = image.sources
-            dst_bf16 = image.destinations[0]
-            dst_fp32 = image.destinations[1] if len(image.destinations) == 2 else None
-            n = src.numel()
-            check_tensors = (src, dst_bf16) if dst_fp32 is None else (src, dst_bf16, dst_fp32)
-            if (
-                n > 0
-                and src.device.type == "cuda"
-                and (device is None or src.device == device)
-                and src.dtype == torch.float32
-                and dst_bf16.dtype == torch.bfloat16
-                and (dst_fp32 is None or dst_fp32.dtype == torch.float32)
-                and all(t.device == src.device and t.is_contiguous() and t.numel() == n for t in check_tensors)
-            ):
-                device = src.device
-                cast_rows.append(
-                    (src.data_ptr(), dst_bf16.data_ptr(), 0 if dst_fp32 is None else dst_fp32.data_ptr(), n)
-                )
-                continue
+        matched = _computed_image_kind(image, device)
+        if matched is not None:
+            kind, img_device, key, row = matched
+            device = img_device
+            if kind == "mul_bf16_fp32":
+                mul_groups.setdefault(key, []).append(row)
+            else:
+                cast_rows.append(row)
+            continue
         fallback.append(image)
 
     if not mul_groups and not cast_rows:

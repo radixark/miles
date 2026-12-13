@@ -314,9 +314,10 @@ class NvcompDecoder(_NvcompApi):
         geometry, bounds, remainders = self._frame_geometry(
             table, counts, input_base, host_input.numel(), direct_counts=direct_counts
         )
+        pin = self.device.type == "cuda"
         with torch.cuda.device(self.device), torch.cuda.stream(stream):
             workspace = self._allocate_workspace(geometry, stream.cuda_stream)
-            host = torch.empty(table.shape, dtype=torch.int64, device="cpu", pin_memory=True)
+            host = torch.empty(table.shape, dtype=torch.int64, device="cpu", pin_memory=pin)
             host_rows = host.numpy()
             if self.hardware:
                 np.add(table[0], input_base, out=host_rows[0])
@@ -324,7 +325,7 @@ class NvcompDecoder(_NvcompApi):
             metadata = self.empty(host.shape, torch.int64)
             if metadata.numel():
                 first = 0 if self.hardware else 1
-                metadata[first:3].copy_(host[first:3], non_blocking=True)
+                metadata[first:3].copy_(host[first:3], non_blocking=pin)
         return PreparedDecodePlan(
             self,
             counts=counts,
@@ -612,14 +613,14 @@ class PreparedDecodePlan:
                 )
             )
             offset = end
+        if can_gather and decoder._gather_kernel is None:
+            decoder._gather_kernel = compiled_gather_h2d(decoder.device.index)
         if gather_cursor:
             self._prepare_gather_spans(decoder, stream, gather_srcs, gather_dsts, gather_lens, gather_batch_spans)
         self.record_stream(stream)
 
     def _prepare_gather_spans(self, decoder, stream, srcs, dsts, lens, batch_spans):
         """Upload one packed (src, dst, len) span table for batched Triton H2D gather."""
-        if decoder._gather_kernel is None:
-            decoder._gather_kernel = compiled_gather_h2d(decoder.device.index)
         with torch.cuda.device(decoder.device), torch.cuda.stream(stream):
             staged, device_spans = stage_span_table(
                 np.concatenate(srcs),

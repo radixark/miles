@@ -47,12 +47,15 @@ class _CachedApplySlab:
 class GpuDeltaBackend:
     """Scheduler-owned plan; large decoded masks exist only during apply."""
 
+    _receiver_kernels_prewarmed = False
+
     def __init__(self, model_runner, identity, shadows):
         self.binding_table = None
         self.batch_plan = None
         self.apply_slab_cache = None
         self.derived_transpose_cache = None
         self.computed_refresh_cache = None
+        self._receiver_kernels_prewarmed = False
         self.raw_plan = None
         self.layers_per_batch = int(os.environ.get("GPU_DELTA_LAYERS_PER_BATCH", "1"))
         if self.layers_per_batch < 1:
@@ -104,6 +107,7 @@ class GpuDeltaBackend:
         self.apply_slab_cache = None
         self.derived_transpose_cache = None
         self.computed_refresh_cache = None
+        self._receiver_kernels_prewarmed = False
         self.raw_plan = None
         self.error = self.error_host = None
         self.apply_done_event = None
@@ -495,9 +499,23 @@ class PreparedDelta:
                 prepare_computed_images,
                 prepare_derived_transpose,
                 prepare_gated_copies,
+                prewarm_receiver_kernels,
             )
 
-            if self.derived and torch.device(self.device).type == "cuda":
+            is_cuda = torch.device(self.device).type == "cuda"
+            if (
+                is_cuda
+                and not backend._receiver_kernels_prewarmed
+                and (self.static_plans or raw_updates or self.derived or self.computed)
+            ):
+                prewarm_receiver_kernels(
+                    self.device.index,
+                    backend.binding_table.derived,
+                    backend.layout.derived_updates,
+                    backend.binding_table.computed,
+                )
+                backend._receiver_kernels_prewarmed = True
+            if self.derived and is_cuda:
                 self.derived_transpose, self.derived, backend.derived_transpose_cache = prepare_derived_transpose(
                     self.derived, self.error, backend.derived_transpose_cache
                 )
@@ -505,7 +523,7 @@ class PreparedDelta:
                     self.gated_copy, self.derived, self._gated_copy_keepalive = prepare_gated_copies(
                         self.derived, self.error
                     )
-            if self.computed and torch.device(self.device).type == "cuda":
+            if self.computed and is_cuda:
                 self.computed_refresh, self.computed, backend.computed_refresh_cache = prepare_computed_images(
                     self.computed, self.error, backend.computed_refresh_cache
                 )

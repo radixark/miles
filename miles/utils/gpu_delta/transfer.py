@@ -170,7 +170,7 @@ def compiled_pack_gpu(device_index: int):
     with torch.cuda.device(device_index):
         kernel = _pack_gpu_slices_kernel.warmup(
             address,
-            16,
+            address,
             *[address] * 3,
             1,
             BLOCK=_COPY_BLOCK,
