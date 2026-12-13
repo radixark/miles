@@ -127,6 +127,10 @@ class TestColocatedEnginePool:
         """A CUDA IPC handle's reference counter lives in shared memory, so both pods need the same one."""
         assert colocated_engine_pod()["hostIPC"] is True
 
+    def test_shares_the_host_pid_namespace(self):
+        """The driver refuses an IPC handle whose creator pid equals its own, which separate namespaces reuse."""
+        assert colocated_engine_pod()["hostPID"] is True
+
     def test_sees_every_gpu_on_the_node_it_lands_on(self):
         """It requests no gpu of its own, so only the device plugin bypass makes the trainer's gpus visible."""
         assert {"name": "NVIDIA_VISIBLE_DEVICES", "value": "all"} in colocated_engine_pod()["containers"][0]["env"]
@@ -151,6 +155,7 @@ class TestColocatedEnginePool:
 
         assert pod["schedulingGates"] == [GATE]
         assert pod["hostIPC"] is True
+        assert pod["hostPID"] is True
         assert pod["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == "0"
 
     def test_is_told_which_card_of_the_node_the_pairing_gave_it(self):
@@ -192,6 +197,10 @@ class TestColocatedTrainerPool:
         """The engine's CUDA IPC handles are only usable from a trainer in the same IPC namespace."""
         assert pool_pod(render_run(*ENABLE), "myrun-miles-run-trainer")["hostIPC"] is True
 
+    def test_shares_the_host_pid_namespace_too(self):
+        """A trainer rank whose pid matches its engine's in another namespace cannot hand over its weights."""
+        assert pool_pod(render_run(*ENABLE), "myrun-miles-run-trainer")["hostPID"] is True
+
     def test_is_scheduled_normally_and_gets_none_of_the_engine_treatment(self):
         """It is the pod that claims the node, so gating it would leave nothing for the engine to pair with."""
         pod = pool_pod(render_run(*ENABLE), "myrun-miles-run-trainer")
@@ -208,6 +217,7 @@ class TestDisaggregatedRun:
 
         assert "schedulingGates" not in pod
         assert "hostIPC" not in pod
+        assert "hostPID" not in pod
         assert not _env_names(pod["containers"][0]) & {"NVIDIA_VISIBLE_DEVICES", BASE_GPU_ID_ENV_VAR}
         assert pod["containers"][0]["resources"] == {"limits": {"nvidia.com/gpu": "8"}}
 
