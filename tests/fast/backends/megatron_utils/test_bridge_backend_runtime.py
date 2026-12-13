@@ -45,6 +45,8 @@ def test_bridge_provider_receives_backend_runtime_options_and_preserves_unset_ov
         "pipeline_model_parallel_layout",
         "moe_router_bias_update_rate",
         "moe_aux_loss_coeff",
+        "cross_entropy_loss_fusion",
+        "cross_entropy_fusion_impl",
         # renamed on the way to the provider, as in core_transformer_config_from_args
         "fp8_param_gather",
         "fp4_param_gather",

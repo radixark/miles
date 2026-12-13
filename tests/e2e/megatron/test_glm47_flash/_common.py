@@ -254,7 +254,8 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
 
     mtp_args = ""
     if case.use_spec:
-        mtp_args = "--enable-mtp-training " "--mtp-loss-scaling-factor 0.2 "
+        # The checkpoint's one MTP layer, repeated at three depths.
+        mtp_args = "--enable-mtp-training --mtp-num-layers 3 --mtp-use-repeated-layer --mtp-loss-scaling-factor 0.2 "
 
     ci_args = "--ci-test "
     if case.use_fp8_rollout:
