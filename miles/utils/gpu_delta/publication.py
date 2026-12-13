@@ -536,6 +536,10 @@ class PublicationWriter:
             hash_future = self._hash_pool.submit(self._hash.update, payload)
             try:
                 self._file.write(payload)
+                if len(payload) >= (64 << 20):
+                    # Overlap bulk storage flush+fsync with single-threaded SHA-256 over the slab.
+                    self._file.flush()
+                    os.fsync(self._file.fileno())
             finally:
                 hash_future.result()
         else:

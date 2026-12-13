@@ -22,6 +22,7 @@ from miles.utils.gpu_delta.codec import create_decoder, decoder_cache_key
 from miles.utils.gpu_delta.host import HostArena
 from miles.utils.gpu_delta.host_worker import copy_bytes
 from miles.utils.gpu_delta.publication import CODECS, DTYPE_BYTES, FRAME_BYTES, plan_digest
+from miles.utils.gpu_delta.transfer import PinnedByteBuffer, PinnedInt64Buffer
 
 
 @dataclass
@@ -85,6 +86,9 @@ class GpuDeltaBackend:
         self.decoded_ready = None
         self.decoded_free = None
         self.meta_ready_events = None
+        self.decode_host_meta = PinnedInt64Buffer(self.device.index)
+        self.gather_host_meta = PinnedInt64Buffer(self.device.index)
+        self.raw_pinned_buf = PinnedByteBuffer(self.device.index, align_bytes=1 << 20)
 
     def prepare(self, request, cancelled=None):
         # Called by the background worker. Small scalar calibration may be read
@@ -112,6 +116,10 @@ class GpuDeltaBackend:
         self.error = self.error_host = None
         self.apply_done_event = None
         self.decoded_ready = self.decoded_free = self.meta_ready_events = None
+        self.decode_host_meta = self.gather_host_meta = None
+        if self.raw_pinned_buf is not None:
+            self.raw_pinned_buf.clear()
+            self.raw_pinned_buf = None
         self.host_arena.close()
 
 
@@ -451,7 +459,12 @@ class PreparedDelta:
             raw_total_bytes = position + size
             if index + 1 == len(cuda_rows):
                 cuda_raw_bytes = raw_total_bytes
-        self.raw_pinned = torch.empty(raw_total_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+        raw_buf = backend.raw_pinned_buf if isinstance(backend, GpuDeltaBackend) else None
+        self.raw_pinned = (
+            raw_buf.view(raw_total_bytes)
+            if raw_buf is not None
+            else torch.empty(raw_total_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+        )
         raw_view = memoryview(self.raw_pinned.numpy())
         for ordinal, (_, position, size) in zip(table.ordinals[ordered_raw_rows], raw_targets, strict=True):
             copy_bytes(raw_view[position : position + size], self.host_snapshot.get(int(ordinal)))
@@ -697,11 +710,15 @@ class PreparedDelta:
         """Upload the decoder's frame table and bind each decode batch's status check to the sticky error."""
         self.workspace = self.decode_plan = None
         if self.static_plans:
+            decode_meta_buf = self.backend.decode_host_meta if isinstance(self.backend, GpuDeltaBackend) else None
+            gather_meta_buf = self.backend.gather_host_meta if isinstance(self.backend, GpuDeltaBackend) else None
             self.decode_plan = self.decoder.prepare_batches(
                 frame_table,
                 frame_counts,
                 self.backend.host_arena.tensor,
                 self.io_stream if self.hardware else self.stream,
+                alloc_pinned=decode_meta_buf.view if decode_meta_buf is not None else None,
+                alloc_gather_pinned=gather_meta_buf.view if gather_meta_buf is not None else None,
             )
             self.decode_plan.record_stream(self.stream)
             self.workspace = self.decode_plan.workspace

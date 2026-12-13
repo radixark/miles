@@ -6,24 +6,204 @@ so general-purpose H2D/pack optimizations remain decoupled from any specific inn
 
 from __future__ import annotations
 
-from functools import lru_cache
+import contextlib
+import ctypes
+import platform
+import sys
+from functools import cache, lru_cache
 
 import numpy as np
 import torch
 import triton
 import triton.language as tl
 
-_COPY_BLOCK = 512
+_COPY_BLOCK = 2048
+_PACK_BLOCK = 1024
+_COPY_WARPS = 8
 _MAX_COPY_SPAN = 1 << 20
+# Persistent CTA cap for SM-based H2D gather: 24 CTAs saturate 128-bit v2.b64 PCIe reads
+# while leaving the remaining SMs free for concurrent decode/apply compute.
+GATHER_MAX_CTAS = 24
+# cuMemcpyBatchAsync_v2 runs on hardware Copy Engine (0 SM usage) but incurs per-span
+# driver submission cost; gate on large mean span (>=1 MiB) and bounded span count (<=128)
+# so CPU submission stays sub-millisecond while high-span scattered batches use Triton.
+BATCH_MEMCPY_MIN_MEAN_SPAN_BYTES = 1 << 20
+BATCH_MEMCPY_MAX_SPANS = 128
+
+_MPOL_DEFAULT = 0
+_MPOL_PREFERRED = 1
+_SET_MEMPOLICY_SYSCALL = {"x86_64": 238, "aarch64": 237}
+
+_CU_MEM_LOCATION_TYPE_DEVICE = 1
+_CU_MEM_LOCATION_TYPE_HOST = 2
+_CU_MEMCPY_SRC_ACCESS_ORDER_STREAM = 1
+_CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE = 1
+
+
+class _CUmemLocation(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+
+class _CUmemcpyAttributes(ctypes.Structure):
+    _fields_ = [
+        ("srcAccessOrder", ctypes.c_int),
+        ("srcLocHint", _CUmemLocation),
+        ("dstLocHint", _CUmemLocation),
+        ("flags", ctypes.c_uint),
+    ]
+
+
+@lru_cache(maxsize=1)
+def _batch_memcpy_loader():
+    """Bind CUDA 13 ``cuMemcpyBatchAsync_v2`` from ``libcuda.so.1`` on 64-bit Linux, or return None."""
+    if sys.platform != "linux" or ctypes.sizeof(ctypes.c_size_t) != 8:
+        return None
+    try:
+        lib = ctypes.CDLL("libcuda.so.1")
+        fn = lib.cuMemcpyBatchAsync_v2
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    zero_idx = (ctypes.c_size_t * 1)(0)
+    return fn, zero_idx
+
+
+def batch_memcpy_h2d_available() -> bool:
+    """True when CUDA 13 ``cuMemcpyBatchAsync_v2`` is available in the loaded driver."""
+    return _batch_memcpy_loader() is not None
+
+
+@cache
+def _h2d_batch_attrs(device_index: int) -> _CUmemcpyAttributes:
+    return _CUmemcpyAttributes(
+        srcAccessOrder=_CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+        srcLocHint=_CUmemLocation(_CU_MEM_LOCATION_TYPE_HOST, 0),
+        dstLocHint=_CUmemLocation(_CU_MEM_LOCATION_TYPE_DEVICE, device_index),
+        flags=_CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE,
+    )
+
+
+def batch_memcpy_h2d_async(
+    dst_ptrs: np.ndarray,
+    src_ptrs: np.ndarray,
+    sizes: np.ndarray,
+    device_index: int,
+    stream,
+) -> None:
+    """Enqueue a batched pinned-host-to-device DMA transfer via ``cuMemcpyBatchAsync_v2``.
+
+    ``dst_ptrs``, ``src_ptrs``, and ``sizes`` are 1-D ``uint64`` arrays of equal length.
+    """
+    count = len(sizes)
+    if not count:
+        return
+    loaded = _batch_memcpy_loader()
+    if loaded is None:
+        raise RuntimeError("cuMemcpyBatchAsync_v2 is unavailable on this driver")
+    fn, zero_idx = loaded
+    dst_arr = (
+        dst_ptrs
+        if dst_ptrs.dtype == np.uint64 and dst_ptrs.flags.c_contiguous
+        else np.ascontiguousarray(dst_ptrs, dtype=np.uint64)
+    )
+    src_arr = (
+        src_ptrs
+        if src_ptrs.dtype == np.uint64 and src_ptrs.flags.c_contiguous
+        else np.ascontiguousarray(src_ptrs, dtype=np.uint64)
+    )
+    len_arr = (
+        sizes
+        if sizes.dtype == np.uint64 and sizes.flags.c_contiguous
+        else np.ascontiguousarray(sizes, dtype=np.uint64)
+    )
+    attrs = _h2d_batch_attrs(device_index)
+    stream_handle = stream if isinstance(stream, int) else int(stream.cuda_stream)
+    status = fn(
+        dst_arr.ctypes.data,
+        src_arr.ctypes.data,
+        len_arr.ctypes.data,
+        count,
+        ctypes.byref(attrs),
+        zero_idx,
+        1,
+        stream_handle,
+    )
+    if status:
+        raise RuntimeError(f"cuMemcpyBatchAsync_v2 failed: CUDA {status}")
+
+
+@cache
+def _device_numa_policy(device_index: int):
+    """Return ``(libc, sysno, nodemask_array, maxnode)`` for ``device_index``'s host NUMA node, or None."""
+    if sys.platform != "linux" or device_index is None or device_index < 0:
+        return None
+    sysno = _SET_MEMPOLICY_SYSCALL.get(platform.machine())
+    if sysno is None:
+        return None
+    try:
+        from miles.utils.gpu_delta.memory import _check, _driver
+
+        driver = _driver()
+        numa = _check(
+            driver.cuDeviceGetAttribute(driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device_index),
+            "HOST_NUMA_ID",
+        )
+        if numa is None or numa < 0:
+            return None
+        word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
+        n_words = numa // word_bits + 1
+        mask = (ctypes.c_ulong * n_words)()
+        mask[numa // word_bits] = 1 << (numa % word_bits)
+        libc = ctypes.CDLL(None, use_errno=True)
+        return libc, sysno, mask, n_words * word_bits
+    except (OSError, RuntimeError, ValueError, ImportError, AttributeError):
+        return None
+
+
+@contextlib.contextmanager
+def preferred_device_numa(device_index: int | None):
+    """Temporarily prefer allocations on ``device_index``'s local host NUMA node.
+
+    Uses ``MPOL_PREFERRED`` rather than ``MPOL_BIND`` so pages land on the GPU's local
+    memory controller for full PCIe H2D/D2H bandwidth while still spilling cleanly to
+    other nodes under memory pressure. Falls back silently if unavailable or seccomp-blocked.
+    """
+    config = _device_numa_policy(device_index) if device_index is not None else None
+    if config is None:
+        yield
+        return
+    libc, sysno, mask, maxnode = config
+    applied = False
+    try:
+        applied = libc.syscall(sysno, _MPOL_PREFERRED, ctypes.byref(mask), ctypes.c_ulong(maxnode)) == 0
+    except (OSError, AttributeError):
+        applied = False
+    try:
+        yield
+    finally:
+        if applied:
+            with contextlib.suppress(OSError, AttributeError):
+                libc.syscall(sysno, _MPOL_DEFAULT, None, ctypes.c_ulong(0))
 
 
 class PinnedInt64Buffer:
     """Reusable grow-only pinned int64 scratch buffer to avoid per-batch ``cudaHostAlloc`` churn."""
 
-    __slots__ = ("_buf",)
+    __slots__ = ("_buf", "_device_index")
 
-    def __init__(self):
+    def __init__(self, device_index: int | None = None):
         self._buf: torch.Tensor | None = None
+        self._device_index = device_index
 
     def view(self, shape: tuple[int, ...]) -> torch.Tensor:
         needed = 1
@@ -31,8 +211,37 @@ class PinnedInt64Buffer:
             needed *= dim
         if self._buf is None or self._buf.numel() < needed:
             capacity = max(needed, self._buf.numel() * 2 if self._buf is not None else needed)
-            self._buf = torch.empty(capacity, dtype=torch.int64, device="cpu", pin_memory=True)
+            self._buf = None
+            with preferred_device_numa(self._device_index):
+                self._buf = torch.empty(capacity, dtype=torch.int64, device="cpu", pin_memory=True)
         return self._buf[:needed].view(shape)
+
+
+class PinnedByteBuffer:
+    """Reusable grow-only pinned uint8 buffer with aligned growth and optional GPU-local NUMA affinity."""
+
+    __slots__ = ("_buf", "_device_index", "_align_bytes")
+
+    def __init__(self, device_index: int | None = None, align_bytes: int = 64 << 20):
+        self._buf: torch.Tensor | None = None
+        self._device_index = device_index
+        self._align_bytes = align_bytes
+
+    def view(self, nbytes: int) -> torch.Tensor:
+        if not nbytes:
+            return torch.empty(0, dtype=torch.uint8, device="cpu")
+        if self._buf is None or self._buf.numel() < nbytes:
+            align = self._align_bytes
+            capacity = (nbytes + align - 1) // align * align if align > 1 else nbytes
+            if self._buf is not None:
+                # Release before allocating so peak pinned RAM stays bounded during growth.
+                self._buf = None
+            with preferred_device_numa(self._device_index):
+                self._buf = torch.empty(capacity, dtype=torch.uint8, device="cpu", pin_memory=True)
+        return self._buf[:nbytes]
+
+    def clear(self) -> None:
+        self._buf = None
 
 
 @lru_cache(maxsize=None, typed=True)
@@ -96,38 +305,117 @@ def stage_span_table(srcs, dsts, lens, device, alloc_pinned=None) -> tuple[torch
 
 @triton.jit
 def _copy_span_bytes(src_addr, dst_addr, length, BLOCK: tl.constexpr):
-    """Copy ``length`` bytes from ``src_addr`` to ``dst_addr``, vectorized on 8-byte alignment."""
+    """Copy ``length`` bytes from ``src_addr`` to ``dst_addr``, vectorized on 16/8-byte alignment."""
     src_u8 = src_addr.to(tl.pointer_type(tl.uint8))
     dst_u8 = dst_addr.to(tl.pointer_type(tl.uint8))
     offs = tl.arange(0, BLOCK)
-    if ((src_addr & 7) == 0) & ((dst_addr & 7) == 0):
+    if ((src_addr & 15) == 0) & ((dst_addr & 15) == 0):
         words = length // 8
-        src_u64 = tl.multiple_of(src_addr.to(tl.pointer_type(tl.uint64)), 8)
-        dst_u64 = tl.multiple_of(dst_addr.to(tl.pointer_type(tl.uint64)), 8)
+        src_u64 = tl.multiple_of(src_addr, 16).to(tl.pointer_type(tl.uint64))
+        dst_u64 = tl.multiple_of(dst_addr, 16).to(tl.pointer_type(tl.uint64))
         for base in range(0, words, BLOCK):
             idx = base + offs
             mask = idx < words
-            tl.store(dst_u64 + idx, tl.load(src_u64 + idx, mask, other=0), mask)
+            val = tl.load(src_u64 + idx, mask, other=0, eviction_policy="evict_first")
+            tl.store(dst_u64 + idx, val, mask, eviction_policy="evict_first")
         tail_start = words * 8
         tail = tl.arange(0, 8)
         tmask = tail_start + tail < length
-        tl.store(dst_u8 + tail_start + tail, tl.load(src_u8 + tail_start + tail, tmask, other=0), tmask)
+        tl.store(
+            dst_u8 + tail_start + tail,
+            tl.load(src_u8 + tail_start + tail, tmask, other=0, eviction_policy="evict_first"),
+            tmask,
+            eviction_policy="evict_first",
+        )
+    elif ((src_addr & 7) == 0) & ((dst_addr & 7) == 0):
+        words = length // 8
+        src_u64 = tl.multiple_of(src_addr, 8).to(tl.pointer_type(tl.uint64))
+        dst_u64 = tl.multiple_of(dst_addr, 8).to(tl.pointer_type(tl.uint64))
+        for base in range(0, words, BLOCK):
+            idx = base + offs
+            mask = idx < words
+            val = tl.load(src_u64 + idx, mask, other=0, eviction_policy="evict_first")
+            tl.store(dst_u64 + idx, val, mask, eviction_policy="evict_first")
+        tail_start = words * 8
+        tail = tl.arange(0, 8)
+        tmask = tail_start + tail < length
+        tl.store(
+            dst_u8 + tail_start + tail,
+            tl.load(src_u8 + tail_start + tail, tmask, other=0, eviction_policy="evict_first"),
+            tmask,
+            eviction_policy="evict_first",
+        )
     else:
         for base in range(0, length, BLOCK):
             idx = base + offs
             mask = idx < length
-            tl.store(dst_u8 + idx, tl.load(src_u8 + idx, mask, other=0), mask)
+            tl.store(
+                dst_u8 + idx,
+                tl.load(src_u8 + idx, mask, other=0, eviction_policy="evict_first"),
+                mask,
+                eviction_policy="evict_first",
+            )
 
 
-@triton.jit(do_not_specialize=["host_base", "dev_base", "srcs", "dsts", "lens", "nspans"])
-def _gather_h2d_kernel(host_base, dev_base, srcs, dsts, lens, nspans, BLOCK: tl.constexpr):
-    """Gather disjoint spans from a pinned host arena into a device buffer in one launch."""
+@triton.jit(
+    do_not_specialize=["nspans"],
+    do_not_specialize_on_alignment=["srcs", "dsts", "lens"],
+)
+def _gather_h2d_kernel(host_u64, dev_u64, srcs, dsts, lens, nspans, BLOCK: tl.constexpr):
+    """Persistent SM-bounded 128-bit (v2.b64) gather from pinned host memory into a device buffer.
+
+    Using typed ``*i64`` pointer parameters preserves Triton's 16-byte alignment tracking on
+    ``host_u64`` / ``dev_u64`` so unmasked full tiles lower to ``ld.global.v2.b64`` /
+    ``st.global.v2.b64`` while unaligned spans fall back to exact byte copies. ``srcs``,
+    ``dsts``, and ``lens`` opt out of 16-byte alignment specialization because packed ``(3, N)``
+    int64 tables have 8-byte-aligned inner rows when ``N`` is odd. Grid-striding caps resident
+    CTAs (``GATHER_MAX_CTAS``) so concurrent compute kernels on another stream are never
+    SM-starved.
+    """
     pid = tl.program_id(0)
-    if pid < nspans:
-        src_addr = host_base + tl.load(srcs.to(tl.pointer_type(tl.int64)) + pid)
-        dst_addr = dev_base + tl.load(dsts.to(tl.pointer_type(tl.int64)) + pid)
-        length = tl.load(lens.to(tl.pointer_type(tl.int64)) + pid)
-        _copy_span_bytes(src_addr, dst_addr, length, BLOCK)
+    step = tl.num_programs(0)
+    offs = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK), 2), BLOCK)
+    host_u8 = host_u64.to(tl.pointer_type(tl.uint8))
+    dev_u8 = dev_u64.to(tl.pointer_type(tl.uint8))
+    base_misaligned = (host_u64.to(tl.int64) | dev_u64.to(tl.int64)) & 15
+    while pid < nspans:
+        s = tl.load(srcs + pid)
+        d = tl.load(dsts + pid)
+        length = tl.load(lens + pid)
+        if ((base_misaligned | s | d) & 15) == 0:
+            s_w = tl.multiple_of(s // 8, 2)
+            d_w = tl.multiple_of(d // 8, 2)
+            words = length // 8
+            full = (words // BLOCK) * BLOCK
+            for base in range(0, full, BLOCK):
+                b = tl.multiple_of(base, BLOCK)
+                val = tl.load(host_u64 + s_w + b + offs, eviction_policy="evict_first")
+                tl.store(dev_u64 + d_w + b + offs, val, eviction_policy="evict_first")
+            rem = full + offs
+            rmask = rem < words
+            rval = tl.load(host_u64 + s_w + rem, rmask, other=0, eviction_policy="evict_first")
+            tl.store(dev_u64 + d_w + rem, rval, rmask, eviction_policy="evict_first")
+            tail_start = words * 8
+            if tail_start < length:
+                tail = tl.arange(0, 8)
+                tmask = tail_start + tail < length
+                tl.store(
+                    dev_u8 + d + tail_start + tail,
+                    tl.load(host_u8 + s + tail_start + tail, tmask, other=0, eviction_policy="evict_first"),
+                    tmask,
+                    eviction_policy="evict_first",
+                )
+        else:
+            for base in range(0, length, BLOCK):
+                idx = base + offs
+                mask = idx < length
+                tl.store(
+                    dev_u8 + d + idx,
+                    tl.load(host_u8 + s + idx, mask, other=0, eviction_policy="evict_first"),
+                    mask,
+                    eviction_policy="evict_first",
+                )
+        pid += step
 
 
 @triton.jit(do_not_specialize=["arena_base", "total_bytes", "src_ptrs", "dst_offs", "lens", "nspans"])
@@ -149,15 +437,18 @@ def _pack_gpu_slices_kernel(arena_base, total_bytes, src_ptrs, dst_offs, lens, n
 
 @lru_cache(maxsize=None, typed=True)
 def compiled_gather_h2d(device_index: int):
-    """Compile and load the pinned-host H2D gather kernel once per CUDA device."""
-    address = 1 << 40
+    """Compile and load the 128-bit persistent pinned-host H2D gather kernel once per CUDA device."""
     with torch.cuda.device(device_index):
         kernel = _gather_h2d_kernel.warmup(
-            *[address] * 5,
+            torch.int64,
+            torch.int64,
+            torch.int64,
+            torch.int64,
+            torch.int64,
             1,
             BLOCK=_COPY_BLOCK,
             grid=(1, 1, 1),
-            num_warps=4,
+            num_warps=_COPY_WARPS,
         )
         _ = kernel.run
         return kernel
@@ -173,9 +464,9 @@ def compiled_pack_gpu(device_index: int):
             address,
             *[address] * 3,
             1,
-            BLOCK=_COPY_BLOCK,
+            BLOCK=_PACK_BLOCK,
             grid=(1, 1, 1),
-            num_warps=4,
+            num_warps=_COPY_WARPS,
         )
         _ = kernel.run
         return kernel

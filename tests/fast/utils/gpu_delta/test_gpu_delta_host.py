@@ -1347,5 +1347,36 @@ def test_parse_online_nodes():
     assert worker._parse_online_nodes("") == []
 
 
+def test_configured_cpu_workers_autoscales_and_validates_bounds(monkeypatch):
+    monkeypatch.delenv("GPU_DELTA_CPU_WORKERS", raising=False)
+    for cpus, expected in ((16, 32), (64, 32), (128, 64), (256, 128), (512, 128)):
+        monkeypatch.setattr(os, "cpu_count", lambda n=cpus: n)
+        assert worker.configured_cpu_workers() == expected
+    monkeypatch.setenv("GPU_DELTA_CPU_WORKERS", "128")
+    assert worker.configured_cpu_workers() == 128
+    monkeypatch.setenv("GPU_DELTA_CPU_WORKERS", "129")
+    with pytest.raises(ValueError, match="between 1 and 128"):
+        worker.configured_cpu_workers()
+    monkeypatch.setenv("GPU_DELTA_CPU_WORKERS", "0")
+    with pytest.raises(ValueError, match="between 1 and 128"):
+        worker.configured_cpu_workers()
+
+
+def test_reset_host_affinity_widens_narrowed_mask(monkeypatch):
+    applied = []
+    monkeypatch.setattr(worker.sys, "platform", "linux")
+    monkeypatch.setattr(worker.os, "sched_getaffinity", lambda pid: {0, 1}, raising=False)
+    monkeypatch.setattr(worker.os, "sched_setaffinity", lambda pid, cpus: applied.append(set(cpus)), raising=False)
+    monkeypatch.setattr(worker, "_container_allowed_cpus", lambda: {0, 1, 2, 3})
+    worker._reset_host_affinity()
+    assert applied == [{0, 1, 2, 3}]
+
+    # Already equal or disjoint mask is not widened.
+    applied.clear()
+    monkeypatch.setattr(worker.os, "sched_getaffinity", lambda pid: {0, 1, 2, 3}, raising=False)
+    worker._reset_host_affinity()
+    assert applied == []
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

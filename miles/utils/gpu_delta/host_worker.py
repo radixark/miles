@@ -142,6 +142,56 @@ def _numa_interleave():
                 libc.syscall(sysno, _MPOL_DEFAULT, None, ctypes.c_ulong(0))
 
 
+def _container_allowed_cpus() -> set[int] | None:
+    """Return the CPU set allowed by the container/cgroup, ignoring per-rank NUMA narrowing."""
+    sets = []
+    with contextlib.suppress(OSError, ValueError):
+        for line in Path("/proc/1/status").read_text().splitlines():
+            if line.startswith("Cpus_allowed_list:"):
+                sets.append(set(_parse_online_nodes(line.split(":", 1)[1])))
+                break
+    for path in (
+        Path("/sys/fs/cgroup/cpuset.cpus.effective"),
+        Path("/sys/fs/cgroup/cpuset/cpuset.effective_cpus"),
+    ):
+        if path.exists():
+            with contextlib.suppress(OSError, ValueError):
+                text = path.read_text().strip()
+                if text:
+                    sets.append(set(_parse_online_nodes(text)))
+                    break
+    if not sets:
+        return None
+    allowed = sets[0]
+    for other in sets[1:]:
+        allowed &= other
+    return allowed or None
+
+
+def _reset_host_affinity() -> None:
+    """Release inherited per-rank NUMA CPU/memory pinning in forked host-wide Zstd helpers.
+
+    Inference engines such as SGLang (``SGLANG_NUMA_BIND_V2``) bind TP rank 0 to a single
+    NUMA node via ``numactl --physcpubind=... --membind=...``. Keeping the parent worker on
+    that node preserves L3/DRAM locality between ``encoded`` cache allocation and its paired
+    reader/hasher threads, while calling this inside each forked ``_ZstdDirectPool`` helper
+    restores the container-allowed CPU mask and ``MPOL_DEFAULT`` so parallel Zstd decode
+    scales across all NUMA nodes while respecting cgroup cpusets and PID 1's allowed mask.
+    """
+    if sys.platform != "linux":
+        return
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        current = os.sched_getaffinity(0)
+        allowed = _container_allowed_cpus()
+        if allowed is not None and current < allowed:
+            os.sched_setaffinity(0, allowed)
+    sysno = _SET_MEMPOLICY_SYSCALL.get(platform.machine())
+    if sysno is not None:
+        with contextlib.suppress(OSError, AttributeError):
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.syscall(sysno, _MPOL_DEFAULT, None, ctypes.c_ulong(0))
+
+
 def retryable_prepare_errno(error):
     """Storage errors for which rebuilding the same immutable publication can succeed."""
     if isinstance(error, TimeoutError):
@@ -171,9 +221,11 @@ def validate_codec(manifest):
 
 
 def configured_cpu_workers():
-    value = int(os.environ.get("GPU_DELTA_CPU_WORKERS", "32"))
-    if not 1 <= value <= 64:
-        raise ValueError("GPU_DELTA_CPU_WORKERS must be between 1 and 64")
+    default = min(128, max(32, (os.cpu_count() or 32) // 2))
+    raw = os.environ.get("GPU_DELTA_CPU_WORKERS")
+    value = default if raw is None else int(raw)
+    if not 1 <= value <= 128:
+        raise ValueError("GPU_DELTA_CPU_WORKERS must be between 1 and 128")
     return value
 
 
@@ -286,7 +338,7 @@ def _reserve_cache(directory, previous, size, metrics, kind):
             # Reserve pages once per capacity generation; fitting updates never
             # truncate or resize the retained cache inode. Interleave the shared
             # prepared arena across online NUMA nodes so all local GPUs see uniform
-            # H2D memory bandwidth during pause.
+            # H2D bandwidth, while keeping encoded shard pages NUMA-local to readers.
             policy = _numa_interleave() if kind == "prepared" else contextlib.nullcontext()
             with policy:
                 os.posix_fallocate(target.fileno(), 0, capacity)
@@ -491,6 +543,7 @@ def _set_pdeathsig_kill():
 def _zstd_helper_loop(directory, lib, cmd_fd, res_fd):
     """Persistent single-threaded worker: decompresses Zstd frames directly into shared mmap."""
     _set_pdeathsig_kill()
+    _reset_host_affinity()
     dctx = lib.ZSTD_createDCtx()
     if not dctx:
         os._exit(2)

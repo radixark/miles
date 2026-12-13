@@ -502,3 +502,66 @@ def test_checkpoint_restore_forks_real_bitcomp_publications(tmp_path, monkeypatc
                 np.testing.assert_array_equal(state[name], target.flatten().cpu().numpy())
     finally:
         dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("codec", ["bitcomp-zstd", "lz4"])
+def test_finish_device_reuse_host_slab_and_recovery_immutability(codec):
+    """Verify reuse_host_slab=True reuses pinned storage while default reuse_host_slab=False keeps slabs independent."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    encoder = gpu_delta_encoder.GpuBatchEncoder(device, codec=codec)
+    old = _pinned(np.zeros(8192, dtype=np.uint8))
+    cur_a = _pinned(np.full(8192, 11, dtype=np.uint8))
+    cur_b = _pinned(np.full(8192, 29, dtype=np.uint8))
+
+    res_a = encoder.finish_device(encoder.encode_device([(old, cur_a)]), reuse_host_slab=True)
+    slab_a, _ = encoder.take_last_slab()
+    bytes_a = bytes(res_a[0][1])
+    ptr_a = np.frombuffer(slab_a, dtype=np.uint8).ctypes.data
+    res_b = encoder.finish_device(encoder.encode_device([(old, cur_b)]), reuse_host_slab=True)
+    slab_b, _ = encoder.take_last_slab()
+    ptr_b = np.frombuffer(slab_b, dtype=np.uint8).ctypes.data
+    assert ptr_a == ptr_b
+    assert bytes(res_b[0][1]) != bytes_a
+
+    # Default reuse_host_slab=False must return independent immutable slabs across back-to-back calls.
+    imm_a = encoder.finish_device(encoder.encode_device([(old, cur_a)]))
+    imm_a_snapshot = bytes(imm_a[0][1])
+    imm_b = encoder.finish_device(encoder.encode_device([(old, cur_b)]))
+    assert bytes(imm_a[0][1]) == imm_a_snapshot == bytes_a
+    assert bytes(imm_b[0][1]) == bytes(res_b[0][1])
+
+
+def test_fast_outer_spans_matches_reference_finish():
+    """Verify array-based outer Zstd + GPU span pack matches the reference finish_device path bit-for-bit."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    rng = np.random.default_rng(777)
+    # Mix: empty tensor, unchanged tensor, multi-frame >1 MiB inner payload (multi outer Zstd frames), odd-sized tensor.
+    pairs = []
+    for size, mode in ((0, "empty"), (65536, "zero"), (FRAME_BYTES * 2 + 137, "dense"), (513, "odd")):
+        old_np = np.zeros(size, dtype=np.uint8)
+        cur_np = old_np.copy()
+        if mode == "dense":
+            # Incompressible random bytes guarantee inner payload exceeds 1 MiB -> multiple outer Zstd frames.
+            cur_np[:] = rng.integers(1, 256, size=size, dtype=np.uint8)
+        elif mode == "odd":
+            cur_np[[0, 17, 512]] = [3, 99, 255]
+        pairs.append((_pinned(old_np), _pinned(cur_np)))
+
+    fast_enc = gpu_delta_encoder.GpuBatchEncoder(device, codec="bitcomp-zstd")
+    ref_enc = gpu_delta_encoder.GpuBatchEncoder(device, codec="bitcomp-zstd")
+    # Force reference _compress_outer + _pack_device_arenas path via an instance attribute override.
+    ref_enc.outer_compressor.compress = ref_enc.outer_compressor.compress
+
+    fast_fin = fast_enc.finish_device(fast_enc.encode_device(pairs))
+    ref_fin = ref_enc.finish_device(ref_enc.encode_device(pairs))
+    assert fast_enc.finalization_metrics["outer_zstd_frames"] >= 3
+    assert fast_enc.finalization_metrics["outer_zstd_frames"] == ref_enc.finalization_metrics["outer_zstd_frames"]
+    for f_res, r_res in zip(fast_fin, ref_fin, strict=True):
+        assert f_res[0] == r_res[0]
+        assert bytes(f_res[1]) == bytes(r_res[1])
+        assert f_res[2] == r_res[2]
+        assert f_res[3] == r_res[3]
+    fast_slab, fast_offs = fast_enc.take_last_slab()
+    ref_slab, ref_offs = ref_enc.take_last_slab()
+    assert fast_offs == ref_offs
+    assert bytes(fast_slab) == bytes(ref_slab)

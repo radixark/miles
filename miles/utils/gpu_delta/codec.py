@@ -24,7 +24,16 @@ import torch
 from miles.utils.gpu_delta import profiling
 from miles.utils.gpu_delta.nvcomp import _load_library, _NvcompApi
 from miles.utils.gpu_delta.publication import FRAME_BYTES, MAX_FRAME_BYTES
-from miles.utils.gpu_delta.transfer import compiled_gather_h2d, split_copy_spans, stage_span_table
+from miles.utils.gpu_delta.transfer import (
+    BATCH_MEMCPY_MAX_SPANS,
+    BATCH_MEMCPY_MIN_MEAN_SPAN_BYTES,
+    GATHER_MAX_CTAS,
+    batch_memcpy_h2d_async,
+    batch_memcpy_h2d_available,
+    compiled_gather_h2d,
+    split_copy_spans,
+    stage_span_table,
+)
 
 
 class _DecompressOptions(ctypes.Structure):
@@ -298,6 +307,8 @@ class NvcompDecoder(_NvcompApi):
         host_input: torch.Tensor,
         stream: torch.cuda.Stream,
         direct_counts: Sequence[int] | None = None,
+        alloc_pinned=None,
+        alloc_gather_pinned=None,
     ) -> PreparedDecodePlan:
         """Prepare numeric metadata and small workspace without decoded output.
 
@@ -317,7 +328,11 @@ class NvcompDecoder(_NvcompApi):
         pin = self.device.type == "cuda"
         with torch.cuda.device(self.device), torch.cuda.stream(stream):
             workspace = self._allocate_workspace(geometry, stream.cuda_stream)
-            host = torch.empty(table.shape, dtype=torch.int64, device="cpu", pin_memory=pin)
+            host = (
+                alloc_pinned(table.shape)
+                if pin and alloc_pinned is not None
+                else torch.empty(table.shape, dtype=torch.int64, device="cpu", pin_memory=pin)
+            )
             host_rows = host.numpy()
             if self.hardware:
                 np.add(table[0], input_base, out=host_rows[0])
@@ -339,6 +354,7 @@ class NvcompDecoder(_NvcompApi):
             output_remainders=remainders,
             input_frames=table[:2],
             direct_counts=direct_counts,
+            alloc_gather_pinned=alloc_gather_pinned,
         )
 
 
@@ -354,11 +370,15 @@ def create_decoder(device, inner_codec: str, frame_bytes: int = FRAME_BYTES):
     return NvcompDecoder(device, inner_codec)
 
 
-def _pack_inputs(inputs, sizes, alignment):
-    """Merge adjacent frames into bounded H2D spans, retaining frame alignment."""
+_EMPTY_I64 = np.empty(0, dtype=np.int64)
+_EMPTY_SPANS = (_EMPTY_I64, _EMPTY_I64, _EMPTY_I64)
+
+
+def _pack_inputs_arrays(inputs, sizes, alignment):
+    """Merge adjacent frames into bounded H2D spans, returning NumPy span arrays without Python tuples."""
     n = len(inputs)
     if not n:
-        return np.empty(0, dtype=np.int64), (), 0
+        return _EMPTY_I64, _EMPTY_SPANS, 0
     alignment = max(16, alignment)  # Publication frames carry 16-byte padding.
     if n > 1 and np.any(inputs[1:] < inputs[:-1]):
         order = np.argsort(inputs)
@@ -371,34 +391,43 @@ def _pack_inputs(inputs, sizes, alignment):
     boundaries = np.r_[True, starts[1:] > ends[:-1] + alignment - 1]
     first = np.flatnonzero(boundaries)
     last = np.r_[first[1:] - 1, n - 1]
-    lengths = ends[last] - starts[first]
+    span_srcs = starts[first]
+    lengths = ends[last] - span_srcs
     padded = (lengths + alignment - 1) // alignment * alignment
     destinations = np.r_[0, np.cumsum(padded[:-1])]
     groups = np.cumsum(boundaries) - 1
-    packed = starts - starts[first][groups] + destinations[groups]
+    packed = starts - span_srcs[groups] + destinations[groups]
     if order is None:
         offsets = packed
     else:
         offsets = np.empty_like(inputs)
         offsets[order] = packed
+    return offsets, (span_srcs, destinations, lengths), int(destinations[-1] + lengths[-1])
+
+
+def _pack_inputs(inputs, sizes, alignment):
+    """Merge adjacent frames into bounded H2D spans, retaining frame alignment."""
+    offsets, (span_srcs, destinations, lengths), capacity = _pack_inputs_arrays(inputs, sizes, alignment)
+    if not len(lengths):
+        return offsets, (), 0
     ranges = tuple(
         (int(source), int(destination), int(length))
         for source, destination, length in zip(
-            starts[first].tolist(), destinations.tolist(), lengths.tolist(), strict=False
+            span_srcs.tolist(), destinations.tolist(), lengths.tolist(), strict=True
         )
     )
-    return offsets, ranges, int(destinations[-1] + lengths[-1])
+    return offsets, ranges, capacity
 
 
 def _pack_inputs_batches(inputs, sizes, counts, alignment):
-    """Vectorized fast path over all batches, falling back to ``_pack_inputs`` for unsorted/gapped batches."""
+    """Vectorized fast path over all batches, returning NumPy ``(srcs, dsts, lens)`` tuples per batch."""
     n = len(inputs)
     n_batches = len(counts)
     all_offsets = np.empty(n, dtype=np.int64)
-    ranges_per_batch = [()] * n_batches
+    spans_per_batch = [_EMPTY_SPANS] * n_batches
     capacities = [0] * n_batches
     if not n:
-        return all_offsets, ranges_per_batch, capacities
+        return all_offsets, spans_per_batch, capacities
     align = max(16, alignment)
     counts_arr = np.asarray(counts, dtype=np.int64)
     ends = np.cumsum(counts_arr)
@@ -420,30 +449,36 @@ def _pack_inputs_batches(inputs, sizes, counts, alignment):
             bad_batch_idx = np.searchsorted(ne_ends, bad_pos, side="right")
             fallback.update(nonempty[bad_batch_idx].tolist())
 
+    zero_one = np.zeros(1, dtype=np.int64)
     if not fallback:
         batch_starts = np.repeat(inputs[ne_starts], ne_counts)
         np.subtract(inputs, batch_starts, out=all_offsets)
         last_idx = ne_ends - 1
-        span_starts = inputs[ne_starts].tolist()
-        span_lengths = (inputs[last_idx] + sizes[last_idx] - inputs[ne_starts]).tolist()
-        for idx, start, length in zip(nonempty.tolist(), span_starts, span_lengths, strict=True):
-            ranges_per_batch[idx] = ((start, 0, length),)
+        span_starts = inputs[ne_starts]
+        span_lengths = inputs[last_idx] + sizes[last_idx] - span_starts
+        for pos, idx in enumerate(nonempty.tolist()):
+            length = int(span_lengths[pos])
+            spans_per_batch[idx] = (span_starts[pos : pos + 1], zero_one, span_lengths[pos : pos + 1])
             capacities[idx] = length
-        return all_offsets, ranges_per_batch, capacities
+        return all_offsets, spans_per_batch, capacities
 
     for idx, start, end in zip(nonempty.tolist(), ne_starts.tolist(), ne_ends.tolist(), strict=True):
         if idx in fallback:
-            in_off, ranges, cap = _pack_inputs(inputs[start:end], sizes[start:end], align)
+            in_off, spans, cap = _pack_inputs_arrays(inputs[start:end], sizes[start:end], align)
             all_offsets[start:end] = in_off
-            ranges_per_batch[idx] = ranges
+            spans_per_batch[idx] = spans
             capacities[idx] = cap
         else:
             s0 = int(inputs[start])
             np.subtract(inputs[start:end], s0, out=all_offsets[start:end])
             length = int(inputs[end - 1] + sizes[end - 1]) - s0
-            ranges_per_batch[idx] = ((s0, 0, length),)
+            spans_per_batch[idx] = (
+                np.array([s0], dtype=np.int64),
+                zero_one,
+                np.array([length], dtype=np.int64),
+            )
             capacities[idx] = length
-    return all_offsets, ranges_per_batch, capacities
+    return all_offsets, spans_per_batch, capacities
 
 
 class PreparedDecodePlan:
@@ -463,6 +498,7 @@ class PreparedDecodePlan:
         output_remainders,
         input_frames=None,
         direct_counts=None,
+        alloc_gather_pinned=None,
     ):
         self.decoder, self.stream = decoder, stream
         self.workspace = workspace
@@ -495,13 +531,13 @@ class PreparedDecodePlan:
         host_row3_np = host_metadata[3].numpy()
 
         if not decoder.hardware:
-            all_input_offsets, ranges_per_batch, capacities = _pack_inputs_batches(
+            all_input_offsets, spans_per_batch, capacities = _pack_inputs_batches(
                 input_frames[0], input_frames[1], counts, decoder.alignments.input
             )
             self._all_input_offsets = all_input_offsets
         else:
             self._all_input_offsets = None
-            ranges_per_batch = None
+            spans_per_batch = None
             capacities = None
 
         can_gather = (
@@ -511,6 +547,7 @@ class PreparedDecodePlan:
             and host_input.numel() > 0
             and host_input.is_pinned()
         )
+        can_batch_dma = can_gather and batch_memcpy_h2d_available()
         host_base = host_input.data_ptr()
         gather_srcs, gather_dsts, gather_lens = [], [], []
         gather_batch_spans = []
@@ -558,32 +595,45 @@ class PreparedDecodePlan:
             else:
                 validate_arguments = direct_inputs = None
             gather_span = None
+            batch_src_ptrs = batch_dst_offs = batch_dst_ptrs = batch_sizes = None
             if not decoder.hardware:
                 input_offsets = self._all_input_offsets[offset:end]
-                copy_ranges = ranges_per_batch[index]
+                copy_spans = spans_per_batch[index]
+                s_arr, d_arr, l_arr = copy_spans
                 cap = capacities[index]
                 if cap > self.input_bounds[input_slot]:
                     self.input_bounds[input_slot] = cap
-                self.input_bytes += sum(length for _, _, length in copy_ranges)
-                if can_gather and len(copy_ranges) > _GATHER_MIN_RANGES:
-                    s_arr, d_arr, l_arr = split_copy_spans(
-                        [r[0] for r in copy_ranges],
-                        [r[1] for r in copy_ranges],
-                        [r[2] for r in copy_ranges],
-                    )
-                    gather_srcs.append(s_arr)
-                    gather_dsts.append(d_arr)
-                    gather_lens.append(l_arr)
-                    gather_span = (gather_cursor, len(l_arr))
-                    gather_cursor += len(l_arr)
+                n_spans = len(l_arr)
+                span_bytes = int(l_arr.sum()) if n_spans else 0
+                self.input_bytes += span_bytes
+                if can_gather and n_spans > _GATHER_MIN_RANGES:
+                    if (
+                        can_batch_dma
+                        and n_spans <= BATCH_MEMCPY_MAX_SPANS
+                        and span_bytes >= BATCH_MEMCPY_MIN_MEAN_SPAN_BYTES * n_spans
+                    ):
+                        # Hardware Copy Engine BatchDMA for large, bounded-count spans (0 SM usage).
+                        batch_src_ptrs = np.ascontiguousarray(s_arr + host_base, dtype=np.uint64)
+                        batch_dst_offs = np.ascontiguousarray(d_arr, dtype=np.uint64)
+                        batch_dst_ptrs = np.empty(n_spans, dtype=np.uint64)
+                        batch_sizes = np.ascontiguousarray(l_arr, dtype=np.uint64)
+                    else:
+                        s_sp, d_sp, l_sp = split_copy_spans(s_arr, d_arr, l_arr)
+                        gather_srcs.append(s_sp)
+                        gather_dsts.append(d_sp)
+                        gather_lens.append(l_sp)
+                        gather_span = (gather_cursor, len(l_sp))
+                        gather_cursor += len(l_sp)
                     host_copy_slices = ()
                 else:
                     host_copy_slices = tuple(
                         (destination, length, host_input[source : source + length])
-                        for source, destination, length in copy_ranges
+                        for source, destination, length in zip(
+                            s_arr.tolist(), d_arr.tolist(), l_arr.tolist(), strict=True
+                        )
                     )
             else:
-                input_offsets, copy_ranges, host_copy_slices = None, (), ()
+                input_offsets, copy_spans, host_copy_slices = None, _EMPTY_SPANS, ()
             gather_batch_spans.append(gather_span)
             self.batches.append(
                 PreparedDecode(
@@ -602,7 +652,7 @@ class PreparedDecodePlan:
                     output_pointers=host_row3_np[offset:end],
                     input_slots=self.input_slots,
                     input_offsets=input_offsets,
-                    copy_ranges=copy_ranges,
+                    _copy_spans=copy_spans,
                     input_copies=[],
                     _host_copy_slices=host_copy_slices,
                     fallback_count=fallback,
@@ -610,16 +660,24 @@ class PreparedDecodePlan:
                     _validate_arguments=validate_arguments,
                     _direct_inputs=direct_inputs,
                     _gather_host_ptr=host_base,
+                    _batch_src_ptrs=batch_src_ptrs,
+                    _batch_dst_offs=batch_dst_offs,
+                    _batch_dst_ptrs=batch_dst_ptrs,
+                    _batch_sizes=batch_sizes,
                 )
             )
             offset = end
+        # Always prewarm the gather kernel on the first nonempty compressed step whenever pinned
+        # host gather is possible, preventing a late Triton JIT spike on a subsequent warm step.
         if can_gather and decoder._gather_kernel is None:
             decoder._gather_kernel = compiled_gather_h2d(decoder.device.index)
         if gather_cursor:
-            self._prepare_gather_spans(decoder, stream, gather_srcs, gather_dsts, gather_lens, gather_batch_spans)
+            self._prepare_gather_spans(
+                decoder, stream, gather_srcs, gather_dsts, gather_lens, gather_batch_spans, alloc_gather_pinned
+            )
         self.record_stream(stream)
 
-    def _prepare_gather_spans(self, decoder, stream, srcs, dsts, lens, batch_spans):
+    def _prepare_gather_spans(self, decoder, stream, srcs, dsts, lens, batch_spans, alloc_pinned=None):
         """Upload one packed (src, dst, len) span table for batched Triton H2D gather."""
         with torch.cuda.device(decoder.device), torch.cuda.stream(stream):
             staged, device_spans = stage_span_table(
@@ -627,6 +685,7 @@ class PreparedDecodePlan:
                 np.concatenate(dsts),
                 np.concatenate(lens),
                 decoder.device,
+                alloc_pinned=alloc_pinned,
             )
         self._gather_spans_host = staged
         self._gather_spans_gpu = device_spans
@@ -711,13 +770,19 @@ class PreparedDecodePlan:
                     self.metadata[0].copy_(self.host_metadata[0], non_blocking=True)
                 for index, batch in enumerate(self.batches):
                     slot = self.input_slots[index & 1]
-                    if batch._gather_count:
+                    slot_ptr = in_bases[index & 1]
+                    if batch._batch_sizes is not None:
+                        batch._batch_dst_slot = slot
+                        np.add(batch._batch_dst_offs, np.uint64(slot_ptr), out=batch._batch_dst_ptrs)
+                        batch.input_copies.clear()
+                    elif batch._gather_count:
                         batch._gather_dst_slot = slot
-                        batch._gather_dst_ptr = slot.data_ptr()
+                        batch._gather_dst_ptr = slot_ptr
                         batch.input_copies.clear()
                     else:
                         batch._gather_dst_slot = None
                         batch._gather_dst_ptr = 0
+                        batch._batch_dst_slot = None
                         batch.input_copies[:] = [
                             (slot[destination : destination + length], host_slice)
                             for destination, length, host_slice in batch._host_copy_slices
@@ -753,7 +818,7 @@ class PreparedDecode:
     output_pointers: np.ndarray
     input_slots: list[torch.Tensor]
     input_offsets: np.ndarray | None
-    copy_ranges: tuple
+    _copy_spans: tuple[np.ndarray, np.ndarray, np.ndarray]
     input_copies: list
     _host_copy_slices: tuple = ()
     fallback_count: int = 0
@@ -765,12 +830,38 @@ class PreparedDecode:
     _gather_dst_slot: torch.Tensor | None = None
     _gather_ptrs: tuple[int, int, int] | None = None
     _gather_count: int = 0
+    _batch_src_ptrs: np.ndarray | None = None
+    _batch_dst_offs: np.ndarray | None = None
+    _batch_dst_ptrs: np.ndarray | None = None
+    _batch_sizes: np.ndarray | None = None
+    _batch_dst_slot: torch.Tensor | None = None
+
+    @property
+    def copy_ranges(self) -> tuple:
+        s_arr, d_arr, l_arr = self._copy_spans
+        if not len(l_arr):
+            return ()
+        return tuple(
+            (int(s), int(d), int(length))
+            for s, d, length in zip(s_arr.tolist(), d_arr.tolist(), l_arr.tolist(), strict=True)
+        )
 
     @profiling.annotate("gpu_delta.pause.h2d_input")
     def copy_input(self, stream) -> None:
+        if self._batch_sizes is not None:
+            self.decoder._record_stream(self._batch_dst_slot, stream)
+            batch_memcpy_h2d_async(
+                self._batch_dst_ptrs,
+                self._batch_src_ptrs,
+                self._batch_sizes,
+                self.decoder.device.index,
+                stream,
+            )
+            return
         if self._gather_count:
             self.decoder._record_stream(self._gather_dst_slot, stream)
-            self.decoder._gather_kernel[(self._gather_count, 1, 1)](
+            grid_ctas = min(self._gather_count, GATHER_MAX_CTAS)
+            self.decoder._gather_kernel[(grid_ctas, 1, 1)](
                 self._gather_host_ptr,
                 self._gather_dst_ptr,
                 *self._gather_ptrs,

@@ -10,6 +10,7 @@ import ctypes
 import importlib.metadata
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 
 _MAX_QUERY_CACHE = 4096
@@ -222,3 +223,74 @@ class NvcompCompressor(_NvcompApi):
             stream.synchronize()
             raise
         return CompressionBatch(outputs, sizes, statuses, (frames, parameters, device_parameters, temporary, output))
+
+    def compress_spans(
+        self,
+        src_ptrs: np.ndarray,
+        lengths: np.ndarray,
+        stream: torch.cuda.Stream,
+        alloc_pinned=None,
+    ):
+        """Compress contiguous CUDA uint8 spans directly from pointer/length arrays without per-frame Tensor views."""
+        if stream.device != self.device:
+            raise ValueError("Compression stream/device mismatch")
+        count = len(lengths)
+        with torch.cuda.device(self.device), torch.cuda.stream(stream):
+            sizes = torch.empty(count, dtype=torch.int64, device=self.device)
+            statuses = torch.empty(count, dtype=torch.int32, device=self.device)
+            if not count:
+                empty_i64 = np.empty(0, dtype=np.int64)
+                return torch.empty(0, dtype=torch.uint8, device=self.device), empty_i64, empty_i64, sizes, statuses, ()
+            if int(lengths.min()) <= 0 or int(lengths.max()) > (1 << 24):
+                raise ValueError("nvCOMP frames must be aligned contiguous CUDA uint8, with 1..16 MiB bytes")
+            in_align = self.alignments.input
+            if in_align > 1 and np.any(src_ptrs % in_align):
+                raise ValueError("nvCOMP frames must be aligned contiguous CUDA uint8, with 1..16 MiB bytes")
+            maximum = int(lengths.max())
+            total_in = int(lengths.sum())
+            temporary_bytes = self.temporary_bytes((count, maximum, total_in), stream.cuda_stream)
+            bound_cache = self._bound_cache
+            out_bound = self._output_bound
+            bounds = np.fromiter(
+                (bound_cache[n] if n in bound_cache else out_bound(n) for n in lengths.tolist()),
+                dtype=np.int64,
+                count=count,
+            )
+            out_align = self.alignments.output
+            aligned = (bounds + out_align - 1) // out_align * out_align if out_align > 1 else bounds
+            out_offsets = np.cumsum(aligned) - aligned
+            total_out = int(aligned.sum())
+            output = torch.empty(total_out, dtype=torch.uint8, device=self.device)
+            temporary = torch.empty(temporary_bytes, dtype=torch.uint8, device=self.device)
+            if output.data_ptr() % out_align or temporary.data_ptr() % self.alignments.temp:
+                raise RuntimeError("CUDA allocator does not satisfy nvCOMP compression alignment")
+            parameters = (
+                alloc_pinned((3, count))
+                if alloc_pinned is not None
+                else torch.empty((3, count), dtype=torch.int64, device="cpu", pin_memory=True)
+            )
+            params_np = parameters.numpy()
+            params_np[0] = src_ptrs
+            params_np[1] = lengths
+            np.add(out_offsets, output.data_ptr(), out=params_np[2])
+            device_parameters = parameters.to(self.device, non_blocking=True)
+            try:
+                self._check(
+                    self._compress(
+                        device_parameters[0].data_ptr(),
+                        device_parameters[1].data_ptr(),
+                        maximum,
+                        count,
+                        temporary.data_ptr(),
+                        temporary_bytes,
+                        device_parameters[2].data_ptr(),
+                        sizes.data_ptr(),
+                        self._options,
+                        statuses.data_ptr(),
+                        stream.cuda_stream,
+                    )
+                )
+            except Exception:
+                stream.synchronize()
+                raise
+            return output, out_offsets, bounds, sizes, statuses, (parameters, device_parameters, temporary, output)

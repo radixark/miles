@@ -426,7 +426,7 @@ creation, worker count when its pool is first needed, and sorting by each decode
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `GPU_DELTA_LAYERS_PER_BATCH` | `1` | Positive count of active adjacent model layers per batch |
-| `GPU_DELTA_CPU_WORKERS` | `32` | Reusable workers on one owner per engine-host, for every codec; range 1–64 |
+| `GPU_DELTA_CPU_WORKERS` | `min(128, max(32, cpus // 2))` | Reusable workers on one owner per engine-host, for every codec; range 1–128 |
 | `GPU_DELTA_SORT_BEFORE_HW_DECOMPRESS` | `0` | `0`/`1`, native sorting on the paused DE call |
 | `GPU_DELTA_HOST_CACHE_DIR` | `/dev/shm/sglang-gpu-delta-<uid>` | Private user-owned tmpfs visible to the engine's host-local cohort |
 | `SGLANG_ENABLE_NVTX_OPERATIONS` | `0` | Standard SGLang detailed operation annotations, including GPU delta |

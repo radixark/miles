@@ -42,6 +42,7 @@ from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.function_registry import load_function
 from miles.utils.gpu_delta import encoder as gpu_delta_encoder
 from miles.utils.gpu_delta import publication as gpu_delta_publication
+from miles.utils.gpu_delta.transfer import preferred_device_numa
 from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook
 from miles.utils.test_utils.fault_injector.models import FaultHookName
@@ -463,11 +464,12 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 if self._capturing:
                     original = gpu_delta_publication.read_canonical_tensor(self._read_baseline, name, self._plan[name])
                     # Restoring keeps the HF prior strictly for rare recovery/checkpoint exports; keep it pageable.
-                    self._snapshot[name] = (
-                        torch.from_numpy(original.copy())
-                        if self._capture_only
-                        else torch.from_numpy(original).pin_memory()
-                    )
+                    if self._capture_only:
+                        self._snapshot[name] = torch.from_numpy(original.copy())
+                    else:
+                        dev_idx = torch.cuda.current_device() if torch.cuda.is_available() else None
+                        with preferred_device_numa(dev_idx):
+                            self._snapshot[name] = torch.from_numpy(original).pin_memory()
                     if not self._capture_only:
                         continue
                 if name not in self._snapshot:
@@ -481,9 +483,11 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                     tensor = torch.cat((tensor.detach().contiguous(), tail), dim=0)
                 flat = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
                 if name not in self._next_snapshot:
-                    self._next_snapshot[name] = torch.empty(
-                        flat.numel(), dtype=torch.uint8, device="cpu", pin_memory=True
-                    )
+                    dev_idx = flat.device.index if flat.device.type == "cuda" else None
+                    with preferred_device_numa(dev_idx):
+                        self._next_snapshot[name] = torch.empty(
+                            flat.numel(), dtype=torch.uint8, device="cpu", pin_memory=True
+                        )
                 staged[name] = flat
             except Exception as error:
                 self._error = error
@@ -588,19 +592,22 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 names.extend(batch_names)
                 encoded.extend(result)
                 self._gpu_batch_count += 1
-            finalized = self._gpu_encoder.finish_device(encoded)
+            is_real_encoder = isinstance(gpu_delta_encoder.GpuBatchEncoder, type) and isinstance(
+                self._gpu_encoder, gpu_delta_encoder.GpuBatchEncoder
+            )
+            # Learned updates write the returned wire slab immediately and discard it; reuse avoids per-step cudaHostAlloc.
+            finalized = (
+                self._gpu_encoder.finish_device(encoded, reuse_host_slab=True)
+                if is_real_encoder
+                else self._gpu_encoder.finish_device(encoded)
+            )
             self._bulk_encode_s = time.monotonic() - started
             for result in finalized:
                 metrics = result[4]
                 self._encode_wall_s += metrics["encode_wall_s"]
                 for key in self._encoded_transfer_bytes:
                     self._encoded_transfer_bytes[key] += metrics[key]
-            slab = (
-                self._gpu_encoder.take_last_slab()
-                if isinstance(gpu_delta_encoder.GpuBatchEncoder, type)
-                and isinstance(self._gpu_encoder, gpu_delta_encoder.GpuBatchEncoder)
-                else None
-            )
+            slab = self._gpu_encoder.take_last_slab() if is_real_encoder else None
             if slab is not None and names:
                 slab_view, slab_offsets = slab
                 self._writer.add_encoded_slab(

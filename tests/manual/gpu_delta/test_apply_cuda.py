@@ -6,6 +6,7 @@ Run on CUDA; the CPU suite covers validation and planning independently.
 import math
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import triton
@@ -703,25 +704,38 @@ def test_transfer_and_encoder_kernels_varying_counts_and_zero_recompilation():
     # total_bytes in _pack_gpu_slices_kernel must lower as i64 so >=2 GiB arenas never truncate.
     pack_sig = [line for line in pack_kernel.asm["ttir"].splitlines() if "tt.func" in line][0]
     assert "%total_bytes: i64" in pack_sig
+    # Persistent gather kernel must lower aligned 128-bit transfers to v2.b64.
+    assert ".v2.b64" in gather_kernel.asm["ptx"]
 
     lru_caches = (transfer.compiled_gather_h2d, transfer.compiled_pack_gpu, encoder._compiled_xor_count)
     jit_fns = (transfer._gather_h2d_kernel, transfer._pack_gpu_slices_kernel, encoder._xor_count_kernel)
     misses_before = [fn.cache_info().misses for fn in lru_caches]
     jit_before = [len(fn.device_caches[dev][0]) for fn in jit_fns]
 
-    # 1. compiled_gather_h2d across odd/even span counts and aligned/unaligned offsets/lengths.
-    host_arena = torch.randint(1, 250, (65536,), dtype=torch.uint8, pin_memory=True)
-    span_specs = [(0, 1), (3, 7), (16, 16), (37, 13), (64, 4099)] + [(4200 + i * 73, 64 + (i % 7)) for i in range(12)]
-    for count in (1, 3, 5, 16, 17):
+    # 1. compiled_gather_h2d across odd/even span counts (> GATHER_MAX_CTAS) and aligned/unaligned spans.
+    host_arena = torch.randint(1, 250, (131072,), dtype=torch.uint8, pin_memory=True)
+    # Include multi-tile 16B-aligned spans (hitting v2.b64 full-tile + remainder + tail) and unaligned spans.
+    span_specs = [
+        (0, 32768),
+        (32768, 16403),
+        (3, 7),
+        (16, 16),
+        (37, 13),
+        (64, 4099),
+    ] + [(49200 + i * 256, 128 + (i % 7)) for i in range(32)]
+    for count in (1, 3, 5, 16, 17, 37):
         srcs = [s for s, _ in span_specs[:count]]
         lens = [length for _, length in span_specs[:count]]
         dsts, total = [], 0
-        for length in lens:
+        for idx, length in enumerate(lens):
+            if idx < 2:
+                total = (total + 15) // 16 * 16
             dsts.append(total)
-            total += length + (1 if length % 2 else 0)
+            total += length + (1 if (idx >= 2 and length % 2) else 0)
         dev_buf = torch.zeros(total, dtype=torch.uint8, device=device)
         staged, dev_spans = transfer.stage_span_table(srcs, dsts, lens, device)
-        gather_kernel[(count, 1, 1)](
+        grid_ctas = min(count, transfer.GATHER_MAX_CTAS)
+        gather_kernel[(grid_ctas, 1, 1)](
             host_arena.data_ptr(),
             dev_buf.data_ptr(),
             dev_spans[0].data_ptr(),
@@ -787,3 +801,41 @@ def test_transfer_and_encoder_kernels_varying_counts_and_zero_recompilation():
     assert [fn.cache_info().misses for fn in lru_caches] == misses_before
     assert [len(fn.device_caches[dev][0]) for fn in jit_fns] == jit_before
     assert xor_kernel is encoder._compiled_xor_count(dev)
+
+
+def test_batch_memcpy_h2d_and_pinned_buffers():
+    """Verify CUDA 13 cuMemcpyBatchAsync_v2 (when present), PinnedByteBuffer reuse/growth, and NUMA helper."""
+    from miles.utils.gpu_delta import transfer
+
+    dev = torch.cuda.current_device()
+    device = torch.device("cuda", dev)
+
+    buf = transfer.PinnedByteBuffer(dev, align_bytes=4096)
+    empty_view = buf.view(0)
+    assert empty_view.numel() == 0
+    v1 = buf.view(1024)
+    v2 = buf.view(2048)
+    assert v1.is_pinned() and v2.is_pinned()
+    assert v1.data_ptr() == v2.data_ptr()
+    v3 = buf.view(8192)
+    assert v3.is_pinned() and v3.numel() == 8192
+    buf.clear()
+
+    if transfer.batch_memcpy_h2d_available():
+        with transfer.preferred_device_numa(dev):
+            host_a = torch.randint(1, 250, (1 << 20,), dtype=torch.uint8, pin_memory=True)
+            host_b = torch.randint(1, 250, ((1 << 20) + 17,), dtype=torch.uint8, pin_memory=True)
+        dst = torch.zeros((2 << 20) + 64, dtype=torch.uint8, device=device)
+        dst_off_b = (1 << 20) + 16
+        stream = torch.cuda.Stream(device=device)
+        transfer.batch_memcpy_h2d_async(
+            np.array([dst.data_ptr(), dst.data_ptr() + dst_off_b], dtype=np.uint64),
+            np.array([host_a.data_ptr(), host_b.data_ptr()], dtype=np.uint64),
+            np.array([host_a.numel(), host_b.numel()], dtype=np.uint64),
+            dev,
+            stream,
+        )
+        stream.synchronize()
+        out = dst.cpu()
+        torch.testing.assert_close(out[: host_a.numel()], host_a, rtol=0, atol=0)
+        torch.testing.assert_close(out[dst_off_b : dst_off_b + host_b.numel()], host_b, rtol=0, atol=0)

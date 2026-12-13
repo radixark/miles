@@ -669,7 +669,7 @@ def _encode_version(args, owner, index, encoder, metadata, version):
         if batch:
             pending.extend(encoder.encode_device(batch))
         batch = []
-        finalized = encoder.finish_device(pending)
+        finalized = encoder.finish_device(pending, reuse_host_slab=True)
         for _, _, _, count, metrics in finalized:
             batch_wall_s += metrics["encode_wall_s"]
             changed += count
@@ -787,10 +787,13 @@ def _encode_version_synthetic(args, owner, encoder, metadata, version):
     )
     started, changed, input_read_s = time.monotonic(), 0, 0.0
     batch_wall_s, publication_write_s = 0.0, 0.0
+    from miles.utils.gpu_delta.transfer import preferred_device_numa
+
     batch_limit = 512 * 1024**2
     slab_cap = max(batch_limit, max_matrix_bytes)
-    before_slab = torch.zeros(slab_cap, dtype=torch.uint8, pin_memory=True) if matrix_plan else None
-    after_slab = torch.zeros(slab_cap, dtype=torch.uint8, pin_memory=True) if matrix_plan else None
+    with preferred_device_numa(owner["gpu"]):
+        before_slab = torch.zeros(slab_cap, dtype=torch.uint8, pin_memory=True) if matrix_plan else None
+        after_slab = torch.zeros(slab_cap, dtype=torch.uint8, pin_memory=True) if matrix_plan else None
     after_np = after_slab.numpy() if after_slab is not None else None
     pending, prev_touched = [], np.empty(0, dtype=np.int64)
     zero_4 = np.zeros(4, dtype=np.uint8)
@@ -847,7 +850,7 @@ def _encode_version_synthetic(args, owner, encoder, metadata, version):
                 flush_batch()
         flush_batch()
 
-        finalized = encoder.finish_device(pending)
+        finalized = encoder.finish_device(pending, reuse_host_slab=True)
         for _, _, _, count, metrics in finalized:
             batch_wall_s += metrics["encode_wall_s"]
             changed += count
