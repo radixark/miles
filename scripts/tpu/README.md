@@ -190,9 +190,9 @@ Operational notes for multi-slice runs:
   with `--extra-args "--titan-params-on-device"` for `HostAdamW`) remains available when extra
   trainer HBM headroom is needed on large models or older `torch_tpu` builds.
 - **`--check-weight-update-equal` on Qwen3.5:** Also pass
-  `--check-weight-update-skip-list visual. axis_map` in `--extra-args`: Qwen3.5 checkpoints carry
-  VLM `visual.*` weights (not synced by TorchTitan's text-only LM) and non-persistent
-  `rotary_emb.axis_map` buffers, which `reset_tensors` zeroes without weight sync restoring them.
+  `--check-weight-update-skip-list axis_map` in `--extra-args`: Qwen3.5 models keep non-persistent
+  `rotary_emb.axis_map` buffers that `reset_tensors` zeroes without weight sync restoring them
+  (checkpoint `visual.*` towers are synced by `TitanHfWeightIterator`).
 
 ## Notes
 

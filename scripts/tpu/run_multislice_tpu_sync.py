@@ -65,9 +65,9 @@ Args:
     (and pre-staged `--model-dir`) must be on shared storage visible to all trainer hosts since Ray
     can schedule `RolloutExecutor` onto any worker node. Note: when passing
     `--check-weight-update-equal` on Qwen3.5 models, also pass
-    `--check-weight-update-skip-list visual. axis_map` (Qwen3.5 checkpoints carry VLM `visual.*`
-    weights that TorchTitan's text-only LM does not sync and non-persistent `rotary_emb.axis_map`
-    buffers, which `reset_tensors` zeroes without weight sync restoring them).
+    `--check-weight-update-skip-list axis_map` (non-persistent `rotary_emb.axis_map` buffers are
+    zeroed by `reset_tensors` and not restored by weight sync; checkpoint `visual.*` towers are
+    synced via `TitanHfWeightIterator`).
 
 Examples:
   # 16c (1x 2x2x1 trainer + 1x 2x2x1 rollout) Qwen3-4B (1-epoch parity with single-host ICI):
