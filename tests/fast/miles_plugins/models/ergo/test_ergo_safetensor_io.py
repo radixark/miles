@@ -72,3 +72,25 @@ def test_release_layout_rejects_a_slab_past_the_stack(both_layouts):
     release, _ = both_layouts
     with pytest.raises(AssertionError, match="exceeds"):
         release.load_some_hf_weight([f"{STACKS[0]}[{NUM_EXPERTS}:{NUM_EXPERTS + 1}]"])
+
+
+def test_mxfp4_expert_slab_dequantizes_and_transposes_to_bridge_layout(tmp_path):
+    from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, dequantize_mxfp4
+
+    in_features, out_features = 64, 12
+    torch.manual_seed(1)
+    packed = torch.randint(0, 256, (NUM_EXPERTS, out_features, in_features // 2), dtype=torch.uint8)
+    scales = torch.randint(120, 135, (NUM_EXPERTS, out_features, in_features // MXFP4_GROUP_SIZE), dtype=torch.uint8)
+    shard = "model-00001.safetensors"
+    save_file({STACKS[0]: packed, f"{STACKS[0]}_scale": scales}, tmp_path / shard)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {STACKS[0]: shard, f"{STACKS[0]}_scale": shard}})
+    )
+
+    io = _ErgoSafeTensorIO(str(tmp_path))
+    loaded = io.load_some_hf_weight([f"{STACKS[0]}[2:5]"])[f"{STACKS[0]}[2:5]"]
+
+    expected = dequantize_mxfp4(packed[2:5], scales[2:5], MXFP4_GROUP_SIZE).transpose(1, 2)
+    assert loaded.dtype == torch.bfloat16
+    assert loaded.shape == (3, in_features, out_features)
+    assert torch.equal(loaded, expected)

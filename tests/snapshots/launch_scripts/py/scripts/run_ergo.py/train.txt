@@ -59,7 +59,7 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --moe-grouped-gemm
   --moe-combine-in-fp32
   --hf-checkpoint <SANDBOX>/models/Ergo-4layer
-  --ref-load <SANDBOX>/models/Ergo-4layer_torch_dist
+  --ref-load <SANDBOX>/models/Ergo-4layer
   --megatron-to-hf-mode raw
   --model-name ergo  
   --prompt-data /root/datasets/dapo-math-17k/dapo-math-17k.jsonl
@@ -105,15 +105,15 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --use-precision-aware-optimizer 
   --rollout-num-gpus-per-engine 8
   --sglang-ep-size 8
-  --sglang-moe-runner-backend deep_gemm
+  --sglang-moe-runner-backend marlin
   --sglang-moe-a2a-backend none
-  --sglang-attention-backend trtllm_mha
+  --sglang-attention-backend fa3
   --sglang-mem-fraction-static 0.2
   --sglang-context-length 32768
   --sglang-chunked-prefill-size 8192
   --sglang-swa-full-tokens-ratio 0.05
   --sglang-admin-api-key ergo-260101-000000-000
-  --sglang-quantization mxfp8
+  --sglang-quantization mxfp4
   --sglang-enable-fp32-lm-head 
   --accumulate-allreduce-grads-in-fp32
   --colocate

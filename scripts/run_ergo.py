@@ -321,7 +321,13 @@ def _train(args: ScriptArgs) -> None:
         dataset, input_key = Path(args.data_dir) / "dapo-math-17k" / "dapo-math-17k.jsonl", "prompt"
 
     # the full model loads its trainer base straight from the export; mbridge reads each rank's expert slabs
-    ref_load = f"{args.model_dir}/{args.model_name}_torch_dist" if args.is_4layer else args.hf_checkpoint
+    is_hopper = args.hardware == "H200"
+    hopper_mxfp4 = is_hopper and not args.rollout_bf16
+    ref_load = (
+        f"{args.model_dir}/{args.model_name}_torch_dist"
+        if args.is_4layer and not hopper_mxfp4
+        else args.hf_checkpoint
+    )
     ckpt_args = (
         f"--hf-checkpoint {args.hf_checkpoint} "
         f"--ref-load {ref_load} "
@@ -411,15 +417,14 @@ def _train(args: ScriptArgs) -> None:
     if args.enable_r3:
         grpo_args += "--use-rollout-routing-replay "
 
-    # Ergo's routed experts serve online-quantized to MXFP8 on DeepGEMM; the per-expert output norm forbids
-    # splitting an expert across TP ranks, so the engine's EP equals its TP
+    # Each expert must produce its full output before the per-expert norm, so engine EP equals engine TP.
     sglang_args = (
         f"--rollout-num-gpus-per-engine {args.rollout_tp_size} "
         f"--sglang-ep-size {args.rollout_tp_size} "
-        "--sglang-moe-runner-backend deep_gemm "
+        f"--sglang-moe-runner-backend {'marlin' if hopper_mxfp4 else 'deep_gemm'} "
         # all-reduce EP, the backend validated for serving (Ergo otherwise picks DeepEP v2 when EP > 1)
         "--sglang-moe-a2a-backend none "
-        "--sglang-attention-backend trtllm_mha "
+        f"--sglang-attention-backend {'fa3' if is_hopper else 'trtllm_mha'} "
         f"--sglang-mem-fraction-static {0.2 if args.resident_trainer else 0.7} "
         f"--sglang-context-length {args.sglang_context_length} "
         f"--sglang-chunked-prefill-size {args.sglang_chunked_prefill_size} "
@@ -429,7 +434,7 @@ def _train(args: ScriptArgs) -> None:
         f"--sglang-admin-api-key ergo-{args.run_id} "
     )
     if not args.rollout_bf16:
-        sglang_args += "--sglang-quantization mxfp8 "
+        sglang_args += f"--sglang-quantization {'mxfp4' if is_hopper else 'mxfp8'} "
     if args.rollout_fp32_lm_head:
         sglang_args += "--sglang-enable-fp32-lm-head "
     if args.sglang_enable_shared_experts_attn_tp:
@@ -444,10 +449,10 @@ def _train(args: ScriptArgs) -> None:
         f"--num-gpus-per-node {args.num_gpus_per_node} "
     )
     if not args.is_4layer:
-        # the full model's colocated handoff peaks on the GPU; a host-side peak overflows the node with the backups
-        misc_args += "--colocate-memory-peak-device gpu "
+        # H200 cannot hold both copies on the GPU during colocated handoff; keep their overlap in host memory.
+        misc_args += f"--colocate-memory-peak-device {'cpu' if is_hopper else 'gpu'} "
     if not args.rollout_bf16:
-        # the bf16 experts re-quantize to MXFP8 in the engine on every sync
+        # Quantized rollout weights need not match the trainer's storage format.
         misc_args += "--check-weight-update-allow-quant-error "
     if args.check_weight_update_equal:
         misc_args += "--check-weight-update-equal "
