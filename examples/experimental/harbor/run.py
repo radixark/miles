@@ -56,6 +56,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     # Harbor settings (see harbor_agent_function.py for what each does)
     harbor_env_type: str = os.environ.get("HARBOR_ENV_TYPE", "")
     harbor_env_kwargs: str = os.environ.get("HARBOR_ENV_KWARGS", "")
+    harbor_env_import_path: str = os.environ.get("HARBOR_ENV_IMPORT_PATH", "")
     harbor_tasks_dir: str = os.environ.get("HARBOR_TASKS_DIR", "/root/harbor_tasks")
     harbor_trials_dir: str = os.environ.get("HARBOR_TRIALS_DIR", "/tmp/harbor_trials")
     agent_model_name: str = os.environ.get("AGENT_MODEL_NAME", "model")

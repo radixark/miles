@@ -9,6 +9,8 @@ default extra="ignore" means a RENAMED optional field can still slip through;
 required-field and enum drift is caught.)
 """
 
+import asyncio
+
 import pytest
 
 harbor = pytest.importorskip("harbor")
@@ -48,6 +50,27 @@ def test_the_built_config_is_a_valid_trial_config(tasks_dir, agent_name):
     )
     assert isinstance(cfg, TrialConfig)
     assert cfg.environment.type == EnvironmentType.E2B
+
+
+def test_an_import_path_is_a_valid_trial_config_without_a_type(tasks_dir, monkeypatch):
+    monkeypatch.setenv("HARBOR_ENV_IMPORT_PATH", "my_envs.e2b:PatchedE2B")
+
+    cfg = haf.build_trial_config(
+        {"instance_id": "task-1", "agent_name": "mini-swe-agent"},
+        "http://trainer:30000/sessions/s1/v1",
+        {},
+    )
+
+    assert isinstance(cfg, TrialConfig)
+    assert cfg.environment.type is None
+    assert cfg.environment.import_path == "my_envs.e2b:PatchedE2B"
+
+
+def test_preflight_refuses_an_import_path_harbor_cannot_load(tasks_dir, monkeypatch):
+    monkeypatch.setenv("E2B_API_KEY", "test-key")
+    monkeypatch.setenv("HARBOR_ENV_IMPORT_PATH", "harbor.environments.base:NoSuchEnvironment")
+    with pytest.raises(ValueError, match="NoSuchEnvironment"):
+        asyncio.run(haf.preflight(None))
 
 
 def test_resource_enforcement_policy_uses_harbor_model(tasks_dir, monkeypatch):

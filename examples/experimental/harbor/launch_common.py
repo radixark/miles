@@ -92,6 +92,8 @@ def harbor_env_vars(args) -> dict[str, str]:
     }
     if args.harbor_env_kwargs:
         env["HARBOR_ENV_KWARGS"] = args.harbor_env_kwargs
+    if args.harbor_env_import_path:
+        env["HARBOR_ENV_IMPORT_PATH"] = args.harbor_env_import_path
     if spec := PROVIDER_CREDENTIALS.get(resolve_provider(env_type)):
         provision_provider(
             env, spec, arg_path=getattr(args, spec["arg_attr"], "") or ""
