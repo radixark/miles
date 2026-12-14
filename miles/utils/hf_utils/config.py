@@ -150,6 +150,7 @@ def is_dsa(hf_config) -> bool:
         "deepseek_v32",
         "glm_moe_dsa",
         "glm5_next",
+        "kimi_k31",
     )  # config-access-exempt: model-family schemas differ in optional model_type metadata
 
 
