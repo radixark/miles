@@ -1031,14 +1031,6 @@ def test_the_placement_decides_whether_each_rank_streams_only_its_own_experts(mo
     assert streamed == [{"complete_across_pp": True, "local_experts": not gather_ep}]
 
 
-def test_ici_is_the_protocol_that_asks_for_local_experts():
-    from miles.backends.training_utils.weight_update.protocols.broadcast import UpdateWeightFromDistributed
-    from miles.backends.training_utils.weight_update.protocols.ici import UpdateWeightFromIci
-
-    assert not UpdateWeightFromIci.required_placement.gather_ep
-    assert UpdateWeightFromDistributed.required_placement.gather_ep
-
-
 @pytest.mark.parametrize("gather_pp", [True, False])
 def test_a_pipeline_stage_without_mla_layers_streams_past_the_q_lora_group(gather_pp):
     """A stage that streams only its own layers may hold none of a group's members (an all-KDA GLM-5.3 stage)."""

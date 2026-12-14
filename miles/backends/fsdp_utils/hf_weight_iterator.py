@@ -11,7 +11,7 @@ from miles.backends.training_utils.weight_update.hf_weight_iterator.atomic_group
 
 
 class FSDPHfWeightIterator(HfWeightIteratorBase):
-    # gather_full_param yields every tensor whole; there is no pipeline dim to keep local
+    # gather_full_param yields every tensor whole, so TP and EP are always gathered; there is no pipeline dim
     forced_placement = WeightUpdatePlacement(gather_pp=False)
 
     def __init__(self, *args, **kwargs):
