@@ -21,8 +21,10 @@ from miles.rollout.generate_utils.generate_endpoint_utils import (
 from miles.rollout.generate_utils.rollout_topk_logprobs import append_rollout_topk_logprobs
 from miles.rollout.generate_utils.sample_utils import merge_samples
 from miles.rollout.generate_utils.sampling_mask import append_sampling_metadata, read_sampled_logprobs
+from miles.rollout.session.token_space import MM_TOKEN_EXPANSION_START_LEN
 from miles.rollout.session.types import SessionRecord
 from miles.utils.lifecycle import attach_lifecycle_metadata
+from miles.utils.media_refs import collect_media_refs
 from miles.utils.output_store.plan import (
     OUTPUT_STORE_REF_KEY,
     OUTPUT_STORE_REQUEST_KEY,
@@ -153,6 +155,10 @@ def _compute_sample_from_openai_record(
                 sampling_logprobs_mode=sampling_logprobs_mode,
             )
     sample.tokens = prompt_token_ids + output_token_ids
+    if MM_TOKEN_EXPANSION_START_LEN in record.request:
+        # The messages hold every media item of the prompt as a shared path; the trainer rebuilds
+        # the processor inputs from them (--multimodal-token-space-processing).
+        sample.multimodal_inputs = collect_media_refs(record.request["messages"], media_dir=None)
     sample.rollout_log_probs = output_log_probs
     sample.response = tokenizer.decode(output_token_ids)
     sample.response_length = len(output_token_ids)

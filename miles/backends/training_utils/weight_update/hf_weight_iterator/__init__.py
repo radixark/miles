@@ -26,14 +26,15 @@ class WeightUpdatePlacement:
     """
 
     gather_pp: bool
-    # Always gathered today; explicit so a future protocol can relax it.
+    # Always gathered today unless a protocol explicitly relaxes them.
     gather_tp: bool = True
     # False: each rank yields the routed experts it holds.
     gather_ep: bool = True
+    gather_fsdp: bool = True
 
     @property
     def is_full_gather(self) -> bool:
-        return self.gather_pp and self.gather_tp and self.gather_ep
+        return self.gather_pp and self.gather_tp and self.gather_ep and self.gather_fsdp
 
 
 def resolve_placement(required: WeightUpdatePlacement, forced: WeightUpdatePlacement | None) -> WeightUpdatePlacement:
@@ -45,6 +46,7 @@ def resolve_placement(required: WeightUpdatePlacement, forced: WeightUpdatePlace
         gather_pp=required.gather_pp or forced.gather_pp,
         gather_tp=required.gather_tp or forced.gather_tp,
         gather_ep=required.gather_ep or forced.gather_ep,
+        gather_fsdp=required.gather_fsdp or forced.gather_fsdp,
     )
 
 

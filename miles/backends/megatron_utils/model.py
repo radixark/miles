@@ -627,6 +627,14 @@ def train_one_step(
         optimizer.ensure_master_weights_for_pre_forward_param_sync()
         optimizer.start_param_sync_for_bucket_group_subset(force_sync=True)
         optimizer.offload_optimizer_state_for_forward()
+    # Absent only from a training-side split that left no row out; per-rollout metric means are taken over the
+    # trained rollouts.
+    num_trained_rollouts = data_iterator[0].rollout_data.get("num_trained_rollouts")
+    metric_num_rollouts = (
+        None
+        if args.backend.calculate_per_token_loss
+        else num_rollouts if num_trained_rollouts is None else num_trained_rollouts[step_id]
+    )
 
     if (x := args.custom_megatron_before_train_step_hook_path) is not None:
         from miles.utils.args.custom_view import compute_custom_function_config
@@ -658,7 +666,6 @@ def train_one_step(
 
         reach_fault_hook(FaultHookName.TRAINER_STEP_BEFORE_ALLREDUCE, rollout_id=rollout_id, attempt=attempt)
 
-        metric_num_rollouts = None if args.backend.calculate_per_token_loss else num_rollouts
         ok, indep_dp_loss_reduced = allreduce_grads_and_losses_across_replicas(
             args,
             model,
@@ -743,7 +750,6 @@ def train_one_step(
             witness_dump_and_clear_stale(model=model, witness_info=witness_info, optimizer=optimizer)
 
         if mpu.is_pipeline_last_stage(ignore_virtual=True):
-            metric_num_rollouts = None if args.backend.calculate_per_token_loss else num_rollouts
             loss_reduced = (
                 indep_dp_loss_reduced
                 if parallel_state.indep_dp.size > 1
@@ -796,6 +802,14 @@ def setup_train_iteration_config(args, model, optimizer, disable_optimizer):
         **finalize_kwargs,
     )
     return config
+
+
+def _mtp_depth_losses(tracker: dict, scale: float) -> list[float]:
+    """One loss per MTP depth from Megatron's reduced tracker; empty when it tracked none."""
+    for key in ("values", "loss_values"):
+        if key in tracker:
+            return (tracker[key] * scale).reshape(-1).tolist()
+    return []
 
 
 def train(
@@ -902,26 +916,25 @@ def train(
                 pre_hook_enabled = True
 
         mtp_losses = None
+        mtp_depth_losses: list[float] = []
         if args.enable_mtp_training:
             from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 
             mtp_loss_scale = 1.0 if args.backend.calculate_per_token_loss else 1 / num_microbatches[step_id]
             MTPLossLoggingHelper.reduce_loss_in_tracker()
-            tracker = MTPLossLoggingHelper.tracker
-            # here we assume only one mtp layer
-            if "values" in tracker:
-                mtp_losses = (tracker["values"] * mtp_loss_scale).item()
-            elif "loss_values" in tracker:
-                mtp_losses = (tracker["loss_values"] * mtp_loss_scale).item()
+            mtp_depth_losses = _mtp_depth_losses(MTPLossLoggingHelper.tracker, mtp_loss_scale)
+            if mtp_depth_losses:
+                # `mtp_loss` is the mean over depths.
+                mtp_losses = sum(mtp_depth_losses) / len(mtp_depth_losses)
 
             if mtp_losses is not None:
                 MTPLossLoggingHelper.clean_loss_in_tracker()
 
-                # CI check: verify MTP loss is within expected bounds
+                # CI check: the bound is for the first depth; a repeated layer's later depths sit far higher
                 if args.ci_test:
                     from miles.backends.megatron_utils.ci_utils import check_mtp_loss
 
-                    check_mtp_loss(mtp_losses)
+                    check_mtp_loss(mtp_depth_losses[0])
 
         # per train step log.
         if (train_step_outcome == TrainStepOutcome.NORMAL) and is_first_replica_megatron_main_rank():
@@ -934,6 +947,9 @@ def train(
             extra_metrics = {}
             if args.enable_mtp_training and mtp_losses is not None:
                 extra_metrics["mtp_loss"] = mtp_losses
+                if len(mtp_depth_losses) > 1:
+                    for depth, depth_loss in enumerate(mtp_depth_losses, start=1):
+                        extra_metrics[f"mtp_loss_depth_{depth}"] = depth_loss
 
             if not disable_optimizer:
                 for param_group_id, param_group in enumerate(optimizer.param_groups):

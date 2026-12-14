@@ -107,11 +107,13 @@ register_cuda_ci(
   Kubernetes, today `stage-c-8-gpu-h200` ("Cluster backend" in
   `docs/developer/ci/00-stage.md`). Every other stage runs Ray in every run,
   and `["kubernetes"]` there fails registration. On a two-backend stage, omit
-  it: the test runs on whichever backend the run picks. Declare
+  it: the test runs on each backend the run asks for; a test that declares
+  one backend runs on it in every run
+  (`cluster-backend-parity.md` says what passing on both takes). Declare
   `["kubernetes"]` only for a test that depends on a Kubernetes-only capability
-  (split deployment, hot restart, scaling), and `["ray"]` only for a test that
-  does not pass on Kubernetes, with a comment that names the cause and, when a
-  fix is tracked, its issue or PR.
+  (split deployment, hot restart, scaling) or checks the Kubernetes backend
+  itself, and `["ray"]` only for a test that does not pass on Kubernetes, with
+  a comment that names the cause and, when a fix is tracked, its issue or PR.
 
 ## Which PRs run it
 
