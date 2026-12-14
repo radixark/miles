@@ -27,6 +27,7 @@ from miles.backends.training_utils.weight_update.protocols.utils.rollout_engine_
     RolloutEngineRankAssignment,
 )
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
+from miles.platforms import current_platform
 from miles.utils.workers.argv_utils import _record_field_names
 
 logger = logging.getLogger(__name__)
@@ -159,7 +160,20 @@ def create_server_args_from_dict(data_dict: dict) -> ServerArgs:
     valid_fields = set(_record_field_names(ServerArgs))
     # /server_info reports watermark secrets as "<redacted>", even unset ones, and a replica never samples.
     filtered_data = {k: v for k, v in data_dict.items() if k in valid_fields and not k.startswith("watermark_")}
-    return ServerArgs(**filtered_data)
+    return ServerArgs(**_on_this_device(filtered_data))
+
+
+def _on_this_device(server_args_data: dict) -> dict:
+    # A replica is built and post-processed on this process's device; with the engine's device (xpu engine, CUDA
+    # trainer) sglang's model code creates device objects this torch cannot. assert_replica_matches_shard still checks
+    # the layout against the engine's.
+    engine_device = server_args_data.get("device")
+    if engine_device is None or engine_device == current_platform.device_type:
+        return server_args_data
+    logger.warning(
+        f"rollout engine runs on {engine_device!r}; building its model replica on {current_platform.device_type!r}"
+    )
+    return {**server_args_data, "device": current_platform.device_type}
 
 
 def _assert_expert_placement_reproducible(server_args: ServerArgs, rollout_engine_ind: int) -> None:
@@ -554,7 +568,7 @@ def build_model_replica(
             model,
             built_shapes_by_name,
             config,
-            postprocess_device=torch.device("cuda", torch.cuda.current_device()),
+            postprocess_device=current_platform.current_device(),
             transfer_buffer_device=transfer_buffer_device,
         )
 

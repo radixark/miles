@@ -1,4 +1,5 @@
 import dataclasses
+from types import SimpleNamespace
 from typing import Any
 
 import msgspec
@@ -22,6 +23,34 @@ def test_server_args_from_remote_info_filters_unknown_fields(
 
     assert isinstance(result, server_args_type)
     assert result.model_path == "/model"
+
+
+def test_server_args_from_remote_info_builds_the_replica_on_this_process_device(
+    model_replica_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An engine on another device type (xpu engine, CUDA trainer) must not make the replica build on that device."""
+    monkeypatch.setattr(
+        model_replica_module,
+        "ServerArgs",
+        dataclasses.make_dataclass("ServerArgs", [("model_path", str), ("device", str)]),
+    )
+    monkeypatch.setattr(model_replica_module, "current_platform", SimpleNamespace(device_type="cuda"))
+
+    result = model_replica_module.create_server_args_from_dict({"model_path": "/model", "device": "xpu"})
+
+    assert result.device == "cuda"
+
+
+def test_server_args_from_remote_info_adds_no_device_the_engine_did_not_report(
+    model_replica_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server_args_type = dataclasses.make_dataclass("ServerArgs", [("model_path", str)])
+    monkeypatch.setattr(model_replica_module, "ServerArgs", server_args_type)
+    monkeypatch.setattr(model_replica_module, "current_platform", SimpleNamespace(device_type="cuda"))
+
+    result = model_replica_module.create_server_args_from_dict({"model_path": "/model"})
+
+    assert result == server_args_type(model_path="/model")
 
 
 class TestQueriesGiveUpOnBrokenCells:
