@@ -33,6 +33,8 @@ class TpuPlatform(Platform):
     rollout_kv_cache_dtype = "bfloat16"
     titan_fp8_rowwise = True
     titan_params_on_device = True
+    # torch_tpu's fused AdamW fails at its second step when a rank's FSDP shard of a parameter is empty
+    fused_adamw = False
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
         # touching the device before init_process_group breaks the multi-process rendezvous
