@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from miles.backends.training_utils.data.context_parallel import CPLayout, take_ranges
 from miles.backends.training_utils.parallel import get_parallel_state
@@ -44,6 +45,22 @@ def stream_blocks(replays) -> list[tuple[int, int]]:
         else:
             blocks.append((stream, stream + 1))
     return blocks
+
+
+def validate_zigzag_cp_replays(manager: BaseReplayManager) -> None:
+    """Verify across PP stages that every registered token-position replay stream supports zigzag CP."""
+    parallel_state = get_parallel_state()
+    if parallel_state.cp.size <= 1 or not manager.replay_indices_are_token_positions:
+        return
+    total = len(manager.replays)
+    unsupported = sum(not r.supports_zigzag_cp for r in manager.replays)
+    if parallel_state.pp.size > 1:
+        counts = torch.tensor([total, unsupported], device=torch.cuda.current_device())
+        dist.all_reduce(counts, group=parallel_state.pp.group)
+        total, unsupported = counts.tolist()
+    assert (
+        total > 0 and unsupported == 0
+    ), f"{manager.data_key} replay under context parallelism requires registered DSA layers that support zigzag CP"
 
 
 def attach_replay_data(
@@ -164,11 +181,11 @@ def attach_replay_data(
             replay_data = torch.cat(replay_data, dim=0)
         else:
             if manager.replay_indices_are_token_positions:
-                # map indices to thd format
+                # A sample spans cp_size times its local rows in the global packed KV stream.
                 offset = 0
                 for i, r in enumerate(replay_data):
                     replay_data[i] = torch.where(r != -1, r + offset, r)
-                    offset += r.shape[0]
+                    offset += r.shape[0] * layout.cp_size
             replay_data = torch.cat(replay_data, dim=0)
             pad = (pad_size - replay_data.size(0) % pad_size) % pad_size
             if pad != 0:
