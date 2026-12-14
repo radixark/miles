@@ -133,6 +133,7 @@ _TPU_FACTS = (
     "weight_transfer_modes",
     "titan_fp8_rowwise",
     "titan_params_on_device",
+    "fused_adamw",
 )
 
 
@@ -1542,6 +1543,16 @@ def test_the_fsdp_reduce_dtype_reaches_torchtitans_training_config(monkeypatch, 
         dump_subdir="x",
     )
     assert config.training.mixed_precision_reduce == "bfloat16"
+
+
+@pytest.mark.parametrize("tpu", [False, True])
+def test_adamw_is_fused_unless_the_platform_cannot(request, tpu):
+    from miles.backends.torchtitan_utils.config import _optim_config
+
+    if tpu:
+        request.getfixturevalue("on_tpu")
+    (adamw,) = _optim_config(_config_args()).optimizer.optimizers
+    assert (adamw.fused, adamw.foreach) == ((False, True) if tpu else (True, False))
 
 
 def test_titan_fp8_recipe_validates_choices_and_platform(monkeypatch, request):

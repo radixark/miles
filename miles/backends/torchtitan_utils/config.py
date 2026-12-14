@@ -483,6 +483,8 @@ def _optim_config(args: TrainerConfig) -> Optim.Config:
         betas=(args.backend.adam_beta1, args.backend.adam_beta2),
         eps=args.backend.adam_eps,
         weight_decay=args.backend.weight_decay,
+        fused=platforms.current_platform.fused_adamw,
+        foreach=not platforms.current_platform.fused_adamw,
     )
     return Optim.Config(
         optimizer=OptimizersContainer.Config(optimizers=[adamw]),
