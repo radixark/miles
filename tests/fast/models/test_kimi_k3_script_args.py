@@ -97,31 +97,40 @@ def test_four_layer_pp_times_cp_above_eight_floors_tp_at_one():
         _four_layer(num_nodes=1, num_gpus_per_node=8, pipeline_parallel_size=2, context_parallel_size=8)
 
 
-def test_local_only_k31_partial_rejects_default_hub_download(tmp_path, monkeypatch):
-    """Kimi-K3.1-4layer-64experts rejects Hub download when absent, but accepts a local export staged at default path."""
-    args = run_kimi_k3.ScriptArgs(
-        model_name="Kimi-K3.1-4layer-64experts",
-        model_dir=str(tmp_path),
-        hardware="H200",
-        num_nodes=1,
-        num_gpus_per_node=8,
-    )
-    assert args.model_org == ""
-    with pytest.raises(ValueError, match="not hosted on HuggingFace"):
-        run_kimi_k3._prepare_download(args)
-
-    staged = tmp_path / "Kimi-K3.1-4layer-64experts"
-    staged.mkdir()
-    (staged / "config.json").write_text("{}")
+def test_k31_partial_defaults_to_radixark_hub_and_custom_hf_checkpoint_skips_download(tmp_path, monkeypatch):
+    """Kimi-K3.1-4layer-64experts defaults to RadixArk on HF; an explicit --hf-checkpoint skips hf download."""
     cmds: list[str] = []
 
     class _FakeBackend:
         def exec_command_cpu(self, cmd: str) -> None:
             cmds.append(cmd)
 
-    monkeypatch.setattr(args, "create_backend", lambda: _FakeBackend())
     monkeypatch.setattr(run_kimi_k3, "_download_dataset", lambda _a: cmds.append("download_dataset"))
-    run_kimi_k3._prepare_download(args)
+
+    default_args = run_kimi_k3.ScriptArgs(
+        model_name="Kimi-K3.1-4layer-64experts",
+        model_dir=str(tmp_path),
+        hardware="H200",
+        num_nodes=1,
+        num_gpus_per_node=8,
+    )
+    assert default_args.model_org == "RadixArk"
+    monkeypatch.setattr(default_args, "create_backend", lambda: _FakeBackend())
+    run_kimi_k3._prepare_download(default_args)
+    assert any("hf download RadixArk/Kimi-K3.1-4layer-64experts" in cmd for cmd in cmds)
+    assert "download_dataset" in cmds
+
+    cmds.clear()
+    custom_args = run_kimi_k3.ScriptArgs(
+        model_name="Kimi-K3.1-4layer-64experts",
+        hf_checkpoint=str(tmp_path / "local-export"),
+        model_dir=str(tmp_path),
+        hardware="H200",
+        num_nodes=1,
+        num_gpus_per_node=8,
+    )
+    monkeypatch.setattr(custom_args, "create_backend", lambda: _FakeBackend())
+    run_kimi_k3._prepare_download(custom_args)
     assert not any("hf download" in cmd for cmd in cmds)
     assert "download_dataset" in cmds
 
