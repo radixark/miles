@@ -1,6 +1,6 @@
 import torch
 
-from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, dequantize_mxfp4_rows
+from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, MXFP4_PACKED_FORMAT, dequantize_mxfp4_rows
 
 from .padding_remover import remove_padding
 from .quantizer_compressed_tensors import quantize_params_compressed_tensors
@@ -20,28 +20,41 @@ __all__ = [
 ]
 
 
-def quantize_params(args, megatron_name, converted_named_params, quantization_config, packed_weight_basenames=None):
-    # Trainers using frozen packed MXFP4 experts (uint8) must dequantize before exporting to any non-MXFP4 target
-    # (e.g. BF16 rollout or re-quantization to FP8/NVFP4).
-    is_mxfp4_compressed_target = (
-        quantization_config is not None
-        and quantization_config.get("quant_method") == "compressed-tensors"
-        and quantization_config.get("format") == "mxfp4-pack-quantized"
-    )
-    if not is_mxfp4_compressed_target and any(
+def _is_packed_mxfp4_expert(name: str, param) -> bool:
+    return (
         isinstance(param, torch.Tensor)
         and name.endswith(".weight")
         and param.dtype == torch.uint8
         and ".experts." in name
-        for name, param in converted_named_params
+    )
+
+
+def quantize_params(args, megatron_name, converted_named_params, quantization_config, packed_weight_basenames=None):
+    # Trainers using frozen packed MXFP4 experts (uint8) must dequantize any tensor not passed through
+    # directly as compressed-tensors MXFP4 (e.g. BF16 rollout, FP8/NVFP4 re-quantization, or an expert
+    # left unquantized in the target checkpoint's packed_weight_basenames).
+    is_mxfp4_compressed_target = (
+        quantization_config is not None
+        and quantization_config.get("quant_method") == "compressed-tensors"
+        and quantization_config.get("format") == MXFP4_PACKED_FORMAT
+        and quantization_config.get("config_groups", {}).get("group_0", {}).get("weights", {}).get("group_size")
+        == MXFP4_GROUP_SIZE
+    )
+
+    def _passthrough_mxfp4(name: str) -> bool:
+        return (
+            is_mxfp4_compressed_target
+            and packed_weight_basenames is not None
+            and name.removesuffix(".weight") in packed_weight_basenames
+        )
+
+    if any(
+        _is_packed_mxfp4_expert(name, param) and not _passthrough_mxfp4(name) for name, param in converted_named_params
     ):
         converted_named_params = [
             (
                 (name, dequantize_mxfp4_rows(param, MXFP4_GROUP_SIZE))
-                if isinstance(param, torch.Tensor)
-                and name.endswith(".weight")
-                and param.dtype == torch.uint8
-                and ".experts." in name
+                if _is_packed_mxfp4_expert(name, param) and not _passthrough_mxfp4(name)
                 else (name, param)
             )
             for name, param in converted_named_params

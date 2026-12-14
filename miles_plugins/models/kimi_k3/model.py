@@ -92,10 +92,7 @@ def frozen_experts_are_mxfp4(args) -> bool:
     master to update or merge into."""
     load_path = getattr(
         args.backend, "load", None
-    )  # config-access-exempt: conversion configs omit runtime load; peer recovery clears load
-    if load_path is None:
-        # Peer recovery clears args.backend.load (MegatronCkptLoadConfig.for_peer_recovery); fall back to ref_load.
-        load_path = getattr(args, "ref_load", None)  # config-access-exempt: conversion configs omit ref_load
+    )  # config-access-exempt: conversion configs omit runtime load; peer recovery clears load for full-param indep-dp
     if not hf_checkpoint_has_mxfp4_experts(load_path):
         return False
     has_lora_rank = hasattr(args, "lora_rank")  # config-access-exempt: conversion configs omit LoRA fields
@@ -119,8 +116,7 @@ def get_kimi_k3_spec(args, config, vp_stage, mla_attention=KimiK3Attention):
     configure_kimi_k3(config)
     mxfp4_experts = frozen_experts_are_mxfp4(args)
     if mxfp4_experts:
-        assert config.expert_tensor_parallel_size == 1, (
-            "MXFP4 routed experts need --expert-tensor-parallel-size 1, "
-            f"got {config.expert_tensor_parallel_size}"
-        )
+        assert (
+            config.expert_tensor_parallel_size == 1
+        ), f"MXFP4 routed experts need --expert-tensor-parallel-size 1, got {config.expert_tensor_parallel_size}"
     return build_kimi_k3_spec(config, vp_stage=vp_stage, mla_attention=mla_attention, mxfp4_experts=mxfp4_experts)

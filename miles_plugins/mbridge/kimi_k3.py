@@ -243,6 +243,7 @@ class KimiK3Bridge(LinearAttentionBridgeMixin, DeepseekV3Bridge):
             return super().load_weights(models, weights_path, *args, **kwargs)
         finally:
             self._cached_safetensor_io = None
+            self._experts_packed = False
 
     _cached_safetensor_io = None
 

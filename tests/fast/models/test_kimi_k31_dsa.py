@@ -124,8 +124,9 @@ def test_frozen_experts_are_mxfp4_guards_conversion_peer_recovery_critic_and_sna
         return SimpleNamespace(**(base | overrides))
 
     assert frozen_experts_are_mxfp4(_actor_args()) is True
-    # Peer recovery clears args.backend.load; fallback to ref_load keeps MXFP4 layout aligned with peer state.
-    assert frozen_experts_are_mxfp4(_actor_args(backend=SimpleNamespace(load=None))) is True
+    # Peer recovery (full-param --indep-dp) clears args.backend.load; do not fall back to an MXFP4 ref_load.
+    assert frozen_experts_are_mxfp4(_actor_args(backend=SimpleNamespace(load=None))) is False
+    assert frozen_experts_are_mxfp4(_actor_args(backend=SimpleNamespace(load=None), lora_rank=0)) is False
 
     with pytest.raises(AssertionError, match="only a LoRA run"):
         frozen_experts_are_mxfp4(_actor_args(lora_rank=0))
