@@ -15,13 +15,17 @@ from .mxfp4_experts import (
 )
 from .ops import situ_and_mul
 
+KIMI_K3_NUM_LAYERS = 93
 KIMI_K3_KDA_LAYERS = tuple(
-    layer_number for layer_number in range(1, 94) if layer_number % 4 != 0 and layer_number != 93
+    layer_number for layer_number in range(1, KIMI_K3_NUM_LAYERS + 1) if layer_number % 4 != 0 and layer_number != 93
+)
+KIMI_K3_MLA_LAYERS = tuple(
+    layer_number for layer_number in range(1, KIMI_K3_NUM_LAYERS + 1) if layer_number not in KIMI_K3_KDA_LAYERS
 )
 
 
 def configure_kimi_k3(config) -> None:
-    assert config.num_layers <= 93
+    assert config.num_layers <= KIMI_K3_NUM_LAYERS
     assert config.num_attention_heads == 96
     assert config.moe_latent_size == 3584
     config.kimi_kda_layers = tuple(
@@ -88,10 +92,7 @@ def frozen_experts_are_mxfp4(args) -> bool:
     master to update or merge into."""
     load_path = getattr(
         args.backend, "load", None
-    )  # config-access-exempt: conversion configs omit runtime load; peer recovery clears load
-    if load_path is None:
-        # Peer recovery clears args.backend.load (MegatronCkptLoadConfig.for_peer_recovery); fall back to ref_load.
-        load_path = getattr(args, "ref_load", None)  # config-access-exempt: conversion configs omit ref_load
+    )  # config-access-exempt: conversion configs omit runtime load; peer recovery clears load for full-param indep-dp
     if not hf_checkpoint_has_mxfp4_experts(load_path):
         return False
     has_lora_rank = hasattr(args, "lora_rank")  # config-access-exempt: conversion configs omit LoRA fields
@@ -115,8 +116,7 @@ def get_kimi_k3_spec(args, config, vp_stage, mla_attention=KimiK3Attention):
     configure_kimi_k3(config)
     mxfp4_experts = frozen_experts_are_mxfp4(args)
     if mxfp4_experts:
-        assert config.expert_tensor_parallel_size == 1, (
-            "MXFP4 routed experts need --expert-tensor-parallel-size 1, "
-            f"got {config.expert_tensor_parallel_size}"
-        )
+        assert (
+            config.expert_tensor_parallel_size == 1
+        ), f"MXFP4 routed experts need --expert-tensor-parallel-size 1, got {config.expert_tensor_parallel_size}"
     return build_kimi_k3_spec(config, vp_stage=vp_stage, mla_attention=mla_attention, mxfp4_experts=mxfp4_experts)

@@ -19,10 +19,11 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from tests.ci.ci_register import register_cuda_ci
 
+from miles.utils.replay_base import indexer_replay_manager
 from miles_plugins.models.kimi_k3.model import configure_kimi_k3
 from miles_plugins.models.kimi_k31.model import KimiK31DSAAttention, configure_kimi_k31_dsa
 
-register_cuda_ci(est_time=300, suite="stage-b-2-gpu-h200", labels=["precision"], hardware=["hopper"], num_gpus=2)
+register_cuda_ci(est_time=100, suite="stage-b-2-gpu-h200", labels=["precision"], hardware=["hopper"], num_gpus=2)
 
 SEQLENS = [3072, 1024]
 TOLERANCE = 2e-2
@@ -91,6 +92,21 @@ def _run(layer, x, grad, params):
     return out[:, 0].detach(), x.grad[:, 0], {name: named[name].grad.clone() for name in GRAD_WEIGHTS}
 
 
+def _non_native_causal_topk(topk: int) -> torch.Tensor:
+    """Valid causal global packed key positions picking the oldest keys per segment, distinct from native top-k."""
+    rows, start = [], 0
+    for seg_len in SEQLENS:
+        q = torch.arange(seg_len, device="cuda", dtype=torch.int32).unsqueeze(1)
+        cols = torch.arange(topk, device="cuda", dtype=torch.int32).unsqueeze(0)
+        rows.append(torch.where(cols <= q, start + cols, -1))
+        start += seg_len
+    return torch.cat(rows, dim=0)
+
+
+def _fail_indexer(*_args, **_kwargs):
+    raise AssertionError("frozen indexer should not run during pure replay")
+
+
 def main():
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl", timeout=timedelta(seconds=300))
@@ -106,33 +122,52 @@ def main():
     torch.manual_seed(0)
     x = torch.randn(sum(SEQLENS), 7168, device="cuda", dtype=torch.bfloat16) * 0.5
     grad = torch.randn_like(x)
+    replayed_topk = _non_native_causal_topk(DSA_CONFIG["index_topk"])
 
     _setup(cp=1)
+    indexer_replay_manager.enabled = False
+    indexer_replay_manager.replays.clear()
     reference = KimiK31DSAAttention(_config(cp=1), layer_number=4).cuda()
     state = {name: tensor.clone() for name, tensor in reference.state_dict().items()}
-    native_topk_fn, recorded = reference.topk_fn, []
-    reference.topk_fn = (
-        lambda logits, topk, *args: recorded.append(native_topk_fn(logits, topk, *args)) or recorded[-1]
-    )
-    out_ref, dx_ref, grads_ref = _run(reference, x, grad, params)
+    refs = {"native": _run(reference, x, grad, params)}
+
+    indexer_replay_manager.enabled = True
+    indexer_replay_manager.enable_check_replay_result = False
+    indexer_replay_manager.stage = "replay_forward"
+    indexer_replay_manager.replays.clear()
+    ref_replay = KimiK31DSAAttention(_config(cp=1), layer_number=4).cuda()
+    ref_replay.load_state_dict(state)
+    ref_replay.indexer = _fail_indexer
+    ref_replay.indexer_replay.record(replayed_topk)
+    refs["replayed"] = _run(ref_replay, x, grad, params)
+    assert (
+        _rel_err(refs["native"][0], refs["replayed"][0]) > TOLERANCE
+    ), "non-native replayed indices must produce an output distinguishable from native top-k"
 
     _setup(cp=world)
     rank, cp_group = parallel_state.get_context_parallel_rank(), parallel_state.get_context_parallel_group()
     errors = {}
-    for case, topk_fn in (
-        ("replayed", lambda logits, topk, *args: _zigzag(recorded[0], rank, world)),
-        ("native", None),
-    ):
+    for case in ("replayed", "native"):
+        indexer_replay_manager.enabled = case == "replayed"
+        indexer_replay_manager.enable_check_replay_result = False
+        indexer_replay_manager.stage = "replay_forward" if case == "replayed" else "fallthrough"
+        indexer_replay_manager.replays.clear()
         layer = KimiK31DSAAttention(_config(cp=world), layer_number=4, cp_comm_type="p2p").cuda()
         layer.load_state_dict(state)
-        if topk_fn is not None:
-            layer.topk_fn = topk_fn
+        if case == "replayed":
+            assert layer.indexer_replay.supports_zigzag_cp
+            layer.indexer = _fail_indexer
+            layer.indexer_replay.record(_zigzag(replayed_topk, rank, world))
         out, dx, grads = _run(layer, _zigzag(x, rank, world), _zigzag(grad, rank, world), params)
+        out_ref, dx_ref, grads_ref = refs[case]
         errors[f"{case}_out"] = _rel_err(_zigzag(out_ref, rank, world), out)
         errors[f"{case}_dx"] = _rel_err(_zigzag(dx_ref, rank, world), dx)
         for name, g in grads.items():
             dist.all_reduce(g, group=cp_group)
             errors[f"{case}_d[{name}]"] = _rel_err(grads_ref[name], g)
+    indexer_replay_manager.enabled = False
+    indexer_replay_manager.stage = "fallthrough"
+    indexer_replay_manager.replays.clear()
     parallel_state.destroy_model_parallel()
     if rank == 0:
         print("  ".join(f"{k}={v:.2e}" for k, v in errors.items()))

@@ -252,14 +252,15 @@ def prepare_data(args: ScriptArgs) -> None:
 
 def _prepare_download(args: ScriptArgs) -> None:
     """Native MXFP4 checkpoint + task dataset. Idempotent: hf skips existing blobs."""
-    if args.hf_checkpoint == f"{args.model_dir}/{args.model_name}" and not args.model_org:
+    default_hf = args.hf_checkpoint == f"{args.model_dir}/{args.model_name}"
+    if default_hf and not args.model_org and not (Path(args.hf_checkpoint) / "config.json").exists():
         raise ValueError(
             f"{args.model_name} is not hosted on HuggingFace by default; "
             "pass --hf-checkpoint to a local export or --model-org to download from a custom repo"
         )
     backend = args.create_backend()
     backend.exec_command_cpu(f"mkdir -p {args.model_dir} {args.data_dir}")
-    if args.hf_checkpoint == f"{args.model_dir}/{args.model_name}":
+    if default_hf and args.model_org:
         backend.exec_command_cpu(f"hf download {args.model_org}/{args.model_name} --local-dir {args.hf_checkpoint}")
     _download_dataset(args)
 

@@ -14,12 +14,12 @@ from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
 )
 
-from miles.kernels.attention.dsa import causal_ranges, get_dsa_topk_fn, lighting_indexer, sparse_attention
+from miles.kernels.attention.dsa import causal_ranges, get_dsa_topk_fn, indexer_logits, sparse_attention
 from miles.utils.hf_utils.config import load_hf_config
 from miles.utils.replay_base import indexer_replay_manager
 from miles_plugins.models.cp_utils import zigzag_gather_layout
 from miles_plugins.models.kimi_k3.layers import KimiK3Attention, _linear
-from miles_plugins.models.kimi_k3.model import KIMI_K3_KDA_LAYERS, get_kimi_k3_spec
+from miles_plugins.models.kimi_k3.model import KIMI_K3_MLA_LAYERS, get_kimi_k3_spec
 
 
 class KimiK31Indexer(nn.Module):
@@ -79,17 +79,10 @@ class KimiK31DSAAttention(KimiK3Attention):
             gather_order, positions = cp_layout
             index_k = gather_from_sequence_parallel_region(index_k, group=self.cp_group).index_select(0, gather_order)
         starts, ends = causal_ranges(cu_seqlens, positions)
+        starts_i32, ends_i32 = starts.to(torch.int32), ends.to(torch.int32)
+        logits = indexer_logits(index_q, index_k, weights, starts_i32, ends_i32)
         topk_fn = indexer_replay_manager.get_topk_fn(self.topk_fn, return_probs=False)
-        _, topk_indices = lighting_indexer(
-            index_q,
-            index_k,
-            weights,
-            starts.to(torch.int32),
-            ends.to(torch.int32),
-            self.index_topk,
-            topk_fn=topk_fn,
-        )
-        return topk_indices
+        return topk_fn(logits, self.index_topk, starts_i32, ends_i32)
 
     def _forward_mla(self, hidden_states: torch.Tensor, packed_seq_params: PackedSeqParams | None) -> torch.Tensor:
         assert (
@@ -137,13 +130,12 @@ class KimiK31DSAAttention(KimiK3Attention):
 
 def configure_kimi_k31_dsa(config, dsa_config: dict, topk_backend: str) -> None:
     """K3.1 adds a NoPE, LayerNorm-key indexer on every MLA layer; SGLang rejects other variants."""
-    all_mla_layers = [n for n in range(1, 94) if n not in KIMI_K3_KDA_LAYERS]
     dsa_layers = sorted(dsa_config["dsa_layers"])
     assert len(dsa_layers) == len(set(dsa_layers)) and set(dsa_layers).issubset(
-        all_mla_layers
+        KIMI_K3_MLA_LAYERS
     ), f"Unexpected Kimi-K3.1 DSA layers: {dsa_layers}"
     active_dsa_layers = [n for n in dsa_layers if n <= config.num_layers]
-    expected_mla_layers = [n for n in all_mla_layers if n <= config.num_layers]
+    expected_mla_layers = [n for n in KIMI_K3_MLA_LAYERS if n <= config.num_layers]
     assert active_dsa_layers == expected_mla_layers, (
         f"Kimi-K3.1 expects DSA on every MLA layer up to {config.num_layers} "
         f"({expected_mla_layers}), got {active_dsa_layers}"

@@ -6,6 +6,7 @@ Torch-only, so checkpoint tooling can use it without importing Megatron.
 import torch
 
 MXFP4_GROUP_SIZE = 32
+MXFP4_PACKED_FORMAT = "mxfp4-pack-quantized"
 E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 E2M1_MAX = 6.0
 # Block amaxes below this floor share the smallest normal power-of-two scale, 2**-126.

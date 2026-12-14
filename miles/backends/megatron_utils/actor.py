@@ -46,6 +46,7 @@ from miles.backends.training_utils.replay.data import (
     attach_replay_data,
     register_replay_list_sequential,
     stream_blocks,
+    validate_zigzag_cp_replays,
 )
 from miles.backends.training_utils.types import TrainStepOutput
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
@@ -244,10 +245,8 @@ class MegatronTrainRayActor(TrainRayActor):
         self._post_init_random_state = RandomState.capture()
 
         parallel_state = get_parallel_state()
-        if indexer_replay_manager.enabled and args.use_rollout_indexer_replay and parallel_state.cp.size > 1:
-            assert all(
-                r.supports_zigzag_cp for r in indexer_replay_manager.replays
-            ), "rollout indexer replay under context parallelism requires a DSA layer that supports zigzag CP"
+        if indexer_replay_manager.enabled and args.use_rollout_indexer_replay:
+            validate_zigzag_cp_replays(indexer_replay_manager)
         if parallel_state.cp.size > 1:
             from miles_plugins.models.hf_attention import detect_and_setup_hybrid_cp
 

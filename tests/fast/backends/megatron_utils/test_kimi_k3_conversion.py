@@ -31,3 +31,9 @@ def test_fused_fc1_splits_gate_before_up():
     ]
     assert expert[0][1].tolist() == [[0, 1], [2, 3]]
     assert expert[1][1].tolist() == [[4, 5], [6, 7]]
+
+
+def test_kimi_k31_indexer_parameters_map_to_hf_names():
+    for leaf in ("wq_b.weight", "wk.weight", "k_norm.weight", "k_norm.bias", "weights_proj.weight"):
+        converted = _convert(f"module.module.decoder.layers.3.self_attention.indexer.{leaf}", shape=(2, 2))
+        assert [name for name, _param in converted] == [f"language_model.model.layers.3.self_attn.indexer.{leaf}"]

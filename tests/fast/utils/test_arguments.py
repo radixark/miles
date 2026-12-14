@@ -4746,6 +4746,29 @@ def test_resolve_dsa_indexer_args_sizes_kimi_k31_streams(num_layers, dsa_layers,
     assert args.rollout_indexer_topk_width == 2048
 
 
+def test_rollout_indexer_replay_under_cp_rejects_non_megatron_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    argv = [
+        "test",
+        "--train-backend",
+        "torchtitan",
+        "--rollout-batch-size",
+        "2",
+        "--num-rollout",
+        "1",
+        "--actor-num-gpus-per-node",
+        "2",
+        "--rollout-max-response-len",
+        "1024",
+        "--context-parallel-size",
+        "2",
+        "--use-rollout-indexer-replay",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(AssertionError, match="Megatron zigzag CP"):
+        parse_args_and_get_parser()
+
+
 class TestLoRATypeResolution:
     """--lora-type defaults to what each backend trains: native gives every HF projection its own lora_A."""
 

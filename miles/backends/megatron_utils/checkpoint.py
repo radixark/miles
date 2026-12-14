@@ -290,8 +290,7 @@ def _load_hf_weights_with_mbridge(ddp_model, args, load_path: str) -> None:
     else:
         bypass = nullcontext()
     logger.info(f"Load checkpoint from HuggingFace model into Megatron via mbridge (path={load_path})")
-    slots = _plain_tensor_slots(ddp_model)
-    addresses = [tensor.data_ptr() for _, _, tensor in slots]
+    slots = _plain_tensor_slots(ddp_model) if args.offload_train else []
     with (
         ModelCompanionInstallationUtils.hide(ddp_model),
         _hide_critic_value_head_from_hf_load(ddp_model),
@@ -300,23 +299,30 @@ def _load_hf_weights_with_mbridge(ddp_model, args, load_path: str) -> None:
     ):
         bridge = create_mbridge_for_model(ddp_model, load_path)
         bridge.load_weights(ddp_model, load_path, memory_efficient=True)
-    # a tensor reallocated during the load (the MoE router rebuilds its FP32 expert bias whenever mbridge calls
-    # state_dict) lives in the bypass pool, outside the memory saver: it is never paused and has no host backup,
-    # and the colocated LoRA weight sync reads that backup, so copy it back under the memory saver
-    for (_, _, tensor), address in zip(slots, addresses, strict=True):
-        if tensor.data_ptr() != address:
-            tensor.data = tensor.data.clone()
+    # a tensor reallocated or rebound during the load (the MoE router rebuilds its FP32 expert bias whenever
+    # mbridge calls state_dict) lives in the bypass pool, outside the memory saver: it is never paused and has
+    # no host backup, and the colocated LoRA weight sync reads that backup, so copy it back under the saver
+    for container, name, address in slots:
+        current = container.get(name)
+        if (
+            current is not None
+            and type(current.data) is torch.Tensor
+            and current.is_cuda
+            and current.data_ptr() != address
+        ):
+            current.data = current.data.clone()
     torch.cuda.synchronize()
 
 
-def _plain_tensor_slots(ddp_model) -> list[tuple[torch.nn.Module, str, torch.Tensor]]:
-    """Every parameter and buffer backed by a plain tensor; quantized ones are refilled in place by the load."""
+def _plain_tensor_slots(ddp_model) -> list[tuple[dict[str, torch.Tensor | None], str, int | None]]:
+    """(container, name, data_ptr) for every CUDA plain-tensor or unset parameter/buffer slot."""
     return [
-        (module, name, tensor)
+        (container, name, None if tensor is None else tensor.data_ptr())
         for chunk in unwrap_model(ddp_model)
         for module in chunk.modules()
-        for name, tensor in (*module._parameters.items(), *module._buffers.items())
-        if tensor is not None and type(tensor.data) is torch.Tensor and tensor.is_cuda
+        for container in (module._parameters, module._buffers)
+        for name, tensor in container.items()
+        if tensor is None or (type(tensor.data) is torch.Tensor and tensor.is_cuda)
     ]
 
 

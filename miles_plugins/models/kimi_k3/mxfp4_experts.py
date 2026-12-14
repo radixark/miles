@@ -17,9 +17,8 @@ from megatron.core.extensions.transformer_engine import TEColumnParallelGroupedL
 
 from miles.backends.megatron_utils.megatron_config import has_hf_checkpoint
 from miles.utils.hf_utils.config import load_hf_config
-from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, dequantize_mxfp4_rows, mxfp4_row_width
+from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, MXFP4_PACKED_FORMAT, dequantize_mxfp4_rows, mxfp4_row_width
 
-MXFP4_PACKED_FORMAT = "mxfp4-pack-quantized"
 _EXPERT_WEIGHT = re.compile(r"weight\d+")
 
 

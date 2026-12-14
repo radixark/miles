@@ -98,14 +98,33 @@ def test_four_layer_pp_times_cp_above_eight_floors_tp_at_one():
         _four_layer(num_nodes=1, num_gpus_per_node=8, pipeline_parallel_size=2, context_parallel_size=8)
 
 
-def test_local_only_k31_partial_rejects_default_hub_download():
-    """Kimi-K3.1-4layer-64experts is exported locally and must fail cleanly on prepare-download without a repo."""
+def test_local_only_k31_partial_rejects_default_hub_download(tmp_path, monkeypatch):
+    """Kimi-K3.1-4layer-64experts rejects Hub download when absent, but accepts a local export staged at default path."""
     args = run_kimi_k3.ScriptArgs(
-        model_name="Kimi-K3.1-4layer-64experts", hardware="H200", num_nodes=1, num_gpus_per_node=8
+        model_name="Kimi-K3.1-4layer-64experts",
+        model_dir=str(tmp_path),
+        hardware="H200",
+        num_nodes=1,
+        num_gpus_per_node=8,
     )
     assert args.model_org == ""
     with pytest.raises(ValueError, match="not hosted on HuggingFace"):
         run_kimi_k3._prepare_download(args)
+
+    staged = tmp_path / "Kimi-K3.1-4layer-64experts"
+    staged.mkdir()
+    (staged / "config.json").write_text("{}")
+    cmds: list[str] = []
+
+    class _FakeBackend:
+        def exec_command_cpu(self, cmd: str) -> None:
+            cmds.append(cmd)
+
+    monkeypatch.setattr(args, "create_backend", lambda: _FakeBackend())
+    monkeypatch.setattr(run_kimi_k3, "_download_dataset", lambda _a: cmds.append("download_dataset"))
+    run_kimi_k3._prepare_download(args)
+    assert not any("hf download" in cmd for cmd in cmds)
+    assert "download_dataset" in cmds
 
 
 def test_attn_dp_decode_graph_bs_stays_non_empty_for_small_concurrency(monkeypatch):

@@ -1,6 +1,6 @@
 """The trainer's frozen MXFP4 experts compute exactly what BF16 experts holding the dequantized weights
 compute: a packed row tensor round-trips the checkpoint's bytes, and a TE grouped linear built on packed rows
-matches a BF16 ``TEColumnParallelGroupedLinear`` forward and backward bit for bit, owning no BF16 copy and
+matches a BF16 ``TEColumnParallelGroupedLinear`` and ``TERowParallelGroupedLinear`` forward and backward bit for bit, owning no BF16 copy and
 taking no weight gradient."""
 
 import os
@@ -12,7 +12,7 @@ import torch.distributed as dist
 from tests.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(
-    est_time=60, suite="stage-b-2-gpu-h200", labels=["miles-plugin"], hardware=["hopper", "blackwell"], num_gpus=1
+    est_time=70, suite="stage-b-2-gpu-h200", labels=["miles-plugin"], hardware=["hopper", "blackwell"], num_gpus=1
 )
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

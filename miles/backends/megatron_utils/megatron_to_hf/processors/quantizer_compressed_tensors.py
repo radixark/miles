@@ -5,7 +5,7 @@ import re
 import torch
 import torch.nn as nn
 
-from miles.utils.mxfp4 import quantize_mxfp4, split_mxfp4_rows
+from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, MXFP4_PACKED_FORMAT, quantize_mxfp4, split_mxfp4_rows
 
 try:
     import fake_int4_quant_cuda
@@ -270,7 +270,7 @@ def quantize_params_compressed_tensors(converted_named_params, quantization_conf
     w_cfg = quantization_config["config_groups"]["group_0"]["weights"]
     group_size = w_cfg["group_size"]
     is_symmetric = w_cfg["symmetric"]
-    is_mxfp4 = quant_format == "mxfp4-pack-quantized"
+    is_mxfp4 = quant_format == MXFP4_PACKED_FORMAT
     if is_mxfp4:
         assert w_cfg["type"] == "float"
         assert w_cfg["num_bits"] == 4
@@ -287,8 +287,11 @@ def quantize_params_compressed_tensors(converted_named_params, quantization_conf
         scale_name = name.replace(".weight", ".weight_scale")
         if is_mxfp4:
             if param.dtype == torch.uint8:
+                assert (
+                    group_size == MXFP4_GROUP_SIZE
+                ), f"packed MXFP4 requires group_size={MXFP4_GROUP_SIZE}, got {group_size}"
                 # the trainer keeps this weight as the checkpoint's packed codes and scales: hand them on as they are
-                qw, s = split_mxfp4_rows(param, group_size)
+                qw, s = (t.contiguous() for t in split_mxfp4_rows(param, group_size))
             else:
                 qw, s = quantize_mxfp4(param, group_size)
             results.append((qweight_name, qw))
