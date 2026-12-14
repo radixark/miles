@@ -204,7 +204,7 @@ def test_last_turn_cut_by_max_tokens_reports_only_assistant_text(tokenizer, last
     first = _render(tito, messages[:1], add_generation_prompt=True, template_args=template_args)
     stored_ids = first + _generated_at_real_stop(tito, messages, 1, template_args)
     prompt = tito.merge_tokens(messages[:2], messages[:3], stored_ids, template_args=template_args)
-    cut = _generated_at_real_stop(tito, messages, 3, template_args)[:-6]
+    cut = _generated_at_real_stop(tito, messages, 3, template_args)[:-12]
     closed = prompt + cut + tito.close_truncated_turn(prompt + cut, len(prompt))
 
     final = _render(tito, messages, add_generation_prompt=False, template_args=template_args)
@@ -216,7 +216,7 @@ def test_comparator_flags_missing_end_of_msg_on_normal_stop(tokenizer):
     """A normal stop turn missing <|end_of_msg|> must be flagged rather than trimmed away."""
     messages = [{"role": "user", "content": "Hi."}, _assistant("Hello.", "Greeting.")]
     tito = get_tito_tokenizer(tokenizer, tokenizer_type=TITOTokenizerType.KIMI_K3)
-    final = _render(tito, messages, add_generation_prompt=False)
+    final = _render(tito, messages, add_generation_prompt=False, template_args=tito.default_template_args())
     assert final[-1] == tokenizer.convert_tokens_to_ids("<|end_of_msg|>")
     mismatches = tito.create_comparator().compare_sequences(final, final[:-1])
     assert MismatchType.SPECIAL_TOKEN_COUNT in {m.type for m in mismatches}
@@ -530,7 +530,14 @@ def test_resolve_request_args_rejects_instructions_the_session_cannot_render(tok
 
 
 @pytest.mark.parametrize(
-    "client_args", [{}, {"tool_choice": "auto"}, {"response_format": {"type": "text"}}], ids=["empty", "auto", "text"]
+    "client_args",
+    [
+        {},
+        {"tool_choice": "auto"},
+        {"tool_choice": {"type": "function", "function": {"name": "ping"}}},
+        {"response_format": {"type": "text"}},
+    ],
+    ids=["empty", "auto", "named_function", "text"],
 )
 def test_resolve_request_args_keeps_instructions_the_prompt_does_not_carry(tokenizer, client_args):
     tito = get_tito_tokenizer(tokenizer, tokenizer_type=TITOTokenizerType.KIMI_K3)

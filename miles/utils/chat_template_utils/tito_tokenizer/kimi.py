@@ -372,7 +372,7 @@ class KimiK3TITOTokenizer(TITOTokenizer):
         """K3's encoder renders ``tool_choice`` required/none and a JSON ``response_format`` as a system message
         after the whole history, which an append-only session prompt cannot carry."""
         tool_choice = request_source.get("tool_choice")
-        if tool_choice in self.FIXED_TEMPLATE.unsupported_tool_choices:
+        if isinstance(tool_choice, str) and tool_choice in self.FIXED_TEMPLATE.unsupported_tool_choices:
             raise ValueError(
                 f"tool_choice={tool_choice!r} is not supported by the kimi_k3 TITO session: the K3 encoder renders it "
                 "as a trailing system message, which an append-only prompt cannot hold"
