@@ -541,6 +541,28 @@ class TestReceiverPreparation(unittest.TestCase):
                 self.assertIsNone(prepared.raw_pinned)
                 self.assertIsNone(prepared.host_snapshot)
 
+    def test_apply_slab_retains_staged_metadata_until_released(self):
+        group = SimpleNamespace(
+            sources=[0],
+            source_indices=[0],
+            source_limit=16,
+            base_pointers_array=np.array([0, 64], dtype=np.int64),
+            metadata_array=np.array([1, 2, 3, 4], dtype=np.int64),
+            metadata_size=4,
+            cpu_targets=(),
+            cpu_storages={},
+            grid_ctas=1,
+            contracts=(object(),),
+            word32_contracts=1,
+            bind_launch=lambda ptrs, meta, error: (ptrs, meta, error),
+        )
+        slab = receiver._ApplySlab(("k", 2), [group], 2, torch.device("cpu"), torch.zeros(1, dtype=torch.int32))
+        self.assertIsNotNone(slab._staged_metadata)
+        self.assertEqual(slab._staged_metadata.tolist(), [1, 2, 3, 4])
+        self.assertEqual(slab.device_metadata.tolist(), [1, 2, 3, 4])
+        slab.release_staged_metadata()
+        self.assertIsNone(slab._staged_metadata)
+
 
 if __name__ == "__main__":
     unittest.main()

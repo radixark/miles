@@ -41,6 +41,7 @@ class _ApplySlab:
         self.device_metadata = torch.empty(descriptors, dtype=torch.int64, device=device)
         host_metadata = torch.empty(descriptors, dtype=torch.int64, pin_memory=pin)
         metadata = host_metadata.numpy()
+        self._staged_metadata = host_metadata if descriptors else None
         self.apply_bindings = []
         self.cpu_storages, self.cpu_target_groups = {}, []
         self.grid_ctas = self.contracts = self.word32_contracts = 0
@@ -90,6 +91,9 @@ class _ApplySlab:
     def upload(self):
         if self.pointer_bytes:
             self.device_pointers.copy_(self.host_pointers, non_blocking=True)
+
+    def release_staged_metadata(self):
+        self._staged_metadata = None
 
 
 class GpuDeltaBackend:
@@ -260,9 +264,9 @@ class _BindingTable:
         return plans
 
     def select(self, tensors):
-        local = tensors[self.ordinals]
-        matrices = (local["frame_count"] != 0) & ~self.raw
-        raw = (local["changed_bytes"] != 0) & self.raw
+        # Index only the two required fields instead of copying all 56-byte structured records.
+        matrices = (tensors["frame_count"][self.ordinals] != 0) & ~self.raw
+        raw = (tensors["changed_bytes"][self.ordinals] != 0) & self.raw
         active = matrices | raw
         images = np.zeros(len(self.derived) + len(self.computed), dtype=bool)
         images[self.image_indices[active[self.image_rows]]] = True
@@ -312,15 +316,16 @@ def _plan_layers(backend, table, rows):
 def _plan_decode(plans, publication, offsets, flat_plan=None):
     """Rebase shared numeric frame and gap slices into this rank's layer batches in one vectorized pass."""
     ids, decoded_offsets, boundaries = _build_flat_plan(plans) if flat_plan is None else flat_plan
-    tensors = publication.tensors[ids]
+    tensors = publication.tensors
 
-    def rows(kind):
+    def rows(kind, counts=None):
         # A prefix sum gives per-batch boundaries even for empty layers.
-        counts = tensors[f"{kind}_count"]
+        if counts is None:
+            counts = tensors[f"{kind}_count"][ids]
         starts = np.empty(len(ids) + 1, dtype=np.int64)
         starts[0] = 0
         np.cumsum(counts, out=starts[1:])
-        shift = tensors[f"{kind}_start"] - starts[:-1]
+        shift = tensors[f"{kind}_start"][ids] - starts[:-1]
         indices = np.repeat(shift, counts) + np.arange(starts[-1], dtype=np.int64)
         return counts, indices, starts[boundaries]
 
@@ -329,8 +334,9 @@ def _plan_decode(plans, publication, offsets, flat_plan=None):
     table[0] += np.repeat(offsets[ids], counts)
     table[3] += np.repeat(decoded_offsets, counts)
 
-    if tensors["gap_count"].any():
-        gap_counts, indices, gap_ends = rows("gap")
+    gap_counts = tensors["gap_count"][ids]
+    if gap_counts.any():
+        gap_counts, indices, gap_ends = rows("gap", gap_counts)
         values = publication.gaps[indices]
         values[:, 0] += np.repeat(decoded_offsets, gap_counts)
         gaps = [values[a:b] for a, b in zip(gap_ends[:-1], gap_ends[1:], strict=True)]
@@ -393,6 +399,8 @@ def _qualify_canonical_plan(backend, publication):
 
 
 class PreparedDelta:
+    apply_slab = None
+    raw_slab = None
     derived_transpose = None
     gated_copy = None
     computed_refresh = None
@@ -589,6 +597,10 @@ class PreparedDelta:
         waiting = time.perf_counter()
         for event in ready:
             event.synchronize()
+        if self.apply_slab is not None:
+            self.apply_slab.release_staged_metadata()
+        if self.raw_slab is not None:
+            self.raw_slab.release_staged_metadata()
         gather_meta_bytes = self.decode_plan.gather_metadata_bytes if self.decode_plan is not None else 0
         self.timings.update(
             host_metadata_prepare_s=time.perf_counter() - started,
@@ -884,11 +896,12 @@ class PreparedDelta:
 
     @profiling.annotate("gpu_delta.pause.h2d")
     def _copy_decoder(self, decoder, index):
-        slot = index % 2
-        if index >= 2:
-            self.io_stream.wait_event(self.decoded_free[slot])
-        decoder.copy_input(self.io_stream)
-        self.decoded_ready[slot].record(self.io_stream)
+        with torch.cuda.stream(self.io_stream):
+            slot = index % 2
+            if index >= 2:
+                self.io_stream.wait_event(self.decoded_free[slot])
+            decoder.copy_input(self.io_stream)
+            self.decoded_ready[slot].record(self.io_stream)
 
     def _apply_cuda_batches(self):
         # CUDA decode and apply share one compute stream. Only compressed H2D
@@ -935,6 +948,10 @@ class PreparedDelta:
     def _release_gpu(self):
         self.batches.clear()
         self.status_checks.clear()
+        if self.apply_slab is not None:
+            self.apply_slab.release_staged_metadata()
+        if self.raw_slab is not None:
+            self.raw_slab.release_staged_metadata()
         self.raw_apply = self.raw_masks = self.raw_slab = self.apply_slab = None
         self.cpu_mirrors.clear()
         self.cpu_storages.clear()

@@ -490,7 +490,7 @@ class GpuBatchEncoder:
             self._pending_keepalive.clear()
             metadata_wait = time.monotonic() - waiting
             host_np = host.numpy()
-            sizes_np = host_np[0]
+            sizes_np = host_np[0].copy()
             statuses_np = host_np[1]
             if np.any(statuses_np != 0):
                 raise RuntimeError(f"nvCOMP outer Zstd compression failed: statuses={statuses_np.tolist()}")

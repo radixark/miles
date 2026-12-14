@@ -68,6 +68,7 @@ _PR_SET_PDEATHSIG = 1
 _MPOL_DEFAULT = 0
 _MPOL_INTERLEAVE = 3
 _SET_MEMPOLICY_SYSCALL = {"x86_64": 238, "aarch64": 237}
+_GET_MEMPOLICY_SYSCALL = {"x86_64": 239, "aarch64": 236}
 
 
 def _parse_online_nodes(spec: str) -> list[int]:
@@ -84,47 +85,84 @@ def _parse_online_nodes(spec: str) -> list[int]:
     return nodes
 
 
+def _allowed_numa_nodes() -> list[int]:
+    """Return sorted online NUMA nodes intersected with this process's ``Mems_allowed_list``."""
+    nodes = _parse_online_nodes(Path("/sys/devices/system/node/online").read_text())
+    with contextlib.suppress(OSError, ValueError):
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("Mems_allowed_list:"):
+                allowed = set(_parse_online_nodes(line.split(":", 1)[1]))
+                if allowed:
+                    nodes = [node for node in nodes if node in allowed]
+                break
+    return nodes
+
+
+def _nodemask(nodes: list[int] | tuple[int, ...], n_words: int):
+    word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    mask = (ctypes.c_ulong * n_words)()
+    for node in nodes:
+        mask[node // word_bits] |= 1 << (node % word_bits)
+    return mask
+
+
 @cache
 def _numa_interleave_config():
-    """Return ``(libc, sysno, nodemask_array, maxnode)`` on multi-NUMA Linux, else ``None``."""
+    """Return ``(libc, set_sysno, get_sysno, nodemask_array, maxnode)`` on multi-NUMA Linux."""
     if sys.platform != "linux":
         return None
-    sysno = _SET_MEMPOLICY_SYSCALL.get(platform.machine())
-    if sysno is None:
+    arch = platform.machine()
+    set_sysno = _SET_MEMPOLICY_SYSCALL.get(arch)
+    get_sysno = _GET_MEMPOLICY_SYSCALL.get(arch)
+    if set_sysno is None or get_sysno is None:
         return None
     try:
-        nodes = _parse_online_nodes(Path("/sys/devices/system/node/online").read_text())
+        nodes = tuple(_allowed_numa_nodes())
         if len(nodes) < 2:
             return None
         word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
         n_words = max(nodes) // word_bits + 1
-        mask = (ctypes.c_ulong * n_words)()
-        for node in nodes:
-            mask[node // word_bits] |= 1 << (node % word_bits)
+        mask = _nodemask(nodes, n_words)
         libc = ctypes.CDLL(None, use_errno=True)
-        return libc, sysno, mask, n_words * word_bits
+        return libc, set_sysno, get_sysno, mask, n_words * word_bits
     except (OSError, ValueError, AttributeError):
         return None
 
 
 @contextlib.contextmanager
 def _numa_interleave():
-    """Temporarily interleave tmpfs page allocation across all online NUMA nodes.
+    """Temporarily interleave tmpfs page allocation across all allowed online NUMA nodes.
 
     On multi-NUMA GPU hosts, default ``posix_fallocate`` places the entire shared ``prepared``
     arena on one NUMA node, forcing remote GPUs over inter-socket links and saturating a single
     memory controller during pause H2D. Interleaving balances H2D across all DRAM controllers
-    while keeping ``posix_fallocate``'s upfront ``ENOSPC`` reservation. Falls back silently if
-    mempolicy syscalls are unavailable or blocked by seccomp.
+    while keeping ``posix_fallocate``'s upfront ``ENOSPC`` reservation, and restores the caller's
+    previous mempolicy (such as per-rank ``MPOL_BIND``) so subsequent ``encoded`` cache growths
+    stay NUMA-local to reader/hasher threads. Falls back silently if mempolicy syscalls are
+    unavailable or blocked by seccomp.
     """
     config = _numa_interleave_config()
     if config is None:
         yield
         return
-    libc, sysno, mask, maxnode = config
+    libc, set_sysno, get_sysno, mask, maxnode = config
+    prev_mode = ctypes.c_int(_MPOL_DEFAULT)
+    prev_mask = (ctypes.c_ulong * len(mask))()
+    saved = False
     applied = False
     try:
-        applied = libc.syscall(sysno, _MPOL_INTERLEAVE, ctypes.byref(mask), ctypes.c_ulong(maxnode)) == 0
+        saved = (
+            libc.syscall(
+                get_sysno,
+                ctypes.byref(prev_mode),
+                ctypes.byref(prev_mask),
+                ctypes.c_ulong(maxnode),
+                None,
+                ctypes.c_ulong(0),
+            )
+            == 0
+        )
+        applied = libc.syscall(set_sysno, _MPOL_INTERLEAVE, ctypes.byref(mask), ctypes.c_ulong(maxnode)) == 0
     except (OSError, AttributeError):
         applied = False
     try:
@@ -132,7 +170,16 @@ def _numa_interleave():
     finally:
         if applied:
             with contextlib.suppress(OSError, AttributeError):
-                libc.syscall(sysno, _MPOL_DEFAULT, None, ctypes.c_ulong(0))
+                if saved and prev_mode.value != _MPOL_DEFAULT:
+                    restored = (
+                        libc.syscall(set_sysno, prev_mode.value, ctypes.byref(prev_mask), ctypes.c_ulong(maxnode))
+                        if any(prev_mask)
+                        else libc.syscall(set_sysno, prev_mode.value, None, ctypes.c_ulong(0))
+                    )
+                    if restored != 0:
+                        libc.syscall(set_sysno, _MPOL_DEFAULT, None, ctypes.c_ulong(0))
+                else:
+                    libc.syscall(set_sysno, _MPOL_DEFAULT, None, ctypes.c_ulong(0))
 
 
 def _container_allowed_cpus() -> set[int] | None:
@@ -1128,10 +1175,20 @@ class HostBuilder(_MetadataMapping):
         return descriptor
 
     @annotate("gpu_delta.host.tensor_layout")
-    def _prepare_metadata(self, index, previous, manifest, file_spans, metrics, raw_metadata=None, raw_catalog=None):
+    def _prepare_metadata(
+        self,
+        manifest_path,
+        previous,
+        manifest,
+        file_spans,
+        encoded_capacity,
+        metrics,
+        raw_metadata=None,
+        raw_catalog=None,
+    ):
         catalog = self._catalog(manifest, previous, raw_catalog)
         if raw_metadata is None:
-            raw_metadata = _read_sidecar(Path(index["publication"]["manifest_path"]), manifest["metadata"])
+            raw_metadata = _read_sidecar(manifest_path, manifest["metadata"])
         columns = load_columns(raw_metadata)
         count = len(self._raw)
         if any(len(value) != count for key, value in columns.items() if key.startswith("tensors.")):
@@ -1170,13 +1227,13 @@ class HostBuilder(_MetadataMapping):
         for i, field in enumerate(("encoded_offset", "encoded_bytes", "decoded_bytes", "decoded_offset")):
             frames[i] = columns["frames." + field]
         gaps[:, 0], gaps[:, 1] = columns["gaps.offset"], columns["gaps.nbytes"]
-        index.update(
-            catalog=catalog,
-            metadata=allocation,
-            metadata_counts=counts,
-            metadata_size=size,
-            prepared_size=prepared_size,
-        )
+        index_updates = {
+            "catalog": catalog,
+            "metadata": allocation,
+            "metadata_counts": counts,
+            "metadata_size": size,
+            "prepared_size": prepared_size,
+        }
         jobs = _arena_jobs(tensors, self._raw, self._shared_order)
         cuts = None
         if (
@@ -1186,8 +1243,8 @@ class HostBuilder(_MetadataMapping):
             and columns["tensors.inner_nbytes"][jobs[1]].sum() >= _ZSTD_DIRECT_MIN_BYTES
         ):
             spans = _outer_frames(jobs[1], file_spans, columns, tensors)
-            cuts = self._zstd_pool.plan(index["encoded"]["capacity"], prepared_size, *spans)
-        return columns, tensors, jobs, cuts
+            cuts = self._zstd_pool.plan(encoded_capacity, prepared_size, *spans)
+        return index_updates, columns, tensors, jobs, cuts
 
     @annotate("gpu_delta.host.prepare_shared")
     def _prepare_shared_arena(self, index, previous, file_spans, metrics, prepared_metadata):
@@ -1254,12 +1311,20 @@ class HostBuilder(_MetadataMapping):
         self._attach_encoded(encoded)
         backing = self._encoded_view
         file_spans = _file_spans(definitions)
-        # On warm updates, overlap full metadata preparation with payload read+hash.
+        # On warm updates, overlap full metadata preparation with payload read+hash, keeping
+        # index/metrics updates isolated until both complete on the main thread.
         # On cold updates, overlap only GIL-free sidecar reads+SHA256 so Python catalog sorting never stalls readers.
-        # Metadata and payload readers update disjoint metrics. Only dispatch decode after both have finished.
-        metadata_args = (index, previous, manifest, file_spans, metrics)
+        meta_metrics = new_metrics()
         if previous is not None:
-            metadata_future = self.pool.executor.submit(self._prepare_metadata, *metadata_args)
+            metadata_future = self.pool.executor.submit(
+                self._prepare_metadata,
+                publication,
+                previous,
+                manifest,
+                file_spans,
+                encoded["capacity"],
+                meta_metrics,
+            )
             sidecar_futures = (metadata_future,)
         else:
             catalog_future = self.pool.executor.submit(_read_sidecar, publication, manifest["catalog"])
@@ -1285,9 +1350,25 @@ class HostBuilder(_MetadataMapping):
         index["build_s"] = time.perf_counter() - build_started
         layout_wait_started = time.perf_counter()
         if metadata_future is not None:
-            meta_result = metadata_future.result()
+            index_updates, *meta_result = metadata_future.result()
+            for key in (
+                "host_metadata_cache_allocation_s",
+                "host_metadata_cache_allocation_calls",
+                "host_metadata_cache_allocation_bytes",
+            ):
+                metrics[key] += meta_metrics[key]
         else:
-            meta_result = self._prepare_metadata(*metadata_args, meta_raw_future.result(), catalog_future.result())
+            index_updates, *meta_result = self._prepare_metadata(
+                publication,
+                previous,
+                manifest,
+                file_spans,
+                encoded["capacity"],
+                metrics,
+                meta_raw_future.result(),
+                catalog_future.result(),
+            )
+        index.update(index_updates)
         metrics["host_prepared_cache_layout_s"] = time.perf_counter() - layout_wait_started
         self._prepare_shared_arena(index, previous, file_spans, metrics, meta_result)
         release_started = time.perf_counter()

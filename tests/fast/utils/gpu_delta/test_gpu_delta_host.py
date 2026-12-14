@@ -1,5 +1,6 @@
 """Engine-host sharing, DE-local preparation, and failure lifetimes."""
 
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -1276,6 +1277,53 @@ def test_reset_host_affinity_widens_narrowed_mask(monkeypatch):
         monkeypatch.setattr(worker.os, "sched_getaffinity", lambda pid, cpus=allowed: cpus, raising=False)
         worker._reset_host_affinity()
     assert applied == []
+
+
+def test_allowed_numa_nodes_intersects_online_with_mems_allowed(monkeypatch):
+    def fake_read_text(self):
+        if str(self) == "/sys/devices/system/node/online":
+            return "0-3\n"
+        if str(self) == "/proc/self/status":
+            return "Name:\tpython\nMems_allowed_list:\t0,2-5\n"
+        raise FileNotFoundError(self)
+
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    assert worker._allowed_numa_nodes() == [0, 2, 3]
+
+
+def test_numa_interleave_saves_and_restores_previous_policy(monkeypatch):
+    calls = []
+    set_sysno, get_sysno = 238, 239
+    mask = worker._nodemask((0, 1, 2, 3), 1)
+    maxnode = ctypes.sizeof(ctypes.c_ulong) * 8
+
+    class FakeLibc:
+        def syscall(self, sysno, *args):
+            if sysno == get_sysno:
+                mode_ptr, mask_ptr = args[0], args[1]
+                ctypes.cast(mode_ptr, ctypes.POINTER(ctypes.c_int))[0] = 2  # MPOL_BIND
+                ctypes.cast(mask_ptr, ctypes.POINTER(ctypes.c_ulong))[0] = 0b0001  # node 0
+                calls.append(("get",))
+                return 0
+            if sysno == set_sysno:
+                mode = args[0]
+                bits = ctypes.cast(args[1], ctypes.POINTER(ctypes.c_ulong))[0] if args[1] is not None else 0
+                calls.append(("set", mode, bits))
+                return 0
+            raise AssertionError(f"unexpected syscall {sysno}")
+
+    monkeypatch.setattr(
+        worker,
+        "_numa_interleave_config",
+        lambda: (FakeLibc(), set_sysno, get_sysno, mask, maxnode),
+    )
+    with worker._numa_interleave():
+        assert calls == [("get",), ("set", worker._MPOL_INTERLEAVE, 0b1111)]
+    assert calls == [
+        ("get",),
+        ("set", worker._MPOL_INTERLEAVE, 0b1111),
+        ("set", 2, 0b0001),
+    ]
 
 
 if __name__ == "__main__":
