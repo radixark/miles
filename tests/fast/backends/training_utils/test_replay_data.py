@@ -17,6 +17,7 @@ from miles.backends.training_utils.replay.data import (
     attach_replay_data,
     register_replay_list_sequential,
     stream_blocks,
+    validate_zigzag_cp_replays,
 )
 from miles.utils.output_store.plan import IndexerTopkSegments, RoutedExpertsSegments, Seg, StorePlanError
 from miles.utils.replay_base import BaseReplayManager
@@ -852,13 +853,42 @@ def test_fill_replay_thd_zigzag_cp_rebases_onto_the_global_stream(monkeypatch, c
         torch.testing.assert_close(replay.recorded[0][:, 0], torch.tensor(expected))
 
 
-def test_fill_replay_thd_zigzag_cp_rejects_models_without_global_positions(monkeypatch):
-    state = SimpleNamespace(cp=SimpleNamespace(size=2, rank=0), tp=SimpleNamespace(size=1, rank=0))
-    monkeypatch.setattr(parallel, "_parallel_state", state)
-    rollout_data = {
-        "routes": [torch.zeros(7, 1, 1, dtype=torch.long)],
-        "tokens": [torch.arange(8)],
-        "max_seq_lens": None,
-    }
+def test_validate_zigzag_cp_replays_checks_registration_and_aggregates_pp(monkeypatch):
+    from miles.backends.training_utils.replay import data as replay_data_module
+
+    def _set_state(*, cp_size, pp_size):
+        state = SimpleNamespace(
+            cp=SimpleNamespace(size=cp_size, rank=0),
+            pp=SimpleNamespace(size=pp_size, rank=0, group="pp"),
+            tp=SimpleNamespace(size=1, rank=0),
+        )
+        monkeypatch.setattr(parallel, "_parallel_state", state)
+
+    _set_state(cp_size=2, pp_size=1)
     with pytest.raises(AssertionError, match="zigzag CP"):
-        _fill_token_positions(rollout_data, _Replay())
+        validate_zigzag_cp_replays(_manager([_Replay(supports_zigzag_cp=False)], indexer=True))
+    with pytest.raises(AssertionError, match="zigzag CP"):
+        validate_zigzag_cp_replays(_manager([], indexer=True))
+    validate_zigzag_cp_replays(_manager([_Replay(supports_zigzag_cp=True)], indexer=True))
+
+    # Hybrid PP: stage 0 has no DSA layers, stage 1's counts arrive via PP all_reduce.
+    _set_state(cp_size=2, pp_size=2)
+    monkeypatch.setattr(replay_data_module.torch.cuda, "current_device", lambda: "cpu")
+
+    def _with_peer(peer_counts):
+        def _fake_all_reduce(counts, group):
+            assert group == "pp"
+            counts += torch.tensor(peer_counts)
+
+        monkeypatch.setattr(replay_data_module.dist, "all_reduce", _fake_all_reduce)
+
+    _with_peer([1, 0])
+    validate_zigzag_cp_replays(_manager([], indexer=True))
+
+    _with_peer([1, 1])
+    with pytest.raises(AssertionError, match="zigzag CP"):
+        validate_zigzag_cp_replays(_manager([], indexer=True))
+
+    _with_peer([0, 0])
+    with pytest.raises(AssertionError, match="zigzag CP"):
+        validate_zigzag_cp_replays(_manager([], indexer=True))

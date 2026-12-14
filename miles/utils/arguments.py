@@ -2174,10 +2174,10 @@ def miles_validate_args(args):
 
     if args.use_rollout_indexer_replay:
         args.use_indexer_replay = True
-        # indices are rebased onto the global packed stream only for zigzag-CP THD batches
+        # indices are rebased onto the global packed stream only for Megatron zigzag-CP THD batches
         assert args.context_parallel_size == 1 or (
-            args.qkv_format == "thd" and not args.allgather_cp
-        ), "rollout indexer replay under context parallelism needs zigzag CP (no --allgather-cp) on THD"
+            args.train_backend == "megatron" and args.qkv_format == "thd" and not args.allgather_cp
+        ), "rollout indexer replay under context parallelism needs Megatron zigzag CP (no --allgather-cp) on THD"
 
     if args.max_seq_len is not None:
         if args.rollout_max_prompt_len is None:
