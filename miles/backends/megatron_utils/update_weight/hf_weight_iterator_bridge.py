@@ -106,9 +106,6 @@ class HfWeightIteratorBridge(MegatronHfWeightIteratorBase):
             for name, weight in self.iter_current_adapter():
                 yield [(name, slice_lora_to_rank(name, weight, adapter.rank))]
 
-    def _export_current_adapter(self) -> list:
-        return list(self.iter_current_adapter())
-
     def iter_current_adapter(self):
         """The exposed adapter's HF-named tensors, TP/EP gathered; Bridge broadcasts every PP stage's adapters to all stages."""
         with megatron_bridge_utils.patch_megatron_model(self.model):

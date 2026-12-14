@@ -146,8 +146,9 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             if log_stats:
                 count += len(exported)
                 for name, tensor in exported:
-                    if name.endswith("lora_B.weight"):
-                        peak_b = max(peak_b, tensor.abs().max().item())
+                    if name.endswith("lora_B.weight") and tensor.numel() > 0:
+                        lo, hi = tensor.aminmax()
+                        peak_b = max(peak_b, abs(lo.item()), abs(hi.item()))
                 elapsed += time.perf_counter() - started
             yield exported
         if log_stats:

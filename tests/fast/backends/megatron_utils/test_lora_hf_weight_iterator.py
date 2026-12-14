@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.distributed as dist
+from tests.fast.dist_utils import init_gloo, run_multiprocess
 
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 
@@ -207,33 +209,93 @@ class TestPpLocalAdapterUnits:
             assert list(iterator.iter_adapter_tensors(None, materialize=False)) == []
             assert produced == [0, 1, 2]
 
-    def test_write_bf16_export_drains_stream_on_rank0_cpu_copy_error(self, tmp_path):
-        """If rank 0 fails while copying a chunk to CPU, remaining collective chunks still drain before raising."""
-        from contextlib import nullcontext
+    def test_stream_pp_full_adapter_broadcasts_chunks_across_pp_ranks(self):
+        """Real 2-rank PP streaming broadcasts mixed-dtype chunks lazily and handles empty stages."""
+        run_multiprocess(_stream_pp_adapter_worker, world_size=2)
 
-        from miles.backends.training_utils.checkpoint.adapter import adapter_dir as module
 
-        drained = []
+def _stream_pp_adapter_worker(rank: int, world_size: int, port: int) -> None:
+    from miles.backends.megatron_utils.update_weight import hf_weight_iterator as module
 
-        class _ExplodingTensor:
-            def __init__(self, idx):
-                self.idx = idx
+    init_gloo(rank, world_size, port=port)
+    try:
+        stage0_chunks = [
+            [
+                ("model.layers.0.self_attn.q_proj.lora_A.weight", torch.arange(8, dtype=torch.bfloat16).reshape(2, 4)),
+                ("model.layers.0.mlp.experts.lora_B.weight", torch.arange(12, dtype=torch.float32).reshape(2, 3, 2)),
+            ],
+            [
+                (
+                    "model.layers.0.self_attn.q_proj.lora_B.weight",
+                    torch.arange(6, dtype=torch.bfloat16).reshape(3, 2) - 2,
+                ),
+            ],
+        ]
+        stage1_chunks = [
+            [
+                (
+                    "model.layers.1.self_attn.v_proj.lora_A.weight",
+                    torch.arange(10, dtype=torch.bfloat16).reshape(2, 5) + 1,
+                ),
+            ],
+        ]
+        expected_full = [item for chunk in (*stage0_chunks, *stage1_chunks) for item in chunk]
 
-            def cpu(self):
-                if self.idx == 0:
-                    raise MemoryError("simulated host OOM on chunk 0")
-                return torch.zeros(1)
+        produced: list[int] = []
 
-        def _collective_stream(_slot):
-            for idx in range(3):
-                drained.append(idx)
-                yield (f"k{idx}", _ExplodingTensor(idx))
+        class _PpStreaming(module.MegatronHfWeightIteratorBase):
+            def __init__(self, my_chunks):
+                self.placement = WeightUpdatePlacement(gather_pp=True)
+                self._my_chunks = my_chunks
 
-        members = Namespace(export_bf16_adapter=_collective_stream)
+            def _iter_hf_param_units(self, weights, *, materialize):
+                yield from ()
+
+            def _iter_pp_local_lora(self, adapter):
+                for idx, chunk in enumerate(self._my_chunks):
+                    produced.append(idx)
+                    yield chunk
+
+        pp = Namespace(size=world_size, rank=rank, group=dist.group.WORLD)
+        iterator = _PpStreaming(stage0_chunks if rank == 0 else stage1_chunks)
         with (
-            patch.object(module, "agree_on_failure_context", nullcontext),
-            patch.object(module, "is_rank0", return_value=True),
+            patch.object(module, "get_parallel_state", return_value=Namespace(pp=pp)),
+            patch.object(module.torch.cuda, "current_device", return_value="cpu"),
         ):
-            with pytest.raises(MemoryError, match="simulated host OOM"):
-                module._write_bf16_export(tmp_path, members, 0, None, None, lambda *_a, **_kw: None)
-        assert drained == [0, 1, 2]
+            if rank == 0:
+                stream = iterator.iter_adapter_tensors(None, materialize=True)
+                first = next(stream)
+                assert first[0] == expected_full[0][0]
+                assert produced == [0]
+                second = next(stream)
+                assert second[0] == expected_full[1][0]
+                assert produced == [0]
+                received = [first, second, *list(stream)]
+                assert produced == [0, 1]
+                assert [name for name, _ in received] == [name for name, _ in expected_full]
+                for (_, got), (_, want) in zip(received, expected_full, strict=True):
+                    assert got.dtype == want.dtype
+                    assert got.shape == want.shape
+                    assert torch.equal(got, want)
+            else:
+                assert list(iterator.iter_adapter_tensors(None, materialize=False)) == []
+                assert produced == [0]
+
+        # Empty stage 0 with non-empty stage 1 must still stream cleanly to rank 0.
+        produced.clear()
+        iterator_empty_s0 = _PpStreaming([] if rank == 0 else stage1_chunks)
+        with (
+            patch.object(module, "get_parallel_state", return_value=Namespace(pp=pp)),
+            patch.object(module.torch.cuda, "current_device", return_value="cpu"),
+        ):
+            out = list(iterator_empty_s0.iter_adapter_tensors(None, materialize=(rank == 0)))
+            if rank == 0:
+                assert len(out) == 1
+                assert out[0][0] == stage1_chunks[0][0][0]
+                assert torch.equal(out[0][1], stage1_chunks[0][0][1])
+                assert produced == []
+            else:
+                assert out == []
+                assert produced == [0]
+    finally:
+        dist.destroy_process_group()

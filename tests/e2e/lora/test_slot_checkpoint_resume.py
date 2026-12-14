@@ -81,9 +81,6 @@ class CheckpointModelExport:
         for name, tensor in self._named(adapters, spec.rank):
             yield name, tensor.detach().clone()
 
-    def materialize_adapter(self, spec, *, materialize: bool = True) -> dict[str, torch.Tensor]:
-        return dict(self.iter_adapter_tensors(spec, materialize=materialize))
-
 
 def snapshot(model, optimizer):
     state = {

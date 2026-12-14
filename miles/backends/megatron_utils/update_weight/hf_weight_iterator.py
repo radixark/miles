@@ -8,6 +8,7 @@ import os
 from abc import abstractmethod
 from argparse import Namespace
 from collections.abc import Iterable, Iterator, Sequence
+from typing import ClassVar
 
 import torch
 import torch.distributed as dist
@@ -26,7 +27,7 @@ logger = logging.getLogger(__name__)
 class MegatronHfWeightIteratorBase(HfWeightIteratorBase):
     forced_placement = WeightUpdatePlacement(gather_pp=True)
     # True when _iter_pp_local_lora already broadcasts every PP stage's adapter weights (Bridge).
-    lora_export_gathers_pp: bool = False
+    lora_export_gathers_pp: ClassVar[bool] = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -66,7 +67,7 @@ class MegatronHfWeightIteratorBase(HfWeightIteratorBase):
 
     @abstractmethod
     def _iter_pp_local_lora(self, adapter) -> Iterable[list[tuple[str, torch.Tensor]]]:
-        """Backend hook: the adapter's HF-named tensors in chunks, TP/EP gathered, PP-local."""
+        """Backend hook: the adapter's HF-named tensors in chunks, TP/EP gathered, PP-local unless lora_export_gathers_pp is True."""
 
 
 def get_hf_weight_iterator(
@@ -135,7 +136,9 @@ def _stream_pp_full_adapter(
             dist.broadcast_object_list(meta, src=global_ranks[src], group=pp.group)
             if meta[0] is None:
                 break
-            yield _broadcast_chunk(meta[0], local, src_rank=global_ranks[src], group=pp.group, device=device)
+            chunk = _broadcast_chunk(meta[0], local, src_rank=global_ranks[src], group=pp.group, device=device)
+            local = None
+            yield chunk
 
 
 def _broadcast_chunk(meta, local, *, src_rank: int, group, device) -> list[tuple[str, torch.Tensor]]:
