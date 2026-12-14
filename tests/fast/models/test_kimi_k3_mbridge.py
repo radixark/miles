@@ -25,3 +25,18 @@ def test_kda_state_stays_fp32_against_the_bridge_dtype(name):
         bridge._weight_to_mcore_format("decoder.layers.0.self_attention.linear_attn.q_proj.weight", [weight]).dtype
         == torch.bfloat16
     )
+
+
+def test_kimi_k31_bridge_indexer_mapping_matches_megatron_to_hf():
+    from miles.backends.megatron_utils.megatron_to_hf.kimi_k3 import convert_kimi_k3_to_hf
+    from miles_plugins.mbridge.kimi_k31 import KimiK31Bridge
+
+    bridge = object.__new__(KimiK31Bridge)
+    for mcore_suffix in KimiK31Bridge._INDEXER_MAPPING:
+        mcore_name = f"decoder.layers.3.{mcore_suffix}"
+        from_bridge = bridge._weight_name_mapping_mcore_to_hf(mcore_name)
+        from_converter = [
+            name
+            for name, _ in convert_kimi_k3_to_hf(SimpleNamespace(), f"module.module.{mcore_name}", torch.zeros(2, 2))
+        ]
+        assert from_bridge == from_converter

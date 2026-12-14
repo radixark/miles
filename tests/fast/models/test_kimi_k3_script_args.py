@@ -61,6 +61,17 @@ def test_four_layer_layout_follows_the_gpu_count(num_gpus_per_node, expected_tp)
     assert args.rollout_ep_size == 1
 
 
+@pytest.mark.parametrize("pipeline_parallel_size,context_parallel_size", [(2, 1), (1, 2)])
+def test_four_layer_pp_or_cp_splits_the_node(pipeline_parallel_size, context_parallel_size):
+    """PP/CP shrink TP so one 8-GPU node still holds the whole layout; EP stays at TP."""
+    args = _four_layer(
+        num_gpus_per_node=8, pipeline_parallel_size=pipeline_parallel_size, context_parallel_size=context_parallel_size
+    )
+    assert args.tensor_parallel_size == 4
+    assert args.expert_parallel_size == 4
+    assert args.pipeline_layer_split == ((2, 2) if pipeline_parallel_size == 2 else (4, 4))
+
+
 def test_four_layer_rollout_tp_can_span_nodes():
     """TP16 pads the Marlin MoE intermediate, the layout the padding fix is only decidable on."""
     args = _four_layer(num_nodes=2, num_gpus_per_node=8, rollout_tp_size=16, rollout_ep_size=1)
@@ -75,3 +86,42 @@ def test_checkpoint_paths_derive_from_the_model_name():
     assert args.hf_checkpoint == "/m/Kimi-K3-4layer"
     assert args.bf16_checkpoint == "/m/Kimi-K3-4layer-bf16"
     assert args.ref_load == "/m/Kimi-K3-4layer-bf16_torch_dist"
+
+
+def test_four_layer_pp_times_cp_above_eight_floors_tp_at_one():
+    """PP*CP > 8 must derive TP=1 rather than 0 (which would raise ZeroDivisionError)."""
+    args = _four_layer(num_nodes=2, num_gpus_per_node=8, pipeline_parallel_size=2, context_parallel_size=8)
+    assert args.tensor_parallel_size == 1
+    assert args.expert_parallel_size == 1
+
+    with pytest.raises(ValueError, match="must divide the 8 training GPUs"):
+        _four_layer(num_nodes=1, num_gpus_per_node=8, pipeline_parallel_size=2, context_parallel_size=8)
+
+
+def test_local_only_k31_partial_rejects_default_hub_download(tmp_path, monkeypatch):
+    """Kimi-K3.1-4layer-64experts rejects Hub download when absent, but accepts a local export staged at default path."""
+    args = run_kimi_k3.ScriptArgs(
+        model_name="Kimi-K3.1-4layer-64experts",
+        model_dir=str(tmp_path),
+        hardware="H200",
+        num_nodes=1,
+        num_gpus_per_node=8,
+    )
+    assert args.model_org == ""
+    with pytest.raises(ValueError, match="not hosted on HuggingFace"):
+        run_kimi_k3._prepare_download(args)
+
+    staged = tmp_path / "Kimi-K3.1-4layer-64experts"
+    staged.mkdir()
+    (staged / "config.json").write_text("{}")
+    cmds: list[str] = []
+
+    class _FakeBackend:
+        def exec_command_cpu(self, cmd: str) -> None:
+            cmds.append(cmd)
+
+    monkeypatch.setattr(args, "create_backend", lambda: _FakeBackend())
+    monkeypatch.setattr(run_kimi_k3, "_download_dataset", lambda _a: cmds.append("download_dataset"))
+    run_kimi_k3._prepare_download(args)
+    assert not any("hf download" in cmd for cmd in cmds)
+    assert "download_dataset" in cmds
