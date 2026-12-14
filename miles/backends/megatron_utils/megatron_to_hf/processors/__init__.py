@@ -1,6 +1,6 @@
 import torch
 
-from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, MXFP4_PACKED_FORMAT, dequantize_mxfp4_rows
+from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, dequantize_mxfp4_rows, is_mxfp4_compressed_target
 
 from .padding_remover import remove_padding
 from .quantizer_compressed_tensors import quantize_params_compressed_tensors
@@ -33,17 +33,11 @@ def quantize_params(args, megatron_name, converted_named_params, quantization_co
     # Trainers using frozen packed MXFP4 experts (uint8) must dequantize any tensor not passed through
     # directly as compressed-tensors MXFP4 (e.g. BF16 rollout, FP8/NVFP4 re-quantization, or an expert
     # left unquantized in the target checkpoint's packed_weight_basenames).
-    is_mxfp4_compressed_target = (
-        quantization_config is not None
-        and quantization_config.get("quant_method") == "compressed-tensors"
-        and quantization_config.get("format") == MXFP4_PACKED_FORMAT
-        and quantization_config.get("config_groups", {}).get("group_0", {}).get("weights", {}).get("group_size")
-        == MXFP4_GROUP_SIZE
-    )
+    is_mxfp4_compressed_target_cfg = is_mxfp4_compressed_target(quantization_config)
 
     def _passthrough_mxfp4(name: str) -> bool:
         return (
-            is_mxfp4_compressed_target
+            is_mxfp4_compressed_target_cfg
             and packed_weight_basenames is not None
             and name.removesuffix(".weight") in packed_weight_basenames
         )

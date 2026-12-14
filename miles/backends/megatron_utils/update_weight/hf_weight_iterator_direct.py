@@ -24,7 +24,7 @@ from miles.backends.megatron_utils.update_weight.hf_weight_iterator import (
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.utils.distributed_utils import get_gloo_group
-from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, MXFP4_PACKED_FORMAT
+from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, is_mxfp4_compressed_target
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.types import ParamInfo
@@ -73,9 +73,7 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             # Pack each owner's share first so a round can quantize on every EDP
             # replica, even when the complete local expert set spans many batches.
             dequantize_mxfp4 = not (
-                self.quantization_config is not None
-                and self.quantization_config.get("quant_method") == "compressed-tensors"
-                and self.quantization_config.get("format") == MXFP4_PACKED_FORMAT
+                is_mxfp4_compressed_target(self.quantization_config) and bool(self.packed_weight_basenames)
             )
             owner_batches = [
                 _pack_param_infos_by_size(

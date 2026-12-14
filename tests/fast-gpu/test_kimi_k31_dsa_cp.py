@@ -137,7 +137,7 @@ def main():
     indexer_replay_manager.replays.clear()
     ref_replay = KimiK31DSAAttention(_config(cp=1), layer_number=4).cuda()
     ref_replay.load_state_dict(state)
-    ref_replay.indexer = _fail_indexer
+    ref_replay.indexer.forward = _fail_indexer
     ref_replay.indexer_replay.record(replayed_topk)
     refs["replayed"] = _run(ref_replay, x, grad, params)
     assert (
@@ -156,7 +156,7 @@ def main():
         layer.load_state_dict(state)
         if case == "replayed":
             assert layer.indexer_replay.supports_zigzag_cp
-            layer.indexer = _fail_indexer
+            layer.indexer.forward = _fail_indexer
             layer.indexer_replay.record(_zigzag(replayed_topk, rank, world))
         out, dx, grads = _run(layer, _zigzag(x, rank, world), _zigzag(grad, rank, world), params)
         out_ref, dx_ref, grads_ref = refs[case]

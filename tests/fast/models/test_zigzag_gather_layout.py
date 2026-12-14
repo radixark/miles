@@ -1,9 +1,12 @@
+import importlib
+
 import pytest
 import torch
 
-from miles.kernels.attention.dsa import sparse_attention as sparse_attention_module
 from miles.kernels.attention.dsa.indexer import causal_ranges
 from miles_plugins.models.cp_utils import zigzag_gather_layout
+
+sparse_attention_module = importlib.import_module("miles.kernels.attention.dsa.sparse_attention")
 
 
 def _zigzag_shard(segments, cp_rank, cp_size):

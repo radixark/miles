@@ -13,6 +13,17 @@ E2M1_MAX = 6.0
 MXFP4_AMAX_FLOOR = E2M1_MAX * 2.0**-126
 
 
+def is_mxfp4_compressed_target(quantization_config: dict | None) -> bool:
+    """Whether ``quantization_config`` targets compressed-tensors MXFP4 at ``MXFP4_GROUP_SIZE``."""
+    return (
+        quantization_config is not None
+        and quantization_config.get("quant_method") == "compressed-tensors"
+        and quantization_config.get("format") == MXFP4_PACKED_FORMAT
+        and quantization_config.get("config_groups", {}).get("group_0", {}).get("weights", {}).get("group_size")
+        == MXFP4_GROUP_SIZE
+    )
+
+
 def _biased_exponent_of_ceil_pow2(value: torch.Tensor) -> torch.Tensor:
     """Biased fp32 exponent of 2 ** ceil(log2(value)) for positive normal fp32 values, exact at powers of two."""
     bits = value.contiguous().view(torch.int32)
