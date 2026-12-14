@@ -41,6 +41,7 @@ from miles.rollout.session.request_args import (
     prepare_chat_request,
 )
 from miles.rollout.session.store_refs import SessionStoreRefs
+from miles.rollout.session.token_space import rebuild_placeholder_token_ids
 from miles.rollout.session.types import SessionRecord
 from miles.rollout.session.v2.tree_trajectory import AttachPoint, SessionTree, TrajectoryNode
 from miles.utils.chat_template_utils.message_matcher_hub import SessionMessageMatcher
@@ -291,8 +292,10 @@ class SessionRegistryV2(SessionRegistry):
                 tokenize=True,
                 template_args=extract_template_args(leaf.turn_args),
             )
+            token_ids = rebuild_placeholder_token_ids(leaf.token_ids, [node.record for node in leaf.path_nodes()])
+            completion_len = leaf.completion_span[1] - leaf.completion_span[0]
             token_ids = self._comparable_token_ids(
-                leaf.token_ids, truncated=leaf.truncated, completion_start=leaf.completion_span[0]
+                token_ids, truncated=leaf.truncated, completion_start=len(token_ids) - completion_len
             )
             mismatches = self.comparator.compare_sequences(expected_ids, token_ids)
             return [m.to_dict() for m in mismatches]
