@@ -130,15 +130,13 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
         the earliest positions in the microbatches (ties by rank, then k), so a row never depends on a later
         position's routing and the trailing padding is dropped first."""
         num_rows = sort_ids_N.shape[0]
-        # flat (rank, token, k) indices ordered by (token, rank, k)
-        by_position_N = (
-            torch.arange(num_rows, dtype=torch.int32, device=sort_ids_N.device)
-            .view(ep_size, tokens_per_rank, self.top_k)
-            .transpose(0, 1)
-            .reshape(-1)
-        )
-        is_remote_N = (sort_ids_N[by_position_N] == num_local_experts).to(torch.int32)
-        kept_C = by_position_N[torch.argsort(is_remote_N, stable=True)[: self._capacity(tokens_per_rank, ep_size)]]
+        rows_N = torch.arange(num_rows, dtype=torch.int32, device=sort_ids_N.device)
+        rank_N, k_N = rows_N // (tokens_per_rank * self.top_k), rows_N % self.top_k
+        token_N = rows_N // self.top_k % tokens_per_rank
+        # the (token, rank, k) position; other ranks' rows after all of this rank's
+        key_N = (token_N * ep_size + rank_N) * self.top_k + k_N
+        key_N = torch.where(sort_ids_N == num_local_experts, key_N + num_rows, key_N)
+        kept_C = torch.argsort(key_N)[: self._capacity(tokens_per_rank, ep_size)].to(torch.int32)
         return kept_C[torch.argsort(sort_ids_N[kept_C], stable=True)]
 
     def _capacity(self, tokens_per_rank: int, ep_size: int) -> int:
