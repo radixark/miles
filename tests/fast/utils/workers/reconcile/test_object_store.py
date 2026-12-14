@@ -147,6 +147,7 @@ class TestSeveralParents:
             "cell-a",
             "cell-b",
         }
+        assert [pod.metadata.name for pod in store.get_by_parent("cell-a")] == ["pod-0"]
         assert [pod.metadata.name for pod in store.get_by_parent("cell-b")] == ["pod-0"]
 
         assert store.handle_event(UpsertEvent(key="pod-0", obj=make_pod("pod-0", cell="cell-b cell-c"))) == {
