@@ -773,6 +773,7 @@ def main() -> None:
             "TORCHINDUCTOR_FX_GRAPH_CACHE": "0",
             "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
             "WANDB_X_DISABLE_STATS": "true",
+            "PYTHONUNBUFFERED": "1",
             "SGLANG_ADMIN_API_KEY": admin_api_key,
         }
         if compile_cache_dir:
