@@ -15,13 +15,17 @@ from .mxfp4_experts import (
 )
 from .ops import situ_and_mul
 
+KIMI_K3_NUM_LAYERS = 93
 KIMI_K3_KDA_LAYERS = tuple(
-    layer_number for layer_number in range(1, 94) if layer_number % 4 != 0 and layer_number != 93
+    layer_number for layer_number in range(1, KIMI_K3_NUM_LAYERS + 1) if layer_number % 4 != 0 and layer_number != 93
+)
+KIMI_K3_MLA_LAYERS = tuple(
+    layer_number for layer_number in range(1, KIMI_K3_NUM_LAYERS + 1) if layer_number not in KIMI_K3_KDA_LAYERS
 )
 
 
 def configure_kimi_k3(config) -> None:
-    assert config.num_layers <= 93
+    assert config.num_layers <= KIMI_K3_NUM_LAYERS
     assert config.num_attention_heads == 96
     assert config.moe_latent_size == 3584
     config.kimi_kda_layers = tuple(

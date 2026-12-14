@@ -13,7 +13,7 @@ from scripts.run_kimi_k3 import ScriptArgs, _download_dataset, _prepare_bf16, _p
 
 
 def _args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         model_name="Kimi-K3.1-4layer-64experts",
         train_mode="full",
         mode="normal",

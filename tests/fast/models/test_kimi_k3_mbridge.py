@@ -103,3 +103,18 @@ def test_quantize_params_dequantizes_mxfp4_uint8_experts_for_bf16_target():
     assert hf_name == "language_model.model.layers.1.block_sparse_moe.experts.0.w2.weight"
     assert tensor.dtype == torch.bfloat16
     assert tuple(tensor.shape) == (8, 64)
+
+
+def test_kimi_k31_bridge_indexer_mapping_matches_megatron_to_hf():
+    from miles.backends.megatron_utils.megatron_to_hf.kimi_k3 import convert_kimi_k3_to_hf
+    from miles_plugins.mbridge.kimi_k31 import KimiK31Bridge
+
+    bridge = object.__new__(KimiK31Bridge)
+    for mcore_suffix in KimiK31Bridge._INDEXER_MAPPING:
+        mcore_name = f"decoder.layers.3.{mcore_suffix}"
+        from_bridge = bridge._weight_name_mapping_mcore_to_hf(mcore_name)
+        from_converter = [
+            name
+            for name, _ in convert_kimi_k3_to_hf(SimpleNamespace(), f"module.module.{mcore_name}", torch.zeros(2, 2))
+        ]
+        assert from_bridge == from_converter
