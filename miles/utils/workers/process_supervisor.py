@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import logging
 import math
 import os
@@ -18,6 +17,7 @@ from typing import IO
 from torch.distributed.elastic.multiprocessing import DefaultLogsSpecs, Std, start_processes
 from torch.distributed.elastic.multiprocessing.api import RunProcsResult, SignalException
 
+from miles.utils.workers import process_utils
 from miles.utils.workers.env_vars import SUBPROCESS_INDEX_ENV_VAR
 
 logger = logging.getLogger(__name__)
@@ -227,8 +227,8 @@ def _run_prepare_script(
 
 class _StartedProcesses:
     def __init__(self) -> None:
+        self._started: list[subprocess.Popen[bytes]] = []
         self._running: dict[int, tuple[str, subprocess.Popen[bytes]]] = {}
-        self._process_group_ids: list[int] = []
         self._output_threads: list[threading.Thread] = []
 
     def start(self, process: SupervisedProcess) -> None:
@@ -241,8 +241,8 @@ class _StartedProcesses:
             start_new_session=True,
         )
         logger.info("Spawned process name=%s pid=%s", process.name, popen.pid)
+        self._started.append(popen)
         self._running[popen.pid] = (process.name, popen)
-        self._process_group_ids.append(popen.pid)
         assert popen.stdout is not None
         output_thread = threading.Thread(target=_copy_with_prefix, args=(process.name, popen.stdout), daemon=True)
         output_thread.start()
@@ -257,7 +257,7 @@ class _StartedProcesses:
         return None
 
     def stop(self, death_signal: int, *, grace_period_seconds: float) -> None:
-        self._signal_every_process_group(death_signal)
+        self._signal_every_process_tree(death_signal)
         deadline = time.monotonic() + grace_period_seconds
         while True:
             self._reap_exited()
@@ -265,7 +265,7 @@ class _StartedProcesses:
                 break
             time.sleep(_EXIT_POLL_INTERVAL_SECONDS)
 
-        self._signal_every_process_group(signal.SIGKILL)
+        self._signal_every_process_tree(signal.SIGKILL)
         for _, popen in self._running.values():
             popen.wait()
         self._running.clear()
@@ -284,10 +284,10 @@ class _StartedProcesses:
                 os.waitpid(pid, 0)
         return exited
 
-    def _signal_every_process_group(self, sent_signal: int) -> None:
-        for process_group_id in self._process_group_ids:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process_group_id, sent_signal)
+    def _signal_every_process_tree(self, sent_signal: int) -> None:
+        # also the ones that exited: their children may still be running in the process group
+        for popen in self._started:
+            process_utils.signal_process_tree(popen, signal.Signals(sent_signal))
 
 
 def _exited_child_pid() -> int | None:
