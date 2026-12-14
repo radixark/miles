@@ -356,6 +356,34 @@ class KimiK3TITOTokenizer(TITOTokenizer):
     def _normalize_tools(self, tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
         return template.extract_tool_dicts(tools, exclude_unset=True, by_alias=True)
 
+    def request_arg_rules(self) -> list[Callable[..., None]]:
+        rules = super().request_arg_rules()
+        rules.append(self.reject_trailing_system_instructions)
+        return rules
+
+    def reject_trailing_system_instructions(
+        self,
+        request_args: dict[str, Any],
+        *,
+        request_source: dict[str, Any],
+        turn_args: dict[str, Any] | None,
+    ) -> None:
+        """K3's encoder renders ``tool_choice`` required/none and a JSON ``response_format`` as a system message
+        after the whole history, which an append-only session prompt cannot carry."""
+        tool_choice = request_source.get("tool_choice")
+        if tool_choice in ("required", "none"):
+            raise ValueError(
+                f"tool_choice={tool_choice!r} is not supported by the kimi_k3 TITO session: the K3 encoder renders it "
+                "as a trailing system message, which an append-only prompt cannot hold"
+            )
+        response_format = request_source.get("response_format")
+        response_type = response_format.get("type") if isinstance(response_format, dict) else response_format
+        if response_type in ("json_object", "json_schema"):
+            raise ValueError(
+                f"response_format type {response_type!r} is not supported by the kimi_k3 TITO session: the K3 "
+                "encoder renders it as a trailing system message, which an append-only prompt cannot hold"
+            )
+
     def apply_chat_template(
         self,
         messages: list[dict[str, Any]],

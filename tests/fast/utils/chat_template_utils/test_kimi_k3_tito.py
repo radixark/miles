@@ -475,3 +475,29 @@ def test_truncation_closer_handles_partial_attributes_whitespace_and_interrupted
             request_source={"tools": [{"type": "function", "function": {"name": "ping", "description": None}}]},
             turn_args={"tools": [{"type": "function", "function": {"name": "ping"}}]},
         )
+
+
+@pytest.mark.parametrize(
+    "client_args",
+    [
+        {"tool_choice": "required"},
+        {"tool_choice": "none"},
+        {"response_format": {"type": "json_object"}},
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}}}},
+    ],
+)
+def test_resolve_request_args_rejects_instructions_the_session_cannot_render(tokenizer, client_args):
+    """K3 renders these as a system message after the history, so a session prompt would silently drop them."""
+    tito = get_tito_tokenizer(tokenizer, tokenizer_type=TITOTokenizerType.KIMI_K3)
+    request = {"messages": [{"role": "user", "content": "Hi."}], **client_args}
+    with pytest.raises(ValueError, match="trailing system message"):
+        tito.resolve_request_args(request, turn_args=None)
+
+
+@pytest.mark.parametrize(
+    "client_args", [{}, {"tool_choice": "auto"}, {"response_format": {"type": "text"}}], ids=["none", "auto", "text"]
+)
+def test_resolve_request_args_keeps_instructions_the_prompt_does_not_carry(tokenizer, client_args):
+    tito = get_tito_tokenizer(tokenizer, tokenizer_type=TITOTokenizerType.KIMI_K3)
+    request = {"messages": [{"role": "user", "content": "Hi."}], **client_args}
+    assert tito.resolve_request_args(request, turn_args=None)["messages"] == request["messages"]
