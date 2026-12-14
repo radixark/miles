@@ -294,13 +294,9 @@ def _runs_indexer(config: Any, layer: int) -> bool:
     pattern = _first(config, "index_topk_pattern")
     if pattern is not None:
         return pattern[layer] == "F"
-    dsa = _first(config, "dsa_config")
-    freq = _field(dsa, "index_topk_freq") if dsa is not None else None
-    if freq is None:
-        freq = _first(config, "index_topk_freq", default=1)
-    offset = _field(dsa, "index_skip_topk_offset") if dsa is not None else None
-    if offset is None:
-        offset = _first(config, "index_skip_topk_offset", default=0)
+    dsa = _first(config, "dsa_config") or config
+    freq = _field(dsa, "index_topk_freq", default=1)
+    offset = _field(dsa, "index_skip_topk_offset", default=0)
     return max(layer - offset + 1, 0) % freq == 0
 
 
