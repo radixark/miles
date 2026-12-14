@@ -1,5 +1,6 @@
 import argparse
 import logging
+import math
 import os
 import re
 import tempfile
@@ -31,6 +32,7 @@ from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
 from miles.router.backend import RouterKind
+from miles.router.dynamo.arguments import validate_rollout_args as validate_dynamo_rollout_args
 from miles.utils.args.configs.data import DataConfig
 from miles.utils.args.configs.fault_tolerance import _DEFAULT_FT_API_SERVER_PORT
 from miles.utils.args.configs.router import RouterConfig
@@ -416,6 +418,7 @@ def parse_args_and_get_parser(
 
     assert parser is not None
     resolve_custom_function_configs(args)
+    validate_dynamo_rollout_args(args)
     backend_values = {name: value for name, value in vars(args).items() if name in training_backend_arg_names}
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
     sglang, sglang_scaling = SglangConfig.parse_args(args)
@@ -969,6 +972,14 @@ def validate_miles_ext_kernels_args(args) -> None:
         miles_ext_kernels.validate_args(args)
 
 
+def validate_external_engine_discovery_timeout(args) -> None:
+    timeout = args.rollout_external_engine_discovery_timeout
+    if not (math.isfinite(timeout) and timeout > 0):
+        raise ValueError(
+            f"--rollout-external-engine-discovery-timeout must be a positive, finite number of seconds, got {timeout}"
+        )
+
+
 def validate_log_probs_backend_args(args) -> None:
     """Reject settings the fused log-prob ops do not cover, at startup rather than mid-run."""
     backend = args.log_probs_backend
@@ -1017,10 +1028,13 @@ def _validate_fused_lm_head_args(args) -> None:
     if args.defer_embedding_wgrad_compute:
         raise ValueError("--log-probs-backend fused_lm_head does not support --defer-embedding-wgrad-compute")
     # Megatron computes the MTP loss inside GPTModel's postprocess, before the output_processor runs
-    if args.enable_mtp_training:
+    if args.enable_mtp_training and not (
+        args.cross_entropy_loss_fusion and args.cross_entropy_fusion_impl == "linear"
+    ):
         logger.warning(
             "--log-probs-backend fused_lm_head does not cover the MTP heads: with --enable-mtp-training each MTP "
-            "layer's loss still materializes its fp32 logits, [tokens x vocab/TP] per layer"
+            "layer's loss still materializes its fp32 logits, [tokens x vocab/TP] per layer, unless "
+            "--cross-entropy-loss-fusion --cross-entropy-fusion-impl linear is set"
         )
 
 
@@ -1275,6 +1289,8 @@ def miles_validate_args(args):
             f"not {mode!r}; use --update-weight-transfer-mode broadcast_packed."
         )
     validate_miles_ext_kernels_args(args)
+    if args.train_gc_freeze and args.train_backend != "megatron":
+        raise ValueError(f"--train-gc-freeze supports --train-backend megatron only, not {args.train_backend}")
 
     args.ft_components = _resolve_ft_components(args)
     assert "rollout" not in args.ft_components or supports_partial_target_weight_update(args), (
@@ -1734,6 +1750,11 @@ def miles_validate_args(args):
     assert (
         args.update_weights_timeout > 0
     ), f"--update-weights-timeout must be positive, got {args.update_weights_timeout!r}"
+    assert args.tpu_sync_parallelism > 0, f"--tpu-sync-parallelism must be positive, got {args.tpu_sync_parallelism!r}"
+    assert args.tpu_sync_group_size > 0, f"--tpu-sync-group-size must be positive, got {args.tpu_sync_group_size!r}"
+    assert (
+        args.tpu_sync_registration_timeout > 0
+    ), f"--tpu-sync-registration-timeout must be positive, got {args.tpu_sync_registration_timeout!r}"
     if args.update_weight_transfer_mode == "p2p":
         assert not args.colocate, (
             "P2P weight transfer mode is not compatible with --colocate. "
@@ -1778,6 +1799,20 @@ def miles_validate_args(args):
                 "--update-weight-transfer-mode=disk-delta cannot resume from a training checkpoint: "
                 f"Requested --load={args.requested_load}."
             )
+
+    if args.update_weight_transfer_mode == "tpu-sync":
+        assert (
+            args.train_backend == "torchtitan"
+        ), "tpu-sync weight transfer is implemented for the torchtitan trainer only."
+        assert not args.colocate, "tpu-sync weight transfer needs disaggregated engines; drop --colocate."
+        assert args.prefill_num_servers is None, "tpu-sync weight transfer does not support PD yet."
+        assert args.lora_rank <= 0, "LoRA weight sync is not supported for tpu-sync weight transfer."
+        assert (
+            args.pipeline_model_parallel_size == 1
+        ), "tpu-sync weight transfer does not support pipeline parallelism yet."
+        assert (
+            not args.sglang_speculative_algorithm and not args.enable_mtp_training
+        ), "tpu-sync weight transfer does not support speculative decoding / MTP yet."
 
     if args.update_weight_transfer_mode == "ici":
         assert (
@@ -2127,6 +2162,7 @@ def miles_validate_args(args):
     args.worker_comm_backend = resolve_worker_comm_backend(
         cluster_backend=ClusterBackend(args.cluster_backend), requested=args.worker_comm_backend
     ).value
+    validate_external_engine_discovery_timeout(args)
 
     if ClusterBackend(args.cluster_backend) == ClusterBackend.KUBERNETES:
         assert (

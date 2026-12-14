@@ -14,6 +14,7 @@ _PROTOCOL_PATH_OF_MODE = {
     "p2p": f"{_PROTOCOLS}.p2p.UpdateWeightP2P",
     "disk-delta": f"{_PROTOCOLS}.delta.UpdateWeightFromDiskDelta",
     "ici": f"{_PROTOCOLS}.ici.UpdateWeightFromIci",
+    "tpu-sync": f"{_PROTOCOLS}.tpu_sync.UpdateWeightTpuSync",
     "http-lora": f"{_PROTOCOLS}.http_lora.UpdateWeightHttpLoraPath",
 }
 _HTTP_LORA_TENSORS_PROTOCOL_PATH = f"{_PROTOCOLS}.http_lora.UpdateWeightHttpLoraTensors"
