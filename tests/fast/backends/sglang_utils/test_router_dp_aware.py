@@ -37,7 +37,7 @@ def test_data_parallel_replicas_inside_an_engine_are_rejected():
         _args(["--sglang-dp-size", "2"])
 
 
-def test_attn_dp_size_leaves_the_dp_groups_to_the_engine():
+def test_explicit_load_balance_method_keeps_router_dp_aware_off():
     assert (
         _args(["--sglang-attn-dp-size", "4", "--sglang-load-balance-method", "total_requests"]).router_dp_aware
         is False
