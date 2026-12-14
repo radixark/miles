@@ -5,7 +5,7 @@ from collections.abc import Callable
 
 from tqdm import tqdm
 
-from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+from miles.backends.sglang_utils.sglang_api_client import resolve_rollout_abort_headers
 from miles.ray.specs.inference import inference_controller_worker_name
 
 from miles.rollout.base_types import RolloutFnTrainOutput, stamp_kv_cache_namespace
@@ -18,7 +18,7 @@ from miles.rollout.submission_scheduler import make_submission_scheduler
 from miles.utils import dumper_utils
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
 from miles.utils.function_registry import load_function
-from miles.utils.http_utils import get, router_worker_base_urls
+from miles.utils.http_utils import get, post, router_worker_base_urls
 from miles.utils.misc import as_completed_async, call_agent_abort_hook
 from miles.utils.output_store.dropped import record_dropped_samples
 from miles.utils.retry_utils import NonRetryableError
@@ -57,12 +57,11 @@ async def abort(state: GenerateState, pendings: set, rollout_id: int) -> list[li
         urls = await get_worker_urls(args)
     logger.info(f"Abort request for {urls}")
     if urls:
-        engine_args = args.sglang.base_args
-        clients = [
-            SGLangApiClient(url, api_key=engine_args.get("api_key"), admin_api_key=engine_args.get("admin_api_key"))
-            for url in urls
-        ]
-        results = await asyncio.gather(*(client.abort_all_requests() for client in clients), return_exceptions=True)
+        headers = resolve_rollout_abort_headers(args)
+        results = await asyncio.gather(
+            *(post(f"{url}/abort_request", {"abort_all": True}, headers=headers) for url in urls),
+            return_exceptions=True,
+        )
         for url, result in zip(urls, results, strict=True):
             if isinstance(result, Exception):
                 logger.warning(f"Failed to abort worker at {url}: {result}")

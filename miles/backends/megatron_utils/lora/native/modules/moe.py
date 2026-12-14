@@ -252,9 +252,7 @@ class LoRAPerExpertLinear(NativeLoRAAdapter):
         )
         self.register_parameter(
             "lora_B",
-            _mark_expert_param(
-                new_lora_b_parameter(reference, (num_local_experts, out_features, rank)), reference
-            ),
+            _mark_expert_param(new_lora_b_parameter(reference, (num_local_experts, out_features, rank)), reference),
         )
 
     def forward(self, x: torch.Tensor, base_module: nn.Module, *host_args) -> torch.Tensor:

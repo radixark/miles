@@ -1,13 +1,14 @@
-"""Ergo RL launcher: full-parameter or LoRA GRPO with a bf16 Megatron trainer and an online-MXFP8 sglang rollout.
+"""Ergo RL launcher: full-parameter or LoRA GRPO with a bf16 Megatron trainer and quantized sglang rollout.
 
-Requires the bf16 Ergo export at {model_dir}/{model_name}, which prepare-download fetches (Ergo-4layer is its
-first four layers: the dense layer 0, MoE layers 1-3 with all 256 experts, layer 3 global; Ergo-4layer-64experts
-keeps the first 64 routed experts of each MoE layer).
+Blackwell defaults to online-MXFP8 DeepGEMM rollout; H200 defaults to MXFP4 Marlin rollout and FA3 attention.
+Requires a bf16 or MXFP4 Ergo checkpoint at {model_dir}/{model_name}; prepare-download fetches the bf16 export
+(Ergo-4layer is its first four layers: the dense layer 0, MoE layers 1-3 with all 256 experts, layer 3 global;
+Ergo-4layer-64experts keeps the first 64 routed experts of each MoE layer).
 
 Args:
     --model-name: Ergo, Ergo-4layer or Ergo-4layer-64experts
     --recipe: dapo-math-lora (the day-0 example: LoRA r32/a64 on dapo-math, AIME eval every 10 steps, 100 steps)
-    --hf-checkpoint: the bf16 export, default {model_dir}/{model_name}
+    --hf-checkpoint: the bf16 or MXFP4 Ergo checkpoint, default {model_dir}/{model_name}
     --train-mode: full, or lora (attention wqkv/wo, the shared expert and the routed experts); --lora-train-only keeps
         serving the base
     --no-lora-routed-experts: adapt attention and the shared expert only, without per-expert A and B
@@ -121,7 +122,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     rollout_tp_size: int | None = None
     # None: offload, except the resident full-parameter toy
     offload_train: bool | None = None
-    # serve the experts in bf16 instead of online MXFP8, to separate quantization from other train/rollout gaps
+    # serve the experts in bf16 instead of MXFP8 (Blackwell) / MXFP4 (H200), to isolate quantization gaps
     rollout_bf16: bool = False
     # the engine's lm head in fp32; the trainer's logits are bf16
     rollout_fp32_lm_head: bool = True
@@ -190,6 +191,11 @@ class ScriptArgs(U.ExecuteTrainConfig):
             raise ValueError("--lora-train-only needs --train-mode lora")
         if self.lora_routed_experts and not self.is_lora:
             raise ValueError("--lora-routed-experts needs --train-mode lora")
+        if self.hopper_mxfp4 and self.lora_routed_experts and not self.lora_train_only:
+            raise ValueError(
+                "H200 MXFP4 Marlin rollout does not support Ergo routed-expert LoRA; "
+                "pass --no-lora-routed-experts, --rollout-bf16, or run on Blackwell"
+            )
 
         num_experts = _NUM_EXPERTS[self.model_name]
         if self.num_gpus % self.rollout_tp_size != 0 or num_experts % self.rollout_tp_size != 0:
@@ -219,6 +225,14 @@ class ScriptArgs(U.ExecuteTrainConfig):
                 f"The full-model layout is validated on {_FULL_MODEL_GPUS} GPUs; pass --tp-size-override and "
                 f"--ep-size-override for {self.num_gpus}"
             )
+
+    @property
+    def is_hopper(self) -> bool:
+        return self.hardware == "H200"
+
+    @property
+    def hopper_mxfp4(self) -> bool:
+        return self.is_hopper and not self.rollout_bf16
 
     @property
     def is_lora(self) -> bool:
@@ -320,12 +334,10 @@ def _train(args: ScriptArgs) -> None:
     else:
         dataset, input_key = Path(args.data_dir) / "dapo-math-17k" / "dapo-math-17k.jsonl", "prompt"
 
-    # the full model loads its trainer base straight from the export; mbridge reads each rank's expert slabs
-    is_hopper = args.hardware == "H200"
-    hopper_mxfp4 = is_hopper and not args.rollout_bf16
+    # the full model and H200 MXFP4 loads read the trainer base straight from --hf-checkpoint via mbridge expert slabs
     ref_load = (
         f"{args.model_dir}/{args.model_name}_torch_dist"
-        if args.is_4layer and not hopper_mxfp4
+        if args.is_4layer and not args.hopper_mxfp4
         else args.hf_checkpoint
     )
     ckpt_args = (
@@ -421,10 +433,10 @@ def _train(args: ScriptArgs) -> None:
     sglang_args = (
         f"--rollout-num-gpus-per-engine {args.rollout_tp_size} "
         f"--sglang-ep-size {args.rollout_tp_size} "
-        f"--sglang-moe-runner-backend {'marlin' if hopper_mxfp4 else 'deep_gemm'} "
+        f"--sglang-moe-runner-backend {'marlin' if args.hopper_mxfp4 else 'deep_gemm'} "
         # all-reduce EP, the backend validated for serving (Ergo otherwise picks DeepEP v2 when EP > 1)
         "--sglang-moe-a2a-backend none "
-        f"--sglang-attention-backend {'fa3' if is_hopper else 'trtllm_mha'} "
+        f"--sglang-attention-backend {'fa3' if args.is_hopper else 'trtllm_mha'} "
         f"--sglang-mem-fraction-static {0.2 if args.resident_trainer else 0.7} "
         f"--sglang-context-length {args.sglang_context_length} "
         f"--sglang-chunked-prefill-size {args.sglang_chunked_prefill_size} "
@@ -434,7 +446,7 @@ def _train(args: ScriptArgs) -> None:
         f"--sglang-admin-api-key ergo-{args.run_id} "
     )
     if not args.rollout_bf16:
-        sglang_args += f"--sglang-quantization {'mxfp4' if is_hopper else 'mxfp8'} "
+        sglang_args += f"--sglang-quantization {'mxfp4' if args.is_hopper else 'mxfp8'} "
     if args.rollout_fp32_lm_head:
         sglang_args += "--sglang-enable-fp32-lm-head "
     if args.sglang_enable_shared_experts_attn_tp:
@@ -450,7 +462,7 @@ def _train(args: ScriptArgs) -> None:
     )
     if not args.is_4layer:
         # H200 cannot hold both copies on the GPU during colocated handoff; keep their overlap in host memory.
-        misc_args += f"--colocate-memory-peak-device {'cpu' if is_hopper else 'gpu'} "
+        misc_args += f"--colocate-memory-peak-device {'cpu' if args.is_hopper else 'gpu'} "
     if not args.rollout_bf16:
         # Quantized rollout weights need not match the trainer's storage format.
         misc_args += "--check-weight-update-allow-quant-error "

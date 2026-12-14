@@ -11,6 +11,7 @@ import numpy as np
 from tqdm import tqdm
 
 from miles.backends.sglang_utils.arguments import sglang_num_dp_ranks
+from miles.backends.sglang_utils.sglang_api_client import resolve_rollout_abort_headers
 from miles.rollout.base_types import GenerateFnInput, RolloutFnEvalOutput, RolloutFnTrainOutput
 from miles.rollout.filter_hub.base_types import MetricGatherer
 from miles.rollout.filter_hub.common_filters import apply_preput_filters
@@ -458,11 +459,13 @@ async def abort(args: Namespace, rollout_id: int) -> list[list[Sample]]:
     urls = router_worker_base_urls([worker["url"] for worker in response["workers"]])
 
     logger.info(f"Abort request for {urls}")
-    abort_tasks = [post(f"{url}/abort_request", {"abort_all": True}) for url in urls]
-    abort_results = await asyncio.gather(*abort_tasks, return_exceptions=True)
-    for url, result in zip(urls, abort_results, strict=True):
-        if isinstance(result, Exception):
-            logger.warning(f"Failed to abort worker at {url}: {result}")
+    if urls:
+        headers = resolve_rollout_abort_headers(args)
+        abort_tasks = [post(f"{url}/abort_request", {"abort_all": True}, headers=headers) for url in urls]
+        abort_results = await asyncio.gather(*abort_tasks, return_exceptions=True)
+        for url, result in zip(urls, abort_results, strict=True):
+            if isinstance(result, Exception):
+                logger.warning(f"Failed to abort worker at {url}: {result}")
 
     # Let the agent integration tear down its in-flight trials so they stop hitting
     # SGLang, instead of running on until their own max_seq_len / timeout.

@@ -43,6 +43,45 @@ def _compute_headers(api_key: str | None) -> dict[str, str]:
     }
 
 
+def resolve_rollout_abort_headers(args: Any) -> dict[str, str] | None:
+    """Bearer headers for `/abort_request` on the rollout router's SGLang workers, or `None` when unauthenticated."""
+    sglang = args.sglang
+    routers = args.sglang_model_routers
+    if routers is not None:
+        router = (args.sglang_router_ip, args.sglang_router_port)
+        model_ids = [name for name, address in routers.items() if address == router]
+        assert len(model_ids) == 1, f"Rollout abort requires one model for router {router!r}; got {model_ids}"
+        groups = [
+            group
+            for model in sglang.models
+            if model.name == model_ids[0]
+            for group in model.server_groups
+            if group.worker_type != WorkerType.PLACEHOLDER
+        ]
+    else:
+        groups = [
+            group
+            for model in sglang.models
+            if model.update_weights
+            for group in model.server_groups
+            if group.worker_type != WorkerType.PLACEHOLDER
+        ]
+    if groups:
+        pairs = [(sglang.get_value("api_key", group=g), sglang.get_value("admin_api_key", group=g)) for g in groups]
+    else:
+        pairs = [(sglang.base_args["api_key"], sglang.base_args["admin_api_key"])]
+
+    tokens = {
+        (resolve_admin_api_key(admin_key) if args.rollout_external else admin_key) or api_key
+        for api_key, admin_key in pairs
+    }
+    assert (
+        len(tokens) == 1
+    ), "Rollout abort requires one effective SGLang auth token across server groups behind the rollout router"
+    (token,) = tokens
+    return _compute_headers(token) if token else None
+
+
 async def probe_server_healthy(server_url: str, api_key: str | None, timeout: float | httpx.Timeout = 5.0) -> bool:
     try:
         response = await GeneralHttpClientProvider.client().get(

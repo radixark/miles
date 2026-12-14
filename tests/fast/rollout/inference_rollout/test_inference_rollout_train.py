@@ -5,7 +5,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
+from miles.backends.sglang_utils.sglang_api_client import WorkerType, resolve_rollout_abort_headers
+from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
 from miles.rollout.inference_rollout import inference_rollout_train
 from miles.utils.output_store.plan import StorePlanError
 
@@ -84,24 +87,25 @@ class TestAbort:
         args = Namespace(
             partial_rollout=True,
             dynamo_config=None,
-            sglang=SimpleNamespace(base_args={"api_key": "test-api", "admin_api_key": "test-admin"}),
+            rollout_external=False,
+            sglang=make_sglang_config(api_key="test-api", admin_api_key="test-admin"),
+            sglang_model_routers=None,
             sglang_router_ip="router",
             sglang_router_port=30000,
         )
         state = SimpleNamespace(args=args, aborted=False, inference_controller_provider=None)
         sample = SimpleNamespace(response="partial", metadata={})
         hook_calls: list[Namespace] = []
-        posted_urls: list[str] = []
+        posted_calls: list[tuple[str, dict[str, str] | None]] = []
         hook_finished = asyncio.Event()
 
         async def fake_get(url: str) -> dict[str, list[dict[str, str]]]:
             return {"workers": [{"url": "http://healthy"}, {"url": "http://unresponsive"}]}
 
-        async def fake_abort(client) -> None:
-            assert client.api_key == "test-api"
-            assert client.admin_api_key == "test-admin"
-            posted_urls.append(client.server_url)
-            if "unresponsive" in client.server_url:
+        async def fake_post(url: str, payload: dict[str, bool], *, headers: dict[str, str] | None = None) -> None:
+            assert payload == {"abort_all": True}
+            posted_calls.append((url, headers))
+            if "unresponsive" in url:
                 raise ConnectionError("worker cannot answer")
 
         async def fake_agent_abort_hook(hook_args: Namespace) -> None:
@@ -115,17 +119,128 @@ class TestAbort:
         pending = asyncio.create_task(finish_group())
         await asyncio.sleep(0)
         monkeypatch.setattr(inference_rollout_train, "get", fake_get)
-        monkeypatch.setattr(inference_rollout_train.SGLangApiClient, "abort_all_requests", fake_abort)
+        monkeypatch.setattr(inference_rollout_train, "post", fake_post)
         monkeypatch.setattr(inference_rollout_train, "call_agent_abort_hook", fake_agent_abort_hook)
 
         with caplog.at_level(logging.WARNING, logger=inference_rollout_train.__name__):
             aborted_groups = await inference_rollout_train.abort(state, {pending}, rollout_id=17)
 
-        assert posted_urls == ["http://healthy", "http://unresponsive"]
+        expected_headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "Authorization": "Bearer test-admin",
+        }
+        assert posted_calls == [
+            ("http://healthy/abort_request", expected_headers),
+            ("http://unresponsive/abort_request", expected_headers),
+        ]
         assert hook_calls == [args]
         assert aborted_groups == [[sample]]
         assert sample.metadata["start_rollout_id"] == 17
         assert "Failed to abort worker at http://unresponsive: worker cannot answer" in caplog.text
+
+    def test_abort_headers_respect_group_overrides_model_router_and_external_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Per-group overrides win for the router's model; SGLANG_ADMIN_API_KEY applies only to external engines."""
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "env-admin")
+        group_a = ServerGroupConfig(
+            worker_type=WorkerType.REGULAR,
+            num_gpus_per_engine=1,
+            pp_size=1,
+            needs_offload=False,
+            overrides={"admin_api_key": "group-a-admin"},
+        )
+        group_b = ServerGroupConfig(
+            worker_type=WorkerType.REGULAR,
+            num_gpus_per_engine=1,
+            pp_size=1,
+            needs_offload=False,
+            overrides={},
+        )
+        cfg = SglangConfig(
+            models=[
+                ModelConfig(name="policy-a", model_path=None, server_groups=[group_a], update_weights=True),
+                ModelConfig(name="policy-b", model_path=None, server_groups=[group_b], update_weights=True),
+            ],
+            base_args={"api_key": "base-api", "admin_api_key": None},
+        )
+        routers = {"policy-a": ("router-a", 8000), "policy-b": ("router-b", 8000)}
+
+        # Policy A uses its group override; Miles-launched Policy B ignores SGLANG_ADMIN_API_KEY and falls back to api_key.
+        headers_a = resolve_rollout_abort_headers(
+            Namespace(
+                sglang=cfg,
+                sglang_model_routers=routers,
+                sglang_router_ip="router-a",
+                sglang_router_port=8000,
+                rollout_external=False,
+            )
+        )
+        headers_b = resolve_rollout_abort_headers(
+            Namespace(
+                sglang=cfg,
+                sglang_model_routers=routers,
+                sglang_router_ip="router-b",
+                sglang_router_port=8000,
+                rollout_external=False,
+            )
+        )
+        headers_ext = resolve_rollout_abort_headers(
+            Namespace(
+                sglang=make_sglang_config(api_key="base-api", admin_api_key=None),
+                sglang_model_routers=None,
+                sglang_router_ip="router",
+                sglang_router_port=8000,
+                rollout_external=True,
+            )
+        )
+        headers_none = resolve_rollout_abort_headers(
+            Namespace(
+                sglang=make_sglang_config(api_key=None, admin_api_key=None),
+                sglang_model_routers=None,
+                sglang_router_ip="router",
+                sglang_router_port=8000,
+                rollout_external=False,
+            )
+        )
+
+        assert headers_a is not None and headers_a["Authorization"] == "Bearer group-a-admin"
+        assert headers_b is not None and headers_b["Authorization"] == "Bearer base-api"
+        assert headers_ext is not None and headers_ext["Authorization"] == "Bearer env-admin"
+        assert headers_none is None
+
+    def test_abort_headers_reject_conflicting_group_credentials(self) -> None:
+        prefill = ServerGroupConfig(
+            worker_type=WorkerType.PREFILL,
+            num_gpus_per_engine=1,
+            pp_size=1,
+            needs_offload=False,
+            overrides={"admin_api_key": "secret-a"},
+        )
+        decode = ServerGroupConfig(
+            worker_type=WorkerType.DECODE,
+            num_gpus_per_engine=1,
+            pp_size=1,
+            needs_offload=False,
+            overrides={"admin_api_key": "secret-b"},
+        )
+        cfg = SglangConfig(
+            models=[
+                ModelConfig(name="default", model_path=None, server_groups=[prefill, decode], update_weights=True)
+            ],
+            base_args={"api_key": None, "admin_api_key": None},
+        )
+        with pytest.raises(AssertionError, match="one effective SGLang auth token") as exc_info:
+            resolve_rollout_abort_headers(
+                Namespace(
+                    sglang=cfg,
+                    sglang_model_routers=None,
+                    sglang_router_ip="router",
+                    sglang_router_port=8000,
+                    rollout_external=False,
+                )
+            )
+        assert "secret-a" not in str(exc_info.value) and "secret-b" not in str(exc_info.value)
 
 
 class TestGroupErrors:

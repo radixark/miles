@@ -1,4 +1,4 @@
-"""HF -> Megatron loading of the Ergo export (no `model.` prefix, experts stacked [experts, in, out])."""
+"""HF -> Megatron loading of the Ergo checkpoint (BF16 `[experts, in, out]` or packed MXFP4 `[experts, out, in/2]`)."""
 
 import json
 import os
@@ -53,9 +53,9 @@ class _ErgoSafeTensorIO(SafeTensorIO):
         with safe_open(os.path.join(self.hf_dir, shard), framework="pt", device="cpu") as f:
             stored = f.get_slice(stored_name)
             if end is None:
-                assert slab.stop <= stored.get_shape()[0], (
-                    f"{stack}[{slab.start}:{slab.stop}] exceeds {stored_name} {stored.get_shape()}"
-                )
+                assert (
+                    slab.stop <= stored.get_shape()[0]
+                ), f"{stack}[{slab.start}:{slab.stop}] exceeds {stored_name} {stored.get_shape()}"
             return stored[slab.start - first : slab.stop - first]
 
     def load_some_hf_weight(self, hf_weight_names: list[str]) -> dict[str, torch.Tensor]:
