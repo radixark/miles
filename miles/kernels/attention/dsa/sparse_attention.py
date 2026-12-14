@@ -32,11 +32,10 @@ except ImportError:
 
 # sgl-flash-mla (FlashMLA 2026.09.30+) defaults to its current kernels, whose sparse prefill is SM100-only;
 # its legacy side is the kernel the older flash_mla build ships, and returns the same natural-log LSE
-_FLASH_MLA_LEGACY_KWARGS = (
-    {"use_legacy": True}
-    if flash_mla_sparse_fwd is not None and "use_legacy" in inspect.signature(flash_mla_sparse_fwd).parameters
-    else {}
+_FLASH_MLA_HAS_LEGACY = (
+    flash_mla_sparse_fwd is not None and "use_legacy" in inspect.signature(flash_mla_sparse_fwd).parameters
 )
+_FLASH_MLA_LEGACY_ARCH_MAJOR = 9
 
 _LOG2_E = 1.4426950408889634
 _LN_2 = 0.6931471805599453
@@ -190,6 +189,12 @@ def _cudnn_backward(q, kv, out, grad_out, indices, lse, attn_sink, sm_scale):
     return dq, grads["dkv"].view(kv.shape), d_sink
 
 
+def _flash_mla_legacy_kwargs(device: torch.device) -> dict:
+    if _FLASH_MLA_HAS_LEGACY and torch.cuda.get_device_capability(device)[0] == _FLASH_MLA_LEGACY_ARCH_MAJOR:
+        return {"use_legacy": True}
+    return {}
+
+
 def _flash_mla_forward(q, kv, indices, attn_sink, sm_scale):
     batch, seq_len, heads, _ = q.shape
     seq_len_kv = kv.shape[1]
@@ -207,7 +212,7 @@ def _flash_mla_forward(q, kv, indices, attn_sink, sm_scale):
         sm_scale,
         d_v=512,
         attn_sink=sink,
-        **_FLASH_MLA_LEGACY_KWARGS,
+        **_flash_mla_legacy_kwargs(q.device),
     )
     out, lse = out[:, :heads].contiguous(), lse[:, :heads] * _LOG2_E
     if attn_sink is not None:
