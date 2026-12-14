@@ -84,6 +84,7 @@ class TestAbort:
         args = Namespace(
             partial_rollout=True,
             dynamo_config=None,
+            sglang=SimpleNamespace(base_args={"api_key": "test-api", "admin_api_key": "test-admin"}),
             sglang_router_ip="router",
             sglang_router_port=30000,
         )
@@ -96,9 +97,11 @@ class TestAbort:
         async def fake_get(url: str) -> dict[str, list[dict[str, str]]]:
             return {"workers": [{"url": "http://healthy"}, {"url": "http://unresponsive"}]}
 
-        async def fake_post(url: str, payload: dict[str, bool]) -> None:
-            posted_urls.append(url)
-            if "unresponsive" in url:
+        async def fake_abort(client) -> None:
+            assert client.api_key == "test-api"
+            assert client.admin_api_key == "test-admin"
+            posted_urls.append(client.server_url)
+            if "unresponsive" in client.server_url:
                 raise ConnectionError("worker cannot answer")
 
         async def fake_agent_abort_hook(hook_args: Namespace) -> None:
@@ -112,13 +115,13 @@ class TestAbort:
         pending = asyncio.create_task(finish_group())
         await asyncio.sleep(0)
         monkeypatch.setattr(inference_rollout_train, "get", fake_get)
-        monkeypatch.setattr(inference_rollout_train, "post", fake_post)
+        monkeypatch.setattr(inference_rollout_train.SGLangApiClient, "abort_all_requests", fake_abort)
         monkeypatch.setattr(inference_rollout_train, "call_agent_abort_hook", fake_agent_abort_hook)
 
         with caplog.at_level(logging.WARNING, logger=inference_rollout_train.__name__):
             aborted_groups = await inference_rollout_train.abort(state, {pending}, rollout_id=17)
 
-        assert posted_urls == ["http://healthy/abort_request", "http://unresponsive/abort_request"]
+        assert posted_urls == ["http://healthy", "http://unresponsive"]
         assert hook_calls == [args]
         assert aborted_groups == [[sample]]
         assert sample.metadata["start_rollout_id"] == 17
