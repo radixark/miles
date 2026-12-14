@@ -196,7 +196,12 @@ def _attention(config: Any, layer: int) -> LayerFlops:
     if kind == "qwen_sparse":
         return _gqa(config, key_cap=config.indexer_budget) + _qsa_indexer(config)
     if _first(config, "kv_lora_rank") is not None:
-        topk = _first(config, "index_topk")
+        dsa = _first(config, "dsa_config")
+        if dsa is not None:
+            dsa_layers = _field(dsa, "dsa_layers")
+            topk = _field(dsa, "index_topk") if dsa_layers is None or layer + 1 in dsa_layers else None
+        else:
+            topk = _first(config, "index_topk")
         attention = _mla(config, key_cap=topk)
         return attention + _dsa_indexer(config) if topk is not None and _runs_indexer(config, layer) else attention
     if kind == "sliding":
@@ -289,15 +294,18 @@ def _runs_indexer(config: Any, layer: int) -> bool:
     pattern = _first(config, "index_topk_pattern")
     if pattern is not None:
         return pattern[layer] == "F"
-    freq = _first(config, "index_topk_freq", default=1)
-    offset = _first(config, "index_skip_topk_offset", default=0)
+    dsa = _first(config, "dsa_config") or config
+    freq = _field(dsa, "index_topk_freq", default=1)
+    offset = _field(dsa, "index_skip_topk_offset", default=0)
     return max(layer - offset + 1, 0) % freq == 0
 
 
 def _dsa_indexer(config: Any) -> LayerFlops:
     hidden = config.hidden_size
-    heads, head_dim = config.index_n_heads, config.index_head_dim
-    pool = _first(config, "index_kpool", default=1)
+    dsa = _first(config, "dsa_config") or config
+    heads = _field(dsa, "index_n_heads", _field(dsa, "index_num_heads"))
+    head_dim = _field(dsa, "index_head_dim")
+    pool = _field(dsa, "index_kpool", default=1)
     projections = 2 * config.q_lora_rank * heads * head_dim + 2 * hidden * head_dim + 2 * hidden * heads
     if pool > 1:
         projections += 2 * hidden * head_dim

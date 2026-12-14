@@ -51,6 +51,8 @@ def _runtime_args(**overrides):
         enable_mtp_training=False,
         dsa_attention_backend=values.get("dsa_attention_backend"),
         routed_expert_qat=values.get("routed_expert_qat"),
+        use_indexer_replay=values.get("use_indexer_replay", False),
+        use_rollout_indexer_replay=values.get("use_rollout_indexer_replay", False),
     )
 
 
