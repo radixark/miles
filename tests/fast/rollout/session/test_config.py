@@ -20,6 +20,7 @@ _ARGS_TO_CONFIG_FIELD = {
     "allow_truncated_continuation": "allow_truncated_continuation",
     "apply_chat_template_kwargs": "apply_chat_template_kwargs",
     "use_rollout_routing_replay": "use_rollout_routing_replay",
+    "use_rollout_routing_replay_forcing": "use_rollout_routing_replay_forcing",
     "use_rollout_indexer_replay": "use_rollout_indexer_replay",
     "rollout_indexer_topk_num_streams": "rollout_indexer_topk_num_streams",
     "replay_layer_splits": "replay_layer_splits",
@@ -39,6 +40,8 @@ _ARGS_TO_CONFIG_FIELD = {
     "rollout_top_logprobs_num": "rollout_top_logprobs_num",
     "rollout_sampling_logprobs_mode": "rollout_sampling_logprobs_mode",
     "rollout_temperature": "rollout_temperature",
+    "multimodal_token_space_processing": "multimodal_token_space_processing",
+    "shared_media_dir": "shared_media_dir",
 }
 
 _CALL_SITE_FIELDS = ("host", "port", "instance_id", "backend_url")
@@ -55,6 +58,7 @@ _DISTINCT_ARGS_VALUES = dict(
     allow_truncated_continuation=True,
     apply_chat_template_kwargs={"enable_thinking": True},
     use_rollout_routing_replay=True,
+    use_rollout_routing_replay_forcing=True,
     use_rollout_indexer_replay=True,
     rollout_indexer_topk_num_streams=11,
     replay_layer_splits=[12, 24, 36],
@@ -74,6 +78,8 @@ _DISTINCT_ARGS_VALUES = dict(
     rollout_top_logprobs_num=32,
     rollout_sampling_logprobs_mode="support",
     rollout_temperature=0.7,
+    multimodal_token_space_processing=True,
+    shared_media_dir="/fake/media",
     use_output_store=False,
     **sglang_router_args("manual"),
 )
@@ -195,6 +201,7 @@ _COMPLETE_CONFIG_KWARGS = dict(
     allow_truncated_continuation=False,
     apply_chat_template_kwargs=None,
     use_rollout_routing_replay=False,
+    use_rollout_routing_replay_forcing=False,
     use_rollout_indexer_replay=False,
     rollout_indexer_topk_num_streams=None,
     use_sampling_support_replay=False,
@@ -214,6 +221,8 @@ _COMPLETE_CONFIG_KWARGS = dict(
     rollout_sampling_logprobs_mode="selected",
     rollout_temperature=1.0,
     output_store_backend_config=None,
+    multimodal_token_space_processing=False,
+    shared_media_dir=None,
     replay_layer_splits=[],
 )
 

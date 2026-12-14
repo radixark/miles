@@ -55,6 +55,22 @@ class GroupedExpertsSpec:
             is_ep=parallel_state.get_expert_model_parallel_world_size() > 1,
         )
         count = 0
+        fc1_ref, fc2_ref = fc1.weight0, fc2.weight0
+        fc1_width = fc1_ref.shape[1]
+        if fc1_ref.dtype == torch.uint8:
+            # The MXFP4 bytes occupy fewer columns than the logical BF16 input; copy .allreduce
+            # so Megatron DDP and checkpoint export treat the expert LoRA params like the host weights.
+            fc1_width = fc1.in_features
+            fc1_ref = fc1_ref.new_empty((), dtype=fc1.params_dtype)
+            fc2_ref = fc2_ref.new_empty((), dtype=fc2.params_dtype)
+            if hasattr(
+                fc1.weight0, "allreduce"
+            ):  # config-access-exempt: Megatron DDP marks expert weights with .allreduce
+                fc1_ref.allreduce = fc1.weight0.allreduce
+            if hasattr(
+                fc2.weight0, "allreduce"
+            ):  # config-access-exempt: Megatron DDP marks expert weights with .allreduce
+                fc2_ref.allreduce = fc2.weight0.allreduce
         fc1_prefix = context.naming.block_prefix(layer, fc1.weight0, list(self.gate_up_hf_leaves))
         # a selector names one expert ("experts.*.w1") or the packed module; shared-outer adapters cover them all
         if self.packed_targets:
@@ -65,8 +81,8 @@ class GroupedExpertsSpec:
             experts.lora_fc1_adapter = LoRAGroupedFC1(
                 hf_prefix=fc1_prefix,
                 hf_leaves=self.gate_up_hf_leaves,
-                reference=fc1.weight0,
-                width=fc1.weight0.shape[1],
+                reference=fc1_ref,
+                width=fc1_width,
                 **common,
             )
             attach_adapter_forward(fc1, experts.lora_fc1_adapter)
@@ -77,7 +93,7 @@ class GroupedExpertsSpec:
             experts.lora_fc2_adapter = LoRAGroupedFC2(
                 hf_prefix=fc2_prefix,
                 hf_leaf=self.down_hf_leaf,
-                reference=fc2.weight0,
+                reference=fc2_ref,
                 width=fc2.weight0.shape[0],
                 **common,
             )
@@ -170,6 +186,13 @@ class ErgoExpertsSpec:
             attach_adapter_forward(host, adapter)
             count += 1
         return count
+
+
+class DeepSeekV4GroupedExpertsSpec(GroupedExpertsSpec):
+    """DeepSeek-V4's routed experts under the raw converter's names, ``ffn.experts.<n>.w1``/``w3`` (gate/up) and
+    ``w2``."""
+
+    hf_block_pattern = r"ffn\.experts\.(?:\d+|\*)"
 
 
 def _sub_expert_delta(delta, index: int, x: torch.Tensor, host: nn.Module, *_host_args) -> torch.Tensor:

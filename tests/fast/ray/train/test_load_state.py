@@ -67,6 +67,7 @@ class TestTrainerControllerLoadState:
             no_load_rng=False,
             finetune=False,
             ckpt_step=None,
+            adapter_no_load_optim=False,
         )
         request = TrainerControllerInitRequest(
             num_rollout=None,
@@ -113,6 +114,7 @@ class TestTrainerCellLoadState:
             no_load_rng=False,
             finetune=False,
             ckpt_step=None,
+            adapter_no_load_optim=False,
         )
         assert await cell.load_state(load) == [7, 7]
 

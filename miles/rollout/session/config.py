@@ -25,6 +25,7 @@ class SessionServerConfig(FrozenStrictBaseModel):
     allow_truncated_continuation: bool
     apply_chat_template_kwargs: dict[str, Any] | None
     use_rollout_routing_replay: bool
+    use_rollout_routing_replay_forcing: bool
     use_rollout_indexer_replay: bool
     rollout_indexer_topk_num_streams: int | None
     use_sampling_support_replay: bool
@@ -45,6 +46,9 @@ class SessionServerConfig(FrozenStrictBaseModel):
     rollout_temperature: float
     # The run's output store with --use-output-store, else None; the server resolves its own local_hostname.
     output_store_backend_config: dict[str, Any] | None
+    # Media on the session path: SGLang expands the placeholders, sources are written to shared_media_dir.
+    multimodal_token_space_processing: bool
+    shared_media_dir: str | None
     # Sent with each output store request; see pp_layer_splits.
     replay_layer_splits: list[int]
 
@@ -66,6 +70,7 @@ def compute_session_server_config(
         allow_truncated_continuation=args.allow_truncated_continuation,
         apply_chat_template_kwargs=args.apply_chat_template_kwargs,
         use_rollout_routing_replay=args.use_rollout_routing_replay,
+        use_rollout_routing_replay_forcing=args.use_rollout_routing_replay_forcing,
         use_rollout_indexer_replay=args.use_rollout_indexer_replay,
         rollout_indexer_topk_num_streams=args.rollout_indexer_topk_num_streams,
         use_sampling_support_replay=args.use_sampling_support_replay,
@@ -87,6 +92,8 @@ def compute_session_server_config(
             args, "rollout_temperature", 1.0
         ),  # config-access-exempt: legacy session inputs omit rollout_temperature
         output_store_backend_config=(output_store_backend_config(args) if args.use_output_store else None),
+        multimodal_token_space_processing=args.multimodal_token_space_processing,
+        shared_media_dir=args.shared_media_dir,
         replay_layer_splits=args.replay_layer_splits,
     )
 

@@ -65,9 +65,9 @@ class SessionServer:
         except LookupError:
             self.proxy, self.proxy_auth = None, None
 
-        # `retract` may recompute earlier rows and must return full R3; all other
-        # pause modes preserve prior rows and can request only the appended R3.
-        self.use_addition_r3 = config.pause_generation_mode != "retract"
+        # Preserve decode-time routing from earlier turns, even when retract
+        # recomputes their prefix with updated weights.
+        self.use_addition_r3 = True
         self._core = setup_session_routes(self.app, self, config, use_addition_r3=self.use_addition_r3)
 
     @asynccontextmanager
@@ -111,11 +111,18 @@ class SessionServer:
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             logger.warning("Proxy transport error for %s %s: %s", request.method, path, exc)
             error_body = json.dumps({"error": f"backend transport error: {type(exc).__name__}: {exc}"}).encode()
+            if isinstance(exc, aiohttp.ClientConnectorError):
+                transport_error = "connect"
+            elif isinstance(exc, aiohttp.ClientError) and not isinstance(exc, TimeoutError):
+                transport_error = "other"
+            else:
+                transport_error = None
             return {
                 "request_body": body,
                 "response_body": error_body,
                 "status_code": 502,
                 "headers": {"content-type": "application/json"},
+                "transport_error": transport_error,
             }
         return {
             "request_body": body,

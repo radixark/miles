@@ -212,6 +212,9 @@ def _delay_split_args(**overrides: Any) -> Namespace:
         balance_by_flops=False,
         allow_partial_train_step=False,
         multi_lora=False,
+        sample_without_loss_has_no_gradient=False,
+        zero_advantage_has_no_gradient=False,
+        score_untrained_samples=False,
     )
     fields.update(overrides)
     return Namespace(**fields)

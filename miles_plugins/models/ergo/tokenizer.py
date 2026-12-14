@@ -10,7 +10,7 @@ import re
 import shutil
 from pathlib import Path
 
-from sglang.srt.entrypoints.openai.encoding_ergo import encode_messages
+from sglang.srt.entrypoints.openai.serving_ergo import encode_messages
 from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
 
 

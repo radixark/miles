@@ -166,6 +166,8 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         if self.args.offload_train:
             self.sleep()
 
+        self._restore_published_weight_version(int(self.args.start_rollout_id))
+
         self.prof.on_init_end()
 
         return int(self.args.start_rollout_id)

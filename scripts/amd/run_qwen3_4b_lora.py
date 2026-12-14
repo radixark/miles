@@ -77,12 +77,10 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
 def _set_rocm_environment() -> None:
     """Preserve the caller's ROCm device selection through Ray startup."""
-    os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES", "1")
-    os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
+    for name in ("RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES", "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"):
+        os.environ.setdefault(name, "1")  # backend-parity-exempt: ray start reads it
     if hip_visible_devices := os.environ.get("HIP_VISIBLE_DEVICES"):
-        os.environ["CUDA_VISIBLE_DEVICES"] = hip_visible_devices
-    # Avoid execute_train's NVIDIA topology probe and disable unsupported NVLink SHARP.
-    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
+        os.environ["CUDA_VISIBLE_DEVICES"] = hip_visible_devices  # backend-parity-exempt: ray start reads it
 
 
 def _resolve_num_gpus(args: ScriptArgs) -> tuple[str, int]:
@@ -215,6 +213,8 @@ def _execute(args: ScriptArgs) -> None:
         train_args=train_args,
         num_gpus_per_node=num_gpus,
         megatron_model_type=args.megatron_model_type,
+        # no NVLink SHARP on ROCm; naming it also spares execute_train's nvidia-smi probe
+        extra_env_vars={"NCCL_NVLS_ENABLE": "0"},
         megatron_path=args.megatron_path,
     )
 

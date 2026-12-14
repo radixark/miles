@@ -44,6 +44,10 @@ class Platform:
     rollout_kv_cache_dtype: str | None = None
     # under --true-on-policy-mode the engine returns log-probs in the trainer's precision (bf16); True: in fp32
     true_on_policy_fp32_logprobs = False
+    # torch_tpu lowers rowwise torch._scaled_mm and 2D x 3D torch._scaled_grouped_mm (--titan-fp8-recipe)
+    titan_fp8_rowwise = False
+    # --titan-params-on-device (host AdamW over device-resident params) is validated on this platform
+    titan_params_on_device = False
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
         torch.cuda.set_device(f"cuda:{local_rank}")
@@ -58,6 +62,10 @@ class Platform:
     def device_name(self) -> str | None:
         """The CUDA device's marketing name (for peak-FLOPs lookup); None without a CUDA device."""
         return torch.cuda.get_device_name() if torch.cuda.is_available() else None
+
+    def optimization_barrier(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Keep the compiler from fusing producer/consumer layouts across `tensor` where needed."""
+        return tensor
 
 
 def _select_platform() -> Platform:

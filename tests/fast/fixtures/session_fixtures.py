@@ -20,6 +20,7 @@ def make_session_server_config(**overrides: Any) -> SessionServerConfig:
         allow_truncated_continuation=False,
         apply_chat_template_kwargs=None,
         use_rollout_routing_replay=False,
+        use_rollout_routing_replay_forcing=False,
         use_rollout_indexer_replay=False,
         rollout_indexer_topk_num_streams=None,
         replay_layer_splits=[],
@@ -40,6 +41,8 @@ def make_session_server_config(**overrides: Any) -> SessionServerConfig:
         rollout_sampling_logprobs_mode="selected",
         rollout_temperature=1.0,
         output_store_backend_config=None,
+        multimodal_token_space_processing=False,
+        shared_media_dir=None,
     )
     defaults.update(overrides)
     return SessionServerConfig(**defaults)

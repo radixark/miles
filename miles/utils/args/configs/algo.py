@@ -1,9 +1,15 @@
+import argparse
+
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.schema import A, Arg, BaseConfig
 
 
 class AlgoConfig(BaseConfig):
     use_critic: bool
+    # Derived in miles_validate_args: a sample whose loss is identically zero, or whose advantage is exactly
+    # zero, cannot change the update. False is the safe value: every sample is trained on.
+    sample_without_loss_has_no_gradient: bool = False
+    zero_advantage_has_no_gradient: bool = False
 
     ref_load: A[
         str | None,
@@ -212,17 +218,21 @@ class AlgoConfig(BaseConfig):
         ),
     ] = False
     skip_actor_forward_only: A[
-        bool,
+        bool | None,
         Arg(
+            action=argparse.BooleanOptionalAction,
             help=(
                 "Skip the standalone Megatron actor forward-only pass. With --use-rollout-logprobs, those log-"
                 "probs remain the old-policy baseline; otherwise detached training log-probs are reused and the"
                 " actor importance log-ratio is exactly 0. This requires a single optimizer step. The skipped "
                 "pass's rollout/log_probs metric is not emitted. Custom model providers and the before-train-"
-                "step hook must not make the training forward differ from the skipped forward."
-            )
+                "step hook must not make the training forward differ from the skipped forward. Left unset, the "
+                "pass is skipped exactly when the arguments show it is redundant (one optimizer step per rollout "
+                "and no option that reads the pass or makes the two forwards differ); "
+                "--no-skip-actor-forward-only always runs it."
+            ),
         ),
-    ] = False
+    ] = None
     # Off-Policy Correction using Importance Sampling: https://fengyao.notion.site/off-policy-rl
     use_tis: A[
         bool,
@@ -263,6 +273,16 @@ class AlgoConfig(BaseConfig):
             )
         ),
     ] = False
+    use_rollout_routing_replay_forcing: A[
+        bool,
+        Arg(
+            help=(
+                "Requires --use-rollout-routing-replay and --use-session-server v1. SGLang reuses the MoE "
+                "routes it first computed for a session's tokens whenever it re-prefills them, and refuses a turn "
+                "whose routes it no longer holds, which aborts that sample. See docs/advanced/miles-router.md."
+            )
+        ),
+    ] = False
     use_indexer_replay: A[
         bool,
         Arg(help="Replay indexer topk decisions for layers with indexers."),
@@ -270,6 +290,18 @@ class AlgoConfig(BaseConfig):
     use_rollout_indexer_replay: A[
         bool,
         Arg(help="Replay indexer topk from rollout during training."),
+    ] = False
+    score_untrained_samples: A[
+        bool,
+        Arg(
+            help=(
+                "Samples that cannot change the gradient (no loss tokens, or a zero advantage under a pure "
+                "policy-gradient loss) are left out of training. With this flag the trainer still scores them, "
+                "forward only, so the rollout/* log-prob metrics and rollout/train_rollout_logprob_abs_diff keep "
+                "covering every sample but at most dp_size - 1, which cannot give every rank the same count. "
+                "Megatron backend without --indep-dp only."
+            )
+        ),
     ] = False
     use_opsm: A[
         bool,

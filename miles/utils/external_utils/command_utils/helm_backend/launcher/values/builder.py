@@ -102,6 +102,7 @@ def _build_run_values(
         inference_engines=entries[INFERENCE_ENGINES_SECTION],
         trainer_engines=entries[TRAINER_ENGINES_SECTION],
         env=dict(plan.env) or None,
+        extra_python_paths=list(plan.extra_python_paths) or None,
         mooncake=MooncakeInfo.section(plan.mooncake_plan) if plan.mooncake_plan is not None else None,
         colocate=colocate,
     )

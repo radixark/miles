@@ -112,12 +112,27 @@ _EXPECTED_AGENT_METADATA = {
 }
 
 
+@pytest.mark.parametrize("renamed", [False, True], ids=["openai-abort", "kimi-k3-server-interrupted"])
 @pytest.mark.parametrize("version", [V1, V2])
-def test_aborted_generation_is_not_committed(version):
+def test_aborted_generation_is_not_committed(version, renamed):
+    """An abort is caught by SGLang's meta_info type too, as the Kimi-K3 wire reports it as server_interrupted."""
+    original_reply = MockSGLangServer._compute_chat_completions_response
+
+    def wire_reply(self, payload: dict) -> dict:
+        response = original_reply(self, payload)
+        choice = response["choices"][0]
+        choice["meta_info"]["finish_reason"] = {"type": "abort", "message": "Abort in waiting queue"}
+        if renamed:
+            choice["finish_reason"] = "server_interrupted"
+        return response
+
     def abort_generation(_prompt: str) -> ProcessResult:
         return ProcessResult(text="partial response", finish_reason="abort")
 
-    with with_mock_server(model_name=_MODEL, process_fn=abort_generation) as backend:
+    with (
+        patch.object(MockSGLangServer, "_compute_chat_completions_response", new=wire_reply),
+        with_mock_server(model_name=_MODEL, process_fn=abort_generation) as backend,
+    ):
         with _serve_session(backend_url=backend.url, hf_checkpoint=_MODEL, version=version) as args:
             session_url = args.session_server_instances[0].url
             session_id = requests.post(f"{session_url}/sessions", timeout=5.0).json()["session_id"]

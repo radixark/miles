@@ -29,6 +29,7 @@ class TestResolvedServerArgs:
             dist_init_addr="127.0.0.1:9000",
             nccl_port=9001,
             host="127.0.0.1",
+            reachable_host="127.0.0.1",
             port=9002,
             disaggregation_bootstrap_port=None,
             base_gpu_id=0,

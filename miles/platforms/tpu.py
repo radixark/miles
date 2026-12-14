@@ -19,8 +19,8 @@ class TpuPlatform(Platform):
     rooted_reduce = False
     # tpu_dist has no PREMUL_SUM
     premul_sum_reduce = False
-    # device to device over the slice's ICI links; a TPU engine shares neither NCCL nor CUDA IPC with the trainer
-    weight_transfer_modes = frozenset({"ici"})
+    # ICI within a shared slice or tpu-sync over DCN across independent slices; TPU engines use neither NCCL nor CUDA IPC
+    weight_transfer_modes = frozenset({"ici", "tpu-sync"})
     # sglang-torchtpu has no --enable-prefill-weight-versions, so its server args lack the key
     prefill_weight_versions = False
     # the tpu compile backend takes static shapes only
@@ -31,6 +31,8 @@ class TpuPlatform(Platform):
     # sglang-torchtpu turns "auto" into an fp8 KV cache without scales, which skews rollout logprobs against the
     # bf16 trainer; fp8 stays available through --sglang-kv-cache-dtype fp8_e4m3
     rollout_kv_cache_dtype = "bfloat16"
+    titan_fp8_rowwise = True
+    titan_params_on_device = True
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
         # touching the device before init_process_group breaks the multi-process rendezvous
@@ -42,3 +44,8 @@ class TpuPlatform(Platform):
 
     def device_name(self) -> str | None:
         return None
+
+    def optimization_barrier(self, tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.device.type == "tpu" and torch.compiler.is_compiling():
+            return torch.tpu.ops.optimization_barrier([tensor])[0]
+        return tensor

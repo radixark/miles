@@ -43,7 +43,7 @@ class HotRestartLaunchGuard(LaunchGuard):
         _delete_observed_job(name=name, namespace=namespace, expected_uid=target.uninstall_job_uid)
 
     def upgrade(
-        self, *, release: str, namespace: str, chart: str | Path, values_files: list[str | Path], ci_run: bool
+        self, *, release: str, namespace: str, chart: str | Path, values_files: list[str | Path], ci_runner: str
     ) -> None:
         if (release, namespace) != (self.target.release, self.target.namespace):
             raise StaleFaultTargetError("The upgrade targets another release")
@@ -52,7 +52,7 @@ class HotRestartLaunchGuard(LaunchGuard):
             namespace=namespace,
             chart=chart,
             values_files=values_files,
-            ci_run=ci_run,
+            ci_runner=ci_runner,
             timeout=GUARDED_UPGRADE_TIMEOUT_SECONDS,
         )
 

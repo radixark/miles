@@ -75,6 +75,7 @@ affinity:
 {{- $identity := dict "MILES_K8S_NAMESPACE" .Release.Namespace "MILES_K8S_RELEASE" .Release.Name -}}
 {{- with .Values.run.launchRecord }}{{- $identity = merge (dict "MILES_SCRIPT_ENV_REPORT" .) $identity }}{{- end }}
 {{- $base := include "miles-common.envBase" . | fromYaml -}}
+{{- with .Values.run.extraPythonPaths }}{{- $_ := set $base "PYTHONPATH" (printf "%s:%s" (join ":" .) $base.PYTHONPATH) }}{{- end }}
 {{- $run := deepCopy (.Values.run.env | default dict) -}}
 {{- toYaml (merge $identity $base $run) }}
 {{- end }}
@@ -94,6 +95,11 @@ affinity:
   valueFrom:
     fieldRef:
       fieldPath: metadata.uid
+{{- /* A command rendered before its pod exists names the address its peers reach it at as $(MILES_POD_IP). */}}
+- name: MILES_POD_IP
+  valueFrom:
+    fieldRef:
+      fieldPath: status.podIP
 {{- end }}
 
 {{- define "miles-run.labelEnv" -}}
@@ -108,20 +114,6 @@ affinity:
   valueFrom:
     fieldRef:
       fieldPath: metadata.annotations['{{ .annotation }}']
-{{- end }}
-
-{{- define "miles-run.shmVolume" -}}
-{{- with .Values.infra.devShm -}}
-- name: dev-shm
-  {{- include "miles-common.volumeSource" . | trim | nindent 2 }}
-{{- end }}
-{{- end }}
-
-{{- define "miles-run.shmVolumeMount" -}}
-{{- with .Values.infra.devShm -}}
-- name: dev-shm
-  mountPath: {{ .mountPath | quote }}
-{{- end }}
 {{- end }}
 
 {{- define "miles-run.containerDefaults" -}}

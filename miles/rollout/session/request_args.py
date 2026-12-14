@@ -28,7 +28,7 @@ from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer, extrac
 from miles.utils.lora.utils import LORA_ADAPTER_NAME, lora_rollout_enabled
 from miles.utils.output_store.plan import FIELDS, OUTPUT_STORE_REQUEST_KEY, REPLAY_LAYER_SPLITS_KEY
 
-DEFAULT_TURN_ARGS_DROP_KEYS = ("input_ids", "messages")
+DEFAULT_TURN_ARGS_DROP_KEYS = ("input_ids", "messages", "mm_placeholder_suffix")
 
 
 def filter_turn_args(
@@ -58,6 +58,8 @@ class ClientResponseIntent:
 
     stream: bool
     logprobs: bool
+    # The server asks for the expanded prompt of a request with media (token_space).
+    return_prompt_token_ids: bool = False
 
 
 @dataclass
@@ -133,6 +135,36 @@ def prepare_chat_request(
     )
 
 
+def fit_reply_to_max_seq_len(request_args: dict[str, Any], *, prompt_len: int, max_seq_len: int | None) -> None:
+    """Cap the rendered request's reply in place so prompt and reply fit the session's ``max_seq_len``.
+
+    ``None`` leaves the request as sent. A prompt that leaves no room for a reply is refused.
+    """
+    if max_seq_len is None:
+        return
+    assert_room_for_reply(prompt_len=prompt_len, max_seq_len=max_seq_len)
+    room = max_seq_len - prompt_len
+    caps = [key for key in ("max_tokens", "max_completion_tokens") if request_args.get(key) is not None]
+    # The session's limit wins over a larger client cap. A client that sent none gets the room left.
+    for key in caps:
+        request_args[key] = min(request_args[key], room)
+    if not caps:
+        request_args["max_tokens"] = room
+    # The limit lowers a client floor above the room too, as SGLang refuses a min_tokens over max_tokens.
+    if request_args.get("min_tokens") is not None:
+        request_args["min_tokens"] = min(request_args["min_tokens"], room)
+
+
+def assert_room_for_reply(*, prompt_len: int, max_seq_len: int) -> None:
+    """Refuse a prompt of ``prompt_len`` tokens that leaves no room for a reply within ``max_seq_len``."""
+    if prompt_len >= max_seq_len:
+        # OpenAI's context-length wording, which agent clients such as litellm match on.
+        raise MessageValidationError(
+            f"This model's maximum context length is {max_seq_len} tokens. However, your request has "
+            f"{prompt_len} input tokens. Please reduce the length of the input messages."
+        )
+
+
 def apply_session_sampling_defaults(
     request_args: dict[str, Any], sampling_defaults: dict[str, Any], *, evaluation: bool = False
 ) -> None:
@@ -159,6 +191,7 @@ def resolve_request_args_by_config(
     """
     # the client's own value decides whether its reply carries logprobs
     client_logprobs = bool(request_args.get("logprobs"))
+    client_return_prompt_token_ids = bool(request_args.get("return_prompt_token_ids"))
     # TITO needs these on every request: agent-side overrides would break token accumulation.
     request_args["logprobs"] = True
     request_args["return_meta_info"] = True
@@ -197,6 +230,19 @@ def resolve_request_args_by_config(
             f"routed_experts_start_len={value!r} is not accepted: R3 offsets are computed by the session server"
         )
     request_args.pop("routed_experts_start_len", None)
+    # The session server sets this key in training; eval engines run without forcing, so eval drops a client key.
+    if not evaluation and (value := request_args.get("routed_experts_session_key")) is not None:
+        raise MessageValidationError(
+            f"routed_experts_session_key={value!r} is not accepted: routing replay forcing keys are set by "
+            "the session server"
+        )
+    request_args.pop("routed_experts_session_key", None)
+    for key in ("mm_token_expansion_start_len", "mm_placeholder_suffix"):
+        if (value := request_args.get(key)) is not None:
+            raise MessageValidationError(
+                f"{key}={value!r} is not accepted: media expansion fields are set by the session server"
+            )
+        request_args.pop(key, None)
     if (value := request_args.get("logprob_start_len")) is not None:
         raise MessageValidationError(
             f"logprob_start_len={value!r} is not accepted: not supported on the session chat path"
@@ -211,4 +257,6 @@ def resolve_request_args_by_config(
         raise MessageValidationError("chat_template_kwargs must be an object")
     if kwargs is not None and "tools" in kwargs:
         raise MessageValidationError("tools belongs at the top level of the request, not in chat_template_kwargs")
-    return request_args, ClientResponseIntent(stream=client_stream, logprobs=client_logprobs)
+    return request_args, ClientResponseIntent(
+        stream=client_stream, logprobs=client_logprobs, return_prompt_token_ids=client_return_prompt_token_ids
+    )

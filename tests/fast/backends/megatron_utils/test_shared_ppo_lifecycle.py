@@ -426,6 +426,23 @@ def test_sleep_is_idempotent(actor_module, monkeypatch):
     assert worker._asleep is True
 
 
+def test_sleep_synchronizes_chunked_optimizer_state_before_pause(actor_module, monkeypatch):
+    from tests.fast.fixtures.args_fixtures import with_backend_values
+
+    worker, saver, _ = _lifecycle_worker(actor_module, monkeypatch, asleep=False)
+    events = []
+    worker.args = with_backend_values(
+        worker.args, chunked_optimizer_state_offload=True, optimizer_state_offload_fraction=1.0
+    )
+    worker.optimizer = Mock()
+    worker.optimizer.synchronize_optimizer_state_for_checkpoint.side_effect = lambda: events.append("sync")
+    saver.pause.side_effect = lambda **_kw: events.append("pause")
+
+    worker.sleep()
+
+    assert events == ["sync", "pause"]
+
+
 def test_wake_up_when_resident_skips_resume_but_restores_groups(actor_module, monkeypatch):
     # A retried attempt can die between wake and sleep: memory stays resident but the
     # process groups may already be gone, so wake_up must restore groups without resuming.

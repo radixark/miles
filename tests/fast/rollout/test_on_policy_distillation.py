@@ -143,6 +143,15 @@ class TestScorePayloadExtraKey:
         assert _score_payload([1, 2, 3], extra_key="train:-:7")["extra_key"] == "train:-:7"
 
 
+class TestScorePayloadPriority:
+    def test_no_priority_leaves_the_payload_without_one(self):
+        assert "priority" not in _score_payload([1, 2, 3])
+
+    @pytest.mark.parametrize("priority", [0, 5])
+    def test_priority_reaches_the_payload_verbatim(self, priority: int):
+        assert _score_payload([1, 2, 3], priority=priority)["priority"] == priority
+
+
 class TestRewardFuncExtraKey:
     TEACHER_URL = "http://teacher/generate"
     STUDENT_URL = "http://student:30000/generate"
@@ -196,6 +205,31 @@ class TestRewardFuncExtraKey:
         await reward_func(self._args(), _sample())
 
         assert "extra_key" not in posted[1][1]
+
+    @pytest.mark.parametrize(argnames="opd_topk_per_position", argvalues=[True, False])
+    @pytest.mark.parametrize(argnames="priority", argvalues=[0, 5])
+    async def test_only_the_student_score_request_carries_request_priority(
+        self, monkeypatch: pytest.MonkeyPatch, opd_topk_per_position: bool, priority: int
+    ) -> None:
+        posted = self._capture_posts(monkeypatch)
+        sample = _sample()
+        sample.request_priority = priority
+        args = self._args()
+        args.opd_topk_per_position = opd_topk_per_position
+
+        await reward_func(args=args, sample=sample)
+
+        assert [url for url, _ in posted] == [self.TEACHER_URL, self.STUDENT_URL]
+        assert "priority" not in posted[0][1]
+        assert posted[1][1]["priority"] == priority
+
+    async def test_unset_request_priority_omits_priority_on_student_score(self, monkeypatch):
+        posted = self._capture_posts(monkeypatch)
+
+        await reward_func(self._args(), _sample())
+
+        assert "priority" not in posted[0][1]
+        assert "priority" not in posted[1][1]
 
 
 # ---------------------------------------------------------------------------

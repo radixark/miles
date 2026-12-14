@@ -6,6 +6,7 @@ from miles.utils.external_utils.command_utils.base_backend import (
     ExecuteTrainConfig,
     ExecuteTrainRequest,
     LaunchGuard,
+    resolve_extra_env_vars,
 )
 from miles.utils.external_utils.command_utils.common import (
     MOONCAKE_BACKEND_NAME,
@@ -63,9 +64,12 @@ class RayCommandBackend(BaseCommandBackend):
         if (f := request.before_ray_job_submit) is not None:
             f()
 
-        runtime_env_vars = train_env_vars(request, self._ray_env_vars(master_addr=master_addr), config=config)
+        job_env_vars = resolve_extra_env_vars(request.extra_env_vars, config)
+        runtime_env_vars = train_env_vars(
+            request, self._ray_env_vars(master_addr=master_addr, job_env_vars=job_env_vars), config=config
+        )
         runtime_env_vars["PYTHONPATH"] = _pythonpath_with_sources(
-            request.megatron_path, runtime_env_vars.get("PYTHONPATH")
+            request.megatron_path, runtime_env_vars.get("PYTHONPATH"), leading=request.extra_python_paths
         )
 
         if get_bool_env_var("MILES_SCRIPT_ENABLE_RAY_SUBMIT", "1"):
@@ -130,10 +134,13 @@ class RayCommandBackend(BaseCommandBackend):
         )
         return int(output) > 0
 
-    def _ray_env_vars(self, master_addr: str) -> dict[str, str]:
+    def _ray_env_vars(self, master_addr: str, *, job_env_vars: dict[str, str]) -> dict[str, str]:
         return {
-            # a get() default is evaluated eagerly, which would probe even when already decided
-            "NCCL_NVLS_ENABLE": os.environ.get("NCCL_NVLS_ENABLE") or str(int(self._check_has_nvlink())),
+            # a get() default is evaluated eagerly, which would probe even when already decided; the job env
+            # outranks this value in train_env_vars anyway, so naming it there is enough to skip the probe
+            "NCCL_NVLS_ENABLE": job_env_vars.get("NCCL_NVLS_ENABLE")
+            or os.environ.get("NCCL_NVLS_ENABLE")
+            or str(int(self._check_has_nvlink())),
             **{
                 k: os.environ[k]
                 for k in ("NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME", "NCCL_DEBUG", "NCCL_DEBUG_FILE")

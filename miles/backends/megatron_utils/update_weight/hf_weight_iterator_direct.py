@@ -24,6 +24,7 @@ from miles.backends.megatron_utils.update_weight.hf_weight_iterator import (
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.utils.distributed_utils import get_gloo_group
+from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, is_mxfp4_compressed_target
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.types import ParamInfo
@@ -71,8 +72,13 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             groups = ([parallel.pp] if self.placement.gather_pp else []) + [combined]
             # Pack each owner's share first so a round can quantize on every EDP
             # replica, even when the complete local expert set spans many batches.
+            dequantize_mxfp4 = not (
+                is_mxfp4_compressed_target(self.quantization_config) and bool(self.packed_weight_basenames)
+            )
             owner_batches = [
-                _pack_param_infos_by_size(self.args, infos, size_multiplier=ep_size * edp.size)
+                _pack_param_infos_by_size(
+                    self.args, infos, size_multiplier=ep_size * edp.size, dequantize_mxfp4=dequantize_mxfp4
+                )
                 for infos in owner_infos
             ]
             self._expert_batches = [
@@ -263,13 +269,17 @@ def _gather_megatron_expert_batch(
 
 
 def _pack_param_infos_by_size(
-    args: Namespace, param_infos: list[ParamInfo], *, size_multiplier: int = 1
+    args: Namespace, param_infos: list[ParamInfo], *, size_multiplier: int = 1, dequantize_mxfp4: bool = False
 ) -> list[list[ParamInfo]]:
     """Greedy size packing into gather batches ≤ update_weight_buffer_size."""
     batches: list[list[ParamInfo]] = [[]]
     buffer_size = 0
     for info in param_infos:
-        size = _get_param_full_size(info) * size_multiplier
+        size = _get_param_full_size(info)
+        if dequantize_mxfp4 and info.dtype == torch.uint8:
+            # Packed MXFP4 rows (K/2 + K/G bytes) expand to BF16 (2K bytes) before gathering.
+            size = (size * 4 * MXFP4_GROUP_SIZE) // (MXFP4_GROUP_SIZE + 2)
+        size *= size_multiplier
         if buffer_size + size > args.update_weight_buffer_size and batches[-1]:
             batches.append([])
             buffer_size = 0

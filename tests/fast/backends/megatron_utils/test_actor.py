@@ -393,3 +393,36 @@ class TestUpdateWeightsFaultHookContext:
         reach_fault_hook(FaultHookName.TRAINER_WEIGHT_UPDATE_BEFORE_ALL_GATHER)
 
         assert log == []
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_post_save_hook_finalizes_async_save_on_every_rank(
+    actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch, rank: int
+) -> None:
+    """Megatron's async-save finalize is a collective, so a post-save hook must not limit it to rank 0."""
+    import megatron.training.checkpointing as megatron_checkpointing
+
+    import miles.utils.function_registry as function_registry
+
+    events: list[str] = []
+    actor = object.__new__(actor_module.MegatronTrainRayActor)
+    actor.args = SimpleNamespace(
+        debug_rollout_only=False,
+        save_hf=None,
+        custom_megatron_post_save_hook_path="hook.path",
+        backend=SimpleNamespace(async_save=True, save="/ckpt"),
+    )
+    actor.role = "actor"
+    actor._heartbeat = Mock()
+    actor.model = actor.optimizer = actor.opt_param_scheduler = actor.adapter_slots = None
+    actor._schedule_first_rollout = None
+    monkeypatch.setattr(actor_module, "save", lambda *args, **kwargs: events.append("save"))
+    monkeypatch.setattr(actor_module, "maybe_finalize_async_save", lambda blocking: events.append("finalize"))
+    monkeypatch.setattr(actor_module, "compute_custom_function_config", lambda args, path: None)
+    monkeypatch.setattr(actor_module.dist, "get_rank", lambda: rank)
+    monkeypatch.setattr(megatron_checkpointing, "get_checkpoint_name", lambda *args, **kwargs: "/ckpt/iter_3")
+    monkeypatch.setattr(function_registry, "load_function", lambda path: lambda *args: events.append("hook"))
+
+    actor.save_model(rollout_id=3)
+
+    assert events == ["finalize", "save", "finalize", *(["hook"] if rank == 0 else [])]

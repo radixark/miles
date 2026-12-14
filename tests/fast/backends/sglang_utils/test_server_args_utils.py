@@ -61,6 +61,20 @@ _FIELDS_WITHOUT_A_RENDERABLE_CLI: dict[str, str] = {
     "grpc_worker_threads": (
         "Env-only (SGLANG_GRPC_WORKER_THREADS) and declared Arg(no_cli=True); sglang registers no CLI option for it."
     ),
+    "disable_cuda_graph": (
+        "Declared Arg(no_cli=True); SGLang 1.0 registers --disable-cuda-graph only to reject it "
+        "(REMOVED_FLAGS: use --disable-decode-cuda-graph --disable-prefill-cuda-graph)."
+    ),
+    "_max_running_requests_explicitly_set": (
+        "Derived during resolution and declared Arg(no_cli=True); sglang registers no CLI option for it."
+    ),
+    "speculative_dflash_draft_kv_ring": (
+        "Resolved from SGLANG_ENABLE_DFLASH_DRAFT_KV_RING and declared Arg(no_cli=True); "
+        "sglang registers no CLI option for it."
+    ),
+    "decode_state_free_radix_default": (
+        "Set by model overrides and declared Arg(no_cli=True); sglang registers no CLI option for it."
+    ),
     "cuda_graph_config": (
         "The CLI parses a validated per-phase JSON object while ServerArgs holds a CudaGraphConfig "
         "instance, so no generically rendered token parses back to the same value."
@@ -101,6 +115,7 @@ def _server_args(
         dist_init_addr=dist_init_addr,
         nccl_port=20031,
         host="10.0.0.1",
+        reachable_host="10.0.0.1",
         port=30000,
         worker_type=worker_type,
         disaggregation_bootstrap_port=disaggregation_bootstrap_port,
@@ -137,11 +152,11 @@ class TestServerArgsToArgv:
     def test_the_identity_flags_are_always_rendered_exactly_once(self):
         """Model path, addressing, and device must stay explicit even at CLI defaults."""
         argv = server_args_to_argv(_server_args())
-        for flag in ("--trust-remote-code", "--model-path", "--host", "--port", "--device", "--moe-a2a-backend"):
+        for flag in ("--trust-remote-code", "--model-path", "--host", "--port", "--device"):
             assert argv.count(flag) == 1
 
-    def test_a_default_moe_a2a_backend_is_rendered_explicitly(self):
-        """sglang tells an explicit `--moe-a2a-backend none` from the default, so the default must still render."""
+    def test_an_explicit_none_moe_a2a_backend_is_rendered(self):
+        """Keep an explicit all-reduce selection distinct from the unspecified backend."""
         server_args = _server_args()
         server_args["moe_a2a_backend"] = "none"
         argv = server_args_to_argv(server_args)
@@ -194,8 +209,7 @@ class TestServerArgsToArgv:
         server_args = _server_args(
             args=_args(
                 rollout_num_gpus_per_engine=2,
-                sglang_dp_size=2,
-                sglang_enable_dp_attention=True,
+                sglang_attn_dp_size=2,
                 sglang_chunked_prefill_size=4096,
                 sglang_schedule_conservativeness=1.0,
             ),
@@ -256,7 +270,6 @@ class TestSglangPrefixedPassthrough:
             pytest.param("fp4_gemm_runner_backend", "marlin", id="cli-name-renamed-field"),
             pytest.param("preferred_sampling_params", {"temperature": 0.7}, id="json-parsed-field"),
             pytest.param("dllm_fdfo", False, id="boolean-optional-action-set-to-false"),
-            pytest.param("disable_cuda_graph", True, id="field-reachable-only-by-a-legacy-alias"),
         ],
     )
     def test_a_prefixed_user_flag_reaches_the_engine_command(self, field_name: str, value: Any) -> None:
@@ -354,7 +367,7 @@ def _scalar_candidates(*, action: argparse.Action, default_value: object) -> lis
     if action.type in (str, None):
         return ["other-sweep-value" if default_value == "sweep-value" else "sweep-value"]
 
-    return [1, "sweep-value", 1.0]
+    return [1, "sweep-value", 1.0, True]
 
 
 def test_the_sweep_leaves_the_environment_as_it_found_it():

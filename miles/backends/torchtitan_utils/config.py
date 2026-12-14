@@ -16,7 +16,7 @@ from torchtitan.components.optim import AdamW, LRSchedulersContainer, Optim, Opt
 from torchtitan.config import TrainingConfig
 from torchtitan.config.configs import DebugConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.transform import ContextParallelTransform
+from torchtitan.config.transform import ContextParallelTransform, TokenDispatcherTransform
 from torchtitan.config.transform.apply import transform_model_config_
 from torchtitan.distributed.activation_remat import FullActivationRematConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName
@@ -31,8 +31,10 @@ from torchtitan.models.common.moe import MoE, RoutedExperts
 from torchtitan.models.common.multimodal import MultimodalModel
 
 from miles import platforms
-from miles.backends.torchtitan_utils import lora
+from miles.backends.torchtitan_utils import float8, lora
+from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
 from miles.backends.torchtitan_utils.components import TiedCheckpointManager
+from miles.backends.torchtitan_utils.hf_weight_iterator import adapter_splits_experts_per_rank
 from miles.backends.torchtitan_utils.loss import RLLossAdapter
 from miles.backends.torchtitan_utils.trainer import TitanTrainer
 from miles.utils.args.runtime import TrainerConfig
@@ -77,6 +79,8 @@ def build_model_config(
     _disable_load_balancing(model)
     if not platforms.current_platform.grouped_mm:
         _use_neuron_routed_experts(model, seq_len=args.backend.seq_length)
+    if parallelism.expert_parallel_degree > 1 and not platforms.current_platform.dynamic_shapes:
+        model = transform_model_config_(model, [TokenDispatcherTransform(dispatcher=AllGatherTokenDispatcher)])
     if not platforms.current_platform.flex_attention:
         _replace_inner_attention(model)
         _check_gated_delta_runs_without_tp(model, tp=parallelism.tensor_parallel_degree)
@@ -542,6 +546,21 @@ def _prepare_blocks_for_compile(model: BaseModel.Config) -> None:
             linear.inplace_wgrad_accum = False
 
 
+def _tpu_sync_splits_experts(model: BaseModel.Config) -> bool:
+    """Whether ``model`` has routed experts whose state_dict_adapter splits them per rank."""
+    has_routed_experts = any(
+        True for layer in model.layers for _ in layer.traverse(RoutedExperts.Config, recurse=True)
+    )
+    if not has_routed_experts:
+        return False
+    adapter_cls = getattr(
+        type(model)._owner, "state_dict_adapter_cls", None
+    )  # config-access-exempt: model classes without HF checkpoint conversion omit state_dict_adapter_cls
+    if adapter_cls is None:
+        return False
+    return adapter_splits_experts_per_rank(adapter_cls(model, None))
+
+
 def build_trainer_config(
     args: TrainerConfig,
     *,
@@ -553,19 +572,43 @@ def build_trainer_config(
     if args.backend.optimizer != "adam":
         raise ValueError(f"torchtitan backend supports --optimizer adam, got {args.backend.optimizer!r}")
 
-    ties_embeddings = load_hf_config(hf_assets_path).tie_word_embeddings
+    params_on_device = args.backend.titan_params_on_device
+    hf_config = load_hf_config(hf_assets_path)
+    ties_embeddings = hf_config.tie_word_embeddings
     if ties_embeddings and args.backend.pipeline_model_parallel_size > 1:
         raise ValueError(
             "the checkpoint ties lm_head to the embedding, which torchtitan cannot do across pipeline "
             "stages: it would train a separate lm_head that the HF export then has no tensor to ship "
             "into. Use --pipeline-model-parallel-size 1 or an untied checkpoint."
         )
+    if args.backend.titan_fp8_recipe is not None:
+        quant_config = hf_config.to_dict().get("quantization_config")
+        if isinstance(quant_config, dict):
+            raise ValueError(
+                f"--hf-checkpoint {hf_assets_path} is pre-quantized "
+                f"(quant_method={quant_config.get('quant_method')!r}); --titan-fp8-recipe trains BF16 weights with "
+                "dynamic rowwise FP8 GEMMs and exports BF16 weights over ICI, so pass an unquantized BF16 checkpoint "
+                "(and serve it with --quantization fp8 --tpu-fp8-runtime channelwise)"
+            )
 
     parallelism = _parallelism_config(args)
     model = build_model_config(args, parallelism=parallelism, hf_assets_path=hf_assets_path)
+    if args.update_weight_transfer_mode == "tpu-sync" and _tpu_sync_splits_experts(model):
+        adapter_cls = type(model)._owner.state_dict_adapter_cls
+        raise ValueError(
+            f"tpu-sync weight transfer does not support {adapter_cls.__name__}: its state_dict_adapter splits "
+            "MoE routed experts per rank, so trainer ranks emit different HF weight manifests."
+        )
     model.enable_weight_tying = ties_embeddings
     if ties_embeddings:
         logger.info("Checkpoint ties lm_head to the embedding; excluding lm_head.weight from the HF export")
+    if args.backend.titan_fp8_recipe is not None:
+        float8.apply_float8_to_model_config(
+            model,
+            recipe_name=args.backend.titan_fp8_recipe,
+            filter_fqns=args.backend.titan_fp8_filter_fqns,
+            tp_degree=parallelism.tensor_parallel_degree,
+        )
     if with_lora:
         model = lora.convert_model_config(
             model, hf_targets=args.hf_lora_targets, rank=args.lora_rank, alpha=args.lora_alpha
@@ -584,6 +627,7 @@ def build_trainer_config(
         hf_assets_path=hf_assets_path,
         compile_backend=compile_backend,
         true_on_policy=args.true_on_policy_mode,
+        params_on_device=params_on_device,
         output_dir=os.path.join(
             args.backend.save or tempfile.mkdtemp(prefix="miles-torchtitan-"), "torchtitan", dump_subdir
         ),
@@ -593,7 +637,7 @@ def build_trainer_config(
             max_context_length=args.backend.seq_length,
             mixed_precision_reduce=args.backend.titan_fsdp_reduce_dtype,
             steps=max(lr_total_steps, 1),
-            enable_cpu_offload=args.backend.optimizer_cpu_offload,
+            enable_cpu_offload=args.backend.optimizer_cpu_offload and not params_on_device,
             disable_cuda_graphs=True,
         ),
         optim=_optim_config(args),

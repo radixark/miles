@@ -689,16 +689,16 @@ def _train(args: ScriptArgs):
     if args.model_name == "DeepSeek-V4-Pro-FP8":
         sglang_world_size = 32
         sglang_tp_size = 32
-        sglang_dp_size = 32
+        sglang_attn_dp_size = 32
         sglang_ep_size = 32
     elif args.hardware in ("GB200", "GB300"):
         # Grace, prefer tp=8. tp=4 causes CPU OOM when colocate
         sglang_world_size = sglang_tp_size = sglang_ep_size = min(args.rollout_num_gpus, 8)
-        sglang_dp_size = 1
+        sglang_attn_dp_size = 1
     else:
         sglang_world_size = 4
         sglang_tp_size = 4
-        sglang_dp_size = 1
+        sglang_attn_dp_size = 1
         sglang_ep_size = 4
     assert (
         sglang_world_size <= args.rollout_num_gpus
@@ -710,7 +710,7 @@ def _train(args: ScriptArgs):
         f"--sglang-fp8-gemm-backend {sglang_fp8_gemm_backend} "
         f"--sglang-moe-runner-backend {sglang_moe_runner_backend} "
         f"--sglang-tp-size {sglang_tp_size} "
-        f"--sglang-dp-size {sglang_dp_size} "
+        f"--sglang-attn-dp-size {sglang_attn_dp_size} "
         f"--sglang-ep-size {sglang_ep_size} "
         "--router-health-success-threshold 1 "
         "--router-health-check-interval-secs 15 "
@@ -718,7 +718,6 @@ def _train(args: ScriptArgs):
     )
     if args.model_name == "DeepSeek-V4-Pro-FP8":
         sglang_args += (
-            "--sglang-enable-dp-attention "
             "--sglang-cuda-graph-max-bs-decode 8 "
             "--sglang-moe-a2a-backend deepep "
             "--sglang-deepep-mode low_latency "

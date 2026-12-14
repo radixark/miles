@@ -222,6 +222,8 @@ async def _run_inference_step(
         "sampling_params": sampling_params,
         "return_logprob": True,
     }
+    if sample.request_priority is not None:
+        payload["priority"] = sample.request_priority
     if image_data:
         payload["image_data"] = image_data
     record_routed_experts = mm_token_expansion_start_len is not None and args.use_rollout_routing_replay
