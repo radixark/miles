@@ -33,6 +33,7 @@ class _LoadingTrainer:
                 role="actor",
                 checkpointing_context=None,
                 resume_from_ckpt=request.ckpt_load_config.resume_from_ckpt,
+                adapter_no_load_optim=request.ckpt_load_config.adapter_no_load_optim,
             )
         return [result.start_rollout_id]
 

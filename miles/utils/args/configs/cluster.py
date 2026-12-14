@@ -107,7 +107,7 @@ class ClusterConfig(BaseConfig):
         ),
     ] = None
     rollout_num_gpus_per_engine: A[
-        int, Arg(help="Number of GPUs per inference engine, just like the tp_size in sglang.")
+        int, Arg(help="Number of GPUs per inference engine: SGLang's tp_size times --sglang-pp-size.")
     ] = 1
     num_gpus_per_node: A[
         int,
@@ -196,7 +196,9 @@ class ClusterConfig(BaseConfig):
                 "dist_muon: the disk backend for --chunked-optimizer-state-offload, so pass that "
                 "plus a non-zero --optimizer-state-offload-fraction. --optimizer-cpu-offload is "
                 "Adam-only. This bounds host residency, not the GPU restore window -- for that "
-                "set --optimizer-state-offload-chunk-size-mb, which Megatron warns about at 0."
+                "set --optimizer-state-offload-chunk-size-mb, which Megatron warns about at 0.\n"
+                "torchtitan: with --optimizer-cpu-offload, the host-resident Adam moments live in "
+                "unlinked files instead of anonymous RAM; the step still runs on the CPU."
             )
         ),
     ] = False
@@ -219,6 +221,21 @@ class ClusterConfig(BaseConfig):
             ),
         ),
     ] = "fp32"
+    stream_optimizer_state_page_cache_mb: A[
+        int | None,
+        Arg(
+            help=(
+                "Per-rank cap (MiB) on the streamed Adam state that may sit in the host page cache "
+                "waiting to be written back. With a cap, a writer thread writes back and drops each "
+                "flushed bucket off the step's critical path, a flush waits only while more than the "
+                "cap is still waiting, and the step finishes its writeback before returning, so none "
+                "of the store's files stay cached past a step and the next step reads them from disk. "
+                "Unset leaves the cache to the kernel, which is fastest when host RAM holds the whole "
+                "state, but a colocated run then races that cache at every pinned allocation. "
+                "Initialization never leaves its writes cached either way."
+            ),
+        ),
+    ] = None
     offload_train_disk_dir: A[
         str | None,
         Arg(
@@ -244,6 +261,18 @@ class ClusterConfig(BaseConfig):
             )
         ),
     ] = 256
+    offload_train_retain_host_backup: A[
+        bool,
+        Arg(
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "Megatron with --offload-train to cpu: keep torch_memory_saver's pinned host backup allocated across "
+                "offloads. By default every offload allocates and page-locks a fresh host buffer for the whole "
+                "trainer state and every onload frees it, which caps the copies at a few GiB/s; a retained buffer "
+                "moves at the link rate. Holds the trainer state's size in pinned host memory for the whole run."
+            ),
+        ),
+    ] = False
     colocate_memory_peak_device: A[
         str,
         Arg(

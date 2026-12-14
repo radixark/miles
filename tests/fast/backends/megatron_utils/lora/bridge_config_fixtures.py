@@ -5,6 +5,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from tests.fast.fixtures.bridge_precision_fixtures import BRIDGE_PRECISION_ARG_DEFAULTS
 from transformers import LlamaConfig
 
 
@@ -54,7 +55,9 @@ def bridge_provider(monkeypatch: pytest.MonkeyPatch, bridge_sdk: Mock) -> _Provi
     fusions.validate_rope_fusion_compatibility = lambda provider: False
     conversion = ModuleType("megatron.bridge.models.conversion.model_bridge")
     conversion._megatron_local_name_to_global = Mock(side_effect=AssertionError("No model weights are converted"))
-    for module in (config, fusions, conversion):
+    peft_utils = ModuleType("megatron.bridge.peft.utils")
+    peft_utils.enable_expert_parallel_grad_sync_in_finalize = lambda model: None
+    for module in (config, fusions, conversion, peft_utils):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     return provider
 
@@ -71,6 +74,7 @@ def bridge_args(tmp_path: Path) -> Namespace:
         vocab_size=8,
     ).save_pretrained(tmp_path)
     backend = Namespace(
+        **BRIDGE_PRECISION_ARG_DEFAULTS,
         tensor_model_parallel_size=2,
         pipeline_model_parallel_size=3,
         expert_model_parallel_size=4,
@@ -91,6 +95,7 @@ def bridge_args(tmp_path: Path) -> Namespace:
         moe_router_use_torch_mm=True,
         decoder_first_pipeline_num_layers=2,
         decoder_last_pipeline_num_layers=3,
+        pipeline_model_parallel_layout=None,
         optimizer="adam",
         accumulate_allreduce_grads_in_fp32=True,
         dsa_kernel_backend="flash_mla",

@@ -18,11 +18,15 @@ from typing import Any
 import orjson
 
 from miles.rollout.generate_utils.rollout_topk_logprobs import configure_rollout_topk_logprobs_request
-from miles.rollout.generate_utils.sampling_mask import validate_sampling_support_request
+from miles.rollout.generate_utils.sampling_mask import (
+    configure_sampling_mask_request,
+    validate_sampling_support_request,
+)
 from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.errors import MessageValidationError
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer, extract_template_args
 from miles.utils.lora.utils import LORA_ADAPTER_NAME, lora_rollout_enabled
+from miles.utils.output_store.plan import FIELDS, OUTPUT_STORE_REQUEST_KEY, REPLAY_LAYER_SPLITS_KEY
 
 DEFAULT_TURN_ARGS_DROP_KEYS = ("input_ids", "messages")
 
@@ -111,9 +115,52 @@ def prepare_chat_request(
             request_args["return_sampling_mask"] = True
         else:
             request_args.pop("return_sampling_mask", None)
+    # The launch flag owns the output store, as it owns the replay outputs, and the run's pipeline layout owns the
+    # layer splits: a client's values are replaced.
+    request_args.pop(OUTPUT_STORE_REQUEST_KEY, None)
+    request_args.pop(REPLAY_LAYER_SPLITS_KEY, None)
+    if (
+        config.output_store_backend_config is not None
+        and not evaluation
+        and any(request_args.get(field.request_key) for field in FIELDS)
+    ):
+        request_args[OUTPUT_STORE_REQUEST_KEY] = True
+        if config.replay_layer_splits:
+            request_args[REPLAY_LAYER_SPLITS_KEY] = list(config.replay_layer_splits)
+    configure_sampling_mask_request(request_args)
     return PreparedChatRequest(
         body=request_args, template_args=extract_template_args(request_args), response_intent=response_intent
     )
+
+
+def fit_reply_to_max_seq_len(request_args: dict[str, Any], *, prompt_len: int, max_seq_len: int | None) -> None:
+    """Cap the rendered request's reply in place so prompt and reply fit the session's ``max_seq_len``.
+
+    ``None`` leaves the request as sent. A prompt that leaves no room for a reply is refused.
+    """
+    if max_seq_len is None:
+        return
+    assert_room_for_reply(prompt_len=prompt_len, max_seq_len=max_seq_len)
+    room = max_seq_len - prompt_len
+    caps = [key for key in ("max_tokens", "max_completion_tokens") if request_args.get(key) is not None]
+    # The session's limit wins over a larger client cap. A client that sent none gets the room left.
+    for key in caps:
+        request_args[key] = min(request_args[key], room)
+    if not caps:
+        request_args["max_tokens"] = room
+    # The limit lowers a client floor above the room too, as SGLang refuses a min_tokens over max_tokens.
+    if request_args.get("min_tokens") is not None:
+        request_args["min_tokens"] = min(request_args["min_tokens"], room)
+
+
+def assert_room_for_reply(*, prompt_len: int, max_seq_len: int) -> None:
+    """Refuse a prompt of ``prompt_len`` tokens that leaves no room for a reply within ``max_seq_len``."""
+    if prompt_len >= max_seq_len:
+        # OpenAI's context-length wording, which agent clients such as litellm match on.
+        raise MessageValidationError(
+            f"This model's maximum context length is {max_seq_len} tokens. However, your request has "
+            f"{prompt_len} input tokens. Please reduce the length of the input messages."
+        )
 
 
 def apply_session_sampling_defaults(
@@ -180,6 +227,13 @@ def resolve_request_args_by_config(
             f"routed_experts_start_len={value!r} is not accepted: R3 offsets are computed by the session server"
         )
     request_args.pop("routed_experts_start_len", None)
+    # The session server sets this key in training; eval engines run without forcing, so eval drops a client key.
+    if not evaluation and (value := request_args.get("routed_experts_session_key")) is not None:
+        raise MessageValidationError(
+            f"routed_experts_session_key={value!r} is not accepted: routing replay forcing keys are set by "
+            "the session server"
+        )
+    request_args.pop("routed_experts_session_key", None)
     if (value := request_args.get("logprob_start_len")) is not None:
         raise MessageValidationError(
             f"logprob_start_len={value!r} is not accepted: not supported on the session chat path"

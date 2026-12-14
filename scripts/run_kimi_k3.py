@@ -482,6 +482,8 @@ def _train(args: ScriptArgs) -> None:
     misc_args += "--check-weight-update-skip-list vision_tower. mm_projector. --check-weight-update-allow-quant-error "
     if args.check_weight_update_equal:
         misc_args += "--check-weight-update-equal "
+    # the adapter checkpoint stores Adam state, and debug_minimal trains with SGD
+    assert args.skip_saving or not (is_debug and is_lora), "debug_minimal LoRA cannot --save; pass --skip-saving"
     if not args.skip_saving:
         misc_args += f"--save {args.save_dir}/{args.run_id} --save-interval 50 "
 
@@ -509,7 +511,6 @@ def _train(args: ScriptArgs) -> None:
     )
     extra_env_vars = {
         "NCCL_TIMEOUT": "3600",
-        "PYTHONPATH": os.pathsep.join((str(Path(__file__).resolve().parents[1]), args.sglang_path)),
         "SGLANG_JIT_ROUTE_RADIX": "1",
         # sglang's membind pins the whole TMS host backup to one NUMA node, which cannot hold it
         "SGLANG_NUMA_BIND_V2": os.environ.get("SGLANG_NUMA_BIND_V2", "0"),
@@ -530,6 +531,8 @@ def _train(args: ScriptArgs) -> None:
         num_gpus_per_node=args.num_gpus_per_node,
         megatron_model_type=args.megatron_model_type,
         extra_env_vars=extra_env_vars,
+        # a tree missing where the job runs, as the default is in the image, leaves the image's sglang in charge
+        extra_python_paths=[args.sglang_path],
         megatron_path=args.megatron_path,
     )
 

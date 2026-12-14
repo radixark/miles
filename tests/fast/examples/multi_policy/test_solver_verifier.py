@@ -238,10 +238,12 @@ class TestBuildVerifierSample:
 
     def test_the_kv_cache_namespace_is_carried_over(self):
         """The verifier sample never passes the stamping point itself, so it inherits the solver's namespace."""
-        solver = Sample(prompt=[dict(role="user", content="q")], kv_cache_namespace="train:-:7")
+        solver = Sample(prompt=[dict(role="user", content="q")], kv_cache_namespace="train:-:7", request_priority=0)
         solver.response = "#### 18"
 
-        assert solver_verifier._build_verifier_sample(solver).kv_cache_namespace == "train:-:7"
+        verifier = solver_verifier._build_verifier_sample(solver)
+        assert verifier.kv_cache_namespace == "train:-:7"
+        assert verifier.request_priority == 0
 
 
 class TestExtractQuestion:
@@ -353,11 +355,13 @@ class TestGeneratePayloads:
         monkeypatch.setattr(single_turn, "post", fake_post)
         generate_input = _make_input(prompt=[dict(role="user", content="What is 9 + 9?")], label="#### 18")
         generate_input.sample.kv_cache_namespace = "train:-:7"
+        generate_input.sample.request_priority = 0
 
         await solver_verifier.generate(generate_input)
 
         assert [url for url, _ in payloads] == [SOLVER_URL, VERIFIER_URL]
         assert [payload["extra_key"] for _, payload in payloads] == ["train:-:7"] * 2
+        assert [payload["priority"] for _, payload in payloads] == [0, 0]
 
 
 class TestTheLauncherLeavesThePromptAsMessages:

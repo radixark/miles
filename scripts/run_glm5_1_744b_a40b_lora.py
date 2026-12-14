@@ -96,7 +96,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     rollout_batch_size: int = 4
     n_samples_per_prompt: int = 4
     rollout_max_response_len: int = 0  # 0 => per-task default (gsm8k 512, dapo-math 4096)
-    # emitted as --seq-length + --rollout-max-context-len when > 0
+    # emitted as --seq-length + --max-seq-len when > 0
     seq_window: int = 0
     global_batch_size: int = 16
 
@@ -246,9 +246,9 @@ def _train(args: ScriptArgs):
         _kv = "--sglang-kv-cache-dtype fp8_e4m3 " if args.fp8_rollout else ""
         sglang_args = (
             f"--rollout-num-gpus-per-engine {_eng} --sglang-mem-fraction-static {args.sglang_mem_fraction_static} "
-            f"--sglang-enable-dp-attention --sglang-ep-size {_eng} --sglang-dp-size {_eng} "
+            f"--sglang-ep-size {_eng} --sglang-attn-dp-size {_eng} "
             "--sglang-moe-dense-tp-size 1 --sglang-enable-dp-lm-head "
-            f"--sglang-attention-backend nsa --sglang-dsa-decode-backend {_decode} "
+            f"--sglang-attention-backend dsa --sglang-dsa-decode-backend {_decode} "
             f"--sglang-dsa-prefill-backend flashmla_sparse --sglang-page-size 64 {_kv}"
             f"--sglang-cuda-graph-max-bs-decode {_cg} --sglang-max-running-requests 512 "
             f"--sglang-chunked-prefill-size {2048 * _eng} --sglang-watchdog-timeout 3600 "
@@ -266,9 +266,7 @@ def _train(args: ScriptArgs):
 
     wandb_args = command_utils.get_default_wandb_args(__file__, run_id=args.run_id) if args.enable_wandb else ""
 
-    seq_args = (
-        f"--seq-length {args.seq_window} --rollout-max-context-len {args.seq_window} " if args.seq_window > 0 else ""
-    )
+    seq_args = f"--seq-length {args.seq_window} --max-seq-len {args.seq_window} " if args.seq_window > 0 else ""
 
     train_args = f"{ckpt_args} {lora_args} {rollout_args} {seq_args} {optimizer_args} {grpo_args} {r3_args} {wandb_args} {perf_args} {sglang_args} {save_args} {misc_args} {args.extra_args} "
 

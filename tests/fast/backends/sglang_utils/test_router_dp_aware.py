@@ -4,6 +4,8 @@ register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
 
 import argparse
 
+import pytest
+
 from miles.backends.sglang_utils.arguments import add_sglang_arguments, validate_args
 from miles.utils.args.configs.router import RouterConfig
 from miles.utils.http_utils import router_worker_base_urls
@@ -26,7 +28,13 @@ def _args(argv):
 
 
 def test_dp_attention_turns_on_router_dp_aware():
-    assert _args(["--sglang-enable-dp-attention", "--sglang-dp-size", "4"]).router_dp_aware is True
+    assert _args(["--sglang-attn-dp-size", "4"]).router_dp_aware is True
+
+
+def test_data_parallel_replicas_inside_an_engine_are_rejected():
+    """SGLang's dp_size replicates the whole engine, which needs more GPUs than one miles engine holds."""
+    with pytest.raises(AssertionError, match="--sglang-attn-dp-size"):
+        _args(["--sglang-dp-size", "2"])
 
 
 def test_router_dp_aware_untouched_without_dp_attention():

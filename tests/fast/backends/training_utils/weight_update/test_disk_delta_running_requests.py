@@ -51,6 +51,7 @@ def _reload(monkeypatch: pytest.MonkeyPatch, engine: _EngineWithRunningRequests,
     protocol = UpdateWeightFromDiskDelta.__new__(UpdateWeightFromDiskDelta)
     protocol.args = Namespace(
         update_weight_local_checkpoint_dir="/local/ckpt",
+        update_weight_disk_reload_wave=None,
         update_weight_disk_dir="/shared/delta",
         pause_generation_mode=pause_generation_mode,
         check_weight_update_equal=False,

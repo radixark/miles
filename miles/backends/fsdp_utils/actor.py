@@ -10,7 +10,7 @@ from miles.backends.fsdp_utils import checkpoint
 from miles.backends.fsdp_utils.adaptations import routing_replay
 from miles.backends.fsdp_utils.config import FsdpArgsNamespace
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
-from miles.backends.training_utils.metrics import train_dump
+from miles.backends.training_utils.metrics import train_token_reporter
 from miles.backends.training_utils.parallel import get_parallel_state, set_parallel_state
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
 from miles.backends.training_utils.torch_native.step_runner import LinearStepRunner, StepMetrics
@@ -74,9 +74,9 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         if self.args.debug_rollout_only:
             return 0
 
-        self.fsdp_cpu_offload = self.args.backend.fsdp_cpu_offload
-        # Offload train and fsdp cpu offload cannot be used together, fsdp_cpu_offload is more aggressive
-        assert not (self.args.offload_train and self.fsdp_cpu_offload)
+        self.optimizer_cpu_offload = self.args.backend.optimizer_cpu_offload
+        # argument parsing turns offload-train off: CPU offload already keeps the state on the host
+        assert not (self.args.offload_train and self.optimizer_cpu_offload)
 
         if dist.get_rank() == 0:
             init_tracking(args, primary=False)
@@ -112,7 +112,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         model = apply_fsdp2(
             model,
             mesh=get_parallel_state().get_mesh("fsdp"),
-            cpu_offload=self.fsdp_cpu_offload,
+            cpu_offload=self.optimizer_cpu_offload,
             args=self.args,
             param_dtype=self.precision_policy.param_dtype,
             reduce_dtype=self.precision_policy.reduce_dtype,
@@ -122,7 +122,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
             model,
             full_state,
             get_parallel_state().get_mesh("fsdp"),
-            cpu_offload=True if self.fsdp_cpu_offload else None,
+            cpu_offload=True if self.optimizer_cpu_offload else None,
         )
 
         self.model = model
@@ -165,6 +165,8 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
         if self.args.offload_train:
             self.sleep()
+
+        self._restore_published_weight_version(int(self.args.start_rollout_id))
 
         self.prof.on_init_end()
 
@@ -313,7 +315,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
             yield
             return
 
-        if not self.fsdp_cpu_offload:
+        if not self.optimizer_cpu_offload:
             self.model.cpu()
             torch.cuda.empty_cache()
             dist.barrier(group=get_gloo_group())
@@ -323,7 +325,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         finally:
             torch.cuda.empty_cache()
             dist.barrier(group=get_gloo_group())
-            if not self.fsdp_cpu_offload:
+            if not self.optimizer_cpu_offload:
                 self.model.cuda()
                 dist.barrier(group=get_gloo_group())
 
@@ -343,8 +345,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
             self._config_snapshot_train_recorded = True
 
     def _after_rollout(self, rollout_id: int, rollout_data) -> None:
-        if self.args.save_debug_train_data is not None:
-            train_dump.save_debug_train_data(self.args, rollout_id=rollout_id, rollout_data=rollout_data)
+        train_token_reporter.report_train_tokens(self.args, rollout_id=rollout_id, rollout_data=rollout_data)
 
         if (
             self.args.ref_update_interval is not None
@@ -430,6 +431,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
                 cu_seqlens=batch["cu_seqlens"],
                 cu_seqlens_host=batch["cu_seqlens_host"],
                 max_seqlen=batch["max_seqlen"],
+                num_documents=len(batch["unconcat_tokens"]),
             )
         )
 
