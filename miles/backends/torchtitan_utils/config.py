@@ -468,7 +468,7 @@ def _num_pipeline_microbatches(args: TrainerConfig) -> int:
     return max(args.backend.global_batch_size // dp_size // args.backend.micro_batch_size, 1)
 
 
-def _optim_config(args: TrainerConfig) -> Optim.Config:
+def _optim_config(args: TrainerConfig, *, steps_on_host: bool) -> Optim.Config:
     if args.backend.lr_decay_style == "constant":
         lr_scheduler = LRSchedulersContainer.Config(warmup_steps=args.backend.lr_warmup_iters, min_lr_factor=1.0)
     else:
@@ -477,14 +477,16 @@ def _optim_config(args: TrainerConfig) -> Optim.Config:
             decay_type=args.backend.lr_decay_style,
             min_lr_factor=args.backend.min_lr / args.backend.lr,
         )
+    # the platform's fused AdamW bug is on its device; a host step keeps the fused CPU kernel
+    fused = steps_on_host or platforms.current_platform.fused_adamw
     adamw = AdamW.Config(
         pattern=r".*",
         lr=args.backend.lr,
         betas=(args.backend.adam_beta1, args.backend.adam_beta2),
         eps=args.backend.adam_eps,
         weight_decay=args.backend.weight_decay,
-        fused=platforms.current_platform.fused_adamw,
-        foreach=not platforms.current_platform.fused_adamw,
+        fused=fused,
+        foreach=not fused,
     )
     return Optim.Config(
         optimizer=OptimizersContainer.Config(optimizers=[adamw]),
@@ -578,6 +580,8 @@ def build_trainer_config(
         raise ValueError(f"torchtitan backend supports --optimizer adam, got {args.backend.optimizer!r}")
 
     params_on_device = args.backend.titan_params_on_device
+    # FSDP keeps the param shards on the host and AdamW steps there
+    fsdp_cpu_offload = args.backend.optimizer_cpu_offload and not params_on_device
     hf_config = load_hf_config(hf_assets_path)
     ties_embeddings = hf_config.tie_word_embeddings
     if ties_embeddings and args.backend.pipeline_model_parallel_size > 1:
@@ -642,10 +646,10 @@ def build_trainer_config(
             max_context_length=args.backend.seq_length,
             mixed_precision_reduce=args.backend.titan_fsdp_reduce_dtype,
             steps=max(lr_total_steps, 1),
-            enable_cpu_offload=args.backend.optimizer_cpu_offload and not params_on_device,
+            enable_cpu_offload=fsdp_cpu_offload,
             disable_cuda_graphs=True,
         ),
-        optim=_optim_config(args),
+        optim=_optim_config(args, steps_on_host=fsdp_cpu_offload),
         checkpointer=_checkpointer_config(args, dump_subdir=dump_subdir, with_lora=with_lora),
         activation_remat=FullActivationRematConfig() if args.backend.gradient_checkpointing else None,
         loss=RLLossAdapter.Config(),

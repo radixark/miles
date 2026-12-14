@@ -1546,13 +1546,15 @@ def test_the_fsdp_reduce_dtype_reaches_torchtitans_training_config(monkeypatch, 
 
 
 @pytest.mark.parametrize("tpu", [False, True])
-def test_adamw_is_fused_unless_the_platform_cannot(request, tpu):
+@pytest.mark.parametrize("steps_on_host", [False, True])
+def test_adamw_is_fused_unless_the_platform_device_cannot(request, tpu, steps_on_host):
     from miles.backends.torchtitan_utils.config import _optim_config
 
     if tpu:
         request.getfixturevalue("on_tpu")
-    (adamw,) = _optim_config(_config_args()).optimizer.optimizers
-    assert (adamw.fused, adamw.foreach) == ((False, True) if tpu else (True, False))
+    (adamw,) = _optim_config(_config_args(), steps_on_host=steps_on_host).optimizer.optimizers
+    foreach = tpu and not steps_on_host
+    assert (adamw.fused, adamw.foreach) == (not foreach, foreach)
 
 
 def test_titan_fp8_recipe_validates_choices_and_platform(monkeypatch, request):
