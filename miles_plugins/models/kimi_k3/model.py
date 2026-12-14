@@ -113,6 +113,10 @@ def frozen_experts_are_mxfp4(args) -> bool:
 def get_kimi_k3_spec(args, config, vp_stage, mla_attention=KimiK3Attention):
     _check_cp_layout(args, config)
     configure_kimi_k3(config)
-    return build_kimi_k3_spec(
-        config, vp_stage=vp_stage, mla_attention=mla_attention, mxfp4_experts=frozen_experts_are_mxfp4(args)
-    )
+    mxfp4_experts = frozen_experts_are_mxfp4(args)
+    if mxfp4_experts:
+        assert config.expert_tensor_parallel_size == 1, (
+            "MXFP4 routed experts need --expert-tensor-parallel-size 1, "
+            f"got {config.expert_tensor_parallel_size}"
+        )
+    return build_kimi_k3_spec(config, vp_stage=vp_stage, mla_attention=mla_attention, mxfp4_experts=mxfp4_experts)
