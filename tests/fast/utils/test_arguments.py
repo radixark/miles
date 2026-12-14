@@ -4405,19 +4405,38 @@ class TestMilesValidateArgsDiskDeltaResume:
             + REQUIRED_ARGS
         )
 
-    @pytest.mark.parametrize("ckpt_step", [None, 0, 7])
-    def test_resuming_from_a_training_checkpoint_is_accepted(self, tmp_path, ckpt_step):
-        """The first sync of a resumed run starts a new stream against the HF base, like any first sync."""
-        load_dir = tmp_path / "ckpt"
+    @staticmethod
+    def _resumed_args(load_dir, tmp_path, ckpt_step):
         load_dir.mkdir()
         if ckpt_step is None:
             (load_dir / "latest_checkpointed_iteration.txt").write_text("10")
         else:
             (load_dir / f"iter_{ckpt_step:07d}").mkdir()
-        args = self._parse(load_dir, tmp_path)
+        args = TestMilesValidateArgsDiskDeltaResume._parse(load_dir, tmp_path)
         args.ckpt_step = ckpt_step
+        return args
+
+    @pytest.mark.parametrize("ckpt_step", [None, 0, 7])
+    def test_resuming_from_a_training_checkpoint_is_accepted(self, tmp_path, monkeypatch, ckpt_step):
+        """The first sync of a resumed run starts a new stream against the HF base, like any first sync."""
+        from sglang.srt.managers import io_struct
+
+        args = self._resumed_args(tmp_path / "ckpt", tmp_path, ckpt_step)
+        monkeypatch.setattr(
+            io_struct, "PullWeightsReqInput", SimpleNamespace(__struct_fields__=("target_version", "stream_id"))
+        )
 
         miles_validate_args(args)
+
+    def test_resuming_with_an_sglang_without_stream_id_is_rejected(self, tmp_path, monkeypatch):
+        """Such an sglang ignores the stream id and keeps serving the previous run's local checkpoint."""
+        from sglang.srt.managers import io_struct
+
+        args = self._resumed_args(tmp_path / "ckpt", tmp_path, None)
+        monkeypatch.setattr(io_struct, "PullWeightsReqInput", SimpleNamespace(__struct_fields__=("target_version",)))
+
+        with pytest.raises(ValueError, match="accepts stream_id"):
+            miles_validate_args(args)
 
     def test_a_load_directory_without_a_checkpoint_still_starts(self, tmp_path):
         """A fresh run points --load at a directory megatron has not written yet, and that is the supported shape."""
