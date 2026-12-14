@@ -1,4 +1,5 @@
 import atexit
+import gc
 import logging
 import os
 import shutil
@@ -47,6 +48,7 @@ from miles.backends.training_utils.replay.data import (
     attach_replay_data,
     register_replay_list_sequential,
     stream_blocks,
+    validate_zigzag_cp_replays,
 )
 from miles.backends.training_utils.types import TrainStepOutput
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
@@ -73,7 +75,7 @@ from miles.utils.memory_utils import clear_memory, print_memory
 from miles.utils.misc import partition
 from miles.utils.object_store import StoreObjectRef, ValueSpec
 from miles.utils.reloadable_process_group import destroy_process_groups, monkey_patch_torch_dist, reload_process_groups
-from miles.utils.replay_base import all_replay_managers, routing_replay_manager
+from miles.utils.replay_base import all_replay_managers, indexer_replay_manager, routing_replay_manager
 from miles.utils.test_utils.fault_injector.actions.base import FaultHookContext, FaultHookResources
 from miles.utils.test_utils.fault_injector.controller import fault_hook_controller
 from miles.utils.test_utils.fault_injector.models import FaultHookOwner
@@ -245,6 +247,8 @@ class MegatronTrainRayActor(TrainRayActor):
         self._post_init_random_state = RandomState.capture()
 
         parallel_state = get_parallel_state()
+        if indexer_replay_manager.enabled and args.use_rollout_indexer_replay:
+            validate_zigzag_cp_replays(indexer_replay_manager)
         if parallel_state.cp.size > 1:
             from miles_plugins.models.hf_attention import detect_and_setup_hybrid_cp
 
@@ -266,6 +270,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     resume_from_ckpt=ckpt_load_config.resume_from_ckpt,
                     adapter_no_load_optim=ckpt_load_config.adapter_no_load_optim,
                 )
+            self._maybe_freeze_init_objects()
             if self.args.offload_train:
                 self.sleep()
             return load_output.start_rollout_id
@@ -311,12 +316,19 @@ class MegatronTrainRayActor(TrainRayActor):
 
             self.rollout_data_postprocess = load_function(x)
 
+        self._maybe_freeze_init_objects()
+
         if self.args.offload_train:
             self.sleep()
 
         self.prof.on_init_end()
 
         return load_output.start_rollout_id
+
+    def _maybe_freeze_init_objects(self) -> None:
+        if self.args.train_gc_freeze:
+            gc.collect()
+            gc.freeze()
 
     def _init_training_state(self) -> None:
         args = self.args

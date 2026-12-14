@@ -32,6 +32,7 @@ from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
 from miles.router.backend import RouterKind
+from miles.router.dynamo.arguments import validate_rollout_args as validate_dynamo_rollout_args
 from miles.utils.args.configs.data import DataConfig
 from miles.utils.args.configs.fault_tolerance import _DEFAULT_FT_API_SERVER_PORT
 from miles.utils.args.configs.router import RouterConfig
@@ -417,6 +418,7 @@ def parse_args_and_get_parser(
 
     assert parser is not None
     resolve_custom_function_configs(args)
+    validate_dynamo_rollout_args(args)
     backend_values = {name: value for name, value in vars(args).items() if name in training_backend_arg_names}
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
     sglang, sglang_scaling = SglangConfig.parse_args(args)
@@ -1274,7 +1276,7 @@ def miles_validate_args(args):
 
     validate_length_penalty_args(args)
     mode = args.update_weight_transfer_mode
-    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"):
+    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "tpu-sync"):
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
     if mode == "broadcast_packed" and args.colocate:
         raise ValueError("broadcast_packed is a non-colocated weight transfer; drop --colocate or pick another mode")
@@ -1286,6 +1288,8 @@ def miles_validate_args(args):
             f"not {mode!r}; use --update-weight-transfer-mode broadcast_packed."
         )
     validate_miles_ext_kernels_args(args)
+    if args.train_gc_freeze and args.train_backend != "megatron":
+        raise ValueError(f"--train-gc-freeze supports --train-backend megatron only, not {args.train_backend}")
 
     args.ft_components = _resolve_ft_components(args)
     assert "rollout" not in args.ft_components or supports_partial_target_weight_update(args), (
@@ -1745,6 +1749,11 @@ def miles_validate_args(args):
     assert (
         args.update_weights_timeout > 0
     ), f"--update-weights-timeout must be positive, got {args.update_weights_timeout!r}"
+    assert args.tpu_sync_parallelism > 0, f"--tpu-sync-parallelism must be positive, got {args.tpu_sync_parallelism!r}"
+    assert args.tpu_sync_group_size > 0, f"--tpu-sync-group-size must be positive, got {args.tpu_sync_group_size!r}"
+    assert (
+        args.tpu_sync_registration_timeout > 0
+    ), f"--tpu-sync-registration-timeout must be positive, got {args.tpu_sync_registration_timeout!r}"
     if args.update_weight_transfer_mode == "p2p":
         assert not args.colocate, (
             "P2P weight transfer mode is not compatible with --colocate. "
@@ -1789,6 +1798,20 @@ def miles_validate_args(args):
                 "--update-weight-transfer-mode=disk-delta cannot resume from a training checkpoint: "
                 f"Requested --load={args.requested_load}."
             )
+
+    if args.update_weight_transfer_mode == "tpu-sync":
+        assert (
+            args.train_backend == "torchtitan"
+        ), "tpu-sync weight transfer is implemented for the torchtitan trainer only."
+        assert not args.colocate, "tpu-sync weight transfer needs disaggregated engines; drop --colocate."
+        assert args.prefill_num_servers is None, "tpu-sync weight transfer does not support PD yet."
+        assert args.lora_rank <= 0, "LoRA weight sync is not supported for tpu-sync weight transfer."
+        assert (
+            args.pipeline_model_parallel_size == 1
+        ), "tpu-sync weight transfer does not support pipeline parallelism yet."
+        assert (
+            not args.sglang_speculative_algorithm and not args.enable_mtp_training
+        ), "tpu-sync weight transfer does not support speculative decoding / MTP yet."
 
     if args.update_weight_transfer_mode == "ici":
         assert (
@@ -2170,7 +2193,10 @@ def miles_validate_args(args):
 
     if args.use_rollout_indexer_replay:
         args.use_indexer_replay = True
-        assert args.context_parallel_size == 1, "indexer replay does not support context parallelism yet"
+        # indices are rebased onto the global packed stream only for Megatron zigzag-CP THD batches
+        assert args.context_parallel_size == 1 or (
+            args.train_backend == "megatron" and args.qkv_format == "thd" and not args.allgather_cp
+        ), "rollout indexer replay under context parallelism needs Megatron zigzag CP (no --allgather-cp) on THD"
 
     if args.max_seq_len is not None:
         if args.rollout_max_prompt_len is None:

@@ -52,6 +52,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
             complete_across_pp=self.placement.gather_pp,
             local_experts=local_experts,
             engine_size=engine_size,
+            gather_fsdp=self.placement.gather_fsdp,
         ):
             if owned_towers is not None and is_tower_key(name):
                 owned_towers.add(name)
@@ -90,7 +91,12 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
 
 
 def hf_weights(
-    trainer, *, complete_across_pp: bool = True, local_experts: bool = False, engine_size: int | None = None
+    trainer,
+    *,
+    complete_across_pp: bool = True,
+    local_experts: bool = False,
+    engine_size: int | None = None,
+    gather_fsdp: bool = True,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     # FSDP2 CPU offload keeps the shards on the host; gather_full_param moves one tensor at a time
     offloaded = (
@@ -102,7 +108,11 @@ def hf_weights(
             part.to(current_platform.current_device())
     try:
         yield from _hf_weights_on_device(
-            trainer, complete_across_pp=complete_across_pp, local_experts=local_experts, engine_size=engine_size
+            trainer,
+            complete_across_pp=complete_across_pp,
+            local_experts=local_experts,
+            engine_size=engine_size,
+            gather_fsdp=gather_fsdp,
         )
     finally:
         if offloaded:
@@ -137,13 +147,39 @@ def _stage_process_groups(stage_ranks: tuple[tuple[int, ...], ...]) -> tuple:
 _GROUPED_EXPERTS = ".routed_experts."
 
 
+def adapter_splits_experts_per_rank(sd_adapter) -> bool:
+    """Whether ``sd_adapter`` converts grouped routed experts into per-expert HF keys (which differ per rank)."""
+    from_hf_map = (
+        getattr(sd_adapter, "from_hf_map", None) or {}
+    )  # config-access-exempt: StateDictAdapter subclasses expose from_hf_map
+    return any(
+        _GROUPED_EXPERTS in tt_key and hf_key.count("{}") > tt_key.count("{}")
+        for hf_key, tt_key in from_hf_map.items()
+        if isinstance(tt_key, str)
+    )
+
+
 def _hf_weights_on_device(
-    trainer, *, complete_across_pp: bool, local_experts: bool, engine_size: int | None = None
+    trainer,
+    *,
+    complete_across_pp: bool,
+    local_experts: bool,
+    engine_size: int | None = None,
+    gather_fsdp: bool = True,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     sd_adapter = _state_dict_adapter(trainer)
     state = {
         k: v for part in trainer.model_parts for k, v in part.state_dict().items() if not lora_names.is_adapter_key(k)
     }
+    if not gather_fsdp:
+        if trainer.parallelism.get_optional_mesh("pp") is not None:
+            raise NotImplementedError("local FSDP weight export does not support PP yet")
+        device = current_platform.current_device()
+        dense = {k: _on_device(v, device) for k, v in state.items() if _GROUPED_EXPERTS not in k}
+        yield from sorted(sd_adapter.to_hf(dense).items())
+        for key in sorted(k for k in state if _GROUPED_EXPERTS in k):
+            yield from sorted(sd_adapter.to_hf({key: _on_device(state[key], device)}).items())
+        return
     layout = _StageLayout.from_trainer(trainer, complete_across_pp=complete_across_pp)
 
     dense = {k: v for k, v in state.items() if _GROUPED_EXPERTS not in k}
