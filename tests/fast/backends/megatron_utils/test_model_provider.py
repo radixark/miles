@@ -6,7 +6,12 @@ import torch
 from tests.fast.backends.megatron_utils.provider_signature_fixtures import provider_parallel_state
 from tests.fast.fixtures.args_fixtures import parse_megatron_test_config
 
-from miles.backends.megatron_utils.model_provider import _maybe_install_witness, get_model_provider_func
+from miles.backends.megatron_utils.model_provider import (
+    LinearForLastLayer,
+    _maybe_install_witness,
+    _set_critic_output_layer,
+    get_model_provider_func,
+)
 from miles.backends.training_utils.model_companion import ModelCompanion
 from miles.utils.args.trainer_utils import compute_trainer_config
 
@@ -64,3 +69,43 @@ class TestCustomProviderSignatures:
         assert model.post_process is True
         assert model.learning_rate == expected_rate
         assert model.vp_stage == expected_stage
+
+
+class _LanguageModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.output_layer = torch.nn.Linear(4, 10)
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        out = self.output_layer(hidden)
+        return out[0] if isinstance(out, tuple) else out
+
+
+class _VLMWrapper(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.language_model = _LanguageModel()
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        return self.language_model(hidden)
+
+
+class TestCriticOutputLayer:
+    config = SimpleNamespace(hidden_size=4, sequence_parallel=False)
+
+    def test_value_head_goes_on_vlm_language_model(self) -> None:
+        model = _VLMWrapper()
+
+        _set_critic_output_layer(model, self.config)
+
+        assert isinstance(model.language_model.output_layer, LinearForLastLayer)
+        assert not hasattr(model, "output_layer")
+        assert model(torch.zeros(3, 4)).shape == (3, 1)
+
+    def test_value_head_replaces_plain_model_output_layer(self) -> None:
+        model = _LanguageModel()
+
+        _set_critic_output_layer(model, self.config)
+
+        assert isinstance(model.output_layer, LinearForLastLayer)
+        assert model(torch.zeros(3, 4)).shape == (3, 1)
