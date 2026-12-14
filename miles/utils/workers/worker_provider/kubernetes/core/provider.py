@@ -72,7 +72,7 @@ class KubernetesWorkerProvider(BaseWorkerProvider):
                 ReconcileLoop(
                     source=reflector.watch,
                     reconcile=notify_cell,
-                    key_map=self._cell_id_of_pod,
+                    key_map=self._cell_ids_of_pod,
                     resync_period=self._resync_period,
                 )
             )
@@ -94,13 +94,13 @@ class KubernetesWorkerProvider(BaseWorkerProvider):
     def pod_names_of_cell(self, cell_id: str) -> list[str]:
         return [pod.name for pod in self._pods_of_cell(cell_id)]
 
-    def _cell_id_of_pod(self, pod: Pod) -> str | None:
+    def _cell_ids_of_pod(self, pod: Pod) -> frozenset[str]:
         parsed = pod_view.parse_pod(pod, self._run.label_keys)
         if parsed is None or not parsed.worker_metadata.dynamic_pool:
-            return None
+            return frozenset()
         if not _pod_matches(parsed, pool_ids=self._pool_ids, category=self._category):
-            return None
-        return parsed.cell_id
+            return frozenset()
+        return frozenset({parsed.cell_id})
 
     def _workers_of_cell(self, cell_id: str) -> list[cell_view.KubernetesWorkerInfo]:
         return cell_view.workers_of_pods(self._pods_of_cell(cell_id), run=self._run)
