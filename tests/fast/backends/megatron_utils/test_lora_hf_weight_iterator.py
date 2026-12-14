@@ -29,9 +29,11 @@ class TestHfWeightIteratorFactory:
 
         if required_placement is None:
             required_placement = WeightUpdatePlacement(gather_pp=True)
-        # the direct iterator's build reads the expert-TP size
+        # the direct iterator's build reads the expert-TP and PP sizes
         with patch.object(
-            hf_weight_iterator_direct, "get_parallel_state", return_value=Namespace(etp=Namespace(size=1))
+            hf_weight_iterator_direct,
+            "get_parallel_state",
+            return_value=Namespace(etp=Namespace(size=1), pp=Namespace(size=1)),
         ):
             return get_hf_weight_iterator(
                 self._make_args(mode),
