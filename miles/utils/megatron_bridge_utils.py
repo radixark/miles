@@ -94,16 +94,19 @@ def apply_dsa_backend_args(provider, args) -> None:
     explicit = getattr(
         args.backend, "dsa_kernel_backend", None
     )  # config-access-exempt: older Megatron parsers omit the DSA kernel backend switch
+    replay_enabled = args.use_indexer_replay or args.use_rollout_indexer_replay
     if (
         getattr(provider, "experimental_attention_variant", None) == "dsv4_hybrid"
     ):  # config-access-exempt: Megatron providers without experimental attention omit this field
+        if replay_enabled:
+            raise ValueError(
+                "experimental_attention_variant='dsv4_hybrid' does not support "
+                "--use-indexer-replay or --use-rollout-indexer-replay"
+            )
         provider.dsa_kernel_backend = explicit or "cudnn"
         return
 
     backend = args.dsa_attention_backend
-    replay_enabled = getattr(args, "use_indexer_replay", False) or getattr(
-        args, "use_rollout_indexer_replay", False
-    )  # config-access-exempt: minimal test namespaces omit replay flags
     if hasattr(
         provider, "dsa_attention_backend"
     ):  # config-access-exempt: third-party providers differ in dsa_attention_backend support
@@ -116,9 +119,9 @@ def apply_dsa_backend_args(provider, args) -> None:
         provider, "dsa_kernel_backend"
     ):  # config-access-exempt: third-party providers differ in dsa_kernel_backend support
         resolved_kernel = explicit or {"tilelang": "tilelang", "megatron": "none"}[backend]
-        if resolved_kernel == "none" and replay_enabled:
+        if resolved_kernel != "tilelang" and replay_enabled:
             raise ValueError(
-                "--dsa-attention-backend megatron (--dsa-kernel-backend none) does not support "
+                f"--dsa-kernel-backend {resolved_kernel} does not support "
                 "--use-indexer-replay or --use-rollout-indexer-replay"
             )
         provider.dsa_kernel_backend = resolved_kernel
