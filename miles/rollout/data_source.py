@@ -103,6 +103,11 @@ class RolloutDataSource(DataSource):
                 processor=processor,
                 max_length=args.rollout_max_prompt_len,
             )
+            # get_samples of an empty dataset returns no group, and the rollout loop asks again without yielding
+            if len(self.dataset) == 0:
+                limit = args.rollout_max_prompt_len
+                within_limit = "" if limit is None else f" within --rollout-max-prompt-len {limit}"
+                raise ValueError(f"--prompt-data {args.prompt_data} has no prompts{within_limit}")
             if self.args.rollout_shuffle:
                 self.dataset.shuffle(self.epoch_id)
         else:
