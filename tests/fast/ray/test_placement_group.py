@@ -1258,7 +1258,7 @@ class TestCreateComponents:
         assert sorted(cancelled) == ["rollout", "trainers"]
 
 
-class TestNodeOrder:
+class TestNodeSortKeys:
     """A launcher that sets MILES_RAY_NODE_RANK on every node orders the bundles by it; IPs sort as before."""
 
     def test_node_ranks_sort_numerically_then_by_device(self):
@@ -1274,25 +1274,20 @@ class TestNodeOrder:
 
     def test_node_ranks_or_ips_identify_the_nodes(self):
         nodes = [("10.0.0.9", "1"), ("10.0.0.2", "0"), ("10.0.0.9", "1")]
-        assert placement_group_module._node_order(nodes) == {"10.0.0.9": "1", "10.0.0.2": "0"}
+        assert placement_group_module._node_sort_keys(nodes) == {"10.0.0.9": "1", "10.0.0.2": "0"}
         nodes = [("10.0.0.9", None), ("10.0.0.2", None)]
-        assert placement_group_module._node_order(nodes) == {"10.0.0.9": "10.0.0.9", "10.0.0.2": "10.0.0.2"}
+        assert placement_group_module._node_sort_keys(nodes) == {"10.0.0.9": "10.0.0.9", "10.0.0.2": "10.0.0.2"}
 
     def test_a_node_rank_on_some_nodes_only_is_refused(self):
-        with pytest.raises(
-            RuntimeError,
-            match="MILES_RAY_NODE_RANK is set on Ray nodes \\['10.0.0.1', '10.0.0.3'\\] but not on \\['10.0.0.9'\\]",
-        ):
-            placement_group_module._node_order([("10.0.0.1", "0"), ("10.0.0.9", None), ("10.0.0.3", "1")])
+        with pytest.raises(RuntimeError, match="on every Ray node, got \\{'10.0.0.9': \\{None\\}\\}"):
+            placement_group_module._node_sort_keys([("10.0.0.1", "0"), ("10.0.0.9", None), ("10.0.0.3", "1")])
 
     def test_two_nodes_with_one_rank_are_refused(self):
         """Equal node keys would sort the two hosts' bundles by GPU id alone, interleaving their devices."""
-        with pytest.raises(
-            RuntimeError, match="names several Ray nodes with one rank: \\{'1': \\['10.0.0.1', '10.0.0.2'\\]\\}"
-        ):
-            placement_group_module._node_order([("10.0.0.1", "1"), ("10.0.0.2", "1")])
+        with pytest.raises(RuntimeError, match="gives several Ray nodes one rank"):
+            placement_group_module._node_sort_keys([("10.0.0.1", "1"), ("10.0.0.2", "1")])
 
     @pytest.mark.parametrize("rank", ["host-1", "-1", "3 ", ""])
     def test_a_node_rank_that_is_not_a_non_negative_integer_is_refused(self, rank):
-        with pytest.raises(RuntimeError, match="must be one non-negative integer per Ray node"):
-            placement_group_module._node_order([("10.0.0.1", "0"), ("10.0.0.2", rank)])
+        with pytest.raises(RuntimeError, match="must be one non-negative integer on every Ray node"):
+            placement_group_module._node_sort_keys([("10.0.0.1", "0"), ("10.0.0.2", rank)])
