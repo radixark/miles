@@ -7,6 +7,7 @@ parallel layout; everything else (workload, loss, saving) lives here.
 """
 
 import dataclasses
+import shlex
 from dataclasses import dataclass
 from typing import Literal
 
@@ -96,7 +97,8 @@ def _recipe_train_args(args: W4A16LoraArgs) -> str:
         recipe_args += f"--over-sampling-batch-size {args.over_sampling_batch_size} "
     if not args.skip_saving:
         # raw bridge mode saves only the adapter shards; the Adam state (~294 GB at r=32) is left out
-        recipe_args += f"--save {args.save_dir}/{args.run_id} --save-interval {args.save_interval} --no-save-optim "
+        save_path = shlex.quote(f"{args.save_dir}/{args.run_id}")
+        recipe_args += f"--save {save_path} --save-interval {args.save_interval} --no-save-optim "
     return recipe_args
 
 

@@ -193,6 +193,14 @@ def test_w4a16_lora_launchers_handle_concurrency_1_and_reject_rollout_bf16(monke
     assert merged["NCCL_RAS_ENABLE"] == "1"
     assert captured["extra_env_vars"]["NCCL_RAS_ENABLE"] == "0"
 
+    # Spaces in --output-dir must survive shell tokenization of --save.
+    import shlex
+
+    captured.clear()
+    train_w4a16_lora(H200Args(output_dir="/mnt/shared runs", run_id="check"))
+    tokens = shlex.split(captured["train_args"])
+    assert tokens[tokens.index("--save") + 1] == "/mnt/shared runs/checkpoints/check"
+
 
 def test_full_kimi_k3_without_attn_dp_keeps_the_miles_router_and_its_decode_shape(monkeypatch):
     """Attention DP brings its own router, concurrency and graph sizes; a plain K3 run keeps the validated ones."""
