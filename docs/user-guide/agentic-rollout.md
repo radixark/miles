@@ -274,6 +274,7 @@ but treat it as best-effort until it passes the checks below.
 | GLM-5.3 / GLM-5.3-Flash (text sessions) | `glm53` |
 | NVIDIA Nemotron 3 Nano / Super / Ultra | `nemotron3` |
 | Kimi K2.5 / K2.6 | `kimi25` / `kimi26` |
+| Kimi K3 / K3.1 | `kimi_k3` |
 | MiniMax M2.5 / M2.7 | `minimax_m25` / `minimax_m27` |
 | DeepSeek-V3.2 / V4 / V4.1 | `deepseekv32` / `deepseekv4` / `deepseekv41` |
 | Inkling / Inkling-Small | `inkling` |
@@ -327,7 +328,7 @@ The GPU check runs three rollout steps:
 
 - **Spec rollout.** After a tool call, it appends each role the family can
   append; after a reply to a prompt that asks for no tool (sent with
-  `tool_choice: "none"` as a guard), it appends a `tool` message. Each gets the
+  `tool_choice: "none"` as a guard when the family supports it), it appends a `tool` message. Each gets the
   status the continuation roles decide, 200 or 400. It also rolls back twice,
   appends a `system` message and injects `assistant` messages where the family
   accepts them. Accepted turns must show no special-token or non-assistant
