@@ -22,6 +22,7 @@ DRIVER_SCRIPT = Path(__file__).resolve()
 GRACE_PERIOD_SECONDS = 0.5
 EXIT_TIMEOUT_SECONDS = 30.0
 _PR_SET_CHILD_SUBREAPER = 36
+_SUPERVISOR_TAG_ENV_VAR = "MILES_TEST_SUPERVISOR_TAG"
 
 
 class TestPrepareScript:
@@ -53,29 +54,27 @@ class TestFirstExit:
         """An engine that returns 0 has still stopped serving, and only a non-zero pod exit rebuilds the cell."""
         result = run_supervisor(
             processes=[
-                _bash("trainer/0", f"echo $ROLE; echo $$ > {tmp_path}/trainer.pid; sleep 60", env={"ROLE": "train"}),
-                _bash(
-                    "engine/0", f"echo ${{ROLE:-unset}}; while [ ! -e {tmp_path}/trainer.pid ]; do sleep 0.05; done"
-                ),
+                _bash("trainer/0", f"echo $ROLE; touch {tmp_path}/trainer-up; sleep 60", env={"ROLE": "train"}),
+                _bash("engine/0", f"echo ${{ROLE:-unset}}; while [ ! -e {tmp_path}/trainer-up ]; do sleep 0.05; done"),
             ],
         )
 
         assert result.returncode == 1
         assert "[trainer/0] train" in result.stdout
         assert "[engine/0] unset" in result.stdout
-        assert not _is_running(int((tmp_path / "trainer.pid").read_text()))
+        _wait_until(lambda: not _leftover_processes(tmp_path))
 
     def test_a_process_that_cannot_start_takes_the_started_ones_down(self, run_supervisor, tmp_path):
         """A pod left running with only some of its processes would look alive while serving nothing."""
         result = run_supervisor(
             processes=[
-                _bash("trainer", f"echo $$ > {tmp_path}/trainer.pid; sleep 60"),
+                _bash("trainer", "sleep 60"),
                 SupervisedProcess(name="engine", argv=[str(tmp_path / "no-such-binary")]),
             ],
         )
 
         assert result.returncode != 0
-        assert not _is_running(int((tmp_path / "trainer.pid").read_text()))
+        _wait_until(lambda: not _leftover_processes(tmp_path))
 
 
 class TestSignals:
@@ -89,30 +88,34 @@ class TestSignals:
                     "polite",
                     f"trap 'touch {tmp_path}/got-term; exit 0' TERM; touch {tmp_path}/polite; sleep 60 & wait",
                 ),
-                _bash("stubborn", f"trap '' TERM; echo $$ > {tmp_path}/stubborn.pid; while true; do sleep 1; done"),
+                _bash("stubborn", f"trap '' TERM; touch {tmp_path}/stubborn; while true; do sleep 1; done"),
             ],
         )
-        _wait_until(lambda: (tmp_path / "polite").exists() and (tmp_path / "stubborn.pid").exists())
+        _wait_until(lambda: (tmp_path / "polite").exists() and (tmp_path / "stubborn").exists())
+        assert set(_leftover_processes(tmp_path)) - {supervisor.pid}, "the leftover scan cannot see the processes"
 
         supervisor.send_signal(signal.SIGTERM)
 
         assert supervisor.wait(timeout=EXIT_TIMEOUT_SECONDS) == 128 + signal.SIGTERM
         assert (tmp_path / "got-term").exists()
-        assert not _is_running(int((tmp_path / "stubborn.pid").read_text()))
+        _wait_until(lambda: not _leftover_processes(tmp_path))
 
 
 class TestOrphans:
-    def test_an_orphan_handed_to_the_supervisor_is_reaped(self, launch_supervisor, tmp_path):
+    def test_an_orphan_handed_to_the_supervisor_is_reaped_without_ending_the_pod(self, launch_supervisor, tmp_path):
         """PID 1 inherits every orphan in the pod, and one it never waits on stays a zombie until the pod dies."""
         orphan_pid_file = tmp_path / "orphan.pid"
         supervisor = launch_supervisor(
             processes=[_bash("trainer", f"(setsid bash -c 'echo $$ > {orphan_pid_file}; sleep 0.2' &); sleep 60")],
             adopt_orphans=True,
         )
-        _wait_until(orphan_pid_file.exists)
+        _wait_until(lambda: orphan_pid_file.exists() and orphan_pid_file.read_text().endswith("\n"))
+        orphan_pid = int(orphan_pid_file.read_text())
 
-        _wait_until(lambda: not Path(f"/proc/{int(orphan_pid_file.read_text())}").exists())
-        assert supervisor.poll() is None
+        _wait_until(lambda: not Path(f"/proc/{orphan_pid}").exists())
+        # had the orphan's exit counted as a supervised process's, the supervisor would be exiting with 1 by now
+        supervisor.send_signal(signal.SIGTERM)
+        assert supervisor.wait(timeout=EXIT_TIMEOUT_SECONDS) == 128 + signal.SIGTERM
 
 
 def _bash(name: str, script: str, *, env: dict[str, str] | None = None) -> SupervisedProcess:
@@ -134,7 +137,11 @@ def launch_supervisor(tmp_path: Path) -> Iterator[Callable[..., subprocess.Popen
         supervisor = subprocess.Popen(
             [sys.executable, str(DRIVER_SCRIPT), json.dumps(request)],
             cwd=REPO_ROOT,
-            env={**os.environ, "PYTHONPATH": os.pathsep.join([str(REPO_ROOT), os.environ.get("PYTHONPATH", "")])},
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join([str(REPO_ROOT), os.environ.get("PYTHONPATH", "")]),
+                _SUPERVISOR_TAG_ENV_VAR: str(tmp_path),
+            },
             stdout=subprocess.PIPE,
             text=True,
         )
@@ -145,8 +152,13 @@ def launch_supervisor(tmp_path: Path) -> Iterator[Callable[..., subprocess.Popen
 
     for supervisor in launched:
         if supervisor.poll() is None:
+            # SIGKILL would skip the supervisor's teardown and leave its processes running in their own sessions
+            supervisor.terminate()
+        try:
+            supervisor.communicate(timeout=EXIT_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
             supervisor.kill()
-        supervisor.communicate()
+            supervisor.communicate()
 
 
 @pytest.fixture
@@ -166,9 +178,18 @@ def _wait_until(predicate: Callable[[], bool]) -> None:
         time.sleep(0.02)
 
 
-def _is_running(pid: int) -> bool:
-    status = Path(f"/proc/{pid}/status")
-    return status.exists() and "State:\tZ" not in status.read_text()
+def _leftover_processes(tag: Path) -> list[int]:
+    """Live processes that inherited `tag` from the supervisor a test launched; a zombie has no environment."""
+    tagged = f"{_SUPERVISOR_TAG_ENV_VAR}={tag}".encode()
+    pids = []
+    for environ_file in Path("/proc").glob("[0-9]*/environ"):
+        try:
+            environ = environ_file.read_bytes()
+        except OSError:  # exited since the listing, or owned by another user
+            continue
+        if tagged in environ.split(b"\0"):
+            pids.append(int(environ_file.parent.name))
+    return pids
 
 
 def _driver_main() -> int:
