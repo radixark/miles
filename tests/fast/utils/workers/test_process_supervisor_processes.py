@@ -20,6 +20,7 @@ register_cpu_ci(est_time=15, suite="stage-a-cpu", labels=[])
 REPO_ROOT = Path(__file__).resolve().parents[4]
 DRIVER_SCRIPT = Path(__file__).resolve()
 GRACE_PERIOD_SECONDS = 0.5
+GRACE_PERIOD_UPPER_BOUND_SLACK_SECONDS = 10.0
 EXIT_TIMEOUT_SECONDS = 30.0
 _PR_SET_CHILD_SUBREAPER = 36
 _SUPERVISOR_TAG_ENV_VAR = "MILES_TEST_SUPERVISOR_TAG"
@@ -54,8 +55,15 @@ class TestFirstExit:
         """An engine that returns 0 has still stopped serving, and only a non-zero pod exit rebuilds the cell."""
         result = run_supervisor(
             processes=[
-                _bash("trainer/0", f"echo $ROLE; touch {tmp_path}/trainer-up; sleep 60", env={"ROLE": "train"}),
-                _bash("engine/0", f"echo ${{ROLE:-unset}}; while [ ! -e {tmp_path}/trainer-up ]; do sleep 0.05; done"),
+                _bash(
+                    "trainer/0",
+                    f"echo $MILES_TEST_ROLE; touch {tmp_path}/trainer-up; sleep 60",
+                    env={"MILES_TEST_ROLE": "train"},
+                ),
+                _bash(
+                    "engine/0",
+                    f"echo ${{MILES_TEST_ROLE:-unset}}; while [ ! -e {tmp_path}/trainer-up ]; do sleep 0.05; done",
+                ),
             ],
         )
 
@@ -93,10 +101,13 @@ class TestSignals:
         )
         _wait_until(lambda: (tmp_path / "polite").exists() and (tmp_path / "stubborn").exists())
         assert set(_leftover_processes(tmp_path)) - {supervisor.pid}, "the leftover scan cannot see the processes"
+        signalled_at = time.monotonic()
 
         supervisor.send_signal(signal.SIGTERM)
 
         assert supervisor.wait(timeout=EXIT_TIMEOUT_SECONDS) == 128 + signal.SIGTERM
+        elapsed = time.monotonic() - signalled_at
+        assert GRACE_PERIOD_SECONDS <= elapsed <= GRACE_PERIOD_SECONDS + GRACE_PERIOD_UPPER_BOUND_SLACK_SECONDS
         assert (tmp_path / "got-term").exists()
         _wait_until(lambda: not _leftover_processes(tmp_path))
 
