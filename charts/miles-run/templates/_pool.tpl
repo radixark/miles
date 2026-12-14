@@ -41,8 +41,8 @@ spec:
                    see one /dev/shm for workers on one node, and then talks to the other over cross-process CUDA
                    memory a second pod cannot open. An infra.devShm that is an emptyDir is already the pod's own. */ -}}
             {{- $shmMount := include "miles-common.shmVolumeMount" $context }}
-            {{- $replacesShm := and $pool.hostedLayout (not (($context.Values.infra.devShm | default dict).emptyDir)) }}
-            {{- if $replacesShm }}
+            {{- $replacesShm := and $pool.hostedLayout (not (hasKey ($context.Values.infra.devShm | default dict) "emptyDir")) }}
+            {{- if $pool.hostedLayout }}
             {{- $shmMount = "- name: dev-shm\n  mountPath: \"/dev/shm\"" }}
             {{- end }}
             {{- include "miles-run.containerDefaultsWith" (dict "context" $context "extraMounts" $shmMount) | nindent 12 }}

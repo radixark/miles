@@ -77,6 +77,27 @@ class TestPoolPodsShareTheHostSharedMemory:
 
         assert _shm_volume(pod_spec)["emptyDir"] == {"medium": "Memory", "sizeLimit": "8Gi"}
 
+    def test_a_pool_that_hosts_engines_keeps_an_empty_emptydir_as_the_cluster_wrote_it(self):
+        """An emptyDir with no field set is the node's default medium, not memory the pod is charged for."""
+        pod_spec = _pod_spec_of_pool_that_hosts_engines(
+            "--set", "infra.devShm.hostPath=null", "--set-json", "infra.devShm.emptyDir={}"
+        )
+
+        assert _shm_volume(pod_spec)["emptyDir"] == {}
+
+    def test_a_pool_that_hosts_engines_mounts_its_volume_where_sglang_looks(self):
+        """The engines open /dev/shm whatever path the cluster mounts its shared memory at for other pools."""
+        pod_spec = _pod_spec_of_pool_that_hosts_engines(
+            "--set",
+            "infra.devShm.hostPath=null",
+            "--set-json",
+            'infra.devShm.emptyDir={"medium":"Memory"}',
+            "--set",
+            "infra.devShm.mountPath=/mnt/shared-memory",
+        )
+
+        assert _shm_mounts(pod_spec) == [{"name": "dev-shm", "mountPath": "/dev/shm"}]
+
     def test_a_pool_that_shares_no_handles_gets_the_directory_and_not_the_namespace(self):
         """A run nothing colocates needs the size nccl asks for, and no second pod holds handles into it."""
         pod_spec = _pod_spec_of_sole_pool()
