@@ -28,6 +28,7 @@ class WeightUpdatePlacement:
     gather_pp: bool
     # Always gathered today unless a protocol explicitly relaxes them.
     gather_tp: bool = True
+    # False: each rank yields the routed experts it holds.
     gather_ep: bool = True
     gather_fsdp: bool = True
 

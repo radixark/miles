@@ -43,8 +43,8 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
         self._owned_towers: set[str] | None = None
 
     def _iter_hf_param_units(self, weights, *, materialize):
-        # an engine sharing the slice over ICI takes each EP rank's experts from the paired trainer rank
-        local_experts = self.args.update_weight_transfer_mode == "ici"
+        # local experts go to the paired rank of an engine, so their split follows the engine's size
+        local_experts = not self.placement.gather_ep
         engine_size = self.args.rollout_num_gpus_per_engine if local_experts else None
         owned_towers: set[str] | None = set() if self._owned_towers is None else None
         for name, tensor in hf_weights(

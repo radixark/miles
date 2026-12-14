@@ -1149,6 +1149,35 @@ def test_glm4_7_flash_flavor_matches_its_hf_config_and_its_checkpoint_keys():
     assert set(_GLM47_FLASH_CHECKPOINT_KEYS) <= set(adapter.from_hf_map)
 
 
+@pytest.mark.parametrize("gather_ep", [True, False])
+def test_the_placement_decides_whether_each_rank_streams_only_its_own_experts(monkeypatch, gather_ep):
+    """A protocol asks for local experts through its placement; the transfer mode's name plays no part."""
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    streamed: list[dict] = []
+    monkeypatch.setattr(hf_weight_iterator, "hf_weights", lambda trainer, **kwargs: streamed.append(kwargs) or [])
+    monkeypatch.setattr(hf_weight_iterator, "has_checkpoint_towers", lambda hf_checkpoint: False)
+    iterator = SimpleNamespace(
+        args=SimpleNamespace(
+            update_weight_transfer_mode="broadcast", hf_checkpoint="/unused", rollout_num_gpus_per_engine=4
+        ),
+        model=None,
+        placement=WeightUpdatePlacement(gather_pp=True, gather_ep=gather_ep),
+        _owned_towers=set(),
+    )
+
+    assert list(hf_weight_iterator.TitanHfWeightIterator._iter_hf_param_units(iterator, None, materialize=True)) == []
+    assert streamed == [
+        {
+            "complete_across_pp": True,
+            "local_experts": not gather_ep,
+            "engine_size": None if gather_ep else 4,
+            "gather_fsdp": True,
+        }
+    ]
+
+
 @pytest.mark.parametrize("gather_pp", [True, False])
 def test_a_pipeline_stage_without_mla_layers_streams_past_the_q_lora_group(gather_pp):
     """A stage that streams only its own layers may hold none of a group's members (an all-KDA GLM-5.3 stage)."""
