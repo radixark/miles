@@ -72,6 +72,15 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             # Megatron param name (HF name for an expert gathered after conversion) -> replica that yields it,
             # filled on the first pass and kept for every later one.
             self._replica_of_param: dict[str, int] = {}
+            # Replica -> global rank, for the replicas of this rank's TP group: once a tensor's replica is known,
+            # its TP shards go to that rank alone.
+            self._rank_of_tp_replica: dict[int, int] = {}
+            if not self.placement.gather_pp:
+                replica_of_rank: list = [None] * dist.get_world_size()
+                dist.all_gather_object(replica_of_rank, self._replica_rank)
+                self._rank_of_tp_replica = {
+                    replica_of_rank[rank]: rank for rank in dist.get_process_group_ranks(parallel.tp.group)
+                }
         self._convert_experts_before_gather = parallel.etp.size == 1
         non_expert_infos, expert_infos = _get_megatron_local_param_infos(
             self.args, self.model, gather_pp=self.placement.gather_pp
@@ -124,14 +133,24 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             desc="Update weights",
         )
         for param_infos in self._non_expert_batches:
-            named_params = _materialize_non_expert_batch(
-                self.args, param_infos, weights, gather_pp=self.placement.gather_pp
-            )
             if self.placement.spread_across_replicas:
                 assert materialize, "every rank yields its share of the spread tensors"
-                yield from self._convert_to_hf_param_units_of_this_replica(named_params)
-            elif materialize:
+            if self._yielding_ranks_are_known(param_infos):
+                named_params = _gather_non_expert_batch_to_ranks(
+                    self.args,
+                    param_infos,
+                    weights,
+                    [self._rank_of_tp_replica.get(self._replica_of_param[info.name]) for info in param_infos],
+                )
                 yield from self._convert_to_hf_param_units(named_params)
+            else:
+                named_params = _materialize_non_expert_batch(
+                    self.args, param_infos, weights, gather_pp=self.placement.gather_pp
+                )
+                if self.placement.spread_across_replicas:
+                    yield from self._convert_to_hf_param_units_of_this_replica(named_params)
+                elif materialize:
+                    yield from self._convert_to_hf_param_units(named_params)
             del named_params
             pbar.update(1)
         for batch in self._expert_batches:
@@ -200,6 +219,14 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
                 peak_b,
             )
         return exported
+
+    def _yielding_ranks_are_known(self, param_infos: Sequence[ParamInfo]) -> bool:
+        """Every replica reaches the same answer: they fill ``_replica_of_param`` identically on the first pass."""
+        return (
+            self.placement.spread_across_replicas
+            and not self.placement.gather_pp
+            and all(info.name in self._replica_of_param for info in param_infos)
+        )
 
     def _convert_to_hf_param_units_of_this_replica(self, named_params: Sequence[tuple[str, torch.Tensor]]):
         for name, param in named_params:
@@ -280,6 +307,61 @@ def _materialize_non_expert_batch(
     _set_tp_attrs(param_infos, params)
     gathered = all_gather_params_async(args, list(zip(param_infos, params, strict=True)))
     return [(info.name, param) for info, param in zip(param_infos, gathered, strict=True)]
+
+
+def _gather_non_expert_batch_to_ranks(
+    args: Namespace,
+    param_infos: Sequence[ParamInfo],
+    megatron_local_weights,
+    yielding_ranks: Sequence[int | None],
+) -> list[tuple[str, torch.Tensor]]:
+    """Load -> TP gather of each param to the one rank of this TP group that yields it; returns that rank's params.
+
+    ``yielding_ranks[i]`` is None for a param yielded outside this TP group, which then does nothing for it.
+    No other rank allocates a full tensor, and an unsharded param is loaded by its yielding rank alone.
+    """
+    monkey_patch_torch_reductions()
+    rank = dist.get_rank()
+    device = torch.cuda.current_device()
+    tp = get_parallel_state().tp
+    pending: list[tuple[ParamInfo, torch.Tensor, list[torch.Tensor] | None]] = []
+    gathers = []
+    for info, yielding_rank in zip(param_infos, yielding_ranks, strict=True):
+        if yielding_rank is None:
+            continue
+        # Same rule as all_gather_params_async for a param that is not a routed expert.
+        sharded = (
+            tp.size > 1
+            and info.attrs["tensor_model_parallel"]
+            and info.attrs["parallel_mode"] != "duplicated"
+            and "expert_bias" not in info.name
+        )
+        if not sharded and rank != yielding_rank:
+            continue
+        param = megatron_local_weights[info.name].detach().to(device=device, non_blocking=True)
+        partitions = None
+        if sharded:
+            partitions = [torch.empty_like(param) for _ in range(tp.size)] if rank == yielding_rank else None
+            gathers.append((param, partitions, yielding_rank))
+        if rank == yielding_rank:
+            pending.append((info, param, partitions))
+    torch.cuda.synchronize()
+    handles = []
+    for param, partitions, yielding_rank in gathers:
+        reach_fault_hook(FaultHookName.TRAINER_WEIGHT_UPDATE_BEFORE_ALL_GATHER)
+        handles.append(dist.gather(param, gather_list=partitions, dst=yielding_rank, group=tp.group, async_op=True))
+    for handle in handles:
+        handle.wait()
+
+    named_params = []
+    for info, param, partitions in pending:
+        if partitions is not None:
+            partition_stride, partition_dim = _check_and_fix_partition(
+                args, info.name, info.attrs["partition_stride"], info.attrs["partition_dim"]
+            )
+            param = _gather_with_stride(partitions, partition_dim, partition_stride)
+        named_params.append((info.name, param))
+    return named_params
 
 
 def _gather_megatron_expert_batch(
