@@ -12,9 +12,9 @@ from typing import Literal
 
 from scripts.run_kimi_k3 import ScriptArgs, _train
 
-# routing-replay check threshold for --ci-test; NCCL 2.30.7's diagnostic RAS thread segfaulted in
-# rasMsgHandlePeersUpdate on every node right after the engine's first memory release
-_RECIPE_ENV = "MILES_TEST_R3_THRESHOLD=0.1 NCCL_RAS_ENABLE=0"
+# NCCL 2.30.7's diagnostic RAS thread segfaulted in rasMsgHandlePeersUpdate on every node right after the
+# engine's first memory release
+_RECIPE_ENV = "NCCL_RAS_ENABLE=0"
 # prompt tokens per request when sizing the KV cache; dapo-math under the K3.1 chat template has median 215,
 # p99.9 853 and max 1546 tokens, and the cache holds a DP group's sum, so this only has to cover the mean
 _PROMPT_TOKEN_BUDGET = 1024
@@ -83,10 +83,6 @@ def _recipe_train_args(args: W4A16LoraArgs) -> str:
         # routing replay only: indexer replay ships ~196 KB of top-k per token and cost ~30 min a step
         "--use-rollout-routing-replay "
         "--no-enable-sample-ownership-checker "
-        "--ci-test "
-        "--ci-disable-logprobs-checker "
-        # the weight-update checker snapshots the whole engine to host memory and re-sends the base every LoRA sync
-        "--ci-disable-weight-update-checker "
         "--update-weights-timeout 3600 "
         "--update-weight-engine-request-timeout 1800 "
     )

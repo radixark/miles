@@ -452,12 +452,7 @@ def _train(args: ScriptArgs) -> None:
     sglang_request_capacity = 16 * args.rollout_attn_dp_size if args.is_4layer else args.rollout_max_concurrency
     # the radix extra-buffer strategy needs five KDA cache slots per running request
     sglang_mamba_capacity = sglang_request_capacity if args.is_4layer else 5 * args.rollout_max_concurrency
-    # every 8 above 16: a decode batch runs at the next captured size, so sparse sizes pad it (65 -> 128)
-    graph_bs = " ".join(
-        str(b)
-        for b in (1, 2, 4, 8, *range(16, args.rollout_max_concurrency + 1, 8))
-        if b <= max(1, args.rollout_max_concurrency)
-    )
+    graph_bs = " ".join(str(b) for b in (1, 2, 4, 8, 16, 32) if b <= max(1, args.rollout_max_concurrency))
     if args.rollout_attn_dp_size > 1:
         # a DP group's decode batch is padded to a multiple of its attention TP width, and holds at most its
         # share of the engine's running requests
@@ -469,11 +464,13 @@ def _train(args: ScriptArgs) -> None:
         f"--rollout-num-gpus-per-engine {args.rollout_tp_size} "
         f"--sglang-tp-size {args.rollout_tp_size} "
         f"--sglang-ep-size {args.rollout_ep_size} "
-        f"--sglang-server-concurrency {sglang_request_capacity} "
+        f"--sglang-server-concurrency {16 if args.rollout_attn_dp_size == 1 else sglang_request_capacity} "
         f"--sglang-max-running-requests {sglang_request_capacity} "
         f"--sglang-max-mamba-cache-size {sglang_mamba_capacity} "
     )
-    if args.rollout_attn_dp_size > 1:
+    if args.rollout_attn_dp_size == 1:
+        sglang_args += "--use-miles-router "
+    else:
         # running requests, mamba slots and chunked prefill are engine-wide and split over the DP groups;
         # --sglang-max-total-tokens is per group
         sglang_args += (

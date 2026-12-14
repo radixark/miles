@@ -15,7 +15,7 @@ nvidia-smi topo -m 2>/dev/null | grep -o 'NV[0-9][0-9]*' | wc -l
 ### 3
 export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --address="http://127.0.0.1:8265"
-  --runtime-env-json='{"env_vars": {"PYTHONUNBUFFERED": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_NVLS_ENABLE": "0", "no_proxy": "127.0.0.1,127.0.0.1", "MASTER_ADDR": "127.0.0.1", "NCCL_TIMEOUT": "3600", "SGLANG_JIT_ROUTE_RADIX": "1", "SGLANG_NUMA_BIND_V2": "0", "SGLANG_K3_AR_FUSION": "0", "SGLANG_DSA_TOPK_BROADCAST": "1", "MILES_TEST_R3_THRESHOLD": "0.1", "NCCL_RAS_ENABLE": "0", "PYTHONPATH": "/root/sglang/python:<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath"}}'
+  --runtime-env-json='{"env_vars": {"PYTHONUNBUFFERED": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1", "NCCL_NVLS_ENABLE": "0", "no_proxy": "127.0.0.1,127.0.0.1", "MASTER_ADDR": "127.0.0.1", "NCCL_TIMEOUT": "3600", "SGLANG_JIT_ROUTE_RADIX": "1", "SGLANG_NUMA_BIND_V2": "0", "SGLANG_K3_AR_FUSION": "0", "SGLANG_DSA_TOPK_BROADCAST": "1", "NCCL_RAS_ENABLE": "0", "PYTHONPATH": "/root/sglang/python:<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath"}}'
   -- python3 <REPO_ROOT>/train.py
   --spec miles_plugins.models.kimi_k31 get_kimi_k31_spec
   --disable-bias-linear
@@ -164,9 +164,6 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --calculate-per-token-loss
   --use-rollout-routing-replay
   --no-enable-sample-ownership-checker
-  --ci-test
-  --ci-disable-logprobs-checker
-  --ci-disable-weight-update-checker
   --update-weights-timeout 3600
   --update-weight-engine-request-timeout 1800
   --save /personal/checkpoints/260101-000000-000

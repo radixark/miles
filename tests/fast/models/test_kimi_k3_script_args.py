@@ -151,3 +151,23 @@ def test_w4a16_lora_launchers_handle_concurrency_1_and_reject_rollout_bf16():
         assert args.sglang_max_total_tokens > 0
         with pytest.raises(ValueError, match="--rollout-bf16"):
             cls(rollout_bf16=True, skip_saving=True)
+
+
+def test_full_kimi_k3_without_attn_dp_keeps_the_miles_router_and_its_decode_shape(monkeypatch):
+    """Attention DP brings its own router, concurrency and graph sizes; a plain K3 run keeps the validated ones."""
+    from types import SimpleNamespace
+
+    captured = {}
+    monkeypatch.setattr(
+        run_kimi_k3.ScriptArgs,
+        "create_backend",
+        lambda self: SimpleNamespace(execute_train=lambda **kwargs: captured.update(kwargs)),
+    )
+    args = run_kimi_k3.ScriptArgs(
+        model_name="Kimi-K3", hardware="GB300", num_nodes=16, num_gpus_per_node=4, skip_saving=True
+    )
+    run_kimi_k3._train(args)
+    train_args = captured["train_args"]
+    assert "--use-miles-router " in train_args
+    assert "--sglang-server-concurrency 16 " in train_args
+    assert "--sglang-cuda-graph-bs-decode 1 2 4 8 16 32 " in train_args
