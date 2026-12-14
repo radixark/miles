@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass, field
 
 import torch
@@ -79,8 +80,10 @@ def validate_torchtitan_args(args) -> None:
             f"--titan-fsdp-reduce-dtype {args.titan_fsdp_reduce_dtype!r}: expected one of {_FSDP_REDUCE_DTYPES}"
         )
     if args.titan_moe_capacity_factor is not None:
-        if args.titan_moe_capacity_factor <= 0:
-            raise ValueError(f"--titan-moe-capacity-factor {args.titan_moe_capacity_factor}: expected > 0")
+        if not math.isfinite(args.titan_moe_capacity_factor) or args.titan_moe_capacity_factor <= 0:
+            raise ValueError(
+                f"--titan-moe-capacity-factor {args.titan_moe_capacity_factor}: expected a finite value > 0"
+            )
         if args.expert_model_parallel_size == 1 or current_platform.dynamic_shapes:
             raise ValueError(
                 "--titan-moe-capacity-factor sizes the static-shape EP dispatcher; it needs "

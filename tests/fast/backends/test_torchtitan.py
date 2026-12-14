@@ -217,8 +217,9 @@ def test_tpu_expert_parallelism_spans_every_trainer_rank(monkeypatch, on_tpu):
 def test_moe_capacity_factor_needs_the_static_shape_ep_dispatcher(monkeypatch, on_tpu):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4, titan_moe_capacity_factor=2.0))
-    with pytest.raises(ValueError, match="expected > 0"):
-        validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4, titan_moe_capacity_factor=0.0))
+    for bad in (0.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="expected a finite value > 0"):
+            validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4, titan_moe_capacity_factor=bad))
     with pytest.raises(ValueError, match="static-shape EP dispatcher"):
         validate_torchtitan_args(_tpu_args(titan_moe_capacity_factor=2.0))
     monkeypatch.setattr(platforms.current_platform, "dynamic_shapes", True)
