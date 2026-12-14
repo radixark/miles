@@ -593,6 +593,7 @@ class SessionCore:
             client_args,
             token_space=self.config.multimodal_token_space_processing,
             media_dir=self.config.shared_media_dir,
+            inline=self.config.inline_media,
         )
 
     async def _proxy_turn(
