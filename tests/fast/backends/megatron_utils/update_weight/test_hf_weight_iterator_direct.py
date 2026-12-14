@@ -144,3 +144,28 @@ class TestLocalExpertPlacement:
         )
 
         assert captured["p"] == WeightUpdatePlacement(gather_pp=False, gather_ep=gather_ep)
+
+    @pytest.mark.parametrize("pp_size,gather_ep", [(1, False), (2, True)])
+    def test_experts_gathered_across_pp_are_gathered_across_ep_too(
+        self, monkeypatch: pytest.MonkeyPatch, pp_size: int, gather_ep: bool
+    ) -> None:
+        """After a PP gather every rank of a PP group holds every stage's experts, so each would yield them all."""
+        monkeypatch.setattr(
+            direct_module,
+            "get_parallel_state",
+            lambda: SimpleNamespace(etp=SimpleNamespace(size=1), pp=SimpleNamespace(size=pp_size)),
+        )
+        captured = {}
+        monkeypatch.setattr(
+            HfWeightIteratorDirect, "__init__", lambda self, *args, placement, **kwargs: captured.update(p=placement)
+        )
+
+        HfWeightIteratorDirect.build(
+            None,
+            None,
+            required_placement=WeightUpdatePlacement(gather_pp=True, gather_ep=False),
+            model_name="m",
+            quantization_config=None,
+        )
+
+        assert captured["p"] == WeightUpdatePlacement(gather_pp=True, gather_ep=gather_ep)

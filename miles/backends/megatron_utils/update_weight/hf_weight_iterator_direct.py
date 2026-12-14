@@ -44,9 +44,11 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
 
     @classmethod
     def build(cls, args, model, *, required_placement, model_name, quantization_config):
-        if get_parallel_state().etp.size > 1:
-            # An expert is whole only after the ETP gather, and then on every rank of its ETP group: which of them
-            # would yield it is not defined, so the experts are gathered across EP as well.
+        parallel = get_parallel_state()
+        # An expert is whole only after the ETP gather, and then on every rank of its ETP group; after a PP gather
+        # every rank of a PP group holds every stage's experts. Either way which rank would yield an expert is not
+        # defined, so the experts are gathered across EP as well.
+        if parallel.etp.size > 1 or (required_placement.gather_pp and parallel.pp.size > 1):
             required_placement = dataclasses.replace(required_placement, gather_ep=True)
         return super().build(
             args,
