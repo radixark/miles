@@ -54,6 +54,8 @@ class LaunchPlan(FrozenStrictBaseModel):
     infra_env: dict[str, str] = {}
     launch_record: str | None = None
     colocate: bool = False
+    # the run's whole args, from which a colocated trainer pod builds the commands of the engines it hosts
+    all_args: dict[str, Any] = {}
     mooncake_plan: MooncakePlan | None = None
     prepare_cmd: dict[str, str] = {}
     extra_manifests: list[str] = []

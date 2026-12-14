@@ -37,17 +37,9 @@ class PodMetadata(FrozenPartialBaseModel):
     annotations: StringMap = {}
 
 
-class PodSchedulingGate(FrozenPartialBaseModel):
-    name: str
-
-
 class PodSpec(FrozenPartialBaseModel):
     node_name: str | None = Field(default=None, validation_alias=AliasChoices("node_name", "nodeName"))
     subdomain: str | None = None
-    node_selector: StringMap = Field(default={}, validation_alias=AliasChoices("node_selector", "nodeSelector"))
-    scheduling_gates: Annotated[list[PodSchedulingGate], BeforeValidator(_absent_as_empty_list)] = Field(
-        default=[], validation_alias=AliasChoices("scheduling_gates", "schedulingGates")
-    )
 
 
 class PodCondition(FrozenPartialBaseModel):

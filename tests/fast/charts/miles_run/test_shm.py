@@ -1,16 +1,7 @@
 import json
 from typing import Any
 
-from tests.fast.charts.utils import (
-    NAMESPACE,
-    RUN_RELEASE_NAME,
-    named_object,
-    objects_of_kind,
-    render_run,
-    render_run_error,
-    requires_helm,
-    with_object_names,
-)
+from tests.fast.charts.utils import objects_of_kind, render_run, render_run_error, requires_helm, with_object_names
 
 TRAINER = [
     {
@@ -20,34 +11,6 @@ TRAINER = [
     }
 ]
 
-ENGINE = [
-    {
-        "name": "engine",
-        "command": ["python", "-m", "miles.utils.workers.process_supervisor"],
-        "resources": {"limits": {"nvidia.com/gpu": 8}},
-    }
-]
-
-COLOCATE = {
-    "namespace": NAMESPACE,
-    "release": RUN_RELEASE_NAME,
-    "trainer_pool_id": TRAINER[0]["name"],
-    "inference_pools": [
-        {
-            "pool_id": ENGINE[0]["name"],
-            "layout": {
-                "num_inference_cells": 1,
-                "num_trainer_cells": 1,
-                "num_pods_per_inference_cell": 1,
-                "num_pods_per_trainer_cell": 1,
-                "num_gpus_per_node": 8,
-                "num_gpus_per_inference_pod": 8,
-                "gpu_offset": 0,
-            },
-        }
-    ],
-}
-
 
 def _pod_spec_of_sole_pool(*args: str) -> dict[str, Any]:
     rendered = render_run("--set-json", f"run.trainerEngines={json.dumps(with_object_names(TRAINER))}", *args)
@@ -55,16 +18,10 @@ def _pod_spec_of_sole_pool(*args: str) -> dict[str, Any]:
     return pool["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]
 
 
-def _pod_spec_of_colocated_trainer_pool() -> dict[str, Any]:
-    rendered = render_run(
-        "--set-json",
-        f"run.trainerEngines={json.dumps(with_object_names(TRAINER))}",
-        "--set-json",
-        f"run.inferenceEngines={json.dumps(with_object_names(ENGINE))}",
-        "--set-json",
-        f"run.colocate={json.dumps(COLOCATE)}",
-    )
-    pool = named_object(rendered, "LeaderWorkerSet", f"{RUN_RELEASE_NAME}-miles-run-{TRAINER[0]['name']}")
+def _pod_spec_of_pool_that_hosts_engines(*args: str) -> dict[str, Any]:
+    trainer = [{**TRAINER[0], "hostedLayout": "{}"}]
+    rendered = render_run("--set-json", f"run.trainerEngines={json.dumps(with_object_names(trainer))}", *args)
+    pool = objects_of_kind(rendered, "LeaderWorkerSet")[0]
     return pool["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]
 
 
@@ -101,12 +58,45 @@ class TestPoolPodsShareTheHostSharedMemory:
         """An emptyDir here is what breaks the sharing, so its absence is the property worth pinning."""
         assert "emptyDir" not in _shm_volume(_pod_spec_of_sole_pool())
 
-    def test_the_pods_that_mount_it_share_the_host_ipc_namespace(self):
-        """Sharing the directory buys nothing unless the pods also share the namespace the handles live in."""
-        pod_spec = _pod_spec_of_colocated_trainer_pool()
+    def test_a_pool_that_hosts_engines_keeps_shared_memory_to_its_own_pod(self):
+        """Two engine workers that see one /dev/shm take each other for neighbours on a node and hang at startup."""
+        pod_spec = _pod_spec_of_pool_that_hosts_engines()
 
-        assert len(_shm_mounts(pod_spec)) == 1
-        assert pod_spec["hostIPC"] is True
+        assert _shm_volume(pod_spec) == {"name": "dev-shm", "emptyDir": {"medium": "Memory"}}
+        assert _shm_mounts(pod_spec) == [{"name": "dev-shm", "mountPath": "/dev/shm"}]
+        assert "hostIPC" not in pod_spec
+
+    def test_a_pool_that_hosts_engines_keeps_a_cluster_sized_volume_of_its_own(self):
+        """An emptyDir is private to its pod already, and the size limit the cluster gave it must survive."""
+        pod_spec = _pod_spec_of_pool_that_hosts_engines(
+            "--set",
+            "infra.devShm.hostPath=null",
+            "--set-json",
+            'infra.devShm.emptyDir={"medium":"Memory","sizeLimit":"8Gi"}',
+        )
+
+        assert _shm_volume(pod_spec)["emptyDir"] == {"medium": "Memory", "sizeLimit": "8Gi"}
+
+    def test_a_pool_that_hosts_engines_keeps_an_empty_emptydir_as_the_cluster_wrote_it(self):
+        """An emptyDir with no field set is the node's default medium, not memory the pod is charged for."""
+        pod_spec = _pod_spec_of_pool_that_hosts_engines(
+            "--set", "infra.devShm.hostPath=null", "--set-json", "infra.devShm.emptyDir={}"
+        )
+
+        assert _shm_volume(pod_spec)["emptyDir"] == {}
+
+    def test_a_pool_that_hosts_engines_mounts_its_volume_where_sglang_looks(self):
+        """The engines open /dev/shm whatever path the cluster mounts its shared memory at for other pools."""
+        pod_spec = _pod_spec_of_pool_that_hosts_engines(
+            "--set",
+            "infra.devShm.hostPath=null",
+            "--set-json",
+            'infra.devShm.emptyDir={"medium":"Memory"}',
+            "--set",
+            "infra.devShm.mountPath=/mnt/shared-memory",
+        )
+
+        assert _shm_mounts(pod_spec) == [{"name": "dev-shm", "mountPath": "/dev/shm"}]
 
     def test_a_pool_that_shares_no_handles_gets_the_directory_and_not_the_namespace(self):
         """A run nothing colocates needs the size nccl asks for, and no second pod holds handles into it."""

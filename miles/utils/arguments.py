@@ -1290,6 +1290,15 @@ def miles_validate_args(args):
         raise ValueError(f"--train-gc-freeze supports --train-backend megatron only, not {args.train_backend}")
 
     args.ft_components = _resolve_ft_components(args)
+    assert not (
+        "train" in args.ft_components
+        and args.colocate
+        and ClusterBackend(args.cluster_backend) is ClusterBackend.KUBERNETES
+    ), (
+        "--colocate with train fault tolerance is not supported under --cluster-backend kubernetes: a colocated "
+        "engine runs inside the trainer's pods there, so healing a trainer cell would also restart engines the "
+        "rollout still counts on"
+    )
     assert "rollout" not in args.ft_components or supports_partial_target_weight_update(args), (
         "rollout fault tolerance needs a partial-target weight update (--update-weight-transfer-mode p2p, no "
         "--colocate): a rollout cell may be stopped during a weight update"

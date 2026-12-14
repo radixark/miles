@@ -122,30 +122,6 @@ class TestPodParsing:
         assert (event.pod.spec.node_name, event.pod.status.pod_ip) == ("gpu-1", "10.0.0.1")
         assert [status.restart_count for status in event.pod.status.container_statuses] == [2]
 
-    def test_the_scheduling_fields_a_gated_pod_is_paired_by_are_typed(self) -> None:
-        """Colocate pairing reads the gates and the node selector off the pod, so PodSpec has to model them."""
-        obj = dict(
-            metadata=dict(name="pod-0", uid="uid-0"),
-            spec=dict(
-                nodeName=None,
-                schedulingGates=[dict(name="miles.ai/awaiting-pair")],
-                nodeSelector={"kubernetes.io/hostname": "gpu-1"},
-            ),
-        )
-
-        event = PodWatchEvent.from_frame(event_type="ADDED", obj=obj)
-
-        assert event.pod is not None
-        assert [gate.name for gate in event.pod.spec.scheduling_gates] == ["miles.ai/awaiting-pair"]
-        assert event.pod.spec.node_selector == {"kubernetes.io/hostname": "gpu-1"}
-
-    def test_an_ungated_pod_reads_as_empty_rather_than_missing(self) -> None:
-        """The client leaves both fields out entirely, and pairing must not have to guard every read."""
-        event = PodWatchEvent.from_frame(event_type="ADDED", obj=make_wire_pod())
-
-        assert event.pod is not None
-        assert (event.pod.spec.scheduling_gates, event.pod.spec.node_selector) == ([], {})
-
     @pytest.mark.parametrize("event_type", ["BOOKMARK", "ERROR"])
     def test_a_frame_that_is_not_about_a_pod_carries_no_pod(self, event_type: str) -> None:
         """BOOKMARK and ERROR frames carry a bare version and a Status, and parsing them as pods would fail."""

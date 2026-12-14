@@ -28,33 +28,9 @@ UNINSTALLABLE_RUN = (
     "run.autoUninstall.enabled=true",
 )
 
-_PAIRING_CONFIG = {
-    "namespace": NAMESPACE,
-    "release": "myrun",
-    "trainer_pool_id": "trainer",
-    "inference_pools": [
-        {
-            "pool_id": "engine",
-            "layout": {
-                "num_inference_cells": 1,
-                "num_trainer_cells": 1,
-                "num_pods_per_inference_cell": 1,
-                "num_pods_per_trainer_cell": 1,
-                "num_gpus_per_node": 8,
-                "num_gpus_per_inference_pod": 8,
-                "gpu_offset": 0,
-            },
-        }
-    ],
-}
-
 COLOCATED_RUN = (
     "--set-json",
-    f"run.inferenceEngines={json.dumps(_POOL_ENTRIES['engine'])}",
-    "--set-json",
-    f"run.trainerEngines={json.dumps(_POOL_ENTRIES['trainer'])}",
-    "--set-json",
-    f"run.colocate={json.dumps(_PAIRING_CONFIG)}",
+    f"run.trainerEngines={json.dumps([{**entry, 'hostedLayout': '{}'} for entry in _POOL_ENTRIES['trainer']])}",
 )
 
 

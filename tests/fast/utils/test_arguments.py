@@ -1150,6 +1150,24 @@ class TestClusterBackend:
         with pytest.raises(AssertionError, match="--use-distributed-post"):
             miles_validate_args(args)
 
+    def test_refuses_a_colocated_kubernetes_run_that_heals_trainer_cells(self):
+        """Its engines run inside the trainer's pods, so a healed trainer cell would take live engines with it."""
+        args = self._parse(
+            [
+                "--cluster-backend",
+                "kubernetes",
+                "--num-rollout",
+                "1",
+                "--colocate",
+                "--use-fault-tolerance",
+                "--ft-components",
+                "train",
+            ]
+        )
+
+        with pytest.raises(AssertionError, match="--colocate with train fault tolerance"):
+            miles_validate_args(args)
+
     def test_a_kubernetes_run_may_use_the_output_store(self):
         """Its engines name the store their pod address and the in-cluster master, so it has nothing to refuse."""
         args = self._parse(["--cluster-backend", "kubernetes", "--num-rollout", "1", "--use-output-store"])

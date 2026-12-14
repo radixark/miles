@@ -47,7 +47,6 @@ run:
     size: 2
   launchRecord: '<SANDBOX>/cluster-storage/miles_data/miles-runs/260101-000000-000/launches/launch-260101-000000-000001.json'
   objectNames:
-    colocatePairing: 'miles-run-260101-98cf6da492ec-colocate-pairing'
     mooncakeMaster: 'miles-run-260101-98cf6da492ec-mooncake-master'
     orchestrator: 'miles-run-260101-000000-000-all-orchestrator'
     platformRead: 'miles-run-260101-000000-000-all-platform-read'

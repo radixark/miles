@@ -48,6 +48,26 @@ The recipe defaults to `/root/models`, `/root/datasets` and `/root/shared_data`;
 with `python scripts/run_qwen3_4b.py prepare`, or pass `--model-dir`, `--data-dir` and
 `--output-dir` to point the recipe elsewhere.
 
+### Colocate
+
+Under `--colocate` the engines share the trainer's GPUs, and Kubernetes gives a GPU to one pod. So a
+colocated engine gets no pod of its own: each trainer pod runs the engines on its GPUs as processes
+of its own container, next to the trainer ranks.
+
+- **Partial nodes work.** A trainer pod may hold any part of a node; trainer and engines see exactly
+  the GPUs the device plugin gave that pod.
+- **An engine fits in one trainer pod or spans whole ones.** For an engine wider than a trainer pod,
+  pass `--num-gpus-per-node` equal to `--actor-num-gpus-per-node`; it then runs as a multi-node
+  engine with one node per trainer pod. A layout that would split an engine unevenly across pods is
+  refused at launch.
+- **One pod, one fate.** If a trainer rank or an engine exits, its pod exits and the whole trainer
+  cell is recreated with its engines. The launch therefore refuses `--colocate` with more than one
+  trainer cell or with train fault tolerance.
+- **Logs.** A trainer pod's log carries every process, each line prefixed with `[trainer/<rank>]` or
+  `[<pool>/<cell>/<worker>]`.
+- **Shared memory.** These pods mount a `/dev/shm` of their own in place of an `infra.devShm` host path;
+  an `infra.devShm` emptyDir is already their own and is kept.
+
 ### Observability
 
 **Built in**

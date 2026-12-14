@@ -1,8 +1,9 @@
+import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
-import pydantic
 import pytest
 import yaml
 from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.utils import (
@@ -151,28 +152,30 @@ def _stub_launch_inputs(monkeypatch, *, specs, colocate: bool = False) -> None:
     )
     monkeypatch.setattr(MooncakeInfo, "plan_of_args", staticmethod(lambda args: None))
     monkeypatch.setattr(entrypoint, "_compute_orchestrator_command", launcher_args_orchestrator_command)
+    monkeypatch.setattr(entrypoint, "_compute_all_args", lambda args: {"colocate": args.colocate})
     monkeypatch.setattr(entrypoint, "_follow_until_finished", lambda **kwargs: None)
 
 
 class TestColocateReachesTheValues:
-    def test_a_colocated_run_writes_the_colocate_section(self, monkeypatch, tmp_path):
-        """Everything colocate does hangs off this section, so a launcher that omits it disables the feature."""
+    def test_a_colocated_run_hosts_its_engines_in_the_trainer_pods(self, monkeypatch, tmp_path):
+        """The engines share the trainer's gpus, which Kubernetes gives to one pod, so they get no pods of their own."""
         specs = [
             _engine(num_cells=4, gpus_per_worker_slot=8, workers_per_cell=1),
-            _trainer(num_cells=2, workers_per_cell=16),
+            _trainer(num_cells=1, workers_per_cell=32),
         ]
 
         _launch(monkeypatch, tmp_path, colocate=True, specs=specs)
 
-        colocate = _written_values(tmp_path)["run"]["colocate"]
+        run = _written_values(tmp_path)["run"]
+        (trainer,) = run["trainerEngines"]
+        layout = json.loads(trainer["hostedLayout"])
+        assert not run.get("inferenceEngines")
+        assert (layout["gpus_per_trainer_pod"], layout["pods_per_trainer_cell"]) == (8, 4)
+        assert [pool["pool_id"] for pool in layout["pools"]] == ["inference-engine-0-0"]
+        assert trainer["command"][:3] == [sys.executable, "-m", "miles.utils.workers.serving.hosted_pod"]
 
-        assert colocate["namespace"] == NAMESPACE
-        assert colocate["release"] == RELEASE
-        assert colocate["trainer_pool_id"] == "trainer-engine-actor"
-        assert [pool["pool_id"] for pool in colocate["inference_pools"]] == ["inference-engine-0-0"]
-
-    def test_a_disaggregated_colocated_run_writes_every_pool_with_its_own_offset(self, monkeypatch, tmp_path):
-        """Prefill and decode both sit on the trainer's gpus, and only their offsets say which nodes."""
+    def test_a_disaggregated_colocated_run_hosts_every_pool_at_its_own_offset(self, monkeypatch, tmp_path):
+        """Prefill and decode both sit on the trainer's gpus, and only their offsets say which pods."""
         specs = [
             _engine(num_cells=2, gpus_per_worker_slot=8, workers_per_cell=1, name="inference-engine-0-0"),
             _engine(
@@ -182,20 +185,19 @@ class TestColocateReachesTheValues:
                 name="inference-engine-0-1",
                 gpu_offset=16,
             ),
-            _trainer(num_cells=2, workers_per_cell=16),
+            _trainer(num_cells=1, workers_per_cell=32),
         ]
 
         _launch(monkeypatch, tmp_path, colocate=True, specs=specs)
 
-        pools = _written_values(tmp_path)["run"]["colocate"]["inference_pools"]
-
-        assert [(pool["pool_id"], pool["layout"]["gpu_offset"]) for pool in pools] == [
+        (trainer,) = _written_values(tmp_path)["run"]["trainerEngines"]
+        assert [(pool["pool_id"], pool["gpu_offset"]) for pool in json.loads(trainer["hostedLayout"])["pools"]] == [
             ("inference-engine-0-0", 0),
             ("inference-engine-0-1", 16),
         ]
 
-    def test_a_plain_run_writes_no_colocate_section(self, monkeypatch, tmp_path):
-        """A disaggregated run must not gain a pairing controller with pod write rights."""
+    def test_a_plain_run_keeps_its_engines_in_pods_of_their_own(self, monkeypatch, tmp_path):
+        """A disaggregated run's engines hold their own gpus, so nothing may fold them into the trainer."""
         specs = [
             _engine(num_cells=4, gpus_per_worker_slot=8, workers_per_cell=1),
             _trainer(num_cells=2, workers_per_cell=16),
@@ -203,16 +205,18 @@ class TestColocateReachesTheValues:
 
         _launch(monkeypatch, tmp_path, colocate=False, specs=specs)
 
-        assert "colocate" not in _written_values(tmp_path)["run"]
+        run = _written_values(tmp_path)["run"]
+        assert [engine["name"] for engine in run["inferenceEngines"]] == ["inference-engine-0-0"]
+        assert "hostedLayout" not in run["trainerEngines"][0]
 
     def test_an_unsupported_layout_stops_the_launch(self, monkeypatch, tmp_path):
-        """An engine cell wider than its trainer cell has no rank mapping, so it must fail before installing."""
+        """Engines die with the trainer pods that host them, so a second trainer cell must fail before installing."""
         specs = [
-            _engine(num_cells=1, gpus_per_worker_slot=8, workers_per_cell=4),
-            _trainer(num_cells=1, workers_per_cell=8),
+            _engine(num_cells=2, gpus_per_worker_slot=8, workers_per_cell=1),
+            _trainer(num_cells=2, workers_per_cell=8),
         ]
 
-        with pytest.raises(pydantic.ValidationError, match="colocate"):
+        with pytest.raises(AssertionError, match="one trainer cell"):
             _launch(monkeypatch, tmp_path, colocate=True, specs=specs)
 
 
