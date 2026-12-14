@@ -1636,6 +1636,7 @@ def _make_partial_target_controller(cells: list[_FakeTrainerCell], *, timeout: f
         trainer_model_id=None,
         colocate=False,
         update_weight_transfer_mode="p2p",
+        custom_weight_transfer_protocol_path=None,
         update_weights_timeout=timeout,
     )
     controller._trainer_id = "trainer-0"
