@@ -64,6 +64,10 @@ class FixedTemplate:
     ``truncation_closer`` closes an assistant turn cut by
     ``finish_reason='length'`` so the next message can follow it; ``None`` means
     the family cannot continue such a turn.
+
+    ``unsupported_tool_choices`` lists ``tool_choice`` string values (such as
+    ``"none"`` or ``"required"``) that the family's session prompt cannot carry
+    and therefore refuses.
     """
 
     template: str | None = None
@@ -73,6 +77,7 @@ class FixedTemplate:
     roles_after_tool_call: frozenset[str] | None = None
     roles_after_no_tool_call: frozenset[str] | None = None
     truncation_closer: TruncationCloser | None = None
+    unsupported_tool_choices: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         roles = frozenset(self.allowed_append_roles)

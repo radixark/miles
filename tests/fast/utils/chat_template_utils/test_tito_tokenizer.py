@@ -1135,7 +1135,7 @@ def test_only_glm_families_allow_stop_token_replace_by_default(tito_type):
 #
 # test_produces_nonempty_incremental is the scalable core: parametrized over
 # _TRAJ_CASES (trajectories × split points) × tito fixture (models).
-# 8 trajectories × ~14 splits × 2 models = 28 test cases currently.
+# 8 trajectories × ~14 splits × len(_TITO_MODELS) models.
 #
 # Validation tests use a single trajectory since the validation logic
 # (assert_messages_append_only_with_allowed_role) is model/trajectory-independent.

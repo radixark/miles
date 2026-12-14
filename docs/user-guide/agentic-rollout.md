@@ -322,7 +322,7 @@ The GPU check runs three rollout steps:
 
 - **Spec rollout.** After a tool call, it appends each role the family can
   append; after a reply to a prompt that asks for no tool (sent with
-  `tool_choice: "none"` as a guard), it appends a `tool` message. Each gets the
+  `tool_choice: "none"` as a guard when the family supports it), it appends a `tool` message. Each gets the
   status the continuation roles decide, 200 or 400. It also rolls back twice,
   appends a `system` message and injects `assistant` messages where the family
   accepts them. Accepted turns must show no special-token or non-assistant

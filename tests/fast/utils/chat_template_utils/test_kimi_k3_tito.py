@@ -13,6 +13,7 @@ same structure.
 from __future__ import annotations
 
 import json
+import re
 from copy import deepcopy
 
 import pytest
@@ -204,10 +205,21 @@ def test_last_turn_cut_by_max_tokens_reports_only_assistant_text(tokenizer, last
     stored_ids = first + _generated_at_real_stop(tito, messages, 1, template_args)
     prompt = tito.merge_tokens(messages[:2], messages[:3], stored_ids, template_args=template_args)
     cut = _generated_at_real_stop(tito, messages, 3, template_args)[:-6]
+    closed = prompt + cut + tito.close_truncated_turn(prompt + cut, len(prompt))
 
     final = _render(tito, messages, add_generation_prompt=False, template_args=template_args)
-    mismatches = tito.create_comparator().compare_sequences(final, prompt + cut)
+    mismatches = tito.create_comparator().compare_sequences(final, closed)
     assert [m.type.value for m in mismatches] == ["assistant_text"]
+
+
+def test_comparator_flags_missing_end_of_msg_on_normal_stop(tokenizer):
+    """A normal stop turn missing <|end_of_msg|> must be flagged rather than trimmed away."""
+    messages = [{"role": "user", "content": "Hi."}, _assistant("Hello.", "Greeting.")]
+    tito = get_tito_tokenizer(tokenizer, tokenizer_type=TITOTokenizerType.KIMI_K3)
+    final = _render(tito, messages, add_generation_prompt=False)
+    assert final[-1] == tokenizer.convert_tokens_to_ids("<|end_of_msg|>")
+    mismatches = tito.create_comparator().compare_sequences(final, final[:-1])
+    assert MismatchType.SPECIAL_TOKEN_COUNT in {m.type for m in mismatches}
 
 
 def test_merge_closes_the_message_only_after_a_tool_call_stop(tokenizer):
@@ -272,12 +284,32 @@ def test_close_truncated_turn_at_every_cut(tokenizer, fixture):
     new_messages = old_messages + [next_msg]
     expected = _render(tito, new_messages, add_generation_prompt=True, template_args=template_args)
 
+    eos = tokenizer.convert_tokens_to_ids("<|end_of_msg|>")
+    turn_start = max((i for i in range(start) if prompt_ids[i] == eos), default=-1) + 1
+
+    def _expected_cut_kind(turn_text: str) -> str:
+        if "<|open|>think<|sep|>" in turn_text and "<|close|>think<|sep|>" not in turn_text:
+            return "reasoning"
+        if "<|open|>tools<|sep|>" in turn_text and "<|close|>tools<|sep|>" not in turn_text:
+            return "tool_call"
+        if "<|open|>" in turn_text:
+            tail = turn_text.rsplit("<|open|>", 1)[-1]
+            if "<|sep|>" not in tail and tail.strip():
+                tag = tail.split(None, 1)[0]
+                if "tools".startswith(tag):
+                    return "tool_call"
+                if "think".startswith(tag):
+                    return "reasoning"
+        return "answer"
+
     for cut in range(len(sampled)):
         cut_turn = prompt_ids + sampled[:cut]
         closer = tito.close_truncated_turn(cut_turn, start)
         closed = cut_turn + closer
         assert tito.check_turn_structure(closed, (start, len(closed))) == [], f"cut={cut}"
-        assert tito.cut_kind(cut_turn, start) in ("reasoning", "tool_call", "answer")
+        assert tito.cut_kind(cut_turn, start) == _expected_cut_kind(
+            tokenizer.decode(cut_turn[turn_start:])
+        ), f"cut={cut}"
 
         merged = tito.merge_tokens(old_messages, new_messages, closed, template_args=template_args)
         assert merged[: len(closed)] == closed
@@ -295,6 +327,11 @@ def test_check_turn_structure_and_cut_kind_report_xtml_state(tokenizer):
     in_think = prompt_ids + tokenizer.encode("still thinking")
     assert tito.cut_kind(in_think, start) == "reasoning"
     assert any("unclosed:" in p for p in tito.check_turn_structure(in_think, (start, len(in_think))))
+
+    in_answer = prompt_ids + tokenizer.encode("done<|close|>think<|sep|><|open|>response<|sep|>halfway")
+    assert tito.cut_kind(in_answer, start) == "answer"
+    assert tito.cut_kind(prompt_ids + tokenizer.encode("done<|close|>think<|sep|><|open|>too"), start) == "tool_call"
+    assert tito.cut_kind(prompt_ids + tokenizer.encode("done<|close|>think<|sep|><|open|>th"), start) == "reasoning"
 
     in_tool = prompt_ids + tokenizer.encode(
         "done<|close|>think<|sep|><|open|>response<|sep|><|close|>response<|sep|>"
@@ -415,8 +452,6 @@ def test_apply_chat_template_matches_native_k3_for_minimal_tools_and_developer_r
 
 def test_truncation_closer_handles_partial_attributes_whitespace_and_interrupted_tags(tokenizer):
     """Open-tag attribute cuts, close-tag whitespace/ancestors, and interrupted tags close cleanly."""
-    import re
-
     tito = get_tito_tokenizer(tokenizer, tokenizer_type=TITOTokenizerType.KIMI_K3)
     template_args = tito.default_template_args(_TOOLS)
     prompt_ids = _render(
@@ -495,7 +530,7 @@ def test_resolve_request_args_rejects_instructions_the_session_cannot_render(tok
 
 
 @pytest.mark.parametrize(
-    "client_args", [{}, {"tool_choice": "auto"}, {"response_format": {"type": "text"}}], ids=["none", "auto", "text"]
+    "client_args", [{}, {"tool_choice": "auto"}, {"response_format": {"type": "text"}}], ids=["empty", "auto", "text"]
 )
 def test_resolve_request_args_keeps_instructions_the_prompt_does_not_carry(tokenizer, client_args):
     tito = get_tito_tokenizer(tokenizer, tokenizer_type=TITOTokenizerType.KIMI_K3)

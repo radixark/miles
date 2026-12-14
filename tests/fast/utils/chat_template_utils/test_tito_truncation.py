@@ -551,6 +551,13 @@ def test_every_tito_closer_delimiter_is_registered_in_reasoning_ssot():
     assert (
         extract_after_reasoning(
             "<|open|>think<|sep|>work<|close|>think<|sep|><|open|>response<|sep|>A"
+            "<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>"
+        )
+        == "A"
+    )
+    assert (
+        extract_after_reasoning(
+            "<|open|>think<|sep|>work<|close|>think<|sep|><|open|>response<|sep|>A"
             "<|close|>response<|sep|><|close|>message<|sep|>"
         )
         == "A"

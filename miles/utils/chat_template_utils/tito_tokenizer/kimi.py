@@ -335,10 +335,11 @@ class KimiK3TITOTokenizer(TITOTokenizer):
         consistant_kwargs=["thinking", "thinking_effort"],
         roles_after_no_tool_call=frozenset({"user", "system", "assistant"}),
         truncation_closer=KimiK3Truncation(),
+        unsupported_tool_choices=frozenset({"required", "none"}),
     )
 
     # A message segment starts after the previous message's <|end_of_msg|>.
-    _default_assistant_start_str: str = '<|end_of_msg|><|open|>message role="assistant"'
+    _default_assistant_start_str: str = f'{_K3_END}{_K3_OPEN}message role="assistant"'
 
     def __init__(
         self,
@@ -351,7 +352,7 @@ class KimiK3TITOTokenizer(TITOTokenizer):
             chat_template_kwargs,
             assistant_start_str or self._default_assistant_start_str,
         )
-        self._message_closer_ids: list[int] = tokenizer.encode("<|close|>message<|sep|><|end_of_msg|>")
+        self._message_closer_ids: list[int] = tokenizer.encode(f"{_K3_CLOSE}message{_K3_SEP}{_K3_END}")
 
     def _normalize_tools(self, tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
         return template.extract_tool_dicts(tools, exclude_unset=True, by_alias=True)
@@ -371,7 +372,7 @@ class KimiK3TITOTokenizer(TITOTokenizer):
         """K3's encoder renders ``tool_choice`` required/none and a JSON ``response_format`` as a system message
         after the whole history, which an append-only session prompt cannot carry."""
         tool_choice = request_source.get("tool_choice")
-        if tool_choice in ("required", "none"):
+        if tool_choice in self.FIXED_TEMPLATE.unsupported_tool_choices:
             raise ValueError(
                 f"tool_choice={tool_choice!r} is not supported by the kimi_k3 TITO session: the K3 encoder renders it "
                 "as a trailing system message, which an append-only prompt cannot hold"
@@ -397,7 +398,7 @@ class KimiK3TITOTokenizer(TITOTokenizer):
         # Keep string tool-call arguments verbatim (matching SGLang's history_tool_call_arguments="as_sent")
         # so K3's native XTML encoder preserves literal JSON bytes and malformed-JSON fallbacks.
         normalized = template.normalize_tool_arguments(messages, "json")
-        # Match SGLang's serving_kimi_k3 adapter: map developer -> system and omit unset tool fields.
+        # Match SGLang's serving_kimi_k3 adapter: map developer -> system on render.
         normalized = [{**msg, "role": "system"} if msg.get("role") == "developer" else msg for msg in normalized]
         return self.tokenizer.apply_chat_template(
             normalized,
@@ -457,7 +458,6 @@ class KimiK3TITOTokenizer(TITOTokenizer):
             self.tokenizer,
             assistant_start_str=self._assistant_start_str,
             special_token_ids=self.special_token_ids,
-            trim_trailing_ids={self._message_closer_ids[-1]},
             close_tool_call_stop=self._close_tool_call_stop,
         )
 
@@ -468,11 +468,7 @@ class _KimiK3SessionComparator(TokenSeqComparator):
     A session can end on a tool-call turn, for example when the policy's token
     budget runs out right after the call, so its tokens stop at
     ``<|close|>tools<|sep|>`` and no later ``merge_tokens`` adds the closer that
-    the canonical render has; the actual side gets that same closer here.  A
-    last turn cut by ``max_tokens`` never reaches the eos ``<|end_of_msg|>``
-    that closes the canonical render, so the trailing ``<|end_of_msg|>`` is
-    trimmed from both sides (``trim_trailing_ids``) and the cut message reports
-    as ``assistant_text``, not as a structural mismatch.
+    the canonical render has; the actual side gets that same closer here.
     """
 
     def __init__(self, *args: Any, close_tool_call_stop: Callable[[list[int]], list[int]], **kwargs: Any):

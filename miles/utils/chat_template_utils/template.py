@@ -64,7 +64,7 @@ def normalize_tool_arguments(messages: list[dict], format: Literal["dict", "json
     tool_call ``arguments`` to the form the downstream renderer needs (``format`` picks
     the direction; never mutates the input):
     - ``"dict"``: JSON string -> dict, for HF-Jinja templates (they index args as objects).
-    - ``"json"``: dict -> JSON string, for the DeepSeek DSML encoders (they ``json.loads`` them).
+    - ``"json"``: dict -> JSON string, for encoders that consume JSON strings directly (DeepSeek DSML, Kimi K3 XTML).
     """
     normalized = copy.deepcopy(messages)
     for msg in normalized:
