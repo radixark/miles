@@ -16,7 +16,7 @@ used
 {{- end }}
 
 {{- define "miles-run.podDefaults" -}}
-{{- include "miles-run.podDefaultsFor" (dict "context" . "gated" false) }}
+{{- include "miles-run.podDefaultsFor" (dict "context" .) }}
 {{- end }}
 
 {{- define "miles-run.podDefaultsFor" -}}
@@ -34,7 +34,6 @@ nodeSelector:
 tolerations:
   {{- toYaml . | nindent 2 }}
 {{- end }}
-{{- if not .gated }}
 {{- $affinity := $scheduling.affinity | default dict }}
 {{- if .withoutPodAntiAffinity }}
 {{- $affinity = omit $affinity "podAntiAffinity" }}
@@ -42,7 +41,6 @@ tolerations:
 {{- with $affinity }}
 affinity:
   {{- toYaml . | nindent 2 }}
-{{- end }}
 {{- end }}
 {{- end }}
 

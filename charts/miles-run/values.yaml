@@ -35,7 +35,6 @@ run:
     platformRead: miles-run-platform-read
     platformReadDelete: miles-run-platform-read-delete
     mooncakeMaster: miles-run-mooncake-master
-    colocatePairing: miles-run-colocate-pairing
     uninstall: miles-run-uninstall
     uninstallManifest: miles-run-uninstall-manifest
   orchestrator:

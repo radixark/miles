@@ -233,22 +233,6 @@
       ],
       "type": "object"
     },
-    "InferencePool": {
-      "additionalProperties": false,
-      "properties": {
-        "pool_id": {
-          "type": "string"
-        },
-        "layout": {
-          "$ref": "#/definitions/PairingLayout"
-        }
-      },
-      "required": [
-        "pool_id",
-        "layout"
-      ],
-      "type": "object"
-    },
     "InfraValues": {
       "additionalProperties": false,
       "properties": {
@@ -287,7 +271,7 @@
                 "MILES_POD_INDEX",
                 "MILES_POD_UID",
                 "MILES_POD_IP",
-                "MILES_BASE_GPU_ID",
+                "MILES_HOSTED_LAYOUT",
                 "MILES_K8S_NAMESPACE",
                 "MILES_K8S_RELEASE",
                 "MILES_WORKER_METADATA"
@@ -354,12 +338,6 @@
           "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
           "type": "string"
         },
-        "colocatePairing": {
-          "maxLength": 63,
-          "minLength": 1,
-          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
-          "type": "string"
-        },
         "uninstall": {
           "maxLength": 63,
           "minLength": 1,
@@ -378,7 +356,6 @@
         "platformRead",
         "platformReadDelete",
         "mooncakeMaster",
-        "colocatePairing",
         "uninstall",
         "uninstallManifest"
       ],
@@ -402,77 +379,6 @@
           "type": "string"
         }
       },
-      "type": "object"
-    },
-    "PairingConfig": {
-      "additionalProperties": false,
-      "properties": {
-        "namespace": {
-          "type": "string"
-        },
-        "release": {
-          "type": "string"
-        },
-        "trainer_pool_id": {
-          "type": "string"
-        },
-        "inference_pools": {
-          "items": {
-            "$ref": "#/definitions/InferencePool"
-          },
-          "minItems": 1,
-          "type": "array"
-        }
-      },
-      "required": [
-        "namespace",
-        "release",
-        "trainer_pool_id",
-        "inference_pools"
-      ],
-      "type": "object"
-    },
-    "PairingLayout": {
-      "additionalProperties": false,
-      "properties": {
-        "num_inference_cells": {
-          "minimum": 1,
-          "type": "integer"
-        },
-        "num_trainer_cells": {
-          "minimum": 1,
-          "type": "integer"
-        },
-        "num_pods_per_inference_cell": {
-          "minimum": 1,
-          "type": "integer"
-        },
-        "num_pods_per_trainer_cell": {
-          "minimum": 1,
-          "type": "integer"
-        },
-        "num_gpus_per_node": {
-          "minimum": 1,
-          "type": "integer"
-        },
-        "num_gpus_per_inference_pod": {
-          "minimum": 1,
-          "type": "integer"
-        },
-        "gpu_offset": {
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "num_inference_cells",
-        "num_trainer_cells",
-        "num_pods_per_inference_cell",
-        "num_pods_per_trainer_cell",
-        "num_gpus_per_node",
-        "num_gpus_per_inference_pod",
-        "gpu_offset"
-      ],
       "type": "object"
     },
     "Paths": {
@@ -547,7 +453,7 @@
                 "MILES_POD_INDEX",
                 "MILES_POD_UID",
                 "MILES_POD_IP",
-                "MILES_BASE_GPU_ID",
+                "MILES_HOSTED_LAYOUT",
                 "MILES_K8S_NAMESPACE",
                 "MILES_K8S_RELEASE",
                 "MILES_WORKER_METADATA"
@@ -568,6 +474,10 @@
             "type": "string"
           },
           "type": "object"
+        },
+        "hostedLayout": {
+          "minLength": 1,
+          "type": "string"
         },
         "replicas": {
           "minimum": 1,
@@ -675,7 +585,7 @@
                 "MILES_POD_INDEX",
                 "MILES_POD_UID",
                 "MILES_POD_IP",
-                "MILES_BASE_GPU_ID",
+                "MILES_HOSTED_LAYOUT",
                 "MILES_K8S_NAMESPACE",
                 "MILES_K8S_RELEASE",
                 "MILES_WORKER_METADATA"
@@ -697,9 +607,6 @@
         },
         "mooncake": {
           "$ref": "#/definitions/MooncakeSection"
-        },
-        "colocate": {
-          "$ref": "#/definitions/PairingConfig"
         },
         "autoUninstall": {
           "$ref": "#/definitions/AutoUninstallSection"

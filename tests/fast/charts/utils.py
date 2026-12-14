@@ -108,8 +108,6 @@ def run_helm_template_run(*args: str) -> subprocess.CompletedProcess:
             "--set",
             f"run.objectNames.mooncakeMaster={RUN_RELEASE_NAME}-miles-run-mooncake-master",
             "--set",
-            f"run.objectNames.colocatePairing={RUN_RELEASE_NAME}-miles-run-colocate-pairing",
-            "--set",
             f"run.objectNames.uninstall={RUN_UNINSTALL_JOB_NAME}",
             "--set",
             f"run.objectNames.uninstallManifest={RUN_UNINSTALL_MANIFEST_NAME}",

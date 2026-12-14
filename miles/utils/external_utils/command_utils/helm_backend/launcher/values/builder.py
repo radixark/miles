@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 from miles.utils.args.configs.scaling import ScalingConfig
-from miles.utils.external_utils.colocate_pairing.config import PairingConfig
 from miles.utils.external_utils.command_utils.helm_backend import naming
-from miles.utils.external_utils.command_utils.helm_backend.launcher.values.colocate import pairing_config
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.helm_values_types import (
     AutoUninstallSection,
     MilesRunChartValues,
@@ -12,6 +10,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.helm_
     PoolEntry,
     RunValues,
 )
+from miles.utils.external_utils.command_utils.helm_backend.launcher.values.hosted import compute_hosted_engines
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import (
     INFERENCE_ENGINES_SECTION,
     SECTION_OF_CATEGORY,
@@ -28,8 +27,6 @@ from miles.utils.workers.serving.utils import override_env
 from miles.utils.workers.types import PlatformAccess
 from miles.utils.workers.worker_provider.kubernetes.helm.naming import static_cell_addrs
 from miles.utils.workers.worker_spec import RPC_PORT_NAME, BaseServeSpec, BaseSpec, NamedHostAndPorts
-
-_COLOCATE_PAIRING_COMPONENT = "colocate-pairing"
 
 
 def build_values(
@@ -59,8 +56,7 @@ def _build_run_values(
             _assert_worker_ports_fit(spec, scaling=scaling)
     addresses = _compute_addresses(specs, plan.release, scaling=scaling)
 
-    colocate = _pairing_config(specs, plan, scaling=scaling)
-    layout_of_pool = {pool.pool_id: pool.layout for pool in colocate.inference_pools} if colocate else {}
+    hosted_engines = compute_hosted_engines(specs, plan, scaling=scaling, addresses=addresses)
 
     entries: dict[str, list[PoolEntry]] = {
         STATIC_WORKERS_SECTION: [],
@@ -68,12 +64,16 @@ def _build_run_values(
         TRAINER_ENGINES_SECTION: [],
     }
     for spec in specs:
+        if hosted_engines is not None and spec.name in hosted_engines.pool_ids:
+            continue
         section = SECTION_OF_CATEGORY[spec.category]
         entry = build_entry(
             spec,
             plan=plan,
             addresses=addresses,
-            pairing_layout=layout_of_pool.get(spec.name),
+            hosted_engines=(
+                hosted_engines if hosted_engines is not None and spec.name == hosted_engines.trainer_pool_id else None
+            ),
             static_connections=static_connections,
             scaling=scaling,
         )
@@ -104,14 +104,7 @@ def _build_run_values(
         env=dict(plan.env) or None,
         extra_python_paths=list(plan.extra_python_paths) or None,
         mooncake=MooncakeInfo.section(plan.mooncake_plan) if plan.mooncake_plan is not None else None,
-        colocate=colocate,
     )
-
-
-def _pairing_config(specs: list[BaseSpec], plan: LaunchPlan, *, scaling: ScalingConfig) -> PairingConfig | None:
-    if not plan.colocate or not any(SECTION_OF_CATEGORY[spec.category] == INFERENCE_ENGINES_SECTION for spec in specs):
-        return None
-    return pairing_config(specs, plan, scaling=scaling)
 
 
 def _object_names(release: str) -> ObjectNames:
@@ -120,7 +113,6 @@ def _object_names(release: str) -> ObjectNames:
         platform_read=naming.platform_account_name(release=release, access=PlatformAccess.READ),
         platform_read_delete=naming.platform_account_name(release=release, access=PlatformAccess.READ_DELETE),
         mooncake_master=MooncakeInfo.master_object_name(release),
-        colocate_pairing=naming.component_name(release, _COLOCATE_PAIRING_COMPONENT),
         uninstall=RunNames.uninstall_job(release=release),
         uninstall_manifest=RunNames.uninstall_manifest(release=release),
     )

@@ -188,35 +188,19 @@ class TestRejectedVariants:
         ]
 
 
-def colocate_variant() -> list[str]:
-    module = load_lint_charts()
-    [variant] = [args for args in module.VARIANTS["miles-run"] if any(a.startswith("run.colocate=") for a in args)]
-    return variant
-
-
 def set_json_value(variant: list[str], prefix: str) -> object:
     [value] = [argument[len(prefix) :] for argument in variant if argument.startswith(prefix)]
     return json.loads(value)
 
 
-class TestTheColocateVariant:
-    def test_names_pools_the_same_variant_renders(self):
-        """A pool id no pool carries makes the variant a disaggregated run, and the gated branch goes unlinted."""
-        colocate = set_json_value(colocate_variant(), "run.colocate=")
-        rendered = {
-            entry["name"]
-            for key in ("run.inferenceEngines=", "run.trainerEngines=")
-            for entry in set_json_value(colocate_variant(), key)
-        }
+class TestTheHostedEnginesVariant:
+    def test_one_variant_renders_a_pool_that_hosts_engines(self):
+        """Only such a pool renders the layout annotation and its own /dev/shm, so no other variant lints them."""
+        trainer_pools = [
+            entry
+            for variant in load_lint_charts().VARIANTS["miles-run"]
+            if any(argument.startswith("run.trainerEngines=") for argument in variant)
+            for entry in set_json_value(variant, "run.trainerEngines=")
+        ]
 
-        named = {pool["pool_id"] for pool in colocate["inference_pools"]} | {colocate["trainer_pool_id"]}
-        assert named <= rendered, sorted(named - rendered)
-
-    def test_covers_a_pool_narrower_than_a_node(self):
-        """Only a sub-node pool renders the base gpu id env, so a whole-node variant never lints that branch."""
-        colocate = set_json_value(colocate_variant(), "run.colocate=")
-
-        assert any(
-            pool["layout"]["num_gpus_per_inference_pod"] < pool["layout"]["num_gpus_per_node"]
-            for pool in colocate["inference_pools"]
-        )
+        assert any(entry.get("hostedLayout") for entry in trainer_pools)

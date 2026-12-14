@@ -55,7 +55,6 @@ def _minimal_run_values() -> dict[str, Any]:
                 "platformRead": "r-miles-run-platform-read",
                 "platformReadDelete": "r-miles-run-platform-read-delete",
                 "mooncakeMaster": "r-miles-run-mooncake-master",
-                "colocatePairing": "r-miles-run-colocate-pairing",
                 "uninstall": "r-miles-run-uninstall",
                 "uninstallManifest": "r-miles-run-uninstall-manifest",
             },
