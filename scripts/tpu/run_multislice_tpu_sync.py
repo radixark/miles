@@ -93,7 +93,6 @@ from typing import Literal, get_args
 
 import typer
 from scripts.tpu.torchtitan_launch import (
-    ENGINE_LIBTPU_ARGS,
     TitanFp8Recipe,
     clear_chip_masks,
     prepare_model_and_data,
@@ -463,7 +462,6 @@ def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = Fal
     slice_env = tpu_slice_env(
         topology="2,2,1,2",
         slicebuilder_addresses=sb_addrs,
-        libtpu_args=ENGINE_LIBTPU_ARGS,
     )
     env_parts = [
         *(f"{key}={shlex.quote(value)}" for key, value in slice_env.items()),

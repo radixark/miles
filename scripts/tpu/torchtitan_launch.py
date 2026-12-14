@@ -170,7 +170,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
 _SCAN_EMITTER_OFF = "--xla_tpu_use_associative_scan_emitter=false"
 # sglang-torchtpu's benchmark/tpu/common_env.sh flags (exporting LIBTPU_INIT_ARGS replaces them there), with scoped
 # VMEM at the v7x maximum
-ENGINE_LIBTPU_ARGS = (
+_ENGINE_LIBTPU_ARGS = (
     "--xla_tpu_scoped_vmem_limit_kib=65472 "
     "--xla_tpu_enable_async_collective_fusion=true "
     "--xla_tpu_overlap_compute_collective_tc=true "
@@ -185,7 +185,7 @@ ENGINE_LIBTPU_ARGS = (
     f"{_SCAN_EMITTER_OFF}"
 )
 # the engine's other flags change neither the trainer's compile time nor its step time
-TRAINER_LIBTPU_ARGS = _SCAN_EMITTER_OFF
+_TRAINER_LIBTPU_ARGS = _SCAN_EMITTER_OFF
 
 
 def _layout(args: ScriptArgs) -> _Layout:
@@ -210,7 +210,7 @@ def tpu_slice_env(
     *,
     topology: str,
     slicebuilder_addresses: str,
-    libtpu_args: str,
+    libtpu_args: str = _ENGINE_LIBTPU_ARGS,
     tier2_cache: str = "disabled",
 ) -> dict[str, str]:
     """Shared TPU slice environment: topology, slice builders, libtpu flags, inductor cache, and log levels."""
@@ -246,7 +246,7 @@ def tpu_trainer_env(
     base = tpu_slice_env(
         topology=topology,
         slicebuilder_addresses=slicebuilder_addresses,
-        libtpu_args=TRAINER_LIBTPU_ARGS,
+        libtpu_args=_TRAINER_LIBTPU_ARGS,
         # one rank compiles each program and the others load it; torch_tpu's tier-3 cache needs this tier on
         tier2_cache="miles_trainer",
     )
@@ -324,7 +324,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
     """Serve the policy in the foreground on devices 4-7 (2-5 with --opd, core 1 with --true-on-policy)."""
     U = args.create_backend()
     clear_chip_masks()
-    os.environ.update(_slice_env(args, ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
+    os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
     compile_cache_env, compile_cache_args = "", ""
     # the direct tracer's store hands back each warmup program it holds and traces, compiles and saves the rest;
     # under dynamo the flag loads a bundle saved beforehand, keyed by nothing, so a dynamo engine compiles cold
