@@ -59,7 +59,6 @@ from miles.backends.training_utils.checkpoint.adapter.key_mapping import (
 )
 from miles.utils.distributed_utils import init_gloo_group
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
-from miles.utils.timer import Timer
 
 _TARGETS = get_hf_lora_targets({"model_type": "qwen3", "num_hidden_layers": 28})
 _QKV, _WO, _W13 = "layers.3.attention.qkv_linear.wqkv", "layers.3.attention.wo", "layers.3.feed_forward.w13"
@@ -610,8 +609,6 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
 ):
     """``init`` builds the LoRA checkpoint only for --save or --lora-adapter-path, starts after the rollout the
     restore returns, and LoRA saves go to iter_N/adapter instead of torchtitan's checkpointer."""
-    # init starts the process-wide train_wait timer
-    monkeypatch.setattr(Timer(), "start_time", {})
     built = []
 
     class _LoraCheckpoint:
