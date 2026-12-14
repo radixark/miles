@@ -10,7 +10,7 @@ from tests.e2e.torchtitan import _common as titan
 from miles.utils.external_utils import command_utils
 
 register_cuda_ci(
-    est_time=800,
+    est_time=1000,
     suite="stage-c-2-gpu-h200",
     labels=["ckpt", "fsdp", "torchtitan"],
     hardware=["hopper"],
