@@ -44,25 +44,18 @@ def _routing(world_size: int, *, skewed: bool):
 
 
 def _kept_rows(ids_TK, world_size: int, capacity: int):
-    """Each rank keeps `capacity` rows of its experts, shallowest first. A row's depth is its place among its
-    expert's rows ordered by (position in its rank's microbatch, rank, k); equal depths go in expert order."""
+    """Each rank keeps the first `capacity` rows of its experts by (position in its rank's microbatch, rank, k)."""
     experts_per_rank = _NUM_EXPERTS // world_size
     kept_TK = torch.zeros(ids_TK.shape, dtype=torch.bool)
     for rank in range(world_size):
-        rows_by_expert = {}
-        for t in range(ids_TK.shape[0]):
-            for k in range(_TOP_K):
-                expert = int(ids_TK[t, k])
-                if expert // experts_per_rank == rank:
-                    position = (t % _TOKENS_PER_RANK, t // _TOKENS_PER_RANK, k)
-                    rows_by_expert.setdefault(expert, []).append((position, t, k))
-        ranked = sorted(
-            (depth, expert, t, k)
-            for expert, rows in rows_by_expert.items()
-            for depth, (_, t, k) in enumerate(sorted(rows))
+        own_rows = sorted(
+            (t % _TOKENS_PER_RANK, t // _TOKENS_PER_RANK, k)
+            for t in range(ids_TK.shape[0])
+            for k in range(_TOP_K)
+            if int(ids_TK[t, k]) // experts_per_rank == rank
         )
-        for _, _, t, k in ranked[:capacity]:
-            kept_TK[t, k] = True
+        for position, source_rank, k in own_rows[:capacity]:
+            kept_TK[source_rank * _TOKENS_PER_RANK + position, k] = True
     return kept_TK
 
 
@@ -106,7 +99,7 @@ def _worker(rank: int, world_size: int, port: int, capacity_factor: float | None
         )
         assert routed_ND.shape == (capacity, _DIM)
         if capacity_factor == 1.5 and skewed and rank == 0:
-            # rank 0's two experts get 12 rows each; the 18-row buffer keeps 9 of each, not 12 and 6
+            # rank 0's two experts get 12 rows each; the 18-row buffer keeps the first 9 positions of both
             assert num_tokens_per_local_expert_e.tolist() == [9, 9]
         routed_out_ND = _grouped_linear(routed_ND, num_tokens_per_local_expert_e, weight_local)
         out_TD = dispatcher.combine(routed_out_ND, metadata, x_local)
