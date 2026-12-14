@@ -44,13 +44,24 @@ def _routing(world_size: int, *, skewed: bool):
 
 
 def _kept_rows(ids_TK, world_size: int, capacity: int):
-    """Each rank keeps the first `capacity` rows of its experts, ordered by expert, then by (token, k)."""
+    """Each rank keeps `capacity` rows of its experts, shallowest first. A row's depth is its place among its
+    expert's rows ordered by (position in its rank's microbatch, rank, k); equal depths go in expert order."""
     experts_per_rank = _NUM_EXPERTS // world_size
     kept_TK = torch.zeros(ids_TK.shape, dtype=torch.bool)
-    rows = sorted((int(ids_TK[t, k]), t, k) for t in range(ids_TK.shape[0]) for k in range(_TOP_K))
     for rank in range(world_size):
-        own_rows = [(t, k) for e, t, k in rows if e // experts_per_rank == rank]
-        for t, k in own_rows[:capacity]:
+        rows_by_expert = {}
+        for t in range(ids_TK.shape[0]):
+            for k in range(_TOP_K):
+                expert = int(ids_TK[t, k])
+                if expert // experts_per_rank == rank:
+                    position = (t % _TOKENS_PER_RANK, t // _TOKENS_PER_RANK, k)
+                    rows_by_expert.setdefault(expert, []).append((position, t, k))
+        ranked = sorted(
+            (depth, expert, t, k)
+            for expert, rows in rows_by_expert.items()
+            for depth, (_, t, k) in enumerate(sorted(rows))
+        )
+        for _, _, t, k in ranked[:capacity]:
             kept_TK[t, k] = True
     return kept_TK
 
@@ -77,8 +88,7 @@ def _worker(rank: int, world_size: int, port: int, capacity_factor: float | None
     shard = slice(rank * _TOKENS_PER_RANK, (rank + 1) * _TOKENS_PER_RANK)
     num_local_experts = _NUM_EXPERTS // world_size
     local_experts = slice(rank * num_local_experts, (rank + 1) * num_local_experts)
-    routed_rows = world_size * _TOKENS_PER_RANK * _TOP_K
-    capacity = routed_rows if capacity_factor is None else int(capacity_factor * _TOKENS_PER_RANK * _TOP_K)
+    capacity = dispatcher._capacity(_TOKENS_PER_RANK, world_size)
 
     for skewed in (False, True):
         x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD = _routing(world_size, skewed=skewed)
@@ -95,6 +105,9 @@ def _worker(rank: int, world_size: int, port: int, capacity_factor: float | None
             x_local, scores_local, ids_TK[shard], counts_E
         )
         assert routed_ND.shape == (capacity, _DIM)
+        if capacity_factor == 1.5 and skewed and rank == 0:
+            # rank 0's two experts get 12 rows each; the 18-row buffer keeps 9 of each, not 12 and 6
+            assert num_tokens_per_local_expert_e.tolist() == [9, 9]
         routed_out_ND = _grouped_linear(routed_ND, num_tokens_per_local_expert_e, weight_local)
         out_TD = dispatcher.combine(routed_out_ND, metadata, x_local)
         out_TD.backward(grad_out_TD[shard])
@@ -107,6 +120,6 @@ def _worker(rank: int, world_size: int, port: int, capacity_factor: float | None
             )
 
 
-@pytest.mark.parametrize("capacity_factor", [None, 1.0])
+@pytest.mark.parametrize("capacity_factor", [None, 1.0, 1.5])
 def test_allgather_dispatch_equals_routing_every_token_on_one_rank(capacity_factor):
     run_multiprocess(functools.partial(_worker, capacity_factor=capacity_factor), world_size=2)

@@ -59,7 +59,7 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
     weighted buffer rows onto all ep*T tokens and reduce-scatters them home, so its cost follows C, not ep*T*K.
     All-gather and reduce-scatter are each other's backward, and so are the copy gather and the scatter-add.
     By default C = ep*T*K, the worst case (every row on one rank), and no token is dropped; capacity_factor caps C
-    and drops the rows of a rank's experts past it.
+    and drops the deepest rows of the most loaded experts (_buffer_order).
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -106,7 +106,7 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
         local_ids_N = expert_ids_all_N - ep_mesh.get_local_rank() * num_local_experts
         is_local_unsorted_N = (local_ids_N >= 0) & (local_ids_N < num_local_experts)
         sort_ids_N = torch.where(is_local_unsorted_N, local_ids_N, num_local_experts)
-        order_C = torch.argsort(sort_ids_N, stable=True)[: self._capacity(x_TD.shape[0], ep_mesh.size())]
+        order_C = self._buffer_order(sort_ids_N, num_local_experts, x_TD.shape[0], ep_mesh.size())
         experts_e = torch.arange(num_local_experts, dtype=torch.int32, device=sort_ids_N.device)
         num_tokens_per_local_expert_e = (sort_ids_N[order_C].unsqueeze(1) == experts_e).sum(0, dtype=torch.int32)
 
@@ -122,6 +122,30 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
             scores_all_TK.view(-1)[order_C],
             is_local_C,
         )
+
+    def _buffer_order(
+        self, sort_ids_N: torch.Tensor, num_local_experts: int, tokens_per_rank: int, ep_size: int
+    ) -> torch.Tensor:
+        """The routed rows kept in the buffer, in expert order. Within an expert, rows go by the token's position in
+        its rank's microbatch, so the trailing padding comes last. Past the capacity, every expert keeps rows up to
+        the same depth: the most loaded experts lose their deepest rows, padding first."""
+        num_rows = sort_ids_N.shape[0]
+        positions_N = torch.arange(num_rows, dtype=torch.int32, device=sort_ids_N.device)
+        # flat (rank, token, k) indices ordered by (token, rank, k)
+        by_position_N = positions_N.view(ep_size, tokens_per_rank, self.top_k).transpose(0, 1).reshape(-1)
+        order_N = by_position_N[torch.argsort(sort_ids_N[by_position_N], stable=True)]
+        capacity = self._capacity(tokens_per_rank, ep_size)
+        if capacity == num_rows:
+            return order_N
+
+        sorted_ids_N = sort_ids_N[order_N]
+        keys_k = torch.arange(num_local_experts + 1, dtype=torch.int32, device=sort_ids_N.device)
+        rows_per_key_k = (sorted_ids_N.unsqueeze(1) == keys_k).sum(0, dtype=torch.int32)
+        depth_N = positions_N - (rows_per_key_k.cumsum(0, dtype=torch.int32) - rows_per_key_k)[sorted_ids_N]
+        # other ranks' rows go last; they are masked anyway
+        depth_N = torch.where(sorted_ids_N < num_local_experts, depth_N, num_rows)
+        kept_C = torch.argsort(depth_N, stable=True)[:capacity]
+        return order_N[torch.sort(kept_C).values]
 
     def _capacity(self, tokens_per_rank: int, ep_size: int) -> int:
         routed_rows = tokens_per_rank * self.top_k
