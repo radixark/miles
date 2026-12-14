@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pytest
-
 from scripts import run_kimi_k3
 
 
@@ -125,3 +124,99 @@ def test_local_only_k31_partial_rejects_default_hub_download(tmp_path, monkeypat
     run_kimi_k3._prepare_download(args)
     assert not any("hf download" in cmd for cmd in cmds)
     assert "download_dataset" in cmds
+
+
+def test_attn_dp_decode_graph_bs_stays_non_empty_for_small_concurrency(monkeypatch):
+    """Low --rollout-max-concurrency under attn DP must still capture at least the single attn_tp batch size."""
+    from types import SimpleNamespace
+
+    captured = {}
+
+    def _capture_execute_train(**kwargs):
+        captured["train_args"] = kwargs["train_args"]
+
+    monkeypatch.setattr(
+        run_kimi_k3.ScriptArgs,
+        "create_backend",
+        lambda self: SimpleNamespace(execute_train=_capture_execute_train),
+    )
+    args = run_kimi_k3.ScriptArgs(
+        model_name="Kimi-K3.1",
+        hardware="H200",
+        num_nodes=4,
+        num_gpus_per_node=8,
+        pipeline_parallel_size=8,
+        context_parallel_size=2,
+        tp_size_override=2,
+        ep_size_override=4,
+        rollout_tp_size=32,
+        rollout_ep_size=32,
+        rollout_attn_dp_size=4,
+        rollout_max_concurrency=16,
+        skip_saving=True,
+    )
+    run_kimi_k3._train(args)
+    assert "--sglang-cuda-graph-bs-decode 8 " in captured["train_args"]
+
+
+def test_w4a16_lora_launchers_handle_concurrency_1_and_reject_rollout_bf16(monkeypatch):
+    """Both W4A16 launchers reserve 1 request of KV at concurrency 1, respect late run_id freeze, and reject bf16."""
+    from scripts.kimi_k31_w4a16_lora_common import train_w4a16_lora
+    from scripts.run_kimi_k31_w4a16_lora_16xb300 import ScriptArgs as B300Args
+    from scripts.run_kimi_k31_w4a16_lora_32xh200 import ScriptArgs as H200Args
+
+    import miles.utils.external_utils.command_utils as U
+
+    monkeypatch.setattr(U, "create_run_id", lambda: "frozen-run-id")
+    for cls in (H200Args, B300Args):
+        args = cls(rollout_max_concurrency=1, skip_saving=True)
+        assert args.sglang_max_total_tokens == args.rollout_max_response_len + 1024
+        assert args.run_id == "frozen-run-id"
+        assert args.save_dir == f"{args.output_dir}/checkpoints"
+        with pytest.raises(ValueError, match="--rollout-bf16"):
+            cls(rollout_bf16=True, skip_saving=True)
+
+    # JSON --extra-env-vars must survive intact alongside the recipe's NCCL_RAS_ENABLE=0 dict entry.
+    from types import SimpleNamespace
+
+    from miles.utils.external_utils.command_utils.base_backend import resolve_extra_env_vars
+
+    captured: dict = {}
+    monkeypatch.setattr(
+        H200Args,
+        "create_backend",
+        lambda self: SimpleNamespace(execute_train=lambda **kwargs: captured.update(kwargs)),
+    )
+    train_w4a16_lora(H200Args(extra_env_vars='{"NCCL_DEBUG": "INFO", "NCCL_RAS_ENABLE": "1"}', skip_saving=True))
+    merged = resolve_extra_env_vars(captured["extra_env_vars"], captured["config"])
+    assert merged["NCCL_DEBUG"] == "INFO"
+    assert merged["NCCL_RAS_ENABLE"] == "1"
+    assert captured["extra_env_vars"]["NCCL_RAS_ENABLE"] == "0"
+
+    # Spaces in --output-dir must survive shell tokenization of --save.
+    import shlex
+
+    captured.clear()
+    train_w4a16_lora(H200Args(output_dir="/mnt/shared runs", run_id="check"))
+    tokens = shlex.split(captured["train_args"])
+    assert tokens[tokens.index("--save") + 1] == "/mnt/shared runs/checkpoints/check"
+
+
+def test_full_kimi_k3_without_attn_dp_keeps_the_miles_router_and_its_decode_shape(monkeypatch):
+    """Attention DP brings its own router, concurrency and graph sizes; a plain K3 run keeps the validated ones."""
+    from types import SimpleNamespace
+
+    captured = {}
+    monkeypatch.setattr(
+        run_kimi_k3.ScriptArgs,
+        "create_backend",
+        lambda self: SimpleNamespace(execute_train=lambda **kwargs: captured.update(kwargs)),
+    )
+    args = run_kimi_k3.ScriptArgs(
+        model_name="Kimi-K3", hardware="GB300", num_nodes=16, num_gpus_per_node=4, skip_saving=True
+    )
+    run_kimi_k3._train(args)
+    train_args = captured["train_args"]
+    assert "--use-miles-router " in train_args
+    assert "--sglang-server-concurrency 16 " in train_args
+    assert "--sglang-cuda-graph-bs-decode 1 2 4 8 16 32 " in train_args
