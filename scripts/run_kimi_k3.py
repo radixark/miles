@@ -7,7 +7,7 @@ python scripts/run_kimi_k3.py train --model-name Kimi-K3-4layer-64experts --trai
 """
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -55,7 +55,8 @@ _VALIDATED_FULL_MODEL_GPUS = 64
 @dataclass
 class ScriptArgs(U.ExecuteTrainConfig):
     mode: Literal["normal", "debug_minimal"] = "debug_minimal"
-    run_id: str = U.create_run_id()
+    # Looked up per instance: subclasses import this module once, and snapshot tests freeze create_run_id later.
+    run_id: str = field(default_factory=lambda: U.create_run_id())
     model_org: str = ""
     model_name: Literal[
         "Kimi-K3", "Kimi-K3-4layer", "Kimi-K3-4layer-64experts", "Kimi-K3.1-4layer-64experts", "Kimi-K3.1"
@@ -318,7 +319,7 @@ def prepare_torch_dist(args: ScriptArgs) -> None:
     _prepare_torch_dist(args)
 
 
-def _train(args: ScriptArgs) -> None:
+def _train(args: ScriptArgs, *, extra_env_vars: dict[str, str] | None = None) -> None:
     is_debug = args.mode == "debug_minimal"
     is_lora = args.train_mode == "lora"
     if args.task == "gsm8k":
@@ -556,7 +557,7 @@ def _train(args: ScriptArgs) -> None:
         f"{misc_args} "
         f"{args.extra_args} "
     )
-    extra_env_vars = {
+    env_vars = {
         "NCCL_TIMEOUT": "3600",
         "SGLANG_JIT_ROUTE_RADIX": "1",
         # sglang's membind pins the whole TMS host backup to one NUMA node, which cannot hold it
@@ -564,17 +565,19 @@ def _train(args: ScriptArgs) -> None:
     }
     if is_lora:
         # the LoRA wrapper bypasses the o_proj.forward patch the K3 all-reduce fusion relies on
-        extra_env_vars["SGLANG_K3_AR_FUSION"] = "0"
+        env_vars["SGLANG_K3_AR_FUSION"] = "0"
     if args.rollout_attn_dp_size > 1 and args.model_name.startswith("Kimi-K3.1"):
         # Without a top-k capturer each attention-TP rank selects its own DSA top-k, and the ranks of a DP group can
         # disagree past index_topk keys; every rank attending rank 0's selection cut the far-context logprob gap to
         # the trainer (attention DP 4: p99 0.54 -> 0.13, TP32 without it 0.33).
-        extra_env_vars["SGLANG_DSA_TOPK_BROADCAST"] = "1"
+        env_vars["SGLANG_DSA_TOPK_BROADCAST"] = "1"
+    if extra_env_vars:
+        env_vars.update(extra_env_vars)
     # Ray's runtime_env replaces the actor env; without the JIT cache dirs the KDA kernels recompile every run
     for cache_var in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
         cache_dir = os.environ.get(cache_var)
         if cache_dir:
-            extra_env_vars[cache_var] = cache_dir
+            env_vars[cache_var] = cache_dir
 
     backend = args.create_backend()
     backend.execute_train(
@@ -582,7 +585,7 @@ def _train(args: ScriptArgs) -> None:
         config=args,
         num_gpus_per_node=args.num_gpus_per_node,
         megatron_model_type=args.megatron_model_type,
-        extra_env_vars=extra_env_vars,
+        extra_env_vars=env_vars,
         # a tree missing where the job runs, as the default is in the image, leaves the image's sglang in charge
         extra_python_paths=[args.sglang_path],
         megatron_path=args.megatron_path,

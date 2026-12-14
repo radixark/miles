@@ -1,7 +1,7 @@
 """Kimi-K3.1 W4A16 single-LoRA RL on 16 B300 (2 nodes x 8 GPUs).
 
 The 32xH200 recipe's per-stage layout on half the GPUs: training runs PP2 x TP4 x CP2 with EP8 inside each stage,
-and the rollout is one TP16 EP16 engine with attention DP 2 x TP 8, one node per DP group. Workload, loss and checks
+and the rollout is one TP16 EP16 engine with attention DP 2 x TP 8, one node per DP group. Workload, loss, and saving
 are shared with the other hardware recipes in `scripts/kimi_k31_w4a16_lora_common.py`.
 
 Each card holds twice the H200 recipe's share of the model, so the host cannot also keep SGLang's copy of the
@@ -23,8 +23,8 @@ Args:
     --save-dir / --run-id: adapter checkpoints go to <save-dir>/<run-id>; --skip-saving turns them off.
     --extra-args / --extra-env-vars: appended train.py flags and space-separated K=V env vars, e.g. the NIC names.
 
-python scripts/run_kimi_k31_w4a16_lora_16xb300.py prepare-download --model-dir /scratch/models
-python scripts/run_kimi_k31_w4a16_lora_16xb300.py train --hf-checkpoint /scratch/models/Kimi-K3.1 --num-rollout 3
+python -m scripts.run_kimi_k31_w4a16_lora_16xb300 prepare-download --model-dir /scratch/models
+python -m scripts.run_kimi_k31_w4a16_lora_16xb300 train --hf-checkpoint /scratch/models/Kimi-K3.1 --num-rollout 3
 """
 
 from dataclasses import dataclass

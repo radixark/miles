@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pytest
-
 from scripts import run_kimi_k3
 
 
@@ -160,16 +159,39 @@ def test_attn_dp_decode_graph_bs_stays_non_empty_for_small_concurrency(monkeypat
     assert "--sglang-cuda-graph-bs-decode 8 " in captured["train_args"]
 
 
-def test_w4a16_lora_launchers_handle_concurrency_1_and_reject_rollout_bf16():
-    """Both W4A16 launchers must reserve >=1 request of KV at concurrency 1 and reject --rollout-bf16."""
+def test_w4a16_lora_launchers_handle_concurrency_1_and_reject_rollout_bf16(monkeypatch):
+    """Both W4A16 launchers reserve 1 request of KV at concurrency 1, respect late run_id freeze, and reject bf16."""
+    from scripts.kimi_k31_w4a16_lora_common import train_w4a16_lora
     from scripts.run_kimi_k31_w4a16_lora_16xb300 import ScriptArgs as B300Args
     from scripts.run_kimi_k31_w4a16_lora_32xh200 import ScriptArgs as H200Args
 
+    import miles.utils.external_utils.command_utils as U
+
+    monkeypatch.setattr(U, "create_run_id", lambda: "frozen-run-id")
     for cls in (H200Args, B300Args):
         args = cls(rollout_max_concurrency=1, skip_saving=True)
-        assert args.sglang_max_total_tokens > 0
+        assert args.sglang_max_total_tokens == args.rollout_max_response_len + 1024
+        assert args.run_id == "frozen-run-id"
+        assert args.save_dir == f"{args.output_dir}/checkpoints"
         with pytest.raises(ValueError, match="--rollout-bf16"):
             cls(rollout_bf16=True, skip_saving=True)
+
+    # JSON --extra-env-vars must survive intact alongside the recipe's NCCL_RAS_ENABLE=0 dict entry.
+    from types import SimpleNamespace
+
+    from miles.utils.external_utils.command_utils.base_backend import resolve_extra_env_vars
+
+    captured: dict = {}
+    monkeypatch.setattr(
+        H200Args,
+        "create_backend",
+        lambda self: SimpleNamespace(execute_train=lambda **kwargs: captured.update(kwargs)),
+    )
+    train_w4a16_lora(H200Args(extra_env_vars='{"NCCL_DEBUG": "INFO", "NCCL_RAS_ENABLE": "1"}', skip_saving=True))
+    merged = resolve_extra_env_vars(captured["extra_env_vars"], captured["config"])
+    assert merged["NCCL_DEBUG"] == "INFO"
+    assert merged["NCCL_RAS_ENABLE"] == "1"
+    assert captured["extra_env_vars"]["NCCL_RAS_ENABLE"] == "0"
 
 
 def test_full_kimi_k3_without_attn_dp_keeps_the_miles_router_and_its_decode_shape(monkeypatch):

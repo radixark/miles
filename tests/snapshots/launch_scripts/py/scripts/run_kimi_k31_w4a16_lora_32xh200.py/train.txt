@@ -163,10 +163,9 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --disable-grpo-std-normalization
   --calculate-per-token-loss
   --use-rollout-routing-replay
-  --no-enable-sample-ownership-checker
   --update-weights-timeout 3600
   --update-weight-engine-request-timeout 1800
-  --save /personal/checkpoints/260101-000000-000
+  --save /root/shared_data/checkpoints/260101-000000-000
   --save-interval 5
   --no-save-optim  
   --deploy-component all

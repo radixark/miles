@@ -1,7 +1,7 @@
 """Kimi-K3.1 W4A16 single-LoRA RL on 32 H200 (4 nodes x 8 GPUs).
 
 Training runs PP4 x TP4 x CP2 with EP8 inside each stage; the rollout is one TP32 EP32 engine with attention
-DP 4 x TP 8, one node per DP group. Workload, loss and checks are shared with the other hardware recipes in
+DP 4 x TP 8, one node per DP group. Workload, loss, and saving are shared with the other hardware recipes in
 `scripts/kimi_k31_w4a16_lora_common.py`.
 
 Needs the native MXFP4 checkpoint at --hf-checkpoint (default <model-dir>/Kimi-K3.1), the dapo-math dataset under
@@ -15,8 +15,8 @@ Args:
     --save-dir / --run-id: adapter checkpoints go to <save-dir>/<run-id>; --skip-saving turns them off.
     --extra-args / --extra-env-vars: appended train.py flags and space-separated K=V env vars, e.g. the NIC names.
 
-python scripts/run_kimi_k31_w4a16_lora_32xh200.py prepare-download --model-dir /root/models
-python scripts/run_kimi_k31_w4a16_lora_32xh200.py train --hf-checkpoint /root/models/Kimi-K3.1 --num-rollout 100
+python -m scripts.run_kimi_k31_w4a16_lora_32xh200 prepare-download --model-dir /root/models
+python -m scripts.run_kimi_k31_w4a16_lora_32xh200 train --hf-checkpoint /root/models/Kimi-K3.1 --num-rollout 100
 """
 
 from dataclasses import dataclass
