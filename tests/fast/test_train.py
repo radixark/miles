@@ -43,9 +43,13 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         offload_train=False,
         save_interval=None,
         keep_recent_checkpoints=None,
+        lora_adapter_path=None,
+        lora_rank=0,
+        lora_train_only=False,
         save_trigger_sentinel=None,
         skip_eval_before_train=False,
         start_rollout_id=0,
+        train_backend="megatron",
         use_critic=False,
     )
     for key, value in overrides.items():
@@ -421,3 +425,45 @@ class TestOutputStoreRelease:
         await with_disposer(train_driver.train, _startup_info(args))
 
         assert trained_at_release == [(0, [0]), (1, [0, 1]), (2, [0, 1, 2])]
+
+
+class TestColocatePeakGpuGradBufferOffload:
+    @pytest.mark.parametrize(
+        ("train_backend", "lora_rank", "lora_train_only", "expects_offload_grad_buffer"),
+        [
+            ("megatron", 8, False, True),
+            ("megatron", 8, True, True),
+            ("megatron", 0, False, False),
+            ("torchtitan", 8, True, False),
+        ],
+        ids=["megatron-rollout-lora", "megatron-train-only", "megatron-no-lora", "torchtitan-train-only"],
+    )
+    async def test_peak_gpu_handoff_offloads_grad_buffers_only_for_megatron_lora(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        train_backend: str,
+        lora_rank: int,
+        lora_train_only: bool,
+        expects_offload_grad_buffer: bool,
+    ) -> None:
+        """Under --colocate-memory-peak-device gpu, Megatron LoRA (including --lora-train-only)
+        frees grad buffers before engine onload, while TorchTitan skips offload_grad_buffer."""
+        events: list[str] = []
+        args = _make_args(
+            num_rollout=2,
+            offload_train=True,
+            offload_rollout=True,
+            colocate_memory_peak_device="gpu",
+            train_backend=train_backend,
+            lora_rank=lora_rank,
+            lora_train_only=lora_train_only,
+        )
+        _install_driver_fakes(monkeypatch, args, events)
+
+        await with_disposer(train_driver.train, _startup_info(args))
+
+        if expects_offload_grad_buffer:
+            assert "actor_offload_grad_buffer" in events
+            assert events.index("actor_offload_grad_buffer") < events.index("onload_weights")
+        else:
+            assert "actor_offload_grad_buffer" not in events
