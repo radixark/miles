@@ -1526,6 +1526,7 @@ def test_the_fsdp_reduce_dtype_reaches_torchtitans_training_config(monkeypatch, 
 @pytest.mark.parametrize("tpu", [False, True])
 @pytest.mark.parametrize("steps_on_host", [False, True])
 def test_adamw_is_fused_unless_the_platform_device_cannot(request, tpu, steps_on_host):
+    pytest.importorskip("torchtitan")
     from miles.backends.torchtitan_utils.config import _optim_config
 
     if tpu:
