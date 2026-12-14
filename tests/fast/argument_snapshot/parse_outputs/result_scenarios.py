@@ -16,12 +16,6 @@ def result_scenarios() -> dict[str, ResultScenario]:
 
     for name, arguments in _megatron_variants().items():
         scenarios[f"megatron_{name}"] = ResultScenario(backend="megatron", arguments=arguments)
-    scenarios["fsdp_reject_default_ft"] = ResultScenario(
-        backend="fsdp",
-        arguments=("--use-fault-tolerance", "--update-weight-transfer-mode", "p2p"),
-        error=AssertionError,
-        message="weight_update FT requires Megatron",
-    )
     scenarios["fsdp_hybrid_shard"] = ResultScenario(
         backend="fsdp", arguments=("--actor-num-gpus-per-node", "4", "--dp-replicate-size", "2")
     )

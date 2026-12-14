@@ -401,12 +401,17 @@ class TorchNativeTrainRayActor(TrainRayActor):
             self._published_weight_version = next_version
         print_memory("after update_weights")
 
+        cell_updaters = self.weight_updater.protocol.cell_updaters_of_cell_id
+        failed_cell_ids = tuple(cell_id for cell_id, updater in cell_updaters.items() if updater.is_errored)
         if self.args.ci_test and self._published_weight_version > 0:
-            self.weight_updater.verify_engine_version(
-                info.rollout_engines, weight_version=self._published_weight_version
-            )
+            updated_engines = [
+                engine
+                for engine, cell_id in zip(info.rollout_engines, info.engine_cell_ids, strict=True)
+                if cell_id not in failed_cell_ids
+            ]
+            self.weight_updater.verify_engine_version(updated_engines, weight_version=self._published_weight_version)
         clear_memory()
-        return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=())
+        return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=failed_cell_ids)
 
 
 def _published_weight_version_path(directory: str, *, rollout_id: int) -> Path:

@@ -345,7 +345,8 @@ class TestPublishedWeightVersion:
         actor._published_weight_version = previous_version
         actor.weight_updater = MagicMock()
         actor.weight_updater.update_weights.return_value = completed
-        info = SimpleNamespace(rollout_engines=[object()])
+        actor.weight_updater.protocol.cell_updaters_of_cell_id = {}
+        info = SimpleNamespace(rollout_engines=[object()], engine_cell_ids=["cell-a"])
         monkeypatch.setattr(base_module, "print_memory", lambda message: None)
         monkeypatch.setattr(base_module, "clear_memory", lambda: None)
 
@@ -389,7 +390,7 @@ class TestFailedTargetStopsTraining:
     def test_any_failed_target_raises_before_verification(
         self, monkeypatch: pytest.MonkeyPatch, ci_test: bool, failed_cell_ids: tuple[str, ...]
     ) -> None:
-        """TorchNative must stop on target failures even when another target succeeds."""
+        """Without weight_update FT, TorchNative must stop on target failures even when another target succeeds."""
         actor = _Provider()
         actor.args.debug_train_only = False
         actor.args.ci_test = ci_test
@@ -414,3 +415,46 @@ class TestFailedTargetStopsTraining:
         assert actor._published_weight_version == 3
         assert all(cell_id in str(raised.value) for cell_id in failed_cell_ids)
         actor.weight_updater.verify_engine_version.assert_not_called()
+
+
+class TestFailedTargetIsReportedUnderWeightUpdateFaultTolerance:
+    @pytest.mark.parametrize("ci_test", [False, True])
+    def test_only_the_errored_cell_is_reported_and_left_unverified(
+        self, monkeypatch: pytest.MonkeyPatch, ci_test: bool
+    ) -> None:
+        """A target that failed during the update must reach the controller as failed, not as updated."""
+        actor = _Provider()
+        actor.args.debug_train_only = False
+        actor.args.ci_test = ci_test
+        actor._published_weight_version = 3
+        actor.weight_updater = MagicMock()
+        cell_updaters = {
+            cell_id: _RolloutCellUpdater(
+                args=SimpleNamespace(ft_components=["weight_update"]), cell_id=cell_id, api_client=None
+            )
+            for cell_id in ("cell-a", "cell-b")
+        }
+        actor.weight_updater.protocol.cell_updaters_of_cell_id = cell_updaters
+
+        def update_weights(**kwargs) -> bool:
+            cell_updaters["cell-b"].mark_errored(ConnectionError("All connection attempts failed"))
+            return True
+
+        actor.weight_updater.update_weights.side_effect = update_weights
+        engine_a, engine_b = object(), object()
+        monkeypatch.setattr(base_module, "print_memory", lambda message: None)
+        monkeypatch.setattr(base_module, "clear_memory", lambda: None)
+
+        result = TorchNativeTrainRayActor.update_weights.__wrapped__(
+            actor,
+            SimpleNamespace(rollout_engines=[engine_a, engine_b], engine_cell_ids=["cell-a", "cell-b"]),
+            debug_weight_update_id="update-5",
+            rollout_id=1,
+        )
+
+        assert result.weight_version == 4
+        assert result.failed_cell_ids == ("cell-b",)
+        if ci_test:
+            actor.weight_updater.verify_engine_version.assert_called_once_with([engine_a], weight_version=4)
+        else:
+            actor.weight_updater.verify_engine_version.assert_not_called()
