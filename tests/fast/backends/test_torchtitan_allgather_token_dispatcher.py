@@ -1,8 +1,11 @@
 """AllGatherTokenDispatcher on two gloo EP ranks, with a per-row loop standing in for the grouped GEMMs.
 
 Each rank's MoE output and the gradients of its tokens, routing scores and own experts must equal one rank routing
-every token over all experts, also when every token picks the same rank's experts (the worst-case buffer fill).
+every token over all experts, also when every token picks the same rank's experts (the worst-case buffer fill);
+under a capacity factor, the reference skips the rows each rank drops past its buffer.
 """
+
+import functools
 
 import pytest
 import torch
@@ -40,29 +43,49 @@ def _routing(world_size: int, *, skewed: bool):
     return x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD
 
 
-def _reference(x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD):
+def _kept_rows(ids_TK, world_size: int, capacity: int):
+    """Each rank keeps the first `capacity` rows of its experts, ordered by expert, then by (token, k)."""
+    experts_per_rank = _NUM_EXPERTS // world_size
+    kept_TK = torch.zeros(ids_TK.shape, dtype=torch.bool)
+    rows = sorted((int(ids_TK[t, k]), t, k) for t in range(ids_TK.shape[0]) for k in range(_TOP_K))
+    for rank in range(world_size):
+        own_rows = [(t, k) for e, t, k in rows if e // experts_per_rank == rank]
+        for t, k in own_rows[:capacity]:
+            kept_TK[t, k] = True
+    return kept_TK
+
+
+def _reference(x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD, kept_TK):
     x_TD, scores_TK, weight_EDD = (t.clone().requires_grad_() for t in (x_TD, scores_TK, weight_EDD))
     out_TD = sum(
-        scores_TK[:, k, None] * torch.einsum("td,tdf->tf", x_TD, weight_EDD[ids_TK[:, k]]) for k in range(_TOP_K)
+        (kept_TK[:, k, None] * scores_TK[:, k, None]) * torch.einsum("td,tdf->tf", x_TD, weight_EDD[ids_TK[:, k]])
+        for k in range(_TOP_K)
     )
     out_TD.backward(grad_out_TD)
     return out_TD.detach(), x_TD.grad, scores_TK.grad, weight_EDD.grad
 
 
-def _worker(rank: int, world_size: int, port: int) -> None:
+def _worker(rank: int, world_size: int, port: int, capacity_factor: float | None) -> None:
     init_gloo(rank, world_size, port=port)
     from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
 
     mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("ep",))
     AllGatherTokenDispatcher.ep_mesh = property(lambda self: mesh)
-    dispatcher = AllGatherTokenDispatcher(AllGatherTokenDispatcher.Config(num_experts=_NUM_EXPERTS, top_k=_TOP_K))
+    dispatcher = AllGatherTokenDispatcher(
+        AllGatherTokenDispatcher.Config(num_experts=_NUM_EXPERTS, top_k=_TOP_K, capacity_factor=capacity_factor)
+    )
     shard = slice(rank * _TOKENS_PER_RANK, (rank + 1) * _TOKENS_PER_RANK)
     num_local_experts = _NUM_EXPERTS // world_size
     local_experts = slice(rank * num_local_experts, (rank + 1) * num_local_experts)
+    routed_rows = world_size * _TOKENS_PER_RANK * _TOP_K
+    capacity = routed_rows if capacity_factor is None else int(capacity_factor * _TOKENS_PER_RANK * _TOP_K)
 
     for skewed in (False, True):
         x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD = _routing(world_size, skewed=skewed)
-        expected = _reference(x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD)
+        kept_TK = _kept_rows(ids_TK, world_size, capacity)
+        if capacity_factor is not None and skewed:
+            assert not kept_TK.all()  # the cap drops rows
+        expected = _reference(x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD, kept_TK)
 
         x_local = x_TD[shard].clone().requires_grad_()
         scores_local = scores_TK[shard].clone().requires_grad_()
@@ -71,8 +94,7 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         routed_ND, num_tokens_per_local_expert_e, metadata = dispatcher.dispatch(
             x_local, scores_local, ids_TK[shard], counts_E
         )
-        # the buffer holds every routed row of every rank
-        assert routed_ND.shape == (world_size * _TOKENS_PER_RANK * _TOP_K, _DIM)
+        assert routed_ND.shape == (capacity, _DIM)
         routed_out_ND = _grouped_linear(routed_ND, num_tokens_per_local_expert_e, weight_local)
         out_TD = dispatcher.combine(routed_out_ND, metadata, x_local)
         out_TD.backward(grad_out_TD[shard])
@@ -85,5 +107,6 @@ def _worker(rank: int, world_size: int, port: int) -> None:
             )
 
 
-def test_allgather_dispatch_equals_routing_every_token_on_one_rank():
-    run_multiprocess(_worker, world_size=2)
+@pytest.mark.parametrize("capacity_factor", [None, 1.0])
+def test_allgather_dispatch_equals_routing_every_token_on_one_rank(capacity_factor):
+    run_multiprocess(functools.partial(_worker, capacity_factor=capacity_factor), world_size=2)

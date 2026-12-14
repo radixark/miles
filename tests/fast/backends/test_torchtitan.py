@@ -41,6 +41,7 @@ def _args(**overrides) -> Namespace:
         colocate=False,
         update_weight_transfer_mode="broadcast",
         titan_fsdp_gather_once=False,
+        titan_moe_capacity_factor=None,
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
         expert_model_parallel_size=1,
@@ -210,6 +211,18 @@ def test_tpu_expert_parallelism_spans_every_trainer_rank(monkeypatch, on_tpu):
     monkeypatch.setattr(platforms.current_platform, "grouped_mm", False)
     with pytest.raises(NotImplementedError, match="own MoE kernels"):
         validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4))
+
+
+def test_moe_capacity_factor_needs_the_static_shape_ep_dispatcher(monkeypatch, on_tpu):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4, titan_moe_capacity_factor=2.0))
+    with pytest.raises(ValueError, match="expected > 0"):
+        validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4, titan_moe_capacity_factor=0.0))
+    with pytest.raises(ValueError, match="static-shape EP dispatcher"):
+        validate_torchtitan_args(_tpu_args(titan_moe_capacity_factor=2.0))
+    monkeypatch.setattr(platforms.current_platform, "dynamic_shapes", True)
+    with pytest.raises(ValueError, match="static-shape EP dispatcher"):
+        validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4, titan_moe_capacity_factor=2.0))
 
 
 @pytest.mark.parametrize(
@@ -649,6 +662,7 @@ def _config_args(*, update_weight_transfer_mode: str = "broadcast", **overrides:
         gradient_checkpointing=False,
         optimizer_cpu_offload=False,
         titan_fsdp_gather_once=False,
+        titan_moe_capacity_factor=None,
         titan_fsdp_reduce_dtype="float32",
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],

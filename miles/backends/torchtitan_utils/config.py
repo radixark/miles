@@ -80,7 +80,10 @@ def build_model_config(
     if not platforms.current_platform.grouped_mm:
         _use_neuron_routed_experts(model, seq_len=args.backend.seq_length)
     if parallelism.expert_parallel_degree > 1 and not platforms.current_platform.dynamic_shapes:
-        model = transform_model_config_(model, [TokenDispatcherTransform(dispatcher=AllGatherTokenDispatcher)])
+        dispatcher = TokenDispatcherTransform(
+            dispatcher=AllGatherTokenDispatcher, kwargs={"capacity_factor": args.backend.titan_moe_capacity_factor}
+        )
+        model = transform_model_config_(model, [dispatcher])
     if not platforms.current_platform.flex_attention:
         _replace_inner_attention(model)
         _check_gated_delta_runs_without_tp(model, tp=parallelism.tensor_parallel_degree)
