@@ -34,6 +34,7 @@ from miles import platforms
 from miles.backends.torchtitan_utils import float8, lora
 from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
 from miles.backends.torchtitan_utils.components import TiedCheckpointManager
+from miles.backends.torchtitan_utils.hf_weight_iterator import adapter_splits_experts_per_rank
 from miles.backends.torchtitan_utils.loss import RLLossAdapter
 from miles.backends.torchtitan_utils.trainer import TitanTrainer
 from miles.utils.args.runtime import TrainerConfig
@@ -545,6 +546,21 @@ def _prepare_blocks_for_compile(model: BaseModel.Config) -> None:
             linear.inplace_wgrad_accum = False
 
 
+def _tpu_sync_splits_experts(model: BaseModel.Config) -> bool:
+    """Whether ``model`` has routed experts whose state_dict_adapter splits them per rank."""
+    has_routed_experts = any(
+        True for layer in model.layers for _ in layer.traverse(RoutedExperts.Config, recurse=True)
+    )
+    if not has_routed_experts:
+        return False
+    adapter_cls = getattr(
+        type(model)._owner, "state_dict_adapter_cls", None
+    )  # config-access-exempt: model classes without HF checkpoint conversion omit state_dict_adapter_cls
+    if adapter_cls is None:
+        return False
+    return adapter_splits_experts_per_rank(adapter_cls(model, None))
+
+
 def build_trainer_config(
     args: TrainerConfig,
     *,
@@ -577,6 +593,12 @@ def build_trainer_config(
 
     parallelism = _parallelism_config(args)
     model = build_model_config(args, parallelism=parallelism, hf_assets_path=hf_assets_path)
+    if args.update_weight_transfer_mode == "tpu-sync" and _tpu_sync_splits_experts(model):
+        adapter_cls = type(model)._owner.state_dict_adapter_cls
+        raise ValueError(
+            f"tpu-sync weight transfer does not support {adapter_cls.__name__}: its state_dict_adapter splits "
+            "MoE routed experts per rank, so trainer ranks emit different HF weight manifests."
+        )
     model.enable_weight_tying = ties_embeddings
     if ties_embeddings:
         logger.info("Checkpoint ties lm_head to the embedding; excluding lm_head.weight from the HF export")

@@ -13,6 +13,7 @@ from tests.fast.fixtures.rollout_fixtures import rollout_env
 from miles.utils import observers
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.misc import SingletonMeta
+from miles.utils.timer import Timer
 
 _ = rollout_env, generation_env
 
@@ -47,6 +48,15 @@ def no_installed_observers(monkeypatch):
     SingletonMeta._instances.pop(observers.Observers, None)
     yield
     SingletonMeta._instances.pop(observers.Observers, None)
+
+
+@pytest.fixture(autouse=True)
+def isolated_timer(monkeypatch):
+    # Timer is a process-wide singleton: a timer one test leaves running, or a sink it registers, would reach the next
+    timer = Timer()
+    monkeypatch.setattr(timer, "timers", {})
+    monkeypatch.setattr(timer, "start_time", {})
+    monkeypatch.setattr(timer, "event_sinks", [])
 
 
 @pytest.fixture(autouse=True)

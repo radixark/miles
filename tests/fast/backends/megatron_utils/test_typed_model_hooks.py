@@ -214,8 +214,6 @@ class TestTypedModelHooks:
         from miles.utils.timer import Timer
 
         clock = Timer()
-        monkeypatch.setattr(clock, "start_time", {})
-        monkeypatch.setattr(clock, "timers", {})
         clock.start("train_wait")
         with pytest.raises(_HookReached):
             worker._train_actor(7, rollout_data, witness_info=None, attempt=0)
