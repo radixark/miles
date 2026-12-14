@@ -133,3 +133,17 @@ def test_frozen_experts_are_mxfp4_guards_conversion_peer_recovery_critic_and_sna
         frozen_experts_are_mxfp4(_actor_args(trainer_role="critic"))
     with pytest.raises(AssertionError, match="cannot merge LoRA weights into HF snapshots"):
         frozen_experts_are_mxfp4(_actor_args(save_hf="/tmp/hf"))
+
+
+def test_mxfp4_experts_require_expert_tensor_parallel_size_1(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(kimi_k3_model, "frozen_experts_are_mxfp4", lambda args: True)
+    monkeypatch.setattr(kimi_k3_model, "configure_kimi_k3", lambda config: None)
+    monkeypatch.setattr(kimi_k3_model, "build_kimi_k3_spec", lambda config, **kwargs: kwargs["mxfp4_experts"])
+    args = SimpleNamespace(allgather_cp=False)
+
+    config = SimpleNamespace(context_parallel_size=1, expert_tensor_parallel_size=1)
+    assert kimi_k3_model.get_kimi_k3_spec(args, config, vp_stage=None) is True
+
+    config = SimpleNamespace(context_parallel_size=1, expert_tensor_parallel_size=2)
+    with pytest.raises(AssertionError, match="expert-tensor-parallel-size 1"):
+        kimi_k3_model.get_kimi_k3_spec(args, config, vp_stage=None)
