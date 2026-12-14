@@ -39,9 +39,10 @@ spec:
           - name: {{ $pool.containerName | default "worker" | quote }}
             {{- /* A pool that hosts engines keeps /dev/shm to its own pod: SGLang takes two engine workers that
                    see one /dev/shm for workers on one node, and then talks to the other over cross-process CUDA
-                   memory a second pod cannot open. */ -}}
+                   memory a second pod cannot open. An infra.devShm that is an emptyDir is already the pod's own. */ -}}
             {{- $shmMount := include "miles-common.shmVolumeMount" $context }}
-            {{- if $pool.hostedLayout }}
+            {{- $replacesShm := and $pool.hostedLayout (not (($context.Values.infra.devShm | default dict).emptyDir)) }}
+            {{- if $replacesShm }}
             {{- $shmMount = "- name: dev-shm\n  mountPath: \"/dev/shm\"" }}
             {{- end }}
             {{- include "miles-run.containerDefaultsWith" (dict "context" $context "extraMounts" $shmMount) | nindent 12 }}
@@ -89,7 +90,7 @@ spec:
             resources:
               {{- toYaml $resources | nindent 14 }}
         {{- $shmVolume := include "miles-common.shmVolume" $context | trim }}
-        {{- if $pool.hostedLayout }}
+        {{- if $replacesShm }}
         {{- $shmVolume = "- name: dev-shm\n  emptyDir:\n    medium: Memory" }}
         {{- end }}
         {{- $volumes := compact (list (include "miles-common.volumes" $context | trim) $shmVolume) | join "\n" }}

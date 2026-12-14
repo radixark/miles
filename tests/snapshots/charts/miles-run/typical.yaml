@@ -12,7 +12,6 @@ metadata:
     app.kubernetes.io/component: "platform-read"
     app.kubernetes.io/version: "0.1.0"
     app.kubernetes.io/managed-by: "Helm"
-
 ---
 # Source: miles-run/templates/platform-rbac.yaml
 apiVersion: v1
@@ -27,7 +26,6 @@ metadata:
     app.kubernetes.io/component: "platform-read-delete"
     app.kubernetes.io/version: "0.1.0"
     app.kubernetes.io/managed-by: "Helm"
-
 ---
 # Source: miles-run/templates/uninstall-manifest.yaml
 apiVersion: v1
@@ -98,7 +96,6 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
-
 ---
 # Source: miles-run/templates/platform-rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -120,7 +117,6 @@ rules:
   - apiGroups: ["batch"]
     resources: ["jobs"]
     verbs: ["create"]
-
 ---
 # Source: miles-run/templates/platform-rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -143,7 +139,6 @@ subjects:
   - kind: ServiceAccount
     name: "myrun-miles-run-platform-read"
     namespace: "myns"
-
 ---
 # Source: miles-run/templates/platform-rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -190,7 +185,6 @@ spec:
   ports:
     - name: placeholder
       port: 1
-
 ---
 # Source: miles-run/templates/static-workers.yaml
 apiVersion: v1
@@ -214,7 +208,6 @@ spec:
   ports:
     - name: "rpc"
       port: 8000
-
 ---
 # Source: miles-run/templates/static-workers.yaml
 apiVersion: v1
@@ -238,7 +231,6 @@ spec:
   ports:
     - name: "rpc"
       port: 8000
-
 ---
 # Source: miles-run/templates/static-workers.yaml
 apiVersion: v1
@@ -264,7 +256,6 @@ spec:
       port: 8000
     - name: "prometheus"
       port: 9000
-
 ---
 # Source: miles-run/templates/static-workers.yaml
 apiVersion: v1
@@ -288,7 +279,6 @@ spec:
   ports:
     - name: "primary"
       port: 8000
-
 ---
 # Source: miles-run/templates/static-workers.yaml
 apiVersion: v1
@@ -312,7 +302,6 @@ spec:
   ports:
     - name: "rpc"
       port: 8000
-
 ---
 # Source: miles-run/templates/orchestrator.yaml
 apiVersion: apps/v1
@@ -552,7 +541,6 @@ spec:
           hostPath:
             path: "/mnt/local-nvme/miles-staging"
             type: "DirectoryOrCreate"
-
 ---
 # Source: miles-run/templates/static-workers.yaml
 apiVersion: apps/v1
@@ -676,7 +664,6 @@ spec:
           hostPath:
             path: "/mnt/local-nvme/miles-staging"
             type: "DirectoryOrCreate"
-
 ---
 # Source: miles-run/templates/static-workers.yaml
 apiVersion: apps/v1
@@ -812,7 +799,6 @@ spec:
           hostPath:
             path: "/mnt/local-nvme/miles-staging"
             type: "DirectoryOrCreate"
-
 ---
 # Source: miles-run/templates/static-workers.yaml
 apiVersion: apps/v1
@@ -935,7 +921,6 @@ spec:
           hostPath:
             path: "/mnt/local-nvme/miles-staging"
             type: "DirectoryOrCreate"
-
 ---
 # Source: miles-run/templates/static-workers.yaml
 apiVersion: apps/v1

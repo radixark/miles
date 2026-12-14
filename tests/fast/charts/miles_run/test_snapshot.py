@@ -313,9 +313,8 @@ class TestHostedEnginesStartFromTheGeneratedValues:
 
         layout = HostedLayout.model_validate_json(trainer["hostedLayout"])
         slots = hosted_slots(layout, trainer_pod_index=1)
-        assert [process.name for process in processes] == [
-            f"{slot.pool_id}/{slot.cell_index}/{slot.worker_in_cell_index}" for slot in slots
-        ]
+        # pod 1 of four 8-gpu pods holds the second node of the 16-gpu engine that starts at gpu 0
+        assert [process.name for process in processes] == ["inference-engine-all-0-0/0/1"]
         for process, slot in zip(processes, slots, strict=True):
             argv = process.argv
             assert "sglang.launch_server" in argv

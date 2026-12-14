@@ -66,6 +66,17 @@ class TestPoolPodsShareTheHostSharedMemory:
         assert _shm_mounts(pod_spec) == [{"name": "dev-shm", "mountPath": "/dev/shm"}]
         assert "hostIPC" not in pod_spec
 
+    def test_a_pool_that_hosts_engines_keeps_a_cluster_sized_volume_of_its_own(self):
+        """An emptyDir is private to its pod already, and the size limit the cluster gave it must survive."""
+        pod_spec = _pod_spec_of_pool_that_hosts_engines(
+            "--set",
+            "infra.devShm.hostPath=null",
+            "--set-json",
+            'infra.devShm.emptyDir={"medium":"Memory","sizeLimit":"8Gi"}',
+        )
+
+        assert _shm_volume(pod_spec)["emptyDir"] == {"medium": "Memory", "sizeLimit": "8Gi"}
+
     def test_a_pool_that_shares_no_handles_gets_the_directory_and_not_the_namespace(self):
         """A run nothing colocates needs the size nccl asks for, and no second pod holds handles into it."""
         pod_spec = _pod_spec_of_sole_pool()

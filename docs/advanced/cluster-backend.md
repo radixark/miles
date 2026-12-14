@@ -65,7 +65,8 @@ of its own container, next to the trainer ranks.
   trainer cell or with train fault tolerance.
 - **Logs.** A trainer pod's log carries every process, each line prefixed with `[trainer/<rank>]` or
   `[<pool>/<cell>/<worker>]`.
-- **Shared memory.** These pods mount a `/dev/shm` of their own instead of `infra.devShm`.
+- **Shared memory.** These pods mount a `/dev/shm` of their own in place of an `infra.devShm` host path;
+  an `infra.devShm` emptyDir is already their own and is kept.
 
 ### Observability
 
