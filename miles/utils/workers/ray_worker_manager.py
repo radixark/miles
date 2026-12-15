@@ -108,7 +108,6 @@ class RayWorkerManager:
         # set in every worker on top of its spec's env, e.g. what run observers need; never secrets
         self.worker_env = dict(worker_env or {})
         self.report_process_ends = report_process_ends
-        self.pgs = pgs
         self._pools = {spec.name: _PoolManager.initial(spec, self) for spec in specs}
         assert len(self._pools) == len(specs)
         self._membership_lock = asyncio.Lock()
@@ -391,7 +390,9 @@ class _BaseActorManager(Generic[SpecT]):
     gpu_slot_index: int | None
 
     async def launch_actor(self, launch: WorkerLaunchRequest) -> None:
-        self.process = self._create_actor(launch)
+        self.process = _RayWorkerProcess(
+            _BaseActorManager._create_actor(self.manager.runtime, launch), name=launch.name
+        )
 
     def compute_launch(self) -> WorkerLaunchRequest:
         raise NotImplementedError
@@ -465,11 +466,12 @@ class _BaseActorManager(Generic[SpecT]):
             concurrency_groups=concurrency_groups,
         )
 
-    def _create_actor(self, launch: WorkerLaunchRequest) -> WorkerProcess:
+    @staticmethod
+    def _create_actor(self: RayWorkerRuntime, launch: WorkerLaunchRequest) -> ray.actor.ActorHandle:
         scheduling_strategy = None
         num_gpus = launch.num_gpus
         if (slots := launch.gpu_slots) is not None:
-            pg = self.manager.pgs[slots.layout_name]
+            pg = self._pgs[slots.layout_name]
             scheduling_strategy = PlacementGroupSchedulingStrategy(
                 placement_group=pg.pg,
                 placement_group_capture_child_tasks=True,
@@ -483,14 +485,13 @@ class _BaseActorManager(Generic[SpecT]):
         )
         remote_class = ray.remote(**remote_options)(actor_class) if remote_options else ray.remote(actor_class)
 
-        actor_handle = remote_class.options(
+        return remote_class.options(
             num_cpus=launch.num_cpus,
             num_gpus=num_gpus,
             **(dict(scheduling_strategy=s) if (s := scheduling_strategy) is not None else {}),
             runtime_env={"env_vars": launch.env_vars},
             **(compute_ray_pin_head_options() if launch.pin_to_head else {}),
         ).remote(**launch.ctor_kwargs)
-        return _RayWorkerProcess(actor_handle, name=launch.name)
 
     async def probe_is_dead(self) -> bool:
         if self.process is None:
