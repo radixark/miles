@@ -1,4 +1,4 @@
-"""HF -> Megatron loading of the Ergo export (no `model.` prefix, experts stacked [experts, in, out])."""
+"""HF -> Megatron loading of the Ergo checkpoint (BF16 `[experts, in, out]` or packed MXFP4 `[experts, out, in/2]`)."""
 
 import json
 import os
@@ -10,6 +10,7 @@ from safetensors import safe_open
 
 from mbridge.core import LLMBridge, register_model
 from mbridge.core.safetensor_io import SafeTensorIO
+from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, dequantize_mxfp4
 from miles_plugins.models.ergo import weight_mapping
 
 _VOCAB_PADDED_NAMES = ("embedding.word_embeddings.weight", "output_layer.weight")
@@ -42,6 +43,21 @@ class _ErgoSafeTensorIO(SafeTensorIO):
             else:
                 self.slabs[stack].append((slab.start, slab.stop, shard["tensor"], shard["shard"]))
 
+    def _read_slab(self, stack: str, slab: slice) -> torch.Tensor:
+        (first, end, stored_name, shard), *rest = [
+            (first, end, stored_name, shard)
+            for first, end, stored_name, shard in self.slabs[stack]
+            if first <= slab.start and (end is None or slab.stop <= end)
+        ]
+        assert not rest, f"{stack}[{slab.start}:{slab.stop}] lies in more than one stored slab"
+        with safe_open(os.path.join(self.hf_dir, shard), framework="pt", device="cpu") as f:
+            stored = f.get_slice(stored_name)
+            if end is None:
+                assert (
+                    slab.stop <= stored.get_shape()[0]
+                ), f"{stack}[{slab.start}:{slab.stop}] exceeds {stored_name} {stored.get_shape()}"
+            return stored[slab.start - first : slab.stop - first]
+
     def load_some_hf_weight(self, hf_weight_names: list[str]) -> dict[str, torch.Tensor]:
         weights = {}
         for name in hf_weight_names:
@@ -50,17 +66,12 @@ class _ErgoSafeTensorIO(SafeTensorIO):
                 with safe_open(os.path.join(self.hf_dir, self.index[name]), framework="pt", device="cpu") as f:
                     weights[name] = f.get_tensor(name)
                 continue
-            (first, end, stored_name, shard), *rest = [
-                (first, end, stored_name, shard)
-                for first, end, stored_name, shard in self.slabs[stack]
-                if first <= slab.start and (end is None or slab.stop <= end)
-            ]
-            assert not rest, f"{name} lies in more than one stored slab"
-            with safe_open(os.path.join(self.hf_dir, shard), framework="pt", device="cpu") as f:
-                stored = f.get_slice(stored_name)
-                if end is None:
-                    assert slab.stop <= stored.get_shape()[0], f"{name} exceeds {stored_name} {stored.get_shape()}"
-                weights[name] = stored[slab.start - first : slab.stop - first]
+            local = self._read_slab(stack, slab)
+            if local.dtype == torch.uint8:
+                # The MXFP4 release packs [expert, out, in/2]. The bridge consumes [expert, in, out].
+                scales = self._read_slab(stack + "_scale", slab)
+                local = dequantize_mxfp4(local, scales, MXFP4_GROUP_SIZE).transpose(1, 2)
+            weights[name] = local
         return weights
 
 
