@@ -72,6 +72,8 @@ _MODELS: dict[str, TitanTpuModel] = {
         sglang_env=_ENGINE_ENV,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
+        opd_eval_rm_type="dapo",
+        opd_eval_reward_key="acc",
         train_args="--titan-fsdp-gather-once ",
     ),
     # a dense 4B fits its fully gathered params and grads
@@ -83,6 +85,8 @@ _MODELS: dict[str, TitanTpuModel] = {
         sglang_env=_ENGINE_ENV,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
+        opd_eval_rm_type="dapo",
+        opd_eval_reward_key="acc",
         train_args="--titan-fsdp-gather-once ",
     ),
     "Qwen3.5-27B": TitanTpuModel(
@@ -95,6 +99,9 @@ _MODELS: dict[str, TitanTpuModel] = {
         titan_fp8_filter_fqns=_27B_TITAN_FP8_FILTER,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
+        opd_eval_rm_type="dapo",
+        opd_eval_reward_key="acc",
+        opd_requires_external_teacher=True,
         train_args=_HOST_OPTIMIZER,
     ),
     # as Qwen3-30B-A3B: sglang serves EP 4, the trainer keeps every expert on each rank (EP 1) with Adam on the host;
@@ -107,6 +114,9 @@ _MODELS: dict[str, TitanTpuModel] = {
         sglang_env=_ENGINE_ENV,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
+        opd_eval_rm_type="dapo",
+        opd_eval_reward_key="acc",
+        opd_requires_external_teacher=True,
         train_args=_HOST_OPTIMIZER + "--sglang-ep-size 4 ",
         routing_replay=True,
     ),
@@ -120,6 +130,9 @@ _MODELS: dict[str, TitanTpuModel] = {
         titan_fp8_filter_fqns=_27B_TITAN_FP8_FILTER,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
+        opd_eval_rm_type="dapo",
+        opd_eval_reward_key="acc",
+        opd_requires_external_teacher=True,
         # fp32 params and grads in HBM, AdamW on the host: ~94.9 of 103 GB peak at --seq-length 8192
         train_args=_HOST_OPTIMIZER + "--titan-params-on-device ",
     ),

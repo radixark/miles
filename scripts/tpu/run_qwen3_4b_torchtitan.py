@@ -18,9 +18,11 @@ Args:
   --no-compile-warmup: compile the first step's programs in step 0 instead of while the engine starts.
   --rollout-fp8 / --train-fp8 / --titan-fp8-recipe: channelwise W8A8 FP8 on sglang and/or the trainer.
   --extra-args: more train.py flags, appended last.
-  --opd: on-policy distillation from --opd-teacher, which `opd-teacher` serves TP2 on devices 6-7; the trainer
-    takes devices 0-1 and the policy engine TP4 devices 2-5. Pass it to `sglang` and `train`.
-  --opd-teacher / --opd-teacher-port: the teacher checkpoint's directory under --model-dir (Qwen3-8B), its port.
+  --opd: on-policy distillation from --opd-teacher (which `opd-teacher` serves TP2 on devices 6-7 while the trainer
+    takes 0-1 and the policy engine TP4 2-5), or from an external --opd-teacher-url on another host (keeping 0-3
+    trainer and 4-7 policy engine). Pass it to `sglang` and `train`.
+  --opd-teacher / --opd-teacher-port / --opd-teacher-url / --opd-teacher-standalone: teacher checkpoint under
+    --model-dir (Qwen3-8B), its port, an external scoring URL, or standalone TP8 serving on devices 0-7.
   --async-train: train_async.py, which generates rollout N+1 while training on N (samples one update old).
 
 Examples:
@@ -74,7 +76,7 @@ def opd_teacher(args: ScriptArgs):
 
 
 def _prepare(args: ScriptArgs) -> None:
-    names = [MODEL.name, args.opd_teacher] if args.opd else [MODEL.name]
+    names = [MODEL.name, args.opd_teacher] if (args.opd and not args.opd_teacher_url) else [MODEL.name]
     prepare_model_and_data(args, [f"hf download Qwen/{name} --local-dir {args.model_dir}/{name}" for name in names])
 
 

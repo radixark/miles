@@ -5,8 +5,17 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from scripts.tpu.run_glm4_7_flash_4layer_torchtitan import MODEL as GLM47_MODEL
 from scripts.tpu.run_qwen3_5_torchtitan import Qwen35ScriptArgs
-from scripts.tpu.torchtitan_launch import ScriptArgs, TitanFp8Recipe, TitanTpuModel, execute_train, serve_sglang
+from scripts.tpu.run_qwen3_30b_a3b_torchtitan import MODEL as QWEN3_30B_MODEL
+from scripts.tpu.torchtitan_launch import (
+    ScriptArgs,
+    TitanFp8Recipe,
+    TitanTpuModel,
+    execute_train,
+    serve_opd_teacher,
+    serve_sglang,
+)
 from tests.fast.backends.test_torchtitan import _checkpoint_dir, _config_args, on_tpu, single_gpu_dims  # noqa: F401
 
 from miles.backends.torchtitan_utils.arguments import TITAN_FP8_RECIPES, build_torchtitan_parser
@@ -93,10 +102,56 @@ def test_tpu_launcher_fp8_flags_wire_engine_and_trainer_and_reject_mismatched_tr
 
 def test_tpu_launcher_refuses_opd_for_a_model_without_an_opd_eval_grader(monkeypatch):
     monkeypatch.setattr(ScriptArgs, "create_backend", lambda self: MagicMock())
-    qwen35 = Qwen35ScriptArgs(model_name="Qwen3.5-2B", opd=True)
 
-    with pytest.raises(ValueError, match="--opd has no recipe for Qwen3.5-2B"):
-        execute_train(qwen35, qwen35.model, launcher_file="run_qwen3_5_torchtitan.py")
+    with pytest.raises(ValueError, match=f"--opd has no recipe for {GLM47_MODEL.name}"):
+        execute_train(ScriptArgs(opd=True), GLM47_MODEL, launcher_file="run_glm4_7_flash_4layer_torchtitan.py")
+
+
+def test_tpu_launcher_external_and_standalone_opd_teacher_wiring(monkeypatch):
+    captured_cpu_cmds: list[str] = []
+    captured_train: list[dict] = []
+
+    fake_backend = MagicMock()
+    fake_backend.exec_command_cpu.side_effect = captured_cpu_cmds.append
+    fake_backend.execute_train.side_effect = lambda **kwargs: captured_train.append(kwargs)
+    monkeypatch.setattr(ScriptArgs, "create_backend", lambda self: fake_backend)
+
+    # flag validation
+    with pytest.raises(ValueError, match="--opd-teacher-url requires --opd"):
+        ScriptArgs(opd_teacher_url="http://teacher:30010/generate")
+    with pytest.raises(ValueError, match="only one of --opd-teacher-url and --opd-teacher-standalone"):
+        ScriptArgs(opd=True, opd_teacher_url="http://teacher:30010/generate", opd_teacher_standalone=True)
+    with pytest.raises(ValueError, match="drop --true-on-policy"):
+        ScriptArgs(true_on_policy=True, opd_teacher_standalone=True)
+
+    # large models require an external teacher so the trainer keeps all 4 devices
+    with pytest.raises(ValueError, match="needs all 4 trainer devices"):
+        execute_train(ScriptArgs(opd=True), QWEN3_30B_MODEL, launcher_file="run_qwen3_30b_a3b_torchtitan.py")
+    qwen38 = Qwen35ScriptArgs(model_name="Qwen3.8-27B", opd=True)
+    with pytest.raises(ValueError, match="needs all 4 trainer devices"):
+        execute_train(qwen38, qwen38.model, launcher_file="run_qwen3_5_torchtitan.py")
+
+    # with --opd-teacher-url, the host keeps _WHOLE_HOST (4 trainer + 4 engine) and passes the external URL
+    ext_args = ScriptArgs(opd=True, opd_teacher_url="http://teacher-host:30010/generate")
+    serve_sglang(ext_args, QWEN3_30B_MODEL)
+    assert "--tp-size 4 --base-gpu-id 4 " in captured_cpu_cmds[-1]
+    execute_train(ext_args, QWEN3_30B_MODEL, launcher_file="run_qwen3_30b_a3b_torchtitan.py")
+    assert captured_train[-1]["num_gpus_per_node"] == 4
+    assert "--rm-url http://teacher-host:30010/generate " in captured_train[-1]["train_args"]
+
+    # Qwen3.5 OPD eval uses dapo with --eval-reward-key acc
+    qwen35_4b = Qwen35ScriptArgs(model_name="Qwen3.5-4B", opd=True)
+    execute_train(qwen35_4b, qwen35_4b.model, launcher_file="run_qwen3_5_torchtitan.py")
+    assert captured_train[-1]["num_gpus_per_node"] == 2
+    assert "--eval-reward-key acc " in captured_train[-1]["train_args"]
+
+    # standalone opd-teacher serves TP8 on devices 0-7 without SGLANG_TPU_SHARED_SLICE, and honors --rollout-fp8
+    serve_opd_teacher(ScriptArgs(opd_teacher="Qwen3-32B", opd_teacher_standalone=True, rollout_fp8=True))
+    cmd = captured_cpu_cmds[-1]
+    assert "SGLANG_TPU_SHARED_SLICE" not in cmd
+    assert "--model-path /root/models/Qwen3-32B " in cmd
+    assert "--tp-size 8 --base-gpu-id 0 " in cmd
+    assert "--quantization fp8 --tpu-fp8-runtime channelwise " in cmd
 
 
 def test_tp_unaligned_linear_and_grouped_projections_stay_in_high_precision():

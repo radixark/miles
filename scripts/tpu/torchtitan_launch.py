@@ -80,6 +80,10 @@ class TitanTpuModel:
     # the grader an --opd run gives the eval set itself, since the run's reward hook asks the teacher; a model
     # without one has no --opd recipe
     opd_eval_rm_type: str | None = None
+    # key read from a dict-returning opd_eval_rm_type (e.g. "acc" for dapo)
+    opd_eval_reward_key: str | None = None
+    # true when the trainer needs all 4 devices of the host, so --opd must point at an external teacher
+    opd_requires_external_teacher: bool = False
     train_args: str = ""
     # MoE: replay the engine's expert routing (R3)
     routing_replay: bool = False
@@ -138,11 +142,14 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     # matching dynamic rowwise W8A8 FP8 GEMMs on the torchtitan trainer (--titan-fp8-recipe)
     train_fp8: bool = False
     titan_fp8_recipe: TitanFp8Recipe | None = None
-    # on-policy distillation from --opd-teacher (a checkpoint directory under --model-dir) in the _OPD layout; the
-    # reward is the teacher's sampled-token reverse KL only
+    # on-policy distillation from --opd-teacher (a checkpoint directory under --model-dir) in the _OPD layout, or from
+    # an external --opd-teacher-url on another host (keeping _WHOLE_HOST); the reward is the teacher's reverse KL only
     opd: bool = False
     opd_teacher: str = "Qwen3-8B"
     opd_teacher_port: int = 30010
+    opd_teacher_url: str = ""
+    # serve `opd-teacher` on a dedicated v7x host (TP8 on devices 0-7, no shared slice)
+    opd_teacher_standalone: bool = False
     # train_async.py: generates rollout N+1 while training on N, so samples are one weight update old
     async_train: bool = False
 
@@ -157,6 +164,12 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             raise ValueError("--true-on-policy serves and trains unquantized; drop --rollout-fp8 / --train-fp8")
         if self.true_on_policy and self.opd:
             raise ValueError("--true-on-policy runs on one chip, which leaves no devices for the --opd teacher")
+        if self.true_on_policy and self.opd_teacher_standalone:
+            raise ValueError("--opd-teacher-standalone uses the whole host; drop --true-on-policy")
+        if self.opd_teacher_url and not self.opd:
+            raise ValueError("--opd-teacher-url requires --opd")
+        if self.opd_teacher_url and self.opd_teacher_standalone:
+            raise ValueError("pass only one of --opd-teacher-url and --opd-teacher-standalone")
         if self.async_train and self.fully_async:
             raise ValueError("pass only one of --async-train (one-step async) and --fully-async")
         if self.train_fp8 and not self.rollout_fp8:
@@ -191,7 +204,7 @@ _TRAINER_LIBTPU_ARGS = _SCAN_EMITTER_OFF
 def _layout(args: ScriptArgs) -> _Layout:
     if args.true_on_policy:
         return _ONE_CHIP
-    return _OPD if args.opd else _WHOLE_HOST
+    return _OPD if (args.opd and not args.opd_teacher_url) else _WHOLE_HOST
 
 
 def _shared_slice(args: ScriptArgs, rank_offset: int) -> str:
@@ -244,28 +257,38 @@ def _engine_flags(args: ScriptArgs, compile_tracer: str) -> str:
 
 
 def serve_opd_teacher(args: ScriptArgs) -> None:
-    """Serve the --opd-teacher checkpoint on the teacher's devices (6-7) of the shared slice in the foreground.
+    """Serve the --opd-teacher checkpoint in the foreground (devices 6-7 of the shared slice, or 0-7 standalone).
 
     It answers prefill-only scoring requests, so it needs prompt log-probs, which sglang-torchtpu serves only behind
     SGLANG_TPU_ENABLE_PROMPT_LOGPROB.
     """
-    args = dataclasses.replace(args, opd=True)  # the teacher exists only in the --opd layout
+    if args.opd_teacher_standalone:
+        slice_args = dataclasses.replace(args, opd=False, opd_teacher_url="")
+        tp_size = _WHOLE_HOST.slice_size
+        base_gpu_id = 0
+        shared_slice_env = ""
+    else:
+        slice_args = dataclasses.replace(args, opd=True, opd_teacher_url="")  # shared-slice teacher needs _OPD
+        layout = _layout(slice_args)
+        tp_size = layout.teacher_devices
+        base_gpu_id = layout.teacher_base_device
+        shared_slice_env = f"SGLANG_TPU_SHARED_SLICE={_shared_slice(slice_args, rank_offset=base_gpu_id)} "
     U = args.create_backend()
     _clear_chip_masks()
-    os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
-    layout = _layout(args)
+    os.environ.update(_slice_env(slice_args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
     U.exec_command_cpu(
         f"source {args.sglang_env_script} && "
-        f"SGLANG_TPU_SHARED_SLICE={_shared_slice(args, rank_offset=layout.teacher_base_device)} "
+        f"{shared_slice_env}"
         "SGLANG_TPU_ENABLE_PROMPT_LOGPROB=1 "
         "SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1 "
         "python3 -m sglang.launch_server "
         f"--model-path {args.model_dir}/{args.opd_teacher} "
         f"{_engine_flags(args, compile_tracer='direct')}"
-        f"--tp-size {layout.teacher_devices} "
-        f"--base-gpu-id {layout.teacher_base_device} "
+        f"--tp-size {tp_size} "
+        f"--base-gpu-id {base_gpu_id} "
         "--gpu-id-step 1 "
         "--mem-fraction-static 0.7 "
+        f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if args.rollout_fp8 else ''}"
         f"--host 0.0.0.0 --port {args.opd_teacher_port}"
     )
 
@@ -351,11 +374,12 @@ def _trainer_env(args: ScriptArgs) -> dict[str, str]:
 
 def _opd_args(args: ScriptArgs) -> str:
     """Sampled-token on-policy distillation: the teacher scores each rollout, the reward is its reverse KL only."""
+    teacher_url = args.opd_teacher_url or f"http://localhost:{args.opd_teacher_port}/generate"
     return (
         "--use-opd --opd-type sglang --opd-kl-coef 1.0 "
         "--custom-rm-path miles.rollout.on_policy_distillation.reward_func "
         "--custom-reward-post-process-path miles.rollout.on_policy_distillation.post_process_rewards "
-        f"--rm-url http://localhost:{args.opd_teacher_port}/generate "
+        f"--rm-url {teacher_url} "
     )
 
 
@@ -372,9 +396,14 @@ def _opd_eval_config(eval_data: str, rm_type: str) -> str:
 
 
 def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str) -> None:
-    """Train on the trainer's devices (0-3; 0-1 with --opd; core 0 with --true-on-policy) against the sglang server."""
+    """Train on the trainer's devices (0-3; 0-1 with local --opd; core 0 with --true-on-policy) against sglang."""
     if args.opd and model.opd_eval_rm_type is None:
         raise ValueError(f"--opd has no recipe for {model.name}: its launcher sets no opd_eval_rm_type")
+    if args.opd and not args.opd_teacher_url and model.opd_requires_external_teacher:
+        raise ValueError(
+            f"--opd on {model.name} needs all 4 trainer devices; serve the teacher on another host and pass "
+            "--opd-teacher-url"
+        )
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
     _clear_chip_masks()
@@ -409,9 +438,13 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
             if args.opd
             else f"--eval-prompt-data aime {eval_data} "
         )
+        eval_reward_key = (
+            f"--eval-reward-key {model.opd_eval_reward_key} " if args.opd and model.opd_eval_reward_key else ""
+        )
         eval_args = (
             "--eval-interval 10 "
             f"{eval_set}"
+            f"{eval_reward_key}"
             "--n-samples-per-eval-prompt 4 "
             f"--eval-max-response-len {recipe.max_response_len} "
             "--eval-top-p 1 "
