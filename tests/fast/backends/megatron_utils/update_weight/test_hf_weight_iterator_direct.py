@@ -197,6 +197,25 @@ class TestLocalExpertPlacement:
         assert captured["p"].spread_across_replicas
 
 
+def _shared_w2_converter():
+    """Converts like Inkling's accumulator: a shared expert's fc2 yields nothing until both have arrived."""
+    pending: dict[str, torch.Tensor] = {}
+
+    def convert(named_params):
+        for name, param in named_params:
+            if name == "big":
+                yield [("hf.big", param)]
+                continue
+            pending[name] = param
+            if len(pending) < 2:
+                yield []
+                continue
+            yield [("hf.shared_w2", torch.cat(list(pending.values())))]
+            pending.clear()
+
+    return convert
+
+
 class TestSpreadAcrossReplicas:
     _SIZES = {"a": 8, "b": 2, "c": 2, "d": 2, "e": 4}
 
@@ -209,6 +228,7 @@ class TestSpreadAcrossReplicas:
         iterator._replica_rank = replica_rank
         iterator._replica_spread = direct_module.ReplicaSpread(2, [])
         iterator._replica_of_param = {}
+        iterator._pending_pieces = {}
 
         def convert(named_params):
             for name, param in named_params:
@@ -251,6 +271,28 @@ class TestSpreadAcrossReplicas:
 
         assert yielded == {0: ["hf.a"], 1: ["hf.b", "hf.c", "hf.d", "hf.e"]}
         assert set(towers) == {(0, True), (1, False)}
+
+    def test_the_pieces_of_one_hf_tensor_are_converted_by_one_replica(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Inkling builds shared_w2 from every shared expert's fc2: a replica holding only some of them never
+        builds it, and from the second pass on the engines would keep the first pass's tensor."""
+        piece = "module.module.decoder.layers.0.mlp.shared_experts.experts.{}.linear_fc2.weight".format
+        sizes = {piece(0): 2, "big": 8, piece(1): 2}
+        yielded = {}
+        for replica_rank in (0, 1):
+            iterator = self._replica(monkeypatch, replica_rank, towers=[], converted=[])
+            iterator._non_expert_batches = [[piece(0), "big"], [piece(1)]]
+            monkeypatch.setattr(iterator, "_convert_to_hf_param_units", _shared_w2_converter())
+            monkeypatch.setattr(
+                direct_module,
+                "_materialize_non_expert_batch",
+                lambda args, names, weights, gather_pp: [
+                    (name, torch.zeros(sizes[name], dtype=torch.uint8)) for name in names
+                ],
+            )
+            self._names(iterator)
+            yielded[replica_rank] = self._names(iterator)
+
+        assert yielded == {0: ["hf.big"], 1: ["hf.shared_w2"]}
 
     def test_experts_gathered_after_conversion_are_spread_by_hf_unit(self, monkeypatch: pytest.MonkeyPatch) -> None:
         units = [
