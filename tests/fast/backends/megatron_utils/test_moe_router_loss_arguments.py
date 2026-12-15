@@ -1,7 +1,7 @@
-"""Megatron-LM defaults --moe-router-load-balancing-type to aux_loss, --moe-aux-loss-coeff to 0.0 and
---moe-z-loss-coeff to None, which bridge mode cannot tell from a stated value. miles leaves all three None when
-omitted, and gives the raw path Megatron's default back, so only bridge mode sees the difference: an omitted flag
-keeps the Bridge provider's router losses."""
+"""Megatron-LM defaults --moe-router-load-balancing-type to aux_loss and --moe-z-loss-coeff to None, which bridge
+mode cannot tell from a stated value. miles leaves both None when omitted, and gives the raw path Megatron's default
+back, so only bridge mode sees the difference: an omitted flag keeps the Bridge provider's value.
+--moe-aux-loss-coeff keeps Megatron-LM's 0.0 in both modes, so an omitted flag never turns on an aux loss."""
 
 from argparse import ArgumentParser
 
@@ -14,6 +14,7 @@ from miles.backends.megatron_utils.arguments import set_default_megatron_args
 from miles.utils.args.configs.custom_megatron_plugins import CustomMegatronPluginsConfig
 
 _ROUTER_LOSS_ARGS = ("moe_router_load_balancing_type", "moe_aux_loss_coeff", "moe_z_loss_coeff")
+_OMITTED_ROUTER_LOSSES = {"moe_router_load_balancing_type": None, "moe_aux_loss_coeff": 0.0, "moe_z_loss_coeff": None}
 
 
 def _parse(argv: list[str]) -> dict[str, object]:
@@ -24,8 +25,8 @@ def _parse(argv: list[str]) -> dict[str, object]:
 
 
 class TestParsing:
-    def test_an_omitted_router_loss_flag_is_none(self) -> None:
-        assert _parse([]) == dict.fromkeys(_ROUTER_LOSS_ARGS)
+    def test_an_omitted_router_loss_flag_is_none_but_the_aux_loss_coeff_stays_zero(self) -> None:
+        assert _parse([]) == _OMITTED_ROUTER_LOSSES
 
     def test_a_stated_flag_keeps_megatrons_parsing(self) -> None:
         argv = [
@@ -61,7 +62,7 @@ def _megatron_args(mode: str, **router_losses: object):
         tokenizer_model=None,
         tokenizer_type=None,
         hf_checkpoint="/model",
-        **(dict.fromkeys(_ROUTER_LOSS_ARGS) | router_losses),
+        **(_OMITTED_ROUTER_LOSSES | router_losses),
     )
 
 
@@ -76,7 +77,7 @@ class TestDefaults:
     def test_bridge_mode_keeps_an_omitted_flag_none(self) -> None:
         args = _megatron_args("bridge")
         set_default_megatron_args(args)
-        assert [getattr(args, name) for name in _ROUTER_LOSS_ARGS] == [None, None, None]
+        assert [getattr(args, name) for name in _ROUTER_LOSS_ARGS] == [None, 0.0, None]
 
     @pytest.mark.parametrize("mode", ["raw", "bridge"])
     def test_a_stated_value_is_kept(self, mode: str) -> None:
