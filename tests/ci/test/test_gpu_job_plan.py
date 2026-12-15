@@ -72,7 +72,9 @@ def test_plan_applies_selection_without_runtime_dependencies(tmp_path, hw, optio
     result, output = _plan(tmp_path, hw, selection_args, registration_options=options)
 
     assert result.returncode == 0, result.stderr
-    assert output == {"existing": "value", "has_tests": str(has_tests).lower()}
+    # A CUDA plan also names the one cluster backend its tests run on: Ray, on this stage.
+    backend = {"cluster_backend": "ray"} if hw == "cuda" and has_tests else {}
+    assert output == {"existing": "value", "has_tests": str(has_tests).lower(), **backend}
     assert ("No tests to run." in result.stdout) is not has_tests
 
 

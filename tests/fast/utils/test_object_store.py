@@ -334,7 +334,7 @@ class TestMooncakeReplicaFailover:
         self, mooncake_reader: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """An unavailable replicated object cannot retry forever."""
-        ticks = iter([0.0, 0.0, object_store._TRANSFER_RETRY_SECONDS + 1])
+        ticks = iter([0.0, object_store._TRANSFER_RETRY_SECONDS + 1])
         monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
         monkeypatch.setattr(time, "sleep", lambda seconds: None)
         error = json.JSONDecodeError("Expecting value", "", 0)
@@ -388,7 +388,7 @@ class TestMooncakeReplicaFailover:
     ) -> None:
         """A permanently unavailable write target fails within the retry budget."""
         monkeypatch.setattr(object_store, "ReplicateConfig", Namespace)
-        ticks = iter([0.0, 0.0, object_store._TRANSFER_RETRY_SECONDS + 1])
+        ticks = iter([0.0, object_store._TRANSFER_RETRY_SECONDS + 1])
         monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
         monkeypatch.setattr(time, "sleep", lambda seconds: None)
         error = RuntimeError("put failed for key: -800")

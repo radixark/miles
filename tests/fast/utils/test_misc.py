@@ -246,6 +246,12 @@ class TestNodeProbeMixin:
 
         assert NodeProbeMixin._get_node_ip() == "10.20.30.41"
 
+    def test_get_node_ip_reports_a_bracketed_ipv6_override_bare(self, monkeypatch):
+        """Its callers bracket an IPv6 address themselves, and an output store would advertise brackets verbatim."""
+        monkeypatch.setenv(MILES_HOST_IP_ENV, "[2001:db8::7]")
+
+        assert NodeProbeMixin._get_node_ip() == "2001:db8::7"
+
     def test_get_node_ip_publishes_a_non_numeric_override_verbatim(self, monkeypatch):
         """Deployments pin a routable dns name here, so resolving or validating it would drop the reachable address."""
         monkeypatch.setenv(MILES_HOST_IP_ENV, "miles-worker-0.miles.svc.cluster.local")
