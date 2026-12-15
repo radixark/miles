@@ -284,8 +284,26 @@ class _CellManager(Generic[SpecT]):
             )
             for worker_in_cell_index in range(scheduling.num_workers_per_cell)
         ]
-        await self._for_all_actors(lambda a: a.launch_actor())
+        await self._launch_all_or_none()
         self.liveness_scan_task = asyncio.create_task(self._scan_liveness_forever(self.generation))
+
+    async def _launch_all_or_none(self) -> None:
+        """Create the cell's actors one at a time; a launch either creates every one of them or leaves none behind.
+
+        Every worker's request is computed before the first actor is created. When one actor cannot be created, the
+        ones already created are killed, without a graceful shutdown since none has run anything yet, the rest are
+        never created, and the error is raised again.
+        """
+        launches = [a.compute_launch() for a in self.actors]
+        try:
+            for actor, launch in zip(self.actors, launches, strict=True):
+                await actor.launch_actor(launch)
+        except BaseException:
+            for actor in self.actors:
+                if (process := actor.process) is not None:
+                    actor.process = None
+                    await self.manager.runtime.kill_worker(process)
+            raise
 
     async def alloc_ports(self) -> None:
         await self._for_all_actors(lambda a: a.alloc_ports())
@@ -372,8 +390,8 @@ class _BaseActorManager(Generic[SpecT]):
     local_gpu_ids: list[int] | None = None
     gpu_slot_index: int | None
 
-    async def launch_actor(self) -> None:
-        self.process = self._create_actor(self.compute_launch())
+    async def launch_actor(self, launch: WorkerLaunchRequest) -> None:
+        self.process = self._create_actor(launch)
 
     def compute_launch(self) -> WorkerLaunchRequest:
         raise NotImplementedError

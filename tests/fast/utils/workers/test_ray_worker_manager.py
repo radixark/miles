@@ -598,7 +598,7 @@ class TestFailureModes:
         """Nothing downstream may run when the pool could not even be created."""
         from miles.utils.workers.ray_worker_manager import _CommandActorManager
 
-        async def failing_launch(self) -> None:
+        async def failing_launch(self, launch) -> None:
             raise RuntimeError("no capacity")
 
         with pytest.raises(RuntimeError, match="no capacity"):
@@ -2003,6 +2003,35 @@ class TestStartAndStopCells:
 
 
 class TestStartCellsRollback:
+    async def test_a_worker_that_cannot_be_created_stops_the_launch_of_its_cell(
+        self, fake_ray_cluster: FakeRayCluster
+    ):
+        """The workers after it are never created, and the ones before it are killed with no graceful shutdown."""
+        original_create_actor = fake_ray_cluster.create_actor
+        attempts = []
+
+        def fail_the_second(**kwargs):
+            attempts.append(kwargs)
+            if len(attempts) == 2:
+                raise RuntimeError("gcs unavailable")
+            return original_create_actor(**kwargs)
+
+        manager = RayWorkerManager()
+        with pytest.raises(RuntimeError, match="gcs unavailable"):
+            with pytest.MonkeyPatch.context() as patched:
+                patched.setattr(fake_ray_cluster, "create_actor", fail_the_second)
+                await manager.init(
+                    worker_manager_args(),
+                    [_make_spec("engine", num_workers_per_cell=3)],
+                    {},
+                    comm_backend=WorkerCommBackend.RAY,
+                )
+
+        assert len(attempts) == 2
+        assert len(fake_ray_cluster.handles) == 1
+        assert fake_ray_cluster.handles[0].killed
+        assert fake_ray_cluster.calls_of("shutdown") == []
+
     async def test_a_resume_that_fails_midway_leaves_the_cell_suspended(self, fake_ray_cluster: FakeRayCluster):
         """A half-started cell that still looked alive would never be retried by the heal loop."""
         manager = await _launch([_make_spec("engine")])
@@ -2058,13 +2087,13 @@ class TestStartCellsRollback:
         original_launch_actor = _CommandActorManager.launch_actor
         first_failed = asyncio.Event()
 
-        async def staggered_launch(self) -> None:
+        async def staggered_launch(self, launch) -> None:
             if self.parent.cell_index == 0:
                 first_failed.set()
                 raise RuntimeError("no capacity")
             await first_failed.wait()
             await asyncio.sleep(0.05)
-            await original_launch_actor(self)
+            await original_launch_actor(self, launch)
 
         manager = RayWorkerManager()
         with pytest.raises(RuntimeError, match="no capacity"):
