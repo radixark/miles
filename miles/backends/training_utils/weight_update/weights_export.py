@@ -212,6 +212,11 @@ def validate_engine_weights_export_args(args: Namespace) -> None:
             "--save-engine-weights-interval with the default checkpointer writes into iter_N/weights, Megatron's "
             f"step layout; --train-backend {args.train_backend} keeps its steps elsewhere."
         )
+    if args.custom_checkpointer_path is None and args.megatron_config is not None:
+        raise ValueError(
+            "--save-engine-weights-interval with the default checkpointer writes into iter_N/weights; "
+            "--megatron-config trainers save under <save>/trainers/<trainer_id>."
+        )
     if args.hf_checkpoint is None or not os.path.isdir(args.hf_checkpoint):
         raise ValueError(
             "--save-engine-weights-interval copies the config and tokenizer files of --hf-checkpoint next to the "
