@@ -227,6 +227,7 @@ jobs:
     # nodes are CI machines carrying a second runner instance dedicated to builds, so
     # image builds stop competing for GPU-suite runner slots.
     runs-on: ["docker-build"]
+    environment: publish
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

@@ -20,6 +20,7 @@ jobs:
   bump-version:
     if: github.repository == 'radixark/miles'
     runs-on: ubuntu-latest
+    environment: release
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

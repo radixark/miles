@@ -33,6 +33,7 @@ jobs:
   build-and-publish:
     if: github.repository == 'radixark/miles'
     runs-on: ["docker-build"]
+    environment: release
     timeout-minutes: 240
     steps:
       - name: Resolve version and ref
