@@ -96,6 +96,10 @@ def _expert_formats(hf_checkpoint: str, text_cfg: dict) -> tuple[str, ...]:
 
 
 def build_inkling2_config(text_cfg: dict, args) -> TransformerConfig:
+    assert (args.expert_tensor_parallel_size or 1) == 1, (
+        "Inkling2 experts return bf16 rows: with expert tensor parallelism the combine rounds each "
+        "reduce-scattered row to bf16 before the fp32 top-k sum"
+    )
     config = TransformerConfig(
         num_layers=text_cfg["num_hidden_layers"],
         hidden_size=text_cfg["hidden_size"],

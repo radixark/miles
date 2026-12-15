@@ -46,6 +46,12 @@ def test_config_sums_the_combine_in_fp32() -> None:
     assert config.moe_permute_accumulation_in_fp32 and not config.moe_permute_fusion
 
 
+def test_config_rejects_expert_tensor_parallelism() -> None:
+    backend = SimpleNamespace(**{**vars(_BACKEND), "expert_tensor_parallel_size": 2})
+    with pytest.raises(AssertionError, match="expert tensor parallelism"):
+        build_inkling2_config(_TEXT_CONFIG, backend)
+
+
 @pytest.fixture
 def deterministic():
     previous = torch.are_deterministic_algorithms_enabled()
