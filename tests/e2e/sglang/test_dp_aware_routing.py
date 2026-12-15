@@ -17,7 +17,7 @@ from miles.utils.external_utils import command_utils
 from miles.utils.http_utils import router_worker_base_urls
 
 register_cuda_ci(
-    est_time=600,
+    est_time=400,
     suite="stage-c-2-gpu-h200",
     num_gpus=2,
     labels=["sglang"],
