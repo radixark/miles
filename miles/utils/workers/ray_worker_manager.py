@@ -62,56 +62,8 @@ _LIVENESS_SCAN_INTERVAL_SECONDS = 10.0
 class WorkerManager:
     runtime: WorkerRuntime
 
-
-class RayWorkerManager(WorkerManager):
     def __init__(self):
         self.port_allocator = PortAllocator()
-
-    @staticmethod
-    def launch(
-        args,
-        specs: list[BaseSpec],
-        pgs: dict[str, PlacementGroupInfo],
-        *,
-        comm_backend: WorkerCommBackend,
-        worker_env: dict[str, str] | None = None,
-        report_process_ends: bool = False,
-    ):
-        obj = ray.remote(RayWorkerManager).options(name=_ACTOR_NAME).remote()
-        ray.get(
-            obj.init.remote(
-                args,
-                specs,
-                pgs,
-                comm_backend=comm_backend,
-                worker_env=worker_env,
-                report_process_ends=report_process_ends,
-            )
-        )
-        return obj
-
-    @staticmethod
-    def get_handle() -> ray.actor.ActorHandle:
-        return ray.get_actor(_ACTOR_NAME)
-
-    async def init(
-        self,
-        args,
-        specs: list[BaseSpec],
-        pgs: dict[str, PlacementGroupInfo],
-        *,
-        comm_backend: WorkerCommBackend,
-        worker_env: dict[str, str] | None = None,
-        report_process_ends: bool = False,
-    ):
-        await self.init_pools(
-            args,
-            specs,
-            runtime=RayWorkerRuntime(pgs=pgs),
-            comm_backend=comm_backend,
-            worker_env=worker_env,
-            report_process_ends=report_process_ends,
-        )
 
     async def init_pools(
         self,
@@ -569,43 +521,8 @@ class _ServeActorRayCommManager(_BaseActorManager[BaseServeSpec]):
             capability_factory=self.manager.runtime.worker_capability_factory(),
         )
 
-    @staticmethod
-    def _compute_actor_class(launch: WorkerLaunchRequest) -> type:
-        actor_class = launch.actor_class
-        if (groups := launch.concurrency_groups) is None:
-            return actor_class
-
-        method_groups = declared_concurrency_groups(actor_class)
-        assert method_groups, (
-            f"Worker {launch.pool_id!r} declares concurrency groups {sorted(groups)} but no method of "
-            f"{actor_class.__name__} is annotated with @rpc(concurrency_group=...): threading the actor "
-            f"while every method stays in the default group buys nothing"
-        )
-        undeclared = sorted(set(method_groups.values()) - set(groups))
-        assert not undeclared, f"Worker {launch.pool_id!r} routes methods to undeclared groups: {undeclared}"
-        return type(
-            f"{actor_class.__name__}WithConcurrencyGroups",
-            (actor_class,),
-            {
-                name: _route_method_to_concurrency_group(
-                    getattr(actor_class, name), group=group
-                )  # config-access-exempt: attribute selected at runtime from name
-                for name, group in method_groups.items()
-            },
-        )
-
     async def post_setup(self) -> None:
         pass
-
-
-def _route_method_to_concurrency_group(method: Callable, *, group: str) -> Callable:
-    @functools.wraps(method)
-    def routed(self, *args, **kwargs):
-        return method(self, *args, **kwargs)
-
-    routed.__signature__ = inspect.signature(method)
-    del routed.__wrapped__
-    return ray.method(concurrency_group=group)(routed)
 
 
 @dataclass
@@ -674,15 +591,60 @@ def _ctor_context(
     )
 
 
-def _create_ray_backend_capability() -> BackendCapability:
-    return RayBackendCapability(worker_manager_handle=RayWorkerManager.get_handle())
-
-
 async def _gather_or_raise(coros: list[Coroutine[Any, Any, None]]) -> None:
     results = await asyncio.gather(*coros, return_exceptions=True)
     for result in results:
         if isinstance(result, BaseException):
             raise result
+
+
+class RayWorkerManager(WorkerManager):
+
+    @staticmethod
+    def launch(
+        args,
+        specs: list[BaseSpec],
+        pgs: dict[str, PlacementGroupInfo],
+        *,
+        comm_backend: WorkerCommBackend,
+        worker_env: dict[str, str] | None = None,
+        report_process_ends: bool = False,
+    ):
+        obj = ray.remote(RayWorkerManager).options(name=_ACTOR_NAME).remote()
+        ray.get(
+            obj.init.remote(
+                args,
+                specs,
+                pgs,
+                comm_backend=comm_backend,
+                worker_env=worker_env,
+                report_process_ends=report_process_ends,
+            )
+        )
+        return obj
+
+    @staticmethod
+    def get_handle() -> ray.actor.ActorHandle:
+        return ray.get_actor(_ACTOR_NAME)
+
+    async def init(
+        self,
+        args,
+        specs: list[BaseSpec],
+        pgs: dict[str, PlacementGroupInfo],
+        *,
+        comm_backend: WorkerCommBackend,
+        worker_env: dict[str, str] | None = None,
+        report_process_ends: bool = False,
+    ):
+        await self.init_pools(
+            args,
+            specs,
+            runtime=RayWorkerRuntime(pgs=pgs),
+            comm_backend=comm_backend,
+            worker_env=worker_env,
+            report_process_ends=report_process_ends,
+        )
 
 
 class RayWorkerRuntime(WorkerRuntime):
@@ -730,7 +692,7 @@ class RayWorkerRuntime(WorkerRuntime):
             )
             num_gpus = launch.num_gpus if pg.resource == "GPU" else 0
 
-        actor_class = _ServeActorRayCommManager._compute_actor_class(launch)
+        actor_class = _compute_actor_class(launch)
         remote_options = (
             {} if launch.concurrency_groups is None else dict(concurrency_groups=launch.concurrency_groups)
         )
@@ -764,3 +726,42 @@ class _RayWorkerProcess(WorkerProcess):
     @property
     def native_handle(self) -> ray.actor.ActorHandle:
         return self._actor_handle
+
+
+def _compute_actor_class(launch: WorkerLaunchRequest) -> type:
+    actor_class = launch.actor_class
+    if (groups := launch.concurrency_groups) is None:
+        return actor_class
+
+    method_groups = declared_concurrency_groups(actor_class)
+    assert method_groups, (
+        f"Worker {launch.pool_id!r} declares concurrency groups {sorted(groups)} but no method of "
+        f"{actor_class.__name__} is annotated with @rpc(concurrency_group=...): threading the actor "
+        f"while every method stays in the default group buys nothing"
+    )
+    undeclared = sorted(set(method_groups.values()) - set(groups))
+    assert not undeclared, f"Worker {launch.pool_id!r} routes methods to undeclared groups: {undeclared}"
+    return type(
+        f"{actor_class.__name__}WithConcurrencyGroups",
+        (actor_class,),
+        {
+            name: _route_method_to_concurrency_group(
+                getattr(actor_class, name), group=group
+            )  # config-access-exempt: attribute selected at runtime from name
+            for name, group in method_groups.items()
+        },
+    )
+
+
+def _route_method_to_concurrency_group(method: Callable, *, group: str) -> Callable:
+    @functools.wraps(method)
+    def routed(self, *args, **kwargs):
+        return method(self, *args, **kwargs)
+
+    routed.__signature__ = inspect.signature(method)
+    del routed.__wrapped__
+    return ray.method(concurrency_group=group)(routed)
+
+
+def _create_ray_backend_capability() -> BackendCapability:
+    return RayBackendCapability(worker_manager_handle=RayWorkerManager.get_handle())
