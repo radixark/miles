@@ -74,6 +74,7 @@ _MODELS: dict[str, TitanTpuModel] = {
         eval_data=_EVAL_DATA,
         opd_eval_rm_type="dapo",
         opd_eval_reward_key="acc",
+        opd_requires_external_teacher=True,
         train_args="--titan-fsdp-gather-once ",
     ),
     # a dense 4B fits its fully gathered params and grads
@@ -87,6 +88,7 @@ _MODELS: dict[str, TitanTpuModel] = {
         eval_data=_EVAL_DATA,
         opd_eval_rm_type="dapo",
         opd_eval_reward_key="acc",
+        opd_requires_external_teacher=True,
         train_args="--titan-fsdp-gather-once ",
     ),
     "Qwen3.5-27B": TitanTpuModel(

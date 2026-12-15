@@ -163,7 +163,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
         if self.true_on_policy and (self.rollout_fp8 or self.train_fp8):
             raise ValueError("--true-on-policy serves and trains unquantized; drop --rollout-fp8 / --train-fp8")
         if self.true_on_policy and self.opd:
-            raise ValueError("--true-on-policy runs on one chip, which leaves no devices for the --opd teacher")
+            raise ValueError("--true-on-policy is not supported with --opd")
         if self.true_on_policy and self.opd_teacher_standalone:
             raise ValueError("--opd-teacher-standalone uses the whole host; drop --true-on-policy")
         if self.opd_teacher_url and not self.opd:
@@ -267,6 +267,7 @@ def serve_opd_teacher(args: ScriptArgs) -> None:
         tp_size = _WHOLE_HOST.slice_size
         base_gpu_id = 0
         shared_slice_env = ""
+        os.environ.pop("SGLANG_TPU_SHARED_SLICE", None)
     else:
         slice_args = dataclasses.replace(args, opd=True, opd_teacher_url="")  # shared-slice teacher needs _OPD
         layout = _layout(slice_args)
@@ -293,8 +294,21 @@ def serve_opd_teacher(args: ScriptArgs) -> None:
     )
 
 
+def _validate_opd(args: ScriptArgs, model: TitanTpuModel) -> None:
+    if args.opd_teacher_standalone:
+        raise ValueError("--opd-teacher-standalone is only for the `opd-teacher` command")
+    if args.opd and model.opd_eval_rm_type is None:
+        raise ValueError(f"--opd has no recipe for {model.name}: its launcher sets no opd_eval_rm_type")
+    if args.opd and not args.opd_teacher_url and model.opd_requires_external_teacher:
+        raise ValueError(
+            f"--opd on {model.name} requires an external teacher; serve the teacher on another host and pass "
+            "--opd-teacher-url"
+        )
+
+
 def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
-    """Serve the policy in the foreground on devices 4-7 (2-5 with --opd, core 1 with --true-on-policy)."""
+    """Serve the policy in the foreground on devices 4-7 (2-5 with local --opd, core 1 with --true-on-policy)."""
+    _validate_opd(args, model)
     U = args.create_backend()
     _clear_chip_masks()
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
@@ -397,13 +411,7 @@ def _opd_eval_config(eval_data: str, rm_type: str) -> str:
 
 def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str) -> None:
     """Train on the trainer's devices (0-3; 0-1 with local --opd; core 0 with --true-on-policy) against sglang."""
-    if args.opd and model.opd_eval_rm_type is None:
-        raise ValueError(f"--opd has no recipe for {model.name}: its launcher sets no opd_eval_rm_type")
-    if args.opd and not args.opd_teacher_url and model.opd_requires_external_teacher:
-        raise ValueError(
-            f"--opd on {model.name} needs all 4 trainer devices; serve the teacher on another host and pass "
-            "--opd-teacher-url"
-        )
+    _validate_opd(args, model)
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
     _clear_chip_masks()

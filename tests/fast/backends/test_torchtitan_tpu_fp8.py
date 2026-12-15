@@ -108,6 +108,9 @@ def test_tpu_launcher_refuses_opd_for_a_model_without_an_opd_eval_grader(monkeyp
 
 
 def test_tpu_launcher_external_and_standalone_opd_teacher_wiring(monkeypatch):
+    import os
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())
     captured_cpu_cmds: list[str] = []
     captured_train: list[dict] = []
 
@@ -124,11 +127,21 @@ def test_tpu_launcher_external_and_standalone_opd_teacher_wiring(monkeypatch):
     with pytest.raises(ValueError, match="drop --true-on-policy"):
         ScriptArgs(true_on_policy=True, opd_teacher_standalone=True)
 
-    # large models require an external teacher so the trainer keeps all 4 devices
-    with pytest.raises(ValueError, match="needs all 4 trainer devices"):
+    # --opd-teacher-standalone is refused by sglang and train
+    with pytest.raises(ValueError, match="only for the `opd-teacher` command"):
+        serve_sglang(ScriptArgs(opd_teacher_standalone=True), QWEN3_30B_MODEL)
+    with pytest.raises(ValueError, match="only for the `opd-teacher` command"):
+        execute_train(
+            ScriptArgs(opd_teacher_standalone=True), QWEN3_30B_MODEL, launcher_file="run_qwen3_30b_a3b_torchtitan.py"
+        )
+
+    # models requiring an external teacher are rejected by both serve_sglang and execute_train without --opd-teacher-url
+    with pytest.raises(ValueError, match="requires an external teacher"):
+        serve_sglang(ScriptArgs(opd=True), QWEN3_30B_MODEL)
+    with pytest.raises(ValueError, match="requires an external teacher"):
         execute_train(ScriptArgs(opd=True), QWEN3_30B_MODEL, launcher_file="run_qwen3_30b_a3b_torchtitan.py")
     qwen38 = Qwen35ScriptArgs(model_name="Qwen3.8-27B", opd=True)
-    with pytest.raises(ValueError, match="needs all 4 trainer devices"):
+    with pytest.raises(ValueError, match="requires an external teacher"):
         execute_train(qwen38, qwen38.model, launcher_file="run_qwen3_5_torchtitan.py")
 
     # with --opd-teacher-url, the host keeps _WHOLE_HOST (4 trainer + 4 engine) and passes the external URL
@@ -140,15 +153,19 @@ def test_tpu_launcher_external_and_standalone_opd_teacher_wiring(monkeypatch):
     assert "--rm-url http://teacher-host:30010/generate " in captured_train[-1]["train_args"]
 
     # Qwen3.5 OPD eval uses dapo with --eval-reward-key acc
-    qwen35_4b = Qwen35ScriptArgs(model_name="Qwen3.5-4B", opd=True)
+    qwen35_4b = Qwen35ScriptArgs(
+        model_name="Qwen3.5-4B", opd=True, opd_teacher_url="http://teacher-host:30010/generate"
+    )
     execute_train(qwen35_4b, qwen35_4b.model, launcher_file="run_qwen3_5_torchtitan.py")
-    assert captured_train[-1]["num_gpus_per_node"] == 2
+    assert captured_train[-1]["num_gpus_per_node"] == 4
     assert "--eval-reward-key acc " in captured_train[-1]["train_args"]
 
     # standalone opd-teacher serves TP8 on devices 0-7 without SGLANG_TPU_SHARED_SLICE, and honors --rollout-fp8
+    os.environ["SGLANG_TPU_SHARED_SLICE"] = "6,8,localhost:30108"
     serve_opd_teacher(ScriptArgs(opd_teacher="Qwen3-32B", opd_teacher_standalone=True, rollout_fp8=True))
     cmd = captured_cpu_cmds[-1]
     assert "SGLANG_TPU_SHARED_SLICE" not in cmd
+    assert "SGLANG_TPU_SHARED_SLICE" not in os.environ
     assert "--model-path /root/models/Qwen3-32B " in cmd
     assert "--tp-size 8 --base-gpu-id 0 " in cmd
     assert "--quantization fp8 --tpu-fp8-runtime channelwise " in cmd

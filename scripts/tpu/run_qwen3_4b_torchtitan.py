@@ -76,7 +76,12 @@ def opd_teacher(args: ScriptArgs):
 
 
 def _prepare(args: ScriptArgs) -> None:
-    names = [MODEL.name, args.opd_teacher] if (args.opd and not args.opd_teacher_url) else [MODEL.name]
+    if args.opd_teacher_standalone:
+        names = [args.opd_teacher]
+    elif args.opd and not args.opd_teacher_url:
+        names = [MODEL.name, args.opd_teacher]
+    else:
+        names = [MODEL.name]
     prepare_model_and_data(args, [f"hf download Qwen/{name} --local-dir {args.model_dir}/{name}" for name in names])
 
 
