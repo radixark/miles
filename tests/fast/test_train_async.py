@@ -51,9 +51,11 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         num_rollout=0,
         offload_train=False,
         save_hf=None,
+        save=None,
         save_interval=None,
         keep_recent_checkpoints=None,
         save_trigger_sentinel=None,
+        custom_checkpointer_path=None,
         skip_eval_before_train=False,
         start_rollout_id=0,
         update_weights_interval=1,
@@ -106,9 +108,15 @@ def _install_driver_fakes(
         return rollout, components.actor_model, components.critic_model
 
     async def update_weights(
-        _args: Any, _model: Any, _executor: Any, _inference_controller: Any, *, rollout_id: int | None = None
+        _args: Any,
+        _model: Any,
+        _executor: Any,
+        _inference_controller: Any,
+        *,
+        rollout_id: int | None = None,
+        export_dir: str | None = None,
     ) -> None:
-        events.append(f"update_weights:{rollout_id}")
+        events.append(f"update_weights:{rollout_id}" + ("+export" if export_dir is not None else ""))
 
     monkeypatch.setattr(train_async_driver, "init_orchestration_script", lambda _startup_info, *, disposer: capability)
     monkeypatch.setattr(train_async_driver, "create_trainer_handles", create_trainer_handles)
@@ -226,11 +234,29 @@ class TestPipelinedGeneration:
 
 
 class TestCheckpointPublication:
+    async def test_the_actor_is_saved_during_critic_only_steps(self, monkeypatch: pytest.MonkeyPatch, tmp_path):
+        args = _make_args(
+            save=str(tmp_path),
+            num_rollout=2,
+            save_interval=1,
+            use_critic=True,
+            keep_old_actor=True,
+            num_critic_only_steps=1,
+            critic_save=str(tmp_path / "critic"),
+        )
+        components = _install_driver_fakes(monkeypatch, args, [])
+        monkeypatch.setattr(train_async_driver, "remove_train_output_refs", lambda _values: None)
+
+        await with_disposer(train_async_driver.train, _startup_info(args))
+
+        assert components.actor_model.saved == [0, 1]
+        assert components.critic_model.saved == [0, 1]
+
     async def test_rollout_save_failure_does_not_publish_a_model_checkpoint(self, monkeypatch: pytest.MonkeyPatch):
         args = _make_args(num_rollout=1, save_interval=20)
         components = _install_driver_fakes(monkeypatch, args, [])
 
-        async def fail_rollout_save(rollout_id):
+        async def fail_rollout_save(rollout_id, *, save_subdir):
             raise OSError("rollout state write failed")
 
         components.rollout_executor.save = fail_rollout_save

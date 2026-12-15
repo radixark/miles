@@ -95,6 +95,8 @@ def validate_torchtitan_args(args) -> None:
         )
     if args.ref_update_interval is not None:
         raise ValueError("--ref-update-interval is not supported by the torchtitan backend")
+    if args.async_save and is_lora_enabled(args):
+        raise ValueError("torchtitan saves LoRA adapters synchronously; drop --async-save")
     if args.true_on_policy_mode:
         _validate_true_on_policy_args(args)
     if args.fp16:
