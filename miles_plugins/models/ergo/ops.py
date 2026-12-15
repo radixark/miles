@@ -1,6 +1,10 @@
+import contextlib
+import functools
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from megatron.core.transformer.moe import token_dispatcher
 
 from miles.backends.megatron_utils.fp32_param_utils import mark_param_dtype
 
@@ -127,6 +131,56 @@ def _ordered_unpermute(weighted: torch.Tensor, indices: torch.Tensor, restore_sh
     tokens, order = indices.sort(stable=True)
     offsets = torch.searchsorted(tokens, torch.arange(restore_shape[0] + 1, device=tokens.device, dtype=tokens.dtype))
     return F.embedding_bag(order, weighted, offsets, mode="sum", include_last_offset=True)
+
+
+class _OrderedGather(torch.autograd.Function):
+    """tokens.index_select(0, indices), as permute gathers the rows; the backward sums each token's row gradients in
+    row order (_ordered_unpermute) instead of index_select's backward, an index_add whose GPU atomics add in any
+    order."""
+
+    @staticmethod
+    def forward(ctx, tokens: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(indices)
+        ctx.num_tokens = tokens.shape[0]
+        return tokens.index_select(0, indices)
+
+    @staticmethod
+    def backward(ctx, grad_rows: torch.Tensor):
+        (indices,) = ctx.saved_tensors
+        return _ordered_unpermute(grad_rows.contiguous(), indices, (ctx.num_tokens, grad_rows.shape[-1])), None
+
+
+def _ordered_gather_permute(
+    permute, tokens, routing_map, probs=None, num_out_tokens=None, fused=False, drop_and_pad=False, **kwargs
+):
+    """Megatron's permute with its row gather an _OrderedGather. The routing alone sets the row order, so the
+    original runs on a zero-width view of the tokens for the indices and probs."""
+    if fused or drop_and_pad or not tokens.requires_grad:
+        return permute(
+            tokens,
+            routing_map,
+            probs=probs,
+            num_out_tokens=num_out_tokens,
+            fused=fused,
+            drop_and_pad=drop_and_pad,
+            **kwargs,
+        )
+    _, permuted_probs, indices, pad_offsets, tokens_per_expert = permute(
+        tokens.detach()[:, :0], routing_map, probs=probs, num_out_tokens=num_out_tokens, **kwargs
+    )
+    return _OrderedGather.apply(tokens, indices), permuted_probs, indices, pad_offsets, tokens_per_expert
+
+
+@contextlib.contextmanager
+def ordered_dispatch_gather():
+    """Within it, the token dispatcher's permute gives the same rows, and its backward sums each token's row
+    gradients in a fixed order."""
+    original = token_dispatcher.permute
+    token_dispatcher.permute = functools.partial(_ordered_gather_permute, original)
+    try:
+        yield
+    finally:
+        token_dispatcher.permute = original
 
 
 class _UpcastCombine(torch.autograd.Function):
