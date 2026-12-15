@@ -76,4 +76,4 @@ monotonic AIME improvement over 100 rollouts:
 | AIME mean response length (tokens) | 2,615 → 3,679 |
 
 Note: 120 AIME samples carry ~0.03–0.04 standard error, so the +0.041 gain over 100 steps is directional; responses
-lengthen steadily toward the teacher's style while reverse KL falls from 0.110 to 0.076.
+lengthen steadily toward the teacher's style while reverse KL falls from 0.110 to 0.092 (0.076 on the last step).
