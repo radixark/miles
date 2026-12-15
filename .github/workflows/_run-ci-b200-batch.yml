@@ -1,4 +1,4 @@
-# doc-dev: docs/developer/ci/00-stage.md
+# doc-dev: docs/developer/ci/executors/b200-pool.md
 name: B200 CI batch
 
 on:
@@ -18,9 +18,6 @@ on:
         required: true
       raw_labels:
         type: string
-        required: true
-      match_all_labels:
-        type: boolean
         required: true
     secrets:
       WANDB_API_KEY:
@@ -50,5 +47,4 @@ jobs:
         --test-file ${{ matrix.shell_file }}
         --cadence ${{ inputs.cadence }}
         --labels ${{ inputs.raw_labels }}
-        ${{ inputs.match_all_labels && '--match-all-labels' || '' }}
     secrets: inherit

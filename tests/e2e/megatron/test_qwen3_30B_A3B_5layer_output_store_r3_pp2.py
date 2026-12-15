@@ -4,9 +4,9 @@ The 5-layer Qwen3-30B-A3B slice of test_qwen3_30B_A3B_5layer_output_store_r3.py,
 (layers 0-2 and 3-4) and served by two one-GPU SGLang engines, in two otherwise identical deterministic runs that
 differ only in --use-output-store. The store run sends the stage edge, layer 3, with each request: SGLang stores
 routed experts as two parts, and each stage reads only its own part's rows. --save-debug-train-data keeps
-rollout_routed_experts as routing replay consumed it on the last stage's ranks; every sample must come back with the
-same tokens and a byte-identical R3 of layers 3-4 on each CP rank. The first stage reads layers 0-2 through the same
-path: a missing part fails its run, but its rows are not compared.
+rollout_routed_experts as routing replay consumed it on the last stage's ranks; every trained sample must come back
+with the same tokens and a byte-identical R3 of layers 3-4 on each CP rank. The first stage reads layers 0-2 through
+the same path: a missing part fails its run, but its rows are not compared.
 """
 
 import os
@@ -20,7 +20,7 @@ from tests.utils.dirs import get_test_data_dir, get_test_model_dir
 from miles.utils.external_utils import command_utils
 
 register_cuda_ci(
-    est_time=1000, suite="stage-c-8-gpu-h200", labels=["mooncake", "replay"], hardware=["hopper"], num_gpus=8
+    est_time=600, suite="stage-c-8-gpu-h200", labels=["mooncake", "replay"], hardware=["hopper"], num_gpus=8
 )
 
 MODEL_DIR = get_test_model_dir()
@@ -87,5 +87,5 @@ if __name__ == "__main__":
     execute("inline")
     execute("store")
     # Only the last stage dumps train data: its DP 1 x CP 3 ranks, each sample's rows of layers 3-4.
-    assert_same_trainer_r3(DUMP_DIR, cp_size=CP_SIZE, num_samples=NUM_ROLLOUT * SAMPLES_PER_ROLLOUT)
+    assert_same_trainer_r3(DUMP_DIR, cp_size=CP_SIZE, num_rollout=NUM_ROLLOUT)
     assert {r3.shape[1] for r3 in trainer_r3(DUMP_DIR, "store", cp_size=CP_SIZE).values()} == {2}

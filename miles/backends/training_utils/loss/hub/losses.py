@@ -5,7 +5,7 @@ from typing import Protocol
 import torch
 
 from miles.backends.training_utils.data.context_parallel import all_gather_with_cp
-from miles.backends.training_utils.loss.hub.corrections import vanilla_tis_function
+from miles.backends.training_utils.loss.hub.corrections import truncated_importance_sampling
 from miles.backends.training_utils.loss.hub.logit_processors import get_log_probs_and_entropy, get_values
 from miles.backends.training_utils.loss.hub.math_utils import (
     compute_approx_kl,
@@ -266,35 +266,36 @@ def policy_loss_function(
         # Keep a copy of the original reducer (based on `batch["loss_masks"]`) for metric aggregation.
         sum_of_sample_mean_for_mismatch_metrics = sum_of_sample_mean
 
+        ois = (-ppo_kl).exp()
         if (x := args.custom_tis_function_path) is not None:
-            tis_func = load_function(x)
-            fn_args = compute_custom_function_config(args, x)
+            tis_kwargs = {
+                "args": compute_custom_function_config(args, x),
+                "pg_loss": pg_loss,
+                "train_log_probs": (
+                    None if trainer_scored_log_probs is None else layout.per_sample(trainer_scored_log_probs)
+                ),
+                "rollout_log_probs": (
+                    None if rollout_old_log_probs is None else layout.per_sample(rollout_old_log_probs)
+                ),
+                "loss_masks": batch["loss_masks"],
+                "total_lengths": total_lengths,
+                "response_lengths": response_lengths,
+                "parallel_state": parallel_state,
+                "max_seq_lens": max_seq_lens,
+            }
+            pg_loss, modified_response_masks, tis_metrics = load_function(x)(**tis_kwargs)
+
+            # [decouple IS and rejection] modified masks correct the numerator only;
+            # denominators stay the precomputed rollout_mask_sums.
+            sum_of_sample_mean = layout.reducer(modified_response_masks)
         else:
             assert trainer_scored_log_probs is not None, "log_probs must be provided for built-in TIS"
             assert rollout_old_log_probs is not None, "rollout_log_probs must be provided for built-in TIS"
-            tis_func = vanilla_tis_function
-            fn_args = args
-
-        ois = (-ppo_kl).exp()
-        tis_kwargs = {
-            "args": fn_args,
-            "pg_loss": pg_loss,
-            "train_log_probs": (
-                None if trainer_scored_log_probs is None else layout.per_sample(trainer_scored_log_probs)
-            ),
-            "rollout_log_probs": None if rollout_old_log_probs is None else layout.per_sample(rollout_old_log_probs),
-            "loss_masks": batch["loss_masks"],
-            "total_lengths": total_lengths,
-            "response_lengths": response_lengths,
-            "parallel_state": parallel_state,
-            "max_seq_lens": max_seq_lens,
-        }
-
-        pg_loss, modified_response_masks, tis_metrics = tis_func(**tis_kwargs)
-
-        # [decouple IS and rejection] modified masks correct the numerator only;
-        # denominators stay the precomputed rollout_mask_sums.
-        sum_of_sample_mean = layout.reducer(modified_response_masks)
+            # elementwise on the rows, so padded microbatches keep one shape; rows outside the loss mask
+            # (prompt, padding) get weight 1 instead of exp() of an arbitrary score
+            log_ratio = torch.where(active_tokens, trainer_scored_log_probs - rollout_old_log_probs, 0.0)
+            pg_loss, tis_metrics = truncated_importance_sampling(args, pg_loss=pg_loss, log_ratio=log_ratio)
+            modified_response_masks = batch["loss_masks"]
 
     # Determine pg_loss reducer: use custom if specified, otherwise default
     if args.custom_pg_loss_reducer_function_path is not None:

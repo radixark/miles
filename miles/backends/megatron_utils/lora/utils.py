@@ -270,16 +270,21 @@ def _zero_init_empty_hdo_states(subs) -> None:
 
 
 def _init_zero_hdo_state(hdo: "HybridDeviceOptimizer") -> None:
-    """The state a never-stepped HDO is equivalent to: its fp32 master, zero moments, step 0.
+    """The state a never-stepped HDO is equivalent to: its fp32 master, zero moments, and step 0
+    for sub-optimizers that track step per parameter.
 
     Megatron's own dummy_step would take a real Adam step on random gradients.
     """
-    for group in hdo.param_groups:
-        for param in group["params"]:
-            master = hdo.param_to_inner_param[param]
-            hdo.state[param] = {
-                "step": torch.tensor(0.0),
-                "exp_avg": torch.zeros_like(master),
-                "exp_avg_sq": torch.zeros_like(master),
-                "master_param": master,
-            }
+    for optimizer in hdo.sub_optimizers:
+        per_param_step = isinstance(optimizer, torch.optim.Adam | torch.optim.AdamW)
+        for group in optimizer.param_groups:
+            for master in group["params"]:
+                param = hdo.inner_param_to_orig_param[master]
+                state = {
+                    "exp_avg": torch.zeros_like(master),
+                    "exp_avg_sq": torch.zeros_like(master),
+                    "master_param": master,
+                }
+                if per_param_step:
+                    state["step"] = torch.tensor(0.0)
+                hdo.state[param] = state

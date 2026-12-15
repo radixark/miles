@@ -30,10 +30,10 @@ class LMHeadSpec:
         if not context.lora.selects(hf_module):
             return 0
         adapter = build_adapter(
-            lambda: LoRAOutputHead(
+            lambda slot_context: LoRAOutputHead(
                 hf_prefix=f"{hf_module}.",
                 reference=weight,
-                context=context,
+                context=slot_context,
                 vocab_local=weight.shape[0],
                 unpadded_vocab_size=args.backend.vocab_size,
                 tied=tied,
@@ -57,10 +57,10 @@ class InklingLMHeadSpec:
         mup = model.config.inkling.logits_mup_width_multiplier
         unpadded_vocab_size = _read_unpadded_vocab_size(args.hf_checkpoint)
         adapter = build_adapter(
-            lambda: LoRAOutputHead(
+            lambda slot_context: LoRAOutputHead(
                 hf_prefix="language_model.lm_head.",
                 reference=output_layer.weight,
-                context=context,
+                context=slot_context,
                 vocab_local=output_layer.weight.shape[0],
                 mup_width_multiplier=float(mup) if mup else None,
                 unpadded_vocab_size=unpadded_vocab_size,

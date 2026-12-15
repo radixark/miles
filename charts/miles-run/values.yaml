@@ -18,6 +18,9 @@ infra:
     hostPath:
       path: /dev/shm
       type: Directory
+  # Extended resource that hands a pod the node's RDMA devices, e.g. rdma/hca_shared_devices_a;
+  # every pool pod that holds GPUs asks for one. Empty on a cluster whose pods need none.
+  rdmaResource: ""
   scheduling:
     nodeSelector: {}
     tolerations: []

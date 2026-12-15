@@ -65,6 +65,19 @@ def _merge_turns(turns: list[Sample], tokenizer) -> Sample:
             joined += values
         return joined
 
+    def _merge_growing_media():
+        # A later turn's prompt holds every media item of an earlier one plus its new items (session
+        # samples in token space), so each turn's references must start the next turn's; the merged
+        # sample keeps the last turn's.
+        for earlier, later in pairwise(turns):
+            x, y = earlier.multimodal_inputs, later.multimodal_inputs
+            if x == y:
+                continue
+            assert y is not None and all(
+                y.get(key, [])[: len(refs)] == refs for key, refs in (x or {}).items()
+            ), f"multimodal_inputs mismatch: a.multimodal_inputs={x} does not start b.multimodal_inputs={y}"
+        return last.multimodal_inputs
+
     def _per_token(field: str, *, default, observation) -> list:
         """A per-token field over the trajectory: ``default`` where a turn has none, ``observation`` between turns."""
         return _joined(
@@ -169,7 +182,7 @@ def _merge_turns(turns: list[Sample], tokenizer) -> Sample:
         rollout_id=_merge_equal_value("rollout_id"),
         prompt=last.prompt,
         tokens=last.tokens,
-        multimodal_inputs=_merge_equal_value("multimodal_inputs"),
+        multimodal_inputs=_merge_growing_media(),
         multimodal_train_inputs=_merge_equal_value("multimodal_train_inputs"),
         response=first.response
         + "".join(text + turn.response for text, turn in zip(obs_texts, turns[1:], strict=True)),
@@ -179,6 +192,7 @@ def _merge_turns(turns: list[Sample], tokenizer) -> Sample:
         loss_mask=_per_token("loss_mask", default=1, observation=0),
         weight_versions=[call for turn in turns for call in turn.weight_versions],
         kv_cache_namespace=_merge_equal_value("kv_cache_namespace"),
+        request_priority=_merge_equal_value("request_priority"),
         rollout_log_probs=_per_token("rollout_log_probs", default=0.0, observation=0.0),
         rollout_topk_token_ids=merge_rollout_topk_logprobs_field(turns, "rollout_topk_token_ids", obs_lens),
         rollout_topk_log_probs=merge_rollout_topk_logprobs_field(turns, "rollout_topk_log_probs", obs_lens),
