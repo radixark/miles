@@ -51,7 +51,10 @@ instead of 31 min; that warmup compiled four power-of-two lengths (1024 to 8192)
 
 ## Run
 
-One launcher per model family, each with the same `prepare`, `sglang` and `train` commands:
+One launcher per model family, each with the same `prepare`, `sglang` and `train` commands. Run all
+`scripts/tpu/run_*.py` launchers from the repo root with `PYTHONPATH=.` so Python resolves
+`scripts.tpu` (matching `.github/tpu-ci/smoke.sh`; an editable install of `miles` only puts the
+`miles` package on `sys.path`):
 
 | Launcher | Model | Trainer |
 |---|---|---|
@@ -141,6 +144,60 @@ python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --rollout-fp8 --train-fp8 -
   serves rollouts at ~5,500 decode tokens/s, steady-state actor updates run in 3.32 s/step (21,485 tok/s vs 3.60 s/step
   in BF16) with 0.163 s ICI engine weight reloads (zero `direct_compile` recompiles), and `train/train_rollout_kl`
   stays at 0.0027-0.0042 (`abs_diff` 0.025-0.036).
+
+## Multi-slice (`tpu-sync`)
+
+For runs spanning independent trainer and rollout TPU slices (weights transferred over DCN via
+`--update-weight-transfer-mode tpu-sync`), run `scripts/tpu/run_multislice_tpu_sync.py` with one
+role command per host (`prepare`, `sglang`, `worker`, `train`):
+
+```bash
+# Shared storage once:
+python3 scripts/tpu/run_multislice_tpu_sync.py prepare --model-name Qwen3.5-35B-A3B
+
+# Each 2x2x1 rollout host (serves 8 // tp_size engines, e.g. 4x TP2/EP2 online FP8):
+SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py sglang --model-name Qwen3.5-35B-A3B
+
+# Trainer worker hosts (pass the same --trainer-hosts in TORCH_TPU_SLICEBUILDER_ADDRESSES order
+# so each worker derives both head_ip (index 0) and its own 1-based MILES_RAY_NODE_RANK from local IP):
+SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py worker \
+  --trainer-hosts <t0>,<t1>,<t2>,<t3>
+
+# Trainer head host (node_rank 0; --head-ip defaults to --trainer-hosts[0]):
+SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py train --model-name Qwen3.5-35B-A3B \
+  --trainer-hosts <t0>,<t1>,<t2>,<t3> --rollout-hosts <r0>,<r1>,<r2>,<r3> --recipe full
+```
+
+Operational notes for multi-slice runs:
+
+- **External Ray (`MILES_SCRIPT_EXTERNAL_RAY=1`):** `InfoActor` reads `MILES_RAY_NODE_RANK` from
+  each node's raylet process environment rather than the submitted job environment — export
+  `MILES_RAY_NODE_RANK=<0..num_nodes-1>` (matching `--trainer-hosts` order, head = `0`) on every
+  trainer host *before* running `ray start`.
+- **Shared storage on multi-node trainers (`--num-nodes > 1`):** Ray can schedule `RolloutExecutor`
+  onto any trainer worker node, not only host `0`. Point `--data-dir` (and pre-staged `--model-dir`)
+  to shared storage mounted on every trainer host.
+- **Presets, multi-host engines, recipes & overrides:** Supported `--model-name` presets are
+  `Qwen3-4B`, `Qwen3.5-0.8B`, and `Qwen3.5-35B-A3B`; add `--fully-async` to submit `train_async.py`,
+  `--recipe epoch` for one pass over `dapo-math-17k` (`--num-epoch 1`, matching the single-host
+  Qwen3-4B ICI recipe), and `--max-running-requests` / `--sglang-extra-args` to tune
+  `sglang.launch_server`. When `--tp-size > 8` (multiples of 8, e.g. `Qwen3-4B --tp-size 16 --ep-size 1`
+  over a 2-host `2x2x2` rollout slice), pass `--rollout-hosts` to `sglang` in `TPU_WORKER_ID` order
+  so each slice launches one multi-host engine (`--nnodes`, `--node-rank`, `--dist-init-addr`,
+  `--no-tpu-node-normalization`), stripping `MEGASCALE_*` / `TPU_NAME` / `CLOUD_TPU_TASK_ID` while
+  preserving GKE's `TPU_HOST_BOUNDS` / `TPU_CHIPS_PER_HOST_BOUNDS` / `TPU_WORKER_ID`; `train`
+  registers HTTP endpoints only for node 0 of each engine. Note that `Qwen3.5-0.8B` uses DAPO-Math-17k with `max_resp=4096` (which truncates
+  ~90–97% of 0.8B responses and yields `grad_norm=0`), so it is intended for fast connectivity /
+  weight-sync smoke tests (`two_step` / `smoke`); for 0.8B convergence runs, raise
+  `--rollout-max-response-len` via `--extra-args` or use an easier math dataset such as GSM8K.
+- **Optimizer offload (`--optimizer-cpu-offload`):** `radixark/miles:dev-tpu` (#5332) includes the
+  `torch_tpu` fix for fused AdamW on 0-element FSDP shards; `--optimizer-cpu-offload` (optionally
+  with `--extra-args "--titan-params-on-device"` for `HostAdamW`) remains available when extra
+  trainer HBM headroom is needed on large models or older `torch_tpu` builds.
+- **`--check-weight-update-equal` on Qwen3.5:** Also pass
+  `--check-weight-update-skip-list visual. axis_map` in `--extra-args`: Qwen3.5 checkpoints carry
+  VLM `visual.*` weights (not synced by TorchTitan's text-only LM) and non-persistent
+  `rotary_emb.axis_map` buffers, which `reset_tensors` zeroes without weight sync restoring them.
 
 ## Notes
 
