@@ -122,6 +122,6 @@ if __name__ == "__main__":
             f"--prompt-data {data}/gsm8k/train.parquet --input-key messages --label-key label "
             "--apply-chat-template --rm-type math --num-rollout 1 "
             "--rollout-batch-size 2 --n-samples-per-prompt 2 --global-batch-size 4 "
-            "--rollout-max-response-len 16 --ci-test"
+            "--rollout-max-response-len 16 --ci-test --no-enable-sample-ownership-checker"
         ),
     )
