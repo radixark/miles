@@ -1198,6 +1198,8 @@ class _SplittingExpertAdapter:
     """Converts grouped experts as DeepSeek-V3's adapter does: w13 is split into w1_EFD and w3_EFD before it records
     each one's local expert range."""
 
+    from_hf_map = {"model.layers.{}.mlp.experts.{}.w1_EFD": "layers.{}.moe.routed_experts.w13.weight"}
+
     def __init__(self, start: int, end: int) -> None:
         self.local_experts_indices: dict[str, tuple[int, int]] = {}
         self._span = (start, end)
@@ -1273,10 +1275,15 @@ class _GroupedExpertAdapter:
     def to_hf(self, state):
         self.calls += 1
         hf = {}
-        for key, w13 in state.items():
+        for key, weight in state.items():
             layer = re.search(r"\d+", key).group(0)
-            gate_up = w13.transpose(1, 2).flatten(1, 2).transpose(1, 2) if self._gpt_oss else w13.flatten(1, 2)
-            hf[f"model.language_model.layers.{layer}.mlp.experts.gate_up_proj"] = gate_up
+            prefix = f"model.language_model.layers.{layer}.mlp.experts"
+            if key.endswith("w2.weight"):  # [E, D, F], already HF's down_proj layout
+                hf[f"{prefix}.down_proj"] = weight
+            elif self._gpt_oss:
+                hf[f"{prefix}.gate_up_proj"] = weight.transpose(1, 2).flatten(1, 2).transpose(1, 2)
+            else:
+                hf[f"{prefix}.gate_up_proj"] = weight.flatten(1, 2)
         return hf
 
 
@@ -1447,33 +1454,60 @@ def test_split_experts_under_hsdp_find_the_shard_groups_range(fake_world):
         )
 
 
-def test_grouped_experts_convert_in_one_call_and_cast_once_to_the_engine_dtype(monkeypatch, rank_1_of_4_mesh):
-    """The adapter's cost is per call, so every expert layer of the rank converts in one; each layer's local experts
-    move and cast to the checkpoint's dtype once, and every per-expert tensor goes out in it."""
+def test_grouped_experts_convert_once_per_layout_and_cast_once_to_the_engine_dtype(monkeypatch, rank_1_of_4_mesh):
+    """The adapter's cost is per call, so the rank's expert layers convert in one call per torchtitan layout (w13, w2);
+    each layer's local experts cast to the checkpoint's dtype once, and every per-expert tensor goes out in it."""
     pytest.importorskip("torchtitan")
     from miles.backends.torchtitan_utils import hf_weight_iterator
 
     monkeypatch.setattr(
         hf_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
     )
-    keys = [f"layers.{layer}.feed_forward.routed_experts.w13.weight" for layer in (1, 2)]
-    state = {key: _hsdp_w13(rank_1_of_4_mesh, [Shard(0)], num_experts=8, num_local=2) for key in keys}
+    layers = (1, 2)
+    w13 = [f"layers.{layer}.moe.routed_experts.w13.weight" for layer in layers]
+    w2 = [f"layers.{layer}.moe.routed_experts.w2.weight" for layer in layers]
+    state = {key: _hsdp_w13(rank_1_of_4_mesh, [Shard(0)], num_experts=8, num_local=2) for key in w13}
+    down_local = torch.arange(2 * 3 * 2, dtype=torch.float32).reshape(2, 3, 2)  # w2 [E, D=3, F=2]
+    for key in w2:
+        state[key] = DTensor.from_local(
+            down_local, rank_1_of_4_mesh, [Shard(0)], shape=(8, 3, 2), stride=(6, 2, 1), run_check=False
+        )
     engine_dtypes = {
-        f"model.language_model.layers.{layer}.mlp.experts.gate_up_proj": torch.bfloat16 for layer in (1, 2)
+        f"model.language_model.layers.{layer}.mlp.experts.{proj}": torch.bfloat16
+        for layer in layers
+        for proj in ("gate_up_proj", "down_proj")
     }
     adapter = _GroupedExpertAdapter()
 
     exported = dict(
-        hf_weight_iterator._local_experts(adapter, state, keys, engine_size=4, engine_dtypes=engine_dtypes)
+        hf_weight_iterator._local_experts(adapter, state, list(state), engine_size=4, engine_dtypes=engine_dtypes)
     )
 
-    assert adapter.calls == 1
-    assert len(exported) == 2 * 2 * 2  # layers x this rank's experts x (gate_proj, up_proj)
+    assert adapter.calls == 2
+    assert len(exported) == len(layers) * 2 * 3  # layers x this rank's experts x (gate_proj, up_proj, down_proj)
     assert {tensor.dtype for tensor in exported.values()} == {torch.bfloat16}
-    assert torch.equal(
-        exported["model.language_model.layers.2.mlp.experts.3.up_proj.weight"],
-        state[keys[1]].to_local()[1, 1].to(torch.bfloat16),
+    prefix = "model.language_model.layers.2.mlp.experts.3"
+    w13_local = state["layers.2.moe.routed_experts.w13.weight"].to_local()
+    assert torch.equal(exported[f"{prefix}.up_proj.weight"], w13_local[1, 1].to(torch.bfloat16))
+    assert torch.equal(exported[f"{prefix}.down_proj.weight"], down_local[1].to(torch.bfloat16))
+
+
+def test_an_adapter_that_drops_grouped_experts_is_refused(monkeypatch, rank_1_of_4_mesh):
+    """The engine keeps experts nobody sends, so an adapter that converts them to nothing must not pass silently."""
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    monkeypatch.setattr(
+        hf_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
     )
+    key = "layers.1.moe.routed_experts.w13.weight"
+    state = {key: _hsdp_w13(rank_1_of_4_mesh, [Shard(0)], num_experts=8, num_local=2)}
+    with pytest.raises(AssertionError, match="not grouped experts"):
+        list(
+            hf_weight_iterator._local_experts(
+                SimpleNamespace(to_hf=lambda state: {}), state, [key], engine_size=4, engine_dtypes={}
+            )
+        )
 
 
 def test_fsdp_gather_once_is_refused_under_pipeline_parallelism(monkeypatch):
