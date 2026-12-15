@@ -104,3 +104,18 @@ def test_titan_params_on_device_turns_fsdp_cpu_offload_off(tmp_path, monkeypatch
     config = build_trainer_config(args, hf_assets_path=hf, lr_total_steps=1, dump_subdir="actor")
 
     assert config.params_on_device and not config.training.enable_cpu_offload
+
+
+def test_titan_nan_param_init_reaches_the_model_and_the_checkpointer(tmp_path, monkeypatch):
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.config import build_trainer_config
+    from miles.backends.torchtitan_utils.nan_param_init import nan_fill_
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 8)
+    hf = _checkpoint_dir(tmp_path / "hf", tie_word_embeddings=False)
+    for enabled in (False, True):
+        args = _config_args(titan_nan_param_init=enabled)
+        config = build_trainer_config(args, hf_assets_path=hf, lr_total_steps=1, dump_subdir="actor")
+        inits = set(config.model.layers[0].feed_forward.w2.param_init.values())
+        assert (inits == {nan_fill_}) is enabled
+        assert config.checkpointer.nan_param_init is enabled

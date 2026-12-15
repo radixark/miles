@@ -36,6 +36,7 @@ from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGather
 from miles.backends.torchtitan_utils.components import TiedCheckpointManager
 from miles.backends.torchtitan_utils.hf_weight_iterator import adapter_splits_experts_per_rank
 from miles.backends.torchtitan_utils.loss import RLLossAdapter
+from miles.backends.torchtitan_utils.nan_param_init import nan_param_init
 from miles.backends.torchtitan_utils.trainer import TitanTrainer
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.hf_utils.config import load_hf_config
@@ -495,10 +496,14 @@ def _checkpointer_config(args: TrainerConfig, *, dump_subdir: str, with_lora: bo
         resume_from = None
     if resume_from is None:
         return TiedCheckpointManager.Config(
-            last_save_model_only=False, initial_load_model_only=True, initial_load_in_hf=True
+            last_save_model_only=False,
+            initial_load_model_only=True,
+            initial_load_in_hf=True,
+            nan_param_init=args.backend.titan_nan_param_init,
         )
     return TiedCheckpointManager.Config(
         last_save_model_only=False,
+        nan_param_init=args.backend.titan_nan_param_init,
         initial_load_path=resume_from,
         initial_load_model_only=False,
         initial_load_in_hf=False,
@@ -616,6 +621,8 @@ def build_trainer_config(
     compile_backend = _compile_backend()
     if compile_backend is not None:
         _prepare_blocks_for_compile(model)
+    if args.backend.titan_nan_param_init:
+        nan_param_init(model)
 
     # the checkpoint keeps the encoders' layout, so its adapter is built from the full config
     trained_model = (
