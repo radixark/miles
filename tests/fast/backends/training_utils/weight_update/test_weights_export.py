@@ -393,6 +393,8 @@ def _export_args(tmp_path, **overrides) -> SimpleNamespace:
             "update_weight_transfer_mode": "broadcast",
             "custom_weight_transfer_protocol_path": None,
             "http_lora_ship": "path",
+            "train_backend": "megatron",
+            "custom_checkpointer_path": None,
             **overrides,
         }
     )
@@ -434,6 +436,15 @@ class TestExportArgs:
         """Without a weight update the export of a step would never be written."""
         with pytest.raises(ValueError, match=flag):
             validate_engine_weights_export_args(_export_args(tmp_path, **overrides))
+
+    @pytest.mark.parametrize("backend", ["fsdp", "torchtitan"])
+    def test_the_default_checkpointer_exports_only_beside_megatron_steps(self, tmp_path, backend):
+        """It writes iter_N/weights; FSDP saves rollout N into iter_{N+1} and torchtitan under its own tree."""
+        with pytest.raises(ValueError, match=f"--train-backend {backend} keeps its steps elsewhere"):
+            validate_engine_weights_export_args(_export_args(tmp_path, train_backend=backend))
+        validate_engine_weights_export_args(
+            _export_args(tmp_path, train_backend=backend, custom_checkpointer_path="checkpoint_service.plugin")
+        )
 
     def test_a_lora_run_is_refused(self, tmp_path):
         """A LoRA update streams the adapter, so the export would hold the base weights without it."""
