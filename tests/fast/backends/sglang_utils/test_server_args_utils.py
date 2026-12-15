@@ -115,6 +115,7 @@ def _server_args(
         dist_init_addr=dist_init_addr,
         nccl_port=20031,
         host="10.0.0.1",
+        reachable_host="10.0.0.1",
         port=30000,
         worker_type=worker_type,
         disaggregation_bootstrap_port=disaggregation_bootstrap_port,
@@ -358,7 +359,7 @@ def _scalar_candidates(*, action: argparse.Action, default_value: object) -> lis
     if action.type in (str, None):
         return ["other-sweep-value" if default_value == "sweep-value" else "sweep-value"]
 
-    return [1, "sweep-value", 1.0]
+    return [1, "sweep-value", 1.0, True]
 
 
 def test_the_sweep_leaves_the_environment_as_it_found_it():

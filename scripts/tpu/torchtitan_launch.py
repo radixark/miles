@@ -76,7 +76,8 @@ class TitanTpuModel:
 
 @dataclass(frozen=True)
 class _Recipe:
-    num_rollout: int
+    # None: one pass over the prompt set (--num-epoch 1)
+    num_rollout: int | None
     rollout_batch_size: int
     n_samples_per_prompt: int
     max_response_len: int
@@ -90,13 +91,14 @@ _RECIPES: dict[str, _Recipe] = {
     "smoke": _Recipe(3, 8, 4, 7168, 32, enable_eval=False),
     "bench": _Recipe(4, 16, 8, 7168, 128, enable_eval=False),
     "full": _Recipe(100, 16, 8, 7168, 128, enable_eval=True),
+    "epoch": _Recipe(None, 16, 8, 7168, 128, enable_eval=True),
 }
 
 
 @dataclass
 class ScriptArgs(command_utils.ExecuteTrainConfig):
     run_id: str = command_utils.create_run_id()
-    recipe: Literal["two_step", "smoke", "bench", "full"] = "full"
+    recipe: Literal["two_step", "smoke", "bench", "full", "epoch"] = "full"
     model_dir: str = "/root/models"
     data_dir: str = "/root/datasets"
     sglang_port: int = 30000
@@ -105,6 +107,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     sglang_env_script: str = "/sgl-workspace/sglang/benchmark/tpu/common_env.sh"
     slice_port_base: int = 30100
     extra_args: str = ""
+    # the engine keeps generating while the trainer trains (--fully-async), driven by train_async.py
+    fully_async: bool = False
     # train true on-policy: the engine serves in sglang-torchtpu's true on-policy mode and the trainer runs its ops,
     # so trainer log-probs equal the rollout's bit for bit; one chip (_ONE_CHIP)
     true_on_policy: bool = False
@@ -198,7 +202,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
     """Serve the policy on the engine's devices (4-7, or core 1 with --true-on-policy) in the foreground."""
     U = args.create_backend()
     _clear_chip_masks()
-    os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))
+    os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
     compile_cache_env, compile_cache_args = "", ""
     # the direct tracer's store hands back each warmup program it holds and traces, compiles and saves the rest;
     # under dynamo the flag loads a bundle saved beforehand, keyed by nothing, so a dynamo engine compiles cold
@@ -278,6 +282,8 @@ def _trainer_env(args: ScriptArgs) -> dict[str, str]:
         "MILES_TPU_SHARED_SLICE": _shared_slice(args, rank_offset=0),
         # wandb's system-stats sampler polls the node's TPU device plugin, whose restarts kill TPU sessions
         "WANDB_X_DISABLE_STATS": "true",
+        # no NVLink on a TPU host; naming it spares execute_train's nvidia-smi probe
+        "NCCL_NVLS_ENABLE": "0",
         **sglang_admin_key,
     }
 
@@ -287,8 +293,6 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
     _clear_chip_masks()
-    # exported rather than passed as extra_env_vars so execute_train skips its nvidia-smi probe
-    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
 
     model_path = f"{args.model_dir}/{model.name}"
     ckpt_args = f"--hf-checkpoint {model_path}"
@@ -302,7 +306,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         """--apply-chat-template-kwargs '{"enable_thinking":false}' """
         "--rollout-shuffle "
         f"{model.rollout_args}"
-        f"--num-rollout {recipe.num_rollout} "
+        f"{'--num-epoch 1 ' if recipe.num_rollout is None else f'--num-rollout {recipe.num_rollout} '}"
         f"--rollout-batch-size {recipe.rollout_batch_size} "
         f"--n-samples-per-prompt {recipe.n_samples_per_prompt} "
         f"--rollout-max-response-len {recipe.max_response_len} "
@@ -376,6 +380,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         f"{train_backend_args} "
         f"{misc_args} "
         f"{'--true-on-policy-mode ' if args.true_on_policy else ''}"
+        f"{'--fully-async ' if args.fully_async else ''}"
         f"{args.extra_args} "
     )
 
@@ -383,5 +388,6 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         train_args=train_args,
         num_gpus_per_node=_layout(args).trainer_devices,
         megatron_model_type=None,
+        train_script="train_async.py" if args.fully_async else "train.py",
         extra_env_vars=_trainer_env(args),
     )

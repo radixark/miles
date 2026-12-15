@@ -203,7 +203,8 @@ def _to_local_gpu_id(physical_gpu_id: int) -> int:
 class NodeProbeMixin:
     @staticmethod
     def _get_node_ip() -> str:
-        return os.getenv(MILES_HOST_IP_ENV) or get_current_node_ip()
+        # Bare like get_current_node_ip's, also when the override names an IPv6 address in brackets.
+        return (os.getenv(MILES_HOST_IP_ENV) or get_current_node_ip()).strip("[]")
 
     @staticmethod
     def _get_node_external_ip() -> str | None:

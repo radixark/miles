@@ -5,7 +5,7 @@ import json
 import os
 import socket
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 
 from miles.utils.args.schema import validate_complete_config
@@ -48,6 +48,16 @@ def override_env(env: dict[str, str]) -> Iterator[None]:
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
+
+
+@contextmanager
+def override_sys_path(leading: Sequence[str]) -> Iterator[None]:
+    original = list(sys.path)
+    sys.path[:0] = leading
+    try:
+        yield
+    finally:
+        sys.path[:] = original
 
 
 def split_worker_argv(argv: list[str]) -> tuple[list[str], list[str]]:

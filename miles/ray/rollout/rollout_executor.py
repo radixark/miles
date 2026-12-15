@@ -151,7 +151,11 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                 self.eval_generate_rollout = None
             else:
                 fn_args = _compute_rollout_function_config(args, self.args.rollout_function_path)
-                rollout_input = RolloutFnConstructorInput(args=fn_args, data_source=self.data_source)
+                rollout_input = RolloutFnConstructorInput(
+                    args=fn_args,
+                    data_source=self.data_source,
+                    inference_controller_provider=self._inference_controller_provider,
+                )
                 self.generate_rollout = load_rollout_function(rollout_input, self.args.rollout_function_path)
                 if self.args.eval_function_path == self.args.rollout_function_path:
                     # Reuse the instance so train and eval share one state (and stateful
@@ -159,7 +163,11 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
                     self.eval_generate_rollout = self.generate_rollout
                 else:
                     fn_args = _compute_rollout_function_config(args, self.args.eval_function_path)
-                    eval_input = RolloutFnConstructorInput(args=fn_args, data_source=self.data_source)
+                    eval_input = RolloutFnConstructorInput(
+                        args=fn_args,
+                        data_source=self.data_source,
+                        inference_controller_provider=self._inference_controller_provider,
+                    )
                     self.eval_generate_rollout = load_rollout_function(eval_input, self.args.eval_function_path)
         else:
             self.generate_rollout = load_function(self.args.rollout_function_path)
@@ -250,26 +258,30 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         # The dp schedule and a custom convert may leave rows out of the train data: collect from the samples.
         self._unreleased_store_refs[rollout_id] = store_refs_of(data) | take_dropped_refs()
 
+        # Per-model names like "rollout": multi-policy runs call get() concurrently and the put awaits.
+        timer_prefix = "" if trainer_model_id is None else f"{trainer_model_id}/"
         with SampleOwnershipRecorder.suppress_drop_logging() if replay is not None else nullcontext():
-            train_data = convert_samples_to_train_data(
-                self.args,
-                data,
-                metadata=metadata,
-                custom_convert_samples_to_train_data_func=self.custom_convert_samples_to_train_data_func,
-                custom_reward_post_process_func=self.custom_reward_post_process_func,
-            )
+            with timer(f"{timer_prefix}convert_train_data"):
+                train_data = convert_samples_to_train_data(
+                    self.args,
+                    data,
+                    metadata=metadata,
+                    custom_convert_samples_to_train_data_func=self.custom_convert_samples_to_train_data_func,
+                    custom_reward_post_process_func=self.custom_reward_post_process_func,
+                )
             sample_indices = train_data.get("sample_indices")
             store = object_store.get_instance()
             # Off the loop: the fully-async producer keeps generating on it.
-            if self.args.delay_split_train_data_by_dp:
-                data_ref = await asyncio.to_thread(store.put, value=train_data, value_spec=ROLLOUT_DATA_VALUE_SPEC)
-            else:
-                shards = split_train_data_by_dp(
-                    self.args, train_data, self._train_parallel_configs_of_model_id[trainer_model_id]
-                )
-                data_ref = await asyncio.to_thread(
-                    lambda: [store.put(value=shard, value_spec=ROLLOUT_DATA_VALUE_SPEC) for shard in shards]
-                )
+            with timer(f"{timer_prefix}store_train_data"):
+                if self.args.delay_split_train_data_by_dp:
+                    data_ref = await asyncio.to_thread(store.put, value=train_data, value_spec=ROLLOUT_DATA_VALUE_SPEC)
+                else:
+                    shards = split_train_data_by_dp(
+                        self.args, train_data, self._train_parallel_configs_of_model_id[trainer_model_id]
+                    )
+                    data_ref = await asyncio.to_thread(
+                        lambda: [store.put(value=shard, value_spec=ROLLOUT_DATA_VALUE_SPEC) for shard in shards]
+                    )
             return RolloutDataPack(sample_indices=sample_indices, data_ref=data_ref)
 
     async def release(self, rollout_id: int) -> None:
@@ -453,13 +465,16 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
     # TODO the train and eval rollout functions will become one object, so one save/load is enough here
     # async but never awaits: the RPC layer runs sync methods on a thread, and an await-free coroutine is atomic against the rollout coroutines on this loop
-    async def save(self, rollout_id: int, completed_rollout_ids: dict[str, int] | None = None) -> None:
+    async def save(
+        self, rollout_id: int, completed_rollout_ids: dict[str, int] | None = None, *, save_subdir: str | None = None
+    ) -> None:
         assert self.args.save is not None, "the orchestration only saves when --save is set"
 
         self._output_snapshotter.discard_completed(
             completed_rollout_ids={None: rollout_id} if completed_rollout_ids is None else completed_rollout_ids
         )
-        target = compute_rollout_checkpoint_dir(self.args.save, rollout_id=rollout_id)
+        save_root = self.args.save if save_subdir is None else Path(self.args.save) / save_subdir
+        target = compute_rollout_checkpoint_dir(save_root, rollout_id=rollout_id)
         with atomic_save_folder(target) as dir_temp:
             self.data_source.save(dir_temp / _DATA_SOURCE_DIRNAME)
             if not self.use_legacy_rollout_v1:

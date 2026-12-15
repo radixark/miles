@@ -163,14 +163,14 @@ class TestComputeCellSnapshot:
     def test_healthy_true_maps_to_healthy(self):
         cell = _make_cell_object(healthy=[CellCondition.healthy(TriState.TRUE)])
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot == _CellSnapshot(name="actor-0", status=HEALTHY)
 
     def test_healthy_false_maps_to_unhealthy(self):
         cell = _make_cell_object(healthy=[CellCondition.healthy(TriState.FALSE, reason="HealthCheckFailed")])
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot == _CellSnapshot(name="actor-0", status=UNHEALTHY)
 
@@ -179,14 +179,14 @@ class TestComputeCellSnapshot:
         during healing); controller must not treat it as unhealthy and reconcile."""
         cell = _make_cell_object(healthy=[CellCondition.healthy(TriState.UNKNOWN, reason="HealthCheckUnknown")])
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot.status != UNHEALTHY
 
     def test_missing_healthy_condition_maps_to_not_applicable(self):
         cell = _make_cell_object(healthy=None)
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot == _CellSnapshot(name="actor-0", status=NOT_APPLICABLE)
 
@@ -196,16 +196,25 @@ class TestComputeCellSnapshot:
         into NOT_APPLICABLE (which would lose the cell forever)."""
         cell = _make_cell_object(healthy=None, phase="Suspended")
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot == _CellSnapshot(name="actor-0", status=UNHEALTHY)
+
+    def test_a_suspended_cell_its_workload_recreates_is_not_healed(self):
+        """On Kubernetes a cell whose pods are still starting reads Suspended; suspending it would
+        delete those pods and restart their boot."""
+        cell = _make_cell_object(healthy=None, phase="Suspended")
+
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=True)
+
+        assert snapshot == _CellSnapshot(name="actor-0", status=NOT_APPLICABLE)
 
     def test_pending_cell_maps_to_not_applicable_not_healed(self):
         """A Pending cell is mid-heal (being re-allocated); it also has no Healthy condition but
         must NOT be treated as needing heal, otherwise the controller fights the ongoing heal."""
         cell = _make_cell_object(healthy=None, phase="Pending")
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot == _CellSnapshot(name="actor-0", status=NOT_APPLICABLE)
 
@@ -216,7 +225,7 @@ class TestComputeCellSnapshot:
             healthy=[CellCondition.healthy(TriState.FALSE, reason="StartupDeadlineExceeded")], phase="Pending"
         )
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot == _CellSnapshot(name="actor-0", status=UNHEALTHY)
 
@@ -230,7 +239,7 @@ class TestComputeCellSnapshot:
             ]
         )
 
-        snapshot = _compute_cell_snapshot(cell)
+        snapshot = _compute_cell_snapshot(cell, cells_auto_resume=False)
 
         assert snapshot.status == UNHEALTHY
 

@@ -14,7 +14,7 @@ from tests.e2e.megatron.test_qwen3_5_35B_A3B._common import CaseConfig, execute,
 # grad clip's multi_tensor_applier call then exceeds the image's fixed TransformerEngine
 # tensor-handle pool (20321; configurable only from NVIDIA/TransformerEngine#3090 on).
 register_cuda_ci(
-    est_time=2400,
+    est_time=1200,
     suite="stage-c-8-gpu-h200",
     labels=["megatron", "qwen35", "weight-update", "fully-async", "replay"],
     hardware=["hopper", "blackwell"],

@@ -363,6 +363,7 @@ class _BaseActorManager(Generic[SpecT]):
     spec: SpecT
     actor_handle: ray.actor.ActorHandle | None
     self_addrs: NamedHostAndPorts | None = None
+    node_ip: str | None = None
     local_gpu_ids: list[int] | None = None
     gpu_slot_index: int | None
 
@@ -396,6 +397,7 @@ class _BaseActorManager(Generic[SpecT]):
                 external_host=wrap_ipv6(external_ip) if external_ip else None,
             )
 
+        self.node_ip = node_ip
         self.self_addrs = allocated
 
     async def _assert_static_port_is_free(self, *, port: int, port_name: str, node_ip: str) -> None:
@@ -510,6 +512,7 @@ class _CommandActorManager(_BaseActorManager[BaseCommandSpec]):
                 **self.self_addrs,
                 **self.parent.actors[0].master_mode_addrs,
             },
+            reachable_host=self.node_ip,
             pool_addrs=self.manager.get_addrs(),
             local_gpu_ids=self.local_gpu_ids,
         )

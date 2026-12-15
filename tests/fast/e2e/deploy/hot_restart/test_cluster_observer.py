@@ -14,6 +14,7 @@ from tests.fast.e2e.deploy.hot_restart.cluster_facts import (
 from tests.utils.deploy.hot_restart import cluster_observer as cluster_module
 from tests.utils.deploy.hot_restart.cluster_observer import (
     LEADER_WORKER_SET_KIND,
+    LEADER_WORKER_SET_NAME_LABEL,
     POD_KIND,
     STATEFUL_SET_KIND,
     ClusterObserver,
@@ -91,6 +92,29 @@ class TestParseWorkloadFacts:
         )
         assert len(orchestrator.pod_template_fingerprint) == 64
         assert orchestrator.pod_template_fingerprint != trainer.pod_template_fingerprint
+
+    def test_the_statefulset_a_leaderworkerset_runs_a_cell_with_is_no_workload_of_its_own(self):
+        """It carries the set's name and labels and a template of its own: read as a workload, it would look like
+        the set's template changing."""
+        payload = {
+            "items": [
+                {
+                    "metadata": {"name": ORCHESTRATOR, "uid": "uid-o", "generation": 1},
+                    "spec": {"template": {"metadata": {}}},
+                },
+                {
+                    "metadata": {
+                        "name": ENGINE_POOL,
+                        "uid": "uid-e-leader",
+                        "generation": 1,
+                        "labels": {LEADER_WORKER_SET_NAME_LABEL: ENGINE_POOL},
+                    },
+                    "spec": {"template": {"metadata": {}}},
+                },
+            ]
+        }
+
+        assert [one.name for one in parse_workload_facts(payload, kind=STATEFUL_SET_KIND)] == [ORCHESTRATOR]
 
     def test_a_leaderworkerset_carries_its_stamp_on_the_template_of_its_group(self):
         """The trainer cells and the engines of a run are leaderworkersets, not statefulsets."""
