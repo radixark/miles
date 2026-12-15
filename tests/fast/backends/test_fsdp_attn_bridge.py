@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
@@ -155,3 +156,14 @@ def test_triton_bridge_keeps_packed_documents_apart(monkeypatch):
         torch.testing.assert_close(packed[0][:, start:end], alone[0])
         for packed_grad, alone_grad in zip(packed[1:], alone[1:], strict=True):
             torch.testing.assert_close(packed_grad[:, :, start:end], alone_grad)
+
+
+def test_triton_bridge_rejects_boundaries_that_stop_short_of_the_row():
+    from miles.backends.fsdp_utils.sglang_attn_bridge.hf_sglang_triton_patch import _sglang_triton_attention
+
+    q = torch.randn(1, 4, 6, 8)
+    kv = torch.randn(1, 2, 6, 8)
+    with pytest.raises(ValueError, match="row length 6"):
+        _sglang_triton_attention(
+            None, q, kv, kv, attention_mask=None, scaling=1.0, cu_seq_lens_q=torch.tensor([0, 2, 5]), max_length_q=3
+        )

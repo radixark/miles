@@ -13,7 +13,31 @@ The TritonAttnFunction autograd wrapper ensures:
   - Backward: computes correct gradients so qkv_proj receives gradient flow
 """
 
+import itertools
+import weakref
+
 import torch
+
+# HF hands every layer of a forward the same boundary tensor; keep its host copy so only the first layer syncs.
+_last_host_boundaries: tuple[weakref.ref, list[int]] | None = None
+
+
+def _host_boundaries(cu_seqlens: torch.Tensor) -> list[int]:
+    global _last_host_boundaries
+    if _last_host_boundaries is not None and _last_host_boundaries[0]() is cu_seqlens:
+        return _last_host_boundaries[1]
+    host = [int(x) for x in cu_seqlens.tolist()]
+    _last_host_boundaries = (weakref.ref(cu_seqlens), host)
+    return host
+
+
+def _check_boundaries(bounds: list[int], row_length: int) -> None:
+    # the kernel writes only inside the boundaries and the output buffer starts uninitialized
+    if bounds[0] != 0 or bounds[-1] != row_length or any(end < start for start, end in itertools.pairwise(bounds)):
+        raise ValueError(
+            f"packed boundaries must rise from 0 to the row length {row_length}; got {len(bounds)} boundaries "
+            f"starting {bounds[:4]} and ending {bounds[-4:]}"
+        )
 
 
 class TritonAttnFunction(torch.autograd.Function):
@@ -25,7 +49,7 @@ class TritonAttnFunction(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, q, k, v, B, S, cu_seqlens=None, max_len=None):
+    def forward(ctx, q, k, v, B, S, cu_seqlens=None, cu_seqlens_host=None, max_len=None):
         """
         Args:
             q: [total, num_heads, D], bf16, contiguous
@@ -33,6 +57,8 @@ class TritonAttnFunction(torch.autograd.Function):
             v: [total, num_kv_heads, D], bf16, contiguous
             B: batch size (int)
             S: sequence length (int)
+            cu_seqlens / cu_seqlens_host: packed-document boundaries in the single row, on the device and the host
+            max_len: the longest document
         Returns:
             o: [total, num_heads, D], bf16
         """
@@ -46,7 +72,7 @@ class TritonAttnFunction(torch.autograd.Function):
             # packed row: one request per document (and per pad segment), the way the engine scores them
             qo_indptr = cu_seqlens.to(device=device, dtype=torch.int32)
             num_reqs = qo_indptr.numel() - 1
-            max_len_extend = int(max_len)
+            max_len_extend = max_len
         else:
             qo_indptr = torch.arange(0, B + 1, device=device, dtype=torch.int32) * S
             num_reqs = B
@@ -73,7 +99,7 @@ class TritonAttnFunction(torch.autograd.Function):
         ctx.save_for_backward(q, k, v, o)
         ctx.B = B
         ctx.S = S
-        ctx.cu_seqlens_host = None if cu_seqlens is None else [int(x) for x in cu_seqlens.tolist()]
+        ctx.cu_seqlens_host = cu_seqlens_host
         return o
 
     @staticmethod
@@ -85,7 +111,7 @@ class TritonAttnFunction(torch.autograd.Function):
         B, S = ctx.B, ctx.S
         if ctx.cu_seqlens_host is None:
             dq, dk, dv = dense_attention_backward(q, k, v, o, grad_output, B, S)
-            return dq, dk, dv, None, None, None, None
+            return dq, dk, dv, None, None, None, None, None
         # packed row: causal attention never crosses a document, so the gradient is the per-document gradient
         dq, dk, dv = torch.zeros_like(q), torch.zeros_like(k), torch.zeros_like(v)
         bounds = ctx.cu_seqlens_host
@@ -103,7 +129,7 @@ class TritonAttnFunction(torch.autograd.Function):
                 end - start,
             )
             dq[seg], dk[seg], dv[seg] = dq_s, dk_s, dv_s
-        return dq, dk, dv, None, None, None, None
+        return dq, dk, dv, None, None, None, None, None
 
 
 def _sglang_triton_attention(
@@ -129,10 +155,14 @@ def _sglang_triton_attention(
     del attention_mask, scaling, dropout, kwargs
 
     B, num_heads, S, D = query.shape
+    cu_seqlens_host = None
     if cu_seqlens is not None:
-        assert B == 1, "packed documents are expected in a single row"
+        if B != 1:
+            raise ValueError(f"packed documents are expected in a single row; got {B} rows")
+        cu_seqlens_host = _host_boundaries(cu_seqlens)
+        _check_boundaries(cu_seqlens_host, S)
         if max_len is None:
-            max_len = int((cu_seqlens[1:] - cu_seqlens[:-1]).max())
+            max_len = max(end - start for start, end in itertools.pairwise(cu_seqlens_host))
     num_kv_heads = key.shape[1]
     total = B * S
 
@@ -146,7 +176,7 @@ def _sglang_triton_attention(
     k = k.to(torch.bfloat16)
     v = v.to(torch.bfloat16)
 
-    o = TritonAttnFunction.apply(q, k, v, B, S, cu_seqlens, max_len)
+    o = TritonAttnFunction.apply(q, k, v, B, S, cu_seqlens, cu_seqlens_host, int(max_len) if max_len is not None else None)
 
     attn_output = o.view(B, S, num_heads, D)
     return attn_output, None
