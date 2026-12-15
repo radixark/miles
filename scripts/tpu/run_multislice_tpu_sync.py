@@ -113,6 +113,16 @@ _DAPO_ROLLOUT_ARGS = "--rm-type dapo --reward-key score --eval-reward-key acc "
 _QWEN35_ENGINE_ARGS = "--tpu-compile-tokens 128 256 512 1024 2048 "
 _QWEN35_ENGINE_ENV = "SGLANG_TPU_VIT_PRECOMPILE_SIZES='' "
 _QWEN35_FP8_ENGINE_ENV = "SGLANG_FP8_IGNORED_LAYERS=in_proj_ba,in_proj_b,in_proj_a "
+
+# Defaults mirrored from miles/ray/specs/inference.py (compute_inference_engine_env_vars) so
+# externally launched sglang engines match miles-launched ones; caller env vars still win.
+_EXTERNAL_ENGINE_ENV_DEFAULTS: dict[str, str] = {
+    # Keep /health off the generation queue so sgl-router does not mark engines dead during weight syncs.
+    "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
+    "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
+    # Keep server-side idle connections open past the HTTP client's 5s expiry (#3982).
+    "SGLANG_TIMEOUT_KEEP_ALIVE": "60",
+}
 _QWEN35_TITAN_FP8_FILTER = "in_proj_a in_proj_b"
 
 
@@ -469,6 +479,12 @@ def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = Fal
         "TPU_SKIP_MDS_QUERY=true",
         # the batched ragged paged attention reads this KV layout fastest; the cache stays bf16
         "SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1",
+        *(
+            f"{key}={shlex.quote(os.environ.get(key, default))}"
+            for key, default in _EXTERNAL_ENGINE_ENV_DEFAULTS.items()
+        ),
+        # Match the trainer's temperature-scaled logprobs, overriding inherited environment settings.
+        "SGLANG_RETURN_ORIGINAL_LOGPROB=0",
     ]
     if engines > 1:
         env_parts.append(
