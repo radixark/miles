@@ -28,7 +28,7 @@ from miles.utils.args.runtime import TrainerConfig
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.audit_utils.process_identity import TrainProcessIdentity
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
-from miles.utils.distributed_utils import init_gloo_group, one_rank_at_a_time, one_rank_per_node_at_a_time
+from miles.utils.distributed_utils import init_gloo_group, one_rank_per_node_at_a_time
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.flops_utils import ModelFlops, model_flops_from_hf_config
 from miles.utils.ft_utils.heartbeat_utils import HeartbeatStatus, SimpleHeartbeat
@@ -186,11 +186,10 @@ class TrainRayActor(NodeProbeMixin):
         return lambda seq_lens: model_flops.train_flops(seq_lens, trains_indexers) / dist.get_world_size() / 1e12
 
     def load_hf_assets(self, *, with_processor: bool = False) -> None:
-        # A hub id downloads into a cache that may be shared across nodes, so it keeps the global order. A local
-        # directory has nothing to download: only ranks on one node, which share its Hugging Face modules cache,
-        # take turns (world-size turns were 76 min for 256 ranks reading a network-mounted checkpoint).
-        serial = one_rank_per_node_at_a_time if os.path.isdir(self.args.hf_checkpoint) else one_rank_at_a_time
-        with serial():
+        # A hub id downloads into a cache that may be shared across nodes, so it keeps one global turn per rank.
+        # A local directory usually downloads nothing (an `auto_map` naming another hub repo still does), so only
+        # ranks on one node, which share its Hugging Face modules cache, take turns.
+        with one_rank_per_node_at_a_time(per_node=os.path.isdir(self.args.hf_checkpoint)):
             self.hf_config = load_hf_config(self.args.hf_checkpoint)
             self.tokenizer = load_tokenizer(
                 self.args.hf_checkpoint, chat_template_path=self.args.chat_template_path, trust_remote_code=True
