@@ -9,6 +9,7 @@ import pytest
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
 from miles.utils import async_utils
@@ -110,7 +111,7 @@ def _make_updater(
         finalize=MagicMock(),
         after_engines_resumed=MagicMock(),
     )
-    iterator = MagicMock()
+    iterator = MagicMock(placement=WeightUpdatePlacement(gather_pp=True), yields_rank_local_experts=False)
     iterator.iter_hf_weights.return_value = iter([])
     args = TrainerConfig.model_construct(
         pause_generation_mode=pause_generation_mode,
