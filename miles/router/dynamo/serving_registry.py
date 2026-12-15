@@ -1,6 +1,6 @@
 """Client for controller-managed sidecar discovery admission, with incarnation-bound grants.
 
-Requires Dynamo's deferred-registration/admission build; lifecycle injection follows separately.
+Requires Dynamo's deferred-registration/admission build.
 Native SGLang pause/update/resume still owns execution safety for in-flight requests.
 """
 
@@ -15,14 +15,29 @@ from miles.utils.http_utils import GeneralHttpClientProvider
 from miles.utils.workers.worker_provider.base import BaseWorkerProvider
 
 
+@dataclass(frozen=True)
+class DynamoServingRegistryFactory:
+    provider: BaseWorkerProvider
+    timeout_seconds: float
+    require_trainer_version: bool = True
+
+    def for_worker(self, *, worker_name: str, api_key: str | None) -> "DynamoServingRegistry":
+        return DynamoServingRegistry(
+            provider=self.provider,
+            worker_name=worker_name,
+            api_key=api_key,
+            timeout_seconds=self.timeout_seconds,
+            require_trainer_version=self.require_trainer_version,
+        )
+
+
 @dataclass
 class DynamoServingRegistry:
     provider: BaseWorkerProvider
     worker_name: str
     api_key: str | None
     timeout_seconds: float
-    debug_rollout_only: bool = False
-    _expected_version: str | None = None
+    require_trainer_version: bool = True
     _session: str | None = None
 
     async def _endpoint(self) -> str:
@@ -82,8 +97,6 @@ class DynamoServingRegistry:
                     await asyncio.sleep(0.1)
                     status = await self._post(endpoint, "status", {}, deadline=deadline)
                 observed = status["observed"]
-                if status["admitted"] and status["published"] is True and status["expected"] == observed:
-                    return
             command = {"session": status["session"], "revision": status["revision"] + 1}
             if admit:
                 command["expected"] = {**observed, "weight_version": expected_version}
@@ -100,17 +113,27 @@ class DynamoServingRegistry:
                     return
                 await asyncio.sleep(0.1)
 
-    async def register(self, *, worker_url: str, worker_type: WorkerType, bootstrap_port: int | None) -> None:
+    async def register(
+        self,
+        *,
+        worker_url: str,
+        worker_type: WorkerType,
+        bootstrap_port: int | None,
+        weight_version: str | None = None,
+    ) -> None:
         if worker_type != WorkerType.REGULAR:
             raise ValueError("Dynamo registry currently requires aggregated SGLang engines")
-        # Read-only/debug models have no trainer commit; training sets this in finish_update.
-        version = self._expected_version
-        if version is None:
+        if weight_version is None:
+            if self.require_trainer_version:
+                raise ValueError("Dynamo admission requires the trainer's completed weight version")
+            # Only frozen models and explicit rollout-only runs have no trainer commit.
             async with asyncio.timeout(self.timeout_seconds):
-                version = await SGLangApiClient(server_url=worker_url, api_key=self.api_key).get_weight_version()
-        if not isinstance(version, str) or not version:
+                weight_version = await SGLangApiClient(
+                    server_url=worker_url, api_key=self.api_key
+                ).get_weight_version()
+        if not isinstance(weight_version, str) or not weight_version:
             raise ValueError("SGLang must publish a non-empty weight version before admission")
-        await self._change_admission(admit=True, expected_version=version)
+        await self._change_admission(admit=True, expected_version=weight_version)
 
     async def unregister(self, *, worker_url: str) -> None:
         await self._change_admission(admit=False)
@@ -119,12 +142,12 @@ class DynamoServingRegistry:
         await self.unregister(worker_url=worker_url)
 
     async def finish_update(self, *, worker_url: str, weight_version: str | None) -> None:
-        # Only an explicit rollout-only run may fall back to the engine's observed version.
-        # Normal training must provide its completed version, including the first update.
-        if weight_version is None and (not self.debug_rollout_only or self._expected_version is not None):
-            raise ValueError("Dynamo admission requires the trainer's completed weight version")
-        self._expected_version = weight_version
-        await self.register(worker_url=worker_url, worker_type=WorkerType.REGULAR, bootstrap_port=None)
+        await self.register(
+            worker_url=worker_url,
+            worker_type=WorkerType.REGULAR,
+            bootstrap_port=None,
+            weight_version=weight_version,
+        )
 
     async def check_health(self, *, worker_url: str, serving: bool) -> None:
         async with asyncio.timeout(self.timeout_seconds) as deadline:

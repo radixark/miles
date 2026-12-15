@@ -90,11 +90,11 @@ async def test_restart_requires_new_session_and_explicit_approval(admission):
 
 
 @pytest.mark.asyncio
-async def test_pending_to_serving_does_not_reissue_an_existing_grant(admission):
+async def test_training_register_requires_an_explicit_trainer_version(admission):
     registry, status, calls = admission
-    await registry.finish_update(worker_url="http://engine:8000", weight_version="5")
-    await registry.register(worker_url="http://engine:8000", worker_type=WorkerType.REGULAR, bootstrap_port=None)
-    assert len([action for action, _ in calls if action == "admit"]) == 1
+    with pytest.raises(ValueError, match="completed weight version"):
+        await registry.register(worker_url="http://engine:8000", worker_type=WorkerType.REGULAR, bootstrap_port=None)
+    assert calls == []
 
 
 @pytest.mark.asyncio
@@ -130,7 +130,7 @@ async def test_started_sidecar_can_lag_engine_readiness(admission, monkeypatch):
 @pytest.mark.asyncio
 async def test_rollout_only_update_admits_the_engine_reported_version(admission, monkeypatch):
     registry, status, calls = admission
-    registry.debug_rollout_only = True
+    registry.require_trainer_version = False
     monkeypatch.setattr(
         "miles.router.dynamo.serving_registry.SGLangApiClient.get_weight_version", AsyncMock(return_value="5")
     )
@@ -152,22 +152,11 @@ async def test_normal_training_rejects_a_missing_first_version(admission):
     assert status["published"] is False
 
 
-@pytest.mark.asyncio
-async def test_rollout_only_cannot_drop_an_established_trainer_version(admission):
-    registry, status, calls = admission
-    registry.debug_rollout_only = True
-    await registry.finish_update(worker_url="http://engine:8000", weight_version="5")
-    with pytest.raises(ValueError, match="completed weight version"):
-        await registry.finish_update(worker_url="http://engine:8000", weight_version=None)
-    assert len([action for action, _ in calls if action == "admit"]) == 1
-    assert status["expected"]["weight_version"] == "5"
-
-
 @pytest.mark.parametrize("engine_version", [None, ""])
 @pytest.mark.asyncio
 async def test_rollout_only_rejects_an_empty_engine_version(admission, monkeypatch, engine_version):
     registry, status, calls = admission
-    registry.debug_rollout_only = True
+    registry.require_trainer_version = False
     monkeypatch.setattr(
         "miles.router.dynamo.serving_registry.SGLangApiClient.get_weight_version",
         AsyncMock(return_value=engine_version),
