@@ -6,6 +6,7 @@ from miles.backends.training_utils.data import rollout as data_utils
 from miles.backends.training_utils.parallel import GroupInfo, ParallelState
 from miles.ray.rollout.train_data_conversion import split_train_data_by_dp, split_train_data_by_dp_scheduled_raw
 from miles.utils.dp_schedule import TrainParallelConfig
+from miles.utils.timer import Timer
 
 
 def _parallel_state(*, dp_size: int) -> ParallelState:
@@ -28,6 +29,7 @@ def _static_args() -> Namespace:
         qkv_format="thd",
         use_dynamic_global_batch_size=False,
         use_dynamic_batch_size=False,
+        multimodal_token_space_processing=False,
         backend=Namespace(global_batch_size=256, micro_batch_size=8),
     )
 
@@ -35,6 +37,7 @@ def _static_args() -> Namespace:
 def _scheduled_args() -> Namespace:
     return Namespace(
         qkv_format="thd",
+        multimodal_token_space_processing=False,
         global_batch_size=256,
         backend=Namespace(global_batch_size=256),
         use_dynamic_global_batch_size=False,
@@ -45,6 +48,9 @@ def _scheduled_args() -> Namespace:
         allow_partial_train_step=False,
         multi_lora=False,
         enable_sample_ownership_checker=False,
+        sample_without_loss_has_no_gradient=False,
+        zero_advantage_has_no_gradient=False,
+        score_untrained_samples=False,
     )
 
 
@@ -81,6 +87,7 @@ class TestGetDataIteratorPrecomputedSchedule:
         args = _scheduled_args()
         raw = {
             "tokens": [[i] * ((i % 11) + 1) for i in range(256)],
+            "loss_masks": [[1] * ((i % 11) + 1) for i in range(256)],
             "sample_indices": list(range(256)),
             "rollout_ids": list(range(256)),
         }
@@ -108,6 +115,24 @@ class TestGetDataIteratorPrecomputedSchedule:
         assert sorted(i for shard in shards for i in shard["sample_indices"]) == list(range(256))
 
 
+class TestDataIteratorMicrobatchIndices:
+    @pytest.mark.parametrize(
+        "schedule",
+        [dict(micro_batch_size=2), dict(micro_batch_indices=[[3, 0], [1], [2, 5, 4]])],
+        ids=["fixed", "balanced"],
+    )
+    def test_matches_the_rows_get_next_yields(self, schedule):
+        """Replay is filled from this membership, so it must be what the forwards pop."""
+        rollout = {"sample_indices": list(range(6))}
+        iterator = data_utils.DataIterator(rollout, **schedule)
+        yielded = [iterator.get_next(["sample_indices"])["sample_indices"] for _ in range(3)]
+
+        consumed = iterator.offset
+        assert iterator.microbatch_indices(3) == yielded
+        assert iterator.microbatch_indices(2) == yielded[:2]
+        assert iterator.offset == consumed
+
+
 class TestGetDataIteratorUnsupportedSchedule:
     def test_a_backend_without_schedule_support_falls_back_and_rejects_three_cells(
         self, monkeypatch: pytest.MonkeyPatch
@@ -118,6 +143,7 @@ class TestGetDataIteratorUnsupportedSchedule:
         args = _scheduled_args()
         raw = {
             "tokens": [[i] * ((i % 11) + 1) for i in range(256)],
+            "loss_masks": [[1] * ((i % 11) + 1) for i in range(256)],
             "sample_indices": list(range(256)),
             "rollout_ids": list(range(256)),
         }
@@ -159,7 +185,7 @@ class TestGetRolloutDataParallelWiring:
             dp_rank: int,
             train_parallel_config: TrainParallelConfig,
             witness_info: object,
-            output_store_read: object,
+            output_store: object,
         ) -> tuple[dict[str, list[list[int]]], object]:
             seen.append((dp_rank, train_parallel_config, witness_info))
             return {"tokens": [[1]], "loss_masks": [[1]]}, store_result
@@ -167,7 +193,7 @@ class TestGetRolloutDataParallelWiring:
         monkeypatch.setattr(data_utils, "get_parallel_state", lambda: state)
         monkeypatch.setattr(data_utils, "process_rollout_data", process)
         monkeypatch.setattr(data_utils.current_platform, "current_device", lambda: data_utils.torch.device("cpu"))
-        args = Namespace(enable_witness=False, qkv_format="thd")
+        args = Namespace(enable_witness=False, multimodal_token_space_processing=False, qkv_format="thd")
 
         rollout, result = data_utils.get_rollout_data(
             args=args, rollout_data_ref=object(), train_parallel_config=config
@@ -176,3 +202,20 @@ class TestGetRolloutDataParallelWiring:
         assert seen == [(2, config, None)]
         assert rollout["tokens"][0].device.type == "cpu"
         assert result is store_result
+
+    def test_the_fetch_and_the_tensor_preparation_are_timed_apart(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Both phases sit inside the step's "train" timer; perf/ metrics show each one's share of it."""
+        state = _parallel_state(dp_size=1)
+        config = state.train_parallel_config(supports_precomputed_schedule=True)
+        monkeypatch.setattr(data_utils, "get_parallel_state", lambda: state)
+        monkeypatch.setattr(
+            data_utils, "process_rollout_data", lambda *_a, **_k: ({"tokens": [[1]], "loss_masks": [[1]]}, object())
+        )
+        monkeypatch.setattr(data_utils.current_platform, "current_device", lambda: data_utils.torch.device("cpu"))
+        args = Namespace(enable_witness=False, multimodal_token_space_processing=False, qkv_format="thd")
+        timers = Timer()
+
+        data_utils.get_rollout_data(args=args, rollout_data_ref=object(), train_parallel_config=config)
+
+        assert set(timers.log_dict()) == {"rollout_data_fetch", "rollout_data_prepare"}
+        assert not timers.start_time

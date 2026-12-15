@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 
 class HfWeightIteratorBridge(MegatronHfWeightIteratorBase):
+    lora_export_gathers_pp = True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
@@ -90,19 +92,22 @@ class HfWeightIteratorBridge(MegatronHfWeightIteratorBase):
             param.data = original_data
         yield from _iter_mm_tower_units(self.args, materialize=materialize)
 
-    def _export_pp_local_lora(self, adapter):
+    def _iter_pp_local_lora(self, adapter):
         if adapter is None:
-            return self._export_current_adapter()
+            for name, weight in self.iter_current_adapter():
+                yield [(name, weight)]
+            return
 
         from megatron.bridge.peft.multi_lora_layers import expose_adapter_slot
 
         from ..lora.slots import slice_lora_to_rank
 
         with expose_adapter_slot(self.model, adapter.slot):
-            named_tensors = self._export_current_adapter()
-        return [(h, slice_lora_to_rank(h, w, adapter.rank)) for h, w in named_tensors]
+            for name, weight in self.iter_current_adapter():
+                yield [(name, slice_lora_to_rank(name, weight, adapter.rank))]
 
-    def _export_current_adapter(self) -> list:
+    def iter_current_adapter(self):
+        """The exposed adapter's HF-named tensors, TP/EP gathered; Bridge broadcasts every PP stage's adapters to all stages."""
         with megatron_bridge_utils.patch_megatron_model(self.model):
             named_weights = self._bridge.export_adapter_weights(
                 self.model,
@@ -110,8 +115,9 @@ class HfWeightIteratorBridge(MegatronHfWeightIteratorBase):
                 show_progress=False,
                 **self._source_name_kwargs(self._bridge.export_adapter_weights),
             )
-            named_weights = self._postprocess_and_quantize(named_weights, "lora")
-            return [(h, w) for h, w, _m in named_weights if is_lora_weight_name(h)]
+            for h, w, _m in self._postprocess_and_quantize(named_weights, "lora"):
+                if is_lora_weight_name(h):
+                    yield h, w
 
     @staticmethod
     def _source_name_kwargs(export_fn) -> dict:

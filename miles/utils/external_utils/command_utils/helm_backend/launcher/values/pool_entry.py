@@ -18,6 +18,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc 
 )
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.placeholders import (
     LEADER_ADDRESS_PLACEHOLDER,
+    POD_IP_PLACEHOLDER,
     RENDERED_CELL_INDEX,
     WORKER_INDEX_SENTINEL,
     real_or_sentinel_gpu_ids,
@@ -26,6 +27,7 @@ from miles.utils.external_utils.command_utils.helm_backend.launcher.values.place
 )
 from miles.utils.workers.argv_utils import config_json_for_argv, python_argv_prefix
 from miles.utils.workers.connection_config import StaticConnConfig, build_worker_annotations
+from miles.utils.workers.env_vars import OMP_NUM_THREADS_ENV_VAR
 from miles.utils.workers.naming import compute_port_name
 from miles.utils.workers.serving.worker_config import ServeWorkerConfig
 from miles.utils.workers.types import PlatformAccess
@@ -37,6 +39,7 @@ from miles.utils.workers.worker_spec import (
     HostAndPort,
     LaunchCommandContext,
     NamedHostAndPorts,
+    SchedulingSpec,
 )
 
 _BIND_HOST = "0.0.0.0"
@@ -83,7 +86,12 @@ def build_entry(
             scaling=scaling,
         ),
         ports=[PortEntry(name=compute_port_name(port.name), port=port.static_port) for port in spec.port_infos],
-        env=_command_env_of_spec(spec, context, addresses=addresses, is_sub_node=is_sub_node, scaling=scaling) or None,
+        env=_with_default_omp_num_threads(
+            _command_env_of_spec(spec, context, addresses=addresses, is_sub_node=is_sub_node, scaling=scaling),
+            scheduling=scheduling,
+            plan=plan,
+        )
+        or None,
         meta=_meta_of_spec(spec, scaling=scaling) or None,
         annotations=build_worker_annotations(spec=spec, scaling=scaling),
         service_account_name=_service_account_name(spec, plan=plan),
@@ -131,6 +139,17 @@ def _command_env_of_spec(
         f"compute the environment itself, or drop the dependency"
     )
     return {name: sentinel_to_placeholder(value, spec) for name, value in first.items()}
+
+
+def _with_default_omp_num_threads(
+    env: dict[str, str], *, scheduling: SchedulingSpec, plan: LaunchPlan
+) -> dict[str, str]:
+    # Ray sets this in every worker it starts unless the worker's env already holds it; nothing does in a pod. The
+    # chart ranks the infra and run env below a pool's, so a value either gives must suppress the default; a served
+    # worker's own env is applied over it inside the pod.
+    if OMP_NUM_THREADS_ENV_VAR in {**plan.infra_env, **plan.env, **env}:
+        return env
+    return {**env, OMP_NUM_THREADS_ENV_VAR: str(scheduling.default_omp_num_threads())}
 
 
 def _with_prepare_cmd(command: list[str], spec: BaseSpec, *, plan: LaunchPlan, scaling: ScalingConfig) -> list[str]:
@@ -184,6 +203,7 @@ def _launch_context(
         gpu_ids=pod_gpu_ids,
         local_gpu_ids=pod_gpu_ids,
         self_addrs=self_addrs,
+        reachable_host=POD_IP_PLACEHOLDER,
         pool_addrs={pool_id: list(cells.values()) for pool_id, cells in addresses.items()},
     )
 

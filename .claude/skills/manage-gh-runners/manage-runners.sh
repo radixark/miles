@@ -23,6 +23,7 @@ IMAGE=${IMAGE:-gh-runner:latest}
 SETUP_ROOT=/data/runner-setup/data
 CACHE_ROOT=/data/runner-cache
 HOOK_ROOT=/data/runner-setup/hooks
+GPU_LEASE_DIR=/data/miles_ci/gpu-leases
 SKILL_DIR=$(cd "$(dirname "$0")" && pwd)
 DEFAULT_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -72,15 +73,16 @@ cmd_list() {
   local ids
   ids=$(docker ps -q --filter "ancestor=$IMAGE")
   [ -n "$ids" ] || { echo "no $IMAGE containers running"; return 0; }
-  printf "%-24s %-12s %-12s %s\n" NAME STATUS CVD LABELS
+  printf "%-24s %-12s %-12s %-28s %s\n" NAME STATUS CVD HOOK LABELS
   for c in $ids; do
-    local name status cvd labels
+    local name status cvd env labels hook
     name=$(docker inspect -f '{{.Name}}' "$c" | tr -d /)
     status=$(docker inspect -f '{{.State.Status}}' "$c")
     cvd=$(docker exec "$c" printenv CUDA_VISIBLE_DEVICES 2>/dev/null || echo -)
-    labels=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" \
-             | awk -F= '/^RUNNER_LABELS=/{ $1=""; sub(/^=/,""); print }')
-    printf "%-24s %-12s %-12s %s\n" "$name" "$status" "$cvd" "$labels"
+    env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c")
+    labels=$(awk -F= '/^RUNNER_LABELS=/{ $1=""; sub(/^=/,""); print }' <<<"$env")
+    hook=$(awk -F= '/^ACTIONS_RUNNER_HOOK_JOB_STARTED=/{ n = split($2, p, "/"); print p[n] }' <<<"$env")
+    printf "%-24s %-12s %-12s %-28s %s\n" "$name" "$status" "$cvd" "${hook:--}" "$labels"
   done
 }
 
@@ -119,12 +121,25 @@ cmd_add() {
   [ ! -e "$SETUP_ROOT/$NAME/.runner" ] || die "$SETUP_ROOT/$NAME still holds a registration; run remove first"
 
   local labels="self-hosted,Linux,X64,gpu-runner,$NAME,$HWTYPE,${NGPU}gpu${TAGS:+,$TAGS}"
-  local hook_args=()
+  local hook
+  for hook in remove-foreign-checkouts.sh gpu-job-start.sh gpu-job-lock.sh; do
+    install -D -m 0755 "$SKILL_DIR/../../../tests/ci/github_runner/$hook" "$HOOK_ROOT/job-start/$hook"
+  done
+  install -d "$GPU_LEASE_DIR"
+  install -D -m 0755 "$SKILL_DIR/../../../tests/ci/github_runner/job-container-docker/docker" \
+    "$HOOK_ROOT/job-container-docker/docker"
+  local hook_args=(-v "$HOOK_ROOT/job-start:/opt/runner-hooks/job-start:ro"
+    -e ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/runner-hooks/job-start/gpu-job-start.sh
+    -v "$GPU_LEASE_DIR:$GPU_LEASE_DIR" -e GPU_LEASE_DIR="$GPU_LEASE_DIR"
+    -v "$HOOK_ROOT/job-container-docker:/opt/runner-hooks/job-container-docker:ro")
+  local runner_path=/opt/runner-hooks/job-container-docker
   if [[ ",$TAGS," == *",aliyun,"* ]]; then
     ensure_rdma_networks
     install -D -m 0755 "$SKILL_DIR/hooks/aliyun/docker" "$HOOK_ROOT/aliyun/docker"
-    hook_args=(-v "$HOOK_ROOT/aliyun:/opt/runner-hooks/aliyun:ro" -e "PATH=/opt/runner-hooks/aliyun:$DEFAULT_PATH")
+    hook_args+=(-v "$HOOK_ROOT/aliyun:/opt/runner-hooks/aliyun:ro")
+    runner_path+=:/opt/runner-hooks/aliyun
   fi
+  hook_args+=(-e "PATH=$runner_path:$DEFAULT_PATH")
   mkdir -p "$SETUP_ROOT/$NAME" "$CACHE_ROOT/$NAME/.cache"
 
   local runner_env=(
@@ -163,10 +178,8 @@ cmd_add() {
   fi
   trap "rm -rf '$token_dir'" EXIT
 
-  if [ ${#hook_args[@]} -gt 0 ]; then
-    [ "$(docker exec "$NAME" sh -c 'command -v docker')" = /opt/runner-hooks/aliyun/docker ] \
-      || die "$NAME does not resolve docker to the aliyun hook"
-  fi
+  [ "$(docker exec "$NAME" sh -c 'command -v docker')" = /opt/runner-hooks/job-container-docker/docker ] \
+    || die "$NAME does not resolve docker to the job-container hook"
 
   echo "started $NAME (cvd=$CVD, labels=$labels)"
   echo "tail logs with: docker logs -f $NAME"

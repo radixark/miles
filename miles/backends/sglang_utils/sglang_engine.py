@@ -21,6 +21,16 @@ from miles.utils.workers.argv_utils import _record_field_names
 
 logger = logging.getLogger(__name__)
 
+# SGLang's default SGLANG_HEALTH_CHECK_TIMEOUT.
+SGLANG_DEFAULT_HEALTH_CHECK_TIMEOUT_SECONDS = 20
+
+
+def compute_health_check_timeout_seconds(*, pp_size: int) -> int:
+    # A cold health request crosses every pipeline stage, so the launcher's budget is taken per stage
+    # and the engine gets the product instead of the launcher's value.
+    per_stage_seconds = int(os.environ.get("SGLANG_HEALTH_CHECK_TIMEOUT", SGLANG_DEFAULT_HEALTH_CHECK_TIMEOUT_SECONDS))
+    return per_stage_seconds * pp_size
+
 
 def format_v6_uri(addr: str | None) -> str | None:
     if not addr or addr.startswith("["):
@@ -46,9 +56,12 @@ def compute_engine_launch_cmd(
     base_gpu_id: int,
     sglang_overrides: dict,
     num_gpus_per_engine: int,
+    tp_size: int,
+    pp_size: int,
     dist_init_addr: str,
     nccl_port: int,
     host: str,
+    reachable_host: str,
     port: int,
     disaggregation_bootstrap_port: int | None,
     engine_info_bootstrap_port: int,
@@ -63,6 +76,7 @@ def compute_engine_launch_cmd(
         dist_init_addr=dist_init_addr,
         nccl_port=nccl_port,
         host=host,
+        reachable_host=reachable_host,
         port=port,
         worker_type=worker_type,
         disaggregation_bootstrap_port=disaggregation_bootstrap_port,
@@ -70,6 +84,8 @@ def compute_engine_launch_cmd(
         engine_info_bootstrap_port=engine_info_bootstrap_port,
         sglang_overrides=sglang_overrides,
         num_gpus_per_engine=num_gpus_per_engine,
+        tp_size=tp_size,
+        pp_size=pp_size,
         gated_launch_port=gated_launch_port,
         random_seed=random_seed,
     )
@@ -85,6 +101,7 @@ def _compute_server_args(
     dist_init_addr,
     nccl_port,
     host,
+    reachable_host: str,
     port,
     worker_type: WorkerType = WorkerType.REGULAR,
     disaggregation_bootstrap_port: int | None,
@@ -92,6 +109,8 @@ def _compute_server_args(
     engine_info_bootstrap_port: int | None,
     sglang_overrides: dict | None,
     num_gpus_per_engine: int | None,
+    tp_size: int,
+    pp_size: int,
     gated_launch_port: int,
     random_seed: int,
 ):
@@ -115,9 +134,9 @@ def _compute_server_args(
         "base_gpu_id": base_gpu_id,
         "gated_launch_port": gated_launch_port,
         # parallel
-        "tp_size": _gpus_per_engine,
+        "tp_size": tp_size,
         "dp_size": base_args["dp_size"],
-        "pp_size": base_args["pp_size"],
+        "pp_size": pp_size,
         "ep_size": base_args["ep_size"],
         # always skip warmup to prevent warmup timeout.
         "skip_server_warmup": True,
@@ -143,6 +162,8 @@ def _compute_server_args(
 
     if args.use_rollout_routing_replay:
         kwargs["enable_return_routed_experts"] = True
+    if args.use_rollout_routing_replay_forcing:
+        kwargs["enable_routed_experts_forcing"] = True
     if args.use_rollout_indexer_replay:
         kwargs["enable_return_indexer_topk"] = True
     # SGLang v0.5.23 turns DeepSeek-V4.1 decoder SWA bounded replay on when this is unset; it is not
@@ -151,8 +172,9 @@ def _compute_server_args(
     if base_args.get("enable_decoder_swa_bounded_replay") is None:
         kwargs["enable_decoder_swa_bounded_replay"] = False
     if args.use_output_store:
-        # Every engine, eval included: an eval request never asks for the store.
-        kwargs.update(sglang_output_store_server_args(args, local_hostname=host.strip("[]")))
+        # Every engine, eval included: an eval request never asks for the store. Mooncake advertises
+        # local_hostname to its peers, so it is the address they reach, not the host the server binds.
+        kwargs.update(sglang_output_store_server_args(args, local_hostname=reachable_host))
     if engine_info_bootstrap_port is not None:
         kwargs["engine_info_bootstrap_port"] = engine_info_bootstrap_port
 
@@ -164,11 +186,7 @@ def _compute_server_args(
             ["all"] if args.lora_adapter_targets == "all-linear" else args.lora_adapter_targets
         )
     elif lora_rollout_enabled(args):
-        attention_dp = sglang_attention_dp_enabled(
-            attn_dp_size=base_args["attn_dp_size"],
-            enable_dp_attention=base_args["enable_dp_attention"],
-            dp_size=base_args["dp_size"],
-        )
+        attention_dp = sglang_attention_dp_enabled(attn_dp_size=base_args["attn_dp_size"])
         kwargs["enable_lora"] = True
         # attention DP serves only pinned adapters (sgl-project/sglang#36389), and SGLang never pins the last slot
         kwargs["max_loras_per_batch"] = 2 if attention_dp else 1

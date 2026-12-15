@@ -113,6 +113,11 @@ def register_hf_config_aliases() -> None:
     except ImportError:
         pass
 
+    try:
+        import sglang.srt.configs.muse_spark  # noqa: F401
+    except ImportError:
+        pass
+
 
 def load_hf_config(
     checkpoint_path: str,
@@ -145,6 +150,7 @@ def is_dsa(hf_config) -> bool:
         "deepseek_v32",
         "glm_moe_dsa",
         "glm5_next",
+        "kimi_k31",
     )  # config-access-exempt: model-family schemas differ in optional model_type metadata
 
 

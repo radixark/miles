@@ -1,8 +1,9 @@
 import asyncio
 import logging
 from argparse import Namespace
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import Future
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -30,6 +31,8 @@ from .broadcast import (
 )
 
 logger = logging.getLogger(__name__)
+
+_EXPANDABLE_SEGMENTS_ON = "expandable_segments:True"
 
 
 class UpdateWeightFromTensor(WeightTransferProtocol):
@@ -220,7 +223,8 @@ def _send_to_colocated_engine(
 
     serialized_tensors: list = []
     for _dtype, named_tensors in converted_named_tensors_by_dtypes.items():
-        flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=named_tensors)
+        with _ipc_shareable_allocations():
+            flattened_tensor_bucket = FlattenedTensorBucket(named_tensors=named_tensors)
         flattened_tensor_data = {
             "flattened_tensor": flattened_tensor_bucket.get_flattened_tensor(),
             "metadata": flattened_tensor_bucket.get_metadata(),
@@ -249,6 +253,25 @@ def _send_to_colocated_engine(
             futures.append(async_utils.submit(_update_weights_from_tensor_gated(ipc_gate, ipc_engine, kwargs)))
 
     return futures, long_live_tensors
+
+
+@contextmanager
+def _ipc_shareable_allocations() -> Iterator[None]:
+    """Allocate from ordinary segments inside: torch shares an expandable segment through `pidfd_open` on
+    this process's pid, which an engine in another PID namespace (another Kubernetes pod) cannot resolve,
+    while an ordinary segment shares through a CUDA IPC handle that names no process."""
+    # torch before 2.12, as in the ROCm image, has no settings getter, so the bucket keeps the process's settings
+    get_settings = getattr(torch._C, "_accelerator_getAllocatorSettings", None)  # config-access-exempt: older torch
+    settings = get_settings() if get_settings is not None else ""
+    if _EXPANDABLE_SEGMENTS_ON not in settings:
+        yield
+        return
+    # Setting the allocator resets some options the string leaves out, so both calls send all of them
+    torch._C._accelerator_setAllocatorSettings(settings.replace(_EXPANDABLE_SEGMENTS_ON, "expandable_segments:False"))
+    try:
+        yield
+    finally:
+        torch._C._accelerator_setAllocatorSettings(settings)
 
 
 async def _update_weights_from_tensor_gated(
