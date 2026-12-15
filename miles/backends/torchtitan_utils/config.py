@@ -495,10 +495,15 @@ def _checkpointer_config(args: TrainerConfig, *, dump_subdir: str, with_lora: bo
         resume_from = None
     if resume_from is None:
         return TiedCheckpointManager.Config(
-            last_save_model_only=False, initial_load_model_only=True, initial_load_in_hf=True
+            last_save_model_only=False,
+            initial_load_model_only=True,
+            initial_load_in_hf=True,
+            hf_pread_reader=args.backend.titan_hf_pread_reader,
+            dist_timeout_minutes=args.backend.distributed_timeout_minutes,
         )
     return TiedCheckpointManager.Config(
         last_save_model_only=False,
+        dist_timeout_minutes=args.backend.distributed_timeout_minutes,
         initial_load_path=resume_from,
         initial_load_model_only=False,
         initial_load_in_hf=False,
