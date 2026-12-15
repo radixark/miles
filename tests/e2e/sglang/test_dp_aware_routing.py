@@ -116,7 +116,7 @@ if __name__ == "__main__":
             f"--hf-checkpoint {model} "
             f"--debug-rollout-only --num-gpus-per-node {num_gpus} --actor-num-gpus-per-node {num_gpus} "
             f"--rollout-num-gpus {num_gpus} --rollout-num-gpus-per-engine {num_gpus} "
-            "--sglang-pp-size 1 --sglang-attn-dp-size 2 --sglang-load-balance-method round_robin "
+            "--sglang-pp-size 1 --sglang-attn-dp-size 2 "
             "--router sglang --sglang-router-policy round_robin --router-disable-retries "
             "--rollout-function-path tests.e2e.sglang.test_dp_aware_routing.DPAwareRollout "
             f"--prompt-data {data}/gsm8k/train.parquet --input-key messages --label-key label "
