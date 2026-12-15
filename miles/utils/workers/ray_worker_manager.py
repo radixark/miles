@@ -390,9 +390,7 @@ class _BaseActorManager(Generic[SpecT]):
     gpu_slot_index: int | None
 
     async def launch_actor(self, launch: WorkerLaunchRequest) -> None:
-        self.process = _RayWorkerProcess(
-            _BaseActorManager._create_actor(self.manager.runtime, launch), name=launch.name
-        )
+        self.process = _RayWorkerProcess(self.manager.runtime._create_actor(launch), name=launch.name)
 
     def compute_launch(self) -> WorkerLaunchRequest:
         raise NotImplementedError
@@ -465,33 +463,6 @@ class _BaseActorManager(Generic[SpecT]):
             pin_to_head=scheduling.pin_to_head,
             concurrency_groups=concurrency_groups,
         )
-
-    @staticmethod
-    def _create_actor(self: RayWorkerRuntime, launch: WorkerLaunchRequest) -> ray.actor.ActorHandle:
-        scheduling_strategy = None
-        num_gpus = launch.num_gpus
-        if (slots := launch.gpu_slots) is not None:
-            pg = self._pgs[slots.layout_name]
-            scheduling_strategy = PlacementGroupSchedulingStrategy(
-                placement_group=pg.pg,
-                placement_group_capture_child_tasks=True,
-                placement_group_bundle_index=pg.pg_reordered_bundle_indices[slots.first_slot_index],
-            )
-            num_gpus = launch.num_gpus if pg.resource == "GPU" else 0
-
-        actor_class = launch.actor_class
-        remote_options = (
-            {} if launch.concurrency_groups is None else dict(concurrency_groups=launch.concurrency_groups)
-        )
-        remote_class = ray.remote(**remote_options)(actor_class) if remote_options else ray.remote(actor_class)
-
-        return remote_class.options(
-            num_cpus=launch.num_cpus,
-            num_gpus=num_gpus,
-            **(dict(scheduling_strategy=s) if (s := scheduling_strategy) is not None else {}),
-            runtime_env={"env_vars": launch.env_vars},
-            **(compute_ray_pin_head_options() if launch.pin_to_head else {}),
-        ).remote(**launch.ctor_kwargs)
 
     async def probe_is_dead(self) -> bool:
         if self.process is None:
@@ -727,6 +698,32 @@ class RayWorkerRuntime(WorkerRuntime):
     def physical_gpu_ids(self, slots: GpuSlotRef) -> list[int]:
         base_gpu_id = int(self._pgs[slots.layout_name].pg_reordered_gpu_ids[slots.first_slot_index])
         return list(range(base_gpu_id, base_gpu_id + slots.num_slots))
+
+    def _create_actor(self, launch: WorkerLaunchRequest) -> ray.actor.ActorHandle:
+        scheduling_strategy = None
+        num_gpus = launch.num_gpus
+        if (slots := launch.gpu_slots) is not None:
+            pg = self._pgs[slots.layout_name]
+            scheduling_strategy = PlacementGroupSchedulingStrategy(
+                placement_group=pg.pg,
+                placement_group_capture_child_tasks=True,
+                placement_group_bundle_index=pg.pg_reordered_bundle_indices[slots.first_slot_index],
+            )
+            num_gpus = launch.num_gpus if pg.resource == "GPU" else 0
+
+        actor_class = launch.actor_class
+        remote_options = (
+            {} if launch.concurrency_groups is None else dict(concurrency_groups=launch.concurrency_groups)
+        )
+        remote_class = ray.remote(**remote_options)(actor_class) if remote_options else ray.remote(actor_class)
+
+        return remote_class.options(
+            num_cpus=launch.num_cpus,
+            num_gpus=num_gpus,
+            **(dict(scheduling_strategy=s) if (s := scheduling_strategy) is not None else {}),
+            runtime_env={"env_vars": launch.env_vars},
+            **(compute_ray_pin_head_options() if launch.pin_to_head else {}),
+        ).remote(**launch.ctor_kwargs)
 
 
 class _RayWorkerProcess(WorkerProcess):
