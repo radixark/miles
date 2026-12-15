@@ -6,7 +6,6 @@ on:
 
 permissions:
   contents: write      # Required to push commits back to PR branch
-  actions: write       # Required to rerun workflows
   issues: write        # Required for comment reactions in some contexts
 
 jobs:
@@ -42,7 +41,6 @@ jobs:
           fi
 
       - name: React to command comment (ack)
-        if: always()
         uses: actions/github-script@v7
         with:
           script: |
@@ -60,7 +58,8 @@ jobs:
         with:
           repository: ${{ github.repository }}
           ref: refs/pull/${{ github.event.issue.number }}/head
-          # Keep the token out of .git/config while the PR's hooks run.
+          # Don't leave the token in .git/config. The hooks still run with this job's
+          # rights, which is why the gate above admits only write users' own branches.
           persist-credentials: false
 
       - name: Set up Python
