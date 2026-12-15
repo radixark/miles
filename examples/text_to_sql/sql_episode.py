@@ -27,6 +27,7 @@ from miles.rollout.generate_utils.generate_endpoint_utils import (
 )
 from miles.rollout.generate_utils.tool_call_utils import append_observation_tokens
 from miles.utils.http_utils import post
+from miles.utils.routed_experts import num_forwarded_rows
 from miles.utils.types import Sample
 
 # SQLite runs in worker threads; this bounds tool calls, grading and gold queries together, and lets a grading
@@ -58,6 +59,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             evaluation=input.evaluation,
             kv_cache_namespace=sample.kv_cache_namespace,
             request_priority=sample.request_priority,
+            routed_experts_start_len=num_forwarded_rows(sample.rollout_routed_experts),
         )
         if payload is None:
             sample.status = halt_status

@@ -1,9 +1,11 @@
 """The text-to-SQL episode must keep tokens, loss mask and log-probs aligned across tool turns."""
 
+import base64
 import importlib.util
 import sys
 from types import ModuleType, SimpleNamespace
 
+import numpy as np
 import pytest
 from tests.fast.import_isolation_utils import REPO_ROOT
 
@@ -117,6 +119,7 @@ async def _run(
     max_context_len: int = 0,
     request_priority: int | None = None,
     payload_calls: list[dict] | None = None,
+    replay: bool = False,
 ) -> Sample:
     """Run one episode whose engine replies with `turns` in order.
 
@@ -124,17 +127,30 @@ async def _run(
     limit, before eos.
     """
     replies = iter(turns)
+    route_id = 0
 
     async def fake_post(url, payload, headers):
+        nonlocal route_id
         text, finish_reason = reply if isinstance(reply := next(replies), tuple) else (reply, "stop")
         sampled = text + (_EOS if finish_reason == "stop" else "")
-        return {
+        output = {
             "text": text,
             "meta_info": {
                 "finish_reason": {"type": finish_reason},
                 "output_token_logprobs": [[-0.5, ord(c)] for c in sampled],
             },
         }
+        if replay:
+            route_id += 1
+            prompt_len = len(payload["input_ids"])
+            rows = prompt_len + len(sampled) - 1 - payload.get("routed_experts_start_len", 0)
+            routes = np.full((rows, 1, 1), route_id, dtype=np.int32)
+            output["meta_info"].update(
+                prompt_tokens=prompt_len,
+                completion_tokens=len(sampled),
+                routed_experts=base64.b64encode(routes.tobytes()).decode(),
+            )
+        return output
 
     def fake_payload(args, tokens, sampling_params, **kwargs):
         if payload_calls is not None:
@@ -142,7 +158,10 @@ async def _run(
         max_new_tokens = sampling_params["max_new_tokens"]
         if max_context_len:
             max_new_tokens = min(max_new_tokens, max_context_len - len(tokens))
-        return {"input_ids": tokens, "sampling_params": {"max_new_tokens": max_new_tokens}}, None
+        payload = {"input_ids": tokens, "sampling_params": {"max_new_tokens": max_new_tokens}}
+        if start := kwargs.get("routed_experts_start_len", 0):
+            payload["routed_experts_start_len"] = start
+        return payload, None
 
     monkeypatch.setattr(sql_episode, "post", fake_post)
     args = SimpleNamespace(
@@ -152,7 +171,8 @@ async def _run(
         rollout_max_response_len=1000,
         max_seq_len=max_context_len,
         rollout_top_logprobs_num=0,
-        use_rollout_routing_replay=False,
+        use_rollout_routing_replay=replay,
+        num_layers=1,
         use_rollout_indexer_replay=False,
         use_output_store=False,
         sglang=SimpleNamespace(common_value=lambda key: None),
@@ -174,6 +194,18 @@ async def _run(
 
 def _response(sample: Sample) -> str:
     return "".join(chr(i) for i in sample.tokens[-sample.response_length :])
+
+
+async def test_tool_turn_keeps_forwarded_routes_and_fills_observation_rows(sql_episode, monkeypatch):
+    first = "</think>CALL SELECT 1"
+    sample = await _run(sql_episode, monkeypatch, [first, "</think>done"], replay=True)
+
+    prompt_len = len(sample.tokens) - sample.response_length
+    start = prompt_len + len(first + _EOS) - 1
+    routes = sample.rollout_routed_experts[:, 0, 0]
+    assert len(routes) == len(sample.tokens) - 1
+    assert (routes[:start] == 1).all()
+    assert (routes[start:] == 2).all()
 
 
 async def test_tool_turns_are_masked_and_framed_after_the_sampled_eos(sql_episode, monkeypatch):
