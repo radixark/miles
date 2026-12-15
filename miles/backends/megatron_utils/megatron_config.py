@@ -12,6 +12,7 @@ from typing import Any, ClassVar, Literal
 import pydantic
 import yaml
 
+from miles.backends.training_utils.checkpoint.tracker import find_tracked_checkpoint
 from miles.utils.args.custom_function import resolve_custom_function_overrides
 from miles.utils.args.enhanced_argparse_namespace import EnhancedArgparseNamespace, SerializableConfigDict
 from miles.utils.file_arg_utils import resolve_file_arg
@@ -126,6 +127,7 @@ MODEL_DEFINITION_ARGS: frozenset[str] = frozenset(
         "mscale_all_dim",
         "mtp_num_layers",
         "multi_latent_attention",
+        "no_moe_permute_fusion",
         "norm_epsilon",
         "normalization",
         "num_attention_heads",
@@ -201,6 +203,8 @@ class MegatronArgsNamespace(EnhancedArgparseNamespace):
             "padded_vocab_size",
             "pretrained_checkpoint",
             "rank",
+            # swapped per save by _megatron_saving_into
+            "save",
             "skipped_train_samples",
             "train_iters",
             "vocab_size",
@@ -420,6 +424,26 @@ def _apply_critical_derived_overrides(ans: Namespace, *, base: Namespace, traine
         ans.tokenizer_model = ans.hf_checkpoint
     if "mtp_num_layers" in trainer.overrides:
         resolve_mtp_num_layers(ans)
+    _resolve_moe_permute_fusion(ans, trainer=trainer)
+
+
+def _resolve_moe_permute_fusion(ans: Namespace, *, trainer: MegatronTrainerConfig) -> None:
+    """A trainer that sets one of --moe-permute-fusion / --no-moe-permute-fusion replaces the run's other.
+
+    A policy's model args (e.g. from ``compute_model_args_overrides``) carry one of the pair, while the base
+    command line may carry the other from another policy's model script. Keeping both would leave raw Megatron
+    on the fused permute and Bridge off it.
+    """
+    overridden = {"moe_permute_fusion", "no_moe_permute_fusion"} & set(trainer.overrides)
+    if overridden == {"no_moe_permute_fusion"} and ans.no_moe_permute_fusion:
+        ans.moe_permute_fusion = False
+    elif overridden == {"moe_permute_fusion"} and ans.moe_permute_fusion:
+        ans.no_moe_permute_fusion = False
+    elif len(overridden) == 2:
+        assert not (ans.moe_permute_fusion and ans.no_moe_permute_fusion), (
+            f"--megatron-config trainer {trainer.trainer_id!r} sets both moe_permute_fusion and "
+            f"no_moe_permute_fusion, which contradict each other"
+        )
 
 
 def resolve_mtp_num_layers(args: Namespace) -> None:
@@ -488,14 +512,10 @@ def resolve_args_checkpoint_load(args: Namespace, *, role: str) -> bool:
 
 
 def has_megatron_checkpoint(load_dir: str | None, ckpt_step: int | None = None) -> bool:
-    return (
-        load_dir is not None
-        and os.path.exists(load_dir)
-        and (
-            os.path.exists(os.path.join(load_dir, "latest_checkpointed_iteration.txt"))
-            or (ckpt_step is not None and os.path.isdir(os.path.join(load_dir, f"iter_{ckpt_step:07d}")))
-        )
-    )
+    if find_tracked_checkpoint(load_dir) is not None:
+        return True
+    selected = find_tracked_checkpoint(load_dir, iteration=ckpt_step) if ckpt_step is not None else None
+    return selected is not None and selected.directory.is_dir()
 
 
 def has_hf_checkpoint(load_dir: str | None) -> bool:

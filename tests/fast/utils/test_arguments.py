@@ -33,6 +33,7 @@ from miles.backends.torchtitan_utils.arguments import build_torchtitan_parser
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.router.backend import RouterKind
+from miles.utils import arguments as arguments_module
 from miles.utils.args.configs.router import RouterConfig
 from miles.utils.args.schema import A, Arg, BaseConfig
 from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
@@ -68,6 +69,7 @@ from miles.utils.arguments import (
     validate_miles_ext_kernels_args,
     validate_skip_actor_forward_only,
 )
+from miles.utils.checkpoint_service.manifest import commit_step
 from miles.utils.env_report.redaction import _SECRET_ARG_NAMES, _SECRET_ENV_VAR_PATTERN
 from miles.utils.ft_utils.health_checker import SimpleHealthCheckerConfig
 from miles.utils.function_registry import function_registry
@@ -4740,6 +4742,12 @@ def test_checkpoint_decay_rejects_megatron_save_retain_interval() -> None:
         miles_validate_args(_parse_megatron_args(decay_args + ["--save-retain-interval", "20"]))
 
 
+def test_async_save_without_the_persistent_worker_is_refused() -> None:
+    """Megatron would silently turn async saving off, making every save block training."""
+    with pytest.raises(ValueError, match="--async-save requires --use-persistent-ckpt-worker"):
+        parse_megatron_test_config("--save", "/checkpoints/run", "--async-save")
+
+
 @pytest.mark.parametrize("backend", ["fsdp", "torchtitan"])
 @pytest.mark.parametrize("detach_heads", [True, False])
 def test_native_backends_own_the_mtp_detach_heads_argument(
@@ -4967,6 +4975,77 @@ class TestWeightUpdateCheckOnTrainedLoad:
 
         assert not args.lora_sync_sends_base
 
+    @pytest.mark.parametrize("step", [0, 25])
+    def test_a_torchtitan_checkpoint_turns_the_check_off(self, tmp_path: Path, step: int):
+        step_dir = tmp_path / "torchtitan" / "actor" / "checkpoint" / f"step-{step}"
+        step_dir.mkdir(parents=True)
+        (step_dir / ".metadata").touch()
+
+        assert not self._check_enabled_after(tmp_path, trainers=[self._trainer()])
+
+    def test_a_torchtitan_incomplete_or_non_actor_step_keeps_the_check(self, tmp_path: Path):
+        """DCP writes .metadata last, so a partial step dir or a ref dir is not a resumable actor checkpoint."""
+        (tmp_path / "torchtitan" / "actor" / "checkpoint" / "step-25").mkdir(parents=True)
+        (tmp_path / "torchtitan" / "actor" / "checkpoint" / "step-tmp").mkdir(parents=True)
+        (tmp_path / "torchtitan" / "actor" / "checkpoint" / "step-tmp" / ".metadata").touch()
+        ref_step = tmp_path / "torchtitan" / "ref" / "checkpoint" / "step-1"
+        ref_step.mkdir(parents=True)
+        (ref_step / ".metadata").touch()
+
+        assert self._check_enabled_after(tmp_path, trainers=[self._trainer()])
+
+    def test_a_torchtitan_parse_path_turns_the_check_off_for_inplace_and_checkpoint_service_loads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(torch, "__version__", "2.14.0")  # the backend's floor; CI's torch is older
+
+        def parse(load_dir: Path, extra: list[str] | None = None):
+            argv = [
+                "test",
+                "--train-backend",
+                "torchtitan",
+                "--rollout-batch-size",
+                "2",
+                "--num-rollout",
+                "1",
+                "--actor-num-gpus-per-node",
+                "1",
+                "--rollout-max-response-len",
+                "1024",
+                "--check-weight-update-equal",
+                "--load",
+                str(load_dir),
+                *(extra or []),
+            ]
+            monkeypatch.setattr(sys, "argv", argv)
+            args, _ = parse_args_and_get_parser()
+            return args
+
+        inplace = tmp_path / "inplace"
+        assert parse(inplace).check_weight_update_equal
+
+        step_dir = inplace / "torchtitan" / "actor" / "checkpoint" / "step-25"
+        step_dir.mkdir(parents=True)
+        (step_dir / ".metadata").touch()
+        assert not parse(inplace).check_weight_update_equal
+
+        # With the checkpoint service, prepare_checkpointer_args resolves --load to the committed attempt dir
+        # before requested_load is captured, so the same check disables the equality check on resume.
+        svc_root = tmp_path / "svc"
+        attempt = svc_root / "step_000000025" / "run-000"
+        svc_step = attempt / "torchtitan" / "actor" / "checkpoint" / "step-25"
+        svc_step.mkdir(parents=True)
+        (svc_step / ".metadata").touch()
+        commit_step(svc_root, step=25, attempt="run-000", run_uuid="run", parts=["rollout", "actor"], files={})
+
+        plugin_args = [
+            "--save",
+            str(svc_root),
+            "--custom-checkpointer-path",
+            "miles.utils.checkpoint_service.plugin.create_checkpointer",
+        ]
+        assert not parse(svc_root, extra=plugin_args).check_weight_update_equal
+
 
 class TestValidateCompileWarmup:
     def test_the_torchtitan_parse_path_reads_every_argument_it_checks(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5183,3 +5262,207 @@ class TestMultimodalTokenSpaceProcessingArgs:
             _check_multimodal_token_space_processing_args(
                 args, sglang=SglangConfig(models=[actor], base_args=self._SUPPORTED)
             )
+
+
+class TestNonGpuWholeHostArgValidation:
+    """Whole-host non-GPU topology checks run at parse time for disk-delta so invalid runs fail before Ray starts."""
+
+    @staticmethod
+    def _torchtitan_argv(tmp_path: Path, *extra: str, mode: str = "disk-delta") -> list[str]:
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3", "num_hidden_layers": 2}))
+        mode_args = (
+            [
+                "--update-weight-disk-dir",
+                str(tmp_path / "shared"),
+                "--update-weight-local-checkpoint-dir",
+                str(tmp_path / "local"),
+            ]
+            if mode == "disk-delta"
+            else []
+        )
+        return [
+            "test",
+            "--train-backend",
+            "torchtitan",
+            "--hf-checkpoint",
+            str(tmp_path),
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+            "--seq-length",
+            "4096",
+            "--update-weight-transfer-mode",
+            mode,
+            *mode_args,
+            *extra,
+        ]
+
+    @pytest.mark.parametrize(
+        ("rollout_num_gpus", "yaml_body"),
+        [
+            ("8", None),
+            (
+                "16",
+                "sglang:\n"
+                "  - name: default\n"
+                "    server_groups:\n"
+                "      - worker_type: placeholder\n"
+                "        num_gpus: 8\n"
+                "        num_gpus_per_engine: 4\n"
+                "      - worker_type: regular\n"
+                "        num_gpus: 8\n"
+                "        num_gpus_per_engine: 8\n",
+            ),
+        ],
+    )
+    def test_full_parse_accepts_valid_tpu_disk_delta_whole_host_layouts(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rollout_num_gpus: str, yaml_body: str | None
+    ) -> None:
+        extra = [
+            "--actor-num-nodes",
+            "1",
+            "--actor-num-gpus-per-node",
+            "8",
+            "--num-gpus-per-node",
+            "8",
+            "--rollout-num-gpus",
+            rollout_num_gpus,
+            "--rollout-num-gpus-per-engine",
+            "8",
+        ]
+        if yaml_body is not None:
+            sglang_cfg = tmp_path / "sglang_valid.yaml"
+            sglang_cfg.write_text(yaml_body)
+            extra.extend(["--sglang-config", str(sglang_cfg)])
+
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setattr(sys, "argv", self._torchtitan_argv(tmp_path, *extra))
+
+        config, _ = parse_args_and_get_parser()
+        assert config.update_weight_transfer_mode == "disk-delta"
+        if yaml_body is not None:
+            assert config.sglang_scaling.group(model_name="default", group_index=0).num_gpus == 8
+            assert config.sglang_scaling.group(model_name="default", group_index=1).gpu_offset == 8
+
+    @pytest.mark.parametrize(
+        ("extra", "yaml_body", "error_match"),
+        [
+            (
+                [
+                    "--actor-num-nodes",
+                    "1",
+                    "--actor-num-gpus-per-node",
+                    "8",
+                    "--num-gpus-per-node",
+                    "8",
+                    "--rollout-num-gpus",
+                    "8",
+                    "--rollout-num-gpus-per-engine",
+                    "4",
+                ],
+                None,
+                "Whole-slice TPU inference",
+            ),
+            (
+                [
+                    "--actor-num-nodes",
+                    "1",
+                    "--actor-num-gpus-per-node",
+                    "8",
+                    "--num-gpus-per-node",
+                    "8",
+                    "--rollout-num-gpus",
+                    "16",
+                    "--rollout-num-gpus-per-engine",
+                    "8",
+                ],
+                "sglang:\n"
+                "  - name: default\n"
+                "    server_groups:\n"
+                "      - worker_type: placeholder\n"
+                "        num_gpus: 4\n"
+                "      - worker_type: regular\n"
+                "        num_gpus: 8\n"
+                "        num_gpus_per_engine: 8\n"
+                "      - worker_type: placeholder\n"
+                "        num_gpus: 4\n",
+                r"server group 'default'\[0\] \(placeholder\) slots \(num_gpus=4, gpu_offset=0\)",
+            ),
+        ],
+    )
+    def test_full_parse_rejects_invalid_tpu_disk_delta_layouts_before_ray(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        extra: list[str],
+        yaml_body: str | None,
+        error_match: str,
+    ) -> None:
+        args = list(extra)
+        if yaml_body is not None:
+            sglang_cfg = tmp_path / "sglang_unaligned.yaml"
+            sglang_cfg.write_text(yaml_body)
+            args.extend(["--sglang-config", str(sglang_cfg)])
+
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setattr(sys, "argv", self._torchtitan_argv(tmp_path, *args))
+
+        with pytest.raises(ValueError, match=error_match):
+            parse_args_and_get_parser()
+
+    def test_full_parse_skips_whole_host_checks_for_gpu_and_tpu_ici(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        # On GPU, sub-slice disk-delta engines remain allowed.
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "GPU")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            self._torchtitan_argv(
+                tmp_path,
+                "--actor-num-nodes",
+                "1",
+                "--actor-num-gpus-per-node",
+                "8",
+                "--num-gpus-per-node",
+                "8",
+                "--rollout-num-gpus",
+                "8",
+                "--rollout-num-gpus-per-engine",
+                "4",
+            ),
+        )
+        config, _ = parse_args_and_get_parser()
+        assert config.rollout_num_gpus_per_engine == 4
+
+        # On TPU with ICI shared-slice, sub-slice engines remain allowed.
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setenv("MILES_TPU_SHARED_SLICE", "0,8,localhost:30108")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            self._torchtitan_argv(
+                tmp_path,
+                "--actor-num-nodes",
+                "1",
+                "--actor-num-gpus-per-node",
+                "4",
+                "--num-gpus-per-node",
+                "4",
+                "--rollout-num-gpus",
+                "4",
+                "--rollout-num-gpus-per-engine",
+                "2",
+                mode="ici",
+            ),
+        )
+        ici_config, _ = parse_args_and_get_parser()
+        assert ici_config.update_weight_transfer_mode == "ici"
