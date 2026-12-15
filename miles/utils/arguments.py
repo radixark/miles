@@ -1789,6 +1789,15 @@ def miles_validate_args(args):
             "--check-weight-update-replay-dir is untested with LoRA: the reload path loads base weights, "
             "and an adapter-only update never rewrites them"
         )
+        assert args.megatron_to_hf_mode == "raw" or (
+            getattr(
+                load_hf_config(args.hf_checkpoint), "quantization_config", None
+            )  # config-access-exempt: unquantized HF checkpoints omit quantization_config
+            is None
+        ), (
+            "--check-weight-update-replay-dir with --megatron-to-hf-mode bridge needs an unquantized "
+            "--hf-checkpoint: the bridge export does not quantize the way the sync does"
+        )
 
     # always true on offload for colocate at the moment.
     assert (
