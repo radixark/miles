@@ -482,7 +482,7 @@ def _optim_config(args: TrainerConfig) -> Optim.Config:
 
 
 def _checkpointer_config(args: TrainerConfig, *, dump_subdir: str, with_lora: bool) -> TiedCheckpointManager.Config:
-    resume_from = latest_torchtitan_step_dir(args.backend.load, dump_subdir) if args.backend.load else None
+    resume_from = latest_torchtitan_step_dir(args.backend.load, dump_subdir)
     if with_lora:
         _assert_lora_not_resumed_by_checkpointer(args, dump_subdir, resume_from)
         resume_from = None
@@ -503,7 +503,7 @@ def _checkpointer_config(args: TrainerConfig, *, dump_subdir: str, with_lora: bo
 
 def _assert_lora_not_resumed_by_checkpointer(args: TrainerConfig, dump_subdir: str, load_step: str | None) -> None:
     # torchtitan's checkpointer resumes from the latest step dir under --save whatever initial_load_path says
-    save_step = args.backend.save and latest_torchtitan_step_dir(args.backend.save, dump_subdir)
+    save_step = latest_torchtitan_step_dir(args.backend.save, dump_subdir)
     if save_step:
         raise ValueError(
             f"--save holds the torchtitan checkpoint {save_step}, which torchtitan's checkpointer would resume from "

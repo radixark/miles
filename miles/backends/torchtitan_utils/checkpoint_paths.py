@@ -9,7 +9,7 @@ def latest_torchtitan_step_dir(load_root: str | Path | None, dump_subdir: str = 
 
     DCP writes ``.metadata`` last, so step directories without it are half-written and ignored.
     """
-    if load_root is None:
+    if not load_root:
         return None
     folder = os.path.join(os.fspath(load_root), "torchtitan", dump_subdir, "checkpoint")
     if not os.path.isdir(folder):

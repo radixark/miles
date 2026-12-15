@@ -121,8 +121,9 @@ def test_a_load_hides_the_save_folder_so_the_step_load_names_wins(titan_actor_mo
     assert checkpointer.folder == folder
 
 
-def test_latest_torchtitan_step_dir_picks_highest_completed_numeric_step(tmp_path: Path):
+def test_latest_torchtitan_step_dir_picks_highest_completed_numeric_step(tmp_path: Path, monkeypatch):
     assert latest_torchtitan_step_dir(None) is None
+    assert latest_torchtitan_step_dir("") is None
     assert latest_torchtitan_step_dir(tmp_path) is None
 
     ckpt_dir = tmp_path / "torchtitan" / "actor" / "checkpoint"
@@ -138,4 +139,6 @@ def test_latest_torchtitan_step_dir_picks_highest_completed_numeric_step(tmp_pat
             (ckpt_dir / name / ".metadata").touch()
 
     assert latest_torchtitan_step_dir(tmp_path) == str(ckpt_dir / "step-10")
+    monkeypatch.chdir(tmp_path)
+    assert latest_torchtitan_step_dir("") is None
     assert latest_torchtitan_step_dir(tmp_path, dump_subdir="ref") is None
