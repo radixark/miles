@@ -28,7 +28,19 @@ def _atomic_write(path: Path, *, mode: Literal["w", "wb"], write: Callable[[IO[A
             write(file)
             # mkstemp opens 0600, which leaves a file one uid wrote unreadable to the next one
             os.fchmod(file.fileno(), 0o644)
+            # without it a power loss can publish the new name over an empty file
+            file.flush()
+            os.fsync(file.fileno())
         os.replace(temporary, path)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
+
+
+def fsync_path(path: str | Path) -> None:
+    """fsync a file, or a directory so the names created in it survive a power loss."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)

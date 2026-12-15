@@ -1,0 +1,120 @@
+from concurrent.futures import Future
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+from miles.backends.training_utils.torch_native import actor as torch_native_actor
+
+
+class _Checkpointer:
+    """torchtitan's checkpointer as the actor drives it: ``folder`` is read when a save starts; an async save leaves
+    ``save_future`` set."""
+
+    def __init__(self, folder: str, *, async_save: bool) -> None:
+        self.folder = folder
+        self.async_save = async_save
+        self.save_future: Future | None = None
+        self.futures: list[Future] = []
+        self.saves: list[tuple[str, bool]] = []
+
+    def save(self, *, last_step: bool) -> bool:
+        self.maybe_wait_for_saving()  # torchtitan waits for (and re-raises) its previous async write first
+        self.saves.append((self.folder, last_step))
+        if self.async_save:
+            self.save_future = Future()
+            self.futures.append(self.save_future)
+        return True
+
+    def maybe_wait_for_saving(self) -> None:
+        if self.save_future is not None:
+            future, self.save_future = self.save_future, None
+            future.result()
+
+
+def _actor(titan_actor_module: ModuleType, save: Path, *, async_save: bool):
+    actor_type = titan_actor_module.TorchtitanTrainRayActor
+    actor = actor_type.__new__(actor_type)
+    actor.args = SimpleNamespace(
+        debug_rollout_only=False,
+        lora_rank=0,
+        lora_adapter_path=None,
+        backend=SimpleNamespace(save=str(save), async_save=async_save),
+    )
+    checkpointer = _Checkpointer(str(save / "torchtitan" / "actor" / "checkpoint"), async_save=async_save)
+    actor.trainer = SimpleNamespace(
+        engine=SimpleNamespace(
+            checkpointer=checkpointer, save_checkpoint=lambda *, last_step: checkpointer.save(last_step=last_step)
+        )
+    )
+    return actor, checkpointer
+
+
+@pytest.fixture
+def single_rank(monkeypatch):
+    monkeypatch.setattr(torch_native_actor, "_true_on_every_rank", lambda flag: flag)
+    # rank 0 also writes the published weight version, which these tests do not cover
+    monkeypatch.setattr(torch_native_actor.dist, "get_rank", lambda: 1)
+
+
+def test_a_save_into_a_subdirectory_leaves_the_checkpointer_folder_alone(titan_actor_module, tmp_path):
+    actor, checkpointer = _actor(titan_actor_module, tmp_path, async_save=False)
+    folder = checkpointer.folder
+
+    pending = actor._save_checkpoint(7, save_root=str(tmp_path / "step_000000007" / "run-ab"))
+
+    assert pending is None
+    assert checkpointer.saves == [
+        (str(tmp_path / "step_000000007" / "run-ab" / "torchtitan" / "actor" / "checkpoint"), True)
+    ]
+    assert checkpointer.folder == folder
+
+
+def test_a_save_into_the_save_root_writes_where_the_checkpointer_points(titan_actor_module, tmp_path):
+    actor, checkpointer = _actor(titan_actor_module, tmp_path, async_save=False)
+
+    actor._save_checkpoint(7, save_root=actor.args.backend.save)
+
+    assert checkpointer.saves == [(checkpointer.folder, True)]
+
+
+def test_an_async_save_is_finalized_only_once_torchtitan_finished_writing(titan_actor_module, tmp_path, single_rank):
+    actor, checkpointer = _actor(titan_actor_module, tmp_path, async_save=True)
+
+    actor.save_model(7, save_subdir="step_000000007/run-ab")
+
+    [(_, last_step)] = checkpointer.saves
+    # torchtitan writes a last-step save synchronously
+    assert last_step is False
+    assert actor.finalize_save() is False
+    checkpointer.futures[-1].set_result(None)
+    assert actor.finalize_save() is True
+
+
+def test_a_failed_async_write_is_lost_once_and_the_next_save_still_works(titan_actor_module, tmp_path, single_rank):
+    actor, checkpointer = _actor(titan_actor_module, tmp_path, async_save=True)
+    actor.save_model(7, save_subdir="step_000000007/run-ab")
+    checkpointer.futures[-1].set_exception(OSError("disk full"))
+
+    with pytest.raises(RuntimeError, match="async checkpoint write failed"):
+        actor.finalize_save()
+
+    actor.save_model(8, save_subdir="step_000000008/run-cd")
+    checkpointer.futures[-1].set_result(None)
+    assert actor.finalize_save() is True
+
+
+def test_a_load_hides_the_save_folder_so_the_step_load_names_wins(titan_actor_module, tmp_path):
+    checkpointer = _Checkpointer(str(tmp_path / "torchtitan" / "actor" / "checkpoint"), async_save=False)
+    folder = checkpointer.folder
+    seen_folders = []
+    engine = SimpleNamespace(
+        checkpointer=checkpointer, load_checkpoint=lambda: seen_folders.append(checkpointer.folder)
+    )
+
+    titan_actor_module._load_initial_checkpoint(engine, load=str(tmp_path / "load"))
+    titan_actor_module._load_initial_checkpoint(engine, load=None)
+
+    assert seen_folders[0] != folder and not Path(seen_folders[0]).exists()
+    assert seen_folders[1] == folder
+    assert checkpointer.folder == folder

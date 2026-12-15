@@ -289,17 +289,22 @@ def test_save_model_does_not_manage_lifecycle(actor_module, monkeypatch):
     )
     worker.role = "actor"
     worker._heartbeat = Mock()
-    worker.model = object()
+    worker.model = [SimpleNamespace(lora_attached=False)]
     worker.optimizer = object()
     worker.opt_param_scheduler = object()
     worker.adapter_slots = None
     worker._schedule_first_rollout = 0
+    worker._async_save_root = None
+    worker._unsynced_save = None
     worker.wake_up = Mock()
     worker.sleep = Mock()
     save = Mock()
     reload_groups = Mock()
     destroy_groups = Mock()
+    fsync_save_metadata = Mock()
     monkeypatch.setattr(actor_module, "save", save)
+    monkeypatch.setattr(actor_module, "fsync_save_metadata", fsync_save_metadata)
+    monkeypatch.setattr(actor_module.dist, "get_rank", lambda: 0)
     monkeypatch.setattr(actor_module, "reload_process_groups", reload_groups)
     monkeypatch.setattr(actor_module, "destroy_process_groups", destroy_groups)
 
@@ -314,6 +319,8 @@ def test_save_model_does_not_manage_lifecycle(actor_module, monkeypatch):
         adapter_slots=None,
         schedule_first_rollout=0,
     )
+    # a synchronous save is finished when save() returns, so it is made durable then
+    fsync_save_metadata.assert_called_once_with(worker.args.backend.save, 6)
     worker.wake_up.assert_not_called()
     worker.sleep.assert_not_called()
     reload_groups.assert_not_called()
@@ -331,13 +338,18 @@ def test_force_sync_save_overlaps_hf_export_with_async_checkpoint(actor_module, 
     )
     worker.role = "actor"
     worker._heartbeat = Mock()
-    worker.model = object()
+    worker.model = [SimpleNamespace(lora_attached=False)]
     worker.optimizer = object()
     worker.opt_param_scheduler = object()
     worker.snapshot_publisher = object()
     worker.adapter_slots = None
     worker._schedule_first_rollout = 0
+    worker._async_save_root = None
+    worker._unsynced_save = None
     events = []
+    monkeypatch.setattr(actor_module, "fsync_save_metadata", lambda root, rollout_id: events.append("fsync"))
+    monkeypatch.setattr(actor_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(actor_module, "is_empty_async_queue", lambda: True)
 
     monkeypatch.setattr(actor_module, "save", lambda *_args, **_kwargs: events.append("save"))
 
@@ -350,7 +362,8 @@ def test_force_sync_save_overlaps_hf_export_with_async_checkpoint(actor_module, 
 
     worker.save_model(6, force_sync=True)
 
-    assert events == ["finalize", "save", "save_hf", "finalize"]
+    # the Megatron metadata is written by the finalize, so it is fsynced after it, before the save reports finished
+    assert events == ["finalize", "save", "save_hf", "finalize", "fsync"]
 
 
 @pytest.mark.parametrize("asleep", [False, True])
@@ -911,7 +924,7 @@ class _RecordingWeightUpdater:
     def verify_engine_version(self, rollout_engines: list[Any], *, weight_version: int) -> None:
         pass
 
-    def update_weights(self, weight_version: int) -> None:
+    def update_weights(self, weight_version: int, export_dir: str | None = None) -> None:
         assert self.active_receiver_pool is not None
         self.update_weights_calls += 1
 
@@ -1296,3 +1309,77 @@ def test_actor_weight_getter_forwards_companion_selection_to_live_source(
     if use_tms_backup:
         expected["translate_gpu_to_cpu"] = True
     worker._named_actor_weights.assert_called_once_with(**expected)
+
+
+def test_save_model_writes_and_finalizes_into_its_subdir_and_restores_the_save_root(actor_module, monkeypatch):
+    worker = object.__new__(actor_module.MegatronTrainRayActor)
+    worker.args = make_trainer_args(
+        async_save=True,
+        custom_megatron_post_save_hook_path=None,
+        debug_rollout_only=False,
+        save_hf=None,
+        save="/ckpt/run",
+    )
+    worker.role = "actor"
+    worker._heartbeat = Mock()
+    worker.model = [SimpleNamespace(lora_attached=False)]
+    worker.optimizer = worker.opt_param_scheduler = object()
+    worker.adapter_slots = None
+    worker._schedule_first_rollout = 0
+    worker._async_save_root = None
+    worker._unsynced_save = None
+    worker._asleep = False
+    fsynced = []
+    monkeypatch.setattr(
+        actor_module, "fsync_save_metadata", lambda root, rollout_id: fsynced.append((root, rollout_id))
+    )
+    monkeypatch.setattr(actor_module.dist, "get_rank", lambda: 0)
+    seen_save_roots = []
+    finalize_roots = []
+    monkeypatch.setattr(actor_module, "save", lambda args, *_a, **_k: seen_save_roots.append(args.backend.save))
+    # Megatron's finalize closure reads args.save when it runs, not when the save is scheduled
+    monkeypatch.setattr(
+        actor_module, "maybe_finalize_async_save", lambda **_k: finalize_roots.append(worker.args.backend.save)
+    )
+
+    worker.save_model(6, save_subdir="step_000000006/run-002")
+    worker.save_model(7)
+
+    assert seen_save_roots == ["/ckpt/run/step_000000006/run-002", "/ckpt/run"]
+    # before each save, the pending one finalizes under the root it wrote to
+    assert finalize_roots == ["/ckpt/run", "/ckpt/run/step_000000006/run-002"]
+    assert worker.args.backend.save == "/ckpt/run"
+
+    # a non-blocking poll finalizes under the save's root too
+    monkeypatch.setattr(actor_module, "is_empty_async_queue", lambda: True)
+    worker.save_model(8, save_subdir="step_000000008/run-003")
+    assert worker.finalize_save(wait=False)
+    assert finalize_roots[-1] == "/ckpt/run/step_000000008/run-003"
+    assert fsynced[-1] == ("/ckpt/run/step_000000008/run-003", 8)
+    assert worker.args.backend.save == "/ckpt/run"
+
+
+def test_an_offloaded_trainer_finalizes_with_its_process_groups_and_memory_back(actor_module, monkeypatch):
+    """The committer finalizes after a weight update, while a colocated trainer is offloaded."""
+    worker = object.__new__(actor_module.MegatronTrainRayActor)
+    worker.args = make_trainer_args(async_save=True, save="/ckpt/run")
+    worker._async_save_root = None
+    worker._unsynced_save = None
+    worker._asleep = True
+    events = []
+
+    class _Disabled:
+        def __enter__(self):
+            events.append("saver disabled")
+
+        def __exit__(self, *exc):
+            events.append("saver restored")
+
+    monkeypatch.setattr(actor_module.torch_memory_saver, "disable", _Disabled)
+    monkeypatch.setattr(actor_module, "reload_process_groups", lambda: events.append("groups reloaded"))
+    monkeypatch.setattr(actor_module, "destroy_process_groups", lambda: events.append("groups destroyed"))
+    monkeypatch.setattr(actor_module, "maybe_finalize_async_save", lambda **_k: events.append("finalize"))
+    monkeypatch.setattr(actor_module, "is_empty_async_queue", lambda: False)
+
+    assert not worker.finalize_save(wait=False)
+    assert events == ["groups reloaded", "saver disabled", "finalize", "saver restored", "groups destroyed"]
