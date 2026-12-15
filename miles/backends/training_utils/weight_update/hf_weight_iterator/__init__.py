@@ -66,6 +66,9 @@ class HfWeightIteratorBase(ABC):
     # The least gathered, most spread placement this implementation can produce; None gathers what is required
     # and never spreads.
     forced_placement: ClassVar[WeightUpdatePlacement | None] = None
+    # True when each rank yields only its own experts for an engine that takes them from it, whatever the
+    # placement says: the ranks then stream different buckets.
+    yields_rank_local_experts: bool = False
 
     def __init__(
         self,
