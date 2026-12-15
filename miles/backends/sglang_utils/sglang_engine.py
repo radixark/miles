@@ -152,7 +152,8 @@ def _compute_server_args(
 
     if worker_type == WorkerType.PREFILL:
         kwargs["disaggregation_mode"] = WorkerType.PREFILL.value
-        kwargs.setdefault("load_balance_method", "round_robin")
+        if base_args.get("load_balance_method", "auto") == "auto":
+            kwargs["load_balance_method"] = "round_robin"
         assert (
             disaggregation_bootstrap_port is not None
         ), "disaggregation_bootstrap_port must be set for prefill worker"
