@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
@@ -92,7 +93,7 @@ class WeightTransferProtocol(ABC):
     def after_engines_resumed(self) -> None:  # noqa: B027 — optional hook
         """Hook once the engines have applied every bucket and resumed generation."""
 
-    def engine_weights_writer(self, export_dir: str, format: str) -> "EngineWeightsWriter":
+    def engine_weights_writer(self, export_dir: Path, format: str) -> "EngineWeightsWriter":
         """This rank's writer of an engine weights export in ``format``, one of ``engine_weights_formats``, for the
         update about to run."""
         raise NotImplementedError
