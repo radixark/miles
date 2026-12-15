@@ -195,7 +195,7 @@ class WeightUpdater:
                 export_dir, rank=dist.get_rank(), world_size=dist.get_world_size()
             )
         else:
-            self._weights_export = self.protocol.engine_weights_writer(export_dir, export_format)
+            self._weights_export = self.protocol.engine_weights_writer(Path(export_dir), export_format)
         return self._weights_export
 
     def _sync(self, weight_version: int, writer: EngineWeightsWriter | None) -> None:

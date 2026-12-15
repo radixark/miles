@@ -125,6 +125,8 @@ class PeriodicCheckpointer:
             return
         await self._save_parts(rollout_id, external_save or is_last, None)
         if args.keep_recent_checkpoints is not None:
+            # pruning may remove the step an export is still writing into
+            await self._settle_export(wait=True)
             await asyncio.to_thread(
                 checkpoint_decay.prune_checkpoints,
                 args.save,
@@ -143,7 +145,13 @@ class PeriodicCheckpointer:
         weights_dir = Path(self._args.save) / f"iter_{rollout_id:07d}" / ENGINE_WEIGHTS_DIRNAME
         # a step saved again (a rollback) replaces its checkpoint, so its old export goes too
         await asyncio.to_thread(shutil.rmtree, weights_dir, ignore_errors=True)
-        await asyncio.to_thread(prepare_engine_weights_dir, weights_dir, hf_checkpoint=self._args.hf_checkpoint)
+        try:
+            await asyncio.to_thread(prepare_engine_weights_dir, weights_dir, hf_checkpoint=self._args.hf_checkpoint)
+        except OSError:
+            # like the checkpoint service, a failed export never fails training
+            logger.exception(f"checkpoint: the engine weights export of rollout {rollout_id} could not start")
+            await asyncio.to_thread(shutil.rmtree, weights_dir, ignore_errors=True)
+            return None
         self._pending_export = weights_dir
         return str(weights_dir)
 
