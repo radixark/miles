@@ -92,6 +92,7 @@ def _args(**overrides) -> Namespace:
         dump_details=None,
         multi_lora=False,
         multimodal_keys=None,
+        multimodal_token_space_processing=False,
     )
     return Namespace(**{**base, **overrides})
 
@@ -644,7 +645,12 @@ def test_lora_targets_bypass_megatrons_native_spec(monkeypatch):
     assert args.lora_adapter_targets == ["q_proj"]
 
 
-def _config_args(*, update_weight_transfer_mode: str = "broadcast", **overrides: object) -> Namespace:
+def _config_args(
+    *,
+    update_weight_transfer_mode: str = "broadcast",
+    multimodal_token_space_processing: bool = False,
+    **overrides: object,
+) -> Namespace:
     base = dict(
         optimizer="adam",
         titan_model_name="qwen3",
@@ -682,6 +688,7 @@ def _config_args(*, update_weight_transfer_mode: str = "broadcast", **overrides:
         backend=TorchtitanArgsNamespace(**{**base, **overrides}),
         true_on_policy_mode=False,
         update_weight_transfer_mode=update_weight_transfer_mode,
+        multimodal_token_space_processing=multimodal_token_space_processing,
     )
 
 
@@ -845,12 +852,14 @@ def test_sliding_window_layers_get_tpu_flash_attention_with_their_window(on_tpu)
     assert convert_config_type(inner[0], UlyssesTpuFlashInnerAttention).window_size == 128
 
 
-@pytest.mark.parametrize("tpu", [True, False], ids=["tpu", "gpu"])
-def test_tpu_trains_the_language_model_alone_but_reads_the_multimodal_checkpoint(
-    request, tmp_path, single_gpu_dims, tpu
+@pytest.mark.parametrize(
+    ("tpu", "token_space"), [(True, False), (False, False), (False, True)], ids=["tpu", "gpu", "gpu-token-space"]
+)
+def test_the_language_model_trains_alone_where_the_encoders_do_not_but_reads_the_multimodal_checkpoint(
+    request, tmp_path, single_gpu_dims, tpu, token_space
 ):
     """Built for the trained model alone, the adapter would read text-only HF names from the multimodal checkpoint,
-    find none, and leave the language model at its random init."""
+    find none, and leave the language model at its random init. Token space runs the frozen tower instead."""
     from torchtitan.models.qwen3_5.state_dict_adapter import Qwen35StateDictAdapter
 
     from miles.backends.torchtitan_utils.config import build_trainer_config
@@ -858,12 +867,17 @@ def test_tpu_trains_the_language_model_alone_but_reads_the_multimodal_checkpoint
     if tpu:
         request.getfixturevalue("on_tpu")
     config = build_trainer_config(
-        _config_args(titan_model_name="qwen3_5", titan_model_flavor="debugmodel"),
+        _config_args(
+            titan_model_name="qwen3_5",
+            titan_model_flavor="debugmodel",
+            multimodal_token_space_processing=token_space,
+        ),
         hf_assets_path=_checkpoint_dir(tmp_path, tie_word_embeddings=False),
         lr_total_steps=1,
         dump_subdir="x",
     )
-    assert (config.model.vision_encoder is None) == tpu
+    assert (config.model.vision_encoder is None) == (tpu or token_space)
+    assert config.frozen_vision_tower == token_space
     assert Qwen35StateDictAdapter(config.checkpoint_model, None).hf_language_model_prefix == "model.language_model"
 
 
@@ -903,10 +917,163 @@ def test_tpu_gated_delta_layers_refuse_tensor_parallelism(on_tpu):
     build_model_config(_config_args(), parallelism=ParallelismConfig(tensor_parallel_degree=2))
 
 
+def test_torchtitan_reads_media_only_through_token_space(monkeypatch):
+    """Without token space the trainer dropped the images and trained on placeholder tokens alone."""
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="needs --multimodal-token-space-processing"):
+        validate_torchtitan_args(_args(titan_model_name="qwen3_5", multimodal_keys={"image": "images"}))
+    validate_torchtitan_args(
+        _args(titan_model_name="qwen3_5", multimodal_keys={"image": "images"}, multimodal_token_space_processing=True)
+    )
+
+
+def test_the_frozen_tower_refuses_a_model_that_never_reads_media(tmp_path, single_gpu_dims):
+    """A text-only model never calls _prepare_multimodal_embeds, so the tower's rows would be dropped silently."""
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.config import build_trainer_config
+    from miles.backends.torchtitan_utils.frozen_vision_tower import attach_frozen_vision_tower
+
+    with pytest.raises(ValueError, match="needs a torchtitan multimodal model"):
+        build_trainer_config(
+            _config_args(titan_model_name="qwen3", multimodal_token_space_processing=True),
+            hf_assets_path=_checkpoint_dir(tmp_path, tie_word_embeddings=False),
+            lr_total_steps=1,
+            dump_subdir="x",
+        )
+    with pytest.raises(ValueError, match="needs a torchtitan multimodal model"):
+        attach_frozen_vision_tower(torch.nn.Linear(1, 1), hf_checkpoint="unused", device=torch.device("cpu"))
+
+
+def test_torch_native_actor_fetches_mrope_positions_into_microbatch(monkeypatch):
+    """Both log-prob and train key lists must fetch mrope_position_ids so _multimodal_inputs forwards them."""
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.trainer import TitanTrainer
+    from miles.backends.training_utils.data import context_parallel
+    from miles.backends.training_utils.data import rollout as data_utils
+    from miles.backends.training_utils.torch_native.actor import (
+        FORWARD_ONLY_KEYS,
+        TRAIN_KEYS,
+        TorchNativeTrainRayActor,
+    )
+
+    state = SimpleNamespace(cp=SimpleNamespace(rank=0, size=1), tp=SimpleNamespace(rank=0, size=1))
+    monkeypatch.setattr(data_utils, "get_parallel_state", lambda: state)
+    monkeypatch.setattr(context_parallel, "get_parallel_state", lambda: state)
+    monkeypatch.setattr(data_utils.current_platform, "current_device", lambda: torch.device("cpu"))
+
+    mrope = 10 + torch.arange(5).unsqueeze(1).expand(-1, 3)
+    rollout = {
+        "tokens": [torch.arange(1, 6)],
+        "loss_masks": [torch.ones(2, dtype=torch.int)],
+        "total_lengths": [5],
+        "response_lengths": [2],
+        "mrope_position_ids": [mrope],
+        "multimodal_train_inputs": [None],
+    }
+    actor = SimpleNamespace(args=SimpleNamespace(data_pad_size_multiplier=1, qkv_format="thd"))
+    trainer = SimpleNamespace(device=torch.device("cpu"))
+
+    for keys in (FORWARD_ONLY_KEYS, TRAIN_KEYS):
+        [batch] = list(
+            TorchNativeTrainRayActor._fetch_batches(actor, range(1), data_utils.DataIterator(rollout, 1), keys)
+        )
+        inputs = TitanTrainer._multimodal_inputs(trainer, batch, num_tokens=5)
+        assert torch.equal(inputs["mrope_positions"], mrope)
+
+
+@pytest.mark.parametrize("optimizer_cpu_offload", [False, True])
+def test_offload_moves_frozen_vision_towers(monkeypatch, optimizer_cpu_offload):
+    """sleep/wake_up must move the frozen vision tower even though it lives outside the decoder module tree."""
+    from miles.backends.torchtitan_utils import actor as titan_actor
+    from miles.backends.training_utils.torch_native import actor as native_actor
+
+    moved = []
+    for module in (titan_actor, native_actor):
+        monkeypatch.setattr(
+            module,
+            "move_train_state",
+            lambda modules, optimizers, *, to_host: moved.append((list(modules), list(optimizers), to_host)),
+        )
+        monkeypatch.setattr(module, "clear_memory", lambda: None)
+        monkeypatch.setattr(module, "print_memory", lambda *_a, **_k: None)
+        monkeypatch.setattr(module, "get_gloo_group", lambda: None)
+        monkeypatch.setattr(module.dist, "barrier", lambda group=None: None)
+
+    part, tower, opt = object(), object(), object()
+    actor = titan_actor.TorchtitanTrainRayActor.__new__(titan_actor.TorchtitanTrainRayActor)
+    actor.args = SimpleNamespace(
+        offload_train=True, backend=SimpleNamespace(optimizer_cpu_offload=optimizer_cpu_offload)
+    )
+    actor.model_parts, actor.optimizers, actor.extra_offload_modules = [part], [opt], [tower]
+    actor.sleep()
+
+    expected_modules = [tower] if optimizer_cpu_offload else [part, tower]
+    expected_opts = [] if optimizer_cpu_offload else [opt]
+    assert moved == [(expected_modules, expected_opts, True)]
+
+
+def test_media_rows_and_mrope_positions_become_model_inputs_padded_to_the_microbatch():
+    """Bank index i at a token takes the tower's i-th row; padding keeps text embeddings and restarts its positions."""
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.trainer import TitanTrainer
+
+    trainer = SimpleNamespace(device=torch.device("cpu"))
+    mrope = torch.arange(15).view(3, 1, 5)
+    batch = {
+        "mrope_position_ids": mrope,
+        "multimodal_train_inputs": {
+            "pixel_values": torch.ones(8, 4),
+            "image_grid_thw": torch.tensor([[1, 2, 4]]),
+            "mm_image_positions": torch.tensor([1, 2]),
+        },
+    }
+    inputs = TitanTrainer._multimodal_inputs(trainer, batch, num_tokens=7)
+
+    assert inputs["image_vision_bank_indices_T"].tolist() == [-1, 0, 1, -1, -1, -1, -1]
+    assert torch.equal(inputs["mrope_positions"][:5], mrope.squeeze(1).T)
+    assert inputs["mrope_positions"][5:].tolist() == [[0, 0, 0], [1, 1, 1]]
+    assert torch.equal(inputs["grid_thw"], batch["multimodal_train_inputs"]["image_grid_thw"])
+    assert "pixel_values_videos" not in inputs
+    assert TitanTrainer._multimodal_inputs(trainer, {"multimodal_train_inputs": None}, num_tokens=7) == {}
+
+
+def test_torch_native_embed_with_frozen_tower_replaces_placeholders_without_tower_grad():
+    """The shared torch_native helper gathers tower rows into placeholder tokens under no_grad."""
+    from miles.backends.training_utils.torch_native.multimodal import (
+        build_vision_bank_indices,
+        embed_with_frozen_tower,
+    )
+
+    emb = torch.nn.Embedding(10, 4)
+    tower_param = torch.nn.Parameter(torch.full((2, 4), 7.0))
+
+    class _Tower(torch.nn.Module):
+        def forward(self, patches, grid):
+            assert not torch.is_grad_enabled()
+            return patches * tower_param
+
+    tokens = torch.tensor([1, 2, 3, 4])
+    bank_indices = build_vision_bank_indices(torch.tensor([1, 2]), num_tokens=4)
+    out = embed_with_frozen_tower(
+        tokens,
+        embed_tokens=emb,
+        tower=_Tower(),
+        modalities=((torch.ones(2, 4), torch.tensor([[1, 2, 2]]), bank_indices), (None, None, None)),
+    )
+
+    assert torch.equal(out[0], emb.weight[1])
+    assert torch.equal(out[1:3], tower_param)
+    assert torch.equal(out[3], emb.weight[4])
+    out.sum().backward()
+    assert emb.weight.grad is not None and tower_param.grad is None
+
+
 def test_tpu_refuses_multimodal_training(monkeypatch, on_tpu):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     with pytest.raises(ValueError, match="multimodal training is not supported"):
         validate_torchtitan_args(_tpu_args(multimodal_keys={"image": "images"}))
+    with pytest.raises(ValueError, match="multimodal training is not supported"):
+        validate_torchtitan_args(_tpu_args(multimodal_token_space_processing=True))
     validate_torchtitan_args(_tpu_args())
 
 

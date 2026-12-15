@@ -423,7 +423,8 @@ def _replace_inner_attention(model: BaseModel.Config) -> None:
 
 
 def _without_multimodal_encoders(model: BaseModel.Config) -> BaseModel.Config:
-    """The language model alone, for where the encoders cannot train (`--multimodal-keys` is refused there).
+    """The language model alone, for where the encoders cannot train (`--multimodal-keys` is refused there) and for
+    token space, which runs the frozen tower outside the model (frozen_vision_tower.py).
 
     torchtitan runs each encoder on dummy inputs every step even without images; on TPU the encoder's FlexAttention
     recompiles every step and torch_remat's eager replay of its recompute aborts.
@@ -631,9 +632,17 @@ def build_trainer_config(
     if compile_backend is not None:
         _prepare_blocks_for_compile(model)
 
+    if args.multimodal_token_space_processing and not issubclass(type(model)._owner, MultimodalModel):
+        raise ValueError(
+            f"--multimodal-token-space-processing needs a torchtitan multimodal model; {type(model)._owner.__name__} "
+            "never reads media and would train on the placeholder tokens alone"
+        )
+
     # the checkpoint keeps the encoders' layout, so its adapter is built from the full config
     trained_model = (
-        model if platforms.current_platform.trains_multimodal_encoders else _without_multimodal_encoders(model)
+        model
+        if platforms.current_platform.trains_multimodal_encoders and not args.multimodal_token_space_processing
+        else _without_multimodal_encoders(model)
     )
     return TitanTrainer.Config(
         model=trained_model,
@@ -641,6 +650,7 @@ def build_trainer_config(
         hf_assets_path=hf_assets_path,
         compile_backend=compile_backend,
         true_on_policy=args.true_on_policy_mode,
+        frozen_vision_tower=args.multimodal_token_space_processing,
         params_on_device=params_on_device,
         output_dir=os.path.join(
             args.backend.save or tempfile.mkdtemp(prefix="miles-torchtitan-"), "torchtitan", dump_subdir

@@ -117,8 +117,9 @@ def prepare_rollout_data(
             multimodal_inputs,
             rollout_data["tokens"],
             mm_processor_worker_num=args.trainer_mm_processor_worker_num,
-            # Megatron-Bridge and torch-native models place their media rows and rotate by themselves.
-            with_sglang_placement=args.train_backend == "megatron" and args.megatron_to_hf_mode == "raw",
+            # Megatron-Bridge and FSDP models place their media rows and rotate by themselves.
+            with_sglang_placement=args.train_backend == "torchtitan"
+            or (args.train_backend == "megatron" and args.megatron_to_hf_mode == "raw"),
             device=current_platform.current_device(),
         )
         rollout_data["multimodal_train_inputs"] = token_space_train_inputs.multimodal_train_inputs
@@ -397,7 +398,10 @@ def get_batch(
     mrope_position_ids = batch.pop("mrope_position_ids", None)
     if mrope_position_ids is not None and (mrope_position_ids := resolved_mrope_position_ids(mrope_position_ids)):
         assert qkv_format == "thd" and not allgather_cp, "mRoPE positions need the per-sample THD CP layout"
-        batch["position_ids"] = _pack_natural_position_ids(mrope_position_ids, cu_seqlens_host)
+        # callers asking for position_ids still mark the documents with them
+        batch["mrope_position_ids" if get_position_ids else "position_ids"] = _pack_natural_position_ids(
+            mrope_position_ids, cu_seqlens_host
+        )
 
     if get_position_ids:
         position_ids_list = []

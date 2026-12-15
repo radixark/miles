@@ -10,7 +10,7 @@ from miles.backends.training_utils.data import context_parallel
 from miles.backends.training_utils.data import rollout as data_utils
 
 
-def _get_batch(monkeypatch, rollout, *, cp_rank, cp_size):
+def _get_batch(monkeypatch, rollout, *, cp_rank, cp_size, get_position_ids=False):
     state = SimpleNamespace(cp=SimpleNamespace(rank=cp_rank, size=cp_size), tp=SimpleNamespace(rank=0, size=1))
     monkeypatch.setattr(data_utils, "get_parallel_state", lambda: state)
     monkeypatch.setattr(context_parallel, "get_parallel_state", lambda: state)
@@ -19,6 +19,7 @@ def _get_batch(monkeypatch, rollout, *, cp_rank, cp_size):
         list(rollout),
         pad_multiplier=7,
         qkv_format="thd",
+        get_position_ids=get_position_ids,
     )
 
 
@@ -56,6 +57,27 @@ def test_every_cp_rank_rotates_each_token_with_its_own_position(monkeypatch, cp_
         ).view(-1)
         real = tokens != 0
         assert torch.equal(rows[real].long(), tokens[real])
+
+
+def test_callers_asking_for_position_ids_get_the_documents_and_the_mrope_positions_apart(monkeypatch):
+    """torchtitan's attention masks need each document's own positions; its rotary needs SGLang's mRoPE positions."""
+    monkeypatch.setattr(data_utils.current_platform, "current_device", lambda: torch.device("cpu"))
+    lengths = [13, 5]
+    mrope = [100 * (i + 1) + torch.arange(n).unsqueeze(1).expand(-1, 3) for i, n in enumerate(lengths)]
+    rollout = {
+        "tokens": [torch.arange(1, n + 1) for n in lengths],
+        "mrope_position_ids": mrope,
+        "loss_masks": [torch.ones(n // 2, dtype=torch.int) for n in lengths],
+        "total_lengths": lengths,
+        "response_lengths": [n // 2 for n in lengths],
+    }
+
+    batch = _get_batch(monkeypatch, rollout, cp_rank=0, cp_size=1, get_position_ids=True)
+
+    assert batch["position_ids"][0, :18].tolist() == list(range(13)) + list(range(5))
+    assert torch.equal(
+        batch["mrope_position_ids"], data_utils._pack_natural_position_ids(mrope, batch["cu_seqlens_host"])
+    )
 
 
 @pytest.mark.parametrize("cp_size", [1, 2, 4])
