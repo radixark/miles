@@ -27,6 +27,7 @@ Each model name links to its recipe page.
 | **StepFun** | [Step-5-Preview](/models/stepfun/step5) |
 | **Muse Spark** | [Muse Spark Open](/models/muse-spark/muse-spark-open) |
 | **Reflection** | [Beam-1.0-501B-A23B](/models/reflection/beam) |
+| **Amazon** | [Ergo](/models/amazon/ergo) |
 
 ## Diffusion
 

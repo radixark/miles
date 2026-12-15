@@ -204,6 +204,7 @@ def args(**overrides):
     value = {
         "run_id": 123,
         "any_event": False,
+        "rerun_only": False,
         "webhook": "https://lark.invalid",
         "dry_run": False,
         "repo": "radixark/miles",
@@ -323,6 +324,17 @@ def test_a_rerun_attempt_is_reported_and_never_rerun_again(monkeypatch):
     gh = FakeGitHub(run(run_attempt=2), [job(20, "still")], [job(19, "still")])
     HANDLER.cmd_ci_status(args(), gh)
     assert gh.rerun_calls() == [] and len(posted) == 1
+
+
+def test_rerun_only_reruns_a_failed_first_attempt_and_never_posts(monkeypatch):
+    monkeypatch.setattr(HANDLER, "post_card", lambda *values: pytest.fail("posted a card"))
+    monkeypatch.setattr(HANDLER, "analyze_failures", lambda **kwargs: pytest.fail("analyzed failures"))
+    first = FakeGitHub(run(), [job()])
+    HANDLER.cmd_ci_status(args(rerun_only=True), first)
+    assert first.rerun_calls() == [("rerun_failed_jobs", 123)]
+    final = FakeGitHub(run(run_attempt=2), [job()], [job()])
+    HANDLER.cmd_ci_status(args(rerun_only=True), final)
+    assert final.rerun_calls() == []
 
 
 def test_cancelled_and_manually_dispatched_runs_are_not_rerun(monkeypatch):
@@ -600,7 +612,7 @@ def test_failed_docker_build_posts_one_card_naming_the_failed_job_and_step(monke
     content = markdown(posted[0])
     assert "- [build-and-push](https://example/jobs/40) at `Build and push`" in content
     assert "check-upstream" not in content
-    assert "Scheduled rebuild" in json.dumps(posted[0])
+    assert "Scheduled run" in json.dumps(posted[0])
 
 
 def test_push_triggered_build_failure_names_its_branch():
@@ -668,7 +680,7 @@ def test_wheels_failure_cli_renders_one_card_without_rerunning(monkeypatch, caps
     content = markdown(card)
     assert f"- [{failed_name}](https://example/jobs/10) at `{failed_step}`" in content
     assert all(name not in content for name in ["unchanged", "finished", "notifier", "Set up job"])
-    trigger = "Scheduled rebuild" if event == "schedule" else "workflow_dispatch to main"
+    trigger = "Scheduled run" if event == "schedule" else "workflow_dispatch to main"
     assert trigger in json.dumps(card)
     assert card["card"]["body"]["elements"][-1]["behaviors"][0]["default_url"] == run()["html_url"]
     assert not gh.rerun_calls()
@@ -682,3 +694,56 @@ def test_wheels_without_failed_jobs_do_not_post(monkeypatch, conclusion):
         args(), FakeGitHub(run(name="Build Wheels", run_attempt=2), [job(conclusion=conclusion)])
     )
     assert not posted
+
+
+def test_tpu_nightly_card_names_failed_and_timed_out_rows_but_not_the_finish_job(monkeypatch, capsys):
+    failed = job(name="smoke (qwen3_5 Qwen3.6-35B-A3B)")
+    failed["steps"] = [{"name": "Run on TPU", "conclusion": "failure"}]
+    timed_out = job(40, "smoke (qwen3_30b_a3b)", "cancelled")
+    timed_out["steps"] = [{"name": "Run on TPU", "conclusion": "cancelled"}]
+    gh = FakeGitHub(
+        run(name="PR Test (TPU)", status="in_progress", conclusion=None),
+        [failed, timed_out, job(20, "smoke (qwen3_4b)", "success"), job(30, "pr-test-tpu-finish")],
+    )
+    monkeypatch.setattr(HANDLER, "GitHub", lambda *unused: gh)
+    monkeypatch.setattr(
+        sys, "argv", ["lark_notify.py", "--token", "t", "--dry-run", "tpu-nightly-failure", "--run-id", "123"]
+    )
+
+    assert HANDLER.main() == 0
+    card = json.loads(capsys.readouterr().out)
+    assert card["card"]["header"]["title"]["content"] == "miles (TPU) Nightly Test: FAIL"
+    content = markdown(card)
+    assert "- [smoke (qwen3_5 Qwen3.6-35B-A3B)](https://example/jobs/10) at `Run on TPU`" in content
+    assert "- [smoke (qwen3_30b_a3b)](https://example/jobs/40) (cancelled)" in content
+    assert "qwen3_4b" not in content and "pr-test-tpu-finish" not in content
+
+
+def test_tpu_nightly_success_card_lists_passed_rows_with_durations(monkeypatch, capsys):
+    passed = job(20, "smoke (qwen3_4b)", "success")
+    passed.update(started_at="2026-09-04T15:01:00Z", completed_at="2026-09-04T15:43:30Z")
+    gh = FakeGitHub(
+        run(name="PR Test (TPU)", status="in_progress", conclusion=None),
+        [job(5, "plan", "success"), passed, job(30, "pr-test-tpu-finish", "success")],
+    )
+    monkeypatch.setattr(HANDLER, "GitHub", lambda *unused: gh)
+    monkeypatch.setattr(
+        sys, "argv", ["lark_notify.py", "--token", "t", "--dry-run", "tpu-nightly-success", "--run-id", "123"]
+    )
+
+    assert HANDLER.main() == 0
+    card = json.loads(capsys.readouterr().out)
+    assert card["card"]["header"]["title"]["content"] == "miles (TPU) Nightly Test: PASS"
+    assert card["card"]["header"]["template"] == "green"
+    content = markdown(card)
+    assert "**Passed rows (1)**\n- [smoke (qwen3_4b)](https://example/jobs/20) 42m30s" in content
+    assert "plan" not in content and "pr-test-tpu-finish" not in content
+
+
+def test_tpu_workflow_reports_every_finished_nightly():
+    workflow = (SCRIPT_DIR.parents[0] / "pr-test-tpu.yml").read_text()
+    job = workflow.split("\n  notify-nightly:\n", 1)[1]
+    assert "needs: pr-test-tpu-finish" in job
+    assert "if: \"!cancelled() && github.repository == 'radixark/miles' && github.event_name == 'schedule'\"" in job
+    assert "needs.pr-test-tpu-finish.result == 'success' && 'success' || 'failure'" in job
+    assert "secrets.LARK_WEBHOOK" in job and 'lark_notify.py "tpu-nightly-$OUTCOME"' in job

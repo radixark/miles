@@ -51,6 +51,8 @@ def compute_trainer_ckpt_load_config(
     if trainer.model_id is not None:
         args.load = compute_trainer_checkpoint_dir(base_dir=args.load, trainer_id=trainer.trainer_id)
 
+    # capture before raw-mode --ref-load fallback forces no_load_optim=True for the base weights
+    adapter_no_load_optim = bool(args.no_load_optim)
     resume_from_ckpt = resolve_args_checkpoint_load(args, role=trainer.role)
     return MegatronCkptLoadConfig(
         load=args.load,
@@ -59,6 +61,7 @@ def compute_trainer_ckpt_load_config(
         no_load_rng=args.no_load_rng,
         finetune=args.finetune,
         ckpt_step=args.ckpt_step,
+        adapter_no_load_optim=adapter_no_load_optim,
     )
 
 

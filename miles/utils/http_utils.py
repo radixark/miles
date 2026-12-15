@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 MILES_HOST_IP_ENV = "MILES_HOST_IP"
 MILES_PREFER_IPV6_ENV = "MILES_PREFER_IPV6"
+NO_RETRY_HEADER = "x-should-retry"
 
 _CONNECT_ATTEMPT_TIMEOUT_SECONDS = 1.0
 _CONNECT_RETRY_INTERVAL_SECONDS = 0.5
@@ -28,6 +29,43 @@ class ResponseDecodeError(ValueError):
     """Decoder failures are permanent unless the decoder explicitly allows retry."""
 
     retryable = False
+
+
+def _rebuild_http_status_error(
+    cls: type[httpx.HTTPStatusError],
+    message: str,
+    method: str,
+    url: str,
+    status_code: int,
+    headers: list[tuple[str, str]],
+    content: bytes,
+) -> httpx.HTTPStatusError:
+    request = httpx.Request(method, url)
+    safe_headers = [(k, v) for k, v in headers if k.lower() != "content-encoding"]
+    response = httpx.Response(status_code, headers=safe_headers, content=content, request=request)
+    return cls(message, request=request, response=response)
+
+
+class _PicklableHTTPStatusError(httpx.HTTPStatusError):
+    """HTTPStatusError whose Ray pickle roundtrip preserves status and headers (httpx's lacks __reduce__)."""
+
+    def __reduce__(self):
+        return (
+            _rebuild_http_status_error,
+            (
+                type(self),
+                str(self),
+                self.request.method,
+                str(self.request.url),
+                self.response.status_code,
+                list(self.response.headers.multi_items()),
+                self.response.content,
+            ),
+        )
+
+
+def _is_no_retry_status_error(exc: BaseException) -> bool:
+    return isinstance(exc, httpx.HTTPStatusError) and exc.response.headers.get(NO_RETRY_HEADER, "").lower() == "false"
 
 
 def find_available_port(base_port: int):
@@ -259,10 +297,12 @@ async def _post(
 
             if isinstance(e, httpx.HTTPStatusError):
                 response_text = e.response.text
-                if 400 <= e.response.status_code < 500 and e.response.status_code not in (408, 429):
+                if (
+                    400 <= e.response.status_code < 500 and e.response.status_code not in (408, 429)
+                ) or _is_no_retry_status_error(e):
                     # The server's reply says what was wrong with the request (e.g. an expanded multimodal prompt
                     # past the engine's context length); the status line alone does not.
-                    raise httpx.HTTPStatusError(
+                    raise _PicklableHTTPStatusError(
                         f"{e}: {response_text[:2000]}", request=e.request, response=e.response
                     ) from None
             else:
@@ -496,8 +536,10 @@ async def post(
             # A completed decoder failure is not an actor outage; do not replay it locally.
             raise
         except Exception as e:
-            if response_decoder is not None and isinstance(e, (TimeoutError, httpx.HTTPError)):
-                # The actor already exhausted this streamed HTTP attempt budget.
+            if (
+                response_decoder is not None and isinstance(e, (TimeoutError, httpx.HTTPError))
+            ) or _is_no_retry_status_error(e):
+                # Either the actor exhausted this streamed attempt budget, or the server forbade retrying.
                 raise
             logger.info(f"[http_utils] Distributed POST failed, falling back to local: {e} (url={url})")
             # fall through to local

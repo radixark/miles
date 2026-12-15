@@ -65,7 +65,10 @@ class Qwen35GDNSpec:
         if active:
             L.assert_no_slots_under_cp_relayout(context)
             adapter = build_adapter(
-                lambda: LoRAGDNInProj(hf_prefix=hf_prefix, gdn=gdn, context=context, projections=active), context
+                lambda slot_context: LoRAGDNInProj(
+                    hf_prefix=hf_prefix, gdn=gdn, context=slot_context, projections=active
+                ),
+                context,
             )
             gdn.lora_in_proj_adapter = adapter
             attach_projection_delta(gdn, adapter)

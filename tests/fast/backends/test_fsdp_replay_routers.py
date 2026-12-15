@@ -48,6 +48,11 @@ def _wire_qwen3(router):
     return wire_replay(router, install_qwen3_router_replay)
 
 
+def _experts(top_indices):
+    # replay returns the recorded experts in the order of the scores it is given
+    return top_indices.cpu().sort(dim=-1).values
+
+
 def test_fallthrough_matches_stock_forward():
     torch.manual_seed(0)
     router = _Qwen3MoeTopKRouter()
@@ -75,7 +80,7 @@ def test_replay_forward_returns_the_recorded_indices():
     routing_replay_manager.stage = "replay_forward"
     _, weights, replayed = router(torch.randn(6, 4))
 
-    assert torch.equal(replayed.cpu(), recorded.cpu())
+    assert torch.equal(_experts(replayed), _experts(recorded))
     assert weights.shape == recorded.shape
 
 
@@ -94,8 +99,8 @@ def test_forward_and_backward_cursors_are_independent():
     routing_replay_manager.stage = "replay_backward"
     _, _, bwd0 = router(torch.randn(3, 4))
 
-    assert torch.equal(fwd0.cpu(), first.cpu())
-    assert torch.equal(bwd0.cpu(), first.cpu())
+    assert torch.equal(_experts(fwd0), _experts(first))
+    assert torch.equal(_experts(bwd0), _experts(first))
 
 
 def test_weights_stay_differentiable_under_replay():
@@ -219,7 +224,7 @@ def test_replay_forward_overrides_expert_selection():
     routing_replay_manager.stage = "replay_forward"
     replayed, weights = block.route_tokens_to_experts(torch.randn(5, 8))
 
-    assert torch.equal(replayed.cpu(), recorded.cpu())
+    assert torch.equal(_experts(replayed), _experts(recorded))
     assert weights.shape == recorded.shape
     assert torch.isfinite(weights).all()
 
@@ -255,9 +260,9 @@ def test_replay_can_select_experts_outside_the_recomputed_groups():
     logits = torch.randn(3, 8)
     idx, weights = block.route_tokens_to_experts(logits)
 
-    assert torch.equal(idx, forced)
+    assert torch.equal(_experts(idx), _experts(forced))
     assert torch.isfinite(weights).all()
-    assert torch.allclose(weights, logits.sigmoid().gather(1, forced) * block.routed_scaling_factor, atol=1e-6)
+    assert torch.allclose(weights, logits.sigmoid().gather(1, idx) * block.routed_scaling_factor, atol=1e-6)
 
 
 def test_gradients_flow_to_the_router_logits_under_replay():
