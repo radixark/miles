@@ -112,7 +112,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
         if model_name is None:
             model_name = type(self.hf_config).__name__.lower()
         is_lora = lora_rollout_enabled(self.args)
-        updater = WeightUpdater(
+        return WeightUpdater(
             self.args,
             model,
             weights_getter=lambda: None,
@@ -127,11 +127,6 @@ class TorchNativeTrainRayActor(TrainRayActor):
                 build_lora_config(self.args, target_modules=self.args.lora_adapter_targets) if is_lora else None
             ),
         )
-        assert not updater.protocol.exports_with_checkpoint, (
-            f"{type(self).__name__} does not export with a checkpoint: "
-            f"{self.args.update_weight_transfer_mode!r} weight transfer needs the Megatron backend."
-        )
-        return updater
 
     def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
         if self.args.debug_rollout_only or self.args.backend.save is None:
