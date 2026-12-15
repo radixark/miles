@@ -6,6 +6,7 @@ Everything `torch.accelerator` covers (synchronize, empty_cache, memory stats, t
 
 import functools
 import os
+from collections.abc import Callable
 
 import torch
 
@@ -66,6 +67,11 @@ class Platform:
     def optimization_barrier(self, tensor: torch.Tensor) -> torch.Tensor:
         """Keep the compiler from fusing producer/consumer layouts across `tensor` where needed."""
         return tensor
+
+    def spmd_safe(self, fn: Callable) -> Callable:
+        """Lets the platform compile the collectives in `fn` with the code around them. Only for code that issues
+        the same ops, collectives and shapes on every rank."""
+        return fn
 
 
 def _select_platform() -> Platform:
