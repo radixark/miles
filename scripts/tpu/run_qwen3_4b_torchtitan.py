@@ -5,8 +5,9 @@ Run `prepare` once, then `sglang` in its own shell (it stays in the foreground),
 has the setup.
 
 Args:
-  --recipe: smoke (3 small rollouts of 32 samples), bench (4 full-size rollouts, no eval), full, or two_step
-    (2 rollouts and 2 training steps).
+  --recipe: smoke (3 small rollouts of 32 samples), bench (4 full-size rollouts, no eval), full, epoch (full's
+    shapes for one pass over dapo-math-17k), or two_step (2 rollouts and 2 training steps).
+  --fully-async: generate the next rollouts while the trainer trains (train_async.py).
   --model-dir / --data-dir: directories holding Qwen3-4B / dapo-math-17k and aime-2024.
   --sglang-port: port of the sglang server `train` connects to.
   --kv-cache-dtype: the engine's KV cache dtype; bfloat16 (default) or fp8_e4m3 for capacity.

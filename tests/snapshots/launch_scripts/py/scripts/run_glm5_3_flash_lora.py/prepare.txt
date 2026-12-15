@@ -15,7 +15,7 @@ hf download
   --local-dir /root/datasets/dapo-math-17k
 
 ### 4
-PYTHONPATH=<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath torchrun
+export CONVERT_KEEP_PP1=1 CUDA_DEVICE_MAX_CONNECTIONS=1 && PYTHONPATH=<REPO_ROOT>:/root/Megatron-LM:/frozen/pythonpath torchrun
   --nproc-per-node 8 <REPO_ROOT>/tools/convert_hf_to_torch_dist.py
   --spec miles_plugins.models.glm5_next.glm5_next get_glm5_next_spec
   --num-layers 4
