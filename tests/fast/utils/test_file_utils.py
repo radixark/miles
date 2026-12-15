@@ -4,8 +4,9 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from tests.fast.fixtures.fsync_recorder import record_fsyncs
 
-from miles.utils.file_utils import atomic_write_text
+from miles.utils.file_utils import atomic_write_text, fsync_tree, mkdir_durable
 
 
 class TestAtomicWriteText:
@@ -81,6 +82,32 @@ class TestAtomicWriteText:
 
         assert events == ["fsync", "replace"]
         assert path.read_text() == "{}"
+
+
+class TestDurableDirectories:
+    def test_fsync_tree_syncs_every_file_and_directory_but_no_symlink(self, tmp_path, monkeypatch):
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "nested").write_text("x")
+        (tmp_path / "top").write_text("y")
+        (tmp_path / "link").symlink_to(tmp_path / "top")
+        synced = record_fsyncs(monkeypatch)
+
+        fsync_tree(tmp_path)
+
+        assert sorted(synced) == sorted([tmp_path, tmp_path / "top", tmp_path / "sub", tmp_path / "sub" / "nested"])
+
+    def test_mkdir_durable_syncs_the_parent_of_every_directory_it_creates(self, tmp_path, monkeypatch):
+        """A new directory whose name never reached the disk vanishes with everything under it after a crash."""
+        (tmp_path / "existing").mkdir()
+        synced = record_fsyncs(monkeypatch)
+
+        mkdir_durable(tmp_path / "existing" / "new" / "newer")
+
+        assert (tmp_path / "existing" / "new" / "newer").is_dir()
+        assert synced == [tmp_path / "existing" / "new", tmp_path / "existing"]
+        synced.clear()
+        mkdir_durable(tmp_path / "existing" / "new" / "newer")
+        assert synced == []
 
 
 def _raising(*args, **kwargs):

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 
 import pytest
+from tests.fast.fixtures.fsync_recorder import record_fsyncs
 
 from miles.utils.checkpoint_service import manifest as manifest_module
 from miles.utils.checkpoint_service.manifest import (
@@ -204,8 +205,7 @@ def test_an_attempt_is_made_durable_file_by_file_up_to_its_part_root_entry(tmp_p
     (attempt_dir / "iter_0000003").mkdir(parents=True)
     (attempt_dir / "iter_0000003" / "model.distcp").write_bytes(b"x")
     (attempt_dir / "latest").symlink_to("iter_0000003")
-    synced = []
-    monkeypatch.setattr(manifest_module, "fsync_path", lambda path: synced.append(Path(path)))
+    synced = record_fsyncs(monkeypatch, manifest_module)
 
     make_attempt_durable(tmp_path, step=3, attempt="run-000")
 
