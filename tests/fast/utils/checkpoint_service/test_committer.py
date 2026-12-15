@@ -13,6 +13,7 @@ from tests.fast.utils.checkpoint_service.upload.upload_fixtures import (
 )
 
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
+from miles.backends.training_utils.weight_update import weights_export as engine_weights_export
 from miles.backends.training_utils.weight_update.weights_export import WeightsExport, prepare_engine_weights_dir
 from miles.ray.checkpointer import SAVE_OWNER_FILE, CheckpointerContext
 from miles.utils.args.runtime import OrchestratorConfig
@@ -598,7 +599,7 @@ class TestEngineWeightsPart:
         self, tmp_path, monkeypatch
     ):
         args, committer, exporter = self._setup(tmp_path, outcome="failed")
-        monkeypatch.setattr(checkpoint_committer.shutil, "rmtree", lambda *_, **__: None)
+        monkeypatch.setattr(engine_weights_export.shutil, "rmtree", lambda *_, **__: None)
 
         await committer.after_train(0)
         await _update_weights(committer, exporter, 0)
