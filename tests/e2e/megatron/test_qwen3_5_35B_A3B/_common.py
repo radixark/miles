@@ -1,7 +1,7 @@
 """Shared setup for Qwen3.5-35B-A3B e2e cases.
 
 Cases cover speculative decoding x R3 (the {spec}_{r3} fields of each file name):
-- spec_mtptrain_r3: EAGLE with MTP training on (1 layer + loss factor); the MTP/draft weights
+- spec_mtptrain_r3: EAGLE with MTP training on (1 layer repeated at 3 depths + loss factor); the MTP/draft weights
   are synced.
 - spec_nor3: EAGLE from the checkpoint draft, MTP training off. Whether the MTP layer is
   checked is a weight-check *selector* concern, not a skip-list one.
@@ -35,7 +35,7 @@ class CaseConfig:
     tp_size: int
     ep_size: int
     rollout_num_gpus_per_engine: int
-    # Whether MTP training is enabled. On -> --enable-mtp-training --mtp-num-layers 1
+    # Whether MTP training is enabled. On -> --enable-mtp-training --mtp-num-layers 3 --mtp-use-repeated-layer
     # (+ loss factor); off -> no flag, so validation drops the model script's MTP layer and
     # the trainer builds none.
     enable_mtp_training: bool
@@ -225,7 +225,8 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
     # draft; the weight sync and the weight check both leave that draft out.
     mtp_args = ""
     if case.enable_mtp_training:
-        mtp_args = "--enable-mtp-training " "--mtp-num-layers 1 " "--mtp-loss-scaling-factor 0.2 "
+        # The checkpoint's one MTP layer, repeated at three depths.
+        mtp_args = "--enable-mtp-training --mtp-num-layers 3 --mtp-use-repeated-layer --mtp-loss-scaling-factor 0.2 "
 
     ci_args = "--ci-test "
     if case.check_weight_update_skip_list:

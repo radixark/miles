@@ -17,6 +17,9 @@ def main() -> None:
     module_roots["radix_transfer_plugins"] = (
         Path(os.environ["SGLANG_SOURCE_ROOT"]).resolve().parent / "radix_transfer_plugins"
     )
+    # A Megatron Bridge override staged on the Megatron-LM tree must shadow the image's Bridge.
+    if (module_roots["megatron.core"] / "megatron" / "bridge").is_dir():
+        module_roots["megatron.bridge"] = module_roots["megatron.core"]
     for module_name, expected_root in module_roots.items():
         spec = find_spec(module_name)
         if spec is None or spec.origin is None:

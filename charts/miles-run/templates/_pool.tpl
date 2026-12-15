@@ -51,7 +51,7 @@ spec:
         {{- end }}
         containers:
           - name: {{ $pool.containerName | default "worker" | quote }}
-            {{- include "miles-run.containerDefaultsWith" (dict "context" $context "extraMounts" (include "miles-run.shmVolumeMount" $context)) | nindent 12 }}
+            {{- include "miles-run.containerDefaultsWith" (dict "context" $context "extraMounts" (include "miles-common.shmVolumeMount" $context)) | nindent 12 }}
             command:
               {{- range $pool.command }}
               - {{ . | quote }}
@@ -91,7 +91,8 @@ spec:
                    node's devices; a gated pod holds them too, behind a limit of zero. */ -}}
             {{- with $context.Values.infra.rdmaResource }}
             {{- if hasKey ($resources.limits | default dict) "nvidia.com/gpu" }}
-            {{- $resources = merge (dict "limits" (merge (dict . 1) (deepCopy $resources.limits))) (deepCopy $resources) }}
+            {{- $resources = deepCopy $resources }}
+            {{- include "miles-common.addRdmaLimit" (dict "resources" $resources "rdmaResource" .) }}
             {{- end }}
             {{- end }}
             {{- /* The API server stores a LeaderWorkerSet's quantities as strings, and a helm upgrade writes
@@ -107,7 +108,7 @@ spec:
             {{- end }}
             resources:
               {{- toYaml $resources | nindent 14 }}
-        {{- $volumes := compact (list (include "miles-common.volumes" $context | trim) (include "miles-run.shmVolume" $context | trim)) | join "\n" }}
+        {{- $volumes := compact (list (include "miles-common.volumes" $context | trim) (include "miles-common.shmVolume" $context | trim)) | join "\n" }}
         {{- with $volumes }}
         volumes:
           {{- . | nindent 10 }}

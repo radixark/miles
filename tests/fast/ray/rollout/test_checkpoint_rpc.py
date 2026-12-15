@@ -44,3 +44,13 @@ class TestResponsiveCheckpointRpc:
 
         assert rpc.worker.cancelled.is_set()
         assert rpc.worker.loop.is_closed()
+
+
+class TestSaveIntoSubdir:
+    async def test_a_save_into_a_subdir_writes_inside_it(self, tmp_path: Path) -> None:
+        async with serve_checkpoint_worker(tmp_path) as rpc:
+            rpc.worker.data_source.release.set()
+            await rpc.handle.save(rollout_id=2, save_subdir="step_000000002/run-ab")
+
+        assert load_simple_checkpoint(tmp_path / "step_000000002" / "run-ab" / "rollout/2/data_source") == [1]
+        assert not (tmp_path / "rollout").exists()
