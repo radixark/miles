@@ -158,6 +158,8 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             )
         if self.true_on_policy and (self.rollout_fp8 or self.train_fp8):
             raise ValueError("--true-on-policy serves and trains unquantized; drop --rollout-fp8 / --train-fp8")
+        if self.true_on_policy and self.score_centering:
+            raise ValueError("--score-centering is incompatible with --true-on-policy")
         if self.true_on_policy and self.opd:
             raise ValueError("--true-on-policy runs on one chip, which leaves no devices for the --opd teacher")
         if self.score_centering and self.opd:
@@ -169,6 +171,11 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
                 "--train-fp8 requires --rollout-fp8 (on both the sglang and train commands) so rollout and training "
                 "share channelwise W8A8 FP8 forward numerics"
             )
+
+    @property
+    def compile_warmup_enabled(self) -> bool:
+        # the warmup's synthetic batch carries neither rollout top-k log-probs nor teacher log-probs (--use-opd)
+        return self.compile_warmup and not self.score_centering and not self.opd
 
 
 # the associative-scan emitter off: libtpu >= 0.0.44 miscompiles cumulative ops for lengths not a multiple of 1024
@@ -452,7 +459,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         "--micro-batch-size 1 "
         "--gradient-checkpointing "
         "--distributed-backend tpu_dist "
-        f"{'--compile-warmup ' if args.compile_warmup and not args.score_centering and not args.opd else ''}"
+        f"{'--compile-warmup ' if args.compile_warmup_enabled else ''}"
         f"{'--use-rollout-routing-replay ' if model.routing_replay else ''}"
         "--use-dynamic-batch-size "
         f"--max-tokens-per-gpu {SEQ_LEN} "
