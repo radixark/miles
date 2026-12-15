@@ -240,6 +240,7 @@ def test_workflow_keeps_secret_and_sql_at_executor_boundary():
     assert "collaborators/${actor}/permission" in workflow
     assert "github.triggering_actor" in workflow
     assert 'role" != "maintain"' in workflow
+    assert "--jq .role_name" in workflow
     assert "environment: neon" in workflow
     assert "Neon access must run from the default branch" in workflow
     assert "retention-days: 1" in workflow

@@ -44,6 +44,13 @@ jobs:
             exit 1
           fi
 
+  execute:
+    needs: authorize
+    runs-on: ubuntu-latest
+    environment: neon
+    timeout-minutes: 15
+    steps:
+      # Checked here, not in authorize: "Re-run failed jobs" skips a job that passed.
       - name: Require live maintain or admin role
         env:
           GH_TOKEN: ${{ github.token }}
@@ -62,12 +69,6 @@ jobs:
             fi
           done
 
-  execute:
-    needs: authorize
-    runs-on: ubuntu-latest
-    environment: neon
-    timeout-minutes: 15
-    steps:
       - name: Check out the executor
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
