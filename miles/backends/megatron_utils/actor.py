@@ -8,6 +8,7 @@ from contextlib import ExitStack, nullcontext
 import torch
 import torch.distributed as dist
 from megatron.training.async_utils import maybe_finalize_async_save
+from megatron.training.checkpointing import get_checkpoint_name
 from torch_memory_saver import torch_memory_saver
 
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
@@ -993,12 +994,10 @@ class MegatronTrainRayActor(TrainRayActor):
             adapter_slots=self.adapter_slots,
             schedule_first_rollout=self._schedule_first_rollout,
         )
+        checkpoint_dir = get_checkpoint_name(self.args.backend.save, rollout_id, return_base_dir=True)
         if self.weight_updater is not None and self.weight_updater.protocol.exports_with_checkpoint:
-            from megatron.training.checkpointing import get_checkpoint_name
-
             self.weight_updater.export_with_checkpoint(
-                get_checkpoint_name(self.args.backend.save, rollout_id, return_base_dir=True),
-                self._get_actor_weight_version(),
+                checkpoint_dir=checkpoint_dir, weight_version=self._get_actor_weight_version()
             )
 
         if self.args.save_hf is not None and self.role == "actor":
@@ -1017,11 +1016,8 @@ class MegatronTrainRayActor(TrainRayActor):
             self._finalize_pending_async_save()
 
         if (x := self.args.custom_megatron_post_save_hook_path) is not None and dist.get_rank() == 0:
-            from megatron.training.checkpointing import get_checkpoint_name
-
             from miles.utils.function_registry import load_function
 
-            checkpoint_dir = get_checkpoint_name(self.args.backend.save, rollout_id, return_base_dir=True)
             hf_checkpoint_dir = (
                 self.args.save_hf.format(rollout_id=rollout_id)
                 if self.args.save_hf is not None and self.role == "actor"

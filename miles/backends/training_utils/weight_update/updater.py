@@ -65,6 +65,10 @@ class WeightUpdater:
         assert (
             not is_lora or self.protocol.supports_lora
         ), f"LoRA weight sync is not supported for {args.update_weight_transfer_mode!r} weight transfer."
+        # the export streams base weights only, so a LoRA run's export would hold the untrained model
+        assert not (
+            is_lora and self.protocol.exports_with_checkpoint
+        ), f"{args.update_weight_transfer_mode!r} weight transfer cannot export with a checkpoint in a LoRA run."
         self._hf_weight_iterator = iterator_factory(
             args,
             model,
@@ -199,7 +203,9 @@ class WeightUpdater:
 
     @torch.no_grad()
     def export_with_checkpoint(self, checkpoint_dir: str, weight_version: int) -> None:
-        self.protocol.export_with_checkpoint(checkpoint_dir, weight_version, self._iter_base_buckets)
+        self.protocol.export_with_checkpoint(
+            checkpoint_dir=checkpoint_dir, weight_version=weight_version, iter_buckets=self._iter_base_buckets
+        )
 
     def seal_checkpoint_export(self) -> None:
         self.protocol.seal_checkpoint_export()
