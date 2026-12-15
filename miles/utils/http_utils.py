@@ -222,7 +222,12 @@ class GeneralHttpClientProvider:
     _WRITE_TIMEOUT = 60.0
     _POOL_TIMEOUT = 60.0
     _TIMEOUT = httpx.Timeout(connect=_CONNECT_TIMEOUT, read=None, write=_WRITE_TIMEOUT, pool=_POOL_TIMEOUT)
-    _LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=None)
+    # Drop idle connections well before the server closes them. sglang's uvicorn closes a connection after
+    # SGLANG_TIMEOUT_KEEP_ALIVE (default 5 s) idle, the same as httpx's default keepalive_expiry, so a request sent
+    # about 5 s after the previous one can go out on a connection the engine is closing and fail with
+    # httpx.ReadError before the engine sees it (seen on a weight-update POST, which ended the run).
+    _KEEPALIVE_EXPIRY = 2.0
+    _LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=None, keepalive_expiry=_KEEPALIVE_EXPIRY)
 
     # TODO: entries are never evicted and the clients are never aclose()d, so a caller that keeps
     # creating event loops (repeated asyncio.run) leaks one client and its keep-alive sockets per
