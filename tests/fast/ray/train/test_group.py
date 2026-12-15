@@ -1365,21 +1365,22 @@ class TestAFailedSyncChangesSendersOnlyWhereTheProtocolAllowsIt:
         group.args.colocate = False
         group.args.update_weight_transfer_mode = "custom"
         group.args.custom_weight_transfer_protocol_path = "test:protocol"
-        group._execute_first_alive = AsyncMock(side_effect=[RuntimeError("cell died"), [_output(1)]])
+        group._cells_by_id = _one_alive_cell()
+        group._execute_on = AsyncMock(side_effect=[RuntimeError("cell died"), [_output(1)]])
         self._protocol_class = protocol_class
         return group
 
     async def _update(self, group: TrainerController) -> WeightUpdateOutput:
         with function_registry.temporary("test:protocol", self._protocol_class):
             return await group._update_weights_on_first_alive_cell(
-                _make_engines(1), debug_weight_update_id="id", rollout_id=None
+                _make_engines(1), debug_weight_update_id="id", rollout_id=None, export_dir=None
             )
 
     async def test_by_default_the_sync_is_retried_on_the_next_cell(self):
         group = self._make_group(WeightTransferProtocol)
 
         assert _outcome_of(await self._update(group)) == _outcome_of(_output(1))
-        assert group._execute_first_alive.await_count == 2
+        assert group._execute_on.await_count == 2
 
     async def test_a_protocol_without_sender_failover_fails_on_the_first_error(self):
         """Its receivers cannot be brought back to a point the next cell's sender knows, so resending is wrong."""
@@ -1387,7 +1388,7 @@ class TestAFailedSyncChangesSendersOnlyWhereTheProtocolAllowsIt:
 
         with pytest.raises(RuntimeError, match="cell died"):
             await self._update(group)
-        assert group._execute_first_alive.await_count == 1
+        assert group._execute_on.await_count == 1
 
 
 class TestModelOwnedWeightVersions:
