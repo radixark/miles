@@ -10,6 +10,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 import ray
+from ray._private.ray_constants import RAY_INTERNAL_FLAGS
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from miles.utils import observers
@@ -434,11 +435,17 @@ class _BaseActorManager(Generic[SpecT]):
         remote_options = self._compute_remote_options()
         remote_class = ray.remote(**remote_options)(actor_class) if remote_options else ray.remote(actor_class)
 
+        # A remote actor must use its destination raylet's identity, not its driver's.
+        env_vars = {
+            name: value
+            for name, value in {**self.manager.worker_env, **self.spec.env_var(self.launch_context)}.items()
+            if name not in RAY_INTERNAL_FLAGS
+        }
         return remote_class.options(
             num_cpus=scheduling.num_cpus_per_worker,
             num_gpus=scheduling.num_gpus_per_worker,
             **(dict(scheduling_strategy=s) if (s := scheduling_strategy) is not None else {}),
-            runtime_env={"env_vars": {**self.manager.worker_env, **self.spec.env_var(self.launch_context)}},
+            runtime_env={"env_vars": env_vars},
             **(compute_ray_pin_head_options() if scheduling.pin_to_head else {}),
         ).remote(**ctor_kwargs)
 
