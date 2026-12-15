@@ -1,3 +1,5 @@
+import tempfile
+from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -8,7 +10,9 @@ import torch.distributed as dist
 from tests.ci.ci_register import register_cpu_ci
 from tests.fast.backends.training_utils.loss.loss_test_utils import make_args
 from tests.fast.dist_utils import init_gloo, run_multiprocess
+from tests.fast.fixtures.fsync_recorder import record_fsyncs
 
+from miles.backends.training_utils.checkpoint.pending_save import PendingSave
 from miles.backends.training_utils.data.rollout import DataIterator
 from miles.backends.training_utils.parallel import GroupInfo, ParallelState, set_parallel_state
 from miles.backends.training_utils.torch_native import actor as base_module
@@ -18,7 +22,7 @@ from miles.backends.training_utils.torch_native.step_runner import LinearStepRun
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
 from miles.utils.timer import Timer
 
-register_cpu_ci(est_time=15, suite="stage-a-cpu", labels=[])
+register_cpu_ci(est_time=25, suite="stage-a-cpu", labels=[])
 
 _MODULE = "miles.backends.training_utils.torch_native.actor"
 
@@ -60,6 +64,7 @@ class _Provider(TorchNativeTrainRayActor):
         self.args = SimpleNamespace(
             micro_batch_size=1,
             offload_train=False,
+            colocate=False,
             debug_rollout_only=False,
             data_pad_size_multiplier=1,
             qkv_format="thd",
@@ -357,13 +362,35 @@ class TestPublishedWeightVersion:
         assert result.weight_version == expected_version
         assert result.failed_cell_ids == ()
         assert actor._published_weight_version == expected_version
-        actor.weight_updater.update_weights.assert_called_once_with(weight_version=previous_version + 1)
+        actor.weight_updater.update_weights.assert_called_once_with(
+            weight_version=previous_version + 1, export_dir=None
+        )
         if expected_version:
             actor.weight_updater.verify_engine_version.assert_called_once_with(
                 info.rollout_engines, weight_version=expected_version
             )
         else:
             actor.weight_updater.verify_engine_version.assert_not_called()
+
+    @pytest.mark.parametrize("colocate", [False, True])
+    def test_only_a_colocated_engine_gets_the_memory_cleared_after_a_sync(
+        self, monkeypatch: pytest.MonkeyPatch, colocate: bool
+    ) -> None:
+        """The post-sync clear hands cached device memory to an engine on the same devices; with none it is pure cost."""
+        actor = _Provider()
+        actor.args.debug_train_only = False
+        actor.args.colocate = colocate
+        actor._published_weight_version = 0
+        actor.weight_updater = MagicMock()
+        clears = []
+        monkeypatch.setattr(base_module, "print_memory", lambda message: None)
+        monkeypatch.setattr(base_module, "clear_memory", lambda: clears.append(True))
+
+        TorchNativeTrainRayActor.update_weights.__wrapped__(
+            actor, SimpleNamespace(rollout_engines=[]), debug_weight_update_id="update-1", rollout_id=1
+        )
+
+        assert len(clears) == int(colocate)
 
     def test_failed_transfer_keeps_the_previous_published_version(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A failed transfer cannot consume an ordinal or verify unpublished weights."""
@@ -381,6 +408,17 @@ class TestPublishedWeightVersion:
 
         assert actor._published_weight_version == 3
         actor.weight_updater.verify_engine_version.assert_not_called()
+
+    def test_the_saved_version_is_durable_when_written(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Trainer rank 0 may run on another node, whose writes the committing driver cannot fsync."""
+        synced = record_fsyncs(monkeypatch, base_module)
+        save_root = tmp_path / "attempt"
+
+        base_module._write_published_weight_version(str(save_root), rollout_id=3, weight_version=5)
+
+        version_dir = save_root / "published_weight_version"
+        assert (version_dir / "3").read_text() == "5"
+        assert synced == [save_root, tmp_path, version_dir]
 
 
 class TestFailedTargetStopsTraining:
@@ -414,3 +452,93 @@ class TestFailedTargetStopsTraining:
         assert actor._published_weight_version == 3
         assert all(cell_id in str(raised.value) for cell_id in failed_cell_ids)
         actor.weight_updater.verify_engine_version.assert_not_called()
+
+
+class _SavingProvider(_Provider):
+    def __init__(self, futures_per_save):
+        super().__init__()
+        # rank 0 writes the published weight version under it
+        self.args.backend = SimpleNamespace(save=tempfile.mkdtemp())
+        self._published_weight_version = 0
+        self.events: list[tuple[str, int]] = []
+        self._futures_per_save = iter(futures_per_save)
+
+    def _save_checkpoint(self, rollout_id, *, save_root):
+        self.events.append(("save", rollout_id))
+        futures = next(self._futures_per_save)
+        return PendingSave(futures=futures, publish=lambda: self.events.append(("publish", rollout_id)))
+
+
+def _done_future(error: Exception | None = None) -> Future:
+    future = Future()
+    if error is None:
+        future.set_result(None)
+    else:
+        future.set_exception(error)
+    return future
+
+
+@pytest.fixture
+def single_rank(monkeypatch):
+    monkeypatch.setattr(base_module, "_true_on_every_rank", lambda flag: flag)
+    # rank 0 also writes the published weight version, which these tests do not cover
+    monkeypatch.setattr(base_module.dist, "get_rank", lambda: 1)
+
+
+def test_a_save_still_being_written_is_not_finalized_and_publishes_once_it_finishes(single_rank):
+    writing = Future()
+    actor = _SavingProvider([[writing]])
+    actor.save_model(3)
+
+    assert actor.finalize_save() is False
+    writing.set_result(None)
+    assert actor.finalize_save() is True
+    assert actor.finalize_save() is True
+    assert actor.events == [("save", 3), ("publish", 3)]
+
+
+def test_a_new_save_first_finishes_the_one_in_flight_and_force_sync_waits_for_its_own(single_rank):
+    actor = _SavingProvider([[_done_future()], [_done_future()]])
+
+    actor.save_model(3)
+    actor.save_model(4, force_sync=True)
+
+    assert actor.events == [("save", 3), ("publish", 3), ("save", 4), ("publish", 4)]
+    assert actor._pending_save is None
+
+
+def test_a_failed_write_raises_instead_of_publishing(single_rank):
+    actor = _SavingProvider([[_done_future(OSError("disk full"))]])
+    actor.save_model(3)
+
+    with pytest.raises(RuntimeError, match="failed"):
+        actor.finalize_save()
+    assert actor.events == [("save", 3)]
+    assert actor.finalize_save() is True
+
+
+def _finalize_on_ranks_that_disagree(rank, world_size, port):
+    init_gloo(rank, world_size, port=port)
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(base_module, "get_gloo_group", lambda: dist.group.WORLD)
+    writing = _done_future() if rank == 0 else Future()
+    actor = _SavingProvider([[writing]])
+    actor.save_model(3)
+
+    # rank 0 is done, rank 1 is not: both must answer alike, or the publish collectives would not match
+    assert actor.finalize_save() is False
+    if rank == 1:
+        writing.set_result(None)
+    assert actor.finalize_save() is True
+    assert actor.events == [("save", 3), ("publish", 3)]
+
+    failing = _done_future(OSError("disk full") if rank == 1 else None)
+    actor = _SavingProvider([[failing]])
+    actor.save_model(4)
+    with pytest.raises(RuntimeError, match="failed"):
+        actor.finalize_save()
+    dist.destroy_process_group()
+
+
+def test_every_rank_reports_the_same_finalize_state():
+    run_multiprocess(_finalize_on_ranks_that_disagree)
