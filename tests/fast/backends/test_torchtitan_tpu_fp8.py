@@ -91,6 +91,14 @@ def test_tpu_launcher_fp8_flags_wire_engine_and_trainer_and_reject_mismatched_tr
     assert captured_train_envs[-1]["SGLANG_ADMIN_API_KEY"] == "tpu-admin-secret"
 
 
+def test_tpu_launcher_refuses_opd_for_a_model_without_an_opd_eval_grader(monkeypatch):
+    monkeypatch.setattr(ScriptArgs, "create_backend", lambda self: MagicMock())
+    qwen35 = Qwen35ScriptArgs(model_name="Qwen3.5-2B", opd=True)
+
+    with pytest.raises(ValueError, match="--opd has no recipe for Qwen3.5-2B"):
+        execute_train(qwen35, qwen35.model, launcher_file="run_qwen3_5_torchtitan.py")
+
+
 def test_tp_unaligned_linear_and_grouped_projections_stay_in_high_precision():
     pytest.importorskip("torchtitan")
     from dataclasses import dataclass

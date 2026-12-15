@@ -14,6 +14,7 @@ from torchtitan.training_engine import TrainingEngine
 
 from miles import platforms
 from miles.backends.torchtitan_utils import routing_replay
+from miles.backends.torchtitan_utils.host_adamw import install_host_adamw
 from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 
 _FLEX_BLOCK = 128
@@ -66,6 +67,9 @@ class TitanTrainer(Configurable):
         compile_backend: str | None = None
         # --true-on-policy-mode: the forward runs the rollout engine's batch-invariant ops (true_on_policy.py)
         true_on_policy: bool = False
+        # --titan-params-on-device: fp32 params and grads stay on the device; the AdamW update runs on the host
+        # (host_adamw.py)
+        params_on_device: bool = False
 
         def __post_init__(self) -> None:
             TrainingEngine.Config.__post_init__(self)
@@ -107,6 +111,8 @@ class TitanTrainer(Configurable):
         if config.compile_backend is not None:
             _compile_blocks(self.model_parts, backend=config.compile_backend)
         self.optimizers = self.engine.optim.optimizers
+        if config.params_on_device:
+            install_host_adamw(self.engine.optim)
         self.device = self.engine.device
         self.loss_fn = self.engine.loss_fn
 
@@ -285,11 +291,25 @@ class TitanTrainer(Configurable):
             return
         # a second length would otherwise make dynamo mark the dimension dynamic, which the backend rejects
         torch._dynamo.config.automatic_dynamic_shapes = False
+        # imported here: config imports this module
+        from miles.backends.torchtitan_utils.config import TpuFlashInnerAttention
+
         # blocks of one class share a forward, and a class can guard on a per-block flag (DeepSeek-V3-style dense
         # first layers before MoE ones), so each class may hold two graphs per pass; true on-policy blocks share one
-        # forward over three graphs: the first block, and the later ones with a gated-delta-net or an attention
-        num_graphs = (3 if self.config.true_on_policy else 2) * num_passes
+        # forward over three graphs: the first block, and the later ones with a gated-delta-net or an attention;
+        # each attention window (full or sliding) is another kernel, so another graph of the same forward
+        windows = {
+            module.window_size
+            for model in self.model_parts
+            for module in model.modules()
+            if isinstance(module, TpuFlashInnerAttention)
+        }
+        num_graphs = (3 if self.config.true_on_policy else 2) * max(len(windows), 1) * num_passes
         torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, num_graphs)
+        if self.parallelism.ep_enabled:
+            # RoutedExperts.forward pushes and pops the EP mesh on a Python list inside the compiled checkpointed
+            # block; a compiled checkpoint refuses that write unless its recompute skips it
+            torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
 
     def has_last_stage(self) -> bool:
         return (not self.parallelism.pp_enabled) or self.engine.pp_has_last_stage

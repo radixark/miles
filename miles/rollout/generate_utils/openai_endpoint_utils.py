@@ -8,7 +8,7 @@ import random
 from argparse import Namespace
 
 from miles.rollout.generate_utils.sampling_mask import should_return_sampling_mask
-from miles.rollout.session.errors import OutputStoreContractError
+from miles.rollout.session.errors import SessionContractError
 from miles.rollout.session.samples.codec import (
     COMPUTED_FIELDS,
     COMPUTED_FIELDS_V2,
@@ -18,12 +18,14 @@ from miles.rollout.session.samples.codec import (
 )
 from miles.rollout.session.types import CreateSessionRequest
 from miles.utils.http_utils import PostStatusError, post, post_buffer_no_retry
-from miles.utils.output_store.plan import StorePlanError
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
 
-_SESSION_REQUEST_TIMEOUT = 120
+# The samples op of a long image session (320 turns, 40 screenshots per leaf) took 160 to 190 s on
+# 2026-10-13; at 120 s the client gave up and the episode was dropped with its group.
+_SESSION_REQUEST_TIMEOUT = 300
 
 
 class OpenAIEndpointTracer:
@@ -59,6 +61,7 @@ class OpenAIEndpointTracer:
         sampling_params: dict | None = None,
         extra_key: str | None = None,
         priority: int | None = None,
+        max_seq_len: int | None = None,
     ):
         instances = args.session_server_instances
         if not instances:
@@ -73,8 +76,16 @@ class OpenAIEndpointTracer:
         session_params = {
             key: value for key, value in (sampling_params or {}).items() if key in CreateSessionRequest.model_fields
         }
+        # Under --session-fit-max-seq-len the session fits each turn to the sample's limit.
+        fit_max_seq_len = max_seq_len if max_seq_len is not None and args.session_fit_max_seq_len else None
         body = CreateSessionRequest.model_validate(
-            {**session_params, "evaluation": evaluation, "extra_key": extra_key, "priority": priority}
+            {
+                **session_params,
+                "evaluation": evaluation,
+                "extra_key": extra_key,
+                "priority": priority,
+                "max_seq_len": fit_max_seq_len,
+            }
         )
         use_v2 = args.use_session_server == "v2"
         samples_wire_fields = COMPUTED_FIELDS_V2 if use_v2 else COMPUTED_FIELDS
@@ -112,9 +123,9 @@ class OpenAIEndpointTracer:
                 fields=self.samples_wire_fields,
             )
         except PostStatusError as exc:
-            if exc.status == OutputStoreContractError.status_code:
+            if exc.status == SessionContractError.status_code:
                 # Raised again here so the rollout stops, as for a StorePlanError on /generate.
-                raise StorePlanError(f"session {self.session_id}: {exc.body}") from exc
+                raise NonRetryableError(f"session {self.session_id}: {exc.body}") from exc
             raise
         finally:
             # Without a decoded reply, the session's DELETE also deletes the objects it handed over.
