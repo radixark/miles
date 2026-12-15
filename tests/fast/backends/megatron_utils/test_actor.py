@@ -400,8 +400,6 @@ def test_post_save_hook_finalizes_async_save_on_every_rank(
     actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch, rank: int
 ) -> None:
     """Megatron's async-save finalize is a collective, so a post-save hook must not limit it to rank 0."""
-    import megatron.training.checkpointing as megatron_checkpointing
-
     import miles.utils.function_registry as function_registry
 
     events: list[str] = []
@@ -421,7 +419,7 @@ def test_post_save_hook_finalizes_async_save_on_every_rank(
     monkeypatch.setattr(actor_module, "maybe_finalize_async_save", lambda blocking: events.append("finalize"))
     monkeypatch.setattr(actor_module, "compute_custom_function_config", lambda args, path: None)
     monkeypatch.setattr(actor_module.dist, "get_rank", lambda: rank)
-    monkeypatch.setattr(megatron_checkpointing, "get_checkpoint_name", lambda *args, **kwargs: "/ckpt/iter_3")
+    monkeypatch.setattr(actor_module, "get_checkpoint_name", lambda *args, **kwargs: "/ckpt/iter_3")
     monkeypatch.setattr(function_registry, "load_function", lambda path: lambda *args: events.append("hook"))
 
     actor.save_model(rollout_id=3)
@@ -434,7 +432,7 @@ class _CheckpointExportRecorder:
         self.protocol = SimpleNamespace(exports_with_checkpoint=exports_with_checkpoint)
         self._events = events
 
-    def export_with_checkpoint(self, checkpoint_dir: str, weight_version: int) -> None:
+    def export_with_checkpoint(self, *, checkpoint_dir: str, weight_version: int) -> None:
         self._events.append(("export", checkpoint_dir, weight_version))
 
     def seal_checkpoint_export(self) -> None:
@@ -449,8 +447,6 @@ def _save_with_checkpoint_export(
     exports_with_checkpoint: bool = True,
     rank: int = 0,
 ) -> list:
-    import megatron.training.checkpointing as megatron_checkpointing
-
     events: list = []
     actor = object.__new__(actor_module.MegatronTrainRayActor)
     actor.args = SimpleNamespace(
@@ -468,7 +464,7 @@ def _save_with_checkpoint_export(
     monkeypatch.setattr(actor_module, "save", lambda *args, **kwargs: events.append("save"))
     monkeypatch.setattr(actor_module, "maybe_finalize_async_save", lambda blocking: events.append("finalize"))
     monkeypatch.setattr(actor_module.dist, "get_rank", lambda: rank)
-    monkeypatch.setattr(megatron_checkpointing, "get_checkpoint_name", lambda *args, **kwargs: "/ckpt/iter_3")
+    monkeypatch.setattr(actor_module, "get_checkpoint_name", lambda *args, **kwargs: "/ckpt/iter_3")
 
     actor.save_model(rollout_id=3)
     return events
