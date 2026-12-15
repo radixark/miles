@@ -200,6 +200,11 @@ class WeightUpdater:
                 f"{self.args.update_weight_transfer_mode!r} weight transfer streams each rank's own experts, so the "
                 f"ranks hold different buckets and a split export would drop experts"
             )
+        if self._hf_weight_iterator.placement.spread_across_replicas:
+            return (
+                f"{self.args.update_weight_transfer_mode!r} weight transfer yields each gathered tensor on one data "
+                f"replica only, so the ranks hold different buckets and a split export would drop tensors"
+            )
         return None
 
     def _sync(self, weight_version: int, writer: WeightsExportWriter | None) -> None:

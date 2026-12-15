@@ -247,6 +247,11 @@ class TestUpdaterExport:
             pytest.param({"placement": WeightUpdatePlacement(gather_pp=False)}, id="partial-gather"),
             # each rank holds only its own experts, though the placement says full gather
             pytest.param({"yields_rank_local_experts": True}, id="rank-local-experts"),
+            # each gathered tensor is yielded by one replica only, though every dim is gathered
+            pytest.param(
+                {"placement": WeightUpdatePlacement(gather_pp=True, spread_across_replicas=True)},
+                id="spread-across-replicas",
+            ),
         ],
     )
     def test_an_unsupported_export_fails_as_a_value_and_the_update_still_runs(self, tmp_path, iterator_change):
