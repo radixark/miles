@@ -18,9 +18,10 @@ stateless `/generate` interface.
 
 **Media need `--multimodal-token-space-processing`.** With it, a chat request may carry images, audio or video
 parts (data URLs or shared paths). The server writes each item once under `--shared-media-dir`, named by content,
-and stores the path in the session. TITO renders one placeholder per item. The session keeps each turn as the
+and stores the path in the session; with `--inline-media` instead, every item travels and is stored as a base64
+data URL, so no filesystem needs to be shared. TITO renders one placeholder per item. The session keeps each turn as the
 expanded IDs SGLang returned for it, merges the next turn onto them, sets `mm_token_expansion_start_len` to the
-length it keeps, and SGLang expands the placeholders after it. The collected sample carries the expanded tokens and the media paths
+length it keeps, and SGLang expands the placeholders after it. The collected sample carries the expanded tokens and the media references
 (`multimodal_inputs`); the trainer rebuilds the processor inputs from them. Without the flag, a request with
 media is refused with a 400. Needs an SGLang whose chat endpoint keeps the message media of an `input_ids`
 request at `mm_token_expansion_start_len` 0.

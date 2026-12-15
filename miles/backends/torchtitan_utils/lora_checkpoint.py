@@ -416,9 +416,9 @@ class TorchtitanLoraCheckpoint:
             "lr_scheduler": self._trainer.engine.optim.lr_schedulers.state_dict(),
         }
 
-    def save(self, rollout_id: int, *, weight_version: int) -> None:
+    def save(self, rollout_id: int, *, save_root: str, weight_version: int) -> None:
         save_and_commit_adapter_dir(
-            Path(self._args.backend.save) / f"iter_{rollout_id:07d}",
+            Path(save_root) / f"iter_{rollout_id:07d}",
             "adapter",
             self.members,
             0,

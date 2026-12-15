@@ -4676,6 +4676,12 @@ def test_checkpoint_decay_rejects_megatron_save_retain_interval() -> None:
         miles_validate_args(_parse_megatron_args(decay_args + ["--save-retain-interval", "20"]))
 
 
+def test_async_save_without_the_persistent_worker_is_refused() -> None:
+    """Megatron would silently turn async saving off, making every save block training."""
+    with pytest.raises(ValueError, match="--async-save requires --use-persistent-ckpt-worker"):
+        parse_megatron_test_config("--save", "/checkpoints/run", "--async-save")
+
+
 @pytest.mark.parametrize("backend", ["fsdp", "torchtitan"])
 @pytest.mark.parametrize("detach_heads", [True, False])
 def test_native_backends_own_the_mtp_detach_heads_argument(
@@ -4975,6 +4981,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
     def test_settings_the_trainer_cannot_follow_are_rejected(self, engine_overrides, external_engines, match):
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
+            inline_media=False,
             rollout_external_engine_addrs=external_engines,
             trainer_mm_processor_worker_num=1,
             trainer_mm_io_worker_num=0,
@@ -4991,6 +4998,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
         """torchtitan has no consumer of multimodal_train_inputs, so it would train on placeholder tokens alone."""
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
+            inline_media=False,
             rollout_external_engine_addrs=None,
             hf_checkpoint="/ckpt",
             train_backend=train_backend,
@@ -5002,6 +5010,40 @@ class TestMultimodalTokenSpaceProcessingArgs:
     def test_supported_settings_pass(self):
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
+            inline_media=False,
+            rollout_external_engine_addrs=None,
+            trainer_mm_processor_worker_num=1,
+            trainer_mm_io_worker_num=0,
+            hf_checkpoint="/ckpt",
+            train_backend="megatron",
+        )
+
+        _check_multimodal_token_space_processing_args(args, sglang=make_sglang_config(**self._SUPPORTED))
+
+    @pytest.mark.parametrize(
+        ("token_space", "shared_media_dir", "match"),
+        [(False, None, "set --multimodal-token-space-processing"), (True, "/shared", "are alternatives")],
+    )
+    def test_inline_media_needs_token_space_and_no_shared_dir(self, token_space, shared_media_dir, match):
+        args = SimpleNamespace(
+            multimodal_token_space_processing=token_space,
+            inline_media=True,
+            shared_media_dir=shared_media_dir,
+            rollout_external_engine_addrs=None,
+            trainer_mm_processor_worker_num=1,
+            trainer_mm_io_worker_num=0,
+            hf_checkpoint="/ckpt",
+            train_backend="megatron",
+        )
+
+        with pytest.raises(ValueError, match=match):
+            _check_multimodal_token_space_processing_args(args, sglang=make_sglang_config(**self._SUPPORTED))
+
+    def test_inline_media_with_token_space_passes(self):
+        args = SimpleNamespace(
+            multimodal_token_space_processing=True,
+            inline_media=True,
+            shared_media_dir=None,
             rollout_external_engine_addrs=None,
             trainer_mm_processor_worker_num=1,
             trainer_mm_io_worker_num=0,
@@ -5016,6 +5058,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
         processor the trainer builds for the actor engines' samples."""
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
+            inline_media=False,
             rollout_external_engine_addrs=None,
             trainer_mm_processor_worker_num=1,
             trainer_mm_io_worker_num=0,
@@ -5059,6 +5102,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
         """The trainer builds one processor, so two engine groups with different settings cannot both be mirrored."""
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
+            inline_media=False,
             rollout_external_engine_addrs=None,
             trainer_mm_processor_worker_num=1,
             trainer_mm_io_worker_num=0,
