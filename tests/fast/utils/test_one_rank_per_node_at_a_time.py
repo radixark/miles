@@ -9,7 +9,7 @@ from tests.fast.dist_utils import init_gloo, run_multiprocess
 
 from miles.utils import distributed_utils
 
-_HOLD_S = 0.3
+_HOLD_S = 0.5
 
 
 def _record_turns(rank: int, world_size: int, port: int) -> None:
