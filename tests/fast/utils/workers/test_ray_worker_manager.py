@@ -596,14 +596,13 @@ class TestActorResources:
 class TestFailureModes:
     async def test_a_failed_worker_launch_stops_before_any_port_is_allocated(self, fake_ray_cluster: FakeRayCluster):
         """Nothing downstream may run when the pool could not even be created."""
-        from miles.utils.workers.ray_worker_manager import _CommandActorManager
 
-        async def failing_launch(self, launch) -> None:
+        async def failing_launch(self, *, cell_id, launches):
             raise RuntimeError("no capacity")
 
         with pytest.raises(RuntimeError, match="no capacity"):
             with pytest.MonkeyPatch.context() as patched:
-                patched.setattr(_CommandActorManager, "launch_actor", failing_launch)
+                patched.setattr(ray_worker_manager.RayWorkerRuntime, "launch_cell", failing_launch)
                 await _launch([_make_spec("engine", num_cells=2)])
 
         assert fake_ray_cluster.calls_of("_get_free_port_block") == []
@@ -2082,23 +2081,21 @@ class TestStartCellsRollback:
 
     async def test_a_failed_start_leaves_no_late_sibling_actor_alive(self, fake_ray_cluster: FakeRayCluster):
         """A sibling still launching when the request failed must not survive the rollback holding its gpus."""
-        from miles.utils.workers.ray_worker_manager import _CommandActorManager
-
-        original_launch_actor = _CommandActorManager.launch_actor
+        original_launch_cell = ray_worker_manager.RayWorkerRuntime.launch_cell
         first_failed = asyncio.Event()
 
-        async def staggered_launch(self, launch) -> None:
-            if self.parent.cell_index == 0:
+        async def staggered_launch(self, *, cell_id, launches):
+            if cell_id == "engine-00000":
                 first_failed.set()
                 raise RuntimeError("no capacity")
             await first_failed.wait()
             await asyncio.sleep(0.05)
-            await original_launch_actor(self, launch)
+            return await original_launch_cell(self, cell_id=cell_id, launches=launches)
 
         manager = RayWorkerManager()
         with pytest.raises(RuntimeError, match="no capacity"):
             with pytest.MonkeyPatch.context() as patched:
-                patched.setattr(_CommandActorManager, "launch_actor", staggered_launch)
+                patched.setattr(ray_worker_manager.RayWorkerRuntime, "launch_cell", staggered_launch)
                 await manager.init(
                     worker_manager_args(), [_make_spec("engine", num_cells=2)], {}, comm_backend=WorkerCommBackend.RAY
                 )

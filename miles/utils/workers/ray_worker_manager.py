@@ -283,26 +283,12 @@ class _CellManager(Generic[SpecT]):
             )
             for worker_in_cell_index in range(scheduling.num_workers_per_cell)
         ]
-        await self._launch_all_or_none()
+        processes = await self.manager.runtime.launch_cell(
+            cell_id=self.cell_id, launches=[a.compute_launch() for a in self.actors]
+        )
+        for actor, process in zip(self.actors, processes, strict=True):
+            actor.process = process
         self.liveness_scan_task = asyncio.create_task(self._scan_liveness_forever(self.generation))
-
-    async def _launch_all_or_none(self) -> None:
-        """Create the cell's actors one at a time; a launch either creates every one of them or leaves none behind.
-
-        Every worker's request is computed before the first actor is created. When one actor cannot be created, the
-        ones already created are killed, without a graceful shutdown since none has run anything yet, the rest are
-        never created, and the error is raised again.
-        """
-        launches = [a.compute_launch() for a in self.actors]
-        try:
-            for actor, launch in zip(self.actors, launches, strict=True):
-                await actor.launch_actor(launch)
-        except BaseException:
-            for actor in self.actors:
-                if (process := actor.process) is not None:
-                    actor.process = None
-                    await self.manager.runtime.kill_worker(process)
-            raise
 
     async def alloc_ports(self) -> None:
         await self._for_all_actors(lambda a: a.alloc_ports())
@@ -388,9 +374,6 @@ class _BaseActorManager(Generic[SpecT]):
     node_ip: str | None = None
     local_gpu_ids: list[int] | None = None
     gpu_slot_index: int | None
-
-    async def launch_actor(self, launch: WorkerLaunchRequest) -> None:
-        self.process = _RayWorkerProcess(self.manager.runtime._create_actor(launch), name=launch.name)
 
     def compute_launch(self) -> WorkerLaunchRequest:
         raise NotImplementedError
@@ -557,7 +540,7 @@ class _ServeActorRayCommManager(_BaseActorManager[BaseServeSpec]):
             concurrency_groups=self.spec.concurrency_groups,
             ctor_kwargs=self.spec.ctor_kwargs,
             context=self.launch_context,
-            capability_factory=_create_ray_backend_capability,
+            capability_factory=self.manager.runtime.worker_capability_factory(),
         )
 
     def _compute_actor_class(self) -> type:
@@ -614,7 +597,7 @@ class _ServeActorRpcCommManager(_BaseActorManager[BaseServeSpec]):
                 worker_class_path=self.spec.worker_class,
                 ctor_kwargs=self.spec.ctor_kwargs,
                 context=self.launch_context,
-                capability_factory=_create_ray_backend_capability,
+                capability_factory=self.manager.runtime.worker_capability_factory(),
             ),
         )
 
@@ -685,6 +668,18 @@ class RayWorkerRuntime(WorkerRuntime):
     def __init__(self, *, pgs: dict[str, PlacementGroupInfo]) -> None:
         self._pgs = pgs
 
+    async def launch_cell(self, *, cell_id: str, launches: list[WorkerLaunchRequest]) -> list[WorkerProcess]:
+        processes: list[WorkerProcess] = []
+        try:
+            for launch in launches:
+                processes.append(_RayWorkerProcess(self._create_actor(launch), name=launch.name))
+        except BaseException:
+            # The bookkeeping never learns of processes it was not handed, so nobody else would kill these.
+            for process in processes:
+                await self.kill_worker(process)
+            raise
+        return processes
+
     async def kill_worker(self, process: WorkerProcess) -> None:
         try:
             ray.kill(process.native_handle)
@@ -698,6 +693,9 @@ class RayWorkerRuntime(WorkerRuntime):
     def physical_gpu_ids(self, slots: GpuSlotRef) -> list[int]:
         base_gpu_id = int(self._pgs[slots.layout_name].pg_reordered_gpu_ids[slots.first_slot_index])
         return list(range(base_gpu_id, base_gpu_id + slots.num_slots))
+
+    def worker_capability_factory(self) -> Callable[[], BackendCapability]:
+        return _create_ray_backend_capability
 
     def _create_actor(self, launch: WorkerLaunchRequest) -> ray.actor.ActorHandle:
         scheduling_strategy = None
