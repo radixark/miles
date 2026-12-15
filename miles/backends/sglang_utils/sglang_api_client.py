@@ -43,6 +43,30 @@ def _compute_headers(api_key: str | None) -> dict[str, str]:
     }
 
 
+def _effective_abort_token(sglang: Any, groups: list[Any], *, rollout_external: bool) -> str | None:
+    if groups:
+        pairs = [(sglang.get_value("api_key", group=g), sglang.get_value("admin_api_key", group=g)) for g in groups]
+    else:
+        pairs = [(sglang.base_args["api_key"], sglang.base_args["admin_api_key"])]
+
+    tokens = {
+        (resolve_admin_api_key(admin_key) if rollout_external else admin_key) or api_key
+        for api_key, admin_key in pairs
+    }
+    assert (
+        len(tokens) == 1
+    ), "Rollout abort requires one effective SGLang auth token across server groups behind the rollout router"
+    (token,) = tokens
+    return token
+
+
+def validate_sglang_abort_auth(sglang: Any) -> None:
+    """Fail at argument validation if a model mixes distinct SGLang abort tokens across server groups."""
+    for model in sglang.models:
+        groups = [group for group in model.server_groups if group.worker_type != WorkerType.PLACEHOLDER]
+        _effective_abort_token(sglang, groups, rollout_external=False)
+
+
 def resolve_rollout_abort_headers(args: Any) -> dict[str, str] | None:
     """Bearer headers for `/abort_request` on the rollout router's SGLang workers, or `None` when unauthenticated."""
     sglang = args.sglang
@@ -66,19 +90,7 @@ def resolve_rollout_abort_headers(args: Any) -> dict[str, str] | None:
             for group in model.server_groups
             if group.worker_type != WorkerType.PLACEHOLDER
         ]
-    if groups:
-        pairs = [(sglang.get_value("api_key", group=g), sglang.get_value("admin_api_key", group=g)) for g in groups]
-    else:
-        pairs = [(sglang.base_args["api_key"], sglang.base_args["admin_api_key"])]
-
-    tokens = {
-        (resolve_admin_api_key(admin_key) if args.rollout_external else admin_key) or api_key
-        for api_key, admin_key in pairs
-    }
-    assert (
-        len(tokens) == 1
-    ), "Rollout abort requires one effective SGLang auth token across server groups behind the rollout router"
-    (token,) = tokens
+    token = _effective_abort_token(sglang, groups, rollout_external=args.rollout_external)
     return _compute_headers(token) if token else None
 
 

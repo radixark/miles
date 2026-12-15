@@ -77,3 +77,18 @@ def test_h200_mxfp4_rejects_routed_expert_lora_and_allows_supported_alternatives
     assert "--target-modules attn," in attn_only
     _train_command(monkeypatch, tmp_path, {"hardware": "H200", "train_mode": "lora", "lora_train_only": True})
     _train_command(monkeypatch, tmp_path, {"hardware": "H200", "train_mode": "lora", "rollout_bf16": True})
+
+
+def test_h200_prepare_commands_accept_the_lora_recipe_while_train_rejects_it(monkeypatch, tmp_path):
+    """Dataset/checkpoint preparation does not serve Marlin LoRA, so only `train` rejects H200 routed-expert LoRA."""
+    freeze_environment(monkeypatch)
+    recording = install_command_recorder(monkeypatch)
+    module = import_launch_script(REPO_ROOT / "scripts/run_ergo.py")
+    overrides = {"hardware": "H200", "model_name": "Ergo", "recipe": "dapo-math-lora", "num_nodes": 2}
+
+    call_entrypoint(module, "prepare_download", overrides, sandbox=tmp_path)
+    call_entrypoint(module, "prepare_data", overrides, sandbox=tmp_path)
+    assert any("dapo-math-17k" in cmd for cmd in recording.commands)
+
+    with pytest.raises(ValueError, match="routed-expert LoRA"):
+        call_entrypoint(module, "train", overrides, sandbox=tmp_path)

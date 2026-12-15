@@ -191,11 +191,6 @@ class ScriptArgs(U.ExecuteTrainConfig):
             raise ValueError("--lora-train-only needs --train-mode lora")
         if self.lora_routed_experts and not self.is_lora:
             raise ValueError("--lora-routed-experts needs --train-mode lora")
-        if self.hopper_mxfp4 and self.lora_routed_experts and not self.lora_train_only:
-            raise ValueError(
-                "H200 MXFP4 Marlin rollout does not support Ergo routed-expert LoRA; "
-                "pass --no-lora-routed-experts, --rollout-bf16, or run on Blackwell"
-            )
 
         num_experts = _NUM_EXPERTS[self.model_name]
         if self.num_gpus % self.rollout_tp_size != 0 or num_experts % self.rollout_tp_size != 0:
@@ -328,6 +323,11 @@ def prepare_torch_dist(args: ScriptArgs) -> None:
 
 
 def _train(args: ScriptArgs) -> None:
+    if args.hopper_mxfp4 and args.lora_routed_experts and not args.lora_train_only:
+        raise ValueError(
+            "H200 MXFP4 Marlin rollout does not support serving Ergo routed-expert LoRA; "
+            "pass --no-lora-routed-experts, --rollout-bf16, or run on Blackwell"
+        )
     is_debug = args.mode == "debug_minimal"
     if args.task == "gsm8k":
         dataset, input_key = Path(args.data_dir) / "gsm8k" / "train.parquet", "messages"

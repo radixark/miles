@@ -7,7 +7,11 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
-from miles.backends.sglang_utils.sglang_api_client import WorkerType, resolve_rollout_abort_headers
+from miles.backends.sglang_utils.sglang_api_client import (
+    WorkerType,
+    resolve_rollout_abort_headers,
+    validate_sglang_abort_auth,
+)
 from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
 from miles.rollout.inference_rollout import inference_rollout_train
 from miles.utils.output_store.plan import StorePlanError
@@ -230,6 +234,9 @@ class TestAbort:
             ],
             base_args={"api_key": None, "admin_api_key": None},
         )
+        with pytest.raises(AssertionError, match="one effective SGLang auth token") as exc_info:
+            validate_sglang_abort_auth(cfg)
+        assert "secret-a" not in str(exc_info.value) and "secret-b" not in str(exc_info.value)
         with pytest.raises(AssertionError, match="one effective SGLang auth token") as exc_info:
             resolve_rollout_abort_headers(
                 Namespace(
