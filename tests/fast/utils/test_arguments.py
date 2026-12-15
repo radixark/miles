@@ -67,6 +67,7 @@ from miles.utils.arguments import (
     validate_miles_ext_kernels_args,
     validate_skip_actor_forward_only,
 )
+from miles.utils.checkpoint_service.manifest import commit_step
 from miles.utils.env_report.redaction import _SECRET_ARG_NAMES, _SECRET_ENV_VAR_PATTERN
 from miles.utils.ft_utils.health_checker import SimpleHealthCheckerConfig
 from miles.utils.function_registry import function_registry
@@ -4909,6 +4910,77 @@ class TestWeightUpdateCheckOnTrainedLoad:
         _disable_weight_update_check_on_trained_load(args, trainers=[self._trainer()])
 
         assert not args.lora_sync_sends_base
+
+    @pytest.mark.parametrize("step", [0, 25])
+    def test_a_torchtitan_checkpoint_turns_the_check_off(self, tmp_path: Path, step: int):
+        step_dir = tmp_path / "torchtitan" / "actor" / "checkpoint" / f"step-{step}"
+        step_dir.mkdir(parents=True)
+        (step_dir / ".metadata").touch()
+
+        assert not self._check_enabled_after(tmp_path, trainers=[self._trainer()])
+
+    def test_a_torchtitan_incomplete_or_non_actor_step_keeps_the_check(self, tmp_path: Path):
+        """DCP writes .metadata last, so a partial step dir or a ref dir is not a resumable actor checkpoint."""
+        (tmp_path / "torchtitan" / "actor" / "checkpoint" / "step-25").mkdir(parents=True)
+        (tmp_path / "torchtitan" / "actor" / "checkpoint" / "step-tmp").mkdir(parents=True)
+        (tmp_path / "torchtitan" / "actor" / "checkpoint" / "step-tmp" / ".metadata").touch()
+        ref_step = tmp_path / "torchtitan" / "ref" / "checkpoint" / "step-1"
+        ref_step.mkdir(parents=True)
+        (ref_step / ".metadata").touch()
+
+        assert self._check_enabled_after(tmp_path, trainers=[self._trainer()])
+
+    def test_a_torchtitan_parse_path_turns_the_check_off_for_inplace_and_checkpoint_service_loads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(torch, "__version__", "2.14.0")  # the backend's floor; CI's torch is older
+
+        def parse(load_dir: Path, extra: list[str] | None = None):
+            argv = [
+                "test",
+                "--train-backend",
+                "torchtitan",
+                "--rollout-batch-size",
+                "2",
+                "--num-rollout",
+                "1",
+                "--actor-num-gpus-per-node",
+                "1",
+                "--rollout-max-response-len",
+                "1024",
+                "--check-weight-update-equal",
+                "--load",
+                str(load_dir),
+                *(extra or []),
+            ]
+            monkeypatch.setattr(sys, "argv", argv)
+            args, _ = parse_args_and_get_parser()
+            return args
+
+        inplace = tmp_path / "inplace"
+        assert parse(inplace).check_weight_update_equal
+
+        step_dir = inplace / "torchtitan" / "actor" / "checkpoint" / "step-25"
+        step_dir.mkdir(parents=True)
+        (step_dir / ".metadata").touch()
+        assert not parse(inplace).check_weight_update_equal
+
+        # With the checkpoint service, prepare_checkpointer_args resolves --load to the committed attempt dir
+        # before requested_load is captured, so the same check disables the equality check on resume.
+        svc_root = tmp_path / "svc"
+        attempt = svc_root / "step_000000025" / "run-000"
+        svc_step = attempt / "torchtitan" / "actor" / "checkpoint" / "step-25"
+        svc_step.mkdir(parents=True)
+        (svc_step / ".metadata").touch()
+        commit_step(svc_root, step=25, attempt="run-000", run_uuid="run", parts=["rollout", "actor"], files={})
+
+        plugin_args = [
+            "--save",
+            str(svc_root),
+            "--custom-checkpointer-path",
+            "miles.utils.checkpoint_service.plugin.create_checkpointer",
+        ]
+        assert not parse(svc_root, extra=plugin_args).check_weight_update_equal
 
 
 class TestValidateCompileWarmup:

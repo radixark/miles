@@ -40,6 +40,7 @@ from torchtitan.models.common.multimodal import MultimodalModel
 from miles import platforms
 from miles.backends.torchtitan_utils import float8, lora
 from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
+from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_step_dir
 from miles.backends.torchtitan_utils.components import TiedCheckpointManager
 from miles.backends.torchtitan_utils.hf_weight_iterator import adapter_splits_experts_per_rank
 from miles.backends.torchtitan_utils.loss import RLLossAdapter
@@ -444,19 +445,6 @@ def _disable_load_balancing(model: BaseModel.Config) -> None:
         moe.freeze_expert_bias = True
 
 
-def _latest_step_dir(load_root: str, dump_subdir: str) -> str | None:
-    folder = os.path.join(load_root, "torchtitan", dump_subdir, "checkpoint")
-    if not os.path.isdir(folder):
-        return None
-    # DCP writes .metadata last
-    steps = [
-        int(name.removeprefix("step-"))
-        for name in os.listdir(folder)
-        if name.startswith("step-") and os.path.isfile(os.path.join(folder, name, ".metadata"))
-    ]
-    return os.path.join(folder, f"step-{max(steps)}") if steps else None
-
-
 def _parallelism_config(args: TrainerConfig) -> ParallelismConfig:
     return ParallelismConfig(
         data_parallel_replicate_degree=args.backend.dp_replicate_size,
@@ -512,7 +500,7 @@ def _optim_config(args: TrainerConfig) -> Optim.Config:
 
 
 def _checkpointer_config(args: TrainerConfig, *, dump_subdir: str, with_lora: bool) -> TiedCheckpointManager.Config:
-    resume_from = _latest_step_dir(args.backend.load, dump_subdir) if args.backend.load else None
+    resume_from = latest_torchtitan_step_dir(args.backend.load, dump_subdir)
     if with_lora:
         _assert_lora_not_resumed_by_checkpointer(args, dump_subdir, resume_from)
         resume_from = None
@@ -533,7 +521,7 @@ def _checkpointer_config(args: TrainerConfig, *, dump_subdir: str, with_lora: bo
 
 def _assert_lora_not_resumed_by_checkpointer(args: TrainerConfig, dump_subdir: str, load_step: str | None) -> None:
     # torchtitan's checkpointer resumes from the latest step dir under --save whatever initial_load_path says
-    save_step = args.backend.save and _latest_step_dir(args.backend.save, dump_subdir)
+    save_step = latest_torchtitan_step_dir(args.backend.save, dump_subdir)
     if save_step:
         raise ValueError(
             f"--save holds the torchtitan checkpoint {save_step}, which torchtitan's checkpointer would resume from "
