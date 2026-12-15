@@ -26,6 +26,7 @@ from miles.backends.sglang_utils.arguments import validate_args as sglang_valida
 from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
+from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_step_dir
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
 from miles.ray.specs.train import external_trainer_controller_addrs
@@ -488,8 +489,10 @@ def _disable_weight_update_check_on_trained_load(
 
 def _holds_training_checkpoint(load_dir: str | None, *, ckpt_step: int | None) -> bool:
     # a converted HF checkpoint's tracker reads "release", which read_checkpoint_tracker_iteration ignores
-    return read_checkpoint_tracker_iteration(load_dir) is not None or (
-        ckpt_step is not None and load_dir is not None and Path(load_dir, f"iter_{ckpt_step:07d}").is_dir()
+    return (
+        read_checkpoint_tracker_iteration(load_dir) is not None
+        or (ckpt_step is not None and load_dir is not None and Path(load_dir, f"iter_{ckpt_step:07d}").is_dir())
+        or latest_torchtitan_step_dir(load_dir, dump_subdir="actor") is not None
     )
 
 

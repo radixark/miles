@@ -4,6 +4,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_step_dir
 from miles.backends.training_utils.torch_native import actor as torch_native_actor
 
 
@@ -118,3 +119,23 @@ def test_a_load_hides_the_save_folder_so_the_step_load_names_wins(titan_actor_mo
     assert seen_folders[0] != folder and not Path(seen_folders[0]).exists()
     assert seen_folders[1] == folder
     assert checkpointer.folder == folder
+
+
+def test_latest_torchtitan_step_dir_picks_highest_completed_numeric_step(tmp_path: Path):
+    assert latest_torchtitan_step_dir(None) is None
+    assert latest_torchtitan_step_dir(tmp_path) is None
+
+    ckpt_dir = tmp_path / "torchtitan" / "actor" / "checkpoint"
+    for name, with_metadata in (
+        ("step-0", True),
+        ("step-2", True),
+        ("step-10", True),
+        ("step-25", False),  # half-written save without .metadata
+        ("step-tmp", True),  # non-numeric suffix
+    ):
+        (ckpt_dir / name).mkdir(parents=True)
+        if with_metadata:
+            (ckpt_dir / name / ".metadata").touch()
+
+    assert latest_torchtitan_step_dir(tmp_path) == str(ckpt_dir / "step-10")
+    assert latest_torchtitan_step_dir(tmp_path, dump_subdir="ref") is None
