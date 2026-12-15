@@ -284,7 +284,7 @@ class _FakeWeightUpdater:
         assert pool == "rollout"
         return nullcontext()
 
-    def update_weights(self, *, weight_version: int) -> None:
+    def update_weights(self, *, weight_version: int, export_dir: str | None = None) -> None:
         self.weight_versions.append(weight_version)
         reach_fault_hook(FaultHookName.TRAINER_WEIGHT_UPDATE_BEFORE_SEND)
         if self.error is not None:
@@ -408,14 +408,17 @@ def test_post_save_hook_finalizes_async_save_on_every_rank(
         debug_rollout_only=False,
         save_hf=None,
         custom_megatron_post_save_hook_path="hook.path",
-        backend=SimpleNamespace(async_save=True, save="/ckpt"),
+        backend=SimpleNamespace(async_save=True, save="/ckpt", mutable=nullcontext),
     )
     actor.role = "actor"
     actor.weight_updater = None
     actor._heartbeat = Mock()
     actor.model = actor.optimizer = actor.opt_param_scheduler = actor.adapter_slots = None
     actor._schedule_first_rollout = None
+    actor._async_save_root = actor._unsynced_save = None
     monkeypatch.setattr(actor_module, "save", lambda *args, **kwargs: events.append("save"))
+    monkeypatch.setattr(actor_module, "is_lora_model", lambda model: True)
+    monkeypatch.setattr(actor_module, "is_empty_async_queue", lambda: True)
     monkeypatch.setattr(actor_module, "maybe_finalize_async_save", lambda blocking: events.append("finalize"))
     monkeypatch.setattr(actor_module, "compute_custom_function_config", lambda args, path: None)
     monkeypatch.setattr(actor_module.dist, "get_rank", lambda: rank)
@@ -439,59 +442,74 @@ class _CheckpointExportRecorder:
         self._events.append("seal")
 
 
-def _save_with_checkpoint_export(
+def _checkpoint_export_actor(
     actor_module: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     *,
     async_save: bool,
     exports_with_checkpoint: bool = True,
     rank: int = 0,
-) -> list:
+):
     events: list = []
     actor = object.__new__(actor_module.MegatronTrainRayActor)
     actor.args = SimpleNamespace(
         debug_rollout_only=False,
         save_hf=None,
         custom_megatron_post_save_hook_path=None,
-        backend=SimpleNamespace(async_save=async_save, save="/ckpt"),
+        backend=SimpleNamespace(async_save=async_save, save="/ckpt", mutable=nullcontext),
     )
     actor.role = "actor"
     actor._heartbeat = Mock()
     actor.model = actor.optimizer = actor.opt_param_scheduler = actor.adapter_slots = None
     actor._schedule_first_rollout = None
+    actor._async_save_root = actor._unsynced_save = None
+    actor._asleep = False
     actor.weight_updater = _CheckpointExportRecorder(events, exports_with_checkpoint=exports_with_checkpoint)
     actor._get_actor_weight_version = lambda: 5
     monkeypatch.setattr(actor_module, "save", lambda *args, **kwargs: events.append("save"))
+    monkeypatch.setattr(actor_module, "is_lora_model", lambda model: False)
+    monkeypatch.setattr(actor_module, "is_empty_async_queue", lambda: True)
     monkeypatch.setattr(actor_module, "maybe_finalize_async_save", lambda blocking: events.append("finalize"))
+    monkeypatch.setattr(actor_module, "fsync_save_metadata", lambda root, rollout_id: events.append(("fsync", root)))
     monkeypatch.setattr(actor_module.dist, "get_rank", lambda: rank)
-    monkeypatch.setattr(actor_module, "get_checkpoint_name", lambda *args, **kwargs: "/ckpt/iter_3")
-
-    actor.save_model(rollout_id=3)
-    return events
+    monkeypatch.setattr(
+        actor_module, "get_checkpoint_name", lambda root, rollout_id, return_base_dir: f"{root}/iter_{rollout_id}"
+    )
+    return actor, events
 
 
 class TestCheckpointExport:
     @pytest.mark.parametrize("rank", [0, 1])
-    def test_async_save_exports_at_the_save_and_seals_at_the_next_finalize(
+    def test_async_save_exports_at_the_save_and_seals_once_the_save_is_durable(
         self, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch, rank: int
     ) -> None:
         """The save must not wait for the async writer, so its export is still unsealed when save_model returns."""
-        events = _save_with_checkpoint_export(actor_module, monkeypatch, async_save=True, rank=rank)
+        actor, events = _checkpoint_export_actor(actor_module, monkeypatch, async_save=True, rank=rank)
 
-        assert events == ["finalize", "seal", "save", ("export", "/ckpt/iter_3", 5)]
+        actor.save_model(rollout_id=3, save_subdir="step_3")
+        # the export lands next to the checkpoint, in the save's own root
+        assert events == ["finalize", "seal", "save", ("export", "/ckpt/step_3/iter_3", 5)]
+
+        events.clear()
+        assert actor.finalize_save(wait=True)
+        assert events == ["finalize", *([("fsync", "/ckpt/step_3")] if rank == 0 else []), "seal"]
 
     def test_a_synchronous_save_seals_its_export_before_returning(
         self, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        events = _save_with_checkpoint_export(actor_module, monkeypatch, async_save=False)
+        actor, events = _checkpoint_export_actor(actor_module, monkeypatch, async_save=False)
 
-        assert events == ["seal", "save", ("export", "/ckpt/iter_3", 5), "seal"]
+        actor.save_model(rollout_id=3)
+
+        assert events == ["save", ("export", "/ckpt/iter_3", 5), ("fsync", "/ckpt"), "seal"]
 
     def test_a_protocol_that_does_not_export_is_not_asked_to(
         self, actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        events = _save_with_checkpoint_export(
+        actor, events = _checkpoint_export_actor(
             actor_module, monkeypatch, async_save=True, exports_with_checkpoint=False
         )
+
+        actor.save_model(rollout_id=3)
 
         assert events == ["finalize", "seal", "save"]
