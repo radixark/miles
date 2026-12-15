@@ -93,6 +93,7 @@ def runtime_args() -> argparse.Namespace:
         dsa_attention_backend=None,
         routed_expert_qat=None,
         enable_mtp_training=False,
+        no_moe_permute_fusion=False,
         use_indexer_replay=False,
         use_rollout_indexer_replay=False,
     )

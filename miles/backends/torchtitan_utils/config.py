@@ -4,6 +4,7 @@ import inspect
 import logging
 import os
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
 from types import ModuleType
@@ -23,7 +24,13 @@ from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base import BaseModel
 from torchtitan.models.common.activation import SwiGLU
-from torchtitan.models.common.attention import FlexInnerAttention, GQAttention, InnerAttention, MLAAttention
+from torchtitan.models.common.attention import (
+    FlexInnerAttention,
+    GQAttention,
+    InnerAttention,
+    MLAAttention,
+    SlidingWindowFlexInnerAttention,
+)
 from torchtitan.models.common.attention.cp_attention import AllGatherKVFlexInnerAttention, Ulysses
 from torchtitan.models.common.attention.gdn import InnerGDN
 from torchtitan.models.common.linear import Linear
@@ -33,6 +40,7 @@ from torchtitan.models.common.multimodal import MultimodalModel
 from miles import platforms
 from miles.backends.torchtitan_utils import float8, lora
 from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
+from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_step_dir
 from miles.backends.torchtitan_utils.components import TiedCheckpointManager
 from miles.backends.torchtitan_utils.hf_weight_iterator import adapter_splits_experts_per_rank
 from miles.backends.torchtitan_utils.loss import RLLossAdapter
@@ -121,21 +129,29 @@ class _SegmentIdsConfig(InnerAttention.Config):
 
 
 class TpuFlashInnerAttention(InnerAttention):
-    """torchtitan's inner attention on miles.kernels.tpu; its metadata is each token's segment id."""
+    """torchtitan's inner attention on miles.kernels.tpu, causal or with a sliding window (`window_size` tokens, the
+    current one included); its metadata is each token's segment id, shared by the full and sliding-window layers."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(_SegmentIdsConfig):
+        window_size: int | None = None
+
         @property
         def is_full_attention(self) -> bool:
-            return True
+            return self.window_size is None
 
     def __init__(self, config: Config) -> None:
         super().__init__()
         # imported here, eagerly and on TPU only: it needs jax and torch_tpu, and registers its torch ops at import,
         # which a compiled region cannot trace
-        from miles.kernels.tpu.flash_attention import flash_attention
+        from miles.kernels.tpu import flash_attention
 
-        self.flash_attention = flash_attention
+        self.window_size = config.window_size
+        self.flash_attention = (
+            flash_attention.flash_attention
+            if config.window_size is None
+            else flash_attention.sliding_window_flash_attention(config.window_size)
+        )
 
     def forward(
         self,
@@ -381,13 +397,16 @@ def _use_neuron_routed_experts(model: BaseModel.Config, *, seq_len: int) -> None
 
 def _replace_inner_attention(model: BaseModel.Config) -> None:
     """Swap in inner attentions keyed on segment ids, for platforms without sparse FlexAttention or attn_gym."""
-    replacements: dict[type[InnerAttention.Config], type[InnerAttention.Config]] = (
+    replacements: dict[type[InnerAttention.Config], Callable[[InnerAttention.Config], InnerAttention.Config]] = (
         {
-            FlexInnerAttention.Config: TpuFlashInnerAttention.Config,
-            InnerGDN.Config: TpuGatedDeltaInnerAttention.Config,
+            FlexInnerAttention.Config: lambda _: TpuFlashInnerAttention.Config(),
+            SlidingWindowFlexInnerAttention.Config: lambda inner: TpuFlashInnerAttention.Config(
+                window_size=inner.window_size
+            ),
+            InnerGDN.Config: lambda _: TpuGatedDeltaInnerAttention.Config(),
         }
         if platforms.IS_TPU
-        else {FlexInnerAttention.Config: NeuronFlashInnerAttention.Config}
+        else {FlexInnerAttention.Config: lambda _: NeuronFlashInnerAttention.Config()}
     )
     for layer in model.layers:
         for _, inner, parent, field_name in layer.traverse(InnerAttention.Config, recurse=True):
@@ -400,7 +419,7 @@ def _replace_inner_attention(model: BaseModel.Config) -> None:
                     f"on {platforms.current_platform.device_type} {type(inner).__qualname__} has no replacement; "
                     f"only {', '.join(c.__qualname__ for c in replacements)} do"
                 )
-            setattr(parent, field_name, replacement())
+            setattr(parent, field_name, replacement(inner))
 
 
 def _without_multimodal_encoders(model: BaseModel.Config) -> BaseModel.Config:
@@ -424,14 +443,6 @@ def _disable_load_balancing(model: BaseModel.Config) -> None:
     for _, moe, _, _ in model.traverse(MoE.Config):
         moe.router.aux_loss = None
         moe.freeze_expert_bias = True
-
-
-def _latest_step_dir(load_root: str, dump_subdir: str) -> str | None:
-    folder = os.path.join(load_root, "torchtitan", dump_subdir, "checkpoint")
-    if not os.path.isdir(folder):
-        return None
-    steps = [int(name.removeprefix("step-")) for name in os.listdir(folder) if name.startswith("step-")]
-    return os.path.join(folder, f"step-{max(steps)}") if steps else None
 
 
 def _parallelism_config(args: TrainerConfig) -> ParallelismConfig:
@@ -489,25 +500,28 @@ def _optim_config(args: TrainerConfig) -> Optim.Config:
 
 
 def _checkpointer_config(args: TrainerConfig, *, dump_subdir: str, with_lora: bool) -> TiedCheckpointManager.Config:
-    resume_from = _latest_step_dir(args.backend.load, dump_subdir) if args.backend.load else None
+    resume_from = latest_torchtitan_step_dir(args.backend.load, dump_subdir)
     if with_lora:
         _assert_lora_not_resumed_by_checkpointer(args, dump_subdir, resume_from)
         resume_from = None
+    # torchtitan writes last-step saves synchronously
+    save_mode = dict(async_mode="async", interval=1) if args.backend.async_save else dict(async_mode="disabled")
     if resume_from is None:
         return TiedCheckpointManager.Config(
-            last_save_model_only=False, initial_load_model_only=True, initial_load_in_hf=True
+            last_save_model_only=False, initial_load_model_only=True, initial_load_in_hf=True, **save_mode
         )
     return TiedCheckpointManager.Config(
         last_save_model_only=False,
         initial_load_path=resume_from,
         initial_load_model_only=False,
         initial_load_in_hf=False,
+        **save_mode,
     )
 
 
 def _assert_lora_not_resumed_by_checkpointer(args: TrainerConfig, dump_subdir: str, load_step: str | None) -> None:
     # torchtitan's checkpointer resumes from the latest step dir under --save whatever initial_load_path says
-    save_step = args.backend.save and _latest_step_dir(args.backend.save, dump_subdir)
+    save_step = latest_torchtitan_step_dir(args.backend.save, dump_subdir)
     if save_step:
         raise ValueError(
             f"--save holds the torchtitan checkpoint {save_step}, which torchtitan's checkpointer would resume from "
