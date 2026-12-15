@@ -78,9 +78,9 @@ async def _run_harbor(tasks_dir: Path, task: str, *, backend: str, agent: str, b
 
     if agent == GOLDEN:
         agent = "oracle"  # harbor's solution-executing agent
-    os.environ["HARBOR_TASKS_DIR"] = str(tasks_dir)
-    os.environ["HARBOR_ENV_TYPE"] = backend
-    os.environ.setdefault("AGENT_TRIAL_TIMEOUT", _DEFAULT_TRIAL_TIMEOUT_S)
+    os.environ["HARBOR_TASKS_DIR"] = str(tasks_dir)  # backend-parity-exempt: haf.run reads it
+    os.environ["HARBOR_ENV_TYPE"] = backend  # backend-parity-exempt: haf.run reads it
+    os.environ.setdefault("AGENT_TRIAL_TIMEOUT", _DEFAULT_TRIAL_TIMEOUT_S)  # backend-parity-exempt: haf.run reads it
     return await haf.run(
         base_url=base_url,
         prompt=[],
@@ -107,7 +107,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--connector", required=True, choices=sorted(CONNECTORS))
     parser.add_argument(
-        "--backend", required=True, help="sandbox platform, passed through to the connector (e2b, daytona, modal, ...)"
+        "--backend",
+        required=True,
+        help="sandbox platform, passed through to the connector (e2b, daytona, modal, novita, ...)",
     )
     parser.add_argument(
         "--agent",

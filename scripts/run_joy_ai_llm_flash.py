@@ -198,7 +198,6 @@ def execute(args: ScriptArgs, *, wandb_file: str = __file__):
         f"--actor-num-gpus-per-node {args.actor_num_gpus_per_node} "
         f"--num-gpus-per-node {args.num_gpus_per_node} "
         f"--rollout-num-gpus {args.rollout_num_gpus} "
-        "--use-fault-tolerance "
         # f"--dump-details {args.output_dir}/{args.run_id}/dump_details "
     )
     misc_env_vars = {}
@@ -234,13 +233,11 @@ def execute(args: ScriptArgs, *, wandb_file: str = __file__):
                 sglang_world_size = 2
                 sglang_decode_max_bs = 256
                 sglang_args += (
-                    "--sglang-enable-dp-attention "
                     f"--rollout-num-gpus-per-engine {sglang_world_size} "
                     "--sglang-fp8-gemm-backend flashinfer_trtllm "
                     "--sglang-moe-runner-backend flashinfer_trtllm_routed "
                     f"--sglang-tp-size {sglang_world_size} "
-                    f"--sglang-dp-size {sglang_world_size} "
-                    "--sglang-enable-dp-attention "
+                    f"--sglang-attn-dp-size {sglang_world_size} "
                     f"--sglang-cuda-graph-max-bs-decode {sglang_decode_max_bs} "
                     # f"--sglang-max-running-requests {sglang_world_size * sglang_decode_max_bs // sglang_attn_tp_size} "
                     # f"--sglang-chunked-prefill-size {sglang_world_size * sglang_decode_max_bs} "
@@ -263,21 +260,16 @@ def execute(args: ScriptArgs, *, wandb_file: str = __file__):
             raise NotImplementedError
 
     if args.enable_mis:
-        config_text = f"""
-use_tis: true
-use_rs: {"true" if args.tis_use_rs else "false"}
-tis_level: "token"
-rs_level: "token"
-tis_mode: "truncate"
-tis_lower_bound: 0.5
-tis_upper_bound: 2.0
-rs_lower_bound: null
-rs_upper_bound: null
-rs_veto_threshold: 1.0e-4
-tis_batch_normalize: true
-""".strip()
         misc_args += (
-            f"--custom-config-path {command_utils.encode_pseudo_file(config_text)} "
+            "--use-tis "
+            f"{'--use-rs ' if args.tis_use_rs else ''}"
+            "--tis-level token "
+            "--rs-level token "
+            "--tis-mode truncate "
+            "--tis-lower-bound 0.5 "
+            "--tis-upper-bound 2.0 "
+            "--rs-veto-threshold 1.0e-4 "
+            "--tis-batch-normalize "
             "--custom-tis-function-path examples.infra_features.train_infer_mismatch_helper.mis.compute_mis_weights_with_cp "
         )
 

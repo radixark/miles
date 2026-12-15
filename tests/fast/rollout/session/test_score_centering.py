@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from tests.fast.fixtures.score_centering_fixtures import _args, _meta, _Tokenizer
+from tests.fast.fixtures.score_centering_fixtures import _args, _flat_sampling_mask, _meta, _Tokenizer
 from tests.fast.fixtures.session_fixtures import make_session_server_config
 
 from miles.rollout.generate_utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sample
@@ -43,11 +43,14 @@ def test_score_centering_training_and_evaluation_sessions(registry_type: type, c
                 {"temperature": 0}, tokenizer, config=config, turn_args=None, evaluation=session.evaluation
             ).body
             assert request["temperature"] == 0 and "top_logprobs" not in request
+            assert "return_flat_raw_output_top_logprobs" not in request
+            assert "return_flat_raw_top_logprobs_b64" not in request
         else:
             request = prepare_chat_request(
                 {}, tokenizer, config=config, turn_args=None, evaluation=session.evaluation
             ).body
             assert request["top_logprobs"] == 128 and request["temperature"] == 0.7
+            assert request["return_flat_raw_output_top_logprobs"] and request["return_flat_raw_top_logprobs_b64"]
             with pytest.raises(MessageValidationError, match="temperature"):
                 prepare_chat_request(
                     {"temperature": 0}, tokenizer, config=config, turn_args=None, evaluation=session.evaluation
@@ -121,12 +124,12 @@ def test_filtered_session_request_and_producer() -> None:
         sampling_support_replay=True,
     )
     assert prepared.body["return_sampling_mask"] is True
+    assert prepared.body["return_flat_raw_sampling_mask"] and prepared.body["return_flat_raw_sampling_mask_b64"]
     assert prepared.body["sampling_logprobs_mode"] == "support"
     assert "top_logprobs" not in prepared.body
     meta = {
         "output_token_logprobs": [(math.log(0.4), 2, None)],
-        "output_token_sampling_mask": [[2, 3]],
-        "output_token_sampling_logprobs": [[math.log(4 / 7), math.log(3 / 7)]],
+        **_flat_sampling_mask([[2, 3]], [[math.log(4 / 7), math.log(3 / 7)]]),
     }
     record = SessionRecord(
         timestamp=2.0,

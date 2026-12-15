@@ -81,7 +81,7 @@ def execute():
         "--sglang-decode-log-interval 1000 "
         "--sglang-enable-metrics "
         "--sglang-mem-fraction-static 0.4 "
-        f"{'--sglang-disable-cuda-graph ' if MODE == 'debug_one_sample' else ''}"
+        f"{'--sglang-disable-decode-cuda-graph --sglang-disable-prefill-cuda-graph ' if MODE == 'debug_one_sample' else ''}"
     )
 
     fsdp_args = (
@@ -97,7 +97,7 @@ def execute():
     #     "--ci-metric-checker-key eval/gsm8k "
     #     "--ci-metric-checker-threshold 0.71 "  # loose threshold at 60 step
     # )
-    ci_args = "--ci-test "
+    ci_args = "--ci-test --no-enable-sample-ownership-checker "
 
     misc_args = "--actor-num-nodes 1 " f"--actor-num-gpus-per-node {NUM_GPUS} " "--colocate " "--train-backend fsdp "
 

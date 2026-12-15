@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import base64
+import json
+import logging
 import os
 from abc import ABC, abstractmethod
 from argparse import Namespace
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum
 from types import TracebackType
 from typing import Annotated, Any, Literal
 
@@ -18,9 +19,13 @@ except ImportError:
     _ray_free = None
 from pydantic import AfterValidator, ConfigDict, Field, PlainSerializer
 
+from miles.utils.object_store_config import ObjectStoreBackend as ObjectStoreBackend
 from miles.utils.object_store_config import compute_mooncake_store_config
 from miles.utils.pydantic_utils import StrictBaseModel
+from miles.utils.retry_utils import retry_until_deadline_sync
 from miles.utils.workers.types import WorkerCommBackend
+
+logger = logging.getLogger(__name__)
 
 _MOONCAKE_IMPORT_ERROR: ImportError | None = None
 
@@ -37,11 +42,6 @@ except ImportError as exc:
 
 
 # ============================== types ==============================
-
-
-class ObjectStoreBackend(Enum):
-    RAY = "ray"
-    MOONCAKE = "mooncake"
 
 
 class _BaseStoreObjectRef(StrictBaseModel):
@@ -177,6 +177,14 @@ class _MooncakeStoreObjectRef(_BaseStoreObjectRef):
     payload: Any
 
 
+# A segment whose client died stays allocatable and readable until Mooncake marks the client offline
+# (10 s active plus 20 s suspected, the master's defaults), and a transfer to it waits out the 60 s
+# transfer timeout; a put or a replicated read retries past both. Over TCP a transfer that first has to
+# connect to the vanished peer waits out the kernel's SYN retries instead, minutes on its own, which the
+# retry window outlasts because it opens at the first failure.
+_TRANSFER_RETRY_SECONDS = 120.0
+
+
 class MooncakeObjectStore(BaseObjectStore):
     def __init__(self, args: Namespace, *, contribute_segment: bool) -> None:
         _check_mooncake_available()
@@ -195,18 +203,30 @@ class MooncakeObjectStore(BaseObjectStore):
         self._transfer = MooncakeBundleTransfer(store, key_prefix="miles-object-store")
 
     def put(self, value: Any, value_spec: dict[str, ValueSpec] | None = None) -> StoreObjectRef:
-        ref = self._transfer.put(
-            value,
-            type="dict",
-            namespace="miles",
-            chunk_bytes=self._init_kwargs.get("chunk_bytes"),
-            config=self._replicate_config(),
-            field_schemas=_field_schemas_for_value(value, value_spec),
+        # A put that cannot reach its segment is revoked, and the retry allocates anew, so it retries
+        # whatever the replica count.
+        ref = retry_until_deadline_sync(
+            lambda: self._transfer.put(
+                value,
+                type="dict",
+                namespace="miles",
+                chunk_bytes=self._init_kwargs.get("chunk_bytes"),
+                config=self._replicate_config(),
+                field_schemas=_field_schemas_for_value(value, value_spec),
+            ),
+            total_seconds=_TRANSFER_RETRY_SECONDS,
+            retry_if=_is_mooncake_transfer_error,
         )
         return _MooncakeStoreObjectRef(payload=export_ref(ref))
 
     def get(self, ref: StoreObjectRef) -> ObjectStoreGetResult:
-        value = self._transfer.get(import_ref(ref.payload), type="dict")
+        remote_ref = import_ref(ref.payload)
+        # A read retries only where another replica can serve it: a sole replica that is lost stays lost.
+        value = retry_until_deadline_sync(
+            lambda: self._transfer.get(remote_ref, type="dict"),
+            total_seconds=_TRANSFER_RETRY_SECONDS,
+            retry_if=lambda error: self._replica_num > 1 and _is_mooncake_transfer_error(error),
+        )
         return ObjectStoreGetResult(value=value, release_fn=MooncakeBundleTransfer.release_result)
 
     def remove(self, ref: StoreObjectRef) -> None:
@@ -218,6 +238,18 @@ class MooncakeObjectStore(BaseObjectStore):
         config = ReplicateConfig()
         config.replica_num = self._replica_num
         return config
+
+
+def _is_mooncake_transfer_error(error: Exception) -> bool:
+    if isinstance(error, json.JSONDecodeError):
+        return error.doc == ""
+    if not isinstance(error, RuntimeError):
+        return False
+    message = str(error)
+    return (
+        message.startswith(("get_into_ranges failed for ", "batch_get_into failed for "))
+        and message.endswith(("got -800", "got -703"))
+    ) or (message.startswith(("put failed for ", "batch_put_from failed for ")) and message.endswith(": -800"))
 
 
 def _check_mooncake_available() -> None:

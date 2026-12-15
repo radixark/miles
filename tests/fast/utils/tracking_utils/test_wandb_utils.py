@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 from tests.fast.utils.env_report.conftest import make_args
 
 from miles.utils.tracking_utils import wandb_utils
@@ -18,6 +19,7 @@ class TestPrimaryWandbInit:
             rank=0,
             use_wandb=True,
             wandb_dir=None,
+            wandb_exp_name=None,
             wandb_group="group",
             wandb_host=None,
             wandb_key=None,
@@ -63,9 +65,10 @@ def _args(**overrides):
     values = {
         "env_report": None,
         "rank": 0,
-        "sglang_enable_metrics": False,
+        "sglang": make_sglang_config(enable_metrics=False),
         "use_wandb": True,
         "wandb_dir": None,
+        "wandb_exp_name": None,
         "wandb_group": "group",
         "wandb_host": None,
         "wandb_key": None,
@@ -79,7 +82,9 @@ def _args(**overrides):
     return SimpleNamespace(**values)
 
 
-def test_primary_wandb_init_uses_extended_init_timeout(monkeypatch):
+def test_primary_wandb_init_uses_extended_init_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Online primary initialization preserves shared mode and its extended timeout."""
+    monkeypatch.delenv("WANDB_MODE", raising=False)
     init_calls = []
 
     monkeypatch.setattr(wandb_utils.wandb, "init", lambda **kwargs: init_calls.append(kwargs))
@@ -110,7 +115,9 @@ def test_primary_wandb_init_resumes_a_preassigned_run(monkeypatch):
     assert init_calls[0]["resume"] == "allow"
 
 
-def test_secondary_wandb_init_uses_extended_init_timeout(monkeypatch):
+def test_secondary_wandb_init_attaches_without_resuming(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Online secondary initialization attaches to the shared run without resuming it."""
+    monkeypatch.delenv("WANDB_MODE", raising=False)
     init_calls = []
 
     monkeypatch.setattr(wandb_utils.wandb, "init", lambda **kwargs: init_calls.append(kwargs))
@@ -119,8 +126,63 @@ def test_secondary_wandb_init_uses_extended_init_timeout(monkeypatch):
     args = _args(wandb_run_id="run-id")
     wandb_utils.init_wandb_secondary(args)
 
+    assert init_calls[0]["id"] == "run-id"
+    assert init_calls[0].get("resume") is None
     settings = init_calls[0]["settings"]
     assert settings.mode == "shared"
     assert settings.x_primary is False
     assert settings.x_update_finish_state is False
     assert settings.init_timeout == 300.0
+
+
+class TestPrimaryTrackingIdentity:
+    def test_randomized_primary_name_does_not_require_a_worker_rank(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The launcher identifies primary tracking as rank zero without carrying worker rank fields."""
+        args = _args(wandb_random_suffix=True)
+        del args.rank
+        init_calls: list[dict[str, object]] = []
+        monkeypatch.setattr(wandb_utils, "generate_id", lambda: "suffix")
+        monkeypatch.setattr(wandb_utils.wandb, "init", lambda **kwargs: init_calls.append(kwargs))
+        monkeypatch.setattr(wandb_utils.wandb, "define_metric", lambda *args, **kwargs: None)
+        monkeypatch.setattr(wandb_utils.wandb, "run", SimpleNamespace(id="assigned"), raising=False)
+
+        wandb_utils.init_wandb_primary(args)
+
+        assert init_calls[0]["name"] == "group_suffix-RANK_0"
+        assert init_calls[0]["group"] == "group_suffix"
+        assert args.wandb_run_id == "assigned"
+
+
+class TestPrimaryRunName:
+    @pytest.fixture
+    def init_calls(self, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+        calls: list[dict[str, object]] = []
+        monkeypatch.setattr(wandb_utils, "generate_id", lambda: "suffix")
+        monkeypatch.setattr(wandb_utils.wandb, "init", lambda **kwargs: calls.append(kwargs))
+        monkeypatch.setattr(wandb_utils.wandb, "define_metric", lambda *args, **kwargs: None)
+        monkeypatch.setattr(wandb_utils.wandb, "run", SimpleNamespace(id="run-id"), raising=False)
+        return calls
+
+    @pytest.mark.parametrize("random_suffix", [False, True])
+    def test_an_explicit_name_names_the_run_inside_its_group(self, init_calls, random_suffix: bool) -> None:
+        """Several runs share one group and stay apart by name."""
+        wandb_utils.init_wandb_primary(_args(wandb_exp_name="run-a", wandb_random_suffix=random_suffix))
+
+        assert init_calls[0]["name"] == "run-a"
+        assert init_calls[0]["group"] == ("group_suffix" if random_suffix else "group")
+
+    def test_without_a_name_the_run_is_named_after_its_group(self, init_calls) -> None:
+        wandb_utils.init_wandb_primary(_args())
+
+        assert init_calls[0]["name"] == "group"
+
+    @pytest.mark.parametrize("random_suffix", [False, True])
+    @pytest.mark.parametrize("exp_name", [None, "run-a"])
+    def test_a_run_without_a_group_starts(self, init_calls, random_suffix: bool, exp_name: str | None) -> None:
+        """Without --wandb-group there is nothing to suffix, so the random suffix leaves the group unset."""
+        wandb_utils.init_wandb_primary(
+            _args(wandb_group=None, wandb_random_suffix=random_suffix, wandb_exp_name=exp_name)
+        )
+
+        assert init_calls[0]["group"] is None
+        assert init_calls[0]["name"] == exp_name

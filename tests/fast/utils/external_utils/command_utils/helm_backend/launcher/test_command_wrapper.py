@@ -58,32 +58,32 @@ class TestLogCommands:
 class TestUpgradeCommand:
     def test_installs_a_missing_release_and_updates_an_existing_one(self):
         """Relaunching a run id must update it in place, which plain upgrade would refuse to do."""
-        command = Helm.upgrade_command("r", "rl", "/c", [], ci_run=False)
+        command = Helm.upgrade_command("r", "rl", "/c", [], ci_runner="")
 
         assert command[:4] == ["helm", "upgrade", "--install", "r"]
 
     def test_keeps_the_user_values_ahead_of_the_computed_ones(self):
         """A run value must win over a cluster default, and helm lets the later file win."""
-        command = Helm.upgrade_command("r", "rl", "/c", ["/infra.yaml", "/run.yaml"], ci_run=False)
+        command = Helm.upgrade_command("r", "rl", "/c", ["/infra.yaml", "/run.yaml"], ci_runner="")
 
         assert command[command.index("/infra.yaml") - 1] == "--values"
         assert command.index("/infra.yaml") < command.index("/run.yaml")
 
     def test_labels_a_ci_release_so_the_next_run_can_clean_it_up(self):
         """The cleanup selects on this label, and an unlabelled CI release is one nothing will ever remove."""
-        command = Helm.upgrade_command("r", "rl", "/c", [], ci_run=True)
+        command = Helm.upgrade_command("r", "rl", "/c", [], ci_runner="runner-a")
 
-        assert command[command.index("--labels") + 1] == f"{command_wrapper.CI_LABEL}=true"
+        assert command[command.index("--labels") + 1] == f"{command_wrapper.CI_LABEL}=runner-a"
 
     def test_leaves_a_human_release_unlabelled(self):
         """A developer's run carrying the CI label would be uninstalled by the next CI job in that namespace."""
-        command = Helm.upgrade_command("r", "rl", "/c", [], ci_run=False)
+        command = Helm.upgrade_command("r", "rl", "/c", [], ci_runner="")
 
         assert "--labels" not in command
 
     def test_labels_the_release_rather_than_its_objects(self):
         """helm --labels records release metadata; a values-level label would not be selectable by helm list."""
-        command = Helm.upgrade_command("r", "rl", "/c", [], ci_run=True)
+        command = Helm.upgrade_command("r", "rl", "/c", [], ci_runner="runner-a")
 
         assert command.index("--labels") > command.index("--namespace")
 
@@ -154,7 +154,7 @@ class TestUninstallIfPresent:
         """A comparison handoff must tear down the release that still owns the previous side's GPUs."""
         calls: list[tuple[str, ...]] = []
 
-        def run_raw(*arguments: str) -> subprocess.CompletedProcess[str]:
+        def run_raw(*arguments: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
             calls.append(arguments)
             return subprocess.CompletedProcess(arguments, returncode=0, stdout="", stderr="")
 
@@ -169,7 +169,7 @@ class TestUninstallIfPresent:
         monkeypatch.setattr(
             Helm,
             "run_raw",
-            lambda *_arguments: subprocess.CompletedProcess(
+            lambda *_arguments, timeout=None: subprocess.CompletedProcess(
                 [],
                 returncode=1,
                 stdout="",
@@ -184,7 +184,9 @@ class TestUninstallIfPresent:
         monkeypatch.setattr(
             Helm,
             "run_raw",
-            lambda *_arguments: subprocess.CompletedProcess([], returncode=1, stdout="", stderr="forbidden"),
+            lambda *_arguments, timeout=None: subprocess.CompletedProcess(
+                [], returncode=1, stdout="", stderr="forbidden"
+            ),
         )
 
         with pytest.raises(RuntimeError, match="forbidden"):
@@ -337,7 +339,7 @@ def _recorded_ci_cleanup(
         return subprocess.CompletedProcess(args=command, returncode=0, stdout=json.dumps(listed or []), stderr="")
 
     monkeypatch.setattr(command_wrapper, "_run", fake_run)
-    entrypoint._uninstall_leftover_ci_releases(namespace, keep_run_id=LAUNCHING_RUN_ID)
+    entrypoint._uninstall_leftover_ci_releases(namespace, ci_runner="runner-a", keep_run_id=LAUNCHING_RUN_ID)
     return commands
 
 
@@ -347,7 +349,7 @@ class TestCiCleanup:
         command = _recorded_ci_cleanup(monkeypatch, "ci-runner-3")[0]
 
         assert command[command.index("--namespace") + 1] == "ci-runner-3"
-        assert command[command.index("--selector") + 1] == f"{command_wrapper.CI_LABEL}=true"
+        assert command[command.index("--selector") + 1] == f"{command_wrapper.CI_LABEL}=runner-a"
 
     def test_reads_the_release_names_helm_reports(self):
         """The names drive uninstall, so a parse that silently returns nothing would leave releases behind."""
@@ -513,3 +515,29 @@ class TestStaticWorkerHost:
         assert naming.static_worker_host("myrun", "session-server", 1) == (
             "myrun-miles-run-session-server-1.myrun-miles-run-session-server"
         )
+
+
+class TestUpgradeTimeout:
+    @pytest.mark.parametrize("timeout", [None, 300.0])
+    def test_the_upgrade_process_is_bounded_by_exactly_the_timeout_it_was_given(
+        self, monkeypatch: pytest.MonkeyPatch, timeout: float | None
+    ) -> None:
+        """A dropped timeout lets an install that is expected to hang block its caller forever."""
+        calls: list[tuple[list[str], dict[str, object]]] = []
+
+        def fake_run_process(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(command_wrapper, "run_process", fake_run_process)
+
+        Helm.upgrade(
+            release="r", namespace="rl", chart="/chart", values_files=["/v.yaml"], ci_runner="", timeout=timeout
+        )
+
+        assert calls == [
+            (
+                Helm.upgrade_command("r", "rl", "/chart", ["/v.yaml"], ci_runner=""),
+                {"capture_output": False, "check": True, "timeout": timeout},
+            )
+        ]

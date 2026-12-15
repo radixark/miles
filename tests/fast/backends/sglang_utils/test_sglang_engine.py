@@ -11,13 +11,14 @@ pytest.importorskip("sglang")
 
 from miles.backends.sglang_utils import sglang_engine
 from miles.backends.sglang_utils.server_args_utils import parse_server_args_argv
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_engine import _assert_launch_gate_served, compute_engine_launch_cmd
 from miles.utils.lora.utils import build_lora_config
 
 
 def _cmd(
     *,
-    worker_type: str = "regular",
+    worker_type: WorkerType = WorkerType.REGULAR,
     args=None,
     interpreter_prefix: list[str] | None = None,
     addr_overrides: dict | None = None,
@@ -43,9 +44,12 @@ def _cmd(
         base_gpu_id=base_gpu_id,
         sglang_overrides={},
         num_gpus_per_engine=1,
+        tp_size=1,
+        pp_size=1,
         dist_init_addr=addr_and_ports["dist_init_addr"],
         nccl_port=addr_and_ports["nccl_port"],
         host=addr_and_ports["host"],
+        reachable_host=addr_and_ports["host"].strip("[]"),
         port=addr_and_ports["port"],
         disaggregation_bootstrap_port=addr_and_ports["disaggregation_bootstrap_port"],
         engine_info_bootstrap_port=addr_and_ports["engine_info_bootstrap_port"],
@@ -69,6 +73,16 @@ class TestComputeEngineLaunchCmd:
         parsed = parse_server_args_argv(shlex.split(_cmd())[3:])
 
         assert parsed.device == "cuda"
+
+    def test_default_device_follows_current_platform(self, monkeypatch):
+        """When --sglang-device is unset, the command uses current_platform.device_type instead of hardcoding cuda."""
+        monkeypatch.setattr(sglang_engine.current_platform, "device_type", "tpu")
+        args = make_engine_args()
+        args.sglang.base_args["device"] = None
+
+        parsed = parse_server_args_argv(shlex.split(_cmd(args=args))[3:])
+
+        assert parsed.device == "tpu"
 
     def test_the_command_launches_sglang_with_the_allocated_addressing(self):
         """The rendered launch_server command carries the addr map."""
@@ -97,10 +111,21 @@ class TestComputeEngineLaunchCmd:
 
     def test_a_prefill_command_carries_the_bootstrap_port(self):
         """PD-disaggregation prefill flags survive into the command."""
-        cmd = _cmd(worker_type="prefill", addr_overrides=dict(disaggregation_bootstrap_port=20090))
+        cmd = _cmd(worker_type=WorkerType.PREFILL, addr_overrides=dict(disaggregation_bootstrap_port=20090))
         parsed = parse_server_args_argv(shlex.split(cmd)[3:])
         assert parsed.disaggregation_mode == "prefill"
         assert parsed.disaggregation_bootstrap_port == 20090
+        assert parsed.load_balance_method == "round_robin"
+
+    def test_a_prefill_command_preserves_an_explicit_load_balance_method(self):
+        """An explicit CLI --sglang-load-balance-method overrides prefill's default round_robin."""
+        cmd = _cmd(
+            worker_type=WorkerType.PREFILL,
+            args=make_engine_args(sglang_load_balance_method="total_requests"),
+            addr_overrides=dict(disaggregation_bootstrap_port=20090),
+        )
+        parsed = parse_server_args_argv(shlex.split(cmd)[3:])
+        assert parsed.load_balance_method == "total_requests"
 
     def test_the_command_names_the_seed_its_actor_was_given(self):
         """sglang draws its own seed unless the argv names one, so the seed must survive the rendering."""

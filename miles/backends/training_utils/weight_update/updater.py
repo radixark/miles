@@ -10,25 +10,31 @@ import logging
 import random
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 from tqdm import tqdm
 
+from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.conn_status import ConnStatusManager
 from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol
+from miles.backends.training_utils.weight_update.receiver_pool import ReceiverPools
+from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
 from miles.backends.training_utils.weight_update.session import (
     begin_weight_update,
     end_weight_update,
-    pause_engines,
+    maybe_pause_engines,
+    maybe_resume_engines,
     register_lora_adapter,
-    resume_engines,
     set_weight_version,
+    weight_update_selector,
 )
 from miles.backends.training_utils.weight_update.utils import record_lora_checksums
+from miles.backends.training_utils.weight_update.weights_export import WeightsExport, WeightsExportWriter
 from miles.utils import async_utils
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.lora.utils import LORA_ADAPTER_NAME
@@ -68,27 +74,40 @@ class WeightUpdater:
             model_name=model_name,
             quantization_config=quantization_config,
         )
+        # the last export, kept until the next one: a poll may find only some ranks done
+        self._weights_export: WeightsExportWriter | None = None
         self.weights_getter = weights_getter
-        self.weight_version = 0
         self.is_lora = is_lora
         if is_lora:
             assert lora_sync_config is not None
         self._lora_sync_config = lora_sync_config
         self._registered_adapters: set[str] = set()
+        self._receiver_pools = ReceiverPools()
+
+    def receiver_pool(self, pool_id: str):
+        return self._receiver_pools.activate(self, pool_id)
+
+    def mark_trainer_stale(self) -> None:
+        self._receiver_pools.mark_trainer_stale(self)
 
     def connect_rollout_engines(
         self,
         rollout_engines: Sequence[SGLangApiClient],
-        engine_gpu_counts: Sequence[int] | None = None,
-        engine_gpu_offsets: Sequence[int] | None = None,
+        engine_gpu_counts: Sequence[int] | None,
+        engine_gpu_offsets: Sequence[int] | None,
+        engine_cell_ids: Sequence[str],
     ) -> None:
         self.protocol.connect(
-            rollout_engines,
-            engine_gpu_counts,
-            engine_gpu_offsets,
-            self.parallel_state,
-            self._hf_weight_iterator.placement,
-            self._hf_weight_iterator.weight_update_selector,
+            rollout_engines=rollout_engines,
+            engine_gpu_counts=engine_gpu_counts,
+            engine_gpu_offsets=engine_gpu_offsets,
+            engine_cell_ids=engine_cell_ids,
+            parallel_state=self.parallel_state,
+            placement=self._hf_weight_iterator.placement,
+            selector=weight_update_selector(
+                speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
+                enable_mtp_training=self.args.enable_mtp_training,
+            ),
         )
         assert self.protocol.is_sender is not None, "connect() must set is_sender"
         self._registered_adapters.clear()
@@ -104,69 +123,137 @@ class WeightUpdater:
             info.rollout_engines,
             engine_gpu_counts=info.engine_gpu_counts,
             engine_gpu_offsets=info.engine_gpu_offsets,
+            engine_cell_ids=info.engine_cell_ids,
         )
         self.conn_status.mark_reconnected(info.snapshot_cell_id_to_hashes)
         dist.barrier(group=get_gloo_group())
 
-    def verify_engine_version(self, rollout_engines: Sequence[SGLangApiClient]) -> None:
-        if not rollout_engines or self.weight_version == 0:
+    def verify_engine_version(self, rollout_engines: Sequence[SGLangApiClient], *, weight_version: int) -> None:
+        if not rollout_engines:
             return
         engine = random.choice(list(rollout_engines))
         engine_version = async_utils.run(engine.get_weight_version())
-        if str(engine_version) != str(self.weight_version):
-            raise RuntimeError(f"Weight version mismatch! Engine: {engine_version}, Updater: {self.weight_version}")
+        if str(engine_version) != str(weight_version):
+            raise RuntimeError(f"Weight version mismatch! Engine: {engine_version}, Updater: {weight_version}")
 
     def pop_metrics(self) -> dict[str, float]:
         """Return and clear the protocol's metrics; the actor drains them onto the step log."""
         return self.protocol.pop_metrics()
 
     @torch.no_grad()
-    def update_weights(self) -> None:
-        """Run one weight sync: session frame + base-bucket stream + adapter pushes for LoRA."""
+    def update_weights(self, weight_version: int, export_dir: str | None = None) -> bool:
+        """Run one weight sync: session frame + base-bucket stream + adapter pushes for LoRA. With ``export_dir``,
+        the streamed weights are also written there in the background (finalize_weights_export)."""
+        writer = self._start_export(export_dir)
+        try:
+            if not self.protocol.begin_sync(weight_version, self._iter_base_buckets):
+                if writer is not None:
+                    writer.close(failed=RuntimeError("the weight update skipped this round"))
+                return False
+            self._sync(weight_version, writer)
+        except BaseException as error:
+            if writer is not None:
+                writer.close(failed=error)
+            raise
+        if writer is not None:
+            writer.close()
+        return True
+
+    def finalize_weights_export(self, export_dir: str, *, wait: bool) -> WeightsExport | None:
+        """This rank's share of the export into ``export_dir``; None when it did not run here."""
+        export = self._weights_export
+        if export is None or export.path != Path(export_dir):
+            return None
+        return export.poll(wait=wait)
+
+    def _start_export(self, export_dir: str | None) -> WeightsExportWriter | None:
+        """The writer this update streams into, or None; a refused export is recorded as failed, not raised."""
+        if export_dir is None:
+            return None
+        previous = self._weights_export
+        # replacing a live writer would orphan its thread and host copies; this export's share reads as not run
+        if previous is not None and previous.poll(wait=False).state == "writing":
+            logger.error(f"refusing the export into {export_dir}: the export into {previous.path} is still writing")
+            return None
+        self._weights_export = WeightsExportWriter(export_dir, rank=dist.get_rank(), world_size=dist.get_world_size())
+        if (refusal := self._export_refusal()) is not None:
+            # a raise would be retried on, and kill, every alive cell
+            self._weights_export.close(failed=RuntimeError(refusal))
+            return None
+        return self._weights_export
+
+    def _export_refusal(self) -> str | None:
+        if self.is_lora:
+            return "a LoRA update streams adapter tensors, not an HF checkpoint"
+        if not self._hf_weight_iterator.placement.is_full_gather:
+            return (
+                f"an engine weights export splits the streamed buckets across ranks, so every rank must hold every "
+                f"bucket; {self.args.update_weight_transfer_mode!r} weight transfer gathers only "
+                f"{self._hf_weight_iterator.placement}"
+            )
+        if self._hf_weight_iterator.yields_rank_local_experts:
+            return (
+                f"{self.args.update_weight_transfer_mode!r} weight transfer streams each rank's own experts, so the "
+                f"ranks hold different buckets and a split export would drop experts"
+            )
+        return None
+
+    def _sync(self, weight_version: int, writer: WeightsExportWriter | None) -> None:
         protocol = self.protocol
-        if not protocol.begin_sync(self.weight_version + 1, self._iter_base_buckets):
-            return
-        self.weight_version += 1
 
         sync_base = not self.is_lora or protocol.needs_base_resync_for_lora
         adapters = self._get_updated_adapters()
 
         driver = dist.get_rank() == 0
+        cell_updaters = list(protocol.cell_updaters_of_cell_id.values())
         if protocol.use_weight_update_session and driver:
-            pause_engines(self.args, protocol.rollout_engines)
+            maybe_pause_engines(self.args, cell_updaters)
             self._register_new_lora_adapters(protocol.rollout_engines, adapters)
             begin_weight_update(
-                protocol.rollout_engines, self._hf_weight_iterator.weight_update_selector, sync_base=sync_base
+                cell_updaters,
+                weight_update_selector(
+                    speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
+                    enable_mtp_training=self.args.enable_mtp_training,
+                ),
+                sync_base=sync_base,
             )
+        _mark_cells_errored_on_any_rank(cell_updaters)
         dist.barrier(group=get_gloo_group())
 
         checksums = {name: {} for name, _ in adapters} if self.is_lora and self.args.check_lora_weight_equal else None
-        if checksums is not None:
-            assert (
-                self._hf_weight_iterator.placement.gather_pp
-            ), "the LoRA checksum manifest is recorded on one rank, which must hold the full adapter"
+        # a full gather gives rank 0 the whole adapter; a PP-local sync splits it across senders
+        records_checksums = protocol.is_sender and (driver or not self._hf_weight_iterator.placement.gather_pp)
         with timer("update_weights_implementation"):
             pbar = tqdm(desc=f"[{protocol.group_name}] Update weights", total=0) if protocol.is_sender else None
-            for bucket in self._hf_weight_iterator.iter_hf_weights(
-                self.weights_getter(),
-                include_base=sync_base,
-                adapters=adapters,
-                materialize=protocol.is_sender,
+            for index, bucket in enumerate(
+                self._hf_weight_iterator.iter_hf_weights(
+                    self.weights_getter(),
+                    include_base=sync_base,
+                    adapters=adapters,
+                    # an export needs the converted tensors on every rank, not only on the senders
+                    materialize=protocol.is_sender or writer is not None,
+                )
             ):
+                if writer is not None:
+                    writer.add(index, bucket)
                 if protocol.is_sender:
-                    if driver and checksums is not None:
+                    if checksums is not None and records_checksums:
                         record_lora_checksums(bucket, checksums)
                     protocol.send_bucket(bucket)
                     pbar.update(1)
             protocol.after_base_weights()
             dist.barrier(group=get_gloo_group())
+        if checksums is not None:
+            checksums = _gather_lora_checksums(checksums)
 
         with timer("finalize_and_resume_engines"):
-            protocol.finalize(self.weight_version)
+            protocol.finalize(weight_version)
+            _mark_cells_errored_on_any_rank(cell_updaters)
             if protocol.use_weight_update_session and driver:
-                end_weight_update(protocol.rollout_engines, expected_lora_checksums=checksums)
-                set_weight_version(protocol.rollout_engines, self.weight_version)
-                resume_engines(protocol.rollout_engines)
+                end_weight_update(cell_updaters, expected_lora_checksums=checksums)
+                set_weight_version(cell_updaters, weight_version)
+                maybe_resume_engines(self.args, cell_updaters)
+            _mark_cells_errored_on_any_rank(cell_updaters)
             dist.barrier(group=get_gloo_group())
         protocol.after_engines_resumed()
 
@@ -189,5 +276,38 @@ class WeightUpdater:
             config = self._lora_sync_config
             if adapter is not None:
                 config = config | {"r": adapter.rank, "lora_alpha": adapter.alpha}
-            register_lora_adapter(rollout_engines, lora_name=lora_name, lora_config=config)
+            register_lora_adapter(
+                rollout_engines,
+                lora_name=lora_name,
+                lora_config=config,
+                pinned=sglang_attention_dp_enabled(attn_dp_size=self.args.sglang.base_args["attn_dp_size"]),
+            )
             self._registered_adapters.add(lora_name)
+
+
+def _gather_lora_checksums(checksums: dict[str, dict[str, str]]) -> dict[str, dict[str, str]] | None:
+    """Union of every sender's manifest, on rank 0; a PP-local sync splits the adapter across senders."""
+    group = get_gloo_group()
+    gathered = [None] * dist.get_world_size(group) if dist.get_rank() == 0 else None
+    dist.gather_object(checksums, gathered, dst=0, group=group)
+    if gathered is None:
+        return None
+    merged = {name: {} for name in checksums}
+    for sender_checksums in gathered:
+        for name, entries in sender_checksums.items():
+            merged[name].update(entries)
+    return merged
+
+
+def _mark_cells_errored_on_any_rank(cell_updaters: Sequence[_RolloutCellUpdater]) -> set[str]:
+    group = get_gloo_group()
+    errored_cell_ids_per_rank: list[list[str] | None] = [None] * dist.get_world_size(group=group)
+    dist.all_gather_object(errored_cell_ids_per_rank, [u.cell_id for u in cell_updaters if u.is_errored], group=group)
+
+    errored_cell_ids = {cell_id for cell_ids in errored_cell_ids_per_rank for cell_id in cell_ids}
+    for cell_updater in cell_updaters:
+        if cell_updater.cell_id in errored_cell_ids and not cell_updater.is_errored:
+            cell_updater.mark_errored(
+                RuntimeError(f"another trainer rank failed to update cell {cell_updater.cell_id}")
+            )
+    return errored_cell_ids

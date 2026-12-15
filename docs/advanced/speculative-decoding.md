@@ -26,6 +26,24 @@ These are passthrough flags forwarded to SGLang. Miles auto-enables
 MTP weights resident on GPU
 (`miles/backends/sglang_utils/sglang_engine.py`).
 
+<Warning>
+
+**Set the running-request cap yourself.** When `--sglang-max-running-requests`
+is unset, SGLang resets it to 48 for every speculative algorithm and only logs
+a warning. An RL rollout usually keeps hundreds of samples in flight per
+engine, so the rest wait in the queue and the rollout can end up slower than
+without speculation. Pass the cap you run without speculation, and size the
+decode CUDA graphs to match:
+
+```bash
+SGLANG_ARGS+=(
+   --sglang-max-running-requests 256
+   --sglang-cuda-graph-max-bs-decode 256
+)
+```
+
+</Warning>
+
 For an externally trained draft model (for example, trained with
 [SpecForge](https://docs.sglang.ai/SpecForge/)):
 
@@ -58,8 +76,8 @@ PERF_ARGS+=(
 
 | Flag | Notes |
 |---|---|
-| `--mtp-num-layers` | Number of MTP layers in the checkpoint (1 matches GLM/DeepSeek release defaults). |
-| `--enable-mtp-training` | Backprop through MTP loss alongside the policy loss. |
+| `--mtp-num-layers` | MTP layers the model has (1 matches GLM/DeepSeek release defaults). Built only with `--enable-mtp-training`. |
+| `--enable-mtp-training` | Build and train the MTP layers alongside the policy (Megatron only). Without it no MTP layer is built, so exported checkpoints carry no MTP weights. |
 | `--mtp-loss-scaling-factor` | Weight of the MTP loss in the combined gradient (default `0.2`). |
 
 <Note>

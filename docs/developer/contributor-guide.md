@@ -20,7 +20,6 @@ miles/
 │   ├── ray/                  # Ray actors, placement groups, the train and rollout groups
 │   ├── rollout/              # rollout functions, data source, filters, fully-async buffer
 │   ├── router/               # Miles Router (FastAPI proxy in router.py)
-│   ├── dashboard/            # the run dashboard (collector + backend)
 │   ├── true_on_policy/       # true-on-policy contracts and model profiles
 │   └── utils/                # arguments.py, async / IO / distributed helpers, audit utils
 ├── miles_plugins/            # opt-in plugins, imported by name from flags
@@ -28,6 +27,7 @@ miles/
 │   ├── mbridge/              # per-architecture weight bridges
 │   ├── megatron_bridge/      # megatron.bridge shims
 │   └── optimizers/           # optimizer plugins (NVMe streaming store)
+├── packages/                 # packages that install on their own
 ├── scripts/                  # launchers, one per recipe; scripts/models/ holds the architecture flags
 ├── tools/                    # checkpoint converters, quantizers, profilers
 ├── tests/                    # fast / fast-gpu / e2e / ci / manual (see Running CI)
@@ -43,6 +43,7 @@ git remote add me git@github.com:<your_user>/miles.git
 git checkout -b feat/awesome
 
 pip install -e . --no-deps       # editable install, deps come from the image
+pip install -e packages/miles-dashboard --no-deps  # the dashboard plugin, also editable
 pre-commit install               # optional, runs the hooks on every commit
 
 pytest tests/fast                # CPU suite, no GPU needed
@@ -85,6 +86,11 @@ roughly 1000, initialize derived values once, keep imports at the top, use absol
 imports, prefer keyword arguments where they add clarity. It applies to `miles/**/*.py`,
 `scripts/**/*.py`, `tools/**/*.py`, `train.py` and `train_async.py`.
 
+Miles trains on more than one kind of accelerator (CUDA GPUs and TPU today).
+[`.claude/rules/multi-hardware.md`](https://github.com/radixark/miles/blob/main/.claude/rules/multi-hardware.md)
+says how to keep shared code device-agnostic through `miles.platforms` and when
+CUDA-only code is acceptable.
+
 ## What lives in `.claude`
 
 The `.claude` directory is how the repo hands its conventions to coding agents, and it is
@@ -106,6 +112,7 @@ are workflows rather than style rules:
 | `doc-dev` | Keeping a file and its governing document in sync (see below) |
 | `ci-fetch-log` | Pulling complete GitHub Actions logs and diagnosing a failed run from saved evidence |
 | `ci-e2e-time-tune` | Recalibrating `register_cuda_ci(est_time=...)` from real run times |
+| `pr-ci-targeted` | Running only the GPU test files a PR's diff reaches, with per-file `/rerun-test`, and iterating fixes until they pass |
 | `mechanical-refactor-verify` | Reviewing a file split or move by requiring a reproducible transform script |
 | `setup-ci-host`, `manage-gh-runners` | Provisioning a CI host and its self-hosted runners |
 
@@ -124,9 +131,11 @@ Current sentinels, so you know when you have walked into one:
 
 | File | Governing document |
 |---|---|
-| `.github/workflows/pr-test.yml`, `pr-test-rocm.yml` | `docs/developer/ci/00-stage.md`, `docs/developer/ci/01-label.md` |
+| `.github/workflows/pr-test.yml`, `pr-test-rocm.yml` | `docs/developer/ci/00-stage.md`, `docs/developer/ci/01-label.md`, and the workflow's page under `docs/developer/ci/platforms/` |
+| `.github/workflows/pr-test-tpu.yml` | `docs/developer/ci/platforms/tpu.md`, `docs/developer/ci/executors/kueue-jobset.md` |
+| `.github/workflows/_run-*.yml` | the executor's page under `docs/developer/ci/executors/` |
 | `.github/workflows/bot-bump-miles-version.yml`, `bot-cherry-pick.yml`, `release-*.yml` | `docs/developer/ci/04-release.md` |
-| `docker/build.py` | `docs/developer/ci/02-docker-build.md` |
+| `docker/build.py`, `.github/workflows/pr-test.yml` | `docs/developer/ci/02-docker-build.md` |
 | `tests/ci/metric_history/**` | `docs/developer/ci/03-metric-history-gate.md` |
 
 Grep for `doc-dev:` before editing anything under `.github/workflows/` or `docker/`. A
@@ -180,12 +189,13 @@ runs; any maintainer-applied `run-ci-*` label doubles as the approval.
 
 ## PR-description CI tags
 
-Three directives are read out of the PR description itself, one per line, matched at the
+Four directives are read out of the PR description itself, one per line, matched at the
 start of a line:
 
 | Line in the PR description | Effect |
 |---|---|
 | `ci-image-tag: <tag>` | Run the GPU suites on `radixark/miles:<tag>` instead of `dev`. Must be a bare tag, not a full image reference |
+| `ci-rocm-image-tag: <tag>` | Select a bare ROCm tag for suites and file runs. `pr-<number>-rocm10-mi35x` uses `radixark/miles`; other tags use `rocm/sgl-dev` |
 | `ci-sglang-pr: <ref>` | Check the SGLang tree out at `<ref>` instead of the default `sglang-miles` branch |
 | `ci-megatron-pr: <ref>` | Check Megatron-LM out at `<ref>` instead of the default `miles-main` branch |
 
@@ -200,9 +210,10 @@ ci-image-tag: dev-202608100600
 ```
 
 Precedence, when several sources disagree: a `workflow_dispatch` input wins, then the
-PR-description line, then the default. `ci-image-tag:` has one more rule: on a PR that
-built its own image, the fresh `pr-<number>` tag outranks the directive, so a docker PR
-always tests what it just built.
+PR-description line, then the default. For both CUDA and ROCm suites, a current PR
+image (`pr-<number>` or `pr-<number>-rocm10-mi35x`) outranks its corresponding body
+directive, including when a matching image is reused. A called workflow's
+`image_tag` also outranks these choices. See [image selection](/developer/ci/02-docker-build#image-selection).
 
 ## PR conventions
 
@@ -249,7 +260,8 @@ suite, log line), so a maintainer can map it to a host.
 
 * **Quick questions:** the `#miles-rl` channel of the [SGLang Slack](https://slack.sglang.ai).
 * **Design discussions:** a GitHub Discussion, or an Issue labeled `discussion`.
-* **CI internals:** [Stage](/developer/ci/00-stage) (stages), [Labels](/developer/ci/01-label) (label
+* **CI internals:** [Stage](/developer/ci/00-stage) (stages), [Execution](/developer/ci/07-execution)
+  (platforms and executors), [Labels](/developer/ci/01-label) (label
   semantics), [Docker build](/developer/ci/02-docker-build) (images), and
   [Metric history & regression gate](/developer/ci/03-metric-history-gate) (metric gate).
   The CI rules for contributors are `.claude/rules/ci-test-registration.md` and

@@ -4,18 +4,20 @@ import asyncio
 
 import pytest
 
+from miles.ray.specs.inference import POOL_CATEGORY_INFERENCE_ENGINE
 from miles.utils.ft_utils.api_server.handles import _CellHandler
 from miles.utils.ft_utils.api_server.models import CellCondition, CellStatus, TriState
-from miles.utils.test_utils.fault_injector import FailureMode
-from miles.utils.workers.cell_operations.ray import RayCellOperations
+from miles.utils.workers.worker_manager.client import ManagerCellOperations
+from miles.utils.workers.worker_provider.ray import RayWorkerManagerClient
 
 from .conftest import (
     MockInferenceController,
     MockRemoteCall,
-    MockStopCellController,
     MockTrainerCell,
     MockWorkerManager,
     make_cell_summaries,
+    make_fault_command,
+    make_fault_record,
     make_mock_controller,
 )
 
@@ -48,12 +50,12 @@ def _make_actor_handler(
     manager = MockWorkerManager(make_cell_summaries(ACTOR_CELL_ID, suspended=suspended))
     handler = _CellHandler(
         cell_type="actor",
-        operations=RayCellOperations(
-            worker_manager_handle=manager,
-            resolve_inference_controller=lambda: MockStopCellController(manager),
+        operations=ManagerCellOperations(
+            RayWorkerManagerClient(manager),
         ),
         controllers=[group],
         pool_ids=["trainer-engine-actor"],
+        category=None,
     )
     return handler, group, manager
 
@@ -126,12 +128,14 @@ class TestActorCellHandler:
     async def test_injection_is_forwarded_to_the_worker_manager(self) -> None:
         """The manager owns the actors, so it is the one that can crash them."""
         handler, _group, manager = _make_actor_handler()
-        manager.injected = []
-        manager.inject_fault = MockRemoteCall(None, effect=lambda *a, **kw: manager.injected.append((a, kw)))
+        command = make_fault_command(cell_id=ACTOR_CELL_ID, rank=1)
+        record = make_fault_record(command)
+        manager.control_fault_hook = MockRemoteCall(record)
 
-        await handler.inject_fault(ACTOR_CELL_ID, mode=FailureMode.SIGKILL, sub_index=1)
+        result = await handler.control_fault_hook(command)
 
-        assert manager.injected == [((ACTOR_CELL_ID,), {"mode": "sigkill", "worker_in_cell_index": 1})]
+        assert manager.control_fault_hook.calls == [((), {"command": command})]
+        assert result is record
 
 
 ENGINE_CELL_ID = "inference-engine-0-0-0"
@@ -155,12 +159,12 @@ def _make_rollout_handler(
     controller = MockInferenceController({cell_id: resolved} if resolved is not None else {})
     return _CellHandler(
         cell_type="rollout",
-        operations=RayCellOperations(
-            worker_manager_handle=manager,
-            resolve_inference_controller=lambda: MockStopCellController(manager),
+        operations=ManagerCellOperations(
+            RayWorkerManagerClient(manager),
         ),
         controllers=[controller],
         pool_ids=[cell_id.rsplit("-", 1)[0]],
+        category=None,
     )
 
 
@@ -240,12 +244,12 @@ class TestRolloutCellHandler:
         controller = MockInferenceController()
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[controller],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
         await handler.get_cell(ENGINE_CELL_ID)
@@ -258,12 +262,12 @@ class TestRolloutCellHandler:
         manager = MockWorkerManager(make_cell_summaries(ENGINE_CELL_ID))
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[MockInferenceController()],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
         await handler.suspend(ENGINE_CELL_ID)
@@ -276,12 +280,12 @@ class TestRolloutCellHandler:
         manager = MockWorkerManager(make_cell_summaries(ENGINE_CELL_ID, suspended=True))
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[MockInferenceController()],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
         await handler.resume(ENGINE_CELL_ID)
@@ -317,12 +321,12 @@ class TestRolloutCellHandler:
         controller = MockInferenceController({ENGINE_CELL_ID: _SUSPENDED_STATUS})
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[controller],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
         await handler.resume(ENGINE_CELL_ID)
 
@@ -343,16 +347,17 @@ class TestRolloutCellHandler:
     async def test_only_the_engine_specs_are_listed(self) -> None:
         """Routers and session servers are cells of the manager too, but not rollout cells."""
         manager = MockWorkerManager(
-            {**make_cell_summaries("inference-engine-0-0-0"), **make_cell_summaries("miles-router-0")}
+            {**make_cell_summaries("inference-engine-0-0-0"), **make_cell_summaries("miles-router-0")},
+            categories={"inference-engine-0-0": POOL_CATEGORY_INFERENCE_ENGINE, "miles-router": "router"},
         )
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[MockInferenceController()],
-            pool_ids=["inference-engine-0-0"],
+            pool_ids=None,
+            category=POOL_CATEGORY_INFERENCE_ENGINE,
         )
 
         assert await handler.list_cell_ids() == ["inference-engine-0-0-0"]
@@ -369,12 +374,12 @@ class TestRolloutCellHandler:
         controller = MockInferenceController()
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[controller],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
         cells = await handler.list_cells()
@@ -387,41 +392,42 @@ class TestRolloutCellHandler:
         manager = MockWorkerManager(make_cell_summaries("engine-a", "engine-b", "engine-c"))
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[MockInferenceController()],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
         cells = await handler.list_cells()
 
         assert len(cells) == 3
-        assert manager.cell_info_calls == [{"pool_ids": ["engine"]}]
+        assert manager.cell_info_calls == [{"pool_ids": ["engine"], "category": None}]
 
 
-class TestRolloutCellHandlerInjectFault:
+class TestRolloutCellHandlerControlFaultHook:
     @pytest.mark.asyncio
     async def test_injection_is_forwarded_to_the_worker_manager(self) -> None:
         """The manager owns the actors, so it is the one that can crash them."""
         manager = MockWorkerManager(make_cell_summaries(ENGINE_CELL_ID))
-        manager.inject_fault = MockRemoteCall(None)
+        command = make_fault_command(cell_id=ENGINE_CELL_ID, rank=1)
+        record = make_fault_record(command)
+        manager.control_fault_hook = MockRemoteCall(record)
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[MockInferenceController()],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
-        await handler.inject_fault(ENGINE_CELL_ID, mode=FailureMode.SIGKILL, sub_index=1)
+        result = await handler.control_fault_hook(command)
 
-        assert manager.inject_fault.calls == [
-            ((ENGINE_CELL_ID,), {"mode": "sigkill", "worker_in_cell_index": 1}),
-        ]
+        assert manager.control_fault_hook.calls == [((), {"command": command})]
+        assert result is record
 
 
 class TestCellStatusGeneration:
@@ -448,12 +454,12 @@ class TestCellStatusGeneration:
         manager = MockWorkerManager([])
         handler = _CellHandler(
             cell_type="actor",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[BlockingController(), RecordingController()],
             pool_ids=[],
+            category=None,
         )
         statuses_task = asyncio.create_task(handler._get_cell_statuses())
 
@@ -477,12 +483,12 @@ class TestCellStatusGeneration:
         stale = _running_status(TriState.TRUE, workers_hash="pseudo-hash-old")
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[MockInferenceController({ENGINE_CELL_ID: stale})],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
         cell = await handler.get_cell(ENGINE_CELL_ID)
@@ -500,12 +506,12 @@ class TestCellStatusGeneration:
         current = _running_status(TriState.FALSE)
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[MockInferenceController({ENGINE_CELL_ID: current})],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
         cell = await handler.get_cell(ENGINE_CELL_ID)
@@ -521,14 +527,14 @@ class TestCellStatusGeneration:
         manager = MockWorkerManager(make_cell_summaries(ENGINE_CELL_ID, suspended=True, workers_hash="gen-2"))
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[
                 MockInferenceController({ENGINE_CELL_ID: _running_status(TriState.TRUE, workers_hash="gen-1")})
             ],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
         cell = await handler.get_cell(ENGINE_CELL_ID)
@@ -542,12 +548,12 @@ class TestCellStatusGeneration:
         manager = MockWorkerManager(make_cell_summaries(ENGINE_CELL_ID, workers_hash="gen-2"))
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[MockInferenceController()],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
         cell = await handler.get_cell(ENGINE_CELL_ID)
@@ -570,12 +576,12 @@ class TestCellStatusGeneration:
         )
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[MockInferenceController({ENGINE_CELL_ID: stale})],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
         cell = await handler.get_cell(ENGINE_CELL_ID)
@@ -602,12 +608,12 @@ class TestCellStatusGeneration:
         )
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[MockInferenceController({ENGINE_CELL_ID: stale})],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
         cell = await handler.get_cell(ENGINE_CELL_ID)
@@ -625,12 +631,12 @@ class TestCellStatusGeneration:
         stale = _running_status(TriState.TRUE, workers_hash="gen-1")
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[MockInferenceController({ENGINE_CELL_ID: stale})],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
         await handler.get_cell(ENGINE_CELL_ID)
@@ -643,14 +649,14 @@ class TestCellStatusGeneration:
         manager = MockWorkerManager(make_cell_summaries(ENGINE_CELL_ID, workers_hash="gen-2"))
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[
                 MockInferenceController({ENGINE_CELL_ID: _running_status(TriState.TRUE, workers_hash="gen-1")})
             ],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
         [cell] = await handler.list_cells()
@@ -668,12 +674,12 @@ class TestCellStatusGeneration:
         controller = MockInferenceController({ENGINE_CELL_ID: _running_status(TriState.TRUE, workers_hash="gen-1")})
         handler = _CellHandler(
             cell_type="rollout",
-            operations=RayCellOperations(
-                worker_manager_handle=manager,
-                resolve_inference_controller=lambda: MockStopCellController(manager),
+            operations=ManagerCellOperations(
+                RayWorkerManagerClient(manager),
             ),
             controllers=[controller],
             pool_ids=_pool_ids_of(manager),
+            category=None,
         )
 
         controller.observe_cell(ENGINE_CELL_ID, _running_status(TriState.FALSE, workers_hash="gen-2"))

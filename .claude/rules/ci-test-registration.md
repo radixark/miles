@@ -24,6 +24,23 @@ do when a check goes red is in `ci-failure-triage.md`.
   on every run. Add cases to an existing file with the same launch; a new file
   is for a new fixture, model, or parallel layout.
 
+## Host caches
+
+A runner host keeps `/data/miles_ci` across jobs and shares it among its
+runners; the rest of the job container is discarded with it. A job container
+mounts only its models, datasets and HF cache (at `/root/models`,
+`/root/datasets`, `/root/.cache/huggingface`), the compiled-kernel caches under
+`/data/miles_ci/jit` and the dumps under `/data/miles_ci/dumps`, configured by
+`_run-ci.yml`; any other path under `/data/miles_ci` does not exist in a job. Later jobs can reuse matching
+cache entries; library-specific isolation and the TileLang exception are
+listed in `tests/ci/README.md`.
+
+- A checkpoint a test derives (torch_dist, bf16 cast, FP8/INT4/NVFP4) follows
+  "Derived checkpoints" in `launch-and-model-scripts.md`: next to the HF one
+  under `/root/models`, made once, one directory per recipe.
+- Keep shared JIT cache paths under workflow ownership; tests must not clear
+  or delete caches that another runner may be using.
+
 ## Stage
 
 A Hopper test holds its stage allocation for its whole run. B200 allocates the
@@ -32,14 +49,20 @@ run the test; copying a neighbouring test's `suite=` is not a reason.
 
 | Order | Where | Runs on | Use for |
 |---|---|---|---|
-| 1 | `tests/fast/` (no declaration; suite `stage-a-cpu`) | GitHub-hosted CPU | CPU tests that finish in seconds; it gates every CUDA stage |
-| 2 | `register_cpu_ci(..., suite="stage-b-cpu")` | GitHub-hosted CPU | CPU tests that take minutes |
+| 1 | `tests/fast/` (no declaration; suite `stage-a-cpu`) | GitHub-hosted CPU | CPU tests within the fast budget below; it gates every CUDA stage |
+| 2 | `register_cpu_ci(..., suite="stage-b-cpu", labels=[...])` | GitHub-hosted CPU | CPU tests above the fast budget below |
 | 3 | `tests/fast-gpu/`, suite `stage-b-2-gpu-h200` | 2× H200 | GPU tests that finish in a few minutes |
 | 4 | `stage-c-2-gpu-h200` | 2× H200 | 2-GPU tests |
 | 5 | `stage-c-4-gpu-h200` | 4× H200 | 4-GPU tests |
-| 6 | `stage-c-8-gpu-h200` or `stage-c-8-gpu-h100` | 8× H200 / 8× H100 | 8-GPU tests |
+| 6 | `stage-c-8-gpu-h200` or `stage-c-8-gpu-h100` | 8× H200 on Kubernetes / 8× H100 | 8-GPU tests; a test that needs the Kubernetes cluster itself uses `stage-c-8-gpu-h200` |
 | — | `stage-c-4-gpu-b200` | 4× B200 | Blackwell tests needing up to 4 GPUs |
 | — | `stage-c-8-gpu-b200` | 8× B200 | Blackwell tests needing 8 GPUs |
+
+CPU registrations with `est_time > 30` seconds must use `stage-b-cpu` and at least one existing domain tag in `labels`; the registration parser rejects either violation, and `stage-a-cpu` emits a CI warning when a file's actual whole-file runtime exceeds 30 seconds. Apply the budget to the whole file, including setup and teardown, not to each test case separately:
+
+- Keep `stage-a-cpu` for fast core unit tests. Do not burn wall time on real `sleep` calls, unstubbed network timeouts, or real retry backoff in CPU tests.
+- Register heavy domain CPU tests expected to exceed 15 seconds (such as live Ray actors, local HTTP/TCP server loops, multi-step RL/trainer orchestration simulations, or large checkpoint/weight-update tests) directly in `stage-b-cpu` with matching domain labels (e.g. `algorithm`, `rollout`, `rpc-comm`) instead of relying on implicit `tests/fast/` registration.
+- When a core or CI test must stay in `stage-a-cpu` and takes at least 10 seconds, declare an explicit `est_time` so `auto_partition` balances shards instead of treating it as 1 second. Do not move a lightweight test out of `stage-a-cpu` solely because it paid one shard's first-call `torch.compile` warmup.
 
 The stage's GPU count equals the count the test requests (`ray start
 --num-gpus`, `--actor-num-gpus-per-node`, `torchrun --nproc-per-node`): a 4-GPU
@@ -49,13 +72,14 @@ uses the 4-GPU suite to select small tests, but allocates the declared
 Every new CUDA test must declare `num_gpus` explicitly. Never lower it by
 introducing skips or reducing the parallel topology that the test covers.
 
-A new test needs no ROCm registration. A file that already has
-`register_rocm_ci(..., suite="nightly-stage-c-<N>-gpu-*")` keeps `<N>` equal to
-its CUDA stage's GPU count: a change that moves the CUDA registration to a
-stage with a different GPU count updates `<N>` in the same commit. The external
-nightly has only `stage-c` suites, so `stage-b-2-gpu-h200` pairs with
-`nightly-stage-c-2-gpu-*`. `tests/ci/test/test_ci_rocm_nightly_gpu_count.py`
-rejects a mismatch.
+A new test needs no ROCm registration. A file has at most one ROCm registration.
+A nightly-only one is
+`register_rocm_ci(..., suite="stage-c-<N>-gpu-mi350", labels=[...], nightly=True)`
+and keeps `<N>` equal to its CUDA stage's GPU count: a change that moves the CUDA
+registration to a stage with a different GPU count updates `<N>` in the same
+commit. ROCm has only `stage-c` suites, so `stage-b-2-gpu-h200` pairs with
+`stage-c-2-gpu-mi350`. `tests/ci/test/test_ci_rocm_nightly_gpu_count.py` rejects
+a mismatch.
 
 ## Declaration
 
@@ -71,10 +95,7 @@ register_cuda_ci(
 )
 ```
 
-- A GPU file has one top-level `register_cuda_ci(...)`, one
-  `register_rocm_ci(...)` per ROCm suite it runs in, or both. The calls are
-  parsed from the AST: top-level, literal arguments, no alias. `tests/fast/`
-  files need none.
+- A GPU file has one top-level `register_cuda_ci(...)`, one `register_rocm_ci(...)`, or both. The calls are parsed from the AST: top-level, literal arguments, no alias. `tests/fast/` files need none only when the implicit fast CPU registration fits; slower files declare `register_cpu_ci(...)` as specified above.
 - `labels`: reuse a domain label from `tests/ci/labels.py`. A new label also
   needs a `run-ci-<key>` repository label, which only a maintainer can create,
   and an entry in `.github/workflows/policies/comment-command-access.json` to
@@ -82,6 +103,17 @@ register_cuda_ci(
 - `hardware`: list a GPU generation only when the code paths the test runs
   support it (`--sglang-attention-backend fa3` is Hopper-only; nvfp4 / mxfp8
   kernels are Blackwell-only). The generation of the home `suite` comes first.
+- `cluster_backends`: matters only on a stage whose executor runs both Ray and
+  Kubernetes, today `stage-c-8-gpu-h200` ("Cluster backend" in
+  `docs/developer/ci/00-stage.md`). Every other stage runs Ray in every run,
+  and `["kubernetes"]` there fails registration. On a two-backend stage, omit
+  it: the test runs on each backend the run asks for; a test that declares
+  one backend runs on it in every run
+  (`cluster-backend-parity.md` says what passing on both takes). Declare
+  `["kubernetes"]` only for a test that depends on a Kubernetes-only capability
+  (split deployment, hot restart, scaling) or checks the Kubernetes backend
+  itself, and `["ray"]` only for a test that does not pass on Kubernetes, with
+  a comment that names the cause and, when a fix is tracked, its issue or PR.
 
 ## Which PRs run it
 
@@ -102,13 +134,19 @@ timeout, `max(1800 s, 1.25 × est_time)`, in stage runs and in `/rerun-test`
 alike. It is measured, never copied from a neighbouring test. CPU and ROCm
 registrations need no timing run.
 
+A performance benchmark adds `perf` to its `labels`: its timeout drops the
+1800 s floor, and a CPU stage runs it alone in its own `pytest`. Its `est_time`
+is the measured whole-file runtime, rounded up as in step 4 but without the 1.25
+factor; this applies to CPU files too. `perf` selects nothing and is not a
+domain label.
+
 An enabled `register_cuda_ci` test with neither `nightly=True` nor a `long` or
 `ft-long` label keeps `est_time` at or below 2400 s; cut its workload until it
 fits.
 
 1. Before the first run, use an upper bound that safely exceeds the expected
    runtime, so the timeout does not kill it. Up to 1440 s the 1800 s floor
-   applies anyway.
+   applies anyway, except with `perf`.
 2. Before the PR merges, comment `/rerun-test <path/to/test_file.py>` on it. It
    runs only that file, on its registered suite's runner, at the PR head; it
    needs no domain label and writes no performance baseline. Posting it takes a
@@ -133,8 +171,10 @@ fits.
    ```
 
 Repeat steps 2–5 when a test moves to another stage or its runtime clearly
-changes. A new `register_ci_gate(...)` stays inactive until nightly runs seed
-its history; `/rerun-test` never writes it.
+changes. A new `register_ci_gate(...)` fails CI at once on a missing or invalid
+metric, but on numerical drift only after nightly runs seed enough trusted
+history ("Rollout" in `docs/developer/ci/03-metric-history-gate.md`);
+`/rerun-test` never writes it.
 
 ## `disabled=`
 

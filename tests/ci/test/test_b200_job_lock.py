@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Runner hooks us
 def workers(tmp_path):
     processes = []
 
-    def start(count):
+    def start(count, suffix=""):
         code = """
 import json, os, sys
 from pathlib import Path
@@ -31,7 +31,7 @@ print(json.dumps(gpus), flush=True)
 sys.stdin.read()
 """
         proc = subprocess.Popen(
-            [sys.executable, "-c", code, str(count), str(tmp_path), f"b200-oma-{count}gpu-{len(processes)}"],
+            [sys.executable, "-c", code, str(count), str(tmp_path), f"b200-oma-{count}gpu-{len(processes)}{suffix}"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -111,6 +111,19 @@ def test_noncontiguous_free_devices_can_form_a_larger_allocation(workers):
     finish(larger)
 
 
+def test_suffixed_runner_set_shares_the_gpu_pool(workers):
+    plain = workers(4)
+    suffixed = workers(4, suffix="-extra")
+    plain_gpus, suffixed_gpus = acquired(plain), acquired(suffixed)
+    assert plain_gpus.isdisjoint(suffixed_gpus)
+    late = workers(1, suffix="-extra")
+    blocked(late)
+    finish(plain)
+    assert acquired(late) <= plain_gpus
+    finish(suffixed)
+    finish(late)
+
+
 def test_cancelled_holder_and_waiter_do_not_reserve_gpus(workers):
     whole = workers(8)
     acquired(whole)
@@ -173,6 +186,7 @@ def test_container_inventory_ignores_runner_and_nested_mounts(monkeypatch):
         lambda command, **kwargs: (
             "runner /data/miles_ci,/var/run/docker.sock\n"
             "job /data/miles_ci/runner_b200-oma-1gpu-0/_temp,/data/miles_ci/runner_b200-oma-1gpu-0\n"
+            "other /data/miles_ci/runner_b200-oma-1gpu-0-extra\n"
         ),
     )
-    assert running_job_containers(root) == {"b200-oma-1gpu-0": "job"}
+    assert running_job_containers(root) == {"b200-oma-1gpu-0": "job", "b200-oma-1gpu-0-extra": "other"}
