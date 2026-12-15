@@ -170,6 +170,16 @@ def test_tpu_launcher_external_and_standalone_opd_teacher_wiring(monkeypatch):
     assert "--tp-size 8 --base-gpu-id 0 " in cmd
     assert "--quantization fp8 --tpu-fp8-runtime channelwise " in cmd
 
+    # teacher model-specific env/args (e.g. Qwen3.5 27B FP8) are forwarded when `model` is passed
+    qwen35_27b_teacher = Qwen35ScriptArgs(
+        model_name="Qwen3.5-27B", opd_teacher="Qwen3.5-27B", opd_teacher_standalone=True, rollout_fp8=True
+    )
+    serve_opd_teacher(qwen35_27b_teacher, qwen35_27b_teacher.model)
+    cmd = captured_cpu_cmds[-1]
+    assert "SGLANG_TPU_VIT_PRECOMPILE_SIZES=''" in cmd
+    assert "SGLANG_FP8_IGNORED_LAYERS=in_proj_ba,in_proj_b,in_proj_a" in cmd
+    assert "--tpu-compile-tokens 128 256 512 1024 2048 " in cmd
+
 
 def test_tp_unaligned_linear_and_grouped_projections_stay_in_high_precision():
     pytest.importorskip("torchtitan")

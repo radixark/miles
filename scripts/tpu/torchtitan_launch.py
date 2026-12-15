@@ -178,6 +178,10 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
                 "share channelwise W8A8 FP8 forward numerics"
             )
 
+    @property
+    def local_opd_teacher(self) -> bool:
+        return self.opd and not self.opd_teacher_url
+
 
 # the associative-scan emitter off: libtpu >= 0.0.44 miscompiles cumulative ops for lengths not a multiple of 1024
 _SCAN_EMITTER_OFF = "--xla_tpu_use_associative_scan_emitter=false"
@@ -204,7 +208,7 @@ _TRAINER_LIBTPU_ARGS = _SCAN_EMITTER_OFF
 def _layout(args: ScriptArgs) -> _Layout:
     if args.true_on_policy:
         return _ONE_CHIP
-    return _OPD if (args.opd and not args.opd_teacher_url) else _WHOLE_HOST
+    return _OPD if args.local_opd_teacher else _WHOLE_HOST
 
 
 def _shared_slice(args: ScriptArgs, rank_offset: int) -> str:
@@ -256,11 +260,12 @@ def _engine_flags(args: ScriptArgs, compile_tracer: str) -> str:
     )
 
 
-def serve_opd_teacher(args: ScriptArgs) -> None:
+def serve_opd_teacher(args: ScriptArgs, model: TitanTpuModel | None = None) -> None:
     """Serve the --opd-teacher checkpoint in the foreground (devices 6-7 of the shared slice, or 0-7 standalone).
 
     It answers prefill-only scoring requests, so it needs prompt log-probs, which sglang-torchtpu serves only behind
-    SGLANG_TPU_ENABLE_PROMPT_LOGPROB.
+    SGLANG_TPU_ENABLE_PROMPT_LOGPROB. Pass `model` when the teacher needs family-specific server env/args (e.g.
+    Qwen3.5's compile tokens, empty ViT precompile sizes, or FP8 ignored layers).
     """
     if args.opd_teacher_standalone:
         slice_args = dataclasses.replace(args, opd=False, opd_teacher_url="")
@@ -274,6 +279,10 @@ def serve_opd_teacher(args: ScriptArgs) -> None:
         tp_size = layout.teacher_devices
         base_gpu_id = layout.teacher_base_device
         shared_slice_env = f"SGLANG_TPU_SHARED_SLICE={_shared_slice(slice_args, rank_offset=base_gpu_id)} "
+    model_env = model.sglang_env if model is not None else ""
+    model_fp8_env = model.sglang_fp8_env if (model is not None and args.rollout_fp8) else ""
+    model_args = model.sglang_args if model is not None else ""
+    compile_tracer = model.compile_tracer if model is not None else "direct"
     U = args.create_backend()
     _clear_chip_masks()
     os.environ.update(_slice_env(slice_args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
@@ -282,13 +291,16 @@ def serve_opd_teacher(args: ScriptArgs) -> None:
         f"{shared_slice_env}"
         "SGLANG_TPU_ENABLE_PROMPT_LOGPROB=1 "
         "SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1 "
+        f"{model_env}"
+        f"{model_fp8_env}"
         "python3 -m sglang.launch_server "
         f"--model-path {args.model_dir}/{args.opd_teacher} "
-        f"{_engine_flags(args, compile_tracer='direct')}"
+        f"{_engine_flags(args, compile_tracer=compile_tracer)}"
         f"--tp-size {tp_size} "
         f"--base-gpu-id {base_gpu_id} "
         "--gpu-id-step 1 "
         "--mem-fraction-static 0.7 "
+        f"{model_args}"
         f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if args.rollout_fp8 else ''}"
         f"--host 0.0.0.0 --port {args.opd_teacher_port}"
     )
@@ -299,7 +311,7 @@ def _validate_opd(args: ScriptArgs, model: TitanTpuModel) -> None:
         raise ValueError("--opd-teacher-standalone is only for the `opd-teacher` command")
     if args.opd and model.opd_eval_rm_type is None:
         raise ValueError(f"--opd has no recipe for {model.name}: its launcher sets no opd_eval_rm_type")
-    if args.opd and not args.opd_teacher_url and model.opd_requires_external_teacher:
+    if args.local_opd_teacher and model.opd_requires_external_teacher:
         raise ValueError(
             f"--opd on {model.name} requires an external teacher; serve the teacher on another host and pass "
             "--opd-teacher-url"

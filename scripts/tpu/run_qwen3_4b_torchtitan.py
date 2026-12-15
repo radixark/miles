@@ -78,7 +78,7 @@ def opd_teacher(args: ScriptArgs):
 def _prepare(args: ScriptArgs) -> None:
     if args.opd_teacher_standalone:
         names = [args.opd_teacher]
-    elif args.opd and not args.opd_teacher_url:
+    elif args.local_opd_teacher:
         names = [MODEL.name, args.opd_teacher]
     else:
         names = [MODEL.name]
