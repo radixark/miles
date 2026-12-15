@@ -326,7 +326,7 @@ def _train(args: ScriptArgs) -> None:
     if args.hopper_mxfp4 and args.lora_routed_experts and not args.lora_train_only:
         raise ValueError(
             "H200 MXFP4 Marlin rollout does not support serving Ergo routed-expert LoRA; "
-            "pass --no-lora-routed-experts, --rollout-bf16, or run on Blackwell"
+            "pass --no-lora-routed-experts, use --rollout-bf16 with a BF16 checkpoint, or run on Blackwell"
         )
     is_debug = args.mode == "debug_minimal"
     if args.task == "gsm8k":

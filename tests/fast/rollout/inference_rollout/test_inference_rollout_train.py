@@ -249,6 +249,15 @@ class TestAbort:
             )
         assert "secret-a" not in str(exc_info.value) and "secret-b" not in str(exc_info.value)
 
+        frozen_eval_cfg = SglangConfig(
+            models=[
+                ModelConfig(name="actor", model_path=None, server_groups=[prefill], update_weights=True),
+                ModelConfig(name="eval", model_path="/eval", server_groups=[prefill, decode], update_weights=False),
+            ],
+            base_args={"api_key": None, "admin_api_key": None},
+        )
+        validate_sglang_abort_auth(frozen_eval_cfg)
+
 
 class TestGroupErrors:
     async def test_a_non_retryable_group_error_stops_the_rollout(self, monkeypatch: pytest.MonkeyPatch) -> None:

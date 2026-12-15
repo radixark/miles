@@ -61,8 +61,10 @@ def _effective_abort_token(sglang: Any, groups: list[Any], *, rollout_external: 
 
 
 def validate_sglang_abort_auth(sglang: Any) -> None:
-    """Fail at argument validation if a model mixes distinct SGLang abort tokens across server groups."""
+    """Fail at argument validation if a rollout model mixes distinct SGLang abort tokens across server groups."""
     for model in sglang.models:
+        if not model.update_weights:
+            continue
         groups = [group for group in model.server_groups if group.worker_type != WorkerType.PLACEHOLDER]
         _effective_abort_token(sglang, groups, rollout_external=False)
 
