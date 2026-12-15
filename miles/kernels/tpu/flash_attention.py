@@ -1,5 +1,5 @@
-"""Causal or sliding-window attention over packed sequences on TPU: JAX's Pallas splash-attention kernel, called
-through torch_tpu.
+"""Causal or sliding-window attention over packed sequences on TPU, called through torch_tpu: JAX's Pallas
+splash-attention kernel for causal attention, `miles.kernels.tpu.band_attention` for a sliding window.
 
 The torch ops wrap the JAX functions with torch_tpu's Pallas bridge, as sglang-torchtpu does
 (sglang_tpu/attention_pallas.py). Skipping the q/kv blocks that share no segment follows google-pytorch/torchtitan
@@ -11,22 +11,20 @@ import math
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import torch
 from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_kernel as sk
 from jax.experimental.pallas.ops.tpu.splash_attention import splash_attention_mask as sm
 from torch_tpu._internal import pallas
 
 from miles.kernels.tpu import FLASH_ATTENTION_BLOCK as BLOCK
+from miles.kernels.tpu.band_attention import band_backward, band_forward
 
 
 def _skip_blocks_across_segments(mask_info, segment_ids, block_q: int, block_kv: int, *, is_dkv: bool):
-    """Zero the block mask where a q block and a kv block share no segment.
+    """Zero the causal block mask where a q block and a kv block share no segment.
 
     Segment ids are non-decreasing, so a block's segments are the interval [min, max] over it, and a tile holds a
-    same-segment pair iff the two intervals overlap. Entry (i, j) of the forward mask info is q block i and kv block
-    `data_next[i, j]` (splash drops each row's empty kv blocks); of the dkv mask info, q block `data_next[i, j]` and
-    kv block j.
+    same-segment pair iff the two intervals overlap.
     """
     seq_len = segment_ids.shape[-1]
     num_q, num_kv = seq_len // block_q, seq_len // block_kv
@@ -35,21 +33,17 @@ def _skip_blocks_across_segments(mask_info, segment_ids, block_q: int, block_kv:
     overlaps = (q_seg.min(-1)[:, None] <= kv_seg.max(-1)[None, :]) & (
         kv_seg.min(-1)[None, :] <= q_seg.max(-1)[:, None]
     )
-    # a static one-hot instead of a gather: a gathered mask is copied into the kernel, a fused one is not
-    data_next = np.asarray(mask_info.data_next)
+    block_mask = jnp.where(overlaps[None], mask_info.block_mask, 0).astype(mask_info.block_mask.dtype)
     if is_dkv:
-        picks_block = data_next[..., None] == np.arange(num_q)
-        shares_segment = (picks_block & overlaps.T[None, None]).any(-1)
+        data_next = jnp.arange(num_q, dtype=jnp.int32)[None, :, None]
     else:
-        picks_block = data_next[..., None] == np.arange(num_kv)
-        shares_segment = (picks_block & overlaps[None, :, None]).any(-1)
-    block_mask = jnp.where(shares_segment, mask_info.block_mask, 0).astype(mask_info.block_mask.dtype)
-    data_next = jnp.where(block_mask == 0, 0, data_next).astype(data_next.dtype)
-    return mask_info._replace(block_mask=block_mask, data_next=data_next)
+        data_next = jnp.arange(num_kv, dtype=jnp.int32)[None, None, :]
+    data_next = jnp.where(block_mask == 0, 0, jnp.broadcast_to(data_next, block_mask.shape))
+    return mask_info._replace(block_mask=block_mask, data_next=data_next.astype(mask_info.data_next.dtype))
 
 
 @functools.cache
-def _kernel(seq_len: int, num_heads: int, block: int, window_size: int | None = None):
+def _kernel(seq_len: int, num_heads: int, block: int):
     block = min(block, seq_len)
     block_sizes = sk.BlockSizes(
         block_q=block,
@@ -60,14 +54,7 @@ def _kernel(seq_len: int, num_heads: int, block: int, window_size: int | None = 
         block_kv_dkv_compute=block,
         use_fused_bwd_kernel=True,
     )
-    shape = (seq_len, seq_len)
-    # W tokens, the current one included (torchtitan's convention)
-    head_mask = (
-        sm.CausalMask(shape=shape)
-        if window_size is None
-        else sm.LocalMask(shape=shape, window_size=(window_size - 1, 0), offset=0)
-    )
-    mask = sm.MultiHeadMask(masks=(head_mask,) * num_heads)
+    mask = sm.MultiHeadMask(masks=(sm.CausalMask(shape=(seq_len, seq_len)),) * num_heads)
     # first built inside a trace: concrete mask metadata, or the cached tracers leak into the other pass's trace
     with jax.ensure_compile_time_eval():
         return block_sizes, sk.make_splash_mha(mask=mask, head_shards=1, q_seq_shards=1, block_sizes=block_sizes)
@@ -87,7 +74,9 @@ def _forward(
     window_size: int | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    block_sizes, kernel = _kernel(q.shape[2], q.shape[1], BLOCK, window_size)
+    if window_size is not None:
+        return band_forward(_scaled(q), k, v, segment_ids, window=window_size, interpret=interpret)
+    block_sizes, kernel = _kernel(q.shape[2], q.shape[1], BLOCK)
     kw = kernel.kwargs
 
     def one(q, k, v, seg):
@@ -127,7 +116,12 @@ def _backward(
     window_size: int | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    block_sizes, kernel = _kernel(q.shape[2], q.shape[1], BLOCK, window_size)
+    if window_size is not None:
+        dq, dk, dv = band_backward(
+            _scaled(q), k, v, out, lse, grad_out, segment_ids, window=window_size, interpret=interpret
+        )
+        return _scaled(dq), dk, dv
+    block_sizes, kernel = _kernel(q.shape[2], q.shape[1], BLOCK)
     kw = kernel.kwargs
 
     def one(q, k, v, out, lse, grad_out, seg):
