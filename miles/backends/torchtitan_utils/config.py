@@ -139,7 +139,6 @@ class TpuFlashInnerAttention(InnerAttention):
     @dataclass(kw_only=True, slots=True)
     class Config(_SegmentIdsConfig):
         window_size: int | None = None
-        has_sinks: bool = False
 
         @property
         def is_full_attention(self) -> bool:
@@ -152,7 +151,7 @@ class TpuFlashInnerAttention(InnerAttention):
         from miles.kernels.tpu.flash_attention import bind_packed_attention
 
         self.window_size = config.window_size
-        self.packed_attention = bind_packed_attention(window_size=config.window_size, with_sinks=config.has_sinks)
+        self.packed_attention = bind_packed_attention(window_size=config.window_size)
 
     def forward(
         self,
@@ -178,6 +177,9 @@ class TpuFlashInnerAttention(InnerAttention):
                 sinks = out_transform.__self__.sinks
                 if isinstance(sinks, DTensor):
                     sinks = sinks.to_local()
+                assert (
+                    sinks.ndim == 1 and sinks.shape[0] == q.shape[1]
+                ), f"expected 1D local sinks of length {q.shape[1]}, got {tuple(sinks.shape)}"
             else:
                 raise NotImplementedError(
                     "the TPU flash attention only supports GptOssAttention._apply_sinks as out_transform"
@@ -264,6 +266,10 @@ def _cp_all_to_all(x: torch.Tensor, group: dist.ProcessGroup, *, split_dim: int,
 
 def _check_heads_divide_across_cp(model: BaseModel.Config, *, cp: int, tp: int) -> None:
     """Ulysses splits each rank's heads (a tensor-parallel share of them) across the CP ranks."""
+    if type(model).__qualname__.startswith("GptOssModel."):
+        raise NotImplementedError(
+            "GPT-OSS does not support Ulysses context parallelism on TPU because its per-head sinks are not sharded over CP."
+        )
     for layer in model.layers:
         for _, attention, _, _ in layer.traverse(GQAttention.Config):
             n_kv_heads = attention.n_heads if attention.n_kv_heads is None else attention.n_kv_heads
@@ -406,16 +412,16 @@ def _use_neuron_routed_experts(model: BaseModel.Config, *, seq_len: int) -> None
 
 def _replace_inner_attention(model: BaseModel.Config) -> None:
     """Swap in inner attentions keyed on segment ids, for platforms without sparse FlexAttention or attn_gym."""
-    replacements: dict[type[InnerAttention.Config], Callable[[InnerAttention.Config, bool], InnerAttention.Config]] = (
+    replacements: dict[type[InnerAttention.Config], Callable[[InnerAttention.Config], InnerAttention.Config]] = (
         {
-            FlexInnerAttention.Config: lambda _, has_sinks: TpuFlashInnerAttention.Config(has_sinks=has_sinks),
-            SlidingWindowFlexInnerAttention.Config: lambda inner, has_sinks: TpuFlashInnerAttention.Config(
-                window_size=inner.window_size, has_sinks=has_sinks
+            FlexInnerAttention.Config: lambda _: TpuFlashInnerAttention.Config(),
+            SlidingWindowFlexInnerAttention.Config: lambda inner: TpuFlashInnerAttention.Config(
+                window_size=inner.window_size
             ),
-            InnerGDN.Config: lambda _, _has_sinks: TpuGatedDeltaInnerAttention.Config(),
+            InnerGDN.Config: lambda _: TpuGatedDeltaInnerAttention.Config(),
         }
         if platforms.IS_TPU
-        else {FlexInnerAttention.Config: lambda _, _has_sinks: NeuronFlashInnerAttention.Config()}
+        else {FlexInnerAttention.Config: lambda _: NeuronFlashInnerAttention.Config()}
     )
     for layer in model.layers:
         for _, inner, parent, field_name in layer.traverse(InnerAttention.Config, recurse=True):
@@ -428,8 +434,7 @@ def _replace_inner_attention(model: BaseModel.Config) -> None:
                     f"on {platforms.current_platform.device_type} {type(inner).__qualname__} has no replacement; "
                     f"only {', '.join(c.__qualname__ for c in replacements)} do"
                 )
-            has_sinks = type(parent).__qualname__.startswith("GptOssAttention.")
-            setattr(parent, field_name, replacement(inner, has_sinks))
+            setattr(parent, field_name, replacement(inner))
 
 
 def _without_multimodal_encoders(model: BaseModel.Config) -> BaseModel.Config:
@@ -509,14 +514,7 @@ def _optim_config(args: TrainerConfig) -> Optim.Config:
     )
 
 
-def _checkpointer_config(
-    args: TrainerConfig,
-    *,
-    dump_subdir: str,
-    with_lora: bool,
-    hf_assets_path: str,
-    initial_load_in_hf_quantized: bool = False,
-) -> TiedCheckpointManager.Config:
+def _checkpointer_config(args: TrainerConfig, *, dump_subdir: str, with_lora: bool) -> TiedCheckpointManager.Config:
     resume_from = latest_torchtitan_step_dir(args.backend.load, dump_subdir)
     if with_lora:
         _assert_lora_not_resumed_by_checkpointer(args, dump_subdir, resume_from)
@@ -524,17 +522,8 @@ def _checkpointer_config(
     # torchtitan writes last-step saves synchronously
     save_mode = dict(async_mode="async", interval=1) if args.backend.async_save else dict(async_mode="disabled")
     if resume_from is None:
-        quant_kwargs = (
-            dict(initial_load_in_hf_quantized=True, initial_load_path=str(Path(hf_assets_path).resolve()))
-            if initial_load_in_hf_quantized
-            else {}
-        )
         return TiedCheckpointManager.Config(
-            last_save_model_only=False,
-            initial_load_model_only=True,
-            initial_load_in_hf=True,
-            **quant_kwargs,
-            **save_mode,
+            last_save_model_only=False, initial_load_model_only=True, initial_load_in_hf=True, **save_mode
         )
     return TiedCheckpointManager.Config(
         last_save_model_only=False,
@@ -681,14 +670,7 @@ def build_trainer_config(
             disable_cuda_graphs=True,
         ),
         optim=_optim_config(args),
-        checkpointer=_checkpointer_config(
-            args,
-            dump_subdir=dump_subdir,
-            with_lora=with_lora,
-            hf_assets_path=hf_assets_path,
-            initial_load_in_hf_quantized=isinstance(hf_config.to_dict().get("quantization_config"), dict)
-            and hf_config.to_dict()["quantization_config"].get("quant_method") == "mxfp4",
-        ),
+        checkpointer=_checkpointer_config(args, dump_subdir=dump_subdir, with_lora=with_lora),
         activation_remat=FullActivationRematConfig() if args.backend.gradient_checkpointing else None,
         loss=RLLossAdapter.Config(),
         debug=DebugConfig(seed=args.backend.seed, distinct_seed_mesh_axes=["pp", "dp_shard"]),

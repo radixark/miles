@@ -155,7 +155,7 @@ def test_interpreted_kernel_with_sinks_matches_dense_attention(window_size):
 @pytest.mark.skipif(importlib.util.find_spec("torch_tpu") is not None, reason="the stub records the bridged functions")
 def test_bridged_kernels_take_tensors_only():
     """The bridge traces every parameter, so a defaulted flag (`interpret=False`) reaches Pallas as a tracer."""
-    assert len(_BRIDGED) == 2
+    assert len(_BRIDGED) == 4
     for fn in _BRIDGED:
         params = inspect.signature(fn).parameters.values()
         assert all(p.default is inspect.Parameter.empty for p in params), inspect.signature(fn)

@@ -187,7 +187,9 @@ def _register_ops(window_size: int | None, *, with_sinks: bool = False):
         suffix = f"_sinks{suffix}"
 
     # torch_tpu's Pallas bridge traces every parameter of the function it is given, so static settings such as
-    # `interpret` or the window would arrive as tracers: the registered kernels take tensors only
+    # `interpret` or the window would arrive as tracers: the registered kernels take tensors only.
+    # custom_jax_kernel, not jax_op: jax_op exports the function, and the splash mask metadata it closes over then
+    # counts as extra inputs.
     if with_sinks:
 
         def forward_on_tpu(
@@ -207,104 +209,84 @@ def _register_ops(window_size: int | None, *, with_sinks: bool = False):
         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
             return _backward(q, k, v, out, lse, grad_out, segment_ids, sinks=sinks, window_size=window_size)
 
-        forward_op = torch.library.custom_op(
-            f"miles_tpu::flash_attention_fwd{suffix}",
-            pallas.custom_jax_kernel(jax.jit(forward_on_tpu), name=f"flash_attention_fwd{suffix}"),
-            mutates_args=(),
-            schema="(Tensor q, Tensor k, Tensor v, Tensor sinks, Tensor segment_ids) -> (Tensor, Tensor)",
-        )
-        backward_op = torch.library.custom_op(
-            f"miles_tpu::flash_attention_bwd{suffix}",
-            pallas.custom_jax_kernel(jax.jit(backward_on_tpu), name=f"flash_attention_bwd{suffix}"),
-            mutates_args=(),
-            schema="(Tensor q, Tensor k, Tensor v, Tensor sinks, Tensor out, Tensor lse, Tensor grad_out,"
-            " Tensor segment_ids) -> (Tensor, Tensor, Tensor, Tensor)",
-        )
-        forward_op.register_fake(
-            lambda q, k, v, sinks, segment_ids: (q.new_empty((*q.shape[:3], v.shape[-1])), q.new_empty(q.shape[:3], dtype=torch.float32))
-        )
-        backward_op.register_fake(
-            lambda q, k, v, sinks, out, lse, grad_out, segment_ids: (
-                torch.empty_like(q),
-                torch.empty_like(k),
-                torch.empty_like(v),
-                torch.empty_like(sinks),
-            )
+        fwd_schema = "(Tensor q, Tensor k, Tensor v, Tensor sinks, Tensor segment_ids) -> (Tensor, Tensor)"
+        bwd_schema = (
+            "(Tensor q, Tensor k, Tensor v, Tensor sinks, Tensor out, Tensor lse, Tensor grad_out, Tensor segment_ids)"
+            " -> (Tensor, Tensor, Tensor, Tensor)"
         )
 
-        def grad(ctx, grad_out, grad_lse):
-            q, k, v, sinks, out, lse, segment_ids = ctx.saved_tensors
-            dq, dk, dv, dsinks = backward_op(q, k, v, sinks, out, lse, grad_out.contiguous(), segment_ids)
-            return dq, dk, dv, dsinks, None
+        def fwd_fake(q, k, v, sinks, segment_ids):
+            return q.new_empty((*q.shape[:3], v.shape[-1])), q.new_empty(q.shape[:3], dtype=torch.float32)
 
-        forward_op.register_autograd(grad, setup_context=_setup_sinks_context)
-        return forward_op, backward_op
+        def bwd_fake(q, k, v, sinks, out, lse, grad_out, segment_ids):
+            return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v), torch.empty_like(sinks)
 
-    def forward_on_tpu(
-        q: jax.Array, k: jax.Array, v: jax.Array, segment_ids: jax.Array
-    ) -> tuple[jax.Array, jax.Array]:
-        return _forward(q, k, v, segment_ids, window_size=window_size)
+        setup_ctx = _setup_sinks_context
+    else:
 
-    def backward_on_tpu(
-        q: jax.Array,
-        k: jax.Array,
-        v: jax.Array,
-        out: jax.Array,
-        lse: jax.Array,
-        grad_out: jax.Array,
-        segment_ids: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        return _backward(q, k, v, out, lse, grad_out, segment_ids, window_size=window_size)
+        def forward_on_tpu(
+            q: jax.Array, k: jax.Array, v: jax.Array, segment_ids: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            return _forward(q, k, v, segment_ids, window_size=window_size)
 
-    # custom_jax_kernel, not jax_op: jax_op exports the function, and the splash mask metadata it closes over then
-    # counts as extra inputs
+        def backward_on_tpu(
+            q: jax.Array,
+            k: jax.Array,
+            v: jax.Array,
+            out: jax.Array,
+            lse: jax.Array,
+            grad_out: jax.Array,
+            segment_ids: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return _backward(q, k, v, out, lse, grad_out, segment_ids, window_size=window_size)
+
+        fwd_schema = "(Tensor q, Tensor k, Tensor v, Tensor segment_ids) -> (Tensor, Tensor)"
+        bwd_schema = (
+            "(Tensor q, Tensor k, Tensor v, Tensor out, Tensor lse, Tensor grad_out, Tensor segment_ids)"
+            " -> (Tensor, Tensor, Tensor)"
+        )
+
+        def fwd_fake(q, k, v, segment_ids):
+            return q.new_empty((*q.shape[:3], v.shape[-1])), q.new_empty(q.shape[:3], dtype=torch.float32)
+
+        def bwd_fake(q, k, v, out, lse, grad_out, segment_ids):
+            return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+        setup_ctx = _setup_context
+
     forward_op = torch.library.custom_op(
         f"miles_tpu::flash_attention_fwd{suffix}",
         pallas.custom_jax_kernel(jax.jit(forward_on_tpu), name=f"flash_attention_fwd{suffix}"),
         mutates_args=(),
-        schema="(Tensor q, Tensor k, Tensor v, Tensor segment_ids) -> (Tensor, Tensor)",
+        schema=fwd_schema,
     )
     backward_op = torch.library.custom_op(
         f"miles_tpu::flash_attention_bwd{suffix}",
         pallas.custom_jax_kernel(jax.jit(backward_on_tpu), name=f"flash_attention_bwd{suffix}"),
         mutates_args=(),
-        schema="(Tensor q, Tensor k, Tensor v, Tensor out, Tensor lse, Tensor grad_out, Tensor segment_ids)"
-        " -> (Tensor, Tensor, Tensor)",
+        schema=bwd_schema,
     )
-    forward_op.register_fake(
-        lambda q, k, v, segment_ids: (q.new_empty((*q.shape[:3], v.shape[-1])), q.new_empty(q.shape[:3], dtype=torch.float32))
-    )
-    backward_op.register_fake(
-        lambda q, k, v, out, lse, grad_out, segment_ids: (
-            torch.empty_like(q),
-            torch.empty_like(k),
-            torch.empty_like(v),
-        )
-    )
+    forward_op.register_fake(fwd_fake)
+    backward_op.register_fake(bwd_fake)
 
     def grad(ctx, grad_out, grad_lse):
-        q, k, v, out, lse, segment_ids = ctx.saved_tensors
-        dq, dk, dv = backward_op(q, k, v, out, lse, grad_out.contiguous(), segment_ids)
-        return dq, dk, dv, None
+        *inputs, out, lse, segment_ids = ctx.saved_tensors
+        return (*backward_op(*inputs, out, lse, grad_out.contiguous(), segment_ids), None)
 
-    forward_op.register_autograd(grad, setup_context=_setup_context)
+    forward_op.register_autograd(grad, setup_context=setup_ctx)
     return forward_op, backward_op
 
 
 # the causal ops at import: a compiled region cannot register ops
 _forward_op, _backward_op = _register_ops(None)
+_sinks_forward_op, _sinks_backward_op = _register_ops(None, with_sinks=True)
 
 
-def _flash_attention(
-    q, k, v, *, segment_ids, forward_op, sinks=None, sinks_forward_op=None, scale=None
-) -> torch.Tensor:
+def _flash_attention(q, k, v, *, segment_ids, forward_op, sinks_forward_op, sinks=None, scale=None) -> torch.Tensor:
     head_dim = q.shape[-1]
     if scale is not None and abs(scale * math.sqrt(head_dim) - 1.0) > 1e-6:
         q = q * (scale * math.sqrt(head_dim))  # the kernel applies 1/sqrt(head_dim)
     if sinks is not None:
-        assert (
-            sinks_forward_op is not None
-        ), "call sliding_window_flash_attention(..., with_sinks=True) or flash_attention_with_sinks"
         out, _ = sinks_forward_op(q.contiguous(), k.contiguous(), v.contiguous(), sinks.contiguous(), segment_ids)
         return out
     out, _ = forward_op(q.contiguous(), k.contiguous(), v.contiguous(), segment_ids)
@@ -322,7 +304,6 @@ def flash_attention(
 ) -> torch.Tensor:
     """Causal attention within each segment, GQA included. q: [B, Hq, L, D]; k, v: [B, Hkv, L, D];
     segment_ids: [B, L] int32, non-decreasing, L a multiple of `BLOCK`; optional sinks: [Hq]."""
-    sinks_forward_op = _register_ops(None, with_sinks=True)[0] if sinks is not None else None
     return _flash_attention(
         q,
         k,
@@ -331,23 +312,16 @@ def flash_attention(
         sinks=sinks,
         scale=scale,
         forward_op=_forward_op,
-        sinks_forward_op=sinks_forward_op,
+        sinks_forward_op=_sinks_forward_op,
     )
 
 
 @functools.cache
-def flash_attention_with_sinks():
-    """`flash_attention` with per-head attention sinks. Call outside any compiled region to register its ops."""
-    sinks_forward_op, _ = _register_ops(None, with_sinks=True)
-    return functools.partial(_flash_attention, forward_op=_forward_op, sinks_forward_op=sinks_forward_op)
-
-
-@functools.cache
-def sliding_window_flash_attention(window_size: int, *, with_sinks: bool = False):
+def sliding_window_flash_attention(window_size: int):
     """`flash_attention` where each token sees itself and the `window_size - 1` tokens before it. Call it outside
     any compiled region: the first call for a window registers that window's torch ops."""
     forward_op, _ = _register_ops(window_size)
-    sinks_forward_op = _register_ops(window_size, with_sinks=True)[0] if with_sinks else None
+    sinks_forward_op, _ = _register_ops(window_size, with_sinks=True)
     return functools.partial(_flash_attention, forward_op=forward_op, sinks_forward_op=sinks_forward_op)
 
 
@@ -375,17 +349,14 @@ def _packed_training(q, k, v, segment_ids, *, kernel, sinks=None, scale=None):
     return _thd(out)[..., :value_dim] if qk_dim != value_dim else _thd(out)
 
 
-def bind_packed_attention(*, window_size: int | None = None, engine_forward=None, with_sinks=False):
+def bind_packed_attention(*, window_size: int | None = None, engine_forward=None):
     """Bind before compilation. Both paths take [tokens, heads, dim] Q/K/V and per-token segment ids.
 
     Training accepts per-head sinks and an optional scale. True on-policy also needs the same segments' start offsets for the
     engine, which only supports causal attention at head_dim**-0.5. Inject it to keep SGLang optional.
     """
     if engine_forward is None:
-        if window_size is None:
-            kernel = flash_attention_with_sinks() if with_sinks else flash_attention
-        else:
-            kernel = sliding_window_flash_attention(window_size, with_sinks=with_sinks)
+        kernel = flash_attention if window_size is None else sliding_window_flash_attention(window_size)
         return functools.partial(_packed_training, kernel=kernel)
 
     if window_size is not None:
