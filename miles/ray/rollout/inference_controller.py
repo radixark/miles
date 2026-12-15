@@ -283,12 +283,13 @@ class InferenceController:
         updated_cell_ids = sorted(set(snapshot_cell_id_to_hashes) - set(failed_cell_ids))
         if replay_checkpoint_dir is not None:
             assert replay_weight_version is not None
-            await self._check_weight_update_replay(
-                model_id=checksum_model_id,
-                cell_ids=updated_cell_ids,
-                checkpoint_dir=replay_checkpoint_dir,
-                weight_version=replay_weight_version,
-            )
+            async with asyncio.timeout(self.args.check_weight_update_replay_timeout):
+                await self._check_weight_update_replay(
+                    model_id=checksum_model_id,
+                    cell_ids=updated_cell_ids,
+                    checkpoint_dir=replay_checkpoint_dir,
+                    weight_version=replay_weight_version,
+                )
 
         checksum_results: list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure = []
         if collect_checksums:
