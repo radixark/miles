@@ -282,7 +282,6 @@ def test_save_model_does_not_manage_lifecycle(actor_module, monkeypatch):
     worker = object.__new__(actor_module.MegatronTrainRayActor)
     worker._config_snapshot_train_recorded = True
     worker.args = make_trainer_args(
-        save="/ckpt",
         async_save=False,
         custom_megatron_post_save_hook_path=None,
         debug_rollout_only=False,
@@ -294,7 +293,6 @@ def test_save_model_does_not_manage_lifecycle(actor_module, monkeypatch):
     worker.optimizer = object()
     worker.opt_param_scheduler = object()
     worker.adapter_slots = None
-    worker.weight_updater = None
     worker._schedule_first_rollout = 0
     worker._async_save_root = None
     worker._unsynced_save = None
@@ -333,7 +331,6 @@ def test_force_sync_save_overlaps_hf_export_with_async_checkpoint(actor_module, 
     worker = object.__new__(actor_module.MegatronTrainRayActor)
     worker._config_snapshot_train_recorded = True
     worker.args = make_trainer_args(
-        save="/checkpoints",
         async_save=True,
         custom_megatron_post_save_hook_path=None,
         debug_rollout_only=False,
@@ -346,7 +343,6 @@ def test_force_sync_save_overlaps_hf_export_with_async_checkpoint(actor_module, 
     worker.opt_param_scheduler = object()
     worker.snapshot_publisher = object()
     worker.adapter_slots = None
-    worker.weight_updater = None
     worker._schedule_first_rollout = 0
     worker._async_save_root = None
     worker._unsynced_save = None
@@ -1333,7 +1329,6 @@ def test_save_model_writes_and_finalizes_into_its_subdir_and_restores_the_save_r
     worker._async_save_root = None
     worker._unsynced_save = None
     worker._asleep = False
-    worker.weight_updater = None
     fsynced = []
     monkeypatch.setattr(
         actor_module, "fsync_save_metadata", lambda root, rollout_id: fsynced.append((root, rollout_id))
