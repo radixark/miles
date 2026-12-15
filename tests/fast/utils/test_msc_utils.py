@@ -315,6 +315,7 @@ class TestMscLoadCheckpoint:
     def megatron_loads(self, monkeypatch):
         loads = []
         monkeypatch.setattr(checkpoint, "_load_checkpoint_megatron", lambda **kwargs: loads.append(kwargs) or (3, 0))
+        monkeypatch.setattr(checkpoint, "get_loaded_iteration", lambda: 3)
         return loads
 
     def _load(self, load):
@@ -328,6 +329,16 @@ class TestMscLoadCheckpoint:
 
         assert self._load(f"{url}/run").iteration == 3
         assert len(megatron_loads) == 1
+
+    def test_an_msc_checkpoint_megatron_found_no_tracker_in_fails_the_load(self, bucket, megatron_loads, monkeypatch):
+        """Megatron's MSC is_file() reads a storage error as a missing tracker and loads nothing."""
+        root, url = bucket
+        _write_torch_dist(root, 3, ["w"])
+        MultiStorageClientFeature.enable()
+        monkeypatch.setattr(checkpoint, "get_loaded_iteration", lambda: -1)
+
+        with pytest.raises(RuntimeError, match="found no checkpoint tracker"):
+            self._load(f"{url}/run")
 
     def test_an_msc_checkpoint_is_refused_when_megatron_cannot_read_it(self, bucket, megatron_loads):
         """With MSC off Megatron finds no tracker and silently starts from random weights."""

@@ -12,7 +12,7 @@ from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.utils import unwrap_model
 
 # TODO: may need to copy those 2 functions and do refactoring.
-from megatron.training.checkpointing import get_checkpoint_name
+from megatron.training.checkpointing import get_checkpoint_name, get_loaded_iteration
 from megatron.training.checkpointing import load_checkpoint as _load_checkpoint_megatron
 from megatron.training.checkpointing import save_checkpoint
 from torch.serialization import safe_globals
@@ -32,7 +32,7 @@ from miles.utils.args.runtime import TrainerConfig
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.file_utils import fsync_path
-from miles.utils.msc_utils import storage_is_dir, storage_path, storage_reader
+from miles.utils.msc_utils import is_msc_path, storage_is_dir, storage_path, storage_reader
 from miles_plugins.models.deepseek_v4.arguments import assert_checkpoint_is_current, is_dsv4_model
 
 from .model_provider import LinearForLastLayer
@@ -171,6 +171,11 @@ def load_checkpoint(
                 opt_param_scheduler=opt_param_scheduler,
                 checkpointing_context=checkpointing_context,
                 skip_load_to_model_and_opt=skip_load_to_model_and_opt,
+            )
+        if is_msc_path(load_path) and not has_local_checkpoint_manager and get_loaded_iteration() == -1:
+            raise RuntimeError(
+                f"Megatron found no checkpoint tracker under {load_path} although Miles did; MSC reads it with "
+                "an error-swallowing is_file(), so a storage error here would otherwise train from random weights."
             )
         if ckpt_step is not None and not args.backend.finetune and result_iteration != ckpt_step:
             raise ValueError(f"Requested checkpoint step {ckpt_step}, but Megatron loaded step {result_iteration}")
