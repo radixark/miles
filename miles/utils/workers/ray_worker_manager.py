@@ -59,7 +59,11 @@ _ACTOR_NAME = "ray_worker_manager"
 _LIVENESS_SCAN_INTERVAL_SECONDS = 10.0
 
 
-class RayWorkerManager:
+class WorkerManager:
+    runtime: WorkerRuntime
+
+
+class RayWorkerManager(WorkerManager):
     def __init__(self):
         self.port_allocator = PortAllocator()
 
@@ -100,11 +104,30 @@ class RayWorkerManager:
         worker_env: dict[str, str] | None = None,
         report_process_ends: bool = False,
     ):
+        await self.init_pools(
+            args,
+            specs,
+            runtime=RayWorkerRuntime(pgs=pgs),
+            comm_backend=comm_backend,
+            worker_env=worker_env,
+            report_process_ends=report_process_ends,
+        )
+
+    async def init_pools(
+        self,
+        args,
+        specs: list[BaseSpec],
+        *,
+        runtime: WorkerRuntime,
+        comm_backend: WorkerCommBackend,
+        worker_env: dict[str, str] | None = None,
+        report_process_ends: bool = False,
+    ) -> None:
         configure_logger(args, source=SimpleProcessIdentity(component="worker_manager"))
 
         self.scaling = ScalingConfig.slice_from(args)
         self.comm_backend = comm_backend
-        self.runtime = RayWorkerRuntime(pgs=pgs)
+        self.runtime = runtime
         # set in every worker on top of its spec's env, e.g. what run observers need; never secrets
         self.worker_env = dict(worker_env or {})
         self.report_process_ends = report_process_ends
