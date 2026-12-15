@@ -444,6 +444,7 @@ def parse_args_and_get_parser(
     check_output_store_args(args, sglang=sglang, megatron=raw_megatron)
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
+    _check_weight_update_replay_load_format(args, sglang=sglang)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
         "raw_fsdp": FsdpArgsNamespace(**backend_values) if backend == "fsdp" else None,
@@ -1228,6 +1229,17 @@ def _apply_custom_config(args, data: dict) -> None:
         setattr(args, k, v)
 
 
+def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> None:
+    """The replay reload reads with the engines' launch load format; a dummy one would load random weights."""
+    if args.check_weight_update_replay_dir is None:
+        return
+    if sglang.actor_value("load_format") == "dummy" or os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1":
+        raise ValueError(
+            "--check-weight-update-replay-dir reloads the exported checkpoint with the engines' load format, "
+            "which is dummy here (--sglang-load-format dummy or MILES_SGLANG_DUMMY_LOAD=1)"
+        )
+
+
 def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig) -> None:
     """Reject launch settings under which the trainer cannot rebuild the rollout engines' media features."""
     if args.inline_media and not args.multimodal_token_space_processing:
@@ -1937,6 +1949,10 @@ def miles_validate_args(args):
         args.offload_train = False
     if args.offload_rollout is None:
         args.offload_rollout = False
+    assert args.check_weight_update_replay_dir is None or not args.offload_train, (
+        "--check-weight-update-replay-dir exports the trainer's weights right after the sync, which an "
+        "offloaded trainer (--offload-train) does not hold"
+    )
     # One decision for both the colocated LoRA weight sync and the trainer's host backup.
     args.lora_sync_sends_base = lora_sync_sends_base(args)
 
