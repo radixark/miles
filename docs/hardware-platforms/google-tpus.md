@@ -12,11 +12,15 @@ One v7x 2x2x1 host has 4 chips with 2 TensorCores each, so 8 devices. The traine
 on devices 0-3 and the engine serves on devices 4-7. Both jobs share the host's slice, so weights
 move from trainer to engine over ICI (`--update-weight-transfer-mode ici`) without touching disk.
 Several engines may share the slice: they take the slice ranks after the trainer's, in order, and
-need not match the trainer's size. A MoE model sends each trainer rank's own experts, so each engine
-must be one expert shard group of the trainer, with `--sglang-ep-size` equal to its devices: as many
-devices as trainer ranks, or under HSDP (`--dp-replicate-size n`) one replica's dp_shard ranks, so
-that n engines of k devices serve a trainer of n x k ranks. The trainer's `--expert-model-parallel-size`
-is then 1 or k: EP over one replica's ranks keeps each rank's experts whole.
+need not match the trainer's size. For a MoE model, engine EP rank j of every k-device engine loads
+the experts that trainer rank i (j = i % k) sends, so `--sglang-ep-size` equals the engine's devices and
+k must divide the trainer's expert shard group: all trainer ranks, or under HSDP
+(`--dp-replicate-size n`) one replica's dp_shard ranks. When an engine is the whole group, each rank
+sends its own experts. When the group is m engines wide (a 397B trainer needs more FSDP shards than
+its TP16 engines have devices), each rank first gathers its EP rank's experts from the m shards that
+hold them, with one all-to-all per expert tensor. This applies to grouped-expert models such as
+Qwen3.5-MoE only, needs the expert count divisible by the group, and does not work with PP; startup
+refuses the other cases. The trainer's `--expert-model-parallel-size` is 1 or one replica's ranks.
 
 ## Several hosts
 
