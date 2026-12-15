@@ -94,7 +94,7 @@ from typing import Literal, get_args
 import typer
 from scripts.tpu.torchtitan_launch import (
     TitanFp8Recipe,
-    clear_chip_masks,
+    _clear_chip_masks,
     prepare_model_and_data,
     tpu_slice_env,
     tpu_trainer_env,
@@ -664,7 +664,7 @@ def train(args: ScriptArgs) -> None:
     if not engine_addrs:
         raise ValueError("train requires --rollout-hosts or --rollout-engine-addrs")
     _prepare(args)
-    clear_chip_masks()
+    _clear_chip_masks()
     U = args.create_backend()
     model = args.model
     recipe = _RECIPES[args.recipe]

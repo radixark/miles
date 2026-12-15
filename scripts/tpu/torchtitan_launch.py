@@ -200,8 +200,8 @@ def _shared_slice(args: ScriptArgs, rank_offset: int) -> str:
     return f"{rank_offset},{size},localhost:{args.slice_port_base + size}"
 
 
-def clear_chip_masks() -> None:
-    """Clear host chip masks so libtpu addresses the full slice; a stray mask hangs libtpu's session setup."""
+def _clear_chip_masks() -> None:
+    # both jobs address the whole host's slice; a chip mask hangs libtpu's session setup
     for key in ("TPU_VISIBLE_CHIPS", "TPU_CHIPS_PER_HOST_BOUNDS", "TPU_HOST_BOUNDS"):
         os.environ.pop(key, None)
 
@@ -323,7 +323,7 @@ def serve_opd_teacher(args: ScriptArgs) -> None:
 def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
     """Serve the policy in the foreground on devices 4-7 (2-5 with --opd, core 1 with --true-on-policy)."""
     U = args.create_backend()
-    clear_chip_masks()
+    _clear_chip_masks()
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
     compile_cache_env, compile_cache_args = "", ""
     # the direct tracer's store hands back each warmup program it holds and traces, compiles and saves the rest;
@@ -416,7 +416,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         raise ValueError(f"--opd has no recipe for {model.name}: its launcher sets no opd_eval_rm_type")
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
-    clear_chip_masks()
+    _clear_chip_masks()
 
     model_path = f"{args.model_dir}/{model.name}"
     ckpt_args = f"--hf-checkpoint {model_path}"
