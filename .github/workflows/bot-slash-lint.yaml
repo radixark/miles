@@ -21,6 +21,26 @@ jobs:
       )
     runs-on: ubuntu-latest
     steps:
+      # The job runs the PR's own pre-commit hooks with a write token, so only a
+      # write user may start it, and only on a branch of this repository.
+      - name: Require write permission and a same-repo head
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          permission="$(gh api "repos/${REPO}/collaborators/${COMMENTER}/permission" --jq .permission)"
+          if [[ "$permission" != "write" && "$permission" != "admin" ]]; then
+            echo "::error::${COMMENTER} has ${permission}, not write/admin permission"
+            exit 1
+          fi
+          head_repo="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq .head.repo.full_name)"
+          if [[ "$head_repo" != "$REPO" ]]; then
+            echo "::error::/run-lint only runs on branches of ${REPO}, not ${head_repo}"
+            exit 1
+          fi
+
       - name: React to command comment (ack)
         if: always()
         uses: actions/github-script@v7
@@ -39,8 +59,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository }}
-          ref: refs/pull/${{ github.event.issue.number }}/head    
-          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: refs/pull/${{ github.event.issue.number }}/head
+          # Keep the token out of .git/config while the PR's hooks run.
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -71,7 +92,11 @@ jobs:
             git config --local user.name "GitHub Action"
             git add .
             git commit -m "[CI-Lint] Fix code style issues with pre-commit ${{ github.sha }}" -a
-            git push origin HEAD:refs/heads/${{ steps.get_branch.outputs.branch_name }}
+            git push "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "HEAD:refs/heads/${BRANCH_NAME}"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BRANCH_NAME: ${{ steps.get_branch.outputs.branch_name }}
 
   cleanup_reaction:
     # Always run after the main job completes (success, failure, or cancelled)
