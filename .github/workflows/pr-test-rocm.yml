@@ -1,4 +1,6 @@
 # doc-dev: docs/developer/ci/00-stage.md
+# doc-dev: docs/developer/ci/01-label.md
+# doc-dev: docs/developer/ci/platforms/rocm.md
 name: PR Test (ROCm)
 
 # ROCm counterpart to pr-test.yml. Same structure, different GPU stage:
@@ -30,6 +32,10 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, closed]
   workflow_dispatch:
     inputs:
+      labels:
+        description: 'PR labels to select as, e.g. "nightly"; run-ci-all selects every label'
+        required: true
+        type: string
       ci_megatron_pr:
         description: 'Megatron-LM branch/commit to install (empty: use the release lock or default branch)'
         required: false
@@ -121,6 +127,7 @@ jobs:
           # workflow_call inherits the caller's event_name, so the cadence must
           # be passed explicitly rather than inferred from the trigger.
           CADENCE_OVERRIDE: ${{ inputs.cadence || '' }}
+          DISPATCH_LABELS: ${{ inputs.labels || '' }}
           CHANGED_FILES_PATH: ${{ runner.temp }}/changed-files.z
         run: python -m tests.ci.ci_policy
       - name: Plan changed ROCm tests
@@ -199,7 +206,6 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}
         --enable-retry --max-attempts 2
     secrets:
       AMD_WANDB_API_KEY: ${{ secrets.AMD_WANDB_API_KEY }}
@@ -231,7 +237,6 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}
         --enable-retry --max-attempts 2
     secrets:
       AMD_WANDB_API_KEY: ${{ secrets.AMD_WANDB_API_KEY }}
@@ -262,7 +267,6 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}
         --enable-retry --max-attempts 2
     secrets:
       AMD_WANDB_API_KEY: ${{ secrets.AMD_WANDB_API_KEY }}

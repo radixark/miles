@@ -24,7 +24,7 @@ _MODEL_ORG = "CharyZeng"
 
 
 def _args() -> ScriptArgs:
-    return ScriptArgs(
+    return ScriptArgs.from_env(
         model_name="MiniMax-M3.1-Flash-4layer-bf16",
         num_nodes=1,
         num_gpus_per_node=4,

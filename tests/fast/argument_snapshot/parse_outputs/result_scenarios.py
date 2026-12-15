@@ -153,9 +153,8 @@ def _shared_variants() -> dict[str, tuple[str, ...]]:
         "session_router_override": ("--use-session-server", "--sglang-router-policy", "round_robin"),
         "router_ipv6": ("--sglang-router-ip", "::1"),
         "sglang_dp_attention": (
-            "--sglang-dp-size",
+            "--sglang-attn-dp-size",
             "2",
-            "--sglang-enable-dp-attention",
             "--rollout-num-gpus-per-engine",
             "2",
         ),

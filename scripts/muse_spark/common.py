@@ -61,7 +61,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     rollout_num_gpus_per_engine: int
     max_tokens_per_gpu: int
     sglang_mem_fraction_static: float
-    # Per engine; SGLang splits it across attention-DP ranks when --sglang-dp-size > 1.
+    # Per engine; SGLang splits it across attention-DP ranks when --sglang-attn-dp-size > 1.
     sglang_max_running_requests: int
     sglang_cuda_graph_bs_decode: tuple[int, ...]
     # Runs the rollout executor, router and session servers on the Ray head node.
@@ -89,7 +89,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     reasoning_effort: Literal["low", "medium", "high", "xhigh"] | None = "xhigh"
     chat_template_path: str | None = None
     offload_train_disk_dir: str | None = None
-    sglang_enable_dp_attention: bool = False
+    sglang_attn_dp_size: int = 1
     # Serve only the language model (skips the vision/audio towers of the omni checkpoint).
     sglang_text_only: bool = False
     save_interval: int | None = None
@@ -289,8 +289,8 @@ def execute(args: ScriptArgs, entry_script: str):
         "--sglang-cuda-graph-backend-prefill disabled "
         f"--sglang-max-running-requests {args.sglang_max_running_requests} "
     )
-    if args.sglang_enable_dp_attention:
-        sglang_args += "--sglang-enable-dp-attention --sglang-dp-size 2 "
+    if args.sglang_attn_dp_size > 1:
+        sglang_args += f"--sglang-attn-dp-size {args.sglang_attn_dp_size} "
     if args.sglang_text_only:
         # The omni config still carries vision/audio sub-configs, so the engine must also be told to serve
         # the language model only; otherwise it looks for a multimodal processor of the text architecture.

@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint
+from tests.ci.ci_register import register_cpu_ci
 from tests.fast.dist_utils import init_gloo, run_multiprocess
 
 from miles.backends.training_utils.checkpoint.adapter import adapter_dir
@@ -32,6 +33,8 @@ from miles.backends.training_utils.checkpoint.adapter.readers import AdapterSour
 from miles.backends.training_utils.checkpoint.adapter.source_error import AdapterSourceError
 from miles.utils.distributed_utils import init_gloo_group
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
+
+register_cpu_ci(est_time=20, suite="stage-b-cpu", labels=["lora", "ckpt"])
 
 MODULE = "model.layers.0.self_attn.q_proj"
 RUN = AdapterParametrization("m", 2, 4.0, "canonical_lora", (MODULE,), False)
@@ -587,3 +590,35 @@ def test_a_head_source_outside_the_declared_rows_is_refused(tmp_path, rows):
     )
     with pytest.raises(RuntimeError, match=f"lm_head.lora_B: the source has {rows} rows; this run serves 6"):
         load_adapter_source(tmp_path, HeadMembers(), 0, HEAD_RUN, TARGETS, load_optimizer=False)
+
+
+def test_write_bf16_export_drains_stream_on_rank0_cpu_copy_error(tmp_path):
+    """If rank 0 fails while copying a chunk to CPU, remaining collective chunks still drain before raising."""
+    from argparse import Namespace
+    from contextlib import nullcontext
+    from unittest.mock import patch
+
+    drained = []
+
+    class _ExplodingTensor:
+        def __init__(self, idx):
+            self.idx = idx
+
+        def cpu(self):
+            if self.idx == 0:
+                raise MemoryError("simulated host OOM on chunk 0")
+            return torch.zeros(1)
+
+    def _collective_stream(_slot):
+        for idx in range(3):
+            drained.append(idx)
+            yield (f"k{idx}", _ExplodingTensor(idx))
+
+    members = Namespace(export_bf16_adapter=_collective_stream)
+    with (
+        patch.object(adapter_dir, "agree_on_failure_context", nullcontext),
+        patch.object(adapter_dir, "is_rank0", return_value=True),
+    ):
+        with pytest.raises(MemoryError, match="simulated host OOM"):
+            adapter_dir._write_bf16_export(tmp_path, members, 0, None, None, lambda *_a, **_kw: None)
+    assert drained == [0, 1, 2]

@@ -214,21 +214,21 @@ run_mode() {
         --rollout-num-gpus-per-engine ${SGLANG_WORLD_SIZE}
         --rollout-num-gpus ${NUM_ROLLOUT_GPUS}
         --sglang-mem-fraction-static ${SGLANG_MEM_FRAC}
-        --sglang-enable-dp-attention
         --sglang-ep-size ${SGLANG_WORLD_SIZE}
-        --sglang-dp-size ${SGLANG_WORLD_SIZE}
+        --sglang-attn-dp-size ${SGLANG_WORLD_SIZE}
         --sglang-moe-dense-tp-size 1
         --sglang-enable-dp-lm-head
         # GLM5 NSA attention and chunked prefill
         --sglang-page-size 64
         --sglang-dsa-decode-backend flashmla_sparse
         --sglang-dsa-prefill-backend flashmla_sparse
-        --sglang-attention-backend nsa
+        --sglang-attention-backend dsa
         --sglang-cuda-graph-max-bs-decode ${SGLANG_DECODE_MAX_BS}
         --sglang-max-running-requests 512
         --sglang-chunked-prefill-size $((2048 * ${SGLANG_WORLD_SIZE}))
         --sglang-watchdog-timeout 3600
-        --sglang-disable-cuda-graph
+        --sglang-disable-decode-cuda-graph
+        --sglang-disable-prefill-cuda-graph
     )
     if [ "$mode" = "p2p" ]; then
         SGLANG_ARGS+=(--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine)

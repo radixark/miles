@@ -18,10 +18,10 @@ import json
 import uuid
 
 import numpy as np
-import pybase64
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sglang.srt.state_capturer.routed_experts_codec import BASE64_INT32, ZSTD, RoutedExpertsEncoder
 from tests.fast.fixtures.session_fixtures import make_session_server_config
 from tests.fast.rollout.session.test_samples import _make_record, _routed_experts, _store_record
 from tests.fast.utils.output_store.test_plan import fake_store_refs
@@ -97,12 +97,11 @@ def spec_core():
 # ── fixtures: a two-turn trajectory with R3 / cache stats / weight versions ──
 
 
-def _r3_b64(num_tokens: int, seed: int) -> str:
-    arr = np.arange(seed, seed + num_tokens * NUM_LAYERS * TOPK, dtype=np.int32)
-    return pybase64.b64encode(arr.tobytes()).decode("ascii")
+def _r3_b64(num_tokens: int, seed: int, encoding: str = ZSTD) -> str:
+    return RoutedExpertsEncoder(encoding).encode(_expected_r3(seed, num_tokens))
 
 
-def _two_turn_records():
+def _two_turn_records(encoding: str = ZSTD):
     # R3 buffer length per record = (len(prompt) + len(output) - 1) * layers * topk.
     return [
         _make_record(
@@ -112,7 +111,7 @@ def _two_turn_records():
             cached_tokens=0,
             prompt_tokens=3,
             weight_version="w1",
-            routed_experts=_r3_b64(4, seed=0),
+            routed_experts=_r3_b64(4, seed=0, encoding=encoding),
         ),
         _make_record(
             prompt_token_ids=[1, 2, 3, 10, 11, 20, 21],
@@ -121,7 +120,7 @@ def _two_turn_records():
             cached_tokens=5,
             prompt_tokens=7,
             weight_version="w2",
-            routed_experts=_r3_b64(8, seed=100),
+            routed_experts=_r3_b64(8, seed=100, encoding=encoding),
         ),
     ]
 
@@ -184,10 +183,11 @@ def _expected_r3(seed: int, num_tokens: int):
     return np.arange(seed, seed + num_tokens * NUM_LAYERS * TOPK, dtype=np.int32).reshape(num_tokens, NUM_LAYERS, TOPK)
 
 
-async def test_assembled_sample_golden(core):
+@pytest.mark.parametrize("encoding", [BASE64_INT32, ZSTD])
+async def test_assembled_sample_golden(core, encoding):
     """Turns merge into one trajectory Sample; env tokens between turns get
     zero loss/logprob, and the last turn's R3 is kept."""
-    sid = await _make_session(core, _two_turn_records(), _ACCUMULATED)
+    sid = await _make_session(core, _two_turn_records(encoding), _ACCUMULATED)
     status, payload = await _collect_via_op(core, sid)
     assert status == 200
     samples, reply = _new_pipeline(payload, _input_sample())
@@ -330,8 +330,7 @@ async def test_session_metadata_matches_get_session(core):
 def _r3_slice_b64(seed: int, start_row: int, end_row: int) -> str:
     """Rows [start_row, end_row) of the same arange stream `_r3_b64(seed=...)`
     encodes in full, so addition patches rebuild exactly `_expected_r3`."""
-    arr = np.arange(seed + start_row * NUM_LAYERS * TOPK, seed + end_row * NUM_LAYERS * TOPK, dtype=np.int32)
-    return pybase64.b64encode(arr.tobytes()).decode("ascii")
+    return RoutedExpertsEncoder().encode(_expected_r3(seed, end_row)[start_row:])
 
 
 def _two_turn_addition_records(turn2_start_len: int = 4):

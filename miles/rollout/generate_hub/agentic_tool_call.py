@@ -43,6 +43,7 @@ from miles.rollout.agentic.agent_function import AGENT_FUNCTION_MODES, call_agen
 from miles.rollout.agentic.sandbox_reporter import push_sandbox_reports
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.generate_utils.openai_endpoint_utils import OpenAIEndpointTracer
+from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
 from miles.utils.function_registry import load_function
 from miles.utils.output_store.dropped import record_dropped_samples
@@ -60,23 +61,26 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     )
     use_v2 = input.args.use_session_server == "v2"
     collect_spec_metrics = use_v2 and input.args.sglang.common_value("speculative_algorithm") is not None
+    # a mixed dataset may name a lower length limit
+    max_seq_len = lower_limit(input.args.max_seq_len, input.sample.max_seq_len)
     tracer = await OpenAIEndpointTracer.create(
         input.args,
         evaluation=input.evaluation,
         sampling_params=input.sampling_params,
         extra_key=input.sample.kv_cache_namespace,
+        priority=input.sample.request_priority,
+        max_seq_len=max_seq_len,
     )
 
-    # a mixed dataset may name its own agent and a lower length limit
+    # a mixed dataset may name its own agent
     agent_function_path = input.sample.agent_function_path or input.args.custom_agent_function_path
     custom_agent_function: Callable = load_function(agent_function_path)
     assert custom_agent_function is not None, f"Custom agent function {agent_function_path} not found"
 
-    max_seq_len = lower_limit(input.args.max_seq_len, input.sample.max_seq_len)
-
     metadata = input.sample.metadata
     if max_seq_len is not None:
-        _warn_max_seq_len_does_not_stop_the_agent()
+        if not input.args.session_fit_max_seq_len:
+            _warn_max_seq_len_does_not_stop_the_agent()
         metadata = {**metadata, "max_seq_len": max_seq_len}
     if tracer.session_server_instance_id:
         metadata = {**metadata, "session_server_instance_id": tracer.session_server_instance_id}
@@ -115,7 +119,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             collect_kwargs["agent_metadata"] = agent_metadata
         try:
             result = await tracer.collect_samples(input.sample, **collect_kwargs)
-        # Costs this sample, not the run; a non-2xx still raises, and a StorePlanError stops the rollout.
+        # Costs this sample, not the run; a non-2xx still raises, and a 424 session contract error stops the rollout.
         except (TimeoutError, httpx.TransportError) as e:
             collect_failed = True
             logger.warning(f"{log_prefix} Failed collecting samples: {e!r}", exc_info=True)
@@ -136,12 +140,17 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         return GenerateFnOutput(samples=[sample] if use_v2 else sample)
 
     if not result.samples:
+        refused_turns = result.session_metadata.get(FORCING_REFUSED_TURNS_KEY, 0)
         if result.empty_reason == "all_truncated":
             logger.warning("All samples truncated (prompt already exceeds max_seq_len)")
+        elif result.empty_reason == "routing_replay_forcing_refused":
+            logger.warning(f"{log_prefix} Routing replay forcing refused {refused_turns} turn(s)")
         else:
             logger.warning("No model calls recorded for sample")
         sample = deepcopy(input.sample)
         sample.status = Sample.Status.ABORTED
+        if refused_turns:
+            sample.metadata[FORCING_REFUSED_TURNS_KEY] = refused_turns  # counted by MetricGatherer.on_forcing_refusals
         if collect_spec_metrics:
             sample.metadata.pop(SESSION_ROLLOUT_METRICS_KEY, None)
         return GenerateFnOutput(samples=[sample] if use_v2 else sample)
@@ -200,7 +209,8 @@ def _warn_max_seq_len_does_not_stop_the_agent() -> None:
     """Once per process: the session server leaves the agent's control flow alone, so the limit only truncates."""
     logger.warning(
         "max_seq_len reaches the agent as metadata['max_seq_len'] and truncates the collected samples; "
-        "Miles does not stop the agent at it, so an agent that does not read it runs on past it"
+        "Miles does not stop the agent at it, so an agent that does not read it runs on past it. "
+        "--session-fit-max-seq-len has the session server refuse the turn that overflows it"
     )
 
 
