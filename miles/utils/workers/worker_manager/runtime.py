@@ -20,6 +20,20 @@ class GpuSlotRef:
     num_slots: int
 
 
+@dataclass(frozen=True, kw_only=True)
+class WorkerLaunchRequest:
+    name: str
+    actor_class: type
+    ctor_kwargs: dict[str, Any]
+    env_vars: dict[str, str]
+    num_cpus: float
+    num_gpus: float
+    gpu_slots: GpuSlotRef | None
+    pin_to_head: bool
+    # Only for a worker served natively: concurrency group -> threads.
+    concurrency_groups: dict[str, int] | None = None
+
+
 class WorkerProcess(abc.ABC):
     """One launched worker, whatever runs it."""
 

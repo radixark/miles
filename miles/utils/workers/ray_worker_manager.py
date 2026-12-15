@@ -33,7 +33,7 @@ from miles.utils.workers.rpc.common.metadata import declared_concurrency_groups
 from miles.utils.workers.serving.serve_actor import ServeActor
 from miles.utils.workers.types import WorkerCommBackend
 from miles.utils.workers.worker_info import WorkerInfo
-from miles.utils.workers.worker_manager.runtime import GpuSlotRef, WorkerProcess, WorkerRuntime
+from miles.utils.workers.worker_manager.runtime import GpuSlotRef, WorkerLaunchRequest, WorkerProcess, WorkerRuntime
 from miles.utils.workers.worker_provider.base import CellInfo
 from miles.utils.workers.worker_spec import (
     RPC_PORT_NAME,
@@ -373,6 +373,9 @@ class _BaseActorManager(Generic[SpecT]):
     gpu_slot_index: int | None
 
     async def launch_actor(self) -> None:
+        self.process = self._create_actor(self.compute_launch())
+
+    def compute_launch(self) -> WorkerLaunchRequest:
         raise NotImplementedError
 
     async def post_setup(self) -> None:
@@ -424,33 +427,52 @@ class _BaseActorManager(Generic[SpecT]):
             gpu_ids=self.gpu_ids,
         )
 
-    def _compute_remote_options(self) -> dict:
-        return {}
-
-    def _create_actor(self, actor_class: type, **ctor_kwargs) -> WorkerProcess:
+    def _compute_launch_of(
+        self,
+        actor_class: type,
+        *,
+        concurrency_groups: dict[str, int] | None = None,
+        **ctor_kwargs,
+    ) -> WorkerLaunchRequest:
         scheduling = self.spec.scheduling(self.manager.scaling)
+        return WorkerLaunchRequest(
+            name=self.name,
+            actor_class=actor_class,
+            ctor_kwargs=ctor_kwargs,
+            env_vars={**self.manager.worker_env, **self.spec.env_var(self.launch_context)},
+            num_cpus=scheduling.num_cpus_per_worker,
+            num_gpus=scheduling.num_gpus_per_worker,
+            gpu_slots=self._gpu_slots,
+            pin_to_head=scheduling.pin_to_head,
+            concurrency_groups=concurrency_groups,
+        )
+
+    def _create_actor(self, launch: WorkerLaunchRequest) -> WorkerProcess:
         scheduling_strategy = None
-        num_gpus = scheduling.num_gpus_per_worker
-        if (pg_name := scheduling.pg_name) is not None:
-            pg = self.manager.pgs[pg_name]
+        num_gpus = launch.num_gpus
+        if (slots := launch.gpu_slots) is not None:
+            pg = self.manager.pgs[slots.layout_name]
             scheduling_strategy = PlacementGroupSchedulingStrategy(
                 placement_group=pg.pg,
                 placement_group_capture_child_tasks=True,
-                placement_group_bundle_index=pg.pg_reordered_bundle_indices[self.gpu_slot_index],
+                placement_group_bundle_index=pg.pg_reordered_bundle_indices[slots.first_slot_index],
             )
-            num_gpus = scheduling.num_gpus_per_worker if pg.resource == "GPU" else 0
+            num_gpus = launch.num_gpus if pg.resource == "GPU" else 0
 
-        remote_options = self._compute_remote_options()
+        actor_class = launch.actor_class
+        remote_options = (
+            {} if launch.concurrency_groups is None else dict(concurrency_groups=launch.concurrency_groups)
+        )
         remote_class = ray.remote(**remote_options)(actor_class) if remote_options else ray.remote(actor_class)
 
         actor_handle = remote_class.options(
-            num_cpus=scheduling.num_cpus_per_worker,
+            num_cpus=launch.num_cpus,
             num_gpus=num_gpus,
             **(dict(scheduling_strategy=s) if (s := scheduling_strategy) is not None else {}),
-            runtime_env={"env_vars": {**self.manager.worker_env, **self.spec.env_var(self.launch_context)}},
-            **(compute_ray_pin_head_options() if scheduling.pin_to_head else {}),
-        ).remote(**ctor_kwargs)
-        return _RayWorkerProcess(actor_handle, name=self.name)
+            runtime_env={"env_vars": launch.env_vars},
+            **(compute_ray_pin_head_options() if launch.pin_to_head else {}),
+        ).remote(**launch.ctor_kwargs)
+        return _RayWorkerProcess(actor_handle, name=launch.name)
 
     async def probe_is_dead(self) -> bool:
         if self.process is None:
@@ -510,8 +532,8 @@ class _BaseActorManager(Generic[SpecT]):
 
 @dataclass
 class _CommandActorManager(_BaseActorManager[BaseCommandSpec]):
-    async def launch_actor(self) -> None:
-        self.process = self._create_actor(CommandActor)
+    def compute_launch(self) -> WorkerLaunchRequest:
+        return self._compute_launch_of(CommandActor)
 
     async def post_setup(self) -> None:
         ctx = LaunchCommandContext(
@@ -539,13 +561,10 @@ class _CommandActorManager(_BaseActorManager[BaseCommandSpec]):
 
 @dataclass
 class _ServeActorRayCommManager(_BaseActorManager[BaseServeSpec]):
-    def _compute_remote_options(self) -> dict:
-        groups = self.spec.concurrency_groups
-        return {} if groups is None else dict(concurrency_groups=groups)
-
-    async def launch_actor(self) -> None:
-        self.process = self._create_actor(
+    def compute_launch(self) -> WorkerLaunchRequest:
+        return self._compute_launch_of(
             self._compute_actor_class(),
+            concurrency_groups=self.spec.concurrency_groups,
             ctor_kwargs=self.spec.ctor_kwargs,
             context=self.launch_context,
             capability_factory=_create_ray_backend_capability,
@@ -597,8 +616,8 @@ def _route_method_to_concurrency_group(method: Callable, *, group: str) -> Calla
 
 @dataclass
 class _ServeActorRpcCommManager(_BaseActorManager[BaseServeSpec]):
-    async def launch_actor(self) -> None:
-        self.process = self._create_actor(
+    def compute_launch(self) -> WorkerLaunchRequest:
+        return self._compute_launch_of(
             ServeActor,
             build_worker=partial(
                 _build_serve_worker,
