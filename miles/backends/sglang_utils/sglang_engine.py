@@ -9,6 +9,7 @@ from sglang.srt.server_args import ServerArgs
 from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.sglang_utils.server_args_utils import server_args_to_argv
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.platforms import current_platform
 from miles.utils.lora.utils import (
     LORA_ADAPTER_NAME,
     engine_loads_adapter_from_disk,
@@ -151,7 +152,8 @@ def _compute_server_args(
 
     if worker_type == WorkerType.PREFILL:
         kwargs["disaggregation_mode"] = WorkerType.PREFILL.value
-        kwargs.setdefault("load_balance_method", "round_robin")
+        if base_args.get("load_balance_method", "auto") == "auto":
+            kwargs["load_balance_method"] = "round_robin"
         assert (
             disaggregation_bootstrap_port is not None
         ), "disaggregation_bootstrap_port must be set for prefill worker"
@@ -162,6 +164,8 @@ def _compute_server_args(
 
     if args.use_rollout_routing_replay:
         kwargs["enable_return_routed_experts"] = True
+    if args.use_rollout_routing_replay_forcing:
+        kwargs["enable_routed_experts_forcing"] = True
     if args.use_rollout_indexer_replay:
         kwargs["enable_return_indexer_topk"] = True
     # SGLang v0.5.23 turns DeepSeek-V4.1 decoder SWA bounded replay on when this is unset; it is not
@@ -243,7 +247,7 @@ def _compute_server_args(
             kwargs["max_loaded_loras"] = 2 * kwargs["max_loras_per_batch"]
 
     if kwargs.get("device") is None:
-        kwargs["device"] = "cuda"
+        kwargs["device"] = current_platform.device_type
 
     return kwargs
 

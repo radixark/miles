@@ -5,11 +5,13 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
 from miles.backends.megatron_utils.megatron_config import CRITIC_ROLE
+from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
+from miles.backends.training_utils.weight_update.weights_export import WeightsExport
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.specs.train import compute_trainer_pool_id
 from miles.ray.train.cell import TrainerCell
@@ -52,8 +54,11 @@ _T = TypeVar("_T")
 
 logger = logging.getLogger(__name__)
 
+# lost: the saving cell died or failed to finalize; never commit that save
+PendingSaveState = Literal["finished", "writing", "lost"]
 
-_RETRY_MAX_ATTEMPTS = 30
+
+RETRY_MAX_ATTEMPTS = 30
 _CELLS_READY_TIMEOUT_SECONDS = 3600.0
 
 
@@ -85,6 +90,9 @@ class TrainerController:
         self._watcher_disposer: StopWatchFn | None = None
 
         self._indep_dp_quorum_id = 0
+        # the cells whose ranks still write the last save / weights export in the background
+        self._pending_save_cell: TrainerCell | None = None
+        self._weights_export: tuple[TrainerCell, str] | None = None
         self._indep_dp_store: Any | None = None
         self._indep_dp_store_addr: str | None = None
 
@@ -236,7 +244,7 @@ class TrainerController:
 
             return worker_results
 
-        worker_results = await retry(_fn, max_attempts=_RETRY_MAX_ATTEMPTS)
+        worker_results = await retry(_fn, max_attempts=RETRY_MAX_ATTEMPTS)
 
         await reach_fault_hook_async(FaultHookName.TRAINER_CONTROLLER_STEP_END, rollout_id=rollout_id)
 
@@ -406,33 +414,92 @@ class TrainerController:
         self._debug_trainer_load_state_timestamp = time.time()
         return [item for sublist in cell_results for item in sublist]
 
-    async def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
+    async def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
         """Save actor model. Only cell 0 saves to avoid file write conflicts."""
-        # Catch with vanilla retry: cells w/ exceptions are auto marked errored, thus retry will find the next one
-        await retry(
-            lambda _: self._execute_first_alive("save_model", rollout_id=rollout_id, force_sync=force_sync),
-            max_attempts=_RETRY_MAX_ATTEMPTS,
-        )
+
+        async def save_on_first_alive(_attempt: int) -> None:
+            cell = self._first_alive_cell()
+            await self._execute_on(
+                cell, "save_model", rollout_id=rollout_id, force_sync=force_sync, save_subdir=save_subdir
+            )
+            self._pending_save_cell = cell
+
+        if save_subdir is None:
+            # Catch with vanilla retry: cells w/ exceptions are auto marked errored, thus retry will find the next one
+            await retry(save_on_first_alive, max_attempts=RETRY_MAX_ATTEMPTS)
+            return
+        # no retry: the failed cell may still be writing into save_subdir
+        try:
+            await save_on_first_alive(0)
+        except NonRetryableError:
+            raise
+        except Exception as error:
+            raise SaveCellLostError(f"a cell failed while saving rollout {rollout_id} into {save_subdir}") from error
+
+    async def finalize_save(self, wait: bool = False) -> PendingSaveState:
+        """Finish the last save on the cell that wrote it; a lost cell returns "lost" instead of raising."""
+        if self._pending_save_cell is None:
+            return "finished"
+        done = await self._finalize_on(self._pending_save_cell, "finalize_save", wait=wait)
+        if done is None or all(done):
+            self._pending_save_cell = None
+        return "lost" if done is None else "finished" if all(done) else "writing"
+
+    async def finalize_weights_export(self, wait: bool = False) -> WeightsExport | None:
+        """The last weights export, merged over the ranks of the cell that wrote it; None when none was requested.
+        Each rank answers for its own share, so this runs no collective and works while the trainer sleeps."""
+        if self._weights_export is None:
+            return None
+        cell, export_dir = self._weights_export
+        shares = await self._finalize_on(cell, "finalize_weights_export", export_dir=export_dir, wait=wait)
+        if shares is None:
+            export = WeightsExport(
+                state="failed", files={}, error=f"cell {cell.cell_id} lost the export into {export_dir}"
+            )
+        else:
+            no_export = WeightsExport(state="failed", files={}, error=f"a rank ran no export into {export_dir}")
+            export = WeightsExport.merge([no_export if share is None else share for share in shares])
+        if export.state != "writing":
+            self._weights_export = None
+        return export
+
+    async def _finalize_on(self, cell: TrainerCell, fn_name: str, **kwargs) -> list | None:
+        """Run ``fn_name`` on the cell whose background writes it finishes; None when that cell is gone or fails."""
+        # a replaced cell can still read as alive
+        if not (cell.is_alive and self._cells_by_id.get(cell.cell_id) is cell):
+            logger.error(f"trainer {self._trainer_id}: cell {cell.cell_id} is gone before {fn_name}")
+            return None
+        try:
+            # a timeout kills the cell too: a rank failing the publish leaves the others in a barrier
+            return await self._execute_on(cell, fn_name, timeout=self.args.save_finalize_timeout_s, **kwargs)
+        except NonRetryableError:
+            raise
+        except Exception:
+            logger.exception(f"trainer {self._trainer_id}: {fn_name} on cell {cell.cell_id} failed")
+            return None
 
     async def export_hf(self, rollout_id: int, path: str) -> None:
         """Export current weights as an HF checkpoint. Only cell 0 exports to avoid file write conflicts."""
         await retry(
             lambda _: self._execute_first_alive("export_hf", rollout_id=rollout_id, path=path),
-            max_attempts=_RETRY_MAX_ATTEMPTS,
+            max_attempts=RETRY_MAX_ATTEMPTS,
         )
 
-    async def update_weights(self, info: UpdatableEngines, rollout_id: int | None = None) -> WeightUpdateOutput:
-        """Broadcast weights to rollout engines and return which of them now serve which version."""
+    async def update_weights(
+        self, info: UpdatableEngines, rollout_id: int | None = None, export_dir: str | None = None
+    ) -> WeightUpdateOutput:
+        """Broadcast weights to rollout engines and return which of them now serve which version. With
+        ``export_dir``, one cell also writes them there as an HF checkpoint (finalize_weights_export)."""
         log_structured(logger.info, tag="ft", op="update_weights", phase="start", rollout=rollout_id)
         debug_weight_update_id = uuid4().hex
 
         if supports_partial_target_weight_update(self.args):
             output = await self._update_weights_on_every_alive_cell(
-                info, debug_weight_update_id=debug_weight_update_id, rollout_id=rollout_id
+                info, debug_weight_update_id=debug_weight_update_id, rollout_id=rollout_id, export_dir=export_dir
             )
         else:
             output = await self._update_weights_on_first_alive_cell(
-                info, debug_weight_update_id=debug_weight_update_id, rollout_id=rollout_id
+                info, debug_weight_update_id=debug_weight_update_id, rollout_id=rollout_id, export_dir=export_dir
             )
         if info.engine_cell_ids and set(output.failed_cell_ids) == set(info.engine_cell_ids):
             raise NonRetryableError("No inference cell received the weights")
@@ -462,23 +529,31 @@ class TrainerController:
         return output
 
     async def _update_weights_on_first_alive_cell(
-        self, info: UpdatableEngines, *, debug_weight_update_id: str, rollout_id: int | None
+        self, info: UpdatableEngines, *, debug_weight_update_id: str, rollout_id: int | None, export_dir: str | None
     ) -> WeightUpdateOutput:
-        # Catch with vanilla retry: cells w/ exceptions are auto marked errored, thus retry will find the next one
-        outputs = await retry(
-            lambda _: self._execute_first_alive(
+        exporting_cell = self._first_alive_cell()
+        if export_dir is not None:
+            self._weights_export = (exporting_cell, export_dir)
+
+        def update_on_first_alive(_attempt: int):
+            cell = self._first_alive_cell()
+            return self._execute_on(
+                cell,
                 "update_weights",
                 timeout=self.args.update_weights_timeout,
                 info=info,
                 debug_weight_update_id=debug_weight_update_id,
                 rollout_id=rollout_id,
-            ),
-            max_attempts=_RETRY_MAX_ATTEMPTS,
-        )
+                # a retry runs on another cell; the failed one may still be writing into export_dir
+                export_dir=export_dir if cell is exporting_cell else None,
+            )
+
+        # Catch with vanilla retry: cells w/ exceptions are auto marked errored, thus retry will find the next one
+        outputs = await retry(update_on_first_alive, max_attempts=RETRY_MAX_ATTEMPTS)
         return _unique(outputs)
 
     async def _update_weights_on_every_alive_cell(
-        self, info: UpdatableEngines, *, debug_weight_update_id: str, rollout_id: int | None
+        self, info: UpdatableEngines, *, debug_weight_update_id: str, rollout_id: int | None, export_dir: str | None
     ) -> WeightUpdateOutput:
         alive_cells = [c for c in self._cells if c.is_alive]
         if not alive_cells:
@@ -487,6 +562,10 @@ class TrainerController:
         cells_and_splitted_infos = [
             (c, s) for c, s in zip(alive_cells, splitted_infos, strict=True) if s.engine_cell_ids
         ]
+        # one cell exports; the others would write the same files. With no engines it runs nothing, so the export fails
+        exporting_cell = next((c for c, _ in cells_and_splitted_infos), alive_cells[0])
+        if export_dir is not None:
+            self._weights_export = (exporting_cell, export_dir)
 
         outcomes = await asyncio.gather(
             *[
@@ -496,6 +575,7 @@ class TrainerController:
                     info=s,
                     debug_weight_update_id=debug_weight_update_id,
                     rollout_id=rollout_id,
+                    export_dir=export_dir if c is exporting_cell else None,
                 )
                 for c, s in cells_and_splitted_infos
             ],
@@ -658,13 +738,19 @@ class TrainerController:
         return snapshot_alive_cells, outputs
 
     async def _execute_first_alive(self, fn_name: str, **kwargs):
+        return await self._execute_on(self._first_alive_cell(), fn_name, **kwargs)
+
+    def _first_alive_cell(self) -> TrainerCell:
         alive_cells = [c for c in self._cells if c.is_alive]
         if not alive_cells:
             raise NonRetryableError("No alive cells, therefore cannot heal anymore")
+        return alive_cells[0]
+
+    async def _execute_on(self, cell: TrainerCell, fn_name: str, **kwargs):
         try:
-            return await alive_cells[0].execute(fn_name, **kwargs)
+            return await cell.execute(fn_name, **kwargs)
         except Exception as cause:
-            self._raise_if_no_cell_can_recover(debug_name=f"execute_first_alive#{fn_name}", cause=cause)
+            self._raise_if_no_cell_can_recover(debug_name=f"execute_on#{fn_name}", cause=cause)
             raise
 
     # ------------------------ internals for stop/start ------------------------

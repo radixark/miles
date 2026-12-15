@@ -456,10 +456,11 @@ def test_the_weight_iterator_exports_a_slot_as_single_lora_at_its_rank(build, ra
     multi = _attached(build, _context(rank=MAX_RANK, num_slots=NUM_SLOTS), base_weight)
     _load_slot(multi.adapter, 1, single.adapter, rank=rank, alpha=4.0)
 
-    exported = HfWeightIteratorDirect._export_pp_local_lora(
+    chunks = HfWeightIteratorDirect._iter_pp_local_lora(
         SimpleNamespace(model=[multi]), AdapterSpec(slot=1, rank=rank, alpha=4.0)
     )
 
+    exported = [pair for chunk in chunks for pair in chunk]
     expected = export_lora_hf_named(iter_adapters([single]))
     assert [name for name, _ in exported] == [name for name, _ in expected]
     assert all(torch.equal(tensor, reference) for (_, tensor), (_, reference) in zip(exported, expected, strict=True))
