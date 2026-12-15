@@ -17,7 +17,8 @@ import pytest
 from miles.utils import logging_utils
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.logging_utils import configure_logger, configure_strict_async_warnings
-from miles.utils.workers.ray_worker_manager import RayWorkerManager, WorkerManager
+from miles.utils.workers.ray_worker_manager import RayWorkerManager
+from miles.utils.workers.worker_manager.core import WorkerManager
 
 SPECS_PACKAGE = "miles.ray.specs"
 
