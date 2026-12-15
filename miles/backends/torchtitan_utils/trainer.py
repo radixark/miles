@@ -30,10 +30,14 @@ def _force_sum_reduction(model_parts: list[torch.nn.Module]) -> None:
 
 
 def _compile_blocks(model_parts: list[torch.nn.Module], *, backend: str) -> None:
-    # the forward only: FSDP's hooks stay eager around each compiled block
+    # the forward only: FSDP's hooks stay eager around each compiled block. Wrap the whole compiled block as
+    # spmd_safe so collectives inside it fuse with surrounding ops; partial spmd_safe inside a compiled+remat block
+    # miscompiles on torch_tpu and is rejected by newer torch_tpu's whole-graph spmd_safe check.
     for model in model_parts:
         for block in model.get_submodule("layers").children():
-            block.forward = torch.compile(block.forward, backend=backend, fullgraph=True)
+            block.forward = torch.compile(
+                platforms.current_platform.spmd_safe(block.forward), backend=backend, fullgraph=True
+            )
 
 
 class _TrainingEngine(TrainingEngine):

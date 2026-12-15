@@ -6,8 +6,6 @@ import torch.distributed._functional_collectives as funcol
 import torch_remat as remat
 from torchtitan.models.common.moe.token_dispatcher import BaseEPTokenDispatcher, LocalDispatchMetadata
 
-from miles.platforms import current_platform
-
 
 @dataclass(frozen=True, kw_only=True)
 class AllGatherDispatchMetadata(LocalDispatchMetadata):
@@ -81,9 +79,8 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
         num_local_tokens_per_expert_E: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, AllGatherDispatchMetadata]:
         del num_local_tokens_per_expert_E  # counted from the gathered routing instead
-        # the combine stays out: its reduce-scatter compiled with the code around it gave non-finite gradients on TPU
         routed_input_CD, num_tokens_per_local_expert_e, token_indices_C, scores_C, is_local_C = remat.region(
-            current_platform.spmd_safe(self._dispatch),
+            self._dispatch,
             self.remat_region_name("dispatch"),
             recompute=self.remat_should_recompute("dispatch"),
         )(x_TD, topk_scores_TK, topk_expert_ids_TK)

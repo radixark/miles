@@ -21,3 +21,10 @@ def test_a_dynamic_helper_runs_eager_where_the_platform_compiles_static_shapes_o
 
     monkeypatch.setattr(platforms.current_platform, "dynamic_shapes", True)
     assert platforms.torch_compile(dynamic=True)(helper) is not helper
+
+
+def test_default_platform_spmd_safe_is_identity():
+    def fn(x):
+        return x
+
+    assert platforms.Platform().spmd_safe(fn) is fn
