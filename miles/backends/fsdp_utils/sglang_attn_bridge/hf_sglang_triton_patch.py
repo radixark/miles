@@ -15,10 +15,28 @@ The TritonAttnFunction autograd wrapper ensures:
 
 import itertools
 import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 
 from miles.backends.fsdp_utils.adaptations.packing import packed_seq_context
+
+# The number of documents the actor packed into the row of the current forward; None outside one (and in the
+# activation-checkpoint recompute, which runs in the backward).
+_expected_documents: ContextVar[int | None] = ContextVar("triton_bridge_expected_documents", default=None)
+
+
+@contextmanager
+def expected_packed_documents(num_documents: int) -> Iterator[None]:
+    """Tell the bridge how many documents the forward packs, so it refuses a row it cannot split."""
+    token = _expected_documents.set(num_documents)
+    try:
+        yield
+    finally:
+        _expected_documents.reset(token)
+
 
 # HF hands every layer of a forward the same boundary (or position_ids) tensor; keep what was derived from it,
 # so only the first layer syncs the device.
@@ -30,7 +48,7 @@ def _row_boundaries(kwargs: dict) -> tuple[torch.Tensor, list[int]] | None:
 
     The arch adapter passes them as ``cu_seq_lens_q``; without it they come from ``position_ids``, as HF's own
     flash attention derives them (each pad token is a segment of its own). Modeling code that keeps
-    ``position_ids`` to itself passes neither, and its packed rows still run as one sequence.
+    ``position_ids`` to itself passes neither; ``_check_document_count`` refuses its packed rows.
     """
     global _last_boundaries
     source = kwargs.get("cu_seq_lens_q")
@@ -49,6 +67,20 @@ def _row_boundaries(kwargs: dict) -> tuple[torch.Tensor, list[int]] | None:
     boundaries = None if cu_seqlens is None else (cu_seqlens, [int(x) for x in cu_seqlens.tolist()])
     _last_boundaries = (weakref.ref(source), boundaries)
     return boundaries
+
+
+def _check_document_count(module, boundaries: tuple[torch.Tensor, list[int]] | None) -> None:
+    expected = _expected_documents.get()
+    if expected is None:
+        return
+    segments = 0 if boundaries is None else len(boundaries[1]) - 1
+    if expected > 1 and segments < expected:
+        raise RuntimeError(
+            f"{type(module).__name__}: the row packs {expected} documents, but the attention got "
+            f"{'no boundaries' if boundaries is None else f'only {segments} segments'} (neither cu_seq_lens_q nor "
+            "readable [1, T] position_ids), so the documents would attend to each other. Give the architecture an "
+            "arch adapter that passes the boundaries, or train with one sample per micro-batch."
+        )
 
 
 def _check_boundaries(bounds: list[int], row_length: int) -> None:
@@ -180,6 +212,8 @@ def _sglang_triton_attention(
     if B != 1 and kwargs.get("cu_seq_lens_q") is not None:
         raise ValueError(f"packed documents are expected in a single row; got {B} rows")
     boundaries = _row_boundaries(kwargs) if B == 1 else None
+    if B == 1:
+        _check_document_count(module, boundaries)
     del attention_mask, scaling, dropout, kwargs
 
     cu_seqlens = cu_seqlens_host = max_len = None
