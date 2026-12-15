@@ -11,6 +11,9 @@ torchtitan on torch_tpu, applied by docker/Dockerfile.tpu at TORCHTITAN_COMMIT; 
   on an accelerator mesh (torch 2.14's trunc_normal_ never returns: DTensor's RNG tracker restores the CPU RNG after
   every op; Qwen3.8-27B with the host optimizer hung in init_weights, 93 s after). Not TPU-specific. Backport of
   pytorch/torchtitan#6161: drop these two hunks once TORCHTITAN_COMMIT includes it.
+- models/gpt_oss/moe.py `GptOssGroupedLinear._expand_grouped_bias`: replace data-dependent `repeat_interleave` +
+  `.long()` (int64) with static-shape int32 `index_select` over `offsets_E` so it compiles under `torch_tpu`
+  (`dynamic=False`). Upstream to torchtitan.
 
 FSDP's force-SUM reduction (tpu_dist has no PREMUL_SUM) lives in miles (TitanTrainer, Platform.premul_sum_reduce).
 
@@ -211,3 +214,25 @@ index 19ad4c4..32dc8b2 100644
                      model_part.init_weights(buffer_device=buffer_device)
                  model_part.train()
  
+diff --git a/torchtitan/models/gpt_oss/moe.py b/torchtitan/models/gpt_oss/moe.py
+index 9f8a4b2..c3e9a10 100644
+--- a/torchtitan/models/gpt_oss/moe.py
++++ b/torchtitan/models/gpt_oss/moe.py
+@@ -40,12 +40,9 @@ class GptOssGroupedLinear(GroupedLinear):
+         output_rows: int,
+     ) -> torch.Tensor:
+         """Expand expert bias across routed rows and zero-valued tail padding."""
+-        counts_E = torch.diff(torch.cat((offsets_E.new_zeros(1), offsets_E)))
+-        tail_count = (output_rows - offsets_E[-1]).unsqueeze(0).to(counts_E.dtype)
+         padded_bias = torch.cat((bias_EO, bias_EO.new_zeros(1, bias_EO.shape[-1])))
+-        return padded_bias.repeat_interleave(
+-            torch.cat((counts_E, tail_count)).long(),
+-            dim=0,
+-            output_size=output_rows,
+-        )
++        # Static-shape int32 gather: avoids data-dependent repeat_interleave and int64 indices on torch_tpu.
++        row_ids = torch.arange(output_rows, device=offsets_E.device, dtype=offsets_E.dtype)
++        expert_idx = (row_ids[:, None] >= offsets_E[None, :]).sum(dim=-1, dtype=torch.int32)
++        return padded_bias.index_select(0, expert_idx)
+ 
+     def _add_grouped_bias(

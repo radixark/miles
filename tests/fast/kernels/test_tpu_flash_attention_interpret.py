@@ -86,7 +86,7 @@ def test_skip_blocks_zeroes_exactly_the_blocks_sharing_no_segment(segment_ids, i
             np.testing.assert_array_equal(np.asarray(getattr(info, field)), np.asarray(getattr(causal, field)))
 
 
-def _dense_attention(q, k, v, segment_ids, window_size=None):
+def _dense_attention(q, k, v, segment_ids, window_size=None, sinks=None):
     """Causal (sliding-window) attention within each segment, in float32 at full matmul precision. q: [B, Hq, L, D]."""
     k, v = (jnp.repeat(x, q.shape[1] // k.shape[1], axis=1) for x in (k, v))
     scores = jnp.einsum("bhqd,bhkd->bhqk", q, k, precision="highest") / math.sqrt(q.shape[-1])
@@ -95,7 +95,13 @@ def _dense_attention(q, k, v, segment_ids, window_size=None):
     distance = positions[:, None] - positions[None, :]
     in_window = (distance >= 0) & (distance < (q.shape[2] if window_size is None else window_size))
     mask = same_segment[:, None] & in_window
-    probs = jax.nn.softmax(jnp.where(mask, scores, -jnp.inf), axis=-1)
+    masked = jnp.where(mask, scores, -jnp.inf)
+    if sinks is not None:
+        lse = jax.scipy.special.logsumexp(masked, axis=-1)
+        probs = jax.nn.softmax(masked, axis=-1)
+        out = jnp.einsum("bhqk,bhkd->bhqd", probs, v, precision="highest")
+        return out * jax.nn.sigmoid(lse - sinks[None, :, None])[..., None]
+    probs = jax.nn.softmax(masked, axis=-1)
     return jnp.einsum("bhqk,bhkd->bhqd", probs, v, precision="highest")
 
 
@@ -121,6 +127,28 @@ def test_interpreted_kernel_matches_dense_attention(window_size):
     # order and the online-softmax rescaling: <= 5e-6 absolute on values up to ~7. A wrong mask, head mapping or scale
     # is off by O(1).
     for name, got, want in zip(("out", "dq", "dk", "dv"), (out, *grads), (ref_out, *ref_vjp(grad_out)), strict=True):
+        np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-5, atol=5e-5, err_msg=name)
+
+
+@pytest.mark.parametrize("window_size", [None, 128], ids=["causal", "window-128"])
+def test_interpreted_kernel_with_sinks_matches_dense_attention(window_size):
+    batch, q_heads, kv_heads, seq_len, head_dim = 2, 4, 2, 2 * fa.BLOCK, 128
+    segment_ids = jnp.asarray(np.stack([_segment_ids([700, 900, 300, 148]), _segment_ids([1024, 1000, 24])]))
+    keys = jax.random.split(jax.random.key(1), 5)
+    q, grad_out = (jax.random.normal(key, (batch, q_heads, seq_len, head_dim)) for key in keys[:2])
+    k, v = (jax.random.normal(key, (batch, kv_heads, seq_len, head_dim)) for key in keys[2:4])
+    sinks = jax.random.normal(keys[4], (q_heads,))
+
+    kw = dict(window_size=window_size, interpret=True)
+    out, lse = jax.jit(functools.partial(fa._forward, **kw))(q, k, v, segment_ids, sinks=sinks)
+    grads = jax.jit(functools.partial(fa._backward, **kw))(q, k, v, out, lse, grad_out, segment_ids, sinks=sinks)
+
+    ref_out, ref_vjp = jax.vjp(
+        lambda q, k, v, s: _dense_attention(q, k, v, segment_ids, window_size, sinks=s), q, k, v, sinks
+    )
+    for name, got, want in zip(
+        ("out", "dq", "dk", "dv", "dsinks"), (out, *grads), (ref_out, *ref_vjp(grad_out)), strict=True
+    ):
         np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-5, atol=5e-5, err_msg=name)
 
 
@@ -193,7 +221,8 @@ def test_packed_mla_keeps_unpadded_scale_and_value_width(scale, splash, monkeypa
     rng = torch.Generator().manual_seed(13)
     inputs = [torch.randn(12, 2, d, generator=rng, requires_grad=True) for d in (192, 192, 128)]
 
-    def kernel(q, k, v, *, segment_ids, scale):
+    def kernel(q, k, v, *, segment_ids, sinks, scale):
+        assert sinks is None
         assert q.shape == k.shape == (1, 2, 12, 256)
         assert v.shape == (1, 2, 12, 128 if splash else 256)
         allowed = (segment_ids[:, :, None] == segment_ids[:, None, :]).tril()
