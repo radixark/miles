@@ -78,7 +78,7 @@ class _Recorder:
     async def start_update_weights(self, model_id=None):
         return SimpleNamespace(snapshot_cell_id_to_hashes={"engine-0": "hash"})
 
-    async def update_weights(self, info, rollout_id):
+    async def update_weights(self, info, rollout_id, export_dir):
         self.calls.append("update_weights")
         return WeightUpdateOutput(weight_version=7, failed_cell_ids=())
 
