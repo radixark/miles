@@ -1563,7 +1563,7 @@ class TestStopDetails:
     async def test_fault_tolerance_kills_workers_without_asking_them(self, fake_ray_cluster: FakeRayCluster):
         """Its stops hold the membership lock, so asking a worker stuck beside a dead peer would block recovery for the whole timeout."""
         manager = await _launch([_make_spec("engine", num_cells=2, num_workers_per_cell=2)], report_process_ends=True)
-        lost = manager._pools["engine"].cells[1].actors[1].actor_handle
+        lost = manager._pools["engine"].cells[1].actors[1].process.native_handle
         lost.failing_methods[READINESS_METHOD] = ray.exceptions.RayActorError()
 
         await manager.stop_cells(["engine-00000"])

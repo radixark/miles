@@ -33,6 +33,7 @@ from miles.utils.workers.rpc.common.metadata import declared_concurrency_groups
 from miles.utils.workers.serving.serve_actor import ServeActor
 from miles.utils.workers.types import WorkerCommBackend
 from miles.utils.workers.worker_info import WorkerInfo
+from miles.utils.workers.worker_manager.runtime import WorkerProcess
 from miles.utils.workers.worker_provider.base import CellInfo
 from miles.utils.workers.worker_spec import (
     RPC_PORT_NAME,
@@ -146,8 +147,8 @@ class RayWorkerManager:
         assert isinstance(target, ObservedFaultHookTarget), "A fault hook sent to a cell names the worker it observed"
         if self.observe_fault_target(cell_id=target.cell_id, rank=target.rank) != target:
             raise StaleFaultTargetError("Fault hook target no longer matches the observed worker")
-        actor = self._find_cell(target.cell_id).actors[target.rank].actor_handle
-        return await actor.control_fault_hook.remote(command=command)
+        process = self._find_cell(target.cell_id).actors[target.rank].process
+        return await process.call("control_fault_hook", command=command)
 
     def get_worker_addrs(self, worker_name: str) -> NamedHostAndPorts:
         addrs = self._find_actor(worker_name).self_addrs
@@ -184,13 +185,13 @@ class RayWorkerManager:
         ]
         return {info.cell_id: info for info in infos}
 
-    def get_actor_handle(self, worker_name: str, *, expected_generation: int) -> ray.actor.ActorHandle:
+    def get_actor_handle(self, worker_name: str, *, expected_generation: int) -> Any:
         actor = self._find_actor(worker_name)
         assert actor.generation == expected_generation, (
             f"{worker_name} is now generation {actor.generation}, not the {expected_generation} it was described as; "
             f"ask for its worker infos again"
         )
-        return actor.actor_handle
+        return actor.process.native_handle
 
     def _compute_worker_info(self, actor: _BaseActorManager) -> WorkerInfo:
         served_over_rpc = isinstance(actor.spec, BaseServeSpec) and self.comm_backend == WorkerCommBackend.RPC
@@ -271,7 +272,7 @@ class _CellManager(Generic[SpecT]):
                 parent=self,
                 worker_in_cell_index=worker_in_cell_index,
                 spec=self.spec,
-                actor_handle=None,
+                process=None,
                 gpu_slot_index=(
                     scheduling.pg_slot_offset
                     + (self.cell_index * scheduling.num_workers_per_cell + worker_in_cell_index)
@@ -361,7 +362,7 @@ class _BaseActorManager(Generic[SpecT]):
     parent: _CellManager
     worker_in_cell_index: int
     spec: SpecT
-    actor_handle: ray.actor.ActorHandle | None
+    process: WorkerProcess | None
     self_addrs: NamedHostAndPorts | None = None
     node_ip: str | None = None
     local_gpu_ids: list[int] | None = None
@@ -377,16 +378,16 @@ class _BaseActorManager(Generic[SpecT]):
         allocated: NamedHostAndPorts = {}
 
         node_ip, external_ip, self.local_gpu_ids = await asyncio.gather(
-            self.actor_handle._get_node_ip.remote(),
-            self.actor_handle._get_node_external_ip.remote(),
-            self.actor_handle._to_local_gpu_ids.remote(gpu_ids=self.gpu_ids),
+            self.process.call("_get_node_ip"),
+            self.process.call("_get_node_external_ip"),
+            self.process.call("_to_local_gpu_ids", gpu_ids=self.gpu_ids),
         )
         for port_info in self.spec.port_infos:
             if self.worker_in_cell_index != 0 and port_info.mode == "master":
                 continue
             if port_info.allow_dynamic:
                 port = await self.manager.port_allocator.alloc(
-                    self.actor_handle._get_free_port_block.remote,
+                    partial(self.process.call, "_get_free_port_block"),
                     node_ip=node_ip,
                     consecutive=port_info.num_consecutive,
                 )
@@ -403,7 +404,7 @@ class _BaseActorManager(Generic[SpecT]):
         self.self_addrs = allocated
 
     async def _assert_static_port_is_free(self, *, port: int, port_name: str, node_ip: str) -> None:
-        free = await self.actor_handle._is_port_available.remote(port=port)
+        free = await self.process.call("_is_port_available", port=port)
         assert free, (
             f"Port {port} on {node_ip} is already in use, so {self.name} cannot serve its {port_name!r} "
             f"endpoint there; a stale process from an earlier run is the usual cause"
@@ -422,7 +423,7 @@ class _BaseActorManager(Generic[SpecT]):
     def _compute_remote_options(self) -> dict:
         return {}
 
-    def _create_actor(self, actor_class: type, **ctor_kwargs) -> ray.actor.ActorHandle:
+    def _create_actor(self, actor_class: type, **ctor_kwargs) -> WorkerProcess:
         scheduling = self.spec.scheduling(self.manager.scaling)
         scheduling_strategy = None
         num_gpus = scheduling.num_gpus_per_worker
@@ -438,21 +439,22 @@ class _BaseActorManager(Generic[SpecT]):
         remote_options = self._compute_remote_options()
         remote_class = ray.remote(**remote_options)(actor_class) if remote_options else ray.remote(actor_class)
 
-        return remote_class.options(
+        actor_handle = remote_class.options(
             num_cpus=scheduling.num_cpus_per_worker,
             num_gpus=num_gpus,
             **(dict(scheduling_strategy=s) if (s := scheduling_strategy) is not None else {}),
             runtime_env={"env_vars": {**self.manager.worker_env, **self.spec.env_var(self.launch_context)}},
             **(compute_ray_pin_head_options() if scheduling.pin_to_head else {}),
         ).remote(**ctor_kwargs)
+        return _RayWorkerProcess(actor_handle)
 
     async def probe_is_dead(self) -> bool:
-        if self.actor_handle is None:
+        if self.process is None:
             return False
-        return await RayWorkerHandle(self.actor_handle).probe_is_dead()
+        return await self.process.probe_is_dead()
 
     async def stop(self, *, report_process_end: bool = False) -> None:
-        if self.actor_handle is None:
+        if self.process is None:
             return
 
         await self._shutdown_gracefully()
@@ -461,7 +463,7 @@ class _BaseActorManager(Generic[SpecT]):
             await self._report_process_end()
 
         try:
-            ray.kill(self.actor_handle)
+            ray.kill(self.process.native_handle)
             logger.info(f"Killed actor {self.name}")
         except Exception as e:
             logger.warning(f"Failed to kill actor {self.name} ({e})")
@@ -471,9 +473,7 @@ class _BaseActorManager(Generic[SpecT]):
 
     async def _report_process_end(self) -> None:
         try:
-            await asyncio.wait_for(
-                self.actor_handle.report_process_end.remote(), timeout=observers.END_PROCESS_TIMEOUT_S
-            )
+            await asyncio.wait_for(self.process.call("report_process_end"), timeout=observers.END_PROCESS_TIMEOUT_S)
         except Exception as e:
             logger.warning(f"Reporting the end of {self.name} to its run observers failed ({e!r}); killing it anyway")
 
@@ -506,7 +506,7 @@ class _BaseActorManager(Generic[SpecT]):
 @dataclass
 class _CommandActorManager(_BaseActorManager[BaseCommandSpec]):
     async def launch_actor(self) -> None:
-        self.actor_handle = self._create_actor(CommandActor)
+        self.process = self._create_actor(CommandActor)
 
     async def post_setup(self) -> None:
         ctx = LaunchCommandContext(
@@ -523,11 +523,11 @@ class _CommandActorManager(_BaseActorManager[BaseCommandSpec]):
         launch_cmd = self.spec.launch_command(ctx)
         # exec lets the command replace /bin/sh, so parent death and Ray's child cleanup kill the
         # command itself rather than a shell that would leave it orphaned with its ports.
-        self.actor_handle.run.remote(cmd=f"exec {launch_cmd}", envs={}, gpu_ids=self.gpu_ids)
+        self.process.call_without_result("run", cmd=f"exec {launch_cmd}", envs={}, gpu_ids=self.gpu_ids)
 
     async def _shutdown_gracefully(self) -> None:
         try:
-            await asyncio.wait_for(self.actor_handle.shutdown.remote(), timeout=_SHUTDOWN_TIMEOUT)
+            await asyncio.wait_for(self.process.call("shutdown"), timeout=_SHUTDOWN_TIMEOUT)
         except Exception as e:
             logger.warning(f"Graceful shutdown of {self.name} failed ({e})")
 
@@ -539,7 +539,7 @@ class _ServeActorRayCommManager(_BaseActorManager[BaseServeSpec]):
         return {} if groups is None else dict(concurrency_groups=groups)
 
     async def launch_actor(self) -> None:
-        self.actor_handle = self._create_actor(
+        self.process = self._create_actor(
             self._compute_actor_class(),
             ctor_kwargs=self.spec.ctor_kwargs,
             context=self.launch_context,
@@ -593,7 +593,7 @@ def _route_method_to_concurrency_group(method: Callable, *, group: str) -> Calla
 @dataclass
 class _ServeActorRpcCommManager(_BaseActorManager[BaseServeSpec]):
     async def launch_actor(self) -> None:
-        self.actor_handle = self._create_actor(
+        self.process = self._create_actor(
             ServeActor,
             build_worker=partial(
                 _build_serve_worker,
@@ -605,7 +605,7 @@ class _ServeActorRpcCommManager(_BaseActorManager[BaseServeSpec]):
         )
 
     async def post_setup(self) -> None:
-        await self.actor_handle.start_rpc_server.remote(port=self.self_addrs[RPC_PORT_NAME].port)
+        await self.process.call("start_rpc_server", port=self.self_addrs[RPC_PORT_NAME].port)
 
 
 def _build_serve_worker(
@@ -665,3 +665,23 @@ async def _gather_or_raise(coros: list[Coroutine[Any, Any, None]]) -> None:
     for result in results:
         if isinstance(result, BaseException):
             raise result
+
+
+class _RayWorkerProcess(WorkerProcess):
+    def __init__(self, actor_handle: ray.actor.ActorHandle) -> None:
+        self._actor_handle = actor_handle
+
+    async def call(self, method: str, /, **kwargs: Any) -> Any:
+        return await getattr(self._actor_handle, method).remote(
+            **kwargs
+        )  # config-access-exempt: attribute selected at runtime from method
+
+    def call_without_result(self, method: str, /, **kwargs: Any) -> None:
+        getattr(self._actor_handle, method).remote(**kwargs)  # config-access-exempt: attribute selected at runtime
+
+    async def probe_is_dead(self) -> bool:
+        return await RayWorkerHandle(self._actor_handle).probe_is_dead()
+
+    @property
+    def native_handle(self) -> ray.actor.ActorHandle:
+        return self._actor_handle
