@@ -56,6 +56,7 @@ from miles.backends.training_utils.checkpoint.adapter.readers import AdapterSour
 from miles.backends.training_utils.checkpoint.adapter.source_error import AdapterSourceError, require_fields
 from miles.backends.training_utils.model_companion import ModelCompanionWeightVersionUtils
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.bf16_stochastic_rounding import matches_master
 from miles.utils.hf_utils.config import load_hf_config
 
 _WEIGHTS_KEY = "adapter_weights"
@@ -119,8 +120,8 @@ class LayerWiseSlotMembers:
         for weight, (index, offsets) in zip(weights, sources, strict=True):
             bf16 = cut(params[index], offsets)
             # NaN-safe: a slot that diverged still saves what it holds
-            assert torch.allclose(
-                weight.to(bf16.dtype), bf16.reshape(weight.shape), rtol=0, atol=0, equal_nan=True
+            assert matches_master(
+                param=bf16.reshape(weight.shape), master=weight
             ), "a bf16 adapter parameter is not its master"
         steps = {group.get("step", 0) for _, _, group in owned.values()}
         assert len(steps) <= 1, f"a slot's param groups disagree on the Adam step: {steps}"
@@ -250,8 +251,8 @@ class DistributedOptimizerMembers:
         for weight, (index, offsets) in zip(weights, sources, strict=True):
             bf16 = cut(params[index], offsets)
             # NaN-safe: a slot that diverged still saves what it holds
-            assert torch.allclose(
-                weight.to(bf16), bf16.reshape(weight.shape), rtol=0, atol=0, equal_nan=True
+            assert matches_master(
+                param=bf16.reshape(weight.shape), master=weight
             ), "a bf16 adapter parameter is not its master"
         if not self._save_moments:
             return AdapterState(specs, weights, [], [], step=step, has_optimizer_state=False)
@@ -376,6 +377,8 @@ def _set_distributed_optimizer_step(sub, step: int) -> None:
             for state in optimizer.state.values():
                 state["step"] = torch.tensor(float(step))
             continue
+        for state in optimizer.state.values():
+            state.pop("step", None)
         for group in optimizer.param_groups:
             if group["params"]:
                 group["step"] = step
@@ -691,7 +694,13 @@ class AdapterRestore(NamedTuple):
 
 
 def restore_single_lora(
-    model, args, *, adapter_slots: BridgeAdapterSlots | NativeAdapterSlots, optimizer, opt_param_scheduler
+    model,
+    args,
+    *,
+    adapter_slots: BridgeAdapterSlots | NativeAdapterSlots,
+    optimizer,
+    opt_param_scheduler,
+    adapter_no_load_optim: bool,
 ) -> AdapterRestore:
     """``--lora-adapter-path`` from any recognized source; returns the saved iteration when the source has one,
     whether it restored the scheduler, and the rollout the saving run's schedule started at.
@@ -700,8 +709,9 @@ def restore_single_lora(
     """
     assert adapter_slots is not None, "the actor builds the adapter slots before restoring --lora-adapter-path"
     slots, targets = adapter_slots, adapter_slots.targets
-    # without an optimizer (--debug-disable-optimizer) only the weights load, as on main
-    load_optimizer = optimizer is not None and not args.backend.no_load_optim
+    # without an optimizer (--debug-disable-optimizer) only the weights load;
+    # raw-mode --ref-load fallback forces args.backend.no_load_optim=True for the base weights
+    load_optimizer = optimizer is not None and not adapter_no_load_optim
     # a convert-save writes moments only when they were loaded
     members = (
         ModelWeightMembers(slots)
@@ -759,8 +769,9 @@ def restore_single_lora(
         )
     if training_state is None:
         return AdapterRestore(None, False, 0)
-    # a torchtitan run's training state has its own scheduler state, not Megatron's
-    scheduler_state = training_state.get("opt_param_scheduler")
+    # a torchtitan run's training state has its own scheduler state, not Megatron's;
+    # --no-load-optim skips restoring it so the caller steps the fresh schedule to `iteration`
+    scheduler_state = training_state.get("opt_param_scheduler") if load_optimizer else None
     if opt_param_scheduler is not None and scheduler_state is not None:
         opt_param_scheduler.load_state_dict(scheduler_state)
     # older adapter dirs and torchtitan's do not record it; they keep the version --load restored

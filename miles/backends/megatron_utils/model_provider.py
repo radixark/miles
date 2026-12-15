@@ -63,6 +63,11 @@ def _apply_bridge_runtime_config(provider, args: TrainerConfig) -> None:
     # loss / sequence handling
     provider.calculate_per_token_loss = args.backend.calculate_per_token_loss  # CP>1 VL models assert this
     provider.variable_seq_lengths = args.backend.variable_seq_lengths
+    # Forwarded only when set: the flag defaults to off, and copying that would disable the fusion
+    # Megatron-Bridge providers enable by default.
+    if args.backend.cross_entropy_loss_fusion:
+        provider.cross_entropy_loss_fusion = True
+        provider.cross_entropy_fusion_impl = args.backend.cross_entropy_fusion_impl
 
     # The non-bridge path reads it from args through core_transformer_config_from_args.
     provider.mtp_detach_heads = args.backend.mtp_detach_heads
@@ -100,6 +105,9 @@ def _apply_bridge_runtime_config(provider, args: TrainerConfig) -> None:
     # The HF checkpoint can contain an MTP module even when this run trains only
     # the target model. An explicit runtime value, including None, overrides it.
     provider.mtp_num_layers = args.backend.mtp_num_layers
+    # One MTP layer applied at every depth; without this the bridge builds one layer per depth, which a
+    # one-layer checkpoint cannot load.
+    provider.mtp_use_repeated_layer = args.backend.mtp_use_repeated_layer
 
     # TEGroupedLinear rounds the routed-expert weights onto this format's grid once per forward-backward pass.
     provider.moe_expert_fake_quant = args.routed_expert_qat

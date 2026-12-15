@@ -4,7 +4,7 @@ import warnings
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
-from tests.ci.hardware import CUDA_STAGES, KNOWN_ARCHES, auto_arch
+from tests.ci.hardware import CLUSTER_BACKENDS, CUDA_STAGES, KNOWN_ARCHES, auto_arch
 from tests.ci.labels import KNOWN_LABELS, PERF_LABEL
 
 __all__ = [
@@ -29,7 +29,9 @@ _POSITIONAL_PARAMS = ("est_time", "suite")
 # All accepted keyword arguments (in addition to the positional pair above).
 # `hardware` is CUDA-only; CPU has no GPU generation and ROCm is a separate
 # backend rather than a CUDA arch.
-_VALID_KWARGS = frozenset({"est_time", "suite", "labels", "nightly", "disabled", "hardware", "num_gpus"})
+_VALID_KWARGS = frozenset(
+    {"est_time", "suite", "labels", "nightly", "disabled", "hardware", "num_gpus", "cluster_backends"}
+)
 
 _REGISTER_NAMES = frozenset({"register_cpu_ci", "register_cuda_ci", "register_rocm_ci"})
 
@@ -58,6 +60,8 @@ class CIRegistry:
     # call); False for every entry parsed from a register_*_ci() call.
     implicit: bool = False
     num_gpus: int | None = None
+    # Cluster backends this test runs on; CUDA only, every backend unless the registration narrows it.
+    cluster_backends: tuple[str, ...] = CLUSTER_BACKENDS
 
     @property
     def required_gpus(self):
@@ -99,6 +103,7 @@ def register_cuda_ci(
     labels: list[str],
     hardware: list[str],
     num_gpus: int | None = None,
+    cluster_backends: list[str] | None = None,
     nightly: bool = False,
     disabled: str | None = None,
 ):
@@ -113,6 +118,11 @@ def register_cuda_ci(
     on the first supported arch, so a test's home stage is where it runs when
     nothing asks for a different one. `num_gpus` is the smallest allocation that
     preserves all cases; B200 jobs allocate this count independently of the stage.
+
+    `cluster_backends` narrows the cluster backends the test runs on, e.g.
+    `["kubernetes"]` for a test that needs the cluster itself. Omitted, the test
+    runs on every backend, and a run selects it in a stage only when the backend
+    that stage runs is one of these.
     """
     return None
 
@@ -208,7 +218,7 @@ class RegistryVisitor(ast.NodeVisitor):
                 raise ValueError(f"{self.filename}: duplicated argument '{kw.arg}' in {func_name}()")
             if kw.arg not in _VALID_KWARGS:
                 raise ValueError(f"{self.filename}: unknown argument '{kw.arg}' in {func_name}()")
-            if kw.arg in ("labels", "hardware"):
+            if kw.arg in ("labels", "hardware", "cluster_backends"):
                 parsed[kw.arg] = _extract_list_constant(
                     kw.value, context=f"{self.filename}: {kw.arg} in {func_name}()"
                 )
@@ -267,6 +277,12 @@ class RegistryVisitor(ast.NodeVisitor):
             if num_gpus > CUDA_STAGES[parsed["suite"]].num_gpus:
                 raise ValueError(f"{self.filename}: num_gpus exceeds the home suite's capacity")
 
+        cluster_backends = CLUSTER_BACKENDS
+        if "cluster_backends" in parsed:
+            if backend is not HWBackend.CUDA:
+                raise ValueError(f"{self.filename}: cluster_backends is CUDA-only")
+            cluster_backends = self._check_cluster_backends(func_name, parsed["suite"], parsed["cluster_backends"])
+
         unknown = [label for label in domain_labels if label not in self.known_labels]
         if unknown:
             valid_list = ", ".join(sorted(self.known_labels))
@@ -288,7 +304,23 @@ class RegistryVisitor(ast.NodeVisitor):
             disabled=disabled,
             implicit=False,
             num_gpus=num_gpus,
+            cluster_backends=cluster_backends,
         )
+
+    def _check_cluster_backends(self, func_name: str, suite: str, cluster_backends: list) -> tuple[str, ...]:
+        """A declared subset of the backends, at least one of which the home stage can run."""
+        unknown = [name for name in cluster_backends if name not in CLUSTER_BACKENDS]
+        if not cluster_backends or unknown or len(set(cluster_backends)) != len(cluster_backends):
+            raise ValueError(
+                f"{self.filename}: cluster_backends in {func_name}() must list distinct backends "
+                f"from {list(CLUSTER_BACKENDS)} (got {cluster_backends})"
+            )
+        if not set(cluster_backends) & set(CUDA_STAGES[suite].cluster_backends):
+            raise ValueError(
+                f"{self.filename}: suite {suite!r} runs only {list(CUDA_STAGES[suite].cluster_backends)}, "
+                f"none of cluster_backends={cluster_backends}"
+            )
+        return tuple(name for name in CLUSTER_BACKENDS if name in cluster_backends)
 
     def _check_cuda_hardware(self, func_name: str, suite: str, hardware: list) -> None:
         """Validate `hardware` and tie it to the declared home stage.

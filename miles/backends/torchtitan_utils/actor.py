@@ -1,4 +1,6 @@
 import logging
+import os
+import tempfile
 import time
 from contextlib import contextmanager
 
@@ -17,6 +19,8 @@ from miles.backends.torchtitan_utils.parallel import create_titan_parallel_state
 from miles.backends.torchtitan_utils.routing_replay import install as install_routing_replay
 from miles.backends.torchtitan_utils.routing_replay import router_top_k
 from miles.backends.torchtitan_utils.trainer import TitanTrainer
+from miles.backends.training_utils.checkpoint.adapter.adapter_dir import read_training_state
+from miles.backends.training_utils.checkpoint.pending_save import PendingSave
 from miles.backends.training_utils.parallel import get_parallel_state, set_parallel_state
 from miles.backends.training_utils.replay.routing_replay import enable as enable_routing_replay
 from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
@@ -112,7 +116,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         if cp_rank0 and get_parallel_state().is_metrics_rank:
             init_tracking(args, primary=False)
 
-        self.trainer.engine.load_checkpoint()
+        _load_initial_checkpoint(self.trainer.engine, load=args.backend.load)
         iteration = None
         # only saves and --lora-adapter-path use it, and building it probes the layout collectively
         if is_lora_enabled(args) and (args.backend.save is not None or args.lora_adapter_path is not None):
@@ -136,8 +140,10 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         clear_memory()
         if args.offload_train:
             self.sleep()
+        start_rollout_id = args.start_rollout_id if args.start_rollout_id is not None else start_rollout_id
+        self._restore_published_weight_version(start_rollout_id)
         self.prof.on_init_end()
-        return args.start_rollout_id if args.start_rollout_id is not None else start_rollout_id
+        return start_rollout_id
 
     def _move_train_state(self, *, to_host: bool) -> None:
         if not self.args.backend.optimizer_cpu_offload:
@@ -193,8 +199,52 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
                 part.cpu()
             torch.accelerator.empty_cache()
 
-    def _save_checkpoint(self, rollout_id: int) -> None:
+    def _restore_published_weight_version(self, start_rollout_id: int) -> None:
+        # the rollout side resumes from the adapter's save, which --load may not be
+        training_state = (
+            None if self.args.lora_adapter_path is None else read_training_state(self.args.lora_adapter_path)
+        )
+        # adapters saved before the version was recorded lack it
+        if (
+            training_state is not None
+            and "weight_version" in training_state
+            and training_state["iteration"] == start_rollout_id - 1
+        ):
+            self._published_weight_version = training_state["weight_version"]
+            return
+        super()._restore_published_weight_version(start_rollout_id)
+
+    def _save_checkpoint(self, rollout_id: int, *, save_root: str) -> PendingSave | None:
         if is_lora_enabled(self.args):
-            self._lora_checkpoint.save(rollout_id)
-        else:
-            self.trainer.engine.save_checkpoint(last_step=True)
+            self._lora_checkpoint.save(rollout_id, save_root=save_root, weight_version=self._published_weight_version)
+            return None
+        checkpointer = self.trainer.engine.checkpointer
+        # save_root holds the layout --save would: <root>/torchtitan/<role>/checkpoint/step-N
+        folder = os.path.join(save_root, os.path.relpath(checkpointer.folder, self.args.backend.save))
+        with _checkpointer_folder(checkpointer, folder):
+            self.trainer.engine.save_checkpoint(last_step=not self.args.backend.async_save)
+        if checkpointer.save_future is None:
+            return None
+        # else torchtitan's next save re-raises a failure finalize_save already reported
+        future, checkpointer.save_future = checkpointer.save_future, None
+        return PendingSave(futures=[future], publish=lambda: None)
+
+
+def _load_initial_checkpoint(engine, *, load: str | None) -> None:
+    if load is None:
+        engine.load_checkpoint()
+        return
+    # empty folder: torchtitan loads the step --load names, not the newest step under --save
+    with tempfile.TemporaryDirectory() as empty_folder, _checkpointer_folder(engine.checkpointer, empty_folder):
+        engine.load_checkpoint()
+
+
+@contextmanager
+def _checkpointer_folder(checkpointer, folder: str):
+    """torchtitan's checkpointer reads ``folder`` when a load picks its step and when a save starts (an async write
+    keeps the directory it started with)."""
+    previous, checkpointer.folder = checkpointer.folder, folder
+    try:
+        yield
+    finally:
+        checkpointer.folder = previous
