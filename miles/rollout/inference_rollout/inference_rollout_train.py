@@ -5,7 +5,6 @@ from collections.abc import Callable
 
 from tqdm import tqdm
 
-from miles.backends.sglang_utils.sglang_api_client import resolve_rollout_abort_headers
 from miles.ray.specs.inference import inference_controller_worker_name
 
 from miles.rollout.base_types import RolloutFnTrainOutput, stamp_kv_cache_namespace
@@ -56,15 +55,12 @@ async def abort(state: GenerateState, pendings: set, rollout_id: int) -> list[li
     else:
         urls = await get_worker_urls(args)
     logger.info(f"Abort request for {urls}")
-    if urls:
-        headers = resolve_rollout_abort_headers(args)
-        results = await asyncio.gather(
-            *(post(f"{url}/abort_request", {"abort_all": True}, headers=headers) for url in urls),
-            return_exceptions=True,
-        )
-        for url, result in zip(urls, results, strict=True):
-            if isinstance(result, Exception):
-                logger.warning(f"Failed to abort worker at {url}: {result}")
+    results = await asyncio.gather(
+        *[post(f"{url}/abort_request", {"abort_all": True}) for url in urls], return_exceptions=True
+    )
+    for url, result in zip(urls, results, strict=True):
+        if isinstance(result, Exception):
+            logger.warning(f"Failed to abort worker at {url}: {result}")
 
     # Let the agent integration tear down its in-flight trials so they stop hitting
     # SGLang, instead of running on until their own max_seq_len / timeout.

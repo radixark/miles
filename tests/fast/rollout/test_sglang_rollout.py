@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 from tests.fast.fixtures.args_fixtures import parser_defaults, resolve_parse_boundary_configs
-from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.rollout import sglang_rollout
 from miles.utils.lora.utils import LORA_ADAPTER_NAME
@@ -126,24 +125,20 @@ class TestAbort:
         """One failed worker abort still runs the agent hook and drains partial samples."""
         args = Namespace(
             partial_rollout=True,
-            rollout_external=False,
-            sglang=make_sglang_config(api_key="test-api", admin_api_key="test-admin"),
-            sglang_model_routers=None,
             sglang_router_ip="router",
             sglang_router_port=30000,
         )
         sample = SimpleNamespace(response="partial", metadata={})
         state = SimpleNamespace(args=args, aborted=False)
         hook_calls: list[Namespace] = []
-        posted_calls: list[tuple[str, dict[str, str] | None]] = []
+        posted_urls: list[str] = []
         hook_finished = asyncio.Event()
 
         async def fake_get(url: str) -> dict[str, list[dict[str, str]]]:
             return {"workers": [{"url": "http://healthy"}, {"url": "http://unresponsive"}]}
 
-        async def fake_post(url: str, payload: dict[str, bool], *, headers: dict[str, str] | None = None) -> None:
-            assert payload == {"abort_all": True}
-            posted_calls.append((url, headers))
+        async def fake_post(url: str, payload: dict[str, bool]) -> None:
+            posted_urls.append(url)
             if "unresponsive" in url:
                 raise ConnectionError("worker cannot answer")
 
@@ -165,14 +160,7 @@ class TestAbort:
         with caplog.at_level(logging.WARNING, logger=sglang_rollout.__name__):
             aborted_groups = await sglang_rollout.abort(args, rollout_id=23)
 
-        expected_headers = {
-            "Content-Type": "application/json; charset=utf-8",
-            "Authorization": "Bearer test-admin",
-        }
-        assert posted_calls == [
-            ("http://healthy/abort_request", expected_headers),
-            ("http://unresponsive/abort_request", expected_headers),
-        ]
+        assert posted_urls == ["http://healthy/abort_request", "http://unresponsive/abort_request"]
         assert hook_calls == [args]
         assert aborted_groups == [[sample]]
         assert sample.metadata["start_rollout_id"] == 23
