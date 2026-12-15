@@ -149,3 +149,23 @@ def test_routed_expert_qat_rejects_unverified_models_and_shared_master_weights(o
         validate_routed_expert_quantization_args(
             _quantization_args(routed_expert_qat="mxfp4", **overrides), _fp8_checkpoint_config(model_type)
         )
+
+
+def test_a_tracked_checkpoint_from_before_the_megatron_names_is_rejected(tmp_path):
+    """The guard reads the iteration the tracker names (iter_NNNNNNN), not a directory named after the number."""
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint import FileSystemWriter
+
+    from miles_plugins.models.deepseek_v4.arguments import assert_checkpoint_is_current
+
+    iteration = tmp_path / "iter_0000050"
+    iteration.mkdir()
+    dcp.save(
+        {"decoder.layers.0.self_attention.wq_a.weight": torch.zeros(2)},
+        storage_writer=FileSystemWriter(iteration),
+        no_dist=True,
+    )
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("50")
+
+    with pytest.raises(ValueError, match="DeepSeek-V4 weights took Megatron's names"):
+        assert_checkpoint_is_current(str(tmp_path))

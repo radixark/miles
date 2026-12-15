@@ -13,6 +13,7 @@ from miles.rollout.session.errors import (
 )
 from miles.rollout.session.request_args import PreparedChatRequest, prepare_chat_request
 from miles.rollout.session.store_refs import SessionStoreRefs
+from miles.rollout.session.token_space import rebuild_placeholder_token_ids
 from miles.rollout.session.types import SessionRecord
 from miles.utils.chat_template_utils.message_matcher_hub import (
     SessionMessageMatcher,
@@ -170,6 +171,9 @@ class LinearTrajectory:
     sampling_defaults: dict[str, Any] = field(default_factory=dict)
     sampling_support_replay: bool = False
     priority: int | None = None
+    forcing_refused_turns: int = 0
+    # Why a turn showed routing replay forcing is not wired; /samples fails with it too.
+    forcing_contract_error: str | None = None
 
     def snapshot(self) -> "LinearTrajectory":
         """Copy the mutable containers, sharing committed payloads read-only. Caller holds the lock."""
@@ -505,11 +509,15 @@ class SessionRegistry:
         sampling_support_replay: bool = False,
         extra_key: str | None = None,
         priority: int | None = None,
+        max_seq_len: int | None = None,
     ) -> str:
         assert extra_key is None, (
             f"session server v1 does not support the KV cache namespace {extra_key!r}; "
             f"run with --use-session-server v2"
         )
+        assert (
+            max_seq_len is None
+        ), f"session server v1 does not fit turns to max_seq_len={max_seq_len}. Run with --use-session-server v2"
         session_id = uuid.uuid4().hex
         self.sessions[session_id] = LinearTrajectory(
             evaluation=evaluation,
@@ -544,10 +552,12 @@ class SessionRegistry:
                 tokenize=True,
                 template_args=extract_template_args(session.turn_args),
             )
+            token_ids = rebuild_placeholder_token_ids(session.token_ids, session.records)
+            completion_len = len(session.token_ids) - session.completion_starts[-1]
             token_ids = self._comparable_token_ids(
-                session.token_ids,
+                token_ids,
                 truncated=session.finish_reasons[-1] == "length",
-                completion_start=session.completion_starts[-1],
+                completion_start=len(token_ids) - completion_len,
             )
             mismatches = self.comparator.compare_sequences(expected_ids, token_ids)
             return [m.to_dict() for m in mismatches]

@@ -20,7 +20,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     model_name: str = "Qwen3-4B"
     megatron_model_type: str | None = None
     num_gpus_per_node: int | None = None
-    hardware: Literal["auto", "H100", "GB200", "GB300"] = "auto"
+    hardware: Literal["auto", "H100", "H200", "GB200", "GB300"] = "auto"
     extra_args: str = ""
     data_dir: str = "/root/datasets"
     model_dir: str = "/root/models"
@@ -113,13 +113,15 @@ def _execute_train(args: ScriptArgs):
         f"--save {load_save_path} "
         f"--save-interval {2 if is_debug_mode else 20} "
     )
-    if not args.enable_megatron_bridge:
-        ckpt_args += f"--load {megatron_load_path} "
-    if args.use_kl_loss:
-        ref_load_path = f"{args.model_dir}/{args.model_name}"
-        if args.train_backend == "megatron":
-            ref_load_path = f"{args.model_dir}/{args.model_name}_torch_dist"
-        ckpt_args += f"--ref-load {ref_load_path} "
+    if args.train_backend == "megatron" and not args.enable_megatron_bridge:
+        # a fresh run starts from the converted checkpoint; --load is this run's own, to resume from:
+        # loading the converted one there reads as resuming its rollout 0
+        ckpt_args += f"--ref-load {megatron_load_path} --load {load_save_path} "
+    else:
+        if not args.enable_megatron_bridge:
+            ckpt_args += f"--load {megatron_load_path} "
+        if args.use_kl_loss:
+            ckpt_args += f"--ref-load {args.model_dir}/{args.model_name} "
 
     if args.train_backend == "megatron":
         ckpt_args += f"--save-retain-interval {2 if is_debug_mode else 20} "
