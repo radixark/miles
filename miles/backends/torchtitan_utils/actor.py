@@ -151,7 +151,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         if not self.args.backend.optimizer_cpu_offload:
             super()._move_train_state(to_host=to_host)
             return
-        # the training state already lives on the host; only non-module state (frozen vision tower) stays on device
+        # FSDP-offloaded training state lives on the host; extra modules (frozen vision tower) stay on device
         where = "host" if to_host else "device"
         print_memory(f"before releasing the GPU cache for {where}")
         if self.extra_offload_modules:

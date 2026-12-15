@@ -14,6 +14,7 @@ from torchtitan.training_engine import TrainingEngine
 
 from miles import platforms
 from miles.backends.torchtitan_utils import routing_replay
+from miles.backends.torchtitan_utils.frozen_vision_tower import attach_frozen_vision_tower
 from miles.backends.torchtitan_utils.host_adamw import install_host_adamw
 from miles.backends.training_utils.torch_native.multimodal import MEDIA_MODALITIES, build_vision_bank_indices
 from miles.backends.training_utils.torch_native.step_runner import StepMetrics
@@ -102,9 +103,6 @@ class TitanTrainer(Configurable):
         self.model_parts = self.engine.model_parts
         self.frozen_vision_towers: list[torch.nn.Module] = []
         if config.frozen_vision_tower:
-            # Deferred: miles_plugins.models.qwen3_5.vision is CUDA-only and unneeded on text-only runs.
-            from miles.backends.torchtitan_utils.frozen_vision_tower import attach_frozen_vision_tower
-
             for model in self.model_parts:
                 if model.tok_embeddings is not None:
                     self.frozen_vision_towers.append(
