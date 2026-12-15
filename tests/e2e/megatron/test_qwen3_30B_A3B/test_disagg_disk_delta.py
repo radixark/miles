@@ -39,6 +39,8 @@ CASE = CaseConfig(
     extra_args=(
         "--update-weight-disk-dir /root/delta-updates-moe "
         "--update-weight-local-checkpoint-dir /root/delta-local-ckpt-moe "
+        # with no entropy term the first steps train with zero loss, so every delta would be empty
+        "--entropy-coef 0.01 "
     ),
 )
 
