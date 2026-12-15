@@ -523,6 +523,12 @@ class SGLangApiClient:
             "plugin_weight_update", {"handler": handler, "payload": payload, "flush_cache": flush_cache}
         )
 
+    async def update_weights_from_modelexpress(self, weight_version: str):
+        return await self._make_request(
+            "update_weights_from_modelexpress",
+            {"weight_version": weight_version, "flush_cache": True},
+        )
+
     async def end_weight_update(self, expected_lora_checksums=None):
         """Close the weight-update session: re-finalize base weights (sync_base
         sessions) and apply the streamed LoRA stash."""
