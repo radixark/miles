@@ -436,6 +436,7 @@ class _BaseActorManager(Generic[SpecT]):
     ) -> WorkerLaunchRequest:
         scheduling = self.spec.scheduling(self.manager.scaling)
         return WorkerLaunchRequest(
+            pool_id=self.spec.name,
             name=self.name,
             actor_class=actor_class,
             ctor_kwargs=ctor_kwargs,
@@ -534,20 +535,31 @@ class _CommandActorManager(_BaseActorManager[BaseCommandSpec]):
 
 @dataclass
 class _ServeActorRayCommManager(_BaseActorManager[BaseServeSpec]):
+    """A served worker the driver calls through the runtime's own actor calls rather than rpc."""
+
     def compute_launch(self) -> WorkerLaunchRequest:
         return self._compute_launch_of(
-            self._compute_actor_class(),
+            bootstrapped_worker_class(self.spec.worker_class),
             concurrency_groups=self.spec.concurrency_groups,
             ctor_kwargs=self.spec.ctor_kwargs,
             context=self.launch_context,
             capability_factory=self.manager.runtime.worker_capability_factory(),
         )
 
-    def _compute_actor_class(self) -> type:
-        actor_class = bootstrapped_worker_class(self.spec.worker_class)
-        method_groups = self._compute_method_concurrency_groups(actor_class)
-        if not method_groups:
+    @staticmethod
+    def _compute_actor_class(launch: WorkerLaunchRequest) -> type:
+        actor_class = launch.actor_class
+        if (groups := launch.concurrency_groups) is None:
             return actor_class
+
+        method_groups = declared_concurrency_groups(actor_class)
+        assert method_groups, (
+            f"Worker {launch.pool_id!r} declares concurrency groups {sorted(groups)} but no method of "
+            f"{actor_class.__name__} is annotated with @rpc(concurrency_group=...): threading the actor "
+            f"while every method stays in the default group buys nothing"
+        )
+        undeclared = sorted(set(method_groups.values()) - set(groups))
+        assert not undeclared, f"Worker {launch.pool_id!r} routes methods to undeclared groups: {undeclared}"
         return type(
             f"{actor_class.__name__}WithConcurrencyGroups",
             (actor_class,),
@@ -558,20 +570,6 @@ class _ServeActorRayCommManager(_BaseActorManager[BaseServeSpec]):
                 for name, group in method_groups.items()
             },
         )
-
-    def _compute_method_concurrency_groups(self, actor_class: type) -> dict[str, str]:
-        if (groups := self.spec.concurrency_groups) is None:
-            return {}
-
-        method_groups = declared_concurrency_groups(actor_class)
-        assert method_groups, (
-            f"Worker {self.spec.name!r} declares concurrency groups {sorted(groups)} but no method of "
-            f"{actor_class.__name__} is annotated with @rpc(concurrency_group=...): threading the actor "
-            f"while every method stays in the default group buys nothing"
-        )
-        undeclared = sorted(set(method_groups.values()) - set(groups))
-        assert not undeclared, f"Worker {self.spec.name!r} routes methods to undeclared groups: {undeclared}"
-        return method_groups
 
     async def post_setup(self) -> None:
         pass
@@ -709,7 +707,7 @@ class RayWorkerRuntime(WorkerRuntime):
             )
             num_gpus = launch.num_gpus if pg.resource == "GPU" else 0
 
-        actor_class = launch.actor_class
+        actor_class = _ServeActorRayCommManager._compute_actor_class(launch)
         remote_options = (
             {} if launch.concurrency_groups is None else dict(concurrency_groups=launch.concurrency_groups)
         )

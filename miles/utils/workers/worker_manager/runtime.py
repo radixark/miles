@@ -25,6 +25,7 @@ class GpuSlotRef:
 
 @dataclass(frozen=True, kw_only=True)
 class WorkerLaunchRequest:
+    pool_id: str
     name: str
     actor_class: type
     ctor_kwargs: dict[str, Any]
