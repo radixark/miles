@@ -105,13 +105,8 @@ def _validation_args(**overrides) -> SimpleNamespace:
             "train_backend": "fsdp",
             "save_retain_interval": None,
             "custom_megatron_post_save_hook_path": None,
-            "save_engine_weights_interval": None,
-            "save_interval": 2,
-            "update_weights_interval": 1,
-            "hf_checkpoint": None,
             "lora_rank": 0,
             "lora_adapter_path": None,
-            "debug_train_only": False,
             "save": "/ckpt/run",
             "critic_save": None,
             "save_upload_uri": None,
@@ -123,12 +118,6 @@ def _validation_args(**overrides) -> SimpleNamespace:
             "load_download_dir": None,
             "deploy_component": "all",
             "cluster_backend": "ray",
-            "load_debug_rollout_data": None,
-            "debug_rollout_only": False,
-            "debug_skip_weight_update": False,
-            "colocate": True,
-            "update_weight_transfer_mode": "broadcast",
-            "megatron_to_hf_mode": "raw",
             **overrides,
         }
     )
@@ -147,72 +136,9 @@ class TestPrepareArgs:
         with pytest.raises(ValueError, match=message):
             prepare_args(_validation_args(**overrides))
 
-    @pytest.mark.parametrize(
-        "overrides, message",
-        [
-            ({"save_engine_weights_interval": 0}, "must be positive"),
-            ({"save_engine_weights_interval": 3}, "multiple of --save-interval"),
-            (
-                {"save_engine_weights_interval": 2, "update_weights_interval": 4},
-                "multiple of --update-weights-interval",
-            ),
-        ],
-    )
-    def test_an_engine_weights_interval_off_the_save_and_update_cadence_is_refused(self, tmp_path, overrides, message):
-        """An export step that is not a saved step, or has no weight update, would never be written."""
-        with pytest.raises(ValueError, match=message):
-            prepare_args(_validation_args(hf_checkpoint=str(tmp_path), **overrides))
-
-    @pytest.mark.parametrize("hf_checkpoint", [None, "Qwen/Qwen3-4B"])
-    def test_an_engine_weights_export_needs_a_local_hf_checkpoint(self, hf_checkpoint):
-        """The export copies its config and tokenizer next to the weights so an engine can start from it."""
-        with pytest.raises(ValueError, match="must be a local directory"):
-            prepare_args(_validation_args(save_engine_weights_interval=2, hf_checkpoint=hf_checkpoint))
-
-    @pytest.mark.parametrize(
-        "overrides, flag",
-        [
-            ({"debug_train_only": True}, "--debug-train-only"),
-            ({"load_debug_rollout_data": "rollout_{}.pt"}, "--load-debug-rollout-data"),
-            ({"debug_rollout_only": True}, "--debug-rollout-only"),
-            ({"debug_skip_weight_update": True}, "--debug-skip-weight-update"),
-        ],
-    )
-    def test_an_engine_weights_export_is_refused_without_weight_updates(self, tmp_path, overrides, flag):
-        """Without a weight update the export of a step would never be written, and its commit would wait forever."""
-        with pytest.raises(ValueError, match=flag):
-            prepare_args(_validation_args(save_engine_weights_interval=2, hf_checkpoint=str(tmp_path), **overrides))
-
-    @pytest.mark.parametrize(
-        "overrides, message",
-        [
-            ({"colocate": False}, "non-colocated 'broadcast'"),
-            ({"colocate": False, "update_weight_transfer_mode": "p2p"}, "non-colocated 'p2p'"),
-            ({"colocate": False, "train_backend": "megatron"}, "non-colocated 'broadcast'"),
-            ({"train_backend": "torchtitan", "update_weight_transfer_mode": "ici"}, "drops experts"),
-        ],
-    )
-    def test_an_engine_weights_export_the_weight_update_cannot_produce_is_refused(self, tmp_path, overrides, message):
-        """Each export would fail at runtime: a long run would commit every step without engine weights."""
-        with pytest.raises(ValueError, match=message):
-            prepare_args(_validation_args(save_engine_weights_interval=2, hf_checkpoint=str(tmp_path), **overrides))
-
-    @pytest.mark.parametrize(
-        "overrides",
-        [
-            {"colocate": False, "train_backend": "megatron", "megatron_to_hf_mode": "bridge"},
-            {"colocate": False, "train_backend": "fsdp", "update_weight_transfer_mode": "ici"},
-        ],
-    )
-    def test_a_full_gather_without_colocation_passes(self, tmp_path, overrides):
-        prepare_args(_validation_args(save_engine_weights_interval=2, hf_checkpoint=str(tmp_path), **overrides))
-
-    def test_a_supported_run_passes(self, tmp_path):
-        prepare_args(_validation_args(save_engine_weights_interval=2, hf_checkpoint=str(tmp_path)))
-
 
 def test_the_plugin_flags_parse_and_point_the_load_at_the_newest_committed_step(tmp_path):
-    """The engine weights interval must reach the plugin's config, and --load the committed attempt."""
+    """The plugin's own flags parse next to the core engine weights flags, and --load becomes the committed attempt."""
     save, hf_checkpoint = tmp_path / "save", tmp_path / "hf"
     hf_checkpoint.mkdir()
     (hf_checkpoint / "config.json").write_text(
@@ -245,7 +171,7 @@ def test_the_plugin_flags_parse_and_point_the_load_at_the_newest_committed_step(
         "--colocate",
     )
 
-    assert config.custom_checkpointer_path.config.save_engine_weights_interval == 2
+    assert config.save_engine_weights_interval == 2
     assert config.load == str(save / "step_000000003" / "run-000")
 
 
