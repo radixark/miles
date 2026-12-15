@@ -198,7 +198,7 @@ class WeightUpdater:
                 split_by_index=not self._hf_weight_iterator.placement.spread_across_replicas,
             )
         else:
-            self._weights_export = self.protocol.engine_weights_writer(export_dir, export_format)
+            self._weights_export = self.protocol.engine_weights_writer(Path(export_dir), export_format)
         return self._weights_export
 
     def _sync(self, weight_version: int, writer: EngineWeightsWriter | None) -> None:

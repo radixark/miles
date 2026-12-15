@@ -426,6 +426,7 @@ def _export_args(tmp_path, **overrides) -> SimpleNamespace:
             "http_lora_ship": "path",
             "train_backend": "megatron",
             "custom_checkpointer_path": None,
+            "megatron_config": None,
             **overrides,
         }
     )
@@ -476,6 +477,11 @@ class TestExportArgs:
         validate_engine_weights_export_args(
             _export_args(tmp_path, train_backend=backend, custom_checkpointer_path="checkpoint_service.plugin")
         )
+
+    def test_the_default_checkpointer_exports_only_beside_its_own_iter_dirs(self, tmp_path):
+        """--megatron-config trainers save under <save>/trainers/<trainer_id>, not beside iter_N/weights."""
+        with pytest.raises(ValueError, match="--megatron-config trainers save under"):
+            validate_engine_weights_export_args(_export_args(tmp_path, megatron_config="trainers.yaml"))
 
     def test_a_lora_run_is_refused(self, tmp_path):
         """A LoRA update streams the adapter, so the export would hold the base weights without it."""
