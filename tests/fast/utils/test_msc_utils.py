@@ -204,8 +204,8 @@ class TestMscHfCheckpointsAreRejected:
 
     @pytest.mark.parametrize(
         "path,extra",
-        [("run", []), ("run/iter_0000003", []), ("run", ["--ref-ckpt-step", "3"])],
-        ids=["tracked", "iteration-dir", "selected-step"],
+        [("run", []), ("run", ["--ref-ckpt-step", "3"])],
+        ids=["tracked", "selected-step"],
     )
     def test_a_megatron_msc_ref_load_passes(self, bucket, path, extra):
         root, url = bucket
@@ -214,6 +214,15 @@ class TestMscHfCheckpointsAreRejected:
             (root / "run" / "latest_checkpointed_iteration.txt").unlink()
 
         _validated(["--enable-msc", "--ref-load", f"{url}/{path}", *extra])
+
+    @pytest.mark.parametrize("extra", [[], ["--ref-ckpt-step", "3"]], ids=["no-step", "selected-step"])
+    def test_an_iteration_dir_msc_ref_load_is_rejected(self, bucket, extra):
+        """Megatron reads the tracker under --ref-load, so an iter_* directory would start from random weights."""
+        root, url = bucket
+        _write_torch_dist(root, 3, ["w"])
+
+        with pytest.raises(ValueError, match="single iteration directory"):
+            _validated(["--enable-msc", "--ref-load", f"{url}/run/iter_0000003", *extra])
 
 
 class TestEnableMegatronMsc:

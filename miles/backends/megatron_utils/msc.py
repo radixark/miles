@@ -44,7 +44,13 @@ def validate_msc_checkpoint_args(args) -> None:
                 )
         ref_load = trainer.overrides.get("ref_load", args.ref_load)
         require_enable_msc(f"{name} ref_load", ref_load, args)
-        if is_msc_path(ref_load or "") and not _is_megatron_checkpoint_location(ref_load, args.ref_ckpt_step):
+        if is_msc_path(ref_load or "") and re.fullmatch(r"iter_\d{7}", ref_load.rstrip("/").rsplit("/", 1)[-1]):
+            raise ValueError(
+                f"{name} ref_load {ref_load} is a single iteration directory: Megatron looks for the tracker "
+                "inside it, finds none and starts from random weights. Pass the checkpoint directory that holds "
+                "it, and --ref-ckpt-step to select the step."
+            )
+        if is_msc_path(ref_load or "") and not has_megatron_checkpoint(ref_load, args.ref_ckpt_step):
             reject_msc_hf_checkpoint(f"{name} ref_load", ref_load)
 
 
@@ -57,14 +63,6 @@ def reject_msc_hf_checkpoint(flag: str, path: str | Path) -> None:
             "latest_checkpointed_iteration.txt or iter_XXXXXXX directory); only Megatron torch_dist "
             "checkpoints are read from msc://, so an HF checkpoint must be on a local path."
         )
-
-
-def _is_megatron_checkpoint_location(path: str, ckpt_step: int | None) -> bool:
-    """What ``load_checkpoint`` hands to Megatron rather than the HF loaders: a tracked checkpoint
-    directory, the selected ``iter_*`` step under it, or an ``iter_*`` directory itself."""
-    return bool(re.fullmatch(r"iter_\d{7}", path.rstrip("/").rsplit("/", 1)[-1])) or has_megatron_checkpoint(
-        path, ckpt_step
-    )
 
 
 def enable_megatron_msc(args) -> None:
