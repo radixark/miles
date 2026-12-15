@@ -147,6 +147,15 @@ class DebugConfig(BaseConfig):
             )
         ),
     ] = None
+    check_weight_update_replay_timeout: A[
+        float,
+        Arg(
+            help=(
+                "Seconds allowed for one --check-weight-update-replay-dir check: two kernel-state checksums of every "
+                "updated engine and one reload from disk."
+            )
+        ),
+    ] = 1800.0
     check_weight_update_selector: A[
         str | None,
         Arg(

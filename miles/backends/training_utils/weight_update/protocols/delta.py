@@ -146,9 +146,6 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
             )
             self.is_sender = replica_rank == 0
         self._publishes = self.is_sender or not placement.gather_ep
-        every_rank_publishes = placement.spread_across_replicas or not placement.gather_ep
-        # Pinned staging buffers are sized from a host-memory budget; when every rank publishes, the ranks split it.
-        self._pinned_budget = _PINNED_BUDGET_BYTES // (dist.get_world_size() if every_rank_publishes else 1)
 
     def begin_sync(self, weight_version: int, iter_buckets) -> bool:
         # Capture the HF baseline before the first publication.
@@ -263,6 +260,11 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                 local_error = error
 
         _raise_if_validation_failed(local_error, phase="baseline")
+        # Pinned staging buffers are sized from a host-memory budget, split among the ranks that publish a tensor:
+        # an iterator may yield nothing on a rank its placement would let publish.
+        num_publishing = torch.tensor([int(bool(self._snapshot))])
+        dist.all_reduce(num_publishing, group=get_gloo_group())
+        self._pinned_budget = _PINNED_BUDGET_BYTES // max(1, int(num_publishing.item()))
 
         if dist.get_rank() == 0:
             check_weight_sync_results(async_utils.wait_futures(pulls), is_lora=False)

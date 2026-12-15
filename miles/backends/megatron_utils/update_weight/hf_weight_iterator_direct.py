@@ -14,7 +14,11 @@ from tqdm import tqdm
 from miles.backends.megatron_utils.lora.native import export_lora_hf_named
 from miles.backends.megatron_utils.lora.native.modules.linear import iter_adapters, iter_slot_adapters
 from miles.backends.megatron_utils.lora.slots import slice_lora_to_rank
-from miles.backends.megatron_utils.megatron_to_hf import convert_to_hf
+from miles.backends.megatron_utils.megatron_to_hf import (
+    conversion_piece_group,
+    convert_to_hf,
+    pending_conversion_pieces,
+)
 from miles.backends.megatron_utils.named_weights import named_params_and_buffers
 from miles.backends.megatron_utils.sglang import monkey_patch_torch_reductions
 from miles.backends.megatron_utils.update_weight.expert_gather import ExpertGather
@@ -73,6 +77,8 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             # Megatron param name (HF name for an expert gathered after conversion) -> replica that yields it,
             # filled on the first pass and kept for every later one.
             self._replica_of_param: dict[str, int] = {}
+            # first pass: piece group -> its params converted so far, until the param that builds the tensor
+            self._pending_pieces: dict[str, list[str]] = {}
             # Replica -> global rank, for the replicas of this rank's TP group: once a tensor's replica is known,
             # its TP shards go to that rank alone.
             self._rank_of_tp_replica: dict[int, int] = {}
@@ -183,6 +189,8 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
                 del named_params
             pbar.update(1)
         pbar.close()
+        # a piece left over means its tensor was never built, and so never sent
+        assert not (pending := pending_conversion_pieces()), f"converted pieces of {pending} without their tensor"
         # the checkpoint towers are the same on every rank: one replica yields them
         yield from _iter_mm_tower_units(
             self.args,
@@ -241,8 +249,15 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             if name not in self._replica_of_param:
                 # The assignment needs the HF names and sizes, so the first pass converts on every replica.
                 (unit,) = self._convert_to_hf_param_units([(name, param)])
-                self._replica_of_param[name] = self._replica_spread.assign(unit)
-                if self._replica_of_param[name] == self._replica_rank:
+                group = conversion_piece_group(name)
+                if not unit and group is not None:
+                    # a piece takes the replica of the param that builds its tensor, so that replica holds them all
+                    self._pending_pieces.setdefault(group, []).append(name)
+                    continue
+                replica = self._replica_spread.assign(unit)
+                for piece in [*self._pending_pieces.pop(group, []), name]:
+                    self._replica_of_param[piece] = replica
+                if replica == self._replica_rank:
                     yield unit
             elif self._replica_of_param[name] == self._replica_rank:
                 yield from self._convert_to_hf_param_units([(name, param)])
