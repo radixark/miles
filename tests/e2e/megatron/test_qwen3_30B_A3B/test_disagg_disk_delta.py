@@ -39,6 +39,8 @@ CASE = CaseConfig(
     extra_args=(
         "--update-weight-disk-dir /root/delta-updates-moe "
         "--update-weight-local-checkpoint-dir /root/delta-local-ckpt-moe "
+        # the only CI run where trainer ranks publish the routed experts they hold; check it against a reload
+        "--check-weight-update-replay-dir /root/delta-replay-check-moe "
         # with no entropy term the first steps train with zero loss, so every delta would be empty
         "--entropy-coef 0.01 "
     ),
