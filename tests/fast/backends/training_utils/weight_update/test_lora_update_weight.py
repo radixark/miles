@@ -69,7 +69,6 @@ class TestWeightUpdaterLoraConfig:
     def _make_updater(self, *, is_lora, lora_sync_config, args=None):
         protocol = MagicMock()
         protocol.supports_lora = True
-        protocol.exports_with_checkpoint = False
         with patch(f"{_UPDATER_MODULE}.get_weight_transfer_protocol", return_value=protocol):
             return WeightUpdater(
                 args or Namespace(),

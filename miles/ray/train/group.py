@@ -12,7 +12,7 @@ from miles.backends.megatron_utils.megatron_config import CRITIC_ROLE
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
-from miles.backends.training_utils.weight_update.weights_export import WeightsExport
+from miles.backends.training_utils.weight_update.weights_export import HF_FORMAT, WeightsExport
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.specs.train import compute_trainer_pool_id
 from miles.ray.train.cell import TrainerCell
@@ -458,7 +458,13 @@ class TrainerController:
                 state="failed", files={}, error=f"cell {cell.cell_id} lost the export into {export_dir}"
             )
         else:
-            no_export = WeightsExport(state="failed", files={}, error=f"a rank ran no export into {export_dir}")
+            ran = [share for share in shares if share is not None]
+            no_export = WeightsExport(
+                state="failed",
+                files={},
+                error=f"a rank ran no export into {export_dir}",
+                format=ran[0].format if ran else HF_FORMAT,
+            )
             export = WeightsExport.merge([no_export if share is None else share for share in shares])
         if export.state != "writing":
             self._weights_export = None
