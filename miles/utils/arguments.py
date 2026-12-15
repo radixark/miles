@@ -2553,6 +2553,8 @@ def _maybe_apply_dumper_overrides(args: argparse.Namespace) -> None:
     args.eval_interval = None
     args.save = None
     args.save_interval = None
+    # the engine weights export is a part of a save
+    args.save_engine_weights_interval = None
     if args.train_backend == "megatron":
         args.save_retain_interval = None
 
