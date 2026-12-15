@@ -984,6 +984,7 @@ def test_torch_native_actor_fetches_mrope_positions_into_microbatch(monkeypatch)
 @pytest.mark.parametrize("optimizer_cpu_offload", [False, True])
 def test_offload_moves_frozen_vision_towers(monkeypatch, optimizer_cpu_offload):
     """sleep/wake_up must move the frozen vision tower even though it lives outside the decoder module tree."""
+    pytest.importorskip("torchtitan")
     from miles.backends.torchtitan_utils import actor as titan_actor
     from miles.backends.training_utils.torch_native import actor as native_actor
 
