@@ -8,9 +8,12 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, closed]
   schedule:
-    # All scheduled runs use UTC. Saturday's weekly full CI replaces nightly.
-    - cron: '0 15 * * 0-5'
+    # All scheduled runs use UTC. tests/ci/ci_policy.py::SCHEDULE_POLICIES maps each cron to its
+    # cadence, cluster-backend label and skipped stages: nightly on weekdays, weekly scope on the weekend.
+    - cron: '0 15 * * 1,3,5'
+    - cron: '0 15 * * 2,4'
     - cron: '0 15 * * 6'
+    - cron: '0 15 * * 0'
   workflow_dispatch:
     inputs:
       infinite_run:
@@ -41,6 +44,15 @@ on:
         required: false
         type: string
         default: 'dev'
+      labels:
+        description: 'PR labels to select as, e.g. "nightly run-on-ray"; run-ci-all selects every label'
+        required: true
+        type: string
+      stages:
+        description: 'CUDA stages to run, e.g. "stage-c-8-gpu-h200" (empty: every stage)'
+        required: false
+        type: string
+        default: ''
   workflow_call:
     inputs:
       ref:
@@ -79,8 +91,7 @@ concurrency:
 # skip list and bypass output for their job-level gates.
 #
 # Trigger type is not policy: each scheduled cron maps to an explicit cadence,
-# while workflow_dispatch remains a regular manual operation with no implicit
-# domain scope.
+# while workflow_dispatch selects as a PR carrying its required `labels` input.
 
 jobs:
   resolve-ci-policy:
@@ -127,6 +138,8 @@ jobs:
           # workflow_call inherits the caller's event_name, so the cadence must
           # be passed explicitly rather than inferred from the trigger.
           CADENCE_OVERRIDE: ${{ inputs.cadence || '' }}
+          DISPATCH_LABELS: ${{ inputs.labels || '' }}
+          DISPATCH_STAGES: ${{ inputs.stages || '' }}
           CHANGED_FILES_PATH: ${{ runner.temp }}/changed-files.z
         run: python -m tests.ci.ci_policy
 
@@ -276,7 +289,6 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}
     secrets: inherit
 
   stage-c-8-gpu-h100:
@@ -302,9 +314,10 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}
     secrets: inherit
 
+  # A Kubernetes runner holds one node and runs one shard at a time. Each shard runs on one cluster
+  # backend: one the run asks for, or another for the tests that cannot run on it (run_suite.py).
   stage-c-8-gpu-h200:
     needs: [resolve-ci-policy, resolve-ci-image-amd64, stage-a-cpu]
     if: |
@@ -317,10 +330,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition_id: ${{ fromJSON(needs.resolve-ci-policy.outputs.cadence == 'regular' && '[0,1,2,3]' || '[0,1,2,3,4]') }}
-    uses: ./.github/workflows/_run-ci.yml
+        partition_id: ${{ fromJSON(needs.resolve-ci-policy.outputs.cadence == 'regular' && '[0,1,2,3]' || '[0,1,2,3,4,5]') }}
+    uses: ./.github/workflows/_run-ci-k8s.yml
     with:
-      runs_on: '["h200", "8gpu"]'
+      runs_on: '["k8s"]'
+      num_gpus: 8
       container_image: ${{ needs.resolve-ci-image-amd64.outputs.container_image }}
       ref: ${{ inputs.ref || '' }}
       execute_command: >-
@@ -328,34 +342,6 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}
-    secrets: inherit
-
-  # One runner on one node: every shard queues behind the previous one.
-  stage-c-8-gpu-h200-k8s:
-    needs: [resolve-ci-policy, resolve-ci-image-amd64, stage-a-cpu]
-    if: |
-      always() && !cancelled() &&
-      needs.resolve-ci-policy.result == 'success' &&
-      needs.resolve-ci-image-amd64.result == 'success' &&
-      !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-8-gpu-h200-k8s') &&
-      (needs.stage-a-cpu.result == 'success' ||
-        needs.resolve-ci-policy.outputs.bypass_fastfail == 'true')
-    strategy:
-      fail-fast: false
-      matrix:
-        partition_id: ${{ fromJSON(needs.resolve-ci-policy.outputs.cadence == 'regular' && '[0,1]' || '[0,1,2]') }}
-    uses: ./.github/workflows/_run-ci-k8s.yml
-    with:
-      runs_on: '["k8s"]'
-      container_image: ${{ needs.resolve-ci-image-amd64.outputs.container_image }}
-      ref: ${{ inputs.ref || '' }}
-      execute_command: >-
-        python tests/ci/run_suite.py --hw cuda --suite stage-c-8-gpu-h200-k8s
-        --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
-        --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
-        --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}
     secrets: inherit
 
   stage-c-4-gpu-h200:
@@ -383,7 +369,6 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}
     secrets: inherit
 
   stage-c-2-gpu-h200:
@@ -409,7 +394,6 @@ jobs:
         --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
         --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
         --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-        ${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}
     secrets: inherit
 
   # Select both B200 suites into one pool of independently runnable tests.
@@ -429,7 +413,6 @@ jobs:
       ref: ${{ inputs.ref || '' }}
       cadence: ${{ needs.resolve-ci-policy.outputs.cadence }}
       raw_labels: ${{ needs.resolve-ci-policy.outputs.raw_labels }}
-      match_all_labels: ${{ github.event_name == 'workflow_dispatch' }}
       run_8_gpu: ${{ !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-8-gpu-b200') }}
       run_4_gpu: ${{ !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-4-gpu-b200') }}
     secrets: inherit

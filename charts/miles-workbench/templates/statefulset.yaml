@@ -35,7 +35,8 @@ spec:
           {{- . | nindent 10 }}
           {{- end }}
           resources:
-            {{- toYaml .Values.resources | nindent 12 }}
+            {{- include "miles-workbench.resources" . | nindent 12 }}
+          {{- $holdsGpus := include "miles-workbench.holdsGpus" . }}
           {{- $mounts := include "miles-common.volumeMounts" . | trim }}
           volumeMounts:
             - name: {{ include "miles-workbench.infraValuesVolumeName" . | quote }}
@@ -43,10 +44,20 @@ spec:
             {{- with $mounts }}
             {{- . | nindent 12 }}
             {{- end }}
+            {{- if $holdsGpus }}
+            {{- with include "miles-common.shmVolumeMount" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- end }}
       volumes:
         - name: {{ include "miles-workbench.infraValuesVolumeName" . | quote }}
           configMap:
             name: {{ include "miles-workbench.infraConfigMapName" . | quote }}
         {{- with include "miles-common.volumes" . }}
         {{- . | nindent 8 }}
+        {{- end }}
+        {{- if $holdsGpus }}
+        {{- with include "miles-common.shmVolume" . }}
+        {{- . | nindent 8 }}
+        {{- end }}
         {{- end }}
