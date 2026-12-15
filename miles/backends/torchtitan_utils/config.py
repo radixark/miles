@@ -570,10 +570,16 @@ def _checkpointer_config(args: TrainerConfig, *, dump_subdir: str, with_lora: bo
     save_mode = dict(async_mode="async", interval=1) if args.backend.async_save else dict(async_mode="disabled")
     if resume_from is None:
         return TiedCheckpointManager.Config(
-            last_save_model_only=False, initial_load_model_only=True, initial_load_in_hf=True, **save_mode
+            last_save_model_only=False,
+            initial_load_model_only=True,
+            initial_load_in_hf=True,
+            hf_pread_reader=args.backend.titan_hf_pread_reader,
+            dist_timeout_minutes=args.backend.distributed_timeout_minutes,
+            **save_mode,
         )
     return TiedCheckpointManager.Config(
         last_save_model_only=False,
+        dist_timeout_minutes=args.backend.distributed_timeout_minutes,
         initial_load_path=resume_from,
         initial_load_model_only=False,
         initial_load_in_hf=False,
