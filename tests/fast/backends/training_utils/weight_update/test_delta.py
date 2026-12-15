@@ -246,7 +246,9 @@ def _bytes(tensor: torch.Tensor) -> bytes:
     return tensor.reshape(-1).view(torch.uint8).numpy().tobytes()
 
 
-def _publish_with_experts_left_on_their_ranks(rank: int, world_size: int, port: int, *, tmp_path: Path) -> None:
+def _publish_with_experts_left_on_their_ranks(
+    rank: int, world_size: int, port: int, *, tmp_path: Path, experts_left_on_ranks: bool = True
+) -> None:
     init_gloo(rank, world_size, port=port)
     baseline = {"dense": torch.zeros(4), **{f"experts.{r}": torch.zeros(4) for r in range(world_size)}}
     updated = {name: tensor + 1 + index for index, (name, tensor) in enumerate(baseline.items())}
@@ -264,7 +266,10 @@ def _publish_with_experts_left_on_their_ranks(rank: int, world_size: int, port: 
     def iter_buckets(*, materialize: bool):
         if materialize:
             yield [("dense", updated["dense"])]
-        yield [(f"experts.{rank}", updated[f"experts.{rank}"])]
+            if not experts_left_on_ranks:
+                yield [(f"experts.{r}", updated[f"experts.{r}"]) for r in range(world_size)]
+        if experts_left_on_ranks:
+            yield [(f"experts.{rank}", updated[f"experts.{rank}"])]
 
     torch_empty = torch.empty
 
@@ -284,7 +289,12 @@ def _publish_with_experts_left_on_their_ranks(rank: int, world_size: int, port: 
         protocol.after_base_weights()
         protocol.finalize(weight_version=1)
 
-    assert set(protocol._snapshot) == ({"dense"} if rank == 0 else set()) | {f"experts.{rank}"}
+    if experts_left_on_ranks:
+        assert set(protocol._snapshot) == ({"dense"} if rank == 0 else set()) | {f"experts.{rank}"}
+    else:
+        assert set(protocol._snapshot) == (set(baseline) if rank == 0 else set())
+    # only the ranks that publish a tensor share the pinned staging budget
+    assert protocol._pinned_budget == (32 << 30) // (world_size if experts_left_on_ranks else 1)
     if rank == 0:
         assert receiver.weights == {name: bytearray(_bytes(tensor)) for name, tensor in updated.items()}
         assert protocol.update_weight_metrics["perf/update_weights_density"] > 0
@@ -296,6 +306,14 @@ def test_each_rank_publishes_the_experts_it_holds(tmp_path: Path) -> None:
     run_multiprocess(partial(_publish_with_experts_left_on_their_ranks, tmp_path=tmp_path), world_size=2)
 
 
+def test_a_rank_whose_iterator_yields_nothing_leaves_the_pinned_budget_to_the_sender(tmp_path: Path) -> None:
+    """An FSDP or torchtitan iterator keeps gather_ep=False yet yields nothing on a non-sender."""
+    run_multiprocess(
+        partial(_publish_with_experts_left_on_their_ranks, tmp_path=tmp_path, experts_left_on_ranks=False),
+        world_size=2,
+    )
+
+
 @pytest.mark.parametrize(("gather_ep", "publishes"), [(False, True), (True, False)])
 def test_a_rank_past_the_first_of_its_replica_set_publishes_only_ungathered_experts(
     tmp_path: Path, gather_ep: bool, publishes: bool
@@ -304,8 +322,6 @@ def test_a_rank_past_the_first_of_its_replica_set_publishes_only_ungathered_expe
 
     assert not protocol.is_sender
     assert protocol._publishes == publishes
-    # four publishing ranks share the pinned staging budget one sender has to itself
-    assert protocol._pinned_budget == (32 << 30) // (4 if publishes else 1)
 
 
 def test_every_rank_takes_its_share_of_spread_tensors(tmp_path: Path) -> None:
@@ -315,16 +331,14 @@ def test_every_rank_takes_its_share_of_spread_tensors(tmp_path: Path) -> None:
 
     assert protocol.is_sender
     assert protocol._publishes
-    assert protocol._pinned_budget == (32 << 30) // 4
 
 
-def test_spread_tensors_split_the_pinned_budget_even_with_gathered_experts(tmp_path: Path) -> None:
+def test_spread_tensors_make_every_rank_a_sender_even_with_gathered_experts(tmp_path: Path) -> None:
     placement = WeightUpdatePlacement(gather_pp=False, gather_ep=True, spread_across_replicas=True)
 
     protocol = _connect(tmp_path, placement, replica_rank=1)
 
     assert protocol.is_sender
-    assert protocol._pinned_budget == (32 << 30) // 4
 
 
 def _connect(tmp_path: Path, placement: WeightUpdatePlacement, *, replica_rank: int) -> UpdateWeightFromDiskDelta:
