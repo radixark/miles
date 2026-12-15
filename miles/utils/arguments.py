@@ -28,6 +28,7 @@ from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfi
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
+from miles.backends.training_utils.weight_update.protocol_registry import CUSTOM_MODE, validate_weight_transfer_mode
 from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
@@ -1288,10 +1289,7 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
 
 
 def miles_validate_args(args):
-    from miles.backends.training_utils.weight_update.protocol_registry import (
-        CUSTOM_MODE,
-        validate_weight_transfer_mode,
-    )
+    from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
     if args.custom_config_path:
@@ -1881,7 +1879,7 @@ def miles_validate_args(args):
         )
 
     if args.update_weight_transfer_mode == CUSTOM_MODE:
-        load_function(args.custom_weight_transfer_protocol_path).validate_args(args)
+        get_weight_transfer_protocol_class(args).validate_args(args)
 
     if args.colocate:
         if args.offload_train is None:
