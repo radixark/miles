@@ -17,7 +17,6 @@ from miles.backends.megatron_utils.megatron_config import (
     CRITIC_ROLE,
     MegatronTrainerConfig,
     compute_trainer_checkpoint_dir,
-    has_megatron_checkpoint,
     resolve_megatron_config,
     resolve_mtp_num_layers,
 )
@@ -1824,20 +1823,6 @@ def miles_validate_args(args):
             "--update-weight-transfer-mode=disk-delta requires --hf-checkpoint to be a local directory: "
             "the baseline snapshot is seeded from its safetensors bytes."
         )
-        if has_megatron_checkpoint(
-            args.requested_load,
-            ckpt_step=(
-                getattr(args, "ckpt_step", None) if args.load == args.requested_load else None
-            ),  # config-access-exempt: native backend parsers do not define the Megatron step selector
-        ):
-            from sglang.srt.managers import io_struct
-
-            # An sglang without stream_id drops it and keeps the previous run's local checkpoint, serving stale bytes.
-            if "stream_id" not in io_struct.PullWeightsReqInput.__struct_fields__:
-                raise ValueError(
-                    "--update-weight-transfer-mode=disk-delta resuming from a training checkpoint needs an sglang "
-                    f"whose /pull_weights accepts stream_id (sgl-project/sglang#56458). Requested --load={args.requested_load}."
-                )
 
     if args.update_weight_transfer_mode == "tpu-sync":
         assert (
