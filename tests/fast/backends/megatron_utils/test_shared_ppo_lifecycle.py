@@ -282,6 +282,7 @@ def test_save_model_does_not_manage_lifecycle(actor_module, monkeypatch):
     worker = object.__new__(actor_module.MegatronTrainRayActor)
     worker._config_snapshot_train_recorded = True
     worker.args = make_trainer_args(
+        save="/ckpt",
         async_save=False,
         custom_megatron_post_save_hook_path=None,
         debug_rollout_only=False,
@@ -325,6 +326,7 @@ def test_force_sync_save_overlaps_hf_export_with_async_checkpoint(actor_module, 
     worker = object.__new__(actor_module.MegatronTrainRayActor)
     worker._config_snapshot_train_recorded = True
     worker.args = make_trainer_args(
+        save="/checkpoints",
         async_save=True,
         custom_megatron_post_save_hook_path=None,
         debug_rollout_only=False,
