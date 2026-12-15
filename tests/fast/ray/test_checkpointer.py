@@ -223,6 +223,35 @@ class TestEngineWeightsExport:
         assert not export_dir.exists()
         assert "engine weights export into" in caplog.text
 
+    async def test_pruning_waits_for_the_export_still_writing_into_an_older_step(self, tmp_path, monkeypatch):
+        """With --keep-recent-checkpoints 1 saving a step prunes the one before, which an export may still fill."""
+        args, checkpointer, exporter = self._setup(tmp_path)
+        args.keep_recent_checkpoints = 1
+        writing_at_prune = []
+        monkeypatch.setattr(
+            checkpointer_module.checkpoint_decay,
+            "prune_checkpoints",
+            lambda *a, **k: writing_at_prune.append(exporter.writing),
+        )
+        await self._update(checkpointer, exporter, 1)
+
+        await checkpointer.after_train(3)
+
+        assert writing_at_prune == [False]
+
+    async def test_an_export_that_cannot_start_is_skipped_and_never_raised(self, tmp_path, monkeypatch, caplog):
+        args, checkpointer, exporter = self._setup(tmp_path)
+
+        def no_space(weights_dir, *, hf_checkpoint):
+            weights_dir.mkdir(parents=True)
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(checkpointer_module, "prepare_engine_weights_dir", no_space)
+
+        assert await self._update(checkpointer, exporter, 1) is None
+        assert not (Path(args.save) / "iter_0000001" / "weights").exists()
+        assert "could not start" in caplog.text
+
     async def test_a_step_exported_again_replaces_the_old_export(self, tmp_path):
         """A rollback saves the step again, so its old export no longer matches the checkpoint."""
         _, checkpointer, exporter = self._setup(tmp_path)
