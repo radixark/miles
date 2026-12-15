@@ -33,7 +33,7 @@ from miles.utils.workers.rpc.common.metadata import declared_concurrency_groups
 from miles.utils.workers.serving.serve_actor import ServeActor
 from miles.utils.workers.types import WorkerCommBackend
 from miles.utils.workers.worker_info import WorkerInfo
-from miles.utils.workers.worker_manager.runtime import WorkerProcess
+from miles.utils.workers.worker_manager.runtime import GpuSlotRef, WorkerProcess, WorkerRuntime
 from miles.utils.workers.worker_provider.base import CellInfo
 from miles.utils.workers.worker_spec import (
     RPC_PORT_NAME,
@@ -104,6 +104,7 @@ class RayWorkerManager:
 
         self.scaling = ScalingConfig.slice_from(args)
         self.comm_backend = comm_backend
+        self.runtime = RayWorkerRuntime(pgs=pgs)
         # set in every worker on top of its spec's env, e.g. what run observers need; never secrets
         self.worker_env = dict(worker_env or {})
         self.report_process_ends = report_process_ends
@@ -296,6 +297,9 @@ class _CellManager(Generic[SpecT]):
         if self.actors is None:
             return
         await self._for_all_actors(lambda a: a.stop(report_process_end=report_process_end))
+        # only a cell that still holds processes has anything to release
+        if processes := [a.process for a in self.actors if a.process is not None]:
+            await self.manager.runtime.release_cell(processes=processes)
         self.actors = None
 
     async def _scan_liveness_forever(self, generation: int) -> None:
@@ -446,7 +450,7 @@ class _BaseActorManager(Generic[SpecT]):
             runtime_env={"env_vars": {**self.manager.worker_env, **self.spec.env_var(self.launch_context)}},
             **(compute_ray_pin_head_options() if scheduling.pin_to_head else {}),
         ).remote(**ctor_kwargs)
-        return _RayWorkerProcess(actor_handle)
+        return _RayWorkerProcess(actor_handle, name=self.name)
 
     async def probe_is_dead(self) -> bool:
         if self.process is None:
@@ -461,12 +465,7 @@ class _BaseActorManager(Generic[SpecT]):
         # only at the run's end: a stop holds the membership lock, so mid-run a stuck worker would block recovery
         if report_process_end:
             await self._report_process_end()
-
-        try:
-            ray.kill(self.process.native_handle)
-            logger.info(f"Killed actor {self.name}")
-        except Exception as e:
-            logger.warning(f"Failed to kill actor {self.name} ({e})")
+        await self.manager.runtime.kill_worker(self.process)
 
     async def _shutdown_gracefully(self) -> None:
         pass
@@ -490,13 +489,19 @@ class _BaseActorManager(Generic[SpecT]):
         return self.parent.generation
 
     @property
-    def gpu_ids(self) -> list[int]:
+    def _gpu_slots(self) -> GpuSlotRef | None:
         scheduling = self.spec.scheduling(self.manager.scaling)
         if (pg_name := scheduling.pg_name) is None:
+            return None
+        return GpuSlotRef(
+            layout_name=pg_name, first_slot_index=self.gpu_slot_index, num_slots=scheduling.num_gpu_slots_per_worker
+        )
+
+    @property
+    def gpu_ids(self) -> list[int]:
+        if (slots := self._gpu_slots) is None:
             return []
-        pg = self.manager.pgs[pg_name]
-        base_gpu_id = int(pg.pg_reordered_gpu_ids[self.gpu_slot_index])
-        return list(range(base_gpu_id, base_gpu_id + scheduling.num_gpu_slots_per_worker))
+        return self.manager.runtime.physical_gpu_ids(slots)
 
     @property
     def master_mode_addrs(self) -> NamedHostAndPorts:
@@ -667,9 +672,29 @@ async def _gather_or_raise(coros: list[Coroutine[Any, Any, None]]) -> None:
             raise result
 
 
+class RayWorkerRuntime(WorkerRuntime):
+    def __init__(self, *, pgs: dict[str, PlacementGroupInfo]) -> None:
+        self._pgs = pgs
+
+    async def kill_worker(self, process: WorkerProcess) -> None:
+        try:
+            ray.kill(process.native_handle)
+            logger.info(f"Killed actor {process.name}")
+        except Exception as e:
+            logger.warning(f"Failed to kill actor {process.name} ({e})")
+
+    async def release_cell(self, *, processes: list[WorkerProcess]) -> None:
+        pass
+
+    def physical_gpu_ids(self, slots: GpuSlotRef) -> list[int]:
+        base_gpu_id = int(self._pgs[slots.layout_name].pg_reordered_gpu_ids[slots.first_slot_index])
+        return list(range(base_gpu_id, base_gpu_id + slots.num_slots))
+
+
 class _RayWorkerProcess(WorkerProcess):
-    def __init__(self, actor_handle: ray.actor.ActorHandle) -> None:
+    def __init__(self, actor_handle: ray.actor.ActorHandle, *, name: str) -> None:
         self._actor_handle = actor_handle
+        self.name = name
 
     async def call(self, method: str, /, **kwargs: Any) -> Any:
         return await getattr(self._actor_handle, method).remote(

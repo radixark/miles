@@ -7,7 +7,17 @@ processes on the gpus the manager picked for them, talk to them, and take them d
 from __future__ import annotations
 
 import abc
+from dataclasses import dataclass
 from typing import Any
+
+
+@dataclass(frozen=True, kw_only=True)
+class GpuSlotRef:
+    """A run of consecutive logical gpu slots of one named layout ("actor", "rollout", ...)."""
+
+    layout_name: str
+    first_slot_index: int
+    num_slots: int
 
 
 class WorkerProcess(abc.ABC):
@@ -26,3 +36,19 @@ class WorkerProcess(abc.ABC):
     @abc.abstractmethod
     def native_handle(self) -> Any:
         """What a driver of this backend calls the worker through natively, e.g. a ray ActorHandle."""
+
+
+class WorkerRuntime(abc.ABC):
+    @abc.abstractmethod
+    async def kill_worker(self, process: WorkerProcess) -> None:
+        """Take one worker down as soon as it is done shutting down, without waiting for its peers; never raises.
+
+        A runtime whose workers can only stop together, as a whole cell, may leave it to ``release_cell``."""
+
+    @abc.abstractmethod
+    async def release_cell(self, *, processes: list[WorkerProcess]) -> None:
+        """Free what the cell held beyond its workers, once every one of them is killed; never raises."""
+
+    @abc.abstractmethod
+    def physical_gpu_ids(self, slots: GpuSlotRef) -> list[int]:
+        """The physical device index, on its node, of each slot of ``slots``."""
