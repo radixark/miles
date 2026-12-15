@@ -44,6 +44,43 @@ def one_rank_at_a_time():
         dist.barrier(group=get_gloo_group())
 
 
+class RanksFailedError(RuntimeError):
+    pass
+
+
+def raise_if_any_rank_failed(error: BaseException | None, *, context: str = "distributed operation") -> None:
+    if isinstance(error, RanksFailedError):
+        # every rank raised it from the same agreement; gathering it again would nest N copies of it
+        raise error
+    errors = [error]
+    if dist.is_initialized():
+        errors = [None] * dist.get_world_size()
+        # waits for every rank; a rank-local failure must not leave the others in a collective
+        dist.all_gather_object(
+            errors, None if error is None else f"{type(error).__name__}: {error}", group=get_gloo_group()
+        )
+    ranks_by_error = {}
+    for rank, e in enumerate(errors):
+        if e is not None:
+            ranks_by_error.setdefault(str(e), []).append(str(rank))
+    if ranks_by_error:
+        message = f"{context} failed: " + "; ".join(
+            f"rank {','.join(ranks)}: {e}" for e, ranks in ranks_by_error.items()
+        )
+        raise RanksFailedError(message) from error
+
+
+@contextmanager
+def agree_on_failure_context(*, context: str = "distributed operation"):
+    """Every rank leaves together: a failure on any rank raises ``RanksFailedError`` on all of them."""
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+    raise_if_any_rank_failed(error, context=context)
+
+
 # Copy from pytorch to allow creating multiple main groups.
 # https://github.com/pytorch/pytorch/blob/main/torch/distributed/distributed_c10d.py
 def init_process_group(

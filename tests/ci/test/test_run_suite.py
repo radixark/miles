@@ -39,7 +39,7 @@ from tests.ci.ci_policy import (
 )
 from tests.ci.ci_register import CIRegistry, HWBackend, collect_tests, discover_ci_files, register_cpu_ci
 from tests.ci.labels import KNOWN_LABELS
-from tests.ci.run_suite import CI_SUITES, build_cpu_pytest_cmd, filter_tests
+from tests.ci.run_suite import CI_SUITES, backend_partition, build_cpu_pytest_cmd, cluster_backend_groups, filter_tests
 from tests.ci.stage_selection import PR_GPU_STAGES
 
 register_cpu_ci(est_time=30, suite="stage-a-cpu", labels=[])
@@ -55,6 +55,7 @@ def _make(
     nightly: bool = False,
     disabled: str | None = None,
     hardware: list[str] | None = None,
+    cluster_backends: tuple[str, ...] = ("kubernetes", "ray"),
 ) -> CIRegistry:
     """Minimal `CIRegistry` factory for filter tests.
 
@@ -75,6 +76,7 @@ def _make(
         nightly=nightly,
         disabled=disabled,
         implicit=False,
+        cluster_backends=cluster_backends,
     )
 
 
@@ -272,7 +274,6 @@ class TestCISuites:
             "stage-c-2-gpu-h200",
             "stage-c-4-gpu-b200",
             "stage-c-8-gpu-b200",
-            "stage-c-8-gpu-h200-k8s",
         ]
 
     def test_rocm_suites_include_the_pr_stage(self):
@@ -476,7 +477,7 @@ class TestWorkflowScopeSeam:
     def test_every_stage_consumes_resolved_policy(self):
         workflow = self._workflow()
         commands = workflow.split("execute_command:")[1:]
-        assert len(commands) == 8, "stage inventory changed; update this lock test"
+        assert len(commands) == 7, "stage inventory changed; update this lock test"
         for block in commands:
             cmd = block.split("secrets:")[0]
             assert "--cadence ${{ needs.resolve-ci-policy.outputs.cadence }}" in cmd
@@ -541,7 +542,8 @@ class TestWorkflowScopeSeam:
     def test_cpu_and_gpu_stages_use_dedicated_reusable_workflows(self):
         workflow = self._workflow()
         assert workflow.count("uses: ./.github/workflows/_run-cpu-ci.yml") == 2
-        assert workflow.count("uses: ./.github/workflows/_run-ci.yml") == 5
+        assert workflow.count("uses: ./.github/workflows/_run-ci.yml") == 4
+        assert workflow.count("uses: ./.github/workflows/_run-ci-k8s.yml") == 1
         assert workflow.count("uses: ./.github/workflows/_run-ci-b200.yml") == 1
         # One call per PR image architecture.
         assert workflow.count("uses: ./.github/workflows/_build-pr-ci-image.yml") == 2
@@ -650,16 +652,17 @@ class TestWorkflowScopeSeam:
 
     def test_scheduled_runs_use_utc_1500(self):
         workflow = self._workflow()
-        assert "    - cron: '0 15 * * 0-5'" in workflow
-        assert "    - cron: '0 15 * * 6'" in workflow
+        for days in ("1,3,5", "2,4", "6", "0"):
+            assert f"    - cron: '0 15 * * {days}'" in workflow
         assert "timezone:" not in workflow
 
     def test_hopper_shards_are_not_throttled_before_runner_queue(self):
         assert "max-parallel:" not in self._workflow()
 
+    @pytest.mark.parametrize("cluster_backend_labels", [set(), {"run-on-ray"}])
     @pytest.mark.parametrize("cadence", [REGULAR_CADENCE, NIGHTLY_CADENCE])
     @pytest.mark.parametrize("suite", ["stage-c-8-gpu-h100", "stage-c-8-gpu-h200"])
-    def test_eight_gpu_hopper_shards_fit_runtime_budget(self, cadence, suite):
+    def test_eight_gpu_hopper_shards_fit_runtime_budget(self, cadence, suite, cluster_backend_labels):
         workflow = self._workflow()
         job = workflow.split(f"\n  {suite}:", 1)[1].split("\n  stage-", 1)[0]
         if suite == "stage-c-8-gpu-h100":
@@ -671,10 +674,11 @@ class TestWorkflowScopeSeam:
         else:
             assert (
                 "partition_id: ${{ fromJSON(needs.resolve-ci-policy.outputs.cadence == 'regular' "
-                "&& '[0,1,2,3]' || '[0,1,2,3,4]') }}"
+                "&& '[0,1,2,3]' || '[0,1,2,3,4,5]') }}"
             ) in job
-            shard_count = 4 if cadence == REGULAR_CADENCE else 5
-        policy = resolve_policy(cadence, {"run-ci-image"} if cadence == REGULAR_CADENCE else set())
+            shard_count = 4 if cadence == REGULAR_CADENCE else 6
+        scope = {"run-ci-image"} if cadence == REGULAR_CADENCE else set()
+        policy = resolve_policy(cadence, scope | cluster_backend_labels)
         tests, _ = filter_tests(
             collect_tests(discover_ci_files()),
             HWBackend.CUDA,
@@ -684,8 +688,9 @@ class TestWorkflowScopeSeam:
             dispatch_arches=policy.dispatch_arches,
             absorb=policy.absorb,
         )
+        groups = cluster_backend_groups(tests, HWBackend.CUDA, suite, policy.cluster_backends)
         loads = [
-            sum(test.est_time for test in run_suite_module.auto_partition(tests, rank, shard_count))
+            sum(test.est_time for test in backend_partition(groups, rank, shard_count)[1])
             for rank in range(shard_count)
         ]
         assert all(load > 0 for load in loads)
@@ -731,27 +736,28 @@ class TestWorkflowScopeSeam:
         assert "run_8_gpu:" in caller
         assert "run_4_gpu:" in caller
 
-    def test_dispatch_has_no_scope_input_but_runs_all_cuda_domains(self):
+    def test_dispatch_requires_labels_and_never_matches_all_labels(self):
         workflow = self._workflow()
         dispatch_inputs = workflow.split("workflow_dispatch:", 1)[1].split("permissions:", 1)[0]
         assert "ci_cadence" not in dispatch_inputs
         assert "ci_scope" not in dispatch_inputs
-        manual_scope = "${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}"
-        cuda_stages = workflow.split("  stage-b-2-gpu-h200:", 1)[1]
-        assert cuda_stages.count(manual_scope) == 6
-        assert "match_all_labels: ${{ github.event_name == 'workflow_dispatch' }}" in cuda_stages
-        assert "match_all_labels: ${{ inputs.match_all_labels }}" in self._reusable_workflow("_run-ci-b200.yml")
-        assert "${{ inputs.match_all_labels && '--match-all-labels' || '' }}" in self._reusable_workflow(
-            "_run-ci-b200-batch.yml"
-        )
+        assert "      labels:" in dispatch_inputs
+        assert "      stages:" in dispatch_inputs
+        assert "DISPATCH_LABELS: ${{ inputs.labels || '' }}" in workflow
+        assert "DISPATCH_STAGES: ${{ inputs.stages || '' }}" in workflow
+        assert "required: true" in dispatch_inputs.split("      labels:", 1)[1].split("      stages:", 1)[0]
+        for name in ("pr-test.yml", "pr-test-rocm.yml", "_run-ci-b200.yml", "_run-ci-b200-batch.yml"):
+            text = workflow if name == "pr-test.yml" else self._reusable_workflow(name)
+            assert "match-all-labels" not in text
+            assert "match_all_labels" not in text
 
     def test_gpu_gates_consume_shared_bypass_output(self):
         workflow = self._workflow()
         gpu_stages = workflow.split("  stage-b-2-gpu-h200:", 1)[1]
         bypass_gate = "needs.resolve-ci-policy.outputs.bypass_fastfail == 'true'"
-        assert gpu_stages.count(bypass_gate) == 7
-        assert gpu_stages.count("needs.resolve-ci-policy.result == 'success'") == 7
-        assert gpu_stages.count("needs.resolve-ci-image-amd64.result == 'success'") == 7
+        assert gpu_stages.count(bypass_gate) == 6
+        assert gpu_stages.count("needs.resolve-ci-policy.result == 'success'") == 6
+        assert gpu_stages.count("needs.resolve-ci-image-amd64.result == 'success'") == 6
         assert "needs.stage-a-cpu.result == 'failure'" not in gpu_stages
 
     def test_each_cuda_stage_consumes_the_fail_open_skip_list(self):
@@ -855,7 +861,10 @@ class TestRocmWorkflowScopeSeam:
         assert "checkout_ref:" not in stage
         assert "--cadence ${{ needs.resolve-ci-policy.outputs.cadence }}" in command
         assert "--labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}" in command
-        assert "${{ github.event_name == 'workflow_dispatch' && '--match-all-labels' || '' }}" in command
+        assert "--match-all-labels" not in command
+        assert "DISPATCH_LABELS: ${{ inputs.labels || '' }}" in workflow
+        assert "      labels:\n        description:" in workflow
+        assert "required: true\n        type: string\n      ci_megatron_pr" in workflow.split("      labels:", 1)[1]
         assert workflow.count("AMD_WANDB_API_KEY: ${{ secrets.AMD_WANDB_API_KEY }}") == 4
         assert "secrets.WANDB_API_KEY" not in workflow
         assert "needs.resolve-ci-policy.result == 'success'" in stage
@@ -1068,6 +1077,107 @@ class TestRunSuitePolicyIntegration:
         assert _names(captured["tests"]) == {"tests/e2e/test_weekly.py"}
         assert captured["continue_on_error"] is True
         assert captured["gate_write_baseline"] is True
+
+    @pytest.mark.parametrize(
+        ("suite", "labels", "series"),
+        [
+            ("stage-c-8-gpu-h200", [], "stage-c-8-gpu-h200-k8s"),
+            ("stage-c-8-gpu-h200", ["run-on-ray"], "stage-c-8-gpu-h200"),
+            ("stage-c-8-gpu-h100", [], "stage-c-8-gpu-h100"),
+        ],
+    )
+    def test_metric_baselines_of_the_two_backends_stay_apart(self, monkeypatch, suite, labels, series):
+        self._stub_collection(monkeypatch, [_make("tests/e2e/test_a.py", suite=suite)])
+        captured = {}
+
+        def fake_run_unittest_files(ci_tests, **kwargs):
+            captured.update(kwargs)
+            return 0
+
+        monkeypatch.setattr(run_suite_module, "run_unittest_files", fake_run_unittest_files)
+        args = _run_args(hw="cuda", suite=suite, cadence=NIGHTLY_CADENCE, labels=["run-ci-megatron", *labels])
+        assert run_suite_module.run_a_suite(args) == 0
+        assert captured["gate_executing_suite"] == series
+
+    def test_each_shard_runs_one_backend_and_names_it_to_its_plan(self, monkeypatch, tmp_path):
+        # The run prefers Kubernetes; the Ray-only test still runs, in a shard of its own.
+        self._stub_collection(
+            monkeypatch,
+            [
+                _make("tests/e2e/test_both.py", suite="stage-c-8-gpu-h200"),
+                _make("tests/e2e/test_ray.py", suite="stage-c-8-gpu-h200", cluster_backends=("ray",)),
+            ],
+        )
+        captured = {}
+
+        def fake_run_unittest_files(ci_tests, **kwargs):
+            captured.update(kwargs, tests=ci_tests)
+            return 0
+
+        monkeypatch.setattr(run_suite_module, "run_unittest_files", fake_run_unittest_files)
+        shards = {}
+        for rank in range(2):
+            output = tmp_path / f"output-{rank}"
+            args = _run_args(
+                hw="cuda", suite="stage-c-8-gpu-h200", cadence=NIGHTLY_CADENCE, labels=["run-ci-megatron"]
+            )
+            args.auto_partition_id, args.auto_partition_size, args.github_output = rank, 2, str(output)
+            assert run_suite_module.run_a_suite(args) == 0
+            shards[output.read_text()] = (_names(captured["tests"]), captured["gate_executing_suite"])
+        assert shards == {
+            "has_tests=true\ncluster_backend=kubernetes\n": ({"tests/e2e/test_both.py"}, "stage-c-8-gpu-h200-k8s"),
+            "has_tests=true\ncluster_backend=ray\n": ({"tests/e2e/test_ray.py"}, "stage-c-8-gpu-h200"),
+        }
+        # Unsharded, the two backends would share one job's driver.
+        args = _run_args(hw="cuda", suite="stage-c-8-gpu-h200", cadence=NIGHTLY_CADENCE, labels=["run-ci-megatron"])
+        with pytest.raises(ValueError, match="cannot keep the cluster backends"):
+            run_suite_module.run_a_suite(args)
+
+
+class TestClusterBackendGroups:
+    _TESTS = [
+        _make("both.py", suite="stage-c-8-gpu-h200", hardware=["hopper", "blackwell"]),
+        _make(
+            "kubernetes.py",
+            suite="stage-c-8-gpu-h200",
+            hardware=["hopper", "blackwell"],
+            cluster_backends=("kubernetes",),
+        ),
+        _make("ray.py", suite="stage-c-8-gpu-h200", hardware=["hopper", "blackwell"], cluster_backends=("ray",)),
+        _make("host.py", suite="stage-c-8-gpu-h100"),
+    ]
+
+    @pytest.mark.parametrize(
+        ("labels", "suite", "expected"),
+        [
+            # The Kubernetes stage runs every test: on the run's backend when the test supports it, else on its own.
+            (set(), "stage-c-8-gpu-h200", {"kubernetes": {"both.py", "kubernetes.py"}, "ray": {"ray.py"}}),
+            ({"run-on-ray"}, "stage-c-8-gpu-h200", {"kubernetes": {"kubernetes.py"}, "ray": {"both.py", "ray.py"}}),
+            # Asking for both runs a test that supports both once on each.
+            (
+                {"run-on-kubernetes", "run-on-ray"},
+                "stage-c-8-gpu-h200",
+                {"kubernetes": {"both.py", "kubernetes.py"}, "ray": {"both.py", "ray.py"}},
+            ),
+            # A stage that runs only Ray runs what it always did, whatever the run prefers.
+            (set(), "stage-c-8-gpu-h100", {"ray": {"host.py"}}),
+            ({"run-on-ray"}, "stage-c-8-gpu-h100", {"ray": {"host.py"}}),
+            # A test that shares no backend with a stage never runs there.
+            ({"run-on-blackwell"}, "stage-c-8-gpu-b200", {"ray": {"both.py", "ray.py"}}),
+        ],
+    )
+    def test_a_test_runs_on_the_preferred_backend_or_else_one_it_supports(self, labels, suite, expected):
+        policy = resolve_policy(REGULAR_CADENCE, {"run-ci-megatron", *labels})
+        enabled, _ = filter_tests(
+            self._TESTS,
+            HWBackend.CUDA,
+            suite,
+            labels=set(policy.include_labels),
+            dispatch_arches=policy.dispatch_arches,
+            absorb=policy.absorb,
+        )
+        groups = cluster_backend_groups(enabled, HWBackend.CUDA, suite, policy.cluster_backends)
+        assert {backend: _names(tests) for backend, tests in groups.items()} == expected
 
 
 # --- discover_ci_files: location-based discovery across the CI roots --------
