@@ -19,6 +19,7 @@ from miles.utils.test_utils.fault_injector.actions.process import KillProcessAct
 from miles.utils.test_utils.fault_injector.controller import FaultHookCommand, FaultHookOperation
 from miles.utils.test_utils.fault_injector.models import FaultHookRequest, ObservedFaultHookTarget
 from miles.utils.workers import ray_worker_manager
+from miles.utils.workers import ray_worker_manager as worker_manager_core
 from miles.utils.workers.cell_operations.base import StaleFaultTargetError
 from miles.utils.workers.command_actor import CommandActor
 from miles.utils.workers.naming import compute_cell_id, compute_worker_name
@@ -217,7 +218,7 @@ class TestInitLaunchesWorkers:
         manager = RayWorkerManager()
         with pytest.raises(RuntimeError, match="no ports"):
             with pytest.MonkeyPatch.context() as patched:
-                patched.setattr(ray_worker_manager._CommandActorManager, "alloc_ports", failing_alloc)
+                patched.setattr(worker_manager_core._CommandActorManager, "alloc_ports", failing_alloc)
                 await manager.init(worker_manager_args(), [spec], {}, comm_backend=WorkerCommBackend.RAY)
 
         assert len(fake_ray_cluster.handles) == 2
@@ -651,7 +652,7 @@ class TestGetWorkerAddrs:
                 PortInfo(name="rpc", static_port=9000, allow_dynamic=False),
             ],
         )
-        with patch.object(ray_worker_manager._BaseActorManager, "_assert_static_port_is_free", observe):
+        with patch.object(worker_manager_core._BaseActorManager, "_assert_static_port_is_free", observe):
             manager = await _launch([spec])
 
         assert observed == [None, None]
@@ -1448,7 +1449,7 @@ class TestCellStop:
 
 @contextmanager
 def _capture_worker_manager_logs(level: int = logging.INFO) -> Iterator[list[str]]:
-    """Attach a handler directly to ``ray_worker_manager.logger`` after ``_launch``.
+    """Attach a handler directly to the worker manager's loggers after ``_launch``.
 
     ``RayWorkerManager.__init__`` calls ``configure_logger`` -> ``logging.basicConfig(force=True)``,
     which removes pytest's ``caplog`` handler from the root logger.
@@ -1460,14 +1461,18 @@ def _capture_worker_manager_logs(level: int = logging.INFO) -> Iterator[list[str
             messages.append(record.getMessage())
 
     handler = _Recorder(level=level)
-    previous_level = ray_worker_manager.logger.level
-    ray_worker_manager.logger.addHandler(handler)
-    ray_worker_manager.logger.setLevel(level)
+    # the bookkeeping logs through its module's logger, the Ray runtime's kills through the Ray module's
+    loggers = {worker_manager_core.logger, ray_worker_manager.logger}
+    previous_levels = {logger: logger.level for logger in loggers}
+    for logger in loggers:
+        logger.addHandler(handler)
+        logger.setLevel(level)
     try:
         yield messages
     finally:
-        ray_worker_manager.logger.removeHandler(handler)
-        ray_worker_manager.logger.setLevel(previous_level)
+        for logger, previous_level in previous_levels.items():
+            logger.removeHandler(handler)
+            logger.setLevel(previous_level)
 
 
 class TestStopDetails:
@@ -1484,7 +1489,7 @@ class TestStopDetails:
         manager = await _launch([_make_spec("engine")])
         fake_ray_cluster.handles[0].hanging_methods["shutdown"] = 3600
 
-        with patch.object(ray_worker_manager, "_SHUTDOWN_TIMEOUT", 0.01):
+        with patch.object(worker_manager_core, "_SHUTDOWN_TIMEOUT", 0.01):
             await manager._pools["engine"].cells[0].stop()
 
         assert fake_ray_cluster.events.count(EVENT_KILL) == 1
@@ -1516,7 +1521,7 @@ class TestStopDetails:
         manager = await _launch([_make_spec("engine", num_workers_per_cell=2)])
         fake_ray_cluster.handles[0].hanging_methods["shutdown"] = 3600
 
-        with patch.object(ray_worker_manager, "_SHUTDOWN_TIMEOUT", 0.5):
+        with patch.object(worker_manager_core, "_SHUTDOWN_TIMEOUT", 0.5):
             stop_task = asyncio.create_task(manager._pools["engine"].cells[0].stop())
             await asyncio.sleep(0.05)
             assert fake_ray_cluster.handles[1].killed
@@ -2041,7 +2046,7 @@ class TestStartCellsRollback:
 
         with pytest.raises(RuntimeError, match="no ports"):
             with pytest.MonkeyPatch.context() as patched:
-                patched.setattr(ray_worker_manager._CommandActorManager, "alloc_ports", failing_alloc)
+                patched.setattr(worker_manager_core._CommandActorManager, "alloc_ports", failing_alloc)
                 await manager.start_cells(["engine-00000"])
 
         assert not manager.get_cell_infos(pool_ids=["engine"])["engine-00000"].alive
@@ -2056,7 +2061,7 @@ class TestStartCellsRollback:
 
         with pytest.raises(RuntimeError, match="cannot render"):
             with pytest.MonkeyPatch.context() as patched:
-                patched.setattr(ray_worker_manager._CommandActorManager, "post_setup", failing_post_setup)
+                patched.setattr(worker_manager_core._CommandActorManager, "post_setup", failing_post_setup)
                 await manager.start_cells(["engine-00000"])
 
         assert [handle.killed for handle in fake_ray_cluster.handles] == [True, True]
@@ -2071,7 +2076,7 @@ class TestStartCellsRollback:
 
         with pytest.raises(RuntimeError, match="no ports"):
             with pytest.MonkeyPatch.context() as patched:
-                patched.setattr(ray_worker_manager._CommandActorManager, "alloc_ports", failing_alloc)
+                patched.setattr(worker_manager_core._CommandActorManager, "alloc_ports", failing_alloc)
                 await manager.start_cells(["engine-00000"])
 
         await manager.start_cells(["engine-00000"])
@@ -2114,7 +2119,7 @@ class TestStartCellsRollback:
         manager = RayWorkerManager()
         with pytest.raises(RuntimeError, match="cannot render"):
             with pytest.MonkeyPatch.context() as patched:
-                patched.setattr(ray_worker_manager._CommandActorManager, "post_setup", failing_post_setup)
+                patched.setattr(worker_manager_core._CommandActorManager, "post_setup", failing_post_setup)
                 await manager.init(worker_manager_args(), [spec], {}, comm_backend=WorkerCommBackend.RAY)
 
         assert not any(info.alive for info in manager.get_cell_infos(pool_ids=["engine"]).values())

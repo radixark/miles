@@ -198,7 +198,7 @@ class _PoolManager:
     cells: list[_CellManager]
 
     @classmethod
-    def initial(cls, spec: BaseSpec, manager: RayWorkerManager) -> _PoolManager:
+    def initial(cls, spec: BaseSpec, manager: WorkerManager) -> _PoolManager:
         return cls(
             spec=spec,
             cells=[
@@ -229,7 +229,7 @@ def _actor_manager_cls(spec: BaseSpec, *, comm_backend: WorkerCommBackend) -> ty
 
 @dataclass(kw_only=True)
 class _CellManager(Generic[SpecT]):
-    manager: RayWorkerManager
+    manager: WorkerManager
     cell_index: int
     spec: SpecT
     actors: list[_BaseActorManager] | None
@@ -340,7 +340,7 @@ _SHUTDOWN_TIMEOUT = 30
 
 @dataclass(kw_only=True)
 class _BaseActorManager(Generic[SpecT]):
-    manager: RayWorkerManager
+    manager: WorkerManager
     parent: _CellManager
     worker_in_cell_index: int
     spec: SpecT
@@ -497,7 +497,7 @@ class _CommandActorManager(_BaseActorManager[BaseCommandSpec]):
             local_gpu_ids=self.local_gpu_ids,
         )
         launch_cmd = self.spec.launch_command(ctx)
-        # exec lets the command replace /bin/sh, so parent death and Ray's child cleanup kill the
+        # exec lets the command replace /bin/sh, so parent death and the runtime's child cleanup kill the
         # command itself rather than a shell that would leave it orphaned with its ports.
         self.process.call_without_result("run", cmd=f"exec {launch_cmd}", envs={}, gpu_ids=self.gpu_ids)
 
@@ -599,7 +599,6 @@ async def _gather_or_raise(coros: list[Coroutine[Any, Any, None]]) -> None:
 
 
 class RayWorkerManager(WorkerManager):
-
     @staticmethod
     def launch(
         args,
