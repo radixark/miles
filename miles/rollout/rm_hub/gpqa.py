@@ -34,9 +34,22 @@ _LETTER_PATTERNS = [
 _LEADING_LABEL = r"\s*\(?([A-Z])(?:[.:]|\))\s+(?!\(?[A-Z](?:[.:)\s]|$))\S.*"
 # A letter that ends the answer, e.g. "I pick B", "Therefore, B." or a bare "(B)".
 _TRAILING_LETTER = r"(?:^|[^\w(])\(?([A-Z])\)?[.!]?\s*$"
-# Text right before that trailing letter that makes it a hedge or a rejection rather than a
-# commitment: one item of a list ("A B C D", "A or B") or a negated option ("not C").
-_NOT_COMMITTED_TAIL = r"(?:\b[A-Z]\)?\s*(?:[,./;]|\bor\b|\band\b)?|(?i:\b(?:not|never|no)))\s*\(?$"
+# Text right before an option letter that makes it a hedge or a rejection rather than a
+# commitment: one item of a list ("A B C D", "A or B") or a negated option ("not C"). A negated
+# option before a comma ("Not A, B") rules that option out and does not start a list.
+_NOT_COMMITTED_TAIL = (
+    r"(?:\b[A-Z]\)?\s*(?:\bor\b|\band\b)"
+    r"|(?<!(?i:not) )(?<!(?i:no) )(?<!(?i:never) )\b[A-Z]\)?\s*[,./;]?"
+    r"|(?i:\b(?:not|never|no)))\s*\(?$"
+)
+# Text right after an option letter that makes it the first item of a list ("B or C", "B, C or D",
+# "B/C", "B, or maybe C"), so a hedge rather than a commitment. The list must end the clause: an
+# option that starts a new one ("B, C is wrong") or is negated ("B, not C") is an explanation.
+_LISTED_OPTION = (
+    r"\s*(?:[,/;]\s*(?:(?:or|and)\b)?|\b(?:or|and)\b)\s*(?:(?:maybe|perhaps|possibly|probably|also)\s+)?"
+    r"\(?[A-Z]\)?(?![A-Za-z0-9])"
+)
+_NOT_COMMITTED_NEXT = r"(?:" + _LISTED_OPTION + r")+\s*(?:[.!?,;/\n]|$)"
 
 
 def _unwrap_markup(text: str) -> str:
@@ -46,6 +59,13 @@ def _unwrap_markup(text: str) -> str:
         previous = text
         text = re.sub(r"\\(?:boxed|text|textbf|mathrm|mathbf)\s*\{([^{}]*)\}", r"\1", text)
     return re.sub(r"\\[()\[\]]|[*_`$]", "", text)
+
+
+def _is_committed(text: str, match: re.Match) -> bool:
+    """Whether the option letter in group 1 of `match` is a commitment, not one item of a list or a negated option."""
+    return not (
+        re.search(_NOT_COMMITTED_TAIL, text[: match.start(1)]) or re.match(_NOT_COMMITTED_NEXT, text[match.end() :])
+    )
 
 
 def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -> str | None:
@@ -60,11 +80,12 @@ def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -
     for pattern in _LETTER_PATTERNS:
         match = re.search(pattern, text)
         if match and match.group(1) in valid_letters:
-            return match.group(1)
+            # A keyword that lists several options ("Answer: B or C") has not chosen one.
+            return match.group(1) if _is_committed(text, match) else None
 
     last_line = text.splitlines()[-1] if text else ""
     match = re.search(_TRAILING_LETTER, last_line)
-    if match and match.group(1) in valid_letters and not re.search(_NOT_COMMITTED_TAIL, last_line[: match.start(1)]):
+    if match and match.group(1) in valid_letters and _is_committed(last_line, match):
         return match.group(1)
 
     # Only a single-line answer may be read by its leading label; a multi-line walkthrough that
