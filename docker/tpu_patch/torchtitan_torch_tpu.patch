@@ -3,7 +3,8 @@ torchtitan on torch_tpu, applied by docker/Dockerfile.tpu at TORCHTITAN_COMMIT; 
 
 - fsdp.py final norm in the root unit, not with the vocab-sized weight (tied unit, or lm_head when untied): TPU compile
   time (its dim / world elements misalign that unit's per-rank buffer; a Qwen3-4B trainer cold-compiled ~33 min before,
-  ~6 min after). Upstream to torchtitan.
+  ~6 min after). Upstream to torchtitan. With the norm out of that unit, the EP-only forward prefetch after the last
+  block names lm_head alone (FSDP refuses a module that is not an FSDP unit).
 - tools/utils.py `_TpuDeviceModule`: generic torch_tpu support (torch.tpu refuses device calls from outside torch and
   lacks the memory-stats APIs torchtitan calls). Upstream to torchtitan as a torch.accelerator device module.
 - distributed/utils.py `dtensor_rng_off_for_cpu_shards` around training_engine.py's init_weights: CPU-offloaded init
@@ -14,7 +15,7 @@ torchtitan on torch_tpu, applied by docker/Dockerfile.tpu at TORCHTITAN_COMMIT; 
 FSDP's force-SUM reduction (tpu_dist has no PREMUL_SUM) lives in miles (TitanTrainer, Platform.premul_sum_reduce).
 
 diff --git a/torchtitan/distributed/fsdp.py b/torchtitan/distributed/fsdp.py
-index 0f6dd9e..4a9f078 100644
+index 0f6dd9e..bff9777 100644
 --- a/torchtitan/distributed/fsdp.py
 +++ b/torchtitan/distributed/fsdp.py
 @@ -331,9 +331,11 @@ def apply_fsdp_to_decoder(
@@ -43,6 +44,21 @@ index 0f6dd9e..4a9f078 100644
                  **fsdp_config,
                  reshard_after_forward=reshard_after_forward_policy == "always",
              )
+@@ -495,11 +498,10 @@ def apply_fsdp_to_decoder(
+         if next_transformer_block is not None:
+             # pyrefly: ignore [not-callable]
+             transformer_block.set_modules_to_forward_prefetch([next_transformer_block])
+-        elif model.norm is not None and model.lm_head is not None:
++        elif model.lm_head is not None:
++            # The norm is in the root unit (above), not an FSDP module of its own.
+             # pyrefly: ignore [not-callable]
+-            transformer_block.set_modules_to_forward_prefetch(
+-                [model.norm, model.lm_head]
+-            )
++            transformer_block.set_modules_to_forward_prefetch([model.lm_head])
+ 
+     # set up explicit prefetching when EP is enabled for backward
+     # pyrefly: ignore [no-matching-overload]
 diff --git a/torchtitan/distributed/utils.py b/torchtitan/distributed/utils.py
 index 9de899f..5c85764 100644
 --- a/torchtitan/distributed/utils.py

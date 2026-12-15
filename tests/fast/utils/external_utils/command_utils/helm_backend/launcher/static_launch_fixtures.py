@@ -17,7 +17,7 @@ def _launch_static_roster(*, monkeypatch: pytest.MonkeyPatch, directory: Path) -
         original(patched, specs=selected_specs, colocate=colocate)
 
     monkeypatch.setattr(test_entrypoint, "_stub_launch_inputs", stub_inputs)
-    test_entrypoint._record_launch(monkeypatch, directory, ci_run=False)
+    test_entrypoint._record_launch(monkeypatch, directory, ci_runner="")
     values = list(directory.rglob("values-*.yaml"))
     assert len(values) == 1
     return yaml.safe_load(values[0].read_text())

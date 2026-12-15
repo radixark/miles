@@ -6,7 +6,7 @@ import os
 import shlex
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -55,9 +55,9 @@ class LaunchGuard:
         Kubectl.delete_job(name, namespace=namespace, check=check)
 
     def upgrade(
-        self, *, release: str, namespace: str, chart: str | Path, values_files: list[str | Path], ci_run: bool
+        self, *, release: str, namespace: str, chart: str | Path, values_files: list[str | Path], ci_runner: str
     ) -> None:
-        Helm.upgrade(release=release, namespace=namespace, chart=chart, values_files=values_files, ci_run=ci_run)
+        Helm.upgrade(release=release, namespace=namespace, chart=chart, values_files=values_files, ci_runner=ci_runner)
 
     def get_manifest(self, release: str, namespace: str) -> Manifest | None:
         return Helm.get_manifest(release, namespace)
@@ -68,7 +68,9 @@ class CommandUtilConfig:
     cluster_backend: ClusterBackend = ClusterBackend.RAY
     namespace: str = ""
     helm_values: tuple[str, ...] = ()
-    ci_run: bool = False
+    # The CI runner whose job launches this; empty outside CI. A runner takes one job at a time, so a CI release
+    # that carries its name and is not this run's is a leftover.
+    ci_runner: str = ""
 
     @classmethod
     def from_env(cls, **kwargs: Any) -> CommandUtilConfig:
@@ -92,6 +94,8 @@ class ExecuteTrainConfig(CommandUtilConfig):
     cuda_core_dump: bool = False
     num_nodes: int = field(default_factory=lambda: int(os.environ.get("SLURM_JOB_NUM_NODES", "1")))
     extra_env_vars: str = ""
+    # os.pathsep-separated; ahead of execute_train's extra_python_paths, as --extra-env-vars wins over its env
+    extra_python_paths: str = ""
     output_dir: str = "/root/shared_data"
     deploy_component: DeployComponent = DeployComponent.ALL
     deploy_instance_id: str | None = None
@@ -121,6 +125,8 @@ class ExecuteTrainRequest(FrozenStrictBaseModel):
     train_script: str
     train_backend_fsdp: bool
     extra_env_vars: dict[str, str]
+    # source trees the training job imports ahead of the backend's own; each is looked up where the job runs
+    extra_python_paths: tuple[str, ...] = ()
     megatron_path: str
     before_ray_job_submit: Callable[[], None] | None
     job_lifetime: Literal["independent", "launcher"] = "independent"
@@ -164,6 +170,7 @@ class BaseCommandBackend(ABC):
         train_script: str = "train.py",
         before_ray_job_submit: Callable[[], None] | None = None,
         extra_env_vars: dict[str, str] | None = None,
+        extra_python_paths: Sequence[str] = (),
         megatron_path: str = "/root/Megatron-LM",
         job_lifetime: Literal["independent", "launcher"] = "independent",
         prepare_cmd: dict[str, str] | None = None,
@@ -202,6 +209,11 @@ class BaseCommandBackend(ABC):
         )
         if not os.path.isabs(train_script):
             train_script = f"{repo_base_dir}/{train_script}"
+        extra_python_paths = (*filter(None, config.extra_python_paths.split(os.pathsep)), *extra_python_paths)
+        relative = [path for path in extra_python_paths if not os.path.isabs(path)]
+        assert not relative, f"extra_python_paths {relative} are relative, but the job resolves them in its own cwd"
+        # the chart refuses a `..` segment, so both backends get the path it names
+        extra_python_paths = tuple(os.path.normpath(path) for path in extra_python_paths)
 
         train_argv = shlex.split(train_args)
         train_backend_megatron = ArgvManipulator.get_effective(train_argv, "--train-backend") in (None, "megatron")
@@ -228,6 +240,7 @@ class BaseCommandBackend(ABC):
                 train_script=train_script,
                 train_backend_fsdp=not train_backend_megatron,
                 extra_env_vars=extra_env_vars if extra_env_vars is not None else {},
+                extra_python_paths=extra_python_paths,
                 megatron_path=megatron_path,
                 before_ray_job_submit=before_ray_job_submit,
                 job_lifetime=job_lifetime,
@@ -249,6 +262,7 @@ class BaseCommandBackend(ABC):
         dir_dst: str = "/root/models",
         hf_checkpoint: str | None = None,
         megatron_path: str = "/root/Megatron-LM",
+        command_env_vars: dict[str, str] | None = None,
     ):
         hf_checkpoint = hf_checkpoint or f"/root/models/{model_name}"
 
@@ -286,7 +300,8 @@ class BaseCommandBackend(ABC):
                 f"{shell_safe_model_args(megatron_model_type)} "
                 f"--hf-checkpoint {hf_checkpoint} "
                 f"--save {path_dst} "
-                f"{extra_args}"
+                f"{extra_args}",
+                command_env_vars=command_env_vars,
             )
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(CONVERSION_VERSION)
@@ -333,7 +348,7 @@ class BaseCommandBackend(ABC):
                 f"--output-bf16-hf-path {path_dst} "
             )
 
-    def exec_command_gpu_once(self, cmd: str, path_dst: str):
+    def exec_command_gpu_once(self, cmd: str, path_dst: str, command_env_vars: dict[str, str] | None = None):
         """Run `cmd`, which writes `path_dst`, unless an earlier run on this host finished it.
 
         The converters copy the source's index files first, so nothing inside `path_dst`
@@ -346,7 +361,7 @@ class BaseCommandBackend(ABC):
                 return
 
             self.exec_command_cpu(f"rm -rf {shlex.quote(path_dst)}")
-            self.exec_command_gpu(cmd)
+            self.exec_command_gpu(cmd, command_env_vars=command_env_vars)
             done.touch()
 
     def api_server_host(self, config: ExecuteTrainConfig) -> str:
@@ -357,13 +372,27 @@ class BaseCommandBackend(ABC):
         self, *, request: ExecuteTrainRequest, config: ExecuteTrainConfig, guard: LaunchGuard | None
     ) -> None: ...
 
-    def exec_command_cpu(self, cmd: str, capture_output: bool = False) -> str | None:
-        return self._exec_command_cpu_inner(cmd, capture_output=capture_output)
+    # `command_env_vars` is the one way to hand a command variables: a GPU or multi-node command runs in a Kubernetes
+    # pod or on another ray node, neither of which ever sees this process's os.environ.
+    def exec_command_cpu(
+        self, cmd: str, capture_output: bool = False, command_env_vars: dict[str, str] | None = None
+    ) -> str | None:
+        return self._exec_command_cpu_inner(
+            _with_command_env_vars(cmd, command_env_vars), capture_output=capture_output
+        )
 
     def exec_command_gpu(
-        self, cmd: str, capture_output: bool = False, num_gpus_per_node: int | None = None
+        self,
+        cmd: str,
+        capture_output: bool = False,
+        num_gpus_per_node: int | None = None,
+        command_env_vars: dict[str, str] | None = None,
     ) -> str | None:
-        return self._exec_command_gpu_inner(cmd, capture_output=capture_output, num_gpus_per_node=num_gpus_per_node)
+        return self._exec_command_gpu_inner(
+            _with_command_env_vars(cmd, command_env_vars),
+            capture_output=capture_output,
+            num_gpus_per_node=num_gpus_per_node,
+        )
 
     def exec_command_multi_node(
         self,
@@ -371,9 +400,13 @@ class BaseCommandBackend(ABC):
         capture_output: bool = False,
         num_nodes: int | None = None,
         num_gpus_per_node: int | None = None,
+        command_env_vars: dict[str, str] | None = None,
     ) -> list[str | None]:
         return self._exec_command_multi_node_inner(
-            cmd, capture_output=capture_output, num_nodes=num_nodes, num_gpus_per_node=num_gpus_per_node
+            _with_command_env_vars(cmd, command_env_vars),
+            capture_output=capture_output,
+            num_nodes=num_nodes,
+            num_gpus_per_node=num_gpus_per_node,
         )
 
     def _exec_command_cpu_inner(self, cmd: str, capture_output: bool = False) -> str | None:
@@ -392,6 +425,18 @@ class BaseCommandBackend(ABC):
         num_nodes: int | None = None,
         num_gpus_per_node: int | None = None,
     ) -> list[str | None]: ...
+
+
+def _with_command_env_vars(cmd: str, command_env_vars: dict[str, str] | None) -> str:
+    if not command_env_vars:
+        return cmd
+    # a value is quoted, so a placeholder in it would reach a Kubernetes pod as `${JOB_COMPLETION_INDEX}`, unexpanded
+    templated = sorted(name for name, value in command_env_vars.items() if "{{" in value)
+    assert (
+        not templated
+    ), f"command_env_vars {templated} hold a {{{{...}}}} placeholder: put it in the command itself instead"
+    assignments = " ".join(f"{name}={shlex.quote(value)}" for name, value in command_env_vars.items())
+    return f"export {assignments} && {cmd}"
 
 
 def resolve_extra_env_vars(extra_env_vars: dict[str, str], config: ExecuteTrainConfig) -> dict[str, str]:

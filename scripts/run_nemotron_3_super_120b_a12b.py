@@ -194,7 +194,7 @@ def train(args: ScriptArgs):
     """Head role: start the ray head, wait for both nodes' GPUs, submit the job."""
     # execute_train reads MASTER_ADDR for the ray head's node ip and for the torch
     # distributed rendezvous the worker's ranks connect to.
-    os.environ["MASTER_ADDR"] = args.head_ip
+    os.environ["MASTER_ADDR"] = args.head_ip  # backend-parity-exempt: the Ray backend reads it here
     _execute_train(args)
 
 
