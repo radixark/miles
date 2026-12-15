@@ -15,6 +15,7 @@ def _make_actor(*, save: str | None = None, load: str | None = None) -> TorchNat
         debug_rollout_only=False,
         debug_train_only=False,
         ci_test=False,
+        colocate=False,
         backend=SimpleNamespace(save=save, load=load, async_save=False),
     )
     actor._published_weight_version = 0
