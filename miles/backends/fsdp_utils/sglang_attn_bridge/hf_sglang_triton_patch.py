@@ -18,17 +18,37 @@ import weakref
 
 import torch
 
-# HF hands every layer of a forward the same boundary tensor; keep its host copy so only the first layer syncs.
-_last_host_boundaries: tuple[weakref.ref, list[int]] | None = None
+from miles.backends.fsdp_utils.adaptations.packing import packed_seq_context
+
+# HF hands every layer of a forward the same boundary (or position_ids) tensor; keep what was derived from it,
+# so only the first layer syncs the device.
+_last_boundaries: tuple[weakref.ref, tuple[torch.Tensor, list[int]] | None] | None = None
 
 
-def _host_boundaries(cu_seqlens: torch.Tensor) -> list[int]:
-    global _last_host_boundaries
-    if _last_host_boundaries is not None and _last_host_boundaries[0]() is cu_seqlens:
-        return _last_host_boundaries[1]
-    host = [int(x) for x in cu_seqlens.tolist()]
-    _last_host_boundaries = (weakref.ref(cu_seqlens), host)
-    return host
+def _row_boundaries(kwargs: dict) -> tuple[torch.Tensor, list[int]] | None:
+    """The packed documents' boundaries on the device and the host, or None when the row is one sequence.
+
+    The arch adapter passes them as ``cu_seq_lens_q``; without it they come from ``position_ids``, as HF's own
+    flash attention derives them (each pad token is a segment of its own). Modeling code that keeps
+    ``position_ids`` to itself passes neither, and its packed rows still run as one sequence.
+    """
+    global _last_boundaries
+    source = kwargs.get("cu_seq_lens_q")
+    from_position_ids = source is None
+    if from_position_ids:
+        source = kwargs.get("position_ids")
+        if source is None:
+            return None
+    if _last_boundaries is not None and _last_boundaries[0]() is source:
+        return _last_boundaries[1]
+    if from_position_ids:
+        context = packed_seq_context(source)
+        cu_seqlens = None if context is None else context.cu_seqlens
+    else:
+        cu_seqlens = source
+    boundaries = None if cu_seqlens is None else (cu_seqlens, [int(x) for x in cu_seqlens.tolist()])
+    _last_boundaries = (weakref.ref(source), boundaries)
+    return boundaries
 
 
 def _check_boundaries(bounds: list[int], row_length: int) -> None:
@@ -147,22 +167,19 @@ def _sglang_triton_attention(
     Input:  query [B, num_heads, S, D], key/value [B, num_kv_heads, S, D]
     Output: attn_output [B, S, num_heads, D], None
     """
-    # Packed rows (Miles thd packing, e.g. --use-dynamic-batch-size): the arch adapter passes the document boundaries
-    # as cu_seq_lens_q / max_length_q (miles/backends/fsdp_utils/adaptations/packing.py). Ignoring them would run each
-    # [B, S] row as one causal sequence, so later documents would attend to earlier ones.
-    cu_seqlens = kwargs.get("cu_seq_lens_q")
-    max_len = kwargs.get("max_length_q")
+    # Packed rows (Miles thd packing, e.g. --use-dynamic-batch-size): ignoring the document boundaries would run
+    # each [B, S] row as one causal sequence, so later documents would attend to earlier ones.
+    B, num_heads, S, D = query.shape
+    if B != 1 and kwargs.get("cu_seq_lens_q") is not None:
+        raise ValueError(f"packed documents are expected in a single row; got {B} rows")
+    boundaries = _row_boundaries(kwargs) if B == 1 else None
     del attention_mask, scaling, dropout, kwargs
 
-    B, num_heads, S, D = query.shape
-    cu_seqlens_host = None
-    if cu_seqlens is not None:
-        if B != 1:
-            raise ValueError(f"packed documents are expected in a single row; got {B} rows")
-        cu_seqlens_host = _host_boundaries(cu_seqlens)
+    cu_seqlens = cu_seqlens_host = max_len = None
+    if boundaries is not None:
+        cu_seqlens, cu_seqlens_host = boundaries
         _check_boundaries(cu_seqlens_host, S)
-        if max_len is None:
-            max_len = max(end - start for start, end in itertools.pairwise(cu_seqlens_host))
+        max_len = max(end - start for start, end in itertools.pairwise(cu_seqlens_host))
     num_kv_heads = key.shape[1]
     total = B * S
 
@@ -176,7 +193,7 @@ def _sglang_triton_attention(
     k = k.to(torch.bfloat16)
     v = v.to(torch.bfloat16)
 
-    o = TritonAttnFunction.apply(q, k, v, B, S, cu_seqlens, cu_seqlens_host, int(max_len) if max_len is not None else None)
+    o = TritonAttnFunction.apply(q, k, v, B, S, cu_seqlens, cu_seqlens_host, max_len)
 
     attn_output = o.view(B, S, num_heads, D)
     return attn_output, None

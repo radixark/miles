@@ -106,14 +106,19 @@ def _fake_dense_attention_backward(q, k, v, o, do, B, S):
     return tuple(torch.cat(parts).to(t.dtype) for parts, t in zip(zip(*grads, strict=True), (q, k, v), strict=True))
 
 
-def test_triton_bridge_keeps_packed_documents_apart(monkeypatch):
+@pytest.fixture
+def reference_kernels(monkeypatch):
     import sglang.kernels.ops.attention.extend_attention as sglang_extend_attention
 
     import miles.kernels.attention.dense.backward as dense_backward
-    from miles.backends.fsdp_utils.sglang_attn_bridge.hf_sglang_triton_patch import _sglang_triton_attention
 
     monkeypatch.setattr(sglang_extend_attention, "extend_attention_fwd_unified", _fake_extend_attention_fwd_unified)
     monkeypatch.setattr(dense_backward, "dense_attention_backward", _fake_dense_attention_backward)
+
+
+@pytest.mark.parametrize("boundaries_from", ["cu_seq_lens_q", "position_ids"])
+def test_triton_bridge_keeps_packed_documents_apart(reference_kernels, boundaries_from):
+    from miles.backends.fsdp_utils.sglang_attn_bridge.hf_sglang_triton_patch import _sglang_triton_attention
 
     num_heads, num_kv_heads, head_dim = 4, 2, 8
     doc_lens = [3, 5, 4]
@@ -136,14 +141,12 @@ def test_triton_bridge_keeps_packed_documents_apart(monkeypatch):
         out.backward(grad.to(out.dtype))
         return out, *(leaf.grad for leaf in leaves)
 
-    packed = run(
-        query,
-        key,
-        value,
-        upstream_grad,
-        cu_seq_lens_q=torch.tensor(boundaries, dtype=torch.int32),
-        max_length_q=max(doc_lens),
-    )
+    if boundaries_from == "cu_seq_lens_q":  # what the arch adapters pass
+        packing_kwargs = {"cu_seq_lens_q": torch.tensor(boundaries, dtype=torch.int32), "max_length_q": max(doc_lens)}
+    else:  # what every HF decoder layer that forwards its kwargs passes; Miles' pad positions are 0
+        positions = [torch.arange(length) for length in doc_lens] + [torch.zeros(num_pad, dtype=torch.long)]
+        packing_kwargs = {"position_ids": torch.cat(positions).unsqueeze(0)}
+    packed = run(query, key, value, upstream_grad, **packing_kwargs)
 
     for start, end in zip(boundaries[:-1], boundaries[1:], strict=True):
         alone = run(
