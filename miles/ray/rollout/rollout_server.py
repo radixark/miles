@@ -238,12 +238,15 @@ class RolloutServer:
     @requires_lock
     async def reload_weights_from_disk(self, checkpoint_dir: str, weight_version: str, cell_ids: list[str]) -> None:
         cells = [cell for cell in self._addressable_cells() if cell.meta.cell_id in cell_ids]
-        results = await asyncio.gather(
-            *[
-                cell.api_client.update_weights_from_disk(model_path=checkpoint_dir, weight_version=weight_version)
-                for cell in cells
-            ]
-        )
+        wave = self.args.update_weight_disk_reload_wave or max(1, len(cells))
+        results = []
+        for start in range(0, len(cells), wave):
+            results += await asyncio.gather(
+                *[
+                    cell.api_client.update_weights_from_disk(model_path=checkpoint_dir, weight_version=weight_version)
+                    for cell in cells[start : start + wave]
+                ]
+            )
         check_weight_sync_results(results, is_lora=False)
 
     @requires_lock
