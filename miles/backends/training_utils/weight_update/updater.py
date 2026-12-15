@@ -192,7 +192,10 @@ class WeightUpdater:
         export_format = self.args.save_engine_weights_format
         if export_format == HF_FORMAT:
             self._weights_export = WeightsExportWriter(
-                export_dir, rank=dist.get_rank(), world_size=dist.get_world_size()
+                export_dir,
+                rank=dist.get_rank(),
+                world_size=dist.get_world_size(),
+                split_by_index=not self._hf_weight_iterator.placement.spread_across_replicas,
             )
         else:
             self._weights_export = self.protocol.engine_weights_writer(export_dir, export_format)
