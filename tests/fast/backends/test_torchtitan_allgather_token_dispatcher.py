@@ -118,6 +118,51 @@ def test_allgather_dispatch_equals_routing_every_token_on_one_rank(capacity_fact
     run_multiprocess(functools.partial(_worker, capacity_factor=capacity_factor), world_size=2)
 
 
+def _cross_rank_padding_worker(rank: int, world_size: int, port: int) -> None:
+    init_gloo(rank, world_size, port=port)
+    from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher, valid_token_mask
+
+    mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("ep",))
+    AllGatherTokenDispatcher.ep_mesh = property(lambda self: mesh)
+    # 12 routed rows/rank -> capacity 15; rank 0 has 1 real token (2 rows) + 5 pad, rank 1 has 6 real tokens (12 rows).
+    dispatcher = AllGatherTokenDispatcher(
+        AllGatherTokenDispatcher.Config(num_experts=_NUM_EXPERTS, top_k=_TOP_K, capacity_factor=1.25)
+    )
+    shard = slice(rank * _TOKENS_PER_RANK, (rank + 1) * _TOKENS_PER_RANK)
+    num_local_experts = _NUM_EXPERTS // world_size
+    local_experts = slice(rank * num_local_experts, (rank + 1) * num_local_experts)
+
+    x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD = _routing(world_size, skewed=True)
+    valid_all_T = torch.tensor([True] + [False] * (_TOKENS_PER_RANK - 1) + [True] * _TOKENS_PER_RANK)
+    # Every real row across both ranks (14 total) fits inside capacity=15; only 1 pad row (rank 0, pos 1, k 0) enters.
+    kept_TK = torch.zeros_like(ids_TK, dtype=torch.bool)
+    kept_TK[0, :] = True  # rank 0 real token
+    kept_TK[_TOKENS_PER_RANK:, :] = True  # all 6 rank 1 real tokens
+    kept_TK[1, 0] = True  # earliest padding row fills the 15th slot
+    expected = _reference(x_TD, scores_TK, ids_TK, weight_EDD, grad_out_TD, kept_TK)
+
+    x_local = x_TD[shard].clone().requires_grad_()
+    scores_local = scores_TK[shard].clone().requires_grad_()
+    weight_local = weight_EDD[local_experts].clone().requires_grad_()
+    counts_E = torch.bincount(ids_TK[shard].flatten(), minlength=_NUM_EXPERTS)
+    with valid_token_mask(valid_all_T[shard]):
+        routed_ND, num_tokens_per_local_expert_e, metadata = dispatcher.dispatch(
+            x_local, scores_local, ids_TK[shard], counts_E
+        )
+    routed_out_ND = _grouped_linear(routed_ND, num_tokens_per_local_expert_e, weight_local)
+    out_TD = dispatcher.combine(routed_out_ND, metadata, x_local)
+    out_TD.backward(grad_out_TD[shard])
+
+    got = (out_TD.detach(), x_local.grad, scores_local.grad, weight_local.grad)
+    want = (expected[0][shard], expected[1][shard], expected[2][shard], expected[3][local_experts])
+    for name, actual, reference in zip(("out", "dx", "dscores", "dweight"), got, want, strict=True):
+        torch.testing.assert_close(actual, reference, msg=lambda m, name=name: f"rank={rank} {name}: {m}")
+
+
+def test_short_rank_padding_does_not_evict_long_rank_real_tokens():
+    run_multiprocess(_cross_rank_padding_worker, world_size=2)
+
+
 def test_capacity_clamps_huge_finite_factor_without_overflow():
     from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
 

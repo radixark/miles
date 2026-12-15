@@ -1,3 +1,4 @@
+import contextlib
 import math
 from dataclasses import dataclass
 
@@ -5,6 +6,21 @@ import torch
 import torch.distributed._functional_collectives as funcol
 import torch_remat as remat
 from torchtitan.models.common.moe.token_dispatcher import BaseEPTokenDispatcher, LocalDispatchMetadata
+
+# Module-level (not an nn.Module attribute) so torch.compile lifts it as a graph input instead of baking a constant.
+_valid_tokens_T: torch.Tensor | None = None
+
+
+@contextlib.contextmanager
+def valid_token_mask(mask_T: torch.Tensor | None):
+    """Set the current microbatch's local valid-token mask (True for real tokens, False for trailing padding)."""
+    global _valid_tokens_T
+    previous = _valid_tokens_T
+    _valid_tokens_T = mask_T
+    try:
+        yield
+    finally:
+        _valid_tokens_T = previous
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -79,11 +95,12 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
         num_local_tokens_per_expert_E: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, AllGatherDispatchMetadata]:
         del num_local_tokens_per_expert_E  # counted from the gathered routing instead
+        # Pass the mask into remat.region so backward recomputation reuses this microbatch's mask.
         routed_input_CD, num_tokens_per_local_expert_e, token_indices_C, scores_C, is_local_C = remat.region(
             self._dispatch,
             self.remat_region_name("dispatch"),
             recompute=self.remat_should_recompute("dispatch"),
-        )(x_TD, topk_scores_TK, topk_expert_ids_TK)
+        )(x_TD, topk_scores_TK, topk_expert_ids_TK, _valid_tokens_T)
         # RoutedExperts.forward reads the counts with bare ops
         remat.recompute_needs_tensor(num_tokens_per_local_expert_e)
         metadata = AllGatherDispatchMetadata(
@@ -94,7 +111,11 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
         return routed_input_CD, num_tokens_per_local_expert_e, metadata
 
     def _dispatch(
-        self, x_TD: torch.Tensor, topk_scores_TK: torch.Tensor, topk_expert_ids_TK: torch.Tensor
+        self,
+        x_TD: torch.Tensor,
+        topk_scores_TK: torch.Tensor,
+        topk_expert_ids_TK: torch.Tensor,
+        valid_tokens_T: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
         ep_mesh = self.ep_mesh
         num_local_experts = self.num_experts // ep_mesh.size()
@@ -102,11 +123,16 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
         scores_all_TK = funcol.all_gather_tensor_autograd(topk_scores_TK, 0, ep_mesh)
         expert_ids_all_N = funcol.all_gather_tensor(topk_expert_ids_TK.to(torch.int32), 0, ep_mesh).view(-1)
 
+        is_valid_N = None
+        if valid_tokens_T is not None and self._capacity(x_TD.shape[0], ep_mesh.size()) < expert_ids_all_N.shape[0]:
+            valid_all_T = funcol.all_gather_tensor(valid_tokens_T.to(torch.int32), 0, ep_mesh)
+            is_valid_N = valid_all_T.unsqueeze(1).expand(-1, self.top_k).reshape(-1).to(torch.bool)
+
         # other ranks' experts sort after this rank's, as id num_local_experts
         local_ids_N = expert_ids_all_N - ep_mesh.get_local_rank() * num_local_experts
         is_local_unsorted_N = (local_ids_N >= 0) & (local_ids_N < num_local_experts)
         sort_ids_N = torch.where(is_local_unsorted_N, local_ids_N, num_local_experts)
-        order_C = self._buffer_order(sort_ids_N, num_local_experts, x_TD.shape[0], ep_mesh.size())
+        order_C = self._buffer_order(sort_ids_N, num_local_experts, x_TD.shape[0], ep_mesh.size(), is_valid_N)
         experts_e = torch.arange(num_local_experts, dtype=torch.int32, device=sort_ids_N.device)
         num_tokens_per_local_expert_e = (sort_ids_N[order_C].unsqueeze(1) == experts_e).sum(0, dtype=torch.int32)
 
@@ -124,11 +150,16 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
         )
 
     def _buffer_order(
-        self, sort_ids_N: torch.Tensor, num_local_experts: int, tokens_per_rank: int, ep_size: int
+        self,
+        sort_ids_N: torch.Tensor,
+        num_local_experts: int,
+        tokens_per_rank: int,
+        ep_size: int,
+        is_valid_N: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """The routed rows kept in the buffer, in expert order. Past the capacity the buffer keeps this rank's rows of
-        the earliest local positions per rank (ties by rank, then k), so within each rank's microbatch a row never
-        depends on a later position's routing and trailing padding is dropped first."""
+        """The routed rows kept in the buffer, in expert order. Past the capacity the buffer keeps this rank's real
+        rows of the earliest local positions per rank (ties by rank, then k), and ranks every rank's padding rows
+        after every real row so a short rank's padding never evicts a long rank's real tokens."""
         num_rows = sort_ids_N.shape[0]
         capacity = self._capacity(tokens_per_rank, ep_size)
         if capacity == num_rows:
@@ -136,9 +167,11 @@ class AllGatherTokenDispatcher(BaseEPTokenDispatcher):
         rows_N = torch.arange(num_rows, dtype=torch.int32, device=sort_ids_N.device)
         rank_N, k_N = rows_N // (tokens_per_rank * self.top_k), rows_N % self.top_k
         token_N = rows_N // self.top_k % tokens_per_rank
-        # the (token, rank, k) position; other ranks' rows after all of this rank's
+        # the (token, rank, k) position; pad rows after every real row across ranks; other ranks' rows last
         key_N = (token_N * ep_size + rank_N) * self.top_k + k_N
-        key_N = torch.where(sort_ids_N == num_local_experts, key_N + num_rows, key_N)
+        if is_valid_N is not None:
+            key_N = torch.where(is_valid_N, key_N, key_N + num_rows)
+        key_N = torch.where(sort_ids_N == num_local_experts, key_N + 2 * num_rows, key_N)
         kept_C = torch.argsort(key_N)[:capacity].to(torch.int32)
         return kept_C[torch.argsort(sort_ids_N[kept_C], stable=True)]
 
