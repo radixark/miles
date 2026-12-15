@@ -1,4 +1,5 @@
 import argparse
+import json
 import logging
 import math
 import os
@@ -2333,6 +2334,15 @@ def miles_validate_args(args):
     _resolve_cluster_backend(args)
 
     args.run_uuid = _resolve_run_uuid(args)
+    if mode == "modelexpress":
+        # Both ends of the pull use the same run identity and request timeout.
+        args.sglang_modelexpress_config = json.dumps(
+            {
+                "model_name": args.run_uuid,
+                "weight_source": "TRAINER",
+                "rpc_timeout_seconds": args.update_weight_engine_request_timeout,
+            }
+        )
 
     _resolve_event_logging(args)
     _resolve_sample_ownership_check(args)
