@@ -64,6 +64,7 @@ class _Provider(TorchNativeTrainRayActor):
         self.args = SimpleNamespace(
             micro_batch_size=1,
             offload_train=False,
+            colocate=False,
             debug_rollout_only=False,
             data_pad_size_multiplier=1,
             qkv_format="thd",
@@ -370,6 +371,26 @@ class TestPublishedWeightVersion:
             )
         else:
             actor.weight_updater.verify_engine_version.assert_not_called()
+
+    @pytest.mark.parametrize("colocate", [False, True])
+    def test_only_a_colocated_engine_gets_the_memory_cleared_after_a_sync(
+        self, monkeypatch: pytest.MonkeyPatch, colocate: bool
+    ) -> None:
+        """The post-sync clear hands cached device memory to an engine on the same devices; with none it is pure cost."""
+        actor = _Provider()
+        actor.args.debug_train_only = False
+        actor.args.colocate = colocate
+        actor._published_weight_version = 0
+        actor.weight_updater = MagicMock()
+        clears = []
+        monkeypatch.setattr(base_module, "print_memory", lambda message: None)
+        monkeypatch.setattr(base_module, "clear_memory", lambda: clears.append(True))
+
+        TorchNativeTrainRayActor.update_weights.__wrapped__(
+            actor, SimpleNamespace(rollout_engines=[]), debug_weight_update_id="update-1", rollout_id=1
+        )
+
+        assert len(clears) == int(colocate)
 
     def test_failed_transfer_keeps_the_previous_published_version(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A failed transfer cannot consume an ordinal or verify unpublished weights."""
