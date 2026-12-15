@@ -135,8 +135,15 @@ class TritonAttnFunction(torch.autograd.Function):
         # packed row: causal attention never crosses a document, so the gradient is the per-document gradient
         dq, dk, dv = torch.zeros_like(q), torch.zeros_like(k), torch.zeros_like(v)
         bounds = ctx.cu_seqlens_host
-        for start, end in zip(bounds[:-1], bounds[1:], strict=True):
-            if end <= start:
+        # Single-token segments (each pad token is one) all at once: the token attends only to itself, so its output
+        # is its v; dq and dk are zero, and dv sums the output gradient over the query heads sharing the kv head.
+        single = [start for start, end in itertools.pairwise(bounds) if end - start == 1]
+        if single:
+            index = torch.tensor(single, device=q.device)
+            grad = grad_output[index].float().unflatten(1, (k.shape[1], -1))  # [n, num_kv_heads, group, D]
+            dv[index] = grad.sum(dim=2).to(dv.dtype)
+        for start, end in itertools.pairwise(bounds):
+            if end - start <= 1:
                 continue
             seg = slice(start, end)
             dq_s, dk_s, dv_s = dense_attention_backward(
