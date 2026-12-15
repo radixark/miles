@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -12,11 +13,16 @@ import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
 from torch.distributed.checkpoint.stateful import Stateful
 
-from miles.backends.training_utils.checkpoint.tracker import CHECKPOINT_TRACKER_FILENAME
+from miles.backends.training_utils.checkpoint.pending_save import PendingSave
+from miles.backends.training_utils.checkpoint.tracker import CHECKPOINT_TRACKER_FILENAME, find_tracked_checkpoint
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
+from miles.utils.file_utils import atomic_torch_save, atomic_write_text
 
 logger = logging.getLogger(__name__)
+
+# keys of dcp_states in save(); one async gloo group each
+DCP_DIRNAMES = ("model", "optimizer", "lr_scheduler")
 
 
 class ModelState(Stateful):
@@ -74,9 +80,28 @@ def _read_checkpoint_metadata(path: Path) -> dict[str, Any]:
 
 
 def _write_checkpoint_metadata(path: Path, metadata: dict[str, Any]) -> None:
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(metadata, indent=2, sort_keys=True))
-    tmp_path.replace(path)
+    atomic_write_text(path, json.dumps(metadata, indent=2, sort_keys=True))
+
+
+def _has_dcp_checkpoint(directory: Path) -> bool:
+    # DCP writes `.metadata` last
+    return (directory / ".metadata").exists()
+
+
+def _rng_path(checkpoint_dir: Path, rank: int) -> Path:
+    return checkpoint_dir / f"rng_rank{rank:05d}.pt"
+
+
+def _load_rng_state(checkpoint_dir: Path) -> dict[str, Any] | None:
+    rank_path = _rng_path(checkpoint_dir, dist.get_rank())
+    if rank_path.exists():
+        return torch.load(rank_path, map_location="cpu")
+    # older checkpoints: rank 0's rng.pt only
+    legacy_path = checkpoint_dir / "rng.pt"
+    if legacy_path.exists():
+        return torch.load(legacy_path, map_location="cpu")
+    logger.warning(f"[FSDP] {rank_path} not found; this rank resumes with a fresh RNG state")
+    return None
 
 
 def load(actor: Any) -> dict[str, Any] | None:
@@ -91,26 +116,32 @@ def load(actor: Any) -> dict[str, Any] | None:
 
     root_path = Path(load_root).expanduser()
     if not root_path.exists():
+        if actor.args.backend.ckpt_step is not None:
+            raise FileNotFoundError(
+                f"[FSDP] --load {root_path} does not exist, but --ckpt-step selects step {actor.args.backend.ckpt_step}"
+            )
         logger.info(f"[FSDP] Checkpoint directory {root_path} not found; skipping load.")
         return None
 
-    target_step = actor.args.backend.ckpt_step
-    if target_step is None:
-        tracker_file = root_path / CHECKPOINT_TRACKER_FILENAME
-        if not tracker_file.exists():
-            logger.info(f"[FSDP] No tracker file at {tracker_file}; skipping load.")
-            return None
-        tracker_text = tracker_file.read_text().strip()
-        target_step = int(tracker_text)
-
-    checkpoint_dir = root_path / f"iter_{target_step:07d}"
+    tracked = find_tracked_checkpoint(root_path, iteration=actor.args.backend.ckpt_step)
+    if tracked is None:
+        logger.info(f"[FSDP] No tracker file in {root_path}; skipping load.")
+        return None
+    if tracked.iteration is None:
+        raise ValueError(
+            f"[FSDP] {root_path} holds a Megatron release checkpoint; "
+            "FSDP loads only iter_NNNNNNN steps it saved itself"
+        )
+    target_step = tracked.iteration
+    checkpoint_dir = tracked.directory
     model_dir = checkpoint_dir / "model"
     optimizer_dir = checkpoint_dir / "optimizer"
     lr_scheduler_dir = checkpoint_dir / "lr_scheduler"
 
     if not model_dir.exists():
-        logger.info(f"[FSDP] Model checkpoint {model_dir} not found; skipping load.")
-        return None
+        raise FileNotFoundError(
+            f"[FSDP] {model_dir} does not exist, but the tracker or --ckpt-step names step {target_step}"
+        )
 
     # Load model weights (always)
     if SNAPSHOT_TESTING_ENABLED:
@@ -120,50 +151,36 @@ def load(actor: Any) -> dict[str, Any] | None:
     model_state = ModelState(actor.model)
     state_dict = {"model_state": model_state}
 
-    try:
-        dcp.load(state_dict=state_dict, checkpoint_id=str(model_dir))
-        logger.info(f"[FSDP] Loaded model from {model_dir}")
-    except Exception as e:
-        logger.error(f"[FSDP] Failed to load model from {model_dir}: {e}")
-        return None
+    dcp.load(state_dict=state_dict, checkpoint_id=str(model_dir))
+    logger.info(f"[FSDP] Loaded model from {model_dir}")
 
     # Load optimizer state (optional)
     load_optimizer = not actor.args.backend.no_load_optim and hasattr(
         actor, "optimizer"
     )  # config-access-exempt: optimizer is absent when the actor has no training state
-    if load_optimizer and optimizer_dir.exists():
+    if load_optimizer and _has_dcp_checkpoint(optimizer_dir):
         optimizer_state = OptimizerState(actor.model, actor.optimizer)
         optim_state_dict = {"optim_state": optimizer_state}
-        try:
-            dcp.load(state_dict=optim_state_dict, checkpoint_id=str(optimizer_dir))
-            logger.info(f"[FSDP] Loaded optimizer from {optimizer_dir}")
-        except Exception as e:
-            logger.warning(f"[FSDP] Failed to load optimizer from {optimizer_dir}: {e}")
+        dcp.load(state_dict=optim_state_dict, checkpoint_id=str(optimizer_dir))
+        logger.info(f"[FSDP] Loaded optimizer from {optimizer_dir}")
     elif load_optimizer:
         logger.info(f"[FSDP] Optimizer checkpoint not found at {optimizer_dir}, skipping optimizer load.")
 
     # Load LR scheduler state (optional)
-    load_lr_scheduler = (
-        hasattr(actor, "lr_scheduler") and lr_scheduler_dir.exists()
+    load_lr_scheduler = hasattr(actor, "lr_scheduler") and _has_dcp_checkpoint(
+        lr_scheduler_dir
     )  # config-access-exempt: lr_scheduler is absent when the actor has no training state
     if load_lr_scheduler:
         lr_scheduler_state = LRSchedulerState(actor.lr_scheduler)
         lr_scheduler_state_dict = {"lr_scheduler_state": lr_scheduler_state}
-        try:
-            dcp.load(state_dict=lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
-            logger.info(f"[FSDP] Loaded LR scheduler from {lr_scheduler_dir}")
-        except Exception as e:
-            logger.warning(f"[FSDP] Failed to load LR scheduler from {lr_scheduler_dir}: {e}")
+        dcp.load(state_dict=lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
+        logger.info(f"[FSDP] Loaded LR scheduler from {lr_scheduler_dir}")
     elif hasattr(
         actor, "lr_scheduler"
     ):  # config-access-exempt: lr_scheduler is absent when the actor has no training state
         logger.info(f"[FSDP] LR scheduler checkpoint not found at {lr_scheduler_dir}, skipping LR scheduler load.")
 
-    rng_state = None
-    rng_path = checkpoint_dir / "rng.pt"
-    if rng_path.exists():
-        rng_state = torch.load(rng_path, map_location="cpu")
-
+    rng_state = None if actor.args.backend.no_load_rng else _load_rng_state(checkpoint_dir)
     metadata = _read_checkpoint_metadata(checkpoint_dir / "meta.json")
 
     return {
@@ -201,56 +218,56 @@ def finalize_load(actor: Any, checkpoint_payload: dict[str, Any] | None) -> None
     dist.barrier()
 
 
-def save(actor: Any, iteration: int) -> None:
-    """Save checkpoint to disk.
+def save(
+    actor: Any,
+    iteration: int,
+    *,
+    save_root: str | Path,
+    async_save_groups: dict[str, dist.ProcessGroup] | None = None,
+) -> PendingSave | None:
+    """Save checkpoint to disk, under ``save_root``.
 
     Saves model weights and optimizer state to separate directories.
     This allows loading weights without optimizer or deleting optimizer before loading.
+    With ``async_save_groups`` (one gloo group per DCP directory: each background write runs its collectives on its
+    own thread), the DCP state is staged to host memory and written in the background; the returned ``PendingSave``
+    writes the RNG states, ``meta.json`` and the tracker once those writes finish.
     """
     torch.cuda.synchronize()
 
-    base_dir = Path(actor.args.backend.save).expanduser()
+    base_dir = Path(save_root).expanduser()
     step_id = iteration + 1
     checkpoint_dir = base_dir / f"iter_{step_id:07d}"
-    model_dir = checkpoint_dir / "model"
-    optimizer_dir = checkpoint_dir / "optimizer"
-    lr_scheduler_dir = checkpoint_dir / "lr_scheduler"
+
+    save_optim_and_scheduler = not actor.args.backend.no_save_optim
+    save_optimizer = (
+        save_optim_and_scheduler and hasattr(actor, "optimizer") and actor.optimizer is not None
+    )  # config-access-exempt: optimizer is absent when the actor has no training state
+    save_lr_scheduler = (
+        save_optim_and_scheduler and hasattr(actor, "lr_scheduler") and actor.lr_scheduler is not None
+    )  # config-access-exempt: lr_scheduler is absent when the actor has no training state
+
+    dcp_states = {"model": {"model_state": ModelState(actor.model)}}
+    if save_optimizer:
+        dcp_states["optimizer"] = {"optim_state": OptimizerState(actor.model, actor.optimizer)}
+    if save_lr_scheduler:
+        dcp_states["lr_scheduler"] = {"lr_scheduler_state": LRSchedulerState(actor.lr_scheduler)}
+    # a state missing from DCP_DIRNAMES has no async group: fail on every save, not only async ones
+    assert set(dcp_states) <= set(DCP_DIRNAMES), f"add {set(dcp_states) - set(DCP_DIRNAMES)} to DCP_DIRNAMES"
 
     if dist.get_rank() == 0:
-        checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        model_dir.mkdir(parents=True, exist_ok=True)
-        optimizer_dir.mkdir(parents=True, exist_ok=True)
-        lr_scheduler_dir.mkdir(parents=True, exist_ok=True)
+        for dirname in dcp_states:
+            (checkpoint_dir / dirname).mkdir(parents=True, exist_ok=True)
     dist.barrier()
 
-    # Save model weights
-    model_state = ModelState(actor.model)
-    state_dict = {"model_state": model_state}
-    dcp.save(state_dict, checkpoint_id=str(model_dir))
-
-    # Save optimizer state (skip if --no-save-optim is set)
-    save_optimizer_state = not actor.args.backend.no_save_optim
-    if (
-        save_optimizer_state and hasattr(actor, "optimizer") and actor.optimizer is not None
-    ):  # config-access-exempt: optimizer is absent when the actor has no training state
-        optimizer_state = OptimizerState(actor.model, actor.optimizer)
-        optim_state_dict = {"optim_state": optimizer_state}
-        dcp.save(optim_state_dict, checkpoint_id=str(optimizer_dir))
-
-    # Save LR scheduler state (skip if --no-save-optim is set)
-    if (
-        save_optimizer_state and hasattr(actor, "lr_scheduler") and actor.lr_scheduler is not None
-    ):  # config-access-exempt: lr_scheduler is absent when the actor has no training state
-        lr_scheduler_state = LRSchedulerState(actor.lr_scheduler)
-        lr_scheduler_state_dict = {"lr_scheduler_state": lr_scheduler_state}
-        dcp.save(lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
-
-    if dist.get_rank() == 0:
-        rng_state = {"torch": torch.get_rng_state()}
-        rng_state["cuda"] = torch.cuda.get_rng_state_all()
-        torch.save(rng_state, checkpoint_dir / "rng.pt")
-
-        metadata = {
+    # read now: training goes on while an async save is written
+    publish = partial(
+        _publish_step,
+        base_dir=base_dir,
+        checkpoint_dir=checkpoint_dir,
+        # rng state differs per rank
+        rng_state={"torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all()},
+        metadata={
             "iteration": step_id,
             "rollout_id": iteration,
             "next_rollout_id": iteration + 1,
@@ -258,11 +275,30 @@ def save(actor: Any, iteration: int) -> None:
             "micro_step": actor.micro_step,
             "world_size": dist.get_world_size(),
             "timestamp": time.time(),
-        }
-        _write_checkpoint_metadata(checkpoint_dir / "meta.json", metadata)
+        },
+    )
+    if async_save_groups is None:
+        for dirname, state in dcp_states.items():
+            dcp.save(state, checkpoint_id=str(checkpoint_dir / dirname))
+        publish()
+        return None
+    futures = [
+        dcp.async_save(state, checkpoint_id=str(checkpoint_dir / dirname), process_group=async_save_groups[dirname])
+        for dirname, state in dcp_states.items()
+    ]
+    return PendingSave(futures=futures, publish=publish)
 
-        tracker_file = base_dir / CHECKPOINT_TRACKER_FILENAME
-        tracker_file.write_text(str(step_id))
+
+def _publish_step(
+    *, base_dir: Path, checkpoint_dir: Path, rng_state: dict[str, Any], metadata: dict[str, Any]
+) -> None:
+    atomic_torch_save(_rng_path(checkpoint_dir, dist.get_rank()), rng_state)
+    # every rank's files land before rank 0 writes the tracker
+    dist.barrier()
+
+    if dist.get_rank() == 0:
+        _write_checkpoint_metadata(checkpoint_dir / "meta.json", metadata)
+        atomic_write_text(base_dir / CHECKPOINT_TRACKER_FILENAME, str(metadata["iteration"]))
         logger.info(f"[FSDP] Saved checkpoint to {checkpoint_dir}")
 
     dist.barrier()

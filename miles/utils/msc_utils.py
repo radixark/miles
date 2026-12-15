@@ -47,23 +47,26 @@ def storage_path(path: str | Path) -> Any:
 
 
 def storage_is_dir(path: Any) -> bool:
-    """``path.is_dir()``, except that only a missing path reads as False.
+    """``path.is_dir()``, except that for an ``msc://`` path only a missing path reads as False.
 
     ``multistorageclient.Path.is_dir()`` / ``is_file()`` return False on any error (403, missing
     credentials, timeouts), which would skip a checkpoint load and train from random weights. ``stat()``
     raises those errors instead."""
-    return _storage_mode_is(path, stat.S_ISDIR)
+    path = storage_path(path) if isinstance(path, str) else path
+    if isinstance(path, Path):
+        return path.is_dir()
+    return _remote_mode_is(path, stat.S_ISDIR)
 
 
 def storage_is_file(path: Any) -> bool:
     """``path.is_file()`` with the error handling of :func:`storage_is_dir`."""
-    return _storage_mode_is(path, stat.S_ISREG)
-
-
-def _storage_mode_is(path: Any, predicate) -> bool:
     path = storage_path(path) if isinstance(path, str) else path
     if isinstance(path, Path):
-        return predicate(path.stat().st_mode) if path.exists() else False
+        return path.is_file()
+    return _remote_mode_is(path, stat.S_ISREG)
+
+
+def _remote_mode_is(path: Any, predicate) -> bool:
     try:
         return predicate(path.stat().st_mode)
     except FileNotFoundError:

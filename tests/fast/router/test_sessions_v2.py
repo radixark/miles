@@ -61,6 +61,7 @@ def _serve_router(extra_args: dict | None = None):
             "use_output_store": False,
             "multimodal_token_space_processing": False,
             "shared_media_dir": None,
+            "inline_media": False,
             "rollout_top_logprobs_num": 0,
             "rollout_sampling_logprobs_mode": "selected",
             "sglang": make_sglang_config(speculative_algorithm=None),

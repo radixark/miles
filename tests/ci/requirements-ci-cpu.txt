@@ -1,9 +1,11 @@
 # SGLang runtime imports reached by the hosted CPU suite. GPU and ROCm images get these from their SGLang base image.
+boto3[crt]>=1.36  # miles[checkpoint-upload]: the S3 and GCS store tests
 compressed-tensors==0.17.1
 cryptography==50.0.2  # SSH keys for the age-recipient tests (Tinker external weights)
 deepseek-recipe==0.2.0
 einops==0.8.2
 gguf==0.19.0
+google-cloud-storage>=2.7  # miles[checkpoint-upload]
 ipython==9.15.0
 jax==0.10.2  # the TPU image's JAX: checks miles/kernels/tpu's private splash-attention calls at that version
 jaxlib==0.10.2

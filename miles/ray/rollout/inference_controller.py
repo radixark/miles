@@ -104,6 +104,12 @@ class InferenceController:
     async def abort_all(self) -> None:
         await async_utils.gather_and_raise_first([srv.abort_all() for srv in self.servers.values()])
 
+    @with_lock
+    async def abort_model(self, *, model_id: str) -> None:
+        if not model_id or model_id not in self.servers:
+            raise ValueError(f"Unknown inference model for abort: {model_id!r}")
+        await self.servers[model_id].abort_all()
+
     # -------------------------- registration -----------------------------
 
     @lock_exempt

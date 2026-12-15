@@ -1,13 +1,12 @@
 import asyncio
 import logging
-import os
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
+from miles.ray.checkpointer import CheckpointerContext, create_checkpointer
 from miles.ray.placement_group import create_components, create_trainer_handles, maybe_start_api_server, update_weights
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
 from miles.ray.specs.train import compute_trainer_configs
-from miles.utils import checkpoint_decay
 from miles.utils.async_utils import Disposer, with_disposer
 from miles.utils.data import remove_rollout_data_refs, remove_train_output_refs
 from miles.utils.ft_utils.mini_ft_controller import maybe_start_mini_ft_controller
@@ -83,22 +82,32 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         else:
             await actor_model.clear_memory()
 
-    async def save(rollout_id, force_sync=False):
-        force_sync = force_sync or rollout_id == args.num_rollout - 1
-
+    async def save(rollout_id, force_sync, save_subdir):
         async def save_training_model(model):
             if args.use_critic and args.offload_train:
                 await model.onload()
-            await model.save_model(rollout_id, force_sync=force_sync)
+            await model.save_model(rollout_id, force_sync=force_sync, save_subdir=save_subdir)
             if args.use_critic and args.offload_train:
                 await model.offload()
 
         # Persist data progress before model saving publishes the latest checkpoint.
-        await rollout_executor.save(rollout_id)
-        if (not args.use_critic) or (rollout_id >= args.num_critic_only_steps):
-            await save_training_model(actor_model)
+        await rollout_executor.save(rollout_id, save_subdir=save_subdir)
+        # saved in critic-only steps too: a resume restores the actor and the critic to the same rollout
+        await save_training_model(actor_model)
         if args.use_critic:
             await save_training_model(critic_model)
+
+    checkpointer = create_checkpointer(
+        args,
+        CheckpointerContext(
+            save_parts=save,
+            num_rollout_per_epoch=num_rollout_per_epoch,
+            trainers=[model for model in (actor_model, critic_model) if model is not None],
+            weights_exporter=actor_model,
+            trainers_stay_awake_after_save=not (args.use_critic and args.offload_train),
+        ),
+    )
+    disposer.add_exit(checkpointer.close)
 
     if args.num_rollout > args.start_rollout_id and args.eval_interval is not None and not args.skip_eval_before_train:
         await inference_controller.prepare_eval()
@@ -140,26 +149,11 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         remove_rollout_data_refs(args, rollout_data_pack)
         await rollout_executor.release(rollout_id)
 
-        external_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
-        if external_save or should_run_periodic_action(
-            rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
-        ):
-            await save(rollout_id, force_sync=external_save)
-            if args.keep_recent_checkpoints is not None:
-                await asyncio.to_thread(
-                    checkpoint_decay.prune_checkpoints,
-                    args.save,
-                    saved_step=rollout_id,
-                    keep_recent=args.keep_recent_checkpoints,
-                    keep_every=args.keep_checkpoint_every,
-                    pin_saved=external_save,
-                )
-            if external_save:
-                os.remove(args.save_trigger_sentinel)
+        await checkpointer.after_train(rollout_id)
 
         # One predicate for both blocks: the handoff below exists to feed this eval on the last rollout.
         eval_due = should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout)
-        if rollout_id + 1 < args.num_rollout or eval_due:
+        if rollout_id + 1 < args.num_rollout or eval_due or checkpointer.exports_engine_weights(rollout_id):
             if args.colocate_memory_peak_device == "gpu":
                 await actor_model.clear_memory()
                 if lora_rollout_enabled(args):
@@ -170,9 +164,17 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 await offload_train()
                 if args.offload_rollout:
                     await inference_controller.onload_weights()
-            await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
+            await update_weights(
+                args,
+                actor_model,
+                rollout_executor,
+                inference_controller,
+                rollout_id=rollout_id,
+                export_dir=await checkpointer.engine_weights_export_dir(rollout_id),
+            )
             if args.offload_rollout:
                 await inference_controller.onload_kv()
+            await checkpointer.after_update_weights(rollout_id)
 
         if eval_due:
             await inference_controller.prepare_eval()

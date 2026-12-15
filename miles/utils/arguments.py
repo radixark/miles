@@ -33,6 +33,8 @@ from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
 from miles.router.backend import RouterKind
+from miles.router.dynamo.arguments import validate_rollout_args as validate_dynamo_rollout_args
+from miles.utils.args.checkpointer_args import prepare_checkpointer_args
 from miles.utils.args.configs.data import DataConfig
 from miles.utils.args.configs.fault_tolerance import _DEFAULT_FT_API_SERVER_PORT
 from miles.utils.args.configs.router import RouterConfig
@@ -253,6 +255,39 @@ def parse_args(
     return args
 
 
+def _resolve_dsa_indexer_args(args, hf_config) -> None:
+    """Populate DSA indexer metadata from *hf_config* for replay stream sizing."""
+    if not is_dsa(hf_config):
+        return
+    getter = getattr(
+        hf_config, "get_text_config", None
+    )  # config-access-exempt: model-family schemas differ in optional get_text_config metadata
+    text_config = (
+        getter() if callable(getter) else getattr(hf_config, "text_config", None)
+    ) or hf_config  # config-access-exempt: HF configs may wrap text_config for multimodal checkpoints
+    args.indexer_rope_interleave = bool(
+        getattr(text_config, "indexer_rope_interleave", False)
+    )  # config-access-exempt: model-family schemas differ in optional indexer_rope_interleave metadata
+    logger.info(f"Setting indexer_rope_interleave: {args.indexer_rope_interleave} into args")
+    dsa_config = getattr(
+        text_config, "dsa_config", None
+    )  # config-access-exempt: Kimi-K3.1 nests DSA metadata under text_config.dsa_config
+    if dsa_config is not None:
+        # Kimi-K3.1 lists 1-indexed DSA layer numbers (pruned checkpoints may keep the full 93-layer list).
+        args.rollout_indexer_topk_num_streams = sum(
+            layer <= text_config.num_hidden_layers for layer in dsa_config["dsa_layers"]
+        )
+        args.rollout_indexer_topk_width = dsa_config["index_topk"]
+    else:
+        # one indexer top-k stream per DSA layer; GLM-5.3-Flash's KDA layers have none
+        layer_types = (
+            getattr(text_config, "layer_types", None) or []
+        )  # config-access-exempt: HF model families may omit layer_types metadata
+        args.rollout_indexer_topk_num_streams = text_config.num_hidden_layers - layer_types.count("linear_attention")
+        # ids per stream and token; sizes the output store buffer
+        args.rollout_indexer_topk_width = text_config.index_topk
+
+
 def parse_args_and_get_parser(
     add_custom_arguments: Callable[[argparse.ArgumentParser], argparse.ArgumentParser] | None = None,
     entry: str = "train",
@@ -295,26 +330,7 @@ def parse_args_and_get_parser(
             hf_validate_args(args, hf_config)
             validate_routed_expert_quantization_args(args, hf_config)
 
-            if is_dsa(hf_config):
-                getter = getattr(
-                    hf_config, "get_text_config", None
-                )  # config-access-exempt: model-family schemas differ in optional get_text_config metadata
-                text_config = (
-                    getter() if callable(getter) else getattr(hf_config, "text_config", None)
-                ) or hf_config  # config-access-exempt: HF configs may wrap text_config for multimodal checkpoints
-                args.indexer_rope_interleave = bool(
-                    getattr(text_config, "indexer_rope_interleave", False)
-                )  # config-access-exempt: model-family schemas differ in optional indexer_rope_interleave metadata
-                logger.info(f"Setting indexer_rope_interleave: {args.indexer_rope_interleave} into args")
-                # one indexer top-k stream per DSA layer; GLM-5.3-Flash's KDA layers have none
-                layer_types = (
-                    getattr(text_config, "layer_types", None) or []
-                )  # config-access-exempt: HF model families may omit layer_types metadata
-                args.rollout_indexer_topk_num_streams = text_config.num_hidden_layers - layer_types.count(
-                    "linear_attention"
-                )
-                # ids per stream and token; sizes the output store buffer
-                args.rollout_indexer_topk_width = text_config.index_topk
+            _resolve_dsa_indexer_args(args, hf_config)
 
         # TODO: unify this .rank and .world_size w/ indep_dp logics
         args.rank = 0
@@ -355,6 +371,11 @@ def parse_args_and_get_parser(
 
     if backend == "megatron":
         previous_arg_names = set(vars(args))
+        if args.async_save and not args.use_persistent_ckpt_worker:
+            raise ValueError(
+                "--async-save requires --use-persistent-ckpt-worker; without it Megatron falls back to synchronous "
+                "saves with only a rank-0 warning."
+            )
         megatron_validate_args(args)
         validate_lora_args_after_megatron(args)
 
@@ -419,6 +440,7 @@ def parse_args_and_get_parser(
 
     assert parser is not None
     resolve_custom_function_configs(args)
+    validate_dynamo_rollout_args(args)
     backend_values = {name: value for name, value in vars(args).items() if name in training_backend_arg_names}
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
     sglang, sglang_scaling = SglangConfig.parse_args(args)
@@ -1213,6 +1235,12 @@ def _apply_custom_config(args, data: dict) -> None:
 
 def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig) -> None:
     """Reject launch settings under which the trainer cannot rebuild the rollout engines' media features."""
+    if args.inline_media and not args.multimodal_token_space_processing:
+        raise ValueError(
+            "--inline-media carries token-space media references; set --multimodal-token-space-processing"
+        )
+    if args.inline_media and args.shared_media_dir is not None:
+        raise ValueError("--inline-media and --shared-media-dir are alternatives: pick one way to carry media")
     if not args.multimodal_token_space_processing:
         return
     if args.train_backend != "megatron":
@@ -1535,6 +1563,7 @@ def miles_validate_args(args):
         if args.opd_teacher_urls:
             raise ValueError("--opd-teacher-urls is set but --use-opd is not enabled. Please add --use-opd flag.")
 
+    prepare_checkpointer_args(args)
     # TODO: refactor
     args.requested_load = args.load
 
@@ -1565,14 +1594,15 @@ def miles_validate_args(args):
     if args.keep_recent_checkpoints is not None:
         assert args.save is not None, "'--save' is required when keep_recent_checkpoints is set."
         assert args.keep_recent_checkpoints >= 1 and args.keep_checkpoint_every >= 1
-        # An async save is finalized only at the next save, so the newest complete step must survive this one.
-        assert (
-            not args.async_save or args.keep_recent_checkpoints >= 2
-        ), "--async-save needs --keep-recent-checkpoints >= 2: the newest step is not final until the next save."
         assert args.save_interval is not None and args.keep_checkpoint_every % args.save_interval == 0, (
             f"--keep-checkpoint-every {args.keep_checkpoint_every} must be a multiple of --save-interval "
             f"{args.save_interval}, or decay keeps fewer steps than asked."
         )
+    # decay of the in-place layout; an installed checkpointer handles decay for its own
+    if args.keep_recent_checkpoints is not None and args.custom_checkpointer_path is None:
+        assert (
+            not args.async_save or args.keep_recent_checkpoints >= 2
+        ), "--async-save needs --keep-recent-checkpoints >= 2: the newest step is not final until the next save."
         assert args.train_backend == "megatron", "--keep-recent-checkpoints relies on megatron's iter_N layout."
         assert args.save_retain_interval is None, (
             "--keep-recent-checkpoints cannot be combined with --save-retain-interval, which deletes checkpoints "
@@ -2203,7 +2233,10 @@ def miles_validate_args(args):
 
     if args.use_rollout_indexer_replay:
         args.use_indexer_replay = True
-        assert args.context_parallel_size == 1, "indexer replay does not support context parallelism yet"
+        # indices are rebased onto the global packed stream only for Megatron zigzag-CP THD batches
+        assert args.context_parallel_size == 1 or (
+            args.train_backend == "megatron" and args.qkv_format == "thd" and not args.allgather_cp
+        ), "rollout indexer replay under context parallelism needs Megatron zigzag CP (no --allgather-cp) on THD"
 
     if args.max_seq_len is not None:
         if args.rollout_max_prompt_len is None:

@@ -18,6 +18,7 @@ from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutpu
 from miles.ray import placement_group, wiring
 from miles.utils import object_store
 from miles.utils.async_utils import with_disposer
+from miles.utils.function_registry import function_registry
 from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo
 
 
@@ -41,9 +42,11 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         offload_rollout=False,
         offload_rollout_level="",
         offload_train=False,
+        save=None,
         save_interval=None,
         keep_recent_checkpoints=None,
         save_trigger_sentinel=None,
+        custom_checkpointer_path=None,
         skip_eval_before_train=False,
         start_rollout_id=0,
         use_critic=False,
@@ -109,9 +112,15 @@ def _install_driver_fakes(
         return rollout, components.actor_model, components.critic_model
 
     async def update_weights(
-        _args: Any, _model: Any, _executor: Any, _inference_controller: Any, *, rollout_id: int | None = None
+        _args: Any,
+        _model: Any,
+        _executor: Any,
+        _inference_controller: Any,
+        *,
+        rollout_id: int | None = None,
+        export_dir: str | None = None,
     ) -> None:
-        events.append(f"update_weights:{rollout_id}")
+        events.append(f"update_weights:{rollout_id}" + ("+export" if export_dir is not None else ""))
 
     monkeypatch.setattr(train_driver, "init_orchestration_script", lambda _startup_info, *, disposer: capability)
     monkeypatch.setattr(train_driver, "create_trainer_handles", create_trainer_handles)
@@ -304,7 +313,7 @@ class TestCheckpointPublication:
         args = _make_args(num_rollout=1, save_interval=20)
         components = _install_driver_fakes(monkeypatch, args, events)
 
-        async def fail_rollout_save(rollout_id):
+        async def fail_rollout_save(rollout_id, *, save_subdir):
             raise OSError("rollout state write failed")
 
         components.rollout_executor.save = fail_rollout_save
@@ -313,6 +322,60 @@ class TestCheckpointPublication:
             await with_disposer(train_driver.train, _startup_info(args))
 
         assert components.actor_model.saved == []
+
+
+class _ExportingCheckpointer:
+    """Saves nothing and exports on every rollout, recording the calls the loop makes."""
+
+    def __init__(self, context, export_root) -> None:
+        self.context = context
+        self.export_root = export_root
+        self.calls: list = []
+
+    def save_due(self, rollout_id: int) -> bool:
+        return False
+
+    def scheduled_save_due(self, rollout_id: int) -> bool:
+        return False
+
+    def exports_engine_weights(self, rollout_id: int) -> bool:
+        return True
+
+    async def after_train(self, rollout_id: int) -> None:
+        self.calls.append(("after_train", rollout_id))
+
+    async def engine_weights_export_dir(self, rollout_id: int) -> str:
+        return f"{self.export_root}/{rollout_id}"
+
+    async def after_update_weights(self, rollout_id: int) -> None:
+        self.calls.append(("after_update_weights", rollout_id))
+
+    async def close(self, succeeded: bool) -> None:
+        self.calls.append(("close", succeeded))
+
+
+class TestInstalledCheckpointer:
+    async def test_an_installed_checkpointer_gets_the_trainers_and_drives_the_export(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ):
+        """The last rollout updates the engines only for the export, which rides on that update."""
+        events: list[str] = []
+        installed: list[_ExportingCheckpointer] = []
+        args = _make_args(num_rollout=1, custom_checkpointer_path="tests.fast.exporting_checkpointer")
+        components = _install_driver_fakes(monkeypatch, args, events)
+
+        def factory(factory_args, context):
+            installed.append(_ExportingCheckpointer(context, tmp_path))
+            return installed[-1]
+
+        with function_registry.temporary("tests.fast.exporting_checkpointer", factory):
+            await with_disposer(train_driver.train, _startup_info(args))
+
+        (checkpointer,) = installed
+        assert checkpointer.context.trainers == [components.actor_model]
+        assert checkpointer.context.weights_exporter is components.actor_model
+        assert "update_weights:0+export" in events
+        assert checkpointer.calls == [("after_train", 0), ("after_update_weights", 0), ("close", True)]
 
 
 class TestTerminalLifecycle:

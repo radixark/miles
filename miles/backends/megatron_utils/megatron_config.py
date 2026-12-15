@@ -11,11 +11,12 @@ from typing import Any, ClassVar, Literal
 import pydantic
 import yaml
 
+from miles.backends.training_utils.checkpoint.tracker import find_tracked_checkpoint
 from miles.utils.args.custom_function import resolve_custom_function_overrides
 from miles.utils.args.enhanced_argparse_namespace import EnhancedArgparseNamespace, SerializableConfigDict
 from miles.utils.file_arg_utils import resolve_file_arg
 from miles.utils.megatron_args_utils import compute_trainer_num_cells
-from miles.utils.msc_utils import join_storage_path, storage_is_dir, storage_path
+from miles.utils.msc_utils import join_storage_path, storage_is_dir
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
 from miles.utils.workers.argv_utils import coerce_dict_to_args, declared_arg_dests
 from miles.utils.workers.naming import DNS_LABEL_PATTERN, TRAINER_ID_MAX_LENGTH
@@ -201,6 +202,8 @@ class MegatronArgsNamespace(EnhancedArgparseNamespace):
             "padded_vocab_size",
             "pretrained_checkpoint",
             "rank",
+            # swapped per save by _megatron_saving_into
+            "save",
             "skipped_train_samples",
             "train_iters",
             "vocab_size",
@@ -488,14 +491,13 @@ def resolve_args_checkpoint_load(args: Namespace, *, role: str) -> bool:
 
 
 def has_megatron_checkpoint(load_dir: str | None, ckpt_step: int | None = None) -> bool:
-    # An empty --load is no checkpoint; storage_path("") would resolve to the working directory.
+    # An empty --load is no checkpoint; find_tracked_checkpoint("") would resolve to the working directory.
     if not load_dir:
         return False
-    path = storage_path(load_dir)
-    return path.exists() and (
-        (path / "latest_checkpointed_iteration.txt").exists()
-        or (ckpt_step is not None and storage_is_dir(path / f"iter_{ckpt_step:07d}"))
-    )
+    if find_tracked_checkpoint(load_dir) is not None:
+        return True
+    selected = find_tracked_checkpoint(load_dir, iteration=ckpt_step) if ckpt_step is not None else None
+    return selected is not None and storage_is_dir(selected.directory)
 
 
 def has_hf_checkpoint(load_dir: str | None) -> bool:
