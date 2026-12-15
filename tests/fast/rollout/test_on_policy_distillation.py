@@ -401,7 +401,13 @@ def test_health_url_keeps_the_path_prefix_and_query(url: str, health_url: str) -
 
 
 def test_the_rollout_config_holds_every_field_the_teacher_wait_reads() -> None:
-    assert {"use_opd", "opd_type", "opd_teacher_urls", "rm_url"} <= RolloutConfig.model_fields.keys()
+    assert {
+        "use_opd",
+        "opd_type",
+        "opd_teacher_urls",
+        "rm_url",
+        "debug_train_only",
+    } <= RolloutConfig.model_fields.keys()
 
 
 class _StatusSequenceSession(_HealthSession):

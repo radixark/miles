@@ -176,19 +176,25 @@ async def wait_teachers_ready(args: Namespace) -> None:
     """
     # a run that reaches its teacher through its own reward function may name no URL here
     teacher_urls = set(parse_teacher_urls(args.opd_teacher_urls).values()) or {args.rm_url} - {None, ""}
+    if not teacher_urls:
+        return
     deadline = time.monotonic() + _TEACHER_READY_TIMEOUT_SECS
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=_TEACHER_READY_POLL_SECS)) as session:
         for health_url in sorted(_health_url(url) for url in teacher_urls):
             logger.info(f"Waiting up to {_TEACHER_READY_TIMEOUT_SECS} s for the OPD teacher at {health_url}")
+            last_error = "no response"
             while True:
                 try:
                     async with session.get(health_url) as resp:
                         if resp.status < 500:
                             break
-                except (aiohttp.ClientError, asyncio.TimeoutError):
-                    pass
+                        last_error = f"HTTP {resp.status}"
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    last_error = f"{type(exc).__name__}: {exc}"
                 if time.monotonic() > deadline:
-                    raise RuntimeError(f"OPD teacher {health_url} not healthy after {_TEACHER_READY_TIMEOUT_SECS} s")
+                    raise RuntimeError(
+                        f"OPD teacher {health_url} not healthy after {_TEACHER_READY_TIMEOUT_SECS} s ({last_error})"
+                    )
                 await asyncio.sleep(_TEACHER_READY_POLL_SECS)
 
 
