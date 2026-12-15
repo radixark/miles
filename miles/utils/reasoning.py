@@ -43,7 +43,7 @@ _NEXT_BLOCK_RE: dict[str, re.Pattern[str]] = {
 }
 # Trailing end-of-answer / end-of-turn markers stripped in linear time when rollout_skip_special_tokens=False.
 _TRAILING_END_TOKENS: dict[str, tuple[str, ...]] = {
-    "kimi_k3": ("<|close|>response<|sep|>", "<|close|>message<|sep|>"),
+    "kimi_k3": ("<|close|>response<|sep|>", "<|close|>message<|sep|>", "<|end_of_msg|>"),
     "harmony": ("<|return|>", "<|end|>"),
     "muse_spark": ("<|eot|>", "<|eom|>"),
     "gemma4": ("<turn|>",),
