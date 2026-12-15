@@ -30,6 +30,7 @@ from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_s
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
 from miles.backends.training_utils.weight_update.protocol_registry import validate_weight_transfer_mode
+from miles.backends.training_utils.weight_update.weights_export import validate_engine_weights_export_args
 from miles.platforms import current_platform
 from miles.ray.placement_group_layout import get_placement_group_layout, resolve_non_gpu_bundle_size
 from miles.ray.specs.train import external_trainer_controller_addrs
@@ -1588,6 +1589,7 @@ def miles_validate_args(args):
         if args.opd_teacher_urls:
             raise ValueError("--opd-teacher-urls is set but --use-opd is not enabled. Please add --use-opd flag.")
 
+    validate_engine_weights_export_args(args)
     prepare_checkpointer_args(args)
     # TODO: refactor
     args.requested_load = args.load

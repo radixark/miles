@@ -82,6 +82,9 @@ def _make_updater(
     pause_generation_mode: str = "retract",
     begin_sync_result: bool = True,
     weight_update_ft: bool = False,
+    placement: WeightUpdatePlacement | None = None,
+    yields_rank_local_experts: bool = False,
+    **config_overrides,
 ) -> WeightUpdater:
     begin_sync_versions: list[int] = []
 
@@ -111,7 +114,10 @@ def _make_updater(
         finalize=MagicMock(),
         after_engines_resumed=MagicMock(),
     )
-    iterator = MagicMock(placement=WeightUpdatePlacement(gather_pp=True), yields_rank_local_experts=False)
+    iterator = MagicMock(
+        placement=placement or WeightUpdatePlacement(gather_pp=True),
+        yields_rank_local_experts=yields_rank_local_experts,
+    )
     iterator.iter_hf_weights.return_value = iter([])
     args = TrainerConfig.model_construct(
         pause_generation_mode=pause_generation_mode,
@@ -121,6 +127,7 @@ def _make_updater(
         fully_async=False,
         colocate=True,
         update_weight_transfer_mode="broadcast",
+        **config_overrides,
     )
     with patch(f"{_UPDATER_MODULE}.get_weight_transfer_protocol", return_value=protocol):
         return WeightUpdater(

@@ -8,7 +8,6 @@ from contextlib import ExitStack, contextmanager, nullcontext
 import torch
 import torch.distributed as dist
 from megatron.training.async_utils import is_empty_async_queue, maybe_finalize_async_save
-from megatron.training.checkpointing import get_checkpoint_name
 from torch_memory_saver import torch_memory_saver
 
 from miles.backends.megatron_utils.checkpoint import fsync_save_metadata
@@ -563,9 +562,6 @@ class MegatronTrainRayActor(TrainRayActor):
         if self._unsynced_save is not None and dist.get_rank() == 0:
             fsync_save_metadata(*self._unsynced_save)
         self._unsynced_save = None
-        # an export next to the checkpoint becomes usable only once the checkpoint is durable
-        if self.weight_updater is not None:
-            self.weight_updater.seal_checkpoint_export()
 
     @with_logs
     @timer
@@ -1034,11 +1030,6 @@ class MegatronTrainRayActor(TrainRayActor):
                 adapter_slots=self.adapter_slots,
                 schedule_first_rollout=self._schedule_first_rollout,
             )
-        checkpoint_dir = get_checkpoint_name(save_root, rollout_id, return_base_dir=True)
-        if self.weight_updater is not None and self.weight_updater.protocol.exports_with_checkpoint:
-            self.weight_updater.export_with_checkpoint(
-                checkpoint_dir=checkpoint_dir, weight_version=self._get_actor_weight_version()
-            )
         if not is_lora_model(self.model):
             self._unsynced_save = (save_root, rollout_id)
         if not self.args.backend.async_save:
@@ -1059,8 +1050,11 @@ class MegatronTrainRayActor(TrainRayActor):
             self._finalize_pending_async_save()
 
         if (x := self.args.custom_megatron_post_save_hook_path) is not None and dist.get_rank() == 0:
+            from megatron.training.checkpointing import get_checkpoint_name
+
             from miles.utils.function_registry import load_function
 
+            checkpoint_dir = get_checkpoint_name(save_root, rollout_id, return_base_dir=True)
             hf_checkpoint_dir = (
                 self.args.save_hf.format(rollout_id=rollout_id)
                 if self.args.save_hf is not None and self.role == "actor"
