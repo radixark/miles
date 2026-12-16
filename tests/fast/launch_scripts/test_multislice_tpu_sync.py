@@ -59,3 +59,35 @@ def test_dapo_only_source_stages_aime_only_for_evaluation(tmp_path, monkeypatch)
     assert not calls
     assert launch._stage_dapo_data(src, dst, evaluate=True, is_gdn=False) == (train, dst / "aime-2024/aime-2024.jsonl")
     assert calls == ["zhuzilin/aime-2024"]
+
+
+@pytest.mark.parametrize("quant,expected", [("", (4, 4, 0.65)), ("fp8", (2, 2, 0.32))])
+def test_35b_precision_matches_the_engine_budget(monkeypatch, quant, expected):
+    for key in ("MILES_ROLLOUT_TP", "MILES_EP_SIZE", "MILES_MEM_FRACTION_STATIC"):
+        monkeypatch.delenv(key, raising=False)
+    spec = launch.MODEL_PRESETS["35b"]
+    tp, ep, fraction = launch._engine_settings(spec, quant)
+    assert (tp, ep, fraction) == expected
+    cmd = launch._engine_cmd(
+        launch._EnginePlacement(0, 0, ("localhost",), 0),
+        port=30000,
+        spec=spec,
+        model_dir=Path("/model"),
+        tp_size=tp,
+        ep_size=ep,
+        seq_len=spec.default_seq_len,
+        max_reqs=spec.default_max_reqs,
+        mem_fraction_static=fraction,
+        quant=quant,
+        fp8_runtime="channelwise",
+        routing_replay=spec.default_routing_replay,
+        extra_sglang_args="",
+    )
+    assert cmd[cmd.index("--mem-fraction-static") + 1] == str(fraction)
+    assert ("--quantization" in cmd) == (quant == "fp8")
+    assert "--enable-return-routed-experts" not in cmd
+    monkeypatch.setenv("MILES_ROLLOUT_TP", "2")
+    monkeypatch.setenv("MILES_EP_SIZE", "2")
+    monkeypatch.setenv("MILES_MEM_FRACTION_STATIC", "0.50")
+    with pytest.raises(ValueError, match="TP2/EP2"):
+        launch._engine_settings(spec, quant)

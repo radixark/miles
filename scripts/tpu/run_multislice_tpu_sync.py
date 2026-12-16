@@ -12,6 +12,9 @@ submits ``train.py`` (or ``train_async.py`` when ``MILES_FULLY_ASYNC=1``) on
 DAPO-Math-17k with ``--rm-type math``, AIME 2024 evaluation,
 ``--update-weight-transfer-mode tpu-sync``, and ``--rollout-external-engine-addrs``.
 
+The 35b preset uses BF16 on TP4/EP4. Set MILES_SGLANG_QUANT=fp8 on every host to use
+the TP2/EP2 memory budget. Use this branch's TPU image on all rollout hosts for grouped sync.
+
 Usage (run identically on every trainer and rollout host, setting role/index):
   # Trainer host 0 (2x2x1):
   MILES_ROLE=trainer MILES_COORD_HOST=<host0> MILES_OUTPUT_DIR=/tmp/out \\
@@ -142,24 +145,15 @@ MODEL_PRESETS: dict[str, ModelPreset] = {
         default_hf_id="Qwen/Qwen3.5-35B-A3B",
         titan_model_name="qwen3_5",
         titan_model_flavor="35B-A3B",
-        default_tp=2,
-        default_ep=2,
+        default_tp=4,
+        default_ep=4,
         default_rollout_bs=128,
         default_n_samples=16,
         default_seq_len=16384,
         default_max_resp=4096,
         default_max_reqs=128,
-        # 94.74 GiB usable v7x HBM under TP=2/EP=2 + online FP8 reload (#2431):
-        #   - Generation steady state (0.32 * 94.74 = 30.32 GiB pool + ~4.0 GiB XLA executables):
-        #       17.19 GiB FP8 weights + 3.96 GiB Mamba/GDN state + 9.06 GiB KV (950k tok, >655k for 128x5120)
-        #   - Sync-time peak (~84.5 GiB, ~10.2 GiB / ~11% headroom):
-        #       begin_weight_update() replaces FP8 param.data in-place with restored BF16 (~32.9 GiB, freeing
-        #       the FP8 weight buffers) while tpu-sync holds 34.56 GiB (35,390 MiB) transient BF16 staging
-        #       (mostly the rank's 128 EP-sharded experts; released to 0 during generation via release_hbm=1).
-        # Raising mem_fraction_static starts fine and finishes step 0, then OOMs on the first weight sync
-        # (e.g. 0.50 adds +17.1 GiB KV -> ~101.6 GiB peak). Higher values like 0.65 apply to TP=4/EP=4 BF16.
-        default_mem_fraction_static=0.32,
-        default_routing_replay=True,
+        default_mem_fraction_static=0.65,
+        # Enable replay explicitly after checking routed-expert warmup on the deployed engine.
         is_gdn=True,
         sglang_extra_args="--moe-a2a-backend none",
         trainer_libtpu_extra="--xla_tpu_scoped_vmem_limit_kib=65472",
@@ -205,6 +199,21 @@ def _engine_topology(tp_size: int) -> str:
     if tp_size not in _ENGINE_TOPOLOGIES:
         raise ValueError(f"Unsupported tp_size={tp_size}; expected one of {sorted(_ENGINE_TOPOLOGIES)}")
     return _ENGINE_TOPOLOGIES[tp_size]
+
+
+def _engine_settings(spec: ModelPreset, quant: str) -> tuple[int, int, float]:
+    if quant not in ("", "bf16", "fp8"):
+        raise ValueError(f"Unsupported MILES_SGLANG_QUANT={quant}")
+    # 35B TP2/EP2 v7x measurements: 30.32 GiB pool (17.19 FP8 weights, 3.96 GDN, 9.06 KV).
+    # During sync, BF16 weights (32.9 GiB) and staging (34.56 GiB) push peak usage to ~84.5 GiB.
+    # Raising the fraction to 0.50 adds 17.1 GiB and exhausts the 94.74 GiB device on the first reload.
+    compact = spec.key == "35b" and quant == "fp8"
+    tp = int(os.environ.get("MILES_ROLLOUT_TP", 2 if compact else spec.default_tp))
+    ep = int(os.environ.get("MILES_EP_SIZE", 2 if compact else spec.default_ep))
+    fraction = float(os.environ.get("MILES_MEM_FRACTION_STATIC", 0.32 if compact else spec.default_mem_fraction_static))
+    if spec.key == "35b" and min(tp, ep) < 4 and (tp, ep, quant, fraction) != (2, 2, "fp8", 0.32):
+        raise ValueError("35b requires TP4/EP4 or larger, or TP2/EP2 with MILES_SGLANG_QUANT=fp8 and fraction 0.32")
+    return tp, ep, fraction
 
 
 def _validate_engine_layout(*, tp_size: int, num_rollout_hosts: int) -> None:
@@ -650,8 +659,8 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     spec = MODEL_PRESETS[os.environ.get("MILES_MODEL", "4b").strip().lower()]
-    tp_size = int(os.environ.get("MILES_ROLLOUT_TP", str(spec.default_tp)))
-    ep_size = int(os.environ.get("MILES_EP_SIZE", str(spec.default_ep)))
+    quant = os.environ.get("MILES_SGLANG_QUANT", "").strip().lower()
+    tp_size, ep_size, mem_fraction_static = _engine_settings(spec, quant)
     num_rollout = int(os.environ.get("MILES_NUM_ROLLOUT", "100"))
     rollout_bs = int(os.environ.get("MILES_ROLLOUT_BS", str(spec.default_rollout_bs)))
     n_samples = int(os.environ.get("MILES_N_SAMPLES", str(spec.default_n_samples)))
@@ -659,8 +668,6 @@ def main() -> None:
     seq_len = int(os.environ.get("MILES_SEQ_LEN", str(spec.default_seq_len)))
     max_resp = int(os.environ.get("MILES_MAX_RESP_LEN", str(spec.default_max_resp)))
     max_reqs = int(os.environ.get("MILES_MAX_REQS", str(spec.default_max_reqs)))
-    mem_fraction_static = float(os.environ.get("MILES_MEM_FRACTION_STATIC", str(spec.default_mem_fraction_static)))
-    quant = os.environ.get("MILES_SGLANG_QUANT", "").strip().lower()
     fp8_runtime = os.environ.get("MILES_TPU_FP8_RUNTIME", "channelwise").strip()
     fully_async = os.environ.get("MILES_FULLY_ASYNC", "0").strip() == "1"
     routing_replay = os.environ.get("MILES_ROUTING_REPLAY", "1" if spec.default_routing_replay else "0") == "1"
