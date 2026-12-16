@@ -3,8 +3,8 @@
 # docker/build.py:
 #       python docker/build.py --variant sail --image-tag dev --push   # radixark/miles:dev-sail (amd64)
 #
-# Built on the upstream sglang-miles checkout with one SAIL dual-GEMM guard
-# patch, on the SAIL platform base image and its matching platform packages.
+# Built on the upstream sglang-miles checkout with SAIL patches for dual GEMM
+# and activation math, on the SAIL base image and its matching platform packages.
 
 ARG SAIL_BASE_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-cuda13.0-py312-20261103
 FROM ${SAIL_BASE_IMAGE}
@@ -33,7 +33,7 @@ WORKDIR /root/
 
 ENV GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60
 RUN git config --global http.version HTTP/1.1
-COPY docker/sail_patch/sglang_dual_gemm_sail_guard.patch /tmp/sglang-patches/sglang_dual_gemm_sail_guard.patch
+COPY docker/sail_patch/sglang_*.patch /tmp/sglang-patches/
 
 # ======================================== Apt dependencies =============================================
 
@@ -47,7 +47,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends rsync && \
 # Same source as upstream main: sgl-project/sglang sglang-miles.
 # radix_transfer_plugins ships with it. This commit already carries the initial
 # in-tree SAIL platform (upstream PR #43826: platforms/sail.py, is_sail,
-# sailify). The only source patch applied here is the dual-GEMM SAIL guard.
+# sailify). Pins before SGLang #48942 lack the shared activation header.
+# Skip the backport if both changes from SGLang #47588 are already present.
 RUN set -eu; \
     git init /sgl-workspace/sglang; \
     cd /sgl-workspace/sglang; \
@@ -60,7 +61,16 @@ RUN set -eu; \
       test "$(git rev-parse HEAD)" = "${SGLANG_COMMIT}"; \
     fi; \
     git apply --check /tmp/sglang-patches/sglang_dual_gemm_sail_guard.patch; \
-    git apply /tmp/sglang-patches/sglang_dual_gemm_sail_guard.patch
+    git apply /tmp/sglang-patches/sglang_dual_gemm_sail_guard.patch; \
+    if [ -f python/sglang/kernels/jit/include/sgl_kernel/activation.cuh ]; then \
+      patch=/tmp/sglang-patches/sglang_activation_sail_math.patch; \
+      if git apply --reverse --check "$patch" 2>/dev/null; then \
+        echo "SGLang already has the SAIL activation math fix"; \
+      else \
+        git apply --check "$patch"; \
+        git apply "$patch"; \
+      fi; \
+    fi
 
 RUN set -eu; \
     git clone --branch "${MEGATRON_BRANCH}" --single-branch --depth 1 \
