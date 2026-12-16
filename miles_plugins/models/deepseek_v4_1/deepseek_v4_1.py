@@ -85,6 +85,8 @@ def apply_v41_config(config, hf_config):
     for field in V41_CONFIG_FIELDS:
         value = getattr(hf_config, field)  # config-access-exempt: HF field name is selected from V41_CONFIG_FIELDS
         setattr(config, f"v41_{field}", tuple(value) if isinstance(value, list) else value)
+    # The checkpoint's vision tower decides whether image tokens get their own Engram and routing rules.
+    config.v41_image_token_id = hf_config.image_token_id if hf_config.vision_n_layers > 0 else None
 
 
 def v41_aggregate(x: torch.Tensor, pre: torch.Tensor | None, n: int) -> torch.Tensor:
