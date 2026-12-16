@@ -264,6 +264,14 @@ def test_support_mode_never_syncs_with_the_host(entropy_over_support):
         torch.cuda.set_sync_debug_mode(0)
 
 
+def test_support_mode_target_log_probs_do_not_hold_the_support_buffer():
+    """The old log-probs outlive the forward-only pass; they must not keep the [R, S] buffer alive."""
+    logits, rows, targets, support = _support_inputs(64, 50_001, 16, seed=41)
+    with torch.no_grad():
+        target_log_probs, _, _ = fused_support_log_probs(logits, rows, targets, support, tp_group=None)
+    assert target_log_probs.untyped_storage().nbytes() == target_log_probs.numel() * target_log_probs.element_size()
+
+
 @pytest.fixture
 def deterministic_algorithms():
     """What --deterministic-mode turns on (miles/backends/megatron_utils/initialize.py)."""
