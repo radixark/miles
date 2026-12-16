@@ -39,6 +39,7 @@ async def tinker_startup(monkeypatch: pytest.MonkeyPatch, tmp_path) -> AsyncIter
         max_tokens_per_gpu=None,
         inference_runtime_mut_state=InferenceRuntimeMutState(),
         eval_uses_snapshots=False,
+        check_weight_update_replay_dir=None,
         sglang_server_concurrency=8,
         use_distributed_post=False,
         num_rollout=1,

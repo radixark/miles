@@ -914,6 +914,7 @@ class TestInitHttpClientConcurrency:
                 engine_count=engine_count, eval_engine_count=eval_engine_count
             ),
             eval_uses_snapshots=eval_uses_snapshots,
+            check_weight_update_replay_dir=None,
             sglang_server_concurrency=512,
             use_distributed_post=False,
         )
