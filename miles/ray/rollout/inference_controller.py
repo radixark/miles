@@ -174,6 +174,10 @@ class InferenceController:
 
     @with_lock
     async def onload_kv(self) -> None:
+        await self._onload_kv()
+
+    @requires_lock
+    async def _onload_kv(self) -> None:
         await self._onload(tags=[GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_CUDA_GRAPH])
 
     @with_lock
@@ -273,6 +277,7 @@ class InferenceController:
         failed_cell_ids: Sequence[str],
         checksum_model_id: str | None = None,
         collect_checksums: bool = False,
+        is_startup: bool = False,
     ) -> list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure:
         checksum_results: list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure = []
         if collect_checksums:
@@ -294,6 +299,23 @@ class InferenceController:
         ]
         failed_cells, updated_cells = partition(cells, lambda kv: kv[0] not in failed_cell_ids)
         await asyncio.gather(*[cell.mark_errored() for _, cell in failed_cells])
+        if is_startup:
+            # Router registration fetches /server_info asynchronously. A long compare
+            # blocks that same scheduler and can exhaust the router's discovery retries.
+            if self.args.check_weight_update_equal:
+                await asyncio.gather(
+                    *[
+                        cell.check_weights(
+                            action="compare",
+                            allow_quant_error=self.args.check_weight_update_allow_quant_error,
+                            selector=self.args.check_weight_update_selector,
+                            skip_list=self.args.check_weight_update_skip_list,
+                        )
+                        for _, cell in updated_cells
+                    ]
+                )
+            if self.args.offload_rollout:
+                await self._onload_kv()
         await asyncio.gather(*[cell.mark_weights_ready() for _, cell in updated_cells if cell.is_pending_weights])
 
         return checksum_results
