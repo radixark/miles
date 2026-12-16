@@ -7,7 +7,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from miles.backends.megatron_utils.lora.native.distributed import branch_input
-from miles.backends.megatron_utils.lora.native.modules.linear import PhasedLoRAAdapter, new_lora_parameter
+from miles.backends.megatron_utils.lora.native.modules.linear import (
+    LoRADraw,
+    PhasedLoRAAdapter,
+    new_lora_a_parameter,
+    new_lora_b_parameter,
+)
 from miles.backends.megatron_utils.lora.native.spec.base import AttachContext
 
 
@@ -32,15 +37,17 @@ class LoRAOutputHead(PhasedLoRAAdapter):
         self.tied = tied
         self.register_parameter(
             "head_A",
-            new_lora_parameter(
+            new_lora_a_parameter(
                 reference,
                 (context.lora.rank, context.transformer_config.hidden_size),
                 init=context.lora.a_init_method,
+                draw=LoRADraw(hf_prefix.rstrip(".")),
+                seed=context.lora.seed,
                 grad_sum_group="tp",
             ),
         )
         self.register_parameter(
-            "head_B", new_lora_parameter(reference, (vocab_local, context.lora.rank), init="zero", partition_dim=0)
+            "head_B", new_lora_b_parameter(reference, (vocab_local, context.lora.rank), partition_dim=0)
         )
 
     def prepare_input(self, x: torch.Tensor, base_module: nn.Module) -> torch.Tensor:

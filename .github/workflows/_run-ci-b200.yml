@@ -1,4 +1,4 @@
-# doc-dev: docs/developer/ci/00-stage.md
+# doc-dev: docs/developer/ci/executors/b200-pool.md
 name: B200 CI
 
 on:
@@ -18,10 +18,6 @@ on:
       raw_labels:
         type: string
         required: true
-      match_all_labels:
-        type: boolean
-        required: false
-        default: false
       run_8_gpu:
         type: boolean
         required: true
@@ -71,8 +67,7 @@ jobs:
           python -S -m tests.ci.b200_plan --source-root ci-source \
             --cadence ${{ inputs.cadence }} \
             --labels ${{ inputs.raw_labels }} \
-            --suites ${{ inputs.run_8_gpu && 'stage-c-8-gpu-b200' || '' }} ${{ inputs.run_4_gpu && 'stage-c-4-gpu-b200' || '' }} \
-            ${{ inputs.match_all_labels && '--match-all-labels' || '' }}
+            --suites ${{ inputs.run_8_gpu && 'stage-c-8-gpu-b200' || '' }} ${{ inputs.run_4_gpu && 'stage-c-4-gpu-b200' || '' }}
 
   test:
     needs: plan
@@ -89,5 +84,4 @@ jobs:
       ref: ${{ needs.plan.outputs.ref }}
       cadence: ${{ inputs.cadence }}
       raw_labels: ${{ inputs.raw_labels }}
-      match_all_labels: ${{ inputs.match_all_labels }}
     secrets: inherit

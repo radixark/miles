@@ -14,7 +14,7 @@ from tinker import types as tinker_types
 from tinker.types.topk_logprobs import MASK_LOGPROB
 
 # the SDK release whose request models and semantics this gateway is written and tested against
-TINKER_SDK_VERSION = "0.36.0"
+TINKER_SDK_VERSION = "0.39.2"
 
 # JSON-wire request models; forward_backward travels as protobuf and its datums
 # are checked in build_datum instead
@@ -155,8 +155,12 @@ def _decode_command(op: str, payload: dict, decoded: dict) -> tuple[str, dict]:
             "weights_access_token": request.weights_access_token,
         }
     if op == "save_weights_for_sampler":
+        if request.kind == "inflight" and (request.path is not None or request.ttl_seconds is not None):
+            raise UserInputError(
+                "kind='inflight' takes neither path nor ttl_seconds: the next inflight save replaces its weights"
+            )
         validate_save_options(request.ttl_seconds, request.user_metadata)
-        return op, decoded | {"sampler_path": request.path, "ttl_seconds": request.ttl_seconds}
+        return op, decoded | {"sampler_path": request.path, "kind": request.kind, "ttl_seconds": request.ttl_seconds}
     if op == "save_weights_external":
         validate_ttl_seconds(request.ttl_seconds)
         recipients = request.age_encryption_recipients or []

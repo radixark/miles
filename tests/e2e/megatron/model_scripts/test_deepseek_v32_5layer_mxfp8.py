@@ -114,7 +114,7 @@ def prepare():
 
 def execute():
     U = command_utils.default_config().create_backend()
-    os.environ.setdefault("RAY_TMPDIR", "/tmp/ray")
+    os.environ.setdefault("RAY_TMPDIR", "/tmp/ray")  # backend-parity-exempt: ray start reads it
     te_precision_config_path = command_utils.encode_pseudo_file(TE_PRECISION_CONFIG)
 
     ckpt_args = f"--hf-checkpoint {MODEL_DIR}/{MODEL_NAME}-MXFP8/ " f"--ref-load {MODEL_DIR}/{MODEL_NAME}_torch_dist "
@@ -185,8 +185,7 @@ def execute():
         "--sglang-fp8-gemm-backend flashinfer_trtllm "
         "--sglang-moe-runner-backend flashinfer_trtllm_routed "
         f"--sglang-tp-size {ROLLOUT_GPUS_PER_ENGINE} "
-        f"--sglang-dp-size {ROLLOUT_GPUS_PER_ENGINE} "
-        "--sglang-enable-dp-attention "
+        f"--sglang-attn-dp-size {ROLLOUT_GPUS_PER_ENGINE} "
         "--sglang-enable-dp-lm-head "
         "--sglang-cuda-graph-max-bs-decode 256 "
     )

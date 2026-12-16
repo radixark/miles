@@ -263,10 +263,9 @@ The launcher's `--enable-mis` adds importance sampling to correct the train/roll
 SGLANG_ARGS=(
    --rollout-num-gpus-per-engine 8
    --sglang-tp-size 8
-   --sglang-dp-size 8
+   --sglang-attn-dp-size 8
    --sglang-ep-size 8
-   --sglang-enable-dp-attention
-   --sglang-attention-backend compressed  # V4 sparse-MLA backend
+   --sglang-attention-backend dsv4  # V4 sparse-MLA backend
    --sglang-page-size 256
    --sglang-max-running-requests 64
    --sglang-chunked-prefill-size 8192
