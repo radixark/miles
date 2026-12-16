@@ -1,5 +1,5 @@
 ### 0
-unset TPU_VISIBLE_CHIPS TPU_CHIPS_PER_HOST_BOUNDS TPU_HOST_BOUNDS && source /sgl-workspace/sglang/benchmark/tpu/common_env.sh && pids=(); (TORCH_TPU_TOPOLOGY=2,2,1,2 TORCH_TPU_SLICEBUILDER_ADDRESSES=127.0.0.1:30100,127.0.0.1:30101,127.0.0.1:30102,127.0.0.1:30103,127.0.0.1:30104,127.0.0.1:30105,127.0.0.1:30106,127.0.0.1:30107 LIBTPU_INIT_ARGS='--xla_tpu_scoped_vmem_limit_kib=65472
+unset TPU_VISIBLE_CHIPS TPU_CHIPS_PER_HOST_BOUNDS TPU_HOST_BOUNDS && source /sgl-workspace/sglang/benchmark/tpu/common_env.sh && { pids=(); (TORCH_TPU_TOPOLOGY=2,2,1,2 TORCH_TPU_SLICEBUILDER_ADDRESSES=127.0.0.1:30100,127.0.0.1:30101,127.0.0.1:30102,127.0.0.1:30103,127.0.0.1:30104,127.0.0.1:30105,127.0.0.1:30106,127.0.0.1:30107 LIBTPU_INIT_ARGS='--xla_tpu_scoped_vmem_limit_kib=65472
   --xla_tpu_enable_async_collective_fusion=true
   --xla_tpu_overlap_compute_collective_tc=true
   --xla_tpu_enable_async_collective_fusion_multiple_steps=true
@@ -61,4 +61,4 @@ unset TPU_VISIBLE_CHIPS TPU_CHIPS_PER_HOST_BOUNDS TPU_HOST_BOUNDS && source /sgl
   --torch-compile-max-bs 128
   --host 0.0.0.0
   --port 30010
-  --nccl-port 31100) & pids+=($!); trap 'kill "${pids[@]}" 2>/dev/null || true' INT TERM; wait -n; rc=$?; kill "${pids[@]}" 2>/dev/null || true; wait; exit $rc
+  --nccl-port 31100) & pids+=($!); trap 'kill "${pids[@]}" 2>/dev/null || true' INT TERM; wait -n; rc=$?; kill "${pids[@]}" 2>/dev/null || true; wait; exit $rc; }

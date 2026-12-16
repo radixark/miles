@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import shlex
+import subprocess
+from pathlib import Path
 
 import pytest
 from tests.fast.launch_scripts.py_harness import freeze_environment, import_launch_script, install_command_recorder
@@ -240,3 +242,55 @@ def test_wait_for_head_port_times_out_loudly(monkeypatch: pytest.MonkeyPatch) ->
         launcher.worker(head_ip="10.0.0.1", node_rank=1)
     assert not any("ray start" in cmd for cmd in seen)
     assert sum(1 for cmd in seen if "socket.create_connection" in cmd) == 60
+
+
+@pytest.mark.parametrize(
+    "model_name,tp_size,ep_size",
+    [
+        ("Qwen3.5-35B-A3B", 2, 2),  # 4 engines (multi-engine wrapper)
+        ("Qwen3-4B", 8, 1),  # 1 engine (single-engine exec)
+    ],
+)
+def test_sglang_exits_nonzero_with_zero_launches_when_env_script_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    model_name: str,
+    tp_size: int,
+    ep_size: int,
+) -> None:
+    launcher, rec = _load_launcher(monkeypatch)
+    launch_log = tmp_path / "launches.log"
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    python_stub = stub_bin / "python3"
+    python_stub.write_text(f"#!/usr/bin/env bash\necho \"$*\" >> {shlex.quote(str(launch_log))}\nexit 0\n")
+    python_stub.chmod(0o755)
+    missing_env = tmp_path / "missing_common_env.sh"
+
+    launcher.sglang(
+        model_name=model_name,
+        tp_size=tp_size,
+        ep_size=ep_size,
+        sglang_env_script=str(missing_env),
+    )
+    assert len(rec.commands) == 1
+
+    env = os.environ.copy()
+    env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+    proc = subprocess.run(["bash", "-c", rec.commands[0]], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode != 0
+    assert not launch_log.exists()
+
+    # Positive control: with an existing env script, the stub engine(s) actually run.
+    ok_env = tmp_path / "ok_common_env.sh"
+    ok_env.write_text("export SGLANG_ENV_LOADED=1\n")
+    rec.commands.clear()
+    launcher.sglang(
+        model_name=model_name,
+        tp_size=tp_size,
+        ep_size=ep_size,
+        sglang_env_script=str(ok_env),
+    )
+    proc_ok = subprocess.run(["bash", "-c", rec.commands[0]], env=env, capture_output=True, text=True, check=False)
+    assert proc_ok.returncode == 0
+    assert len(launch_log.read_text().splitlines()) >= 1

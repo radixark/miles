@@ -641,7 +641,7 @@ def sglang(args: ScriptArgs) -> None:
     U = args.create_backend()
     engines = args.engines_per_rollout_host
     unset_masks = "unset TPU_VISIBLE_CHIPS TPU_CHIPS_PER_HOST_BOUNDS TPU_HOST_BOUNDS && "
-    preamble = f"{unset_masks}source {args.sglang_env_script} && "
+    preamble = f"{unset_masks}source {shlex.quote(args.sglang_env_script)} && "
     if engines == 1:
         U.exec_command_cpu(preamble + _sglang_slot_command(args, slot=0))
         return
@@ -649,9 +649,9 @@ def sglang(args: ScriptArgs) -> None:
         f"({_sglang_slot_command(args, slot, exec_python=True)}) & pids+=($!);" for slot in range(engines)
     )
     U.exec_command_cpu(
-        f"{preamble}pids=(); {launches} "
+        f"{preamble}{{ pids=(); {launches} "
         "trap 'kill \"${pids[@]}\" 2>/dev/null || true' INT TERM; "
-        'wait -n; rc=$?; kill "${pids[@]}" 2>/dev/null || true; wait; exit $rc'
+        'wait -n; rc=$?; kill "${pids[@]}" 2>/dev/null || true; wait; exit $rc; }'
     )
 
 
