@@ -238,7 +238,8 @@ class _FusedSupportLogProbs(torch.autograd.Function):
         listed_log_probs = torch.where(
             (listed >= 0) & has_support, support_stats.target_logit - support_stats.log_sum_exp.unsqueeze(1), 0.0
         )
-        target_log_probs, support_log_probs = listed_log_probs[:, :n_targets], listed_log_probs[:, n_targets:]
+        # own storage, so a caller that keeps only the targets' log-probs (the old log-probs) frees the [R, S] part
+        target_log_probs, support_log_probs = listed_log_probs[:, :n_targets].clone(), listed_log_probs[:, n_targets:]
 
         vocab_stats = None
         if options.with_entropy and entropy_over_support:
