@@ -485,6 +485,28 @@ class FusedResponseScores(NamedTuple):
     support_log_probs: list[torch.Tensor] | None  # [R_i, S] for the support ids, with a support
 
 
+def check_support_rows(targets: torch.Tensor, support: torch.Tensor) -> None:
+    """Reject support rows the fused support op would score with silently wrong gradients.
+
+    The op writes each support column's gradient once and finds a target's gradient in its row's
+    support, so a row must list each id at most once and include its target. A row with no support
+    scores 0 and is exempt. ``targets`` is ``[R]`` on either device; ``support`` is ``[R, S]`` CPU ids
+    with ``-1`` padding.
+    """
+    ordered = support.sort(dim=-1).values
+    if ((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any():
+        raise ValueError("A sampling-support row lists the same token ID twice")
+    message = "sampling-support rows do not contain their own token: the recorded support does not match the sample"
+    if not targets.is_cpu:
+        support = _to_device_without_sync(support, targets.device)
+    missing = (support >= 0).any(-1) & ~(support == targets.unsqueeze(-1)).any(-1)
+    if not targets.is_cpu:
+        # a device assert: raising here would wait for the forward to finish
+        torch._assert_async(~missing.any(), message)
+    elif missing.any():
+        raise ValueError(f"{int(missing.sum())} {message}")
+
+
 def fused_response_log_probs(
     logits: torch.Tensor,
     *,
@@ -576,6 +598,7 @@ def fused_response_log_probs(
     else:
         width = max((support.size(1) for support in supports), default=0)
         support = torch.cat([F.pad(support, (0, width - support.size(1)), value=-1) for support in supports])
+        check_support_rows(torch.cat(targets), support)
         log_probs, all_support_log_probs, entropy = fused_support_log_probs(
             flat_output,
             rows,
