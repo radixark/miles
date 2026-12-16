@@ -263,7 +263,7 @@ def test_sglang_exits_nonzero_with_zero_launches_when_env_script_missing(
     stub_bin = tmp_path / "bin"
     stub_bin.mkdir()
     python_stub = stub_bin / "python3"
-    python_stub.write_text(f"#!/usr/bin/env bash\necho \"$*\" >> {shlex.quote(str(launch_log))}\nexit 0\n")
+    python_stub.write_text(f'#!/usr/bin/env bash\necho "$*" >> {shlex.quote(str(launch_log))}\nexit 0\n')
     python_stub.chmod(0o755)
     missing_env = tmp_path / "missing_common_env.sh"
 
