@@ -42,6 +42,8 @@ run:
     - '8000'
     - --device
     - cuda
+    - --moe-a2a-backend
+    - none
     - --random-seed
     - '<RANDOM_SEED>'
     - --enable-memory-saver
@@ -135,6 +137,8 @@ run:
     - '8000'
     - --device
     - cuda
+    - --moe-a2a-backend
+    - none
     - --random-seed
     - '<RANDOM_SEED>'
     - --enable-memory-saver
