@@ -181,7 +181,8 @@ class TrainRayActor(NodeProbeMixin):
         # A hub id downloads into a cache that may be shared across nodes, so it keeps one global turn per rank.
         # A local directory usually downloads nothing (an `auto_map` naming another hub repo still does), so only
         # ranks on one node, which share its Hugging Face modules cache, take turns.
-        with one_rank_per_node_at_a_time(per_node=os.path.isdir(self.args.hf_checkpoint)):
+        hf_checkpoint = self.args.hf_checkpoint
+        with one_rank_per_node_at_a_time(per_node=hf_checkpoint is not None and os.path.isdir(hf_checkpoint)):
             self.hf_config = load_hf_config(self.args.hf_checkpoint)
             self.tokenizer = load_tokenizer(
                 self.args.hf_checkpoint, chat_template_path=self.args.chat_template_path, trust_remote_code=True
