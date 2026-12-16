@@ -53,10 +53,18 @@ def _local_response_layout(
     total_lengths: list[int],
     response_lengths: list[int],
     max_seq_lens: list[int] | None,
+    response_only_logits: bool,
     include_response_indices: bool,
 ) -> tuple[torch.Tensor, Iterator[LocalResponseRows]]:
     """This rank's logits as ``[rows, V]``, and per sample the rows of them that score its response."""
     flat_logits = _flatten_logits(logits, args.qkv_format, max_seq_lens)
+    if response_only_logits:
+        return flat_logits, _back_to_back_response_rows(
+            flat_logits.size(0),
+            unconcat_tokens=unconcat_tokens,
+            response_lengths=response_lengths,
+            include_response_indices=include_response_indices,
+        )
     layout = iter_local_response_rows(
         flat_logits.size(0),
         qkv_format=args.qkv_format,
@@ -70,6 +78,26 @@ def _local_response_layout(
     return flat_logits, layout
 
 
+def _back_to_back_response_rows(
+    num_rows: int,
+    *,
+    unconcat_tokens: list[torch.Tensor],
+    response_lengths: list[int],
+    include_response_indices: bool,
+) -> Iterator[LocalResponseRows]:
+    """Response-only logits: each sample's whole response rows, back to back, in sample order, all on this rank (no
+    context-parallel split)."""
+    assert sum(response_lengths) == num_rows, f"{num_rows} logit rows for {sum(response_lengths)} response tokens"
+    start = 0
+    for tokens, response_length in zip(unconcat_tokens, response_lengths, strict=True):
+        yield LocalResponseRows(
+            ((start, start + response_length),),
+            tokens[-response_length:] if response_length else tokens[0:0],
+            range(response_length) if include_response_indices else (),
+        )
+        start += response_length
+
+
 def _iter_response_chunks(
     logits: torch.Tensor,
     *,
@@ -78,6 +106,7 @@ def _iter_response_chunks(
     total_lengths: list[int],
     response_lengths: list[int],
     max_seq_lens: list[int] | None = None,
+    response_only_logits: bool = False,
     include_response_indices: bool,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor, Sequence[int]]]:
     """Yield response logits, tokens, and original response indices per sample.
@@ -111,6 +140,7 @@ def _iter_response_chunks(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
+        response_only_logits=response_only_logits,
         include_response_indices=include_response_indices,
     )
 
@@ -175,6 +205,7 @@ def get_log_probs_and_entropy(
     entropy_requires_grad: bool = True,
     non_loss_data: bool = True,
     max_seq_lens: list[int] | None = None,
+    response_only_logits: bool = False,
     rollout_sampling_mask: Sequence[RolloutSamplingMask] | None = None,
     lm_head: LMHead | None = None,
 ) -> dict[str, list[torch.Tensor]]:
@@ -198,6 +229,8 @@ def get_log_probs_and_entropy(
         entropy_requires_grad: If False, compute entropy as an observed metric
             without attaching it to the autograd graph.
         non_loss_data: Unused; kept for API compatibility.
+        response_only_logits: `logits` holds only the rows that predict a response, each sample's whole response
+            back to back in sample order, instead of a row per token of the packed sequence.
         rollout_sampling_mask: One ``RolloutSamplingMask`` per sample,
             covering every response token.
         lm_head: With `--log-probs-backend fused_lm_head`, the output layer, and
@@ -232,6 +265,7 @@ def get_log_probs_and_entropy(
             with_entropy=with_entropy,
             entropy_requires_grad=entropy_requires_grad,
             max_seq_lens=max_seq_lens,
+            response_only_logits=response_only_logits,
             lm_head=lm_head,
         )
     else:
@@ -244,6 +278,7 @@ def get_log_probs_and_entropy(
             with_entropy=with_entropy,
             entropy_requires_grad=entropy_requires_grad,
             max_seq_lens=max_seq_lens,
+            response_only_logits=response_only_logits,
             rollout_sampling_mask=rollout_sampling_mask,
         )
 
@@ -286,6 +321,7 @@ def get_rollout_topk_mismatch(
         total_lengths=batch["total_lengths"],
         response_lengths=batch["response_lengths"],
         max_seq_lens=batch.get("max_seq_lens"),
+        response_only_logits=batch.get("response_only_logits", False),
         include_response_indices=True,
     )
     for i, (chunk, _, indices) in enumerate(chunks):
@@ -360,6 +396,7 @@ def _torch_log_probs_and_entropy(
     with_entropy: bool,
     entropy_requires_grad: bool,
     max_seq_lens: list[int] | None,
+    response_only_logits: bool,
     rollout_sampling_mask: Sequence[RolloutSamplingMask] | None,
 ) -> dict[str, list[torch.Tensor]]:
     """Each sample's response chunk through ``calculate_log_probs_and_entropy``."""
@@ -373,6 +410,7 @@ def _torch_log_probs_and_entropy(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
+        response_only_logits=response_only_logits,
         include_response_indices=rollout_sampling_mask is not None,
     )
     for sample_index, (logits_chunk, tokens_chunk, response_indices) in enumerate(response_chunks):
@@ -435,6 +473,7 @@ def _fused_log_probs_and_entropy(
     with_entropy: bool,
     entropy_requires_grad: bool,
     max_seq_lens: list[int] | None,
+    response_only_logits: bool,
     lm_head: LMHead | None,
 ) -> dict[str, list[torch.Tensor]]:
     """All samples' response rows through one ``fused_log_probs_and_entropy`` call. With ``lm_head``,
@@ -453,6 +492,7 @@ def _fused_log_probs_and_entropy(
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
+        response_only_logits=response_only_logits,
         include_response_indices=False,
     )
     row_ranges, targets, lengths = [], [], []
