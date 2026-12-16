@@ -115,6 +115,30 @@ class TestKillSelf:
         assert exit_statuses == [1]
 
 
+class TestReferenceAcrossResume:
+    @staticmethod
+    def _actor(with_ref: bool, ref_update_interval: int | None) -> TrainRayActor:
+        actor = TrainRayActor.__new__(TrainRayActor)
+        actor.with_ref = with_ref
+        actor.args = SimpleNamespace(ref_update_interval=ref_update_interval)
+        return actor
+
+    @pytest.mark.parametrize("start_rollout_id", [5, 7, 10])
+    def test_a_resume_after_a_reference_refresh_is_refused(self, start_rollout_id: int) -> None:
+        """A refresh after rollout 4 lives only in memory; startup would rebuild the reference from --ref-load."""
+        with pytest.raises(ValueError, match="no checkpoint holds it"):
+            self._actor(True, 5)._check_reference_survives_resume(start_rollout_id)
+
+    @pytest.mark.parametrize(
+        ("with_ref", "ref_update_interval", "start_rollout_id"),
+        [(True, 5, 0), (True, 5, 4), (True, None, 10), (False, 5, 10)],
+    )
+    def test_a_start_before_any_refresh_is_allowed(
+        self, with_ref: bool, ref_update_interval: int | None, start_rollout_id: int
+    ) -> None:
+        self._actor(with_ref, ref_update_interval)._check_reference_survives_resume(start_rollout_id)
+
+
 class TestLoadState:
     def test_an_actor_without_reload_support_refuses_in_place_state_loading(self):
         """An unsupported backend must require a restart instead of pretending to reload in place."""
