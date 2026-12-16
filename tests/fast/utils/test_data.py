@@ -6,6 +6,7 @@ from argparse import Namespace
 from typing import Any
 
 import pytest
+import torch
 from tests.fast.fixtures.driver_fakes import FakeObjectStore
 from tests.fast.train_parallel_config_utils import make_train_parallel_config
 
@@ -304,8 +305,8 @@ def _singleton_batch() -> dict[str, Any]:
     return raw
 
 
-def _multimodal_batch() -> dict[str, Any]:
-    return _raw_batch(multimodal_train_inputs=[None] * _NUM_SAMPLES)
+def _batch_with_media_the_trainer_expands() -> dict[str, Any]:
+    return _raw_batch(multimodal_train_inputs=[{"grid_thws": torch.tensor([[1, 4, 4]])}] * _NUM_SAMPLES)
 
 
 def _batch_without_rollout_ids() -> dict[str, Any]:
@@ -425,9 +426,9 @@ class TestProcessRolloutData:
         for shard in shards:
             assert shard["seq_witness_ids"] == [1000 + i for i in shard["sample_indices"]]
 
-    @pytest.mark.parametrize("raw", [_multimodal_batch(), _batch_without_rollout_ids()])
+    @pytest.mark.parametrize("raw", [_batch_with_media_the_trainer_expands(), _batch_without_rollout_ids()])
     def test_unschedulable_batches_fall_back_to_the_strided_split(self, raw: dict[str, Any]):
-        """Multimodal batches and batches without rollout_ids keep the legacy training-side split."""
+        """Batches whose media the trainer expands or without rollout_ids keep the legacy training-side split."""
         shards = _shards_of_every_rank(raw=raw)
 
         for dp_rank, shard in enumerate(shards):

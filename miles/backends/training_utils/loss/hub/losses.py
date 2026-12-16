@@ -177,6 +177,7 @@ def policy_loss_function(
                 )
             ]
 
+    local_loss_masks = layout.loss_masks()
     # Compute OPSM mask if enabled
     if args.use_opsm:
         opsm_mask, opsm_clipfrac = compute_opsm_mask(
@@ -185,9 +186,10 @@ def policy_loss_function(
             full_old_log_probs=full_old_log_probs,
             advantages=layout.per_sample(advantages),
             loss_masks=batch["loss_masks"],
+            local_loss_masks=layout.per_sample(local_loss_masks),
+            denominators=batch.get("rollout_mask_sums"),
         )
 
-    local_loss_masks = layout.loss_masks()
     active_tokens = local_loss_masks.bool()
     # Compute KL divergence (GSPO uses sequence-level KL, others use per-token KL)
     if args.advantage_estimator == "gspo":

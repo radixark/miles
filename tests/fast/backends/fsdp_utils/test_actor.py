@@ -130,13 +130,13 @@ class TestFSDPModelInputs:
 
 
 class TestFSDPTrainParallelConfigWiring:
-    def test_init_derives_a_config_without_schedule_support_and_train_forwards_it(
+    def test_init_derives_a_config_with_schedule_support_and_train_forwards_it(
         self,
         monkeypatch: pytest.MonkeyPatch,
         fsdp_three_rank_state: ParallelState,
         fsdp_debug_actor: actor_module.FSDPTrainRayActor,
     ) -> None:
-        """FSDP init records its live DP layout without precomputed scheduling and train hands it to the loader."""
+        """FSDP init records its live DP layout with precomputed scheduling and train hands it to the loader."""
         args = make_trainer_args(
             train_backend="fsdp", dumper_enable=False, seed=0, offload_train=False, debug_rollout_only=True
         )
@@ -164,4 +164,4 @@ class TestFSDPTrainParallelConfigWiring:
         assert received[0].dp_size == fsdp_three_rank_state.effective_dp.size == 3
         assert received[0].cp_size == 1
         assert not received[0].independent_dp
-        assert not received[0].supports_precomputed_schedule
+        assert received[0].supports_precomputed_schedule

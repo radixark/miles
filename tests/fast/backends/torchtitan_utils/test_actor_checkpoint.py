@@ -18,6 +18,7 @@ class _Checkpointer:
         self.save_future: Future | None = None
         self.futures: list[Future] = []
         self.saves: list[tuple[str, bool]] = []
+        self.rollout_ids: list[tuple[str, int]] = []
 
     def save(self, *, last_step: bool) -> bool:
         self.maybe_wait_for_saving()  # torchtitan waits for (and re-raises) its previous async write first
@@ -26,6 +27,9 @@ class _Checkpointer:
             self.save_future = Future()
             self.futures.append(self.save_future)
         return True
+
+    def record_rollout_id(self, rollout_id: int, *, step: int) -> None:
+        self.rollout_ids.append((self.folder, rollout_id))
 
     def maybe_wait_for_saving(self) -> None:
         if self.save_future is not None:
@@ -44,6 +48,7 @@ def _actor(titan_actor_module: ModuleType, save: Path, *, async_save: bool):
     )
     checkpointer = _Checkpointer(str(save / "torchtitan" / "actor" / "checkpoint"), async_save=async_save)
     actor.trainer = SimpleNamespace(
+        step=7,
         engine=SimpleNamespace(
             checkpointer=checkpointer, save_checkpoint=lambda *, last_step: checkpointer.save(last_step=last_step)
         )
@@ -65,9 +70,9 @@ def test_a_save_into_a_subdirectory_leaves_the_checkpointer_folder_alone(titan_a
     pending = actor._save_checkpoint(7, save_root=str(tmp_path / "step_000000007" / "run-ab"))
 
     assert pending is None
-    assert checkpointer.saves == [
-        (str(tmp_path / "step_000000007" / "run-ab" / "torchtitan" / "actor" / "checkpoint"), True)
-    ]
+    subdirectory = str(tmp_path / "step_000000007" / "run-ab" / "torchtitan" / "actor" / "checkpoint")
+    assert checkpointer.saves == [(subdirectory, True)]
+    assert checkpointer.rollout_ids == [(subdirectory, 7)]
     assert checkpointer.folder == folder
 
 

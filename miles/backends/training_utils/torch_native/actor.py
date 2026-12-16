@@ -71,6 +71,7 @@ TRAIN_KEYS = FORWARD_ONLY_KEYS + [
     "ref_log_probs",
     "rollout_log_probs",
     "opd_reverse_kl",
+    "rollout_mask_sums",
     *ROLLOUT_TOPK_KEYS,
 ]
 SAMPLING_MASK_KEYS = ["rollout_sampling_mask_ids", "rollout_sampling_mask_offsets"]
@@ -106,7 +107,13 @@ class TorchNativeTrainRayActor(TrainRayActor):
 
     @property
     def train_parallel_config(self) -> TrainParallelConfig:
-        return get_parallel_state().train_parallel_config(supports_precomputed_schedule=False)
+        state = get_parallel_state()
+        # a fixed-shape or pipelined step takes a fixed micro-batch count and size, which that schedule does not know
+        return state.train_parallel_config(
+            supports_precomputed_schedule=platforms.current_platform.dynamic_shapes
+            and state.pp.size == 1
+            and self.max_samples_per_microbatch is None
+        )
 
     def _build_weight_updater(self, model, iterator_factory: Callable) -> WeightUpdater:
         model_name = self.args.model_name
@@ -272,7 +279,14 @@ class TorchNativeTrainRayActor(TrainRayActor):
         log_rollout_data(rollout_id, self.args, rollout_data)
 
         with routing_replay.stage(routing_replay.REPLAY_BACKWARD), timer("actor_train"):
-            self._optimizer_steps(runner, data_iterator, num_microbatches, rollout_id)
+            self._optimizer_steps(
+                runner,
+                data_iterator,
+                num_microbatches,
+                rollout_id,
+                num_rollouts=rollout_data.get("num_rollouts"),
+                num_trained_rollouts=rollout_data.get("num_trained_rollouts"),
+            )
 
         self.prof.step(rollout_id=rollout_id)
         if self.dumps_train_data:
@@ -348,9 +362,16 @@ class TorchNativeTrainRayActor(TrainRayActor):
         return aggregate_forward_results(forward_store, data_iterator, args, store_prefix)
 
     def _optimizer_steps(
-        self, runner: StepRunner, data_iterator: DataIterator, num_microbatches: list[int], rollout_id: int
+        self,
+        runner: StepRunner,
+        data_iterator: DataIterator,
+        num_microbatches: list[int],
+        rollout_id: int,
+        num_rollouts: list[int] | None = None,
+        num_trained_rollouts: list[int] | None = None,
     ) -> None:
         args = self.args
+        metric_counts = None if args.backend.calculate_per_token_loss else num_trained_rollouts
         state = get_parallel_state()
 
         def apply_step(step_id: int, losses_reduced: list[dict]) -> None:
@@ -366,7 +387,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
                 )
             log_train_step(
                 args=args,
-                loss_dict=aggregate_train_losses(losses_reduced),
+                loss_dict=aggregate_train_losses(
+                    losses_reduced, num_rollouts=None if metric_counts is None else metric_counts[step_id]
+                ),
                 grad_norm=metrics.grad_norm,
                 rollout_id=rollout_id,
                 step_id=step_id,
@@ -376,7 +399,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
                 should_log=state.is_metrics_rank,
             )
 
-        self._forward_backward_steps(runner, data_iterator, num_microbatches, finish_step=apply_step)
+        self._forward_backward_steps(
+            runner, data_iterator, num_microbatches, finish_step=apply_step, num_rollouts=num_rollouts
+        )
 
     def _forward_backward_steps(
         self,
@@ -385,6 +410,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
         num_microbatches: list[int],
         *,
         finish_step: Callable[[int, list[dict]], None],
+        num_rollouts: list[int] | None = None,
     ) -> None:
         args = self.args
         num_step_tokens = _count_step_loss_tokens(data_iterator, num_microbatches)
@@ -396,7 +422,14 @@ class TorchNativeTrainRayActor(TrainRayActor):
             progress = tqdm(range(microbatches), desc="actor_train", disable=dist.get_rank() != 0)
             batches = self._fetch_batches(self.prof.iterate_train_actor(progress), data_iterator, keys)
             losses_reduced = runner.forward_backward_step(
-                batches, partial(_step_loss, args, microbatches, num_step_tokens[step_id])
+                batches,
+                partial(
+                    _step_loss,
+                    args,
+                    microbatches,
+                    num_step_tokens[step_id],
+                    num_rollouts=num_rollouts[step_id] if num_rollouts else None,
+                ),
             )
             finish_step(step_id, losses_reduced)
         # free the last step's gradients before the log-prob passes and the weight sync hold device memory
@@ -467,7 +500,13 @@ def _count_step_loss_tokens(data_iterator: DataIterator, num_microbatches: list[
 
 
 def _step_loss(
-    args, num_microbatches: int, num_step_tokens: torch.Tensor, logits: torch.Tensor, batch: dict
+    args,
+    num_microbatches: int,
+    num_step_tokens: torch.Tensor,
+    logits: torch.Tensor,
+    batch: dict,
+    *,
+    num_rollouts: int | None = None,
 ) -> tuple[torch.Tensor, dict]:
     loss, _normalizer, log_dict = loss_function(
         args=args,
@@ -476,6 +515,7 @@ def _step_loss(
         logits=logits,
         apply_megatron_loss_scaling=False,
         num_step_tokens=num_step_tokens,
+        num_rollouts=num_rollouts,
     )
     return loss, log_dict
 
