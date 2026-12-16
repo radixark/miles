@@ -1397,6 +1397,41 @@ def rank_1_of_4_mesh():
         dist.destroy_process_group()
 
 
+def test_gpt_oss_exports_fused_local_expert_weights_and_biases(monkeypatch, rank_1_of_4_mesh):
+    """The paired engine rank needs both projections and their biases in GPT-OSS checkpoint order."""
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.gpt_oss import build_model_config
+    from torchtitan.models.gpt_oss.state_dict_adapter import GptOssStateDictAdapter
+
+    monkeypatch.setattr(
+        titan_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
+    )
+    adapter = GptOssStateDictAdapter(build_model_config("20b", parallelism=ParallelismConfig()), None)
+    prefix = "layers.1.feed_forward.routed_experts"
+    gate_up = torch.arange(24.0).reshape(2, 2, 2, 3)
+    down = torch.arange(12.0).reshape(2, 3, 2)
+    local = {
+        f"{prefix}.w13.weight": gate_up,
+        f"{prefix}.w13.bias": gate_up[..., 0].contiguous(),
+        f"{prefix}.w2.weight": down,
+        f"{prefix}.w2.bias": down[..., 0].contiguous(),
+    }
+    state = {key: DTensor.from_local(tensor, rank_1_of_4_mesh, [Shard(0)]) for key, tensor in local.items()}
+    hf = "model.layers.1.mlp.experts"
+    expected = {
+        f"{hf}.gate_up_proj": gate_up.permute(0, 3, 2, 1).flatten(2),
+        f"{hf}.gate_up_proj_bias": gate_up[..., 0].transpose(1, 2).flatten(1),
+        f"{hf}.down_proj": down.transpose(1, 2),
+        f"{hf}.down_proj_bias": down[..., 0],
+    }
+    dtypes = {key: torch.bfloat16 for key in expected}
+    exported = dict(
+        titan_weight_iterator._local_experts(adapter, state, list(state), engine_size=4, engine_dtypes=dtypes)
+    )
+    torch.testing.assert_close(exported, {key: tensor.bfloat16() for key, tensor in expected.items()})
+
+
 def test_grouped_experts_go_out_only_under_an_even_split_in_torchtitans_layout(monkeypatch, rank_1_of_4_mesh):
     """The engine skips experts it does not own, so any other split of a grouped tensor would leave some stale; a
     transposed grouped layout would send the wrong rows as each expert's gate_proj and up_proj."""
