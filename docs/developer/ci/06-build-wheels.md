@@ -21,9 +21,37 @@ Four `radixark/miles-wheels` asset sets follow a moving source. Each build write
 
 Use the shared `radixark-miles-ci` GitHub App installed on `radixark/miles` and `radixark/miles-wheels`. Grant `Contents: write` for wheel publishing and `Issues: write` plus `Pull requests: write` for [label commands](/developer/ci/01-label). Store its client ID in the `radixark/miles` repository variable `CI_APP_CLIENT_ID`.
 
-Restrict the `publish` environment to the default branch (`main`) for scheduled publishing and label commands. Configure the [release environment](/developer/ci/04-release#5-verify-the-published-images) with branch and tag restrictions and required reviewers for manual publishing. Store `CI_APP_PRIVATE_KEY` as an environment secret in both environments. Once both workflows use the environments and older runs finish, remove the repository secret and revoke this repository's access to any organization copy. Otherwise jobs outside those environments can still access the key.
-
 The publish job requests only `Contents: write` on `radixark/miles-wheels`. `CI_APP_ENABLED` controls label commands and does not gate wheel publishing.
+
+### Move the App key into protected environments
+
+Run these steps from a trusted checkout as a repository admin with GitHub CLI authenticated to `github.com`. The checker uses read-only API calls for environment rules, Actions runs and secret names. Stop on any error. Merging a workflow change alone leaves the GitHub settings unchanged.
+
+1. In [Settings → Environments](https://github.com/radixark/miles/settings/environments), create `publish` and `release` if missing. Choose **Selected branches and tags** for each.
+   - Allow only the `main` branch on `publish`, with no required reviewers so schedules and label commands can proceed.
+   - On `release`, apply the [release branch and tag rules](/developer/ci/04-release#5-verify-the-published-images) and select the maintainers or team who approve releases under **Required reviewers**. Confirm their identities in Settings.
+
+2. Check both policies before uploading the key. Use the original App PEM from secure storage outside the checkout or generate a replacement for the same App. GitHub cannot export the stored secret. Set `CI_APP_PEM` to the file path. The [CLI](https://cli.github.com/manual/gh_secret_set) reads the key from standard input.
+
+   ```bash
+   python3 .github/scripts/check_ci_app_environments.py policies &&
+     gh secret set CI_APP_PRIVATE_KEY --repo github.com/radixark/miles --env publish < "${CI_APP_PEM:?}" &&
+     gh secret set CI_APP_PRIVATE_KEY --repo github.com/radixark/miles --env release < "${CI_APP_PEM:?}"
+   ```
+
+3. Once `main` runs the label job in `publish` and both wheel publishers in the intended environments, record `CUTOVER=$(date -u +%Y-%m-%dT%H:%M:%SZ)`. Keep that value across retries. Confirm token creation in a normal label run, a scheduled wheel publish and an approved manual wheel publish. [Environment secrets take precedence](https://docs.github.com/en/actions/reference/security/secrets) over broader copies. A name check cannot prove the PEM works. If a job fails to authenticate, restore a working PEM in that environment before continuing.
+
+4. Wait for older runs across the repository, including callers that inherited secrets. Avoid rerunning old workflow revisions during cleanup. This check requires both environment secrets and looks for pre-cutover runs in each active state. Recheck in Actions before removal since runs can change state during the check.
+
+   ```bash
+   python3 .github/scripts/check_ci_app_environments.py cleanup --cutover "${CUTOVER:?}"
+   ```
+
+5. After the check passes, remove only the grants it reports.
+   - For `actions/organization-secrets`, have an organization owner remove **only** `radixark/miles` from the [selected repositories](https://docs.github.com/en/rest/actions/secrets#remove-selected-repository-from-an-organization-secret). If visibility is broader, first arrange an explicit list preserving other consumers. Keep the shared organization secret.
+   - For `actions/secrets`, run `gh secret delete CI_APP_PRIVATE_KEY --repo github.com/radixark/miles`.
+
+6. Run `python3 .github/scripts/check_ci_app_environments.py final` to verify both protected copies remain and neither broader scope supplies the key. If you rotated the App key, retire the old key only after checking all other consumers.
 
 ## Schedule and manual runs
 
