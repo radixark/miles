@@ -599,8 +599,7 @@ class TestWorkflowScopeSeam:
                 if step.get("name") != "Run tests":
                     assert "secrets." not in str(step)
 
-    # push-variants needs its checkout credentials to fetch the previous commit.
-    @pytest.mark.parametrize("job", ["check-upstream", "build-and-push"])
+    @pytest.mark.parametrize("job", ["check-upstream", "push-variants", "build-and-push"])
     def test_docker_build_checkouts_leave_no_credentials(self, job):
         steps = yaml.safe_load(self._reusable_workflow("docker-build.yml"))["jobs"][job]["steps"]
         checkouts = [step for step in steps if step.get("uses", "").startswith("actions/checkout@")]

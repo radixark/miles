@@ -179,16 +179,22 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       variants: ${{ steps.pick.outputs.variants }}
+    env:
+      BEFORE: ${{ github.event.before }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch the previous commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: git -c credential.helper='!gh auth git-credential' fetch -q --depth=1 origin "$BEFORE"
 
       - name: Pick the variants the push touched
         id: pick
-        env:
-          BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          git fetch -q --depth=1 origin "$BEFORE"
           variants=()
           candidates=(cu13)
           # The TPU image (docker/build.py) and its CI (pr-test-tpu.yml) belong to radixark/miles.
