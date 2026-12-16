@@ -2,6 +2,7 @@
 /.github/CODEOWNERS @fzyzcjy @Ying1123
 /.pre-commit-config.yaml @guapisolo @yueming-yuan
 /docker/ @guapisolo @yueming-yuan
+/tests/ci/*.py @guapisolo @yueming-yuan
 /tests/ci/github_runner/ @guapisolo @yueming-yuan
 /miles/ @fzyzcjy @yueming-yuan @Zhichenzzz
 /miles/backends/ @fzyzcjy @yueming-yuan @maocheng23 @Zhichenzzz @Shi-Dong
