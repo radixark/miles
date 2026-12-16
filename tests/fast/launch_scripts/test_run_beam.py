@@ -13,21 +13,26 @@ from tests.fast.launch_scripts.py_harness import (
 
 register_cpu_ci(est_time=15, suite="stage-a-cpu", labels=[])
 
-BeamConfig = pytest.importorskip("sglang.srt.configs.beam").BeamConfig
+
+@pytest.fixture
+def recipe():
+    return import_launch_script(REPO_ROOT / "scripts/run_beam.py")
 
 
 @pytest.mark.parametrize(
-    "script, overrides",
+    "overrides, expected_replay",
     [
-        ("scripts/run_beam.py", {}),
-        ("scripts/run_beam.py", {"colocate": True}),
-        ("scripts/run_beam.py", {"use_rollout_routing_replay": True}),
-        ("scripts/run_beam_lora.py", {}),
+        ({}, False),
+        ({"colocate": True}, False),
+        ({"use_rollout_routing_replay": True}, True),
+        ({"train_mode": "lora"}, True),
+        ({"train_mode": "lora", "use_rollout_routing_replay": False}, False),
     ],
-    ids=["full", "colocate", "routing-replay", "lora"],
+    ids=["full", "colocate", "routing-replay", "lora", "lora-no-replay"],
 )
-def test_recipe_passes_argument_validation(monkeypatch, tmp_path, script, overrides):
+def test_recipe_passes_argument_validation(monkeypatch, tmp_path, recipe, overrides, expected_replay):
     """A flag main or SGLang renamed or removed would otherwise only fail on the cluster."""
+    BeamConfig = pytest.importorskip("sglang.srt.configs.beam").BeamConfig
     from miles.utils.arguments import parse_args
     from miles.utils.lora import arguments as lora_arguments
 
@@ -40,25 +45,46 @@ def test_recipe_passes_argument_validation(monkeypatch, tmp_path, script, overri
     monkeypatch.setattr(
         "miles.backends.megatron_utils.lora.target_modules.check_fused_lora_selection", lambda *a, **k: None
     )
-    recipe = import_launch_script(REPO_ROOT / script)
     script_args = recipe.ScriptArgs(
         run_id="test", model_dir=str(tmp_path), output_dir=str(tmp_path / "out"), **overrides
     )
     BeamConfig().save_pretrained(script_args.hf_checkpoint)
-    colocate = {"colocate": script_args.colocate} if script.endswith("run_beam.py") else {}
-    tokens = recipe._train_args(script_args, **colocate)
-    monkeypatch.setattr(sys, "argv", ["train.py", *expand_model_args("beam"), *tokens])
+    monkeypatch.setattr(sys, "argv", ["train.py", *expand_model_args("beam"), *recipe._train_args(script_args)])
     args = parse_args()
     assert args.max_seq_len == recipe.CONTEXT_LENGTH
-    assert args.use_routing_replay == script_args.use_rollout_routing_replay
+    assert args.use_routing_replay == expected_replay
+    lora = script_args.train_mode == "lora"
+    assert (args.lora_rank > 0) == lora
+    assert args.raw_megatron.base_args["expert_tensor_parallel_size"] == (1 if lora else 8)
+    assert args.stream_optimizer_state_to_disk == (not lora)
 
 
-def test_a_new_run_refuses_an_output_dir_with_a_checkpoint(monkeypatch, tmp_path):
-    """Until the new run's first save, --resume would load the checkpoint already there."""
+def test_lora_resume_loads_the_latest_adapter_on_the_frozen_base(recipe, tmp_path):
+    for it in (19, 39, 100):
+        (tmp_path / f"iter_{it:07d}" / "adapter").mkdir(parents=True)
+    args = recipe.ScriptArgs(train_mode="lora", resume=True, output_dir=str(tmp_path))
+    tokens = recipe._train_args(args)
+    assert tokens[tokens.index("--load") + 1] == args.hf_checkpoint
+    assert tokens[tokens.index("--lora-adapter-path") + 1] == str(tmp_path / "iter_0000100" / "adapter")
+
+
+@pytest.mark.parametrize("train_mode", ["full", "lora"])
+@pytest.mark.parametrize("resume", [False, True])
+def test_refuses_mismatched_checkpoint_state_before_submission(monkeypatch, tmp_path, recipe, train_mode, resume):
+    """Fresh runs must not pick up old state, and resumes must not restart from scratch."""
     freeze_environment(monkeypatch)
     recording = install_command_recorder(monkeypatch)
-    (tmp_path / "latest_checkpointed_iteration.txt").write_text("100")
-    recipe = import_launch_script(REPO_ROOT / "scripts/run_beam.py")
-    with pytest.raises(ValueError, match="holds a checkpoint"):
-        call_entrypoint(recipe, "train", {"run_id": "test", "output_dir": str(tmp_path)}, sandbox=tmp_path)
+    if not resume:
+        if train_mode == "lora":
+            (tmp_path / "iter_0000100" / "adapter").mkdir(parents=True)
+        else:
+            (tmp_path / "latest_checkpointed_iteration.txt").write_text("100")
+    overrides = {"train_mode": train_mode, "resume": resume, "output_dir": str(tmp_path)}
+    with pytest.raises(ValueError, match="Resume requires" if resume else "holds .*checkpoint"):
+        call_entrypoint(recipe, "train", overrides, sandbox=tmp_path)
     assert not recording.commands, "the launcher issued commands before refusing"
+
+
+def test_colocation_requires_full_training(recipe):
+    with pytest.raises(ValueError, match="--colocate requires --train-mode full"):
+        recipe.ScriptArgs(train_mode="lora", colocate=True)

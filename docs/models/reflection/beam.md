@@ -32,7 +32,7 @@ There is no separate download step: the `full-train` commands in section 4 fetch
 
 The fetch also writes `aime-2025/aime-2025-answer-format.jsonl`, the AIME25 problems wrapped in the training prompts' answer-format instruction, which the evals read.
 
-To stage the download on its own — to finish it before claiming the cluster, or to share one copy between the recipes — `prepare` does that part alone, and `run_beam_lora.py prepare` is identical.
+Run `python scripts/run_beam.py prepare` to stage the download before reserving a cluster. Full training and LoRA share the same checkpoint and datasets.
 
 ### 3.2 Image
 
@@ -48,7 +48,7 @@ docker pull radixark/miles:dev
 
 Run `radixark/miles:dev` on every node, with the checkpoint, the datasets and `--output-dir` on shared storage.
 
-Pass `--join-ray-workers` and the launcher builds the cluster itself, ssh-ing every host in `--ray-hostfile` (default `/root/mpi_rack_hostfile`) into it before submitting the job; skip the rest of this section. Without that flag the launchers start no Ray, so bring the cluster up yourself:
+With `--join-ray-workers`, the launcher builds the cluster over SSH using every host in `--ray-hostfile` (default `/root/mpi_rack_hostfile`). Otherwise, start Ray yourself.
 
 ```bash
 # on the head node
@@ -85,17 +85,17 @@ MASTER_ADDR=<head ip> python scripts/run_beam.py full-train --colocate --num-rol
 
 ### 4.4 LoRA, 4 nodes
 
-`run_beam_lora.py` runs on four 8×H200 nodes: two train and two host one rollout engine, asynchronously like `train`. It needs no NVMe, since the adapter's optimizer state stays on the GPUs:
+Pass `--train-mode lora` to train an adapter on four 8×H200 nodes. Two nodes train and two host one rollout engine. The adapter's optimizer state stays on the GPUs. This mode runs asynchronously by default and does not support `--colocate`.
 
 ```bash
-MASTER_ADDR=<head ip> python scripts/run_beam_lora.py full-train --num-rollout 100 \
+MASTER_ADDR=<head ip> python scripts/run_beam.py full-train --train-mode lora --num-rollout 100 \
     --model-dir /root/models --data-dir /root/datasets \
     --output-dir /root/shared_data/beam-lora-run
 ```
 
 ### 4.5 Resume
 
-`--resume` continues a run from the last checkpoint in its `--output-dir`: `run_beam.py` from the latest full checkpoint, `run_beam_lora.py` from the highest-numbered `iter_*/adapter`. Both restore the optimizer, the LR schedule and the rollout position, so `--num-rollout` stays the total. Give a new run a fresh `--output-dir`: the launchers refuse one that already holds a checkpoint.
+Repeat the same training command with `--resume` and the original `--output-dir`. Full training (the default) loads the latest full checkpoint. With `--train-mode lora`, the launcher loads the frozen base from HF and the highest-numbered `iter_*/adapter` from the output directory. Both modes restore the optimizer, LR schedule and rollout position, so `--num-rollout` stays the total. Use a fresh `--output-dir` for each new run.
 
 ## 5. Recipe Configuration
 
@@ -105,7 +105,7 @@ MASTER_ADDR=<head ip> python scripts/run_beam_lora.py full-train --num-rollout 1
 |---|---|---|---|---|---|---|---|
 | `run_beam.py full-train` | 8 | 1 | 1 | 8 | 8 | 96 (12 × 8): 64 train, 32 rollout | 2 × TP16, `--sglang-mem-fraction-static 0.85` |
 | `run_beam.py full-train --colocate` | 8 | 1 | 1 | 8 | 8 | 64 (8 × 8), shared | 4 × TP16, `--sglang-mem-fraction-static 0.7` |
-| `run_beam_lora.py full-train` | 8 | 1 | 1 | 16 | 1 | 32 (4 × 8): 16 train, 16 rollout | 1 × TP16, `--sglang-mem-fraction-static 0.85` |
+| `run_beam.py full-train --train-mode lora` | 8 | 1 | 1 | 16 | 1 | 32 (4 × 8): 16 train, 16 rollout | 1 × TP16, `--sglang-mem-fraction-static 0.85` |
 
 `--sequence-parallel` and full recompute are on in every recipe. Core attention runs unfused on padded `bshd` micro-batches of one sample, up to 5,120 tokens (1,024 prompt + 4,096 response).
 
@@ -115,7 +115,7 @@ GRPO on DAPO-Math-17K with `--eps-clip 0.2 --eps-clip-high 0.28 --eps-clip-c 10`
 
 ### 5.3 Optimizer
 
-Adam at a constant `--lr 1e-6`, no weight decay, gradient clip 1.0, distributed optimizer. The FP32 master weights and BF16 Adam moments live on node-local NVMe and stream through the GPU at each step:
+Full training uses distributed Adam at a constant `--lr 1e-6`, with no weight decay and gradient clipping at 1.0. The FP32 master weights and BF16 Adam moments live on node-local NVMe and stream through the GPU at each step:
 
 ```bash
 --offload-train-disk-dir /scratch/beam-optimizer
@@ -144,7 +144,7 @@ The engines serve BF16 with Triton attention and MoE. Each engine takes its shar
 
 ### 5.5 LoRA
 
-`run_beam_lora.py` keeps the same data, reward, algorithm and rollout, and trains an adapter on every linear layer (attention q/k/v/o and the output gate, the dense MLPs, and each routed expert) while the router, embeddings and LM head stay frozen. What changes:
+`--train-mode lora` keeps the same data, reward, algorithm and rollout. It trains an adapter on the attention projections (q/k/v/o and the output gate), dense MLPs and routed experts. The router, embeddings and LM head stay frozen. Routing replay defaults to on for LoRA and off for full training. Use `--no-use-rollout-routing-replay` or `--use-rollout-routing-replay` to override the default.
 
 ```bash
 --lora-rank 16 --lora-alpha 32 --lora-dropout 0.0

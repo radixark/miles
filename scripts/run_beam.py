@@ -1,27 +1,29 @@
-"""Beam 501B BF16 GRPO on DAPO-Math-17K with AIME25 eval, on 12 x 8 H200 GPUs.
+"""Beam 501B BF16 GRPO on DAPO-Math-17K with AIME25 eval.
 
-GRPO with group size 8, 4K responses with truncation, Adam at lr 1e-6 and TIS.
-The default configuration splits the 96 GPUs into 64 trainers
-(TP8/EP8/expert-TP8, DP8) and two TP16 SGLang engines.
-Each rollout's 256 responses feed one optimizer step. By default train_async.py
-generates the next rollout while the current one trains, so responses are one
-policy update stale; TIS and the clip bound the mismatch. Rollout Routing Replay
-(R3) is disabled by default; enable it with --use-rollout-routing-replay.
+Each rollout samples 8 responses per prompt, up to 4K tokens per response.
+By default train_async.py overlaps the next rollout with the current update.
+TIS and clipping bound the mismatch from the one-update policy lag.
 
-`--colocate` instead runs on 8 x 8 H200: all 64 GPUs train and also host
-four TP16 SGLang engines, which receive the weights over CUDA IPC. The paused
-trainer spills to node-local NVMe while the engines generate, and training runs
-synchronously (train.py): train_async.py colocates only with --fully-async.
+Full training (default) uses 12 x 8 H200 GPUs. Eight nodes train with
+TP8/EP8/expert-TP8 and Adam at lr 1e-6. Four nodes host two TP16 SGLang engines.
+With --colocate, the eight trainer nodes also host four TP16 engines, which
+receive weights over CUDA IPC. The paused trainer spills to node-local NVMe
+while the engines generate, and training runs synchronously (train.py).
+
+--train-mode lora uses 4 x 8 H200 GPUs. Two nodes train the adapter with
+TP8/EP16/expert-TP1 and two host one TP16 engine. Adam warms up to lr 1e-4 in
+10 steps and decays to 1e-5 by step 400. Its state stays on the GPUs.
 
 AIME25 eval prompts carry the training prompts' answer-format instruction
 (Answer: \\boxed{...}, see `prepare`), since the grader requires \\boxed{}.
 
-Requires a 12-node (8-node with `--colocate`) Ray cluster, already running or
-built by `--join-ray-workers`, and a Beam HF checkpoint and the datasets on
-storage shared by every node (downloaded by `prepare`).
+Requires a Ray cluster of the corresponding size, already running or built by
+--join-ray-workers, and a Beam HF checkpoint and datasets on shared storage.
 
 Args:
-  --resume: Load the latest checkpoint and rollout dataset state from output-dir.
+  --train-mode: Train all parameters (full) or a LoRA adapter (lora).
+  --lora-rank / --lora-alpha: Adapter rank and alpha (scaling alpha / rank).
+  --resume: Continue from the latest full checkpoint or iter_*/adapter in output-dir.
   --num-rollout: Total rollout count, including completed rollouts when resuming.
   --model-id: Hugging Face repository to download during prepare.
   --model-dir: Shared parent of the checkpoint directory, which is named after
@@ -36,11 +38,12 @@ Args:
   --enable-eval / --no-enable-eval: AIME25 every five rollouts (default on).
   --async-training / --no-async-training: train_async.py overlap, or synchronous
       train.py; ignored with `--colocate`.
-  --colocate: Host the rollout engines on the 8 trainer nodes.
+  --colocate: Host the rollout engines on the 8 trainer nodes (full training only).
   --join-ray-workers: Start the Ray head at MASTER_ADDR and ssh every host of
       --ray-hostfile into it. Without it the launcher starts no Ray and submits
       the job to the Ray head on this node, unless RAY_ADDRESS names another.
-  --use-rollout-routing-replay: Enable rollout routing replay.
+  --use-rollout-routing-replay / --no-use-rollout-routing-replay: Routing replay
+      defaults to off for full training and on for LoRA.
   --extra-args: Extra Miles/Megatron/SGLang flags, appended last so they override.
 
 Examples:
@@ -53,12 +56,16 @@ Examples:
   MASTER_ADDR=10.0.0.1 python scripts/run_beam.py train --colocate --num-rollout 100 \
       --model-dir /root/models --data-dir /data/datasets \
       --output-dir /root/shared_data/beam-colocate-run
+
+  MASTER_ADDR=10.0.0.1 python scripts/run_beam.py train --train-mode lora \
+      --output-dir /root/shared_data/beam-lora-run
 """
 
 import os
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import typer
 
@@ -67,46 +74,104 @@ import miles.utils.external_utils.command_utils as U
 app = typer.Typer()
 
 NUM_GPUS_PER_NODE = 8
-# Disaggregated: 8 trainer nodes plus 4 rollout nodes. Colocated: the trainer
-# nodes also host the rollout engines.
-NUM_NODES = 12
-TRAIN_NODES = 8
-ROLLOUT_GPUS_PER_ENGINE = 16
 PROMPT_LENGTH = 1024
 RESPONSE_LENGTH = 4096
 CONTEXT_LENGTH = PROMPT_LENGTH + RESPONSE_LENGTH
 EVAL_FILE = "aime-2025/aime-2025-answer-format.jsonl"
 
+NCCL_ENV = {
+    "NCCL_CUMEM_ENABLE": "1",
+    "NCCL_NVLS_ENABLE": "0",
+    # Match SGLang's deterministic tree all-reduce on a fixed channel count.
+    "NCCL_ALGO": "allreduce:tree",
+    "NCCL_MIN_NCHANNELS": "8",
+    "NCCL_MAX_NCHANNELS": "8",
+}
+
+
+@dataclass(frozen=True)
+class _Recipe:
+    trainer_nodes: int
+    rollout_nodes: int
+    expert_parallel_size: int
+    expert_tensor_parallel_size: int
+    learning_rate: float
+    rollout_gpus_per_engine: int = 16
+
+    def rollout_gpus(self, *, colocate: bool) -> int:
+        return (self.trainer_nodes if colocate else self.rollout_nodes) * NUM_GPUS_PER_NODE
+
+
+_TrainMode = Literal["full", "lora"]
+_RECIPES: dict[_TrainMode, _Recipe] = {
+    "full": _Recipe(
+        trainer_nodes=8, rollout_nodes=4, expert_parallel_size=8, expert_tensor_parallel_size=8, learning_rate=1e-6
+    ),
+    # Expert LoRA requires expert-TP 1 (NVIDIA-NeMo/Megatron-Bridge#5635).
+    "lora": _Recipe(
+        trainer_nodes=2, rollout_nodes=2, expert_parallel_size=16, expert_tensor_parallel_size=1, learning_rate=1e-4
+    ),
+}
+
 
 @dataclass
-class ScriptArgs(U.ExecuteTrainConfig):
-    run_id: str = field(default_factory=U.create_run_id)
+class BeamArgs(U.ExecuteTrainConfig):
+    """Model, adapter and batch options shared by Beam math and SWE."""
+
+    run_id: str = field(default_factory=lambda: U.create_run_id())
     resume: bool = False
     num_rollout: int = 100
     model_id: str = "reflection/Beam-1.0-501B-A23B"
     model_dir: str = "/root/models"
     data_dir: str = "/root/datasets"
     megatron_path: str = "/root/Megatron-LM"
-    optimizer_disk_dir: str = "/scratch/beam-optimizer"
+    lora_rank: int = 16
+    lora_alpha: int = 32
     rollout_batch_size: int = 32
     n_samples_per_prompt: int = 8
     global_batch_size: int = 256
+    extra_args: str = ""
+
+    def validate_lora(self) -> None:
+        if self.lora_rank < 1 or self.lora_alpha < 1:
+            raise ValueError("LoRA rank and alpha must be positive")
+
+    @property
+    def hf_checkpoint(self) -> str:
+        return f"{self.model_dir}/{self.model_id.rsplit('/', 1)[-1]}"
+
+
+@dataclass
+class ScriptArgs(BeamArgs):
+    train_mode: _TrainMode = "full"
+    optimizer_disk_dir: str = "/scratch/beam-optimizer"
     save_interval: int = 20
     enable_eval: bool = True
     async_training: bool = True
-    use_rollout_routing_replay: bool = False
-    extra_args: str = ""
+    use_rollout_routing_replay: bool | None = field(
+        default=None, metadata={"help": "Defaults to off for full training and on for LoRA."}
+    )
     colocate: bool = False
     ray_hostfile: str = "/root/mpi_rack_hostfile"
     join_ray_workers: bool = False
 
     def __post_init__(self):
-        if self.rollout_batch_size * self.n_samples_per_prompt % self.global_batch_size:
+        if self.is_lora:
+            if self.colocate:
+                raise ValueError("--colocate requires --train-mode full")
+            self.validate_lora()
+        if self.use_rollout_routing_replay is None:
+            self.use_rollout_routing_replay = self.is_lora
+        if self.global_batch_size < 1 or self.rollout_batch_size * self.n_samples_per_prompt % self.global_batch_size:
             raise ValueError("global-batch-size must divide the rollout's responses so each is used once")
 
     @property
-    def hf_checkpoint(self) -> str:
-        return f"{self.model_dir}/{self.model_id.rsplit('/', 1)[-1]}"
+    def is_lora(self) -> bool:
+        return self.train_mode == "lora"
+
+    @property
+    def recipe(self) -> _Recipe:
+        return _RECIPES[self.train_mode]
 
 
 def _flags(group: dict) -> list[str]:
@@ -114,15 +179,61 @@ def _flags(group: dict) -> list[str]:
 
 
 def _checkpoint_args(args: ScriptArgs) -> list[str]:
-    return _flags(
+    directory = Path(args.output_dir)
+    load = args.hf_checkpoint
+    adapter = []
+    if args.is_lora:
+        # The base always loads from HF. LoRA saves the training state without a Megatron tracker.
+        adapters = sorted(directory.glob("iter_*/adapter")) if directory.exists() else []
+        if args.resume:
+            if not adapters:
+                raise ValueError(f"Resume requires an adapter checkpoint (iter_*/adapter) in {directory}")
+            adapter = ["--lora-adapter-path", str(adapters[-1])]
+        elif adapters:
+            raise ValueError(f"{directory} holds adapter checkpoints: pass --resume, or a new output-dir")
+    else:
+        tracker = directory / "latest_checkpointed_iteration.txt"
+        if args.resume:
+            if not tracker.is_file():
+                raise ValueError("Resume requires an existing Miles checkpoint in output-dir")
+            load = args.output_dir
+        elif tracker.exists():
+            raise ValueError(f"{directory} holds a checkpoint: pass --resume, or a new output-dir")
+    values = _flags(
         {
             "hf-checkpoint": args.hf_checkpoint,
-            "load": args.output_dir if args.resume else args.hf_checkpoint,
+            "load": load,
             "save": args.output_dir,
             "save-interval": args.save_interval,
             "ckpt-format": "torch_dist",
         }
-    ) + ["--use-checkpoint-opt-param-scheduler"]
+    )
+    return values + adapter + ["--use-checkpoint-opt-param-scheduler"]
+
+
+def _lora_args(args: BeamArgs) -> list[str]:
+    # Targets come from the Beam entry of the HF LoRA registry.
+    return _flags({"lora-rank": args.lora_rank, "lora-alpha": args.lora_alpha, "lora-dropout": 0.0})
+
+
+def _sampling_args(
+    args: BeamArgs, *, context_length: int, response_length: int, temperature: float, seed: int
+) -> list[str]:
+    return _flags(
+        {
+            "num-rollout": args.num_rollout,
+            "rollout-batch-size": args.rollout_batch_size,
+            "n-samples-per-prompt": args.n_samples_per_prompt,
+            "global-batch-size": args.global_batch_size,
+            "rollout-max-response-len": response_length,
+            "rollout-max-prompt-len": context_length - response_length,
+            "max-seq-len": context_length,
+            "rollout-temperature": temperature,
+            "rollout-top-p": 1.0,
+            "rollout-top-k": -1,
+            "rollout-seed": seed,
+        }
+    )
 
 
 def _rollout_args(args: ScriptArgs) -> list[str]:
@@ -134,18 +245,10 @@ def _rollout_args(args: ScriptArgs) -> list[str]:
             # Boxed integer accuracy plus DAPO's soft overlong penalty.
             "custom-rm-path": "examples.beam.reward.reward",
             "reward-key": "score",
-            "num-rollout": args.num_rollout,
-            "rollout-batch-size": args.rollout_batch_size,
-            "n-samples-per-prompt": args.n_samples_per_prompt,
-            "global-batch-size": args.global_batch_size,
-            "rollout-max-response-len": RESPONSE_LENGTH,
-            "rollout-max-prompt-len": PROMPT_LENGTH,
-            "max-seq-len": CONTEXT_LENGTH,
-            "rollout-temperature": 1.0,
-            "rollout-top-p": 1.0,
-            "rollout-top-k": -1,
-            "rollout-seed": 1234,
         }
+    )
+    values += _sampling_args(
+        args, context_length=CONTEXT_LENGTH, response_length=RESPONSE_LENGTH, temperature=1.0, seed=1234
     )
     values += ["--apply-chat-template", "--rollout-shuffle", "--balance-data"]
     if args.enable_eval:
@@ -165,35 +268,38 @@ def _rollout_args(args: ScriptArgs) -> list[str]:
     return values
 
 
-def _rollout_num_gpus(*, colocate: bool) -> int:
-    return (TRAIN_NODES if colocate else NUM_NODES - TRAIN_NODES) * NUM_GPUS_PER_NODE
-
-
-def _parallel_args(args: ScriptArgs, *, colocate: bool) -> list[str]:
+def _parallel_args(
+    recipe: _Recipe,
+    *,
+    context_length: int,
+    use_rollout_routing_replay: bool,
+    colocate: bool = False,
+    attention_backend: str = "unfused",
+    context_parallel_size: int = 1,
+) -> list[str]:
     placement = {
-        "actor-num-nodes": TRAIN_NODES,
+        "actor-num-nodes": recipe.trainer_nodes,
         "actor-num-gpus-per-node": NUM_GPUS_PER_NODE,
         "num-gpus-per-node": NUM_GPUS_PER_NODE,
     }
     if not colocate:
         # --colocate places the engines on the trainer GPUs instead.
-        placement["rollout-num-gpus"] = _rollout_num_gpus(colocate=False)
+        placement["rollout-num-gpus"] = recipe.rollout_gpus(colocate=False)
     values = _flags(
         {
             "train-backend": "megatron",
             "megatron-to-hf-mode": "bridge",
             **placement,
-            "rollout-num-gpus-per-engine": ROLLOUT_GPUS_PER_ENGINE,
+            "rollout-num-gpus-per-engine": recipe.rollout_gpus_per_engine,
             "tensor-model-parallel-size": 8,
             "pipeline-model-parallel-size": 1,
-            "expert-model-parallel-size": 8,
-            "expert-tensor-parallel-size": 8,
-            "context-parallel-size": 1,
+            "expert-model-parallel-size": recipe.expert_parallel_size,
+            "expert-tensor-parallel-size": recipe.expert_tensor_parallel_size,
+            "context-parallel-size": context_parallel_size,
             "micro-batch-size": 1,
-            # The validated Beam attention path: unfused core attention on padded bshd.
             "qkv-format": "bshd",
-            "attention-backend": "unfused",
-            "seq-length": CONTEXT_LENGTH,
+            "attention-backend": attention_backend,
+            "seq-length": context_length,
             "data-pad-size-multiplier": 1,
             "recompute-granularity": "full",
             "recompute-method": "uniform",
@@ -205,13 +311,16 @@ def _parallel_args(args: ScriptArgs, *, colocate: bool) -> list[str]:
             "hidden-dropout": 0.0,
         }
     )
-    if args.use_rollout_routing_replay:
+    if context_parallel_size > 1:
+        # Ring P2P does not support Beam's sliding-window attention.
+        values += ["--cp-comm-type", "all_gather"]
+    if use_rollout_routing_replay:
         values.append("--use-rollout-routing-replay")
     values += ["--bf16", "--sequence-parallel"]
     return values + (["--colocate"] if colocate else [])
 
 
-def _algorithm_args(args: ScriptArgs) -> list[str]:
+def _algorithm_args() -> list[str]:
     values = _flags(
         {
             "advantage-estimator": "grpo",
@@ -226,38 +335,47 @@ def _algorithm_args(args: ScriptArgs) -> list[str]:
     return values + ["--calculate-per-token-loss", "--use-tis"]
 
 
-def _optimizer_args(args: ScriptArgs, *, colocate: bool) -> list[str]:
+def _optimizer_args(
+    *, learning_rate: float, lora: bool, optimizer_disk_dir: str | None = None, colocate: bool = False
+) -> list[str]:
+    schedule = {"min-lr": learning_rate, "lr-decay-style": "constant"}
+    if lora:
+        schedule = {
+            "min-lr": learning_rate / 10,
+            "lr-decay-style": "cosine",
+            "lr-warmup-iters": 10,
+            "lr-decay-iters": 400,
+        }
     values = _flags(
         {
             "optimizer": "adam",
-            "lr": 1e-6,
-            "min-lr": 1e-6,
-            "lr-decay-style": "constant",
+            "lr": learning_rate,
+            **schedule,
             "weight-decay": 0.0,
             "adam-beta1": 0.9,
             "adam-beta2": 0.999,
             "adam-eps": 1e-8,
             "clip-grad": 1.0,
-            # FP32 master weights and BF16 moments stream through node-local NVMe.
-            "offload-train-disk-dir": args.optimizer_disk_dir,
-            "offload-train-disk-chunk-mb": 256,
-            "stream-optimizer-state-moment-dtype": "bf16",
         }
     )
-    if colocate:
-        # The paused trainer spills to the same NVMe while the engines generate.
-        values += ["--offload-train-target", "disk"]
-    return values + [
-        "--use-distributed-optimizer",
-        "--stream-optimizer-state-to-disk",
-        "--grad-reduce-in-bf16",
-        "--no-gradient-accumulation-fusion",
-    ]
+    if optimizer_disk_dir is not None:
+        # Full math streams FP32 master weights and BF16 moments through node-local NVMe.
+        values += _flags(
+            {
+                "offload-train-disk-dir": optimizer_disk_dir,
+                "offload-train-disk-chunk-mb": 256,
+                "stream-optimizer-state-moment-dtype": "bf16",
+            }
+        )
+        if colocate:
+            values += ["--offload-train-target", "disk"]
+    values.append("--use-distributed-optimizer")
+    if optimizer_disk_dir is not None:
+        values.append("--stream-optimizer-state-to-disk")
+    return values + ["--grad-reduce-in-bf16", "--no-gradient-accumulation-fusion"]
 
 
-def _sglang_args(args: ScriptArgs, *, colocate: bool) -> list[str]:
-    engines = _rollout_num_gpus(colocate=colocate) // ROLLOUT_GPUS_PER_ENGINE
-    concurrency = args.rollout_batch_size * args.n_samples_per_prompt // engines
+def _sglang_args(*, context_length: int, concurrency: int, colocate: bool = False) -> list[str]:
     values = _flags(
         {
             "sglang-dtype": "bfloat16",
@@ -266,7 +384,7 @@ def _sglang_args(args: ScriptArgs, *, colocate: bool) -> list[str]:
             "sglang-moe-a2a-backend": "none",
             "sglang-ep-size": 1,
             "sglang-pp-size": 1,
-            "sglang-context-length": CONTEXT_LENGTH,
+            "sglang-context-length": context_length,
             "sglang-chunked-prefill-size": 8192,
             "sglang-max-running-requests": concurrency,
             # Colocated engines leave room for the trainer's resident CUDA state.
@@ -280,7 +398,7 @@ def _sglang_args(args: ScriptArgs, *, colocate: bool) -> list[str]:
     return values + ["--sglang-cuda-graph-max-bs-decode", str(concurrency)]
 
 
-def _debug_args(args: ScriptArgs) -> list[str]:
+def _debug_args(args: BeamArgs) -> list[str]:
     # Rollout dumps also cover eval (as eval_<id>); train dumps are one file per DP rank.
     return _flags(
         {
@@ -290,24 +408,34 @@ def _debug_args(args: ScriptArgs) -> list[str]:
     )
 
 
-def _train_args(args: ScriptArgs, *, colocate: bool) -> list[str]:
+def _train_args(args: ScriptArgs) -> list[str]:
+    recipe = args.recipe
+    engines = recipe.rollout_gpus(colocate=args.colocate) // recipe.rollout_gpus_per_engine
+    concurrency = args.rollout_batch_size * args.n_samples_per_prompt // engines
+    # Keep existing W&B projects when resuming runs from the two original launchers.
+    wandb_name = Path(__file__).stem + ("_lora" if args.is_lora else "")
     return (
         _checkpoint_args(args)
+        + (_lora_args(args) if args.is_lora else [])
         + _rollout_args(args)
-        + _parallel_args(args, colocate=colocate)
-        + _algorithm_args(args)
-        + _optimizer_args(args, colocate=colocate)
-        + _sglang_args(args, colocate=colocate)
+        + _parallel_args(
+            recipe,
+            context_length=CONTEXT_LENGTH,
+            use_rollout_routing_replay=args.use_rollout_routing_replay,
+            colocate=args.colocate,
+        )
+        + _algorithm_args()
+        + _optimizer_args(
+            learning_rate=recipe.learning_rate,
+            lora=args.is_lora,
+            optimizer_disk_dir=None if args.is_lora else args.optimizer_disk_dir,
+            colocate=args.colocate,
+        )
+        + _sglang_args(context_length=CONTEXT_LENGTH, concurrency=concurrency, colocate=args.colocate)
         + _debug_args(args)
-        + shlex.split(U.get_default_wandb_args(__file__, run_id=args.run_id))
+        + shlex.split(U.get_default_wandb_args(wandb_name, run_id=args.run_id))
         + shlex.split(args.extra_args)
     )
-
-
-def _check_resume(directory: Path) -> None:
-    # without the tracker Miles starts over from the HF checkpoint
-    if not (directory / "latest_checkpointed_iteration.txt").is_file():
-        raise ValueError("Resume requires an existing Miles checkpoint in output-dir")
 
 
 def _prepare(args: ScriptArgs) -> None:
@@ -344,20 +472,16 @@ def full_train(args: ScriptArgs):
 
 
 def _train(args: ScriptArgs) -> None:
-    num_nodes = TRAIN_NODES if args.colocate else NUM_NODES
     if not (master := os.environ.get("MASTER_ADDR")):
+        num_nodes = args.recipe.trainer_nodes + (0 if args.colocate else args.recipe.rollout_nodes)
         raise ValueError(f"Set MASTER_ADDR for the {num_nodes}-node Ray cluster")
-    if args.resume:
-        _check_resume(Path(args.output_dir))
-    elif (Path(args.output_dir) / "latest_checkpointed_iteration.txt").exists():
-        # until this run's first save, a --resume would load the checkpoint already there
-        raise ValueError(f"{args.output_dir} holds a checkpoint: pass --resume, or a new output-dir")
+    train_args = _train_args(args)
     backend = args.create_backend()
     if not args.join_ray_workers:
         # the cluster is already up: start no Ray here
         os.environ["MILES_SCRIPT_EXTERNAL_RAY"] = "1"  # backend-parity-exempt: the Ray backend reads it here
     backend.execute_train(
-        train_args=shlex.join(_train_args(args, colocate=args.colocate)),
+        train_args=shlex.join(train_args),
         num_gpus_per_node=NUM_GPUS_PER_NODE,
         megatron_model_type="beam",
         train_script="train_async.py" if args.async_training and not args.colocate else "train.py",
@@ -374,14 +498,7 @@ def _train(args: ScriptArgs) -> None:
             if args.join_ray_workers
             else None
         ),
-        extra_env_vars={
-            "NCCL_CUMEM_ENABLE": "1",
-            "NCCL_NVLS_ENABLE": "0",
-            # as SGLang's deterministic mode: tree all-reduce on a fixed channel count
-            "NCCL_ALGO": "allreduce:tree",
-            "NCCL_MIN_NCHANNELS": "8",
-            "NCCL_MAX_NCHANNELS": "8",
-        },
+        extra_env_vars=NCCL_ENV.copy(),
     )
 
 
