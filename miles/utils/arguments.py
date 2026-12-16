@@ -1288,7 +1288,7 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
             "space; set --sglang-enable-token-space-processor (a frozen reward or reference engine group that "
             "serves its own requests may override it off)."
         )
-    if args.rollout_external_engine_addrs:
+    if args.rollout_external:
         raise ValueError(
             "--multimodal-token-space-processing builds the trainer's processor from the server args Miles "
             "launches its engines with, which external engines do not share."
@@ -1311,7 +1311,13 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
             "the vision tower with the device's default attention kernel, so the engine must too."
         )
     # Actor engine groups that disagree on a processor setting fail here, not after the first rollout.
-    RolloutEngineProcessorArgs.from_sglang_config(sglang, hf_checkpoint=args.hf_checkpoint)
+    try:
+        RolloutEngineProcessorArgs.from_sglang_config(sglang, hf_checkpoint=args.hf_checkpoint)
+    except AssertionError as error:
+        raise ValueError(
+            "--multimodal-token-space-processing builds one trainer processor for every rollout engine, so the "
+            f"engine groups must launch with the same processor settings: {error}"
+        ) from error
 
 
 def _validate_rollout_routing_replay_forcing(args) -> None:
@@ -2250,6 +2256,7 @@ def miles_validate_args(args):
             )
 
     args.run_uuid = _resolve_run_uuid(args)
+    args.keep_run_media = args.save_debug_rollout_data is not None
 
     _resolve_event_logging(args)
     _resolve_sample_ownership_check(args)

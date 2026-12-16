@@ -386,3 +386,21 @@ def test_an_inline_media_observation_carries_its_data_url_to_the_engine() -> Non
 
     assert (prompt_ids, done) == ([30, 31], False)
     assert image_data == [data_url] and multimodal_inputs == {"images": [data_url]}
+
+
+def test_observation_media_is_written_under_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    encode = Mock(return_value=([7], None, None, None))
+    monkeypatch.setattr(rollout, "_encode_observation_for_generation", encode)
+    env = Mock(step=Mock(return_value=("observation", False, {})))
+    args = SimpleNamespace(
+        apply_chat_template=True,
+        apply_chat_template_kwargs={},
+        multimodal_token_space_processing=True,
+        shared_media_dir="/fake/media",
+        run_uuid="run-1",
+        inline_media=False,
+    )
+
+    rollout._process_env_step(env, "response", Mock(bos_token_id=None), None, args, {})
+
+    assert encode.call_args.args[-2:] == ("/fake/media/run-1", False)

@@ -18,6 +18,7 @@ import hashlib
 import io
 import mimetypes
 import os
+import shutil
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,17 @@ _PART_TYPES = {
 _TO_SGLANG_MEDIA_FIELDS = {"images": "image_data", "audios": "audio_data", "videos": "video_data"}
 # Any other field, such as a processing option (max_pixels), would be dropped from the reference, so it is refused.
 _SOURCE_OBJECT_FIELDS = frozenset({"url", "detail", "bytes", "path"})  # SGLang stores image detail and never reads it
+
+
+def run_media_dir(args) -> str | None:
+    if args.shared_media_dir is None:
+        return None
+    return os.path.join(args.shared_media_dir, args.run_uuid)
+
+
+def release_run_media(args) -> None:
+    if not args.keep_run_media and (media_dir := run_media_dir(args)) is not None:
+        shutil.rmtree(media_dir, ignore_errors=True)
 
 
 def has_media(multimodal_inputs: dict[str, list[str]] | None) -> bool:
