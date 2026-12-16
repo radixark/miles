@@ -37,6 +37,8 @@ _TRAILING_LETTER = r"(?:^|[^\w(])\(?([A-Z])\)?[.!]?\s*$"
 # Text right before that trailing letter that makes it a hedge or a rejection rather than a
 # commitment: one item of a list ("A B C D", "A or B") or a negated option ("not C").
 _NOT_COMMITTED_TAIL = r"(?:\b[A-Z]\)?\s*(?:[,./;]|\bor\b|\band\b)?|(?i:\b(?:not|never|no)))\s*\(?$"
+# Text right after a keyword's letter that lists another option, e.g. "Answer: B or C" or "A, B, C or D".
+_LISTED_NEXT = r"\)?\s*(?:[,/]|\bor\b|\band\b)\s*\(?[A-Z]\)?(?=\s*(?:$|[.,;:/)]|\bor\b|\band\b))"
 
 
 def _unwrap_markup(text: str) -> str:
@@ -58,9 +60,13 @@ def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -
     text = _unwrap_markup(_strip_chain_of_thought(response)).strip()
     valid_letters = {letter.upper() for letter in valid_letters}
     for pattern in _LETTER_PATTERNS:
-        match = re.search(pattern, text)
-        if match and match.group(1) in valid_letters:
-            return match.group(1)
+        for match in re.finditer(pattern, text):
+            # "Answer: B or C" and "A or B is correct" name several options, so they do not commit to one.
+            hedged = re.match(_LISTED_NEXT, text[match.end(1) :]) or re.search(
+                _NOT_COMMITTED_TAIL, text[: match.start(1)]
+            )
+            if match.group(1) in valid_letters and not hedged:
+                return match.group(1)
 
     last_line = text.splitlines()[-1] if text else ""
     match = re.search(_TRAILING_LETTER, last_line)
