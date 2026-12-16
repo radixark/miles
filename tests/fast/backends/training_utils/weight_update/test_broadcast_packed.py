@@ -177,11 +177,23 @@ def test_backing_buffer_lives_through_collective_wait_and_bucket_clears_after_re
     assert client.update_weights_from_distributed.call_args.kwargs["load_format"] == "flattened_bucket"
 
 
-@pytest.mark.parametrize("backend,colocate", [("megatron", True), ("fsdp", False), ("fsdp", True)])
-def test_packed_mode_rejects_backends_that_would_ignore_it(backend, colocate):
-    args = Namespace(train_backend=backend, colocate=colocate, update_weight_transfer_mode="broadcast_packed")
-    with pytest.raises(ValueError, match="requires Megatron non-colocated"):
+@pytest.mark.parametrize("backend", ["megatron", "fsdp"])
+def test_packed_mode_rejects_colocated_runs(backend):
+    args = Namespace(train_backend=backend, colocate=True, update_weight_transfer_mode="broadcast_packed")
+    with pytest.raises(ValueError, match="non-colocated weight transfer"):
         get_weight_transfer_protocol(args)
+
+
+def test_packed_mode_serves_every_non_colocated_backend(monkeypatch):
+    monkeypatch.setattr(broadcast, "get_parallel_state", lambda: SimpleNamespace(pp=SimpleNamespace(size=1)))
+    args = Namespace(
+        train_backend="fsdp",
+        colocate=False,
+        update_weight_transfer_mode="broadcast_packed",
+        check_weight_update_equal=False,
+        custom_weight_transfer_protocol_path=None,
+    )
+    assert isinstance(get_weight_transfer_protocol(args), broadcast.UpdateWeightFromDistributed)
 
 
 def test_unknown_mode_cannot_fall_back_to_colocated_transfer():
@@ -194,7 +206,11 @@ def test_unknown_mode_cannot_fall_back_to_colocated_transfer():
 def test_both_broadcast_modes_share_protocol_and_preserve_selection(monkeypatch, mode):
     monkeypatch.setattr(broadcast, "get_parallel_state", lambda: SimpleNamespace(pp=SimpleNamespace(size=1)))
     args = Namespace(
-        train_backend="megatron", colocate=False, update_weight_transfer_mode=mode, check_weight_update_equal=False
+        train_backend="megatron",
+        colocate=False,
+        update_weight_transfer_mode=mode,
+        check_weight_update_equal=False,
+        custom_weight_transfer_protocol_path=None,
     )
     protocol = get_weight_transfer_protocol(args)
     assert isinstance(protocol, broadcast.UpdateWeightFromDistributed)

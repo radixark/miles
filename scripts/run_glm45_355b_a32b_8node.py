@@ -178,8 +178,7 @@ def execute(args: ScriptArgs):
     sglang_args = (
         "--rollout-num-gpus-per-engine 32 "
         "--sglang-mem-fraction-static 0.7 "
-        "--sglang-enable-dp-attention "
-        "--sglang-dp-size 4 "
+        "--sglang-attn-dp-size 4 "
         "--sglang-ep-size 32 "
         "--sglang-enable-dp-lm-head "
         "--sglang-moe-dense-tp-size 1 "

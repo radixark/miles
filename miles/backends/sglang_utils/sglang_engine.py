@@ -9,6 +9,7 @@ from sglang.srt.server_args import ServerArgs
 from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.sglang_utils.server_args_utils import server_args_to_argv
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.platforms import current_platform
 from miles.utils.lora.utils import (
     LORA_ADAPTER_NAME,
     engine_loads_adapter_from_disk,
@@ -61,6 +62,7 @@ def compute_engine_launch_cmd(
     dist_init_addr: str,
     nccl_port: int,
     host: str,
+    reachable_host: str,
     port: int,
     disaggregation_bootstrap_port: int | None,
     engine_info_bootstrap_port: int,
@@ -75,6 +77,7 @@ def compute_engine_launch_cmd(
         dist_init_addr=dist_init_addr,
         nccl_port=nccl_port,
         host=host,
+        reachable_host=reachable_host,
         port=port,
         worker_type=worker_type,
         disaggregation_bootstrap_port=disaggregation_bootstrap_port,
@@ -99,6 +102,7 @@ def _compute_server_args(
     dist_init_addr,
     nccl_port,
     host,
+    reachable_host: str,
     port,
     worker_type: WorkerType = WorkerType.REGULAR,
     disaggregation_bootstrap_port: int | None,
@@ -148,7 +152,8 @@ def _compute_server_args(
 
     if worker_type == WorkerType.PREFILL:
         kwargs["disaggregation_mode"] = WorkerType.PREFILL.value
-        kwargs.setdefault("load_balance_method", "round_robin")
+        if base_args.get("load_balance_method", "auto") == "auto":
+            kwargs["load_balance_method"] = "round_robin"
         assert (
             disaggregation_bootstrap_port is not None
         ), "disaggregation_bootstrap_port must be set for prefill worker"
@@ -159,6 +164,8 @@ def _compute_server_args(
 
     if args.use_rollout_routing_replay:
         kwargs["enable_return_routed_experts"] = True
+    if args.use_rollout_routing_replay_forcing:
+        kwargs["enable_routed_experts_forcing"] = True
     if args.use_rollout_indexer_replay:
         kwargs["enable_return_indexer_topk"] = True
     # SGLang v0.5.23 turns DeepSeek-V4.1 decoder SWA bounded replay on when this is unset; it is not
@@ -167,8 +174,9 @@ def _compute_server_args(
     if base_args.get("enable_decoder_swa_bounded_replay") is None:
         kwargs["enable_decoder_swa_bounded_replay"] = False
     if args.use_output_store:
-        # Every engine, eval included: an eval request never asks for the store.
-        kwargs.update(sglang_output_store_server_args(args, local_hostname=host.strip("[]")))
+        # Every engine, eval included: an eval request never asks for the store. Mooncake advertises
+        # local_hostname to its peers, so it is the address they reach, not the host the server binds.
+        kwargs.update(sglang_output_store_server_args(args, local_hostname=reachable_host))
     if engine_info_bootstrap_port is not None:
         kwargs["engine_info_bootstrap_port"] = engine_info_bootstrap_port
 
@@ -180,11 +188,7 @@ def _compute_server_args(
             ["all"] if args.lora_adapter_targets == "all-linear" else args.lora_adapter_targets
         )
     elif lora_rollout_enabled(args):
-        attention_dp = sglang_attention_dp_enabled(
-            attn_dp_size=base_args["attn_dp_size"],
-            enable_dp_attention=base_args["enable_dp_attention"],
-            dp_size=base_args["dp_size"],
-        )
+        attention_dp = sglang_attention_dp_enabled(attn_dp_size=base_args["attn_dp_size"])
         kwargs["enable_lora"] = True
         # attention DP serves only pinned adapters (sgl-project/sglang#36389), and SGLang never pins the last slot
         kwargs["max_loras_per_batch"] = 2 if attention_dp else 1
@@ -243,7 +247,7 @@ def _compute_server_args(
             kwargs["max_loaded_loras"] = 2 * kwargs["max_loras_per_batch"]
 
     if kwargs.get("device") is None:
-        kwargs["device"] = "cuda"
+        kwargs["device"] = current_platform.device_type
 
     return kwargs
 

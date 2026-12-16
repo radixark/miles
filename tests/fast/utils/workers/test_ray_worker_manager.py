@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+import logging
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from unittest.mock import patch
 
@@ -517,6 +519,30 @@ class TestInitStartsCommands:
                     )
                 )["primary"]
                 assert ctx.self_addrs["primary"] == expected
+
+    async def test_each_worker_is_told_its_own_node_as_the_host_its_peers_reach(
+        self, fake_ray_cluster: FakeRayCluster
+    ):
+        """A follower's master port carries its leader's host, so only reachable_host names the follower's own node."""
+        fake_ray_cluster.use_node_ips("10.0.0.1", "10.0.0.2")
+        recorder = _LaunchRecorder()
+        spec = _make_spec(
+            "engine",
+            num_workers_per_cell=2,
+            launch_command=recorder.command,
+            port_infos=[
+                PortInfo(name="primary", static_port=8000, allow_dynamic=True),
+                PortInfo(name="dist_init", static_port=9000, mode="master", allow_dynamic=True),
+            ],
+        )
+        await _launch([spec])
+
+        follower = recorder.context_of(cell_index=0, worker_in_cell_index=1)
+        assert follower.self_addrs["dist_init"].host == "10.0.0.1"
+        reachable_hosts = [
+            recorder.context_of(cell_index=0, worker_in_cell_index=index).reachable_host for index in range(2)
+        ]
+        assert reachable_hosts == ["10.0.0.1", "10.0.0.2"]
 
 
 class TestSpecEnvVars:
@@ -1269,6 +1295,72 @@ class TestPgActorResources:
 
         assert fake_ray_cluster.handles[0].options["scheduling_strategy"].placement_group_capture_child_tasks is True
 
+    @pytest.mark.parametrize(("resource", "expected_num_gpus"), [("TPU", 0), ("GPU", 0.2)])
+    async def test_non_gpu_pg_omits_actor_gpu_request(
+        self, fake_ray_cluster: FakeRayCluster, resource: str, expected_num_gpus: float
+    ):
+        """Non-GPU placement groups schedule actors with num_gpus=0, while GPU placement groups keep num_gpus."""
+        pg_handle = f"pg-{resource.lower()}"
+        pgs = {
+            "rollout": PlacementGroupInfo(
+                pg=pg_handle,
+                pg_reordered_bundle_indices=[0] * 4 + [1] * 4,
+                pg_reordered_gpu_ids=[0, 1, 2, 3, 0, 1, 2, 3],
+                resource=resource,
+            )
+        }
+        spec = _make_spec(
+            "engine",
+            num_cells=2,
+            num_workers_per_cell=1,
+            num_gpus_per_worker=0.2,
+            num_gpu_slots_per_worker=4,
+            pg_name="rollout",
+        )
+        await _launch([spec], pgs)
+
+        assert [handle.options["num_gpus"] for handle in fake_ray_cluster.handles] == [expected_num_gpus] * 2
+        assert all("resources" not in handle.options for handle in fake_ray_cluster.handles)
+        strategies = [handle.options["scheduling_strategy"] for handle in fake_ray_cluster.handles]
+        assert [s.placement_group for s in strategies] == [pg_handle, pg_handle]
+        assert [s.placement_group_bundle_index for s in strategies] == [0, 1]
+
+    async def test_non_gpu_pg_places_multiple_trainer_workers_on_one_slice_bundle(
+        self, fake_ray_cluster: FakeRayCluster
+    ):
+        """Multiple trainer ranks sharing one whole-slice TPU bundle get num_gpus=0 and distinct local device IDs."""
+        recorder = _LaunchRecorder()
+        pgs = {
+            "actor": PlacementGroupInfo(
+                pg="pg-tpu",
+                pg_reordered_bundle_indices=[0, 0, 0, 0],
+                pg_reordered_gpu_ids=[0, 1, 2, 3],
+                resource="TPU",
+            )
+        }
+        spec = _make_spec(
+            "trainer",
+            num_cells=1,
+            num_workers_per_cell=4,
+            num_gpus_per_worker=1,
+            num_gpu_slots_per_worker=1,
+            pg_name="actor",
+            launch_command=recorder.command,
+        )
+        await _launch([spec], pgs)
+
+        assert [handle.options["num_gpus"] for handle in fake_ray_cluster.handles] == [0, 0, 0, 0]
+        assert all("resources" not in handle.options for handle in fake_ray_cluster.handles)
+        assert [
+            handle.options["scheduling_strategy"].placement_group_bundle_index for handle in fake_ray_cluster.handles
+        ] == [0, 0, 0, 0]
+        assert [recorder.context_of(cell_index=0, worker_in_cell_index=i).gpu_ids for i in range(4)] == [
+            [0],
+            [1],
+            [2],
+            [3],
+        ]
+
 
 class TestPgFailureModes:
     async def test_a_spec_pointing_at_an_unknown_placement_group_fails(self, fake_ray_cluster: FakeRayCluster):
@@ -1353,6 +1445,30 @@ class TestCellStop:
 
         assert fake_ray_cluster.events.count(EVENT_KILL) == 2
         assert cell.actors is None
+
+
+@contextmanager
+def _capture_worker_manager_logs(level: int = logging.INFO) -> Iterator[list[str]]:
+    """Attach a handler directly to ``ray_worker_manager.logger`` after ``_launch``.
+
+    ``RayWorkerManager.__init__`` calls ``configure_logger`` -> ``logging.basicConfig(force=True)``,
+    which removes pytest's ``caplog`` handler from the root logger.
+    """
+    messages: list[str] = []
+
+    class _Recorder(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            messages.append(record.getMessage())
+
+    handler = _Recorder(level=level)
+    previous_level = ray_worker_manager.logger.level
+    ray_worker_manager.logger.addHandler(handler)
+    ray_worker_manager.logger.setLevel(level)
+    try:
+        yield messages
+    finally:
+        ray_worker_manager.logger.removeHandler(handler)
+        ray_worker_manager.logger.setLevel(previous_level)
 
 
 class TestStopDetails:
@@ -1477,6 +1593,56 @@ class TestStopDetails:
 
         assert fake_ray_cluster.events.count(EVENT_KILL) == 3
         assert all(handle.killed for handle in fake_ray_cluster.handles)
+
+    async def test_shutdown_logs_worker_name_without_calling_repr(
+        self,
+        fake_ray_cluster: FakeRayCluster,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Shutdown logs must format ``self.name`` rather than recursively dumping dataclass ``repr(self)``."""
+        manager = await _launch([_make_spec("engine")], report_process_ends=True)
+        fake_ray_cluster.handles[0].failing_methods["shutdown"] = RuntimeError("shutdown boom")
+        fake_ray_cluster.handles[0].failing_methods["report_process_end"] = RuntimeError("observer boom")
+
+        def _forbid_repr(self: object) -> str:
+            raise AssertionError("repr(self) must not be called during shutdown logging")
+
+        monkeypatch.setattr(_BaseActorManager, "__repr__", _forbid_repr)
+        monkeypatch.setattr(_CommandActorManager, "__repr__", _forbid_repr)
+
+        with _capture_worker_manager_logs(logging.INFO) as messages:
+            await manager.shutdown()
+
+        assert "Graceful shutdown of engine-00000-00000 failed (shutdown boom)" in messages
+        expected_observer_log = (
+            "Reporting the end of engine-00000-00000 to its run observers failed "
+            "(RuntimeError('observer boom')); killing it anyway"
+        )
+        assert expected_observer_log in messages
+        assert "Killed actor engine-00000-00000" in messages
+
+    async def test_failed_kill_logs_worker_name_without_calling_repr(
+        self,
+        fake_ray_cluster: FakeRayCluster,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A failing ``ray.kill`` logs ``self.name`` and the exception without calling ``repr(self)``."""
+        manager = await _launch([_make_spec("engine")])
+
+        def _forbid_repr(self: object) -> str:
+            raise AssertionError("repr(self) must not be called during shutdown logging")
+
+        def _failing_kill(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("kill boom")
+
+        monkeypatch.setattr(_BaseActorManager, "__repr__", _forbid_repr)
+        monkeypatch.setattr(_CommandActorManager, "__repr__", _forbid_repr)
+        monkeypatch.setattr(ray_worker_manager.ray, "kill", _failing_kill)
+
+        with _capture_worker_manager_logs(logging.WARNING) as messages:
+            await manager._pools["engine"].cells[0].stop()
+
+        assert "Failed to kill actor engine-00000-00000 (kill boom)" in messages
 
 
 class TestGetWorkerInfos:

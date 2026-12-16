@@ -130,6 +130,18 @@ Host conventions:
   ahead of the next PR; B200 file reruns use the same queue. Within a run, mixes
   such as `4+2+1+1` and noncontiguous free sets can execute concurrently.
 
+* **Runner sets sharing GPUs**: a host may also serve a second runner set, for
+  example for another repository, with the same labels and partitions. Runners
+  pinned to overlapping devices take per-device locks at job start and hold
+  them until `Runner.Worker` exits: on `gh-runner` hosts through
+  `github_runner/gpu-job-lock.sh` (see
+  [`manage-gh-runners`](../../.claude/skills/manage-gh-runners/)); on b200-oma
+  the second set's names add a suffix (`b200-oma-<n>gpu-<i>-<suffix>`) and lease
+  from the same `/data/miles_ci/b200-gpu-leases` pool. A `gh-runner` runner
+  created before the lock does not take it: `remove` + `add` every runner on the
+  host before adding the second set. Other compose hosts (fixed CVD in
+  `docker-compose.override.yml`) take no lock and serve one runner set only.
+
 This README does not track which runners live on which host. Query the live
 registrations and labels with
 `gh api --paginate repos/radixark/miles/actions/runners --jq '.runners[] | {name,status,labels:[.labels[].name]}'`,

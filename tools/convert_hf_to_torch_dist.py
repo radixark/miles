@@ -54,6 +54,8 @@ class _ConversionConfig(
     trainer_actor_index: Literal[None] = None
     multi_lora_n_adapters: Literal[0] = 0
     use_rollout_routing_replay: Literal[False] = False
+    use_indexer_replay: Literal[False] = False
+    use_rollout_indexer_replay: Literal[False] = False
 
     @classmethod
     def add_arguments(cls, parser: ArgumentParser) -> ArgumentParser:
