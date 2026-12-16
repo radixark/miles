@@ -17,7 +17,8 @@ TP8/EP16/expert-TP1 and two host one TP16 engine. Adam warms up to lr 1e-4 in
 AIME25 eval prompts carry the training prompts' answer-format instruction
 (Answer: \\boxed{...}, see `prepare`), since the grader requires \\boxed{}.
 
-Requires a Ray cluster of the corresponding size, already running or built by
+The six-layer LoRA smoke test uses --colocate on one 8-GPU node and lets the backend start Ray.
+The full model requires a Ray cluster of the corresponding size, already running or built by
 --join-ray-workers, and a Beam HF checkpoint and datasets on shared storage.
 
 Args:
@@ -35,13 +36,16 @@ Args:
   --optimizer-disk-dir: Node-local NVMe scratch, separate from shared checkpoints.
   --global-batch-size: Samples per optimizer step; a divisor of the rollout's
       responses, each used once (default: all of them, one step per rollout).
+  --rollout-max-response-len: Maximum generated tokens per response.
+  --check-lora-weight-equal: Check adapter checksums after weight updates.
+  --reward-model: Use deterministic_random for the partial-model smoke test.
   --enable-eval / --no-enable-eval: AIME25 every five rollouts (default on).
   --async-training / --no-async-training: train_async.py overlap, or synchronous
       train.py; ignored with `--colocate`.
-  --colocate: Host the rollout engines on the 8 trainer nodes (full training only).
+  --colocate: Share trainer GPUs with rollout (full training or six-layer LoRA).
   --join-ray-workers: Start the Ray head at MASTER_ADDR and ssh every host of
-      --ray-hostfile into it. Without it the launcher starts no Ray and submits
-      the job to the Ray head on this node, unless RAY_ADDRESS names another.
+      --ray-hostfile into it. Multi-node runs otherwise submit to the existing
+      Ray head on this node, unless RAY_ADDRESS names another.
   --use-rollout-routing-replay / --no-use-rollout-routing-replay: Routing replay
       defaults to off for full training and on for LoRA.
   --extra-args: Extra Miles/Megatron/SGLang flags, appended last so they override.
@@ -63,7 +67,7 @@ Examples:
 
 import os
 import shlex
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -112,6 +116,9 @@ _RECIPES: dict[_TrainMode, _Recipe] = {
         trainer_nodes=2, rollout_nodes=2, expert_parallel_size=16, expert_tensor_parallel_size=1, learning_rate=1e-4
     ),
 }
+_LORA_6LAYER = replace(
+    _RECIPES["lora"], trainer_nodes=1, rollout_nodes=0, expert_parallel_size=8, rollout_gpus_per_engine=8
+)
 
 
 @dataclass
@@ -145,7 +152,10 @@ class BeamArgs(U.ExecuteTrainConfig):
 class ScriptArgs(BeamArgs):
     train_mode: _TrainMode = "full"
     optimizer_disk_dir: str = "/scratch/beam-optimizer"
-    save_interval: int = 20
+    save_interval: int | None = 20
+    rollout_max_response_len: int = RESPONSE_LENGTH
+    check_lora_weight_equal: bool = False
+    reward_model: Literal["deterministic_random"] | None = None
     enable_eval: bool = True
     async_training: bool = True
     use_rollout_routing_replay: bool | None = field(
@@ -156,9 +166,13 @@ class ScriptArgs(BeamArgs):
     join_ray_workers: bool = False
 
     def __post_init__(self):
+        if self.is_6layer and not (self.is_lora and self.colocate):
+            raise ValueError("The six-layer Beam recipe requires --train-mode lora --colocate")
+        if self.reward_model and self.enable_eval:
+            raise ValueError("The deterministic_random reward requires --no-enable-eval")
         if self.is_lora:
-            if self.colocate:
-                raise ValueError("--colocate requires --train-mode full")
+            if self.colocate and not self.is_6layer:
+                raise ValueError("LoRA on the full Beam model requires separate rollout GPUs")
             self.validate_lora()
         if self.use_rollout_routing_replay is None:
             self.use_rollout_routing_replay = self.is_lora
@@ -170,8 +184,16 @@ class ScriptArgs(BeamArgs):
         return self.train_mode == "lora"
 
     @property
+    def is_6layer(self) -> bool:
+        return Path(self.hf_checkpoint).name == "Beam-1.0-501B-A23B-6layer"
+
+    @property
+    def context_length(self) -> int:
+        return PROMPT_LENGTH + self.rollout_max_response_len
+
+    @property
     def recipe(self) -> _Recipe:
-        return _RECIPES[self.train_mode]
+        return _LORA_6LAYER if self.is_6layer else _RECIPES[self.train_mode]
 
 
 def _flags(group: dict) -> list[str]:
@@ -199,16 +221,10 @@ def _checkpoint_args(args: ScriptArgs) -> list[str]:
             load = args.output_dir
         elif tracker.exists():
             raise ValueError(f"{directory} holds a checkpoint: pass --resume, or a new output-dir")
-    values = _flags(
-        {
-            "hf-checkpoint": args.hf_checkpoint,
-            "load": load,
-            "save": args.output_dir,
-            "save-interval": args.save_interval,
-            "ckpt-format": "torch_dist",
-        }
-    )
-    return values + adapter + ["--use-checkpoint-opt-param-scheduler"]
+    values = _flags({"hf-checkpoint": args.hf_checkpoint, "load": load})
+    if args.save_interval is not None:
+        values += _flags({"save": args.output_dir, "save-interval": args.save_interval})
+    return values + ["--ckpt-format", "torch_dist"] + adapter + ["--use-checkpoint-opt-param-scheduler"]
 
 
 def _lora_args(args: BeamArgs) -> list[str]:
@@ -242,13 +258,19 @@ def _rollout_args(args: ScriptArgs) -> list[str]:
             "prompt-data": f"{args.data_dir}/dapo-math-17k/dapo-math-17k.jsonl",
             "input-key": "prompt",
             "label-key": "label",
-            # Boxed integer accuracy plus DAPO's soft overlong penalty.
-            "custom-rm-path": "examples.beam.reward.reward",
-            "reward-key": "score",
         }
     )
+    if args.reward_model:
+        values += ["--rm-type", args.reward_model]
+    else:
+        # Boxed integer accuracy plus DAPO's soft overlong penalty.
+        values += ["--custom-rm-path", "examples.beam.reward.reward", "--reward-key", "score"]
     values += _sampling_args(
-        args, context_length=CONTEXT_LENGTH, response_length=RESPONSE_LENGTH, temperature=1.0, seed=1234
+        args,
+        context_length=args.context_length,
+        response_length=args.rollout_max_response_len,
+        temperature=1.0,
+        seed=1234,
     )
     values += ["--apply-chat-template", "--rollout-shuffle", "--balance-data"]
     if args.enable_eval:
@@ -262,7 +284,7 @@ def _rollout_args(args: ScriptArgs) -> list[str]:
                 "eval-reward-key": "acc",
                 "n-samples-per-eval-prompt": 8,
                 "eval-temperature": 1.0,
-                "eval-max-response-len": RESPONSE_LENGTH,
+                "eval-max-response-len": args.rollout_max_response_len,
             }
         )
     return values
@@ -417,10 +439,11 @@ def _train_args(args: ScriptArgs) -> list[str]:
     return (
         _checkpoint_args(args)
         + (_lora_args(args) if args.is_lora else [])
+        + (["--check-lora-weight-equal"] if args.is_lora and args.check_lora_weight_equal else [])
         + _rollout_args(args)
         + _parallel_args(
             recipe,
-            context_length=CONTEXT_LENGTH,
+            context_length=args.context_length,
             use_rollout_routing_replay=args.use_rollout_routing_replay,
             colocate=args.colocate,
         )
@@ -431,7 +454,7 @@ def _train_args(args: ScriptArgs) -> list[str]:
             optimizer_disk_dir=None if args.is_lora else args.optimizer_disk_dir,
             colocate=args.colocate,
         )
-        + _sglang_args(context_length=CONTEXT_LENGTH, concurrency=concurrency, colocate=args.colocate)
+        + _sglang_args(context_length=args.context_length, concurrency=concurrency, colocate=args.colocate)
         + _debug_args(args)
         + shlex.split(U.get_default_wandb_args(wandb_name, run_id=args.run_id))
         + shlex.split(args.extra_args)
@@ -442,6 +465,8 @@ def _prepare(args: ScriptArgs) -> None:
     backend = args.create_backend()
     backend.exec_command_cpu(shlex.join(["hf", "download", args.model_id, "--local-dir", args.hf_checkpoint]))
     backend.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=args.data_dir)
+    if not args.enable_eval:
+        return
     backend.hf_download_dataset("zhuzilin/aime-2025", data_dir=args.data_dir)
     backend.exec_command_cpu(
         f"python {U.repo_base_dir}/tools/add_dapo_answer_instruction.py --boxed-preamble "
@@ -452,14 +477,14 @@ def _prepare(args: ScriptArgs) -> None:
 @app.command()
 @U.dataclass_cli
 def prepare(args: ScriptArgs):
-    """Download the HF checkpoint under model-dir and both datasets into data-dir."""
+    """Download the HF checkpoint and the datasets needed for training and evaluation."""
     _prepare(args)
 
 
 @app.command()
 @U.dataclass_cli
 def train(args: ScriptArgs):
-    """Train. prepare must already have placed the checkpoint and both datasets."""
+    """Train with the checkpoint and datasets placed by prepare."""
     _train(args)
 
 
@@ -472,18 +497,19 @@ def full_train(args: ScriptArgs):
 
 
 def _train(args: ScriptArgs) -> None:
-    if not (master := os.environ.get("MASTER_ADDR")):
-        num_nodes = args.recipe.trainer_nodes + (0 if args.colocate else args.recipe.rollout_nodes)
+    num_nodes = args.recipe.trainer_nodes + (0 if args.colocate else args.recipe.rollout_nodes)
+    master = os.environ.get("MASTER_ADDR")
+    if (num_nodes > 1 or args.join_ray_workers) and not master:
         raise ValueError(f"Set MASTER_ADDR for the {num_nodes}-node Ray cluster")
     train_args = _train_args(args)
     backend = args.create_backend()
-    if not args.join_ray_workers:
+    if num_nodes > 1 and not args.join_ray_workers:
         # the cluster is already up: start no Ray here
         os.environ["MILES_SCRIPT_EXTERNAL_RAY"] = "1"  # backend-parity-exempt: the Ray backend reads it here
     backend.execute_train(
         train_args=shlex.join(train_args),
         num_gpus_per_node=NUM_GPUS_PER_NODE,
-        megatron_model_type="beam",
+        megatron_model_type="beam-6layer" if args.is_6layer else "beam",
         train_script="train_async.py" if args.async_training and not args.colocate else "train.py",
         megatron_path=args.megatron_path,
         before_ray_job_submit=(
