@@ -9,7 +9,8 @@ The defaults are the validated Lite.OSWorld recipe (see README): thinking off, 3
 tokens in a 32k window, 32 prompts x 8 samples per rollout and two optimizer steps on each, lr 1e-6, TIS, no KL.
 
 Needs: the Harbor fork and a sandbox backend (``examples/experimental/harbor/README.md``), Harbor task dirs whose
-image runs the desktop, and a JSONL whose rows carry ``prompt`` and ``metadata.instance_id``.
+image runs the desktop, and a JSONL whose rows carry ``prompt`` and ``metadata.instance_id``; ``lite_osworld/``
+builds the template, task dirs and JSONL files of the validated recipe.
 
 Args:
     --prompt-data: Training JSONL, one row per task.
@@ -20,13 +21,14 @@ Args:
     --media-dir: Directory every engine and trainer rank reads; ``--inline-media`` carries the images instead.
     --skip-prepare: Skip downloading the model into ``--model-dir``.
 
-Example:
+Example (the README's launch section has the full environment):
     HARBOR_ENV_TYPE=e2b HARBOR_CUA_DESKTOP=existing python examples/experimental/cua/run_qwen3_8_27b_cua.py \\
-        --prompt-data /root/datasets/cua/train.jsonl --eval-prompt-data /root/datasets/cua/eval.jsonl \\
-        --harbor-tasks-dir /root/datasets/cua/tasks --session-server-external-host <head-node-address>
+        --eval-prompt-data /root/datasets/cua/eval.libreoffice.jsonl \\
+        --harbor-tasks-dir /root/datasets/cua/tasks --session-server-external-host "$HEAD_NODE_ADDRESS"
 """
 
 import os
+import shlex
 from dataclasses import dataclass
 
 import typer
@@ -49,7 +51,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     skip_prepare: bool = False
 
     # Data
-    prompt_data: str = "/root/datasets/cua/train.jsonl"
+    prompt_data: str = "/root/datasets/cua/train.libreoffice.jsonl"
     eval_prompt_data: str = ""
 
     # Training
@@ -92,6 +94,20 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     miles_host_ip: str = os.environ.get("MILES_HOST_IP", "")
 
 
+# train.py flags whose value the launcher also hands the agent, so --extra-args may not set them on their own
+_SHARED_WITH_THE_AGENT = {"--max-seq-len": "--max-seq-len", "--rollout-max-response-len": "--max-response-len"}
+
+
+def _check_extra_args(extra_args: str) -> None:
+    for token in shlex.split(extra_args):
+        flag = token.partition("=")[0]
+        if flag in _SHARED_WITH_THE_AGENT:
+            raise ValueError(
+                f"--extra-args sets {flag}, which computer-1 must see too; pass the launcher's "
+                f"{_SHARED_WITH_THE_AGENT[flag]} instead"
+            )
+
+
 def _media_dir(args: ScriptArgs) -> str:
     if args.inline_media:
         if args.media_dir:
@@ -123,6 +139,7 @@ def prepare(args: ScriptArgs):
 
 
 def execute(args: ScriptArgs):
+    _check_extra_args(args.extra_args)
     U = args.create_backend()
     run_dir = f"{args.output_dir}/{args.run_id}"
 

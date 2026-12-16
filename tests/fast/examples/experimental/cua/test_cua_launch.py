@@ -210,3 +210,18 @@ def test_the_launcher_carries_media_one_way(launcher):
 
     with pytest.raises(ValueError, match="alternatives"):
         launcher(inline_media=True, media_dir="/media")
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "option"),
+    [("--max-seq-len 65536", "--max-seq-len"), ("--use-tis --rollout-max-response-len=4096", "--max-response-len")],
+)
+def test_extra_args_cannot_change_what_the_agent_is_told_alone(launcher, extra_args, option):
+    with pytest.raises(ValueError, match=f"pass the launcher's {option} instead"):
+        launcher(extra_args=extra_args)
+
+
+def test_other_extra_args_come_last(launcher):
+    flags, _ = launcher(extra_args="--eps-clip-high 0.3")
+
+    assert flags[-2:] == ["--eps-clip-high", "0.3"]
