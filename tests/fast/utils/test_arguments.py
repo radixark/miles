@@ -1283,8 +1283,9 @@ def test_sampling_support_arguments_fail_closed(extra, message):
     [
         (["--true-on-policy-mode"], 151_936, "does not support --true-on-policy-mode"),
         ([], None, "needs --vocab-size"),
+        (["--rollout-top-p", "0.9"], 151_936, "needs a positive --rollout-top-k under top-p replay"),
     ],
-    ids=["true_on_policy", "no_vocab_size"],
+    ids=["true_on_policy", "no_vocab_size", "uncapped_top_p"],
 )
 def test_fused_log_probs_backend_rejects_what_it_does_not_cover(extra, vocab_size, message):
     parser = argparse.ArgumentParser()
