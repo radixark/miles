@@ -24,19 +24,24 @@ jobs:
     steps:
       # The job runs the PR's own pre-commit hooks with a write token, so only a
       # write user may start it, and only on an open PR from a branch of this repository.
-      - name: Require write permission and an open same-repo PR
+      # github-script, not `gh api`, so CodeQL sees this check (actions/untrusted-checkout).
+      - name: Require write permission
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const username = context.payload.comment.user.login;
+            const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ ...context.repo, username });
+            if (!['write', 'admin'].includes(data.permission)) {
+              core.setFailed(`${username} has ${data.permission}, not write/admin permission`);
+            }
+
+      - name: Require an open same-repo PR
         id: gate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          COMMENTER: ${{ github.event.comment.user.login }}
           PR_NUMBER: ${{ github.event.issue.number }}
         run: |
-          permission="$(gh api "repos/${REPO}/collaborators/${COMMENTER}/permission" --jq .permission)"
-          if [[ "$permission" != "write" && "$permission" != "admin" ]]; then
-            echo "::error::${COMMENTER} has ${permission}, not write/admin permission"
-            exit 1
-          fi
           read -r state head_repo head_sha head_ref < <(gh api "repos/${REPO}/pulls/${PR_NUMBER}" \
             --jq '[.state, (.head.repo.full_name // "deleted"), .head.sha, .head.ref] | @tsv')
           if [[ "$state" != "open" ]]; then
