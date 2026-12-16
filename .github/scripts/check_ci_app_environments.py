@@ -47,11 +47,15 @@ def check_environment(name, expected_refs):
     if refs != expected_refs:
         raise SystemExit(f"{name} needs exactly {sorted(expected_refs)}, got {refs}.")
 
-    reviewers = [rule for rule in env["protection_rules"] if rule["type"] == "required_reviewers"]
+    protections = env["protection_rules"]
+    reviewers = [rule for rule in protections if rule["type"] == "required_reviewers"]
     if name == "release" and not any(rule["reviewers"] for rule in reviewers):
         raise SystemExit("Configure required reviewers for release.")
-    if name == "publish" and reviewers:
-        raise SystemExit("Required reviewers would block unattended publish jobs.")
+    if name == "publish":
+        if reviewers:
+            raise SystemExit("Required reviewers would block unattended publish jobs.")
+        if any(rule["wait_timer"] != 0 for rule in protections if rule["type"] == "wait_timer"):
+            raise SystemExit("Disable the wait timer to avoid delaying unattended publish jobs.")
 
 
 def check_old_runs(cutover):

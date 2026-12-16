@@ -28,7 +28,7 @@ The publish job requests only `Contents: write` on `radixark/miles-wheels`. `CI_
 Run these steps from a trusted checkout as a repository admin with GitHub CLI authenticated to `github.com`. The checker uses read-only API calls for environment rules, Actions runs and secret names. Stop on any error. Merging a workflow change alone leaves the GitHub settings unchanged.
 
 1. In [Settings → Environments](https://github.com/radixark/miles/settings/environments), create `publish` and `release` if missing. Choose **Selected branches and tags** for each.
-   - Allow only the `main` branch on `publish`, with no required reviewers so schedules and label commands can proceed.
+   - Allow only the `main` branch on `publish`. Disable required reviewers and set the wait timer to zero or leave it off so schedules and label commands can proceed immediately.
    - On `release`, apply the [release branch and tag rules](/developer/ci/04-release#5-verify-the-published-images) and select the maintainers or team who approve releases under **Required reviewers**. Confirm their identities in Settings.
 
 2. Check both policies before uploading the key. Use the original App PEM from secure storage outside the checkout or generate a replacement for the same App. GitHub cannot export the stored secret. Set `CI_APP_PEM` to the file path. The [CLI](https://cli.github.com/manual/gh_secret_set) reads the key from standard input.

@@ -139,6 +139,15 @@ def test_environment_protections(api, monkeypatch):
         run(monkeypatch, "policies")
 
 
+def test_only_unattended_publish_requires_a_zero_wait_timer(api, monkeypatch):
+    api["environments/release"]["protection_rules"].append({"type": "wait_timer", "wait_timer": 10})
+    api["environments/publish"]["protection_rules"] = [{"type": "wait_timer", "wait_timer": 0}]
+    run(monkeypatch, "policies")
+    api["environments/publish"]["protection_rules"][0]["wait_timer"] = 10
+    with pytest.raises(SystemExit, match="wait timer.*publish"):
+        run(monkeypatch, "policies")
+
+
 def test_unreadable_organization_grants_are_not_absence(api, monkeypatch):
     api["actions/organization-secrets"] = subprocess.CalledProcessError(1, "gh")
     with pytest.raises(SystemExit, match="Cannot read actions/organization-secrets"):
