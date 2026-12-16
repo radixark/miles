@@ -140,6 +140,7 @@ class _MultiSliceModel:
     max_running_requests: int
     default_mem_fraction_static: float
     default_rollout_fp8: bool = False
+    default_disable_radix_cache: bool = False
     sglang_args: str = ""
     sglang_env: str = ""
     sglang_fp8_env: str = ""
@@ -177,6 +178,7 @@ _MODELS: dict[str, _MultiSliceModel] = {
         default_n_samples=16,
         max_running_requests=256,
         default_mem_fraction_static=0.70,
+        default_disable_radix_cache=True,
         sglang_args=_QWEN35_ENGINE_ARGS,
         sglang_env=_QWEN35_ENGINE_ENV,
         rollout_args=_DAPO_ROLLOUT_ARGS,
@@ -199,6 +201,9 @@ _MODELS: dict[str, _MultiSliceModel] = {
         # during the weight-update window on a 96 GiB TPU v7x chip.
         default_mem_fraction_static=0.32,
         default_rollout_fp8=True,
+        # Qwen3.5 has 30/40 GDN/Mamba layers; with RadixCache enabled SGLang reserves 5 Mamba slots
+        # per request, clamping concurrency to 38 at mem_fraction_static=0.32 instead of 128.
+        default_disable_radix_cache=True,
         sglang_args=_QWEN35_ENGINE_ARGS,
         sglang_env=_QWEN35_ENGINE_ENV,
         sglang_fp8_env=_QWEN35_FP8_ENGINE_ENV,
@@ -275,6 +280,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     slice_port_base: int = 30100
     mem_fraction_static: float | None = None
     max_running_requests: int | None = None
+    disable_radix_cache: bool | None = None
     kv_cache_dtype: str = "bfloat16"
     sglang_env_script: str = "/sgl-workspace/sglang/benchmark/tpu/common_env.sh"
     sglang_extra_args: str = ""
@@ -396,6 +402,10 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     @property
     def effective_max_running_requests(self) -> int:
         return self.model.max_running_requests if self.max_running_requests is None else self.max_running_requests
+
+    @property
+    def effective_disable_radix_cache(self) -> bool:
+        return self.model.default_disable_radix_cache if self.disable_radix_cache is None else self.disable_radix_cache
 
     @property
     def effective_update_weights_timeout(self) -> float:
@@ -524,6 +534,7 @@ def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = Fal
         f"--mem-fraction-static {args.effective_mem_fraction_static} "
         f"--max-running-requests {max_reqs} "
         f"--torch-compile-max-bs {max_reqs} "
+        f"{'--disable-radix-cache ' if args.effective_disable_radix_cache else ''}"
         f"{model.sglang_args}"
         f"{f'--ep-size {ep_size} ' if ep_size > 1 else ''}"
         f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if rollout_fp8 else ''}"

@@ -180,7 +180,11 @@ Operational notes for multi-slice runs:
 - **Presets, recipes & overrides:** Supported `--model-name` presets are `Qwen3-4B`, `Qwen3.5-0.8B`,
   and `Qwen3.5-35B-A3B`; add `--fully-async` to submit `train_async.py`, `--recipe epoch` for one
   pass over `dapo-math-17k` (`--num-epoch 1`, matching the single-host Qwen3-4B ICI recipe), and
-  `--max-running-requests` / `--sglang-extra-args` to tune `sglang.launch_server`. Note that
+  `--max-running-requests` / `--disable-radix-cache` (`--no-disable-radix-cache`) /
+  `--sglang-extra-args` to tune `sglang.launch_server`. `Qwen3.5-*` presets enable
+  `--disable-radix-cache` by default so SGLang's 5x RadixCache Mamba/GDN slot reservation does not
+  clamp concurrency on low `--mem-fraction-static` runs (pass `--no-disable-radix-cache` for
+  multi-turn / prefix-sharing workloads). Note that
   `Qwen3.5-0.8B` uses DAPO-Math-17k with `max_resp=4096` (which truncates ~90–97% of 0.8B responses
   and yields `grad_norm=0`), so it is intended for fast connectivity / weight-sync smoke tests
   (`two_step` / `smoke`); for 0.8B convergence runs, raise `--rollout-max-response-len` via

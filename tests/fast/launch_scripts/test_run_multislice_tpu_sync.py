@@ -197,7 +197,20 @@ def test_epoch_recipe_and_sglang_overrides(monkeypatch: pytest.MonkeyPatch) -> N
     )
     cmd = rec.commands[0]
     assert "--max-running-requests 256 --torch-compile-max-bs 256" in cmd
+    assert "--disable-radix-cache" in cmd
     assert "--enable-fp32-lm-head" in cmd
+
+    rec.commands.clear()
+    launcher.sglang(model_name="Qwen3.5-35B-A3B", disable_radix_cache=False)
+    assert "--disable-radix-cache" not in rec.commands[0]
+
+    rec.commands.clear()
+    launcher.sglang(model_name="Qwen3-4B")
+    assert "--disable-radix-cache" not in rec.commands[0]
+
+    rec.commands.clear()
+    launcher.sglang(model_name="Qwen3-4B", disable_radix_cache=True)
+    assert "--disable-radix-cache" in rec.commands[0]
 
     rec.commands.clear()
     launcher.train(
