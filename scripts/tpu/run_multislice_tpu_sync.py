@@ -210,7 +210,9 @@ def _engine_settings(spec: ModelPreset, quant: str) -> tuple[int, int, float]:
     compact = spec.key == "35b" and quant == "fp8"
     tp = int(os.environ.get("MILES_ROLLOUT_TP", 2 if compact else spec.default_tp))
     ep = int(os.environ.get("MILES_EP_SIZE", 2 if compact else spec.default_ep))
-    fraction = float(os.environ.get("MILES_MEM_FRACTION_STATIC", 0.32 if compact else spec.default_mem_fraction_static))
+    fraction = float(
+        os.environ.get("MILES_MEM_FRACTION_STATIC", 0.32 if compact else spec.default_mem_fraction_static)
+    )
     if spec.key == "35b" and min(tp, ep) < 4 and (tp, ep, quant, fraction) != (2, 2, "fp8", 0.32):
         raise ValueError("35b requires TP4/EP4 or larger, or TP2/EP2 with MILES_SGLANG_QUANT=fp8 and fraction 0.32")
     return tp, ep, fraction
