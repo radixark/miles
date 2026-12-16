@@ -7,6 +7,14 @@ Run `prepare` once, then `sglang` in its own shell (it stays in the foreground),
 healthy only once `train` joins.
 scripts/tpu/README.md describes the environment both expect.
 
+Args:
+  --recipe: two_step for two training steps, smoke for a short run, bench, full (default), or epoch.
+  --model-dir / --data-dir: directories for the BF16 checkpoint and datasets.
+  --sglang-port: port the trainer uses to connect to the rollout server.
+  --sglang-env-script: environment script sourced before starting sglang.
+  --slice-port-base: first local port used by the shared TPU slice.
+  --extra-args: additional train.py flags appended to the recipe.
+
 Examples:
   python scripts/tpu/run_gpt_oss_20b_torchtitan.py prepare
   python scripts/tpu/run_gpt_oss_20b_torchtitan.py sglang
