@@ -28,7 +28,7 @@ Example:
 import os
 import shlex
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import typer
@@ -45,9 +45,12 @@ MEGATRON_MODEL_TYPE = "qwen3.8-27B"
 TITO_MODEL = "qwen38small"
 
 
+def _from_env(var: str, default: str):
+    return field(default_factory=lambda: os.environ.get(var, default))
+
+
 @dataclass
 class ScriptArgs(command_utils.ExecuteTrainConfig):
-    run_id: str = command_utils.create_run_id()
     num_gpus_per_node: int = 8
     model_dir: str = "/root/models"
     megatron_path: str = "/root/Megatron-LM"
@@ -71,16 +74,16 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     extra_args: str = ""
 
     # read by the Harbor example's launcher wiring; see examples/experimental/harbor/harbor_agent_function.py
-    harbor_env_type: str = os.environ.get("HARBOR_ENV_TYPE", "")
-    harbor_env_kwargs: str = os.environ.get("HARBOR_ENV_KWARGS", '{"prebuilt_template_id": "miles-lite-osworld"}')
-    harbor_tasks_dir: str = os.environ.get("HARBOR_TASKS_DIR", "/root/datasets/cua/tasks")
-    harbor_trials_dir: str = os.environ.get("HARBOR_TRIALS_DIR", "/tmp/harbor_trials")
-    agent_model_name: str = os.environ.get("AGENT_MODEL_NAME", "model")
-    agent_timeout: int = int(os.environ.get("AGENT_TIMEOUT", "900"))
-    daytona_api_key_file: str = os.environ.get("DAYTONA_API_KEY_FILE", "")
-    e2b_api_key_file: str = os.environ.get("E2B_API_KEY_FILE", "")
-    modal_config_file: str = os.environ.get("MODAL_CONFIG_PATH", "")
-    novita_api_key_file: str = os.environ.get("NOVITA_API_KEY_FILE", "")
+    harbor_env_type: str = _from_env("HARBOR_ENV_TYPE", "")
+    harbor_env_kwargs: str = _from_env("HARBOR_ENV_KWARGS", '{"prebuilt_template_id": "miles-lite-osworld"}')
+    harbor_tasks_dir: str = _from_env("HARBOR_TASKS_DIR", "/root/datasets/cua/tasks")
+    harbor_trials_dir: str = _from_env("HARBOR_TRIALS_DIR", "/tmp/harbor_trials")
+    agent_model_name: str = _from_env("AGENT_MODEL_NAME", "model")
+    agent_timeout: int = field(default_factory=lambda: int(os.environ.get("AGENT_TIMEOUT", "900")))
+    daytona_api_key_file: str = _from_env("DAYTONA_API_KEY_FILE", "")
+    e2b_api_key_file: str = _from_env("E2B_API_KEY_FILE", "")
+    modal_config_file: str = _from_env("MODAL_CONFIG_PATH", "")
+    novita_api_key_file: str = _from_env("NOVITA_API_KEY_FILE", "")
 
     session_server_workers: int = 4
     session_server_external_host: str = ""
@@ -93,13 +96,28 @@ _SHARED_WITH_THE_AGENT = {
     "--rollout-max-response-len": "--max-response-len",
     "AGENT_MAX_INPUT_TOKENS": "--max-seq-len",
     "AGENT_MAX_OUTPUT_TOKENS": "--max-response-len",
+    "HARBOR_AGENT_MAX_ITERATIONS": "--max-turns",
 }
 
 
+def _agent_limits(args: ScriptArgs) -> dict[str, str]:
+    return {
+        "AGENT_MAX_INPUT_TOKENS": str(args.max_seq_len),
+        "AGENT_MAX_OUTPUT_TOKENS": str(args.max_response_len),
+        "HARBOR_AGENT_MAX_ITERATIONS": str(args.max_turns),
+    }
+
+
 def _check_overrides(args: ScriptArgs) -> None:
-    overrides = [("--extra-args", token.partition("=")[0]) for token in shlex.split(args.extra_args)] + [
-        ("--extra-env-vars", var) for var in command_utils.resolve_extra_env_vars({}, args)
-    ]
+    overrides = (
+        [("--extra-args", token.partition("=")[0]) for token in shlex.split(args.extra_args)]
+        + [("--extra-env-vars", var) for var in command_utils.resolve_extra_env_vars({}, args)]
+        + [
+            ("the shell", var)
+            for var, value in _agent_limits(args).items()
+            if os.getenv(var, "").strip() not in ("", value)
+        ]
+    )
     for option, name in overrides:
         if name in _SHARED_WITH_THE_AGENT:
             raise ValueError(
@@ -121,9 +139,7 @@ def _worker_env(args: ScriptArgs) -> dict[str, str]:
     return {
         **launch_common.harbor_env_vars(args, agent_worker=bool(args.agent_worker)),
         **{var: value for var, value in os.environ.items() if var.startswith("HARBOR_CUA_") and value.strip()},
-        "AGENT_MAX_INPUT_TOKENS": str(args.max_seq_len),
-        "AGENT_MAX_OUTPUT_TOKENS": str(args.max_response_len),
-        "HARBOR_AGENT_MAX_ITERATIONS": str(args.max_turns),
+        **_agent_limits(args),
     }
 
 
@@ -185,7 +201,6 @@ def execute(args: ScriptArgs):
         "--custom-agent-function-path cua_agent_function.run "
         "--custom-rm-path generate.reward_func "
         "--rollout-function-path generate.RolloutFn "
-        "--dynamic-sampling-filter-path miles.rollout.filter_hub.common_filters.apply_aborted_filter "
         f"--tito-model {TITO_MODEL} "
         "--session-server-port 30000 "
         f"--session-server-workers {args.session_server_workers} "

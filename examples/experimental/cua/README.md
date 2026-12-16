@@ -89,8 +89,8 @@ trainer and engines colocated and one GPU per engine.
 | Desktop | 1920x1080; 2 s to settle after an action; 2 screenshots per request | `HARBOR_CUA_*`, see `cua_agent_function.py` |
 
 Other `train.py` arguments go in `--extra-args`. They come last, so a flag repeated there wins. The exceptions are
-the reply cap and the window, which computer-1 must see as well: the launcher refuses them there, and in
-`--extra-env-vars`.
+the reply cap, the window and the turn cap, which computer-1 must see as well: the launcher refuses them there, and
+their env vars in `--extra-env-vars` or a different value in the shell.
 
 On B300, also pass `--extra-args "--sglang-mm-feature-transport cuda_ipc --sglang-attention-backend triton"`. SGLang
 picks `cuda_ipc` by default only on Hopper. Without it, every call's pixels are copied through host memory on the
@@ -112,7 +112,8 @@ rollouts on the 369 training tasks, held-out success on the 117 OSWorld tasks (8
 That run is evidence for the recipe, not for this launcher, which has not yet been run end to end. Its command line
 differed from this launcher's in these ways:
 
-- It dropped prompt groups whose rewards were all equal, where this launcher drops groups with an aborted trial.
+- It dropped prompt groups whose rewards were all equal, where this launcher drops only groups with an aborted trial,
+  as Miles always does.
 - It pruned the training pool to 94 tasks after rollout 15.
 - It used rollout seed 2870 (the default is 42).
 - It passed `--use-miles-router`, `--rollout-health-check-timeout 30`, `--sglang-server-concurrency 32` and fixed

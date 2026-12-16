@@ -19,7 +19,14 @@ def fake_harbor_and_sdk(monkeypatch):
     for name in ("harbor", "e2b"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setenv("E2B_API_KEY", "e2b_x")
-    for var in ("WANDB_API_KEY", "HARBOR_ENV_KWARGS", "AGENT_MAX_OUTPUT_TOKENS", "HARBOR_CUA_SETTLE_SEC"):
+    for var in (
+        "WANDB_API_KEY",
+        "HARBOR_ENV_KWARGS",
+        "AGENT_MAX_INPUT_TOKENS",
+        "AGENT_MAX_OUTPUT_TOKENS",
+        "HARBOR_AGENT_MAX_ITERATIONS",
+        "HARBOR_CUA_SETTLE_SEC",
+    ):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -61,10 +68,13 @@ def test_it_trains_qwen3_8_27b_with_computer_1_on_session_images(launch):
     assert recorded["extra_python_paths"][:2] == [str(EXAMPLE_DIR), str(EXAMPLE_DIR.parent / "harbor")]
 
 
-def test_the_sandboxes_start_from_the_lite_osworld_template(launch):
+def test_the_sandboxes_start_from_the_lite_osworld_template_unless_the_shell_names_one(launch, monkeypatch):
     _, recorded, _ = launch()
-
     assert recorded["extra_env_vars"]["HARBOR_ENV_KWARGS"] == '{"prebuilt_template_id": "miles-lite-osworld"}'
+
+    monkeypatch.setenv("HARBOR_ENV_KWARGS", '{"prebuilt_template_id": "mine"}')
+    _, recorded, _ = launch()
+    assert recorded["extra_env_vars"]["HARBOR_ENV_KWARGS"] == '{"prebuilt_template_id": "mine"}'
 
 
 def test_the_trainer_and_the_agent_get_the_same_limits(launch):
@@ -83,11 +93,21 @@ def test_the_trainer_and_the_agent_get_the_same_limits(launch):
         ({"extra_args": "--use-tis --rollout-max-response-len=4096"}, "--max-response-len"),
         ({"extra_env_vars": "AGENT_MAX_INPUT_TOKENS=65536"}, "--max-seq-len"),
         ({"extra_env_vars": '{"AGENT_MAX_OUTPUT_TOKENS": "4096"}'}, "--max-response-len"),
+        ({"extra_env_vars": "HARBOR_AGENT_MAX_ITERATIONS=12"}, "--max-turns"),
     ],
 )
 def test_an_override_cannot_split_the_trainers_limits_from_the_agents(launch, overrides, option):
     with pytest.raises(ValueError, match=f"pass the launcher's {option} instead"):
         launch(**overrides)
+
+
+def test_the_shell_cannot_set_a_different_agent_limit(launch, monkeypatch):
+    monkeypatch.setenv("HARBOR_AGENT_MAX_ITERATIONS", "30")
+    launch()
+
+    monkeypatch.setenv("HARBOR_AGENT_MAX_ITERATIONS", "12")
+    with pytest.raises(ValueError, match="the shell sets HARBOR_AGENT_MAX_ITERATIONS.*--max-turns instead"):
+        launch()
 
 
 def test_other_overrides_reach_train_py_and_the_workers(launch, monkeypatch):

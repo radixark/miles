@@ -33,12 +33,8 @@ AGENT_NAME = "computer-1"
 # the session server ignores the key; the Harbor example hands every harness this placeholder
 _API_KEY = "dummy"
 
-
-def __getattr__(name: str) -> tuple[str, ...]:
-    # computed per access, as the Harbor example's is
-    if name != "WORKER_ENV":
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    return haf.WORKER_ENV
+# not haf.WORKER_ENV, which imports the agent and verifier modules computer-1 never runs
+WORKER_ENV = haf._OWN_WORKER_ENV
 
 
 @dataclass(frozen=True)

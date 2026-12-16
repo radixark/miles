@@ -12,7 +12,6 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import cua_agent_function as caf
-import harbor_agent_function as haf
 import pytest
 
 from miles.rollout.agentic.agent_function import InfraAbort
@@ -291,9 +290,8 @@ def test_preflight_checks_the_settings_and_applies_the_patches(tasks_dir, patche
         asyncio.run(caf.preflight(SimpleNamespace()))
 
 
-def test_worker_env_is_the_harbor_examples(monkeypatch):
-    monkeypatch.delenv("HARBOR_AGENT_IMPORT_PATH", raising=False)
-    monkeypatch.delenv("HARBOR_VERIFIER_IMPORT_PATH", raising=False)
+def test_worker_env_ignores_the_harbor_examples_module_vars(monkeypatch):
+    monkeypatch.setenv("HARBOR_AGENT_IMPORT_PATH", "no_such_agent_module:Agent")
+    monkeypatch.setenv("HARBOR_VERIFIER_IMPORT_PATH", "no_such_verifier_module:Verifier")
 
-    assert caf.WORKER_ENV == haf.WORKER_ENV
-    assert "HARBOR_*" in caf.WORKER_ENV
+    assert caf.WORKER_ENV == ("HARBOR_*", "AGENT_*")
