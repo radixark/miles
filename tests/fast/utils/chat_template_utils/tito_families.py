@@ -19,6 +19,7 @@ FAMILY_CHECKPOINTS = {
     TITOTokenizerType.QWEN36: "Qwen/Qwen3.6-35B-A3B",
     TITOTokenizerType.QWEN38_SMALL: "Qwen/Qwen3.8-27B",
     TITOTokenizerType.QWENNEXT: "Qwen/Qwen3-4B-Thinking-2507",
+    TITOTokenizerType.QWEN3_VL: "Qwen/Qwen3-VL-2B-Instruct",
     TITOTokenizerType.GLM47: "zai-org/GLM-4.7-Flash",
     TITOTokenizerType.GLM53: "zai-org/GLM-5.3",
     TITOTokenizerType.NEMOTRON3: "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",

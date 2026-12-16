@@ -17,14 +17,15 @@ stateless `/generate` interface.
 <Warning>
 
 **Media need `--multimodal-token-space-processing`.** With it, a chat request may carry images, audio or video
-parts (data URLs or shared paths). The server writes each item once under `--shared-media-dir`, named by content,
-and stores the path in the session; with `--inline-media` instead, every item travels and is stored as a base64
-data URL, so no filesystem needs to be shared. TITO renders one placeholder per item. The session keeps each turn as the
+parts (data URLs or shared paths). The server writes each item once under the run's directory in
+`--shared-media-dir`, named by content, and stores the path in the session; with `--inline-media` instead, every
+item travels and is stored as a base64 data URL, so no filesystem needs to be shared. TITO renders one placeholder
+per item. The session keeps each turn as the
 expanded IDs SGLang returned for it, merges the next turn onto them, sets `mm_token_expansion_start_len` to the
 length it keeps, and SGLang expands the placeholders after it. The collected sample carries the expanded tokens and the media references
 (`multimodal_inputs`); the trainer rebuilds the processor inputs from them. Without the flag, a request with
-media is refused with a 400. Needs an SGLang whose chat endpoint keeps the message media of an `input_ids`
-request at `mm_token_expansion_start_len` 0.
+media is refused with a 400. The retry picker compares the prompts' media as well as their tokens. Needs an
+SGLang whose chat endpoint keeps the message media of an `input_ids` request at `mm_token_expansion_start_len` 0.
 
 </Warning>
 
@@ -383,6 +384,7 @@ but treat it as best-effort until it passes the checks below.
 | Qwen3.8-27B | `qwen38small` |
 | Qwen3.8-Flash-Next | `qwen4exp` |
 | Qwen3-Thinking-2507 / Qwen3-Next | `qwennext` |
+| Qwen3-VL Instruct | `qwen3_vl` |
 | GLM-4.7 / 5 / 5.2 | `glm47` |
 | GLM-5.3 / GLM-5.3-Flash (text sessions) | `glm53` |
 | NVIDIA Nemotron 3 Nano / Super / Ultra | `nemotron3` |

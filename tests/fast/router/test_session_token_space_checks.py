@@ -1,0 +1,260 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import requests
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from PIL import Image
+from tests.ci.ci_register import register_cpu_ci
+from tests.fast.fixtures.args_fixtures import sglang_router_args
+from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
+from tests.fast.router.test_sessions import _create_session, _post_chat
+
+from miles.backends.megatron_utils.megatron_config import MegatronConfig
+from miles.rollout.session.config import compute_session_server_config
+from miles.rollout.session.samples.codec import COMPUTED_FIELDS_V2, decode_samples_and_merge_input_sample
+from miles.rollout.session.server import SessionServer
+from miles.utils.http_utils import find_available_port
+from miles.utils.media_refs import collect_media_refs, release_run_media, stored_media_refs
+from miles.utils.processing_utils import load_processor, load_tokenizer
+from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
+from miles.utils.types import Sample
+
+register_cpu_ci(est_time=50, suite="stage-b-cpu", labels=["rollout"])
+
+CHECKPOINT = "Qwen/Qwen3-VL-2B-Instruct"
+
+
+def load_vlm(checkpoint: str, chat_template_path: str | None = None) -> SimpleNamespace:
+    processor = load_processor(checkpoint, trust_remote_code=True)
+    if processor is None:
+        pytest.skip(f"{checkpoint} processor unavailable")
+    tokenizer = load_tokenizer(checkpoint, chat_template_path=chat_template_path, trust_remote_code=True)
+    return SimpleNamespace(
+        processor=processor, tokenizer=tokenizer, pad_id=tokenizer.convert_tokens_to_ids(processor.image_token)
+    )
+
+
+@pytest.fixture(scope="module")
+def vlm():
+    return load_vlm(CHECKPOINT)
+
+
+def png(width: int, height: int, color: tuple[int, int, int]) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def user_turn(payload: bytes | None, text: str, mime_type: str = "image/png") -> dict:
+    content: list[dict] = [{"type": "text", "text": text}]
+    if payload is not None:
+        url = f"data:{mime_type};base64,{base64.b64encode(payload).decode('ascii')}"
+        content.insert(0, {"type": "image_url", "image_url": {"url": url}})
+    return {"role": "user", "content": content}
+
+
+class TokenSpaceChatBackend:
+    """An engine that expands each image placeholder after mm_token_expansion_start_len as its processor does."""
+
+    def __init__(self, vlm):
+        self.vlm = vlm
+        self.calls: list[dict[str, Any]] = []
+        self.host = "127.0.0.1"
+        self.port = find_available_port(32000)
+        self.app = FastAPI()
+        self._server = UvicornThreadServer(self.app, host=self.host, port=self.port)
+
+        @self.app.get("/health")
+        async def health():
+            return JSONResponse(content={"status": "ok"})
+
+        @self.app.post("/v1/chat/completions")
+        async def chat(request: Request):
+            payload = await request.json()
+            self.calls.append(payload)
+            return JSONResponse(content=self._reply(payload))
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def start(self):
+        self._server.start()
+
+    def stop(self):
+        self._server.stop()
+
+    def _count(self, ref: str) -> int:
+        image_processor = self.vlm.processor.image_processor
+        source = io.BytesIO(base64.b64decode(ref.partition(",")[2])) if ref.startswith("data:") else ref
+        with Image.open(source) as handle:
+            grid = image_processor(images=[handle.convert("RGB")], return_tensors="pt")
+        return int(grid["image_grid_thw"][0].prod()) // image_processor.merge_size**2
+
+    def _expand(self, payload: dict) -> list[int]:
+        prompt = list(payload["input_ids"])
+        if "mm_token_expansion_start_len" not in payload:
+            return prompt
+        start = payload["mm_token_expansion_start_len"]
+        images = (stored_media_refs(payload["messages"]) or {}).get("images", [])
+        tail = prompt[start:]
+        counts = iter([self._count(path) for path in images[len(images) - tail.count(self.vlm.pad_id) :]])
+        expanded = []
+        for token_id in tail:
+            expanded.extend([token_id] * next(counts) if token_id == self.vlm.pad_id else [token_id])
+        return prompt[:start] + expanded
+
+    def _reply(self, payload: dict) -> dict:
+        index = len(self.calls) - 1
+        output_ids = self.vlm.tokenizer.encode(f"reply {index}", add_special_tokens=False)
+        choice = {
+            "index": 0,
+            "message": {"role": "assistant", "content": f"reply {index}"},
+            "finish_reason": "stop",
+            "meta_info": {
+                "id": f"chat-{index}",
+                "completion_tokens": len(output_ids),
+                "weight_version": "w0",
+                "output_token_logprobs": [[-0.1, token_id, None] for token_id in output_ids],
+            },
+        }
+        if payload.get("return_prompt_token_ids"):
+            choice["prompt_token_ids"] = self._expand(payload)
+        return {"id": f"chat-{index}", "object": "chat.completion", "created": 0, "model": "m", "choices": [choice]}
+
+
+def server_args(shared_media_dir: Path, **extra) -> dict[str, Any]:
+    return {
+        "miles_router_timeout": 30,
+        "hf_checkpoint": CHECKPOINT,
+        "allow_stop_token_replace": False,
+        "allow_truncated_continuation": False,
+        "chat_template_path": None,
+        "apply_chat_template_kwargs": None,
+        "tito_model": "qwen3_vl",
+        "use_rollout_routing_replay": False,
+        "use_rollout_routing_replay_forcing": False,
+        "use_rollout_indexer_replay": False,
+        "rollout_indexer_topk_num_streams": None,
+        "replay_layer_splits": [],
+        "use_sampling_support_replay": False,
+        "use_output_store": False,
+        "rollout_top_logprobs_num": 0,
+        "rollout_sampling_logprobs_mode": "selected",
+        "sglang": make_sglang_config(speculative_algorithm=None),
+        "num_layers": None,
+        "raw_megatron": MegatronConfig(trainers=[], base_args={}),
+        "save_debug_trajectory_data": None,
+        "lora_rank": 0,
+        "lora_adapter_path": None,
+        "lora_train_only": False,
+        "use_session_server": "v2",
+        "multimodal_token_space_processing": True,
+        "shared_media_dir": None if extra.get("inline_media") else str(shared_media_dir),
+        "inline_media": False,
+        "run_uuid": "run0",
+        "keep_run_media": False,
+        "session_message_matcher": "strict",
+        "session_server_instance_id": uuid.uuid4().hex,
+        "pause_generation_mode": "retract",
+        "session_sample_picker_path": "miles.rollout.session.v2.picker_hub.drop_same_prompt_retries",
+        "session_sample_postprocessor_path": "miles.rollout.session.v2.postprocessor_hub.default_postprocess",
+        **sglang_router_args("manual"),
+        **extra,
+    }
+
+
+@contextmanager
+def session_server(vlm, shared_media_dir: Path, *, backend: TokenSpaceChatBackend | None = None, **extra):
+    backend = backend or TokenSpaceChatBackend(vlm)
+    backend.start()
+    args = SimpleNamespace(**server_args(shared_media_dir, **extra))
+    try:
+        port = find_available_port(31000)
+        config = compute_session_server_config(
+            args, host="127.0.0.1", port=port, instance_id=args.session_server_instance_id, backend_url=backend.url
+        )
+        server = UvicornThreadServer(SessionServer(config).app, host="127.0.0.1", port=port)
+        server.start()
+        try:
+            yield SimpleNamespace(url=f"http://127.0.0.1:{port}", backend=backend, args=args)
+        finally:
+            server.stop()
+    finally:
+        backend.stop()
+
+
+def chat(env, session_id: str, messages: list[dict]) -> requests.Response:
+    return _post_chat(env.url, session_id, {"messages": messages, "max_tokens": 16, "temperature": 1.0})
+
+
+def collect(env, session_id: str) -> list[Sample]:
+    response = requests.post(f"{env.url}/sessions/{session_id}/samples", json={}, timeout=20.0)
+    assert response.status_code == 200, response.content
+    return decode_samples_and_merge_input_sample(response.content, Sample(), fields=COMPUTED_FIELDS_V2).samples
+
+
+SHOT1 = png(120, 80, (10, 20, 30))
+SHOT2 = png(160, 120, (40, 80, 120))
+SHOT1_TWIN = png(120, 80, (200, 190, 180))
+
+
+INLINE = {"inline_media": True}
+
+
+class TestScreenshotFolding:
+    def test_a_history_with_an_old_screenshot_dropped_branches_at_a_new_root(self, vlm, tmp_path):
+        with session_server(vlm, tmp_path) as env:
+            session_id = _create_session(env.url)
+            first = chat(env, session_id, [user_turn(SHOT1, "one")]).json()["choices"][0]["message"]
+            history = [user_turn(SHOT1, "one"), first, user_turn(SHOT2, "two")]
+            second = chat(env, session_id, history).json()["choices"][0]["message"]
+            folded = [user_turn(None, "one"), first, user_turn(None, "two"), second, user_turn(SHOT1_TWIN, "three")]
+            response = chat(env, session_id, folded)
+            assert response.status_code == 200, response.content
+            assert env.backend.calls[-1]["mm_token_expansion_start_len"] == 0
+            assert len(collect(env, session_id)) == 2
+
+
+class TestRetryPicker:
+    @pytest.mark.parametrize("media", [{}, INLINE], ids=["shared", "inline"])
+    def test_a_same_size_sibling_with_another_screenshot_is_not_a_retry(self, vlm, tmp_path, media):
+        with session_server(vlm, tmp_path, **media) as env:
+            session_id = _create_session(env.url)
+            assert chat(env, session_id, [user_turn(SHOT1, "look")]).status_code == 200
+            assert chat(env, session_id, [user_turn(SHOT1_TWIN, "look")]).status_code == 200
+            first, second = env.backend.calls
+            assert first["input_ids"] == second["input_ids"]
+            samples = collect(env, session_id)
+            assert len(samples) == 2
+            assert all("data:" not in json.dumps(sample.metadata["prompt_media_ids"]) for sample in samples)
+
+    @pytest.mark.parametrize("media", [{}, INLINE], ids=["shared", "inline"])
+    def test_an_identical_resend_is_still_a_retry(self, vlm, tmp_path, media):
+        with session_server(vlm, tmp_path, **media) as env:
+            session_id = _create_session(env.url)
+            assert chat(env, session_id, [user_turn(SHOT1, "look")]).status_code == 200
+            resend = user_turn(SHOT1, "look", mime_type="application/octet-stream")
+            assert chat(env, session_id, [resend]).status_code == 200
+            assert len(collect(env, session_id)) == 1
+
+
+class TestRunMediaDir:
+    def test_session_media_are_written_under_the_run_and_released_with_it(self, vlm, tmp_path):
+        with session_server(vlm, tmp_path) as env:
+            session_id = _create_session(env.url)
+            assert chat(env, session_id, [user_turn(SHOT1, "look")]).status_code == 200
+            (path,) = collect_media_refs(env.backend.calls[0]["messages"], None)["images"]
+            assert Path(path).is_relative_to((tmp_path / "run0").resolve())
+            release_run_media(env.args)
+            assert not Path(path).exists()

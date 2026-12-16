@@ -146,6 +146,13 @@ def stored_media_refs(messages: Iterable[dict[str, Any]]) -> dict[str, list[str]
     return multimodal_inputs or None
 
 
+def media_identity(ref: str) -> str:
+    """A stored reference's identity, equal for equal media: a shared path itself, a data URL its decoded bytes' sha256."""
+    if not ref.startswith("data:"):
+        return ref
+    return "sha256:" + hashlib.sha256(_data_url_bytes(ref)).hexdigest()
+
+
 def has_message_media(messages: Iterable[dict[str, Any]]) -> bool:
     """Whether any message holds an image, audio or video part."""
     return any(
