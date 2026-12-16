@@ -112,8 +112,8 @@ directory's computer-1 binding, patches and tasks before they moved here, with i
 rollouts on the 369 training tasks, held-out success on the 117 OSWorld tasks (8 samples each) rose from 0.506 to
 0.613 (+0.107, standard error 0.017).
 
-That run is evidence for the recipe, not for this launcher, which has not yet been run end to end. Its command line
-differed from this launcher's in these ways:
+That run is evidence for the recipe, not for this launcher, which has run only a one-step smoke: 4 prompts x 4
+samples, 5 turns, on 8x H200 with SGLang 1.0. Its command line differed from this launcher's in these ways:
 
 - It dropped prompt groups whose rewards were all equal. This launcher keeps them, with only Miles's default filters
   (aborted trials, missing rewards).
