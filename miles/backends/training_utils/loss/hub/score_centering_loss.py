@@ -82,7 +82,10 @@ def _fused_score_candidates(args: Namespace, batch: RolloutBatch, logits: torch.
         entropy_over_support=support_only,
     )
     selected = (
-        [torch.cat((sampled.unsqueeze(-1), support), dim=-1) for sampled, support in zip(scores.log_probs, scores.support_log_probs, strict=True)]
+        [
+            torch.cat((sampled.unsqueeze(-1), support), dim=-1)
+            for sampled, support in zip(scores.log_probs, scores.support_log_probs, strict=True)
+        ]
         if support_only
         else scores.log_probs
     )
