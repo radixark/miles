@@ -28,6 +28,7 @@ def make_args(**overrides: Any) -> Namespace:
         n_samples_per_prompt=4,
         n_samples_per_eval_prompt=4,
         eval_datasets=[],
+        rollout_dataset_functions={},
         rollout_max_response_len=512,
         rollout_temperature=1.0,
         rollout_top_p=1.0,

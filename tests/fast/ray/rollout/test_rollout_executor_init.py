@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from tests.fast.ray.rollout.conftest import FakeInferenceTopologyProvider, make_args, make_rollout_config
@@ -11,6 +11,7 @@ from miles.rollout.fully_async_rollout import FullyAsyncRolloutFn
 from miles.rollout.session.types import SessionServerInstance
 from miles.utils import object_store
 from miles.utils.args.component_rollout import InferenceRuntimeImmutState, InferenceRuntimeMutState
+from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.function_registry import function_registry
 from miles.utils.init_once import InitOnce, InitState
 
@@ -120,6 +121,32 @@ class TestAgentSetupCheck:
 
         await executor.check_agent_setup()
         assert preflighted == []
+
+    @pytest.mark.parametrize("named_by", ["flag", "dataset"])
+    @pytest.mark.parametrize(("mode", "preflights"), [("subproc", 1), ("worker", 0)])
+    async def test_worker_mode_skips_the_agent_preflight(
+        self, monkeypatch: pytest.MonkeyPatch, mode: str, preflights: int, named_by: str
+    ) -> None:
+        """The agents run on the worker, so this host need not have what they need."""
+        generate = CustomFunctionConfig(
+            path="miles.rollout.generate_hub.agentic_tool_call.generate",
+            config={"custom_agent_function_mode": mode, "custom_agent_function_worker": "http://worker:11100"},
+        )
+        hooks = {
+            "flag": {"custom_generate_function_path": generate},
+            "dataset": {"rollout_dataset_functions": {generate.path: generate}},
+        }[named_by]
+        executor = RolloutExecutor(
+            args=make_args(**hooks),
+            router_providers=[],
+            session_server_provider=None,
+            inference_controller_provider=MagicMock(),
+        )
+        preflight = AsyncMock()
+        monkeypatch.setattr(executor_module, "call_agent_preflight_hook", preflight)
+
+        await executor.check_agent_setup()
+        assert preflight.await_count == preflights
 
 
 def _fresh_executor() -> RolloutExecutor:
