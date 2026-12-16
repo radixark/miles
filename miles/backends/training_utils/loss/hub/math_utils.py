@@ -1050,7 +1050,11 @@ def chunked_gae(
 
 def true_vocab_size(vocab_size: int | None, shard_width: int, tp_size: int) -> int:
     """Megatron's ``--vocab-size``, or, unset, every column of the TP-sharded logits."""
-    return vocab_size if vocab_size is not None else shard_width * tp_size
+    capacity = shard_width * tp_size
+    size = capacity if vocab_size is None else vocab_size
+    if not 0 < size <= capacity:
+        raise ValueError(f"Expected vocabulary size in [1, {capacity}], got {size}")
+    return size
 
 
 def scaling_temperature(sampling_temperature: float) -> float:

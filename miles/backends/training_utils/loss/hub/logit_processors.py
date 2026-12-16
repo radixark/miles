@@ -19,6 +19,7 @@ from miles.backends.training_utils.loss.hub.math_utils import (
     calculate_log_probs_and_entropy,
     scaling_temperature,
     true_on_policy_full_log_probs,
+    true_vocab_size,
 )
 from miles.backends.training_utils.loss.hub.score_centering import selected_log_probs_and_entropy
 from miles.backends.training_utils.parallel import get_parallel_state
@@ -475,14 +476,14 @@ def fused_response_log_probs(
     max_seq_lens: list[int] | None,
     with_entropy: bool,
     entropy_requires_grad: bool = True,
-    sample_candidates: Callable[[int, LocalResponseRows], torch.Tensor] | None = None,
+    sample_candidates: Callable[[int, LocalResponseRows, int], torch.Tensor] | None = None,
     lm_head: LMHead | None = None,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor] | None]:
     """Per sample, the log-probs of each response row's next token and the entropy at this rank's
     response rows, all samples in one ``fused_log_probs_and_entropy`` call.
 
-    ``sample_candidates`` gives ``[R_i, K]`` CPU ids scored after each row's own token, so that sample's
-    log-probs are ``[R_i, 1 + K]``; all samples' candidates reach the GPU in one copy. With ``lm_head``,
+    ``sample_candidates(i, rows, vocab_size)`` gives ``[R_i, K]`` CPU ids to score after the sampled token.
+    The resulting ``[R_i, 1 + K]`` scores use one GPU copy for all samples' candidates. With ``lm_head``,
     ``logits`` is the output layer's input and ``fused_lm_head_log_probs_and_entropy`` projects the scored
     rows a tile at a time.
     """
@@ -502,12 +503,18 @@ def fused_response_log_probs(
         include_response_indices=sample_candidates is not None,
     )
     device = flat_output.device
+    tp = get_parallel_state().tp
+    vocab_size = args.backend.vocab_size if args.train_backend == "megatron" else None
+    # With an LM head the last dimension is the hidden width. Only projected logits bound the vocabulary.
+    if sample_candidates is not None and lm_head is None:
+        vocab_size = true_vocab_size(vocab_size, flat_output.size(-1), tp.size)
     row_ranges, targets, candidates = [], [], []
     for i, sample_rows in enumerate(layout):
         row_ranges.extend(sample_rows.row_ranges)
         targets.append(sample_rows.tokens)
         if sample_candidates is not None:
-            candidates.append(sample_candidates(i, sample_rows))
+            assert vocab_size is not None, "scoring candidates with an LM head requires a vocabulary size"
+            candidates.append(sample_candidates(i, sample_rows, vocab_size))
     # built on the CPU and copied once: one arange kernel per run would be hundreds of tiny launches
     rows = to_device_without_sync(torch.cat([torch.arange(start, end) for start, end in row_ranges]), device)
     all_targets = to_device_without_sync(torch.cat(targets), device)
@@ -515,10 +522,8 @@ def fused_response_log_probs(
         all_candidates = to_device_without_sync(torch.cat(candidates), device)
         all_targets = torch.cat((all_targets.unsqueeze(-1), all_candidates), dim=-1)
     common = dict(
-        tp_group=get_parallel_state().tp.group,
-        vocab_size=(
-            args.backend.vocab_size if args.train_backend == "megatron" else None
-        ),  # a Megatron flag; other backends' logits are unpadded
+        tp_group=tp.group,
+        vocab_size=vocab_size,
         temperature=scaling_temperature(args.rollout_temperature),
         with_entropy=with_entropy,
         entropy_requires_grad=entropy_requires_grad,

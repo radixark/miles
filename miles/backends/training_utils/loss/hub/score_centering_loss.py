@@ -2,13 +2,14 @@
 
 from argparse import Namespace
 from collections.abc import Callable
+from functools import partial
 
 import torch
 
 from miles.backends.training_utils.data.context_parallel import LocalResponseRows, allgather_cp_redistribute
 from miles.backends.training_utils.data.sampling_mask import rollout_topk_candidate_ids
 from miles.backends.training_utils.loss.hub.logit_processors import fused_response_log_probs
-from miles.backends.training_utils.loss.hub.math_utils import compute_approx_kl, true_vocab_size
+from miles.backends.training_utils.loss.hub.math_utils import compute_approx_kl
 from miles.backends.training_utils.loss.hub.response_layout import ResponseLayout, response_layout
 from miles.backends.training_utils.loss.hub.score_centering import (
     ScoreCenteringInputs,
@@ -64,12 +65,6 @@ def score_candidates(
 def fused_score_candidates(args: Namespace, batch: RolloutBatch, logits: torch.Tensor) -> dict[str, torch.Tensor]:
     """``score_candidates`` on the fused backend: every row's sampled token and rollout candidates in one call."""
     with_entropy = args.entropy_coef != 0 or args.observe_training_entropy
-    # a Megatron flag; other backends' logits are exactly the vocabulary
-    vocab_size = true_vocab_size(
-        args.backend.vocab_size if args.train_backend == "megatron" else None,
-        logits.size(-1),
-        get_parallel_state().tp.size,
-    )
     # startup rejects sampling-support replay with the fused backend, so every row is full-vocabulary
     selected, entropy = fused_response_log_probs(
         logits,
@@ -78,7 +73,7 @@ def fused_score_candidates(args: Namespace, batch: RolloutBatch, logits: torch.T
         total_lengths=batch["total_lengths"],
         response_lengths=batch["response_lengths"],
         max_seq_lens=batch.get("max_seq_lens"),
-        sample_candidates=lambda i, sample_rows: _local_candidate_ids(batch, i, sample_rows, vocab_size),
+        sample_candidates=partial(_local_candidate_ids, batch),
         with_entropy=with_entropy,
     )
     result = {"selected": selected}
