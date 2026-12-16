@@ -8,7 +8,7 @@ to the image's desktop.
 
 Env vars (read on the rollout worker); the defaults are the Lite.OSWorld template's:
   HARBOR_CUA_CAPTURE_COMMAND   command run in the sandbox as ``<command> <png>`` to write the screenshot
-                               (default /opt/lite-eval/bin/capture)
+                               (default /opt/env/venv/bin/python /opt/lite-eval/capture.py)
   HARBOR_CUA_DESKTOP_SIZE      ``WIDTHxHEIGHT`` of the desktop (default 1920x1080)
   HARBOR_CUA_SETTLE_SEC        seconds to wait after each action that changes the screen (default 2.0)
   HARBOR_CUA_KEEP_SCREENSHOTS  most screenshots one request carries, the current one included (default 2)
@@ -53,7 +53,8 @@ class Settings:
         if keep < 1:
             raise ValueError("HARBOR_CUA_KEEP_SCREENSHOTS must be at least 1: the request needs the current screen")
         return cls(
-            capture_command=os.getenv("HARBOR_CUA_CAPTURE_COMMAND", "").strip() or "/opt/lite-eval/bin/capture",
+            capture_command=os.getenv("HARBOR_CUA_CAPTURE_COMMAND", "").strip()
+            or "/opt/env/venv/bin/python /opt/lite-eval/capture.py",
             desktop_size=(int(match[1]), int(match[2])),
             settle_sec=float(os.getenv("HARBOR_CUA_SETTLE_SEC", "2.0")),
             keep_screenshots=keep,

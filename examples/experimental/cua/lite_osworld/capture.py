@@ -1,6 +1,8 @@
-"""Write the desktop's screenshot as a PNG: libX11's XGetImage, the image's cursor sprite on top, a LANCZOS resize.
+"""Write the desktop's screenshot as a PNG: libX11's XGetImage with the image's cursor sprite on top.
 
-    capture.py <png> [<width> <height>]   (the HARBOR_CUA_CAPTURE_COMMAND contract)
+    /opt/env/venv/bin/python /opt/lite-eval/capture.py <png>   (the HARBOR_CUA_CAPTURE_COMMAND contract)
+
+It runs in the image's own Python, which has PIL and the image's control server.
 """
 
 import ctypes
@@ -66,8 +68,6 @@ def main() -> None:
         pointer = [ctypes.c_ulong(), ctypes.c_ulong(), *(ctypes.c_int() for _ in range(4)), ctypes.c_uint()]
         x11.XQueryPointer(display, root, *(ctypes.byref(value) for value in pointer))
         image = stdio_server.composite_cursor(image, sprite, pointer[2].value, pointer[3].value)
-    if len(sys.argv) == 4 and image.size != (int(sys.argv[2]), int(sys.argv[3])):
-        image = image.resize((int(sys.argv[2]), int(sys.argv[3])), Image.LANCZOS)
     image.save(sys.argv[1], "PNG")
 
 

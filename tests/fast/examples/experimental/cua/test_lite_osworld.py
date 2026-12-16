@@ -5,7 +5,6 @@ import json
 import os
 import sys
 import types
-from argparse import Namespace
 from types import SimpleNamespace
 
 import pytest
@@ -17,8 +16,7 @@ KIT_DIR = EXAMPLE_DIR / "lite_osworld"
 _spec = importlib.util.spec_from_file_location("lite_osworld_make_tasks", KIT_DIR / "make_tasks.py")
 make_tasks = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(make_tasks)
-
-_TIMEOUTS = Namespace(agent_timeout_sec=1800.0, verifier_timeout_sec=600.0, setup_timeout_sec=300.0)
+_RUN = "/opt/lite-eval/venv/bin/python /opt/lite-eval/task.py"
 
 
 def test_the_shipped_lists_are_the_validated_pool_and_held_out_set():
@@ -43,16 +41,16 @@ def test_a_malformed_list_is_refused(tmp_path, text, match):
 
 
 def test_a_task_dir_sets_up_scores_and_solves_itself_in_its_sandbox(tmp_path):
-    row = make_tasks.write_task_dir(tmp_path, "calc_1", "train.synth", "Fill the blanks.", _TIMEOUTS)
+    row = make_tasks.write_task_dir(tmp_path, "calc_1", "train.synth", "Fill the blanks.")
     task_dir = tmp_path / "calc_1"
     config = tomllib.loads((task_dir / "task.toml").read_text())
 
     assert (task_dir / "instruction.md").read_text() == "Fill the blanks."
-    assert config["environment"]["healthcheck"]["command"] == "/opt/lite-eval/run setup calc_1"
-    assert (task_dir / "tests" / "test.sh").read_text().endswith("exec /opt/lite-eval/run score calc_1\n")
-    assert (task_dir / "solution" / "solve.sh").read_text().endswith("exec /opt/lite-eval/run oracle calc_1\n")
+    assert config["environment"]["healthcheck"]["command"] == f"{_RUN} setup calc_1"
+    assert (task_dir / "tests" / "test.sh").read_text().endswith(f"exec {_RUN} score calc_1\n")
+    assert (task_dir / "solution" / "solve.sh").read_text().endswith(f"exec {_RUN} oracle calc_1\n")
     assert all((task_dir / sub).stat().st_mode & 0o111 for sub in ("tests/test.sh", "solution/solve.sh"))
-    assert (config["agent"]["user"], config["verifier"]["timeout_sec"]) == ("user", 600.0)
+    assert (config["agent"]["user"], config["environment"]["healthcheck"]["retries"]) == ("user", 2)
     assert row["metadata"] == {
         "instance_id": "calc_1",
         "agent_name": "computer-1",

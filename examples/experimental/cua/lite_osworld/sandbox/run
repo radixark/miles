@@ -1,4 +1,0 @@
-#!/bin/sh
-# Entry point for a Harbor task's healthcheck, tests/test.sh and solution/solve.sh: `run setup|score|oracle <task_id>`.
-export PATH=/opt/lite-eval/bin:/opt/env/bin:$PATH PYTHONPATH=/opt/lite-eval/recipe
-exec /opt/lite-eval/venv/bin/python /opt/lite-eval/recipe/lite_task.py "$@"

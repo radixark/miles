@@ -287,13 +287,14 @@ def test_browser_actions_are_refused_and_screen_changes_settle(patched, monkeypa
 
 
 def test_the_capture_command_takes_a_png_screenshot_and_the_prompt_drops_the_browser(patched):
-    agent = patched(capture_command="/opt/lite-eval/bin/capture")
+    agent = patched(capture_command="/opt/env/venv/bin/python /opt/lite-eval/capture.py")
     session, _, commands = _started(agent)
     provider = GenericJsonProvider.from_agent(agent)
 
     asyncio.run(session.fetch_screenshot("/logs/agent/screenshot_1.png"))
     assert (
-        f"; /opt/lite-eval/bin/capture {_PNG}; cp {_PNG} /logs/agent/screenshot_1.png" in shlex.split(commands[0])[2]
+        f"; /opt/env/venv/bin/python /opt/lite-eval/capture.py {_PNG}; cp {_PNG} /logs/agent/screenshot_1.png"
+        in shlex.split(commands[0])[2]
     )
     with pytest.raises(ValueError, match="PNG"):
         asyncio.run(session.fetch_screenshot("/logs/agent/screenshot_1.webp"))
@@ -406,15 +407,12 @@ def test_every_call_computer_1_makes_carries_miles_sampling_and_the_placeholder_
 
 
 def test_harbor_loads_a_lite_osworld_task_dir(tmp_path):
-    from argparse import Namespace
-
     from harbor.models.task.task import Task
 
     from .test_lite_osworld import make_tasks
 
-    timeouts = Namespace(agent_timeout_sec=1800.0, verifier_timeout_sec=600.0, setup_timeout_sec=300.0)
-    make_tasks.write_task_dir(tmp_path, "calc_1", "eval", "Fill the blanks.", timeouts)
+    make_tasks.write_task_dir(tmp_path, "calc_1", "eval", "Fill the blanks.")
 
     task = Task(tmp_path / "calc_1")
     assert task.instruction == "Fill the blanks."
-    assert task.config.environment.healthcheck.command == "/opt/lite-eval/run setup calc_1"
+    assert task.config.environment.healthcheck.command == f"{make_tasks.RUN} setup calc_1"

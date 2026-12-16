@@ -18,7 +18,7 @@ cua/
     ├── build_template.py    builds the desktop sandbox template
     ├── make_tasks.py        writes the Harbor task dirs and the training rows
     ├── train.libreoffice.txt, eval.libreoffice.txt
-    └── sandbox/             what runs inside the sandbox: setup, scoring, screenshots
+    └── task.py, capture.py, docker   copied into the template: setup and scoring, screenshots, CUA-Lite's transport
 ```
 
 The screenshots reach the trainer as session images. The tree session server keeps them in token space, SGLang
@@ -34,9 +34,9 @@ commands below use E2B, or AgentENV through its E2B API (`HARBOR_ENV_TYPE=e2b`).
 ## 2. Build the template, the tasks and the data
 
 The desktop template starts from CUA-Lite's Lite.OSWorld image. It adds CUA-Lite's setup and evaluator, OSWorld's
-metrics, the held-out tasks' gold files and `lite_osworld/sandbox/`. Build it from the rollout environment, which has
-Miles and the `e2b` SDK. It uses the same endpoint (`E2B_API_URL`) and key as the trials: `E2B_API_KEY`, else the file
-`E2B_API_KEY_FILE` names, else `~/.config/e2b/api_key`.
+metrics, the held-out tasks' gold files, and `task.py`, `capture.py` and `docker`. Build it from the rollout
+environment, which has Miles and the `e2b` SDK. It uses the same endpoint (`E2B_API_URL`) and key as the trials:
+`E2B_API_KEY`, else the file `E2B_API_KEY_FILE` names, else `~/.config/e2b/api_key`.
 
 ```bash
 python examples/experimental/cua/lite_osworld/build_template.py --name miles-lite-osworld

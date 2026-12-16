@@ -6,8 +6,8 @@
 Each list holds one ``<split> <task_id>`` line per task. Run it where CUA-Lite (https://github.com/cua-lite/cua-lite,
 at build_template.CUA_LITE) imports with its catalogs (``tasks.sh ensure``): each task's instruction comes from there.
 The dirs run on the template build_template.py builds: the healthcheck runs the task's setup, ``tests/`` its
-evaluator and ``solution/`` its oracle, each through /opt/lite-eval/run. Each list also becomes ``<name>.jsonl`` in
-``--data-dir``, the rows the launcher's ``--prompt-data`` and ``--eval-prompt-data`` read.
+evaluator and ``solution/`` its oracle, each through ``task.py`` in the sandbox. Each list also becomes ``<name>.jsonl``
+in ``--data-dir``, the rows the launcher's ``--prompt-data`` and ``--eval-prompt-data`` read.
 """
 
 import argparse
@@ -16,43 +16,33 @@ from pathlib import Path
 
 ENV_ID = "lite.osworld"
 AGENT_NAME = "computer-1"
-RUN = "/opt/lite-eval/run"
+RUN = "/opt/lite-eval/venv/bin/python /opt/lite-eval/task.py"
 
+# the slowest setup measured took 69 s with 16 running at once; Harbor's defaults fill in the rest
 _TASK_TOML = """schema_version = "1.1"
 
 [task]
 name = "lite-osworld/{task_id}"
-description = "Lite.OSWorld task {task_id}, set up and scored inside its sandbox by CUA-Lite's own code"
-authors = []
-keywords = ["computer-use", "computer-1", "lite-osworld"]
 
 [metadata]
 split = "{split}"
 
-[verifier]
-timeout_sec = {verifier_timeout_sec}
-
 [agent]
-timeout_sec = {agent_timeout_sec}
+timeout_sec = 1800.0
 user = "user"
 
 [environment]
-build_timeout_sec = 600.0
 cpus = 2
 memory_mb = 8192
 storage_mb = 8192
 gpus = 0
-network_mode = "public"
-mcp_servers = []
 
 [environment.env]
 PATH = "/opt/env/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 [environment.healthcheck]
 command = "{run} setup {task_id}"
-timeout_sec = {setup_timeout_sec}
-start_period_sec = 0.0
-interval_sec = 5.0
+timeout_sec = 300.0
 retries = 2
 """
 
@@ -73,32 +63,19 @@ def read_task_list(path: Path) -> list[tuple[str, str]]:
     return pairs
 
 
-def _script(body: str) -> str:
-    return f"#!/bin/bash\nexec {body}\n"
-
-
-def write_task_dir(tasks_dir: Path, task_id: str, split: str, instruction: str, args: argparse.Namespace) -> dict:
+def write_task_dir(tasks_dir: Path, task_id: str, split: str, instruction: str) -> dict:
     """Write one task dir and return the training row that names it."""
     task_dir = tasks_dir / task_id
     for sub in ("environment", "tests", "solution"):
         (task_dir / sub).mkdir(parents=True, exist_ok=True)
     (task_dir / "instruction.md").write_text(instruction)
-    (task_dir / "task.toml").write_text(
-        _TASK_TOML.format(
-            task_id=task_id,
-            split=split,
-            run=RUN,
-            agent_timeout_sec=args.agent_timeout_sec,
-            verifier_timeout_sec=args.verifier_timeout_sec,
-            setup_timeout_sec=args.setup_timeout_sec,
-        )
-    )
+    (task_dir / "task.toml").write_text(_TASK_TOML.format(task_id=task_id, split=split, run=RUN))
     (task_dir / "environment" / "Dockerfile").write_text(_DOCKERFILE)
     for path, body in (
         (task_dir / "tests" / "test.sh", f"{RUN} score {task_id}"),
         (task_dir / "solution" / "solve.sh", f"{RUN} oracle {task_id}"),
     ):
-        path.write_text(_script(body))
+        path.write_text(f"#!/bin/bash\nexec {body}\n")
         path.chmod(0o755)
     # Harbor gives computer-1 instruction.md; the prompt only names the task in the trainer's logs
     return {
@@ -117,10 +94,6 @@ def main() -> None:
     parser.add_argument("task_lists", nargs="+", type=Path)
     parser.add_argument("--tasks-dir", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, required=True)
-    parser.add_argument("--agent-timeout-sec", type=float, default=1800.0)
-    parser.add_argument("--verifier-timeout-sec", type=float, default=600.0)
-    # the slowest setup measured took 69 s with 16 running at once
-    parser.add_argument("--setup-timeout-sec", type=float, default=300.0)
     args = parser.parse_args()
 
     # CUA-Lite registers its tasks on import and is installed only where tasks are made
@@ -130,7 +103,7 @@ def main() -> None:
     args.data_dir.mkdir(parents=True, exist_ok=True)
     for task_list in args.task_lists:
         rows = [
-            write_task_dir(args.tasks_dir, task_id, split, lookup_task(ENV_ID, task_id).instruction, args)
+            write_task_dir(args.tasks_dir, task_id, split, lookup_task(ENV_ID, task_id).instruction)
             for split, task_id in read_task_list(task_list)
         ]
         out = args.data_dir / f"{task_list.stem}.jsonl"

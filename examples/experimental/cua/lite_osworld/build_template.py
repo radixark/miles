@@ -8,8 +8,8 @@ It takes the E2B key the way the trials do: ``E2B_API_KEY``, else the file ``E2B
 The base is CUA-Lite's Lite.OSWorld desktop image (GNOME, LibreOffice and the other OSWorld apps). On top go CUA-Lite
 at /opt/lite-eval/cua-lite with its catalogs and synth assets, OSWorld's evaluators in /opt/lite-eval/venv (bytecode
 compiled, CPU torch: a cold import is otherwise about a minute), the held-out tasks' gold files in
-/opt/lite-eval/eval_file_cache, and ``sandbox/`` in /opt/lite-eval/recipe with ``run``, the docker shim and the
-screenshot command in /opt/lite-eval/bin. Launch with ``HARBOR_ENV_KWARGS='{"prebuilt_template_id": "<name>"}'``.
+/opt/lite-eval/eval_file_cache, ``task.py`` and ``capture.py`` in /opt/lite-eval, and the ``docker`` shim in
+/opt/lite-eval/bin. Launch with ``HARBOR_ENV_KWARGS='{"prebuilt_template_id": "<name>"}'``.
 """
 
 import argparse
@@ -35,7 +35,7 @@ START_CMD = (
 )
 READY_CMD = "test -f /tmp/gnome-ready && curl -s -o /dev/null http://127.0.0.1:5000/terminal"
 ROOT = "/opt/lite-eval"
-SANDBOX_DIR = pathlib.Path(__file__).resolve().parent / "sandbox"
+HERE = pathlib.Path(__file__).resolve().parent
 UV = "/opt/env/bin/uv"
 
 
@@ -46,10 +46,10 @@ def _put(path: str, data: bytes, mode: str) -> str:
 def _template() -> Template:
     osworld_dir = f"{ROOT}/cua-lite/lite/gym/envs/lite/osworld"
     env = f"export VIRTUAL_ENV={ROOT}/venv PATH={ROOT}/venv/bin:/opt/env/bin:$PATH"
-    recipe = [_put(f"{ROOT}/recipe/{p.name}", p.read_bytes(), "0644") for p in sorted(SANDBOX_DIR.glob("*.py"))] + [
-        _put(f"{ROOT}/bin/docker", (SANDBOX_DIR / "docker").read_bytes(), "0755"),
-        _put(f"{ROOT}/bin/capture", (SANDBOX_DIR / "capture").read_bytes(), "0755"),
-        _put(f"{ROOT}/run", (SANDBOX_DIR / "run").read_bytes(), "0755"),
+    files = [
+        _put(f"{ROOT}/task.py", (HERE / "task.py").read_bytes(), "0644"),
+        _put(f"{ROOT}/capture.py", (HERE / "capture.py").read_bytes(), "0644"),
+        _put(f"{ROOT}/bin/docker", (HERE / "docker").read_bytes(), "0755"),
     ]
     return (
         Template()
@@ -58,7 +58,7 @@ def _template() -> Template:
             f"echo '{SERVER_SHA256}' | grep -q \"^$(sha256sum /opt/lite/stdio_server.py | cut -c1-16)$\"", user="root"
         )
         .run_cmd(
-            f"mkdir -p {ROOT}/recipe {ROOT}/bin && git clone -q https://github.com/cua-lite/cua-lite.git {ROOT}/cua-lite"
+            f"mkdir -p {ROOT}/bin && git clone -q https://github.com/cua-lite/cua-lite.git {ROOT}/cua-lite"
             f" && git -C {ROOT}/cua-lite checkout -q {CUA_LITE}",
             user="root",
         )
@@ -74,12 +74,8 @@ def _template() -> Template:
             f" && bash {osworld_dir}/scripts/utils/tasks.sh ensure",
             user="root",
         )
-        .run_cmd(" && ".join(recipe), user="root")
-        .run_cmd(
-            f"{env} && cd {ROOT}/recipe && LITE_EVAL_FILE_CACHE={ROOT}/eval_file_cache"
-            f" python eval_file_cache.py {osworld_dir}/data/eval.jsonl",
-            user="root",
-        )
+        .run_cmd(" && ".join(files), user="root")
+        .run_cmd(f"{env} && python {ROOT}/task.py prefetch", user="root")
         .run_cmd(
             f"chmod -R a+rX {ROOT}"
             f" && {ROOT}/venv/bin/python -c 'import lite.gym.envs.lite.osworld.main, desktop_env.evaluators.metrics'",

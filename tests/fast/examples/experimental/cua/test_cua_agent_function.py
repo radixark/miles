@@ -146,7 +146,10 @@ def _run(metadata=None):
 
 def test_the_settings_default_to_the_lite_osworld_template(tasks_dir):
     assert caf.Settings.from_env() == caf.Settings(
-        capture_command="/opt/lite-eval/bin/capture", desktop_size=(1920, 1080), settle_sec=2.0, keep_screenshots=2
+        capture_command="/opt/env/venv/bin/python /opt/lite-eval/capture.py",
+        desktop_size=(1920, 1080),
+        settle_sec=2.0,
+        keep_screenshots=2,
     )
 
 
@@ -239,7 +242,11 @@ def test_run_patches_computer_1_and_returns_the_verdict(tasks_dir, fake_harbor, 
     assert (out["reward"], out["exit_status"]) == (1.0, "Submitted")
     assert out["trial_dir"].endswith("task-1")
     assert patches_applied == [
-        {"settle_sec": 0.5, "capture_command": "/opt/lite-eval/bin/capture", "keep_screenshots": 2}
+        {
+            "settle_sec": 0.5,
+            "capture_command": "/opt/env/venv/bin/python /opt/lite-eval/capture.py",
+            "keep_screenshots": 2,
+        }
     ]
     (trial,) = fake_harbor.created
     assert trial.config.agent.kwargs["api_base"] == "http://trainer:30000/sessions/s1/v1"
