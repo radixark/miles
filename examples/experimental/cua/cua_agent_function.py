@@ -1,37 +1,28 @@
-"""In-process agent function that trains Harbor's ``computer-1`` screenshot agent.
+"""Harbor's computer-1 as a Miles agent function: one trial per sample, on the desktop its task image runs.
 
-It builds on ``examples/experimental/harbor/harbor_agent_function.py``, which
-must be on ``PYTHONPATH`` beside this file (the launcher puts both there): the
-task dir, sandbox backend, timeouts, result mapping and failure semantics are
-that module's, and its header documents their env vars. This module adds what
-``computer-1`` needs on top:
+It builds on ``examples/experimental/harbor/harbor_agent_function.py``, which must be on ``PYTHONPATH`` beside this
+file: the task dir, sandbox backend, timeouts, result mapping and failure semantics are that module's, and its
+header documents their env vars. On top, computer-1 calls the model from the rollout worker through litellm at the
+session URL, with Miles's sampling on every call and screenshots on, and ``computer_1_patches`` fits it to Qwen and
+to the image's desktop.
 
-  - the binding: computer-1 calls the model from the rollout worker through
-    litellm, at the session URL, with Miles's sampling params on every call,
-    screenshots enabled, and no ``max_seq_len`` (Harbor 0.28 refuses an
-    option an agent does not declare);
-  - the opt-in patches in ``computer_1_patches.py`` (0..999 click grid,
-    driving a desktop the image already runs).
-
-Env vars (read on the rollout worker), besides the Harbor example's:
-  HARBOR_AGENT_IMPORT_PATH
-                         ``module:Class`` Harbor builds instead of computer-1
-  HARBOR_AGENT_KWARGS    JSON object added to ``AgentConfig.kwargs``, such as
-                         ``desktop_width``; a key the binding sets is refused
-  HARBOR_VERIFIER_IMPORT_PATH / HARBOR_VERIFIER_KWARGS
-                         a Harbor verifier class, and its JSON kwargs, run in
-                         place of the task's ``tests/``
-  HARBOR_CUA_*           see ``computer_1_patches.py``
+Env vars (read on the rollout worker); the defaults are the Lite.OSWorld template's:
+  HARBOR_CUA_CAPTURE_COMMAND   command run in the sandbox as ``<command> <png>`` to write the screenshot
+                               (default /opt/lite-eval/bin/capture)
+  HARBOR_CUA_DESKTOP_SIZE      ``WIDTHxHEIGHT`` of the desktop (default 1920x1080)
+  HARBOR_CUA_SETTLE_SEC        seconds to wait after each action that changes the screen (default 2.0)
+  HARBOR_CUA_KEEP_SCREENSHOTS  most screenshots one request carries, the current one included (default 2)
 """
 
 import asyncio
-import json
 import logging
 import os
+import re
+from dataclasses import dataclass
 from typing import Any
 
+import computer_1_patches
 import harbor_agent_function as haf
-from computer_1_patches import apply_coordinate_space, apply_existing_desktop
 
 from miles.rollout.agentic.agent_function import InfraAbort
 from miles.rollout.agentic.session import openai_session_url
@@ -39,103 +30,94 @@ from miles.rollout.agentic.session import openai_session_url
 logger = logging.getLogger(__name__)
 
 AGENT_NAME = "computer-1"
+# the session server ignores the key; the Harbor example hands every harness this placeholder
+_API_KEY = "dummy"
 
 
 def __getattr__(name: str) -> tuple[str, ...]:
-    # computed per access, as the Harbor example's is: it imports the modules the import-path vars name
+    # computed per access, as the Harbor example's is
     if name != "WORKER_ENV":
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     return haf.WORKER_ENV
 
 
-def _env_json_object(var: str) -> dict[str, Any]:
-    value = json.loads(os.getenv(var, "") or "{}")
-    if not isinstance(value, dict):
-        raise ValueError(f"{var} must be a JSON object, got {type(value).__name__}")
-    return value
+@dataclass(frozen=True)
+class Settings:
+    capture_command: str
+    desktop_size: tuple[int, int]
+    settle_sec: float
+    keep_screenshots: int
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        size = os.getenv("HARBOR_CUA_DESKTOP_SIZE", "1920x1080").strip()
+        if (match := re.fullmatch(r"([1-9]\d*)x([1-9]\d*)", size)) is None:
+            raise ValueError(f"HARBOR_CUA_DESKTOP_SIZE={size!r}; expected WIDTHxHEIGHT")
+        keep = int(os.getenv("HARBOR_CUA_KEEP_SCREENSHOTS", "2"))
+        if keep < 1:
+            raise ValueError("HARBOR_CUA_KEEP_SCREENSHOTS must be at least 1: the request needs the current screen")
+        return cls(
+            capture_command=os.getenv("HARBOR_CUA_CAPTURE_COMMAND", "").strip() or "/opt/lite-eval/bin/capture",
+            desktop_size=(int(match[1]), int(match[2])),
+            settle_sec=float(os.getenv("HARBOR_CUA_SETTLE_SEC", "2.0")),
+            keep_screenshots=keep,
+        )
+
+    def apply_patches(self) -> None:
+        computer_1_patches.apply(
+            settle_sec=self.settle_sec, capture_command=self.capture_command, keep_screenshots=self.keep_screenshots
+        )
 
 
-def _computer_1_kwargs(session_url: str, api_key: str, sampling_params: dict[str, Any]) -> dict[str, Any]:
+def _agent_kwargs(session_url: str, sampling_params: dict[str, Any], settings: Settings) -> dict[str, Any]:
+    width, height = settings.desktop_size
     kwargs: dict[str, Any] = {
         "api_base": session_url,
         "temperature": sampling_params.get("temperature"),
-        "llm_kwargs": {**{k: v for k, v in sampling_params.items() if k != "temperature"}, "api_key": api_key},
+        "llm_kwargs": {**{k: v for k, v in sampling_params.items() if k != "temperature"}, "api_key": _API_KEY},
         "provider": "litellm",
         "enable_images": True,
+        "desktop_width": width,
+        "desktop_height": height,
+        "window_width": width,
+        "window_height": height,
     }
     if max_turns := haf._env_int("HARBOR_AGENT_MAX_ITERATIONS"):
         kwargs["max_turns"] = max_turns
     return kwargs
 
 
-def _agent_config(base, session_url: str, request_kwargs: dict[str, Any]):
+def build_trial_config(metadata: dict[str, Any], session_url: str, request_kwargs: dict[str, Any], settings: Settings):
+    """The Harbor example's trial config for this sample, with computer-1 as its agent."""
     from harbor.models.trial.config import AgentConfig
 
-    # the session ignores the key; the Harbor example hands every harness the same placeholder
-    api_key = "dummy"
-    kwargs = {
-        **_computer_1_kwargs(session_url, api_key, request_kwargs),
-        "model_info": base.agent.kwargs["model_info"],
-    }
-    extra = _env_json_object("HARBOR_AGENT_KWARGS")
-    if clash := sorted(set(extra) & set(kwargs)):
-        raise ValueError(f"HARBOR_AGENT_KWARGS sets {clash}, which the {AGENT_NAME} binding owns")
-    import_path = os.getenv("HARBOR_AGENT_IMPORT_PATH", "").strip() or None
-    return AgentConfig(
-        name=None if import_path else AGENT_NAME,
-        import_path=import_path,
+    if (agent_name := metadata.get("agent_name") or AGENT_NAME) != AGENT_NAME:
+        raise ValueError(f"agent_name {agent_name!r}: this agent function runs {AGENT_NAME} only")
+    base = haf.build_trial_config({**metadata, "agent_name": AGENT_NAME}, session_url, request_kwargs)
+    agent = AgentConfig(
+        name=AGENT_NAME,
         model_name=base.agent.model_name,
         override_timeout_sec=base.agent.override_timeout_sec,
         # Harbor 0.28 resolves computer-1's key from OPENAI_API_KEY, the agent env's before the worker's own
-        env={"OPENAI_API_KEY": api_key},
-        kwargs={**kwargs, **extra},
+        env={"OPENAI_API_KEY": _API_KEY},
+        # no max_seq_len: Harbor refuses an option computer-1 does not declare
+        kwargs={**_agent_kwargs(session_url, request_kwargs, settings), "model_info": base.agent.kwargs["model_info"]},
         extra_allowed_hosts=base.agent.extra_allowed_hosts,
     )
-
-
-def _verifier_config():
-    """The verifier class from ``HARBOR_VERIFIER_IMPORT_PATH``, or None to keep the Harbor example's."""
-    from harbor.models.trial.config import VerifierConfig
-
-    import_path = os.getenv("HARBOR_VERIFIER_IMPORT_PATH", "").strip() or None
-    kwargs = _env_json_object("HARBOR_VERIFIER_KWARGS")
-    if import_path is None:
-        if kwargs:
-            raise ValueError("HARBOR_VERIFIER_KWARGS needs HARBOR_VERIFIER_IMPORT_PATH")
-        return None
-    timeout = os.getenv("HARBOR_VERIFIER_TIMEOUT_SEC")
-    return VerifierConfig(
-        override_timeout_sec=float(timeout) if timeout else None, import_path=import_path, kwargs=kwargs
-    )
-
-
-def build_trial_config(metadata: dict[str, Any], session_url: str, request_kwargs: dict[str, Any]):
-    """The Harbor example's trial config for this sample, with computer-1's agent and the verifier swapped in."""
-    agent_name = str(metadata.get("agent_name") or AGENT_NAME)
-    if agent_name != AGENT_NAME:
-        raise ValueError(
-            f"agent_name {agent_name!r}: this agent function runs {AGENT_NAME} only; "
-            "use examples/experimental/harbor for other harnesses"
-        )
-    base = haf.build_trial_config({**metadata, "agent_name": AGENT_NAME}, session_url, request_kwargs)
-    update = {"agent": _agent_config(base, session_url, request_kwargs)}
-    if (verifier := _verifier_config()) is not None:
-        update["verifier"] = verifier
-    return base.model_copy(update=update)
+    return base.model_copy(update={"agent": agent})
 
 
 async def preflight(args) -> None:
-    """The Harbor example's startup checks, then computer-1's: its patches' settings and a stand-in trial config."""
+    """The Harbor example's startup checks, then computer-1's settings and a stand-in trial config."""
     await haf.preflight(args)
     await asyncio.to_thread(_check_computer_1_setup)
 
 
 def _check_computer_1_setup() -> None:
-    import harbor.agents.computer_1.computer_1  # noqa: F401  # every trial imports it
-
-    apply_coordinate_space()
-    apply_existing_desktop()
-    build_trial_config({"instance_id": haf._stand_in_task_id(haf._tasks_dir())}, "http://preflight.invalid/v1", {})
+    settings = Settings.from_env()
+    settings.apply_patches()
+    stand_in = {"instance_id": haf._stand_in_task_id(haf._tasks_dir())}
+    build_trial_config(stand_in, "http://preflight.invalid/v1", {}, settings)
 
 
 async def run(
@@ -154,9 +136,9 @@ async def run(
 
     # not the policy's doing: raising drops the sample instead of scoring it 0
     haf._ensure_provider_key()
-    apply_coordinate_space()
-    apply_existing_desktop()
-    config = build_trial_config(metadata, openai_session_url(base_url), request_kwargs or {})
+    settings = Settings.from_env()
+    settings.apply_patches()
+    config = build_trial_config(metadata, openai_session_url(base_url), request_kwargs or {}, settings)
 
     # the Harbor example's run() from here on, which cannot take another config builder
     try:

@@ -63,7 +63,7 @@ def test_a_task_dir_sets_up_scores_and_solves_itself_in_its_sandbox(tmp_path):
 
 
 class _FakeTemplate:
-    """Chains every builder call and answers a build as ready, recording the key the SDK would read."""
+    """Chains every builder call and answers a build as ready, recording the key each SDK call is given."""
 
     keys_seen: list = []
 
@@ -72,11 +72,12 @@ class _FakeTemplate:
 
     @classmethod
     def build_in_background(cls, template, name, **kwargs):
-        cls.keys_seen.append(os.environ.get("E2B_API_KEY"))
+        cls.keys_seen.append(kwargs["api_key"])
         return SimpleNamespace(template_id="t-1", build_id="b-1")
 
-    @staticmethod
-    def get_build_status(info, logs_offset=0):
+    @classmethod
+    def get_build_status(cls, info, logs_offset=0, **kwargs):
+        cls.keys_seen.append(kwargs["api_key"])
         return SimpleNamespace(status="ready", log_entries=[])
 
 
@@ -101,7 +102,8 @@ def test_the_template_build_takes_the_key_file_the_trials_use(build_template, tm
     monkeypatch.setenv("E2B_API_KEY_FILE", str(key_file))
 
     assert build_template.main() == 0
-    assert _FakeTemplate.keys_seen == ["e2b_from_file"]
+    assert _FakeTemplate.keys_seen == ["e2b_from_file", "e2b_from_file"]
+    assert "E2B_API_KEY" not in os.environ
 
 
 def test_the_template_build_stops_before_building_without_a_key(build_template, tmp_path, monkeypatch):

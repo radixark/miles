@@ -1,44 +1,23 @@
-"""Opt-in patches to Harbor's ``computer-1`` agent, applied in the trial's process.
+"""Patches that fit Harbor's computer-1 to Qwen on a desktop its task image already runs.
 
-Each is off unless its env var is set, and refuses any value it does not know:
+- Clicks: the generic provider prompts for a 0..999 grid, the one Qwen-VL clicks on, and rescales it to the
+  desktop. A point written as a list is read, and a pointer action without one is sent back to the model.
+- Desktop: the session drives the image's own desktop on display ``:1`` instead of starting Xvfb, XFCE and
+  Chromium. It checks liveness from the X socket, takes PNG screenshots with the image's capture command, refuses
+  zoom and the browser actions, and waits for the screen to settle after each action that changes it.
+- History: a request carries at most ``keep_screenshots`` screenshots, the current one included.
 
-  HARBOR_CUA_COORDINATE_SPACE
-                         ``normalized_0_999`` makes computer-1's generic provider
-                         prompt for, and rescale, clicks on a 0..999 grid, the
-                         grid Qwen3-VL clicks on
-  HARBOR_CUA_DESKTOP     ``existing`` makes computer-1 drive the desktop its
-                         image already runs on ``:1``: no Xvfb, XFCE, VNC or
-                         Chromium, liveness from the X socket, PNG screenshots,
-                         and zoom and the browser actions refused. With it:
-    HARBOR_CUA_SETTLE_SEC
-                         seconds to wait after each screen-changing action
-                         (default 2.0)
-    HARBOR_CUA_SCREENSHOT_SIZE
-                         ``WIDTHxHEIGHT`` the screenshot is resized to in the
-                         sandbox (default: the desktop's own size)
-    HARBOR_CUA_CAPTURE_COMMAND
-                         shell command run in the sandbox as ``<command> <png>
-                         [<width> <height>]`` to write the screenshot, the size
-                         passed only with HARBOR_CUA_SCREENSHOT_SIZE (default:
-                         ImageMagick's ``import`` and ``convert``)
-    HARBOR_CUA_KEEP_SCREENSHOTS
-                         most screenshots one request carries, the current
-                         one included (default: Harbor's own trimming)
-
-The patches replace private Harbor names; the contract tests pin each one
-against the Harbor fork the README installs.
+They replace private Harbor names, which the contract tests pin against the Harbor fork the README installs.
 """
 
 import asyncio
 import json
-import os
-import re
 import shlex
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 from typing import Any
 
-_NORMALIZED_GRID = 1000
+_GRID = 1000
 _NEEDS_POINT = frozenset(
     {
         "click",
@@ -52,12 +31,67 @@ _NEEDS_POINT = frozenset(
         "type_text_at",
     }
 )
-_coordinate_space_applied = False
+_BROWSER_ACTIONS = frozenset({"zoom", "navigate", "go_back", "go_forward"})
+_BROWSER_PROMPT_LINES = (
+    " zoom, navigate,",
+    '\n    "url": <string, optional, used by navigate>,',
+    '\n    "zoom_region": <[x0, y0, x1, y1] in desktop pixels, optional, used by zoom>,',
+    '\n- For "zoom": provide "zoom_region" as [x0, y0, x1, y1] in desktop pixels.'
+    "\n  The NEXT screenshot is cropped (no resize) to that region, then auto-resets."
+    "\n  Use this to inspect a small UI area at native pixel density.",
+    '\n- For "navigate": provide the destination URL in "url".',
+)
+_applied = False
 
 
-def _env_int(var: str) -> int | None:
-    raw = os.getenv(var)
-    return int(raw) if raw else None
+def apply(*, settle_sec: float, capture_command: str, keep_screenshots: int) -> None:
+    """Patch computer-1 in this process; the first call's settings hold for the process's life."""
+    global _applied
+    if _applied:
+        return
+    _patch_provider()
+    _patch_session(settle_sec=settle_sec, capture_command=capture_command)
+    _patch_screenshot_history(keep=keep_screenshots)
+    _applied = True
+
+
+def _patch_provider() -> None:
+    from harbor.agents.computer_1.providers import generic
+    from harbor.agents.computer_1.providers.base import ModelStep
+    from harbor.agents.computer_1.runtime import CoordinateSpace
+
+    template = (generic._TEMPLATES_DIR / "computer-1-json.txt").read_text()
+    for line in _BROWSER_PROMPT_LINES:
+        if template.count(line) != 1:
+            raise ValueError(f"computer-1's prompt template no longer holds {line!r} exactly once")
+        template = template.replace(line, "")
+    provider_class = generic.GenericJsonProvider
+    from_agent = provider_class.from_agent.__func__
+    parse = provider_class.parse
+
+    def from_agent_on_desktop(cls, agent):
+        provider = from_agent(cls, agent)
+        provider.desktop_width = provider.desktop_height = _GRID
+        provider._prompt_template = template
+        provider.screenshot_format = "png"
+        return provider
+
+    def parse_on_grid(self, llm_response):
+        step = parse(self, llm_response)
+        if step.action is None:
+            return step
+        _read_list_points(step.action, llm_response.content)
+        if missing := _missing_point(step.action):
+            return ModelStep(
+                needs_retry=True,
+                feedback=f'ERROR: a {step.action.type!r} action needs integer {missing}, e.g. "x": 500, "y": 300',
+                llm_response=llm_response,
+            )
+        step.action.source = CoordinateSpace.NORMALIZED_0_999.value
+        return step
+
+    provider_class.from_agent = classmethod(from_agent_on_desktop)
+    provider_class.parse = parse_on_grid
 
 
 def _scalar_pair(action: dict[str, Any], x_key: str, y_key: str) -> tuple[Any, Any]:
@@ -90,119 +124,7 @@ def _missing_point(action) -> str:
     return ""
 
 
-def apply_coordinate_space() -> None:
-    """Patch Harbor's generic computer provider for the coordinate space in ``HARBOR_CUA_COORDINATE_SPACE``."""
-    global _coordinate_space_applied
-    space = os.getenv("HARBOR_CUA_COORDINATE_SPACE", "").strip()
-    if not space or _coordinate_space_applied:
-        return
-    if space != "normalized_0_999":
-        raise ValueError(f"HARBOR_CUA_COORDINATE_SPACE={space!r}; the only supported value is normalized_0_999")
-    from harbor.agents.computer_1.providers.base import ModelStep
-    from harbor.agents.computer_1.providers.generic import GenericJsonProvider
-    from harbor.agents.computer_1.runtime import CoordinateSpace
-
-    from_agent = GenericJsonProvider.from_agent.__func__
-    parse = GenericJsonProvider.parse
-
-    def from_agent_on_grid(cls, agent):
-        provider = from_agent(cls, agent)
-        provider.desktop_width = provider.desktop_height = _NORMALIZED_GRID
-        return provider
-
-    def parse_on_grid(self, llm_response):
-        step = parse(self, llm_response)
-        if step.action is None:
-            return step
-        _read_list_points(step.action, llm_response.content)
-        if missing := _missing_point(step.action):
-            return ModelStep(
-                needs_retry=True,
-                feedback=f'ERROR: a {step.action.type!r} action needs integer {missing}, e.g. "x": 500, "y": 300',
-                llm_response=llm_response,
-            )
-        step.action.source = CoordinateSpace.NORMALIZED_0_999.value
-        return step
-
-    GenericJsonProvider.from_agent = classmethod(from_agent_on_grid)
-    GenericJsonProvider.parse = parse_on_grid
-    _coordinate_space_applied = True
-
-
-_BROWSER_ACTIONS = frozenset({"zoom", "navigate", "go_back", "go_forward"})
-_BROWSER_PROMPT_LINES = (
-    " zoom, navigate,",
-    '\n    "url": <string, optional, used by navigate>,',
-    '\n    "zoom_region": <[x0, y0, x1, y1] in desktop pixels, optional, used by zoom>,',
-    '\n- For "zoom": provide "zoom_region" as [x0, y0, x1, y1] in desktop pixels.'
-    "\n  The NEXT screenshot is cropped (no resize) to that region, then auto-resets."
-    "\n  Use this to inspect a small UI area at native pixel density.",
-    '\n- For "navigate": provide the destination URL in "url".',
-)
-_desktop_applied = False
-
-
-def _screenshot_size() -> tuple[int, int] | None:
-    raw = os.getenv("HARBOR_CUA_SCREENSHOT_SIZE", "").strip()
-    if not raw:
-        return None
-    match = re.fullmatch(r"([1-9]\d*)x([1-9]\d*)", raw)
-    if match is None:
-        raise ValueError(f"HARBOR_CUA_SCREENSHOT_SIZE={raw!r}; expected WIDTHxHEIGHT")
-    return int(match[1]), int(match[2])
-
-
-def _images_in(prompt: Any) -> int:
-    turns = [prompt] if isinstance(prompt, dict) else prompt if isinstance(prompt, list) else []
-    return sum(
-        isinstance(part, dict) and part.get("type") == "image_url"
-        for turn in turns
-        if isinstance(turn, dict) and isinstance(turn.get("content"), list)
-        for part in turn["content"]
-    )
-
-
-def apply_existing_desktop() -> None:
-    """Patch Harbor's computer-1 to drive the desktop its image runs when ``HARBOR_CUA_DESKTOP=existing``."""
-    global _desktop_applied
-    desktop = os.getenv("HARBOR_CUA_DESKTOP", "").strip()
-    if not desktop or _desktop_applied:
-        return
-    if desktop != "existing":
-        raise ValueError(f"HARBOR_CUA_DESKTOP={desktop!r}; the only supported value is existing")
-    settle_sec = float(os.getenv("HARBOR_CUA_SETTLE_SEC", "2.0"))
-    size = _screenshot_size()
-    capture = os.getenv("HARBOR_CUA_CAPTURE_COMMAND", "").strip() or None
-    keep = _env_int("HARBOR_CUA_KEEP_SCREENSHOTS")
-    if keep is not None and keep < 1:
-        raise ValueError("HARBOR_CUA_KEEP_SCREENSHOTS must be at least 1: the request needs the current screen")
-    _patch_desktop_prompt()
-    _patch_desktop_session(settle_sec=settle_sec, size=size, capture=capture)
-    if keep is not None:
-        _patch_screenshot_history(keep=keep)
-    _desktop_applied = True
-
-
-def _patch_desktop_prompt() -> None:
-    from harbor.agents.computer_1.providers import generic
-
-    template = (generic._TEMPLATES_DIR / "computer-1-json.txt").read_text()
-    for line in _BROWSER_PROMPT_LINES:
-        if template.count(line) != 1:
-            raise ValueError(f"computer-1's prompt template no longer holds {line!r} exactly once")
-        template = template.replace(line, "")
-    from_agent = generic.GenericJsonProvider.from_agent.__func__
-
-    def from_agent_on_desktop(cls, agent):
-        provider = from_agent(cls, agent)
-        provider._prompt_template = template
-        provider.screenshot_format = "png"
-        return provider
-
-    generic.GenericJsonProvider.from_agent = classmethod(from_agent_on_desktop)
-
-
-def _patch_desktop_session(*, settle_sec: float, size: tuple[int, int] | None, capture: str | None) -> None:
+def _patch_session(*, settle_sec: float, capture_command: str) -> None:
     from harbor.agents.computer_1 import runtime
 
     session = runtime.Computer1Session
@@ -245,16 +167,11 @@ def _patch_desktop_session(*, settle_sec: float, size: tuple[int, int] | None, c
         if PurePosixPath(target).suffix.lower() != ".png":
             raise ValueError(f"a desktop session writes PNG screenshots, not {target!r}")
         png = shlex.quote(f"{runtime._SCREENSHOT_DIR}/latest.png")
-        if capture:
-            grab = f"{capture} {png}" + (f" {size[0]} {size[1]}" if size else "")
-        else:
-            resize = f"; convert {png} -resize {size[0]}x{size[1]}! {png}" if size else ""
-            grab = f"import -window root {png}{resize}"
         # set -e stops before the cp, so a failed capture never hands back the previous screen
         script = (
             f"set -e; export DISPLAY={runtime._DEFAULT_DISPLAY}; "
             f"mkdir -p {shlex.quote(runtime._SCREENSHOT_DIR)} {shlex.quote(str(PurePosixPath(target).parent))}; "
-            f"{grab}; cp {png} {shlex.quote(target)}"
+            f"{capture_command} {png}; cp {png} {shlex.quote(target)}"
         )
         await self._exec(
             runtime._bash_inline(script), timeout_sec=max(30, self._request_timeout_sec), label="screenshot"
@@ -267,6 +184,16 @@ def _patch_desktop_session(*, settle_sec: float, size: tuple[int, int] | None, c
     session._recover_chromium_if_needed = no_recovery
     session.execute = execute_and_settle
     session.fetch_screenshot = fetch_screenshot
+
+
+def _images_in(prompt: Any) -> int:
+    turns = [prompt] if isinstance(prompt, dict) else prompt if isinstance(prompt, list) else []
+    return sum(
+        isinstance(part, dict) and part.get("type") == "image_url"
+        for turn in turns
+        if isinstance(turn, dict) and isinstance(turn.get("content"), list)
+        for part in turn["content"]
+    )
 
 
 def _patch_screenshot_history(*, keep: int) -> None:

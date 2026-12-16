@@ -15,7 +15,6 @@ screenshot command in /opt/lite-eval/bin. Launch with ``HARBOR_ENV_KWARGS='{"pre
 import argparse
 import base64
 import json
-import os
 import pathlib
 import sys
 import time
@@ -103,20 +102,22 @@ def main() -> int:
     parser.add_argument("--memory-mb", type=int, default=8192)
     args = parser.parse_args()
 
-    # the key the Harbor example provisions by file, where the SDK reads only its env var
+    # the key the trials use, which the Harbor example may provision as a file the SDK never reads
     spec = PROVIDER_CREDENTIALS["e2b"]
     (key_var,) = spec["key_env_vars"]
-    os.environ[key_var] = resolve_provider_api_key(key_var, spec["file_env_var"], spec["default_path"])
+    api_key = resolve_provider_api_key(key_var, spec["file_env_var"], spec["default_path"])
 
     print(f"building {args.name}: {IMAGE}, cua-lite {CUA_LITE}, osworld {OSWORLD}", flush=True)
     started = time.time()
-    info = Template.build_in_background(_template(), args.name, cpu_count=args.cpu, memory_mb=args.memory_mb)
+    info = Template.build_in_background(
+        _template(), args.name, cpu_count=args.cpu, memory_mb=args.memory_mb, api_key=api_key
+    )
     print(f"template {info.template_id} build {info.build_id}", flush=True)
     offset, status = 0, None
     while True:
         time.sleep(10)
         try:
-            status = Template.get_build_status(info, logs_offset=offset)
+            status = Template.get_build_status(info, logs_offset=offset, api_key=api_key)
         except Exception as e:  # a poll is retried; only the build's own status ends the wait
             print(f"status poll failed, retrying: {type(e).__name__}: {e}", flush=True)
             continue

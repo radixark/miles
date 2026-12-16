@@ -1,44 +1,47 @@
-"""GRPO for Qwen3.8-27B as a computer-use agent: Harbor's computer-1 drives a desktop sandbox, one screenshot per turn.
+"""GRPO for Qwen3.8-27B as a computer-use agent: Harbor's computer-1 works a Lite.OSWorld desktop, one screenshot a turn.
 
-Each rollout runs one Harbor trial in-process (``cua_agent_function.run``): computer-1 reads the screen, the
-policy answers with one JSON action clicking on Qwen's 0..999 grid, and the task's verifier scores the end state.
-The screenshots reach the trainer as session images: the tree session server keeps them in token space, SGLang
-expands them, and every trainer rank rebuilds the same tensors from the media they share.
+Each rollout is one Harbor trial (``cua_agent_function.run``): computer-1 shows the policy the screen, the policy
+answers with one JSON action, and the task's own evaluator scores the desktop's end state. The screenshots reach
+the trainer as session images: the tree session server keeps them in token space, SGLang expands them, and every
+trainer rank rebuilds the same tensors from the media files.
 
-The defaults are the validated Lite.OSWorld recipe (see README): thinking off, 30 turns, replies up to 1,024
-tokens in a 32k window, 32 prompts x 8 samples per rollout and two optimizer steps on each, lr 1e-6, TIS, no KL.
+The defaults are the validated recipe (README): thinking off, 30 turns, replies of up to 1,024 tokens in a 32k
+window, 32 prompts x 8 samples per rollout with two optimizer steps, lr 1e-6, TIS, no KL, on one 8-GPU node.
 
-Needs: the Harbor fork and a sandbox backend (``examples/experimental/harbor/README.md``), Harbor task dirs whose
-image runs the desktop, and a JSONL whose rows carry ``prompt`` and ``metadata.instance_id``; ``lite_osworld/``
-builds the template, task dirs and JSONL files of the validated recipe.
+Needs the Harbor install and sandbox backend of ``examples/experimental/harbor``, and the desktop template, task
+dirs and JSONL files that ``lite_osworld/`` builds.
 
 Args:
-    --prompt-data: Training JSONL, one row per task.
-    --eval-prompt-data: Held-out JSONL, evaluated every ``--eval-interval`` rollouts (none when empty).
-    --harbor-tasks-dir: One Harbor task dir per ``metadata.instance_id``.
-    --harbor-env-type: Harbor environment type the sandboxes run on (``e2b``, ``agentenv``, ``daytona``, ...).
-    --agent-worker: URL of an agent worker running the trials off the GPU box (README section "Agent worker").
-    --media-dir: Directory every engine and trainer rank reads; ``--inline-media`` carries the images instead.
-    --skip-prepare: Skip downloading the model into ``--model-dir``.
+    --prompt-data / --eval-prompt-data: training and held-out JSONL (no evaluation when the latter is empty).
+    --harbor-tasks-dir: one Harbor task dir per ``metadata.instance_id``.
+    --harbor-env-type: the sandbox backend (``e2b`` for E2B or AgentENV).
+    --max-response-len / --max-seq-len / --max-turns: the reply cap, window and turn cap, for trainer and agent alike.
+    --agent-worker: URL of an agent worker that runs the trials off the GPU box.
+    --media-dir / --inline-media: where the screenshots go between engines and trainer.
+    --skip-prepare: skip downloading the model into ``--model-dir``.
 
-Example (the README's launch section has the full environment):
-    HARBOR_ENV_TYPE=e2b HARBOR_CUA_DESKTOP=existing python examples/experimental/cua/run_qwen3_8_27b_cua.py \\
-        --eval-prompt-data /root/datasets/cua/eval.libreoffice.jsonl \\
-        --harbor-tasks-dir /root/datasets/cua/tasks --session-server-external-host "$HEAD_NODE_ADDRESS"
+Example:
+    HARBOR_ENV_TYPE=e2b python examples/experimental/cua/run_qwen3_8_27b_cua.py \\
+        --eval-prompt-data /root/datasets/cua/eval.libreoffice.jsonl --session-server-external-host "$HEAD_NODE_ADDRESS"
 """
 
 import os
 import shlex
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 import typer
-from cua_launch import METADATA_KEY, cua_env_vars, cua_pythonpath_dirs, cua_train_args, preflight_task_dirs
 
 from miles.utils.external_utils import command_utils
 
+CUA_DIR = Path(__file__).resolve().parent
+# the Harbor example's modules import each other by bare name, as its own launcher runs them
+sys.path.insert(0, str(CUA_DIR.parent / "harbor"))
+import launch_common  # noqa: E402
+
 MODEL_NAME = "Qwen3.8-27B"
 MEGATRON_MODEL_TYPE = "qwen3.8-27B"
-# the TITO family of the Qwen3.8 chat template
 TITO_MODEL = "qwen38small"
 
 
@@ -50,31 +53,26 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     megatron_path: str = "/root/Megatron-LM"
     skip_prepare: bool = False
 
-    # Data
     prompt_data: str = "/root/datasets/cua/train.libreoffice.jsonl"
     eval_prompt_data: str = ""
-
-    # Training
     num_rollout: int = 30
     rollout_batch_size: int = 32
     n_samples_per_prompt: int = 8
     num_steps_per_rollout: int = 2
-    # one reply's token cap, and the window a trial's whole conversation must fit
     max_response_len: int = 1024
     max_seq_len: int = 32768
+    max_turns: int = 30
     max_tokens_per_gpu: int = 8192
     eval_interval: int = 5
     n_samples_per_eval_prompt: int = 8
     save_interval: int = 5
-    extra_args: str = ""
-
-    # Session images: a directory every engine and trainer rank reads, or inline in the session
     media_dir: str = ""
     inline_media: bool = False
+    extra_args: str = ""
 
-    # Harbor (see examples/experimental/harbor/harbor_agent_function.py for what each does)
+    # read by the Harbor example's launcher wiring; see examples/experimental/harbor/harbor_agent_function.py
     harbor_env_type: str = os.environ.get("HARBOR_ENV_TYPE", "")
-    harbor_env_kwargs: str = os.environ.get("HARBOR_ENV_KWARGS", "")
+    harbor_env_kwargs: str = os.environ.get("HARBOR_ENV_KWARGS", '{"prebuilt_template_id": "miles-lite-osworld"}')
     harbor_tasks_dir: str = os.environ.get("HARBOR_TASKS_DIR", "/root/datasets/cua/tasks")
     harbor_trials_dir: str = os.environ.get("HARBOR_TRIALS_DIR", "/tmp/harbor_trials")
     agent_model_name: str = os.environ.get("AGENT_MODEL_NAME", "model")
@@ -84,17 +82,12 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     modal_config_file: str = os.environ.get("MODAL_CONFIG_PATH", "")
     novita_api_key_file: str = os.environ.get("NOVITA_API_KEY_FILE", "")
 
-    # computer-1 (see cua_agent_function.py and computer_1_patches.py)
-    max_turns: int = int(os.environ.get("HARBOR_AGENT_MAX_ITERATIONS", "30"))
-    coordinate_space: str = os.environ.get("HARBOR_CUA_COORDINATE_SPACE", "normalized_0_999")
-
     session_server_workers: int = 4
     session_server_external_host: str = ""
     agent_worker: str = ""
-    miles_host_ip: str = os.environ.get("MILES_HOST_IP", "")
 
 
-# what the launcher tells both the trainer and computer-1, so an override of one side alone is refused
+# the launcher hands these to the trainer and to computer-1 alike, so an override of one side is refused
 _SHARED_WITH_THE_AGENT = {
     "--max-seq-len": "--max-seq-len",
     "--rollout-max-response-len": "--max-response-len",
@@ -115,28 +108,23 @@ def _check_overrides(args: ScriptArgs) -> None:
             )
 
 
-def _media_dir(args: ScriptArgs) -> str:
-    if args.inline_media:
-        if args.media_dir:
-            raise ValueError("--media-dir and --inline-media are alternatives: pick one way to carry the screenshots")
-        return ""
-    return args.media_dir or f"{args.output_dir}/{args.run_id}/media"
+def _media_args(args: ScriptArgs) -> str:
+    if not args.inline_media:
+        return f"--shared-media-dir {args.media_dir or f'{args.output_dir}/{args.run_id}/media'} "
+    if args.media_dir:
+        raise ValueError("--media-dir and --inline-media are alternatives: pick one way to carry the screenshots")
+    return "--inline-media "
 
 
 def _worker_env(args: ScriptArgs) -> dict[str, str]:
-    env = cua_env_vars(args, agent_worker=bool(args.agent_worker))
-    # the launcher's values win over the same vars exported in its shell, which seed their defaults
-    env.update(
-        {
-            "AGENT_MAX_INPUT_TOKENS": str(args.max_seq_len),
-            "AGENT_MAX_OUTPUT_TOKENS": str(args.max_response_len),
-            "HARBOR_AGENT_MAX_ITERATIONS": str(args.max_turns),
-            "HARBOR_CUA_COORDINATE_SPACE": args.coordinate_space,
-        }
-    )
-    if args.miles_host_ip:
-        env["MILES_HOST_IP"] = args.miles_host_ip
-    return env
+    """The Harbor example's worker env, this launcher's limits, and any HARBOR_CUA_* the shell sets."""
+    return {
+        **launch_common.harbor_env_vars(args, agent_worker=bool(args.agent_worker)),
+        **{var: value for var, value in os.environ.items() if var.startswith("HARBOR_CUA_") and value.strip()},
+        "AGENT_MAX_INPUT_TOKENS": str(args.max_seq_len),
+        "AGENT_MAX_OUTPUT_TOKENS": str(args.max_response_len),
+        "HARBOR_AGENT_MAX_ITERATIONS": str(args.max_turns),
+    }
 
 
 def prepare(args: ScriptArgs):
@@ -164,7 +152,7 @@ def execute(args: ScriptArgs):
     rollout_args = (
         f"--prompt-data {args.prompt_data} "
         "--input-key prompt "
-        f"--metadata-key {METADATA_KEY} "
+        f"--metadata-key {launch_common.METADATA_KEY} "
         "--apply-chat-template "
         """--apply-chat-template-kwargs '{"enable_thinking": false}' """
         "--rollout-shuffle "
@@ -191,12 +179,34 @@ def execute(args: ScriptArgs):
         else ""
     )
 
-    agent_args = cua_train_args(
-        tito_model=TITO_MODEL,
-        session_server_workers=args.session_server_workers,
-        shared_media_dir=_media_dir(args),
-        session_server_external_host=args.session_server_external_host,
-        agent_worker=args.agent_worker,
+    # The reward hook and metrics come from the agent-server example, as in the Harbor example.
+    agent_args = (
+        "--custom-generate-function-path miles.rollout.generate_hub.agentic_tool_call.generate "
+        "--custom-agent-function-path cua_agent_function.run "
+        "--custom-rm-path generate.reward_func "
+        "--rollout-function-path generate.RolloutFn "
+        "--dynamic-sampling-filter-path miles.rollout.filter_hub.common_filters.apply_aborted_filter "
+        f"--tito-model {TITO_MODEL} "
+        "--session-server-port 30000 "
+        f"--session-server-workers {args.session_server_workers} "
+        + (
+            f"--session-server-external-host {args.session_server_external_host} "
+            if args.session_server_external_host
+            else ""
+        )
+        + (
+            f"--custom-agent-function-mode worker --custom-agent-function-worker {args.agent_worker} "
+            if args.agent_worker
+            else ""
+        )
+    )
+
+    # Screenshots ride the tree session server in token space; SGLang expands them, the trainer rebuilds them.
+    session_image_args = (
+        "--use-session-server v2 "
+        "--multimodal-token-space-processing "
+        "--sglang-enable-token-space-processor "
+        f"{_media_args(args)}"
     )
 
     grpo_args = (
@@ -255,6 +265,7 @@ def execute(args: ScriptArgs):
         f"{rollout_args} "
         f"{eval_args} "
         f"{agent_args} "
+        f"{session_image_args} "
         f"{grpo_args} "
         f"{optimizer_args} "
         f"{command_utils.get_default_wandb_args(__file__, run_id=args.run_id)} "
@@ -266,7 +277,7 @@ def execute(args: ScriptArgs):
 
     if not args.agent_worker:  # the worker host reads its own task dirs
         for data in filter(None, (args.prompt_data, args.eval_prompt_data)):
-            preflight_task_dirs(data, args.harbor_tasks_dir)
+            launch_common.preflight_task_dirs(data, args.harbor_tasks_dir)
     U.execute_train(
         train_args=train_args,
         config=args,
@@ -274,7 +285,7 @@ def execute(args: ScriptArgs):
         megatron_model_type=MEGATRON_MODEL_TYPE,
         megatron_path=args.megatron_path,
         extra_env_vars=_worker_env(args),
-        extra_python_paths=cua_pythonpath_dirs(),
+        extra_python_paths=[str(CUA_DIR), *launch_common.agentic_pythonpath_dirs()],
     )
 
 
