@@ -7,6 +7,8 @@ import types
 import launch_common
 import pytest
 import run_qwen3_8_27b_cua as launcher
+import typer
+from typer.testing import CliRunner
 
 from miles.utils.external_utils import command_utils
 
@@ -108,6 +110,23 @@ def test_the_shell_cannot_set_a_different_agent_limit(launch, monkeypatch):
     monkeypatch.setenv("HARBOR_AGENT_MAX_ITERATIONS", "12")
     with pytest.raises(ValueError, match="the shell sets HARBOR_AGENT_MAX_ITERATIONS.*--max-turns instead"):
         launch()
+
+
+def test_a_bad_override_stops_the_cli_before_the_model_download(monkeypatch):
+    commands = []
+    monkeypatch.setattr(
+        launcher.ScriptArgs,
+        "create_backend",
+        lambda self: types.SimpleNamespace(exec_command_cpu=commands.append, execute_train=commands.append),
+    )
+    monkeypatch.setenv("HARBOR_AGENT_MAX_ITERATIONS", "12")
+    app = typer.Typer()
+    app.command()(launcher.main)
+
+    result = CliRunner().invoke(app, ["--harbor-env-type", "e2b"])
+
+    assert isinstance(result.exception, ValueError) and "--max-turns" in str(result.exception)
+    assert commands == []
 
 
 def test_other_overrides_reach_train_py_and_the_workers(launch, monkeypatch):

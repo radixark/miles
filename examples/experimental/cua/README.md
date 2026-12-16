@@ -112,8 +112,8 @@ rollouts on the 369 training tasks, held-out success on the 117 OSWorld tasks (8
 That run is evidence for the recipe, not for this launcher, which has not yet been run end to end. Its command line
 differed from this launcher's in these ways:
 
-- It dropped prompt groups whose rewards were all equal, where this launcher drops only groups with an aborted trial,
-  as Miles always does.
+- It dropped prompt groups whose rewards were all equal. This launcher keeps them, with only Miles's default filters
+  (aborted trials, missing rewards).
 - It pruned the training pool to 94 tasks after rollout 15.
 - It used rollout seed 2870 (the default is 42).
 - It passed `--use-miles-router`, `--rollout-health-check-timeout 30`, `--sglang-server-concurrency 32` and fixed

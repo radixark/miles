@@ -306,6 +306,7 @@ def execute(args: ScriptArgs):
 
 @command_utils.dataclass_cli
 def main(args: ScriptArgs):
+    _check_overrides(args)
     if not args.skip_prepare:
         prepare(args)
     execute(args)
