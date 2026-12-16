@@ -1,3 +1,4 @@
+import dataclasses
 import itertools
 import logging
 import re
@@ -39,8 +40,24 @@ class _ExpertBatch:
 
 
 class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
-    # Lower bound: TP/ETP/EP are always gathered; PP follows the requirement.
-    forced_placement = WeightUpdatePlacement(gather_pp=False)
+    # Lower bound: TP/ETP are always gathered; PP and EP follow the requirement.
+    forced_placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False)
+
+    @classmethod
+    def build(cls, args, model, *, required_placement, model_name, quantization_config):
+        parallel = get_parallel_state()
+        # An expert is whole only after the ETP gather, and then on every rank of its ETP group; after a PP gather
+        # every rank of a PP group holds every stage's experts. Either way which rank would yield an expert is not
+        # defined, so the experts are gathered across EP as well.
+        if parallel.etp.size > 1 or (required_placement.gather_pp and parallel.pp.size > 1):
+            required_placement = dataclasses.replace(required_placement, gather_ep=True)
+        return super().build(
+            args,
+            model,
+            required_placement=required_placement,
+            model_name=model_name,
+            quantization_config=quantization_config,
+        )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -69,7 +86,9 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             assert (
                 combined is not None and combined.size == ep_size * edp.size
             ), "The combined TP/DP/CP group must cover all EP/EDP ranks"
-            groups = ([parallel.pp] if self.placement.gather_pp else []) + [combined]
+            groups = ([parallel.pp] if self.placement.gather_pp else []) + (
+                [combined] if self.placement.gather_ep else []
+            )
             # Pack each owner's share first so a round can quantize on every EDP
             # replica, even when the complete local expert set spans many batches.
             dequantize_mxfp4 = not (
@@ -77,7 +96,10 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
             )
             owner_batches = [
                 _pack_param_infos_by_size(
-                    self.args, infos, size_multiplier=ep_size * edp.size, dequantize_mxfp4=dequantize_mxfp4
+                    self.args,
+                    infos,
+                    size_multiplier=ep_size * edp.size if self.placement.gather_ep else 1,
+                    dequantize_mxfp4=dequantize_mxfp4,
                 )
                 for infos in owner_infos
             ]
@@ -108,7 +130,9 @@ class HfWeightIteratorDirect(MegatronHfWeightIteratorBase):
         for batch in self._expert_batches:
             if self._convert_experts_before_gather:
                 units = self._convert_and_gather_expert_batch(batch, weights)
-                if materialize:
+                # Without the EP gather these are the experts only this rank holds: it yields them whether or
+                # not it takes the gathered tensors.
+                if materialize or not self.placement.gather_ep:
                     yield from units
                 del units
             else:
