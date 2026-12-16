@@ -577,6 +577,17 @@ def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
         datasets_config = []
 
     eval_datasets = build_eval_dataset_configs(args, datasets_config, defaults)
+    run_rm_path = getattr(  # config-access-exempt: still a path string before custom hooks resolve
+        args.custom_rm_path, "path", args.custom_rm_path
+    )
+    for dataset in eval_datasets:
+        if dataset.custom_rm_path not in (None, run_rm_path) and _compute_config_class(
+            load_function(dataset.custom_rm_path), path=dataset.custom_rm_path
+        ):
+            raise ValueError(
+                f"--eval-config dataset {dataset.name!r}: custom_rm_path {dataset.custom_rm_path} "
+                "declares its own config, which a per-sample reward_spec cannot carry; set it as --custom-rm-path"
+            )
     if eval_datasets:
         args.eval_prompt_data = [item for dataset in eval_datasets for item in (dataset.name, dataset.path)]
     else:
@@ -2681,6 +2692,9 @@ def hf_validate_args(args, hf_config):
     # MiniMax-M3 names the dense width dense_intermediate_size and the expert width intermediate_size
     if hasattr(hf_config, "dense_intermediate_size"):  # config-access-exempt: model-specific key
         dense_ffn_key, moe_ffn_key = "dense_intermediate_size", "intermediate_size"
+    # Ergo's intermediate_size is the SwiGLU width of its dense flavor; the MoE flavor's dense block has its own
+    elif hf_config.model_type == "ergo":
+        dense_ffn_key, moe_ffn_key = "first_dense_intermediate_size", "moe_intermediate_size"
     else:
         dense_ffn_key, moe_ffn_key = "intermediate_size", "moe_intermediate_size"
     for hf_config_name, megatron_config_name, compare_fn in [
