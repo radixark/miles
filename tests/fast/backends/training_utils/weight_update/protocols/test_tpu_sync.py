@@ -682,6 +682,11 @@ def test_return_after_d2h_owns_session_and_overlaps_sync2() -> None:
             "resume",
         ]
 
+        sync1_metrics = protocol.pop_metrics()
+        assert "tpu_sync/total_transfer_s" in sync1_metrics
+        assert "tpu_sync/d2h_net_s" in sync1_metrics
+        assert "tpu_sync/engine_install_s" in sync1_metrics
+
         eng.session_events.clear()
         # Sync #2: returns right after d2h() + unbind while background transfer is still blocked.
         _run_sync(protocol, buckets, version=2)
@@ -711,9 +716,19 @@ def test_return_after_d2h_owns_session_and_overlaps_sync2() -> None:
             "resume",
         ]
         metrics = protocol.pop_metrics()
+        assert "tpu_sync/exposed_s" in metrics
         assert "tpu_sync/d2h_s" in metrics
         assert "tpu_sync/wait_prev_s" in metrics
+        assert "tpu_sync/bg_pause_s" in metrics
+        assert "tpu_sync/bg_prepare_receive_s" in metrics
+        assert "tpu_sync/bg_xfer_s" in metrics
+        assert "tpu_sync/bg_install_s" in metrics
+        assert "tpu_sync/bg_finalize_s" in metrics
         assert "tpu_sync/bg_total_s" in metrics
+        # Async metrics must not collide with synchronous blocking keys.
+        assert "tpu_sync/total_transfer_s" not in metrics
+        assert "tpu_sync/d2h_net_s" not in metrics
+        assert "tpu_sync/engine_install_s" not in metrics
 
 
 def test_return_after_d2h_pauses_after_transfer_when_staging_kept_resident() -> None:

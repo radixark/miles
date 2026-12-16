@@ -377,7 +377,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                     "tpu_sync/iter_local_s": t_iter - t0,
                     "tpu_sync/bind_s": t_bind - t_iter,
                     "tpu_sync/d2h_s": t_d2h - t_bind,
-                    "tpu_sync/total_transfer_s": exposed_s,
+                    "tpu_sync/exposed_s": exposed_s,
                 }
             )
             logger.info(
@@ -425,9 +425,9 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                     sync_uuid,
                     bg_total_s,
                     timings.get("tpu_sync/bg_pause_s", 0.0),
-                    timings.get("tpu_sync/prepare_receive_s", 0.0),
-                    timings.get("tpu_sync/d2h_net_s", 0.0),
-                    timings.get("tpu_sync/engine_install_s", 0.0),
+                    timings.get("tpu_sync/bg_prepare_receive_s", 0.0),
+                    timings.get("tpu_sync/bg_xfer_s", 0.0),
+                    timings.get("tpu_sync/bg_install_s", 0.0),
                     timings.get("tpu_sync/bg_finalize_s", 0.0),
                 )
             except BaseException as exc:  # noqa: BLE001
@@ -578,7 +578,8 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                     },
                     flush_cache=False,
                 )
-                timings["tpu_sync/engine_install_s"] = time.perf_counter() - t_inst0
+                install_key = "tpu_sync/bg_install_s" if skip_d2h else "tpu_sync/engine_install_s"
+                timings[install_key] = time.perf_counter() - t_inst0
 
             t_fin0 = time.perf_counter()
             post_updaters = [u for u in healthy if not u.is_errored]
@@ -606,16 +607,17 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         sync_uuid: int,
         skip_d2h: bool,
     ) -> tuple[list, dict[str, float], tuple[str, ...] | None]:
-        timings: dict[str, float] = {
-            "tpu_sync/init_receiver_s": 0.0,
-            "tpu_sync/prepare_receive_s": 0.0,
-        }
+        prep_key = "tpu_sync/bg_prepare_receive_s" if skip_d2h else "tpu_sync/prepare_receive_s"
+        xfer_key = "tpu_sync/bg_xfer_s" if skip_d2h else "tpu_sync/d2h_net_s"
+        timings: dict[str, float] = {prep_key: 0.0}
+        if not skip_d2h:
+            timings["tpu_sync/init_receiver_s"] = 0.0
         updaters = [u for u in self.cell_updaters_of_cell_id.values() if not u.is_errored]
         if not updaters:
             raise RuntimeError("[tpu-sync] no healthy rollout engines available for weight sync")
         transfer_cell_ids = tuple(u.cell_id for u in updaters)
         ok, xfer_s = self._run_controller_transfer(updaters=updaters, sync_uuid=sync_uuid, skip_d2h=skip_d2h)
-        timings["tpu_sync/d2h_net_s"] = xfer_s
+        timings[xfer_key] = xfer_s
         return updaters, timings, transfer_cell_ids if ok else None
 
     def _run_controller_transfer(self, *, updaters: list, sync_uuid: int, skip_d2h: bool) -> tuple[bool, float]:
@@ -688,7 +690,12 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             )
             self._receivers_registered = True
             just_initialized = True
-        timings["tpu_sync/init_receiver_s"] = time.perf_counter() - t_init0
+        if not skip_d2h:
+            timings["tpu_sync/init_receiver_s"] = time.perf_counter() - t_init0
+
+        prep_key = "tpu_sync/bg_prepare_receive_s" if skip_d2h else "tpu_sync/prepare_receive_s"
+        xfer_key = "tpu_sync/bg_xfer_s" if skip_d2h else "tpu_sync/d2h_net_s"
+        install_key = "tpu_sync/bg_install_s" if skip_d2h else "tpu_sync/engine_install_s"
 
         t_prep0 = time.perf_counter()
         if self._release_staging_hbm and not just_initialized:
@@ -698,11 +705,11 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                 lambda updater: {"sync_uuid": sync_uuid},
                 flush_cache=False,
             )
-        timings["tpu_sync/prepare_receive_s"] = time.perf_counter() - t_prep0
+        timings[prep_key] = time.perf_counter() - t_prep0
 
         transfer_cell_ids = tuple(u.cell_id for u in updaters)
         ok, xfer_s = self._run_controller_transfer(updaters=updaters, sync_uuid=sync_uuid, skip_d2h=skip_d2h)
-        timings["tpu_sync/d2h_net_s"] = xfer_s
+        timings[xfer_key] = xfer_s
         if not ok:
             return timings, None
 
@@ -716,7 +723,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             },
             flush_cache=False,
         )
-        timings["tpu_sync/engine_install_s"] = time.perf_counter() - t_inst0
+        timings[install_key] = time.perf_counter() - t_inst0
         return timings, transfer_cell_ids
 
 
