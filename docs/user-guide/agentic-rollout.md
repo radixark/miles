@@ -24,7 +24,8 @@ per item. The session keeps each turn as the
 expanded IDs SGLang returned for it, merges the next turn onto them, sets `mm_token_expansion_start_len` to the
 length it keeps, and SGLang expands the placeholders after it. The collected sample carries the expanded tokens and the media references
 (`multimodal_inputs`); the trainer rebuilds the processor inputs from them. Without the flag, a request with
-media is refused with a 400. The retry picker compares the prompts' media as well as their tokens. Needs an
+media is refused with a 400. With `--tito-model qwen3_vl`, the server counts each new image's tokens and refuses a
+turn whose expanded prompt differs from its own expansion. The retry picker compares the prompts' media as well as their tokens. Needs an
 SGLang whose chat endpoint keeps the message media of an `input_ids` request at `mm_token_expansion_start_len` 0.
 
 </Warning>

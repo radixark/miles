@@ -151,6 +151,7 @@ class TestConfigToArgv:
             multimodal_token_space_processing=True,
             shared_media_dir="/shared/media",
             inline_media=False,
+            image_process_config={"max_pixels": 1003520},
         )
         assert parse_config_argv(SessionServerConfig, config_to_argv(session_config)) == session_config
 

@@ -23,6 +23,7 @@ from miles.backends.megatron_utils.megatron_config import MegatronConfig
 from miles.rollout.session.config import compute_session_server_config
 from miles.rollout.session.samples.codec import COMPUTED_FIELDS_V2, decode_samples_and_merge_input_sample
 from miles.rollout.session.server import SessionServer
+from miles.utils.chat_template_utils import resolve_fixed_chat_template
 from miles.utils.http_utils import find_available_port
 from miles.utils.media_refs import collect_media_refs, release_run_media, stored_media_refs
 from miles.utils.processing_utils import load_processor, load_tokenizer
@@ -32,6 +33,11 @@ from miles.utils.types import Sample
 register_cpu_ci(est_time=50, suite="stage-b-cpu", labels=["rollout"])
 
 CHECKPOINT = "Qwen/Qwen3-VL-2B-Instruct"
+QWEN38 = {
+    "hf_checkpoint": "Qwen/Qwen3.8-27B",
+    "tito_model": "qwen38small",
+    "chat_template_path": resolve_fixed_chat_template("qwen38small")[0],
+}
 
 
 def load_vlm(checkpoint: str, chat_template_path: str | None = None) -> SimpleNamespace:
@@ -40,13 +46,21 @@ def load_vlm(checkpoint: str, chat_template_path: str | None = None) -> SimpleNa
         pytest.skip(f"{checkpoint} processor unavailable")
     tokenizer = load_tokenizer(checkpoint, chat_template_path=chat_template_path, trust_remote_code=True)
     return SimpleNamespace(
-        processor=processor, tokenizer=tokenizer, pad_id=tokenizer.convert_tokens_to_ids(processor.image_token)
+        processor=processor,
+        tokenizer=tokenizer,
+        pad_id=tokenizer.convert_tokens_to_ids(processor.image_token),
+        video_pad_id=tokenizer.convert_tokens_to_ids(processor.video_token),
     )
 
 
 @pytest.fixture(scope="module")
 def vlm():
     return load_vlm(CHECKPOINT)
+
+
+@pytest.fixture(scope="module")
+def qwen38():
+    return load_vlm(QWEN38["hf_checkpoint"], QWEN38["chat_template_path"])
 
 
 def png(width: int, height: int, color: tuple[int, int, int]) -> bytes:
@@ -66,8 +80,10 @@ def user_turn(payload: bytes | None, text: str, mime_type: str = "image/png") ->
 class TokenSpaceChatBackend:
     """An engine that expands each image placeholder after mm_token_expansion_start_len as its processor does."""
 
-    def __init__(self, vlm):
+    def __init__(self, vlm, *, count_bias_on_call: dict[int, int] | None = None, image_kwargs: dict | None = None):
         self.vlm = vlm
+        self.image_kwargs = image_kwargs or {}
+        self.count_bias_on_call = count_bias_on_call or {}
         self.calls: list[dict[str, Any]] = []
         self.host = "127.0.0.1"
         self.port = find_available_port(32000)
@@ -98,7 +114,7 @@ class TokenSpaceChatBackend:
         image_processor = self.vlm.processor.image_processor
         source = io.BytesIO(base64.b64decode(ref.partition(",")[2])) if ref.startswith("data:") else ref
         with Image.open(source) as handle:
-            grid = image_processor(images=[handle.convert("RGB")], return_tensors="pt")
+            grid = image_processor(images=[handle.convert("RGB")], return_tensors="pt", **self.image_kwargs)
         return int(grid["image_grid_thw"][0].prod()) // image_processor.merge_size**2
 
     def _expand(self, payload: dict) -> list[int]:
@@ -108,10 +124,16 @@ class TokenSpaceChatBackend:
         start = payload["mm_token_expansion_start_len"]
         images = (stored_media_refs(payload["messages"]) or {}).get("images", [])
         tail = prompt[start:]
-        counts = iter([self._count(path) for path in images[len(images) - tail.count(self.vlm.pad_id) :]])
+        bias = self.count_bias_on_call.get(len(self.calls) - 1, 0)
+        counts = iter([self._count(path) + bias for path in images[len(images) - tail.count(self.vlm.pad_id) :]])
         expanded = []
         for token_id in tail:
-            expanded.extend([token_id] * next(counts) if token_id == self.vlm.pad_id else [token_id])
+            if token_id == self.vlm.pad_id:
+                expanded.extend([token_id] * next(counts))
+            elif token_id == self.vlm.video_pad_id:
+                expanded.extend([token_id] * VIDEO_TOKENS)
+            else:
+                expanded.append(token_id)
         return prompt[:start] + expanded
 
     def _reply(self, payload: dict) -> dict:
@@ -151,7 +173,7 @@ def server_args(shared_media_dir: Path, **extra) -> dict[str, Any]:
         "use_output_store": False,
         "rollout_top_logprobs_num": 0,
         "rollout_sampling_logprobs_mode": "selected",
-        "sglang": make_sglang_config(speculative_algorithm=None),
+        "sglang": make_sglang_config(speculative_algorithm=None, mm_process_config=None),
         "num_layers": None,
         "raw_megatron": MegatronConfig(trainers=[], base_args={}),
         "save_debug_trajectory_data": None,
@@ -175,8 +197,15 @@ def server_args(shared_media_dir: Path, **extra) -> dict[str, Any]:
 
 
 @contextmanager
-def session_server(vlm, shared_media_dir: Path, *, backend: TokenSpaceChatBackend | None = None, **extra):
-    backend = backend or TokenSpaceChatBackend(vlm)
+def session_server(
+    vlm,
+    shared_media_dir: Path,
+    *,
+    count_bias_on_call: dict[int, int] | None = None,
+    engine_image_kwargs: dict | None = None,
+    **extra,
+):
+    backend = TokenSpaceChatBackend(vlm, count_bias_on_call=count_bias_on_call, image_kwargs=engine_image_kwargs)
     backend.start()
     args = SimpleNamespace(**server_args(shared_media_dir, **extra))
     try:
@@ -204,12 +233,124 @@ def collect(env, session_id: str) -> list[Sample]:
     return decode_samples_and_merge_input_sample(response.content, Sample(), fields=COMPUTED_FIELDS_V2).samples
 
 
+VIDEO_TOKENS = 6
+CLIP = b"\x00\x00\x00\x18ftypmp42clip"
+
+
+def video_turn(text: str) -> dict:
+    url = f"data:video/mp4;base64,{base64.b64encode(CLIP).decode('ascii')}"
+    return {"role": "user", "content": [{"type": "video", "video": url}, {"type": "text", "text": text}]}
+
+
 SHOT1 = png(120, 80, (10, 20, 30))
 SHOT2 = png(160, 120, (40, 80, 120))
 SHOT1_TWIN = png(120, 80, (200, 190, 180))
 
 
 INLINE = {"inline_media": True}
+
+
+class TestEngineExpansionCheck:
+    @pytest.mark.parametrize("media", [{}, INLINE], ids=["shared", "inline"])
+    def test_matching_expansions_pass_across_turns(self, vlm, tmp_path, media):
+        with session_server(vlm, tmp_path, **media) as env:
+            session_id = _create_session(env.url)
+            first = [user_turn(SHOT1, "one")]
+            response = chat(env, session_id, first)
+            assert response.status_code == 200, response.content
+            second = first + [response.json()["choices"][0]["message"], user_turn(SHOT2, "two")]
+            assert chat(env, session_id, second).status_code == 200
+            (sample,) = collect(env, session_id)
+            assert len(sample.multimodal_inputs["images"]) == 2
+
+    @pytest.mark.parametrize("media", [{}, INLINE], ids=["shared", "inline"])
+    def test_a_first_turn_expanded_differently_fails(self, vlm, tmp_path, media):
+        with session_server(vlm, tmp_path, count_bias_on_call={0: 1}, **media) as env:
+            session_id = _create_session(env.url)
+            response = chat(env, session_id, [user_turn(SHOT1, "one")])
+            assert response.status_code == 502
+            assert b"expanded prompt differs" in response.content
+
+    @pytest.mark.parametrize("media", [{}, INLINE], ids=["shared", "inline"])
+    def test_a_new_image_expanded_differently_after_the_prefix_fails(self, vlm, tmp_path, media):
+        with session_server(vlm, tmp_path, count_bias_on_call={1: -1}, **media) as env:
+            session_id = _create_session(env.url)
+            first = [user_turn(SHOT1, "one")]
+            response = chat(env, session_id, first)
+            assert response.status_code == 200, response.content
+            second = first + [response.json()["choices"][0]["message"], user_turn(SHOT2, "two")]
+            response = chat(env, session_id, second)
+            assert response.status_code == 502
+            assert b"expanded prompt differs" in response.content
+
+    @pytest.mark.parametrize("media", [{}, INLINE], ids=["shared", "inline"])
+    def test_families_it_cannot_count_keep_the_prefix_check(self, vlm, tmp_path, media):
+        with session_server(vlm, tmp_path, count_bias_on_call={0: 1}, tito_model="default", **media) as env:
+            session_id = _create_session(env.url)
+            assert chat(env, session_id, [user_turn(SHOT1, "one")]).status_code == 200
+
+    @pytest.mark.parametrize("use_session_server", ["v1", "v2"])
+    def test_a_video_turn_the_engine_expanded_keeps_the_prefix_check(self, vlm, tmp_path, use_session_server):
+        with session_server(vlm, tmp_path, use_session_server=use_session_server) as env:
+            session_id = _create_session(env.url)
+            first = [user_turn(SHOT1, "one")]
+            response = chat(env, session_id, first)
+            assert response.status_code == 200, response.content
+            second = first + [response.json()["choices"][0]["message"], video_turn("two")]
+            response = chat(env, session_id, second)
+            assert response.status_code == 200, response.content
+            assert env.backend.calls[-1]["input_ids"].count(vlm.video_pad_id) == 1
+
+    @pytest.mark.parametrize(
+        "image",
+        [{"min_pixels": 4096, "max_pixels": 16384}, {"size": {"shortest_edge": 4096, "longest_edge": 16384}}],
+        ids=["pixels", "size"],
+    )
+    def test_images_are_counted_with_the_engines_image_settings(self, vlm, tmp_path, image):
+        shot = tmp_path / "shot2.png"
+        shot.write_bytes(SHOT2)
+        engine = TokenSpaceChatBackend(vlm, image_kwargs=image)
+        assert engine._count(str(shot)) != TokenSpaceChatBackend(vlm)._count(str(shot))
+        sglang = make_sglang_config(speculative_algorithm=None, mm_process_config={"image": image})
+        with session_server(vlm, tmp_path, engine_image_kwargs=image, sglang=sglang) as env:
+            session_id = _create_session(env.url)
+            first = [user_turn(SHOT1, "one")]
+            response = chat(env, session_id, first)
+            assert response.status_code == 200, response.content
+            second = first + [response.json()["choices"][0]["message"], user_turn(SHOT2, "two")]
+            response = chat(env, session_id, second)
+            assert response.status_code == 200, response.content
+
+    def test_image_settings_the_count_cannot_follow_keep_the_prefix_check(self, vlm, tmp_path):
+        image = {"do_resize": False}
+        square = png(224, 224, (90, 30, 10))
+        shot = tmp_path / "square.png"
+        shot.write_bytes(square)
+        engine = TokenSpaceChatBackend(vlm, image_kwargs=image)
+        assert engine._count(str(shot)) != TokenSpaceChatBackend(vlm)._count(str(shot))
+        sglang = make_sglang_config(speculative_algorithm=None, mm_process_config={"image": image})
+        with session_server(vlm, tmp_path, engine_image_kwargs=image, sglang=sglang) as env:
+            session_id = _create_session(env.url)
+            response = chat(env, session_id, [user_turn(square, "one")])
+            assert response.status_code == 200, response.content
+
+
+class TestQwen38ExpansionCheck:
+    def test_matching_expansions_pass_across_turns(self, qwen38, tmp_path):
+        with session_server(qwen38, tmp_path, **QWEN38) as env:
+            session_id = _create_session(env.url)
+            first = [user_turn(SHOT1, "one")]
+            response = chat(env, session_id, first)
+            assert response.status_code == 200, response.content
+            second = first + [response.json()["choices"][0]["message"], user_turn(SHOT2, "two")]
+            assert chat(env, session_id, second).status_code == 200
+
+    def test_an_image_expanded_differently_fails(self, qwen38, tmp_path):
+        with session_server(qwen38, tmp_path, count_bias_on_call={0: 1}, **QWEN38) as env:
+            session_id = _create_session(env.url)
+            response = chat(env, session_id, [user_turn(SHOT1, "one")])
+            assert response.status_code == 502
+            assert b"expanded prompt differs" in response.content
 
 
 class TestScreenshotFolding:

@@ -46,7 +46,7 @@ _ARGS_TO_CONFIG_FIELD = {
 
 _CALL_SITE_FIELDS = ("host", "port", "instance_id", "backend_url")
 # Derived from several args, tested on their own below.
-_DERIVED_FIELDS = ("output_store_backend_config", "shared_media_dir")
+_DERIVED_FIELDS = ("output_store_backend_config", "shared_media_dir", "image_process_config")
 _ROUTER_DERIVED_FIELDS = ("routing_key_header",)
 
 _DISTINCT_ARGS_VALUES = dict(
@@ -93,7 +93,7 @@ def _make_args(**overrides) -> Namespace:
     moe_router_topk = values.pop("moe_router_topk")
     return Namespace(
         **values,
-        sglang=make_sglang_config(speculative_algorithm=speculative_algorithm),
+        sglang=make_sglang_config(speculative_algorithm=speculative_algorithm, mm_process_config=None),
         raw_megatron=MegatronConfig(trainers=[], base_args={"moe_router_topk": moe_router_topk}),
     )
 
@@ -133,6 +133,18 @@ class TestComputeSessionServerConfig:
             _make_args(shared_media_dir=shared_media_dir), host="h", port=1, instance_id=None, backend_url="http://b"
         )
         assert config.shared_media_dir == expected
+
+    @pytest.mark.parametrize(
+        ("token_space", "expected"), [(True, {"max_pixels": 1003520}), (False, {})], ids=["token-space", "off"]
+    )
+    def test_the_actor_engines_image_settings_reach_the_config(self, token_space, expected):
+        args = _make_args(multimodal_token_space_processing=token_space)
+        args.sglang = make_sglang_config(
+            speculative_algorithm="EAGLE",
+            mm_process_config={"image": {"max_pixels": 1003520}, "video": {"fps": 2.0}},
+        )
+        config = compute_session_server_config(args, host="h", port=1, instance_id="i", backend_url="http://x")
+        assert config.image_process_config == expected
 
     @pytest.mark.parametrize("flag_value", [True, False])
     def test_a_boolean_session_server_flag_reaches_the_config_unchanged(self, flag_value: bool):
@@ -234,6 +246,7 @@ _COMPLETE_CONFIG_KWARGS = dict(
     shared_media_dir=None,
     inline_media=False,
     replay_layer_splits=[],
+    image_process_config={},
 )
 
 
