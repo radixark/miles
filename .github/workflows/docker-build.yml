@@ -227,6 +227,7 @@ jobs:
     # nodes are CI machines carrying a second runner instance dedicated to builds, so
     # image builds stop competing for GPU-suite runner slots.
     runs-on: ["docker-build"]
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'publish' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -265,12 +266,16 @@ jobs:
       - name: Build and push
         env:
           BUILD_GITHUB_TOKEN: ${{ github.token }}
+          VARIANT: ${{ matrix.variant }}
+          IMAGE_TAG: ${{ inputs.image_tag || 'dev' }}
+          DOCKERFILE: ${{ inputs.dockerfile || 'docker/Dockerfile' }}
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
         run: |
           python3 docker/build.py \
-            --variant ${{ matrix.variant }} \
-            --image-tag ${{ inputs.image_tag || 'dev' }} \
-            --dockerfile ${{ inputs.dockerfile || 'docker/Dockerfile' }} \
-            ${{ inputs.custom_tag && format('--custom-tag {0}', inputs.custom_tag) || '' }} \
+            --variant "$VARIANT" \
+            --image-tag "$IMAGE_TAG" \
+            --dockerfile "$DOCKERFILE" \
+            ${CUSTOM_TAG:+--custom-tag "$CUSTOM_TAG"} \
             --image-repo "$GITHUB_REPOSITORY" \
             --push
 
