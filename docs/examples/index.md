@@ -10,6 +10,7 @@ A few are purely demonstrative, but most are verifiable against a concrete perfo
 
 End-to-end training workflows — the place to start.
 
+- **[dynamo_sidecar](/examples/dynamo-sidecar)**: Matched Qwen3-4B runs with Dynamo and cache-aware routing.
 - **[geo3k_vlm](/examples/geo3k-vlm)**: Training VLMs with FSDP using GRPO on the GEO3K dataset.
   - **[multi_turn](/examples/geo3k-vlm/multi-turn)**: The same dataset over multiple turns, with the model cropping images through an interactive environment.
 - **[timelens_video](/examples/timelens-video)**: Video temporal-grounding RL for Qwen3.5 with token-space media and a frozen vision tower.

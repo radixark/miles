@@ -279,6 +279,7 @@
      {
       "group": "Recipes",
       "pages": [
+       "examples/dynamo-sidecar",
        "examples/geo3k-vlm",
        "examples/geo3k-vlm/multi-turn",
        "examples/timelens-video",
