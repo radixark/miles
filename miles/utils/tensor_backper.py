@@ -84,6 +84,8 @@ class _TensorBackuperNormal(TensorBackuper):
 
     @torch.no_grad()
     def copy(self, *, src_tag: str, dst_tag: str):
+        assert src_tag in self._backups, f"tag {src_tag!r} was never backed up"
+        assert dst_tag in self._backups, f"tag {dst_tag!r} was never backed up"
         model_tensors = dict(self._source_getter())
         for name in self._backups[dst_tag]:
             _copy_and_maybe_resize(
