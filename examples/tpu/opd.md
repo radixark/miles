@@ -18,12 +18,19 @@ One v7x 2x2x1 host has 4 chips (8 TensorCores). Under `--opd`, three jobs share 
 
 ## Run
 
-Set up the environment as in [`scripts/tpu/README.md`](../../scripts/tpu/README.md#environment), download the student,
-teacher and datasets once, and export the same admin key in the `sglang` and `train` shells:
+Follow the [TPU environment setup](../../scripts/tpu/README.md#environment) and download the student, teacher
+and datasets once.
 
 ```bash
 python3 scripts/tpu/run_qwen3_4b_torchtitan.py prepare --opd
-export SGLANG_ADMIN_API_KEY=<the same random string in both shells>
+```
+
+Run this in both the student engine and trainer Bash shells. Enter the same randomly generated key at each prompt.
+
+```bash
+read -rs -p "SGLang admin key: " SGLANG_ADMIN_API_KEY
+printf '\n'
+export SGLANG_ADMIN_API_KEY
 ```
 
 Start the student engine and teacher in separate shells, then start training a minute later (`create_components` waits
@@ -36,10 +43,13 @@ python3 scripts/tpu/run_qwen3_4b_torchtitan.py sglang --opd
 # shell 2: Qwen3-8B teacher on devices 6-7
 python3 scripts/tpu/run_qwen3_4b_torchtitan.py opd-teacher
 
-# shell 3: trainer on devices 0-1 (sync or one-step async)
+# shell 3: trainer on devices 0-1
 python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --recipe full --opd
-python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --recipe full --opd --async-train
 ```
+
+For one-step asynchronous training, append `--async-train` to the trainer command.
+Before a second run, [stop the previous session](../../scripts/tpu/README.md#notes) and restart both engines.
+The trainer owns the slice controller, so a healthy endpoint can still belong to the previous run.
 
 All runs below use 100 rollouts of 16 prompts x 8 samples (global batch 128), temperature 1.0, thinking off, Adam
 lr `1e-6`, `--opd-kl-coef 1.0`, and AIME 2024 evaluation with 4 samples per problem (120 samples).
@@ -62,6 +72,11 @@ Because Qwen3-4B is already distilled and the teacher runs with thinking off, th
 numerics and throughput rather than an AIME accuracy lift.
 
 ### Qwen3-1.7B ← Qwen3-8B (larger student–teacher gap)
+
+The commands above select a 4B student. To repeat the smaller run, change the launcher’s `MODEL.name` to
+`"Qwen3-1.7B"` and `MODEL.titan_model_flavor` to `"1.7B"` in the model definition before running `prepare`,
+`sglang` and `train`. Keep the 8B teacher and append `--async-train --extra-args "--eval-max-response-len 16384"`
+to the trainer command.
 
 Distilling a smaller student (`Qwen3-1.7B`, torchtitan flavor `1.7B`) from `Qwen3-8B` with the same one-host layout,
 `--async-train`, and a 16,384-token eval response cap (zero eval truncation) shows a ~2.5x larger KL signal and
