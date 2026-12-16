@@ -1904,13 +1904,6 @@ def miles_validate_args(args):
         assert (
             args.update_weight_transfer_mode == "tpu-sync"
         ), "--tpu-sync-return-after-d2h requires --update-weight-transfer-mode tpu-sync."
-        assert (
-            args.fully_async
-        ), "--tpu-sync-return-after-d2h requires --fully-async; sync training cannot overlap weight transfer with the next step."
-        assert not args.log_inference_engine_weight_checksums, (
-            "--tpu-sync-return-after-d2h is incompatible with --log-inference-engine-weight-checksums "
-            "(checksum collection reads rollout engine weights immediately after update_weights returns)."
-        )
 
     if args.update_weight_transfer_mode == "ici":
         assert (

@@ -14,6 +14,7 @@ import logging
 import math
 import threading
 import time
+from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
 
 import torch
@@ -100,6 +101,17 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
     """Cross-slice DCN weight transfer protocol powered by google/tpu-sync."""
 
     required_placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, gather_fsdp=False)
+
+    @classmethod
+    def validate_args(cls, args: Namespace) -> None:
+        if args.tpu_sync_return_after_d2h:
+            assert (
+                args.fully_async
+            ), "--tpu-sync-return-after-d2h requires --fully-async; sync training cannot overlap weight transfer with the next step."
+            assert not args.log_inference_engine_weight_checksums, (
+                "--tpu-sync-return-after-d2h is incompatible with --log-inference-engine-weight-checksums "
+                "(checksum collection reads rollout engine weights immediately after update_weights returns)."
+            )
 
     def __init__(self, args) -> None:
         super().__init__(args)
