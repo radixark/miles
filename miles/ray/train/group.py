@@ -11,6 +11,7 @@ from uuid import uuid4
 from miles.backends.megatron_utils.megatron_config import CRITIC_ROLE
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
+from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
 from miles.backends.training_utils.weight_update.weights_export import WeightsExport
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.specs.train import compute_trainer_pool_id
@@ -548,8 +549,10 @@ class TrainerController:
                 export_dir=export_dir if cell is exporting_cell else None,
             )
 
-        # Catch with vanilla retry: cells w/ exceptions are auto marked errored, thus retry will find the next one
-        outputs = await retry(update_on_first_alive, max_attempts=RETRY_MAX_ATTEMPTS)
+        # Catch with vanilla retry: cells w/ exceptions are auto marked errored, thus retry will find the next one.
+        # A protocol that cannot change senders gets one attempt, so its failure surfaces as it is.
+        sender_failover = get_weight_transfer_protocol_class(self.args).supports_sender_failover
+        outputs = await retry(update_on_first_alive, max_attempts=RETRY_MAX_ATTEMPTS if sender_failover else 1)
         return _unique(outputs)
 
     async def _update_weights_on_every_alive_cell(

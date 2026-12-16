@@ -35,6 +35,11 @@ class WeightTransferProtocol(ABC):
     # Opt in only when separate instances own independent transfer state.
     supports_receiver_pools: ClassVar[bool] = False
     use_weight_update_session: ClassVar[bool] = True
+    # A sync can target a subset of the rollout cells, and a cell that stops during it fails only itself.
+    supports_partial_target: ClassVar[bool] = False
+    # A sync that failed on one trainer cell can be sent again from another, whose protocol instance is new.
+    # False for a protocol whose receivers cannot be brought back to a point a new sender knows.
+    supports_sender_failover: ClassVar[bool] = True
     needs_base_resync_for_lora: bool = False
 
     def __init__(self, args: Namespace) -> None:
@@ -47,10 +52,9 @@ class WeightTransferProtocol(ABC):
 
     @classmethod  # noqa: B027 — optional hook
     def validate_args(cls, args: Namespace) -> None:
-        """Hook in argument validation for a ``--custom-weight-transfer-protocol-path`` class: reject the
-        argument combinations this protocol does not support. ``args`` is the parsed namespace, with the
-        flags of the class's ``config_class`` on it. Built-in protocols are validated in
-        ``miles_validate_args``."""
+        """Hook in argument validation: reject the argument combinations this protocol does not support.
+        ``args`` is the parsed namespace; for a ``--custom-weight-transfer-protocol-path`` class it carries
+        the flags of the class's ``config_class``."""
 
     @abstractmethod
     def connect(
