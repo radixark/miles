@@ -346,6 +346,37 @@ class TestExportFormat:
         )
 
 
+class TestSpreadPlacementExport:
+    """A spread placement yields each tensor on one rank only: that rank writes it, whatever its bucket index."""
+
+    def test_each_rank_writes_every_bucket_it_yields(self, tmp_path):
+        shares = []
+        for rank, buckets in enumerate((_buckets()[:2], _buckets()[2:])):
+            writer = WeightsExportWriter(tmp_path, rank=rank, world_size=2, split_by_index=False)
+            for index, bucket in enumerate(buckets):
+                writer.add(index, bucket)
+            writer.close()
+            shares.append(writer.poll(wait=True))
+
+        export = WeightsExport.merge(shares)
+
+        assert export.state == "saved"
+        assert set(export.files) == {name for bucket in _buckets() for name, _ in bucket}
+
+    def test_the_updater_builds_and_writes_own_buckets_for_a_spread_placement(self, tmp_path):
+        updater = _make_updater(
+            _make_engines([]),
+            save_engine_weights_interval=1,
+            placement=WeightUpdatePlacement(gather_pp=False, gather_ep=False, spread_across_replicas=True),
+        )
+        updater._hf_weight_iterator.iter_hf_weights.return_value = iter(_buckets())
+
+        assert TestUpdaterExport()._update(updater, str(tmp_path))
+
+        assert updater._weights_export._split_by_index is False
+        assert updater.finalize_weights_export(str(tmp_path), wait=True).state == "saved"
+
+
 class TestFinishExport:
     def test_an_hf_export_gets_its_index_and_a_protocol_format_does_not(self, tmp_path):
         hf_dir, delta_dir = tmp_path / "hf", tmp_path / "delta"

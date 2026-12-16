@@ -31,6 +31,9 @@ class WeightUpdatePlacement:
     # False: each rank yields the routed experts it holds.
     gather_ep: bool = True
     gather_fsdp: bool = True
+    # True: each gathered tensor is yielded on exactly one of the ranks that hold it after the gathers (its data
+    # replicas), the same one on every pass. Which one is the iterator's choice.
+    spread_across_replicas: bool = False
 
     @property
     def is_full_gather(self) -> bool:
@@ -39,14 +42,16 @@ class WeightUpdatePlacement:
 
 def resolve_placement(required: WeightUpdatePlacement, forced: WeightUpdatePlacement | None) -> WeightUpdatePlacement:
     """Join of the protocol's required placement and the iterator's forced one:
-    a dim is gathered if either side gathers it."""
+    a dim is gathered if either side gathers it, and the gathered tensors are
+    spread only if both sides spread them."""
     if forced is None:
-        return required
+        return dataclasses.replace(required, spread_across_replicas=False)
     return WeightUpdatePlacement(
         gather_pp=required.gather_pp or forced.gather_pp,
         gather_tp=required.gather_tp or forced.gather_tp,
         gather_ep=required.gather_ep or forced.gather_ep,
         gather_fsdp=required.gather_fsdp or forced.gather_fsdp,
+        spread_across_replicas=required.spread_across_replicas and forced.spread_across_replicas,
     )
 
 
@@ -58,7 +63,8 @@ class HfWeightIteratorBase(ABC):
     caller holds a reference.
     """
 
-    # Placement this implementation can produce; None means any.
+    # The least gathered, most spread placement this implementation can produce; None gathers what is required
+    # and never spreads.
     forced_placement: ClassVar[WeightUpdatePlacement | None] = None
     # True when each rank yields only its own experts for an engine that takes them from it, whatever the
     # placement says: the ranks then stream different buckets.
@@ -113,6 +119,7 @@ class HfWeightIteratorBase(ABC):
         whose tensors join the stream under ``{lora_name}:{hf_key}`` names.
         ``materialize=False`` joins every collective but yields no gathered tensor;
         a rank still yields the tensors of a non-gathered dim, which only it holds.
+        Under ``spread_across_replicas`` every rank materializes and yields its share.
         """
 
         def prefixed_units(lora_name, adapter):
@@ -120,9 +127,13 @@ class HfWeightIteratorBase(ABC):
                 yield [(f"{lora_name}:{name}", tensor) for name, tensor in unit]
 
         hf_param_units = self._iter_hf_param_units(weights, materialize=materialize) if include_base else iter(())
+        assert not (adapters and self.placement.spread_across_replicas), "adapter tensors are not spread"
         for lora_name, adapter in adapters:
             hf_param_units = itertools.chain(hf_param_units, prefixed_units(lora_name, adapter))
         atomic_update_groups = self._hf_atomic_update_groups() if include_base and materialize else []
+        if self.placement.spread_across_replicas:
+            # a group arrives whole on the replica that takes it, and not at all on the others
+            atomic_update_groups = [dataclasses.replace(group, optional=True) for group in atomic_update_groups]
         hf_param_units = assemble_atomic_update_groups(hf_param_units, atomic_update_groups)
         yield from pack_units_by_size(hf_param_units, self.args.update_weight_buffer_size)
 

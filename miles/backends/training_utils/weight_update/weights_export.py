@@ -86,15 +86,18 @@ class EngineWeightsWriter(ABC):
 
 
 class WeightsExportWriter(EngineWeightsWriter):
-    """One rank's share of an ``hf`` export: bucket ``i`` of the update is written by rank ``i % world_size``. Every
-    rank yields every bucket (a full-gather placement), so the shares are disjoint and need no communication."""
+    """One rank's share of an ``hf`` export, disjoint from the others' without any communication: with
+    ``split_by_index`` every rank yields every bucket (a full gather) and bucket ``i`` is written by rank
+    ``i % world_size``; without it each tensor is yielded on one rank only (a spread placement), which writes all of its
+    own buckets."""
 
     consumes_buckets = True
 
-    def __init__(self, path: str | Path, *, rank: int, world_size: int) -> None:
+    def __init__(self, path: str | Path, *, rank: int, world_size: int, split_by_index: bool = True) -> None:
         self.path = Path(path)
         self._rank = rank
         self._world_size = world_size
+        self._split_by_index = split_by_index
         self._queue: queue.Queue[list[tuple[str, torch.Tensor]] | None] = queue.Queue(maxsize=_QUEUED_BUCKETS)
         self._files: dict[str, str] = {}
         self._error: BaseException | None = None
@@ -102,7 +105,7 @@ class WeightsExportWriter(EngineWeightsWriter):
         self._thread.start()
 
     def add(self, index: int, bucket: Sequence[tuple[str, torch.Tensor]]) -> None:
-        if index % self._world_size != self._rank or self._error is not None:
+        if (self._split_by_index and index % self._world_size != self._rank) or self._error is not None:
             return
         try:
             # the update reuses the device buffers once it sends them
@@ -172,11 +175,14 @@ class WeightsExportWriter(EngineWeightsWriter):
 
 
 def hf_export_refusal(placement: WeightUpdatePlacement, *, yields_rank_local_experts: bool) -> str | None:
-    """Why the update's own buckets cannot form an ``hf`` export, or None: every rank must hold every bucket."""
+    """Why the update's own buckets cannot form an ``hf`` export, or None: every rank must hold every bucket, or every
+    tensor must be yielded on exactly one rank."""
+    if placement.spread_across_replicas:
+        return None
     if not placement.is_full_gather:
         return (
-            f"an hf engine weights export splits the streamed buckets across ranks, so every rank must hold every "
-            f"bucket; the weight transfer gathers only {placement}"
+            f"an hf engine weights export needs every rank to hold every bucket, or each tensor yielded on one rank "
+            f"only (spread_across_replicas); the weight transfer gathers only {placement}"
         )
     if yields_rank_local_experts:
         return "the weight transfer streams each rank's own experts, so the ranks hold different buckets"
