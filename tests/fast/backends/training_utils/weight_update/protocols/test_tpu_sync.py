@@ -93,6 +93,7 @@ class _FakeEngine:
 def _tpu_sync_args(**overrides) -> Namespace:
     defaults = dict(
         update_weight_transfer_mode="tpu-sync",
+        custom_weight_transfer_protocol_path=None,
         colocate=False,
         update_weight_engine_request_timeout=30.0,
         ft_components=(),
