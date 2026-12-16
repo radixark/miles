@@ -314,6 +314,36 @@ class TestComputeGpqaReward:
     def test_listing_several_choices_is_a_hedge(self, response, label, metadata, expected):
         assert compute_gpqa_reward(response, label, metadata=metadata) == expected
 
+    @pytest.mark.parametrize(
+        "response",
+        [
+            "Answer: A or B",
+            "Answer: A, B, C or D",
+            "The answer is A or B.",
+            "A or B is correct",
+        ],
+    )
+    def test_noncommittal_answer_scores_zero_with_choices(self, response):
+        # With `metadata.choices` populated the scorer also falls back to matching choice text;
+        # a hedged keyword answer must not be credited on either path.
+        metadata = {"choices": ["Paris", "London", "Berlin", "Rome"]}
+        assert compute_gpqa_reward(response, 0, metadata=dict(metadata)) == 0.0
+        assert compute_gpqa_reward(response, "Paris", metadata=dict(metadata)) == 0.0
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            "The product is Paris.",
+            "I believe the answer is Paris",
+            "Paris",
+        ],
+    )
+    def test_unambiguous_text_only_answer_scores_one_with_choices(self, response):
+        metadata = {"choices": ["Paris", "London", "Berlin", "Rome"]}
+        assert compute_gpqa_reward(response, 0, metadata=dict(metadata)) == 1.0
+        assert compute_gpqa_reward(response, "Paris", metadata=dict(metadata)) == 1.0
+        assert compute_gpqa_reward(response, 1, metadata=dict(metadata)) == 0.0
+
     @pytest.mark.parametrize("marker", _ANSWER_MARKERS)
     def test_reasoning_delimiters_ignore_distractor_in_thought(self, marker):
         response = f"First guess: Answer: B.{marker}The answer is A."
