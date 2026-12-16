@@ -72,8 +72,9 @@ def _agent_config(base, session_url: str, request_kwargs: dict[str, Any]):
     from harbor.models.trial.config import AgentConfig
 
     # the session ignores the key; the Harbor example hands every harness the same placeholder
+    api_key = "dummy"
     kwargs = {
-        **_computer_1_kwargs(session_url, "dummy", request_kwargs),
+        **_computer_1_kwargs(session_url, api_key, request_kwargs),
         "model_info": base.agent.kwargs["model_info"],
     }
     extra = _env_json_object("HARBOR_AGENT_KWARGS")
@@ -85,7 +86,8 @@ def _agent_config(base, session_url: str, request_kwargs: dict[str, Any]):
         import_path=import_path,
         model_name=base.agent.model_name,
         override_timeout_sec=base.agent.override_timeout_sec,
-        env={},
+        # Harbor 0.28 resolves computer-1's key from OPENAI_API_KEY, the agent env's before the worker's own
+        env={"OPENAI_API_KEY": api_key},
         kwargs={**kwargs, **extra},
         extra_allowed_hosts=base.agent.extra_allowed_hosts,
     )

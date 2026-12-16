@@ -147,7 +147,7 @@ def test_computer_1_calls_the_session_from_the_worker(tasks_dir):
     assert agent.name == "computer-1" and agent.import_path is None
     assert agent.kwargs["api_base"] == "http://s/sessions/s1/v1"
     assert agent.kwargs["llm_kwargs"]["api_key"] == "dummy"
-    assert agent.env == {}
+    assert agent.env == {"OPENAI_API_KEY": "dummy"}
 
 
 def test_computer_1_sends_miles_sampling_on_every_call(tasks_dir):

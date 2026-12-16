@@ -449,8 +449,7 @@ def test_harbor_builds_computer_1_from_the_import_path_with_max_seq_len_set(task
 
 
 def test_every_call_computer_1_makes_carries_miles_sampling(tasks_dir, tmp_path, monkeypatch, chat_server):
-    # litellm sends an OPENAI_API_KEY from the process env in place of the binding's key
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "a-real-provider-key")
     base_url, requests = chat_server
     agent = _computer_1(f"{base_url}/sessions/s1/v1", tmp_path, monkeypatch)
     agent._chat = chat = Computer1Chat(agent._llm)
@@ -493,3 +492,24 @@ def test_harbor_builds_its_registered_computer_1_by_name(tasks_dir, tmp_path):
     cfg = caf.build_trial_config({"instance_id": "task-1"}, "http://s/sessions/s1/v1", _SESSION_SAMPLING)
 
     assert type(AgentFactory.create_agent_from_config(cfg.agent, logs_dir=tmp_path)) is Computer1
+
+
+def test_harbor_loads_a_lite_osworld_task_dir(tmp_path):
+    import importlib.util
+    from argparse import Namespace
+
+    from harbor.models.task.task import Task
+
+    from . import EXAMPLE_DIR
+
+    spec = importlib.util.spec_from_file_location(
+        "lite_osworld_make_tasks", EXAMPLE_DIR / "lite_osworld" / "make_tasks.py"
+    )
+    make_tasks = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(make_tasks)
+    timeouts = Namespace(agent_timeout_sec=1800.0, verifier_timeout_sec=600.0, setup_timeout_sec=300.0)
+    make_tasks.write_task_dir(tmp_path, "calc_1", "eval", "Fill the blanks.", timeouts)
+
+    task = Task(tmp_path / "calc_1")
+    assert task.instruction == "Fill the blanks."
+    assert task.config.environment.healthcheck.command == "/opt/lite-eval/run setup calc_1"
