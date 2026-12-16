@@ -26,8 +26,11 @@ from miles.backends.sglang_utils.arguments import validate_args as sglang_valida
 from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
+from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_step_dir
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
+from miles.platforms import current_platform
+from miles.ray.placement_group_layout import get_placement_group_layout, resolve_non_gpu_bundle_size
 from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
@@ -464,7 +467,19 @@ def parse_args_and_get_parser(
         ),
     }
     values.update(RouterConfig.from_args(args))
-    return AllConfig.model_validate(values), parser
+    config = AllConfig.model_validate(values)
+    _check_non_gpu_whole_host_args(config)
+    return config, parser
+
+
+def _check_non_gpu_whole_host_args(args: AllConfig) -> None:
+    resource_key = current_platform.ray_accelerator_resource
+    if resource_key != "GPU" and args.update_weight_transfer_mode == "disk-delta":
+        num_devices, rollout_offset = get_placement_group_layout(args)
+        if num_devices > 0:
+            resolve_non_gpu_bundle_size(
+                args, num_devices=num_devices, rollout_offset=rollout_offset, resource_key=resource_key
+            )
 
 
 def _disable_weight_update_check_on_trained_load(
@@ -493,8 +508,10 @@ def _disable_weight_update_check_on_trained_load(
 
 def _holds_training_checkpoint(load_dir: str | None, *, ckpt_step: int | None) -> bool:
     # a converted HF checkpoint's tracker reads "release", which read_checkpoint_tracker_iteration ignores
-    return read_checkpoint_tracker_iteration(load_dir) is not None or (
-        ckpt_step is not None and load_dir is not None and Path(load_dir, f"iter_{ckpt_step:07d}").is_dir()
+    return (
+        read_checkpoint_tracker_iteration(load_dir) is not None
+        or (ckpt_step is not None and load_dir is not None and Path(load_dir, f"iter_{ckpt_step:07d}").is_dir())
+        or latest_torchtitan_step_dir(load_dir, dump_subdir="actor") is not None
     )
 
 
@@ -560,6 +577,17 @@ def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
         datasets_config = []
 
     eval_datasets = build_eval_dataset_configs(args, datasets_config, defaults)
+    run_rm_path = getattr(  # config-access-exempt: still a path string before custom hooks resolve
+        args.custom_rm_path, "path", args.custom_rm_path
+    )
+    for dataset in eval_datasets:
+        if dataset.custom_rm_path not in (None, run_rm_path) and _compute_config_class(
+            load_function(dataset.custom_rm_path), path=dataset.custom_rm_path
+        ):
+            raise ValueError(
+                f"--eval-config dataset {dataset.name!r}: custom_rm_path {dataset.custom_rm_path} "
+                "declares its own config, which a per-sample reward_spec cannot carry; set it as --custom-rm-path"
+            )
     if eval_datasets:
         args.eval_prompt_data = [item for dataset in eval_datasets for item in (dataset.name, dataset.path)]
     else:
