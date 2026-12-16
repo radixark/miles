@@ -37,7 +37,10 @@ Examples:
   python scripts/tpu/run_qwen3_4b_torchtitan.py train --recipe smoke --opd
 """
 
+from pathlib import Path
+
 import typer
+from scripts.tpu.run_qwen3_5_torchtitan import QWEN35_MODELS
 from scripts.tpu.torchtitan_launch import (
     ScriptArgs,
     TitanTpuModel,
@@ -71,8 +74,12 @@ def sglang(args: ScriptArgs):
 @app.command()
 @command_utils.dataclass_cli
 def opd_teacher(args: ScriptArgs):
-    """Serve the OPD teacher (--opd-teacher) on devices 6-7 in the foreground."""
-    serve_opd_teacher(args)
+    """Serve the teacher on devices 6-7 or all eight devices with --opd-teacher-standalone."""
+    name = Path(args.opd_teacher).name
+    teacher = QWEN35_MODELS.get(name)
+    if name.startswith("Qwen3.") and teacher is None:
+        raise ValueError(f"Unknown --opd-teacher {name}. Supported hybrid checkpoints: {sorted(QWEN35_MODELS)}")
+    serve_opd_teacher(args, teacher)
 
 
 def _prepare(args: ScriptArgs) -> None:

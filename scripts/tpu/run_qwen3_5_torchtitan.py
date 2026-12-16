@@ -62,7 +62,7 @@ _EVAL_DATA = "aime-2024-dapo"
 # fp32 params, grads and Adam state of a 27B model (~437 GB) exceed the four trainer devices
 _HOST_OPTIMIZER = "--optimizer-cpu-offload "
 
-_MODELS: dict[str, TitanTpuModel] = {
+QWEN35_MODELS: dict[str, TitanTpuModel] = {
     # the true on-policy CI model: trainer and engine each fit one core
     "Qwen3.5-2B": TitanTpuModel(
         name="Qwen3.5-2B",
@@ -147,7 +147,7 @@ class Qwen35ScriptArgs(ScriptArgs):
 
     @property
     def model(self) -> TitanTpuModel:
-        model = _MODELS[self.model_name]
+        model = QWEN35_MODELS[self.model_name]
         if not self.true_on_policy:
             return model
         return replace(
