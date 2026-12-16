@@ -426,11 +426,12 @@ def test_layer_groups_keep_a_layer_together_and_put_unlayered_weights_first() ->
     assert len(proto_mod._split_into_layer_groups(weights, 8)) == 3
 
 
-def test_each_layer_group_is_its_own_transfer_to_its_own_receivers() -> None:
+@pytest.mark.parametrize("release", [True, False])
+def test_each_layer_group_is_its_own_transfer_to_its_own_receivers(release: bool) -> None:
     """An engine stages one group at a time: each group registers, transfers and installs on its own job."""
     ctrl = _FakeController()
     eng = _FakeEngine(ctrl)
-    protocol = UpdateWeightTpuSync(_tpu_sync_args(tpu_sync_num_groups=2))
+    protocol = UpdateWeightTpuSync(_tpu_sync_args(tpu_sync_num_groups=2, tpu_sync_release_staging_hbm=release))
     protocol.connect(
         rollout_engines=[eng],
         engine_gpu_counts=[4],
@@ -461,6 +462,9 @@ def test_each_layer_group_is_its_own_transfer_to_its_own_receivers() -> None:
         ("engine-cell-0-g0", 4),
         ("engine-cell-0-g1", 5),
     ]
+    prepares = [(p["job_name"], p["sync_uuid"]) for handler, p in eng.calls if handler == "tpu_sync.prepare_receive"]
+    assert prepares == (installs[2:] if release else [])
+    assert all(p["release_staging_hbm"] is release for p in inits)
     assert [t["uuid"] for t in ctrl.transfers] == [2, 3, 4, 5]
     assert [t["src_units"] for t in ctrl.transfers[:2]] == [["trainer-g0/0"], ["trainer-g1/0"]]
     # one trainer synchronizer per group, each bound only during its own round

@@ -59,6 +59,12 @@ print("\n".join(d for d in deps if re.match(r"[\w.-]+", d)[0].lower().replace("_
     SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=${SGLANG_VERSION} pip install --no-deps -e python && \
     SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG_TPU=${SGLANG_TPU_VERSION} pip install --no-deps -e .
 
+# Backport sgl-project/sglang-torchtpu#2849 (4646e75c) with a single-job fallback for older trainers.
+# Remove once the pinned engine supports both grouped and legacy senders.
+COPY docker/tpu_patch/sglang_tpu_sync_receivers.patch /tmp/sglang_tpu_sync_receivers.patch
+RUN patch --batch --fuzz=0 -d /sgl-workspace/sglang -p1 < /tmp/sglang_tpu_sync_receivers.patch && \
+    rm /tmp/sglang_tpu_sync_receivers.patch
+
 # ====================================== Torch ============================================
 
 # torch_tpu as listed at TORCH_TPU_WHEELS_TAG, same libtpu as the release. Rebuild: bazel build --config=wheel_release
