@@ -1267,7 +1267,14 @@ def _file_run_outcome(status):
     return "failed", "No CPU, CUDA, or ROCm execution job ran."
 
 
-def announce_file_run(api, status):
+def announce_file_run(api, status, *, head_sha):
+    # Direct dispatches skip the gateway. Bind the requested snapshot to the
+    # live PR before posting a comment or allowing test credentials.
+    pull = api.get_pull(status.pull_number)
+    _, live_sha, head_repository_id, _, _ = _validate_live_pull(pull, status.pull_number)
+    if head_sha != live_sha:
+        raise CommentCommandError("requested commit is no longer the PR head. Request a new file run")
+
     run_url = f"https://github.com/{REPOSITORY}/actions/runs/{status.run_id}"
     body = (
         f"⏳ `{status.test_file}` is **running** — [workflow run]({run_url})\n\n"
@@ -1279,6 +1286,7 @@ def announce_file_run(api, status):
     return {
         "comment_id": comment_id,
         "decision": "FILE_RUN_ANNOUNCED",
+        "same_repo": head_repository_id == REPOSITORY_ID,
         "pull_number": status.pull_number,
         "run_id": status.run_id,
         "test_file": status.test_file,
@@ -1327,7 +1335,7 @@ def _write_routing(capability, success_reaction):
         raise CommentCommandError(f"cannot write GITHUB_OUTPUT: {error}") from error
 
 
-def _write_file_run_comment_id(comment_id):
+def _write_file_run_outputs(comment_id, same_repo):
     comment_id = _positive_int(comment_id, "comment ID")
     output_path = os.environ.get("GITHUB_OUTPUT")
     if not output_path:
@@ -1335,6 +1343,7 @@ def _write_file_run_comment_id(comment_id):
     try:
         with Path(output_path).open("a", encoding="utf-8") as output:
             output.write(f"comment_id={comment_id}\n")
+            output.write(f"same_repo={json.dumps(same_repo)}\n")
     except OSError as error:
         raise CommentCommandError(f"cannot write GITHUB_OUTPUT: {error}") from error
 
@@ -1347,8 +1356,8 @@ def main():
             mode, status, comment_id = _file_run_status_inputs(os.environ)
             api = GitHubAPI(os.environ["CI_COMMAND_API_TOKEN"])
             if mode == "announce":
-                result = announce_file_run(api, status)
-                _write_file_run_comment_id(result["comment_id"])
+                result = announce_file_run(api, status, head_sha=os.environ.get("FILE_RUN_HEAD_SHA"))
+                _write_file_run_outputs(result["comment_id"], result["same_repo"])
             else:
                 result = report_file_run(api, status, comment_id)
             print(json.dumps(result, sort_keys=True, separators=(",", ":")))

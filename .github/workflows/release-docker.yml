@@ -20,7 +20,7 @@ on:
         required: true
         type: string
       ref:
-        description: 'Tag or branch to build from (defaults to v{version})'
+        description: 'Release tag (omit or specify v{version})'
         required: false
         type: string
         default: ''
@@ -43,14 +43,14 @@ jobs:
           INPUT_VERSION: ${{ github.event.inputs.version }}
           INPUT_REF: ${{ github.event.inputs.ref }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             VERSION="$INPUT_VERSION"
             REF="${INPUT_REF:-v${VERSION}}"
           else
             VERSION="${GITHUB_REF_NAME#v}"
             REF="${GITHUB_REF_NAME}"
           fi
-          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+((rc|\.post)[0-9]+)?$ ]]; then
             echo "::error::Invalid version: $VERSION"
             exit 1
           fi
@@ -60,12 +60,14 @@ jobs:
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          # Qualify the tag so checkout cannot select a branch with the same name.
+          echo "ref=refs/tags/$REF" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.resolve.outputs.ref }}
+          persist-credentials: false
 
       - name: Read release lockfile
         id: lock
