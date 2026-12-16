@@ -134,11 +134,14 @@ def test_true_vocab_bound_excludes_the_padding_columns(inplace_backward):
 
 
 @pytest.mark.parametrize("inplace_backward", [True, False])
-def test_k_targets_per_row_match_log_softmax(inplace_backward):
+@pytest.mark.parametrize("strided", [False, True])
+def test_k_targets_per_row_match_log_softmax(inplace_backward, strided):
     """Each row scores K targets; a repeated token gets the sum of its gradients and a ``-1`` none."""
     width, vocab_size = 129_280, 129_280 - 1_000
     logits, rows, _ = _inputs(300, width, torch.bfloat16, "cuda", seed=26)
     targets = _k_targets(rows, 9, vocab_size, seed=27)
+    if strided:
+        rows, targets = rows[::2], targets[::2]
     gen = torch.Generator(device="cuda").manual_seed(28)
     g = torch.randn(targets.shape, device="cuda", generator=gen)
     c = torch.randn(rows.numel(), device="cuda", generator=gen)

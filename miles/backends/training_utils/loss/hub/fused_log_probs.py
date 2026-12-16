@@ -58,8 +58,10 @@ def fused_log_probs_and_entropy(
         inplace_backward=inplace_backward,
     )
     _check_ids_in_vocabulary(targets, min_id=-1, vocab=options.vocab)  # -1 is a padding target
-    targets_2d = (targets if targets.dim() == 2 else targets.unsqueeze(1)).long()
-    log_probs, entropy = _FusedLogProbsAndEntropy.apply(logits, rows.long(), targets_2d, options)
+    # Triton reads both index tensors with flat offsets, including in backward.
+    rows = rows.long().contiguous()
+    targets_2d = (targets if targets.dim() == 2 else targets.unsqueeze(1)).long().contiguous()
+    log_probs, entropy = _FusedLogProbsAndEntropy.apply(logits, rows, targets_2d, options)
     return log_probs.view(targets.shape), (entropy if with_entropy else None)
 
 
