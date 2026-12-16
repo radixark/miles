@@ -62,7 +62,7 @@ def score_candidates(
     return result
 
 
-def fused_score_candidates(args: Namespace, batch: RolloutBatch, logits: torch.Tensor) -> dict[str, torch.Tensor]:
+def _fused_score_candidates(args: Namespace, batch: RolloutBatch, logits: torch.Tensor) -> dict[str, torch.Tensor]:
     """``score_candidates`` on the fused backend: every row's sampled token and rollout candidates in one call."""
     with_entropy = args.entropy_coef != 0 or args.observe_training_entropy
     # startup rejects sampling-support replay with the fused backend, so every row is full-vocabulary
@@ -156,7 +156,7 @@ def score_rows(
 ) -> dict[str, torch.Tensor]:
     """``score_candidates`` of every response row this rank holds, all rows in one call on the fused backend."""
     if args.log_probs_backend == "fused":
-        return fused_score_candidates(args, batch, logits)
+        return _fused_score_candidates(args, batch, logits)
 
     def score(chunk: torch.Tensor, tokens: torch.Tensor, candidate_ids: torch.Tensor) -> dict[str, torch.Tensor]:
         ids = torch.cat((tokens.unsqueeze(-1), candidate_ids), dim=-1)

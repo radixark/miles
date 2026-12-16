@@ -458,7 +458,7 @@ def _fused_log_probs_and_entropy(
     return res
 
 
-def to_device_without_sync(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+def _to_device_without_sync(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
     """``tensor`` on ``device``; a CPU tensor is copied from pinned memory, so the copy queues behind
     the model forward instead of waiting for it to finish, as a blocking copy from pageable memory does."""
     if not tensor.is_cpu:
@@ -516,10 +516,10 @@ def fused_response_log_probs(
             assert vocab_size is not None, "scoring candidates with an LM head requires a vocabulary size"
             candidates.append(sample_candidates(i, sample_rows, vocab_size))
     # built on the CPU and copied once: one arange kernel per run would be hundreds of tiny launches
-    rows = to_device_without_sync(torch.cat([torch.arange(start, end) for start, end in row_ranges]), device)
-    all_targets = to_device_without_sync(torch.cat(targets), device)
+    rows = _to_device_without_sync(torch.cat([torch.arange(start, end) for start, end in row_ranges]), device)
+    all_targets = _to_device_without_sync(torch.cat(targets), device)
     if sample_candidates is not None:
-        all_candidates = to_device_without_sync(torch.cat(candidates), device)
+        all_candidates = _to_device_without_sync(torch.cat(candidates), device)
         all_targets = torch.cat((all_targets.unsqueeze(-1), all_candidates), dim=-1)
     common = dict(
         tp_group=tp.group,
