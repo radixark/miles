@@ -64,6 +64,9 @@ pip install -e './cua-lite[gym]' openpyxl
 These commands assume the clones sit in the Miles checkout's root. They write `train.libreoffice.jsonl` and
 `eval.libreoffice.jsonl` into `/root/datasets/cua`, where the launcher looks by default.
 
+The task dirs call files the template installs, so after a change to `lite_osworld/`, rebuild the template and
+regenerate the task dirs together.
+
 ## 3. Launch
 
 ```bash
