@@ -231,6 +231,57 @@ async def test_an_evaluate_without_a_verdict_remains_unscored(success, error):
 
 
 @pytest.mark.asyncio
+async def test_capacity_retries_connect_and_reset_but_never_replays_an_active_task(monkeypatch):
+    class ConnectionClosedOK(Exception):
+        pass
+
+    attempts = []
+    closed = []
+
+    class Session:
+        def __init__(self, **kwargs):
+            self.attempt = len(attempts)
+            attempts.append(self.attempt)
+
+        async def __aenter__(self):
+            if self.attempt == 0:
+                raise RuntimeError("CAPACITY_REACHED")
+            return self
+
+        async def reset(self, **kwargs):
+            if self.attempt == 1:
+                raise ConnectionClosedOK()
+            return await Environment().reset(**kwargs)
+
+        async def __aexit__(self, *exc_info):
+            closed.append(self.attempt)
+
+    monkeypatch.setattr(openenv_agent.openenv, "_CAPACITY_BACKOFF_S", (0, 0))
+    with pytest.raises(ConnectionClosedOK, match="after action"):
+        async with openenv_agent._open_task(Session, "http://openenv.invalid", 30, "task") as (_, instruction):
+            assert instruction == "Fix this task"
+            assert closed == [1]
+            raise ConnectionClosedOK("after action")
+    assert attempts == [0, 1, 2]
+    assert closed == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_capacity_wait_stops_at_deadline(monkeypatch):
+    monkeypatch.setattr(openenv_agent.openenv, "_CAPACITY_MAX_WAIT_S", 0)
+    attempts = []
+
+    def busy(**kwargs):
+        attempts.append(kwargs)
+        assert len(attempts) == 1
+        raise RuntimeError("CAPACITY_REACHED")
+
+    with pytest.raises(RuntimeError, match="CAPACITY_REACHED"):
+        async with openenv_agent._open_task(busy, "http://openenv.invalid", 30, "task"):
+            pytest.fail("no session was admitted")
+
+
+@pytest.mark.asyncio
 async def test_health_gate_waits_for_server_recovery():
     import asyncio
 

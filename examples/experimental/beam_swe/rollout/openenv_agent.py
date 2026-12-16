@@ -4,12 +4,15 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 
 from examples.experimental.beam_swe.rollout import agent
+from examples.experimental.openenv import openenv_agent_function as openenv
 from openai import AsyncOpenAI, BadRequestError
 
 from miles.rollout.agentic.rollout_limits import rollout_semaphore
@@ -128,11 +131,33 @@ async def _complete(policy, messages, request_kwargs):
     return await policy.chat.completions.create(**request, extra_body=corrected)
 
 
-async def _episode(policy, environment, action_cls, task, request_kwargs, max_turns):
-    reset = await environment.reset(task_id=task)
-    if not reset.observation.success or reset.observation.task_id != task:
-        raise RuntimeError("OpenEnv did not reset the requested task")
-    messages = [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": reset.observation.instruction}]
+@asynccontextmanager
+async def _open_task(env_cls, url, message_timeout, task):
+    """A full server can reject the socket on connect or on the first reset."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + openenv._CAPACITY_MAX_WAIT_S
+    started = False
+    while True:
+        try:
+            async with env_cls(base_url=url, message_timeout_s=message_timeout) as environment:
+                reset = await environment.reset(task_id=task)
+                if not reset.observation.success or reset.observation.task_id != task:
+                    raise RuntimeError("OpenEnv did not reset the requested task")
+                started = True
+                yield environment, reset.observation.instruction
+                return
+        except Exception as error:
+            # Reopening after a model turn would replay actions in a different sandbox.
+            if started or not openenv._is_retryable_env_error(error):
+                raise
+            delay = random.uniform(*openenv._CAPACITY_BACKOFF_S)
+            if loop.time() + delay >= deadline:
+                raise
+            await asyncio.sleep(delay)
+
+
+async def _episode(policy, environment, action_cls, instruction, request_kwargs, max_turns):
+    messages = [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": instruction}]
     tool_count = 0
     end_reason = "max_turns"
     for _ in range(max_turns):
@@ -231,11 +256,10 @@ async def run(base_url, prompt, request_kwargs=None, metadata=None, **kwargs):
                 AsyncOpenAI(
                     base_url=openai_session_url(base_url), api_key="EMPTY", timeout=1200, max_retries=0
                 ) as policy,
-                Tbench2Env(base_url=url, message_timeout_s=message_timeout) as environment,
+                asyncio.timeout(5400),
+                _open_task(Tbench2Env, url, message_timeout, task) as (environment, instruction),
             ):
-                return await asyncio.wait_for(
-                    _episode(policy, environment, Tbench2Action, task, request_kwargs or {}, max_turns), timeout=5400
-                )
+                return await _episode(policy, environment, Tbench2Action, instruction, request_kwargs or {}, max_turns)
         except ContractViolation as error:
             # Miles logs an exception of the agent function and goes on, so the status carries it to generate.
             return {"status": "contract_violation", "error": str(error)}

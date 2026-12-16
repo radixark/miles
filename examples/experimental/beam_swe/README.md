@@ -12,7 +12,10 @@ Miles trains and serves the model. The agent sends tool actions to a shared
 OpenEnv server, which creates isolated Docker sessions and grades task patches.
 This recipe uses 40 turns, a 5,400-second episode budget, and 64 concurrent agents.
 Model API calls have a 1,200-second timeout to allow long responses to finish.
-Automatic API retries are disabled.
+Automatic model API retries are disabled. When the OpenEnv server is full, the
+agent retries session setup with jittered backoff for up to 30 minutes within
+the episode budget. Once the task has reset, the agent never replays an action
+in a new sandbox.
 
 ## Recorded evaluation
 
