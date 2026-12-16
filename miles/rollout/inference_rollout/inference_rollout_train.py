@@ -129,7 +129,8 @@ async def generate_rollout_async(
     # With deterministic inference every sample is a pure function of (weights, prompt, seed), but with over-sampling
     # the *set* of kept groups would still depend on completion order (first passing groups win). Under deterministic
     # inference, wait for every submitted group and keep the passing groups with the lowest indices instead, so the kept
-    # set depends only on the data. This trades the early stop of over-sampling for reproducibility.
+    # set depends only on the data. This trades the early stop of over-sampling for reproducibility; with --partial-rollout
+    # it also leaves nothing to abort and resume, since the resumed samples would depend on when the abort happened.
     deterministic_selection = bool(args.sglang.common_value("enable_deterministic_inference"))
 
     pendings = set()
@@ -192,6 +193,13 @@ async def generate_rollout_async(
                 SampleOwnershipRecorder.log_dropped_groups(args=args, before=group, after=[], reason="oversampling")
 
     if deterministic_selection:
+        if args.partial_rollout and len(data) > target_data_size:
+            # Every submitted group ran to the end, so nothing is left to abort and resume: reproducibility wins over
+            # partial rollout, whose resumed samples would depend on when the abort happened.
+            logger.info(
+                f"[rollout] Deterministic inference: {len(data) - target_data_size} over-sampled group(s) ran to the "
+                "end and are dropped; --partial-rollout has nothing to resume"
+            )
         data = _keep_lowest_index_groups(args, data, target_data_size=target_data_size)
 
     pbar.close()

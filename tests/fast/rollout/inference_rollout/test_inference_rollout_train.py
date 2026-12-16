@@ -106,20 +106,28 @@ class TestGroupErrors:
 
 class TestOverSamplingSelection:
     @pytest.mark.parametrize(
-        "deterministic_inference, expected_kept, expected_dropped",
-        [(True, [0, 1], [2, 3]), (False, [2, 3], [])],
-        ids=["deterministic_inference", "default"],
+        "deterministic_inference, partial_rollout, expected_kept, expected_dropped, expected_in_flight_at_abort",
+        [
+            (True, False, [0, 1], [2, 3], 0),
+            (True, True, [0, 1], [2, 3], 0),
+            (False, False, [2, 3], [], 2),
+        ],
+        ids=["deterministic_inference", "deterministic_inference_partial_rollout", "default"],
     )
     async def test_deterministic_inference_keeps_the_lowest_indices_not_the_first_finished(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
         deterministic_inference: bool,
+        partial_rollout: bool,
         expected_kept: list[int],
         expected_dropped: list[int],
+        expected_in_flight_at_abort: int,
     ) -> None:
         """Four over-sampled groups finish in reverse index order and two are needed.
 
-        By default the first two to finish win; under deterministic inference the kept set depends only on the data.
+        By default the first two to finish win and the other two are aborted. Under deterministic inference the kept set
+        depends only on the data, and every group runs to the end, so with --partial-rollout nothing is left to resume.
         """
         args = Namespace(
             rollout_global_dataset=True,
@@ -129,12 +137,14 @@ class TestOverSamplingSelection:
             rollout_batch_size=2,
             n_samples_per_prompt=1,
             over_sampling_batch_size=4,
+            partial_rollout=partial_rollout,
             enable_sample_ownership_checker=False,
             sglang_router_ip="router",
             sglang_router_port=30000,
             sglang=SimpleNamespace(common_value=lambda name: deterministic_inference),
         )
         dropped: list[int] = []
+        in_flight_at_abort: list[int] = []
 
         async def finish(group: list[Sample], *, num_yields: int) -> list[Sample]:
             # asyncio runs ready tasks in FIFO order, so the yield count fixes the finishing order
@@ -165,6 +175,7 @@ class TestOverSamplingSelection:
             pass
 
         async def fake_abort(state, pendings, rollout_id) -> list:
+            in_flight_at_abort.append(len(pendings))
             for task in pendings:
                 task.cancel()
             return []
@@ -185,6 +196,7 @@ class TestOverSamplingSelection:
         monkeypatch.setattr(inference_rollout_train, "abort", fake_abort)
         monkeypatch.setattr(inference_rollout_train, "recompute_samples_rollout_logprobs_via_prefill", no_recompute)
 
+        caplog.set_level(logging.INFO, logger=inference_rollout_train.logger.name)
         state = SimpleNamespace(args=args, sampling_params={}, reset=lambda: None)
         output, _ = await inference_rollout_train.generate_rollout_async(
             state,
@@ -194,3 +206,7 @@ class TestOverSamplingSelection:
 
         assert [group[0].index for group in output.samples] == expected_kept
         assert sorted(dropped) == expected_dropped
+        assert in_flight_at_abort == [expected_in_flight_at_abort]
+        assert ("--partial-rollout has nothing to resume" in caplog.text) == (
+            deterministic_inference and partial_rollout
+        )
