@@ -26,6 +26,7 @@ jobs:
   cherry-pick:
     if: github.repository == 'radixark/miles'
     runs-on: ubuntu-latest
+    environment: release
     steps:
       - name: Validate inputs
         env:

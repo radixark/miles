@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 from pydantic import Field
-from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType, probe_server_healthy
 from miles.backends.sglang_utils.sglang_engine import build_server_url
@@ -33,6 +33,7 @@ from miles.utils.ft_utils.health_checker import (
     SimpleHealthChecker,
     SimpleHealthCheckerConfig,
 )
+from miles.utils.lora.utils import lora_base_cpu_backup_enabled
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
 from miles.utils.retry_utils import retry_until_deadline
 from miles.utils.workers.launch_gate import GATE_PORT_NAME, activate_launch_gate
@@ -226,8 +227,13 @@ class ServerCell:
 
         if self.meta.needs_offload:
             api_client = self._build_api_client(addr_info.server_url)
-            await api_client.release_memory_occupation()
-            await api_client.resume_memory_occupation(tags=[GPU_MEMORY_TYPE_WEIGHTS])
+            if lora_base_cpu_backup_enabled(self.args):
+                # Pausing the weights would copy the whole base into the engine's host backup while
+                # the sleeping trainer holds its own; they are resumed right after anyway.
+                await api_client.release_memory_occupation(tags=[GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_CUDA_GRAPH])
+            else:
+                await api_client.release_memory_occupation()
+                await api_client.resume_memory_occupation(tags=[GPU_MEMORY_TYPE_WEIGHTS])
 
         serve_without_weight_update: bool = not self.meta.update_weights or self.args.debug_rollout_only
         if not serve_without_weight_update and self.args.check_weight_update_equal:
