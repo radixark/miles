@@ -48,7 +48,9 @@ desktop tasks that CUA-Lite sets up and scores inside the sandbox. `lite_osworld
 
 1. **The desktop template.** `build_template.py` builds an E2B template from CUA-Lite's Lite.OSWorld desktop image,
    adding CUA-Lite's setup and evaluator, OSWorld's metrics, the held-out tasks' gold files and the scripts in
-   `lite_osworld/sandbox/`. It needs the `e2b` SDK and the same E2B (or AgentENV) endpoint and key the trials use.
+   `lite_osworld/sandbox/`. Run it in the rollout environment, which has Miles and the `e2b` SDK. It takes the E2B (or
+   AgentENV) endpoint and key the trials do: `E2B_API_URL`, and `E2B_API_KEY`, else the file `E2B_API_KEY_FILE` names,
+   else `~/.config/e2b/api_key`.
 
    ```bash
    python examples/experimental/cua/lite_osworld/build_template.py --name miles-lite-osworld

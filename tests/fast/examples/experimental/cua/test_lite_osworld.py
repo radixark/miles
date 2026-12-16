@@ -2,7 +2,11 @@
 
 import importlib.util
 import json
+import os
+import sys
+import types
 from argparse import Namespace
+from types import SimpleNamespace
 
 import pytest
 import tomllib
@@ -56,3 +60,53 @@ def test_a_task_dir_sets_up_scores_and_solves_itself_in_its_sandbox(tmp_path):
         "env_key": "lite.osworld@calc_1",
     }
     assert json.loads(json.dumps(row)) == row
+
+
+class _FakeTemplate:
+    """Chains every builder call and answers a build as ready, recording the key the SDK would read."""
+
+    keys_seen: list = []
+
+    def __getattr__(self, name):
+        return lambda *args, **kwargs: self
+
+    @classmethod
+    def build_in_background(cls, template, name, **kwargs):
+        cls.keys_seen.append(os.environ.get("E2B_API_KEY"))
+        return SimpleNamespace(template_id="t-1", build_id="b-1")
+
+    @staticmethod
+    def get_build_status(info, logs_offset=0):
+        return SimpleNamespace(status="ready", log_entries=[])
+
+
+@pytest.fixture
+def build_template(monkeypatch):
+    e2b = types.ModuleType("e2b")
+    e2b.Template, e2b.LogEntry = _FakeTemplate, object
+    monkeypatch.setitem(sys.modules, "e2b", e2b)
+    spec = importlib.util.spec_from_file_location("lite_osworld_build_template", KIT_DIR / "build_template.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(sys, "argv", ["build_template.py"])
+    monkeypatch.delenv("E2B_API_KEY", raising=False)
+    _FakeTemplate.keys_seen = []
+    return module
+
+
+def test_the_template_build_takes_the_key_file_the_trials_use(build_template, tmp_path, monkeypatch):
+    key_file = tmp_path / "api_key"
+    key_file.write_text("e2b_from_file\n")
+    monkeypatch.setenv("E2B_API_KEY_FILE", str(key_file))
+
+    assert build_template.main() == 0
+    assert _FakeTemplate.keys_seen == ["e2b_from_file"]
+
+
+def test_the_template_build_stops_before_building_without_a_key(build_template, tmp_path, monkeypatch):
+    monkeypatch.setenv("E2B_API_KEY_FILE", str(tmp_path / "missing"))
+
+    with pytest.raises(RuntimeError, match="no API key"):
+        build_template.main()
+    assert _FakeTemplate.keys_seen == []

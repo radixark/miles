@@ -1,6 +1,9 @@
 """Build the E2B template every Lite.OSWorld trial starts from: the desktop image plus CUA-Lite's setup and evaluator.
 
-    E2B_API_KEY=... [E2B_API_URL=...] python examples/experimental/cua/lite_osworld/build_template.py
+    [E2B_API_URL=...] python examples/experimental/cua/lite_osworld/build_template.py
+
+It takes the E2B key the way the trials do: ``E2B_API_KEY``, else the file ``E2B_API_KEY_FILE`` names, else
+``~/.config/e2b/api_key``.
 
 The base is CUA-Lite's Lite.OSWorld desktop image (GNOME, LibreOffice and the other OSWorld apps). On top go CUA-Lite
 at /opt/lite-eval/cua-lite with its catalogs and synth assets, OSWorld's evaluators in /opt/lite-eval/venv (bytecode
@@ -12,11 +15,14 @@ screenshot command in /opt/lite-eval/bin. Launch with ``HARBOR_ENV_KWARGS='{"pre
 import argparse
 import base64
 import json
+import os
 import pathlib
 import sys
 import time
 
 from e2b import LogEntry, Template
+
+from miles.rollout.agentic.credentials import PROVIDER_CREDENTIALS, resolve_provider_api_key
 
 IMAGE = "ghcr.io/cua-lite/lite.osworld@sha256:2d51f12e1bff4a8621c3a810cd5399c2c678aafae0db310f757c8c240cf954b1"
 CUA_LITE = "2af69268c0573f4c12aac391cc03125e6d5c7974"
@@ -96,6 +102,11 @@ def main() -> int:
     parser.add_argument("--cpu", type=int, default=2)
     parser.add_argument("--memory-mb", type=int, default=8192)
     args = parser.parse_args()
+
+    # the key the Harbor example provisions by file, where the SDK reads only its env var
+    spec = PROVIDER_CREDENTIALS["e2b"]
+    (key_var,) = spec["key_env_vars"]
+    os.environ[key_var] = resolve_provider_api_key(key_var, spec["file_env_var"], spec["default_path"])
 
     print(f"building {args.name}: {IMAGE}, cua-lite {CUA_LITE}, osworld {OSWORLD}", flush=True)
     started = time.time()
