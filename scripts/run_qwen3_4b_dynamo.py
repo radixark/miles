@@ -1,18 +1,17 @@
-"""Compare Dynamo KV routing and SGLang cache-aware routing on the same Qwen3-4B GRPO recipe.
+"""Qwen3-4B GRPO with Miles-managed Dynamo sidecars.
 
-Requires converted Megatron weights and DAPO data. Dynamo also needs the sidecar
-integration builds recorded in examples/dynamo_sidecar/dynamo.json and reachable
-etcd/NATS services. See the example README for the pending upstream dependencies.
+Requires converted Megatron weights, DAPO math data and the AndyDai-nv Dynamo/SGLang
+integration builds pinned in examples/dynamo_sidecar/dynamo.json. Set a unique
+namespace and reachable etcd/NATS addresses in that manifest before launching.
 
 Args:
-  --router: dynamo or cache_aware; both use four trainer GPUs and two TP2 engines.
   --dynamo-config: Deployment manifest mounted at the same path in the training job.
   --model-dir / --data-dir / --output-dir: Checkpoint, dataset and result roots.
   --hardware: GPU profile; pass explicitly when launching from a CPU-only driver.
-  --enable-mis: Enable token-level MIS and rejection sampling in both comparisons.
+  --enable-mis: Enable token-level MIS and rejection sampling.
   --num-rollout: Number of synchronous GRPO batches (default: 20).
 
-  python scripts/run_qwen3_4b_dynamo.py --hardware H200 --router dynamo
+  python scripts/run_qwen3_4b_dynamo.py --hardware H200
 """
 
 import shlex
@@ -27,7 +26,6 @@ from miles.utils.external_utils import command_utils as U
 @dataclass
 class ScriptArgs(U.ExecuteTrainConfig):
     run_id: str = field(default_factory=lambda: U.create_run_id())
-    router: Literal["dynamo", "cache_aware"] = "dynamo"
     dynamo_config: str = f"{U.repo_base_dir}/examples/dynamo_sidecar/dynamo.json"
     hardware: Literal["H100", "H200", "B200"] = "H200"
     num_gpus_per_node: int | None = None
@@ -42,7 +40,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
         self.hardware = U.resolve_hardware(self)
         self.num_gpus_per_node = self.num_gpus_per_node or U.NUM_GPUS_OF_HARDWARE[self.hardware]
         if self.num_nodes != 1 or self.num_gpus_per_node != 8:
-            raise ValueError("This comparison uses one eight-GPU node: four trainer GPUs and four rollout GPUs")
+            raise ValueError("This example uses one eight-GPU node: four trainer GPUs and four rollout GPUs")
 
 
 def execute(args: ScriptArgs):
@@ -53,11 +51,7 @@ def execute(args: ScriptArgs):
         f"--hf-checkpoint {shlex.quote(args.model_dir + '/Qwen3-4B')} "
         f"--ref-load {initial_weights} --load {run_checkpoint} --save {run_checkpoint} --save-interval 10 "
     )
-    router = (
-        f"--router dynamo --dynamo-config {shlex.quote(args.dynamo_config)} "
-        if args.router == "dynamo"
-        else "--router sglang --sglang-router-policy cache_aware "
-    )
+    router = f"--router dynamo --dynamo-config {shlex.quote(args.dynamo_config)} "
     rollout = (
         f"--prompt-data {shlex.quote(args.data_dir + '/dapo-math-17k/dapo-math-17k.jsonl')} "
         "--input-key prompt --label-key label --apply-chat-template --rollout-shuffle "

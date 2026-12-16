@@ -64,10 +64,6 @@ Checkpoints are read from `--model-dir` (default `/root/models`), datasets from 
 
 The Qwen3-4B-Instruct-2507 config (`scripts/models/qwen3-4B-Instruct-2507.py`) just calls `qwen3-4B` with `rotary_base=5000000` (`MODEL_ARGS_ROTARY_BASE` still works as an environment override) — load it when converting / launching the Instruct-2507 checkpoint.
 
-For a preview of matched Dynamo KV and SGLang cache-aware runs, see the
-[Dynamo sidecar comparison](/examples/dynamo-sidecar). It includes setup requirements
-and the pending integration dependencies.
-
 ## 5. Recipe Configuration
 
 ### 5.1 Parallelism
