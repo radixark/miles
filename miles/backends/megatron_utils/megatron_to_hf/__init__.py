@@ -1,11 +1,12 @@
+from . import deepseekv4, glm5_next, inkling
 from .deepseekv3 import convert_deepseekv3_to_hf
-from .deepseekv4 import convert_deepseekv4_to_hf
+from .deepseekv4 import convert_deepseekv4_to_hf, hyper_connection_alpha_group
 from .deepseekv4_1 import convert_deepseekv4_1_to_hf
 from .ergo import convert_ergo_to_hf
 from .glm4 import convert_glm4_to_hf
 from .glm4moe import convert_glm4moe_to_hf
 from .glm5_next import convert_glm5_next_to_hf
-from .inkling import convert_inkling_to_hf
+from .inkling import convert_inkling_to_hf, inkling_piece_group
 from .kimi_k3 import convert_kimi_k3_to_hf
 from .kimi_vl import convert_kimi_k25_to_hf, convert_kimivl_to_hf
 from .llama import convert_llama_to_hf
@@ -45,6 +46,17 @@ def converter_model_name(args, hf_config) -> str:
 def convert_to_hf_names(args, model_name, name, param) -> list[str]:
     """HF weight names the converter gives a Megatron param; ``param`` may be a meta tensor of its global shape."""
     return [hf_name for hf_name, _ in _convert_to_hf_core(args, model_name, name, param)]
+
+
+def conversion_piece_group(name: str) -> str | None:
+    """The HF tensor a Megatron param is one piece of, for converters that build one tensor from several params
+    (Inkling's gate and shared experts, the hyper-connection alphas); None for any other param."""
+    return inkling_piece_group(name) or hyper_connection_alpha_group(name)
+
+
+def pending_conversion_pieces() -> list:
+    """Groups a converter holds pieces of without having built their tensor yet."""
+    return [*inkling._ACC._buckets, *deepseekv4._PENDING_ALPHAS, *glm5_next._hc_scale_buffers]
 
 
 def _convert_to_hf_core(args, model_name, name, param):

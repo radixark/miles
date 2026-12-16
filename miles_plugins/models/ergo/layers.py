@@ -4,7 +4,13 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.transformer_layer import TransformerLayer
 
-from miles_plugins.models.ergo.ops import ErgoExpertOutputNorm, ErgoResidualBlend, ErgoRMSNorm, upcast_combine
+from miles_plugins.models.ergo.ops import (
+    ErgoExpertOutputNorm,
+    ErgoResidualBlend,
+    ErgoRMSNorm,
+    ordered_dispatch_gather,
+    upcast_combine,
+)
 
 
 def _release_if_copied(consumed: torch.Tensor, result: torch.Tensor) -> None:
@@ -88,6 +94,11 @@ class ErgoMoELayer(MoELayer):
         ), "routed_experts_compute below does not carry these"
         self.expert_output_norm = ErgoExpertOutputNorm(config)
         self.shared_expert_output_norm = ErgoRMSNorm(config, config.hidden_size, config.layernorm_epsilon)
+
+    def preprocess(self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor):
+        # permute's backward sums each token's expert-row gradients, the backward's combine, in a fixed order too
+        with ordered_dispatch_gather():
+            return super().preprocess(hidden_states, probs, routing_map)
 
     def dispatch(self, hidden_states: torch.Tensor, probs: torch.Tensor):
         dispatched = super().dispatch(hidden_states, probs)

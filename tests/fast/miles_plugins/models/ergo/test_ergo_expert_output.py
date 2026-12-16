@@ -1,7 +1,7 @@
 """Ergo's routed experts hand the combine their bf16 rows, and ErgoMoELayer upcasts them after the all-to-all.
 Neither the expert norm nor the fp32 combine keeps or builds an fp32 copy of every routed row, the layer frees the
-dispatch buffers it has consumed, the combine sums each token's rows in a fixed order, and outputs and gradients stay
-bitwise equal to the fp32-copy computation."""
+dispatch buffers it has consumed, the combine and the dispatch's backward sum each token's rows in a fixed order, and
+outputs and gradients stay bitwise equal to the fp32-copy computation."""
 
 from types import SimpleNamespace
 
@@ -257,6 +257,46 @@ def test_the_combine_sums_each_tokens_rows_without_atomics(megatron_combine, com
     with _OpNames() as combine_ops:
         megatron_combine(0, combine_fn)
     assert not combine_ops.names & _ATOMIC_ACCUMULATIONS, combine_ops.names & _ATOMIC_ACCUMULATIONS
+
+
+def _dispatch_permute(seed: int):
+    """The alltoall dispatcher's permute of one layer's fp32 tokens, and the tokens' gradient from its backward."""
+    generator = torch.Generator().manual_seed(seed + 200)
+    routing_map = torch.zeros(TOKENS, EXPERTS, dtype=torch.bool)
+    routing_map.scatter_(1, torch.randn(TOKENS, EXPERTS, generator=generator).topk(TOPK, dim=1).indices, True)
+    tokens = torch.randn(TOKENS, HIDDEN, generator=generator).requires_grad_()
+    probs = torch.rand(TOKENS, EXPERTS, generator=generator)
+    grad = torch.randn(ROWS, HIDDEN, generator=generator)
+    rows, permuted_probs, indices, _, _ = token_dispatcher.permute(
+        tokens, routing_map, probs=probs, num_out_tokens=ROWS, fused=False, drop_and_pad=False
+    )
+    rows.backward(grad)
+    return rows.detach(), permuted_probs, indices, tokens.grad
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_the_dispatch_backward_sums_each_tokens_row_grads_without_atomics(seed) -> None:
+    """The dispatch backward runs no atomic accumulation and the rows do not change. In fp32 the CPU index_add and
+    embedding_bag both add each token's rows in row order, so the tokens gradient is Megatron's bit for bit on any
+    torch build; the bf16 sum is checked on CUDA in tests/fast-gpu/test_ergo_dispatch_backward.py."""
+    with _OpNames() as reference_ops:
+        expected = _dispatch_permute(seed)
+    assert reference_ops.names & _ATOMIC_ACCUMULATIONS, "index_select's backward index-adds the rows"
+    with _OpNames() as ordered_ops, ops.ordered_dispatch_gather():
+        actual = _dispatch_permute(seed)
+    assert not ordered_ops.names & _ATOMIC_ACCUMULATIONS, ordered_ops.names & _ATOMIC_ACCUMULATIONS
+    _assert_bitwise(("rows", "permuted probs", "indices", "tokens grad"), actual, expected)
+    assert token_dispatcher.permute is permute, "the dispatcher's permute is restored on exit"
+
+
+def test_the_moe_layer_dispatches_through_the_ordered_gather(monkeypatch) -> None:
+    seen = []
+    monkeypatch.setattr(MoELayer, "preprocess", lambda self, *args: seen.append(token_dispatcher.permute))
+    moe = ErgoMoELayer.__new__(ErgoMoELayer)
+    torch.nn.Module.__init__(moe)
+    moe.preprocess(None, None, None)
+    assert seen[0].func is ops._ordered_gather_permute
+    assert token_dispatcher.permute is permute
 
 
 def _norm_reference(norm, rows, split, experts):
