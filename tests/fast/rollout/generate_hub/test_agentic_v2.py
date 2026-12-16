@@ -234,7 +234,7 @@ async def test_a_forcing_refused_session_aborts_its_sample_and_carries_the_count
     monkeypatch, agent_aborts, exit_status
 ):
     """The count rides the aborted sample to where the rollout drops its group."""
-    session_metadata = {FORCING_REFUSED_TURNS_KEY: 2}
+    session_metadata = {FORCING_REFUSED_TURNS_KEY: 2, "last_model_call_failed": True}
     reply = SamplesReply(samples=[], session_metadata=session_metadata, empty_reason="routing_replay_forcing_refused")
     _patch_agent(monkeypatch, _Tracer(reply))
     if agent_aborts:
