@@ -507,6 +507,9 @@ def compute_inference_engine_env_vars(args, *, pp_size: int, health_check_timeou
         from miles.utils import dumper_utils
 
         env_vars.update(dumper_utils.get_sglang_env(args))
+    if args.update_weight_transfer_mode == "nccl-m2n":
+        # Both endpoints need cuMem before NCCL caches the process settings.
+        env_vars["NCCL_CUMEM_ENABLE"] = "1"
     # Match the trainer's temperature-scaled logprobs on every worker,
     # overriding inherited environment and dumper settings.
     env_vars["SGLANG_RETURN_ORIGINAL_LOGPROB"] = "0"

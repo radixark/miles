@@ -192,7 +192,10 @@ def _quantize_param(args, name, weight, weight_block_size, is_skipped):
 
 
 def _get_scale_format(args, name, weight_block_size):
-    is_moe_expert = ".experts." in name
+    return get_fp8_scale_format(args, weight_block_size, is_moe_expert=".experts." in name)
+
+
+def get_fp8_scale_format(args, weight_block_size, *, is_moe_expert: bool):
     # grouped_moe mirrors SGLang's own MoE requant call: SM120 requantizes only grouped MoE scales.
     if not (
         should_deepgemm_weight_requant_ue8m0

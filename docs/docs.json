@@ -293,7 +293,8 @@
        "examples/retool-v2",
        "examples/swe-agent-harbor-docker",
        "examples/tpu",
-       "examples/text-to-sql"
+       "examples/text-to-sql",
+       "examples/nccl-m2n"
       ]
      },
      {

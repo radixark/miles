@@ -437,7 +437,7 @@ class SGLangApiClient:
         return await self._make_request("update_weights_from_disk", payload)
 
     async def init_weights_update_group(
-        self, master_address, master_port, rank_offset, world_size, group_name, backend
+        self, master_address, master_port, rank_offset, world_size, group_name, backend, *, m2n_manifest=None
     ):
         return await self._make_request(
             "init_weights_update_group",
@@ -448,10 +448,11 @@ class SGLangApiClient:
                 "world_size": world_size,
                 "group_name": group_name,
                 "backend": backend,
+                **({"m2n_manifest": m2n_manifest} if m2n_manifest is not None else {}),
             },
         )
 
-    async def destroy_weights_update_group(self, group_name):
+    async def destroy_weights_update_group(self, group_name, *, strict: bool = False):
         try:
             return await self._make_request(
                 "destroy_weights_update_group",
@@ -460,8 +461,9 @@ class SGLangApiClient:
                 },
             )
         except httpx.HTTPError:
-            # catch the case there the engine is just created and does not have the group.
-            pass
+            # Broadcast may be connecting to a new engine with no previous group.
+            if strict:
+                raise
 
     async def update_weights_from_distributed(
         self,
@@ -515,10 +517,13 @@ class SGLangApiClient:
         adapter-only session (no quant unpack; base tensors rejected)."""
         return await self._make_request("begin_weight_update", {"selector": selector, "sync_base": sync_base})
 
-    async def plugin_weight_update(self, handler: str, payload: dict, flush_cache: bool = False):
+    async def plugin_weight_update(
+        self, handler: str, payload: dict, flush_cache: bool = False, *, selector: str = "all"
+    ):
         """Invoke a platform weight-update handler registered via /plugin_weight_update."""
         return await self._make_request(
-            "plugin_weight_update", {"handler": handler, "payload": payload, "flush_cache": flush_cache}
+            "plugin_weight_update",
+            {"handler": handler, "payload": payload, "flush_cache": flush_cache, "selector": selector},
         )
 
     async def end_weight_update(self, expected_lora_checksums=None):

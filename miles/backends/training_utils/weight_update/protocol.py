@@ -2,14 +2,16 @@
 
 from abc import ABC, abstractmethod
 from argparse import Namespace
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
-from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
+from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase, WeightUpdatePlacement
+from miles.utils.args.configs.rollout import WEIGHT_TRANSFER_MODES
 
 if TYPE_CHECKING:
     from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
@@ -51,6 +53,16 @@ class WeightTransferProtocol(ABC):
         selector: str,
     ) -> None: ...
 
+    def configure_model(self, iterator: HfWeightIteratorBase) -> None:  # noqa: B027
+        """Bind the iterator when a transport needs native parameter metadata."""
+
+    def engine_session_guard(self) -> AbstractContextManager:
+        """Allow collective transports to propagate driver RPC failures to all senders."""
+        return nullcontext()
+
+    def before_base_weights(self, weights: Mapping[str, torch.Tensor] | None) -> None:  # noqa: B027
+        """Transfer any native shards before the residual HF stream, inside the session."""
+
     def begin_sync(
         self,
         weight_version: int,
@@ -79,10 +91,16 @@ class WeightTransferProtocol(ABC):
 
 def get_weight_transfer_protocol(args: Namespace) -> WeightTransferProtocol:
     mode = args.update_weight_transfer_mode
-    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "tpu-sync"):
+    if mode not in WEIGHT_TRANSFER_MODES:
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
     if mode == "broadcast_packed" and args.colocate:
         raise ValueError("broadcast_packed is a non-colocated weight transfer; drop --colocate or pick another mode")
+    if mode == "nccl-m2n":
+        if args.colocate:
+            raise ValueError("NCCL M2N requires disaggregated rollout engines")
+        from miles.backends.training_utils.weight_update.protocols.nccl_m2n import UpdateWeightFromNcclM2N
+
+        return UpdateWeightFromNcclM2N(args)
     if args.colocate:
         from miles.backends.training_utils.weight_update.protocols.cuda_ipc import UpdateWeightFromTensor
 

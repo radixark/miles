@@ -42,6 +42,7 @@ INPUT_GLOBS_BY_HARDWARE = {
         "docker/Dockerfile.dockerignore",
         "docker/Dockerfile.rubin",
         "docker/Dockerfile.rubin.dockerignore",
+        "docker/nccl-extensions.txt",
         "docker/verify_transformer_engine.py",
         "docker/patch/*",
     ),

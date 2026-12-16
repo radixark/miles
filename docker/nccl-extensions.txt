@@ -1,0 +1,2 @@
+# Match the NCCL 2.30.7 runtime pinned by SGLang for DeepEP.
+nccl-extensions==0.2.0

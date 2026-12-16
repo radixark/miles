@@ -9,6 +9,7 @@ from pathlib import Path
 from string import Formatter
 from typing import Any
 
+import torch
 import yaml
 
 from miles.backends.fsdp_utils.config import FsdpArgsNamespace
@@ -39,6 +40,7 @@ from miles.router.dynamo.arguments import validate_rollout_args as validate_dyna
 from miles.utils.args.checkpointer_args import prepare_checkpointer_args
 from miles.utils.args.configs.data import DataConfig
 from miles.utils.args.configs.fault_tolerance import _DEFAULT_FT_API_SERVER_PORT
+from miles.utils.args.configs.rollout import WEIGHT_TRANSFER_MODES
 from miles.utils.args.configs.router import RouterConfig
 from miles.utils.args.custom_function import (
     _compute_config_class,
@@ -378,6 +380,9 @@ def parse_args_and_get_parser(
                 "saves with only a rank-0 warning."
             )
         megatron_validate_args(args)
+        # Megatron resolves an omitted expert TP size from tensor parallelism.
+        if args.update_weight_transfer_mode == "nccl-m2n" and args.expert_tensor_parallel_size != 1:
+            raise ValueError("NCCL M2N requires trainer ETP=1")
         validate_lora_args_after_megatron(args)
 
         # always use varlen
@@ -448,6 +453,8 @@ def parse_args_and_get_parser(
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
     _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
     check_output_store_args(args, sglang=sglang, megatron=raw_megatron)
+    if args.update_weight_transfer_mode == "nccl-m2n":
+        _validate_nccl_m2n_rollout(sglang)
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
@@ -1321,6 +1328,13 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
         )
 
 
+def _validate_nccl_m2n_rollout(sglang: SglangConfig) -> None:
+    if sglang.has_pd_disaggregation:
+        raise ValueError("NCCL M2N does not support prefill/decode disaggregation")
+    if sglang.actor_value("pp_size") != 1 or sglang.actor_value("dp_size") != 1:
+        raise ValueError("NCCL M2N requires rollout PP=1 and DP=1")
+
+
 def miles_validate_args(args):
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
@@ -1330,10 +1344,24 @@ def miles_validate_args(args):
 
     validate_length_penalty_args(args)
     mode = args.update_weight_transfer_mode
-    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "tpu-sync"):
+    if mode not in WEIGHT_TRANSFER_MODES:
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
     if mode == "broadcast_packed" and args.colocate:
         raise ValueError("broadcast_packed is a non-colocated weight transfer; drop --colocate or pick another mode")
+    if mode == "nccl-m2n":
+        if current_platform.device_type != "cuda" or torch.version.hip is not None:
+            raise ValueError("NCCL M2N requires CUDA")
+        if args.train_backend != "megatron" or args.colocate:
+            raise ValueError("NCCL M2N requires a disaggregated Megatron trainer (disable --colocate)")
+        if args.m2n_pp_concurrency <= 0:
+            raise ValueError("--m2n-pp-concurrency must be positive")
+        if args.lora_rank > 0:
+            raise ValueError("LoRA weight sync is not supported by NCCL M2N")
+        if args.prefill_num_servers is not None or args.rollout_external_router_pd:
+            raise ValueError("NCCL M2N does not support prefill/decode disaggregation")
+        if args.sglang_speculative_algorithm and args.enable_mtp_training:
+            raise ValueError("NCCL M2N requires a frozen draft with speculative decoding")
+
     # NCCL has no float8_e8m0fnu type; the packed mode sends the MXFP4 scales as raw bytes. It is the only
     # non-colocated mode validated with MXFP4 routed experts.
     if mode != "broadcast_packed" and not args.colocate and args.rollout_routed_expert_format == "mxfp4":

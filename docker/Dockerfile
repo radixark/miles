@@ -233,6 +233,10 @@ RUN apt-get remove -y --purge --allow-change-held-packages \
 
 RUN rm -rf /root/.cache/pip /root/flash-attention
 
+# Install the M2N transport on both trainers and rollout workers.
+RUN --mount=type=bind,source=docker/nccl-extensions.txt,target=/tmp/nccl-extensions.txt \
+    python3 -m pip install --no-cache-dir -c /tmp/nccl-extensions.txt "nccl-extensions[cu13]"
+
 # ====================================== Install sglang-miles ============================================
 
 # Install sglang from sglang-miles branch

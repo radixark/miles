@@ -109,6 +109,23 @@ def _param(name: str, size: int) -> ParamInfo:
     )
 
 
+def test_nccl_m2n_replans_residual_batches_before_expert_gathers(direct_module, monkeypatch):
+    parallel = SimpleNamespace(ep=SimpleNamespace(size=2), etp=SimpleNamespace(size=1))
+    monkeypatch.setattr(direct_module, "get_parallel_state", lambda: parallel)
+    monkeypatch.setattr(direct_module, "_get_param_full_size", lambda info: info.size)
+    iterator = object.__new__(direct_module.HfWeightIteratorDirect)
+    iterator.args = Namespace(update_weight_buffer_size=8)
+    iterator._non_expert_infos = [_param("attention", 4), _param("dense_ffn", 4)]
+    iterator._expert_infos = [_param("mlp.experts.linear_fc1.weight0", 4)]
+    for routed in ({"dense_ffn"}, set()):
+        iterator.exclude_transferred_weights(
+            native_names=routed | {"mlp.experts.linear_fc1.weight0"}, hf_names={"gate.weight"}
+        )
+        assert iterator._expert_batches == []
+        names = {info.name for batch in iterator._non_expert_batches for info in batch}
+        assert names == {"attention", "dense_ffn"} - routed
+
+
 def test_gather_batches_pack_by_size_only(direct_module, monkeypatch):
     # Atomicity is the base template's job; gather batches are pure size packing.
     params = [_param("layer.a", 4), _param("layer.b", 2), _param("layer.c", 4)]
