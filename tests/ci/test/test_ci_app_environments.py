@@ -40,8 +40,8 @@ def api(monkeypatch):
         if path == "actions/runs":
             params = parse_qs(query)
             assert params["created"] == [f"<={CUTOVER}"]
-            runs = data.get(params["status"][0], [])
-            return json.dumps({"total_count": len(runs), "workflow_runs": runs})
+            assert params["per_page"] == ["1"]
+            return json.dumps(data.get(params["status"][0], {"total_count": 0, "workflow_runs": []}))
         value = data[path]
         if isinstance(value, Exception):
             raise value
@@ -99,8 +99,18 @@ def test_cleanup_and_final_list_every_grant(api, monkeypatch, capsys):
 
 @pytest.mark.parametrize("status", ["requested", "waiting", "pending", "queued", "in_progress"])
 def test_cleanup_waits_for_old_runs(api, monkeypatch, status):
-    api[status] = [{"id": 123}]
-    with pytest.raises(SystemExit, match=status):
+    url = "https://github.com/radixark/miles/actions/runs/123"
+    api[status] = {"total_count": 3, "workflow_runs": [{"html_url": url}]}
+    with pytest.raises(SystemExit, match=status) as error:
+        run(monkeypatch, "cleanup", "--cutover", CUTOVER)
+    assert "total_count=3" in str(error.value)
+    assert url in str(error.value)
+
+
+@pytest.mark.parametrize("rows", [None, [], [{"id": 123}]])
+def test_cleanup_blocks_without_a_run_link(api, monkeypatch, rows):
+    api["waiting"] = {"total_count": 1, "workflow_runs": rows}
+    with pytest.raises(SystemExit, match="waiting.*total_count=1"):
         run(monkeypatch, "cleanup", "--cutover", CUTOVER)
 
 

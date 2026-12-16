@@ -59,8 +59,14 @@ def check_old_runs(cutover):
     for status in ("requested", "waiting", "pending", "queued", "in_progress"):
         query = urlencode({"status": status, "created": f"<={cutover}", "per_page": 1})
         runs = get(f"actions/runs?{query}")
-        if runs["total_count"] != 0 or runs["workflow_runs"] != []:
-            raise SystemExit(f"Wait for pre-cutover {status} runs to finish and retry.")
+        count = runs["total_count"]
+        rows = runs.get("workflow_runs")
+        if count != 0 or rows != []:
+            message = f"Wait for pre-cutover {status} runs (total_count={count}) to finish and retry."
+            url = rows[0].get("html_url") if rows else None
+            if url:
+                message += f" See {url}"
+            raise SystemExit(message)
 
 
 def main():

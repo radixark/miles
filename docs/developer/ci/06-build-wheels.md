@@ -41,7 +41,7 @@ Run these steps from a trusted checkout as a repository admin with GitHub CLI au
 
 3. Once `main` runs the label job in `publish` and both wheel publishers in the intended environments, record `CUTOVER=$(date -u +%Y-%m-%dT%H:%M:%SZ)`. Keep that value across retries. Confirm token creation in a normal label run, a scheduled wheel publish and an approved manual wheel publish. [Environment secrets take precedence](https://docs.github.com/en/actions/reference/security/secrets) over broader copies. A name check cannot prove the PEM works. If a job fails to authenticate, restore a working PEM in that environment before continuing.
 
-4. Wait for older runs across the repository, including callers that inherited secrets. Avoid rerunning old workflow revisions during cleanup. This check requires both environment secrets and looks for pre-cutover runs in each active state. Recheck in Actions before removal since runs can change state during the check.
+4. Wait for older runs across the repository, including callers that inherited secrets. Avoid rerunning old workflow revisions during cleanup. This check requires both environment secrets and looks for pre-cutover runs in each active state. It stops at the first blocking state and reports its run count and a link to the first run when available. Recheck in Actions before removal since runs can change state during the check.
 
    ```bash
    python3 .github/scripts/check_ci_app_environments.py cleanup --cutover "${CUTOVER:?}"
