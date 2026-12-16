@@ -195,7 +195,7 @@ Operational notes for multi-slice runs:
   trainer HBM headroom is needed on large models or older `torch_tpu` builds.
 - **`--check-weight-update-equal` on Qwen3.5:** Also pass
   `--check-weight-update-skip-list axis_map` in `--extra-args`: Qwen3.5 models keep non-persistent
-  `rotary_emb.axis_map` buffers that `reset_tensors` zeroes without weight sync restoring them
+  `rotary_emb.axis_map` buffers that `reset_tensors` randomizes without weight sync restoring them
   (checkpoint `visual.*` towers are synced by `TitanHfWeightIterator`).
 
 ## Notes

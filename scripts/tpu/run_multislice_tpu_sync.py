@@ -66,17 +66,17 @@ Args:
     can schedule `RolloutExecutor` onto any worker node. Note: when passing
     `--check-weight-update-equal` on Qwen3.5 models, also pass
     `--check-weight-update-skip-list axis_map` (non-persistent `rotary_emb.axis_map` buffers are
-    zeroed by `reset_tensors` and not restored by weight sync; checkpoint `visual.*` towers are
+    randomized by `reset_tensors` and not restored by weight sync; checkpoint `visual.*` towers are
     synced via `TitanHfWeightIterator`).
 
 Examples:
-  # 16c (1x 2x2x1 trainer + 1x 2x2x1 rollout) Qwen3-4B (1-epoch parity with single-host ICI):
+  # 8 chips (1x 2x2x1 trainer + 1x 2x2x1 rollout) Qwen3-4B (1-epoch parity with single-host ICI):
   python3 scripts/tpu/run_multislice_tpu_sync.py prepare --model-name Qwen3-4B
   SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py sglang --model-name Qwen3-4B
   SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py train --model-name Qwen3-4B \
       --head-ip <trainer0_ip> --rollout-hosts <rollout0_ip> --recipe epoch
 
-  # 64c (1x 2x2x4 trainer + 4x 2x2x1 rollout) Qwen3.5-35B-A3B online FP8:
+  # 32 chips (1x 2x2x4 trainer + 4x 2x2x1 rollout) Qwen3.5-35B-A3B online FP8:
   SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py sglang --model-name Qwen3.5-35B-A3B
   SGLANG_ADMIN_API_KEY=<key> python3 scripts/tpu/run_multislice_tpu_sync.py worker \
       --trainer-hosts <t0>,<t1>,<t2>,<t3>
@@ -93,9 +93,14 @@ from typing import Literal, get_args
 
 import typer
 from scripts.tpu.torchtitan_launch import (
+    QWEN35_ENGINE_ARGS,
+    QWEN35_ENGINE_ENV,
+    QWEN35_FP8_ENGINE_ENV,
+    QWEN35_TITAN_FP8_FILTER,
     TitanFp8Recipe,
     _clear_chip_masks,
     prepare_model_and_data,
+    tpu_engine_flags,
     tpu_slice_env,
     tpu_trainer_env,
 )
@@ -110,12 +115,12 @@ _DEFAULT_TRAINER_TOPOLOGIES: dict[int, str] = {
 }
 _DAPO_EVAL_DATA = "aime-2024-dapo"
 _DAPO_ROLLOUT_ARGS = "--rm-type dapo --reward-key score --eval-reward-key acc "
-_QWEN35_ENGINE_ARGS = "--tpu-compile-tokens 128 256 512 1024 2048 "
-_QWEN35_ENGINE_ENV = "SGLANG_TPU_VIT_PRECOMPILE_SIZES='' "
-_QWEN35_FP8_ENGINE_ENV = "SGLANG_FP8_IGNORED_LAYERS=in_proj_ba,in_proj_b,in_proj_a "
 
-# Defaults mirrored from miles/ray/specs/inference.py (compute_inference_engine_env_vars) so
-# externally launched sglang engines match miles-launched ones; caller env vars still win.
+# TPU-relevant defaults mirrored from miles/ray/specs/inference.py (compute_inference_engine_env_vars)
+# so externally launched sglang engines match miles-launched ones; caller env vars still win.
+# The remaining defaults there are GPU/CUDA-only (DeepGEMM, CUDA graph, NVSHMEM), and
+# SGLANG_HEALTH_CHECK_TIMEOUT is intentionally omitted because external_engine_provider.py assumes
+# SGLang's default for externally managed engines.
 _EXTERNAL_ENGINE_ENV_DEFAULTS: dict[str, str] = {
     # Keep /health off the generation queue so sgl-router does not mark engines dead during weight syncs.
     "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
@@ -123,7 +128,6 @@ _EXTERNAL_ENGINE_ENV_DEFAULTS: dict[str, str] = {
     # Keep server-side idle connections open past the HTTP client's 5s expiry (#3982).
     "SGLANG_TIMEOUT_KEEP_ALIVE": "60",
 }
-_QWEN35_TITAN_FP8_FILTER = "in_proj_a in_proj_b"
 
 
 @dataclass(frozen=True)
@@ -179,8 +183,8 @@ _MODELS: dict[str, _MultiSliceModel] = {
         max_running_requests=256,
         default_mem_fraction_static=0.70,
         default_disable_radix_cache=True,
-        sglang_args=_QWEN35_ENGINE_ARGS,
-        sglang_env=_QWEN35_ENGINE_ENV,
+        sglang_args=QWEN35_ENGINE_ARGS,
+        sglang_env=QWEN35_ENGINE_ENV,
         rollout_args=_DAPO_ROLLOUT_ARGS,
         eval_data=_DAPO_EVAL_DATA,
         needs_dapo_eval=True,
@@ -204,10 +208,10 @@ _MODELS: dict[str, _MultiSliceModel] = {
         # Qwen3.5 has 30/40 GDN/Mamba layers; with RadixCache enabled SGLang reserves 5 Mamba slots
         # per request, clamping concurrency to 38 at mem_fraction_static=0.32 instead of 128.
         default_disable_radix_cache=True,
-        sglang_args=_QWEN35_ENGINE_ARGS,
-        sglang_env=_QWEN35_ENGINE_ENV,
-        sglang_fp8_env=_QWEN35_FP8_ENGINE_ENV,
-        titan_fp8_filter_fqns=_QWEN35_TITAN_FP8_FILTER,
+        sglang_args=QWEN35_ENGINE_ARGS,
+        sglang_env=QWEN35_ENGINE_ENV,
+        sglang_fp8_env=QWEN35_FP8_ENGINE_ENV,
+        titan_fp8_filter_fqns=QWEN35_TITAN_FP8_FILTER,
         rollout_args=_DAPO_ROLLOUT_ARGS,
         eval_data=_DAPO_EVAL_DATA,
         needs_dapo_eval=True,
@@ -516,18 +520,7 @@ def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = Fal
         f"{' '.join(env_parts)} "
         f"{'exec ' if exec_python else ''}python3 -m sglang.launch_server "
         f"--model-path {args.model_dir}/{model.name} "
-        "--device tpu "
-        "--dtype bfloat16 "
-        "--grammar-backend none "
-        # disables the piecewise prefill graph, which TPU does not implement
-        "--enable-torch-compile "
-        "--tpu-compile-tracer direct "
-        # pallas_tpu_rpa_batched needs pages of at least 256 tokens
-        "--attention-backend pallas_tpu_rpa_batched "
-        "--page-size 256 "
-        f"--kv-cache-dtype {args.kv_cache_dtype} "
-        f"--context-length {model.seq_len} "
-        "--chunked-prefill-size 2048 "
+        f"{tpu_engine_flags(kv_cache_dtype=args.kv_cache_dtype, context_length=model.seq_len)}"
         f"--tp-size {tp_size} "
         f"--base-gpu-id {base_gpu_id} "
         "--gpu-id-step 1 "

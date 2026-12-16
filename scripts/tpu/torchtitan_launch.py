@@ -275,8 +275,25 @@ def _slice_env(args: ScriptArgs, libtpu_args: str) -> dict[str, str]:
     )
 
 
-def _engine_flags(args: ScriptArgs, compile_tracer: str) -> str:
-    """The server flags the student engine and the OPD teacher share."""
+# Shared Qwen3.5 / Qwen3.6 / Qwen3.8 GDN engine & FP8 settings (reused by single-host and multi-slice launchers).
+# Warmup compiles the smallest extend buckets only for the multimodal variant, so a short text-only extend (a
+# prefix-cache hit) recompiles and fails_on_recompile kills the schedulers.
+QWEN35_ENGINE_ARGS = "--tpu-compile-tokens 128 256 512 1024 2048 "
+# An empty ladder skips the vision tower's precompile (~14 of ~17 startup minutes); rollouts are text only.
+QWEN35_ENGINE_ENV = "SGLANG_TPU_VIT_PRECOMPILE_SIZES='' "
+# GDN linear-attention gate projections (in_proj_ba / in_proj_b / in_proj_a) can shard to row counts % 16 != 0
+# (e.g. 27B at TP4: 2 * 48 / 4 = 24), so keep them in BF16 on both the FP8 engine and trainer.
+QWEN35_FP8_ENGINE_ENV = "SGLANG_FP8_IGNORED_LAYERS=in_proj_ba,in_proj_b,in_proj_a "
+QWEN35_TITAN_FP8_FILTER = "in_proj_a in_proj_b"
+
+
+def tpu_engine_flags(
+    *,
+    kv_cache_dtype: str,
+    context_length: int = SEQ_LEN,
+    compile_tracer: str = "direct",
+) -> str:
+    """Shared TPU sglang server flags for single-host (student/teacher) and multi-slice engines."""
     return (
         "--device tpu "
         "--dtype bfloat16 "
@@ -287,10 +304,15 @@ def _engine_flags(args: ScriptArgs, compile_tracer: str) -> str:
         # pallas_tpu_rpa_batched needs pages of at least 256 tokens
         "--attention-backend pallas_tpu_rpa_batched "
         "--page-size 256 "
-        f"--kv-cache-dtype {args.kv_cache_dtype} "
-        f"--context-length {SEQ_LEN} "
+        f"--kv-cache-dtype {kv_cache_dtype} "
+        f"--context-length {context_length} "
         "--chunked-prefill-size 2048 "
     )
+
+
+def _engine_flags(args: ScriptArgs, compile_tracer: str) -> str:
+    """The server flags the student engine and the OPD teacher share."""
+    return tpu_engine_flags(kv_cache_dtype=args.kv_cache_dtype, compile_tracer=compile_tracer)
 
 
 def serve_opd_teacher(args: ScriptArgs) -> None:
