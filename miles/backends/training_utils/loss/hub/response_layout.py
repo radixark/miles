@@ -39,6 +39,7 @@ from miles.backends.training_utils.loss.hub.math_utils import (
     _safe_exp_neg_ppo_kl,
     calculate_log_probs_and_entropy,
     compute_ess_ratio_contribution,
+    scaling_temperature,
 )
 from miles.backends.training_utils.loss.hub.row_log_prob import RowLogProb
 from miles.backends.training_utils.parallel import get_parallel_state
@@ -431,7 +432,7 @@ class PaddedRows:
             entropy_requires_grad=entropy_requires_grad,
             chunk_size=self.chunk_size,
             vocab_size=None,
-            temperature=self.args.rollout_temperature,
+            temperature=scaling_temperature(self.args.rollout_temperature),
             debug_unified_grad_fused_logprob=self.args.debug_unified_grad_fused_logprob,
         )
         return log_probs.squeeze(-1), entropy
