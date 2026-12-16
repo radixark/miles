@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /opt/env/venv/bin/python /opt/lite-eval/recipe/capture.py "$@"

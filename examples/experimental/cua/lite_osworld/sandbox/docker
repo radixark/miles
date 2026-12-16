@@ -1,0 +1,17 @@
+#!/bin/sh
+# CUA-Lite's host transport run inside the desktop itself: `docker exec [-i] [-u USER] NAME CMD...` runs CMD here as USER.
+[ "$1" = exec ] || { echo "lite-eval docker shim handles only exec, got: $*" >&2; exit 2; }
+shift
+user=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -i) shift ;;
+    -u) user=$2; shift 2 ;;
+    *) break ;;
+  esac
+done
+shift
+if [ -n "$user" ] && [ "$(id -un)" != "$user" ]; then
+  exec runuser -u "$user" -- "$@"
+fi
+exec "$@"
