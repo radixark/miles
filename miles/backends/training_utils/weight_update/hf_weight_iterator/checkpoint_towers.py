@@ -18,6 +18,11 @@ def is_tower_key(name: str) -> bool:
     return name in _TOWER_TENSORS or any(part in _TOWERS for part in name.split(".")[:-1])
 
 
+def is_image_routing_bias_key(name: str) -> bool:
+    """DeepSeek-V4.1's per-layer image routing bias: frozen like a tower, but the trainer's router owns it."""
+    return name.startswith("layers.") and name.endswith(".ffn.gate.bias_vl")
+
+
 @functools.cache
 def _tower_keys_by_shard(hf_checkpoint: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
     index_path = os.path.join(hf_checkpoint, "model.safetensors.index.json")
