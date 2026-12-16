@@ -107,7 +107,9 @@ With `--hw rocm`, the resolver uses the file's enabled ROCm registration, and it
 
 Merging the PR cancels its unfinished `Rerun Test` runs, including runs waiting for a runner or queued behind another run of the same file. The trusted `cancel-merged-file-ci.yml` workflow matches the PR number in the file run's name; it leaves completed runs and other PRs alone. Closing without merging leaves running tests alone. Queued requests must still pass the open-PR check when they start. While the PR is open, repeated requests for the same file retain their existing queue order.
 
-After GitHub confirms the workflow dispatch, the gateway reacts to the original command with 👍. At startup, `Rerun Test` checks that it is running from the default branch and that the requested SHA still heads the open PR. This check also applies to manual dispatches. If the head changed while queued, request a new run. Once the check passes, the run posts a separate PR comment with its start time and Actions link.
+After GitHub accepts the dispatch, the gateway reacts to the original command with 👍. At startup, `Rerun Test` checks that it is running from the default branch and that the requested SHA still heads the open PR. This check also applies to manual dispatches.
+
+If the PR closed or its head changed while queued, the startup check posts a **did not start** comment with the reason and Actions link, then stops before resolving or running the test. For a changed head, request a new run. A successful check posts a running comment instead.
 
 ```text
 ⏳ `tests/e2e/precision/test_hf_attention_cp_relayout.py` is **running** — [workflow run](https://github.com/radixark/miles/actions/runs/<run-id>)

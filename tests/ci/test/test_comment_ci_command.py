@@ -2618,17 +2618,45 @@ def test_announce_mode_binds_comment_and_credentials_to_live_head(monkeypatch, t
 
 
 @pytest.mark.parametrize(
-    "target, error",
+    "target, reason",
     [
-        (pull(state="closed"), "not open"),
-        (pull(head_sha="b" * 40), "no longer the PR head"),
-        (pull(head_repository_id=None), "head repository ID"),
+        (pull(state="closed"), "PR is closed"),
+        (pull(head_sha="b" * 40), "Request a new file run"),
+        (pull(head_repository_id=999, head_sha="b" * 40), "Request a new file run"),
     ],
 )
-def test_invalid_file_dispatch_stops_before_posting(target, error):
+def test_obsolete_file_run_posts_one_terminal_notice_without_outputs(monkeypatch, tmp_path, target, reason):
+    api = FakeAPI(target)
+    monkeypatch.setattr(HANDLER, "GitHubAPI", lambda _token: api)
+    monkeypatch.setenv("CI_COMMAND_API_TOKEN", "status-token")
+    output = tmp_path / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    for name, value in file_run_env("announce", FILE_RUN_HEAD_SHA=HEAD_SHA).items():
+        monkeypatch.setenv(name, value)
+
+    assert HANDLER.main() == 1
+    assert not output.exists()
+    [(pr, body)] = api.comment_calls
+    assert pr == 123
+    assert all(text in body for text in (RUN_FILE_PATH, "did not start", reason, WORKFLOW_RUN_URL, RUN_MARKER))
+    assert "**running**" not in body
+    assert not api.update_calls
+
+
+@pytest.mark.parametrize(
+    "target, head_sha, error",
+    [
+        (pull(head_repository_id=None), HEAD_SHA, "head repository ID"),
+        ({**pull(state="closed"), "number": 999}, HEAD_SHA, "wrong pull request"),
+        ({**pull(state="closed"), "base": {"repo": {}}}, HEAD_SHA, "base repository"),
+        (pull(), None, "SHA"),
+        (pull(), "not-a-sha", "SHA"),
+    ],
+)
+def test_invalid_file_dispatch_stops_before_posting(target, head_sha, error):
     api = FakeAPI(target)
     with pytest.raises(HANDLER.CommentCommandError, match=error):
-        HANDLER.announce_file_run(api, file_run_status("announce"), head_sha=HEAD_SHA)
+        HANDLER.announce_file_run(api, file_run_status("announce"), head_sha=head_sha)
     assert not api.comment_calls
 
 

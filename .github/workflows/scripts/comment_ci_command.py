@@ -106,6 +106,10 @@ class CommentCommandError(Exception):
     pass
 
 
+class ClosedPullError(CommentCommandError):
+    """The requested PR belongs to this repository but has closed."""
+
+
 class AddLabel(NamedTuple):
     label: str
 
@@ -539,8 +543,6 @@ class GitHubAPI:
 def _validate_live_pull(pull, pull_number):
     if not isinstance(pull, dict) or pull.get("number") != pull_number:
         raise CommentCommandError("GitHub API returned the wrong pull request")
-    if pull.get("state") != "open":
-        raise CommentCommandError("pull request is not open")
 
     base = pull.get("base")
     base_repository = base.get("repo") if isinstance(base, dict) else None
@@ -548,6 +550,10 @@ def _validate_live_pull(pull, pull_number):
         raise CommentCommandError("pull request base repository is missing")
     if base_repository.get("id") != REPOSITORY_ID or base_repository.get("full_name") != REPOSITORY:
         raise CommentCommandError("pull request base repository does not match radixark/miles")
+    if pull.get("state") == "closed":
+        raise ClosedPullError("pull request is not open")
+    if pull.get("state") != "open":
+        raise CommentCommandError("pull request state is invalid")
 
     head = pull.get("head")
     head_repository = head.get("repo") if isinstance(head, dict) else None
@@ -1268,14 +1274,27 @@ def _file_run_outcome(status):
 
 
 def announce_file_run(api, status, *, head_sha):
-    # Direct dispatches skip the gateway. Bind the requested snapshot to the
-    # live PR before posting a comment or allowing test credentials.
-    pull = api.get_pull(status.pull_number)
-    _, live_sha, head_repository_id, _, _ = _validate_live_pull(pull, status.pull_number)
-    if head_sha != live_sha:
-        raise CommentCommandError("requested commit is no longer the PR head. Request a new file run")
-
+    if not isinstance(head_sha, str) or SHA_PATTERN.fullmatch(head_sha) is None:
+        raise CommentCommandError("requested file run SHA is invalid")
     run_url = f"https://github.com/{REPOSITORY}/actions/runs/{status.run_id}"
+
+    # A failed announcement skips the reporter. Notify only a verified PR and emit no job outputs.
+    def reject(reason):
+        api.create_issue_comment(
+            status.pull_number,
+            f"⚪ `{status.test_file}` **did not start** — [workflow run]({run_url})\n\n"
+            f"{reason}\n\n{_file_run_marker(status.run_id)}",
+        )
+        raise CommentCommandError(reason)
+
+    pull = api.get_pull(status.pull_number)
+    try:
+        _, live_sha, head_repository_id, _, _ = _validate_live_pull(pull, status.pull_number)
+    except ClosedPullError:
+        reject("The PR is closed.")
+    if head_sha != live_sha:
+        reject("The requested commit is no longer the PR head. Request a new file run for the latest commit.")
+
     body = (
         f"⏳ `{status.test_file}` is **running** — [workflow run]({run_url})\n\n"
         f"Started at {_utc_now().strftime('%Y-%m-%d %H:%M:%S')} UTC; "
