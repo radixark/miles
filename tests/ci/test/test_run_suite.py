@@ -585,7 +585,9 @@ class TestWorkflowScopeSeam:
             assert keys <= declared.keys()
             assert job["secrets"] == {key: "${{ secrets." + key + " }}" for key in keys}, name
 
-    @pytest.mark.parametrize("workflow", ["_run-cpu-ci.yml", "_run-ci.yml", "pre-commit.yml"])
+    @pytest.mark.parametrize(
+        "workflow", ["_run-cpu-ci.yml", "_run-ci.yml", "_run-ci-k8s.yml", "pre-commit.yml", "wheel-smoke.yml"]
+    )
     def test_pr_checkouts_leave_no_credentials_and_only_test_steps_receive_secrets(self, workflow):
         config = yaml.safe_load(self._reusable_workflow(workflow))
         assert "secrets." not in str(config.get("env", {}))
@@ -596,6 +598,14 @@ class TestWorkflowScopeSeam:
                     assert step["with"]["persist-credentials"] is False
                 if step.get("name") != "Run tests":
                     assert "secrets." not in str(step)
+
+    # push-variants needs its checkout credentials to fetch the previous commit.
+    @pytest.mark.parametrize("job", ["check-upstream", "build-and-push"])
+    def test_docker_build_checkouts_leave_no_credentials(self, job):
+        steps = yaml.safe_load(self._reusable_workflow("docker-build.yml"))["jobs"][job]["steps"]
+        checkouts = [step for step in steps if step.get("uses", "").startswith("actions/checkout@")]
+        assert checkouts
+        assert all(step["with"]["persist-credentials"] is False for step in checkouts)
 
     def test_docker_build_waits_for_cpu_gate_and_preserves_bypass(self):
         workflow = self._workflow()
