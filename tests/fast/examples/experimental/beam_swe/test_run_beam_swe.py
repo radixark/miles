@@ -63,6 +63,9 @@ def test_recipe_passes_argument_validation(monkeypatch, tmp_path, recipe, overri
     monkeypatch.setattr(sys, "argv", ["train_async.py", *expand_model_args("beam"), *recipe._train_args(script_args)])
     args = parse_args()
     assert args.max_seq_len == script_args.context_length
+    # SWE keeps replay opt-in and optimizer state on the GPUs in both modes.
+    assert args.use_routing_replay == overrides.get("use_rollout_routing_replay", False)
+    assert not args.stream_optimizer_state_to_disk
     assert args.custom_generate_function_path.config.swe_eval_max_retries == 2
 
 

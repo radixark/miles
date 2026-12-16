@@ -172,7 +172,7 @@ The following command spells out the launcher's B300 defaults. Adapt the paths
 to your installation:
 
 ```bash
-MASTER_ADDR=<ray-head-ip> python examples/experimental/beam_swe/run_beam_swe.py train \
+MASTER_ADDR=<ray-head-ip> python -m examples.experimental.beam_swe.run_beam_swe train \
   --model-dir /root/models --num-nodes 12 --trainer-nodes 8 \
   --prompt-data /data/beam-swe/mypy-full245/train.jsonl \
   --eval-prompt-data /data/beam-swe/mypy-full245/heldout.jsonl \
@@ -211,7 +211,7 @@ budget, 64 concurrent agents, variance filtering, batch size 64, and the same
 initial and periodic held-out evaluations.
 
 ```bash
-MASTER_ADDR=<ray-head-ip> python examples/experimental/beam_swe/run_beam_swe.py train \
+MASTER_ADDR=<ray-head-ip> python -m examples.experimental.beam_swe.run_beam_swe train \
   --lora --num-nodes 6 --trainer-nodes 2 \
   --model-dir /root/models \
   --prompt-data /data/beam-swe/mypy-full245/train.jsonl \
@@ -220,10 +220,11 @@ MASTER_ADDR=<ray-head-ip> python examples/experimental/beam_swe/run_beam_swe.py 
   --output-dir /data/beam-swe/h200-lora-40turns-64agents
 ```
 
-The adapter uses rank 16, alpha 32, and zero dropout, following
-`scripts/run_beam_lora.py`. Targets resolve through the Beam LoRA registry:
-attention and output-gate projections, dense MLPs, and per-expert factors;
-routers, embeddings, and the LM head remain frozen. Expert tensor parallelism
+SWE reuses the parallelism, optimizer and adapter code in `scripts/run_beam.py`.
+SWE's `--lora` and the math recipe's `--train-mode lora` both use rank 16,
+alpha 32 and zero dropout. The Beam LoRA registry selects
+attention and output-gate projections, dense MLPs, and per-expert factors.
+Routers, embeddings, and the LM head remain frozen. Expert tensor parallelism
 must stay at one. The optimizer stays in GPU memory; NVMe-streamed optimizer
 state is incompatible with this adapter path. Only adapter weights are
 broadcast to inference.

@@ -41,7 +41,7 @@ Args:
   --extra-args: Extra Miles/Megatron/SGLang flags, appended last so they override.
 
 Example:
-  MASTER_ADDR=10.0.0.1 python examples/experimental/beam_swe/run_beam_swe.py train \
+  MASTER_ADDR=10.0.0.1 python -m examples.experimental.beam_swe.run_beam_swe train \
       --model-dir /root/models --prompt-data /data/swe/train.jsonl \
       --eval-prompt-data /data/swe/heldout.jsonl \
       --openenv-env-url http://env-host:8003 --output-dir /data/swe/run
@@ -49,36 +49,31 @@ Example:
 
 import os
 import shlex
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import typer
+from scripts import run_beam as beam
 
 import miles.utils.external_utils.command_utils as U
 
 app = typer.Typer()
 
-NUM_GPUS_PER_NODE = 8
 ROLLOUT = "examples.experimental.beam_swe.rollout"
 MYPY_RECORDS = "beam-swe/mypy-full245"
 
+# SWE full training uses TP8 engines and a higher learning rate. LoRA uses two TP16 engines.
+_FULL = replace(beam._RECIPES["full"], rollout_gpus_per_engine=8, learning_rate=2e-6)
+_LORA = replace(beam._RECIPES["lora"], rollout_nodes=4)
+
 
 @dataclass
-class ScriptArgs(U.ExecuteTrainConfig):
-    run_id: str = field(default_factory=U.create_run_id)
-    resume: bool = False
-    model_id: str = "reflection/Beam-1.0-501B-A23B"
-    model_dir: str = "/root/models"
-    data_dir: str = "/root/datasets"
-    megatron_path: str = "/root/Megatron-LM"
+class ScriptArgs(beam.BeamArgs):
     num_nodes: int | None = None
     trainer_nodes: int | None = None
     lora: bool = False
-    lora_rank: int = 16
-    lora_alpha: int = 32
     num_rollout: int = 500
     rollout_batch_size: int = 8
-    n_samples_per_prompt: int = 8
     global_batch_size: int = 64
     max_weight_staleness: int = 4
     prompt_data: str = ""
@@ -102,22 +97,21 @@ class ScriptArgs(U.ExecuteTrainConfig):
     rollout_temperature: float = 0.7
     rollout_seed: int = 42
     use_rollout_routing_replay: bool = False
-    extra_args: str = ""
 
     def __post_init__(self):
         if self.openenv_message_timeout_s < 1:
             raise ValueError("OpenEnv message timeout must be positive")
+        defaults = _LORA if self.lora else _FULL
         if self.num_nodes is None:
-            self.num_nodes = 6 if self.lora else 12
+            self.num_nodes = defaults.trainer_nodes + defaults.rollout_nodes
         if self.trainer_nodes is None:
-            self.trainer_nodes = 2 if self.lora else 8
+            self.trainer_nodes = defaults.trainer_nodes
         if self.learning_rate is None:
-            self.learning_rate = 1e-4 if self.lora else 2e-6
+            self.learning_rate = defaults.learning_rate
         if self.lora:
-            if (self.num_nodes, self.trainer_nodes) != (6, 2):
+            if (self.trainer_nodes, self.num_nodes - self.trainer_nodes) != (_LORA.trainer_nodes, _LORA.rollout_nodes):
                 raise ValueError("LoRA requires six nodes: two trainers and four inference nodes")
-            if self.lora_rank < 1 or self.lora_alpha < 1:
-                raise ValueError("LoRA rank and alpha must be positive")
+            self.validate_lora()
             if self.resume:
                 raise ValueError("SWE LoRA resume is not supported; use a new output directory")
             if self.context_parallel_size != 1:
@@ -166,20 +160,21 @@ class ScriptArgs(U.ExecuteTrainConfig):
             raise ValueError("SWE context length must be at least 4096")
 
     @property
-    def hf_checkpoint(self) -> str:
-        return f"{self.model_dir}/{self.model_id.rsplit('/', 1)[-1]}"
+    def recipe(self) -> beam._Recipe:
+        return replace(
+            _LORA if self.lora else _FULL,
+            trainer_nodes=self.trainer_nodes,
+            rollout_nodes=self.num_nodes - self.trainer_nodes,
+            learning_rate=self.learning_rate,
+        )
 
     @property
     def checkpoint_dir(self) -> Path:
         return Path(self.output_dir) / "checkpoints"
 
 
-def _flags(group: dict) -> list[str]:
-    return [token for key, value in group.items() for token in ("--" + key, str(value))]
-
-
 def _checkpoint_args(args: ScriptArgs) -> list[str]:
-    values = _flags(
+    values = beam._flags(
         {
             "hf-checkpoint": args.hf_checkpoint,
             "load": args.checkpoint_dir if args.resume else args.hf_checkpoint,
@@ -188,34 +183,24 @@ def _checkpoint_args(args: ScriptArgs) -> list[str]:
     )
     values.append("--use-checkpoint-opt-param-scheduler")
     if args.checkpoint_interval:
-        values += _flags({"save": args.checkpoint_dir, "save-interval": args.checkpoint_interval})
+        values += beam._flags({"save": args.checkpoint_dir, "save-interval": args.checkpoint_interval})
     return values
 
 
 def _rollout_args(args: ScriptArgs) -> list[str]:
-    values = _flags(
-        {
-            "prompt-data": args.prompt_data,
-            "input-key": "prompt",
-            "metadata-key": "metadata",
-            "num-rollout": args.num_rollout,
-            "rollout-batch-size": args.rollout_batch_size,
-            "n-samples-per-prompt": args.n_samples_per_prompt,
-            "global-batch-size": args.global_batch_size,
-            "rollout-max-response-len": args.response_length,
-            "rollout-max-prompt-len": args.context_length - args.response_length,
-            "max-seq-len": args.context_length,
-            "rollout-temperature": args.rollout_temperature,
-            "rollout-top-p": 1.0,
-            "rollout-top-k": -1,
-            "rollout-seed": args.rollout_seed,
-        }
+    values = beam._flags({"prompt-data": args.prompt_data, "input-key": "prompt", "metadata-key": "metadata"})
+    values += beam._sampling_args(
+        args,
+        context_length=args.context_length,
+        response_length=args.response_length,
+        temperature=args.rollout_temperature,
+        seed=args.rollout_seed,
     )
     return values + ["--rollout-shuffle", "--balance-data"]
 
 
 def _agent_args(args: ScriptArgs) -> list[str]:
-    values = _flags(
+    values = beam._flags(
         {
             "custom-generate-function-path": f"{ROLLOUT}.generate.generate",
             "custom-agent-function-path": f"{ROLLOUT}.openenv_agent.run",
@@ -237,7 +222,7 @@ def _eval_args(args: ScriptArgs) -> list[str]:
     if args.skip_evaluation:
         return []
     values = ["--eval-prompt-data", "swe-post-update", args.eval_prompt_data]
-    values += _flags(
+    values += beam._flags(
         {
             "eval-interval": args.eval_interval,
             "eval-input-key": "prompt",
@@ -249,113 +234,14 @@ def _eval_args(args: ScriptArgs) -> list[str]:
     return values + ([] if args.eval_before_train else ["--skip-eval-before-train"])
 
 
-def _parallel_args(args: ScriptArgs) -> list[str]:
-    values = _flags(
-        {
-            "train-backend": "megatron",
-            "megatron-to-hf-mode": "bridge",
-            "actor-num-nodes": args.trainer_nodes,
-            "actor-num-gpus-per-node": NUM_GPUS_PER_NODE,
-            "num-gpus-per-node": NUM_GPUS_PER_NODE,
-            "rollout-num-gpus": (args.num_nodes - args.trainer_nodes) * NUM_GPUS_PER_NODE,
-            "rollout-num-gpus-per-engine": 16 if args.lora else 8,
-            "tensor-model-parallel-size": 8,
-            "pipeline-model-parallel-size": 1,
-            # expert LoRA needs expert-TP 1, so the experts shard over all 16 trainers by EP
-            "expert-model-parallel-size": 16 if args.lora else 8,
-            "expert-tensor-parallel-size": 1 if args.lora else 8,
-            "context-parallel-size": args.context_parallel_size,
-            "micro-batch-size": 1,
-            "qkv-format": "bshd",
-            "attention-backend": args.attention_backend,
-            "seq-length": args.context_length,
-            "data-pad-size-multiplier": 1,
-            "recompute-granularity": "full",
-            "recompute-method": "uniform",
-            "recompute-num-layers": 1,
-            "moe-token-dispatcher-type": "alltoall",
-            "moe-router-bias-update-rate": 0,
-            "moe-aux-loss-coeff": 0,
-            "attention-dropout": 0.0,
-            "hidden-dropout": 0.0,
-        }
-    )
-    if args.context_parallel_size > 1:
-        # ring p2p does not support Beam's sliding-window attention
-        values += ["--cp-comm-type", "all_gather"]
-    if args.use_rollout_routing_replay:
-        values.append("--use-rollout-routing-replay")
-    return values + ["--bf16", "--sequence-parallel"]
-
-
-def _algorithm_args(args: ScriptArgs) -> list[str]:
-    values = _flags(
-        {
-            "advantage-estimator": "grpo",
-            "eps-clip": 0.2,
-            "eps-clip-high": 0.28,
-            "eps-clip-c": 10.0,
-            "kl-coef": 0.0,
-            "kl-loss-coef": 0.0,
-            "entropy-coef": 0.0,
-        }
-    )
-    return values + ["--calculate-per-token-loss", "--use-tis"]
-
-
-def _optimizer_args(args: ScriptArgs) -> list[str]:
-    schedule = {"min-lr": args.learning_rate, "lr-decay-style": "constant"}
-    if args.lora:
-        schedule = {
-            "min-lr": args.learning_rate / 10,
-            "lr-decay-style": "cosine",
-            "lr-warmup-iters": 10,
-            "lr-decay-iters": 400,
-        }
-    values = _flags(
-        {
-            "optimizer": "adam",
-            "lr": args.learning_rate,
-            **schedule,
-            "weight-decay": 0.0,
-            "adam-beta1": 0.9,
-            "adam-beta2": 0.999,
-            "adam-eps": 1e-8,
-            "clip-grad": 1.0,
-        }
-    )
-    # the optimizer state stays on the GPUs: the NVMe-streamed optimizer of scripts/run_beam.py is not used here
-    return values + ["--use-distributed-optimizer", "--grad-reduce-in-bf16", "--no-gradient-accumulation-fusion"]
-
-
-def _lora_args(args: ScriptArgs) -> list[str]:
-    if not args.lora:
-        return []
-    return _flags({"lora-rank": args.lora_rank, "lora-alpha": args.lora_alpha, "lora-dropout": 0.0})
-
-
 def _sglang_args(args: ScriptArgs) -> list[str]:
-    values = _flags(
+    values = beam._sglang_args(context_length=args.context_length, concurrency=args.sandbox_concurrency)
+    values += beam._flags(
         {
-            "sglang-dtype": "bfloat16",
-            "sglang-attention-backend": "triton",
-            "sglang-moe-runner-backend": "triton",
-            "sglang-moe-a2a-backend": "none",
-            "sglang-ep-size": 1,
-            "sglang-pp-size": 1,
-            "sglang-context-length": args.context_length,
-            "sglang-chunked-prefill-size": 8192,
-            "sglang-max-running-requests": args.sandbox_concurrency,
-            "sglang-cuda-graph-max-bs-decode": args.sandbox_concurrency,
-            "sglang-mem-fraction-static": 0.85,
             "sglang-dist-timeout": 7200,
             "sglang-weight-loader-prefetch-num-threads": 2,
             "sglang-reasoning-parser": "beam",
             "sglang-tool-call-parser": "beam",
-            "update-weight-transfer-mode": "broadcast",
-            "update-weight-buffer-size": 268435456,
-            "update-weights-interval": 1,
-            "seed": 1234,
         }
     )
     return values + ["--sglang-disable-custom-all-reduce", "--sglang-weight-loader-prefetch-checkpoints"]
@@ -364,25 +250,27 @@ def _sglang_args(args: ScriptArgs) -> list[str]:
 def _debug_args(args: ScriptArgs) -> list[str]:
     if not args.save_debug_data:
         return []
-    return _flags(
-        {
-            "save-debug-rollout-data": f"{args.output_dir}/dumps/rollout/{{rollout_id}}.pt",
-            "save-debug-train-data": f"{args.output_dir}/dumps/train/{{rollout_id}}_{{rank}}.pt",
-            "save-debug-event-data": f"{args.output_dir}/events",
-        }
-    )
+    return beam._debug_args(args) + ["--save-debug-event-data", f"{args.output_dir}/events"]
 
 
 def _train_args(args: ScriptArgs) -> list[str]:
+    recipe = args.recipe
     return (
         _checkpoint_args(args)
         + _rollout_args(args)
         + _agent_args(args)
         + _eval_args(args)
-        + _parallel_args(args)
-        + _algorithm_args(args)
-        + _optimizer_args(args)
-        + _lora_args(args)
+        + beam._parallel_args(
+            recipe,
+            context_length=args.context_length,
+            use_rollout_routing_replay=args.use_rollout_routing_replay,
+            attention_backend=args.attention_backend,
+            context_parallel_size=args.context_parallel_size,
+        )
+        + beam._algorithm_args()
+        # Both SWE modes keep optimizer state on GPUs.
+        + beam._optimizer_args(learning_rate=recipe.learning_rate, lora=args.lora)
+        + (beam._lora_args(args) if args.lora else [])
         + _sglang_args(args)
         + _debug_args(args)
         + shlex.split(U.get_default_wandb_args(__file__, run_id=args.run_id))
@@ -430,19 +318,11 @@ def train(args: ScriptArgs):
     os.environ["MILES_SCRIPT_EXTERNAL_RAY"] = "1"
     args.create_backend().execute_train(
         train_args=shlex.join(_train_args(args)),
-        num_gpus_per_node=NUM_GPUS_PER_NODE,
+        num_gpus_per_node=beam.NUM_GPUS_PER_NODE,
         megatron_model_type="beam",
         train_script="train_async.py",
         megatron_path=args.megatron_path,
-        extra_env_vars={
-            **_openenv_env(args),
-            "NCCL_CUMEM_ENABLE": "1",
-            "NCCL_NVLS_ENABLE": "0",
-            # as SGLang's deterministic mode: tree all-reduce on a fixed channel count
-            "NCCL_ALGO": "allreduce:tree",
-            "NCCL_MIN_NCHANNELS": "8",
-            "NCCL_MAX_NCHANNELS": "8",
-        },
+        extra_env_vars={**_openenv_env(args), **beam.NCCL_ENV},
     )
 
 

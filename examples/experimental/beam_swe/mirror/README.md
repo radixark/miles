@@ -162,7 +162,7 @@ job metadata are recorded. The workers' credentials must therefore be available
 independently of that variable.
 
 ```bash
-env -u WANDB_API_KEY python examples/experimental/beam_swe/run_beam_swe.py train \
+env -u WANDB_API_KEY python -m examples.experimental.beam_swe.run_beam_swe train \
   --model-dir "$MODEL_DIR" --lora --lora-rank 16 --lora-alpha 32 \
   --num-nodes 6 --trainer-nodes 2 \
   --prompt-data "$RECORDS_DIR/train.jsonl" \

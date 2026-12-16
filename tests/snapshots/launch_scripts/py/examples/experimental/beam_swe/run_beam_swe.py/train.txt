@@ -126,16 +126,16 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --sglang-context-length 65536
   --sglang-chunked-prefill-size 8192
   --sglang-max-running-requests 64
-  --sglang-cuda-graph-max-bs-decode 64
   --sglang-mem-fraction-static 0.85
-  --sglang-dist-timeout 7200
-  --sglang-weight-loader-prefetch-num-threads 2
-  --sglang-reasoning-parser beam
-  --sglang-tool-call-parser beam
   --update-weight-transfer-mode broadcast
   --update-weight-buffer-size 268435456
   --update-weights-interval 1
   --seed 1234
+  --sglang-cuda-graph-max-bs-decode 64
+  --sglang-dist-timeout 7200
+  --sglang-weight-loader-prefetch-num-threads 2
+  --sglang-reasoning-parser beam
+  --sglang-tool-call-parser beam
   --sglang-disable-custom-all-reduce
   --sglang-weight-loader-prefetch-checkpoints
   --save-debug-rollout-data '/root/shared_data/dumps/rollout/{rollout_id}.pt'
