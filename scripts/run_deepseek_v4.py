@@ -603,7 +603,11 @@ def _train(args: ScriptArgs):
         ckpt_args += "--megatron-to-hf-mode bridge "
     if not args.skip_saving:
         ckpt_args += (
-            f"--load {load_save_path} " f"--save {load_save_path} " "--save-interval 20 " "--save-retain-interval 20 "
+            f"--load {load_save_path} "
+            f"--save {load_save_path} "
+            "--save-interval 20 "
+            "--keep-recent-checkpoints 1 "
+            "--keep-checkpoint-every 20 "
         )
 
     rollout_args = (

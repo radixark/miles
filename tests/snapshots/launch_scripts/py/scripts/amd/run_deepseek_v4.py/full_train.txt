@@ -176,7 +176,8 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --load /root/models/260101-000000-000/checkpoints
   --save /root/models/260101-000000-000/checkpoints
   --save-interval 20
-  --save-retain-interval 20 
+  --keep-recent-checkpoints 1
+  --keep-checkpoint-every 20 
   --label-key label
   --apply-chat-template
   --rollout-shuffle

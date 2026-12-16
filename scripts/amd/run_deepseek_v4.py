@@ -315,7 +315,11 @@ def _train(args: ScriptArgs):
     ckpt_args = f"--hf-checkpoint {args.hf_checkpoint} " f"--ref-load {args.model_local_dir}/{args.torch_dist_name} "
     if not args.skip_saving:
         ckpt_args += (
-            f"--load {load_save_path} " f"--save {load_save_path} " "--save-interval 20 " "--save-retain-interval 20 "
+            f"--load {load_save_path} "
+            f"--save {load_save_path} "
+            "--save-interval 20 "
+            "--keep-recent-checkpoints 1 "
+            "--keep-checkpoint-every 20 "
         )
 
     rollout_args = (
