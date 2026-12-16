@@ -215,10 +215,10 @@ index 19ad4c4..32dc8b2 100644
                  model_part.train()
  
 diff --git a/torchtitan/models/gpt_oss/moe.py b/torchtitan/models/gpt_oss/moe.py
-index 9f8a4b2..c3e9a10 100644
+index c6bf6ba..f33146f 100644
 --- a/torchtitan/models/gpt_oss/moe.py
 +++ b/torchtitan/models/gpt_oss/moe.py
-@@ -40,13 +40,10 @@ class GptOssGroupedLinear(GroupedLinear):
+@@ -43,14 +43,11 @@ class GptOssGroupedLinear(GroupedLinear):
          output_rows: int,
      ) -> torch.Tensor:
          """Expand expert bias across routed rows and zero-valued tail padding."""
@@ -236,3 +236,4 @@ index 9f8a4b2..c3e9a10 100644
 +        return padded_bias.index_select(0, expert_idx)
  
      def _add_grouped_bias(
+         self,
