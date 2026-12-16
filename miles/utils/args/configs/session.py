@@ -87,11 +87,21 @@ class SessionConfig(BaseConfig):
                 "When allowed, the next request's prompt first closes that turn's open reasoning and "
                 "tool-call blocks and ends the turn; with --no-allow-truncated-continuation such a "
                 "request is rejected with HTTP 409. Defaults to the --tito-model family's setting "
-                "(allowed for every family that declares a closer; default, inkling and muse_spark "
-                "declare none and cannot allow it)."
+                "(allowed for every family that declares a closer; default declares none and cannot "
+                "allow it)."
             ),
         ),
     ] = None
+    session_fit_max_seq_len: A[
+        bool,
+        Arg(
+            help=(
+                "v2 only. Have the session server lower each turn's max_tokens so prompt and reply fit the "
+                "sample's limit (--max-seq-len, or its dataset's lower max_seq_len), and refuse with HTTP 400 "
+                "a turn whose prompt leaves no room for a reply."
+            ),
+        ),
+    ] = False
     session_message_matcher: A[
         str,
         Arg(

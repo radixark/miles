@@ -233,13 +233,11 @@ def execute(args: ScriptArgs, *, wandb_file: str = __file__):
                 sglang_world_size = 2
                 sglang_decode_max_bs = 256
                 sglang_args += (
-                    "--sglang-enable-dp-attention "
                     f"--rollout-num-gpus-per-engine {sglang_world_size} "
                     "--sglang-fp8-gemm-backend flashinfer_trtllm "
                     "--sglang-moe-runner-backend flashinfer_trtllm_routed "
                     f"--sglang-tp-size {sglang_world_size} "
-                    f"--sglang-dp-size {sglang_world_size} "
-                    "--sglang-enable-dp-attention "
+                    f"--sglang-attn-dp-size {sglang_world_size} "
                     f"--sglang-cuda-graph-max-bs-decode {sglang_decode_max_bs} "
                     # f"--sglang-max-running-requests {sglang_world_size * sglang_decode_max_bs // sglang_attn_tp_size} "
                     # f"--sglang-chunked-prefill-size {sglang_world_size * sglang_decode_max_bs} "

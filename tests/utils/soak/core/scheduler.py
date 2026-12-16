@@ -63,8 +63,9 @@ class SoakActionScheduler:
             for kind in self.config.target_configs
             if {form.name for form in self.forms[kind]} - compute_successful_form_names(events, kind=kind)
         }
-        due_types = sorted(
-            kind for kind, due_at in self.due_of_type.items() if now >= due_at or kind in unproven_types
+        # Covered kinds wait: a trainer fault restarts its engines, resetting an uncovered rollout kind's quiescence.
+        due_types = sorted(unproven_types) or sorted(
+            kind for kind, due_at in self.due_of_type.items() if now >= due_at
         )
         if not due_types:
             return None
@@ -90,7 +91,7 @@ class SoakActionScheduler:
             )
             return None
 
-        kind = self.rng.choice([kind for kind in ready_types if kind in unproven_types] or ready_types)
+        kind = self.rng.choice(ready_types)
         form = _draw_form(self.forms[kind], events=events, kind=kind, rng=self.rng)
         targets = _eligible_targets(
             targets=targets_of_type[kind],

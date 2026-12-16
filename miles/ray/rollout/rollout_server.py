@@ -3,6 +3,8 @@ import dataclasses
 import logging
 from typing import Any
 
+import httpx
+
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.sglang_utils.sglang_router_api_client import SGLangRouterApiClient
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
@@ -63,6 +65,10 @@ def _compute_init_expected_num_cells(args, engine_provider: BaseWorkerProvider, 
     if (answered := engine_provider.expected_num_cells(group_id=model_cfg.name)) is not None:
         return answered
     return _DEFAULT_INIT_EXPECTED_NUM_CELLS
+
+
+def _engine_key(cell: ServerCell) -> str:
+    return f"{cell.meta.cell_id}@{cell.meta.workers_hash}"
 
 
 @dataclasses.dataclass
@@ -173,6 +179,29 @@ class RolloutServer:
     @requires_lock
     async def flush_cache(self):
         return await asyncio.gather(*[cell.flush_cache() for cell in self._addressable_cells()])
+
+    @requires_lock
+    def engine_keys(self) -> list[str]:
+        """One key per addressable engine; a restarted engine comes back under a new key."""
+        return [_engine_key(cell) for cell in self._addressable_cells()]
+
+    @requires_lock
+    async def upsert_lora_adapter(self, lora_name: str, lora_path: str) -> dict[str, str | None]:
+        """Load the adapter on every addressable engine, replacing a same-name one in place; engine key -> error."""
+
+        async def _upsert(cell: ServerCell) -> str | None:
+            try:
+                await cell.upsert_lora_adapter(lora_name, lora_path)
+            except httpx.HTTPStatusError as error:
+                # a value, not a raise: one engine's refusal must not hide what the other engines did
+                return f"{error}: {error.response.text}"
+            except httpx.HTTPError as error:
+                return repr(error)
+            return None
+
+        cells = self._addressable_cells()
+        errors = await asyncio.gather(*[_upsert(cell) for cell in cells])
+        return {_engine_key(cell): error for cell, error in zip(cells, errors, strict=True)}
 
     @requires_lock
     async def abort_all(self) -> None:

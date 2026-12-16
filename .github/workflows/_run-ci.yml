@@ -1,4 +1,4 @@
-# doc-dev: docs/developer/ci/00-stage.md
+# doc-dev: docs/developer/ci/executors/runner-partition.md
 name: CI Job
 
 on:
@@ -155,7 +155,7 @@ jobs:
 
       - name: Keep NVSHMEM on NVLink (RoCE-only runners)
         # NVSHMEM cannot connect over RoCE from this bridge-network container: a NIC
-        # name that matches nothing keeps it off RDMA. See docs/developer/ci/00-stage.md.
+        # name that matches nothing keeps it off RDMA. See docs/developer/ci/executors/runner-partition.md.
         shell: bash
         run: |
           if [ "$(cat /sys/class/infiniband/*/ports/*/link_layer 2>/dev/null | sort -u)" = Ethernet ]; then

@@ -104,6 +104,12 @@ class InferenceController:
     async def abort_all(self) -> None:
         await async_utils.gather_and_raise_first([srv.abort_all() for srv in self.servers.values()])
 
+    @with_lock
+    async def abort_model(self, *, model_id: str) -> None:
+        if not model_id or model_id not in self.servers:
+            raise ValueError(f"Unknown inference model for abort: {model_id!r}")
+        await self.servers[model_id].abort_all()
+
     # -------------------------- registration -----------------------------
 
     @lock_exempt
@@ -207,6 +213,14 @@ class InferenceController:
     @with_lock
     async def flush_cache(self) -> None:
         await asyncio.gather(*[srv.flush_cache() for srv in self.servers.values()])
+
+    @with_lock
+    async def get_engine_keys(self, model_name: str) -> list[str]:
+        return self.servers[model_name].engine_keys()
+
+    @with_lock
+    async def upsert_lora_adapter(self, model_name: str, lora_name: str, lora_path: str) -> dict[str, str | None]:
+        return await self.servers[model_name].upsert_lora_adapter(lora_name, lora_path)
 
     # -------------------------- engine management -----------------------------
 
@@ -509,6 +523,8 @@ def _compute_server_cell_meta_from_info(info: CellInfo) -> ServerCellMetadata:
         num_gpus_per_engine=info.meta["num_gpus_per_engine"],
         gpu_offset=info.meta["gpu_offset"],
         sglang_api_key=info.meta["sglang_api_key"],
+        # a custom worker provider written before admin keys may publish none
+        sglang_admin_api_key=info.meta.get("sglang_admin_api_key"),
         worker_name=info.worker_names[0],
         needs_offload=info.meta["needs_offload"],
         update_weights=info.meta["update_weights"],

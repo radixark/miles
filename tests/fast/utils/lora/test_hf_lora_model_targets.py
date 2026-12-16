@@ -120,9 +120,11 @@ def test_native_model_coverage():
     non_native = {
         "deepseek_v32",
         "deepseek_v41",
+        "ergo",
         "kimi_k2",
         "kimi_k25",
         "kimi_k3",
+        "kimi_k31",
         "mimo",
         "mimo_v2",
         "joyai_llm_flash",
