@@ -650,6 +650,27 @@ class TestWorkflowScopeSeam:
         assert compare < login < inspect
         assert "if: steps.prepare.outputs.inspect_tag == 'true'" in decide_job
 
+    def test_release_without_a_pr_skips_registry_inspection_and_build(self, tmp_path):
+        jobs = yaml.safe_load(self._reusable_workflow("_build-pr-ci-image.yml"))["jobs"]
+        steps = jobs["docker-decide"]["steps"]
+
+        def run(step_id, **env):
+            step = next(step for step in steps if step.get("id") == step_id)
+            output = tmp_path / step_id
+            subprocess.run(["bash", "-ec", step["run"]], env={"GITHUB_OUTPUT": str(output), **env}, check=True)
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+        compare = run("compare", BASE_SHA="")
+        prepare = run("prepare", ELIGIBLE=compare["eligible"])
+        assert prepare["inspect_tag"] == "false"
+        decision = run("decide", INSPECT_TAG=prepare["inspect_tag"], FORCE_REBUILD=prepare["force_rebuild"])
+        assert decision["rebuild"] == "false"
+        assert "needs.docker-decide.outputs.rebuild == 'true'" in jobs["docker-build"]["env"]["BUILD"]
+        login = next(
+            step for step in jobs["docker-build"]["steps"] if step.get("uses", "").startswith("docker/login-action@")
+        )
+        assert login["if"] == "env.BUILD == 'true'"
+
     def test_docker_force_rebuild_reads_the_live_label_and_leaves_it(self):
         reusable = self._reusable_workflow("_build-pr-ci-image.yml")
         decide_job = reusable.split("  docker-decide:", 1)[1].split("  docker-build:", 1)[0]
