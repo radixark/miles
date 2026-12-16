@@ -9,11 +9,13 @@ from safetensors import safe_open
 
 from miles.platforms import current_platform
 
-_TOWERS = ("visual", "audio")
+_TOWERS = ("visual", "audio", "vision", "aligner")
+# DeepSeek-V4.1 keeps its image span delimiters at the top level, outside any tower module.
+_TOWER_TENSORS = ("image_start", "image_end", "image_newline")
 
 
 def is_tower_key(name: str) -> bool:
-    return any(part in _TOWERS for part in name.split(".")[:-1])
+    return name in _TOWER_TENSORS or any(part in _TOWERS for part in name.split(".")[:-1])
 
 
 @functools.cache
