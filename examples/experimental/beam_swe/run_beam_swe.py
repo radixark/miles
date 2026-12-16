@@ -308,9 +308,9 @@ def train(args: ScriptArgs):
             f"Cannot resume SWE training from {args.checkpoint_dir}: "
             "Resume requires an existing Miles checkpoint in output-dir"
         )
-    # until this run's first save, a --resume would load the checkpoint already there
-    if checkpointed and not args.resume:
-        remedy = "use a new output-dir" if args.lora else "pass --resume, or a new output-dir"
+    # LoRA saves iter_*/adapter without a Megatron tracker. A fresh run reuses those iteration numbers.
+    if not args.resume and (checkpointed or any(args.checkpoint_dir.glob("iter_*/adapter"))):
+        remedy = "pass --resume, or a new output-dir" if checkpointed and not args.lora else "use a new output-dir"
         raise ValueError(f"{args.checkpoint_dir} holds a checkpoint: {remedy}")
     if not os.environ.get("MASTER_ADDR"):
         raise ValueError("Set MASTER_ADDR for the existing Ray cluster")
