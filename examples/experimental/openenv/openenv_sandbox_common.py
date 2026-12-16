@@ -43,6 +43,8 @@ from miles.rollout.agentic.credentials import PROVIDER_ALIASES, resolve_provider
 from miles.rollout.agentic.rollout_limits import rollout_semaphore
 from miles.rollout.agentic.worker.per_call import StartFn, create_once
 
+WORKER_ENV = ("OPENENV_*", "TB2_*", "AGENT_*", "SWE_AGENT_MODEL_NAME")
+
 # The canonical per-episode backend registry — the launcher and the sibling
 # tools (scan_golden, eval_tbench2_via_api) all resolve through here, so the
 # accepted names and the "agentenv is the e2b backend" aliasing cannot drift.
