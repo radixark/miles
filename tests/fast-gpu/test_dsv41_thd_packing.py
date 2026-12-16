@@ -217,6 +217,7 @@ def check_engram_hash():
         offsets=torch.tensor([0, 1009, 2022, 3041, 4062, 5093], device="cuda"),
         pad_id=7,
         max_ngram_size=max_ngram,
+        image_token_id=None,
     )
     ids = torch.randint(0, vocab, (1, sum(ENGRAM_SEGMENTS)), generator=gen, device="cuda")
     cu = torch.tensor([0, *torch.tensor(ENGRAM_SEGMENTS).cumsum(0).tolist()], device="cuda", dtype=torch.int32)
