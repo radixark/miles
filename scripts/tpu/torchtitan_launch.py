@@ -90,6 +90,11 @@ class TitanTpuModel:
     # direct traces the engine's programs without dynamo: faster decode, a shorter startup, and warmup programs kept
     # across runs (--compile-cache-dir)
     compile_tracer: Literal["direct", "dynamo"] = "direct"
+    # One expert rank per engine device, including when a teacher uses a different slice from the policy.
+    sglang_ep_matches_tp: bool = False
+
+    def sglang_args_for_tp(self, tp_size: int) -> str:
+        return self.sglang_args + (f"--ep-size {tp_size} " if self.sglang_ep_matches_tp else "")
 
 
 @dataclass(frozen=True)
@@ -281,7 +286,7 @@ def serve_opd_teacher(args: ScriptArgs, model: TitanTpuModel | None = None) -> N
         shared_slice_env = f"SGLANG_TPU_SHARED_SLICE={_shared_slice(slice_args, rank_offset=base_gpu_id)} "
     model_env = model.sglang_env if model is not None else ""
     model_fp8_env = model.sglang_fp8_env if (model is not None and args.rollout_fp8) else ""
-    model_args = model.sglang_args if model is not None else ""
+    model_args = model.sglang_args_for_tp(tp_size) if model is not None else ""
     compile_tracer = model.compile_tracer if model is not None else "direct"
     U = args.create_backend()
     _clear_chip_masks()
@@ -351,7 +356,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         # the bench and full recipes generate 128 samples per rollout: decode them all at once
         "--max-running-requests 128 "
         "--torch-compile-max-bs 128 "
-        f"{model.sglang_args}"
+        f"{model.sglang_args_for_tp(_layout(args).engine_devices)}"
         f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if args.rollout_fp8 else ''}"
         f"{'--enable-return-routed-experts ' if model.routing_replay else ''}"
         f"{compile_cache_args}"

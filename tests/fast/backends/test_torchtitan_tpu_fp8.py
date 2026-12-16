@@ -188,6 +188,30 @@ def test_tpu_launcher_external_and_standalone_opd_teacher_wiring(monkeypatch):
     assert isinstance(result.exception, ValueError) and "Unknown --opd-teacher" in str(result.exception)
 
 
+@pytest.mark.parametrize("standalone,devices", [(False, 2), (True, 8)])
+def test_opd_moe_teacher_uses_its_own_expert_parallel_size(monkeypatch, standalone, devices):
+    import os
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    backend = MagicMock()
+    monkeypatch.setattr(ScriptArgs, "create_backend", lambda self: backend)
+    args = ["opd-teacher", "--opd-teacher", "Qwen3.6-35B-A3B"]
+    if standalone:
+        args.append("--opd-teacher-standalone")
+    result = CliRunner().invoke(qwen3_app, args)
+    assert result.exit_code == 0, result.exception
+    cmd = backend.exec_command_cpu.call_args.args[0]
+    assert f"--tp-size {devices} " in cmd
+    assert cmd.count("--ep-size ") == 1
+    assert f"--ep-size {devices} " in cmd
+    assert "--tpu-compile-tokens 128 256 512 1024 2048 " in cmd
+
+    policy = Qwen35ScriptArgs(model_name="Qwen3.6-35B-A3B")
+    serve_sglang(policy, policy.model)
+    cmd = backend.exec_command_cpu.call_args.args[0]
+    assert "--tp-size 4 " in cmd and "--ep-size 4 " in cmd
+
+
 def test_tp_unaligned_linear_and_grouped_projections_stay_in_high_precision():
     pytest.importorskip("torchtitan")
     from dataclasses import dataclass
