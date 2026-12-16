@@ -1498,6 +1498,10 @@ def miles_validate_args(args):
     args.allow_stop_token_replace = _resolve_allow_stop_token_replace(args)
     args.allow_truncated_continuation = _resolve_allow_truncated_continuation(args)
     _validate_session_fit_max_seq_len(args)
+    if args.session_server_auth_token_file:
+        args.session_server_auth = True
+    if args.session_server_auth and not args.use_session_server:
+        raise ValueError("--session-server-auth requires --use-session-server")
 
     if args.debug_disable_optimizer:
         args.no_load_optim = True

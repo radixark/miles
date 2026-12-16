@@ -124,6 +124,7 @@ def tasks_dir(tmp_path, monkeypatch):
     monkeypatch.delenv("HARBOR_ENV_KWARGS", raising=False)
     monkeypatch.delenv("HARBOR_CPU_ENFORCEMENT_POLICY", raising=False)
     monkeypatch.delenv("HARBOR_MEMORY_ENFORCEMENT_POLICY", raising=False)
+    monkeypatch.delenv("AGENT_API_KEY", raising=False)
     return tmp_path
 
 
@@ -389,6 +390,28 @@ def test_run_returns_the_verdict_and_trial_dir(tasks_dir, fake_harbor):
     # in-sandbox agents call the model from inside the sandbox: base_url already names the
     # instance the way the sandbox reaches it, so it goes through with only /v1 appended
     assert trial.config.agent.env["OPENAI_API_BASE"] == "http://trainer.tailnet:30000/sessions/s1/v1"
+
+
+def test_run_forwards_per_session_api_key_over_env_and_dummy(tasks_dir, fake_harbor, monkeypatch):
+    """Per-session api_key overrides AGENT_API_KEY and reaches every harness binding."""
+    fake_harbor.result = _verdict(reward=1.0)
+    monkeypatch.setenv("AGENT_API_KEY", "env-fallback-key")
+
+    run_async(
+        haf.run(
+            "http://trainer.tailnet:30000/sessions/s1",
+            [],
+            {},
+            {"instance_id": "task-1", "agent_name": "terminus-2"},
+            api_key="per-session-secret",
+        )
+    )
+    (terminus_trial,) = fake_harbor.created
+    assert terminus_trial.config.agent.env["OPENAI_API_KEY"] == "per-session-secret"
+    assert terminus_trial.config.agent.kwargs["llm_kwargs"]["api_key"] == "per-session-secret"
+
+    claude_cfg = haf.build_trial_config({"instance_id": "task-1", "agent_name": "claude-code"}, "http://s/sess/v1", {})
+    assert claude_cfg.agent.env["ANTHROPIC_API_KEY"] == "env-fallback-key"
 
 
 def test_run_scores_a_timeout_zero(tasks_dir, fake_harbor, monkeypatch):
