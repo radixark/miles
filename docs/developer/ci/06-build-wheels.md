@@ -53,6 +53,8 @@ Run these steps from a trusted checkout as a repository admin with GitHub CLI au
 
 6. Run `python3 .github/scripts/check_ci_app_environments.py final` to verify both environments have `CI_APP_PRIVATE_KEY` and neither broader scope supplies either name. If you rotated the App key, retire the old key only after checking all other consumers.
 
+7. Check the repository variables separately. Keep `CI_APP_CLIENT_ID`. If the legacy `CI_COMMAND_APP_CLIENT_ID` still exists, confirm that no workflow or external consumer uses it before removing it. The checker does not inspect client IDs.
+
 ## Schedule and manual runs
 
 It runs hourly and by `workflow_dispatch` (`wheels`, `force`, `te_ref`, `keep_superseded`), only in `radixark/miles`: its `check` job, which every other job needs, requires that repository, so a fork or mirror never publishes into `miles-wheels`. The `publish-sglang` and `publish` jobs run in the `publish` deployment environment on scheduled runs and in the reviewed `release` environment on manual dispatches, so a manual publish waits for a maintainer's approval once admins configure them. `docker/Dockerfile` installs the `+miles` TE triplet, so scheduled runs rebuild TE like the other sets, and an upload replaces superseded wheels unless `keep_superseded` is true. There is no self-hosted ARM64 runner, so aarch64 `int4_qat` and `te` are rebuilt by hand with the miles-wheels README commands.
