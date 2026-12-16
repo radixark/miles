@@ -40,6 +40,7 @@ def _actor(titan_actor_module: ModuleType, save: Path, *, async_save: bool):
         debug_rollout_only=False,
         lora_rank=0,
         lora_adapter_path=None,
+        save_hf=None,
         backend=SimpleNamespace(save=str(save), async_save=async_save),
     )
     checkpointer = _Checkpointer(str(save / "torchtitan" / "actor" / "checkpoint"), async_save=async_save)
