@@ -151,8 +151,9 @@ python3 scripts/tpu/run_qwen3_4b_torchtitan.py sglang --score-centering
 python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --score-centering --recipe full
 ```
 
-- `sglang` serves with an fp32 LM head (`--enable-fp32-lm-head`), which miles turns on only for engines it launches
-  itself; `train` refuses an external engine without one.
+- `sglang` enables FP32 logits with `--enable-fp32-lm-head`. If an external engine does not report
+  `enable_fp32_lm_head=true` in `/server_info`, `train` logs a warning and continues. The model configuration
+  can also enable FP32 logits.
 - `train` passes `--loss-type score_centering --rollout-top-logprobs-num 128` and skips `--compile-warmup`, which
   refuses rollout top-k log-probs, so a cold first step compiles its passes.
 

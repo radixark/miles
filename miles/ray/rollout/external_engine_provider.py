@@ -279,9 +279,12 @@ def _assert_engines_match_args(args: Any, *, engines: list[_ExternalEngineInfo])
         f"{[(engine.url, engine.worker_type) for engine in engines]}"
     )
 
-    # miles turns the fp32 LM head on for score centering only on engines it launches itself
-    without_fp32_lm_head = [engine.url for engine in engines if not engine.fp32_lm_head]
-    assert args.loss_type != "score_centering" or not without_fp32_lm_head, (
-        f"--loss-type score_centering needs rollout probabilities from an fp32 LM head, but {without_fp32_lm_head} "
-        f"serve without one; launch them with --enable-fp32-lm-head"
-    )
+    if args.loss_type == "score_centering":
+        # A model config can enable FP32 independently of the server flag.
+        unconfirmed = [engine.url for engine in engines if not engine.fp32_lm_head]
+        if unconfirmed:
+            logger.warning(
+                "External engines %s did not report enable_fp32_lm_head=true. Continuing with score centering. "
+                "If the model does not already use FP32 logits, launch these engines with --enable-fp32-lm-head.",
+                unconfirmed,
+            )
