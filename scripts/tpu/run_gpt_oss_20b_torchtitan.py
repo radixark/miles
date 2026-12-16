@@ -4,7 +4,7 @@ sglang serves the policy with TP 4 + EP 4 on devices 4-7 and the trainer runs on
 (scripts/tpu/torchtitan_launch.py). Start from the pre-dequantized BF16 Hugging Face checkpoint
 (`lmsys/gpt-oss-20b-bf16`) so sglang-torchtpu can serve and reload experts in the `gmm_v2` BF16 layout over ICI.
 Run `prepare` once, then `sglang` in its own shell (it stays in the foreground), then `train`: sglang reports
-healthy only once `train` joins.
+healthy only once `train` joins. The one-chip `--true-on-policy` layout cannot run this EP 4 model.
 scripts/tpu/README.md describes the environment both expect.
 
 Args:
@@ -48,10 +48,16 @@ MODEL = TitanTpuModel(
 app = typer.Typer()
 
 
+def _validate_layout(args: ScriptArgs) -> None:
+    if args.true_on_policy:
+        raise ValueError("--true-on-policy uses TP 1, but GPT-OSS requires EP 4")
+
+
 @app.command()
 @command_utils.dataclass_cli
 def sglang(args: ScriptArgs):
     """Serve the policy on devices 4-7 in the foreground."""
+    _validate_layout(args)
     serve_sglang(args, MODEL)
 
 
@@ -70,6 +76,7 @@ def prepare(args: ScriptArgs):
 @command_utils.dataclass_cli
 def train(args: ScriptArgs):
     """Prepare as `prepare` does, then train on devices 0-3 against the sglang server."""
+    _validate_layout(args)
     _prepare(args)
     execute_train(args, MODEL, launcher_file=__file__)
 

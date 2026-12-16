@@ -1,0 +1,312 @@
+diff --git a/sglang_tpu/hooks/__init__.py b/sglang_tpu/hooks/__init__.py
+index 4add860..abe544a 100644
+--- a/sglang_tpu/hooks/__init__.py
++++ b/sglang_tpu/hooks/__init__.py
+@@ -57,6 +57,7 @@ from sglang_tpu.hooks.glm5_next_vision import (
+     forward_glm5_next_multimodal,
+ )
+ from sglang_tpu.hooks.glm_flash_megakernel import route_glm_flash_megakernel
++from sglang_tpu.hooks.gpt_oss_bf16_ep import hook_specs as gpt_oss_bf16_ep_hooks
+ from sglang_tpu.hooks.hicache_swa_metrics import hook_specs as hicache_swa_metrics_hooks
+ from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
+ from sglang_tpu.hooks.k3_megakernel import (
+@@ -544,6 +545,7 @@ HOOKS.extend(dsv41_hooks())
+ HOOKS.extend(moe_fused_ep_hooks())
+
+ HOOKS.extend(expert_location_hooks())
++HOOKS.extend(gpt_oss_bf16_ep_hooks())
+
+ _registered = False
+
+diff --git a/sglang_tpu/hooks/gpt_oss_bf16_ep.py b/sglang_tpu/hooks/gpt_oss_bf16_ep.py
+new file mode 100644
+index 0000000..a5ca95b
+--- /dev/null
++++ b/sglang_tpu/hooks/gpt_oss_bf16_ep.py
+@@ -0,0 +1,68 @@
++# SPDX-License-Identifier: Apache-2.0
++"""EP dim-0 slicing for BF16 GPT-OSS expert weights and biases on TPU.
++
++Why: GptOssForCausalLM._load_normal_weights passes full (num_experts, ...) BF16
++     expert weights and biases directly into FusedMoE.weight_loader_fused without
++     slicing dim 0 for moe_ep_size > 1 (unlike _load_mxfp4_experts_weights), and
++     mutates down_proj_bias in place with .zero_() on moe_tp_rank != 0.
++How: AROUND sglang.srt.models.gpt_oss.GptOssForCausalLM._load_normal_weights:
++     slice full (num_experts, ...) expert tensors to this rank's EP shard while
++     passing already-EP-local reload slices (e.g. from tpu-sync / ICI) through
++     unchanged, and pass a fresh zeros_like buffer for down_proj_bias when
++     moe_tp_rank != 0.
++Upstream PR or issue: not filed.
++Remove when: GptOssForCausalLM._load_normal_weights handles EP dim-0 slicing and
++     non-mutating w2_weight_bias zeroing upstream.
++"""
++
++from __future__ import annotations
++
++import re
++from collections.abc import Iterable, Iterator
++
++import torch
++
++from sglang.srt.plugins.hook_registry import HookType
++
++_GPT_OSS_NORMAL_LOAD = (
++    "sglang.srt.models.gpt_oss.GptOssForCausalLM._load_normal_weights"
++)
++_EXPERT_TENSOR_RE = re.compile(r"\.experts\.(gate_up_proj|down_proj)(_bias)?$")
++
++
++def _iter_ep_sliced(
++    model: torch.nn.Module, weights: Iterable[tuple[str, torch.Tensor]]
++) -> Iterator[tuple[str, torch.Tensor]]:
++    for name, tensor in weights:
++        if _EXPERT_TENSOR_RE.search(name):
++            try:
++                experts = model.get_submodule(name.rsplit(".", 1)[0])
++            except AttributeError:
++                experts = None
++            if experts is not None:
++                if experts.num_local_experts < experts.num_experts:
++                    if tensor.shape[0] == experts.num_experts:
++                        ep_start = (
++                            experts._expert_storage_rank * experts.num_local_experts
++                        )
++                        tensor = tensor[ep_start : ep_start + experts.num_local_experts]
++                    elif tensor.shape[0] != experts.num_local_experts:
++                        raise NotImplementedError(
++                            "BF16 GPT-OSS EP loading does not support redundant experts "
++                            f"({name}: checkpoint has {tensor.shape[0]} experts, "
++                            f"layer expects {experts.num_experts} total / "
++                            f"{experts.num_local_experts} local)"
++                        )
++                if name.endswith(".down_proj_bias") and experts.moe_tp_rank != 0:
++                    tensor = torch.zeros_like(tensor)
++        yield name, tensor
++
++
++def slice_bf16_experts_for_ep(original_fn, self, weights, *args, **kwargs):
++    return original_fn(self, _iter_ep_sliced(self, weights), *args, **kwargs)
++
++
++def hook_specs() -> list[tuple]:
++    return [
++        (_GPT_OSS_NORMAL_LOAD, slice_bf16_experts_for_ep, HookType.AROUND),
++    ]
+diff --git a/sglang_tpu/quantization/moe.py b/sglang_tpu/quantization/moe.py
+index 1440275..9922142 100644
+--- a/sglang_tpu/quantization/moe.py
++++ b/sglang_tpu/quantization/moe.py
+@@ -88,6 +88,7 @@ class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
+     def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
+         # The intermediate-dim padding while the experts are in gmm_v2's layout, None otherwise.
+         layer.tpu_gmm_pad = None
++        layer.bf16_gmm_layout_applied = False
+         super().create_weights(layer, *args, **kwargs)
+
+     def create_moe_runner(self, layer, moe_runner_config):
+@@ -95,6 +96,14 @@ class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
+         super().create_moe_runner(layer, moe_runner_config)
+
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        from sglang_tpu.rl.bf16_gmm_layout import (
++            prepare_bf16_gmm_experts,
++            uses_bf16_gmm_layout,
++        )
++
++        if uses_bf16_gmm_layout(layer):
++            prepare_bf16_gmm_experts(layer)
++            return
+         # gmm_v2 tiles the intermediate dim in 128 lanes: zero-pad gate, up and w2
+         # (e.g. 704 -> 768). Exact without bias: act(0) * 0 = 0 and the w2 pad is 0.
+         inter = layer.w2_weight.shape[-1]
+@@ -118,6 +127,14 @@ class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
+         layer.tpu_gmm_pad = pad
+
+     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
++        from sglang_tpu.rl.bf16_gmm_layout import (
++            restore_bf16_gmm_experts,
++            uses_bf16_gmm_layout,
++        )
++
++        if uses_bf16_gmm_layout(layer):
++            restore_bf16_gmm_experts(layer)
++            return
+         # The FusedMoE weight loader writes SGLang's (num_experts, n, k) layout, so a
+         # reload first undoes process_weights_after_loading's gmm_v2 layout and padding.
+         pad = layer.tpu_gmm_pad
+diff --git a/sglang_tpu/rl/bf16_gmm_layout.py b/sglang_tpu/rl/bf16_gmm_layout.py
+new file mode 100644
+index 0000000..87266c4
+--- /dev/null
++++ b/sglang_tpu/rl/bf16_gmm_layout.py
+@@ -0,0 +1,170 @@
++# SPDX-License-Identifier: Apache-2.0
++"""bf16 MoE experts in the TPU gmm_v2 layout, and back.
++
++The bf16 GPT-OSS checkpoint takes the layout core's MXFP4 path builds after
++dequantization (``mxfp4_tpu_util.process_mxfp4_moe_weights_bf16``). gmm_v2
++takes ``(E, K, N)`` weights with K and N in 128 lanes and ``(E, 1, N)`` fp32
++biases; gate and up are separate halves of w13, each zero-padded to
++``padded_intermediate``. The pads are exact: the
++kernel zero-pads the activations to the padded hidden size and slices the
++output, and the intermediate pad yields act(0 + 0) * 0 = 0.
++"""
++
++from __future__ import annotations
++
++import msgspec
++import torch
++import torch.nn.functional as F
++
++from sglang.srt.layers.utils.common import copy_or_rebind_param
++from sglang_tpu.fp8_moe import _own_storage
++
++
++class GmmExperts(msgspec.Struct, frozen=True):
++    """One layer's expert weights and biases, in the order of `_EXPERT_PARAMS`."""
++
++    w13: torch.Tensor
++    w13_bias: torch.Tensor
++    w2: torch.Tensor
++    w2_bias: torch.Tensor
++
++
++def gmm_padded_intermediate(hidden_size: int, intermediate_size: int) -> int:
++    """Intermediate width at which the fused MoE's first GEMM runs the fewest N tiles on this TPU.
++
++    ``_fused_moe_jax`` runs GMM1 on bf16 activations and bf16 weights, contracting over
++    hidden padded to 128 lanes, with the gated activation fused, so N is tiled per
++    gate/up half; see ``gmm_v2.pad_size_n_to_fewest_tiles``. The tile depends on the
++    chip's VMEM: gpt-oss's 2880 pads to 3072 on tpu7x (64 MiB) and to 2944, the next
++    multiple of 128, where 2944 fits one tile (128 MiB).
++    """
++    from sglang_tpu.moe.pallas.fused_moe_op import _fuse_act_name
++    from sglang_tpu.moe.pallas.gmm_v2 import pad_size_n_to_fewest_tiles
++    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
++
++    # JAX runs CPU-only next to TorchTPU; this swaps in the physical TPU's
++    # metadata, the VMEM the kernel's tiles are sized against.
++    with tpu_info_for_cpu_export():
++        return pad_size_n_to_fewest_tiles(
++            size_k=-(-hidden_size // 128) * 128,
++            size_n=intermediate_size,
++            fuse_act=_fuse_act_name("swigluoai"),
++        )
++
++
++def _split_gate_up(
++    t: torch.Tensor, *, interleaved: bool
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Gate and up rows of ``t`` along dim 1; GPT-OSS interleaves them as [gate_0, up_0, ...]."""
++    if interleaved:
++        return t[:, 0::2], t[:, 1::2]
++    return t.chunk(2, dim=1)
++
++
++def _pad_dim(t: torch.Tensor, dim: int, size: int) -> torch.Tensor:
++    pad = [0, 0] * (t.dim() - 1 - dim % t.dim()) + [0, size - t.shape[dim]]
++    return F.pad(t, pad)
++
++
++def to_gmm_layout(
++    experts: GmmExperts, *, interleaved: bool, padded_intermediate: int
++) -> GmmExperts:
++    """Checkpoint layout (w13 ``(E, 2I, H)``, w2 ``(E, H, I)``, biases ``(E, 2I)`` / ``(E, H)``)
++    to gmm_v2's."""
++    hidden = experts.w13.shape[-1]
++    padded_hidden = -(-hidden // 128) * 128
++
++    def gate_up(t: torch.Tensor) -> torch.Tensor:
++        halves = _split_gate_up(t, interleaved=interleaved)
++        return torch.cat([_pad_dim(h, 1, padded_intermediate) for h in halves], dim=1)
++
++    w13 = _pad_dim(gate_up(experts.w13), 2, padded_hidden).transpose(1, 2)
++    w2 = _pad_dim(_pad_dim(experts.w2, 2, padded_intermediate), 1, padded_hidden)
++    w2_bias = _pad_dim(experts.w2_bias.float(), 1, padded_hidden)
++    return GmmExperts(
++        w13=w13.contiguous(),
++        # (E, 1, N) views of (E, N) buffers get relaid out by torch_tpu at every call
++        w13_bias=_own_storage(gate_up(experts.w13_bias.float()).unsqueeze(1)),
++        w2=w2.transpose(1, 2).contiguous(),
++        w2_bias=_own_storage(w2_bias.unsqueeze(1)),
++    )
++
++
++def from_gmm_layout(
++    experts: GmmExperts, *, hidden: int, intermediate: int, interleaved: bool
++) -> GmmExperts:
++    """Undo `to_gmm_layout`."""
++
++    def gate_up(t: torch.Tensor) -> torch.Tensor:
++        gate, up = (h[:, :intermediate] for h in t.chunk(2, dim=1))
++        if interleaved:
++            return torch.stack([gate, up], dim=2).flatten(1, 2)
++        return torch.cat([gate, up], dim=1)
++
++    return GmmExperts(
++        w13=gate_up(experts.w13.transpose(1, 2)[..., :hidden]).contiguous(),
++        w13_bias=gate_up(experts.w13_bias.squeeze(1)).contiguous(),
++        w2=experts.w2.transpose(1, 2)[:, :hidden, :intermediate].contiguous(),
++        w2_bias=experts.w2_bias.squeeze(1)[:, :hidden].contiguous(),
++    )
++
++
++_EXPERT_PARAMS = ("w13_weight", "w13_weight_bias", "w2_weight", "w2_weight_bias")
++
++
++def _layer_experts(layer: torch.nn.Module) -> GmmExperts:
++    return GmmExperts(*(getattr(layer, name).data for name in _EXPERT_PARAMS))
++
++
++def _bind(layer: torch.nn.Module, experts: GmmExperts) -> None:
++    # the Parameter objects stay, so their weight loaders and compiled graphs keep them
++    for name, value in zip(
++        _EXPERT_PARAMS, msgspec.structs.astuple(experts), strict=True
++    ):
++        old = getattr(layer, name).data
++        copy_or_rebind_param(layer, name, value)
++        if (
++            getattr(layer, name).data.untyped_storage().data_ptr()
++            != old.untyped_storage().data_ptr()
++        ):
++            old.untyped_storage().resize_(0)
++
++
++def uses_bf16_gmm_layout(layer: torch.nn.Module) -> bool:
++    """GPT-OSS's biased, interleaved experts; other bf16 MoE keeps core's TPU layout."""
++    cfg = getattr(layer, "moe_runner_config", None)
++    return getattr(cfg, "activation", None) == "swigluoai"
++
++
++def prepare_bf16_gmm_experts(layer: torch.nn.Module) -> None:
++    # a retried end_weight_update post-processes layers it already finished
++    if getattr(layer, "bf16_gmm_layout_applied", False):
++        return
++    hidden, intermediate = layer.hidden_size, layer.intermediate_size_per_partition
++    experts = to_gmm_layout(
++        _layer_experts(layer),
++        interleaved=layer.moe_runner_config.gate_up_interleaved,
++        padded_intermediate=gmm_padded_intermediate(hidden, intermediate),
++    )
++    _bind(layer, experts)
++    layer.bf16_gmm_layout_applied = True
++
++
++def restore_bf16_gmm_experts(layer: torch.nn.Module) -> None:
++    # a failed reload rolls back by restoring again, onto the checkpoint layout
++    if not getattr(layer, "bf16_gmm_layout_applied", False):
++        return
++    experts = from_gmm_layout(
++        _layer_experts(layer),
++        hidden=layer.hidden_size,
++        intermediate=layer.intermediate_size_per_partition,
++        interleaved=layer.moe_runner_config.gate_up_interleaved,
++    )
++    _bind(layer, experts)
++    layer.bf16_gmm_layout_applied = False
++    if layer.w13_weight.device.type == "tpu":
++        # Flush deferred torch_tpu copies/frees per layer (mirrors DefaultModelLoader.postprocess_weights)
++        # so multi-layer reloads (e.g. 120B) do not stack old and new weights across layers in HBM.
++        from sglang.srt.platforms import current_platform
++
++        current_platform.synchronize()

@@ -42,6 +42,9 @@ ARG TARGETARCH
 
 # ====================================== Install sglang-torchtpu ============================================
 
+# Backport the BF16 GPT-OSS layout and EP loader from sgl-project/sglang-torchtpu#2913 (138d2ccb8c)
+# for ICI. Remove this patch when SGLANG_TPU_COMMIT includes that change.
+COPY docker/tpu_patch/sglang_tpu_gpt_oss_bf16.patch /tmp/sglang_tpu_gpt_oss_bf16.patch
 # The base image's /sgl-workspace/sglang is a source tree without git history, installed editable. The reinstall
 # takes the commit's python/pyproject_tpu.toml dependencies except its TPU stack (torch, torch_tpu, libtpu,
 # tpu-sync-torch), which stays the release's until the torch steps below replace torch, torch_tpu and tpu-sync-torch.
@@ -49,6 +52,7 @@ RUN SGLANG_VERSION=$(python3 -c 'import importlib.metadata as m; print(m.version
     SGLANG_TPU_VERSION=$(python3 -c 'import importlib.metadata as m; print(m.version("sglang-tpu"))') && \
     rm -rf /sgl-workspace/sglang && git init -q /sgl-workspace/sglang && cd /sgl-workspace/sglang && \
     git fetch -q --depth 1 https://github.com/${SGLANG_TPU_REPO}.git ${SGLANG_TPU_COMMIT} && git checkout -q FETCH_HEAD && \
+    patch --fuzz=0 -p1 < /tmp/sglang_tpu_gpt_oss_bf16.patch && rm /tmp/sglang_tpu_gpt_oss_bf16.patch && \
     cp python/pyproject_tpu.toml python/pyproject.toml && \
     python3 -c 'import re, tomllib; \
 tpu_stack = {"torch", "torchvision", "torchaudio", "torch-tpu", "libtpu", "tpu-sync-torch"}; \
