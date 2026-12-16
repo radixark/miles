@@ -45,6 +45,7 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         offload_train=False,
         save=None,
         save_interval=None,
+        save_engine_weights_interval=None,
         keep_recent_checkpoints=None,
         save_trigger_sentinel=None,
         custom_checkpointer_path=None,

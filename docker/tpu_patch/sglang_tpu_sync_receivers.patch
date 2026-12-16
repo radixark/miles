@@ -1,0 +1,78 @@
+--- a/sglang_tpu/rl/weight_sync/handlers.py
++++ b/sglang_tpu/rl/weight_sync/handlers.py
+@@ -23,8 +23,25 @@
+ logger = logging.getLogger(__name__)
+
+-_RECEIVER_KEY = "tpu_sync_receiver"
++# {job_name: TpuSyncReceiver}; the trainer may split one sync into several transfer groups, one job each,
++# so an engine stages one group's weights at a time
++_RECEIVER_KEY = "tpu_sync_receivers"
+ _PARITY_SNAPSHOT_KEY = "tpu_sync_parity_before"
+
+
++def _receiver(
++    context: PluginWeightUpdateContext, payload: dict[str, Any], handler: str
++) -> TpuSyncReceiver:
++    receivers = context.state.get(_RECEIVER_KEY, {})
++    # Older Miles sends job_name only at init. Its single receiver is unambiguous.
++    if "job_name" not in payload and len(receivers) == 1:
++        return next(iter(receivers.values()))
++    receiver = receivers.get(payload.get("job_name"))
++    if receiver is None:
++        raise RuntimeError(
++            f"tpu_sync.{handler} requires tpu_sync.init_receiver to run first for job {payload.get('job_name')!r}"
++        )
++    return receiver
++
++
+ def _target_runner(context: PluginWeightUpdateContext):
+     for role, runner in context.runners:
+@@ -72,5 +89,7 @@
+         )
+
+-    prev: TpuSyncReceiver | None = context.state.get(_RECEIVER_KEY)
++    job_name = payload["job_name"]
++    receivers: dict[str, TpuSyncReceiver] = context.state.setdefault(_RECEIVER_KEY, {})
++    prev = receivers.get(job_name)
+     if prev is not None:
+         if prev.has_active_wait:
+@@ -79,13 +98,13 @@
+                 "waiter thread from a prior timed-out transfer; retire the engine"
+             )
+-        context.state.pop(_RECEIVER_KEY, None)
++        del receivers[job_name]
+         prev.shutdown()
+     context.state.pop(_PARITY_SNAPSHOT_KEY, None)
+
+     runner = _target_runner(context)
+-    context.state[_RECEIVER_KEY] = TpuSyncReceiver(
++    receivers[job_name] = TpuSyncReceiver(
+         model=runner.model,
+         controller_address=payload["controller_address"],
+-        job_name=payload["job_name"],
++        job_name=job_name,
+         weight_shapes=payload["weight_shapes"],
+         weight_dtypes=payload["weight_dtypes"],
+@@ -110,10 +129,5 @@
+ ) -> list[tuple[str, Any]]:
+     """Re-bind transient HBM staging tensors before an incoming transfer."""
+-    receiver: TpuSyncReceiver | None = context.state.get(_RECEIVER_KEY)
+-    if receiver is None:
+-        raise RuntimeError(
+-            "tpu_sync.prepare_receive requires tpu_sync.init_receiver to run first"
+-        )
+-    receiver.prepare_receive()
++    _receiver(context, payload, "prepare_receive").prepare_receive()
+     return []
+
+@@ -129,9 +143,5 @@
+     identity preservation, and online channelwise FP8 reload (#2431).
+     """
+-    receiver: TpuSyncReceiver | None = context.state.get(_RECEIVER_KEY)
+-    if receiver is None:
+-        raise RuntimeError(
+-            "tpu_sync.install requires tpu_sync.init_receiver to run first"
+-        )
++    receiver = _receiver(context, payload, "install")
+     if payload.get("snapshot_parity"):
+         context.state[_PARITY_SNAPSHOT_KEY] = _snapshot_param_hashes(
