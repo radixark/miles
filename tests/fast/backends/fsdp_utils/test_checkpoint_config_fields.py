@@ -32,7 +32,7 @@ class TestFsdpCheckpointConfigFields:
     def test_loading_restores_model_weights_independently_of_optimizer_selection(
         self, fsdp_checkpoint_sdk: SimpleNamespace, tmp_path: Path, omit_optimizer: bool
     ) -> None:
-        """Explicit no-load-optim preserves live optimizer settings while still loading requested model weights."""
+        """Explicit no-load-optim skips the optimizer state, still loads model weights, and the restored scheduler sets lr."""
         worker = fsdp_checkpoint_sdk
         expected = worker.model.weight.detach().clone()
         checkpoint.save(worker, iteration=3, save_root=str(tmp_path))
@@ -47,7 +47,7 @@ class TestFsdpCheckpointConfigFields:
 
         assert payload["iteration"] == 4
         torch.testing.assert_close(worker.model.weight, expected)
-        assert worker.optimizer.param_groups[0]["lr"] == (2.0 if omit_optimizer else 0.125)
+        assert worker.optimizer.param_groups[0]["lr"] == 0.125
 
     @pytest.mark.parametrize("no_load_rng", [False, True])
     @pytest.mark.parametrize("requested_start", [None, 9])

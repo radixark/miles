@@ -46,7 +46,8 @@ class TestBackendCheckpointOwnership:
         checkpoint.finalize_load(actor=actor, checkpoint_payload=payload)
 
         torch.testing.assert_close(actor.model.weight, saved_weight)
-        assert actor.optimizer.param_groups[0]["lr"] == (0.05 if save_optimizer and load_optimizer else 0.9)
+        # A saved scheduler is restored even with --no-load-optim, and it sets the lr of the first step.
+        assert actor.optimizer.param_groups[0]["lr"] == (0.05 if save_optimizer else 0.9)
         if save_optimizer or not load_optimizer:
             assert bool(actor.optimizer.state) is (save_optimizer and load_optimizer)
         assert actor.global_step == 11
