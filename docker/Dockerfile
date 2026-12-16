@@ -10,7 +10,7 @@
 # release for the current arch picked from TARGETARCH — WHEELS_TAG_X86 on amd64,
 # WHEELS_TAG_ARM64 on arm64.
 
-ARG SGLANG_IMAGE_TAG=v0.5.23
+ARG SGLANG_IMAGE_TAG=v1.0.0
 FROM lmsysorg/sglang:${SGLANG_IMAGE_TAG} AS sglang
 
 # ======================================== Arguments =============================================
@@ -90,11 +90,16 @@ RUN pip install git+https://github.com/ISEEKYAN/mbridge.git@89eb10887887bc74853f
 # fla 0.5.2 computes BK = triton.next_power_of_2(K) inside a @triton.jit KDA kernel, which this triton
 # rejects at the first GLM-5.3-Flash trainer forward. Fixed upstream by
 # https://github.com/fla-org/flash-linear-attention/pull/1108; drop the patch once a release has it.
+# fla 0.5.2 computes short-conv row offsets (row * D) in int32, which wraps once T * D >= 2**31: GLM-5.3-Flash KDA
+# (D = 3 * 64 * 128 = 24576) reads and writes out of bounds from row 87382 on. Fixed upstream in
+# flash-linear-attention 0.6.0; drop the patch with the bump.
 COPY docker/patch/fla_kda_hoist_next_power_of_2.patch /tmp/fla_kda_hoist_next_power_of_2.patch
+COPY docker/patch/fla_conv_int64_row_offsets.patch /tmp/fla_conv_int64_row_offsets.patch
 RUN pip install flash-linear-attention==0.5.2 && \
     FLA_DIR=$(python3 -c 'import importlib.util; print(importlib.util.find_spec("fla").submodule_search_locations[0])') && \
     patch --fuzz=0 -p1 -d "$FLA_DIR" < /tmp/fla_kda_hoist_next_power_of_2.patch && \
-    rm /tmp/fla_kda_hoist_next_power_of_2.patch
+    patch --fuzz=0 -p1 -d "$FLA_DIR" < /tmp/fla_conv_int64_row_offsets.patch && \
+    rm /tmp/fla_kda_hoist_next_power_of_2.patch /tmp/fla_conv_int64_row_offsets.patch
 # required for DeepSeek V4
 RUN pip install tilelang==0.1.14 apache-tvm-ffi==0.1.11
 # TileLang fp16 256-bit store fix on Blackwell: https://github.com/tile-ai/tilelang/pull/3158. Drop with TileLang > 0.1.14.
@@ -254,10 +259,12 @@ RUN bash /tmp/install-kube-tools.sh "${TARGETARCH}" && rm -f /tmp/install-kube-t
 # ====================================== Install main package ============================================
 
 ARG MILES_COMMIT=main
+# the dashboard plugin is installed only when MILES_COMMIT already has it
 RUN git clone https://github.com/radixark/miles.git /root/miles && \
     cd /root/miles && \
     git checkout ${MILES_COMMIT} && \
-    pip install -e . --no-deps
+    pip install -e . --no-deps && \
+    if [ -d packages/miles-dashboard ]; then pip install -e packages/miles-dashboard --no-deps; fi
 
 # int4 fake-quant extension (source: miles/kernels/quant/int4_fake)
 RUN pip install /tmp/wheels/fake_int4_quant_cuda-*.whl
@@ -275,7 +282,7 @@ ARG SGL_ROUTER_BRANCH=main
 RUN --mount=type=cache,target=/root/.cache/pip \
     set -eux; \
     if [ "${SGL_ROUTER_USE_WHEELS}" = "1" ]; then \
-      pip install --force-reinstall /tmp/wheels/sglang_router-*.whl && \
+      pip install --force-reinstall --no-deps /tmp/wheels/sglang_router-*.whl && \
       tar xzf /tmp/wheels/sgl-model-gateway-linux-*.tar.gz -C /usr/local/bin/ && \
       chmod +x /usr/local/bin/sgl-model-gateway; \
     elif [ "${SGL_ROUTER_USE_WHEELS}" = "0" ]; then \
@@ -290,9 +297,22 @@ RUN --mount=type=cache,target=/root/.cache/pip \
       cargo build --release --bin sgl-model-gateway --features vendored-openssl && \
       cp target/release/sgl-model-gateway /usr/local/bin/sgl-model-gateway && \
       chmod +x /usr/local/bin/sgl-model-gateway && \
-      pip install --force-reinstall /build/gateway_wheels/sglang_router-*.whl && \
+      pip install --force-reinstall --no-deps /build/gateway_wheels/sglang_router-*.whl && \
       rm -rf /root/.cargo /root/.rustup /build/sgl-model-gateway /build/gateway_wheels; \
     fi
+
+# ==================== Patch what image scanners flag ====================
+# Third-party image reviews (Trivy, JFrog Xray) block HIGH/CRITICAL findings. This step fixes the
+# ones it can without moving a pinned dependency; findings in SGLang's pins or Ray's vendored files
+# are left to those projects.
+#   - linux-libc-dev, apt: the base image predates Ubuntu's security updates for them.
+#   - /root/.cargo/registry and /root/.cargo/git: crate sources cached by the base image's Rust
+#     builds. Nothing in the image reads them, and their Cargo.lock files pin the flagged crates.
+#   - nltk, oauthlib: unpinned transitive dependencies of the SGLang base.
+RUN apt-get update && \
+    apt-get install -y --only-upgrade linux-libc-dev apt libapt-pkg6.0t64 && \
+    rm -rf /var/lib/apt/lists/* /root/.cargo/registry /root/.cargo/git && \
+    pip install --no-cache-dir "nltk>=3.10.4" "oauthlib>=4.0.1"
 
 # ==================== Reconcile apache-tvm-ffi with sglang's pin ====================
 # sglang v0.5.16 bumped nvidia-cutlass-dsl 4.5.2 -> 4.6.0 while leaving its
@@ -311,6 +331,11 @@ assert 'map_dataclass_to_tuple' in p, \
   'apache-tvm-ffi resolves to a build too old for nvidia-cutlass-dsl 4.6.0: %s' % list(p)"
 
 RUN rm -rf /tmp/wheels
+
+# ==================== Image smoke check ====================
+# The image must import its OpenTelemetry SDK as built: the dev images of 2026-12-04/05 shipped
+# opentelemetry-api 1.46 with sdk 1.45, which fails Ray's dashboard and with it `ray start`, and nothing caught it.
+RUN python3 -c "import opentelemetry.sdk.metrics, opentelemetry.sdk.trace"
 
 # The cu130 sglang base ships its baked Rust toolchain outside the default PATH.
 ENV PATH="/root/.cargo/bin:${PATH}"

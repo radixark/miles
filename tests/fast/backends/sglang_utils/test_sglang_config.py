@@ -14,6 +14,7 @@ from miles.backends.sglang_utils.sglang_config import (
     SglangConfig,
     _compute_megatron_num_gpus,
     _compute_rollout_offset,
+    _eval_sglang_overrides,
     _extract_base_args,
 )
 from miles.utils.external_utils.command_utils.common import encode_pseudo_file
@@ -25,6 +26,8 @@ def _make_args(**overrides) -> Namespace:
         prefill_num_servers=None,
         rollout_num_gpus=8,
         rollout_num_gpus_per_engine=1,
+        sglang_pp_size=1,
+        sglang_pp_layer_partition=None,
         num_gpus_per_node=8,
         eval_num_gpus=0,
         eval_num_gpus_per_engine=1,
@@ -186,7 +189,7 @@ class TestResolvedServerGroupValidation:
     def test_a_resolved_group_with_non_positive_gpus_per_engine_is_rejected(self):
         """A non-positive engine width would make the engine count division meaningless."""
         with pytest.raises(ValueError, match="greater than 0"):
-            ServerGroupConfig(worker_type="regular", num_gpus_per_engine=-1, needs_offload=False)
+            ServerGroupConfig(worker_type="regular", num_gpus_per_engine=-1, pp_size=1, needs_offload=False)
 
 
 class TestNumServerCells:
@@ -350,6 +353,27 @@ class TestGpuOffset:
         )
         assert [group.gpu_offset for group in scaling.groups["actor"]] == [0, 4]
         assert scaling.groups["ref"][0].gpu_offset == 8
+
+
+class TestRoutingReplayForcing:
+    def test_a_frozen_model_runs_without_forcing(self, tmp_path):
+        """Sessions reach only the trained model, and a frozen side model need not even be MoE."""
+        cfg = _resolve_yaml(
+            tmp_path,
+            "sglang:\n"
+            "  - name: actor\n"
+            "    server_groups:\n"
+            "      - worker_type: regular\n"
+            "        num_gpus: 4\n"
+            "  - name: reward\n"
+            "    update_weights: false\n"
+            "    server_groups:\n"
+            "      - worker_type: regular\n"
+            "        num_gpus: 4\n",
+        )
+
+        forcing = [model.server_groups[0].overrides.get("enable_routed_experts_forcing") for model in cfg.models]
+        assert forcing == [None, False]
 
 
 class TestEngineOffset:
@@ -760,7 +784,7 @@ class TestCommonValue:
     def test_groups_that_agree_share_their_override(self):
         """Every engine group overriding a field to the same value yields that value."""
         group = ServerGroupConfig(
-            worker_type=WorkerType.REGULAR, num_gpus_per_engine=1, needs_offload=False, overrides={"x": 2}
+            worker_type=WorkerType.REGULAR, num_gpus_per_engine=1, pp_size=1, needs_offload=False, overrides={"x": 2}
         )
         model = ModelConfig(name="actor", model_path=None, server_groups=[group, group], update_weights=True)
 
@@ -781,7 +805,9 @@ class TestCommonValueBoundaries:
     def test_disagreeing_groups_cannot_supply_a_shared_value(self, second_overrides: dict[str, int]) -> None:
         """A shared consumer cannot silently select one engine group's conflicting setting."""
         groups = [
-            ServerGroupConfig(worker_type="regular", num_gpus_per_engine=1, needs_offload=False, overrides=value)
+            ServerGroupConfig(
+                worker_type="regular", num_gpus_per_engine=1, pp_size=1, needs_offload=False, overrides=value
+            )
             for value in [{"x": 2}, second_overrides]
         ]
         model = ModelConfig(name="actor", model_path=None, server_groups=groups, update_weights=True)
@@ -794,11 +820,13 @@ class TestCommonValueBoundaries:
         """GPU reservations without engines cannot override settings used by live engine consumers."""
         groups = [
             ServerGroupConfig(
-                worker_type="placeholder", num_gpus_per_engine=1, needs_offload=False, overrides={"x": 99}
+                worker_type="placeholder", num_gpus_per_engine=1, pp_size=1, needs_offload=False, overrides={"x": 99}
             )
         ]
         if include_engine:
-            groups.append(ServerGroupConfig(worker_type="regular", num_gpus_per_engine=1, needs_offload=False))
+            groups.append(
+                ServerGroupConfig(worker_type="regular", num_gpus_per_engine=1, pp_size=1, needs_offload=False)
+            )
         model = ModelConfig(name="actor", model_path=None, server_groups=groups, update_weights=True)
 
         assert SglangConfig(models=[model], base_args={"x": 1}).common_value("x") == 1
@@ -806,7 +834,9 @@ class TestCommonValueBoundaries:
     def test_a_field_missing_from_one_live_group_is_rejected(self) -> None:
         """An override in only one group cannot manufacture a globally available setting."""
         groups = [
-            ServerGroupConfig(worker_type="regular", num_gpus_per_engine=1, needs_offload=False, overrides=value)
+            ServerGroupConfig(
+                worker_type="regular", num_gpus_per_engine=1, pp_size=1, needs_offload=False, overrides=value
+            )
             for value in [{"x": 2}, {}]
         ]
         model = ModelConfig(name="actor", model_path=None, server_groups=groups, update_weights=True)
@@ -819,7 +849,7 @@ class TestActorValue:
     @staticmethod
     def _group(**overrides):
         return ServerGroupConfig(
-            worker_type="regular", num_gpus_per_engine=1, needs_offload=False, overrides=overrides
+            worker_type="regular", num_gpus_per_engine=1, pp_size=1, needs_offload=False, overrides=overrides
         )
 
     def test_frozen_models_do_not_take_part(self):
@@ -863,3 +893,13 @@ def test_a_suppress_default_server_arg_is_extracted_only_when_given(monkeypatch)
 
     assert _extract_base_args(Namespace(sglang_tp_size=1)) == {"tp_size": 1}
     assert _extract_base_args(Namespace(sglang_tp_size=1, sglang_old_alias="x")) == {"tp_size": 1, "old_alias": "x"}
+
+
+@pytest.mark.parametrize(
+    ("eval_overrides", "expected"), [({}, 1), ({"eval_sglang_attn_dp_size": 2}, 2)], ids=["reset", "explicit"]
+)
+def test_a_differently_sized_eval_engine_does_not_inherit_the_attention_dp_width(eval_overrides, expected):
+    """An 8-GPU rollout's attn_dp_size 8 cannot boot on a 2-GPU eval engine; --eval-sglang-attn-dp-size still wins."""
+    args = Namespace(rollout_num_gpus_per_engine=8, eval_num_gpus_per_engine=2, **eval_overrides)
+
+    assert _eval_sglang_overrides(args)["attn_dp_size"] == expected

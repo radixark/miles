@@ -167,6 +167,16 @@ class RolloutRelatedConfig(BaseConfig):
     ] = None
 
     # update weight
+    rollout_routed_expert_format: A[
+        str | None,
+        Arg(
+            choices=["mxfp8", "mxfp4"],
+            help=(
+                "Format of the routed experts in a rollout model whose other weights are block-wise FP8. "
+                "Online updates encode the routed experts in this format instead of block-wise FP8."
+            ),
+        ),
+    ] = None
     update_weight_buffer_size: A[
         int,
         Arg(
@@ -238,6 +248,15 @@ class RolloutRelatedConfig(BaseConfig):
             )
         ),
     ] = False
+    rollout_external_engine_discovery_timeout: A[
+        float,
+        Arg(
+            help=(
+                "Seconds to wait for each external engine's /server_info (with --rollout-external-engine-addrs), "
+                "capped by the 3600 s init() RPC under --worker-comm-backend rpc."
+            )
+        ),
+    ] = 600.0
     custom_inference_engine_provider_path: A[
         CustomFunctionConfig | None,
         Arg(
@@ -253,15 +272,17 @@ class RolloutRelatedConfig(BaseConfig):
         str,
         Arg(
             type_parser=None,
-            choices=["broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"],
+            choices=["broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora", "tpu-sync"],
             help=(
                 "The method to transfer weights to remote rollout engines during update weight. "
                 "'disk-delta' diffs each sync against a CPU snapshot of the previous one and publishes "
                 "only the changed bytes to --update-weight-disk-dir; each engine's /pull_weights applies "
                 "them into a host-local checkpoint that the engine reloads from. "
                 "'ici' sends each bucket device to device over the ICI links of a TPU slice the trainer "
-                "shares with one engine (MILES_TPU_SHARED_SLICE on the trainer, SGLANG_TPU_SHARED_SLICE "
+                "shares with its engines (MILES_TPU_SHARED_SLICE on the trainer, SGLANG_TPU_SHARED_SLICE "
                 "on the engine). "
+                "'tpu-sync' transfers local FSDP/EP shards over DCN via google/tpu-sync (Raiden) to "
+                "independent multi-slice sglang-torchtpu engines through /plugin_weight_update. "
                 "'http-lora' is LoRA-only: rank 0 hands the adapter to each engine's LoRA load route over "
                 "HTTP (see --http-lora-ship), so the trainer and the engines need not share a vendor, an "
                 "interconnect, or a host."
@@ -294,6 +315,16 @@ class RolloutRelatedConfig(BaseConfig):
                 "(changed tensors only) per sync, written by the trainer and read by every "
                 "rollout host. Required for --update-weight-transfer-mode=disk-delta, and the "
                 "adapter staging directory of --http-lora-ship path."
+            )
+        ),
+    ] = None
+    update_weight_disk_reload_wave: A[
+        int | None,
+        Arg(
+            help=(
+                "How many rollout engines reload a disk-delta sync at once; all of them when unset. Each engine "
+                "stages its shard of the new weights in host memory while it reloads, so engines sharing a host "
+                "can reload in smaller waves to bound that host's peak memory."
             )
         ),
     ] = None
@@ -371,6 +402,28 @@ class RolloutRelatedConfig(BaseConfig):
             ),
         ),
     ] = "mooncake"
+    tpu_sync_parallelism: A[
+        int,
+        Arg(help="Per-rank worker parallelism for tpu-sync DCN weight transfer."),
+    ] = 8
+    tpu_sync_group_size: A[
+        int,
+        Arg(help="Tree broadcast group size for tpu-sync DCN weight transfer."),
+    ] = 16
+    tpu_sync_registration_timeout: A[
+        float,
+        Arg(help="Seconds to wait for trainer and rollout units to register with the tpu-sync controller."),
+    ] = 120.0
+    tpu_sync_release_staging_hbm: A[
+        bool,
+        Arg(
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "Unbind tpu-sync staging HBM buffers on rollout engines right after H2D so zero staging HBM stays "
+                "resident during generation."
+            ),
+        ),
+    ] = True
 
 
 class RolloutRelatedRolloutOnlyConfig(BaseConfig):
@@ -575,6 +628,17 @@ class RolloutRelatedRolloutOnlyConfig(BaseConfig):
             )
         ),
     ] = 2.0
+    async_data_buffer_selection: A[
+        str,
+        Arg(
+            choices=["fifo", "random"],
+            help=(
+                "Which buffered groups a training step takes in fully async mode: fifo (default) takes the "
+                "earliest finished; random takes a uniformly random subset, seeded by --rollout-seed. Either "
+                "way the groups taken, and those left, keep their completion order."
+            ),
+        ),
+    ] = "fifo"
     custom_async_data_buffer_path: A[
         str | None,
         Arg(

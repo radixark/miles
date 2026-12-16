@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -79,6 +80,44 @@ class TestInitRunsExactlyOnce:
             await _inited_executor().init()
 
 
+class TestAgentSetupCheck:
+    async def test_the_check_runs_the_agent_preflight_on_the_executor_args(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A check that skipped the hook would let a setup no sample can run on start the run."""
+        args = make_args()
+        executor = RolloutExecutor(
+            args=args, router_providers=[], session_server_provider=None, inference_controller_provider=MagicMock()
+        )
+        preflighted: list[object] = []
+
+        async def preflight(args) -> None:
+            preflighted.append(args)
+
+        monkeypatch.setattr(executor_module, "call_agent_preflight_hook", preflight)
+
+        await executor.check_agent_setup()
+        assert preflighted == [args]
+
+    async def test_a_replay_of_saved_rollouts_skips_the_agent_preflight(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A replay calls no agent function, so it must not need what the agent needs."""
+        executor = RolloutExecutor(
+            args=make_args(load_debug_rollout_data="/saved/{rollout_id}.pt"),
+            router_providers=[],
+            session_server_provider=None,
+            inference_controller_provider=MagicMock(),
+        )
+        preflighted: list[object] = []
+
+        async def preflight(args) -> None:
+            preflighted.append(args)
+
+        monkeypatch.setattr(executor_module, "call_agent_preflight_hook", preflight)
+
+        await executor.check_agent_setup()
+        assert preflighted == []
+
+
 def _fresh_executor() -> RolloutExecutor:
     return RolloutExecutor(
         args=make_args(),
@@ -113,3 +152,25 @@ async def test_disposing_an_executor_whose_init_failed_still_sweeps_the_output_s
     await executor.dispose()
 
     assert swept == [True]
+
+
+class TestWaitTeachersReady:
+    @pytest.mark.parametrize(
+        ("opd_type", "debug_train_only", "waits"),
+        [("sglang", False, True), ("megatron", False, False), ("sglang", True, False)],
+    )
+    async def test_only_a_run_that_scores_with_an_sglang_teacher_waits(
+        self, monkeypatch: pytest.MonkeyPatch, opd_type: str, debug_train_only: bool, waits: bool
+    ) -> None:
+        waited = []
+
+        async def wait_teachers_ready(args) -> None:
+            waited.append(args)
+
+        monkeypatch.setattr(executor_module, "wait_teachers_ready", wait_teachers_ready)
+        executor = RolloutExecutor.__new__(RolloutExecutor)
+        executor.args = SimpleNamespace(use_opd=True, opd_type=opd_type, debug_train_only=debug_train_only)
+
+        await executor.wait_teachers_ready()
+
+        assert waited == ([executor.args] if waits else [])

@@ -20,8 +20,7 @@ class CaseConfig:
     rollout_num_gpus_per_engine: int
     etp_size: int = 1
     sglang_ep_size: int = None
-    sglang_dp_size: int = None
-    sglang_enable_dp_attention: bool = False
+    sglang_attn_dp_size: int = None
     sglang_max_running_requests: int = 512
     use_deepep: bool = False
     use_fp8_rollout: bool = False
@@ -204,10 +203,8 @@ def build_train_args(case: CaseConfig, *, wandb_file: str) -> str:
             sglang_args += "--sglang-moe-runner-backend deep_gemm "
     if case.sglang_ep_size is not None:
         sglang_args += f"--sglang-expert-parallel-size {case.sglang_ep_size} "
-    if case.sglang_dp_size is not None:
-        sglang_args += f"--sglang-data-parallel-size {case.sglang_dp_size} "
-    if case.sglang_enable_dp_attention:
-        sglang_args += "--sglang-enable-dp-attention "
+    if case.sglang_attn_dp_size is not None:
+        sglang_args += f"--sglang-attn-dp-size {case.sglang_attn_dp_size} "
 
     ci_args = "--ci-test "
     if case.use_fp8_rollout or case.use_int4_rollout:

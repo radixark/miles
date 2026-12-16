@@ -138,8 +138,7 @@ def execute(args: ScriptArgs):
     sglang_args = (
         "--rollout-num-gpus-per-engine 32 "
         "--sglang-mem-fraction-static 0.7 "
-        "--sglang-enable-dp-attention "
-        "--sglang-dp-size 4 "
+        "--sglang-attn-dp-size 4 "
         "--sglang-ep-size 32 "
         "--sglang-enable-dp-lm-head "
         # was `1 2 4 8 $(seq 16 8 256)` in shell

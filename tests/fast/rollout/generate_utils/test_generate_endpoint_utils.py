@@ -4,6 +4,7 @@
         token space + media  ──▶ + {"mm_token_expansion_start_len": n, "return_prompt_token_ids": True}
         output store         ──▶ + {store request} for a training request with a replay field;
                                  none in evaluation or with the switch off; StorePlanError for media
+        R3 rows already held ──▶ + {"routed_experts_start_len": n}, in every pause mode
 
     adopt_expanded_prompt_ids(sample, payload, output)
         sample.tokens   [prompt ... | response ... | new turn <img> ...]
@@ -35,7 +36,7 @@ from miles.rollout.generate_utils.generate_endpoint_utils import (
     truncate_to_max_seq_len,
     update_sample_from_response,
 )
-from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY, StorePlanError
+from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY, REPLAY_LAYER_SPLITS_KEY, StorePlanError
 from miles.utils.types import Sample
 
 
@@ -52,7 +53,22 @@ def _make_args() -> SimpleNamespace:
         lora_adapter_path=None,
         use_output_store=False,
         multimodal_token_space_processing=False,
+        replay_layer_splits=[],
     )
+
+
+@pytest.mark.parametrize(
+    "pause_generation_mode,held_rows,expected",
+    [("in_place", 6, 6), ("retract", 6, 6), ("in_place", 0, None)],
+    ids=["held rows", "retract keeps held rows", "first turn"],
+)
+def test_routed_experts_start_len_asks_only_for_rows_not_held(pause_generation_mode, held_rows, expected):
+    args = _make_args()
+    args.pause_generation_mode = pause_generation_mode
+    payload, _ = compute_request_payload(
+        args, input_ids=list(range(8)), sampling_params={}, routed_experts_start_len=held_rows
+    )
+    assert payload.get("routed_experts_start_len") == expected
 
 
 class TestComputeRequestPayloadExtraKey:
@@ -72,6 +88,15 @@ class TestComputeRequestPayloadExtraKey:
         assert halt_status is None
         assert payload["extra_key"] == "train:-:7"
 
+    @pytest.mark.parametrize("priority", [None, 0])
+    def test_request_priority_reaches_the_payload_only_when_set(self, priority: int | None):
+        payload, halt_status = compute_request_payload(
+            _make_args(), input_ids=[1, 2], sampling_params={}, request_priority=priority
+        )
+
+        assert halt_status is None
+        assert payload.get("priority") == priority and ("priority" in payload) == (priority is not None)
+
 
 class TestComputeRequestPayloadOutputStore:
     def make_args(self, **overrides) -> SimpleNamespace:
@@ -83,6 +108,16 @@ class TestComputeRequestPayloadOutputStore:
         )
 
         assert payload[OUTPUT_STORE_REQUEST_KEY] is True
+        assert REPLAY_LAYER_SPLITS_KEY not in payload
+
+    def test_a_pipeline_parallel_trainer_sends_its_layer_splits_with_the_store_only(self):
+        args = self.make_args(use_rollout_routing_replay=True, replay_layer_splits=[12, 24, 36])
+
+        payload, _ = compute_request_payload(args, input_ids=[1, 2], sampling_params={})
+        evaluation, _ = compute_request_payload(args, input_ids=[1, 2], sampling_params={}, evaluation=True)
+
+        assert payload[REPLAY_LAYER_SPLITS_KEY] == [12, 24, 36]
+        assert REPLAY_LAYER_SPLITS_KEY not in evaluation
 
     @pytest.mark.parametrize(
         ("overrides", "evaluation"),

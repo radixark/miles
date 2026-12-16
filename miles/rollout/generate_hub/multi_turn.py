@@ -6,6 +6,7 @@ import argparse
 import time
 from copy import deepcopy
 
+from miles.ray.rollout.debug_data import records_conversations
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.generate_utils.generate_endpoint_utils import (
     compute_prompt_ids_from_sample,
@@ -18,9 +19,10 @@ from miles.rollout.generate_utils.tool_call_utils import (
     execute_tool_calls,
     update_sample_with_tool_responses,
 )
+from miles.router.dynamo.api_client import post_generate
 from miles.utils.function_registry import load_function
-from miles.utils.http_utils import post
 from miles.utils.lifecycle import TrajectoryLifecycle
+from miles.utils.routed_experts import num_forwarded_rows
 
 
 async def generate(input: GenerateFnInput) -> GenerateFnOutput:
@@ -39,7 +41,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     tool_call_parser = create_tool_call_parser(tool_specs, args.generate_tool_call_parser)
 
     # tool-call markup stays inline in the assistant text (what the model emitted)
-    record_trajectory = args.save_debug_trajectory_data is not None
+    record_trajectory = records_conversations(args)
     trajectory = (list(sample.prompt) if isinstance(sample.prompt, list) else []) if record_trajectory else None
 
     # ----------------------- Initial prompts -------------------------
@@ -57,13 +59,17 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             input.sampling_params,
             evaluation=input.evaluation,
             kv_cache_namespace=sample.kv_cache_namespace,
+            request_priority=sample.request_priority,
+            # padded tool-observation rows are left for this forward to fill
+            routed_experts_start_len=num_forwarded_rows(sample.rollout_routed_experts),
         )
         if payload is None:
             sample.status = halt_status
             break
 
         gen_t0 = time.time()
-        output = await post(url, payload, headers=compute_routing_headers(args, sample))
+        headers = compute_routing_headers(args, sample)
+        output = await post_generate(args, url, payload, headers=headers)
         sink = None if input.evaluation else TrajectoryLifecycle().sink
         if sink is not None:
             tokens = output.get("meta_info", {}).get("completion_tokens", "")

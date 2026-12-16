@@ -8,14 +8,21 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import safetensors.torch
 import torch
+import torch.distributed as dist
 from tests.ci.ci_register import register_cpu_ci
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.testing._internal.distributed.fake_pg import FakeStore
 
 from miles import platforms
 from miles.backends.torchtitan_utils import arguments
+from miles.backends.torchtitan_utils import hf_weight_iterator as titan_weight_iterator
 from miles.backends.torchtitan_utils import parallel as tp
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
 from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement, checkpoint_towers
 from miles.utils.arguments import parse_args_and_get_parser
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.lora import arguments as lora_arguments
@@ -37,9 +44,13 @@ def _args(**overrides) -> Namespace:
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
         expert_model_parallel_size=1,
+        actor_num_nodes=1,
+        actor_num_gpus_per_node=4,
+        dp_replicate_size=1,
         max_seq_len=8192,
         rollout_max_response_len=4096,
         ref_update_interval=None,
+        async_save=False,
         ci_test=False,
         use_routing_replay=False,
         use_rollout_routing_replay=False,
@@ -59,6 +70,9 @@ def _args(**overrides) -> Namespace:
         lora_train_only=False,
         colocate_memory_peak_device="cpu",
         titan_fsdp_reduce_dtype="float32",
+        titan_fp8_recipe=None,
+        titan_fp8_filter_fqns=[],
+        titan_params_on_device=False,
         # read by the padded-rows loss layout's startup check on a static-shape platform
         train_backend="torchtitan",
         loss_type="policy_loss",
@@ -71,11 +85,13 @@ def _args(**overrides) -> Namespace:
         use_sampling_support_replay=False,
         use_opsm=False,
         use_tis=False,
+        custom_tis_function_path=None,
         get_mismatch_metrics=False,
         use_opd=False,
         custom_pg_loss_reducer_function_path=None,
         dump_details=None,
         multi_lora=False,
+        multimodal_keys=None,
     )
     return Namespace(**{**base, **overrides})
 
@@ -106,14 +122,24 @@ def test_the_sequence_must_cover_the_rotary_tables(monkeypatch):
     validate_torchtitan_args(_args(seq_length=16384, max_seq_len=None, rollout_max_response_len=8192))
 
 
+def test_an_async_save_of_lora_adapters_is_refused(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="drop --async-save"):
+        validate_torchtitan_args(_args(async_save=True, lora_rank=8))
+    validate_torchtitan_args(_args(async_save=True))
+
+
 _TPU_FACTS = (
     "dynamic_shapes",
     "compile_backend",
     "triton_kernels",
     "flex_attention",
+    "trains_multimodal_encoders",
     "rooted_reduce",
     "premul_sum_reduce",
     "weight_transfer_modes",
+    "titan_fp8_rowwise",
+    "titan_params_on_device",
 )
 
 
@@ -126,6 +152,8 @@ def on_tpu(monkeypatch):
     spec.loader.exec_module(module)
     for fact in _TPU_FACTS:
         monkeypatch.setattr(platforms.current_platform, fact, getattr(module.TpuPlatform, fact))
+    # the inner-attention swap still picks the TPU kernels by IS_TPU
+    monkeypatch.setattr(platforms, "IS_TPU", True)
     # TPU trainers sync weights over ICI, which needs the slice they share with the engine
     monkeypatch.setenv("MILES_TPU_SHARED_SLICE", "0,8,localhost:29600")
 
@@ -153,12 +181,71 @@ def test_tpu_sequence_length_is_a_whole_number_of_attention_blocks(monkeypatch, 
     validate_torchtitan_args(_tpu_args(seq_length=8192))
 
 
-def test_tpu_refuses_context_and_expert_parallelism(monkeypatch, on_tpu):
+def test_tpu_context_parallelism_needs_a_sequence_length_that_shards_evenly(monkeypatch, on_tpu):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
-    with pytest.raises(ValueError, match="context-parallel-size 2"):
-        validate_torchtitan_args(_tpu_args(context_parallel_size=2))
-    with pytest.raises(ValueError, match="expert-model-parallel-size 2"):
+    validate_torchtitan_args(_tpu_args(context_parallel_size=2))
+    validate_torchtitan_args(_tpu_args(context_parallel_size=3, seq_length=3072, max_seq_len=3072))
+    with pytest.raises(ValueError, match="context-parallel-size 3 does not divide --seq-length 4096"):
+        validate_torchtitan_args(_tpu_args(context_parallel_size=3, seq_length=4096, max_seq_len=4096))
+
+
+def test_true_on_policy_refuses_lora_fp8_routing_replay_and_losses_off_the_padded_rows(monkeypatch, on_tpu):
+    """Only the padded-row losses score with the engine's log-prob kernel, the installed forward skips adapters and
+    FP8, and the MoE value routes on current weights, never replayed ids."""
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setattr(platforms.current_platform, "device_type", "tpu")
+    mode = dict(true_on_policy_mode=True, rollout_num_gpus_per_engine=1, rollout_top_p=1.0, rollout_top_k=-1)
+    validate_torchtitan_args(_tpu_args(**mode))
+    with pytest.raises(ValueError, match="padded-row losses"):
+        validate_torchtitan_args(_tpu_args(**mode, loss_type="sft_loss"))
+    with pytest.raises(ValueError, match="LoRA"):
+        validate_torchtitan_args(_tpu_args(**mode, lora_rank=8))
+    with pytest.raises(ValueError, match="titan-fp8-recipe"):
+        validate_torchtitan_args(_tpu_args(**mode, titan_fp8_recipe="rowwise_with_gw_hp"))
+    with pytest.raises(ValueError, match="routing replay"):
+        validate_torchtitan_args(_tpu_args(**mode, use_routing_replay=True, use_rollout_routing_replay=True))
+    with pytest.raises(ValueError, match="routing replay"):
+        validate_torchtitan_args(_tpu_args(**mode, use_routing_replay=True))
+    # the engine-side MoE value runs every expert on each rank
+    with pytest.raises(ValueError, match="expert-model-parallel-size 4"):
+        validate_torchtitan_args(_tpu_args(**mode, expert_model_parallel_size=4))
+
+
+def test_tpu_expert_parallelism_spans_every_trainer_rank(monkeypatch, on_tpu):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4))
+    with pytest.raises(ValueError, match=r"expert-model-parallel-size 2 must be 1 or 4 \(the trainer's 4 ranks / "):
         validate_torchtitan_args(_tpu_args(expert_model_parallel_size=2))
+    # a platform whose routed experts run on its own MoE kernels (neuron) takes every expert on each rank
+    monkeypatch.setattr(platforms.current_platform, "grouped_mm", False)
+    with pytest.raises(NotImplementedError, match="own MoE kernels"):
+        validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4))
+
+
+@pytest.mark.parametrize(
+    ("trainer_ranks", "dp_replicate", "accepted", "refused"),
+    [
+        # HSDP 2 x 4: EP over one replica's 4 ranks holds EP shard i % 4 whole on rank i
+        (8, 2, [1, 4], [2, 8]),
+        (16, 4, [1, 4], [2, 8, 16]),
+        (16, 2, [1, 8], [2, 4, 16]),
+    ],
+)
+def test_tpu_expert_parallelism_spans_one_hsdp_replica(
+    monkeypatch, on_tpu, trainer_ranks, dp_replicate, accepted, refused
+):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    replica = trainer_ranks // dp_replicate
+    hsdp = dict(actor_num_gpus_per_node=trainer_ranks, dp_replicate_size=dp_replicate)
+    for ep in accepted:
+        validate_torchtitan_args(_tpu_args(**hsdp, expert_model_parallel_size=ep))
+    for ep in refused:
+        message = (
+            rf"expert-model-parallel-size {ep} must be 1 or {replica} \(the trainer's {trainer_ranks} ranks / "
+            rf"--dp-replicate-size {dp_replicate}\) .* smaller than one replica's ranks"
+        )
+        with pytest.raises(ValueError, match=message):
+            validate_torchtitan_args(_tpu_args(**hsdp, expert_model_parallel_size=ep))
 
 
 def test_the_triton_log_prob_kernel_is_refused_on_tpu(monkeypatch, on_tpu):
@@ -167,12 +254,16 @@ def test_the_triton_log_prob_kernel_is_refused_on_tpu(monkeypatch, on_tpu):
         validate_torchtitan_args(_tpu_args(log_probs_backend="fused"))
 
 
-def test_tpu_weights_reach_disaggregated_engines_over_ici_only(monkeypatch, on_tpu):
+def test_tpu_weights_reach_disaggregated_engines_over_supported_modes(monkeypatch, on_tpu):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     for unsupported in (dict(update_weight_transfer_mode="broadcast"), dict(colocate=True)):
-        with pytest.raises(ValueError, match="update-weight-transfer-mode ici"):
+        with pytest.raises(ValueError, match="update-weight-transfer-mode disk-delta or ici or tpu-sync"):
             validate_torchtitan_args(_args(**{"update_weight_transfer_mode": "ici", **unsupported}))
     validate_torchtitan_args(_tpu_args())
+    # tpu-sync and disk-delta operate across independent slices and do not require MILES_TPU_SHARED_SLICE.
+    monkeypatch.delenv("MILES_TPU_SHARED_SLICE", raising=False)
+    validate_torchtitan_args(_args(update_weight_transfer_mode="tpu-sync"))
+    validate_torchtitan_args(_args(update_weight_transfer_mode="disk-delta"))
 
 
 def test_gpu_validation_ignores_the_tpu_limits(monkeypatch):
@@ -225,15 +316,22 @@ def test_compiled_blocks_share_one_graph_across_layers():
 def test_a_static_shape_platform_compiles_static_graphs_for_every_pass_and_bucket(monkeypatch):
     """Each pass with its own guards compiles once per bucket, and none may turn dynamic, which TPU rejects."""
     pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.config import TpuFlashInnerAttention
     from miles.backends.torchtitan_utils.trainer import TitanTrainer
 
-    trainer = SimpleNamespace(config=SimpleNamespace(training=SimpleNamespace(max_context_length=8192)))
+    trainer = SimpleNamespace(
+        config=SimpleNamespace(training=SimpleNamespace(max_context_length=8192), true_on_policy=False),
+        parallelism=SimpleNamespace(ep_enabled=False),
+        model_parts=[],
+    )
 
     def configure_fixed_shape_compile(*, num_passes):
         TitanTrainer.configure_fixed_shape_compile(trainer, num_passes=num_passes)
 
     # dynamo's own patch: monkeypatch's undo deletes a config key, which hides it from every later compile
-    with torch._dynamo.config.patch(recompile_limit=1, automatic_dynamic_shapes=True):
+    with torch._dynamo.config.patch(
+        recompile_limit=1, automatic_dynamic_shapes=True, skip_fwd_side_effects_in_bwd_under_checkpoint=False
+    ):
         configure_fixed_shape_compile(num_passes=3)
         assert torch._dynamo.config.recompile_limit == 1, "a dynamic-shape platform compiles one graph per pass"
         assert torch._dynamo.config.automatic_dynamic_shapes
@@ -245,6 +343,23 @@ def test_a_static_shape_platform_compiles_static_graphs_for_every_pass_and_bucke
         assert not torch._dynamo.config.automatic_dynamic_shapes
         configure_fixed_shape_compile(num_passes=3)
         assert torch._dynamo.config.recompile_limit == 2 * 3
+        # true on-policy blocks share one forward over three graphs: the first block, gated delta net, attention
+        trainer.config.true_on_policy = True
+        configure_fixed_shape_compile(num_passes=3)
+        assert torch._dynamo.config.recompile_limit == 3 * 3
+        # a sliding-window layer runs another kernel than a full-attention one in the same forward
+        attentions = [object.__new__(TpuFlashInnerAttention) for _ in range(3)]
+        for attention, window_size in zip(attentions, (None, 128, 128), strict=True):
+            torch.nn.Module.__init__(attention)
+            attention.window_size = window_size
+        trainer.model_parts = [torch.nn.Sequential(*attentions)]
+        configure_fixed_shape_compile(num_passes=3)
+        assert torch._dynamo.config.recompile_limit == 3 * 2 * 3
+        assert not torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint
+        # RoutedExperts pushes the EP mesh inside the compiled checkpointed block
+        trainer.parallelism.ep_enabled = True
+        configure_fixed_shape_compile(num_passes=3)
+        assert torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint
 
 
 def test_context_parallelism_is_rejected_for_qwen3_5(monkeypatch):
@@ -344,6 +459,159 @@ def test_lora_defaults_are_the_values_torchtitan_honors(tmp_path, monkeypatch):
     assert (args.lora_type, args.lora_A_init_method) == ("lora", "kaiming")
 
 
+@pytest.mark.parametrize(
+    "trainer_ranks, engine_devices, dp_replicate, accepted",
+    [(4, 4, 1, True), (2, 4, 1, False), (4, 2, 1, False), (8, 4, 2, True), (8, 8, 2, False), (8, 2, 2, False)],
+)
+def test_ici_sends_moe_experts_only_to_engines_of_one_expert_shard_group(
+    tmp_path, monkeypatch, trainer_ranks, engine_devices, dp_replicate, accepted
+):
+    """Each trainer rank sends only its own experts, so an engine must be one expert shard group: all trainer ranks,
+    or one replica's dp_shard ranks under HSDP. Another engine size would leave experts stale."""
+    from transformers import Qwen3MoeConfig
+
+    Qwen3MoeConfig(num_hidden_layers=1, num_experts=8).save_pretrained(tmp_path)
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setenv("MILES_TPU_SHARED_SLICE", f"0,{trainer_ranks + engine_devices},localhost:29600")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "test",
+            "--train-backend",
+            "torchtitan",
+            "--hf-checkpoint",
+            str(tmp_path),
+            "--update-weight-transfer-mode",
+            "ici",
+            "--actor-num-gpus-per-node",
+            str(trainer_ranks),
+            "--rollout-num-gpus",
+            str(engine_devices),
+            "--rollout-num-gpus-per-engine",
+            str(engine_devices),
+            "--sglang-ep-size",
+            str(engine_devices),
+            "--dp-replicate-size",
+            str(dp_replicate),
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+        ],
+    )
+    if accepted:
+        parse_args_and_get_parser()
+        return
+    with pytest.raises(AssertionError, match="trainer's expert shard group"):
+        parse_args_and_get_parser()
+
+
+def test_tpu_sync_launch_args_defaults(tmp_path, monkeypatch):
+    from transformers import Qwen3Config
+
+    Qwen3Config(num_hidden_layers=1).save_pretrained(tmp_path)
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "test",
+            "--train-backend",
+            "torchtitan",
+            "--hf-checkpoint",
+            str(tmp_path),
+            "--update-weight-transfer-mode",
+            "tpu-sync",
+            "--actor-num-gpus-per-node",
+            "4",
+            "--rollout-num-gpus",
+            "4",
+            "--rollout-num-gpus-per-engine",
+            "4",
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+        ],
+    )
+    args, _ = parse_args_and_get_parser()
+    assert args.tpu_sync_parallelism == 8
+    assert args.tpu_sync_group_size == 16
+    assert args.tpu_sync_registration_timeout == 120.0
+    assert args.tpu_sync_release_staging_hbm is True
+
+
+def test_adapter_splits_experts_per_rank():
+    split_adapter = SimpleNamespace(
+        from_hf_map={
+            "model.layers.{}.mlp.experts.{}.gate_proj.weight": "layers.{}.feed_forward.routed_experts.w1_EFD",
+            "model.layers.{}.mlp.experts.{}.down_proj.weight": "layers.{}.feed_forward.routed_experts.w2.weight",
+        }
+    )
+    grouped_adapter = SimpleNamespace(
+        from_hf_map={
+            "model.language_model.layers.{}.mlp.experts.down_proj": "layers.{}.feed_forward.routed_experts.w2.weight",
+        }
+    )
+    assert titan_weight_iterator.adapter_splits_experts_per_rank(split_adapter) is True
+    assert titan_weight_iterator.adapter_splits_experts_per_rank(grouped_adapter) is False
+
+
+@pytest.mark.parametrize(
+    "bad_flag, bad_value",
+    [
+        ("--tpu-sync-parallelism", "0"),
+        ("--tpu-sync-group-size", "-1"),
+        ("--tpu-sync-registration-timeout", "0"),
+    ],
+)
+def test_tpu_sync_launch_args_reject_non_positive_values(tmp_path, monkeypatch, bad_flag, bad_value):
+    from transformers import Qwen3Config
+
+    Qwen3Config(num_hidden_layers=1).save_pretrained(tmp_path)
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "test",
+            "--train-backend",
+            "torchtitan",
+            "--hf-checkpoint",
+            str(tmp_path),
+            "--update-weight-transfer-mode",
+            "tpu-sync",
+            bad_flag,
+            bad_value,
+            "--actor-num-gpus-per-node",
+            "4",
+            "--rollout-num-gpus",
+            "4",
+            "--rollout-num-gpus-per-engine",
+            "4",
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+        ],
+    )
+    with pytest.raises(AssertionError, match=bad_flag):
+        parse_args_and_get_parser()
+
+
 def test_lora_targets_bypass_megatrons_native_spec(monkeypatch):
     """torchtitan runs in the default raw mode; megatron's native adapter spec must not vet its targets."""
     hf_config = SimpleNamespace(model_type="qwen3", to_dict=lambda: {"model_type": "qwen3"})
@@ -376,7 +644,7 @@ def test_lora_targets_bypass_megatrons_native_spec(monkeypatch):
     assert args.lora_adapter_targets == ["q_proj"]
 
 
-def _config_args(**overrides: object) -> Namespace:
+def _config_args(*, update_weight_transfer_mode: str = "broadcast", **overrides: object) -> Namespace:
     base = dict(
         optimizer="adam",
         titan_model_name="qwen3",
@@ -403,10 +671,18 @@ def _config_args(**overrides: object) -> Namespace:
         optimizer_cpu_offload=False,
         titan_fsdp_gather_once=False,
         titan_fsdp_reduce_dtype="float32",
+        titan_fp8_recipe=None,
+        titan_fp8_filter_fqns=[],
+        titan_params_on_device=False,
         save=None,
         load=None,
+        async_save=False,
     )
-    return Namespace(backend=TorchtitanArgsNamespace(**{**base, **overrides}))
+    return Namespace(
+        backend=TorchtitanArgsNamespace(**{**base, **overrides}),
+        true_on_policy_mode=False,
+        update_weight_transfer_mode=update_weight_transfer_mode,
+    )
 
 
 def _checkpoint_dir(tmp_path, **config) -> str:
@@ -530,6 +806,110 @@ def test_mla_keeps_its_wrapper_and_runs_tpu_flash_attention_inside_it(on_tpu):
     assert {type(wrapper.inner_attention) for wrapper in mla} == {TpuFlashInnerAttention.Config}
 
 
+def test_gated_delta_layers_get_the_tpu_gated_delta_and_attention_layers_tpu_flash(on_tpu):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    from miles.backends.torchtitan_utils.config import (
+        TpuFlashInnerAttention,
+        TpuGatedDeltaInnerAttention,
+        build_model_config,
+    )
+
+    model = build_model_config(
+        _config_args(titan_model_name="qwen3_5", titan_model_flavor="debugmodel"), parallelism=ParallelismConfig()
+    )
+    inner = [type(layer.attention.inner_attention) for layer in model.layers]
+    assert set(inner) == {TpuGatedDeltaInnerAttention.Config, TpuFlashInnerAttention.Config}
+
+
+def test_sliding_window_layers_get_tpu_flash_attention_with_their_window(on_tpu):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.config.transform.base import convert_config_type
+
+    from miles.backends.torchtitan_utils.config import (
+        TpuFlashInnerAttention,
+        UlyssesTpuFlashInnerAttention,
+        build_model_config,
+    )
+
+    # gpt-oss: sliding windows of 128 tokens on the even layers, full attention on the odd ones
+    model = build_model_config(
+        _config_args(titan_model_name="gpt_oss", titan_model_flavor="debugmodel"), parallelism=ParallelismConfig()
+    )
+    inner = [layer.attention.inner_attention for layer in model.layers]
+    assert {type(config) for config in inner} == {TpuFlashInnerAttention.Config}
+    assert [config.window_size for config in inner] == [128 if i % 2 == 0 else None for i in range(len(inner))]
+    assert model.first_full_attention is model.layers[1].attention
+    assert convert_config_type(inner[0], UlyssesTpuFlashInnerAttention).window_size == 128
+
+
+@pytest.mark.parametrize("tpu", [True, False], ids=["tpu", "gpu"])
+def test_tpu_trains_the_language_model_alone_but_reads_the_multimodal_checkpoint(
+    request, tmp_path, single_gpu_dims, tpu
+):
+    """Built for the trained model alone, the adapter would read text-only HF names from the multimodal checkpoint,
+    find none, and leave the language model at its random init."""
+    from torchtitan.models.qwen3_5.state_dict_adapter import Qwen35StateDictAdapter
+
+    from miles.backends.torchtitan_utils.config import build_trainer_config
+
+    if tpu:
+        request.getfixturevalue("on_tpu")
+    config = build_trainer_config(
+        _config_args(titan_model_name="qwen3_5", titan_model_flavor="debugmodel"),
+        hf_assets_path=_checkpoint_dir(tmp_path, tie_word_embeddings=False),
+        lr_total_steps=1,
+        dump_subdir="x",
+    )
+    assert (config.model.vision_encoder is None) == tpu
+    assert Qwen35StateDictAdapter(config.checkpoint_model, None).hf_language_model_prefix == "model.language_model"
+
+
+def test_the_engine_reads_the_checkpoint_through_an_adapter_for_its_layout(monkeypatch):
+    """torchtitan builds the adapter from the trained model's config, which lacks the parts the trainer drops."""
+    pytest.importorskip("torchtitan")
+    from torchtitan.training_engine import TrainingEngine
+
+    from miles.backends.torchtitan_utils.trainer import _TrainingEngine
+
+    class _Adapter:
+        def __init__(self, model_config, hf_assets_path):
+            self.model = model_config
+
+    def build_adapter(self, *, hf_assets_path, create_seed_checkpoint=False):
+        self.state_dict_adapter = _Adapter(self.model_config, hf_assets_path)
+
+    monkeypatch.setattr(TrainingEngine, "_initialize_model", build_adapter)
+    engine = object.__new__(_TrainingEngine)
+    engine.model_config, engine._checkpoint_model = "language model", "language model and encoders"
+    engine._initialize_model(hf_assets_path="hf")
+    assert engine.state_dict_adapter.model == "language model and encoders"
+
+
+def test_tpu_gated_delta_layers_refuse_tensor_parallelism(on_tpu):
+    """The TPU gated delta-net replacement runs unsharded, so TP would compute each layer on a share of its heads."""
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    from miles.backends.torchtitan_utils.config import build_model_config
+
+    args = _config_args(titan_model_name="qwen3_5", titan_model_flavor="debugmodel")
+    with pytest.raises(ValueError, match="tensor-model-parallel-size 2"):
+        build_model_config(args, parallelism=ParallelismConfig(tensor_parallel_degree=2))
+    build_model_config(args, parallelism=ParallelismConfig())
+    # a model with no gated delta-net layers keeps TP
+    build_model_config(_config_args(), parallelism=ParallelismConfig(tensor_parallel_degree=2))
+
+
+def test_tpu_refuses_multimodal_training(monkeypatch, on_tpu):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="multimodal training is not supported"):
+        validate_torchtitan_args(_tpu_args(multimodal_keys={"image": "images"}))
+    validate_torchtitan_args(_tpu_args())
+
+
 def test_context_parallelism_swaps_in_the_all_gather_kv_attention(tmp_path, monkeypatch):
     """torchtitan refuses CP on a plain flex attention; the backend converts every layer's inner attention."""
     pytest.importorskip("torchtitan")
@@ -548,6 +928,25 @@ def test_context_parallelism_swaps_in_the_all_gather_kv_attention(tmp_path, monk
     assert config.parallelism.context_parallel_load_balancer is None
     inner = {type(layer.attention.inner_attention) for layer in config.model.layers}
     assert inner == {AllGatherKVFlexInnerAttention.Config}
+
+
+def test_tpu_context_parallelism_shards_heads_around_the_flash_attention(on_tpu):
+    """Without sparse flex attention, CP runs Ulysses around the TPU kernel, which then sees the whole sequence."""
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    from miles.backends.torchtitan_utils.config import UlyssesTpuFlashInnerAttention, build_model_config
+
+    # qwen3 0.6B: 16 query heads, 8 key/value heads
+    model = build_model_config(_config_args(), parallelism=ParallelismConfig(context_parallel_degree=8))
+    assert {type(layer.attention.inner_attention) for layer in model.layers} == {UlyssesTpuFlashInnerAttention.Config}
+    with pytest.raises(ValueError, match="16 query and 8 key/value heads do not divide by 16"):
+        build_model_config(_config_args(), parallelism=ParallelismConfig(context_parallel_degree=16))
+    # each rank holds a tensor-parallel share of the heads
+    with pytest.raises(ValueError, match="2 TP x 8 CP ranks"):
+        build_model_config(
+            _config_args(), parallelism=ParallelismConfig(context_parallel_degree=8, tensor_parallel_degree=2)
+        )
 
 
 class _Mesh:
@@ -640,8 +1039,10 @@ def test_resume_reads_from_load_and_writes_to_save(tmp_path, single_gpu_dims):
 
     hf = _checkpoint_dir(tmp_path / "hf", tie_word_embeddings=False)
     load_root = tmp_path / "load"
-    for step in (3, 12):
+    for step in (3, 12, 15):
         (load_root / "torchtitan" / "actor" / "checkpoint" / f"step-{step}").mkdir(parents=True)
+    for step in (3, 12):  # step 15 is a half-written save without .metadata
+        (load_root / "torchtitan" / "actor" / "checkpoint" / f"step-{step}" / ".metadata").touch()
     save_root = tmp_path / "save"
 
     config = build_trainer_config(
@@ -843,6 +1244,8 @@ class _SplittingExpertAdapter:
     """Converts grouped experts as DeepSeek-V3's adapter does: w13 is split into w1_EFD and w3_EFD before it records
     each one's local expert range."""
 
+    from_hf_map = {"model.layers.{}.mlp.experts.{}.w1_EFD": "layers.{}.moe.routed_experts.w13.weight"}
+
     def __init__(self, start: int, end: int) -> None:
         self.local_experts_indices: dict[str, tuple[int, int]] = {}
         self._span = (start, end)
@@ -870,11 +1273,287 @@ def test_local_experts_find_their_range_under_the_names_the_adapter_converted_to
     key = "layers.1.feed_forward.routed_experts.w13.weight"
     state = {key: torch.zeros(16, 2, 3)}
 
-    exported = dict(hf_weight_iterator._local_experts(_SplittingExpertAdapter(4, 8), state, [key]))
+    exported = dict(
+        hf_weight_iterator._local_experts(_SplittingExpertAdapter(4, 8), state, [key], engine_size=4, engine_dtypes={})
+    )
     assert set(exported) == {"model.layers.1.mlp.experts.4.w1_EFD", "model.layers.1.mlp.experts.4.w3_EFD"}
 
     with pytest.raises(AssertionError, match="not the engine's even split"):
-        list(hf_weight_iterator._local_experts(_SplittingExpertAdapter(0, 4), state, [key]))
+        list(
+            hf_weight_iterator._local_experts(
+                _SplittingExpertAdapter(0, 4), state, [key], engine_size=4, engine_dtypes={}
+            )
+        )
+
+
+def test_grouped_experts_go_out_per_expert_under_their_global_ids():
+    """Qwen3.5-MoE's adapter keeps HF's grouped experts.gate_up_proj [E, 2F, D]; rank 1 of 4 holds experts 2-3 of 8."""
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    prefix = "model.language_model.layers.5.mlp.experts"
+    gate_up = torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3)  # 2 local experts, F=2, D=3
+    exported = dict(hf_weight_iterator._per_expert(f"{prefix}.gate_up_proj", gate_up, first_expert=2))
+    assert list(exported) == [
+        f"{prefix}.2.gate_proj.weight",
+        f"{prefix}.2.up_proj.weight",
+        f"{prefix}.3.gate_proj.weight",
+        f"{prefix}.3.up_proj.weight",
+    ]
+    assert torch.equal(exported[f"{prefix}.3.gate_proj.weight"], gate_up[1, :2])
+    assert torch.equal(exported[f"{prefix}.3.up_proj.weight"], gate_up[1, 2:])
+
+    down = torch.zeros(2, 3, 2)
+    assert list(dict(hf_weight_iterator._per_expert(f"{prefix}.down_proj", down, first_expert=2))) == [
+        f"{prefix}.2.down_proj.weight",
+        f"{prefix}.3.down_proj.weight",
+    ]
+
+
+class _GroupedExpertAdapter:
+    """Converts w13 [E, 2, F, D] to HF's grouped gate_up_proj as Qwen3.5's adapter does ([E, 2F, D]), or as gpt-oss's
+    does ([E, D, 2F], gate and up interleaved); the rank's slice stays a DTensor."""
+
+    def __init__(self, *, gpt_oss: bool = False) -> None:
+        self._gpt_oss = gpt_oss
+        self.calls = 0
+
+    def to_hf(self, state):
+        self.calls += 1
+        hf = {}
+        for key, weight in state.items():
+            layer = re.search(r"\d+", key).group(0)
+            prefix = f"model.language_model.layers.{layer}.mlp.experts"
+            if key.endswith("w2.weight"):  # [E, D, F], already HF's down_proj layout
+                hf[f"{prefix}.down_proj"] = weight
+            elif self._gpt_oss:
+                hf[f"{prefix}.gate_up_proj"] = weight.transpose(1, 2).flatten(1, 2).transpose(1, 2)
+            else:
+                hf[f"{prefix}.gate_up_proj"] = weight.flatten(1, 2)
+        return hf
+
+
+@pytest.fixture
+def rank_1_of_4_mesh():
+    dist.init_process_group("fake", rank=1, world_size=4, store=FakeStore())
+    try:
+        yield init_device_mesh("cpu", (4,))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_grouped_experts_go_out_only_under_an_even_split_in_torchtitans_layout(monkeypatch, rank_1_of_4_mesh):
+    """The engine skips experts it does not own, so any other split of a grouped tensor would leave some stale; a
+    transposed grouped layout would send the wrong rows as each expert's gate_proj and up_proj."""
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    monkeypatch.setattr(
+        hf_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
+    )
+    key = "layers.1.feed_forward.routed_experts.w13.weight"
+    local = torch.zeros(2, 2, 2, 3)  # 2 local experts of w13 [2, F=2, D=3]
+
+    def export(placement, num_experts, *, gpt_oss=False, mesh=rank_1_of_4_mesh, num_local=2):
+        shape = (num_experts, 2, 2, 3)
+        placements = placement if isinstance(placement, list) else [placement] * mesh.ndim
+        w13 = DTensor.from_local(
+            local[:1].expand(num_local, -1, -1, -1).contiguous(),
+            mesh,
+            placements,
+            shape=shape,
+            stride=torch.empty(shape).stride(),
+            run_check=False,
+        )
+        return list(
+            hf_weight_iterator._local_experts(
+                _GroupedExpertAdapter(gpt_oss=gpt_oss), {key: w13}, [key], engine_size=4, engine_dtypes={}
+            )
+        )
+
+    prefix = "model.language_model.layers.1.mlp.experts"
+    assert [name for name, _ in export(Shard(0), num_experts=8)] == [
+        f"{prefix}.2.gate_proj.weight",
+        f"{prefix}.2.up_proj.weight",
+        f"{prefix}.3.gate_proj.weight",
+        f"{prefix}.3.up_proj.weight",
+    ]
+    # trainer EP over every rank: experts sharded over (edp_shard = 1, ep = 4)
+    edp_ep_mesh = init_device_mesh("cpu", (1, 4), mesh_dim_names=("edp_shard", "ep"))
+    assert [name for name, _ in export(Shard(0), num_experts=8, mesh=edp_ep_mesh)][0] == f"{prefix}.2.gate_proj.weight"
+    # trainer EP 2 over 4 ranks: rank 1 holds experts [4, 8) replicated over edp_shard, not the engine's [2, 4)
+    ep2_mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("edp_shard", "ep"))
+    with pytest.raises(AssertionError, match="not whole experts of an even split"):
+        export([Replicate(), Shard(0)], num_experts=8, mesh=ep2_mesh, num_local=4)
+    with pytest.raises(AssertionError, match="not whole experts of an even split"):
+        export(Replicate(), num_experts=2)
+    with pytest.raises(AssertionError, match="not whole experts of an even split"):
+        export(Shard(0), num_experts=6)
+    with pytest.raises(AssertionError, match="projections stacked as rows"):
+        export(Shard(0), num_experts=8, gpt_oss=True)
+
+
+def _hsdp_w13(mesh, placements, *, num_experts=32, num_local=4):
+    """w13 [E, 2, F=2, D=3] as torchtitan's FSDP leaves it: this rank's ``num_local`` experts over ``mesh``."""
+    local = torch.arange(num_local * 2 * 2 * 3, dtype=torch.float32).reshape(num_local, 2, 2, 3)
+    shape = (num_experts, 2, 2, 3)
+    return DTensor.from_local(
+        local, mesh, placements, shape=shape, stride=torch.empty(shape).stride(), run_check=False
+    )
+
+
+@pytest.fixture
+def fake_world(monkeypatch):
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    monkeypatch.setattr(
+        hf_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
+    )
+
+    def init(rank, world):
+        dist.init_process_group("fake", rank=rank, world_size=world, store=FakeStore())
+
+    yield init
+    if dist.is_initialized():
+        dist.destroy_process_group()
+
+
+def test_hsdp_experts_go_to_the_engine_rank_of_their_shard(fake_world):
+    """HSDP 2 x 8 behind engines of 8: rank 9 is shard 1 of replica 1 and feeds EP rank 1 of engine 1, whose experts
+    [4, 8) of 32 are exactly the shard's. A split over the 16-rank world would have refused it."""
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    fake_world(9, 16)
+    key = "layers.1.feed_forward.routed_experts.w13.weight"
+    prefix = "model.language_model.layers.1.mlp.experts"
+    for mesh_shape, names, placements in [
+        ((2, 8), ("dp_replicate", "dp_shard"), [Replicate(), Shard(0)]),
+        # torchtitan may hand FSDP a (dp_replicate, dp_shard, cp, tp) mesh; cp = tp = 1 change nothing
+        ((2, 8, 1, 1), ("dp_replicate", "dp_shard", "cp", "tp"), [Replicate(), Shard(0), Replicate(), Replicate()]),
+        # trainer EP 8 = 16 ranks / --dp-replicate-size 2: torchtitan's sparse mesh keeps ep innermost, efsdp = 1
+        ((2, 1, 8), ("dp_replicate", "efsdp", "ep"), [Replicate(), Shard(0), Shard(0)]),
+    ]:
+        mesh = init_device_mesh("cpu", mesh_shape, mesh_dim_names=names)
+        w13 = _hsdp_w13(mesh, placements)
+        exported = dict(
+            hf_weight_iterator._local_experts(
+                _GroupedExpertAdapter(), {key: w13}, [key], engine_size=8, engine_dtypes={}
+            )
+        )
+        assert list(exported) == [
+            f"{prefix}.{expert}.{projection}.weight"
+            for expert in range(4, 8)
+            for projection in ("gate_proj", "up_proj")
+        ]
+        assert torch.equal(exported[f"{prefix}.7.up_proj.weight"], w13.to_local()[3, 1])
+
+
+@pytest.mark.parametrize(
+    ("rank", "world", "mesh_shape", "mesh_names", "submesh", "placements", "num_local", "engine_size"),
+    [
+        # HSDP 2 x 8 sharded along dp_replicate instead of dp_shard
+        (9, 16, (2, 8), ("dp_replicate", "dp_shard"), None, [Shard(0), Replicate()], 16, 8),
+        # plain FSDP over 16 ranks behind engines of 8
+        (9, 16, (16,), ("dp_shard",), None, [Shard(0)], 2, 8),
+        # HSDP 2 x 8 behind engines of 4
+        (9, 16, (2, 8), ("dp_replicate", "dp_shard"), None, [Replicate(), Shard(0)], 4, 4),
+        # PP 2 x FSDP 4: rank 5 holds stage 1's experts split over its stage's 4 ranks
+        (5, 8, (2, 4), ("pp", "dp_shard"), "dp_shard", [Shard(0)], 8, 8),
+    ],
+)
+def test_an_expert_split_other_than_one_engine_is_refused(
+    fake_world, rank, world, mesh_shape, mesh_names, submesh, placements, num_local, engine_size
+):
+    """The engine rank drops every expert outside its EP shard, so a split that is not exactly one engine's would keep
+    experts stale every step without an error."""
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    fake_world(rank, world)
+    key = "layers.1.feed_forward.routed_experts.w13.weight"
+    mesh = init_device_mesh("cpu", mesh_shape, mesh_dim_names=mesh_names)
+    w13 = _hsdp_w13(mesh[submesh] if submesh else mesh, placements, num_local=num_local)
+    with pytest.raises(AssertionError, match="not whole experts of an even split"):
+        list(
+            hf_weight_iterator._local_experts(
+                _GroupedExpertAdapter(), {key: w13}, [key], engine_size=engine_size, engine_dtypes={}
+            )
+        )
+
+
+def test_split_experts_under_hsdp_find_the_shard_groups_range(fake_world):
+    """An adapter that splits experts itself (GLM-4.7-Flash) is held to the engine rank's range too."""
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    fake_world(9, 16)
+    key = "layers.1.feed_forward.routed_experts.w13.weight"
+    state = {key: torch.zeros(16, 2, 3)}
+    exported = dict(
+        hf_weight_iterator._local_experts(_SplittingExpertAdapter(2, 4), state, [key], engine_size=8, engine_dtypes={})
+    )
+    assert set(exported) == {"model.layers.1.mlp.experts.2.w1_EFD", "model.layers.1.mlp.experts.2.w3_EFD"}
+    # the world's split (rank 9 of 16) is not engine EP rank 1 of 8
+    with pytest.raises(AssertionError, match="not the engine's even split"):
+        list(
+            hf_weight_iterator._local_experts(
+                _SplittingExpertAdapter(9, 10), state, [key], engine_size=8, engine_dtypes={}
+            )
+        )
+
+
+def test_grouped_experts_convert_once_per_layout_and_cast_once_to_the_engine_dtype(monkeypatch, rank_1_of_4_mesh):
+    """The adapter's cost is per call, so the rank's expert layers convert in one call per torchtitan layout (w13, w2);
+    each layer's local experts cast to the checkpoint's dtype once, and every per-expert tensor goes out in it."""
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    monkeypatch.setattr(
+        hf_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
+    )
+    layers = (1, 2)
+    w13 = [f"layers.{layer}.moe.routed_experts.w13.weight" for layer in layers]
+    w2 = [f"layers.{layer}.moe.routed_experts.w2.weight" for layer in layers]
+    state = {key: _hsdp_w13(rank_1_of_4_mesh, [Shard(0)], num_experts=8, num_local=2) for key in w13}
+    down_local = torch.arange(2 * 3 * 2, dtype=torch.float32).reshape(2, 3, 2)  # w2 [E, D=3, F=2]
+    for key in w2:
+        state[key] = DTensor.from_local(
+            down_local, rank_1_of_4_mesh, [Shard(0)], shape=(8, 3, 2), stride=(6, 2, 1), run_check=False
+        )
+    engine_dtypes = {
+        f"model.language_model.layers.{layer}.mlp.experts.{proj}": torch.bfloat16
+        for layer in layers
+        for proj in ("gate_up_proj", "down_proj")
+    }
+    adapter = _GroupedExpertAdapter()
+
+    exported = dict(
+        hf_weight_iterator._local_experts(adapter, state, list(state), engine_size=4, engine_dtypes=engine_dtypes)
+    )
+
+    assert adapter.calls == 2
+    assert len(exported) == len(layers) * 2 * 3  # layers x this rank's experts x (gate_proj, up_proj, down_proj)
+    assert {tensor.dtype for tensor in exported.values()} == {torch.bfloat16}
+    prefix = "model.language_model.layers.2.mlp.experts.3"
+    w13_local = state["layers.2.moe.routed_experts.w13.weight"].to_local()
+    assert torch.equal(exported[f"{prefix}.up_proj.weight"], w13_local[1, 1].to(torch.bfloat16))
+    assert torch.equal(exported[f"{prefix}.down_proj.weight"], down_local[1].to(torch.bfloat16))
+
+
+def test_an_adapter_that_drops_grouped_experts_is_refused(monkeypatch, rank_1_of_4_mesh):
+    """The engine keeps experts nobody sends, so an adapter that converts them to nothing must not pass silently."""
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    monkeypatch.setattr(
+        hf_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
+    )
+    key = "layers.1.moe.routed_experts.w13.weight"
+    state = {key: _hsdp_w13(rank_1_of_4_mesh, [Shard(0)], num_experts=8, num_local=2)}
+    with pytest.raises(AssertionError, match="not grouped experts"):
+        list(
+            hf_weight_iterator._local_experts(
+                SimpleNamespace(to_hf=lambda state: {}), state, [key], engine_size=4, engine_dtypes={}
+            )
+        )
 
 
 def test_fsdp_gather_once_is_refused_under_pipeline_parallelism(monkeypatch):
@@ -945,3 +1624,243 @@ def test_the_fsdp_reduce_dtype_reaches_torchtitans_training_config(monkeypatch, 
         dump_subdir="x",
     )
     assert config.training.mixed_precision_reduce == "bfloat16"
+
+
+def test_titan_fp8_recipe_validates_choices_and_platform(monkeypatch, request):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    with pytest.raises(ValueError, match="expected one of"):
+        validate_torchtitan_args(_args(titan_fp8_recipe="blockwise"))
+    with pytest.raises(ValueError, match="--titan-fp8-filter-fqns requires --titan-fp8-recipe"):
+        validate_torchtitan_args(_args(titan_fp8_filter_fqns=["attention.wo"]))
+    with pytest.raises(ValueError, match="not supported on cuda"):
+        validate_torchtitan_args(_args(titan_fp8_recipe="rowwise"))
+
+    request.getfixturevalue("on_tpu")
+    validate_torchtitan_args(_tpu_args(titan_fp8_recipe="rowwise"))
+    validate_torchtitan_args(_tpu_args(titan_fp8_recipe="rowwise_with_gw_hp", titan_fp8_filter_fqns=["attention.wo"]))
+    with pytest.raises(ValueError, match="multiple of 16"):
+        validate_torchtitan_args(
+            _tpu_args(seq_length=1024, max_seq_len=1024, context_parallel_size=128, titan_fp8_recipe="rowwise")
+        )
+
+
+def test_torchtitan_parser_exposes_params_on_device():
+    parser = arguments.build_torchtitan_parser()
+    assert parser.parse_args(["--titan-params-on-device"]).titan_params_on_device is True
+    assert parser.parse_args([]).titan_params_on_device is False
+
+
+def test_titan_params_on_device_is_tpu_only_and_needs_the_host_optimizer_alone(monkeypatch, request):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    on = dict(
+        titan_params_on_device=True, optimizer_cpu_offload=True, offload_train=False, kl_coef=0.0, use_kl_loss=False
+    )
+    with pytest.raises(ValueError, match="validated on TPU only; on cuda"):
+        validate_torchtitan_args(_args(**on))
+
+    request.getfixturevalue("on_tpu")
+    validate_torchtitan_args(_tpu_args(**on))
+    with pytest.raises(ValueError, match="needs --optimizer-cpu-offload"):
+        validate_torchtitan_args(_tpu_args(**{**on, "optimizer_cpu_offload": False}))
+    with pytest.raises(ValueError, match="--stream-optimizer-state-to-disk is unsupported"):
+        validate_torchtitan_args(_tpu_args(**{**on, "stream_optimizer_state_to_disk": True}))
+    with pytest.raises(ValueError, match="--offload-train is not implemented"):
+        validate_torchtitan_args(_tpu_args(**{**on, "offload_train": True}))
+    for kl in ({"kl_coef": 0.1}, {"use_kl_loss": True}):
+        with pytest.raises(ValueError, match="no HBM for the reference model"):
+            validate_torchtitan_args(_tpu_args(**{**on, **kl}))
+
+
+def _make_tower_iterator(hf_checkpoint, *, gather_pp: bool):
+    iterator = titan_weight_iterator.TitanHfWeightIterator.__new__(titan_weight_iterator.TitanHfWeightIterator)
+    iterator.args = Namespace(hf_checkpoint=str(hf_checkpoint), update_weight_transfer_mode="disk_delta")
+    iterator.model = object()
+    iterator.placement = WeightUpdatePlacement(gather_pp=gather_pp)
+    iterator._engine_dtypes = {}
+    iterator._owned_towers = None
+    return iterator
+
+
+def test_titan_iterator_skips_locally_owned_checkpoint_towers(tmp_path):
+    safetensors.torch.save_file(
+        {"model.visual.merger.bias": torch.full((1,), 3.0), "audio.encoder.weight": torch.full((2,), 4.0)},
+        tmp_path / "model.safetensors",
+    )
+    iterator = _make_tower_iterator(tmp_path, gather_pp=True)
+    trained_visual = torch.full((1,), 9.0)
+
+    with (
+        patch.object(
+            titan_weight_iterator, "hf_weights", return_value=iter([("model.visual.merger.bias", trained_visual)])
+        ),
+        patch.object(checkpoint_towers.current_platform, "current_device", return_value=torch.device("cpu")),
+    ):
+        emitted = [pair for unit in iterator._iter_hf_param_units(None, materialize=True) for pair in unit]
+
+    assert [name for name, _ in emitted] == ["model.visual.merger.bias", "audio.encoder.weight"]
+    assert torch.equal(dict(emitted)["model.visual.merger.bias"], trained_visual)
+
+
+def test_titan_iterator_skips_checkpoint_towers_owned_by_other_pp_rank(tmp_path):
+    safetensors.torch.save_file(
+        {"model.visual.merger.bias": torch.full((1,), 3.0), "audio.encoder.weight": torch.full((2,), 4.0)},
+        tmp_path / "model.safetensors",
+    )
+    iterator = _make_tower_iterator(tmp_path, gather_pp=False)
+
+    with (
+        patch.object(titan_weight_iterator, "hf_weights", side_effect=lambda *args, **kwargs: iter([])),
+        patch.object(checkpoint_towers.current_platform, "current_device", return_value=torch.device("cpu")),
+        patch.object(titan_weight_iterator.dist, "is_initialized", return_value=True),
+        patch.object(titan_weight_iterator.dist, "get_world_size", return_value=2),
+        patch.object(
+            titan_weight_iterator.dist,
+            "all_gather_object",
+            side_effect=lambda out, local: out.__setitem__(slice(None), [local, {"model.visual.merger.bias"}]),
+        ) as mock_all_gather,
+    ):
+        emitted_first = [pair for unit in iterator._iter_hf_param_units(None, materialize=True) for pair in unit]
+        emitted_second = [pair for unit in iterator._iter_hf_param_units(None, materialize=True) for pair in unit]
+
+    assert [name for name, _ in emitted_first] == ["audio.encoder.weight"]
+    assert [name for name, _ in emitted_second] == ["audio.encoder.weight"]
+    assert mock_all_gather.call_count == 1
+
+
+def test_build_trainer_config_rejects_split_expert_adapter_for_tpu_sync(tmp_path, single_gpu_dims):
+    """Startup reads the model's state_dict_adapter instead of branching on model names."""
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.config import build_trainer_config
+
+    hf = _checkpoint_dir(tmp_path, tie_word_embeddings=False)
+    # Dense Qwen3 has no routed experts -> allowed.
+    build_trainer_config(
+        _config_args(update_weight_transfer_mode="tpu-sync", titan_model_name="qwen3", titan_model_flavor="0.6B"),
+        hf_assets_path=hf,
+        lr_total_steps=1,
+        dump_subdir="actor",
+    )
+    # Grouped-expert MoE adapter (Qwen3.5) keeps experts grouped -> allowed.
+    build_trainer_config(
+        _config_args(
+            update_weight_transfer_mode="tpu-sync",
+            titan_model_name="qwen3_5",
+            titan_model_flavor="debugmodel",
+        ),
+        hf_assets_path=hf,
+        lr_total_steps=1,
+        dump_subdir="actor",
+    )
+    # DeepSeek-V3-style MoE adapter splits experts per rank -> rejected at startup.
+    with pytest.raises(ValueError, match="splits MoE routed experts per rank"):
+        build_trainer_config(
+            _config_args(
+                update_weight_transfer_mode="tpu-sync",
+                titan_model_name="glm4_moe_lite",
+                titan_model_flavor="4layer",
+            ),
+            hf_assets_path=hf,
+            lr_total_steps=1,
+            dump_subdir="actor",
+        )
+
+
+def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(tmp_path, rank_1_of_4_mesh):
+    """With gather_fsdp=False, TitanHfWeightIterator streams local DTensors and checkpoint towers on one path."""
+    safetensors.torch.save_file(
+        {
+            "model.layers.0.weight": torch.zeros(8, 16, dtype=torch.bfloat16),
+            "model.layers.0.mlp.experts.gate_up_proj": torch.zeros(8, 4, 3, dtype=torch.bfloat16),
+            "visual.blocks.0.norm.weight": torch.full((2,), 3.0, dtype=torch.bfloat16),
+        },
+        tmp_path / "model.safetensors",
+    )
+
+    dense_dt = DTensor.from_local(
+        torch.ones(2, 16, dtype=torch.float32),
+        rank_1_of_4_mesh,
+        [Shard(0)],
+        shape=(8, 16),
+        stride=(16, 1),
+        run_check=False,
+    )
+    expert_dt = DTensor.from_local(
+        torch.ones(2, 2, 2, 3, dtype=torch.float32),
+        rank_1_of_4_mesh,
+        [Shard(0)],
+        shape=(8, 2, 2, 3),
+        stride=(12, 6, 3, 1),
+        run_check=False,
+    )
+
+    class _FakePart(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._p = torch.nn.Parameter(torch.zeros(1))
+
+        def state_dict(self, *args, **kwargs):
+            return {
+                "layers.0.weight": dense_dt,
+                "layers.0.feed_forward.routed_experts.w13.weight": expert_dt,
+            }
+
+    class _FakeAdapter:
+        def to_hf(self, state):
+            out = {}
+            for k, v in state.items():
+                if k == "layers.0.weight":
+                    out["model.layers.0.weight"] = v
+                elif k.endswith(".routed_experts.w13.weight"):
+                    out["model.layers.0.mlp.experts.gate_up_proj"] = v.flatten(1, 2)
+            return out
+
+    fake_trainer = SimpleNamespace(
+        config=SimpleNamespace(training=SimpleNamespace(enable_cpu_offload=False)),
+        model_parts=[_FakePart()],
+        parallelism=SimpleNamespace(get_optional_mesh=lambda axis: None),
+        engine=SimpleNamespace(state_dict_adapter=_FakeAdapter()),
+    )
+
+    iterator = titan_weight_iterator.TitanHfWeightIterator.__new__(titan_weight_iterator.TitanHfWeightIterator)
+    iterator.args = Namespace(
+        hf_checkpoint=str(tmp_path),
+        update_weight_transfer_mode="tpu-sync",
+        update_weight_buffer_size=1 << 30,
+    )
+    iterator.model = fake_trainer
+    iterator.placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, gather_fsdp=False)
+    iterator.model_name = "qwen3_5"
+    iterator._q_lora_rank = None
+    iterator._engine_dtypes = titan_weight_iterator._checkpoint_dtypes(str(tmp_path))
+    iterator._owned_towers = None
+
+    with (
+        patch.object(titan_weight_iterator.current_platform, "current_device", return_value=torch.device("cpu")),
+        patch.object(checkpoint_towers.current_platform, "current_device", return_value=torch.device("cpu")),
+        patch.object(titan_weight_iterator, "gather_full_param", side_effect=AssertionError("must not gather")),
+        patch.object(
+            titan_weight_iterator.dist,
+            "all_gather_object",
+            side_effect=lambda out, local: out.__setitem__(slice(None), [local] * len(out)),
+        ),
+    ):
+        buckets = list(iterator.iter_hf_weights(None))
+
+        emitted = dict(pair for bucket in buckets for pair in bucket)
+        assert set(emitted) == {
+            "model.layers.0.weight",
+            "model.layers.0.mlp.experts.gate_up_proj",
+            "visual.blocks.0.norm.weight",
+        }
+        assert isinstance(emitted["model.layers.0.weight"], DTensor)
+        assert emitted["model.layers.0.weight"].dtype == torch.bfloat16
+        assert emitted["model.layers.0.weight"].placements == (Shard(0),)
+        assert isinstance(emitted["model.layers.0.mlp.experts.gate_up_proj"], DTensor)
+        assert emitted["model.layers.0.mlp.experts.gate_up_proj"].dtype == torch.bfloat16
+        assert tuple(emitted["model.layers.0.mlp.experts.gate_up_proj"].shape) == (8, 4, 3)
+        assert not isinstance(emitted["visual.blocks.0.norm.weight"], DTensor)
+
+        # PP mesh is refused when gather_fsdp=False.
+        fake_trainer.parallelism = SimpleNamespace(get_optional_mesh=lambda axis: object() if axis == "pp" else None)
+        with pytest.raises(NotImplementedError, match="does not support PP"):
+            list(iterator.iter_hf_weights(None))

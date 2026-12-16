@@ -108,7 +108,8 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --sglang-attention-backend triton
   --sglang-moe-runner-backend triton
   --sglang-disable-custom-all-reduce
-  --sglang-disable-cuda-graph
+  --sglang-disable-decode-cuda-graph
+  --sglang-disable-prefill-cuda-graph
   --sglang-disable-overlap-schedule
   --sglang-disable-radix-cache
   --no-offload-train

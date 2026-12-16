@@ -42,9 +42,30 @@ command below uses E2B:
 mkdir -p ~/.config/e2b && echo e2b_... > ~/.config/e2b/api_key
 ```
 
+The run fails at startup when the E2B API refuses this key or cannot be reached.
+
+On an [AgentENV](https://github.com/kvcache-ai/AgentENV) deployment, launch
+with `HARBOR_ENV_TYPE=agentenv` instead of `e2b` when task Dockerfiles `COPY`
+or `ADD` files or have several `FROM`s: `e2b` cannot build those there, and
+`agentenv` builds them with AgentENV's `aenv` CLI. It takes the same
+`harbor[e2b]` install, E2B endpoint and key, and needs `aenv` 0.2.3 or later
+on the `PATH` of every rollout worker:
+
+```bash
+curl -fsSL https://github.com/kvcache-ai/AgentENV/releases/latest/download/install-cli.sh | bash
+```
+
+The script installs into `/usr/local/bin` when it can write there and into
+`~/.local/bin` otherwise. When the workers' `PATH` has neither, give the script
+a directory it does have, as `| INSTALL_DIR=<dir> bash`. The launcher refuses
+to start without a new enough `aenv` on its own `PATH`, and the run fails at
+startup when the node running the rollout lacks one.
+
 Task directories: `HARBOR_TASKS_DIR` must contain one Harbor task dir per
 `metadata.instance_id` in the training data (same as the agent-server example);
-put it on a filesystem every worker can read.
+put it on a filesystem every worker can read. The launcher checks every row
+before it starts the run and lists those without one; during a run, such a row
+only drops its own samples.
 
 **Network.** In-sandbox agents (mini-swe-agent, claude-code) call the model
 from inside the sandbox, so the sandbox platform must reach the Miles session
@@ -84,6 +105,20 @@ HARBOR_ENV_TYPE=e2b python examples/experimental/harbor/run.py \
     --rollout-batch-size 4 --n-samples-per-prompt 8 --global-batch-size 32 \
     --num-rollout 200 --save-interval 10
 ```
+
+`--hf-checkpoint` is a Hub id or the absolute path of a local directory. Without
+`--skip-prepare`, the launcher downloads `--model-org`/`--model-name` into a
+directory that does not hold the model yet, and then converts it. An interrupted
+download resumes on the next launch.
+
+Arguments for `train.py` that the launcher has no option for go in
+`--extra-args`. They follow the launcher's own, so a flag repeated there takes
+the value given there.
+
+On a Ray cluster that is already running, launch with
+`MILES_SCRIPT_EXTERNAL_RAY=1`. The launcher then submits to that cluster and
+skips the cleanup that otherwise kills the SGLang and trainer processes an
+earlier launch left on the machine.
 
 `--save-dir` needs real headroom: a GLM-4.7-Flash torch_dist checkpoint with
 optimizer state is several hundred GB, and the end-of-run save will fill

@@ -25,6 +25,7 @@ from miles.backends.training_utils.loss.hub.response_layout import (
     padded_rows_enabled,
     validate_response_layout_args,
 )
+from miles.backends.training_utils.loss.hub.row_log_prob import RowLogProb
 from miles.backends.training_utils.loss.hub.score_centering_loss import score_centering_loss_function
 
 from .loss_test_utils import make_args, make_batch, make_inputs, make_parallel_state
@@ -142,9 +143,10 @@ def test_every_bucket_is_scored_in_the_same_number_of_chunks(log_probs_chunk_siz
     assert num_chunks == {response_layout.ROW_CHUNKS}
 
 
+@pytest.mark.parametrize("entropy_coef", [0.01, 0.0], ids=["torch-scorer", "row-log-prob"])
 @pytest.mark.parametrize("temperature", [1.0, 0.7])
-def test_forward_log_probs_and_entropy_match(temperature):
-    args = _args(rollout_temperature=temperature)
+def test_forward_log_probs_and_entropy_match(temperature, entropy_coef):
+    args = _args(rollout_temperature=temperature, entropy_coef=entropy_coef)
     inputs = _inputs(args)
     batch = _batch(inputs, "policy_loss")
     common = dict(with_entropy=True, use_sampling_mask=False)
@@ -158,15 +160,17 @@ def test_forward_log_probs_and_entropy_match(temperature):
     for key in ("log_probs", "entropy"):
         assert len(actual[key]) == len(expected[key])
         for got, want in zip(actual[key], expected[key], strict=True):
-            torch.testing.assert_close(got.reshape(-1), want.reshape(-1).cpu(), rtol=0, atol=1e-6)
+            # RowLogProb multiplies by 1 / temperature where the torch scorer divides: fp32 rounding apart
+            torch.testing.assert_close(got.reshape(-1), want.reshape(-1).cpu(), rtol=1e-6, atol=1e-6)
 
 
+# PackedSlices always scores with the torch path; PaddedRows takes RowLogProb when --entropy-coef is 0
+@pytest.mark.parametrize("entropy_coef", [0.01, 0.0], ids=["torch-scorer", "row-log-prob"])
 @pytest.mark.parametrize(
     "overrides",
     [
         dict(),
-        dict(entropy_coef=0.0),
-        dict(entropy_coef=0.0, observe_training_entropy=True),
+        dict(observe_training_entropy=True),
         dict(use_kl_loss=True, kl_loss_coef=0.05, kl_loss_type="low_var_kl"),
         dict(use_kl_loss=True, kl_loss_coef=0.05, use_unbiased_kl=True),
         dict(use_kl_loss=True, kl_loss_coef=0.05, kl_loss_type="k3"),
@@ -174,10 +178,11 @@ def test_forward_log_probs_and_entropy_match(temperature):
         dict(calculate_per_token_loss=True),
         dict(rollout_temperature=0.7),
         dict(rollout_mask_sums=True),
+        dict(use_tis=True, tis_clip=1.5, tis_clip_low=0.5),
+        dict(opd_reverse_kl=True),
     ],
     ids=[
         "default",
-        "no-entropy",
         "observe-entropy",
         "kl",
         "unbiased-kl",
@@ -186,20 +191,50 @@ def test_forward_log_probs_and_entropy_match(temperature):
         "per-token",
         "temp",
         "rollout-mask-sums",
+        "tis",
+        "opd",
     ],
 )
-def test_policy_loss_matches(monkeypatch, overrides):
+def test_policy_loss_matches(monkeypatch, overrides, entropy_coef):
+    overrides = dict(overrides)  # shared by both entropy_coef cases
     use_rollout_mask_sums = overrides.pop("rollout_mask_sums", False)
-    args = _args(**overrides)
+    use_opd_reverse_kl = overrides.pop("opd_reverse_kl", False)
+    args = _args(entropy_coef=entropy_coef, **overrides)
 
     def batch_of(inputs):
         batch = _batch(inputs, "policy_loss")
         if use_rollout_mask_sums:
             # the denominators the rollout fixed before any rejection, here larger than the masks' own sums
             batch["rollout_mask_sums"] = torch.tensor([float(mask.numel()) for mask in batch["loss_masks"]])
+        if use_opd_reverse_kl:
+            # OPD folds the teacher's reverse KL into the advantages beforehand; the loss only reports it
+            generator = torch.Generator().manual_seed(1)
+            batch["opd_reverse_kl"] = [torch.randn(len(mask), generator=generator) for mask in batch["loss_masks"]]
         return batch
 
     _assert_both_layouts_match(monkeypatch, policy_loss_function, args, _inputs(args), batch_of)
+
+
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+def test_row_log_prob_matches_log_softmax(temperature):
+    """Log-probs, entropy and the bf16 logits' gradient match the fp32 log-softmax."""
+    torch.manual_seed(0)
+    logits = (torch.randn(PADDED_ROWS, VOCAB) * 3).to(torch.bfloat16).requires_grad_(True)
+    targets = torch.randint(0, VOCAB, (PADDED_ROWS,))
+    weights = torch.randn(PADDED_ROWS)
+
+    log_probs, entropy = RowLogProb.apply(logits, targets, temperature, True)
+    (log_probs * weights).sum().backward()
+    got_grad, logits.grad = logits.grad, None
+
+    log_softmax = torch.log_softmax(logits.float() / temperature, -1)
+    want = log_softmax.gather(-1, targets[:, None]).squeeze(-1)
+    (want * weights).sum().backward()
+
+    assert log_probs.dtype == torch.float32 and got_grad.dtype == torch.bfloat16
+    torch.testing.assert_close(log_probs, want, atol=1e-5, rtol=0)
+    torch.testing.assert_close(entropy, -(log_softmax.exp() * log_softmax).sum(-1).detach(), atol=1e-4, rtol=0)
+    torch.testing.assert_close(got_grad.float(), logits.grad.float(), atol=1e-6, rtol=0)
 
 
 def test_unbiased_kl_keeps_tokens_outside_the_loss_mask_out_of_the_gradient():
@@ -314,8 +349,8 @@ def _startup_args(**overrides) -> Namespace:
         use_sampling_support_replay=False,
         use_opsm=False,
         use_tis=False,
+        custom_tis_function_path=None,
         get_mismatch_metrics=False,
-        use_opd=False,
         custom_pg_loss_reducer_function_path=None,
         dump_details=None,
         multi_lora=False,
@@ -346,9 +381,8 @@ def test_a_static_shape_platform_pads_the_losses_written_on_the_layout(static_sh
 @pytest.mark.parametrize(
     "overrides,refused",
     [
-        (dict(use_tis=True), "--use-tis"),
+        (dict(use_tis=True, custom_tis_function_path="pkg.tis"), "--use-tis with --custom-tis-function-path"),
         (dict(loss_type="score_centering", use_sampling_support_replay=True), "--use-sampling-support-replay"),
-        (dict(context_parallel_size=2), "--context-parallel-size 1"),
         (dict(advantage_estimator="gspo"), "--advantage-estimator"),
         (dict(log_probs_backend="fused"), "--log-probs-backend fused"),
     ],
@@ -362,6 +396,11 @@ def test_a_static_shape_platform_refuses_what_padded_rows_cannot_score(static_sh
 def test_a_supported_run_and_every_dynamic_shape_run_pass_startup(static_shapes, monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger=response_layout.__name__):
         validate_response_layout_args(_startup_args())
+        validate_response_layout_args(_startup_args(context_parallel_size=2))  # the loss sees all-gathered logits
+        validate_response_layout_args(_startup_args(use_tis=True))
+        # the custom TIS function is never called without --use-tis
+        validate_response_layout_args(_startup_args(custom_tis_function_path="pkg.tis"))
+        validate_response_layout_args(_startup_args(use_opd=True))  # its advantages and metric are per token
         assert not caplog.records
         validate_response_layout_args(_startup_args(loss_type="sft_loss", use_tis=True))  # not on the layout
         assert "per-sample loss path" in caplog.text

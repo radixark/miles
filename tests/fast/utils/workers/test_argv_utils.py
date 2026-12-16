@@ -124,10 +124,13 @@ class TestConfigToArgv:
             chat_template_path=None,
             tito_model="qwen3",
             allow_stop_token_replace=False,
+            allow_truncated_continuation=False,
             apply_chat_template_kwargs={"enable_thinking": False},
             use_rollout_routing_replay=True,
+            use_rollout_routing_replay_forcing=True,
             use_rollout_indexer_replay=False,
             rollout_indexer_topk_num_streams=None,
+            replay_layer_splits=[],
             use_sampling_support_replay=False,
             sglang_speculative_algorithm=None,
             num_layers=None,
@@ -145,6 +148,9 @@ class TestConfigToArgv:
             rollout_sampling_logprobs_mode="selected",
             rollout_temperature=0.7,
             output_store_backend_config={"master_server_address": "10.0.0.1:50051", "local_hostname": None},
+            multimodal_token_space_processing=True,
+            shared_media_dir="/shared/media",
+            inline_media=False,
         )
         assert parse_config_argv(SessionServerConfig, config_to_argv(session_config)) == session_config
 

@@ -1,0 +1,135 @@
+"""Client for controller-managed sidecar discovery admission, with incarnation-bound grants.
+
+Requires Dynamo's deferred-registration/admission build; lifecycle injection follows separately.
+Native SGLang pause/update/resume still owns execution safety for in-flight requests.
+"""
+
+import asyncio
+from dataclasses import dataclass
+
+import httpx
+
+from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType
+from miles.router.dynamo.config import Address
+from miles.utils.http_utils import GeneralHttpClientProvider
+from miles.utils.workers.worker_provider.base import BaseWorkerProvider
+
+
+@dataclass
+class DynamoServingRegistry:
+    provider: BaseWorkerProvider
+    worker_name: str
+    api_key: str | None
+    timeout_seconds: float
+    debug_rollout_only: bool = False
+    _expected_version: str | None = None
+    _session: str | None = None
+
+    async def _endpoint(self) -> str:
+        address = (await self.provider.get_addrs(worker_name=self.worker_name))["dynamo_system"]
+        return Address(host=address.host.strip("[]"), port=address.port).url
+
+    async def _post(self, endpoint: str, action: str, payload: dict, *, deadline: asyncio.Timeout) -> dict:
+        last_error = None
+        try:
+            while True:
+                try:
+                    response = await GeneralHttpClientProvider.client().post(
+                        f"{endpoint}/engine/admission/{action}", json=payload, timeout=self.timeout_seconds
+                    )
+                    response.raise_for_status()
+                    break
+                except httpx.HTTPStatusError as error:
+                    last_error = httpx.HTTPStatusError(
+                        f"Dynamo admission {action}: {error}; response: {error.response.text[:2000]}",
+                        request=error.request,
+                        response=error.response,
+                    )
+                    status = error.response.status_code
+                    # Legacy sidecars also report permanent protocol rejections as 500.
+                    # Only read-only status queries retry that ambiguous response.
+                    retryable = status in (408, 429, 502, 503, 504) or (status == 500 and action == "status")
+                    initial_route = status == 404 and action == "status" and self._session is None
+                    if not (retryable or initial_route):
+                        raise last_error from error
+                except httpx.TransportError as error:
+                    last_error = error
+                # Exact retries preserve session/revision, including when a mutation's reply was lost.
+                await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            if deadline.expired() and last_error is not None:
+                raise TimeoutError(f"Dynamo admission {action} timed out; last failure: {last_error}") from last_error
+            raise
+        result = response.json()
+        if result.get("status") != "ok" or result.get("shutting_down"):
+            raise RuntimeError(f"sidecar admission {action} failed: {result}")
+        if self._session is None:
+            self._session = result["session"]
+        elif self._session != result["session"]:
+            raise RuntimeError("sidecar restarted; the cell must be reconciled before readmission")
+        return result
+
+    async def _change_admission(self, *, admit: bool, expected_version: str | None = None) -> None:
+        async with asyncio.timeout(self.timeout_seconds) as deadline:
+            endpoint = await self._endpoint()
+            status = await self._post(endpoint, "status", {}, deadline=deadline)
+            if admit:
+                while (
+                    not status.get("engine_ready")
+                    or status.get("observed") is None
+                    or status["observed"]["weight_version"] != expected_version
+                ):
+                    await asyncio.sleep(0.1)
+                    status = await self._post(endpoint, "status", {}, deadline=deadline)
+                observed = status["observed"]
+                if status["admitted"] and status["published"] is True and status["expected"] == observed:
+                    return
+            command = {"session": status["session"], "revision": status["revision"] + 1}
+            if admit:
+                command["expected"] = {**observed, "weight_version": expected_version}
+            await self._post(endpoint, "admit" if admit else "withdraw", command, deadline=deadline)
+            while True:
+                status = await self._post(endpoint, "status", {}, deadline=deadline)
+                if status["session"] != command["session"] or status["revision"] != command["revision"]:
+                    raise RuntimeError("sidecar restarted or admission command was superseded")
+                if status.get("last_error"):
+                    raise RuntimeError(f"sidecar admission failed: {status['last_error']}")
+                if status["applied_revision"] == command["revision"] and status["published"] is admit:
+                    if admit and (not status["admitted"] or status["expected"] != command["expected"]):
+                        raise RuntimeError("sidecar admission was revoked")
+                    return
+                await asyncio.sleep(0.1)
+
+    async def register(self, *, worker_url: str, worker_type: WorkerType, bootstrap_port: int | None) -> None:
+        if worker_type != WorkerType.REGULAR:
+            raise ValueError("Dynamo registry currently requires aggregated SGLang engines")
+        # Read-only/debug models have no trainer commit; training sets this in finish_update.
+        version = self._expected_version
+        if version is None:
+            async with asyncio.timeout(self.timeout_seconds):
+                version = await SGLangApiClient(server_url=worker_url, api_key=self.api_key).get_weight_version()
+        if not isinstance(version, str) or not version:
+            raise ValueError("SGLang must publish a non-empty weight version before admission")
+        await self._change_admission(admit=True, expected_version=version)
+
+    async def unregister(self, *, worker_url: str) -> None:
+        await self._change_admission(admit=False)
+
+    async def prepare_update(self, *, worker_url: str) -> None:
+        await self.unregister(worker_url=worker_url)
+
+    async def finish_update(self, *, worker_url: str, weight_version: str | None) -> None:
+        # Only an explicit rollout-only run may fall back to the engine's observed version.
+        # Normal training must provide its completed version, including the first update.
+        if weight_version is None and (not self.debug_rollout_only or self._expected_version is not None):
+            raise ValueError("Dynamo admission requires the trainer's completed weight version")
+        self._expected_version = weight_version
+        await self.register(worker_url=worker_url, worker_type=WorkerType.REGULAR, bootstrap_port=None)
+
+    async def check_health(self, *, worker_url: str, serving: bool) -> None:
+        async with asyncio.timeout(self.timeout_seconds) as deadline:
+            status = await self._post(await self._endpoint(), "status", {}, deadline=deadline)
+        if not status["engine_ready"]:
+            raise RuntimeError("sidecar lost its healthy engine observation")
+        if serving and (not status["admitted"] or status["published"] is not True):
+            raise RuntimeError("sidecar serving grant was revoked")

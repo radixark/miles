@@ -169,7 +169,6 @@ def _train(args: ScriptArgs):
     extra_env_vars = {
         "SGLANG_HEALTH_CHECK_TIMEOUT": "120",
         "SGLANG_DISABLE_MULTIMEM_AG": "1",
-        "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
         # inductor's subprocess compile pool deadlocks under the torch_memory_saver LD_PRELOAD
         "TORCHINDUCTOR_COMPILE_THREADS": "1",
     }

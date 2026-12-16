@@ -2,11 +2,13 @@ from tests.ci.ci_register import register_cuda_ci
 
 # CPU-only checks, on this stage because only the GPU image ships torchtitan
 register_cuda_ci(
-    est_time=20, suite="stage-b-2-gpu-h200", labels=["torchtitan", "lora"], hardware=["hopper"], num_gpus=2
+    est_time=140, suite="stage-b-2-gpu-h200", labels=["torchtitan", "lora"], hardware=["hopper"], num_gpus=2
 )
 
+import json
 import os
 import socket
+import sys
 import weakref
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -44,7 +46,11 @@ from miles.backends.torchtitan_utils.lora_checkpoint import (
     probe_torchtitan_row_mapping,
 )
 from miles.backends.torchtitan_utils.lora_names import iter_hf_adapter_tensors
-from miles.backends.training_utils.checkpoint.adapter.adapter_dir import load_adapter_source, save_adapter_dir
+from miles.backends.training_utils.checkpoint.adapter.adapter_dir import (
+    TRAINING_STATE_FILENAME,
+    load_adapter_source,
+    save_adapter_dir,
+)
 from miles.backends.training_utils.checkpoint.adapter.adapter_state import RanksFailedError
 from miles.backends.training_utils.checkpoint.adapter.commit import commit_adapter_dir
 from miles.backends.training_utils.checkpoint.adapter.key_mapping import (
@@ -53,7 +59,6 @@ from miles.backends.training_utils.checkpoint.adapter.key_mapping import (
 )
 from miles.utils.distributed_utils import init_gloo_group
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
-from miles.utils.timer import Timer
 
 _TARGETS = get_hf_lora_targets({"model_type": "qwen3", "num_hidden_layers": 28})
 _QKV, _WO, _W13 = "layers.3.attention.qkv_linear.wqkv", "layers.3.attention.wo", "layers.3.feed_forward.w13"
@@ -465,8 +470,9 @@ def test_a_dir_saved_by_a_run_from_start_rollout_id_resumes(tmp_path):
         patch.object(lora_checkpoint, "_torchtitan_adapter_slots", return_value=MagicMock()),
         patch.object(lora_checkpoint, "save_and_commit_adapter_dir") as save,
     ):
-        TorchtitanLoraCheckpoint(trainer, args, _STEPS_PER_ROLLOUT).save(6)
+        TorchtitanLoraCheckpoint(trainer, args, _STEPS_PER_ROLLOUT).save(6, save_root=str(tmp_path), weight_version=11)
     training_state = save.call_args.kwargs["training_state"]
+    assert training_state["weight_version"] == 11
     restored = _restore(tmp_path, training_state=training_state)
     assert (restored.iteration, restored.step) == (6, 8)
     # the resumed run's own saves count their steps from the same rollout
@@ -563,12 +569,14 @@ def test_lora_resumes_only_through_the_adapter_path(tmp_path):
     """A step dir under --load or --save would resume the adapters through torchtitan's checkpointer."""
 
     def config(load=None, save=None, lora_adapter_path=None):
-        args = SimpleNamespace(backend=SimpleNamespace(load=load, save=save), lora_adapter_path=lora_adapter_path)
+        backend = SimpleNamespace(load=load, save=save, async_save=False)
+        args = SimpleNamespace(backend=backend, lora_adapter_path=lora_adapter_path)
         return _checkpointer_config(args, dump_subdir="actor", with_lora=True)
 
     old = tmp_path / "old"
     step = old / "torchtitan" / "actor" / "checkpoint" / "step-4"
     step.mkdir(parents=True)
+    (step / ".metadata").touch()  # a step counts once DCP wrote its metadata
     for flag in ("load", "save"):
         with pytest.raises(ValueError, match=f"--{flag} holds the torchtitan checkpoint {step}"):
             config(**{flag: str(old)})
@@ -603,8 +611,6 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
 ):
     """``init`` builds the LoRA checkpoint only for --save or --lora-adapter-path, starts after the rollout the
     restore returns, and LoRA saves go to iter_N/adapter instead of torchtitan's checkpointer."""
-    # init starts the process-wide train_wait timer
-    monkeypatch.setattr(Timer(), "start_time", {})
     built = []
 
     class _LoraCheckpoint:
@@ -615,7 +621,7 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
         def restore(self):
             return restored
 
-        def save(self, rollout_id):
+        def save(self, rollout_id, *, save_root, weight_version):
             self.saved.append(rollout_id)
 
     trainer = SimpleNamespace(
@@ -648,7 +654,7 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
     monkeypatch.setattr(titan_actor.TorchtitanTrainRayActor, "_build_weight_updater", lambda *a: None)
     monkeypatch.setattr(titan_actor, "TorchtitanArgsNamespace", SimpleNamespace)
     args = SimpleNamespace(
-        backend=SimpleNamespace(save=save),
+        backend=SimpleNamespace(load=None, save=save),
         hf_checkpoint="/hf",
         num_rollout=10,
         rollout_batch_size=4,
@@ -656,6 +662,7 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
         global_batch_size=8,
         use_dynamic_global_batch_size=False,
         debug_rollout_only=False,
+        true_on_policy_mode=False,
         lora_rank=8,
         lora_adapter_path=lora_adapter_path,
         start_rollout_id=start_rollout_id,
@@ -664,16 +671,43 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
         offload_train=False,
     )
     actor = titan_actor.TorchtitanTrainRayActor.__new__(titan_actor.TorchtitanTrainRayActor)
+    # the stubbed _init_common would have set it
+    actor.args = args
 
     start = actor.init(args, "actor", indep_dp_info=SimpleNamespace(quorum_id=0), indep_dp_store_addr=None)
 
     assert start == expected
     assert built == ([4] if save or lora_adapter_path else [])
     if built:
-        actor.args = args
-        actor._save_checkpoint(7)
+        actor._save_checkpoint(7, save_root=save)
         assert actor._lora_checkpoint.saved == [7]
         trainer.engine.save_checkpoint.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "training_state, start_rollout_id, expected",
+    [
+        ({"iteration": 9, "weight_version": 10}, 10, 10),
+        # another rollout than the adapter's, or an adapter saved without it: --load's
+        ({"iteration": 9, "weight_version": 10}, 5, 0),
+        ({"iteration": 9}, 10, 0),
+        (None, 10, 0),
+    ],
+)
+def test_the_published_weight_version_resumes_from_the_adapter_dir(
+    tmp_path, training_state, start_rollout_id, expected
+):
+    """Without --load, the rollout side restores the adapter's save, whose samples carry its weight versions."""
+    adapter = tmp_path / "iter_0000009" / "adapter"
+    adapter.mkdir(parents=True)
+    if training_state is not None:
+        (adapter / TRAINING_STATE_FILENAME).write_text(json.dumps(training_state))
+    actor = titan_actor.TorchtitanTrainRayActor.__new__(titan_actor.TorchtitanTrainRayActor)
+    actor.args = SimpleNamespace(lora_adapter_path=str(adapter), backend=SimpleNamespace(load=None))
+
+    actor._restore_published_weight_version(start_rollout_id)
+
+    assert actor._published_weight_version == expected
 
 
 def _one_rank_fails_decoding(rank, world_size, port):
@@ -886,3 +920,7 @@ def _pipeline_stages(rank, world_size, port):
 
 def test_pipeline_stages_share_the_runs_groups_and_modules():
     run_multiprocess(_pipeline_stages)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

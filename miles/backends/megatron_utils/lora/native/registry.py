@@ -8,7 +8,7 @@ import os
 import re
 from dataclasses import dataclass
 
-from miles.backends.megatron_utils.lora.native.naming import DeclaredNaming
+from miles.backends.megatron_utils.lora.native.naming import _EXPERT_INDEX_PATTERN, DeclaredNaming
 from miles.backends.megatron_utils.lora.native.spec.attention import (
     DeepSeekV41AttentionSpec,
     Glm5NextAttentionSpec,
@@ -27,7 +27,11 @@ from miles.backends.megatron_utils.lora.native.spec.mlp import (
     FusedGateUpMLPSpec,
     SplitGateUpMLPSpec,
 )
-from miles.backends.megatron_utils.lora.native.spec.moe import GroupedExpertsSpec
+from miles.backends.megatron_utils.lora.native.spec.moe import (
+    DeepSeekV4GroupedExpertsSpec,
+    GroupedExpertsSpec,
+    PackedGroupedExpertsSpec,
+)
 from miles.utils.lora.hf_lora_targets import resolve_hf_lora_targets
 from miles.utils.lora.utils import exports_hf_snapshots, matches_lora_target
 
@@ -46,11 +50,13 @@ def _arch_spec(
     lm_head=_LM_HEAD,
     has_linear_attention_layers: bool = False,
     linear_attention=None,
+    experts=None,
 ) -> LoRAArchSpec:
     return LoRAArchSpec(
         name=attention.name,
         attention=attention,
         mlp=mlp or SplitGateUpMLPSpec(),
+        experts=experts,
         lm_head=lm_head,
         has_linear_attention_layers=has_linear_attention_layers,
         linear_attention=linear_attention,
@@ -100,10 +106,17 @@ def _glm5_next_arch_spec() -> LoRAArchSpec:
         name=attention.name,
         attention=attention,
         mlp=SplitGateUpMLPSpec(),
-        # the checkpoint nests the text stack under model.language_model., which the raw converter drops
+        experts=PackedGroupedExpertsSpec(),
+        # the HF model nests KDA's f_a/f_b projections under forget_gate., which the checkpoint's
+        # tensor names, and so the converter's, do not
         declared_naming=DeclaredNaming(
             "model.language_model.layers.",
-            {"self_attention.": "self_attn.", "mlp.": "mlp.", "mlp.shared_experts.": "mlp.shared_experts."},
+            {
+                "self_attention.": "self_attn.",
+                "mlp.": "mlp.",
+                "mlp.experts.": "mlp.experts.",
+                "mlp.shared_experts.": "mlp.shared_experts.",
+            },
         ),
     )
 
@@ -122,6 +135,12 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
     qwen3_5 = _arch_spec(
         HybridGQAGDNAttentionSpec(), has_linear_attention_layers=True, linear_attention=Qwen35GDNSpec()
     )
+    qwen3_5_moe = _arch_spec(
+        HybridGQAGDNAttentionSpec(),
+        has_linear_attention_layers=True,
+        linear_attention=Qwen35GDNSpec(),
+        experts=PackedGroupedExpertsSpec(),
+    )
     inkling = _inkling_arch_spec()
     return {
         "llama": gqa,
@@ -132,14 +151,19 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "glm4": glm4,
         "glm4_moe": gqa,
         "qwen3_5": qwen3_5,
-        "qwen3_5_moe": qwen3_5,
+        "qwen3_5_moe": qwen3_5_moe,
         "qwen3_6": qwen3_5,
-        "qwen3_6_moe": qwen3_5,
+        "qwen3_6_moe": qwen3_5_moe,
         "qwen3_next": hybrid,
         "deepseek_v3": mla,
         "deepseek_v32": mla,
         # its converter names the output head `head`, which no adapter here has been validated on
-        "deepseek_v41": _arch_spec(DeepSeekV41AttentionSpec(), mlp=DeepSeekV4SharedExpertSpec(), lm_head=None),
+        "deepseek_v41": _arch_spec(
+            DeepSeekV41AttentionSpec(),
+            mlp=DeepSeekV4SharedExpertSpec(),
+            lm_head=None,
+            experts=DeepSeekV4GroupedExpertsSpec(),
+        ),
         "glm4_moe_lite": mla,
         "glm_moe_dsa": mla,
         "glm5_next": _glm5_next_arch_spec(),
@@ -147,6 +171,8 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "kimi_k25": mla,
         "joyai_llm_flash": mla,
         "kimi_k3": _kimi_k3_arch_spec(),
+        # K3.1 adds a frozen DSA indexer; the adapted projections are K3's
+        "kimi_k31": _kimi_k3_arch_spec(),
         "inkling_text": inkling,
         "inkling_model": inkling,
         "inkling_mm_model": inkling,
@@ -196,7 +222,7 @@ def resolve_adapter_targets(
     )
     _model_type, spec = resolve_config_spec(hf_config)
     assert (
-        spec.experts is None or experts_shared_outer_loras
+        not _selects_experts(spec, hf_modules, hf_targets) or experts_shared_outer_loras
     ), f"native {spec.name} LoRA trains shared-outer expert adapters; pass --experts-shared-outer-loras"
     if spec.fixed_targets is not None:
         _assert_fixed_target_layout(spec, hf_config, hf_targets)
@@ -210,9 +236,13 @@ def resolve_adapter_targets(
         f"--target-modules {attention_target_modules_csv(hf_config)}) or use --megatron-to-hf-mode bridge."
     )
     _assert_shared_expert_up_proj_has_gate_proj(selected or hf_targets)
-    if spec.linear_attention is None:
-        return hf_targets
-    return spec.linear_attention.served_targets(selected or hf_targets, hf_targets)
+    _assert_expert_targets(spec, selected=selected or hf_targets, hf_targets=hf_targets)
+    served = (
+        hf_targets
+        if spec.linear_attention is None
+        else spec.linear_attention.served_targets(selected or hf_targets, hf_targets)
+    )
+    return _shared_outer_serving_targets(served) if spec.experts is not None else served
 
 
 def validate_native_lora_args(args, hf_modules: list[str]) -> None:
@@ -234,7 +264,7 @@ def validate_native_lora_args(args, hf_modules: list[str]) -> None:
     )
     _model_type, spec = resolve_checkpoint_spec(args.hf_checkpoint)
     assert (
-        spec.experts is None or args.expert_tensor_parallel_size == 1
+        not _selects_experts(spec, hf_modules, args.hf_lora_targets) or args.expert_tensor_parallel_size == 1
     ), f"native {spec.name} expert LoRA assumes --expert-tensor-parallel-size 1"
     if spec.lm_head is not None and _selects_head(spec, hf_modules, args.hf_lora_targets):
         if isinstance(spec.lm_head, LMHeadSpec):
@@ -247,6 +277,16 @@ def validate_native_lora_args(args, hf_modules: list[str]) -> None:
             "a tied lm_head adapter cannot be merged into HF weights (it would change the input embedding); "
             "drop --save-hf / eval snapshots or the unembed target"
         )
+
+
+def _selects_experts(spec: LoRAArchSpec, hf_modules: list[str], hf_targets: list[str]) -> bool:
+    """Whether the targets reach the routed experts; a fixed target layout always includes them."""
+    if spec.experts is None:
+        return False
+    if spec.fixed_targets is not None:
+        return True
+    selected = [module for module in hf_modules if any(matches_lora_target(module, target) for target in hf_targets)]
+    return any(spec.adapts_experts(name) for name in selected + hf_targets)
 
 
 def _selects_head(spec: LoRAArchSpec, hf_modules: list[str], hf_targets: list[str]) -> bool:
@@ -263,6 +303,29 @@ def _assert_fixed_target_layout(spec: LoRAArchSpec, hf_config: dict, hf_targets:
     assert not (missing or unexpected), (
         f"native {spec.name} LoRA requires its verified adapter layout (missing={missing}, "
         f"unexpected={unexpected}); omit --target-modules and --exclude-modules to use it"
+    )
+
+
+def _assert_expert_targets(spec: LoRAArchSpec, selected: list[str], hf_targets: list[str]) -> None:
+    """Routed-expert LoRA covers every expert and trains gate, up, and down together."""
+    leaves = {target.rpartition(".")[2] for target in selected if spec.adapts_experts(target)}
+    if not leaves:
+        return
+    per_expert = [target for target in hf_targets if _EXPERT_INDEX_PATTERN.search(target)]
+    assert not per_expert, (
+        f"shared-outer expert LoRA covers every expert together, not {per_expert[:4]}; "
+        "use .experts.*. instead of a numeric expert index"
+    )
+    experts = spec.experts
+    gate_up, down = (
+        (("gate_up_proj",), "down_proj")
+        if experts.packed_targets
+        else (experts.gate_up_hf_leaves, experts.down_hf_leaf)
+    )
+    assert {down, *gate_up} <= leaves, (
+        f"native LoRA needs the routed experts' gate/up and down selected together (got {sorted(leaves)}, "
+        f"expected {sorted({down, *gate_up})}): gate and up share one fused LoRAGroupedFC1 adapter, and "
+        "SGLang wraps an MoE layer only when both gate/up and down are targeted"
     )
 
 
