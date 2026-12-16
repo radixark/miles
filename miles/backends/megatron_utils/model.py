@@ -51,7 +51,7 @@ from miles.utils.bf16_stochastic_rounding import (
     validate_bf16_stochastic_rounding_optimizer,
 )
 from miles.utils.dumper_utils import DumperMegatronUtil, DumperPhase
-from miles.utils.lora.utils import is_multi_lora_enabled
+from miles.utils.lora.utils import is_multi_lora_enabled, lora_rollout_enabled
 from miles.utils.memory_utils import clear_memory
 from miles.utils.nvfp4_fake_qat import nvfp4_fake_qat_amax_cache
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook
@@ -72,7 +72,13 @@ from .initialize import is_first_replica_megatron_main_rank
 from .lora.bridge_adapter_slots import BridgeAdapterSlots
 from .lora.checkpoint import restore_single_lora, save_single_lora
 from .lora.native.checkpoint import NativeAdapterSlots
-from .lora.utils import is_lora_enabled, is_lora_model, patch_param_grad_buffer_for_colocate_mode_lora
+from .lora.utils import (
+    freeze_router_expert_bias,
+    is_lora_enabled,
+    is_lora_model,
+    keep_adapter_params_resident,
+    patch_param_grad_buffer_for_colocate_mode_lora,
+)
 from .model_provider import get_model_provider_func
 from .optimizer_utils import is_chunked_optimizer_state_offload_enabled
 from .parallel import get_packed_seq_params
@@ -187,8 +193,18 @@ def setup_model_and_optimizer(
                 patch_param_grad_buffer_for_colocate_mode_lora()
         with args.backend.mutable():
             model = get_model(provider_func, ModelType.encoder_or_decoder)
+    # --lora-train-only has no weight sync and sleep() pauses every region, so the adapter needs the host backup.
+    if (
+        lora_attached
+        and lora_rollout_enabled(args)
+        and args.offload_train
+        and not args.backend.use_distributed_optimizer
+    ):
+        keep_adapter_params_resident(model)
     for model_chunk in model:
         model_chunk.lora_attached = lora_attached
+    if lora_attached:
+        freeze_router_expert_bias(model)
 
     if args.debug_disable_optimizer:
         if is_first_replica_megatron_main_rank():
