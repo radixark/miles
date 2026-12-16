@@ -62,7 +62,7 @@ _EVAL_DATA = "aime-2024-dapo"
 # fp32 params, grads and Adam state of a 27B model (~437 GB) exceed the four trainer devices
 _HOST_OPTIMIZER = "--optimizer-cpu-offload "
 
-_MODELS: dict[str, TitanTpuModel] = {
+QWEN35_MODELS: dict[str, TitanTpuModel] = {
     # the true on-policy CI model: trainer and engine each fit one core
     "Qwen3.5-2B": TitanTpuModel(
         name="Qwen3.5-2B",
@@ -72,6 +72,9 @@ _MODELS: dict[str, TitanTpuModel] = {
         sglang_env=_ENGINE_ENV,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
+        opd_eval_rm_type="dapo",
+        opd_eval_reward_key="acc",
+        opd_requires_external_teacher=True,
         train_args="--titan-fsdp-gather-once ",
     ),
     # a dense 4B fits its fully gathered params and grads
@@ -83,6 +86,9 @@ _MODELS: dict[str, TitanTpuModel] = {
         sglang_env=_ENGINE_ENV,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
+        opd_eval_rm_type="dapo",
+        opd_eval_reward_key="acc",
+        opd_requires_external_teacher=True,
         train_args="--titan-fsdp-gather-once ",
     ),
     "Qwen3.5-27B": TitanTpuModel(
@@ -95,6 +101,9 @@ _MODELS: dict[str, TitanTpuModel] = {
         titan_fp8_filter_fqns=_27B_TITAN_FP8_FILTER,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
+        opd_eval_rm_type="dapo",
+        opd_eval_reward_key="acc",
+        opd_requires_external_teacher=True,
         train_args=_HOST_OPTIMIZER,
     ),
     # as Qwen3-30B-A3B: sglang serves EP 4, the trainer keeps every expert on each rank (EP 1) with Adam on the host;
@@ -103,10 +112,14 @@ _MODELS: dict[str, TitanTpuModel] = {
         name="Qwen3.6-35B-A3B",
         titan_model_name="qwen3_6",
         titan_model_flavor="35B-A3B",
-        sglang_args=_ENGINE_ARGS + "--ep-size 4 ",
+        sglang_args=_ENGINE_ARGS,
+        sglang_ep_matches_tp=True,
         sglang_env=_ENGINE_ENV,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
+        opd_eval_rm_type="dapo",
+        opd_eval_reward_key="acc",
+        opd_requires_external_teacher=True,
         train_args=_HOST_OPTIMIZER + "--sglang-ep-size 4 ",
         routing_replay=True,
     ),
@@ -120,6 +133,9 @@ _MODELS: dict[str, TitanTpuModel] = {
         titan_fp8_filter_fqns=_27B_TITAN_FP8_FILTER,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
+        opd_eval_rm_type="dapo",
+        opd_eval_reward_key="acc",
+        opd_requires_external_teacher=True,
         # fp32 params and grads in HBM, AdamW on the host: ~94.9 of 103 GB peak at --seq-length 8192
         train_args=_HOST_OPTIMIZER + "--titan-params-on-device ",
     ),
@@ -132,7 +148,7 @@ class Qwen35ScriptArgs(ScriptArgs):
 
     @property
     def model(self) -> TitanTpuModel:
-        model = _MODELS[self.model_name]
+        model = QWEN35_MODELS[self.model_name]
         if not self.true_on_policy:
             return model
         return replace(
