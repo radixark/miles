@@ -133,6 +133,7 @@ class WeightUpdater:
         return True
 
     def reconnect(self, info: "UpdatableEngines") -> None:
+        self.wait_pending_sync()
         self.connect_rollout_engines(
             info.rollout_engines,
             engine_gpu_counts=info.engine_gpu_counts,
@@ -141,6 +142,13 @@ class WeightUpdater:
         )
         self.conn_status.mark_reconnected(info.snapshot_cell_id_to_hashes)
         dist.barrier(group=get_gloo_group())
+
+    @property
+    def has_pending_sync(self) -> bool:
+        return self.protocol.has_pending_sync
+
+    def wait_pending_sync(self) -> None:
+        self.protocol.wait_pending_sync()
 
     def verify_engine_version(self, rollout_engines: Sequence[SGLangApiClient], *, weight_version: int) -> None:
         if not rollout_engines:
