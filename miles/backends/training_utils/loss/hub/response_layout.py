@@ -437,21 +437,26 @@ class PaddedRows:
         # Decided by the run's arguments, so the old and new log-probs of a run come from one function.
         if self.args.true_on_policy_mode:
             return self._true_on_policy_score(logits.squeeze(0), with_entropy=with_entropy)
+        targets = self._targets[self._local_rows]
         # RowLogProb has no entropy gradient and needs the whole vocabulary on this rank.
         if self.args.entropy_coef == 0 and get_parallel_state().tp.size == 1:
-            return RowLogProb.apply(logits.squeeze(0), self._targets, self.args.rollout_temperature, with_entropy)
-        log_probs, entropy = calculate_log_probs_and_entropy(
-            logits.squeeze(0),
-            self._targets[self._local_rows],
-            get_parallel_state().tp.group,
-            with_entropy=with_entropy,
-            entropy_requires_grad=entropy_requires_grad,
-            chunk_size=self.chunk_size,
-            vocab_size=None,
-            temperature=self.args.rollout_temperature,
-            debug_unified_grad_fused_logprob=self.args.debug_unified_grad_fused_logprob,
-        )
-        return self._gather_rows(log_probs.squeeze(-1)), None if entropy is None else self._gather_rows(entropy)
+            log_probs, entropy = RowLogProb.apply(
+                logits.squeeze(0), targets, self.args.rollout_temperature, with_entropy
+            )
+        else:
+            log_probs, entropy = calculate_log_probs_and_entropy(
+                logits.squeeze(0),
+                targets,
+                get_parallel_state().tp.group,
+                with_entropy=with_entropy,
+                entropy_requires_grad=entropy_requires_grad,
+                chunk_size=self.chunk_size,
+                vocab_size=None,
+                temperature=self.args.rollout_temperature,
+                debug_unified_grad_fused_logprob=self.args.debug_unified_grad_fused_logprob,
+            )
+            log_probs = log_probs.squeeze(-1)
+        return self._gather_rows(log_probs), None if entropy is None else self._gather_rows(entropy)
 
     def _true_on_policy_score(self, logits, *, with_entropy):
         """The rollout engine's own log-prob kernel; entropy, for the logs only, from RowLogProb without a gradient."""

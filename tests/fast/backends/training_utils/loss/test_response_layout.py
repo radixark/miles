@@ -423,6 +423,7 @@ def _cp_worker(rank: int, world_size: int, port: int) -> None:
     # the policy loss scores through `score`; score centering through `map_logit_rows` and its side rows
     for loss_function, args, batch_of in (
         (policy_loss_function, _args(), lambda inputs: _batch(inputs, "policy_loss")),
+        (policy_loss_function, _args(entropy_coef=0.0), lambda inputs: _batch(inputs, "policy_loss")),
         (score_centering_loss_function, _score_centering_args(), _score_centering_batch),
     ):
         inputs = _inputs(args)
