@@ -1,8 +1,8 @@
 import torch
+from tests.ci.ci_register import register_cpu_ci
 
 from miles.backends.training_utils.weight_update.checksum_utils import hash_tensor_sha256
 from miles.backends.training_utils.weight_update.utils import record_lora_checksums
-from tests.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="stage-b-cpu", labels=["weight-update"])
 
