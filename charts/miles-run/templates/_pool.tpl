@@ -43,7 +43,10 @@ spec:
       spec:
         {{- include "miles-run.podDefaultsFor" (dict "context" $context "gated" $gated) | nindent 8 }}
         {{- if $role }}
+        {{- /* A CUDA IPC handle carries its creator's pid, and the driver refuses to open one whose pid
+               matches its own as "locally created": the trainer and its engine need one pid namespace. */}}
         hostIPC: true
+        hostPID: true
         {{- end }}
         {{- if $gated }}
         schedulingGates:
