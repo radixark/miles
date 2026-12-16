@@ -213,12 +213,23 @@ def test_the_launcher_carries_media_one_way(launcher):
 
 
 @pytest.mark.parametrize(
-    ("extra_args", "option"),
-    [("--max-seq-len 65536", "--max-seq-len"), ("--use-tis --rollout-max-response-len=4096", "--max-response-len")],
+    ("overrides", "option"),
+    [
+        ({"extra_args": "--max-seq-len 65536"}, "--max-seq-len"),
+        ({"extra_args": "--use-tis --rollout-max-response-len=4096"}, "--max-response-len"),
+        ({"extra_env_vars": "AGENT_MAX_INPUT_TOKENS=65536"}, "--max-seq-len"),
+        ({"extra_env_vars": '{"AGENT_MAX_OUTPUT_TOKENS": "4096"}'}, "--max-response-len"),
+    ],
 )
-def test_extra_args_cannot_change_what_the_agent_is_told_alone(launcher, extra_args, option):
+def test_overrides_cannot_tell_the_trainer_and_the_agent_different_limits(launcher, overrides, option):
     with pytest.raises(ValueError, match=f"pass the launcher's {option} instead"):
-        launcher(extra_args=extra_args)
+        launcher(**overrides)
+
+
+def test_other_extra_env_vars_still_reach_the_workers(launcher):
+    _, recorded = launcher(extra_env_vars="HARBOR_CUA_SETTLE_SEC=1.0")
+
+    assert recorded["extra_env_vars"]["AGENT_MAX_OUTPUT_TOKENS"] == "1024"
 
 
 def test_other_extra_args_come_last(launcher):

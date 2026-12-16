@@ -94,17 +94,24 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     miles_host_ip: str = os.environ.get("MILES_HOST_IP", "")
 
 
-# train.py flags whose value the launcher also hands the agent, so --extra-args may not set them on their own
-_SHARED_WITH_THE_AGENT = {"--max-seq-len": "--max-seq-len", "--rollout-max-response-len": "--max-response-len"}
+# what the launcher tells both the trainer and computer-1, so an override of one side alone is refused
+_SHARED_WITH_THE_AGENT = {
+    "--max-seq-len": "--max-seq-len",
+    "--rollout-max-response-len": "--max-response-len",
+    "AGENT_MAX_INPUT_TOKENS": "--max-seq-len",
+    "AGENT_MAX_OUTPUT_TOKENS": "--max-response-len",
+}
 
 
-def _check_extra_args(extra_args: str) -> None:
-    for token in shlex.split(extra_args):
-        flag = token.partition("=")[0]
-        if flag in _SHARED_WITH_THE_AGENT:
+def _check_overrides(args: ScriptArgs) -> None:
+    overrides = [("--extra-args", token.partition("=")[0]) for token in shlex.split(args.extra_args)] + [
+        ("--extra-env-vars", var) for var in command_utils.resolve_extra_env_vars({}, args)
+    ]
+    for option, name in overrides:
+        if name in _SHARED_WITH_THE_AGENT:
             raise ValueError(
-                f"--extra-args sets {flag}, which computer-1 must see too; pass the launcher's "
-                f"{_SHARED_WITH_THE_AGENT[flag]} instead"
+                f"{option} sets {name}, which the trainer and computer-1 must both see; pass the launcher's "
+                f"{_SHARED_WITH_THE_AGENT[name]} instead"
             )
 
 
@@ -139,7 +146,7 @@ def prepare(args: ScriptArgs):
 
 
 def execute(args: ScriptArgs):
-    _check_extra_args(args.extra_args)
+    _check_overrides(args)
     U = args.create_backend()
     run_dir = f"{args.output_dir}/{args.run_id}"
 
