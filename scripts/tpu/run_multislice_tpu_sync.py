@@ -26,6 +26,7 @@ Usage (run identically on every trainer and rollout host, setting role/index):
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -37,6 +38,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from collections.abc import Sequence
@@ -44,6 +46,7 @@ from dataclasses import dataclass
 
 import ray
 import torch.distributed as dist
+from huggingface_hub import snapshot_download
 
 try:
     from scripts.tpu.torchtitan_launch import _ENGINE_LIBTPU_ARGS, _TRAINER_LIBTPU_ARGS
@@ -259,51 +262,73 @@ def _strip_gke_tpu_env() -> dict[str, str]:
     return {var: os.environ.pop(var) for var in _GKE_TPU_ENV_VARS if var in os.environ}
 
 
-def _stage_model(src_dir: pathlib.Path, dst_dir: pathlib.Path, hf_id: str) -> None:
-    if (dst_dir / "config.json").exists():
-        return
-    dst_dir.parent.mkdir(parents=True, exist_ok=True)
-    if (src_dir / "config.json").exists():
-        shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
-        return
-    subprocess.run(["hf", "download", hf_id, "--local-dir", str(dst_dir)], check=True)
+def _check_model(directory: pathlib.Path) -> None:
+    """A config can be the first file copied. Check the index and every weight shard before use."""
+    index = directory / "model.safetensors.index.json"
+    shards = set(json.loads(index.read_text())["weight_map"].values()) if index.is_file() else {"model.safetensors"}
+    if not shards:
+        raise ValueError(f"Empty weight index in {directory}")
+    for name in ("config.json", *shards):
+        if not (directory / name).stat().st_size:
+            raise ValueError(f"Empty checkpoint file: {directory / name}")
 
 
-def _stage_dapo_data(src_dir: pathlib.Path, dst_dir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
-    train_file = dst_dir / "dapo-math-17k" / "dapo-math-17k.jsonl"
-    eval_file = dst_dir / "aime-2024" / "aime-2024.jsonl"
-    if train_file.exists() and eval_file.exists():
-        return train_file, eval_file
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    if (src_dir / "dapo-math-17k" / "dapo-math-17k.jsonl").exists():
-        shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
-        return train_file, eval_file
-    subprocess.run(
-        [
-            "hf",
-            "download",
-            "--repo-type",
-            "dataset",
-            "zhuzilin/dapo-math-17k",
-            "--local-dir",
-            str(dst_dir / "dapo-math-17k"),
-        ],
-        check=True,
-    )
-    subprocess.run(
-        ["hf", "download", "--repo-type", "dataset", "zhuzilin/aime-2024", "--local-dir", str(dst_dir / "aime-2024")],
-        check=True,
-    )
-    return train_file, eval_file
+def _stage_model(src_dir: pathlib.Path | None, dst_dir: pathlib.Path, hf_id: str) -> pathlib.Path:
+    if src_dir is None:
+        # The Hub cache resolves the repo and revision to an immutable snapshot and resumes partial downloads.
+        snapshot = pathlib.Path(snapshot_download(hf_id, cache_dir=dst_dir.parent / "hub"))
+        _check_model(snapshot)
+        return snapshot
+
+    _check_model(src_dir)
+    # Distinguish local sources and revisions without hashing hundreds of GB of checkpoint data.
+    source = hashlib.sha256(str(src_dir.resolve()).encode())
+    for path in sorted(src_dir.rglob("*")):
+        if path.is_file():
+            stat = path.stat()
+            source.update(f"{path.relative_to(src_dir)}:{stat.st_size}:{stat.st_mtime_ns}".encode())
+    target = dst_dir.with_name(f"{dst_dir.name}-{source.hexdigest()[:16]}")
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+            staged = pathlib.Path(tmp) / "model"
+            shutil.copytree(src_dir, staged)
+            _check_model(staged)
+            staged.rename(target)
+    _check_model(target)
+    return target
 
 
-def _with_dapo_answer_instruction(eval_file: pathlib.Path) -> pathlib.Path:
-    """The eval set with dapo-math's "Answer:" instruction, which --rm-type dapo grades."""
-    dst = eval_file.parent.parent / "aime-2024-dapo" / "aime-2024-dapo.jsonl"
-    if not dst.exists():
+def _stage_dataset(src_dir: pathlib.Path, dst_dir: pathlib.Path, name: str) -> pathlib.Path:
+    relative = pathlib.Path(name) / f"{name}.jsonl"
+    local = src_dir / relative
+    if local.is_file():
+        return local
+    path = dst_dir / relative
+    if not path.is_file():
+        subprocess.run(
+            ["hf", "download", "--repo-type", "dataset", f"zhuzilin/{name}", "--local-dir", str(path.parent)],
+            check=True,
+        )
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    return path
+
+
+def _stage_dapo_data(
+    src_dir: pathlib.Path, dst_dir: pathlib.Path, *, evaluate: bool, is_gdn: bool
+) -> tuple[pathlib.Path, pathlib.Path | None]:
+    train_file = _stage_dataset(src_dir, dst_dir, "dapo-math-17k")
+    if not evaluate:
+        return train_file, None
+    eval_file = _stage_dataset(src_dir, dst_dir, "aime-2024")
+    if is_gdn:
+        # The source can be read-only. Derive the small evaluation set in the writable staging area.
+        dst = dst_dir / "aime-2024-dapo" / "aime-2024-dapo.jsonl"
         tool = pathlib.Path(__file__).resolve().parents[2] / "tools" / "add_dapo_answer_instruction.py"
         subprocess.run([sys.executable, str(tool), "--src", str(eval_file), "--dst", str(dst)], check=True)
-    return dst
+        eval_file = dst
+    return train_file, eval_file
 
 
 def _wait_ray_nodes(address: str, *, num_nodes: int, timeout_s: float) -> None:
@@ -668,10 +693,11 @@ def main() -> None:
         _validate_trainer_topology(trainer_topo, num_trainer_hosts=num_trainer_hosts)
     slice_env = _strip_gke_tpu_env()
 
-    model_src = pathlib.Path(os.environ.get("MILES_MODEL_SRC_DIR", "/data/_no_model_src"))
+    model_src = os.environ.get("MILES_MODEL_SRC_DIR")
     data_src = pathlib.Path(os.environ.get("MILES_DATA_SRC_DIR", "/data/_no_data_src"))
-    model_dir = pathlib.Path("/data/models") / spec.model_dir_name
-    _stage_model(model_src, model_dir, hf_model_id)
+    model_dir = _stage_model(
+        pathlib.Path(model_src) if model_src else None, pathlib.Path("/data/models") / spec.model_dir_name, hf_model_id
+    )
 
     log_dir = output_dir / f"{role}_{host_idx}"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -754,9 +780,9 @@ def main() -> None:
             engine_urls.extend(json.loads(store.get(f"rollout_host_{r}_urls").decode()))
         _wait_ray_nodes(f"{my_ip}:6379", num_nodes=num_trainer_hosts, timeout_s=store_timeout_s)
 
-        train_data, eval_data = _stage_dapo_data(data_src, pathlib.Path("/data/dapo"))
-        if spec.is_gdn:
-            eval_data = _with_dapo_answer_instruction(eval_data)
+        train_data, eval_data = _stage_dapo_data(
+            data_src, pathlib.Path("/data/dapo"), evaluate=bool(eval_interval), is_gdn=spec.is_gdn
+        )
         sb_addrs = ",".join(f"{ip}:{30100 + c}" for ip in trainer_ips for c in range(8))
         trainer_libtpu = _TRAINER_LIBTPU_ARGS
         if spec.trainer_libtpu_extra:
@@ -877,7 +903,7 @@ def main() -> None:
             "--num-gpus-per-node",
             "8",
         ]
-        if eval_interval:
+        if eval_data is not None:
             cmd.extend(
                 [
                     "--eval-interval",
