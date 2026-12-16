@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
@@ -19,6 +20,7 @@ from miles.utils.function_registry import load_function
 
 if TYPE_CHECKING:
     from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
+    from miles.backends.training_utils.weight_update.weights_export import EngineWeightsWriter
 
 
 class WeightTransferProtocol(ABC):
@@ -40,6 +42,8 @@ class WeightTransferProtocol(ABC):
     # A sync that failed on one trainer cell can be sent again from another, whose protocol instance is new.
     # False for a protocol whose receivers cannot be brought back to a point a new sender knows.
     supports_sender_failover: ClassVar[bool] = True
+    # --save-engine-weights-format values this protocol writes itself; "hf" (the update's own buckets) needs none.
+    engine_weights_formats: ClassVar[tuple[str, ...]] = ()
     needs_base_resync_for_lora: bool = False
 
     def __init__(self, args: Namespace) -> None:
@@ -88,6 +92,11 @@ class WeightTransferProtocol(ABC):
 
     def after_engines_resumed(self) -> None:  # noqa: B027 — optional hook
         """Hook once the engines have applied every bucket and resumed generation."""
+
+    def engine_weights_writer(self, export_dir: Path, format: str) -> "EngineWeightsWriter":
+        """This rank's writer of an engine weights export in ``format``, one of ``engine_weights_formats``, for the
+        update about to run."""
+        raise NotImplementedError
 
     def pop_metrics(self) -> dict[str, float]:
         metrics, self.update_weight_metrics = self.update_weight_metrics, {}
