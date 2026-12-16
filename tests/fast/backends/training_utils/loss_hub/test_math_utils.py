@@ -1,7 +1,18 @@
 import pytest
 import torch
 
-from miles.backends.training_utils.loss.hub.math_utils import calculate_log_probs_and_entropy
+from miles.backends.training_utils.loss.hub.math_utils import calculate_log_probs_and_entropy, true_vocab_size
+
+
+@pytest.mark.parametrize("vocab_size", [-1, 0, 5])
+def test_true_vocab_size_rejects_invalid_bounds(vocab_size):
+    with pytest.raises(ValueError, match="vocabulary size"):
+        true_vocab_size(vocab_size, shard_width=2, tp_size=2)
+
+
+def test_true_vocab_size_counts_all_shards_and_excludes_padding():
+    assert true_vocab_size(None, shard_width=2, tp_size=2) == 4
+    assert true_vocab_size(3, shard_width=2, tp_size=2) == 3
 
 
 class TestCalculateLogProbsAndEntropy:
