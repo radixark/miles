@@ -404,9 +404,7 @@ class _EnginePlacement:
     node_rank: int
 
 
-def _engine_placements(
-    store: dist.TCPStore, *, host_idx: int, my_ip: str, tp_size: int
-) -> list[_EnginePlacement]:
+def _engine_placements(store: dist.TCPStore, *, host_idx: int, my_ip: str, tp_size: int) -> list[_EnginePlacement]:
     """Several engines on one host for TP < 8, or this host's node of an engine spanning tp_size // 8 hosts.
 
     The hosts of a multi-host engine are consecutive rollout host indices, which must be one ICI slice in
