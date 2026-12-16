@@ -47,11 +47,11 @@ Run these steps from a trusted checkout as a repository admin with GitHub CLI au
    python3 .github/scripts/check_ci_app_environments.py cleanup --cutover "${CUTOVER:?}"
    ```
 
-5. After the check passes, remove only the grants it reports.
-   - For `actions/organization-secrets`, have an organization owner remove **only** `radixark/miles` from the [selected repositories](https://docs.github.com/en/rest/actions/secrets#remove-selected-repository-from-an-organization-secret). If visibility is broader, first arrange an explicit list preserving other consumers. Keep the shared organization secret.
-   - For `actions/secrets`, run `gh secret delete CI_APP_PRIVATE_KEY --repo github.com/radixark/miles`.
+5. After the check passes, remove only the grants it reports. Each entry gives the scope and the current name `CI_APP_PRIVATE_KEY` or the legacy name `CI_COMMAND_APP_PRIVATE_KEY`.
+   - For each `actions/organization-secrets/NAME`, have an organization owner remove **only** `radixark/miles` from that secret's [selected repositories](https://docs.github.com/en/rest/actions/secrets#remove-selected-repository-from-an-organization-secret). If visibility is broader, first arrange an explicit list preserving other consumers. Keep the shared organization secret.
+   - For each `actions/secrets/NAME`, replace `NAME` with the reported secret name in `gh secret delete NAME --repo github.com/radixark/miles`.
 
-6. Run `python3 .github/scripts/check_ci_app_environments.py final` to verify both protected copies remain and neither broader scope supplies the key. If you rotated the App key, retire the old key only after checking all other consumers.
+6. Run `python3 .github/scripts/check_ci_app_environments.py final` to verify both environments have `CI_APP_PRIVATE_KEY` and neither broader scope supplies either name. If you rotated the App key, retire the old key only after checking all other consumers.
 
 ## Schedule and manual runs
 

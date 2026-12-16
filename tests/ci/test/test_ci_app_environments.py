@@ -14,6 +14,7 @@ register_cpu_ci(est_time=1, suite="stage-a-cpu", labels=[])
 
 SCRIPT = Path(__file__).resolve().parents[3] / ".github/scripts/check_ci_app_environments.py"
 KEY = {"name": "CI_APP_PRIVATE_KEY"}
+LEGACY_KEY = {"name": "CI_COMMAND_APP_PRIVATE_KEY"}
 CUTOVER = "2026-01-01T00:00:00Z"
 
 
@@ -60,20 +61,40 @@ def run(monkeypatch, *args):
     runpy.run_path(str(SCRIPT), run_name="__main__")
 
 
-@pytest.mark.parametrize("scope", ["actions/secrets", "actions/organization-secrets"])
-def test_migration_stages(api, monkeypatch, capsys, scope):
-    api[scope] = [{"name": "OTHER"}, KEY]
-    api["environments/release/secrets"] = []
+@pytest.mark.parametrize("secrets", [[], [LEGACY_KEY]])
+def test_environment_requires_current_key_after_policies(api, monkeypatch, secrets):
+    api["environments/release/secrets"] = secrets
     run(monkeypatch, "policies")
-    with pytest.raises(SystemExit, match="Missing CI_APP_PRIVATE_KEY in release"):
-        run(monkeypatch, "cleanup", "--cutover", CUTOVER)
-    api["environments/release/secrets"] = [KEY]
+    for args in [("cleanup", "--cutover", CUTOVER), ("final",)]:
+        with pytest.raises(SystemExit, match="Missing CI_APP_PRIVATE_KEY in release"):
+            run(monkeypatch, *args)
+
+
+@pytest.mark.parametrize("scope", ["actions/secrets", "actions/organization-secrets"])
+@pytest.mark.parametrize("key", [KEY, LEGACY_KEY])
+def test_migration_stages(api, monkeypatch, capsys, scope, key):
+    api[scope] = [{"name": "OTHER"}, key]
     run(monkeypatch, "cleanup", "--cutover", CUTOVER)
-    assert scope in capsys.readouterr().out
-    with pytest.raises(SystemExit, match=scope):
+    grant = f"{scope}/{key['name']}"
+    assert grant in capsys.readouterr().out
+    with pytest.raises(SystemExit, match=grant):
         run(monkeypatch, "final")
-    api[scope].remove(KEY)
+    api[scope].remove(key)
     run(monkeypatch, "final")
+
+
+def test_cleanup_and_final_list_every_grant(api, monkeypatch, capsys):
+    scopes = ("actions/secrets", "actions/organization-secrets")
+    for scope in scopes:
+        api[scope] = [KEY, LEGACY_KEY, {"name": "OTHER"}]
+    run(monkeypatch, "cleanup", "--cutover", CUTOVER)
+    with pytest.raises(SystemExit) as error:
+        run(monkeypatch, "final")
+    for message in (capsys.readouterr().out, str(error.value)):
+        for scope in scopes:
+            assert f"{scope}/CI_APP_PRIVATE_KEY" in message
+            assert f"{scope}/CI_COMMAND_APP_PRIVATE_KEY" in message
+        assert "OTHER" not in message
 
 
 @pytest.mark.parametrize("status", ["requested", "waiting", "pending", "queued", "in_progress"])
@@ -118,4 +139,4 @@ def test_partial_secret_list_fails_closed(monkeypatch):
     page = {"total_count": 2, "secrets": [{"name": "OTHER"}]}
     monkeypatch.setattr(subprocess, "check_output", lambda args: json.dumps([page]))
     with pytest.raises(SystemExit, match="Incomplete results"):
-        runpy.run_path(str(SCRIPT))["has_key"]("actions/secrets")
+        runpy.run_path(str(SCRIPT))["secret_names"]("actions/secrets")

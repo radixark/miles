@@ -7,6 +7,7 @@ from datetime import datetime
 from urllib.parse import urlencode
 
 KEY = "CI_APP_PRIVATE_KEY"
+LEGACY_KEY = "CI_COMMAND_APP_PRIVATE_KEY"
 REFS = {
     "publish": {("branch", "main")},
     "release": {("branch", "main"), ("branch", "release/*"), ("tag", "v*")},
@@ -31,8 +32,8 @@ def entries(path, field):
     return items
 
 
-def has_key(path):
-    return any(secret["name"] == KEY for secret in entries(path, "secrets"))
+def secret_names(path):
+    return {secret["name"] for secret in entries(path, "secrets")}
 
 
 def check_environment(name, expected_refs):
@@ -77,15 +78,19 @@ def main():
 
     for name, refs in REFS.items():
         check_environment(name, refs)
-        if args.stage != "policies" and not has_key(f"environments/{name}/secrets"):
+        if args.stage != "policies" and KEY not in secret_names(f"environments/{name}/secrets"):
             raise SystemExit(f"Missing {KEY} in {name}.")
 
     if args.stage == "cleanup":
         check_old_runs(args.cutover)
     if args.stage != "policies":
-        remaining = [scope for scope in ("actions/secrets", "actions/organization-secrets") if has_key(scope)]
+        remaining = [
+            f"{scope}/{name}"
+            for scope in ("actions/secrets", "actions/organization-secrets")
+            for name in sorted(secret_names(scope) & {KEY, LEGACY_KEY})
+        ]
         if remaining:
-            message = f"{KEY} still available through {', '.join(remaining)}."
+            message = f"App key still available through {', '.join(remaining)}."
             if args.stage == "final":
                 raise SystemExit(message)
             print(message)
