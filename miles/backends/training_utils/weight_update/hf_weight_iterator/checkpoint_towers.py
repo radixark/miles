@@ -18,6 +18,24 @@ def is_tower_key(name: str) -> bool:
     return name in _TOWER_TENSORS or any(part in _TOWERS for part in name.split(".")[:-1])
 
 
+def is_image_routing_bias_key(name: str) -> bool:
+    """DeepSeek-V4.1's per-layer image routing bias: frozen like a tower, but the trainer's router owns it."""
+    return name.startswith("layers.") and name.endswith(".ffn.gate.bias_vl")
+
+
+def checkpoint_weight_names(hf_checkpoint: str) -> list[str]:
+    """Checkpoint tensor names, from the index when it exists, else from every safetensors header in the directory."""
+    index_path = os.path.join(hf_checkpoint, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        with open(index_path) as f:
+            return list(json.load(f)["weight_map"])
+    names = []
+    for path in sorted(glob.glob(os.path.join(hf_checkpoint, "*.safetensors"))):
+        with safe_open(path, framework="pt", device="cpu") as f:
+            names += list(f.keys())
+    return names
+
+
 @functools.cache
 def _tower_keys_by_shard(hf_checkpoint: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
     index_path = os.path.join(hf_checkpoint, "model.safetensors.index.json")
