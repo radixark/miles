@@ -347,7 +347,24 @@ def _train_one_round_of_split_rollouts(rank: int, world_size: int, port: int) ->
         _check_one_round_of_split_rollouts(rank, world_size, global_batch_size)
 
 
-def _check_one_round_of_split_rollouts(rank: int, world_size: int, global_batch_size: int) -> None:
+def _train_one_round_filled_with_a_repeated_row(rank: int, world_size: int, port: int) -> None:
+    _init_dp(rank, world_size, port)
+    # three samples over half the token cap leave one of the two ranks a micro-batch short
+    _check_one_round_of_split_rollouts(
+        rank,
+        world_size,
+        global_batch_size=2,
+        first_sample=1,
+        use_dynamic_batch_size=True,
+        max_tokens_per_gpu=4,
+        sample_without_loss_has_no_gradient=True,
+    )
+
+
+def _check_one_round_of_split_rollouts(
+    rank: int, world_size: int, global_batch_size: int, *, first_sample: int = 0, **split_overrides
+) -> None:
+    lengths, rollout_ids = _SAMPLE_LENGTHS[first_sample:], _ROLLOUT_IDS[first_sample:]
     actor = _Provider()
     actor.args = make_args(
         loss_type="sft_loss",
@@ -360,22 +377,17 @@ def _check_one_round_of_split_rollouts(rank: int, world_size: int, global_batch_
         micro_batch_size=1,
     )
     generator = torch.Generator().manual_seed(0)
-    tokens = [torch.randint(_VOCAB_SIZE, (prompt + n,), generator=generator) for prompt, n in _SAMPLE_LENGTHS]
-    masks = [[1] * n for _, n in _SAMPLE_LENGTHS]
+    tokens = [torch.randint(_VOCAB_SIZE, (prompt + n,), generator=generator) for prompt, n in lengths]
+    masks = [[1] * n for _, n in lengths]
     data = {
         "tokens": tokens,
         "loss_masks": masks,
-        "response_lengths": [n for _, n in _SAMPLE_LENGTHS],
-        "rollout_ids": _ROLLOUT_IDS,
-        "rollout_mask_sums": _compute_rollout_mask_sums(_ROLLOUT_IDS, masks),
+        "response_lengths": [n for _, n in lengths],
+        "rollout_ids": rollout_ids,
+        "rollout_mask_sums": _compute_rollout_mask_sums(rollout_ids, masks),
     }
-    split_args = make_rollout_args(
-        global_batch_size=global_batch_size,
-        use_dynamic_batch_size=False,
-        micro_batch_size=1,
-        multi_lora=False,
-        balance_data=False,
-    )
+    split_overrides = dict(use_dynamic_batch_size=False, micro_batch_size=1, balance_data=False) | split_overrides
+    split_args = make_rollout_args(global_batch_size=global_batch_size, multi_lora=False, **split_overrides)
     model = torch.nn.Embedding(_VOCAB_SIZE, _VOCAB_SIZE)
     dist.broadcast(model.weight.data, src=0)
     step_grads, reported = [], []
@@ -409,13 +421,17 @@ def _check_one_round_of_split_rollouts(rank: int, world_size: int, global_batch_
 
     samples = [(t, torch.tensor(mask)) for t, mask in zip(tokens, masks, strict=True)]
     # _per_token_mean_nll of several samples is the token mean of their rollout
-    expected = (_per_token_mean_nll(model, samples[:3]) + _per_token_mean_nll(model, samples[3:])) / 2
+    expected = (_per_token_mean_nll(model, samples[:-1]) + _per_token_mean_nll(model, samples[-1:])) / 2
     torch.testing.assert_close(step_grads, [torch.autograd.grad(expected, model.weight)[0]])
     assert reported == pytest.approx([expected.item()])
 
 
 def test_per_sample_loss_is_the_mean_over_rollouts_however_many_samples_they_return():
     run_multiprocess(_train_one_round_of_split_rollouts)
+
+
+def test_a_row_repeated_to_fill_a_micro_batch_adds_nothing_to_the_step():
+    run_multiprocess(_train_one_round_filled_with_a_repeated_row)
 
 
 @pytest.mark.parametrize(

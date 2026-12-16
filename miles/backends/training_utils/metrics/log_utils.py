@@ -197,6 +197,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
         loss_masks = rollout_data["loss_masks"]
         total_lengths = rollout_data["total_lengths"]
         max_seq_lens = rollout_data.get("max_seq_lens", None)
+        filler_rows = rollout_data.get("filler_rows", ())
         # per-rollout-mean count share: scored rollouts / dp (None = legacy local count)
         rollout_count_share = None
         if (num_scored_rollouts := rollout_data.get("num_scored_rollouts")) is not None:
@@ -228,6 +229,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "num_score_only_microbatches",
                 "num_scored_rollouts",
                 "num_local_rows_per_step",
+                "filler_rows",
                 "n_adapters",
                 "adapter_slots",
                 "prompt_group_sizes",
@@ -270,10 +272,11 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                         per_rank_sum = tensor.mean() * cp_size * count
                     log_dict[key] = (per_rank_sum.item(), count)
                 else:
+                    # raw_reward holds the whole batch; every other list holds this shard's rows
+                    flat = val if key == "raw_reward" else [x for row, x in enumerate(val) if row not in filler_rows]
                     # Flatten nested lists (e.g. list of lists from async rollout)
-                    flat = val
                     if isinstance(val[0], (list, tuple)):
-                        flat = [x for sublist in val for x in sublist]
+                        flat = [x for sublist in flat for x in sublist]
                     # Skip non-numeric values (e.g. strings from async rollout metadata)
                     if flat and not isinstance(flat[0], (int, float)):
                         continue

@@ -73,6 +73,7 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "num_scored_rollouts": ValueSpec(codec="auto"),
     "trained_seq_lens": ValueSpec(codec="auto"),
     "num_local_rows_per_step": ValueSpec(codec="auto"),
+    "filler_rows": ValueSpec(codec="auto"),
 }
 
 
@@ -475,6 +476,7 @@ def split_train_data_by_dp_scheduled_raw(
         rollout_indices=data["rollout_ids"],
         rows_without_gradient=rows_without_gradient,
         score_rows_without_gradient=args.score_untrained_samples,
+        repeat_rows_to_align=_can_repeat_rows(args),
     )
     partitions = schedule.partitions
     trained_partitions = [
@@ -497,20 +499,36 @@ def split_train_data_by_dp_scheduled_raw(
         f"rows_without_gradient={len(rows_without_gradient)} "
         f"({sum(total_lengths[row] for row in rows_without_gradient)} tokens), "
         f"num_trained_rows={num_trained_rows}, num_trained_rollouts={schedule.num_trained_rollouts}, "
-        f"num_score_only_rows={num_scheduled_rows - num_trained_rows}"
+        f"num_score_only_rows={num_scheduled_rows - num_trained_rows}, "
+        f"num_filler_rows={sum(map(len, schedule.filler_rows))}"
     )
 
     shards = _package_shards(args, data, partitions)
     for rank, shard in enumerate(shards):
+        if filler_rows := schedule.filler_rows[rank]:
+            shard["filler_rows"] = filler_rows
+            for row in filler_rows:
+                shard["loss_masks"][row] = [0] * len(shard["loss_masks"][row])
         shard["num_microbatches"] = schedule.num_microbatches
         shard["micro_batch_indices"] = schedule.micro_batch_indices[rank]
         shard["num_rollouts"] = schedule.num_rollouts
         shard["num_trained_rollouts"] = schedule.num_trained_rollouts
         shard["num_score_only_microbatches"] = schedule.num_score_only_microbatches
         shard["num_scored_rollouts"] = schedule.num_scored_rollouts
-        if num_trained_rows < len(total_lengths):
+        if num_trained_rows != len(total_lengths):
             shard["trained_seq_lens"] = [total_lengths[row] for partition in trained_partitions for row in partition]
     return shards
+
+
+def _can_repeat_rows(args: Any) -> bool:
+    """Whether a row can train a second time, without its loss, and leave the update as it was."""
+    return (
+        args.sample_without_loss_has_no_gradient
+        # its returns refuse a row without loss
+        and args.advantage_estimator != "reinforce_plus_plus"
+        # both expect each row once
+        and not (args.enable_sample_ownership_checker or args.enable_witness)
+    )
 
 
 def _rows_without_gradient(args: Any, data: dict[str, Any]) -> frozenset[int]:

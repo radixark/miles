@@ -576,6 +576,40 @@ def test_store_rows_fill_the_inline_entries(monkeypatch, fake_plugin, qkv_format
     assert read_bytes == sum(n - 1 for n in lengths) * 2 * 2 * 4
 
 
+@pytest.mark.parametrize("indexer", [False, True], ids=["moe", "indexer"])
+def test_a_repeated_row_reads_its_store_rows_again(monkeypatch, fake_plugin, indexer):
+    """The DP schedule can repeat a sample in a micro-batch of its own."""
+    state = SimpleNamespace(cp=SimpleNamespace(size=1, rank=0), tp=SimpleNamespace(size=1, rank=0))
+    monkeypatch.setattr(parallel, "_parallel_state", state)
+    args = SimpleNamespace(
+        qkv_format="thd",
+        allgather_cp=False,
+        train_backend="megatron",
+        backend=SimpleNamespace(sequence_parallel=False),
+        data_pad_size_multiplier=1,
+        save_debug_train_data=None,
+    )
+    routes = [torch.arange(16, dtype=torch.int32).reshape(4, 2, 2), torch.arange(8).int().reshape(2, 2, 2) + 100]
+    column, objects = _stored(routes, indexer=indexer)
+    store, replay = _FakeOutputStore(objects), _Replay()
+    rollout_data = {
+        "routes": [column[0], column[1], column[0]],
+        "tokens": [torch.arange(5), torch.arange(3), torch.arange(5)],
+    }
+    _attach(
+        _manager([replay], indexer=indexer),
+        args=args,
+        data_iterator=[DataIterator(rollout_data, micro_batch_indices=[[0], [1], [2]])],
+        num_microbatches=[3],
+        rollout_data=rollout_data,
+        output_store=store,
+    )
+
+    first, other, repeated = replay.recorded
+    assert torch.equal(first, repeated) and not torch.equal(first[:2], other[:2])
+    assert torch.equal(first[:4], routes[0][:, 0])
+
+
 def test_the_read_slot_is_kept_across_steps_until_the_store_changes(monkeypatch, fake_plugin):
     args = SimpleNamespace(
         qkv_format="thd",

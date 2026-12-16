@@ -417,6 +417,7 @@ class TestOutputSnapshotReplay:
                 num_trained_rollouts=[1],
                 num_score_only_microbatches=0,
                 num_scored_rollouts=1,
+                filler_rows=[[]],
             ),
         )
         event_logger = EventLogger(log_dir=event_dir, source=SimpleProcessIdentity(component="rollout_executor"))

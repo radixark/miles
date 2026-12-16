@@ -140,17 +140,20 @@ def dump_scheduled_step(
     share_index: bool = False,
     rollout_ids: list[int | None] | None = None,
     leave_out_rows_without_gradient: bool = False,
+    max_tokens_per_gpu: int = 64,
+    dp_size: int = 2,
+    seed: int = 0,
 ) -> list[Sample]:
     """Dump one step of groups of two rollouts, rollout i returning ``samples_per_rollout[i]`` samples, split by the
     rollout-side DP schedule."""
     args = _make_args(dump_dir, num_prompts=len(rewards) // 2, n_samples_per_prompt=2)
     args.enable_witness = args.allow_partial_train_step = False
-    args.use_dynamic_batch_size, args.max_tokens_per_gpu, args.balance_by_flops = True, 64, False
+    args.use_dynamic_batch_size, args.max_tokens_per_gpu, args.balance_by_flops = True, max_tokens_per_gpu, False
     args.score_untrained_samples = False
-    args.sample_without_loss_has_no_gradient = leave_out_rows_without_gradient
+    args.sample_without_loss_has_no_gradient = True
     args.zero_advantage_has_no_gradient = leave_out_rows_without_gradient
 
-    rng, samples = random.Random(0), []
+    rng, samples = random.Random(seed), []
     for rollout, count in enumerate(samples_per_rollout):
         for _ in range(count):
             index = rollout if share_index else len(samples)
@@ -160,7 +163,7 @@ def dump_scheduled_step(
             samples.append(sample)
     save_debug_rollout_data(args, samples, rollout_id=0, evaluation=False)
     data = convert_samples_to_train_data(args, samples, {}, None, None)
-    config = make_train_parallel_config(dp_size=2, supports_precomputed_schedule=True)
+    config = make_train_parallel_config(dp_size=dp_size, supports_precomputed_schedule=True)
     for rank, shard in enumerate(split_train_data_by_dp(args, data, config)):
         shard = process_rollout_data_shard(args, shard)
         _apply_dummy_actor_columns(shard, torch.Generator().manual_seed(rank), with_entropy=True)

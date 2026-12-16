@@ -1294,6 +1294,57 @@ class TestSplitTrainDataByDpScheduled:
         assert shards[0]["num_rollouts"] == [8, 8]
 
 
+class TestStepsFilledWithRepeatedRows:
+    """Samples that each fill a micro-batch, one too few for the ranks to hold the same number."""
+
+    LENGTHS = [10, 7, 10, 9, 10]
+
+    def _split(self, **overrides) -> tuple[dict, list[dict]]:
+        data = _make_split_data(5, lengths=self.LENGTHS)
+        data["loss_masks"] = [[1] * response_length for response_length in data["response_lengths"]]
+        data["multimodal_inputs"] = [{"images": [f"/shared/{i}.png"]} for i in range(5)]
+        overrides = {"sample_without_loss_has_no_gradient": True, "multi_lora": False} | overrides
+        args = make_args(global_batch_size=5, use_dynamic_batch_size=True, max_tokens_per_gpu=10, **overrides)
+        config = make_train_parallel_config(dp_size=2, supports_precomputed_schedule=True)
+        return data, split_train_data_by_dp(args, data, config)
+
+    @pytest.mark.parametrize("balance_data", [False, True])
+    def test_the_shortest_row_repeats_without_its_loss(self, balance_data: bool):
+        data, shards = self._split(balance_data=balance_data)
+
+        assert [shard["num_microbatches"] for shard in shards] == [[3], [3]]
+        assert sorted(row for shard in shards for row in shard["partition"]) == [0, 1, 1, 2, 3, 4]
+        assert [len(shard.get("filler_rows", ())) for shard in shards].count(1) == 1
+        for shard in shards:
+            for position, row in enumerate(shard["partition"]):
+                is_filler = position in shard.get("filler_rows", ())
+                assert not is_filler or row == 1
+                assert shard["loss_masks"][position] == [0 if is_filler else 1] * data["response_lengths"][row]
+                for column in ("tokens", "multimodal_inputs", "sample_indices", "rollout_ids", "response_lengths"):
+                    assert shard[column][position] == data[column][row], column
+            assert (shard["num_rollouts"], shard["num_trained_rollouts"], shard["num_scored_rollouts"]) == (
+                [5],
+                [5],
+                5,
+            )
+            # the perf metrics count what the ranks forward
+            assert sorted(shard["trained_seq_lens"]) == [7, 7, 9, 10, 10, 10]
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"sample_without_loss_has_no_gradient": False},
+            {"enable_sample_ownership_checker": True},
+            {"enable_witness": True},
+            {"advantage_estimator": "reinforce_plus_plus"},
+        ],
+        ids=lambda overrides: next(iter(overrides)),
+    )
+    def test_a_run_that_cannot_take_a_repeated_row_still_stops(self, overrides: dict):
+        with pytest.raises(AssertionError, match="could only produce 5 micro-batches"):
+            self._split(**overrides)
+
+
 def test_delayed_dp_split_preserves_the_tinker_loss_vectors():
     """The tinker losses zip loss_weights / advantages / rollout_log_probs per
     datum; a key missing from the shard whitelist disappears silently and only

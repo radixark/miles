@@ -619,3 +619,57 @@ def test_score_only_rows_that_cannot_fill_every_rank_stay_unscored():
     assert len(_rows_of(schedule, micro_batches=slice(None, num_trained))) == 6
     assert len(_rows_of(schedule, micro_batches=slice(num_trained, None))) == 2
     assert schedule.num_score_only_microbatches == 1
+
+
+@pytest.mark.parametrize("balance", [{}, {"balance_data": True}, {"balance_by_flops": True}], ids=str)
+@pytest.mark.parametrize(
+    "num_rows,tp,num_filler_rows",
+    [
+        (5, make_tp(dp_size=2), 1),
+        (30, make_tp(dp_size=4), 2),
+        (5, make_tp(dp_size=2, vpp_size=2, microbatch_group_size_per_vp_stage=2), 3),
+        (6, make_tp(dp_size=2), 0),
+    ],
+)
+def test_repeated_rows_fill_a_step_whose_rows_each_fill_a_micro_batch(
+    quadratic_model_flops, balance, num_rows, tp, num_filler_rows
+):
+    """Two steps, whose shortest rows are the third of each."""
+    step_lengths = [10, 9, 7] + [10] * (num_rows - 3)
+
+    schedule = build_dp_schedule(
+        make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10, **balance),
+        tp,
+        step_lengths * 2,
+        global_batch_size=num_rows,
+        rollout_indices=list(range(2 * num_rows)),
+        repeat_rows_to_align=True,
+    )
+
+    num_microbatches = (num_rows + num_filler_rows) // tp.dp_size
+    assert schedule.num_microbatches == [num_microbatches] * 2
+    assert schedule.num_rollouts == schedule.num_trained_rollouts == [num_rows] * 2
+    real, repeated = [], []
+    for partition, micro_batches, filler_rows in zip(
+        schedule.partitions, schedule.micro_batch_indices, schedule.filler_rows, strict=True
+    ):
+        assert micro_batches == [[row] for row in range(2 * num_microbatches)]
+        real += [partition[row] for row in range(len(partition)) if row not in filler_rows]
+        repeated += [partition[row] for row in filler_rows]
+    assert sorted(real) == list(range(2 * num_rows))
+    assert sorted(repeated) == [2] * num_filler_rows + [num_rows + 2] * num_filler_rows
+
+
+def test_no_row_repeats_while_a_micro_batch_can_still_be_split():
+    schedule = build_dp_schedule(
+        make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=10),
+        make_tp(dp_size=2),
+        [10, 10, 5, 5],
+        global_batch_size=4,
+        rollout_indices=list(range(4)),
+        repeat_rows_to_align=True,
+    )
+
+    assert schedule.num_microbatches == [2]
+    assert schedule.filler_rows == [[], []]
+    assert sorted(row for partition in schedule.partitions for row in partition) == [0, 1, 2, 3]

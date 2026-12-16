@@ -176,6 +176,25 @@ def test_samples_left_out_of_training_keep_their_raw_reward(tmp_path):
     assert reader.step_aggregates()["reward_mean"].to_list() == [0.75]
 
 
+def test_a_row_repeated_to_fill_a_micro_batch_is_not_a_sample(tmp_path):
+    """Six samples that each fill a micro-batch at DP 4: the shortest repeats twice, without its loss."""
+    dump_scheduled_step(
+        tmp_path, samples_per_rollout=(4, 2), rewards=[0.0, 1.0], max_tokens_per_gpu=1, dp_size=4, seed=19
+    )
+    reader = DumpReader(tmp_path)
+    shards = [torch.load(path, weights_only=False)["rollout_data"] for path in reader._train_paths(0)]
+    rows = [
+        (int(sample_index), row in shard.get("filler_rows", ()))
+        for shard in shards
+        for row, sample_index in enumerate(shard["sample_indices"])
+    ]
+    (repeated,) = {sample_index for sample_index, is_filler in rows if is_filler}
+    assert rows.index((repeated, True)) < rows.index((repeated, False)), "the seed must put a repeat first"
+
+    assert reader.summary(0)["mean_abs_lp_diff"].null_count() == 0
+    assert any(reader.tokens(0, repeated)["loss_mask"])
+
+
 def test_eval_datasets_that_reuse_sample_indices_stay_apart(tmp_path):
     dump_dummy_run(tmp_path, steps=1)
     path = tmp_path / "rollout_data" / "eval_0.pt"

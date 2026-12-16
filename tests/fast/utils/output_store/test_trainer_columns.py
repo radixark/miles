@@ -95,6 +95,9 @@ def rollout(seed: int):
 
 
 def assert_same_column(store, inline, name, objects):
+    if isinstance(inline, int):
+        assert store == inline, name
+        return
     if is_segments_column(store):
         store = [read_rows(segments, objects) for segments in store]
     assert len(store) == len(inline), name
@@ -119,6 +122,10 @@ def test_store_shards_carry_the_inline_columns(seed):
         args, convert_samples_to_train_data(args, store, {}, None, None), dp_size=DP_SIZE
     )
 
+    assert_store_shards_match(args, store_shards, inline_shards, objects, mode)
+
+
+def assert_store_shards_match(args, store_shards, inline_shards, objects, mode):
     for inline_shard, store_shard in zip(inline_shards, store_shards, strict=True):
         calls = []
         maybe_materialize_store_plans(args, store_shard, store=FakeOutputStore(objects, calls))
@@ -134,6 +141,28 @@ def test_store_shards_carry_the_inline_columns(seed):
             assert all(set(names) <= {MASK_LENGTHS, MASK_TOKEN_IDS, MASK_SUPPORT_LOGPROBS} for _, names in requests)
             if mode == "selected":
                 assert all(MASK_SUPPORT_LOGPROBS not in names for _, names in requests)
+
+
+def test_a_repeated_row_reads_its_objects_like_the_row_it_repeats():
+    """An odd number of samples that each fill a micro-batch: two ranks need one of them twice."""
+    modes = set()
+    for seed in range(60):
+        args, inline, store, objects, mode = rollout(seed)
+        if len(inline) < 3:
+            continue
+        count = len(inline) - (len(inline) + 1) % 2
+        args.use_dynamic_batch_size, args.max_tokens_per_gpu, args.global_batch_size = True, 1, count
+        args.sample_without_loss_has_no_gradient, args.multi_lora = True, False
+        config = make_train_parallel_config(dp_size=DP_SIZE, supports_precomputed_schedule=True)
+        inline_shards, store_shards = (
+            split_train_data_by_dp(args, convert_samples_to_train_data(args, samples[:count], {}, None, None), config)
+            for samples in (inline, store)
+        )
+        if not any("filler_rows" in shard for shard in store_shards):
+            continue  # a fully masked sample was left out instead
+        assert_store_shards_match(args, store_shards, inline_shards, objects, mode)
+        modes.add((mode, args.use_rollout_routing_replay))
+    assert len(modes) == 4
 
 
 def test_a_shard_without_plans_is_left_alone():
