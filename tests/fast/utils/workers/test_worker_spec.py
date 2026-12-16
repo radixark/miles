@@ -85,6 +85,7 @@ def _make_launch_command_context(**overrides) -> LaunchCommandContext:
         gpu_ids=[],
         local_gpu_ids=[],
         self_addrs={"http": HostAndPort(host="127.0.0.1", port=8000)},
+        reachable_host="127.0.0.1",
         pool_addrs={},
     )
     kwargs.update(overrides)
@@ -214,6 +215,7 @@ class TestLaunchCommandContext:
             num_workers_per_cell=1,
             gpu_ids=[],
             self_addrs={"http": HostAndPort(host="127.0.0.1", port=8000)},
+            reachable_host="127.0.0.1",
             pool_addrs={},
         )
 
@@ -505,4 +507,5 @@ class TestLaunchCommandContextPoolAddrs:
                 gpu_ids=[],
                 local_gpu_ids=[],
                 self_addrs={"http": HostAndPort(host="127.0.0.1", port=8000)},
+                reachable_host="127.0.0.1",
             )

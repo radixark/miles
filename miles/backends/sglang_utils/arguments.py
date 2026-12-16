@@ -30,6 +30,7 @@ _SKIPPED_SERVER_ARGS = [
     "enable_return_routed_experts",
     "enable_return_indexer_topk",
     *SGLANG_OUTPUT_STORE_FIELDS,
+    "enable_routed_experts_forcing",
 ]
 
 # tp_size comes from --eval-num-gpus-per-engine, which also places the engines.
@@ -174,7 +175,11 @@ def validate_args(args):
         "which miles does not launch; use --sglang-attn-dp-size for attention DP"
     )
 
-    if sglang_attention_dp_enabled(attn_dp_size=args.sglang_attn_dp_size):
+    # An explicit engine load-balancing policy must receive requests without a router-selected DP rank.
+    if (
+        sglang_attention_dp_enabled(attn_dp_size=args.sglang_attn_dp_size)
+        and args.sglang_load_balance_method == "auto"
+    ):
         args.router_dp_aware = True
 
     if args.sglang_router_policy is None and args.use_session_server:

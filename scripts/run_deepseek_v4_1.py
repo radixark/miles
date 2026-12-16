@@ -22,8 +22,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
     lora_rank: int = 16
     lora_alpha: int = 32
     target_modules: str = "attn,mlp"
-    # native LoRA has no routed-expert adapter
-    exclude_modules: str = "*.ffn.experts.*"
+    # routed experts take shared-outer adapters only with --experts-shared-outer-loras
+    experts_shared_outer_loras: bool = False
+    exclude_modules: str | None = None
 
     hf_checkpoint: str | None = None
     data_dir: str = "/root/datasets"
@@ -95,6 +96,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
             self.rollout_num_gpus = self.rollout_num_nodes * self.num_gpus_per_node
         if self.rollout_max_response_len is None:
             self.rollout_max_response_len = 256 if self.task == "gsm8k" else 4096
+        if self.exclude_modules is None and not self.experts_shared_outer_loras:
+            self.exclude_modules = "*.ffn.experts.*"
 
     @property
     def megatron_model_type(self):
@@ -238,11 +241,14 @@ def _train(args: ScriptArgs):
     )
     lora_args = ""
     if is_lora:
+        exclude_arg = f'--exclude-modules "{args.exclude_modules}" ' if args.exclude_modules else ""
+        experts_arg = "--experts-shared-outer-loras " if args.experts_shared_outer_loras else ""
         lora_args = (
             f"--lora-rank {args.lora_rank} "
             f"--lora-alpha {args.lora_alpha} "
             f'--target-modules "{args.target_modules}" '
-            f'--exclude-modules "{args.exclude_modules}" '
+            f"{exclude_arg}"
+            f"{experts_arg}"
             "--no-gradient-accumulation-fusion "
             # host mirror of the rollout base, so releasing it does not re-ship the base every step
             "--lora-base-cpu-backup "

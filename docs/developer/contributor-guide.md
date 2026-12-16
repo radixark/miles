@@ -131,9 +131,11 @@ Current sentinels, so you know when you have walked into one:
 
 | File | Governing document |
 |---|---|
-| `.github/workflows/pr-test.yml`, `pr-test-rocm.yml` | `docs/developer/ci/00-stage.md`, `docs/developer/ci/01-label.md` |
+| `.github/workflows/pr-test.yml`, `pr-test-rocm.yml` | `docs/developer/ci/00-stage.md`, `docs/developer/ci/01-label.md`, and the workflow's page under `docs/developer/ci/platforms/` |
+| `.github/workflows/pr-test-tpu.yml` | `docs/developer/ci/platforms/tpu.md`, `docs/developer/ci/executors/kueue-jobset.md` |
+| `.github/workflows/_run-*.yml` | the executor's page under `docs/developer/ci/executors/` |
 | `.github/workflows/bot-bump-miles-version.yml`, `bot-cherry-pick.yml`, `release-*.yml` | `docs/developer/ci/04-release.md` |
-| `docker/build.py` | `docs/developer/ci/02-docker-build.md` |
+| `docker/build.py`, `.github/workflows/pr-test.yml` | `docs/developer/ci/02-docker-build.md` |
 | `tests/ci/metric_history/**` | `docs/developer/ci/03-metric-history-gate.md` |
 
 Grep for `doc-dev:` before editing anything under `.github/workflows/` or `docker/`. A
@@ -211,7 +213,7 @@ Precedence, when several sources disagree: a `workflow_dispatch` input wins, the
 PR-description line, then the default. For both CUDA and ROCm suites, a current PR
 image (`pr-<number>` or `pr-<number>-rocm10-mi35x`) outranks its corresponding body
 directive, including when a matching image is reused. A called workflow's
-`image_tag` also outranks these choices. See [image selection](/developer/ci/00-stage#shared-by-cuda-and-rocm).
+`image_tag` also outranks these choices. See [image selection](/developer/ci/02-docker-build#image-selection).
 
 ## PR conventions
 
@@ -236,8 +238,10 @@ Before marking a PR ready for review:
 - [ ] A change to a `doc-dev:` governed file updates its document in the same PR.
 - [ ] The PR description carries the CI directives your change needs.
 
-Commenting `/run-lint` on a PR runs the hooks in CI and pushes the autofixes back to your
-branch, which is the quick way out of a red `pre-commit` job.
+A new PR comment that starts with `/run-lint` runs the hooks in CI and pushes the autofixes
+back to your branch, which is the quick way out of a red `pre-commit` job. It runs only when
+the commenter has write access and the PR is open from a branch in this repository; on a
+fork PR, run `pre-commit run --all-files` yourself.
 
 ## Issue triage
 
@@ -258,7 +262,8 @@ suite, log line), so a maintainer can map it to a host.
 
 * **Quick questions:** the `#miles-rl` channel of the [SGLang Slack](https://slack.sglang.ai).
 * **Design discussions:** a GitHub Discussion, or an Issue labeled `discussion`.
-* **CI internals:** [Stage](/developer/ci/00-stage) (stages), [Labels](/developer/ci/01-label) (label
+* **CI internals:** [Stage](/developer/ci/00-stage) (stages), [Execution](/developer/ci/07-execution)
+  (platforms and executors), [Labels](/developer/ci/01-label) (label
   semantics), [Docker build](/developer/ci/02-docker-build) (images), and
   [Metric history & regression gate](/developer/ci/03-metric-history-gate) (metric gate).
   The CI rules for contributors are `.claude/rules/ci-test-registration.md` and

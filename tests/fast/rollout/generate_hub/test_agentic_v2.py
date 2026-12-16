@@ -8,6 +8,7 @@ from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 import miles.rollout.generate_hub.agentic_tool_call as agentic_tool_call
 from miles.ray.rollout.rollout_data_conversion import validate_compact_rollout_ids
 from miles.rollout.base_types import GenerateFnInput
+from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
 from miles.rollout.session.samples.codec import SamplesReply
 from miles.rollout.session.types import SessionServerInstance
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
@@ -43,6 +44,7 @@ def _generate_input(
             "custom_agent_function_path": "test.fake_agent",
             "custom_agent_function_mode": "inline",
             "max_seq_len": None,
+            "session_fit_max_seq_len": False,
             "partial_rollout": False,
             "use_session_server": "v2",
             "sglang": make_sglang_config(speculative_algorithm=speculative_algorithm),
@@ -76,9 +78,13 @@ def _session_metadata(spec_info=None):
 def _patch_agent(monkeypatch, tracer) -> list[str | None]:
     extra_keys: list[str | None] = []
 
-    async def fake_create(args, *, evaluation=False, sampling_params=None, extra_key=None):
+    async def fake_create(
+        args, *, evaluation=False, sampling_params=None, extra_key=None, priority=None, max_seq_len=None
+    ):
         tracer.evaluation = evaluation
         tracer.sampling_params = sampling_params
+        tracer.priority = priority
+        tracer.max_seq_len = max_seq_len
         extra_keys.append(extra_key)
         return tracer
 
@@ -132,6 +138,24 @@ async def test_a_max_seq_len_warns_once_that_miles_does_not_stop_the_agent(monke
 
 
 @pytest.mark.asyncio
+async def test_under_session_fit_max_seq_len_the_session_gets_the_sample_limit_and_no_warning(monkeypatch, caplog):
+    """The session fits turns to the tighter of --max-seq-len and the dataset's limit, so nothing to warn about."""
+    warn = agentic_tool_call._warn_max_seq_len_does_not_stop_the_agent
+    monkeypatch.setattr(agentic_tool_call, warn.__name__, functools.cache(warn.__wrapped__))
+    sample = Sample(status=Sample.Status.COMPLETED, response_length=1, tokens=[1])
+    tracer = _Tracer(SamplesReply(samples=[sample], session_metadata={}, empty_reason=None))
+    _patch_agent(monkeypatch, tracer)
+    generate_input = _generate_input(max_seq_len=8192, session_fit_max_seq_len=True)
+    generate_input.sample.max_seq_len = 4096
+
+    with caplog.at_level(logging.WARNING, logger=agentic_tool_call.__name__):
+        await agentic_tool_call.generate(generate_input)
+
+    assert tracer.max_seq_len == 4096
+    assert "does not stop the agent" not in caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("input_rollout_id", "expected_rollout_id"), [(None, 7), (11, 11)])
 async def test_success_assigns_shared_rollout_id_to_v2_leaves(monkeypatch, input_rollout_id, expected_rollout_id):
     leaves = [
@@ -179,6 +203,21 @@ async def test_empty_reply_returns_aborted_list(monkeypatch, empty_reason):
     assert output.samples[0] is not generate_input.sample
     assert output.samples[0].status == Sample.Status.ABORTED
     assert SESSION_ROLLOUT_METRICS_KEY not in output.samples[0].metadata
+
+
+@pytest.mark.asyncio
+async def test_a_forcing_refused_session_aborts_its_sample_and_carries_the_count(monkeypatch):
+    """The count rides the aborted sample to where the rollout drops its group."""
+    session_metadata = {FORCING_REFUSED_TURNS_KEY: 2}
+    reply = SamplesReply(samples=[], session_metadata=session_metadata, empty_reason="routing_replay_forcing_refused")
+    _patch_agent(monkeypatch, _Tracer(reply))
+    generate_input = _generate_input(use_session_server=True)
+
+    output = await agentic_tool_call.generate(generate_input)
+
+    assert output.samples.status == Sample.Status.ABORTED
+    assert output.samples.metadata[FORCING_REFUSED_TURNS_KEY] == 2
+    assert FORCING_REFUSED_TURNS_KEY not in generate_input.sample.metadata
 
 
 @pytest.mark.asyncio
@@ -259,7 +298,7 @@ class TestSessionServerInstancesValidation:
         """generate() raises the documented AssertionError when session_server_instances is null or empty, without creating a tracer."""
         created_for: list[object] = []
 
-        async def fake_create(args, *, evaluation=False, sampling_params=None, extra_key=None):
+        async def fake_create(args, *, evaluation=False, sampling_params=None, extra_key=None, priority=None):
             created_for.append(args)
             return _empty_tracer()
 
@@ -295,6 +334,29 @@ class TestRadixCacheExtraKey:
         await agentic_tool_call.generate(_generate_input())
 
         assert extra_keys == [None]
+
+
+class TestRequestPriority:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("priority", [0, 5])
+    async def test_generate_forwards_sample_request_priority_to_session(self, monkeypatch, priority):
+        tracer = _empty_tracer()
+        _patch_agent(monkeypatch, tracer)
+        generate_input = _generate_input()
+        generate_input.sample.request_priority = priority
+
+        await agentic_tool_call.generate(generate_input)
+
+        assert tracer.priority == priority
+
+    @pytest.mark.asyncio
+    async def test_unset_request_priority_forwards_none_to_session(self, monkeypatch):
+        tracer = _empty_tracer()
+        _patch_agent(monkeypatch, tracer)
+
+        await agentic_tool_call.generate(_generate_input())
+
+        assert tracer.priority is None
 
 
 @pytest.mark.asyncio

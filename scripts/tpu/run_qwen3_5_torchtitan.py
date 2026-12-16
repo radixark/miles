@@ -120,7 +120,8 @@ _MODELS: dict[str, TitanTpuModel] = {
         titan_fp8_filter_fqns=_27B_TITAN_FP8_FILTER,
         rollout_args=_ROLLOUT_ARGS,
         eval_data=_EVAL_DATA,
-        train_args=_HOST_OPTIMIZER,
+        # fp32 params and grads in HBM, AdamW on the host: ~94.9 of 103 GB peak at --seq-length 8192
+        train_args=_HOST_OPTIMIZER + "--titan-params-on-device ",
     ),
 }
 

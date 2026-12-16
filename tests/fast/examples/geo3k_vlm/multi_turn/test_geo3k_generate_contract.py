@@ -343,3 +343,46 @@ async def test_an_observation_whose_media_leaves_no_room_is_rolled_back(
     assert sample.response_length == 1
     assert sample.multimodal_inputs == {"images": ["a.png"]}
     assert sample.status == Sample.Status.TRUNCATED
+
+
+@pytest.mark.parametrize("request_priority", [None, 0, 5])
+async def test_inference_step_forwards_request_priority_when_set(
+    monkeypatch: pytest.MonkeyPatch, request_priority: int | None
+) -> None:
+    sample = Sample(prompt="", tokens=[1, 2], request_priority=request_priority)
+    output = {"text": "answer", "meta_info": {"finish_reason": {"type": "stop"}}}
+    post = AsyncMock(return_value=output)
+    monkeypatch.setattr(rollout, "post", post)
+
+    await rollout._run_inference_step(
+        "url", sample, {}, None, None, args=SimpleNamespace(num_layers=2, use_rollout_routing_replay=False)
+    )
+
+    payload = post.call_args.args[1]
+    if request_priority is None:
+        assert "priority" not in payload
+    else:
+        assert payload["priority"] == request_priority
+
+
+def test_an_inline_media_observation_carries_its_data_url_to_the_engine() -> None:
+    data_url = "data:image/png;base64," + pybase64.b64encode(b"png bytes").decode()
+    observation = {"role": "user", "content": [{"type": "image", "image": data_url}]}
+    env = SimpleNamespace(
+        step=Mock(return_value=("obs", False, {})), format_observation=Mock(return_value=observation)
+    )
+    tokenizer = SimpleNamespace(encode=Mock(return_value=[30, 31]), bos_token_id=None)
+    args = SimpleNamespace(
+        apply_chat_template=False,
+        apply_chat_template_kwargs=None,
+        multimodal_token_space_processing=True,
+        shared_media_dir=None,
+        inline_media=True,
+    )
+
+    prompt_ids, image_data, multimodal_inputs, _, done = rollout._process_env_step(
+        env, "answer", tokenizer, None, args, {}
+    )
+
+    assert (prompt_ids, done) == ([30, 31], False)
+    assert image_data == [data_url] and multimodal_inputs == {"images": [data_url]}

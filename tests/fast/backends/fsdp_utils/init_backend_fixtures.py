@@ -54,6 +54,11 @@ def init_backend_capture(
     monkeypatch.setattr(dist, "get_rank", lambda: 1)
     monkeypatch.setattr(dist, "get_world_size", lambda: 2)
     monkeypatch.setattr(dist, "barrier", lambda **kwargs: None)
+
+    def all_gather_object(output: list, obj: Any, **kwargs: Any) -> None:
+        output[:] = [obj] * len(output)
+
+    monkeypatch.setattr(dist, "all_gather_object", all_gather_object)
     monkeypatch.setattr(dist, "broadcast", lambda *args, **kwargs: None)
     monkeypatch.setattr(distributed_utils, "GLOO_GROUP", object())
     monkeypatch.setattr(torch.cuda, "current_device", lambda: torch.device("cpu"))

@@ -341,7 +341,7 @@ def _resolve_lora_targets(args, hf_config) -> list[str]:
         )
     else:
         layout = get_hf_lora_targets(hf_config.to_dict())
-        hf_targets = exclude_hf_lora_targets(expand_hf_lora_targets(targets, layout), exclusions)
+        hf_targets = exclude_hf_lora_targets(expand_hf_lora_targets(targets, layout), exclusions, reject_partial=True)
     return hf_targets
 
 

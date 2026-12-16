@@ -33,22 +33,30 @@ jobs:
   build-and-publish:
     if: github.repository == 'radixark/miles'
     runs-on: ["docker-build"]
+    environment: release
     timeout-minutes: 240
     steps:
       - name: Resolve version and ref
         id: resolve
         shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_REF: ${{ github.event.inputs.ref }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-            REF="${{ github.event.inputs.ref }}"
-            [ -z "$REF" ] && REF="v${VERSION}"
+            VERSION="$INPUT_VERSION"
+            REF="${INPUT_REF:-v${VERSION}}"
           else
             VERSION="${GITHUB_REF_NAME#v}"
             REF="${GITHUB_REF_NAME}"
           fi
           if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then
             echo "::error::Invalid version: $VERSION"
+            exit 1
+          fi
+          # The approval prompt shows the dispatch ref, not this input; publish only the version's own tag.
+          if [[ "$REF" != "v${VERSION}" ]]; then
+            echo "::error::ref must be the release tag v${VERSION}, got: $REF"
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"

@@ -156,6 +156,7 @@ def expected_request(
     return_routed_experts: bool = False,
     return_indexer_topk: bool = False,
     extra_key: str | None = None,
+    priority: int | None = None,
 ) -> dict:
     result = {
         "input_ids": input_ids,
@@ -166,6 +167,8 @@ def expected_request(
     }
     if extra_key is not None:
         result["extra_key"] = extra_key
+    if priority is not None:
+        result["priority"] = priority
     return result
 
 
@@ -295,6 +298,30 @@ class TestRadixCacheExtraKey:
                 expected_request(S.SECOND_PROMPT_TOKEN_IDS, extra_key=extra_key),
             ]
         assert [s.kv_cache_namespace for s in listify(result.sample)] == ["train:-:7"]
+
+
+class TestRequestPriority:
+    @pytest.mark.parametrize("priority", [0, 5])
+    def test_every_turn_of_a_sample_carries_its_request_priority(self, variant, generation_env, priority):
+        """Both turns of a multi-turn sample send the same priority and the sample keeps it."""
+        generation_env.mock_server.process_fn = TwoTurnStub.process_fn
+
+        S = TwoTurnStub
+        sample = make_sample(prompt=S.PROMPT)
+        sample.request_priority = priority
+        result = _run_generate(variant, generation_env, sample)
+
+        if is_agentic_variant(variant):
+            assert _strip_pretokenized(result.requests) == [
+                expected_openai_request(S.OPENAI_MESSAGES_FIRST_TURN, priority=priority),
+                expected_openai_request(S.OPENAI_MESSAGES_SECOND_TURN_FROM_CLIENT, priority=priority),
+            ]
+        else:
+            assert result.requests == [
+                expected_request(S.FIRST_PROMPT_TOKEN_IDS, priority=priority),
+                expected_request(S.SECOND_PROMPT_TOKEN_IDS, priority=priority),
+            ]
+        assert [s.request_priority for s in listify(result.sample)] == [priority]
 
 
 class TestExitConditions:
@@ -644,12 +671,14 @@ class TestRoutedExpertsMultiTurn:
 
         first_routed_experts = make_routed_experts(first_prompt_token_ids, S.FIRST_RESPONSE)
         second_routed_experts = make_routed_experts(second_prompt_token_ids, S.SECOND_RESPONSE)
+        # Under the default retract too, the second turn asks only for the rows after the first turn's (additional R3).
+        second_turn_start = len(first_routed_experts)
 
         def process_fn(prompt: str) -> ProcessResult:
             if prompt == S.FIRST_PROMPT:
                 text, routed_experts = S.FIRST_RESPONSE, first_routed_experts
             elif prompt == S.SECOND_PROMPT:
-                text, routed_experts = S.SECOND_RESPONSE, second_routed_experts
+                text, routed_experts = S.SECOND_RESPONSE, second_routed_experts[second_turn_start:]
             else:
                 raise ValueError(f"Unexpected prompt: {prompt}")
             return ProcessResult(
@@ -671,10 +700,14 @@ class TestRoutedExpertsMultiTurn:
                 assert req["no_stop_trim"] is False
                 assert req["return_routed_experts"] is True
                 assert "input_ids" in req
+            assert result.requests[1]["routed_experts_start_len"] == second_turn_start
         else:
             assert result.requests == [
                 expected_request(S.FIRST_PROMPT_TOKEN_IDS, return_routed_experts=True),
-                expected_request(S.SECOND_PROMPT_TOKEN_IDS, return_routed_experts=True),
+                {
+                    **expected_request(S.SECOND_PROMPT_TOKEN_IDS, return_routed_experts=True),
+                    "routed_experts_start_len": second_turn_start,
+                },
             ]
 
         sample = result.sample[-1] if isinstance(result.sample, list) else result.sample
@@ -686,28 +719,48 @@ class TestRoutedExpertsMultiTurn:
         np.testing.assert_array_equal(sample.rollout_routed_experts, second_routed_experts)
         assert len(sample.tokens) - 1 == second_routed_experts.shape[0]
 
-    @pytest.mark.parametrize("variant", ["multi_turn"])
     @pytest.mark.parametrize(
         "generation_env",
-        [
-            {
-                "args_kwargs": {
-                    "use_rollout_routing_replay": True,
-                    "num_layers": 2,
-                    "extra_argv": ["--pause-generation-mode", "in_place"],
-                }
-            }
-        ],
+        [{"args_kwargs": {"use_rollout_routing_replay": True, "num_layers": 2, "generate_max_turns": 1}}],
         indirect=True,
     )
-    def test_second_turn_requests_only_new_rows(self, variant, generation_env):
-        """Outside `retract`, the second turn asks only for the rows the sample does not hold."""
+    # The agentic variant's session records no observation after the last turn.
+    @pytest.mark.parametrize("variant", ["multi_turn"])
+    # zstd keeps the capturer's narrow dtype, uint8 up to 256 experts, which cannot hold -1
+    @pytest.mark.parametrize(("encoding", "dtype"), [(BASE64_INT32, np.int32), (ZSTD, np.uint8)])
+    def test_turn_limit_after_a_tool_call_pads_the_observation_rows(self, variant, generation_env, encoding, dtype):
+        S = TwoTurnStub
+        num_layers, moe_router_topk = generation_env.args.num_layers, 4
+        rows = len(S.FIRST_PROMPT_TOKEN_IDS) + token_len(S.FIRST_RESPONSE) - 1
+        routed_experts = (np.arange(1, rows * num_layers * moe_router_topk + 1) % 128).astype(dtype)
+        routed_experts = routed_experts.reshape(rows, num_layers, moe_router_topk)
+        generation_env.mock_server.process_fn = lambda _: ProcessResult(
+            text=S.FIRST_RESPONSE,
+            finish_reason="stop",
+            meta_info=ProcessResultMetaInfo(routed_experts=RoutedExpertsEncoder(encoding).encode(routed_experts)),
+        )
+
+        sample = _run_generate(variant, generation_env, make_sample(prompt=S.PROMPT)).sample
+
+        # The rollout ends on the tool observation, which no forward ran.
+        observation = np.full((token_len(S.FIRST_TOOL_RESPONSE), num_layers, moe_router_topk), -1)
+        np.testing.assert_array_equal(sample.rollout_routed_experts, np.concatenate((routed_experts, observation)))
+        sample.validate()
+
+    @pytest.mark.parametrize("variant", ["multi_turn"])
+    @pytest.mark.parametrize(
+        "generation_env", [{"args_kwargs": {"use_rollout_routing_replay": True, "num_layers": 2}}], indirect=True
+    )
+    def test_second_turn_fills_the_padded_observation_rows(self, variant, generation_env):
+        """The second turn's forward fills the rows padded for the first turn's tool observation.
+
+        The rows end in the engine's narrow dtype again, not the padding's signed one.
+        """
         S = TwoTurnStub
         num_layers, moe_router_topk = generation_env.args.num_layers, 4
         num_rows = len(S.SECOND_PROMPT_TOKEN_IDS) + token_len(S.SECOND_RESPONSE) - 1
-        rows = np.arange(num_rows * num_layers * moe_router_topk, dtype=np.int32).reshape(
-            num_rows, num_layers, moe_router_topk
-        )
+        rows = (np.arange(num_rows * num_layers * moe_router_topk) % 128).astype(np.uint8)
+        rows = rows.reshape(num_rows, num_layers, moe_router_topk)
         first_rows = len(S.FIRST_PROMPT_TOKEN_IDS) + token_len(S.FIRST_RESPONSE) - 1
 
         def process_fn(prompt: str) -> ProcessResult:
@@ -718,21 +771,17 @@ class TestRoutedExpertsMultiTurn:
             return ProcessResult(
                 text=text,
                 finish_reason="stop",
-                meta_info=ProcessResultMetaInfo(routed_experts=RoutedExpertsEncoder().encode(routed)),
+                meta_info=ProcessResultMetaInfo(routed_experts=RoutedExpertsEncoder(ZSTD).encode(routed)),
             )
 
         generation_env.mock_server.process_fn = process_fn
         result = _run_generate(variant, generation_env, make_sample(prompt=S.PROMPT), DEFAULT_SAMPLING_PARAMS)
 
-        assert result.requests == [
-            expected_request(S.FIRST_PROMPT_TOKEN_IDS, return_routed_experts=True),
-            {
-                **expected_request(S.SECOND_PROMPT_TOKEN_IDS, return_routed_experts=True),
-                "routed_experts_start_len": first_rows,
-            },
-        ]
+        assert result.requests[1]["routed_experts_start_len"] == first_rows
         sample = result.sample[-1] if isinstance(result.sample, list) else result.sample
         np.testing.assert_array_equal(sample.rollout_routed_experts, rows)
+        assert sample.rollout_routed_experts.dtype == np.uint8
+        sample.validate()
 
 
 _AGENTIC_VARIANTS = ["agentic_tool_call"]

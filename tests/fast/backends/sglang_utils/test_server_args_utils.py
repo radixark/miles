@@ -115,6 +115,7 @@ def _server_args(
         dist_init_addr=dist_init_addr,
         nccl_port=20031,
         host="10.0.0.1",
+        reachable_host="10.0.0.1",
         port=30000,
         worker_type=worker_type,
         disaggregation_bootstrap_port=disaggregation_bootstrap_port,
@@ -153,6 +154,14 @@ class TestServerArgsToArgv:
         argv = server_args_to_argv(_server_args())
         for flag in ("--trust-remote-code", "--model-path", "--host", "--port", "--device"):
             assert argv.count(flag) == 1
+
+    def test_an_explicit_none_moe_a2a_backend_is_rendered(self):
+        """Keep an explicit all-reduce selection distinct from the unspecified backend."""
+        server_args = _server_args()
+        server_args["moe_a2a_backend"] = "none"
+        argv = server_args_to_argv(server_args)
+        assert argv[argv.index("--moe-a2a-backend") + 1] == "none"
+        _assert_roundtrips(server_args)
 
     def test_an_unspecified_device_renders_the_auto_detected_accelerator(self, monkeypatch):
         """An unset low-level device renders the accelerator chosen by ServerArgs instead of the text None."""
@@ -358,7 +367,7 @@ def _scalar_candidates(*, action: argparse.Action, default_value: object) -> lis
     if action.type in (str, None):
         return ["other-sweep-value" if default_value == "sweep-value" else "sweep-value"]
 
-    return [1, "sweep-value", 1.0]
+    return [1, "sweep-value", 1.0, True]
 
 
 def test_the_sweep_leaves_the_environment_as_it_found_it():
