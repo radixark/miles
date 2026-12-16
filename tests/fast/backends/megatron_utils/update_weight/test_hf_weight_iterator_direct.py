@@ -223,12 +223,17 @@ class TestSpreadAcrossReplicas:
         iterator = object.__new__(HfWeightIteratorDirect)
         iterator.args = None
         iterator.placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, spread_across_replicas=True)
-        iterator._non_expert_batches = [["a", "b"], ["c", "d", "e"]]
+        iterator._non_expert_batches = [
+            [SimpleNamespace(name=name) for name in batch] for batch in (["a", "b"], ["c", "d", "e"])
+        ]
         iterator._expert_batches = []
         iterator._replica_rank = replica_rank
         iterator._replica_spread = direct_module.ReplicaSpread(2, [])
         iterator._replica_of_param = {}
         iterator._pending_pieces = {}
+        # one TP group holds both replicas, on global ranks 10 and 11
+        iterator._rank_of_tp_replica = {0: 10, 1: 11}
+        self.gathered_to = gathered_to = []
 
         def convert(named_params):
             for name, param in named_params:
@@ -239,10 +244,20 @@ class TestSpreadAcrossReplicas:
         monkeypatch.setattr(
             direct_module,
             "_materialize_non_expert_batch",
-            lambda args, names, weights, gather_pp: [
-                (name, torch.zeros(self._SIZES[name], dtype=torch.uint8)) for name in names
+            lambda args, infos, weights, gather_pp: [
+                (info.name, torch.zeros(self._SIZES[info.name], dtype=torch.uint8)) for info in infos
             ],
         )
+
+        def gather_to_ranks(args, infos, weights, yielding_ranks):
+            gathered_to.extend(zip([info.name for info in infos], yielding_ranks, strict=True))
+            return [
+                (info.name, torch.zeros(self._SIZES[info.name], dtype=torch.uint8))
+                for info, rank in zip(infos, yielding_ranks, strict=True)
+                if rank == 10 + replica_rank
+            ]
+
+        monkeypatch.setattr(direct_module, "_gather_non_expert_batch_to_ranks", gather_to_ranks)
         monkeypatch.setattr(direct_module.dist, "get_rank", lambda: replica_rank)
         monkeypatch.setattr(
             direct_module,
@@ -267,6 +282,8 @@ class TestSpreadAcrossReplicas:
             assert self._names(iterator) == first_pass
             # from the second pass on a replica converts only what it yields
             assert converted == [(replica_rank, name.removeprefix("hf.")) for name in first_pass]
+            # and every tensor is gathered to the rank of the replica that yields it, the same on both replicas
+            assert self.gathered_to == [("a", 10), ("b", 11), ("c", 11), ("d", 11), ("e", 11)]
             yielded[replica_rank] = first_pass
 
         assert yielded == {0: ["hf.a"], 1: ["hf.b", "hf.c", "hf.d", "hf.e"]}
@@ -276,19 +293,14 @@ class TestSpreadAcrossReplicas:
         """Inkling builds shared_w2 from every shared expert's fc2: a replica holding only some of them never
         builds it, and from the second pass on the engines would keep the first pass's tensor."""
         piece = "module.module.decoder.layers.0.mlp.shared_experts.experts.{}.linear_fc2.weight".format
-        sizes = {piece(0): 2, "big": 8, piece(1): 2}
+        self._SIZES = {piece(0): 2, "big": 8, piece(1): 2}
         yielded = {}
         for replica_rank in (0, 1):
             iterator = self._replica(monkeypatch, replica_rank, towers=[], converted=[])
-            iterator._non_expert_batches = [[piece(0), "big"], [piece(1)]]
+            iterator._non_expert_batches = [
+                [SimpleNamespace(name=name) for name in batch] for batch in ([piece(0), "big"], [piece(1)])
+            ]
             monkeypatch.setattr(iterator, "_convert_to_hf_param_units", _shared_w2_converter())
-            monkeypatch.setattr(
-                direct_module,
-                "_materialize_non_expert_batch",
-                lambda args, names, weights, gather_pp: [
-                    (name, torch.zeros(sizes[name], dtype=torch.uint8)) for name in names
-                ],
-            )
             self._names(iterator)
             yielded[replica_rank] = self._names(iterator)
 
@@ -312,3 +324,75 @@ class TestSpreadAcrossReplicas:
 
         with pytest.raises(AssertionError, match="every rank yields its share"):
             list(iterator._iter_hf_param_units(None, materialize=False))
+
+
+class TestGatherToTheYieldingRank:
+    """Two ranks of one TP group, global ranks 10 and 11; each holds half of every sharded param."""
+
+    _SHARDED = {"tensor_model_parallel": True, "parallel_mode": None, "partition_dim": 0, "partition_stride": 1}
+    _UNSHARDED = {"tensor_model_parallel": False, "parallel_mode": None, "partition_dim": -1, "partition_stride": 1}
+
+    def _infos(self):
+        return [
+            SimpleNamespace(name="decoder.layers.0.self_attention.linear_qkv.weight", attrs=self._SHARDED),
+            SimpleNamespace(name="decoder.layers.0.self_attention.linear_proj.weight", attrs=self._SHARDED),
+            SimpleNamespace(name="decoder.final_layernorm.weight", attrs=self._UNSHARDED),
+            SimpleNamespace(name="decoder.layers.1.self_attention.linear_qkv.weight", attrs=self._SHARDED),
+        ]
+
+    def _run(self, monkeypatch: pytest.MonkeyPatch, rank: int, yielding_ranks: list):
+        """What ``rank`` returns, the params it loaded, and the gathers it joined as (dst, receives)."""
+        loaded: list[str] = []
+        gathers: list[tuple[int, bool]] = []
+
+        class _Weights:
+            def __getitem__(self, name):
+                loaded.append(name)
+                return torch.full((1, 2), float(rank))
+
+        def gather(tensor, gather_list, dst, group, async_op):
+            assert group == "tp" and async_op
+            gathers.append((dst, gather_list is not None))
+            if gather_list is not None:
+                for peer, partition in enumerate(gather_list):
+                    partition.fill_(10.0 + peer)
+            return SimpleNamespace(wait=lambda: None)
+
+        monkeypatch.setattr(direct_module, "monkey_patch_torch_reductions", lambda: None)
+        monkeypatch.setattr(direct_module, "reach_fault_hook", lambda _name: None)
+        monkeypatch.setattr(
+            direct_module, "get_parallel_state", lambda: SimpleNamespace(tp=SimpleNamespace(size=2, group="tp"))
+        )
+        monkeypatch.setattr(direct_module.torch.cuda, "current_device", lambda: "cpu")
+        monkeypatch.setattr(direct_module.torch.cuda, "synchronize", lambda: None)
+        monkeypatch.setattr(direct_module.dist, "get_rank", lambda: rank)
+        monkeypatch.setattr(direct_module.dist, "gather", gather)
+
+        named_params = direct_module._gather_non_expert_batch_to_ranks(None, self._infos(), _Weights(), yielding_ranks)
+        return named_params, loaded, gathers
+
+    def test_only_the_yielding_rank_receives_and_returns_a_param(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        qkv0, proj0, norm, qkv1 = (info.name for info in self._infos())
+        # the last param is yielded by a replica outside this TP group
+        yielding_ranks = [10, 11, 11, None]
+
+        on_10, loaded_10, gathers_10 = self._run(monkeypatch, 10, yielding_ranks)
+        on_11, loaded_11, gathers_11 = self._run(monkeypatch, 11, yielding_ranks)
+
+        assert [name for name, _ in on_10] == [qkv0]
+        assert [name for name, _ in on_11] == [proj0, norm]
+        # the shards are joined in TP order along the partition dim
+        assert on_10[0][1].tolist() == [[10.0, 10.0], [11.0, 11.0]]
+        # an unsharded param is the yielding rank's own copy
+        assert on_11[1][1].tolist() == [[11.0, 11.0]]
+        # both ranks join the same gathers in the same order; only the destination allocates
+        assert gathers_10 == [(10, True), (11, False)]
+        assert gathers_11 == [(10, False), (11, True)]
+        # a rank loads its shard of what the group gathers, and an unsharded param only where it is yielded
+        assert loaded_10 == [qkv0, proj0]
+        assert loaded_11 == [qkv0, proj0, norm]
+
+    def test_a_batch_yielded_outside_the_tp_group_costs_it_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        named_params, loaded, gathers = self._run(monkeypatch, 10, [None, None, None, None])
+
+        assert (named_params, loaded, gathers) == ([], [], [])
