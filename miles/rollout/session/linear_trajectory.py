@@ -11,7 +11,11 @@ from miles.rollout.session.errors import (
     TokenizationError,
     TruncatedGenerationError,
 )
-from miles.rollout.session.request_args import PreparedChatRequest, prepare_chat_request
+from miles.rollout.session.request_args import (
+    PreparedChatRequest,
+    chat_template_errors_as_validation_errors,
+    prepare_chat_request,
+)
 from miles.rollout.session.store_refs import SessionStoreRefs
 from miles.rollout.session.token_space import rebuild_placeholder_token_ids
 from miles.rollout.session.types import SessionRecord
@@ -234,14 +238,15 @@ class LinearTrajectory:
             sampling_defaults=self.sampling_defaults,
             sampling_support_replay=self.sampling_support_replay,
         )
-        prepared.body["input_ids"] = self._render_token_ids(
-            request_messages,
-            checkpoint_index=checkpoint_index,
-            template_args=prepared.template_args,
-            tito_tokenizer=tito_tokenizer,
-            allow_truncated_continuation=config.allow_truncated_continuation,
-            message_matcher=matcher,
-        )
+        with chat_template_errors_as_validation_errors():
+            prepared.body["input_ids"] = self._render_token_ids(
+                request_messages,
+                checkpoint_index=checkpoint_index,
+                template_args=prepared.template_args,
+                tito_tokenizer=tito_tokenizer,
+                allow_truncated_continuation=config.allow_truncated_continuation,
+                message_matcher=matcher,
+            )
         self._rollback_to_checkpoint(checkpoint_index)
         return prepared
 
