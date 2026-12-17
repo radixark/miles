@@ -26,6 +26,7 @@ Policy = Literal["Qwen3.5-35B-A3B", "Qwen3.5-122B-A10B", "Qwen3.5-397B-A17B", "D
 @dataclass
 class PrunedArgs(ScriptArgs):
     model_name: Policy = "Qwen3.5-35B-A3B"
+    recipe: Literal["two_step", "smoke"] = "two_step"
 
     @property
     def model(self) -> TitanTpuModel:
