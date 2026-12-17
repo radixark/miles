@@ -110,6 +110,35 @@ def test_first_sync_loads_and_later_syncs_replace_the_adapter(reload_protocol):
     assert load["expected_checksums"].keys() == received.keys()
 
 
+def test_ipc_source_controls_only_its_own_engine(reload_protocol, monkeypatch):
+    protocol, engine, _ = reload_protocol
+    peer = _Engine()
+    monkeypatch.setattr(lora_reload.dist, "get_world_size", lambda group=None: 2 if group is None else 1)
+    protocol.connect(
+        rollout_engines=[engine, peer],
+        engine_gpu_counts=[1, 1],
+        engine_gpu_offsets=[0, 1],
+        engine_cell_ids=["engine", "peer"],
+        parallel_state=SimpleNamespace(),
+        placement=protocol.required_placement,
+        selector="all",
+    )
+    events = []
+
+    def record(event, updaters):
+        events.append((event, [u.cell_id for u in updaters]))
+
+    monkeypatch.setattr(lora_reload, "maybe_pause_engines", lambda args, us: record("pause", us))
+    monkeypatch.setattr(lora_reload, "maybe_resume_engines", lambda args, us: record("resume", us))
+    monkeypatch.setattr(lora_reload, "set_weight_version", lambda us, version: record(version, us))
+
+    _sync(protocol, _adapter(0), 7)
+
+    assert events == [("pause", ["engine"]), (7, ["engine"]), ("resume", ["engine"])]
+    assert [call[0] for call in engine.calls] == ["load"]
+    assert not peer.calls
+
+
 def test_a_base_tensor_is_rejected(reload_protocol):
     protocol, _, _ = reload_protocol
     with pytest.raises(AssertionError, match="non-adapter"):

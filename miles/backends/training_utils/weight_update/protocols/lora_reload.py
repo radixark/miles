@@ -78,6 +78,8 @@ class UpdateLoraFromTensorsReload(UpdateWeightFromTensor):
             selector,
         )
         assert not self.needs_base_resync_for_lora, "the adapter reload sync carries no base weights"
+        if self.is_sender:
+            self._ipc_cell_id = engine_cell_ids[rollout_engines.index(self._ipc_engine)]
         self._adapter.clear()
 
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
@@ -99,16 +101,18 @@ class UpdateLoraFromTensorsReload(UpdateWeightFromTensor):
         dist.gather_object(
             serialized, object_gather_list=per_rank, dst=self._ipc_gather_src, group=self._ipc_gather_group
         )
-        if is_src:
-            self._reload(per_rank, checksums=_checksums(adapter) if self.args.check_lora_weight_equal else None)
-            self._engine_has_adapter = True
-            set_weight_version(list(self.cell_updaters_of_cell_id.values()), weight_version)
-        # every rank's tensors back the IPC handles until the engine has copied them
-        dist.barrier(group=self._ipc_gather_group)
+        try:
+            if is_src:
+                checksums = _checksums(adapter) if self.args.check_lora_weight_equal else None
+                self._reload(per_rank, weight_version=weight_version, checksums=checksums)
+        finally:
+            # Every rank's tensors back the IPC handles until the engine has copied them.
+            dist.barrier(group=self._ipc_gather_group)
         del payload, bucket, adapter
 
-    def _reload(self, per_rank: list[str], *, checksums: dict[str, str] | None) -> None:
-        cell_updaters = list(self.cell_updaters_of_cell_id.values())
+    def _reload(self, per_rank: list[str], *, weight_version: int, checksums: dict[str, str] | None) -> None:
+        # Each IPC source owns one engine. Another source may still be loading its adapter.
+        cell_updaters = [self.cell_updaters_of_cell_id[self._ipc_cell_id]]
         start = time.perf_counter()
         maybe_pause_engines(self.args, cell_updaters)
         try:
@@ -132,6 +136,8 @@ class UpdateLoraFromTensorsReload(UpdateWeightFromTensor):
                 ]
             )
             check_weight_sync_results(result, is_lora=True)
+            self._engine_has_adapter = True
+            set_weight_version(cell_updaters, weight_version)
         finally:
             maybe_resume_engines(self.args, cell_updaters)
         total_s = time.perf_counter() - start
