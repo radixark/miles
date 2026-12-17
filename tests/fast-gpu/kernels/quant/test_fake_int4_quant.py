@@ -23,11 +23,13 @@ def _reference(x: torch.Tensor, block: tuple[int, int], sym: bool) -> tuple[torc
     if sym:
         scale = (blocks.abs().amax(dim=2, keepdim=True) * (1 / 7)).clamp(min=1e-5)
         zero = torch.zeros_like(scale)
+        codes = torch.round(blocks / scale)
     else:
         low, high = blocks.aminmax(dim=2, keepdim=True)
         scale = ((high - low) * (1 / 15)).clamp(min=1e-5)
         zero = (-torch.round(low / scale)).clamp(0, 15)
-    out = (torch.round(blocks / scale) + zero).unflatten(2, (block_m, block_n)).transpose(1, 2).reshape(x.shape)
+        codes = (torch.round(blocks / scale) + zero).clamp(0, 15)
+    out = codes.unflatten(2, (block_m, block_n)).transpose(1, 2).reshape(x.shape)
     return out.to(x.dtype), scale.squeeze(2).to(x.dtype), zero.squeeze(2).to(x.dtype)
 
 
@@ -39,6 +41,8 @@ def test_fake_int4_quant_matches_reference(block, sym, dtype):
     rows, cols = 3 * block[0], 11 * block[1]
     x = torch.randn(rows, cols, device="cuda", dtype=dtype) * torch.logspace(-3, 3, cols, device="cuda").to(dtype)
     x[: block[0], : block[1]] = 0
+    # max == -min here puts max / scale and the zero point both at 7.5, which round up to 8 each
+    x[-1, -1], x[-block[0], -block[1]] = 10240, -10240
     out, scale, zero = fake_int4_quant_cuda.fake_int4_quant_cuda(x, block, sym)
     want_out, want_scale, want_zero = _reference(x, block, sym)
     torch.testing.assert_close(out, want_out, rtol=0, atol=0)

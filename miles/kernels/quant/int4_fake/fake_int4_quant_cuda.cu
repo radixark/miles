@@ -86,7 +86,7 @@ void int4_quant_1x32_kernel(
             scale = fmaxf((block_max - block_min) * ASYM_CONS, 1e-5f);
             zero = fminf(fmaxf(-rintf(block_min / scale), 0.0f), 15.0f);
             
-            val = rintf(val / scale) + zero;
+            val = fminf(fmaxf(rintf(val / scale) + zero, 0.0f), 15.0f);
         }
         
         if (col < N) {
@@ -152,7 +152,7 @@ void int4_quant_32x1_kernel(
             scale = fmaxf((block_max - block_min) * ASYM_CONS, 1e-5f);
             zero = fminf(fmaxf(-rintf(block_min / scale), 0.0f), 15.0f);
             
-            val = rintf(val / scale) + zero;
+            val = fminf(fmaxf(rintf(val / scale) + zero, 0.0f), 15.0f);
         }
         
         if (row < end_row) {
@@ -239,7 +239,7 @@ __global__ void int4_quant_common_kernel(
                 if (sym) {
                     val = rintf(val / scale);
                 } else {
-                    val = rintf(val / scale) + zero;
+                    val = fminf(fmaxf(rintf(val / scale) + zero, 0.0f), 15.0f);
                 }
                 
                 out[row * stride_om + col * stride_on] = static_cast<scalar_t>(val);
