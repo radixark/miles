@@ -14,7 +14,7 @@ Roles (run one command per host role; export the same `SGLANG_ADMIN_API_KEY` on 
     with `MILES_RAY_NODE_RANK`, and blocks.
   * `train`: run on trainer head host (rank 0); starts Ray (or uses `MILES_SCRIPT_EXTERNAL_RAY=1`),
     waits for all trainer hosts' devices when `--num-nodes > 1`, and submits `train.py` (or
-    `train_async.py` with `--fully-async`). Note: when `MILES_SCRIPT_EXTERNAL_RAY=1`, `InfoActor` reads
+    `train_async.py` with `--fully-async`). Note: when `MILES_SCRIPT_EXTERNAL_RAY=1`, Miles reads
     `MILES_RAY_NODE_RANK` from each node's already-running raylet process, so every trainer host must
     export `MILES_RAY_NODE_RANK=<0..num_nodes-1>` (matching `--trainer-hosts` order, head = `0`) before
     `ray start`.
@@ -612,12 +612,19 @@ def _wait_for_head_port(args: ScriptArgs) -> None:
     raise TimeoutError(f"Timed out waiting for Ray head {head_ip}:6379 after 300s")
 
 
-def _wait_for_ray_gpus(args: ScriptArgs, expected_gpus: int) -> None:
-    """The head reports only its own devices until workers join, and a job submitted then gets fewer nodes."""
+def _wait_for_ray_tpu_nodes(args: ScriptArgs, expected_nodes: int) -> None:
+    """Wait for ``expected_nodes`` alive Ray nodes advertising ``TPU`` (chip vs TensorCore count varies)."""
     U = args.create_backend()
+    probe = (
+        "python3 -c 'import logging, ray; "
+        'ray.init(address="auto", logging_level=logging.ERROR, log_to_driver=False); '
+        'print(sum(1 for n in ray.nodes() if n.get("Alive") and n.get("Resources", {}).get("TPU", 0) > 0))'
+        "' 2>/dev/null || true"
+    )
     for _ in range(120):
-        if f"{expected_gpus}.0 GPU" in U.exec_command_cpu("ray status 2>/dev/null || true", capture_output=True):
-            print(f"[ray] cluster ready: {expected_gpus} GPUs")
+        lines = U.exec_command_cpu(probe, capture_output=True).splitlines()
+        if lines and (count := lines[-1].strip()).isdigit() and int(count) >= expected_nodes:
+            print(f"[ray] cluster ready: {count} TPU nodes")
             break
         U.exec_command_cpu("sleep 5")
     # Submit either way: the job's own resource error names the shortfall, and this leaves it in the log.
@@ -669,7 +676,6 @@ def worker(args: ScriptArgs) -> None:
         "unset TPU_VISIBLE_CHIPS TPU_CHIPS_PER_HOST_BOUNDS TPU_HOST_BOUNDS && "
         f"export PYTHONUNBUFFERED=1 MILES_RAY_NODE_RANK={node_rank} && "
         f"ray start --address={head_ip}:6379 "
-        f"--num-gpus={args.num_gpus_per_node} "
         "--disable-usage-stats "
         "--block"
     )
@@ -694,7 +700,6 @@ def train(args: ScriptArgs) -> None:
     global_bs = rollout_bs * n_samples
     num_nodes = args.effective_num_nodes
     total_rollout_gpus = len(engine_addrs) * args.effective_tp_size
-    total_trainer_gpus = num_nodes * args.num_gpus_per_node
 
     os.environ["MASTER_ADDR"] = head_ip  # backend-parity-exempt: the Ray backend reads it here
     os.environ["MILES_RAY_NODE_RANK"] = "0"  # backend-parity-exempt: ray start on this host reads it
@@ -800,7 +805,7 @@ def train(args: ScriptArgs) -> None:
         f"{args.extra_args} "
     )
 
-    before_submit = (lambda: _wait_for_ray_gpus(args, total_trainer_gpus)) if num_nodes > 1 else None
+    before_submit = (lambda: _wait_for_ray_tpu_nodes(args, num_nodes)) if num_nodes > 1 else None
     U.execute_train(
         train_args=train_args,
         num_gpus_per_node=args.num_gpus_per_node,

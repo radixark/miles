@@ -427,17 +427,16 @@ class _FakeNonGpuPG:
 
 class TestNonGpuPlacementGroups:
     @staticmethod
-    def _patch_tpu_ray(monkeypatch, *, nodes: list[dict], platform_key: str = "TPU") -> None:
-        monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", platform_key)
-        monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: True)
-        monkeypatch.setattr(placement_group_module.ray, "nodes", lambda: nodes)
-
-    @staticmethod
     def _patch_non_gpu_pg_ray(
-        monkeypatch, *, nodes: list[dict], bundles_to_node_id: dict[int, str]
+        monkeypatch,
+        *,
+        nodes: list[dict],
+        bundles_to_node_id: dict[int, str],
+        node_ranks: list[str | None] | None = None,
     ) -> tuple[list[tuple[list[dict], str]], _FakeNonGpuPG]:
         created_bundles: list[tuple[list[dict], str]] = []
         fake_pg = _FakeNonGpuPG()
+        monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: True)
         monkeypatch.setattr(
             placement_group_module,
             "placement_group",
@@ -450,13 +449,24 @@ class TestNonGpuPlacementGroups:
             lambda pg: {"bundles_to_node_id": bundles_to_node_id},
         )
         monkeypatch.setattr(placement_group_module.ray, "nodes", lambda: nodes)
+        monkeypatch.setattr(
+            placement_group_module,
+            "_get_node_rank",
+            SimpleNamespace(
+                options=lambda *, scheduling_strategy: SimpleNamespace(
+                    remote=lambda idx=scheduling_strategy.placement_group_bundle_index: (
+                        None if node_ranks is None else node_ranks[idx]
+                    )
+                )
+            ),
+        )
         return created_bundles, fake_pg
 
     @staticmethod
     def _record_non_gpu_create(monkeypatch) -> list[tuple[int, str, int]]:
         calls: list[tuple[int, str, int]] = []
 
-        def _fake(num_devices, *, resource_key, bundle_size, alive_resources=None):
+        def _fake(num_devices, *, resource_key, bundle_size):
             calls.append((num_devices, resource_key, bundle_size))
             return placement_group_module.PlacementGroupInfo(
                 pg="pg-tpu",
@@ -524,72 +534,43 @@ class TestNonGpuPlacementGroups:
         )
         return args
 
-    @pytest.mark.parametrize(
-        ("platform_key", "nodes", "expected"),
-        [
-            ("GPU", [{"Alive": True, "Resources": {"GPU": 8}}], "GPU"),
-            # Real GKE RayCluster shape: CPU-only head node + zero-TPU node alongside native TPU workers.
-            (
-                "TPU",
-                [
-                    {"Alive": True, "Resources": {"CPU": 12}},
-                    {"Alive": True, "Resources": {"TPU": 0.0, "CPU": 12}},
-                    {"Alive": True, "Resources": {"TPU": 4.0, "CPU": 48}},
-                ],
-                "TPU",
-            ),
-            # No GPU nodes alive: stay on the platform key so whole-slice placement requires alive TPU hosts.
-            ("TPU", [{"Alive": True, "Resources": {"CPU": 12}}], "TPU"),
-            # Legacy single-host TPU launcher (`ray start --head --num-gpus 4`) advertises GPUs only.
-            ("TPU", [{"Alive": True, "Resources": {"GPU": 4, "CPU": 48}}], "GPU"),
-            # Legacy launcher where Ray also auto-detects TPU alongside explicit --num-gpus on the same node.
-            ("TPU", [{"Alive": True, "Resources": {"GPU": 8, "TPU": 4, "CPU": 48}}], "GPU"),
-            # Dead TPU-only node must not cause a legacy GPU+TPU node to be rejected as a mixed cluster.
-            (
-                "TPU",
-                [
-                    {"Alive": False, "Resources": {"TPU": 8}},
-                    {"Alive": True, "Resources": {"GPU": 8, "TPU": 4}},
-                ],
-                "GPU",
-            ),
-        ],
-    )
-    def test_resolve_accelerator_resource(self, monkeypatch, platform_key, nodes, expected):
-        self._patch_tpu_ray(monkeypatch, nodes=nodes, platform_key=platform_key)
-
-        resource, _ = placement_group_module._resolve_accelerator_resource()
-        assert resource == expected
-
-    def test_resolve_accelerator_resource_rejects_mixed_gpu_and_native_tpu_cluster(self, monkeypatch):
-        """A cluster mixing GPU nodes with native TPU-only nodes is rejected rather than heuristically routed."""
-        self._patch_tpu_ray(
-            monkeypatch,
-            nodes=[
-                {"Alive": True, "Resources": {"GPU": 8}},
-                {"Alive": True, "Resources": {"TPU": 8}},
-            ],
-        )
-
-        with pytest.raises(ValueError, match="mixes GPU nodes with native TPU-only nodes"):
-            placement_group_module._resolve_accelerator_resource()
-
-    def test_resolve_accelerator_resource_auto_inits_ray_when_needed(self, monkeypatch):
-        """ray.nodes() does not auto-init Ray, so resolving non-GPU resources initializes it first."""
+    def test_create_non_gpu_placement_group_auto_inits_ray_when_needed(self, monkeypatch):
+        """ray.nodes() does not auto-init Ray, so creating a non-GPU PG initializes it first."""
         events: list[str] = []
-        monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", "TPU")
-        monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: bool(events))
+        nodes = [{"NodeID": "node-0", "NodeManagerAddress": "10.4.0.8", "Alive": True, "Resources": {"TPU": 4}}]
+        self._patch_non_gpu_pg_ray(monkeypatch, nodes=nodes, bundles_to_node_id={0: "node-0"})
+        monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: "init" in events)
         monkeypatch.setattr(placement_group_module.ray, "init", lambda: events.append("init"))
-        monkeypatch.setattr(
-            placement_group_module.ray,
-            "nodes",
-            lambda: (events.append("nodes"), [{"Alive": True, "Resources": {"TPU": 8}}])[1],
-        )
+        monkeypatch.setattr(placement_group_module.ray, "nodes", lambda: (events.append("nodes"), nodes)[1])
 
-        resource, alive_resources = placement_group_module._resolve_accelerator_resource()
-        assert resource == "TPU"
-        assert alive_resources == [{"TPU": 8}]
-        assert events == ["init", "nodes"]
+        info = placement_group_module._create_non_gpu_placement_group(4, resource_key="TPU", bundle_size=4)
+        assert info.resource == "TPU"
+        assert events == ["init", "nodes", "nodes"]
+
+    def test_create_non_gpu_placement_group_orders_by_node_rank_and_skips_single_bundle_probe(self, monkeypatch):
+        """Multi-bundle PGs honor MILES_RAY_NODE_RANK numerically; single-bundle PGs skip rank probes."""
+        nodes = [
+            {"NodeID": f"node-{i}", "NodeManagerAddress": f"10.4.0.{i + 1}", "Alive": True, "Resources": {"TPU": 4}}
+            for i in range(3)
+        ]
+        self._patch_non_gpu_pg_ray(monkeypatch, nodes=nodes[:1], bundles_to_node_id={0: "node-0"})
+        monkeypatch.setattr(
+            placement_group_module,
+            "_get_node_rank",
+            SimpleNamespace(options=lambda **kw: pytest.fail("single-bundle PG should not probe node ranks")),
+        )
+        placement_group_module._create_non_gpu_placement_group(4, resource_key="TPU", bundle_size=4)
+
+        # Bundle IPs are ascending while node ranks put bundle 2 (rank 0) < bundle 0 (rank 2) < bundle 1 (rank 10).
+        self._patch_non_gpu_pg_ray(
+            monkeypatch,
+            nodes=nodes,
+            bundles_to_node_id={i: f"node-{i}" for i in range(3)},
+            node_ranks=["2", "10", "0"],
+        )
+        info = placement_group_module._create_non_gpu_placement_group(12, resource_key="TPU", bundle_size=4)
+        assert info.pg_reordered_bundle_indices == [2] * 4 + [0] * 4 + [1] * 4
+        assert info.pg_reordered_gpu_ids == list(range(4)) * 3
 
     def test_create_non_gpu_placement_group_spreads_whole_slices_and_assigns_local_ids(self, monkeypatch):
         """Non-GPU placement groups strictly spread whole-slice bundles, map nodes from GCS, and sort by node IP."""
@@ -634,6 +615,8 @@ class TestNonGpuPlacementGroups:
             ),
             # A cluster that overrides the TPU resource to the device count.
             ([{"CPU": 12.0}, {"TPU": 8.0, "CPU": 48.0}, {"TPU": 8.0, "CPU": 48.0}], 8.0),
+            # Coexisting legacy --num-gpus on a real TPU host is ignored in favor of native TPU.
+            ([{"GPU": 8.0, "TPU": 4.0, "CPU": 48.0}, {"GPU": 8.0, "TPU": 4.0, "CPU": 48.0}], 4.0),
         ],
     )
     def test_create_non_gpu_placement_group_reserves_what_each_host_advertises(
@@ -672,12 +655,19 @@ class TestNonGpuPlacementGroups:
                 ],
                 r"No alive Ray node advertises TPU; start the TPU hosts first",
             ),
+            (
+                [
+                    {"Alive": True, "Resources": {"GPU": 4.0, "CPU": 48.0}},
+                ],
+                r"legacy --num-gpus fake-GPU mode has been removed",
+            ),
         ],
     )
     def test_create_non_gpu_placement_group_rejects_missing_or_mixed_host_amounts(
         self, monkeypatch, nodes, error_match
     ):
         """Whole-host bundles fail fast when no alive host advertises TPU or hosts advertise differing amounts."""
+        monkeypatch.setattr(placement_group_module.ray, "is_initialized", lambda: True)
         monkeypatch.setattr(
             placement_group_module,
             "placement_group",
@@ -702,8 +692,8 @@ class TestNonGpuPlacementGroups:
                 num_devices, resource_key="TPU", bundle_size=bundle_size
             )
 
-    def test_create_placement_groups_routes_tpu_legacy_gpu_and_zero_devices(self, monkeypatch):
-        """TPU clusters route to whole-slice PGs, legacy --num-gpus keeps GPU path, and 0-device skips probing."""
+    def test_create_placement_groups_uses_single_native_tpu_path(self, monkeypatch):
+        """TPU always routes to native TPU PGs (including ICI and even when GPU resources exist); GPU keeps its path."""
         gpu_calls: list[int] = []
 
         def _fake_gpu_create(num_gpus):
@@ -717,7 +707,13 @@ class TestNonGpuPlacementGroups:
         non_gpu_calls = self._record_non_gpu_create(monkeypatch)
         monkeypatch.setattr(placement_group_module, "_create_placement_group", _fake_gpu_create)
 
-        self._patch_tpu_ray(monkeypatch, nodes=[{"Alive": True, "Resources": {"TPU": 8}}])
+        # Even when Ray advertises legacy GPU resources, TPU stays on the native TPU path without probing ray.nodes().
+        monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setattr(
+            placement_group_module.ray,
+            "nodes",
+            lambda: pytest.fail("create_placement_groups should decide the resource from current_platform"),
+        )
         args = self._tpu_args(
             actor_num_nodes=1,
             actor_num_gpus_per_node=8,
@@ -736,69 +732,59 @@ class TestNonGpuPlacementGroups:
         assert pgs["rollout"].pg_reordered_bundle_indices == [1] * 8 + [2] * 8
         assert pgs["rollout"].pg_reordered_gpu_ids == list(range(8)) + list(range(8))
 
-        # Native TPU cluster rejects --update-weight-transfer-mode ici before allocating STRICT_SPREAD bundles.
+        # External-rollout ICI (scripts/tpu) and multi-host tpu-sync both route to the native TPU path.
         non_gpu_calls.clear()
-        ici_args = self._tpu_args(
-            update_weight_transfer_mode="ici",
-            actor_num_nodes=1,
-            actor_num_gpus_per_node=8,
-            rollout_num_gpus=8,
-            rollout_num_gpus_per_engine=8,
-            num_gpus_per_node=8,
-        )
-        with pytest.raises(ValueError, match=r"requires --update-weight-transfer-mode disk-delta, got 'ici'"):
-            placement_group_module.create_placement_groups(ici_args)
-        assert non_gpu_calls == []
-        assert gpu_calls == []
-
-        self._patch_tpu_ray(monkeypatch, nodes=[{"Alive": True, "Resources": {"GPU": 4}}])
-        legacy_args = self._tpu_args(
+        ext_ici_args = self._tpu_args(
             update_weight_transfer_mode="ici",
             rollout_external=True,
             actor_num_nodes=1,
             actor_num_gpus_per_node=4,
             num_gpus_per_node=4,
+            rollout_num_gpus=4,
+            rollout_num_gpus_per_engine=4,
+        )
+        ext_pgs = placement_group_module.create_placement_groups(ext_ici_args)
+        assert non_gpu_calls == [(4, "TPU", 4)]
+        assert gpu_calls == []
+        assert ext_pgs["actor"].resource == "TPU"
+        assert ext_pgs["actor"].pg_reordered_gpu_ids == [0, 1, 2, 3]
+        assert ext_pgs["rollout"].pg_reordered_bundle_indices == []
+
+        non_gpu_calls.clear()
+        tpu_sync_args = self._tpu_args(
+            update_weight_transfer_mode="tpu-sync",
+            rollout_external=True,
+            actor_num_nodes=2,
+            actor_num_gpus_per_node=8,
+            num_gpus_per_node=8,
             rollout_num_gpus=0,
         )
-        legacy_pgs = placement_group_module.create_placement_groups(legacy_args)
-        assert gpu_calls == [4]
-        assert non_gpu_calls == []
-        assert legacy_pgs["actor"].pg == "pg-gpu"
-        assert legacy_pgs["actor"].resource == "GPU"
-        assert legacy_pgs["rollout"].resource == "GPU"
-        assert legacy_pgs["rollout"].pg_reordered_bundle_indices == []
+        sync_pgs = placement_group_module.create_placement_groups(tpu_sync_args)
+        assert non_gpu_calls == [(16, "TPU", 8)]
+        assert sync_pgs["actor"].resource == "TPU"
+        assert sync_pgs["actor"].pg_reordered_bundle_indices == [0] * 8 + [1] * 8
 
-        # Zero total devices skips _resolve_accelerator_resource() altogether.
-        monkeypatch.setattr(
-            placement_group_module,
-            "_resolve_accelerator_resource",
-            lambda: pytest.fail("_resolve_accelerator_resource should not run when num_gpus == 0"),
-        )
+        # Zero total devices skips non-GPU placement creation.
+        non_gpu_calls.clear()
         zero_args = TestCreatePlacementGroups._args(
             use_critic=False, rollout_external=True, debug_rollout_only=True, rollout_num_gpus=0, eval_num_gpus=0
         )
         zero_pgs = placement_group_module.create_placement_groups(zero_args)
-        assert gpu_calls == [4, 0]
+        assert non_gpu_calls == []
+        assert gpu_calls == [0]
         assert zero_pgs["actor"].pg is None
         assert zero_pgs["rollout"].pg_reordered_bundle_indices == []
+
+        # GPU platform still routes to _create_placement_group.
+        monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", "GPU")
+        gpu_pgs = placement_group_module.create_placement_groups(ext_ici_args)
+        assert gpu_calls == [0, 4]
+        assert gpu_pgs["actor"].resource == "GPU"
 
     @pytest.mark.parametrize(
         ("overrides", "layout_override", "error_match"),
         [
-            # Shared-slice ICI cannot run on STRICT_SPREAD whole-slice bundles.
-            (
-                dict(
-                    update_weight_transfer_mode="ici",
-                    actor_num_nodes=1,
-                    actor_num_gpus_per_node=8,
-                    rollout_num_gpus=8,
-                    rollout_num_gpus_per_engine=8,
-                    num_gpus_per_node=8,
-                ),
-                None,
-                r"requires --update-weight-transfer-mode disk-delta, got 'ici'",
-            ),
-            # Other non-disk-delta weight transfer modes are rejected on whole-slice placement.
+            # Unsupported weight transfer modes are rejected on native TPU placement.
             (
                 dict(
                     update_weight_transfer_mode="broadcast",
@@ -809,9 +795,35 @@ class TestNonGpuPlacementGroups:
                     num_gpus_per_node=8,
                 ),
                 None,
-                r"requires --update-weight-transfer-mode disk-delta, got 'broadcast'",
+                r"requires --update-weight-transfer-mode in \(disk-delta, ici, tpu-sync\), got 'broadcast'",
             ),
-            # Multi-host training is out of scope for single-host slices.
+            # ICI with Ray-managed rollout is rejected; shared-slice engines must be launched externally.
+            (
+                dict(
+                    update_weight_transfer_mode="ici",
+                    actor_num_nodes=1,
+                    actor_num_gpus_per_node=4,
+                    rollout_num_gpus=4,
+                    rollout_num_gpus_per_engine=4,
+                    num_gpus_per_node=8,
+                ),
+                None,
+                "ICI TPU placement requires external rollout engines",
+            ),
+            # Sub-slice rollout engine is also rejected for Ray-managed tpu-sync.
+            (
+                dict(
+                    update_weight_transfer_mode="tpu-sync",
+                    actor_num_nodes=1,
+                    actor_num_gpus_per_node=8,
+                    rollout_num_gpus=8,
+                    rollout_num_gpus_per_engine=4,
+                    num_gpus_per_node=8,
+                ),
+                None,
+                "Whole-slice TPU inference",
+            ),
+            # Multi-host training with Ray-managed rollout is out of scope without slice-affinity scheduling.
             (
                 dict(actor_num_nodes=2, actor_num_gpus_per_node=8, rollout_num_gpus=8, num_gpus_per_node=8),
                 None,
@@ -899,8 +911,15 @@ class TestNonGpuPlacementGroups:
             ),
         ],
     )
-    def test_resolve_non_gpu_bundle_size_rejects_invalid_layouts(self, overrides, layout_override, error_match):
+    def test_resolve_non_gpu_bundle_size_rejects_invalid_layouts(
+        self, monkeypatch, overrides, layout_override, error_match
+    ):
         """Non-GPU layout validation fails fast on invalid transfer modes, topologies, colocation, or engines."""
+        monkeypatch.setattr(
+            placement_group_module.current_platform,
+            "weight_transfer_modes",
+            frozenset({"disk-delta", "ici", "tpu-sync"}),
+        )
         args = self._tpu_args(**overrides)
         num_devices, rollout_offset = layout_override or get_placement_group_layout(args)
 
@@ -993,11 +1012,56 @@ class TestNonGpuPlacementGroups:
                 ),
                 (16, "TPU", 8),
             ),
+            # Single-host external-rollout ICI sub-host shapes (--true-on-policy, --opd) and multi-host ICI.
+            (
+                dict(
+                    update_weight_transfer_mode="ici",
+                    rollout_external=True,
+                    actor_num_gpus_per_node=1,
+                    num_gpus_per_node=1,
+                    rollout_num_gpus=1,
+                    rollout_num_gpus_per_engine=1,
+                ),
+                (1, "TPU", 1),
+            ),
+            (
+                dict(
+                    update_weight_transfer_mode="ici",
+                    rollout_external=True,
+                    actor_num_gpus_per_node=2,
+                    num_gpus_per_node=2,
+                    rollout_num_gpus=4,
+                    rollout_num_gpus_per_engine=4,
+                ),
+                (2, "TPU", 2),
+            ),
+            (
+                dict(
+                    update_weight_transfer_mode="ici",
+                    rollout_external=True,
+                    actor_num_nodes=2,
+                    actor_num_gpus_per_node=8,
+                    num_gpus_per_node=8,
+                    rollout_num_gpus=0,
+                ),
+                (16, "TPU", 8),
+            ),
+            # Single-host Ray-managed tpu-sync spreads whole-host trainer and rollout slices.
+            (
+                dict(
+                    update_weight_transfer_mode="tpu-sync",
+                    actor_num_gpus_per_node=8,
+                    rollout_num_gpus=8,
+                    rollout_num_gpus_per_engine=8,
+                    num_gpus_per_node=8,
+                ),
+                (16, "TPU", 8),
+            ),
         ],
     )
     def test_create_placement_groups_derives_bundle_size_from_active_role(self, monkeypatch, overrides, expected_call):
         """Single-role and debug-train-only+eval TPU deployments derive bundle_size from active roles."""
-        self._patch_tpu_ray(monkeypatch, nodes=[{"Alive": True, "Resources": {"TPU": 8}}])
+        monkeypatch.setattr(placement_group_module.current_platform, "ray_accelerator_resource", "TPU")
         non_gpu_calls = self._record_non_gpu_create(monkeypatch)
 
         args = self._tpu_args(**{"actor_num_nodes": 1, **overrides})
