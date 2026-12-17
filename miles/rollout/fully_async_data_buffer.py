@@ -257,8 +257,10 @@ class DefaultDataBuffer(DataBuffer):
                     deadline = time.monotonic() + NO_PROGRESS_WARN_SECS
                     remaining = NO_PROGRESS_WARN_SECS
                 try:
-                    await asyncio.wait_for(self._cond.wait(), timeout=remaining)
-                except asyncio.TimeoutError:
+                    # Not asyncio.wait_for: on Python 3.11 it can drop a cancel that arrives as its wait ends.
+                    async with asyncio.timeout(remaining):
+                        await self._cond.wait()
+                except TimeoutError:
                     pass
 
             if self._args.async_data_buffer_selection == "random":
