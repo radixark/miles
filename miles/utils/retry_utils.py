@@ -102,10 +102,12 @@ def retry_until_deadline_sync(
     retry_if: Callable[[Exception], bool],
     interval_seconds: float = _DEFAULT_INITIAL_DELAY,
 ) -> _T:
-    # The window opens at the first retryable failure, not at the call: one attempt can block longer than the
-    # whole window, and the retry after it is the one that sees the failure's cause already resolved.
+    # The window opens at the first retryable failure, and an attempt that started inside it gets a retry
+    # however long it blocked: a fast failure can open the window just before an attempt that blocks past it,
+    # and the retry after that attempt is the one that sees the failure's cause already resolved.
     deadline: float | None = None
     while True:
+        started = time.monotonic()
         try:
             return fn()
         except Exception as error:
@@ -114,9 +116,9 @@ def retry_until_deadline_sync(
             now = time.monotonic()
             if deadline is None:
                 deadline = now + total_seconds
-            remaining = deadline - now
-            if remaining <= 0:
+            if started >= deadline:
                 raise
+            remaining = max(deadline - now, 0.0)
             logger.warning("Operation failed; retrying within %.1fs", remaining, exc_info=True)
             time.sleep(min(interval_seconds, remaining))
 
