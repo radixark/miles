@@ -362,6 +362,10 @@ class SglangConfig(FrozenStrictBaseModel):
         """
         return _list_of_dicts_get(self._actor_group_args(), name)
 
+    def actor_speculative_algorithm(self) -> str | None:
+        """Effective speculative decoding algorithm for actor engines, or None when none enables it."""
+        return next((v for v in self.actor_values("speculative_algorithm") if v is not None), None)
+
 
     @classmethod
     def add_arguments(cls, parser: argparse.ArgumentParser) -> None:

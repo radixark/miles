@@ -76,7 +76,7 @@ def compute_session_server_config(
         use_rollout_indexer_replay=args.use_rollout_indexer_replay,
         rollout_indexer_topk_num_streams=args.rollout_indexer_topk_num_streams,
         use_sampling_support_replay=args.use_sampling_support_replay,
-        sglang_speculative_algorithm=args.sglang.common_value("speculative_algorithm"),
+        sglang_speculative_algorithm=args.sglang.actor_speculative_algorithm(),
         num_layers=args.num_layers,
         moe_router_topk=args.raw_megatron.base_args.get("moe_router_topk"),
         save_debug_trajectory_data=args.save_debug_trajectory_data,

@@ -60,7 +60,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         "Pass --use-session-server to start the session server."
     )
     use_v2 = input.args.use_session_server == "v2"
-    collect_spec_metrics = use_v2 and input.args.sglang.common_value("speculative_algorithm") is not None
+    collect_spec_metrics = use_v2 and input.args.sglang.actor_speculative_algorithm() is not None
     # a mixed dataset may name a lower length limit
     max_seq_len = lower_limit(input.args.max_seq_len, input.sample.max_seq_len)
     tracer = await OpenAIEndpointTracer.create(

@@ -5628,3 +5628,58 @@ class TestPdWeightUpdateValidation:
         )
         with pytest.raises(ValueError, match="dummy"):
             _check_weight_update_replay_load_format(args, sglang=bad_sglang)
+
+    def test_custom_config_check_weight_update_selector_is_not_overwritten_during_full_parse(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A selector pinned in --custom-config-path YAML must survive SglangConfig resolution."""
+        custom_yaml = tmp_path / "custom.yaml"
+        custom_yaml.write_text("check_weight_update_selector: target\n")
+        sglang_yaml = tmp_path / "pd.yaml"
+        sglang_yaml.write_text(
+            "sglang:\n"
+            "  - name: default\n"
+            "    server_groups:\n"
+            "      - worker_type: prefill\n"
+            "        num_gpus: 1\n"
+            "        num_gpus_per_engine: 1\n"
+            "      - worker_type: decode\n"
+            "        num_gpus: 1\n"
+            "        num_gpus_per_engine: 1\n"
+        )
+        ckpt_dir = tmp_path / "ckpt"
+        ckpt_dir.mkdir()
+        (ckpt_dir / "config.json").write_text('{"model_type": "qwen2", "num_hidden_layers": 2}\n')
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "test",
+                "--train-backend",
+                "fsdp",
+                "--hf-checkpoint",
+                str(ckpt_dir),
+                "--actor-num-nodes",
+                "1",
+                "--actor-num-gpus-per-node",
+                "1",
+                "--num-gpus-per-node",
+                "4",
+                "--rollout-num-gpus",
+                "2",
+                "--rollout-num-gpus-per-engine",
+                "1",
+                "--num-rollout",
+                "1",
+                "--rollout-batch-size",
+                "4",
+                "--global-batch-size",
+                "4",
+                "--sglang-config",
+                str(sglang_yaml),
+                "--custom-config-path",
+                str(custom_yaml),
+            ],
+        )
+        config, _ = parse_args_and_get_parser()
+        assert config.check_weight_update_selector == "target"
