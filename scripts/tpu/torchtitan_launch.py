@@ -81,6 +81,8 @@ class TitanTpuModel:
     # without one has no --opd recipe
     opd_eval_rm_type: str | None = None
     train_args: str = ""
+    # Bound the attention matrix for short integration checks that use the eager attention reference.
+    smoke_context: int | None = None
     # MoE: replay the engine's expert routing (R3)
     routing_replay: bool = False
     # direct traces the engine's programs without dynamo: faster decode, a shorter startup, and warmup programs kept
@@ -451,6 +453,11 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         raise ValueError(f"--opd has no recipe for {model.name}: its launcher sets no opd_eval_rm_type")
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
+    length = model.smoke_context or SEQ_LEN
+    if model.smoke_context is not None:
+        if args.recipe not in ("two_step", "smoke") or length <= 1024:
+            raise ValueError("Short-context policies require a smoke recipe and space for a 1024-token prompt")
+        recipe = _Recipe(recipe.num_rollout, 4, 4, length - 1024, 16, False)
     _clear_chip_masks()
 
     model_path = f"{args.model_dir}/{model.name}"
@@ -470,7 +477,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         f"--n-samples-per-prompt {recipe.n_samples_per_prompt} "
         f"--rollout-max-response-len {recipe.max_response_len} "
         # sglang refuses a prompt that leaves less than the response budget in its context
-        f"--rollout-max-prompt-len {SEQ_LEN - recipe.max_response_len} "
+        f"--rollout-max-prompt-len {length - recipe.max_response_len} "
         "--rollout-temperature 1 "
         f"--global-batch-size {recipe.global_batch_size} "
     )
@@ -516,14 +523,14 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         "--train-backend torchtitan "
         f"--titan-model-name {model.titan_model_name} "
         f"--titan-model-flavor {model.titan_model_flavor} "
-        f"--seq-length {SEQ_LEN} "
+        f"--seq-length {length} "
         "--micro-batch-size 1 "
         "--gradient-checkpointing "
         "--distributed-backend tpu_dist "
         f"{'--compile-warmup ' if args.compile_warmup_enabled else ''}"
         f"{'--use-rollout-routing-replay ' if model.routing_replay else ''}"
         "--use-dynamic-batch-size "
-        f"--max-tokens-per-gpu {SEQ_LEN} "
+        f"--max-tokens-per-gpu {length} "
         f"{fp8_args if args.train_fp8 else ''}"
         f"{model.train_args}"
     )

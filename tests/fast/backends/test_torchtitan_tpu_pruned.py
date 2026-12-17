@@ -12,28 +12,50 @@ from scripts.tpu.run_pruned_torchtitan import Policy, PrunedArgs, _prepare
 from scripts.tpu.torchtitan_launch import execute_train, serve_sglang
 
 
+@pytest.mark.parametrize("recipe,steps", [("two_step", 2), ("smoke", 3)])
 @pytest.mark.parametrize("name", get_args(Policy))
-def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, monkeypatch):
+def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, recipe, steps, monkeypatch):
     backend = MagicMock()
     monkeypatch.setattr(PrunedArgs, "create_backend", lambda self: backend)
-    args = PrunedArgs(model_name=name, recipe="two_step")
+    args = PrunedArgs(model_name=name, recipe=recipe)
     _prepare(args)
     serve_sglang(args, args.model)
     execute_train(args, args.model, launcher_file=__file__)
     commands = [call.args[0] for call in backend.exec_command_cpu.call_args_list]
-    assert any(f"hf download pb09204048/{name}-2layer-TPU --revision {checkpoint(name)[1]}" in cmd for cmd in commands)
+    depth = len(CHECKPOINTS[name]["layers"])
+    assert any(
+        f"hf download pb09204048/{name}-{depth}layer-TPU --revision {checkpoint(name)[1]}" in cmd for cmd in commands
+    )
     path = f"{args.model_dir}/{args.model.name}"
     assert f"--model-path {path} " in commands[-1]
     train = backend.execute_train.call_args.kwargs["train_args"]
     assert f"--hf-checkpoint {path} " in train
-    assert "--num-rollout 2 " in train
+    assert f"--num-rollout {steps} " in train
     assert "--advantage-estimator grpo " in train
     assert "--rm-type deterministic_random " in train
     assert "--update-weight-transfer-mode ici " in train
 
-    qwen = name.startswith("Qwen")
-    assert ("--expert-model-parallel-size 4 " in train) == (name != "Qwen3.5-35B-A3B")
-    assert any("prepare_deepseek_bf16" in cmd for cmd in commands) == (not qwen)
+    no_ep = name.startswith("gemma-") or name in {"Qwen3.5-35B-A3B", "Qwen4-35B-A3B"}
+    assert ("--expert-model-parallel-size 4 " in train) == (not no_ep)
+    assert any("prepare_deepseek_bf16" in cmd for cmd in commands) == name.startswith(("DeepSeek-", "Kimi-", "GLM-"))
+    assert ("--sglang-ep-size 4 " in train) == (name != "gemma-4-31B-it")
+    assert ("--ep-size 4 " in commands[-1]) == (name != "gemma-4-31B-it")
+    if name == "Kimi-K3":
+        assert any("--kimi-experts 128" in cmd for cmd in commands)
+        assert path.endswith("-128e")
+        assert "SGLANG_TPU_K3_LIVE_KDA=1" in commands[-1]
+        assert "SGLANG_TPU_ENABLE_K3_ATTN_RES_KERNEL=0" in commands[-1]
+        assert "SGLANG_K3_SHARDED_MOE=0" in commands[-1]
+    if name == "GLM-5.3-Flash":
+        assert "--xla_tpu_buffer_assignment_enable_fast_merge_fallback=false" in commands[-1]
+        assert "--attention-backend pallas_tpu_mla_sparse" in commands[-1]
+    if name.startswith("Qwen4"):
+        assert "--context-length 2048 " in commands[-1]
+        assert "--seq-length 2048 " in train
+
+
+def test_all_pruned_checkpoints_have_a_launcher():
+    assert set(get_args(Policy)) == CHECKPOINTS.keys()
 
 
 @pytest.fixture
@@ -47,7 +69,9 @@ def pruned_builder():
     return build_model_config, ParallelismConfig()
 
 
-@pytest.mark.parametrize("name", get_args(Policy))
+@pytest.mark.parametrize(
+    "name", [n for n in get_args(Policy) if n.startswith(("DeepSeek-V3", "DeepSeek-R1", "Qwen3.5-"))]
+)
 def test_pruned_layer_kinds(name, pruned_builder):
     build_model_config, parallelism = pruned_builder
     args = PrunedArgs(model_name=name)

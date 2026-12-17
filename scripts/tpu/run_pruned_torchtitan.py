@@ -1,4 +1,4 @@
-"""Run a pinned, full-width decoder subset through TPU rollout, GRPO and ICI weight transfer.
+"""Run a pinned decoder subset through TPU rollout, GRPO and ICI weight transfer.
 
 Run prepare once, then sglang and train in separate shells, with the same --model-name on each.
 Use --recipe two_step on a PR or --recipe smoke for the three-rollout nightly check.
@@ -9,7 +9,7 @@ from shlex import quote
 from typing import Literal
 
 import typer
-from scripts.tpu.pruned_checkpoints import checkpoint
+from scripts.tpu.pruned_checkpoints import CHECKPOINTS, checkpoint
 from scripts.tpu.torchtitan_launch import (
     ScriptArgs,
     TitanTpuModel,
@@ -20,7 +20,22 @@ from scripts.tpu.torchtitan_launch import (
 
 from miles.utils.external_utils import command_utils
 
-Policy = Literal["Qwen3.5-35B-A3B", "Qwen3.5-122B-A10B", "Qwen3.5-397B-A17B", "DeepSeek-V3.1", "DeepSeek-R1-0528"]
+# The four original Kimi layers require 176 GiB of BF16 weights before Adam and gradients.
+KIMI_EXPERTS = 128
+
+Policy = Literal[
+    "Qwen3.5-35B-A3B",
+    "Qwen3.5-122B-A10B",
+    "Qwen3.5-397B-A17B",
+    "DeepSeek-V3.1",
+    "DeepSeek-R1-0528",
+    "gemma-4-31B-it",
+    "gemma-4-26B-A4B-it",
+    "DeepSeek-V4-Flash",
+    "GLM-5.3-Flash",
+    "Kimi-K3",
+    "Qwen4-35B-A3B",
+]
 
 
 @dataclass
@@ -31,9 +46,70 @@ class PrunedArgs(ScriptArgs):
     @property
     def model(self) -> TitanTpuModel:
         _, revision = checkpoint(self.model_name)
+        depth = len(CHECKPOINTS[self.model_name]["layers"])
+        name = f"{self.model_name}-{depth}layer-{revision[:12]}"
+        if self.model_name == "Kimi-K3":
+            name += f"-{KIMI_EXPERTS}e"
+        if self.model_name == "Qwen4-35B-A3B":
+            # Dense rollout attention is exact within the QSA token budget.
+            return TitanTpuModel(
+                name=name,
+                titan_model_name="pruned",
+                titan_model_flavor=self.model_name,
+                sglang_args="--ep-size 4 --context-length 2048 --page-size 64 --language-model-only --trust-remote-code "
+                "--attention-backend pallas_tpu_rpa_v3 --max-running-requests 4 --torch-compile-max-bs 4 "
+                "--tpu-compile-bs 1 2 4 --tpu-compile-tokens 512 2048 --max-total-tokens 16384 ",
+                sglang_env="SGLANG_TPU_VIT_PRECOMPILE_SIZES='' ",
+                compile_tracer="dynamo",
+                rollout_args="--rm-type deterministic_random ",
+                train_args="--optimizer-cpu-offload --sglang-ep-size 4 ",
+                smoke_context=2048,
+            )
+        if self.model_name.startswith(("gemma-", "GLM-", "Kimi-")) or self.model_name == "DeepSeek-V4-Flash":
+            gemma = self.model_name.startswith("gemma-")
+            env = "SGLANG_TPU_VIT_PRECOMPILE_SIZES='' "
+            if self.model_name == "Kimi-K3":
+                env += "SGLANG_TPU_K3_LIVE_KDA=1 SGLANG_TPU_ENABLE_K3_ATTN_RES_KERNEL=0 SGLANG_K3_SHARDED_MOE=0 "
+            if self.model_name == "GLM-5.3-Flash":
+                # libtpu 0.0.50 can corrupt SparseCore buffers in pooled DSA (sglang-torchtpu #1137).
+                env += 'LIBTPU_INIT_ARGS="$LIBTPU_INIT_ARGS --xla_tpu_buffer_assignment_enable_fast_merge_fallback=false" '
+                env += "SGLANG_TPU_ENABLE_GLM5_NEXT_FUSED_MHC=1 SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL=1 "
+            dense = self.model_name == "gemma-4-31B-it"
+            if gemma:
+                engine = "--attention-backend pallas_tpu_rpa_v3 --page-size 128 --disable-radix-cache "
+                if not dense:
+                    engine += "--ep-size 4 "
+            elif self.model_name == "DeepSeek-V4-Flash":
+                engine = "--attention-backend dsv4 --page-size 64 --disable-radix-cache --ep-size 4 "
+            elif self.model_name == "Kimi-K3":
+                engine = (
+                    "--attention-backend pallas_tpu_mla --page-size 128 --trust-remote-code "
+                    "--max-mamba-cache-size 64 --mamba-radix-cache-strategy extra_buffer --mamba-ssm-dtype bfloat16 --disable-shared-experts-fusion "
+                    "--watchdog-timeout 3600 --ep-size 4 "
+                )
+            else:
+                engine = (
+                    "--attention-backend pallas_tpu_mla_sparse --kv-cache-dtype fp8_e4m3 --page-size 128 --language-model-only "
+                    "--max-mamba-cache-size 64 --mamba-radix-cache-strategy extra_buffer --disable-shared-experts-fusion "
+                    "--enable-attn-tp-input-scattered --ep-size 4 "
+                )
+            return TitanTpuModel(
+                name=name,
+                titan_model_name="pruned",
+                titan_model_flavor=self.model_name,
+                sglang_args=engine + "--tpu-compile-tokens 128 256 512 1024 2048 --max-total-tokens 65536 "
+                "--max-running-requests 16 --torch-compile-max-bs 16 --tpu-compile-bs 1 4 8 16 ",
+                sglang_env=env,
+                compile_tracer="dynamo",
+                rollout_args="--rm-type deterministic_random ",
+                train_args="--optimizer-cpu-offload "
+                + ("" if dense else "--sglang-ep-size 4 ")
+                + ("" if gemma else "--expert-model-parallel-size 4 "),
+                smoke_context=3072,
+            )
         qwen = self.model_name.startswith("Qwen3.5-")
         return TitanTpuModel(
-            name=f"{self.model_name}-2layer-{revision[:12]}",
+            name=name,
             titan_model_name="pruned",
             titan_model_flavor=self.model_name.removeprefix("Qwen3.5-") if qwen else "671B",
             sglang_args="--ep-size 4 "
@@ -52,11 +128,12 @@ class PrunedArgs(ScriptArgs):
 def _prepare(args: PrunedArgs) -> None:
     repo, revision = checkpoint(args.model_name)
     path = f"{args.model_dir}/{args.model.name}"
-    fp8 = args.model_name.startswith("DeepSeek-")
-    src = f"{path}-fp8" if fp8 else path
+    quantized = args.model_name.startswith(("DeepSeek-", "GLM-", "Kimi-"))
+    src = f"{path}-fp8" if quantized else path
     commands = [f"hf download {repo} --revision {revision} --local-dir {quote(src)}"]
-    if fp8:
-        commands.append(f"python3 -m scripts.tpu.prepare_deepseek_bf16 {quote(src)} {quote(path)}")
+    if quantized:
+        extra = f" --kimi-experts {KIMI_EXPERTS}" if args.model_name == "Kimi-K3" else ""
+        commands.append(f"python3 -m scripts.tpu.prepare_deepseek_bf16 {quote(src)} {quote(path)}{extra}")
     prepare_model_and_data(args, commands)
 
 
