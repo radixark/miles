@@ -494,3 +494,21 @@ def test_an_old_manifest_without_rollout_state_cannot_resume_or_upload(tmp_path)
     uploader.start()
     assert uploader.drain(timeout_s=10)
     assert not store.objects
+
+
+def test_a_corrupt_adapter_index_does_not_block_a_later_milestone(tmp_path):
+    adapter, _ = _commit_adapter(tmp_path, 0)
+    index = adapter / "adapter_state/.metadata"
+    index.write_bytes(b"!" * index.stat().st_size)  # passes the inventory size check
+    _commit_adapter(tmp_path, 1)
+    with pytest.raises(ValueError, match="Malformed adapter checkpoint index"):
+        prepare_args(_validation_args(lora_adapter_path=str(tmp_path), ckpt_step=0))
+
+    store = FakeObjectStore()
+    uploader, _ = make_uploader(tmp_path, store, keep_every=1)
+    uploader.start()
+    assert uploader.drain(timeout_s=10)
+    uploader.raise_if_run_must_stop()
+    assert uploader.metrics()["checkpoint_upload/skipped_steps"] == 1
+    assert "_manifests/step_000000000.json" not in store.objects
+    assert "_manifests/step_000000001.json" in store.objects

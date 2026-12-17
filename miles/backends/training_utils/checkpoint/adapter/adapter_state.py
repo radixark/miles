@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from pickle import UnpicklingError
 
 import torch
 import torch.distributed as dist
@@ -219,13 +220,17 @@ def _load_adapter_state(directory: Path, template: AdapterState) -> int:
 
 def adapter_shard_sizes(directory: Path) -> dict[str, int]:
     """Minimum file lengths required by the local writer's DCP index, without loading tensor data."""
-    metadata = dcp.FileSystemReader(directory / ADAPTER_STATE_DIRNAME).read_metadata()
-    if not metadata.storage_data:
+    try:
+        metadata = dcp.FileSystemReader(directory / ADAPTER_STATE_DIRNAME).read_metadata()
+        sizes = {}
+        for record in metadata.storage_data.values():
+            path = record.relative_path
+            sizes[path] = max(sizes.get(path, 0), record.offset + record.length)
+    except (UnpicklingError, EOFError, AttributeError, TypeError, ValueError, OverflowError, IndexError) as error:
+        # Bad metadata belongs to one step. Storage errors still reach the uploader's retry policy.
+        raise AdapterSourceError(f"Malformed adapter checkpoint index in {directory}") from error
+    if not sizes:
         raise AdapterSourceError(f"{directory} has no adapter shard records")
-    sizes = {}
-    for record in metadata.storage_data.values():
-        path = record.relative_path
-        sizes[path] = max(sizes.get(path, 0), record.offset + record.length)
     return sizes
 
 

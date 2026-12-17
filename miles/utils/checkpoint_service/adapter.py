@@ -49,7 +49,7 @@ def _resolve_adapter_storage(
         if not any(entry["path"] == snapshot and entry["size"] > 0 for entry in files):
             raise ValueError(f"Step {step} is missing its rollout executor snapshot {snapshot}")
     state = read_training_state(physical)
-    if state is None or state.get("iteration") != step:
+    if not isinstance(state, dict) or state.get("iteration") != step:
         raise ValueError(f"The training state of {adapter} does not match checkpoint step {step}")
     return physical
 
