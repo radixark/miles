@@ -70,7 +70,7 @@ def build(stages, path, tokens, positions, steps, compute_dtype=None, fused_loss
         debug=c.DebugConfig(seed=42, distinct_seed_mesh_axes=["pp", "dp_shard"]),
     )
     trainer = c.TitanTrainer(conf)
-    trainer.configure_loss_reduction()
+    trainer.configure_loss_reduction(gather_cp_logits=True)
     print(
         "TRAINER", type(trainer), trainer.engine.model_param_count, type(trainer.optimizers.optimizers[0]), time.time()
     )
