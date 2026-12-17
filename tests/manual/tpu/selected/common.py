@@ -75,7 +75,9 @@ def weight(k):
     if w.dtype == torch.float8_e4m3fn:
         scale = raw(k + "_scale_inv" if k + "_scale_inv" in layout else k[:-6] + "scale").float()
         a, b = w.shape
-        return (w.float() * scale.repeat_interleave(128, 0).repeat_interleave(128, 1)[:a, :b]).reshape(a, b).bfloat16()
+        rows, cols = conf["quantization_config"]["weight_block_size"]
+        scale = scale.repeat_interleave(rows, 0).repeat_interleave(cols, 1)
+        return (w.float() * scale[:a, :b]).bfloat16()
     return w
 
 
