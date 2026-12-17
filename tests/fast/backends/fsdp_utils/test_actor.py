@@ -165,6 +165,11 @@ class TestFSDPTrainParallelConfigWiring:
         assert not received[0].independent_dp
         assert received[0].supports_precomputed_schedule
 
+    def test_pipeline_stages_keep_their_fixed_microbatch_count(self, fsdp_three_rank_state, fsdp_debug_actor, monkeypatch):
+        fsdp_three_rank_state.pp = fsdp_three_rank_state.intra_dp
+        monkeypatch.setattr(base_module, "get_parallel_state", lambda: fsdp_three_rank_state)
+        assert not fsdp_debug_actor.train_parallel_config.supports_precomputed_schedule
+
     @pytest.mark.parametrize("dynamic_shapes, sequence_cap", [(False, None), (True, 8)])
     def test_fixed_shapes_or_a_sequence_cap_keep_training_side_packing(
         self, fsdp_three_rank_state, fsdp_debug_actor, monkeypatch, dynamic_shapes, sequence_cap

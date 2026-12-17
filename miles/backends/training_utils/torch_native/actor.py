@@ -108,9 +108,11 @@ class TorchNativeTrainRayActor(TrainRayActor):
 
     @property
     def train_parallel_config(self) -> TrainParallelConfig:
-        # Rollout packing does not enforce fixed shapes or a sequence cap per microbatch.
-        return get_parallel_state().train_parallel_config(
+        state = get_parallel_state()
+        # Rollout packing cannot enforce fixed shapes, a fixed PP microbatch count or a sequence cap.
+        return state.train_parallel_config(
             supports_precomputed_schedule=platforms.current_platform.dynamic_shapes
+            and state.pp.size == 1
             and self.max_samples_per_microbatch is None
         )
 
