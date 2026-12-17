@@ -8,8 +8,7 @@
       1,
       2,
       3
-    ],
-    "sample": "model-00001-of-000163.safetensors"
+    ]
   },
   "DeepSeek-R1-0528": {
     "repo": "deepseek-ai/DeepSeek-R1-0528",
@@ -20,8 +19,7 @@
       1,
       2,
       3
-    ],
-    "sample": "model-00001-of-000163.safetensors"
+    ]
   },
   "DeepSeek-V4-Flash": {
     "repo": "deepseek-ai/DeepSeek-V4-Flash",
@@ -32,8 +30,7 @@
       1,
       2,
       3
-    ],
-    "sample": "model-00002-of-00046.safetensors"
+    ]
   },
   "GLM-5.3-Flash": {
     "repo": "zai-org/GLM-5.3-Flash",
@@ -45,8 +42,7 @@
       2,
       3,
       4
-    ],
-    "sample": "model-00002-of-00062.safetensors"
+    ]
   },
   "Kimi-K3": {
     "repo": "moonshotai/Kimi-K3",
@@ -57,8 +53,7 @@
       1,
       2,
       3
-    ],
-    "sample": "model-00001-of-000096.safetensors"
+    ]
   },
   "gemma-4-31B-it": {
     "repo": "google/gemma-4-31B-it",
@@ -71,8 +66,7 @@
       3,
       4,
       5
-    ],
-    "sample": "model-00001-of-00002.safetensors"
+    ]
   },
   "gemma-4-26B-A4B-it": {
     "repo": "google/gemma-4-26B-A4B-it",
@@ -85,8 +79,7 @@
       3,
       4,
       5
-    ],
-    "sample": "model-00001-of-00002.safetensors"
+    ]
   },
   "Qwen4-35B-A3B": {
     "repo": "Qwen/Qwen4-35B-A3B",
@@ -97,8 +90,7 @@
       1,
       2,
       3
-    ],
-    "sample": "model-00033-of-00033.safetensors"
+    ]
   },
   "Qwen3.5-122B-A10B": {
     "repo": "Qwen/Qwen3.5-122B-A10B",
