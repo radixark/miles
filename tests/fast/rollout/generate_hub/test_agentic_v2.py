@@ -20,6 +20,7 @@ class _Tracer:
     session_id = "sid-1"
     session_server_id = "127.0.0.1:12345"
     session_server_instance_id = None
+    api_key = None
     base_url = "http://127.0.0.1:12345/sessions/sid-1"
     agent_base_url = base_url
 
