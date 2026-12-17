@@ -40,6 +40,7 @@ from miles.utils import async_utils
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.function_registry import load_function
+from miles_gpu_delta.utils.admission import validate_gpu_delta_args
 from miles_gpu_delta.utils import encoder as gpu_delta_encoder
 from miles_gpu_delta.utils import publication as gpu_delta_publication
 from miles_gpu_delta.utils.transfer import preferred_device_numa
@@ -98,6 +99,14 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
 
     use_weight_update_session = False
     accepts_rollout_id = True
+    # A receiver that fails mid-activation is marked errored and replaced; the others still commit.
+    supports_partial_target = True
+    # The receivers' base is the GPU tensors patched in place, which a new sender's stream does not know.
+    supports_sender_failover = False
+
+    @classmethod
+    def validate_args(cls, args):
+        validate_gpu_delta_args(args)
 
     def __init__(self, args):
         self._encoder_pool = None

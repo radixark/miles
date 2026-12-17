@@ -439,7 +439,7 @@ def test_checkpoint_restore_forks_real_bitcomp_publications(tmp_path, monkeypatc
     args = Namespace(
         hf_checkpoint=tmp_path,
         update_weight_disk_dir=tmp_path,
-        update_weight_transfer_mode="gpu-delta",
+        update_weight_transfer_mode="custom",
         update_weight_buffer_size=1 << 20,
         custom_update_weight_post_write_path=None,
         sglang=Namespace(models=[]),

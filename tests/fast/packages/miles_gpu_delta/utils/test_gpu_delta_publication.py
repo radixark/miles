@@ -521,7 +521,7 @@ def _admission_args(tmp_path, **overrides):
     return Namespace(
         **(
             {
-                "update_weight_transfer_mode": "gpu-delta",
+                "update_weight_transfer_mode": "custom",
                 "update_weight_delta_encoding": "xor",
                 "colocate": False,
                 "offload_rollout": None,

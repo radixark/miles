@@ -68,7 +68,7 @@ def _setup(tmp_path, fail=False, eval_models=()):
         Namespace(
             hf_checkpoint=str(tmp_path),
             run_uuid="run",
-            update_weight_transfer_mode="gpu-delta",
+            update_weight_transfer_mode="custom",
             sglang=SimpleNamespace(models=list(eval_models)),
             update_weight_disk_dir=str(tmp_path / "delta"),
             custom_update_weight_post_write_path=None,
@@ -234,7 +234,7 @@ def test_kimi_k3_narrowed_a_log_preserves_hf_tail_and_checkpoint_restore(tmp_pat
             Namespace(
                 hf_checkpoint=str(tmp_path),
                 run_uuid="run",
-                update_weight_transfer_mode="gpu-delta",
+                update_weight_transfer_mode="custom",
                 sglang=SimpleNamespace(models=[]),
                 update_weight_disk_dir=str(tmp_path / "delta"),
                 custom_update_weight_post_write_path=None,

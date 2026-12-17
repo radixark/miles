@@ -21,8 +21,6 @@ def _validate_load_formats(load_format, draft_load_format=None):
 
 def validate_gpu_delta_args(args):
     """Validate the effective launch configuration after custom overrides."""
-    if args.update_weight_transfer_mode != "gpu-delta":
-        return
     assert not (
         args.debug_train_only and args.eval_num_gpus > 0
     ), "Dedicated GPU-delta eval requires a live trainer snapshot publisher"
