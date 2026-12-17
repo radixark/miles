@@ -222,6 +222,8 @@ def execute():
         f"--hf-checkpoint {MODEL_DIR}/{NVFP4_MODEL_NAME}/ "
         f"--ref-load {MODEL_DIR}/{BF16_MODEL_NAME}_torch_dist "
         f"--save /root/shared_data/{RUN_ID}/checkpoints --save-interval 2 "
+        "--save-engine-weights-interval 2 "
+        "--save-engine-weights-format gpu-delta "
         "--megatron-to-hf-mode raw "
         "--model-name kimi_k3 "
     )
@@ -393,6 +395,7 @@ def execute():
         max_pause_s=0.1,
         max_apply_and_resume_s=0.15,
         max_encoding_stage_wall_s=1.0,
+        checkpoint_dir=f"/root/shared_data/{RUN_ID}/checkpoints",
     )
 
 

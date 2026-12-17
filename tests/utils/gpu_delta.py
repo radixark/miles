@@ -16,6 +16,13 @@ from pathlib import Path
 _REPORT_FILENAME = "ci-performance.json"
 
 
+def _expected_last_version(args) -> int:
+    # Startup publishes v1; each rollout before the last publishes once, and the last rollout also
+    # publishes when eval or engine-weights export runs at the final step.
+    extra_final_sync = args.eval_interval is not None or args.save_engine_weights_interval is not None
+    return args.num_rollout + int(extra_final_sync)
+
+
 def _install_gpu_delta_performance_check(args):
     from miles_gpu_delta.trainer import session
     from miles_gpu_delta.utils.publication import configured_codec
@@ -95,7 +102,7 @@ def _install_gpu_delta_performance_check(args):
         report_path.write_text(
             json.dumps(
                 {
-                    "last_version": args.num_rollout,
+                    "last_version": _expected_last_version(args),
                     "engines": engines,
                     "ordinary_codec": ordinary_codec,
                     "updates": updates,
@@ -123,9 +130,10 @@ def assert_gpu_delta_weights_changed(args, version_dir, _rollout_engines):
     current = json.loads((version_dir / "manifest.json").read_text())
     if current["target_version"] == 1:
         _install_gpu_delta_performance_check(args)
-    # E2E publishes once at startup and between rollouts, independently of optimizer steps.
+    # E2E publishes once at startup and between rollouts, plus once at the end when eval or
+    # engine-weights export runs on the final rollout.
     startup_publications = 1
-    last_version = startup_publications + args.num_rollout - 1
+    last_version = _expected_last_version(args)
     if current["target_version"] != last_version:
         return
     changed_bytes = []
@@ -142,12 +150,34 @@ def assert_gpu_delta_weights_changed(args, version_dir, _rollout_engines):
     print(f"GPU-delta E2E learned publication changed bytes: {changed_bytes}", flush=True)
 
 
+def assert_gpu_delta_engine_weights_exports(checkpoint_dir):
+    from miles_gpu_delta.utils.publication import read_publication_metadata
+
+    root = Path(checkpoint_dir)
+    exports = sorted(root.glob("iter_*/weights"))
+    assert exports, f"GPU-delta CI expected at least one engine weights export under {root}"
+    verified = []
+    for export_dir in exports:
+        assert (export_dir / ".complete").is_file(), f"Missing .complete marker in {export_dir}"
+        ready = json.loads((export_dir / "READY.json").read_text())
+        assert ready.get("manifest_sha256"), f"Missing manifest_sha256 in {export_dir / 'READY.json'}"
+        manifest = read_publication_metadata(export_dir / "manifest.json")
+        assert manifest["base_version"] == 0, f"Engine weights export must be anchor-relative: {export_dir}"
+        assert manifest["target_version"] > 1, f"Engine weights export must capture learned weights: {export_dir}"
+        assert manifest.get("base_checkpoint"), f"Missing base_checkpoint in {export_dir / 'manifest.json'}"
+        payloads = sorted(export_dir.glob("owner-*.bin"))
+        assert payloads and any(p.stat().st_size > 0 for p in payloads), f"Missing payload files in {export_dir}"
+        verified.append((export_dir.parent.name, manifest["target_version"], len(payloads)))
+    print(f"GPU-delta CI verified engine weights exports: {verified}", flush=True)
+
+
 def assert_gpu_delta_performance(
     report_path,
     max_prepare_s,
     max_pause_s,
     max_apply_and_resume_s,
     max_encoding_stage_wall_s,
+    checkpoint_dir=None,
 ):
     report = json.loads(Path(report_path).read_text())
     engines = report["engines"]
@@ -213,6 +243,8 @@ def assert_gpu_delta_performance(
         f"encoding_stage_wall_max_s={max(owner['encoding_stage_wall_s'] for owner in warm_owners)}",
         flush=True,
     )
+    if checkpoint_dir is not None:
+        assert_gpu_delta_engine_weights_exports(checkpoint_dir)
 
 
 def check_gpu_delta_performance(
@@ -222,6 +254,7 @@ def check_gpu_delta_performance(
     max_pause_s,
     max_apply_and_resume_s,
     max_encoding_stage_wall_s,
+    checkpoint_dir=None,
 ):
     report_path = Path(disk_dir) / _REPORT_FILENAME
     cmd = [
@@ -239,6 +272,8 @@ def check_gpu_delta_performance(
         "--max-encoding-stage-wall-s",
         str(max_encoding_stage_wall_s),
     ]
+    if checkpoint_dir is not None:
+        cmd.extend(["--checkpoint-dir", str(checkpoint_dir)])
     backend.exec_command_cpu(shlex.join(cmd))
 
 
@@ -249,6 +284,7 @@ def main(argv=None):
     parser.add_argument("--max-pause-s", type=float, required=True)
     parser.add_argument("--max-apply-and-resume-s", type=float, required=True)
     parser.add_argument("--max-encoding-stage-wall-s", type=float, required=True)
+    parser.add_argument("--checkpoint-dir", default=None)
     args = parser.parse_args(argv)
     assert_gpu_delta_performance(
         args.report,
@@ -256,6 +292,7 @@ def main(argv=None):
         max_pause_s=args.max_pause_s,
         max_apply_and_resume_s=args.max_apply_and_resume_s,
         max_encoding_stage_wall_s=args.max_encoding_stage_wall_s,
+        checkpoint_dir=args.checkpoint_dir,
     )
 
 
