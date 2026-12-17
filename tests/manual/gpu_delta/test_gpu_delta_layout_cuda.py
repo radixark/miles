@@ -11,7 +11,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from miles_gpu_delta.receiver.kernel_backends.flashinfer import (
     _CUTEDSL_SWAP_AB,
     FlashInferLayout,
@@ -359,9 +358,8 @@ def test_expert_delta_matches_full_loader_layout_and_scale_refresh(swap_ab, inde
 
 
 def test_scale_binding_matches_loader_padding():
-    from sglang.srt.layers.quantization.utils import swizzle_blockscale
-
     from miles_gpu_delta.receiver.bindings import _moe_binding
+    from sglang.srt.layers.quantization.utils import swizzle_blockscale
 
     for shape in ((17, 3), (128, 64), (129, 8)):
         values = torch.randint(1, 120, shape, dtype=torch.uint8, device="cuda")
@@ -559,14 +557,13 @@ def test_canonical_shadow_first_fill_orders_its_allocation_stream_across_threads
 
 
 def test_v41_gains_require_serving_checkpoint_precision(monkeypatch):
-    from sglang.srt import runtime_context
-    from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
-
     from miles_gpu_delta.receiver.bindings import CanonicalShadows
     from miles_gpu_delta.receiver.checkpoint import CanonicalCheckpoint
     from miles_gpu_delta.receiver.layout import GpuDeltaLayout
     from miles_gpu_delta.receiver.models.deepseek_v4 import DeepseekV4Mapping
     from miles_gpu_delta.utils.publication import static_policy
+    from sglang.srt import runtime_context
+    from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 
     model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
     torch.nn.Module.__init__(model)

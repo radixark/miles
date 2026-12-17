@@ -340,7 +340,15 @@ def test_initial_delta_publishes_loaded_trainer_then_switches_to_cached_update_c
     read_baseline = Mock(wraps=gpu_delta_publication.make_checkpoint_reader(str(tmp_path)))
     monkeypatch.setattr(gpu_delta_publication, "make_checkpoint_reader", lambda _: read_baseline)
 
-    protocol.connect(protocol.rollout_engines, None, [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, gpu_delta.UpdateWeightFromGpuDelta.required_placement, None)
+    protocol.connect(
+        protocol.rollout_engines,
+        None,
+        [0, 1],
+        ["cell-0", "cell-1"],
+        _PARALLEL_STATE,
+        gpu_delta.UpdateWeightFromGpuDelta.required_placement,
+        None,
+    )
     assert set(protocol.cell_updaters_of_cell_id) == {"cell-0", "cell-1"}
     assert all(not updater.is_errored for updater in protocol.cell_updaters_of_cell_id.values())
     assert set(encoders) == {initial_codec}
@@ -644,7 +652,15 @@ def _ready_protocol(tmp_path, monkeypatch, receiver_version=0, connect=True, eva
         return protocol
     for client in protocol.rollout_engines:
         client.delta_version = receiver_version
-    protocol.connect(protocol.rollout_engines, [1, 1], [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, gpu_delta.UpdateWeightFromGpuDelta.required_placement, None)
+    protocol.connect(
+        protocol.rollout_engines,
+        [1, 1],
+        [0, 1],
+        ["cell-0", "cell-1"],
+        _PARALLEL_STATE,
+        gpu_delta.UpdateWeightFromGpuDelta.required_placement,
+        None,
+    )
     protocol._error, protocol._seen = None, set()
     protocol._capture_baseline(_buckets)
     return protocol
@@ -668,7 +684,15 @@ def test_failed_receiver_description_keeps_healthy_cohort_and_failed_cell(tmp_pa
     monkeypatch.setattr(gpu_delta, "get_data_replica_rank_and_size", lambda *a: (0, 1))
     committed = failure.startswith("committed")
     if committed:
-        protocol.connect(protocol.rollout_engines, [1, 1], [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, gpu_delta.UpdateWeightFromGpuDelta.required_placement, None)
+        protocol.connect(
+            protocol.rollout_engines,
+            [1, 1],
+            [0, 1],
+            ["cell-0", "cell-1"],
+            _PARALLEL_STATE,
+            gpu_delta.UpdateWeightFromGpuDelta.required_placement,
+            None,
+        )
         protocol._committed_incarnations = protocol._incarnations()
         protocol._base_stream_id = "old-stream"
         protocol._publication_version = 3
@@ -694,7 +718,15 @@ def test_failed_receiver_description_keeps_healthy_cohort_and_failed_cell(tmp_pa
 
     monkeypatch.setattr(_Engine, "get_gpu_delta_info", describe_once)
     original_clients = list(protocol.rollout_engines)
-    protocol.connect(original_clients, [1, 1], [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, gpu_delta.UpdateWeightFromGpuDelta.required_placement, None)
+    protocol.connect(
+        original_clients,
+        [1, 1],
+        [0, 1],
+        ["cell-0", "cell-1"],
+        _PARALLEL_STATE,
+        gpu_delta.UpdateWeightFromGpuDelta.required_placement,
+        None,
+    )
     assert sorted(calls) == ["engine-00000", "engine-00001"]
     assert protocol.rollout_engines == original_clients[:1]
     assert protocol._engine_cell_ids == ("cell-0",)
@@ -786,7 +818,9 @@ def test_engine_weights_export_publishes_committed_weights_against_the_anchor(tm
     manifest = json.loads((export_dir / "manifest.json").read_text())
     # Relative to the anchor, not to the previous update: an engine started from --hf-checkpoint applies it.
     assert (manifest["base_version"], manifest["target_version"]) == (0, 2)
-    assert (export_dir / "owner-00000.bin").read_bytes() == bytes(b ^ t for b, t in zip((1, 2, 3, 4), (9, 10, 11, 12)))
+    assert (export_dir / "owner-00000.bin").read_bytes() == bytes(
+        b ^ t for b, t in zip((1, 2, 3, 4), (9, 10, 11, 12), strict=True)
+    )
     assert json.loads((export_dir / "READY.json").read_text())["manifest_sha256"]
     # The live stream is untouched: no recovery publication, and the next update still rolls from step 2.
     assert not (protocol._stream_dir / "recovery_v000002").exists()
@@ -850,7 +884,15 @@ def test_replacement_engine_gets_an_anchor_relative_recovery(tmp_path, single_ra
     protocol.rollout_engines[1].index = 2
     protocol.rollout_engines[0].stream_id = protocol._stream_id
     protocol.rollout_engines[0].delta_version = 1
-    protocol.connect(protocol.rollout_engines, [1, 1], [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, gpu_delta.UpdateWeightFromGpuDelta.required_placement, None)
+    protocol.connect(
+        protocol.rollout_engines,
+        [1, 1],
+        [0, 1],
+        ["cell-0", "cell-1"],
+        _PARALLEL_STATE,
+        gpu_delta.UpdateWeightFromGpuDelta.required_placement,
+        None,
+    )
     assert protocol.begin_sync(model_version, _buckets)
     expected = bytes([9, 10, 11, 12])
     protocol.send_bucket([("w", torch.tensor(list(expected), dtype=torch.uint8))])

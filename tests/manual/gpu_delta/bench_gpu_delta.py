@@ -30,15 +30,8 @@ import httpx
 import numpy as np
 import orjson
 import zstandard
-
-from miles_gpu_delta.trainer.client import (
-    clear_gpu_delta_state,
-    get_gpu_delta_info,
-)
-from miles_gpu_delta.trainer.session import (
-    activate_publication,
-    engine_identities,
-)
+from miles_gpu_delta.trainer.client import clear_gpu_delta_state, get_gpu_delta_info
+from miles_gpu_delta.trainer.session import activate_publication, engine_identities
 from miles_gpu_delta.utils.publication import (
     CODECS,
     DTYPE_BYTES,
@@ -876,7 +869,6 @@ def _encode_version_synthetic(args, owner, encoder, metadata, version):
 def _encode_owner(args, owner, index, metadata):
     # Spawned workers own CUDA contexts; the parent seals their publications.
     import torch
-
     from miles_gpu_delta.utils.encoder import GpuBatchEncoder
 
     results = []

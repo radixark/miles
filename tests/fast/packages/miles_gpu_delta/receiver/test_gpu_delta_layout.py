@@ -8,8 +8,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from sglang.srt.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
-
 from miles_gpu_delta.receiver import bindings as byte_layout
 from miles_gpu_delta.receiver import layout
 from miles_gpu_delta.receiver.bindings import CanonicalShadows, ConsumerSnapshot
@@ -19,6 +17,7 @@ from miles_gpu_delta.receiver.kernel_backends import identify_expert_layout
 from miles_gpu_delta.receiver.kernel_backends.flashinfer import FlashInferLayout
 from miles_gpu_delta.receiver.models import deepseek_v2, model_mapping
 from miles_gpu_delta.utils import publication
+from sglang.srt.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 
 
 def byte_view(tensor):

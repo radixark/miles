@@ -15,8 +15,6 @@ from typing import Optional
 from unittest.mock import patch
 
 import torch
-from safetensors.torch import save_file
-
 from miles_gpu_delta.receiver import checkpoint
 from miles_gpu_delta.utils.publication import (
     checkpoint_plan_digest,
@@ -25,6 +23,7 @@ from miles_gpu_delta.utils.publication import (
     read_safetensors_headers,
     static_policy,
 )
+from safetensors.torch import save_file
 
 _root = Path(importlib.util.find_spec("sglang").origin).parent / "srt"
 

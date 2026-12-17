@@ -15,9 +15,8 @@ import numpy as np
 import pytest
 import safetensors.numpy
 import torch
-from safetensors.torch import save_file
-
 from miles_gpu_delta.utils import checkpoint_digest, publication
+from safetensors.torch import save_file
 
 
 def _writer(path, owner=0, frame_bytes=publication.FRAME_BYTES, codec="snappy-zstd"):

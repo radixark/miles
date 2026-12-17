@@ -9,15 +9,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from sglang.srt.layers import linear as sglang_linear
-from sglang.srt.layers.linear import (
-    ColumnParallelLinear,
-    MergedColumnParallelLinear,
-    MergedColumnParallelRepeatedLinear,
-    QKVParallelLinear,
-    RowParallelLinear,
-)
-
 from miles_gpu_delta.receiver.bindings import (
     AliasGroups,
     ParameterBindings,
@@ -27,6 +18,14 @@ from miles_gpu_delta.receiver.bindings import (
     merged_column_target,
 )
 from miles_gpu_delta.receiver.byte_views import DestinationSegment, _DtypeMismatch
+from sglang.srt.layers import linear as sglang_linear
+from sglang.srt.layers.linear import (
+    ColumnParallelLinear,
+    MergedColumnParallelLinear,
+    MergedColumnParallelRepeatedLinear,
+    QKVParallelLinear,
+    RowParallelLinear,
+)
 
 
 def _sglang_linear(cls, tp_size, tp_rank, *args, **kwargs):

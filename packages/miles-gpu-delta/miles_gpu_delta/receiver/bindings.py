@@ -14,13 +14,7 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 
 import torch
-
-from miles_gpu_delta.receiver.byte_views import (
-    DestinationSegment,
-    _byte_view,
-    _DtypeMismatch,
-    _storage_key,
-)
+from miles_gpu_delta.receiver.byte_views import DestinationSegment, _byte_view, _DtypeMismatch, _storage_key
 from miles_gpu_delta.receiver.kernel_backends import identify_expert_layout
 from miles_gpu_delta.utils.publication import is_raw_encoding
 

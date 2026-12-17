@@ -1,10 +1,11 @@
 """gpu-delta is reached through the custom mode and declares what core reads from it."""
 
+from miles_gpu_delta.trainer.protocol import UpdateWeightFromGpuDelta
+
 from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.custom_view import ImmutableNamespace
 from miles.utils.arguments import supports_partial_target_weight_update
-from miles_gpu_delta.trainer.protocol import UpdateWeightFromGpuDelta
 
 _PATH = "miles_gpu_delta.trainer.protocol.UpdateWeightFromGpuDelta"
 

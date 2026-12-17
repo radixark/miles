@@ -11,8 +11,6 @@ import pytest
 import torch
 import triton
 import triton.language as tl
-from tests.fast.packages.miles_gpu_delta.utils.test_gpu_delta_apply import owner
-
 from miles_gpu_delta.receiver.bindings import _direct_binding
 from miles_gpu_delta.utils.apply import (
     BLOCK,
@@ -39,6 +37,7 @@ from miles_gpu_delta.utils.apply import (
     prepare_status_check,
     prewarm_receiver_kernels,
 )
+from tests.fast.packages.miles_gpu_delta.utils.test_gpu_delta_apply import owner
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 

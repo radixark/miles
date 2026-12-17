@@ -13,11 +13,10 @@ import uuid
 from functools import partial
 
 import torch
-from sglang.srt.managers.io_struct import ContinueGenerationReqInput, PauseGenerationReqInput
-from torch.distributed import ReduceOp, gather_object
-
 from miles_gpu_delta.receiver import io as delta_io
 from miles_gpu_delta.receiver.session import DeltaSession
+from sglang.srt.managers.io_struct import ContinueGenerationReqInput, PauseGenerationReqInput
+from torch.distributed import ReduceOp, gather_object
 
 # Every receipt state, classified explicitly: an unknown state is an error, never a success.
 _FAILED_STATES = frozenset({"FAILED", "POISONED"})
@@ -180,12 +179,11 @@ class GpuDeltaSchedulerControl:
             )
 
     def _describe(self, engine_id: str) -> dict:
-        from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
-
         from miles_gpu_delta.receiver.bindings import CanonicalShadows
         from miles_gpu_delta.receiver.receiver import GpuDeltaBackend
         from miles_gpu_delta.utils.host import host_cache_id
         from miles_gpu_delta.utils.host_worker import process_start_ticks
+        from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 
         parallel = get_parallel()
         _admit_receiver(parallel, get_exec().moe, get_spec(), self.scheduler)

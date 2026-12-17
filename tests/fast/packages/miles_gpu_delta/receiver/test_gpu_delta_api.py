@@ -8,10 +8,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-
-from sglang.srt.managers.io_struct import msgpack_decode, msgpack_encode
-from sglang.srt.utils.auth import AUTH_LEVELS, AuthLevel, add_api_key_middleware
-from sglang.srt.utils.common import TypeBasedDispatcher
 from miles_gpu_delta.receiver import integration
 from miles_gpu_delta.receiver import io as io
 from miles_gpu_delta.receiver import tokenizer as tokenizer
@@ -22,6 +18,9 @@ from miles_gpu_delta.receiver.io import (
     UpdateWeightsFromGpuDeltaReqInput,
 )
 from miles_gpu_delta.receiver.tokenizer import GpuDeltaCommunicator
+from sglang.srt.managers.io_struct import msgpack_decode, msgpack_encode
+from sglang.srt.utils.auth import AUTH_LEVELS, AuthLevel, add_api_key_middleware
+from sglang.srt.utils.common import TypeBasedDispatcher
 
 
 @pytest.fixture

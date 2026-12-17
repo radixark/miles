@@ -6,13 +6,12 @@ from typing import Annotated
 
 from fastapi import Body, FastAPI
 from fastapi.responses import ORJSONResponse
-
-from sglang.srt.utils.auth import AUTH_LEVELS, AuthLevel
 from miles_gpu_delta.receiver.io import (
     ClearGpuDeltaStateReqInput,
     GetGpuDeltaInfoReqInput,
     UpdateWeightsFromGpuDeltaReqInput,
 )
+from sglang.srt.utils.auth import AUTH_LEVELS, AuthLevel
 
 _GPU_DELTA_AUTH_LEVELS = (
     ("/update_weights_from_gpu_delta", AuthLevel.ADMIN_FORCE),

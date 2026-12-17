@@ -30,7 +30,6 @@ from types import MappingProxyType
 from typing import NamedTuple
 
 import torch
-
 from miles_gpu_delta.receiver.bindings import (
     ComputedImage,
     ConsumerSnapshot,
@@ -42,11 +41,7 @@ from miles_gpu_delta.receiver.bindings import (
     router_bias_consumer,
 )
 from miles_gpu_delta.receiver.byte_views import _DtypeMismatch
-from miles_gpu_delta.receiver.models.deepseek_v2 import (
-    fused_qkv_a_view,
-    mla_derived_images,
-    mla_projection_binding,
-)
+from miles_gpu_delta.receiver.models.deepseek_v2 import fused_qkv_a_view, mla_derived_images, mla_projection_binding
 
 _LAYER = re.compile(r"language_model\.model\.layers\.(\d+)\.(.+)")
 _EXPERT = re.compile(r"mlp\.experts\.(\d+)\.(w[123])\.(weight_packed|weight|weight_scale|weight_scale_2|input_scale)")

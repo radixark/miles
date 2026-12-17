@@ -5,7 +5,6 @@ from dataclasses import replace
 
 import httpx
 import pytest
-
 from miles_gpu_delta.trainer import session
 
 
@@ -292,11 +291,9 @@ def test_engine_identities_contain_only_identity_and_reject_duplicate_membership
 async def test_receiver_controls_use_the_engine_client(monkeypatch):
     from unittest.mock import AsyncMock
 
+    from miles_gpu_delta.trainer.client import clear_gpu_delta_state, get_gpu_delta_info
+
     from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
-    from miles_gpu_delta.trainer.client import (
-        clear_gpu_delta_state,
-        get_gpu_delta_info,
-    )
     from miles.utils.http_utils import GeneralHttpClientProvider
 
     server_url = "http://fake-host:1234"

@@ -5,9 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
-from sglang.srt.layers.quantization import mxfp4_flashinfer_trtllm_moe
-
 from miles_gpu_delta.receiver.bindings import (
     ConsumerSnapshot,
     TensorBinding,
@@ -20,6 +17,8 @@ from miles_gpu_delta.receiver.kernel_backends import admits_moe_dispatcher
 from miles_gpu_delta.receiver.kernel_backends import flashinfer as fi
 from miles_gpu_delta.receiver.kernel_backends import identify_expert_layout
 from miles_gpu_delta.receiver.kernel_backends.flashinfer import FlashInferLayout
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.quantization import mxfp4_flashinfer_trtllm_moe
 
 
 def shuffled_rows(value):

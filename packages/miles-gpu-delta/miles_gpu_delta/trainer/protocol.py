@@ -22,13 +22,17 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.distributed as dist
-
-from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
-from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles_gpu_delta.trainer import client as gpu_delta_client
 from miles_gpu_delta.trainer import metrics as gpu_delta_metrics
 from miles_gpu_delta.trainer import session as gpu_delta_session
 from miles_gpu_delta.trainer.weights_export import GPU_DELTA_FORMAT, GpuDeltaWeightsWriter
+from miles_gpu_delta.utils import encoder as gpu_delta_encoder
+from miles_gpu_delta.utils import publication as gpu_delta_publication
+from miles_gpu_delta.utils.admission import validate_gpu_delta_args
+from miles_gpu_delta.utils.transfer import preferred_device_numa
+
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
+from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.backends.training_utils.weight_update.protocols.utils.data_replica import get_data_replica_rank_and_size
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
 from miles.backends.training_utils.weight_update.session import set_weight_version
@@ -36,10 +40,6 @@ from miles.utils import async_utils
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.function_registry import load_function
-from miles_gpu_delta.utils.admission import validate_gpu_delta_args
-from miles_gpu_delta.utils import encoder as gpu_delta_encoder
-from miles_gpu_delta.utils import publication as gpu_delta_publication
-from miles_gpu_delta.utils.transfer import preferred_device_numa
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 

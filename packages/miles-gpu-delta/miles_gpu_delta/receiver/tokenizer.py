@@ -6,8 +6,6 @@ import uuid
 from collections.abc import Callable
 
 import zmq
-
-from sglang.srt.runtime_context import get_serving
 from miles_gpu_delta.receiver.io import (
     AbortGpuDeltaReqInput,
     ApplyGpuDeltaReqInput,
@@ -19,6 +17,7 @@ from miles_gpu_delta.receiver.io import (
     ResumeGpuDeltaReqInput,
     UpdateWeightsFromGpuDeltaReqInput,
 )
+from sglang.srt.runtime_context import get_serving
 
 # Bound on the all-rank preparation; a preparation still unsettled is aborted before any weight changes.
 _PREPARE_TIMEOUT_S = 1800

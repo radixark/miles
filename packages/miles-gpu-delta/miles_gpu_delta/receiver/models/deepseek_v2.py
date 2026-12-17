@@ -13,7 +13,6 @@ from dataclasses import replace
 from typing import NamedTuple
 
 import torch
-
 from miles_gpu_delta.receiver.bindings import (
     ConsumerSnapshot,
     DerivedImage,
@@ -21,12 +20,7 @@ from miles_gpu_delta.receiver.bindings import (
     _full_slices,
     _tensor_identity,
 )
-from miles_gpu_delta.receiver.byte_views import (
-    DestinationSegment,
-    _byte_view,
-    _DtypeMismatch,
-    _storage_key,
-)
+from miles_gpu_delta.receiver.byte_views import DestinationSegment, _byte_view, _DtypeMismatch, _storage_key
 
 
 class DcpReplica(NamedTuple):

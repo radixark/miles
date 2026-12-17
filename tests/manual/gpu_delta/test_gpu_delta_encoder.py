@@ -6,20 +6,16 @@ Requires CUDA, nvCOMP 6, zstandard, python-snappy and lz4. No model is loaded.
 
 import ctypes
 import json
-from argparse import Namespace
 from functools import cache
 from pathlib import Path
 
 import lz4.block
 import numpy as np
 import pytest
-import safetensors.numpy
 import snappy
 import torch
-import torch.distributed as dist
 import zstandard
 
-from miles_gpu_delta.trainer import protocol as gpu_delta
 from miles_gpu_delta.utils import encoder as gpu_delta_encoder
 from miles_gpu_delta.utils.nvcomp import NvcompCompressor, _load_library
 from miles_gpu_delta.utils.publication import (

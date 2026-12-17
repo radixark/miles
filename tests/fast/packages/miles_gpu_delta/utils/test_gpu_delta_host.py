@@ -24,12 +24,11 @@ import numpy as np
 import pytest
 import torch
 import zstandard as zstd
-from safetensors.numpy import load as load_columns
-
 from miles_gpu_delta.utils import host as host
 from miles_gpu_delta.utils import host_worker as worker
 from miles_gpu_delta.utils.host_worker import HostPayloadPool
 from miles_gpu_delta.utils.publication import PublicationWriter, seal_publication
+from safetensors.numpy import load as load_columns
 
 TENSOR_IDS = {name: i for i, name in enumerate(("dense", "expert", "foreign", "raw"))}
 DENSE = bytes(range(251)) * 100

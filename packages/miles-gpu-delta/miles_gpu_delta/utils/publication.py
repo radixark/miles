@@ -25,10 +25,9 @@ from types import MappingProxyType
 
 import numpy as np
 import orjson
+from miles_gpu_delta.utils.checkpoint_digest import checkpoint_content_digest
 from safetensors.numpy import load as load_columns
 from safetensors.numpy import save as save_columns
-
-from miles_gpu_delta.utils.checkpoint_digest import checkpoint_content_digest
 
 FRAME_BYTES = 1 << 20
 MAX_FRAME_BYTES = 4 << 20

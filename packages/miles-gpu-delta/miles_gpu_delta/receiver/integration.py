@@ -10,7 +10,9 @@ def register():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(
-        "sglang.srt.managers.scheduler.Scheduler.init_request_dispatcher", _after_init_request_dispatcher, HookType.AFTER
+        "sglang.srt.managers.scheduler.Scheduler.init_request_dispatcher",
+        _after_init_request_dispatcher,
+        HookType.AFTER,
     )
     HookRegistry.register(
         "sglang.srt.managers.tokenizer_control_mixin.TokenizerControlMixin.init_communicators",

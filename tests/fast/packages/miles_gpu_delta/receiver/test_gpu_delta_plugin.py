@@ -1,15 +1,14 @@
 """The sglang.srt.plugins entry point installs the receiver through hooks instead of SGLang call sites."""
 
 import sys
-import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import tomllib
 from fastapi import FastAPI
-
-from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 from miles_gpu_delta.receiver import integration
+from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
 _MIXIN = "sglang.srt.managers.tokenizer_control_mixin.TokenizerControlMixin"
 
@@ -56,7 +55,9 @@ def test_tokenizer_hooks_install_control_routes_and_fan_out(hooks, monkeypatch, 
     monkeypatch.setattr(runtime_context, "get_parallel", lambda: SimpleNamespace(num_dp_ranks=2))
     controls = []
     monkeypatch.setattr(integration, "init_tokenizer_control", lambda manager, count: controls.append(("init", count)))
-    monkeypatch.setattr(integration, "update_tokenizer_fan_out", lambda manager, count: controls.append(("fan", count)))
+    monkeypatch.setattr(
+        integration, "update_tokenizer_fan_out", lambda manager, count: controls.append(("fan", count))
+    )
     app = FastAPI()
     if serves_http:
         monkeypatch.setitem(
