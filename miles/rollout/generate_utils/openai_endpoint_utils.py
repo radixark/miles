@@ -8,7 +8,7 @@ import random
 from argparse import Namespace
 
 from miles.rollout.generate_utils.sampling_mask import should_return_sampling_mask
-from miles.rollout.session.auth import bearer_auth_headers, resolve_control_token, session_server_auth_enabled
+from miles.rollout.session.auth import bearer_auth_headers, resolve_control_token_cached, session_server_auth_enabled
 from miles.rollout.session.errors import SessionContractError
 from miles.rollout.session.samples.codec import (
     COMPUTED_FIELDS,
@@ -97,7 +97,7 @@ class OpenAIEndpointTracer:
         if should_return_sampling_mask(args, sampling_params, evaluation=evaluation):
             samples_wire_fields += ROLLOUT_SAMPLING_MASK_FIELDS
         auth_enabled = session_server_auth_enabled(args)
-        control_token = resolve_control_token(args.session_server_auth_token_file) if auth_enabled else None
+        control_token = resolve_control_token_cached(args.session_server_auth_token_file) if auth_enabled else None
         auth_headers = bearer_auth_headers(control_token)
         post_kwargs = {"headers": auth_headers} if auth_headers else {}
         response = await post(

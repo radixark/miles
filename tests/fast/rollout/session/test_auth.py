@@ -19,8 +19,11 @@ from miles.rollout.generate_hub import agentic_tool_call
 from miles.rollout.session.auth import (
     SESSION_AUTH_TOKEN_ENV,
     SESSION_AUTH_TOKEN_FILE_ENV,
+    _resolve_control_token_cached,
     extract_request_token,
     resolve_control_token,
+    resolve_control_token_cached,
+    tokens_match,
 )
 from miles.rollout.session.server import SessionServer
 from miles.rollout.session.types import SessionServerInstance
@@ -36,6 +39,7 @@ _CONTROL_TOKEN = "control-token-secret-123"
 def _isolate_session_auth_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv(SESSION_AUTH_TOKEN_ENV, raising=False)
     monkeypatch.delenv(SESSION_AUTH_TOKEN_FILE_ENV, raising=False)
+    _resolve_control_token_cached.cache_clear()
 
 
 class TestTokenResolution:
@@ -60,13 +64,21 @@ class TestTokenResolution:
         with pytest.raises(ValueError, match="--session-server-auth-token-file"):
             resolve_control_token(str(tmp_path / "missing"))
 
-    @pytest.mark.parametrize("bad_value", ["", "   \n", "line1\nline2", "tok\rinjected"])
-    def test_empty_or_multiline_tokens_are_rejected(self, tmp_path, bad_value: str):
-        """Empty or CR/LF-containing tokens cannot form valid Authorization headers."""
+    @pytest.mark.parametrize("bad_value", ["", "   \n", "line1\nline2", "tok\rinjected", "non-ascii-\u00ff"])
+    def test_empty_multiline_or_non_ascii_tokens_are_rejected(self, tmp_path, bad_value: str):
+        """Empty, CR/LF, or non-ASCII tokens cannot form valid Authorization headers."""
         token_file = tmp_path / "bad_token"
-        token_file.write_text(bad_value)
+        token_file.write_text(bad_value, encoding="utf-8")
         with pytest.raises(ValueError):
             resolve_control_token(str(token_file))
+
+    def test_cached_resolution_avoids_rereading_token_file(self, tmp_path):
+        """Rollout loops reuse the resolved control token without per-sample filesystem I/O."""
+        token_file = tmp_path / "cached_token"
+        token_file.write_text("cached-secret\n")
+        assert resolve_control_token_cached(str(token_file)) == "cached-secret"
+        token_file.unlink()
+        assert resolve_control_token_cached(str(token_file)) == "cached-secret"
 
     def test_missing_token_raises_actionable_error(self):
         with pytest.raises(ValueError, match="MILES_SESSION_SERVER_AUTH_TOKEN"):
@@ -99,6 +111,12 @@ class TestExtractRequestToken:
     )
     def test_extracts_or_rejects_headers(self, headers: dict[str, str], expected: str | None):
         assert extract_request_token(headers) == expected
+
+    def test_non_ascii_credentials_do_not_raise(self):
+        """Latin-1 header bytes above 0x7f must fail comparison cleanly instead of raising TypeError."""
+        assert extract_request_token({"Authorization": "Bearer \xff", "x-api-key": "other"}) is None
+        assert extract_request_token({"Authorization": "Bearer \xff", "x-api-key": "\xff"}) == "\xff"
+        assert tokens_match("\xff", "expected-ascii-token") is False
 
 
 def _start_session_server(*, version: str, auth: bool, token_file: str | None = None):
@@ -292,6 +310,19 @@ def test_authenticated_server_separates_control_and_per_session_inference(tmp_pa
             lowered = {k.lower() for k in forwarded}
             assert "authorization" not in lowered
             assert "x-api-key" not in lowered
+
+        # Non-ASCII obs-text bytes in credential headers must return 401, never 500.
+        non_ascii_resp = requests.get(f"{env.url}/health", headers={"x-api-key": "\xff"}, timeout=5.0)
+        assert non_ascii_resp.status_code == 401
+        assert (
+            requests.post(
+                f"{env.url}/sessions/{session_a['session_id']}/v1/chat/completions",
+                headers={"Authorization": "Bearer \xff", "x-api-key": "other"},
+                json=chat_body,
+                timeout=5.0,
+            ).status_code
+            == 401
+        )
 
         # Deleting a session immediately invalidates its api_key.
         assert (
