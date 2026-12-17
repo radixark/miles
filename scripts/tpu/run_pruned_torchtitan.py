@@ -42,7 +42,9 @@ class PrunedArgs(ScriptArgs):
             compile_tracer="direct" if qwen else "dynamo",
             # A pruned policy rarely solves math. A stable reward bit per output gives GRPO varying advantages.
             rollout_args="--rm-type deterministic_random ",
-            train_args="--optimizer-cpu-offload --sglang-ep-size 4 ",
+            # V3/R1 need 96.45 GiB for a full-layer FP32 gradient reduction. Keep 64 of 256 experts per trainer.
+            train_args="--optimizer-cpu-offload --sglang-ep-size 4 "
+            + ("" if qwen else "--expert-model-parallel-size 4 "),
         )
 
 
