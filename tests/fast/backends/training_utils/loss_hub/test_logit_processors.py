@@ -99,3 +99,19 @@ class TestGetLogProbsAndEntropy:
 
         assert fused_cross_entropy_calls == [(True, True)]
         assert not result["log_probs"][0].requires_grad
+
+
+def test_support_rows_accept_unique_ids_that_hold_the_target():
+    # the last row has no support, so it scores 0 and needs no target
+    support = torch.tensor([[5, 2, -1], [7, -1, -1], [-1, -1, -1]])
+    logit_processors.check_support_rows(torch.tensor([2, 7, 3]), support)
+
+
+def test_support_rows_reject_a_repeated_id():
+    with pytest.raises(ValueError, match="same token ID twice"):
+        logit_processors.check_support_rows(torch.tensor([2]), torch.tensor([[2, 4, 2]]))
+
+
+def test_support_rows_reject_a_row_without_its_target():
+    with pytest.raises(ValueError, match="^1 sampling-support rows do not contain their own token"):
+        logit_processors.check_support_rows(torch.tensor([2, 9]), torch.tensor([[2, 4], [5, 6]]))
