@@ -1,11 +1,11 @@
 import gc
-from common import c, data, layout, time, torch, train, weight
+from common import c, data, layer_ids, layout, time, titan_key, torch, train, weight
 
 from torchtitan.models import deepseek_v3
 
 n = 1024
 spec = deepseek_v3.build_model_config("671B", parallelism=c.ParallelismConfig(), seq_len=n, attn_backend="flex")
-spec.layers = spec.layers[:4]
+spec.layers = [spec.layers[i] for i in layer_ids]
 c._disable_load_balancing(spec)
 c._replace_inner_attention(spec)
 c._prepare_blocks_for_compile(spec)
@@ -14,7 +14,7 @@ with torch.device("meta"):
 sd = (
     type(spec)
     ._owner.state_dict_adapter_cls(spec, None)
-    .from_hf({k: weight(k) for k in layout if not k.endswith("_scale_inv")})
+    .from_hf({titan_key(k): weight(k) for k in layout if not k.endswith("_scale_inv")})
 )
 print("CONVERT", len(sd), time.time())
 net.load_state_dict(sd, strict=True, assign=True)

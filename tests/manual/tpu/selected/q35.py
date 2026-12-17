@@ -1,6 +1,6 @@
 """Qwen3.5 GDN and full attention with the original on-policy output projection and loss."""
 
-from common import F, c, data, layout, name, raw, torch, train
+from common import F, c, data, layer_ids, layout, name, raw, titan_key, torch, train
 from torchtitan.models import qwen3_5
 
 from miles.backends.torchtitan_utils import true_on_policy as top
@@ -9,7 +9,7 @@ n = 512
 spec = qwen3_5.build_model_config(
     name.split("-", 1)[1], parallelism=c.ParallelismConfig(), seq_len=n, attn_backend="flex"
 )
-spec.layers = [spec.layers[i] for i in (0, 3)]
+spec.layers = [spec.layers[i] for i in layer_ids]
 spec.enable_weight_tying = False
 c._disable_load_balancing(spec)
 c._replace_inner_attention(spec)
@@ -18,7 +18,7 @@ with torch.device("meta"):
     net = c._without_multimodal_encoders(spec).build()
 net.to_empty(device="cpu")
 adapter = type(spec)._owner.state_dict_adapter_cls(spec, None)
-state = {k.replace(".layers.3.", ".layers.1."): raw(k) for k in layout}
+state = {titan_key(k): raw(k) for k in layout}
 net.load_state_dict(adapter.from_hf(state), assign=True, strict=True)
 del state
 top.install(net)

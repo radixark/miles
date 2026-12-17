@@ -31,11 +31,25 @@ torch.autograd.set_multithreading_enabled(False)
 torch.manual_seed(42)
 torch.set_num_threads(24)
 name = sys.argv[1]
+case = json.loads(Path(__file__).with_name("cases.json").read_text())[name]
+layer_ids = case["layers"]
 path = Path(os.environ.get("TPU_MODEL_DIR", "/dev/shm/models")) / name
 layout = json.loads((path / "tensors.json").read_text())
+layer_prefix = case["prefix"]
+staged = {int(k[len(layer_prefix) :].split(".", 1)[0]) for k in layout if k.startswith(layer_prefix)}
+if (path / "rev").read_text().strip() != case["rev"] or sorted(staged) != layer_ids:
+    raise ValueError(f"Staged weights for {name} do not match cases.json. Run stage.py again in a fresh TPU_MODEL_DIR")
 conf = json.loads((path / "config.json").read_text())
 cfg = conf.get("text_config", conf)
 maps = {}
+
+
+def titan_key(key):
+    """TorchTitan numbers the selected decoder layers consecutively, starting at zero."""
+    if not key.startswith(layer_prefix):
+        return key
+    source, suffix = key[len(layer_prefix) :].split(".", 1)
+    return f"{layer_prefix}{layer_ids.index(int(source))}.{suffix}"
 
 
 def raw(k):
@@ -135,7 +149,11 @@ def train(stages, x, gold, pos=None, *, fused_head=False):
                         break
                 assert i in probes, (i, list(stage.weights))
             if fused_head:
-                for key in ("layers.0.attention.in_proj_q.weight", "layers.1.attention.wq.weight"):
+                for i in range(len(layer_ids)):
+                    prefix = f"layers.{i}.attention."
+                    key = prefix + "in_proj_q.weight"
+                    if key not in params:
+                        key = prefix + "wq.weight"
                     probe = params[key].grad.norm().item()
                     assert math.isfinite(probe) and probe > 0
                     print("QUERY", step, key, probe)

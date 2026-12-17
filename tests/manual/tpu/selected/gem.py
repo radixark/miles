@@ -1,4 +1,4 @@
-from common import F, cfg, data, grouped, load, math, nn, torch, train, weight
+from common import F, cfg, data, grouped, layer_ids, load, math, nn, torch, train, weight
 
 from transformers.models.gemma4.modeling_gemma4 import (
     Gemma4RMSNorm,
@@ -63,7 +63,7 @@ def stage(i):
 
 
 train(
-    [({"embed": embed}, start), *(stage(i) for i in range(6)), ({"embed": embed, "norm": norm.weight}, finish)],
+    [({"embed": embed}, start), *(stage(i) for i in layer_ids), ({"embed": embed, "norm": norm.weight}, finish)],
     ids,
     gold,
     pos,

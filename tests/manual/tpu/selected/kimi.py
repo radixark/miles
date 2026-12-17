@@ -1,4 +1,4 @@
-from common import F, c, cfg, layout, nn, path, raw, time, torch, train, unpack, weight
+from common import F, c, cfg, layer_ids, layout, nn, path, raw, time, torch, train, unpack, weight
 from tiktoken import Encoding
 from tiktoken.load import load_tiktoken_bpe
 
@@ -24,6 +24,8 @@ pre = "language_model.model."
 D, H, K = 7168, 96, 128
 E, L, R = 896, 3584, 16
 experts_per_shard = 128
+if layer_ids[0] != 0 or layer_ids[-1] >= cfg["attn_res_block_size"]:
+    raise ValueError("Kimi replay needs layer 0 and only supports the first residual block")
 
 
 def norm(x, w):
@@ -84,14 +86,13 @@ def mla(x, p):
 
 
 def dense_or_route(i, p, bias, x):
-    # The first four layers all belong to one twelve-layer residual block.
     if i == 0:
         res = h = x
     else:
         res, prev = x.chunk(2, -1)
         h = mix(res, prev, p, "self_attention_res_")
     h = norm(h, p["input_layernorm.weight"])
-    z = linear(h, p) if i < 3 else mla(h, p)
+    z = linear(h, p) if i + 1 in cfg["linear_attn_config"]["kda_layers"] else mla(h, p)
     if i:
         z = prev + z
     h = norm(mix(res, z, p, "mlp_res_"), p["post_attention_layernorm.weight"])
@@ -177,7 +178,7 @@ def finish(x):
 train(
     [
         ({"embed": embed}, lambda t: F.embedding(t, embed)),
-        *(s for i in range(4) for s in block(i)),
+        *(s for i in layer_ids for s in block(i)),
         ({"head": lm, **end}, finish),
     ],
     ids,

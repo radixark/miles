@@ -1,11 +1,10 @@
 import re
-from common import F, cfg, grouped, load, name, nn, os, raw, single, time, torch, train, unpack, weight
+from common import F, cfg, grouped, layer_ids, load, name, nn, os, raw, single, time, torch, train, unpack, weight
 
 from miles.kernels.tpu.gated_delta_rule import gated_delta_rule, short_conv
 
 ds = name.startswith("Deep")
 pre = "" if ds else "model.language_model."
-count = 4 if ds else 5
 n = 384 if ds else 128
 if ds:
     import transformers.models.deepseek_v4.modeling_deepseek_v4 as mod
@@ -177,7 +176,7 @@ def finish(x):
 train(
     [
         ({"embed": embed}, start),
-        *(stage(i) for i in range(count)),
+        *(stage(i) for i in layer_ids),
         ({"head": lm, "norm": norm.weight, **dict(head.named_parameters())}, finish),
     ],
     ids,

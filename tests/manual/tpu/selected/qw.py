@@ -1,5 +1,5 @@
 import transformers.models.qwen4_exp.modeling_qwen4_exp as mod
-from common import F, cfg, grouped, layout, load, math, nn, raw, single, torch, train, weight
+from common import F, cfg, grouped, layer_ids, layout, load, math, nn, raw, single, torch, train, weight
 
 from miles.kernels.tpu.gated_delta_rule import gated_delta_rule, short_conv
 
@@ -122,7 +122,7 @@ inp, gold = ids.to("tpu"), gold.to("tpu")
 train(
     [
         ({"embed": embed}, start),
-        *(stage(i) for i in range(4)),
+        *(stage(i) for i in layer_ids),
         ({"head": lm, **dict(mix.named_parameters())}, finish),
     ],
     inp,
