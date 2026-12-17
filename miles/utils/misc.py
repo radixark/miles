@@ -182,8 +182,17 @@ def get_gpu_uuids(gpu_ids: list[int]) -> list[str | None]:
         return [None] * len(gpu_ids)
 
 
+# What selects or hides the gpus of a process, for CUDA and for ROCm
+VISIBLE_DEVICES_ENV_VARS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
+
+
+def visible_devices() -> str | None:
+    """This process's list of visible gpus, as the first of VISIBLE_DEVICES_ENV_VARS that names any."""
+    return next((value for name in VISIBLE_DEVICES_ENV_VARS if (value := os.environ.get(name))), None)
+
+
 def to_local_gpu_id(physical_gpu_id: int) -> int:
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES") or os.environ.get("HIP_VISIBLE_DEVICES")
+    cvd = visible_devices()
     if not cvd:
         return physical_gpu_id  # no remapping
     # CUDA_VISIBLE_DEVICES can be like "4,5,6,7"
