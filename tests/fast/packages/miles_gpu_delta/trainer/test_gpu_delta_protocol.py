@@ -908,3 +908,30 @@ def test_participant_reply_order_does_not_change_engine_incarnation(tmp_path):
     initial = protocol._incarnations()
     protocol._receivers = cohort_type((participants[::-1],), ("engine",))
     assert initial == protocol._incarnations()
+
+
+@pytest.mark.parametrize("columns", [1, 5, 8])
+def test_expert_scales_match_the_compact_block128_checkpoint(columns):
+    protocol = gpu_delta.UpdateWeightFromGpuDelta(Namespace(custom_update_weight_post_write_path=None))
+    weight = "model.layers.0.mlp.experts.0.down_proj.weight"
+    scale = weight + "_scale_inv"
+    protocol._plan = {
+        weight: {"shape": [384, columns * 128]},
+        scale: {"format": "fp8-block128-ue8m0", "shape": [3, columns], "dtype": "U8"},
+    }
+    expected = torch.arange(110, 110 + 3 * columns, dtype=torch.uint8).reshape(3, columns)
+    fp32 = (expected.int() << 23).view(torch.float32)
+    padded = torch.nn.functional.pad(expected, (0, -columns % 4))
+    packed = padded.repeat_interleave(128, dim=0).view(torch.int32).T.contiguous().T
+    for exported in (fp32, packed):
+        assert torch.equal(protocol._match_layout(scale, exported), expected)
+
+
+def test_inexact_expert_scale_cannot_be_published():
+    protocol = gpu_delta.UpdateWeightFromGpuDelta(Namespace(custom_update_weight_post_write_path=None))
+    name = "model.layers.0.mlp.experts.0.down_proj.weight_scale_inv"
+    protocol._plan = {name: {"format": "fp8-block128-ue8m0", "shape": [1, 1], "dtype": "U8"}}
+    protocol._raw_names = (name,)
+    protocol._next_snapshot[name] = protocol._match_layout(name, torch.tensor([[1.5]]))
+    with pytest.raises(ValueError, match="not exact positive finite UE8M0"):
+        protocol._write_raw_tensors()

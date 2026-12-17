@@ -397,6 +397,20 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
 
     def _match_layout(self, name, tensor):
         spec = self._plan[name]
+        if spec.get("format") == "fp8-block128-ue8m0" and name.endswith(".weight_scale_inv"):
+            if tensor.dtype == torch.int32:
+                # DeepGEMM expands each block to 128 rows and packs four exponents per word.
+                rows, cols = spec["shape"]
+                m, _ = self._plan[name.removesuffix("_scale_inv")]["shape"]
+                if tensor.shape != (m, (cols + 3) // 4) or (m + 127) // 128 != rows:
+                    raise ValueError(f"Invalid packed block128 scale shape for {name!r}")
+                tensor = tensor[::128].clone(memory_format=torch.contiguous_format).view(torch.uint8)[:, :cols]
+            elif tensor.dtype == torch.float32:
+                # Preserve invalid scales as UE8M0 NaN for the raw writer to reject after the existing D2H fence.
+                bits = tensor.view(torch.int32)
+                exponent = bits >> 23
+                exact = ((bits & 0x7FFFFF) == 0) & (exponent > 0) & (exponent < 255)
+                tensor = torch.where(exact | (bits == 0x00400000), exponent, 255).to(torch.uint8)
         if list(tensor.shape) != spec["shape"] and not self._is_narrowed_kimi_k3_a_log(name, tensor, spec):
             raise ValueError(f"Exporter/checkpoint canonical shape differs for {name!r}")
         target_dtype = spec["dtype"]
@@ -579,9 +593,11 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
     def _write_raw_tensors(self):
         started = time.monotonic()
         for name in self._raw_names:
-            self._writer.add_raw_xor_tensor(
-                name, np.bitwise_xor(self._snapshot[name].numpy(), self._next_snapshot[name].numpy()), self._plan[name]
-            )
+            current = self._next_snapshot[name].numpy()
+            spec = self._plan[name]
+            if spec.get("format") == "fp8-block128-ue8m0" and current.max(initial=0) == 255:
+                raise ValueError(f"Exported scale {name!r} is not exact positive finite UE8M0")
+            self._writer.add_raw_xor_tensor(name, np.bitwise_xor(self._snapshot[name].numpy(), current), spec)
         self._raw_cpu_write_s = time.monotonic() - started
 
     def _prepare_gpu_schedule(self):
