@@ -31,11 +31,13 @@ from botocore.exceptions import (
 )
 
 from miles.utils.checkpoint_service.upload.object_store import (
+    DEFAULT_DOWNLOAD_RANGE_CONCURRENCY,
     DELETE_BATCH_SIZE,
     CredentialsSource,
     ObjectInfo,
     join_key,
     transfer_read_timeout_s,
+    validate_download_range_concurrency,
 )
 from miles.utils.checkpoint_service.upload.retry import (
     ExpiredCredentialsError,
@@ -53,7 +55,6 @@ _PART_CONCURRENCY = 8  # shared by every file, which bounds part buffers to 8 x 
 _READ_CHUNK_BYTES = 8 * 1024 * 1024
 # one GET stream reaches only a few MB/s across regions; throughput grows with the streams
 _RANGE_BYTES = 64 * 1024 * 1024
-_RANGE_CONCURRENCY = 32  # shared by every file
 _RETRYABLE_CODES = {
     # bytes corrupted in transit: resending the part fixes it
     "BadDigest",
@@ -79,14 +80,28 @@ _USER_CREDENTIAL_METHODS = {"sso", "login", "shared-credentials-file", "config-f
 class S3ObjectStore:
     checksum_algorithm = "CRC64NVME"
 
-    def __init__(self, *, bucket: str, prefix: str, retrier: Retrier) -> None:
+    def __init__(
+        self,
+        *,
+        bucket: str,
+        prefix: str,
+        retrier: Retrier,
+        download_range_concurrency: int = DEFAULT_DOWNLOAD_RANGE_CONCURRENCY,
+    ) -> None:
+        download_range_concurrency = validate_download_range_concurrency(download_range_concurrency)
+        # keep default pool floor for the shared client even when range concurrency is lowered
+        self._max_pool_connections = _PART_CONCURRENCY * 2 + max(
+            download_range_concurrency, DEFAULT_DOWNLOAD_RANGE_CONCURRENCY
+        )
         self._bucket = bucket
         self._prefix = prefix
         self._retrier = retrier
         self._session = boto3.Session()
         self._client = self._create_client()
         self._parts = ThreadPoolExecutor(max_workers=_PART_CONCURRENCY, thread_name_prefix="s3-upload-part")
-        self._ranges = ThreadPoolExecutor(max_workers=_RANGE_CONCURRENCY, thread_name_prefix="s3-download-range")
+        self._ranges = ThreadPoolExecutor(
+            max_workers=download_range_concurrency, thread_name_prefix="s3-download-range"
+        )
         self._uploads_stopped = threading.Event()
 
     def file_checksum(self, local_path: Path) -> str:
@@ -365,7 +380,7 @@ class S3ObjectStore:
                 retries={"total_max_attempts": 1},  # the Retrier retries, classifies and counts
                 connect_timeout=10,
                 read_timeout=transfer_read_timeout_s(_MIN_PART_BYTES),
-                max_pool_connections=_PART_CONCURRENCY * 2 + _RANGE_CONCURRENCY,
+                max_pool_connections=self._max_pool_connections,
             ),
         )
 
