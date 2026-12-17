@@ -66,6 +66,7 @@ def _info(engines) -> SimpleNamespace:
     n = len(engines)
     return SimpleNamespace(
         rollout_engines=engines,
+        engine_worker_types=None,
         engine_gpu_counts=[1] * n,
         engine_gpu_offsets=list(range(n)),
         engine_cell_ids=[f"cell-{i}" for i in range(n)],

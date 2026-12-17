@@ -1,11 +1,12 @@
 import asyncio
 import dataclasses
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
 
-from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType
 from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
 from miles.ray.rollout.serving_registry import ServingRegistryFactory
@@ -121,6 +122,11 @@ class RolloutServer:
 
     @property
     @requires_lock
+    def engine_worker_types(self) -> list[WorkerType]:
+        return [cell.meta.worker_type for cell in self._cells_by_gpu_offset()]
+
+    @property
+    @requires_lock
     def normal_server_cells(self) -> dict[str, ServerCell]:
         return {cell_id: cell for cell_id, cell in self.all_server_cells.items() if not cell.is_errored}
 
@@ -174,16 +180,36 @@ class RolloutServer:
         )
 
     @requires_lock
+    async def _run_pd_ordered(self, call_cell: Callable[[ServerCell], Awaitable[Any]]) -> list[Any]:
+        """Run Prefill/regular cells before Decode; still issue Decode calls if the first phase fails."""
+        cells = self._addressable_cells()
+        prefill_and_other = [cell for cell in cells if cell.meta.worker_type != WorkerType.DECODE]
+        decode = [cell for cell in cells if cell.meta.worker_type == WorkerType.DECODE]
+        results: list[Any] = []
+        first_error: BaseException | None = None
+        for phase_cells in (prefill_and_other, decode):
+            if not phase_cells:
+                continue
+            try:
+                results.extend(await async_utils.gather_and_raise_first([call_cell(cell) for cell in phase_cells]))
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+        return results
+
+    @requires_lock
     async def pause_generation(self, mode: str):
-        return await asyncio.gather(*[cell.pause_generation(mode=mode) for cell in self._addressable_cells()])
+        return await self._run_pd_ordered(lambda cell: cell.pause_generation(mode=mode))
 
     @requires_lock
     async def continue_generation(self):
-        return await asyncio.gather(*[cell.continue_generation() for cell in self._addressable_cells()])
+        return await self._run_pd_ordered(lambda cell: cell.continue_generation())
 
     @requires_lock
     async def flush_cache(self):
-        return await asyncio.gather(*[cell.flush_cache() for cell in self._addressable_cells()])
+        return await self._run_pd_ordered(lambda cell: cell.flush_cache())
 
     @requires_lock
     def engine_keys(self) -> list[str]:

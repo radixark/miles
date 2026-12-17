@@ -143,6 +143,10 @@ class WeightUpdater:
                 engine_gpu_offsets=info.engine_gpu_offsets,
                 engine_cell_ids=info.engine_cell_ids,
             )
+            if info.engine_worker_types is not None:
+                for cell_id, worker_type in zip(info.engine_cell_ids, info.engine_worker_types, strict=True):
+                    if (cell_updater := self.protocol.cell_updaters_of_cell_id.get(cell_id)) is not None:
+                        cell_updater.worker_type = worker_type
             self.conn_status.mark_reconnected(info.snapshot_cell_id_to_hashes)
             # Every sender has joined its group once all ranks pass this barrier.
             dist.barrier(group=get_gloo_group())
