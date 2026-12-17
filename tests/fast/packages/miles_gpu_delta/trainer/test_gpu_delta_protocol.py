@@ -831,6 +831,39 @@ def test_engine_weights_export_publishes_committed_weights_against_the_anchor(tm
     assert failed.poll(wait=True).state == "failed" and not (tmp_path / "weights" / "step_3").exists()
 
 
+def test_without_a_kept_hf_base_the_first_commit_recycles_it_and_exports_read_the_checkpoint(
+    tmp_path, single_rank, monkeypatch
+):
+    monkeypatch.setenv("GPU_DELTA_KEEP_HF_BASE", "0")
+    protocol = _ready_protocol(tmp_path, monkeypatch)
+
+    async def activate(clients, cohort, publication, weight_version=None, **options):
+        return _activation_result(cohort)
+
+    monkeypatch.setattr(gpu_delta.gpu_delta_session, "activate_publication", activate)
+    hf_base = protocol._snapshot["w"]
+    assert protocol._hf_snapshot is None and hf_base.tolist() == [1, 2, 3, 4]
+    assert protocol.begin_sync(1, _buckets)
+    protocol.send_bucket([("w", torch.tensor([5, 6, 7, 8], dtype=torch.uint8))])
+    protocol.after_base_weights()
+    protocol.finalize(1)
+    # Two pinned copies: the committed target and the recycled HF allocation for the next one.
+    assert protocol._next_snapshot["w"] is hf_base
+    first = tmp_path / "weights" / "step_1"
+    protocol.publish_committed_weights(first)
+    assert (first / "owner-00000.bin").read_bytes() == bytes([4, 4, 4, 12])
+
+    assert protocol.begin_sync(2, _buckets)
+    protocol.send_bucket([("w", torch.tensor([9, 10, 11, 12], dtype=torch.uint8))])
+    protocol.after_base_weights()
+    protocol.finalize(2)
+    assert protocol._snapshot["w"] is hf_base
+    second = tmp_path / "weights" / "step_2"
+    protocol.publish_committed_weights(second)
+    # Relative to the checkpoint's bytes, not to the allocation that once held them.
+    assert (second / "owner-00000.bin").read_bytes() == bytes([8, 8, 8, 8])
+
+
 @pytest.mark.parametrize("recovery_fails", [False, True], ids=["recovered", "failed-recovery"])
 def test_replacement_engine_gets_an_anchor_relative_recovery(tmp_path, single_rank, monkeypatch, recovery_fails):
     model_version = 42
