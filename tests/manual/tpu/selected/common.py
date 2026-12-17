@@ -105,7 +105,7 @@ def train(stages, x, gold, pos=None, *, fused_head=False):
             loss = F.cross_entropy(output.reshape(n, -1).float(), batch["gold"])
         return loss, {"ce": loss.detach()}
 
-    t = build(stages, path, tokens, positions, 2, torch.bfloat16 if fused_head else None, fused_head)
+    t = build(stages, path, tokens, positions, 2, torch.bfloat16 if fused_head else None, fused_head, model_name=name)
     model = t.model_parts[0]
     params = dict(model.named_parameters())
     losses, norms, history = [], [], []

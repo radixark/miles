@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import torch
-from streamed import Stage, StreamedDecoder
+from tests.manual.tpu.selected.streamed import Stage, StreamedDecoder
 from torchtitan.components.optim.optimizer import BaseOptimizer
 
 from miles.backends.torchtitan_utils import config as c
@@ -22,7 +22,7 @@ class SGD(torch.optim.SGD, BaseOptimizer):
         super().__init__(params, lr=config.lr, foreach=False)
 
 
-def build(stages, path, tokens, positions, steps, compute_dtype=None, fused_loss=False):
+def build(stages, path, tokens, positions, steps, compute_dtype=None, fused_loss=False, *, model_name):
     n = tokens.numel()
     spec = StreamedDecoder.Config(
         stages=[
@@ -36,7 +36,7 @@ def build(stages, path, tokens, positions, steps, compute_dtype=None, fused_loss
         tokens=tokens.cpu(),
         positions=positions.cpu(),
         fused_loss=fused_loss,
-        engine_eval=path.name.startswith("Qwen3.5-"),
+        engine_eval=model_name.startswith("Qwen3.5-"),
     )
     args = SimpleNamespace(
         lr=1.0e-5,
@@ -49,7 +49,7 @@ def build(stages, path, tokens, positions, steps, compute_dtype=None, fused_loss
         clip_grad=1.0,
     )
     optim = c._optim_config(SimpleNamespace(backend=args))
-    if path.name == "Kimi-K3":
+    if model_name == "Kimi-K3":
         optim.optimizer.optimizers = [SGD.Config(pattern=r".*")]
     conf = c.TitanTrainer.Config(
         model=spec,

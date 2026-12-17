@@ -114,3 +114,25 @@ def test_streamed_rejects_different_replay_output():
     with pytest.raises(RuntimeError, match="deterministic"):
         model(model.tokens).sum().backward()
     assert not weight.numel() and model.w.grad is None
+
+
+@pytest.mark.parametrize(
+    ("name", "engine_eval", "sgd"),
+    [("Qwen3.5-122B-A10B", True, False), ("Kimi-K3", False, True), ("DeepSeek-V3.1", False, False)],
+)
+def test_diagnostic_uses_model_name_with_revision_cache_path(name, engine_eval, sgd, tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from tests.manual.tpu.selected import engine
+
+    # Stop at the trainer boundary. Building the config needs neither a TPU nor the checkpoint weights.
+    trainer = MagicMock(Config=engine.c.TitanTrainer.Config)
+    monkeypatch.setattr(engine.c, "TitanTrainer", trainer)
+    monkeypatch.setattr(engine.tempfile, "mkdtemp", lambda: str(tmp_path))
+    snapshot = tmp_path / ("a" * 40)
+    tokens = torch.arange(4)
+    engine.build([], snapshot, tokens, tokens, 2, model_name=name)
+    config = trainer.call_args.args[0]
+    assert config.hf_assets_path == str(snapshot)
+    assert config.model.engine_eval is engine_eval
+    assert isinstance(config.optim.optimizer.optimizers[0], engine.SGD.Config) is sgd

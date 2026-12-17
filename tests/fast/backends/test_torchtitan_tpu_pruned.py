@@ -11,9 +11,6 @@ from scripts.tpu.pruned_checkpoints import CHECKPOINTS, checkpoint
 from scripts.tpu.run_pruned_torchtitan import Policy, PrunedArgs, _prepare
 from scripts.tpu.torchtitan_launch import execute_train, serve_sglang
 from tests.ci.ci_register import register_cpu_ci
-from torchtitan.config.parallelism import ParallelismConfig
-
-from miles.backends.torchtitan_utils.models.pruned import build_model_config
 
 register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[])
 
@@ -39,6 +36,24 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, monkeypa
 
     qwen = name.startswith("Qwen")
     assert any("prepare_deepseek_bf16" in cmd for cmd in commands) == (not qwen)
+
+
+@pytest.fixture
+def pruned_builder():
+    # CPU runners without the optional TorchTitan package still exercise downloads, conversion and launch arguments.
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    from miles.backends.torchtitan_utils.models.pruned import build_model_config
+
+    return build_model_config, ParallelismConfig()
+
+
+@pytest.mark.parametrize("name", get_args(Policy))
+def test_pruned_layer_kinds(name, pruned_builder):
+    build_model_config, parallelism = pruned_builder
+    args = PrunedArgs(model_name=name)
+    qwen = name.startswith("Qwen")
     hf = SimpleNamespace(
         model_type="qwen3_5_moe" if qwen else "deepseek_v3",
         miles_source_layer_ids=CHECKPOINTS[name]["layers"],
@@ -47,7 +62,7 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, monkeypa
     model = build_model_config(
         args.model.titan_model_flavor,
         hf_config=hf,
-        parallelism=ParallelismConfig(),
+        parallelism=parallelism,
         seq_len=8192,
         attn_backend="flex",
     )
@@ -85,11 +100,12 @@ def test_deepseek_block_scales_can_live_in_another_shard(tmp_path):
 
 
 @pytest.mark.parametrize("ids", [[], [3, 0], [0, 0], [0, -1], [0, 100], [0], [0, True]])
-def test_reject_invalid_source_layers(ids):
+def test_reject_invalid_source_layers(ids, pruned_builder):
+    build_model_config, parallelism = pruned_builder
     hf = SimpleNamespace(
         model_type="deepseek_v3",
         miles_source_layer_ids=ids,
         get_text_config=lambda: SimpleNamespace(num_hidden_layers=2),
     )
     with pytest.raises(ValueError, match="Invalid source layer IDs"):
-        build_model_config("671B", hf_config=hf, parallelism=ParallelismConfig(), seq_len=8192, attn_backend="flex")
+        build_model_config("671B", hf_config=hf, parallelism=parallelism, seq_len=8192, attn_backend="flex")
