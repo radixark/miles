@@ -200,9 +200,11 @@ def fused_support_log_probs(
     )
     for ids in (targets, support):
         _check_ids_in_vocabulary(ids, min_id=-1, vocab=options.vocab)
+    # The Triton kernels read row IDs with flat offsets, even for sliced inputs.
+    rows = rows.long().contiguous()
     targets_2d = (targets if targets.dim() == 2 else targets.unsqueeze(1)).long()
     target_log_probs, support_log_probs, entropy = _FusedSupportLogProbs.apply(
-        logits, rows.long(), targets_2d, support.long(), options, with_entropy and entropy_over_support
+        logits, rows, targets_2d, support.long(), options, with_entropy and entropy_over_support
     )
     return target_log_probs.view(targets.shape), support_log_probs, (entropy if with_entropy else None)
 
