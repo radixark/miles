@@ -11,6 +11,7 @@ from types import ModuleType
 
 import numpy as np
 import pytest
+import torch
 from tests.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
@@ -131,3 +132,86 @@ def test_bridged_kernels_take_tensors_only():
         params = inspect.signature(fn).parameters.values()
         assert all(p.default is inspect.Parameter.empty for p in params), inspect.signature(fn)
         assert all(p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for p in params), inspect.signature(fn)
+
+
+@pytest.mark.parametrize("heads,kv_heads,dim", [(32, 8, 128), (8, 2, 256)], ids=["qwen3-4b", "qwen3.5-2b"])
+def test_packed_engine_value_and_splash_gradients(monkeypatch, heads, kv_heads, dim):
+    """A distinguishable engine value must not leak into Splash's recomputed residuals."""
+    starts = torch.tensor([0, 43, 128], dtype=torch.int32)
+    lengths = starts.diff()
+    segments = torch.repeat_interleave(starts[:-1], lengths)
+    tokens = len(segments)
+    rng = torch.Generator().manual_seed(42)
+    q, k, v = (torch.randn(tokens, h, dim, generator=rng, requires_grad=True) for h in (heads, kv_heads, kv_heads))
+    grad = torch.randn(heads, tokens, dim, generator=rng).transpose(0, 1)
+
+    def engine(q, k, v, offsets, scale):
+        assert offsets is starts and scale == dim**-0.5
+        return q + 1
+
+    def interpret(fn):
+        kernel = jax.jit(functools.partial(fn, interpret=True))
+
+        def run(*args):
+            result = kernel(*(jnp.asarray(t.detach().numpy()) for t in args))
+            return tuple(torch.from_numpy(np.array(x)) for x in result)
+
+        return run
+
+    monkeypatch.setattr(fa, "_forward_op", interpret(fa._forward))
+    monkeypatch.setattr(fa, "_backward_op", interpret(fa._backward))
+    attend = fa.bind_packed_attention(engine_forward=engine)
+    actual = attend(q, k, v, segments, starts)
+    torch.testing.assert_close(actual, q + 1, rtol=0, atol=0)
+
+    # Separate sequences need no segment mask, so this reference also checks isolation across the boundary.
+    outputs = []
+    for chunk in zip(*(x.split(lengths.tolist()) for x in (q, k, v)), strict=True):
+        out = torch.nn.functional.scaled_dot_product_attention(
+            *(x.transpose(0, 1) for x in chunk), is_causal=True, enable_gqa=True
+        )
+        outputs.append(out.transpose(0, 1))
+    expected = torch.cat(outputs)
+    native = fa.bind_packed_attention()(q, k, v, segments)
+    torch.testing.assert_close(native, expected, rtol=1e-5, atol=5e-5)
+    got = torch.autograd.grad(actual, (q, k, v), grad)
+    want = torch.autograd.grad(expected, (q, k, v), grad)
+    for got_grad, want_grad in zip(got, want, strict=True):
+        torch.testing.assert_close(got_grad, want_grad, rtol=1e-5, atol=5e-5)
+
+
+def test_packed_engine_rejects_sliding_window():
+    with pytest.raises(ValueError, match="sliding window"):
+        fa.bind_packed_attention(window_size=128, engine_forward=lambda *args: None)
+
+
+@pytest.mark.parametrize("scale", [None, 0.11])
+@pytest.mark.parametrize("splash", [False, True])
+def test_packed_mla_keeps_unpadded_scale_and_value_width(scale, splash, monkeypatch):
+    lengths = (5, 7)
+    segments = torch.tensor([0] * 5 + [5] * 7)
+    rng = torch.Generator().manual_seed(13)
+    inputs = [torch.randn(12, 2, d, generator=rng, requires_grad=True) for d in (192, 192, 128)]
+
+    def kernel(q, k, v, *, segment_ids, scale):
+        assert q.shape == k.shape == (1, 2, 12, 256)
+        assert v.shape == (1, 2, 12, 128 if splash else 256)
+        allowed = (segment_ids[:, :, None] == segment_ids[:, None, :]).tril()
+        return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=allowed, scale=scale)
+
+    if splash:
+        monkeypatch.setattr(fa, "flash_attention", kernel)
+    out = fa._packed_training(*inputs, segments, kernel=kernel, scale=scale)
+    separate = []
+    for chunk in zip(*(x.split(lengths) for x in inputs), strict=True):
+        y = torch.nn.functional.scaled_dot_product_attention(
+            *(x.transpose(0, 1) for x in chunk), is_causal=True, scale=scale
+        )
+        separate.append(y.transpose(0, 1))
+    expected = torch.cat(separate)
+    torch.testing.assert_close(out, expected)
+    grad = torch.randn(out.shape, generator=rng)
+    actual = torch.autograd.grad(out, inputs, grad)
+    reference = torch.autograd.grad(expected, inputs, grad)
+    for got, want in zip(actual, reference, strict=True):
+        torch.testing.assert_close(got, want)

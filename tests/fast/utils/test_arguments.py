@@ -20,6 +20,7 @@ from tests.fast.fixtures.megatron_config_fixtures import encode_megatron_config,
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.backends.fsdp_utils.arguments import build_fsdp_parser
+from miles.backends.megatron_utils.arguments import set_default_megatron_args
 from miles.backends.megatron_utils.megatron_config import (
     MegatronConfig,
     MegatronTrainerConfig,
@@ -2344,6 +2345,20 @@ class TestRowsWithoutGradientValidation:
         assert args.enable_sample_ownership_checker
         assert not args.sample_without_loss_has_no_gradient
 
+    @pytest.mark.parametrize("mode", ["raw", "bridge"])
+    def test_omitted_router_loss_flags_still_drop_rows_without_loss(self, mode):
+        """Bridge mode leaves an omitted router-loss flag None for the provider to fill, and the checks run on those
+        args, so they must read None as no router loss, as they read the raw path's Megatron defaults."""
+        args = get_megatron_arg_parser().parse_args(
+            ["--megatron-to-hf-mode", mode, "--num-rollout", "1"] + DYNAMIC_BATCH_ARGS + REQUIRED_ARGS
+        )
+        _set_megatron_parallel_sizes(args)
+        set_default_megatron_args(args)
+
+        miles_validate_args(args)
+
+        assert args.sample_without_loss_has_no_gradient
+
 
 class TestMtpTrainingValidation:
     """--mtp-num-layers describes the model; only --enable-mtp-training builds and trains the MTP layers."""
@@ -3883,6 +3898,10 @@ class TestValidateSkipActorForwardOnly:
     def test_zero_moe_input_jitter_passes(self):
         validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(moe_input_jitter_eps=0.0))
 
+    def test_an_omitted_load_balancing_type_passes(self):
+        # miles leaves an omitted --moe-router-load-balancing-type None in bridge mode.
+        validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(moe_router_load_balancing_type=None))
+
     def test_tis_configuration_passes(self):
         validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(use_tis=True))
 
@@ -4270,6 +4289,17 @@ class TestWeightTransferModeSelection:
         with pytest.raises(ValueError, match=error):
             miles_validate_args(args)
 
+    def test_the_replay_check_rejects_a_trainer_that_cannot_export_hf(self):
+        args = self._parse(["--check-weight-update-replay-dir", "/shared/replay", "--train-backend", "fsdp"])
+        with pytest.raises(AssertionError, match="only the Megatron trainer implements"):
+            miles_validate_args(args)
+
+    def test_the_replay_check_rejects_colocate_which_it_has_not_been_run_on(self):
+        args = self._parse(["--check-weight-update-replay-dir", "/shared/replay", "--colocate"])
+        _set_megatron_parallel_sizes(args)
+        with pytest.raises(AssertionError, match="untested with --colocate"):
+            miles_validate_args(args)
+
     def _parse_custom(self, extra=()):
         argv = ["--update-weight-transfer-mode", "custom", "--custom-weight-transfer-protocol-path", "test:protocol"]
         with patch.object(sys, "argv", ["test", "--num-rollout", "1", *argv, *extra, *REQUIRED_ARGS]):
@@ -4411,8 +4441,8 @@ class TestMilesValidateArgsDiskDeltaResume:
         )
 
     @pytest.mark.parametrize("ckpt_step", [None, 0, 7])
-    def test_resuming_from_a_training_checkpoint_is_rejected(self, tmp_path, ckpt_step):
-        """Initial synchronization does not enable checkpoint recovery."""
+    def test_resuming_from_a_training_checkpoint_is_accepted(self, tmp_path, ckpt_step):
+        """The first sync of a resumed run starts a new stream against the HF base, like any first sync."""
         load_dir = tmp_path / "ckpt"
         load_dir.mkdir()
         if ckpt_step is None:
@@ -4422,8 +4452,7 @@ class TestMilesValidateArgsDiskDeltaResume:
         args = self._parse(load_dir, tmp_path)
         args.ckpt_step = ckpt_step
 
-        with pytest.raises(ValueError, match="cannot resume from a training checkpoint"):
-            miles_validate_args(args)
+        miles_validate_args(args)
 
     def test_a_load_directory_without_a_checkpoint_still_starts(self, tmp_path):
         """A fresh run points --load at a directory megatron has not written yet, and that is the supported shape."""
@@ -4740,6 +4769,26 @@ def test_checkpoint_decay_rejects_megatron_save_retain_interval() -> None:
     miles_validate_args(_parse_megatron_args(decay_args))
     with pytest.raises(AssertionError, match="cannot be combined with --save-retain-interval"):
         miles_validate_args(_parse_megatron_args(decay_args + ["--save-retain-interval", "20"]))
+
+
+def test_session_server_auth_requires_session_server_and_token_file_enables_it() -> None:
+    """Auth flags must fail fast without --use-session-server, and a token file enables auth on its own."""
+    with pytest.raises(ValueError, match="--session-server-auth requires --use-session-server"):
+        miles_validate_args(_parse_megatron_args(["--session-server-auth"]))
+    with pytest.raises(ValueError, match="--session-server-auth requires --use-session-server"):
+        miles_validate_args(_parse_megatron_args(["--session-server-auth-token-file", "/run/secrets/token"]))
+
+    args = _parse_megatron_args(
+        [
+            "--use-session-server",
+            "--hf-checkpoint",
+            "/fake/model",
+            "--session-server-auth-token-file",
+            "/run/secrets/token",
+        ]
+    )
+    miles_validate_args(args)
+    assert args.session_server_auth is True
 
 
 def test_async_save_without_the_persistent_worker_is_refused() -> None:

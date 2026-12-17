@@ -86,6 +86,7 @@ async def run(
     prompt: Any,
     request_kwargs: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
+    api_key: str | None = None,
     **kwargs,
 ) -> dict[str, Any] | None:
     """Run one task instance via the NeMo Gym mini_swe_agent_2 server.
@@ -112,6 +113,8 @@ async def run(
         "responses_create_params": build_responses_create_params(request_kwargs),
         "policy_base_url": openai_session_url(base_url),
     }
+    if api_key:
+        request["policy_api_key"] = api_key
 
     try:
         response = await asyncio.wait_for(

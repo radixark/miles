@@ -1,9 +1,13 @@
 from types import SimpleNamespace
 
 import pytest
+from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
 from tests.fast.fixtures.rollout_args_fixtures import make_args
 
-from miles.router.dynamo.arguments import validate_rollout_args
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.router.dynamo.arguments import validate_frontend_args, validate_rollout_args
+from miles.router.dynamo.config import DynamoConfig
+from miles.utils.args.runtime import InferenceControllerConfig
 
 
 @pytest.fixture(autouse=True)
@@ -67,8 +71,102 @@ def test_ordinary_miles_keeps_its_existing_capabilities(monkeypatch):
 
 
 def test_dynamo_capability_check_runs_at_the_real_parse_boundary(monkeypatch):
-    from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
 
     monkeypatch.setenv("MILES_USE_LEGACY_ROLLOUT_V1", "1")
     with pytest.raises(ValueError, match="Dynamo requires the standard rollout"):
         parse_fsdp_test_config("--dynamo-config", "unused-deployment.yaml")
+
+
+@pytest.fixture
+def frontend_args(tmp_path):
+
+    config = DynamoConfig(
+        namespace="test-run",
+        discovery={"backend": "etcd", "endpoints": [{"host": "localhost", "port": 2379}]},
+        pins={"dynamo": "a" * 40, "sglang": "b" * 40},
+    )
+    path = tmp_path / "dynamo.json"
+    path.write_text(config.model_dump_json())
+    return make_args(router="dynamo", dynamo_config=str(path))
+
+
+def test_frontend_configuration_survives_real_argument_parsing(frontend_args):
+
+    parsed = parse_fsdp_test_config(
+        "--router", "dynamo", "--dynamo-config", frontend_args.dynamo_config, "--rollout-num-gpus", "1"
+    )
+    restored = InferenceControllerConfig.model_validate_json(
+        InferenceControllerConfig.slice_from(parsed).model_dump_json()
+    )
+    assert restored.dynamo_config.namespace == "test-run"
+    assert restored.router == "dynamo"
+
+
+@pytest.mark.parametrize("router,configured", [("dynamo", False), ("sglang", True), ("miles", True)])
+def test_router_and_dynamo_configuration_must_agree(frontend_args, router, configured):
+
+    frontend_args.router = router
+    if not configured:
+        frontend_args.dynamo_config = None
+    with pytest.raises(ValueError, match="requires"):
+        validate_frontend_args(frontend_args, sglang=frontend_args.sglang)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"rollout_external": True},
+        {"fully_async": True, "colocate": True},
+        {"sglang_router_policy": "manual"},
+        {"debug_skip_weight_update": True},
+    ],
+)
+def test_frontend_rejects_unsupported_launch_combinations(frontend_args, override):
+
+    vars(frontend_args).update(override)
+    with pytest.raises(ValueError):
+        validate_frontend_args(frontend_args, sglang=frontend_args.sglang)
+
+
+@pytest.mark.parametrize("multiple_models", [False, True])
+def test_frontend_requires_one_aggregated_model(frontend_args, multiple_models):
+
+    model = frontend_args.sglang.models[0]
+    if multiple_models:
+        models = [model, model.model_copy(update={"name": "other"})]
+    else:
+        group = model.server_groups[0].model_copy(update={"worker_type": WorkerType.PREFILL})
+        models = [model.model_copy(update={"server_groups": [group]})]
+    with pytest.raises(ValueError, match="one model with aggregated"):
+        validate_frontend_args(frontend_args, sglang=frontend_args.sglang.model_copy(update={"models": models}))
+
+
+@pytest.mark.parametrize("name,value", [("grpc_mode", True), ("sidecar", "other.provider")])
+@pytest.mark.parametrize("scope", ["base", "group"])
+def test_frontend_rejects_conflicting_engine_transport(frontend_args, name, value, scope):
+    config = frontend_args.sglang
+    if scope == "base":
+        config = config.model_copy(update={"base_args": config.base_args | {name: value}})
+    else:
+        model = config.models[0]
+        group = model.server_groups[0]
+        group = group.model_copy(update={"overrides": group.overrides | {name: value}})
+        model = model.model_copy(update={"server_groups": [group]})
+        config = config.model_copy(update={"models": [model]})
+    with pytest.raises(ValueError, match="owns"):
+        validate_frontend_args(frontend_args, sglang=config)
+
+
+@pytest.mark.parametrize("second_sidecar", ["dynamo.sglang.sidecar", "other.provider"])
+def test_frontend_validates_each_groups_effective_transport(frontend_args, second_sidecar):
+    model = frontend_args.sglang.models[0]
+    first = model.server_groups[0]
+    second = first.model_copy(update={"overrides": first.overrides | {"sidecar": second_sidecar}})
+    config = frontend_args.sglang.model_copy(
+        update={"models": [model.model_copy(update={"server_groups": [first, second]})]}
+    )
+    if second_sidecar == "other.provider":
+        with pytest.raises(ValueError, match="owns the SGLang sidecar"):
+            validate_frontend_args(frontend_args, sglang=config)
+    else:
+        validate_frontend_args(frontend_args, sglang=config)

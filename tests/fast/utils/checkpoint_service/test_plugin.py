@@ -3,10 +3,16 @@ from types import SimpleNamespace
 
 import pytest
 from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
+from tests.fast.utils.checkpoint_service.upload.upload_fixtures import (
+    FakeObjectStore,
+    commit_local_step,
+    make_uploader,
+)
 
 from miles.utils.args.component_orchestrator import LoadRequest
 from miles.utils.checkpoint_service.manifest import commit_step
 from miles.utils.checkpoint_service.plugin import prepare_args, resolve_load
+from miles.utils.checkpoint_service.upload import download as checkpoint_download
 
 
 def _request(load, *, critic_load=None, ckpt_step=None) -> LoadRequest:
@@ -116,6 +122,7 @@ def _validation_args(**overrides) -> SimpleNamespace:
             "load": None,
             "critic_load": None,
             "load_download_dir": None,
+            "load_download_range_concurrency": None,
             "deploy_component": "all",
             "cluster_backend": "ray",
             **overrides,
@@ -173,6 +180,40 @@ def test_the_plugin_flags_parse_and_point_the_load_at_the_newest_committed_step(
 
     assert config.save_engine_weights_interval == 2
     assert config.load == str(save / "step_000000003" / "run-000")
+
+
+def test_load_download_range_concurrency_flag_parses_and_reaches_object_store(tmp_path, monkeypatch):
+    """The CLI flag must wire through CheckpointServiceConfig into open_object_store during remote resume."""
+    source_save, download_dir = tmp_path / "src_save", tmp_path / "dl"
+    store = FakeObjectStore()
+    commit_local_step(source_save, 3)
+    uploader, _ = make_uploader(source_save, store, keep_every=1)
+    uploader.start()
+    assert uploader.drain(timeout_s=10)
+
+    opened_concurrencies = []
+
+    def fake_open(uri, *, retrier, download_range_concurrency=None):
+        opened_concurrencies.append(download_range_concurrency)
+        return store
+
+    monkeypatch.setattr(checkpoint_download, "open_object_store", fake_open)
+
+    config = parse_fsdp_test_config(
+        "--load",
+        "s3://bucket/run",
+        "--load-download-dir",
+        str(download_dir),
+        "--load-download-range-concurrency",
+        "128",
+        "--custom-checkpointer-path",
+        "miles.utils.checkpoint_service.plugin.create_checkpointer",
+        "--colocate",
+    )
+
+    assert opened_concurrencies == [128]
+    assert config.custom_checkpointer_path.config.load_download_range_concurrency == 128
+    assert config.load == str(download_dir / "step_000000003" / "save")
 
 
 class TestUploadArgs:

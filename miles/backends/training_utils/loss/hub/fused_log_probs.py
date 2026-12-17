@@ -109,7 +109,7 @@ class _FusedLogProbsAndEntropy(torch.autograd.Function):
 def fused_lm_head_log_probs_and_entropy(
     hidden: Tensor,
     project: Callable[[Tensor], Tensor],
-    rows: Tensor,
+    rows: Tensor | None,
     targets: Tensor,
     *,
     tp_group: dist.ProcessGroup | None,
@@ -122,14 +122,14 @@ def fused_lm_head_log_probs_and_entropy(
     """``fused_log_probs_and_entropy`` of ``project(hidden)`` at ``rows``, without building all the logits.
 
     ``hidden`` is ``[N, H]``, the same on every rank of ``tp_group``; ``project`` maps rows of it to this rank's
-    ``[n, V / TP]`` logits (the output layer). Each tile of ``tile_rows`` selected rows runs ``project`` and
-    ``fused_log_probs_and_entropy`` under activation checkpointing: only the tile's row indices are kept, and
-    the backward replays the tile's forward, collectives included, then backpropagates through ``project``'s
-    own backward, so the output layer computes its gradients. The largest buffer is one tile of logits.
+    ``[n, V / TP]`` logits (the output layer). ``rows`` None scores every row of ``hidden``, in order. Each tile of
+    ``tile_rows`` selected rows runs ``project`` and ``fused_log_probs_and_entropy`` under activation checkpointing:
+    only the tile's input is kept, and the backward replays the tile's forward, collectives included, then
+    backpropagates through ``project``'s own backward, so the output layer computes its gradients. The largest
+    buffer is one tile of logits.
     """
 
-    def tile_log_probs(hidden: Tensor, row_tile: Tensor, target_tile: Tensor) -> tuple[Tensor, Tensor | None]:
-        tile_hidden = hidden.index_select(0, row_tile)
+    def tile_log_probs(tile_hidden: Tensor, target_tile: Tensor) -> tuple[Tensor, Tensor | None]:
         return fused_log_probs_and_entropy(
             project(tile_hidden),
             torch.arange(tile_hidden.size(0), device=tile_hidden.device),
@@ -142,11 +142,23 @@ def fused_lm_head_log_probs_and_entropy(
             inplace_backward=True,  # the tile's logits exist only inside this checkpoint
         )
 
+    def selected_tile_log_probs(hidden: Tensor, row_tile: Tensor, target_tile: Tensor) -> tuple[Tensor, Tensor | None]:
+        return tile_log_probs(hidden.index_select(0, row_tile), target_tile)
+
     # an empty selection still splits into one empty tile, so a rank that scores nothing stays in the graph
-    tiles = [
-        checkpoint(tile_log_probs, hidden, row_tile, target_tile, use_reentrant=False)
-        for row_tile, target_tile in zip(rows.split(tile_rows), targets.split(tile_rows), strict=True)
-    ]
+    if rows is None:
+        assert hidden.size(0) == targets.size(0), f"{hidden.size(0)} rows vs {targets.size(0)} targets"
+        # each tile is a view, and split's one backward joins the tiles' gradients: a per-tile index_select's
+        # backward would write a whole [N, H] gradient for every tile
+        tiles = [
+            checkpoint(tile_log_probs, tile_hidden, target_tile, use_reentrant=False)
+            for tile_hidden, target_tile in zip(hidden.split(tile_rows), targets.split(tile_rows), strict=True)
+        ]
+    else:
+        tiles = [
+            checkpoint(selected_tile_log_probs, hidden, row_tile, target_tile, use_reentrant=False)
+            for row_tile, target_tile in zip(rows.split(tile_rows), targets.split(tile_rows), strict=True)
+        ]
     log_probs = torch.cat([log_probs for log_probs, _ in tiles])
     return log_probs, (torch.cat([entropy for _, entropy in tiles]) if with_entropy else None)
 

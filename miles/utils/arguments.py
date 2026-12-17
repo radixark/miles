@@ -17,7 +17,6 @@ from miles.backends.megatron_utils.megatron_config import (
     CRITIC_ROLE,
     MegatronTrainerConfig,
     compute_trainer_checkpoint_dir,
-    has_megatron_checkpoint,
     resolve_megatron_config,
     resolve_mtp_num_layers,
 )
@@ -37,6 +36,7 @@ from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
 from miles.router.backend import RouterKind
+from miles.router.dynamo.arguments import validate_frontend_args as validate_dynamo_frontend_args
 from miles.router.dynamo.arguments import validate_rollout_args as validate_dynamo_rollout_args
 from miles.utils.args.checkpointer_args import prepare_checkpointer_args
 from miles.utils.args.configs.data import DataConfig
@@ -449,11 +449,13 @@ def parse_args_and_get_parser(
     backend_values = {name: value for name, value in vars(args).items() if name in training_backend_arg_names}
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
     sglang, sglang_scaling = SglangConfig.parse_args(args)
+    validate_dynamo_frontend_args(args, sglang=sglang)
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
     _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
     check_output_store_args(args, sglang=sglang, megatron=raw_megatron)
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
+    _check_weight_update_replay_load_format(args, sglang=sglang)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
         "raw_fsdp": FsdpArgsNamespace(**backend_values) if backend == "fsdp" else None,
@@ -1263,6 +1265,17 @@ def _apply_custom_config(args, data: dict) -> None:
         setattr(args, k, v)
 
 
+def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> None:
+    """The replay reload reads with the engines' launch load format; a dummy one would load random weights."""
+    if args.check_weight_update_replay_dir is None:
+        return
+    if sglang.actor_value("load_format") == "dummy" or os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1":
+        raise ValueError(
+            "--check-weight-update-replay-dir reloads the exported checkpoint with the engines' load format, "
+            "which is dummy here (--sglang-load-format dummy or MILES_SGLANG_DUMMY_LOAD=1)"
+        )
+
+
 def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig) -> None:
     """Reject launch settings under which the trainer cannot rebuild the rollout engines' media features."""
     if args.inline_media and not args.multimodal_token_space_processing:
@@ -1487,6 +1500,10 @@ def miles_validate_args(args):
     args.allow_stop_token_replace = _resolve_allow_stop_token_replace(args)
     args.allow_truncated_continuation = _resolve_allow_truncated_continuation(args)
     _validate_session_fit_max_seq_len(args)
+    if args.session_server_auth_token_file:
+        args.session_server_auth = True
+    if args.session_server_auth and not args.use_session_server:
+        raise ValueError("--session-server-auth requires --use-session-server")
 
     if args.debug_disable_optimizer:
         args.no_load_optim = True
@@ -1805,6 +1822,29 @@ def miles_validate_args(args):
             speculative_algorithm=args.sglang_speculative_algorithm, enable_mtp_training=args.enable_mtp_training
         )
 
+    if args.check_weight_update_replay_dir is not None:
+        assert args.train_backend == "megatron", (
+            "--check-weight-update-replay-dir needs the trainer to export an HF checkpoint, which only the "
+            f"Megatron trainer implements (export_hf); got --train-backend {args.train_backend}"
+        )
+        assert not args.colocate, (
+            "--check-weight-update-replay-dir is untested with --colocate: the export needs the trainer's "
+            "weights on the GPUs the engines are reloading on"
+        )
+        assert not is_lora_enabled(args), (
+            "--check-weight-update-replay-dir is untested with LoRA: the reload path loads base weights, "
+            "and an adapter-only update never rewrites them"
+        )
+        assert args.megatron_to_hf_mode == "raw" or (
+            getattr(
+                load_hf_config(args.hf_checkpoint), "quantization_config", None
+            )  # config-access-exempt: unquantized HF checkpoints omit quantization_config
+            is None
+        ), (
+            "--check-weight-update-replay-dir with --megatron-to-hf-mode bridge needs an unquantized "
+            "--hf-checkpoint: the bridge export does not quantize the way the sync does"
+        )
+
     # always true on offload for colocate at the moment.
     assert (
         args.update_weight_engine_request_timeout > 0
@@ -1851,16 +1891,6 @@ def miles_validate_args(args):
             "--update-weight-transfer-mode=disk-delta requires --hf-checkpoint to be a local directory: "
             "the baseline snapshot is seeded from its safetensors bytes."
         )
-        if has_megatron_checkpoint(
-            args.requested_load,
-            ckpt_step=(
-                getattr(args, "ckpt_step", None) if args.load == args.requested_load else None
-            ),  # config-access-exempt: native backend parsers do not define the Megatron step selector
-        ):
-            raise ValueError(
-                "--update-weight-transfer-mode=disk-delta cannot resume from a training checkpoint: "
-                f"Requested --load={args.requested_load}."
-            )
 
     if args.update_weight_transfer_mode == "tpu-sync":
         assert (
@@ -1964,6 +1994,10 @@ def miles_validate_args(args):
         args.offload_train = False
     if args.offload_rollout is None:
         args.offload_rollout = False
+    assert args.check_weight_update_replay_dir is None or not args.offload_train, (
+        "--check-weight-update-replay-dir exports the trainer's weights right after the sync, which an "
+        "offloaded trainer (--offload-train) does not hold"
+    )
     # One decision for both the colocated LoRA weight sync and the trainer's host backup.
     args.lora_sync_sends_base = lora_sync_sends_base(args)
 
@@ -2395,7 +2429,7 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
             ("--moe-router-force-biased", args.moe_router_force_biased is not None),
             (
                 "--moe-router-load-balancing-type sinkhorn",
-                "sinkhorn" in args.moe_router_load_balancing_type,
+                "sinkhorn" in (args.moe_router_load_balancing_type or ()),
             ),
             ("--use-rollout-entropy", args.use_rollout_entropy),
             # only the forward-only pass scores the rows left out of training

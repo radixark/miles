@@ -23,6 +23,7 @@ def make_args(**overrides: Any) -> Namespace:
         eval_num_gpus=0,
         eval_num_gpus_per_engine=1,
         eval_uses_snapshots=False,
+        check_weight_update_replay_dir=None,
         num_gpus_per_node=8,
         rollout_batch_size=8,
         n_samples_per_prompt=4,
@@ -56,6 +57,7 @@ def make_args(**overrides: Any) -> Namespace:
         mooncake_store_init_kwargs=None,
         mooncake_replica_num=1,
         # advantage / reward
+        loss_type="policy_loss",
         advantage_estimator="grpo",
         rewards_normalization=True,
         grpo_std_normalization=False,
@@ -120,6 +122,8 @@ def make_args(**overrides: Any) -> Namespace:
         session_server_external_host=None,
         session_server_port=None,
         session_server_workers=1,
+        session_server_auth=False,
+        session_server_auth_token_file=None,
         run_uuid="0123456789abcdef",
         # deployment
         deploy_component="all",
