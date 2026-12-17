@@ -118,6 +118,7 @@ class _ExternalEngineInfo:
     num_gpus: int
     pp_size: int
     disaggregation_bootstrap_port: int | None
+    fp32_lm_head: bool
 
 
 def _compute_cells(*, args: Any, engines: list[_ExternalEngineInfo]) -> dict[str, _ExternalCell]:
@@ -240,6 +241,7 @@ async def _discover_external_engine(url: str, *, api_key: str | None, timeout_se
         disaggregation_bootstrap_port=(
             int(x) if (x := server_info.get("disaggregation_bootstrap_port")) is not None else None
         ),
+        fp32_lm_head=bool(server_info.get("enable_fp32_lm_head")),
     )
 
 
@@ -276,3 +278,13 @@ def _assert_engines_match_args(args: Any, *, engines: list[_ExternalEngineInfo])
         f"--rollout-external-router-pd needs prefill and decode engines, got "
         f"{[(engine.url, engine.worker_type) for engine in engines]}"
     )
+
+    if args.loss_type == "score_centering":
+        # A model config can enable FP32 independently of the server flag.
+        unconfirmed = [engine.url for engine in engines if not engine.fp32_lm_head]
+        if unconfirmed:
+            logger.warning(
+                "External engines %s did not report enable_fp32_lm_head=true. Continuing with score centering. "
+                "If the model does not already use FP32 logits, launch these engines with --enable-fp32-lm-head.",
+                unconfirmed,
+            )
