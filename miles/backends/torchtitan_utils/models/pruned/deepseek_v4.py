@@ -51,12 +51,13 @@ def v4_config(text, ids, parallelism, seq_len):
     config = deepseek_v4.build_model_config(
         "deepseek_v4_flash", parallelism=parallelism, seq_len=seq_len, indexer_loss_coeff=0.0
     )
+    hash_limit = config.layers[0].feed_forward.router.n_hash_layers
     if (
-        ids != [0, 2, 3, 4]
-        or text.mlp_layer_types != ["hash_moe", "hash_moe", "moe", "moe"]
+        ids not in ([0, 2, 3, 4], list(range(6)), list(range(8)))
+        or text.mlp_layer_types != ["hash_moe" if i < hash_limit else "moe" for i in ids]
         or text.hc_mult != config.hc_mult
     ):
-        raise ValueError("Expected two hash and two learned routing layers with V4 Flash mHC")
+        raise ValueError("Expected V4 Flash mHC and the selected hash and learned routers")
     config.layers = [config.layers[i] for i in ids]
     config.compress_ratios = tuple(config.compress_ratios[i] for i in ids)
     kinds = {1: "sliding_attention", 4: "compressed_sparse_attention", 128: "heavily_compressed_attention"}
@@ -66,7 +67,7 @@ def v4_config(text, ids, parallelism, seq_len):
     for i, layer in enumerate(config.layers):
         router = layer.feed_forward.router
         router.layer_id = i
-        router.n_hash_layers = 2
+        router.n_hash_layers = text.mlp_layer_types.count("hash_moe")
         if i < router.n_hash_layers:
             # Hash routers have a token-to-expert table instead of a load-balancing bias.
             layer.feed_forward.load_balance_coeff = None

@@ -238,8 +238,9 @@ class Qwen4Decoder(TextDecoder):
 
 
 def qwen4_config(text, ids, seq_len, root):
-    if ids != [0, 1, 3] or text.layer_types != ["linear_attention", "linear_attention", "indexed_attention"]:
-        raise ValueError("Expected the Qwen4 GDN/GDN/QSA schedule")
+    expected = ["indexed_attention" if i % 4 == 3 else "linear_attention" for i in ids]
+    if ids not in ([0, 1, 3], list(range(4)), list(range(8))) or text.layer_types != expected:
+        raise ValueError("Qwen4 GDN and QSA do not match the selected layers")
     if text.ple_layer_ids != [2] or text.hc_count != 4:
         raise ValueError("Expected one PLE on the second layer and four residual streams")
     text._attn_implementation = "eager"
