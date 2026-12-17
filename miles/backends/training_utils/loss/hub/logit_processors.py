@@ -21,6 +21,7 @@ from miles.backends.training_utils.loss.hub.math_utils import (
 )
 from miles.backends.training_utils.loss.hub.score_centering import selected_log_probs_and_entropy
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.logit_temperature import logit_temperature
 from miles.utils.sampling_mask import RolloutSamplingMask
 from miles.utils.types import RolloutBatch
 
@@ -120,8 +121,8 @@ def _iter_response_chunks(
     )
 
     if args.true_on_policy_mode:
-        if logits.size(-1) > 1 and args.rollout_temperature > 0 and args.rollout_temperature != 1.0:
-            logits = logits.div(args.rollout_temperature)
+        if logits.size(-1) > 1 and (scale := logit_temperature(args.rollout_temperature)) is not None:
+            logits = logits.div(scale)
         if args.backend.bf16:
             logits = logits.to(torch.bfloat16)
         elif args.backend.fp16:
