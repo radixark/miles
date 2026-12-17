@@ -135,7 +135,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
         # TODO make args immutable
         init_tracking(args, primary=False, router_addr=f"http://{args.sglang_router_ip}:{args.sglang_router_port}")
-        object_store.init_instance(args, contribute_segment=False)
+        await asyncio.to_thread(object_store.init_instance, args, contribute_segment=False)
         if args.use_output_store:
             store = connect_output_store(output_store_backend_config(args))
             self._delete_store_refs = store.delete_many

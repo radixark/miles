@@ -354,7 +354,7 @@ class TrainerController:
         configure_logger(
             args, source=TrainerControllerProcessIdentity(trainer_id=self._trainer_id, model_id=args.trainer_model_id)
         )
-        object_store.init_instance(args, contribute_segment=False)
+        await asyncio.to_thread(object_store.init_instance, args, contribute_segment=False)
 
         if args.indep_dp:
             self._indep_dp_store, self._indep_dp_store_addr = create_tcp_store()
