@@ -17,6 +17,8 @@ class NeuronPlatform(Platform):
     compile_backend = "neuron"
     # neuron compiles each new shape into its own NEFF; dynamic-shape helpers stay eager
     dynamic_shapes = False
+    # so the FSDP trainer scores its losses on padded rows of one length
+    fsdp_padded_rows = True
     nvml_numa_affinity = False
     # FlexAttention lowers through inductor/Triton, which neuron lacks
     flex_attention = False

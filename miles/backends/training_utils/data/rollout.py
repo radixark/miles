@@ -24,6 +24,7 @@ from miles.backends.training_utils.data.token_space_media_process import (
 )
 from miles.backends.training_utils.loss.hub.response_layout import (
     checks_one_padded_length,
+    fsdp_fixed_shapes,
     refuse_one_padded_length_on_every_rank,
 )
 from miles.backends.training_utils.parallel import get_parallel_state
@@ -656,7 +657,7 @@ def get_data_iterator(
 
         num_microbatches = torch.tensor(num_microbatches, dtype=torch.int, device=current_platform.current_device())
         GeneralPGUtil.create(dp_group).all_reduce(num_microbatches, dp_group, op=dist.ReduceOp.MAX)
-        if not current_platform.dynamic_shapes or max_samples_per_microbatch is not None:
+        if max_samples_per_microbatch is not None or fsdp_fixed_shapes(args):
             num_microbatches = _agree_on_counts_within_caps(
                 num_microbatches, step_lengths, max_tokens, max_samples_per_microbatch, dp_group
             )

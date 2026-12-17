@@ -32,6 +32,7 @@ from miles.backends.training_utils.loss.hub.response_layout import (
 from miles.backends.training_utils.loss.hub.row_log_prob import RowLogProb
 from miles.backends.training_utils.loss.hub.score_centering_loss import score_centering_loss_function
 from miles.backends.training_utils.parallel import GroupInfo, get_parallel_state, set_parallel_state
+from miles.platforms.neuron import NeuronPlatform
 from miles.utils.seqlen_balancing import get_seqlen_balanced_partitions
 
 from .loss_test_utils import make_args, make_batch, make_inputs, make_parallel_state
@@ -374,13 +375,20 @@ def static_shapes(monkeypatch):
     monkeypatch.setattr(response_layout.platforms.current_platform, "dynamic_shapes", False)
 
 
+@pytest.fixture
+def on_neuron(monkeypatch):
+    """The process platform takes the NeuronPlatform facts the layout reads: no dynamic shapes, and FSDP's opt-in."""
+    for fact in ("dynamic_shapes", "fsdp_padded_rows"):
+        monkeypatch.setattr(response_layout.platforms.current_platform, fact, getattr(NeuronPlatform, fact))
+
+
 @pytest.mark.parametrize(
     "overrides,enabled",
     [
         (dict(), True),
         (dict(loss_type="score_centering"), True),
         (dict(loss_type="sft_loss"), False),
-        (dict(train_backend="fsdp"), True),
+        (dict(train_backend="fsdp"), False),  # FSDP pads only where the platform opts in
         (dict(train_backend="megatron"), False),
     ],
     ids=["policy-loss", "score-centering", "sft-loss", "fsdp", "megatron"],
@@ -396,8 +404,6 @@ def test_a_static_shape_platform_pads_the_losses_written_on_the_layout(static_sh
         (dict(loss_type="score_centering", use_sampling_support_replay=True), "--use-sampling-support-replay"),
         (dict(advantage_estimator="gspo"), "--advantage-estimator"),
         (dict(log_probs_backend="fused"), "--log-probs-backend fused"),
-        # on padded rows, true on-policy scoring is implemented only for the torchtitan trainer
-        (dict(train_backend="fsdp", true_on_policy_mode=True), "--true-on-policy-mode with --train-backend fsdp"),
     ],
 )
 def test_a_static_shape_platform_refuses_what_padded_rows_cannot_score(static_shapes, overrides, refused):
@@ -482,9 +488,7 @@ def test_padded_rows_on_a_cp_share_of_the_logits_match_the_whole_logits():
         (["--rollout-top-k", "10"], "--use-sampling-support-replay"),
     ],
 )
-def test_fsdp_on_a_static_shape_platform_refuses_at_parsing_what_padded_rows_cannot_score(
-    static_shapes, flags, refused
-):
+def test_fsdp_where_the_platform_opts_in_refuses_at_parsing_what_padded_rows_cannot_score(on_neuron, flags, refused):
     """Miles' own parser, not a namespace: FSDP's argument validation runs the layout's startup check."""
     from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
 
@@ -492,10 +496,80 @@ def test_fsdp_on_a_static_shape_platform_refuses_at_parsing_what_padded_rows_can
         parse_fsdp_test_config(*flags)
 
 
+def test_fsdp_with_true_on_policy_mode_is_refused_where_the_platform_opts_in(on_neuron):
+    """On padded rows, true on-policy scoring is implemented only for the torchtitan trainer."""
+    with pytest.raises(ValueError, match=re.escape("--true-on-policy-mode with --train-backend fsdp")):
+        validate_response_layout_args(_startup_args(train_backend="fsdp", true_on_policy_mode=True))
+
+
+def test_fsdp_on_neuron_scores_its_losses_on_padded_rows(on_neuron):
+    args = _startup_args(train_backend="fsdp")
+    assert response_layout.fsdp_fixed_shapes(args) and padded_rows_enabled(args)
+    assert response_layout.response_layout_type(args) is PaddedRows
+
+
+def test_neuron_opts_fsdp_in_and_torchtitan_does_not_read_the_opt_in(static_shapes, monkeypatch):
+    assert NeuronPlatform.fsdp_padded_rows and not NeuronPlatform.dynamic_shapes
+    for opted_in in (False, True):
+        monkeypatch.setattr(response_layout.platforms.current_platform, "fsdp_padded_rows", opted_in)
+        assert padded_rows_enabled(_startup_args(train_backend="fsdp")) is opted_in
+        assert response_layout.response_layout_type(_startup_args(train_backend="fsdp")) is (
+            PaddedRows if opted_in else PackedSlices
+        )
+        assert padded_rows_enabled(_startup_args())  # torchtitan: no dynamic shapes, as before
+        assert not padded_rows_enabled(_startup_args(train_backend="megatron"))
+    monkeypatch.setattr(response_layout.platforms.current_platform, "dynamic_shapes", True)
+    assert not padded_rows_enabled(_startup_args(train_backend="fsdp"))  # the opt-in alone does not pad
+
+
+# a recipe of dynamic batches under a 2048-token cap at the default pad multiple, which the opted-in platform refuses
+_SMALL_PAD = dict(train_backend="fsdp", data_pad_size_multiplier=128)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        dict(),
+        dict(use_dynamic_batch_size=False, max_tokens_per_gpu=None),
+        dict(advantage_estimator="gspo"),
+        dict(true_on_policy_mode=True),
+        dict(log_probs_backend="fused"),
+        dict(loss_type="sft_loss"),
+    ],
+    ids=["small-pad", "fixed-micro-batches", "gspo", "true-on-policy", "fused", "sft-loss"],
+)
+def test_fsdp_keeps_its_path_on_a_fixed_shape_platform_that_has_not_opted_in(static_shapes, caplog, overrides):
+    """`dynamic_shapes = False` alone leaves FSDP as it is: PackedSlices, no refusal, no warning, no length check."""
+    args = _startup_args(**{**_SMALL_PAD, **overrides})
+    assert not response_layout.fsdp_fixed_shapes(args)
+    assert response_layout.response_layout_type(args) is PackedSlices
+    assert not response_layout.checks_one_padded_length(args)
+    with caplog.at_level(logging.WARNING, logger=response_layout.__name__):
+        validate_response_layout_args(args)
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ("--advantage-estimator", "grpo"),  # fixed micro-batches of 1 sample
+        ("--advantage-estimator", "grpo", "--use-dynamic-batch-size", "--max-tokens-per-gpu", "2048"),  # pad 128
+        ("--advantage-estimator", "gspo"),
+        ("--rollout-top-k", "10"),
+    ],
+    ids=["fixed-micro-batches", "small-pad", "gspo", "top-k"],
+)
+def test_fsdp_parses_on_a_fixed_shape_platform_that_has_not_opted_in(static_shapes, flags):
+    """Miles' own parser: each run the opted-in platform refuses parses here."""
+    from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
+
+    assert parse_fsdp_test_config(*flags).train_backend == "fsdp"
+
+
 _ONE_LENGTH_FLAGS = ("--use-dynamic-batch-size", "--max-tokens-per-gpu", "2048", "--data-pad-size-multiplier", "2048")
 
 
-def test_fsdp_on_a_static_shape_platform_parses_a_run_padded_rows_scores(static_shapes):
+def test_fsdp_where_the_platform_opts_in_parses_a_run_padded_rows_scores(on_neuron):
     from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
 
     config = parse_fsdp_test_config("--advantage-estimator", "grpo", *_ONE_LENGTH_FLAGS)
@@ -512,7 +586,7 @@ def test_fsdp_on_a_static_shape_platform_parses_a_run_padded_rows_scores(static_
     ],
     ids=["fixed-micro-batches", "small-pad", "cap-above-pad", "no-cap"],
 )
-def test_fsdp_with_the_compiled_log_prob_op_refuses_more_than_one_padded_length(static_shapes, overrides):
+def test_fsdp_with_the_compiled_log_prob_op_refuses_more_than_one_padded_length(on_neuron, overrides):
     """RowLogProb compiles one program per padded length; past torch._dynamo's recompile limit a step fails."""
     with pytest.raises(ValueError, match=re.escape(response_layout._FSDP_ONE_LENGTH)):
         validate_response_layout_args(_startup_args(train_backend="fsdp", **overrides))
@@ -528,11 +602,11 @@ def test_fsdp_with_the_compiled_log_prob_op_refuses_more_than_one_padded_length(
     ],
     ids=["pad-equals-cap", "pad-above-cap", "entropy-coef", "torchtitan"],
 )
-def test_one_padded_length_or_no_compiled_log_prob_op_passes_startup(static_shapes, overrides):
+def test_one_padded_length_or_no_compiled_log_prob_op_passes_startup(on_neuron, overrides):
     validate_response_layout_args(_startup_args(**{"train_backend": "fsdp", **overrides}))
 
 
-def test_fsdp_refuses_at_parsing_a_run_with_more_than_one_padded_length(static_shapes):
+def test_fsdp_refuses_at_parsing_a_run_with_more_than_one_padded_length(on_neuron):
     from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
 
     with pytest.raises(ValueError, match=re.escape(response_layout._FSDP_ONE_LENGTH)):
@@ -727,21 +801,50 @@ def _fsdp_schedule_args(**overrides) -> Namespace:
     return _startup_args(**{**values, **overrides})
 
 
-@pytest.mark.parametrize("dynamic_shapes", [False, True], ids=["fixed-shapes", "dynamic-shapes"])
-def test_a_fixed_shape_schedule_keeps_every_rank_within_the_token_cap(monkeypatch, dynamic_shapes):
-    """get_data_iterator on two DP ranks with no sample cap: on a fixed-shape platform the ranks raise the DP-wide count
-    until every rank's microbatches fit --max-tokens-per-gpu; with dynamic shapes the DP-wide count stands, after its
-    one all-reduce."""
+@pytest.mark.parametrize(
+    "dynamic_shapes,opted_in",
+    [(False, True), (False, False), (True, False)],
+    ids=["fixed-shapes", "fixed-shapes-no-opt-in", "dynamic-shapes"],
+)
+def test_a_fixed_shape_schedule_keeps_every_rank_within_the_token_cap(monkeypatch, dynamic_shapes, opted_in):
+    """Two DP ranks with no sample cap: the ranks raise the DP-wide count only where the platform opts FSDP in."""
     monkeypatch.setattr(response_layout.platforms.current_platform, "dynamic_shapes", dynamic_shapes)
+    monkeypatch.setattr(response_layout.platforms.current_platform, "fsdp_padded_rows", opted_in)
     args = _fsdp_schedule_args(backend=Namespace(global_batch_size=44))  # two DP ranks of 22 samples, one step
     outcomes, calls = _schedule_on_dp_ranks(monkeypatch, args, [_RANK0, _RANK1])
     assert outcomes[0] == outcomes[1] and calls[0] == calls[1], (outcomes, calls)
     (count,) = outcomes[0]
-    if dynamic_shapes:
+    if not opted_in:
         assert calls == [1, 1]
+        assert dynamic_shapes or count == 10  # the DP-wide count, which puts 2059 tokens in a microbatch of rank 0
     else:
         assert count > 10 and calls[0] >= 3, (count, calls)
         assert all(_largest_partition(lengths, count) <= args.max_tokens_per_gpu for lengths in (_RANK0, _RANK1))
+
+
+@pytest.mark.parametrize("opted_in", [False, True], ids=["no-opt-in", "opted-in"])
+def test_torchtitan_keeps_the_dp_wide_count_on_a_fixed_shape_platform(static_shapes, monkeypatch, opted_in):
+    """The count rounds without a sample cap are FSDP's: torchtitan runs the DP-wide count at each opt-in value."""
+    monkeypatch.setattr(response_layout.platforms.current_platform, "fsdp_padded_rows", opted_in)
+    args = _fsdp_schedule_args(train_backend="torchtitan", backend=Namespace(global_batch_size=44))
+    outcomes, calls = _schedule_on_dp_ranks(monkeypatch, args, [_RANK0, _RANK1])
+    assert outcomes == [[10], [10]] and calls == [1, 1], (outcomes, calls)
+
+
+@pytest.mark.parametrize("dynamic_shapes", [False, True], ids=["fixed-shapes-no-opt-in", "dynamic-shapes"])
+def test_the_schedule_reads_no_layout_argument_where_fsdp_has_not_opted_in(monkeypatch, dynamic_shapes):
+    """A caller with no --train-backend and no --loss-type keeps its schedule: the gates read the platform first."""
+    monkeypatch.setattr(response_layout.platforms.current_platform, "dynamic_shapes", dynamic_shapes)
+    args = Namespace(
+        backend=Namespace(global_batch_size=4),  # two DP ranks of two samples, one step
+        qkv_format="thd",
+        use_dynamic_global_batch_size=False,
+        use_dynamic_batch_size=True,
+        max_tokens_per_gpu=2048,
+        multimodal_token_space_processing=False,
+    )
+    outcomes, calls = _schedule_on_dp_ranks(monkeypatch, args, [[2048, 1000], [1500, 1500]])
+    assert outcomes == [[2], [2]] and calls == [1, 1], (outcomes, calls)
 
 
 @pytest.mark.parametrize(
@@ -756,7 +859,7 @@ def test_a_fixed_shape_schedule_keeps_every_rank_within_the_token_cap(monkeypatc
     ],
     ids=["policy-loss", "score-centering", "entropy-coef", "true-on-policy", "torchtitan", "sft-loss"],
 )
-def test_the_dp_wide_refusal_applies_where_the_loss_checks_one_padded_length(static_shapes, overrides, checked):
+def test_the_dp_wide_refusal_applies_where_the_loss_checks_one_padded_length(on_neuron, overrides, checked):
     make_parallel_state()
     assert response_layout.checks_one_padded_length(_startup_args(**{"train_backend": "fsdp", **overrides})) is checked
 
@@ -770,7 +873,7 @@ def test_no_dp_wide_refusal_on_a_dynamic_shape_platform():
 _OVERSIZED_ON_RANK_0 = [[2049, 1000], [1500, 1500]]
 
 
-def test_a_microbatch_beyond_the_pad_on_one_rank_is_refused_on_every_rank_before_a_forward(static_shapes, monkeypatch):
+def test_a_microbatch_beyond_the_pad_on_one_rank_is_refused_on_every_rank_before_a_forward(on_neuron, monkeypatch):
     """Both ranks refuse the step after the same collectives; rank 1 has no oversized sample."""
     outcomes, calls = _schedule_on_dp_ranks(monkeypatch, _fsdp_schedule_args(), _OVERSIZED_ON_RANK_0)
     assert all(isinstance(outcome, ValueError) for outcome in outcomes), outcomes
@@ -783,19 +886,21 @@ def test_a_microbatch_beyond_the_pad_on_one_rank_is_refused_on_every_rank_before
 
 
 @pytest.mark.parametrize(
-    "overrides,dynamic_shapes,rank_lengths",
+    "overrides,dynamic_shapes,opted_in,rank_lengths",
     [
-        (dict(), False, [[2048, 1000], [1500, 1500]]),  # every microbatch within the pad
-        (dict(entropy_coef=0.01), False, _OVERSIZED_ON_RANK_0),  # the eager path compiles no fixed length
-        (dict(), True, _OVERSIZED_ON_RANK_0),  # PackedSlices, as on CUDA
+        (dict(), False, True, [[2048, 1000], [1500, 1500]]),  # every microbatch within the pad
+        (dict(entropy_coef=0.01), False, True, _OVERSIZED_ON_RANK_0),  # the eager path compiles no fixed length
+        (dict(), True, False, _OVERSIZED_ON_RANK_0),  # PackedSlices, as on CUDA
+        (dict(), False, False, _OVERSIZED_ON_RANK_0),  # PackedSlices: the platform has not opted FSDP in
     ],
-    ids=["within-the-pad", "entropy-coef", "dynamic-shapes"],
+    ids=["within-the-pad", "entropy-coef", "dynamic-shapes", "fixed-shapes-no-opt-in"],
 )
-def test_no_rank_refuses_a_schedule_the_loss_accepts(monkeypatch, overrides, dynamic_shapes, rank_lengths):
+def test_no_rank_refuses_a_schedule_the_loss_accepts(monkeypatch, overrides, dynamic_shapes, opted_in, rank_lengths):
     monkeypatch.setattr(response_layout.platforms.current_platform, "dynamic_shapes", dynamic_shapes)
+    monkeypatch.setattr(response_layout.platforms.current_platform, "fsdp_padded_rows", opted_in)
     outcomes, calls = _schedule_on_dp_ranks(monkeypatch, _fsdp_schedule_args(**overrides), rank_lengths)
     assert outcomes[0] == outcomes[1] == [2], outcomes
-    if dynamic_shapes:
+    if not opted_in:
         assert calls == [1, 1]  # the DP-wide count alone, as before the fixed-shape rounds
 
 

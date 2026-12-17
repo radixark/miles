@@ -35,6 +35,23 @@ def test_xpu_is_selected_by_name(monkeypatch):
     assert isinstance(platforms._select_platform(), XpuPlatform)
 
 
+def test_only_neuron_opts_fsdp_in_to_padded_rows(monkeypatch):
+    """TPU has no dynamic shapes either and does not opt in: that fact alone does not select FSDP's fixed-shape path."""
+    from miles.platforms.neuron import NeuronPlatform
+
+    monkeypatch.setitem(sys.modules, "torch_tpu", ModuleType("torch_tpu"))
+    spec = importlib.util.spec_from_file_location(
+        "_test_tpu_platform_shapes", Path(platforms.__file__).with_name("tpu.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    tpu = module.TpuPlatform
+
+    assert not NeuronPlatform.dynamic_shapes and NeuronPlatform.fsdp_padded_rows is True
+    assert not tpu.dynamic_shapes and tpu.fsdp_padded_rows is False
+    assert platforms.Platform.fsdp_padded_rows is False and XpuPlatform.fsdp_padded_rows is False
+
+
 def test_default_platform_spmd_safe_is_identity():
     def fn(x):
         return x

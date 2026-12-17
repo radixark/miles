@@ -419,7 +419,7 @@ def parse_args_and_get_parser(
         validate_hybrid_shard_args(args)
         validate_kernel_backend_args(args)
         validate_platform_args(args)
-        # FSDP scores padded rows on a platform without dynamic shapes, as torchtitan does
+        # FSDP scores padded rows on a platform that opts in, as torchtitan does without dynamic shapes
         validate_response_layout_args(args)
 
     if backend != "megatron":

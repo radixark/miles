@@ -6,11 +6,10 @@ the layout's `sum_of_sample_mean`; only the layout knows which rows exist. The l
 
 - `PackedSlices`, on a platform with dynamic shapes: the rows are the responses, each sliced out of the packed
   logits and concatenated, `[sum(R)]` on this CP rank.
-- `PaddedRows`, on a platform without dynamic shapes with a torch-native trainer (torchtitan or FSDP, which
-  share the actor and its packed `thd` microbatches). Such a platform compiles every eager op per input
-  shape, and RL responses rarely repeat a length, so slicing compiles thousands of programs per step. The rows are
-  the `[T]` rows of the padded microbatch, which the trainer rounds to a bounded set of lengths (torchtitan: its
-  length buckets; FSDP: multiples of `--data-pad-size-multiplier`):
+- `PaddedRows`, on a platform without dynamic shapes with the torchtitan trainer, or with FSDP where the platform
+  opts in (`Platform.fsdp_padded_rows`). Such a platform compiles every eager op per input shape, and
+  RL responses rarely repeat a length, so slicing compiles thousands of programs per step. The rows are the `[T]`
+  rows of the padded microbatch, which the trainer rounds to a few lengths:
   prompt and padding rows are masked out, and a per-row divisor reproduces the per-sample mean and its
   gradient. Per-sample tensors stay on the host and reach the device in one copy each; a forward-only pass
   copies its results back without waiting and reads them once, after its last microbatch.
@@ -159,15 +158,19 @@ class ResponseLayout(Protocol):
         """
 
 
-# the trainers built on the torch-native actor, which pads each packed microbatch
-_PADDED_ROWS_TRAIN_BACKENDS = ("torchtitan", "fsdp")
+def fsdp_fixed_shapes(args: Namespace) -> bool:
+    """Whether this run is FSDP on a platform that opted in to its fixed-shape path (`Platform.fsdp_padded_rows`).
+    `dynamic_shapes = False` alone does not select the path."""
+    platform = platforms.current_platform
+    return not platform.dynamic_shapes and platform.fsdp_padded_rows and args.train_backend == "fsdp"
 
 
 def padded_rows_enabled(args: Namespace) -> bool:
-    """Whether losses run on `PaddedRows`: a torch-native trainer pads every microbatch on such a platform."""
+    """Whether losses run on `PaddedRows`: torchtitan pads every microbatch on a platform without dynamic shapes, and
+    FSDP does where the platform opts in (`fsdp_fixed_shapes`)."""
     return (
         not platforms.current_platform.dynamic_shapes
-        and args.train_backend in _PADDED_ROWS_TRAIN_BACKENDS
+        and (args.train_backend == "torchtitan" or fsdp_fixed_shapes(args))
         and args.loss_type in _PADDED_ROWS_LOSS_TYPES
     )
 
@@ -192,9 +195,10 @@ def _scores_with_row_log_prob(args: Namespace) -> bool:
 
 
 def checks_one_padded_length(args: Namespace) -> bool:
-    """Whether `check_one_padded_length` runs on this run's microbatches: FSDP on `PaddedRows` (a platform without
-    dynamic shapes) scoring with `RowLogProb` (--entropy-coef 0)."""
-    return padded_rows_enabled(args) and args.train_backend == "fsdp" and _scores_with_row_log_prob(args)
+    """Whether `check_one_padded_length` runs on this run's microbatches: FSDP on `PaddedRows` (a platform that
+    opts in) scoring with `RowLogProb` (--entropy-coef 0). It reads the platform first, so a run on a platform that
+    has not opted in reads no argument here."""
+    return fsdp_fixed_shapes(args) and padded_rows_enabled(args) and _scores_with_row_log_prob(args)
 
 
 def _one_padded_length_remedy(args: Namespace) -> str:
@@ -253,11 +257,12 @@ def validate_response_layout_args(args: Namespace) -> None:
 
     The per-sample path it would otherwise need compiles a program per response length on such a platform,
     so the run would be impractically slow rather than wrong. A loss not written on the layout takes that
-    path, which is only warned about. FSDP with --entropy-coef 0 scores with `RowLogProb`, compiled once per
-    padded length, so it needs one length (`_FSDP_ONE_LENGTH`); torchtitan pads every microbatch to
-    --seq-length itself.
+    path, which is only warned about. FSDP with --entropy-coef 0 needs one padded length (`_FSDP_ONE_LENGTH`);
+    FSDP on a platform that has not opted in (`fsdp_fixed_shapes`) is not checked.
     """
     if platforms.current_platform.dynamic_shapes:
+        return
+    if args.train_backend == "fsdp" and not fsdp_fixed_shapes(args):
         return
     if not padded_rows_enabled(args):
         logger.warning(
