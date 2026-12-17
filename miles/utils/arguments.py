@@ -2799,6 +2799,14 @@ def _resolve_data_source_path(args: argparse.Namespace) -> None:
     if args.partial_rollout and args.data_source_path == _DEFAULT_DATA_SOURCE_PATH:
         args.data_source_path = "miles.rollout.data_source.LegacyRolloutDataSourceWithBuffer"
         logger.info("Partial rollout uses the legacy buffered data source by default")
+        # Dumper mode drops --save later in validation, so a dumper run writes no checkpoint.
+        saves = args.save_interval is not None or args.save_trigger_sentinel is not None
+        if saves and not args.dumper_enable:
+            logger.warning(
+                "--partial-rollout saves checkpoints that a run with --partial-rollout cannot load: its default data "
+                "source, LegacyRolloutDataSourceWithBuffer, refuses to load. To resume, drop --partial-rollout; the "
+                "recycled groups are not saved."
+            )
 
 
 def _trainer_args(args) -> list[argparse.Namespace]:

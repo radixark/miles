@@ -3262,6 +3262,55 @@ class TestDataSourceSelection:
 
         assert args.data_source_path == expected
 
+    @pytest.mark.parametrize(
+        "save_flags", [["--save-interval", "1"], ["--save-trigger-sentinel", "save-now"]], ids=["interval", "sentinel"]
+    )
+    def test_the_buffered_source_warns_a_run_that_saves(self, tmp_path: Path, caplog, save_flags: list[str]) -> None:
+        """Its checkpoints leave out the recycled groups and its load refuses them, so the run is told at the start."""
+        parser = get_megatron_arg_parser()
+        args = parser.parse_args(
+            [*REQUIRED_ARGS, "--num-rollout", "1", "--partial-rollout", "--save", str(tmp_path), *save_flags]
+        )
+
+        with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
+            miles_validate_args(args)
+
+        assert args.data_source_path == "miles.rollout.data_source.LegacyRolloutDataSourceWithBuffer"
+        warnings = [record.getMessage() for record in caplog.records if "cannot load" in record.getMessage()]
+        assert len(warnings) == 1
+        assert "drop --partial-rollout" in warnings[0]
+
+    @pytest.mark.parametrize(
+        ("extra", "expected"),
+        [
+            ([], "miles.rollout.data_source.LegacyRolloutDataSourceWithBuffer"),
+            (["--data-source-path", "custom.Source", "--save-interval", "1"], "custom.Source"),
+            (
+                ["--dumper-enable", "--save-interval", "1"],
+                "miles.rollout.data_source.LegacyRolloutDataSourceWithBuffer",
+            ),
+            (
+                ["--dumper-enable", "--save-trigger-sentinel", "save-now"],
+                "miles.rollout.data_source.LegacyRolloutDataSourceWithBuffer",
+            ),
+        ],
+        ids=["no-save-flag", "named-source", "dumper-interval", "dumper-sentinel"],
+    )
+    def test_no_warning_without_a_checkpoint_of_the_default_buffered_source(
+        self, tmp_path: Path, caplog, extra: list[str], expected: str
+    ) -> None:
+        """A run that saves nothing, and a source the run names itself, have no checkpoint the warning is about."""
+        parser = get_megatron_arg_parser()
+        args = parser.parse_args(
+            [*REQUIRED_ARGS, "--num-rollout", "1", "--partial-rollout", "--save", str(tmp_path), *extra]
+        )
+
+        with caplog.at_level(logging.WARNING, logger="miles.utils.arguments"):
+            miles_validate_args(args)
+
+        assert args.data_source_path == expected
+        assert "cannot load" not in caplog.text
+
     def test_partial_rollout_logs_the_default_buffered_source(self, caplog) -> None:
         """Operators can see when partial rollout changes the default data source."""
         parser = get_megatron_arg_parser()
