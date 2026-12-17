@@ -13,7 +13,16 @@ def adapter_path(root: Path, step: int) -> Path:
     return root / f"iter_{step:07d}" / "adapter"
 
 
-def _resolve_adapter_storage(root: Path, step: int, files: list[dict], *, downloaded: bool = False) -> Path:
+def is_adapter_checkpoint(root: Path, step: int, files: list[dict]) -> bool:
+    """The inventory still identifies an adapter after its public link disappears."""
+    adapter = adapter_path(root, step)
+    hidden = f"{adapter.parent.name}/.adapter."
+    return adapter.is_symlink() or adapter.is_dir() or any(entry["path"].startswith(hidden) for entry in files)
+
+
+def _resolve_adapter_storage(
+    root: Path, step: int, files: list[dict], *, downloaded: bool = False, require_rollout: bool = True
+) -> Path:
     adapter = adapter_path(root, step)
     physical = adapter
     if adapter.is_symlink():
@@ -33,6 +42,12 @@ def _resolve_adapter_storage(root: Path, step: int, files: list[dict], *, downlo
         for shard, size in adapter_shard_sizes(physical).items():
             if members.get(f"{ADAPTER_STATE_DIRNAME}/{shard}", -1) < size:
                 raise ValueError(f"Step {step} has a missing or truncated adapter shard {shard} in {adapter}")
+    if require_rollout:
+        from miles.ray.rollout.rollout_executor import rollout_executor_state_path
+
+        snapshot = rollout_executor_state_path(Path(), rollout_id=step).as_posix()
+        if not any(entry["path"] == snapshot and entry["size"] > 0 for entry in files):
+            raise ValueError(f"Step {step} is missing its rollout executor snapshot {snapshot}")
     state = read_training_state(physical)
     if state is None or state.get("iteration") != step:
         raise ValueError(f"The training state of {adapter} does not match checkpoint step {step}")
@@ -45,16 +60,18 @@ def resolve_rl_adapter(root: Path, step: int, files: list[dict], *, downloaded: 
     return adapter_path(root, step)
 
 
-def iter_upload_files(root: Path, step: int, files: list[dict]) -> Iterator[tuple[dict, Path]]:
+def iter_upload_files(
+    root: Path, step: int, files: list[dict], *, require_rollout: bool = True
+) -> Iterator[tuple[dict, Path]]:
     """Pair remote entries with the original files. Never upload through a mutable link."""
     adapter = adapter_path(root, step)
-    hidden = f"{adapter.parent.name}/.adapter."
-    if not adapter.is_symlink() and not any(entry["path"].startswith(hidden) for entry in files):
+    if not is_adapter_checkpoint(root, step, files):
         for entry in files:
             yield entry, root / entry["path"]
         return
 
-    physical = _resolve_adapter_storage(root, step, files)
+    physical = _resolve_adapter_storage(root, step, files, require_rollout=require_rollout)
+    hidden = f"{adapter.parent.name}/.adapter."
     for entry in files:
         path = root / entry["path"]
         if path.is_relative_to(physical):

@@ -9,7 +9,7 @@ from pathlib import Path
 from miles.ray.checkpointer import CheckpointerContext
 from miles.utils.args.component_orchestrator import LoadRequest
 from miles.utils.args.schema import A, Arg, BaseConfig
-from miles.utils.checkpoint_service.adapter import adapter_path, resolve_rl_adapter
+from miles.utils.checkpoint_service.adapter import is_adapter_checkpoint, resolve_rl_adapter
 from miles.utils.checkpoint_service.committer import CheckpointCommitter
 from miles.utils.checkpoint_service.manifest import (
     CommittedAttempt,
@@ -113,7 +113,7 @@ def resolve_load(request: LoadRequest) -> LoadRequest:
     if committed is None:
         return request
     resolved = _resolve_attempt_roots(request, committed)
-    if adapter_path(Path(resolved.load), committed.step).is_dir():
+    if is_adapter_checkpoint(Path(resolved.load), committed.step, committed.files.get("save", [])):
         raise ValueError(f"Step {committed.step} of {request.load} is a LoRA checkpoint. Use --lora-adapter-path.")
     return resolved
 
@@ -206,6 +206,7 @@ def _resolve_local_adapter(args: Namespace, adapter: str) -> None:
     args.lora_adapter_path = str(
         resolve_rl_adapter(Path(resolved.load), committed.step, committed.files.get("save", []))
     )
+    args.resolved_adapter_step = committed.step
     args.critic_load = resolved.critic_load
     args.ckpt_step = None  # the adapter consumed the step, the frozen base has its own iteration
 

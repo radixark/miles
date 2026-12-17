@@ -131,8 +131,8 @@ class TestCommitPoint:
             await committer.after_train(0)
         assert committed_steps(args.save) == []
 
-    @pytest.mark.parametrize("damage", ["missing", "truncated"])
-    async def test_incomplete_adapter_shards_never_enter_the_manifest(self, tmp_path, damage):
+    @pytest.mark.parametrize("damage", ["missing", "truncated", "missing_rollout"])
+    async def test_incomplete_adapter_steps_never_enter_the_manifest(self, tmp_path, damage):
         args = _args(tmp_path, lora_rank=2)
 
         async def save_parts(rollout_id, force_sync, save_subdir):
@@ -145,11 +145,12 @@ class TestCommitPoint:
             assert first.is_file()
             if damage == "missing":
                 second.unlink()
-            else:
+            elif damage == "truncated":
                 second.write_bytes(second.read_bytes()[:-1])
 
         committer = _new_committer(args, save_parts, trainers=[])
-        with pytest.raises(ValueError, match="missing or truncated adapter shard"):
+        message = "rollout executor snapshot" if damage == "missing_rollout" else "missing or truncated adapter shard"
+        with pytest.raises(ValueError, match=message):
             await committer.after_train(0)
         assert committed_steps(args.save) == []
 

@@ -124,6 +124,7 @@ def _validation_args(**overrides) -> SimpleNamespace:
             "lora_rank": 0,
             "hf_checkpoint": None,
             "lora_adapter_path": None,
+            "resolved_adapter_step": None,
             "save": "/ckpt/run",
             "critic_save": None,
             "save_upload_uri": None,
@@ -274,7 +275,7 @@ def _commit_adapter(save, step):
     }
     written = save_adapter_dir(iteration, "adapter", FakeMembers(), 0, RUN, tenant_digest=None, training_state=state)
     commit_adapter_dir(iteration, "adapter", written, overwrite=True)
-    rollout = attempt / "rollout" / str(step)
+    rollout = attempt / "rollout" / str(step) / "executor"
     rollout.mkdir(parents=True)
     (rollout / "state.pt").write_bytes(b"rollout")
     commit_step(
@@ -316,7 +317,7 @@ def test_lora_upload_restores_adapter_optimizer_and_rollout_without_replacing_th
     assert restored == tmp_path / "dl/adapters/step_000000000/save/iter_0000000/adapter"
     assert not restored.is_symlink() and read_training_state(restored) == state
     rollout_root = Path(_resumed_checkpoint_root(args, 0))
-    assert (rollout_root / "rollout/0/state.pt").read_bytes() == b"rollout"
+    assert (rollout_root / "rollout/0/executor/state.pt").read_bytes() == b"rollout"
     members = FakeMembers()
     load_adapter_source(restored, members, 0, RUN, TARGETS, load_optimizer=True)
     expected = members.export_adapter_state(0)
@@ -340,6 +341,13 @@ def test_local_adapter_selection_verifies_the_committed_attempt_without_legacy_l
     (latest / "training_state.json").unlink()
     with pytest.raises(ValueError, match="missing or truncated"):
         prepare_args(_validation_args(lora_adapter_path=str(tmp_path)))
+
+
+def test_a_lost_adapter_link_cannot_turn_an_adapter_into_a_base(tmp_path):
+    adapter, _ = _commit_adapter(tmp_path, 1)
+    adapter.unlink()
+    with pytest.raises(ValueError, match="--lora-adapter-path"):
+        resolve_load(_request(tmp_path))
 
 
 def test_a_retargeted_adapter_cannot_upload_or_resume_uncommitted_files(tmp_path):
@@ -431,6 +439,55 @@ def test_an_old_manifest_omitting_a_required_shard_cannot_resume_or_upload(tmp_p
     manifest.write_text(json.dumps(data))
 
     with pytest.raises(ValueError, match="missing or truncated adapter shard"):
+        prepare_args(_validation_args(lora_adapter_path=str(tmp_path)))
+    store = FakeObjectStore()
+    uploader, _ = make_uploader(tmp_path, store)
+    uploader.start()
+    assert uploader.drain(timeout_s=10)
+    assert not store.objects
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_service_adapter_never_resumes_the_frozen_bases_rollout(tmp_path, monkeypatch, remote):
+    save = tmp_path / "run"
+    _commit_adapter(save, 0)
+    base = tmp_path / "base"
+    cursor = base / "rollout/0/executor/state.pt"
+    cursor.parent.mkdir(parents=True)
+    cursor.write_bytes(b"other run")
+    source = str(save)
+    if remote:
+        store = FakeObjectStore()
+        uploader, _ = make_uploader(save, store)
+        uploader.start()
+        assert uploader.drain(timeout_s=10)
+        monkeypatch.setattr(checkpoint_download, "open_object_store", lambda *a, **kw: store)
+        source = "s3://bucket/run"
+    args = _validation_args(
+        load=str(base),
+        lora_adapter_path=source,
+        load_download_dir=str(tmp_path / "dl") if remote else None,
+        debug_disable_optimizer=False,
+    )
+    prepare_args(args)
+    attempt = Path(args.lora_adapter_path).parent.parent
+    assert _resumed_checkpoint_root(args, 0) == str(attempt)
+    # Retention can remove the rollout after validation, before the executor opens its files.
+    (attempt / "rollout").rename(attempt / "removed")
+    assert _resumed_checkpoint_root(args, 0) == str(attempt)
+    with pytest.raises(ValueError, match="cannot resume rollout"):
+        _resumed_checkpoint_root(args, 1)
+
+
+def test_an_old_manifest_without_rollout_state_cannot_resume_or_upload(tmp_path):
+    adapter, _ = _commit_adapter(tmp_path, 0)
+    (adapter.parent.parent / "rollout/0/executor/state.pt").unlink()
+    manifest = tmp_path / "_manifests/step_000000000.json"
+    data = json.loads(manifest.read_text())
+    data["files"]["save"] = list_attempt_files(tmp_path, step=0, attempt="run-0")
+    manifest.write_text(json.dumps(data))
+
+    with pytest.raises(ValueError, match="rollout executor snapshot"):
         prepare_args(_validation_args(lora_adapter_path=str(tmp_path)))
     store = FakeObjectStore()
     uploader, _ = make_uploader(tmp_path, store)

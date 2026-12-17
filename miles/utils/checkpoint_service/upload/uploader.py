@@ -366,7 +366,9 @@ class Uploader:
                 raise _StepNotUploadable(f"{len(damaged)} committed files are missing or changed, e.g. {damaged[:3]}")
             attempt_dir = compute_attempt_dir(root, step=step, attempt=attempt)
             try:
-                jobs.extend((label, entry, path) for entry, path in iter_upload_files(attempt_dir, step, entries))
+                # Only the actor attempt owns rollout state.
+                sources = iter_upload_files(attempt_dir, step, entries, require_rollout=label == "save")
+                jobs.extend((label, entry, path) for entry, path in sources)
             except ValueError as error:
                 raise _StepNotUploadable(str(error)) from error
         futures = [

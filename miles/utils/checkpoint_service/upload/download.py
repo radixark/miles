@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from miles.utils.checkpoint_service.adapter import adapter_path, resolve_rl_adapter
+from miles.utils.checkpoint_service.adapter import is_adapter_checkpoint, resolve_rl_adapter
 from miles.utils.checkpoint_service.manifest import step_name
 from miles.utils.checkpoint_service.upload.object_store import (
     ObjectStore,
@@ -93,7 +93,7 @@ def resolve_remote_load(args, *, adapter_uri: str | None = None) -> None:
     root = step_dir / "save"
     if adapter_uri:
         adapter = resolve_rl_adapter(root, step, files_by_label["save"], downloaded=True)
-    elif adapter_path(root, step).is_dir():
+    elif is_adapter_checkpoint(root, step, files_by_label["save"]):
         raise ValueError(
             f"Step {step} of {uri} is a LoRA checkpoint. Pass it as --lora-adapter-path instead of --load."
         )
@@ -102,6 +102,7 @@ def resolve_remote_load(args, *, adapter_uri: str | None = None) -> None:
     logger.info(f"Resuming from {uri}: downloaded into {step_dir}")
     if adapter_uri:
         args.lora_adapter_path = str(adapter)
+        args.resolved_adapter_step = step
         args.ckpt_step = None
     else:
         args.load = str(root)

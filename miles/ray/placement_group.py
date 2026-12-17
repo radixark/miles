@@ -423,6 +423,11 @@ def _resumed_checkpoint_root(args: OrchestratorConfig, rollout_id: int) -> str |
     if args.lora_adapter_path is None or args.debug_disable_optimizer:
         return args.load
     adapter = Path(args.lora_adapter_path)
+    if args.resolved_adapter_step is not None:
+        if args.resolved_adapter_step != rollout_id:
+            raise ValueError(f"Adapter step {args.resolved_adapter_step} cannot resume rollout {rollout_id}")
+        # If retention removed this attempt, let the executor fail instead of reading the frozen base's cursor.
+        return str(adapter.parent.parent)
     if adapter.name != "adapter" or adapter.parent.name != f"iter_{rollout_id:07d}":
         return args.load
 
