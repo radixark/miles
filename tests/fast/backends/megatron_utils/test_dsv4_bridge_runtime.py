@@ -39,6 +39,7 @@ def _runtime_args(**overrides):
         "mtp_detach_heads": True,
         "mtp_use_repeated_layer": False,
         "moe_token_dispatcher_type": "alltoall",
+        "use_fused_weighted_squared_relu": True,
         "decoder_first_pipeline_num_layers": 4,
         "decoder_last_pipeline_num_layers": 3,
         "pipeline_model_parallel_layout": None,
