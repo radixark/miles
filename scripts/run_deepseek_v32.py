@@ -186,13 +186,7 @@ def _execute_train(args: ScriptArgs):
         hf_checkpoint = f"{args.model_dir}/{args.model_name}"
     ckpt_args = f"--hf-checkpoint {hf_checkpoint}/ " f"--ref-load {ref_load_path} " f"--load {load_save_path} "
     if not args.no_save:
-        save_interval = 2 if args.mode == "debug_minimal" else 20
-        ckpt_args += (
-            f"--save {load_save_path} "
-            f"--save-interval {save_interval} "
-            "--keep-recent-checkpoints 1 "
-            f"--keep-checkpoint-every {save_interval} "
-        )
+        ckpt_args += f"--save {load_save_path} " f"--save-interval {2 if args.mode == 'debug_minimal' else 20} "
 
     rollout_args = (
         f"--prompt-data {args.data_dir}/dapo-math-17k/dapo-math-17k.jsonl "

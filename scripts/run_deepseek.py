@@ -115,8 +115,6 @@ def _execute_train(args: ScriptArgs):
         f"--load {load_save_path} "
         f"--save {load_save_path} "
         "--save-interval 20 "
-        "--keep-recent-checkpoints 1 "
-        "--keep-checkpoint-every 20 "
     )
 
     rollout_args = (

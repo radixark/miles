@@ -118,15 +118,12 @@ def _execute_train(args: ScriptArgs):
     )
 
     load_save_path = f"{args.output_dir}/{args.run_id}/checkpoints"
-    save_interval = 2 if args.mode == "debug_minimal" else 10
     ckpt_args = (
         f"--hf-checkpoint {hf_checkpoint} "
         f"--ref-load {args.model_local_dir}/{args.model_name}_torch_dist "
         f"--load {load_save_path} "
         f"--save {load_save_path} "
-        f"--save-interval {save_interval} "
-        "--keep-recent-checkpoints 1 "
-        f"--keep-checkpoint-every {save_interval} "
+        f"--save-interval {2 if args.mode == 'debug_minimal' else 10} "
     )
 
     rollout_args = (

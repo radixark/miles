@@ -60,16 +60,14 @@ def execute(args: ScriptArgs):
     U = args.create_backend()
     load_save_path = f"{args.output_dir}/{args.run_id}/checkpoints"
 
-    save_interval = 2 if args.mode == "debug_minimal" else 20
     ckpt_args = (
         f"--hf-checkpoint {args.model_dir}/{args.model_name} "
         f"--load {load_save_path} "
         f"--save {load_save_path} "
-        f"--save-interval {save_interval} "
+        f"--save-interval {2 if args.mode == 'debug_minimal' else 20} "
     )
 
     if args.train_backend == "megatron":
-        ckpt_args += f"--keep-recent-checkpoints 1 --keep-checkpoint-every {save_interval} "
         # Megatron uses torch_dist checkpoint format for ref model
         if args.use_ref:
             ckpt_args += f"--ref-load {args.model_dir}/{args.model_name}_torch_dist "

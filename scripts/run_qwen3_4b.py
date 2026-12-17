@@ -108,11 +108,10 @@ def _execute_train(args: ScriptArgs):
     load_save_path = f"{args.output_dir}/{args.run_id}/checkpoints"
     megatron_load_path = f"{args.model_dir}/{args.model_name}_torch_dist"
 
-    save_interval = 2 if is_debug_mode else 20
     ckpt_args = (
         f"--hf-checkpoint {args.model_dir}/{args.model_name}{'-FP8' if args.rollout_fp8 else ''} "
         f"--save {load_save_path} "
-        f"--save-interval {save_interval} "
+        f"--save-interval {2 if is_debug_mode else 20} "
     )
     if args.train_backend == "megatron" and not args.enable_megatron_bridge:
         # a fresh run starts from the converted checkpoint; --load is this run's own, to resume from:
@@ -123,9 +122,6 @@ def _execute_train(args: ScriptArgs):
             ckpt_args += f"--load {megatron_load_path} "
         if args.use_kl_loss:
             ckpt_args += f"--ref-load {args.model_dir}/{args.model_name} "
-
-    if args.train_backend == "megatron":
-        ckpt_args += f"--keep-recent-checkpoints 1 --keep-checkpoint-every {save_interval} "
 
     rollout_args = (
         f"--prompt-data {args.data_dir}/dapo-math-17k/dapo-math-17k.jsonl "
