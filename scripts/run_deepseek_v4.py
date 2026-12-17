@@ -602,9 +602,7 @@ def _train(args: ScriptArgs):
     if args.init_model_source == "hf":
         ckpt_args += "--megatron-to-hf-mode bridge "
     if not args.skip_saving:
-        ckpt_args += (
-            f"--load {load_save_path} " f"--save {load_save_path} " "--save-interval 20 " "--save-retain-interval 20 "
-        )
+        ckpt_args += f"--load {load_save_path} " f"--save {load_save_path} " "--save-interval 20 "
 
     rollout_args = (
         "--label-key label "
