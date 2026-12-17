@@ -105,3 +105,12 @@ def test_streamed_tied_weights_restore_source_dtype():
         torch.testing.assert_close(out, model.tokens.bfloat16() * model.w)
         out.sum().backward()
         assert weight.dtype == torch.float32 and not weight.numel()
+
+
+def test_streamed_rejects_different_replay_output():
+    weight = nn.Parameter(torch.ones(1))
+    masks = iter([torch.tensor([1.0, 0.0]), torch.tensor([0.0, 1.0])])
+    model = _model([Stage({"w": weight}, lambda x: x * weight * next(masks))])
+    with pytest.raises(RuntimeError, match="deterministic"):
+        model(model.tokens).sum().backward()
+    assert not weight.numel() and model.w.grad is None
