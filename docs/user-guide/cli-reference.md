@@ -167,6 +167,8 @@ Sections mirror the launch-script argument groups.
 | `--custom-megatron-post-save-hook-path` | `<module>.<fn>` | – | Rank-0 callback after each checkpoint save. |
 | `--custom-checkpointer-path` | `<module>.<fn>` | – | Factory for the driver's checkpointer, replacing the in-place save on the `--save-interval` schedule; see [customization](customization.md). |
 | `--save-finalize-timeout-s` | float | `3600.0` | Seconds an installed checkpointer waits on each finalize of a pending async save or engine weights export, including time queued behind a train step. Past it, the trainer cell that wrote the save is killed and the save is lost. |
+| `--save-engine-weights-interval` | int | – | Every N rollouts and on the last one, the weight update also writes the weights it sends to the engines next to that step's checkpoint (`iter_N/weights`, or the step's attempt under the checkpoint service), so an engine can start from the step. A multiple of `--save-interval` and `--update-weights-interval`. |
+| `--save-engine-weights-format` | str | `hf` | `hf`: an HF checkpoint in the engines' format that any engine loads; needs a weight transfer that gives every rank every bucket. Another value: an encoding the weight transfer protocol writes itself. |
 | `--model-name` | str | – | Set in multi-node to avoid `transformers` file-system race. |
 | `--spec` | `<module> <fn>` | – | Plugin spec for custom architectures (e.g. `miles_plugins.models.qwen3_5 get_qwen3_5_spec`). |
 

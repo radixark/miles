@@ -35,6 +35,12 @@ def _install_process_environment(
     monkeypatch.setattr(torch.distributed, "new_group", lambda *args, **kwargs: group)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda *args, **kwargs: 0)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda *args, **kwargs: 1)
+
+    def all_gather_object(object_list, obj, *, group):
+        assert len(object_list) == 1
+        object_list[0] = obj
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
     monkeypatch.setattr(torch.distributed, "barrier", lambda **kwargs: None)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.serialization, "add_safe_globals", lambda values: None)

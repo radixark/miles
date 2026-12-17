@@ -43,6 +43,7 @@ def _make_args(**overrides: Any) -> SimpleNamespace:
         eval_max_in_flight=2,
         eval_overflow_policy="skip",
         eval_uses_snapshots=True,
+        check_weight_update_replay_dir=None,
         fully_async=False,
         ft_components=[],
         hf_checkpoint=None,

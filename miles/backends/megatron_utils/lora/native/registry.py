@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from miles.backends.megatron_utils.lora.native.naming import _EXPERT_INDEX_PATTERN, DeclaredNaming
 from miles.backends.megatron_utils.lora.native.spec.attention import (
     DeepSeekV41AttentionSpec,
+    ErgoAttentionSpec,
     Glm5NextAttentionSpec,
     GQAAttentionSpec,
     HybridGQAGDNAttentionSpec,
@@ -24,11 +25,13 @@ from miles.backends.megatron_utils.lora.native.spec.layout import AttentionSpecB
 from miles.backends.megatron_utils.lora.native.spec.lm_head import InklingLMHeadSpec, LMHeadSpec
 from miles.backends.megatron_utils.lora.native.spec.mlp import (
     DeepSeekV4SharedExpertSpec,
+    ErgoSharedExpertSpec,
     FusedGateUpMLPSpec,
     SplitGateUpMLPSpec,
 )
 from miles.backends.megatron_utils.lora.native.spec.moe import (
     DeepSeekV4GroupedExpertsSpec,
+    ErgoExpertsSpec,
     GroupedExpertsSpec,
     PackedGroupedExpertsSpec,
 )
@@ -96,6 +99,25 @@ def _kimi_k3_arch_spec() -> LoRAArchSpec:
         # the routed-expert down-proj may be omitted: its EP-shared w2_lora_B dominates adapter growth (#1559)
         fixed_targets=FixedTargets(
             serving=_shared_outer_serving_targets, optional=frozenset({"block_sparse_moe.experts.*.w2"})
+        ),
+    )
+
+
+def _ergo_arch_spec() -> LoRAArchSpec:
+    attention = ErgoAttentionSpec()
+    return LoRAArchSpec(
+        name=attention.name,
+        attention=attention,
+        mlp=ErgoSharedExpertSpec(),
+        experts=ErgoExpertsSpec(),
+        # SGLang serves the adapters under its modules, which carry a `model.` prefix the export's names lack
+        declared_naming=DeclaredNaming(
+            "model.layers.",
+            {
+                "self_attention.": "attention.",
+                "mlp.shared_experts.": "feed_forward.",
+                "mlp.experts.": "feed_forward.experts.",
+            },
         ),
     )
 
@@ -173,6 +195,7 @@ def _build_model_specs() -> dict[str, LoRAArchSpec]:
         "kimi_k3": _kimi_k3_arch_spec(),
         # K3.1 adds a frozen DSA indexer; the adapted projections are K3's
         "kimi_k31": _kimi_k3_arch_spec(),
+        "ergo": _ergo_arch_spec(),
         "inkling_text": inkling,
         "inkling_model": inkling,
         "inkling_mm_model": inkling,
@@ -222,8 +245,11 @@ def resolve_adapter_targets(
     )
     _model_type, spec = resolve_config_spec(hf_config)
     assert (
-        not _selects_experts(spec, hf_modules, hf_targets) or experts_shared_outer_loras
-    ), f"native {spec.name} LoRA trains shared-outer expert adapters; pass --experts-shared-outer-loras"
+        not _selects_experts(spec, hf_modules, hf_targets) or experts_shared_outer_loras == spec.experts.shared_outer
+    ), (
+        f"native {spec.name} LoRA trains {'shared-outer' if spec.experts.shared_outer else 'per-expert'} expert "
+        f"adapters; {'pass' if spec.experts.shared_outer else 'drop'} --experts-shared-outer-loras"
+    )
     if spec.fixed_targets is not None:
         _assert_fixed_target_layout(spec, hf_config, hf_targets)
         return spec.fixed_targets.serving(hf_targets)
