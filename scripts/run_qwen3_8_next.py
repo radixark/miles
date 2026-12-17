@@ -6,6 +6,7 @@ python scripts/run_qwen3_8_next.py train --model-name Qwen4-35B-A3B --num-nodes 
 """
 
 import os
+import sys
 from dataclasses import dataclass
 from typing import Literal
 
@@ -205,4 +206,5 @@ def train(args: ScriptArgs):
 
 
 if __name__ == "__main__":
-    app()
+    # Typer flattens a single command. Both the original CLI and the documented train form are in use.
+    app(args=sys.argv[2:] if sys.argv[1:2] == ["train"] else None)
