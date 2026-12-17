@@ -565,6 +565,47 @@ class TestWorkflowScopeSeam:
         assert "cpu_runner" not in gpu_workflow
         assert "cpu_runner" not in cpu_workflow
 
+    @pytest.mark.parametrize(
+        "caller",
+        ["release-branch-cut.yml", "pr-test.yml", "pr-test-rocm.yml", "_run-ci-b200.yml", "_run-ci-b200-batch.yml"],
+    )
+    def test_ci_calls_forward_only_declared_secrets(self, caller):
+        for name, job in yaml.safe_load(self._reusable_workflow(caller))["jobs"].items():
+            if "uses" not in job:
+                continue
+            callee = yaml.safe_load(self._reusable_workflow(Path(job["uses"]).name))
+            triggers = callee.get("on", callee.get(True))
+            declared = triggers["workflow_call"].get("secrets", {})
+            # Release runs consume a frozen image and need no registry credentials.
+            keys = (
+                {"HF_TOKEN", "WANDB_API_KEY", "NEON_DATABASE_URL"}
+                if caller == "release-branch-cut.yml"
+                else set(declared)
+            )
+            assert keys <= declared.keys()
+            assert job["secrets"] == {key: "${{ secrets." + key + " }}" for key in keys}, name
+
+    @pytest.mark.parametrize(
+        "workflow", ["_run-cpu-ci.yml", "_run-ci.yml", "_run-ci-k8s.yml", "pre-commit.yml", "wheel-smoke.yml"]
+    )
+    def test_pr_checkouts_leave_no_credentials_and_only_test_steps_receive_secrets(self, workflow):
+        config = yaml.safe_load(self._reusable_workflow(workflow))
+        assert "secrets." not in str(config.get("env", {}))
+        for job in config["jobs"].values():
+            assert "secrets." not in str(job.get("env", {}))
+            for step in job["steps"]:
+                if step.get("uses", "").startswith("actions/checkout@"):
+                    assert step["with"]["persist-credentials"] is False
+                if step.get("name") != "Run tests":
+                    assert "secrets." not in str(step)
+
+    @pytest.mark.parametrize("job", ["check-upstream", "push-variants", "build-and-push"])
+    def test_docker_build_checkouts_leave_no_credentials(self, job):
+        steps = yaml.safe_load(self._reusable_workflow("docker-build.yml"))["jobs"][job]["steps"]
+        checkouts = [step for step in steps if step.get("uses", "").startswith("actions/checkout@")]
+        assert checkouts
+        assert all(step["with"]["persist-credentials"] is False for step in checkouts)
+
     def test_docker_build_waits_for_cpu_gate_and_preserves_bypass(self):
         workflow = self._workflow()
         caller = workflow.split("  docker-build-amd64:", 1)[1].split("  resolve-ci-image-amd64:", 1)[0]
@@ -578,7 +619,6 @@ class TestWorkflowScopeSeam:
         assert "needs.stage-a-cpu.result == 'failure'" not in caller
         assert "stage-b-cpu" not in caller
         assert "uses: ./.github/workflows/_build-pr-ci-image.yml" in caller
-        assert "secrets: inherit" in caller
 
     def test_docker_build_body_lives_in_reusable_workflow(self):
         workflow = self._workflow()
@@ -608,6 +648,27 @@ class TestWorkflowScopeSeam:
         inspect = decide_job.index("docker buildx imagetools inspect")
         assert compare < login < inspect
         assert "if: steps.prepare.outputs.inspect_tag == 'true'" in decide_job
+
+    def test_release_without_a_pr_skips_registry_inspection_and_build(self, tmp_path):
+        jobs = yaml.safe_load(self._reusable_workflow("_build-pr-ci-image.yml"))["jobs"]
+        steps = jobs["docker-decide"]["steps"]
+
+        def run(step_id, **env):
+            step = next(step for step in steps if step.get("id") == step_id)
+            output = tmp_path / step_id
+            subprocess.run(["bash", "-ec", step["run"]], env={"GITHUB_OUTPUT": str(output), **env}, check=True)
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+        compare = run("compare", BASE_SHA="")
+        prepare = run("prepare", ELIGIBLE=compare["eligible"])
+        assert prepare["inspect_tag"] == "false"
+        decision = run("decide", INSPECT_TAG=prepare["inspect_tag"], FORCE_REBUILD=prepare["force_rebuild"])
+        assert decision["rebuild"] == "false"
+        assert "needs.docker-decide.outputs.rebuild == 'true'" in jobs["docker-build"]["env"]["BUILD"]
+        login = next(
+            step for step in jobs["docker-build"]["steps"] if step.get("uses", "").startswith("docker/login-action@")
+        )
+        assert login["if"] == "env.BUILD == 'true'"
 
     def test_docker_force_rebuild_reads_the_live_label_and_leaves_it(self):
         reusable = self._reusable_workflow("_build-pr-ci-image.yml")
@@ -775,18 +836,25 @@ class TestWorkflowScopeSeam:
             expected = f"!contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), '{stage_name}')"
             assert expected in b200_caller
 
-    def test_non_pr_concurrency_does_not_collapse_to_ref(self):
-        workflow = self._workflow()
-        # schedule outranks the workflow_call-only inputs.ref segment, so cron
-        # runs never share a ref-derived group; plain dispatches (no ref
-        # input) fall through to run_id.
-        assert "github.event.schedule || inputs.ref || github.run_id" in workflow
+    def test_release_ci_tests_the_commit_it_reports_and_groups_reruns_by_branch(self):
+        jobs = yaml.safe_load(self._reusable_workflow("release-branch-cut.yml"))["jobs"]
+        call = jobs["run-tests-cuda"]
+        report = jobs["report-ci-status"]
+        assert (
+            call["with"]["ref"]
+            == report["steps"][0]["env"]["SHA"]
+            == "${{ needs.cut-release-branch.outputs.tested_sha }}"
+        )
+        assert jobs["cut-release-branch"]["permissions"] == {"contents": "write"}
+        assert set(call["permissions"].values()) == {"read"}
+        assert report["permissions"] == {"statuses": "write"}
+        assert call["with"]["release_branch"] == "${{ inputs.branch_name }}"
 
     def test_closed_pr_only_cancels_existing_run(self):
         workflow = self._workflow()
         assert "types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, closed]" in workflow
         assert (
-            "group: pr-test-${{ github.event.number || github.event.schedule || inputs.ref || github.run_id }}"
+            "group: pr-test-${{ github.event.number || github.event.schedule || inputs.release_branch || inputs.ref || github.run_id }}"
             in workflow
         )
 

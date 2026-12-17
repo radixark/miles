@@ -19,9 +19,11 @@ Four `radixark/miles-wheels` asset sets follow a moving source. Each build write
 
 ## Publish setup
 
-Use the shared `radixark-miles-ci` GitHub App installed on `radixark/miles` and `radixark/miles-wheels`. Grant `Contents: write` for wheel publishing and `Issues: write` plus `Pull requests: write` for [label commands](/developer/ci/01-label). Store its client ID in the `radixark/miles` repository variable `CI_APP_CLIENT_ID` and its private key in the repository secret `CI_APP_PRIVATE_KEY`; both workflows use the same credentials.
+Use the shared `radixark-miles-ci` GitHub App installed on `radixark/miles` and `radixark/miles-wheels`. Grant `Contents: write` for wheel publishing and `Issues: write` plus `Pull requests: write` for [label commands](/developer/ci/01-label). Store its client ID in the `radixark/miles` repository variable `CI_APP_CLIENT_ID`.
 
-The publish job requests only `Contents: write` on `radixark/miles-wheels`. `CI_APP_ENABLED` controls label commands and does not gate wheel publishing. When migrating existing configuration, add the new names before deploying the workflows and retain the old entries until workflows on the default branch and active runs no longer reference them.
+Restrict the `publish` environment to the default branch (`main`) for scheduled publishing and label commands. Configure the [release environment](/developer/ci/04-release#5-verify-the-published-images) with branch and tag restrictions and required reviewers for manual publishing. Store `CI_APP_PRIVATE_KEY` as an environment secret in both environments. Once both workflows use the environments and older runs finish, remove the repository secret and revoke this repository's access to any organization copy. Otherwise jobs outside those environments can still access the key.
+
+The publish job requests only `Contents: write` on `radixark/miles-wheels`. `CI_APP_ENABLED` controls label commands and does not gate wheel publishing.
 
 ## Schedule and manual runs
 
