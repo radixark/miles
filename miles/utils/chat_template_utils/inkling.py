@@ -25,7 +25,13 @@ def _read_model_type(name_or_path: str) -> str:
         return ""
     if not isinstance(config, dict):
         return ""
-    return config.get("model_type", "") or ""
+    model_type = config.get("model_type", "") or ""
+    # Some Mini checkpoints also say "inkling2". Their looped text model must not
+    # load Small's multimodal renderer or its SGLang-only processor.
+    text = config.get("text_config")
+    if model_type == "inkling2" and isinstance(text, dict) and text.get("loop_config") is not None:
+        return "inkling2_loop"
+    return model_type
 
 
 def is_inkling(tokenizer: Any) -> bool:
