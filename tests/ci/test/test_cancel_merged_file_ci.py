@@ -1,11 +1,13 @@
 import importlib.util
 import io
 import json
+import subprocess
 import urllib.error
 import urllib.parse
 from pathlib import Path
 
 import pytest
+import yaml
 from tests.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="stage-a-cpu", labels=[])
@@ -81,6 +83,32 @@ def test_cancels_all_active_states_and_files_only_for_the_merged_pr():
     assert api.cancelled == [1, 2, 3, 4, 5]
 
 
+def test_merge_reports_only_queued_cancellations_in_one_comment(tmp_path):
+    api = FakeAPI(
+        {
+            "queued": [file_run(1), file_run(2, pull=43), file_run(3)],
+            "in_progress": [file_run(4, status="in_progress")],
+        }
+    )
+    output = tmp_path / "output"
+    HANDLER.cancel_merged_file_runs(EVENT, api, output_path=output)
+    key, queued = output.read_text().strip().split("=", 1)
+    assert key == "queued" and json.loads(queued) == [1, 3]
+    jobs = yaml.safe_load((ROOT / ".github/workflows/cancel-merged-file-ci.yml").read_text())["jobs"]
+    report = jobs["report-queued-cancellations"]
+    assert report["permissions"] == {"pull-requests": "write"}
+    assert "needs.cancel-file-runs.outputs.queued != ''" in report["if"]
+    [step] = report["steps"]
+    command = subprocess.check_output(
+        ["bash", "-ec", 'gh() { echo "$@"; }\n' + step["run"]],
+        env={"GITHUB_REPOSITORY": "radixark/miles", "PR_NUMBER": "42", "QUEUED": queued},
+        text=True,
+    )
+    assert command.count("api repos/radixark/miles/issues/42/comments") == 1
+    assert "2 total" in command
+    assert "actions/runs/1)" in command and "actions/runs/3)" in command
+
+
 def test_collects_all_pages_before_cancelling_and_deduplicates_state_transitions():
     runs = [file_run(i) for i in range(1, 102)]
     api = FakeAPI({"pending": runs, "in_progress": [file_run(1, status="in_progress")]})
@@ -99,14 +127,16 @@ def test_non_merge_events_do_not_call_github(action, merged):
     assert api.calls == []
 
 
-def test_a_run_finishing_during_cancellation_is_not_an_error():
+def test_a_run_finishing_during_cancellation_is_not_an_error(tmp_path):
     path = f"{PREFIX}/runs/1"
     api = FakeAPI(
-        {"in_progress": [file_run(1), file_run(2)]},
+        {"queued": [file_run(1)], "in_progress": [file_run(2, status="in_progress")]},
         conflict_status="completed",
         errors={("POST", f"{path}/cancel"): urllib.error.HTTPError(path, 409, "conflict", {}, None)},
     )
-    assert HANDLER.cancel_merged_file_runs(EVENT, api) == [2]
+    output = tmp_path / "output"
+    assert HANDLER.cancel_merged_file_runs(EVENT, api, output_path=output) == [2]
+    assert not output.exists()
     assert api.cancelled == [2]
     assert ("GET", path) in api.calls
 

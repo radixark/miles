@@ -40,9 +40,10 @@ def prepare():
     )
 
 
-def execute(mode: str = "", ckpt_step: int | None = None):
+def execute(mode: str = "", ckpt_step: int | None = None, checkpointer_args: str = ""):
     U = command_utils.default_config().create_backend()
     ckpt_args = f"--hf-checkpoint /root/models/{MODEL_NAME}/ " f"--ref-load /root/models/{MODEL_NAME}_torch_dist "
+    ckpt_args += checkpointer_args
     if mode == "save":
         ckpt_args += f"--save {SAVE_DIR} "
         ckpt_args += "--save-interval 1 "
@@ -89,7 +90,7 @@ def execute(mode: str = "", ckpt_step: int | None = None):
         "--kl-loss-coef 0.00 "
         "--kl-loss-type k1 "
         "--kl-coef 0.00 "
-        "--entropy-coef 0.00 "
+        "--entropy-coef 0.01 "  # moves the weights even at reward 0, so the resumed weights differ from HF
         "--eps-clip 0.2 "
     )
 

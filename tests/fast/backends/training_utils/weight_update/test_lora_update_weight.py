@@ -71,7 +71,7 @@ class TestWeightUpdaterLoraConfig:
         protocol.supports_lora = True
         with patch(f"{_UPDATER_MODULE}.get_weight_transfer_protocol", return_value=protocol):
             return WeightUpdater(
-                args or Namespace(),
+                args or Namespace(save_engine_weights_interval=None),
                 [MagicMock()],
                 weights_getter=lambda: {},
                 model_name="qwen",
@@ -100,7 +100,10 @@ class TestWeightUpdaterLoraConfig:
         updater = self._make_updater(
             is_lora=True,
             lora_sync_config={"peft_type": "LORA", "r": 8},
-            args=Namespace(sglang=make_sglang_config(attn_dp_size=8 if attention_dp else 1, dp_size=1)),
+            args=Namespace(
+                save_engine_weights_interval=None,
+                sglang=make_sglang_config(attn_dp_size=8 if attention_dp else 1, dp_size=1),
+            ),
         )
         engines = [MagicMock()]
         with patch(f"{_UPDATER_MODULE}.register_lora_adapter") as register:

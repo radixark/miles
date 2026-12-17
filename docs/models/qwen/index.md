@@ -1,9 +1,9 @@
 ---
 title: Qwen
 sidebarTitle: Overview
-description: Miles recipes for the full Qwen3, Qwen3.5, and Next line — dense and MoE, through the Qwen4-architecture Qwen3.8-Flash-Next.
+description: Miles recipes for the full Qwen3, Qwen3.5, and Next line — dense and MoE, through Qwen4.
 ---
-Miles ships ready-to-run RL recipes for every generation of the Qwen line: the dense Qwen3 series (0.6 B → 32 B), the Qwen3.5 family with its gated-attention architecture, the Qwen3 and Qwen3.5 MoE variants, the Gated-Delta-Net Qwen3-Next-80B-A3B, and Qwen3.8-Flash-Next — the GDN + QSA hybrid that previews the Qwen4 architecture.
+Miles ships ready-to-run RL recipes for every generation of the Qwen line: the dense Qwen3 series (0.6 B → 32 B), the Qwen3.5 family with its gated-attention architecture, the Qwen3 and Qwen3.5 MoE variants, the Gated-Delta-Net Qwen3-Next-80B-A3B, Qwen3.8-Flash-Next — the GDN + QSA hybrid that previews the Qwen4 architecture — and Qwen4-35B-A3B itself.
 
 ## Variants
 
@@ -18,6 +18,7 @@ Miles ships ready-to-run RL recipes for every generation of the Qwen line: the d
 | Qwen3.8 | Dense | 27 B | [qwen3-8](/models/qwen/qwen3-8) |
 | Qwen3-Next | MoE (GDN) | 3 B / 80 B | [qwen3-next](/models/qwen/qwen3-next) |
 | Qwen3.8-Flash-Next | MoE (GDN + QSA) | 6 B / 176 B | [qwen3-8-flash-next](/models/qwen/qwen3-8-flash-next) |
+| Qwen4 | MoE (GDN + QSA) | 3 B / 35 B | [qwen4](/models/qwen/qwen4) |
 
 ## Fastest path to train
 
@@ -39,4 +40,5 @@ Dataset is [DAPO-Math-17k](https://huggingface.co/datasets/zhuzilin/dapo-math-17
 - **Latest dense architecture (gated attention, A\_log FP32)** → Qwen3.5-4B ([qwen3-5](/models/qwen/qwen3-5)).
 - **Hybrid MTP / speculative decoding experiments** → Qwen3.5-35B-A3B ([qwen3-5-moe](/models/qwen/qwen3-5-moe)).
 - **Gated-Delta-Net (fla backend, real-CP)** → Qwen3-Next-80B-A3B ([qwen3-next](/models/qwen/qwen3-next)).
+- **Qwen4 architecture on one 4-GPU node** → Qwen4-35B-A3B ([qwen4](/models/qwen/qwen4)).
 - **Qwen4-architecture preview (hyper-connections, QSA sparse attention, PLE)** → Qwen3.8-Flash-Next ([qwen3-8-flash-next](/models/qwen/qwen3-8-flash-next)).

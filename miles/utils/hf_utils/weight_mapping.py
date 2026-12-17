@@ -66,8 +66,13 @@ def build_hf_namespace_predicate(hf_checkpoint: str) -> Callable[[str], bool]:
     mapping = HfWeightMapping.from_config(load_hf_config(hf_checkpoint))
     if mapping.parameter_names:
         return lambda name: mapping.model_parameter(name) in mapping.parameter_names
-    modules = frozenset(name.rpartition(".")[0] for name in get_checkpoint_weight_map(hf_checkpoint))
+    modules = get_checkpoint_module_names(hf_checkpoint)
     return lambda name: name.rpartition(".")[0] in modules
+
+
+def get_checkpoint_module_names(checkpoint_dir: str | Path) -> frozenset[str]:
+    """Match checkpoint modules independently of tensor suffixes such as weight_packed."""
+    return frozenset(name.rpartition(".")[0] for name in get_checkpoint_weight_map(checkpoint_dir))
 
 
 def get_checkpoint_weight_map(checkpoint_dir: str | Path) -> dict[str, str]:

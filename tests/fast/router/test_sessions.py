@@ -1,6 +1,7 @@
 """Integration tests for session HTTP routes (create / get / delete / proxy)."""
 
 import asyncio
+import base64
 import json
 import socket
 import uuid
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
+import numpy as np
 import pytest
 import requests
 from fastapi.responses import JSONResponse
@@ -16,20 +18,36 @@ from tests.fast.fixtures.session_fixtures import make_session_server_config
 
 from miles.rollout.session import core as session_core
 from miles.rollout.session.core import SessionCore
+from miles.rollout.session.errors import FORCING_REFUSED_TURNS_KEY
+from miles.rollout.session.samples.codec import decode_samples_and_merge_input_sample
 from miles.rollout.session.server import SessionServer
 from miles.utils.chat_template_utils import strict_message_matches
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer
 from miles.utils.http_utils import NO_RETRY_HEADER, find_available_port
 from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY
-from miles.utils.test_utils.mock_sglang_server import MockSGLangServer, ProcessResult, with_mock_server
+from miles.utils.test_utils.mock_sglang_server import (
+    MockSGLangServer,
+    ProcessResult,
+    ProcessResultMetaInfo,
+    with_mock_server,
+)
 from miles.utils.test_utils.openai_stream_client import stream_chat_completions
 from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
+from miles.utils.types import Sample
 
 _INSTANCE_ID = "0123456789abcdef-0"
 
 
-def _create_session(url: str, *, extra_key: str | None = None) -> str:
-    body = {} if extra_key is None else {"extra_key": extra_key}
+def _create_session(
+    url: str, *, extra_key: str | None = None, priority: int | None = None, max_seq_len: int | None = None
+) -> str:
+    body = {}
+    if extra_key is not None:
+        body["extra_key"] = extra_key
+    if priority is not None:
+        body["priority"] = priority
+    if max_seq_len is not None:
+        body["max_seq_len"] = max_seq_len
     return requests.post(f"{url}/sessions", json=body, timeout=5.0).json()["session_id"]
 
 
@@ -633,7 +651,7 @@ class TestChatFakeStreaming:
         assert finish_reason == "stop"
 
 
-# ── additional R3 (non-retract pause modes): derivation and request offsets ──
+# ── additional R3: request offsets and retained routing ──
 
 
 @contextmanager
@@ -669,14 +687,11 @@ def _serve_router(extra_args: dict | None = None):
             server.stop()
 
 
-class TestUseAdditionR3Derivation:
-    """use_addition_r3 is derived once at server bootstrap from
-    pause_generation_mode; it is not independently configurable."""
-
-    @pytest.mark.parametrize(("mode", "expected"), [("abort", True), ("in_place", True), ("retract", False)])
-    def test_mode_mapping(self, mode, expected):
+class TestUseAdditionR3:
+    @pytest.mark.parametrize("mode", ["abort", "in_place", "retract"])
+    def test_all_pause_modes_use_addition_r3(self, mode):
         config = make_session_server_config(hf_checkpoint=None, pause_generation_mode=mode)
-        assert SessionServer(config).use_addition_r3 is expected
+        assert SessionServer(config).use_addition_r3 is True
 
 
 class TestAdditionR3RequestOffset:
@@ -693,7 +708,7 @@ class TestAdditionR3RequestOffset:
             {"role": "tool", "content": tool_content, "tool_call_id": "t0"},
         ]
 
-    @pytest.mark.parametrize("mode", ["abort", "in_place"])
+    @pytest.mark.parametrize("mode", ["abort", "in_place", "retract"])
     def test_incremental_offsets_across_turns_and_rollback(self, mode):
         with _serve_router({"use_rollout_routing_replay": True, "pause_generation_mode": mode}) as env:
             session_id = _create_session(env.url)
@@ -724,22 +739,108 @@ class TestAdditionR3RequestOffset:
             records = requests.get(f"{env.url}/sessions/{session_id}", timeout=5.0).json()["records"]
             assert [r["request"]["routed_experts_start_len"] for r in records] == [0, len(checkpoint1) - 1]
 
-    def test_retract_request_has_no_start_len(self):
-        with _serve_router({"use_rollout_routing_replay": True, "pause_generation_mode": "retract"}) as env:
-            session_id = _create_session(env.url)
-            assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 200
-            body = env.backend.request_log[-1]
-            assert body["return_routed_experts"] is True
-            assert "routed_experts_start_len" not in body
-
-    def test_in_place_without_replay_sends_false_flag_and_no_start_len(self):
-        with _serve_router({"pause_generation_mode": "in_place"}) as env:
+    @pytest.mark.parametrize("mode", ["abort", "in_place", "retract"])
+    def test_without_replay_sends_false_flag_and_no_start_len(self, mode):
+        with _serve_router({"pause_generation_mode": mode}) as env:
             session_id = _create_session(env.url)
             assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 200
             body = env.backend.request_log[-1]
             # The launch flag is authoritative: off means an explicit False, never a client-provided value.
             assert body["return_routed_experts"] is False
             assert "routed_experts_start_len" not in body
+
+
+class TestRoutingReplayForcing:
+    """Routing replay forcing keys each turn by its session and fails closed on a refused or unforced turn."""
+
+    MESSAGES = [{"role": "user", "content": "hi"}]
+    FORCING = {"use_rollout_routing_replay": True, "use_rollout_routing_replay_forcing": True}
+
+    @staticmethod
+    def _collect(url: str, session_id: str):
+        response = requests.post(f"{url}/sessions/{session_id}/samples", json={}, timeout=10.0)
+        assert response.status_code == 200, response.text
+        return decode_samples_and_merge_input_sample(response.content, Sample())
+
+    def test_every_turn_sends_its_session_key_and_the_engine_counters_reach_the_sample(self):
+        def retracted_process_fn(prompt: str) -> ProcessResult:
+            return ProcessResult(text="ok", meta_info=ProcessResultMetaInfo(num_retractions=1))
+
+        with _serve_router(self.FORCING) as env, patch.object(env.backend, "process_fn", new=retracted_process_fn):
+            session_id = _create_session(env.url)
+            first = _post_chat(env.url, session_id, {"messages": self.MESSAGES})
+            tool_turn = {"role": "tool", "content": "ok", "tool_call_id": "t0"}
+            messages = [*self.MESSAGES, first.json()["choices"][0]["message"], tool_turn]
+            assert _post_chat(env.url, session_id, {"messages": messages}).status_code == 200
+
+            bodies = env.backend.request_log[-2:]
+            assert [body["routed_experts_session_key"] for body in bodies] == [session_id, session_id]
+            # Turn 2 asks only for new rows (addition R3), and the held prefix is what forcing keys on.
+            held_tokens = bodies[1]["routed_experts_start_len"]
+            assert held_tokens > 0
+            [sample] = self._collect(env.url, session_id).samples
+            segments = sample.metadata["lifecycle"]
+            assert [segment["routed_experts_forcing"]["held_tokens"] for segment in segments] == [0, held_tokens]
+            assert [segment["num_retractions"] for segment in segments] == [1, 1]
+
+    @staticmethod
+    def _engine_reply(abort_message, counters):
+        original_reply = MockSGLangServer._compute_chat_completions_response
+
+        def broken_reply(self, payload: dict) -> dict:
+            response = original_reply(self, payload)
+            choice = response["choices"][0]
+            if abort_message is not None:
+                choice.update(finish_reason="abort", meta_info={"finish_reason": {"message": abort_message}})
+            elif counters is None:
+                del choice["meta_info"]["routed_experts_forcing"]
+            else:
+                choice["meta_info"]["routed_experts_forcing"] = counters
+            return response
+
+        return patch.object(MockSGLangServer, "_compute_chat_completions_response", new=broken_reply)
+
+    @pytest.mark.parametrize(
+        ("abort_message", "counters"),
+        [
+            ("routed_experts_forcing_disabled: start the server with forcing", None),
+            ("routed_experts_forcing_requires_return_routed_experts: set return_routed_experts", None),
+            (None, None),  # the key never reached a forcing engine, e.g. a router that drops it
+            (None, {"held_tokens": 0, "forced_tokens": 0}),
+        ],
+    )
+    def test_forcing_that_never_reached_the_engine_stops_the_rollout(self, abort_message, counters):
+        """Every session would be refused the same way, so the turn and /samples answer 424 and the rollout stops."""
+        with self._engine_reply(abort_message, counters), _serve_router(self.FORCING) as env:
+            session_id = _create_session(env.url)
+            assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 424
+            num_engine_requests = len(env.backend.request_log)
+            assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 424
+            assert len(env.backend.request_log) == num_engine_requests
+            response = requests.post(f"{env.url}/sessions/{session_id}/samples", json={}, timeout=10.0)
+            assert response.status_code == 424
+            assert "routed_experts" in response.text
+
+    @pytest.mark.parametrize(
+        ("abort_message", "counters", "refused"),
+        [
+            ("routed_experts_missing: held=0 requested=5", None, True),
+            (None, {"held_tokens": 4, "forced_tokens": 2, "unforced_tokens": 2}, True),
+            ("Abort by the scheduler", None, False),
+        ],
+    )
+    def test_an_unforced_or_refused_turn_fails_closed(self, abort_message, counters, refused):
+        with self._engine_reply(abort_message, counters), _serve_router(self.FORCING) as env:
+            session_id = _create_session(env.url)
+            assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 503
+            # A retry cannot revive a refused session, so it is answered without reaching the engine.
+            num_engine_requests = len(env.backend.request_log)
+            assert _post_chat(env.url, session_id, {"messages": self.MESSAGES}).status_code == 503
+            assert (len(env.backend.request_log) == num_engine_requests) is refused
+            reply = self._collect(env.url, session_id)
+            assert reply.samples == []
+            assert (reply.empty_reason == "routing_replay_forcing_refused") is refused
+            assert reply.session_metadata.get(FORCING_REFUSED_TURNS_KEY) == (1 if refused else None)
 
 
 class TestSessionExtraKey:
@@ -772,6 +873,58 @@ class TestSessionExtraKey:
 
         assert response.status_code == 200
         assert len(response.json()["session_id"]) == 32
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_retract_samples_preserve_decode_time_routing(version, monkeypatch):
+    original_response = MockSGLangServer._compute_chat_completions_response
+    turn = 0
+
+    def response_with_routing(self, payload):
+        nonlocal turn
+        turn += 1
+        response = original_response(self, payload)
+        meta = response["choices"][0]["meta_info"]
+        rows = len(payload["input_ids"]) + len(meta["output_token_logprobs"]) - 1
+        # Later prefills route the same prefix differently; retained decode rows must win.
+        routing = np.full((rows, 2, 2), turn, dtype=np.int32)
+        patch_rows = routing[payload.get("routed_experts_start_len", 0) :]
+        meta["routed_experts"] = base64.b64encode(patch_rows.tobytes()).decode("ascii")
+        return response
+
+    monkeypatch.setattr(MockSGLangServer, "_compute_chat_completions_response", response_with_routing)
+    with _serve_router(
+        {
+            "use_session_server": version,
+            "use_rollout_routing_replay": True,
+            "pause_generation_mode": "retract",
+            "num_layers": 2,
+            "moe_router_topk": 2,
+            "session_sample_picker_path": "miles.rollout.session.v2.picker_hub.drop_same_prompt_retries",
+            "session_sample_postprocessor_path": "miles.rollout.session.v2.postprocessor_hub.default_postprocess",
+        }
+    ) as env:
+        env.backend.process_fn = lambda prompt: ProcessResult(text="one two three", finish_reason="stop")
+        session_id = _create_session(env.url)
+        endpoint = f"{env.url}/sessions/{session_id}"
+        messages = [{"role": "user", "content": "hi"}]
+        first = _post_chat(env.url, session_id, {"messages": messages})
+        assert first.status_code == 200, first.text
+        checkpoint = requests.get(endpoint, timeout=5.0).json()["metadata"]["accumulated_token_ids"]
+        first_rows = len(checkpoint) - 1
+
+        messages.extend([first.json()["choices"][0]["message"], {"role": "user", "content": "continue"}])
+        second = _post_chat(env.url, session_id, {"messages": messages})
+        assert second.status_code == 200, second.text
+        final_tokens = requests.get(endpoint, timeout=5.0).json()["metadata"]["accumulated_token_ids"]
+        response = requests.post(f"{endpoint}/samples", json={"max_seq_len": None}, timeout=5.0)
+        assert response.status_code == 200, response.text
+        (sample,) = decode_samples_and_merge_input_sample(response.content, Sample()).samples
+
+        expected = np.full((len(final_tokens) - 1, 2, 2), 2, dtype=np.int32)
+        expected[:first_rows] = 1
+        assert sample.tokens == final_tokens
+        np.testing.assert_array_equal(sample.rollout_routed_experts, expected)
 
 
 def _fake_502(body: bytes, *, transport_error: str | None = "other", error: str = "lost") -> dict:
@@ -929,3 +1082,34 @@ async def test_store_backed_turn_retries_only_connect_errors(
         expected_calls,
         expected_no_retry,
     )
+
+
+class TestSessionMaxSeqLen:
+    def test_v1_refuses_a_session_carrying_a_max_seq_len(self, router_env):
+        """Only session server v2 fits turns to the limit, so v1 must refuse it rather than silently drop it."""
+        response = requests.post(f"{router_env.url}/sessions", json={"max_seq_len": 4096}, timeout=5.0)
+
+        assert response.status_code == 500
+
+
+class TestSessionPriority:
+    MESSAGES = [{"role": "user", "content": "prioritize me"}]
+
+    @pytest.mark.parametrize(
+        ("session_priority", "client_body", "expected"),
+        [
+            (0, {}, 0),
+            (3, {"priority": 99}, 3),
+            (None, {"priority": 99}, 99),
+        ],
+        ids=["absent", "overrides_client", "session_unset"],
+    )
+    def test_session_priority_is_forwarded_and_overrides_client_priority(
+        self, router_env, session_priority, client_body, expected
+    ):
+        session_id = _create_session(router_env.url, priority=session_priority)
+
+        response = _post_chat(router_env.url, session_id, {"messages": self.MESSAGES, **client_body})
+
+        assert response.status_code == 200
+        assert router_env.backend.request_log[-1]["priority"] == expected

@@ -11,6 +11,7 @@ _EXPECTED_DELIMITERS = {
     "gemma4": ("<|channel>", "<channel|>"),
     "kimi_vl": ("◁think▷", "◁/think▷"),
     "think": ("<think>", "</think>"),
+    "ergo": ("<ctrl1>", "<ctrl2>"),
     "legacy_response": (None, "###Response"),
 }
 
@@ -23,6 +24,7 @@ _ANSWER_MARKERS = (
     "<channel|>",
     "◁/think▷",
     "</think>",
+    "<ctrl2>",
     "###Response",
 )
 
@@ -45,6 +47,8 @@ class TestGetDeepscalerRuleBasedReward:
             (r"</think>\boxed{1/2}", "0.5", 1),
             (r"</think>\boxed{\frac{1}{2}}", "0.5", 1),
             (r"First thought</think>Second thought</think>\boxed{42}", "42", 1),
+            ("<ctrl1>So 8 * 9 = 72.<ctrl2>The answer is \\boxed{72}.<ctrl100>", "72", 1),
+            ("<ctrl1>So 8 * 9 = 72, \\boxed{72}<ctrl2>I am not sure.<ctrl100>", "72", 0),
         ],
     )
     def test_get_deepscaler_rule_based_reward(self, response, label, expected):
@@ -251,7 +255,7 @@ class TestGetDeepscalerRuleBasedReward:
     def test_rightmost_structural_delimiter_precedence(self, response, expected):
         assert get_deepscaler_rule_based_reward(response, "42") == expected
 
-    @pytest.mark.parametrize("family", ["kimi_k3", "harmony", "muse_spark", "gemma4", "think"])
+    @pytest.mark.parametrize("family", ["kimi_k3", "harmony", "muse_spark", "gemma4", "think", "ergo"])
     def test_trailing_whitespace_run_is_linear(self, family):
         _, delimiter = REASONING_DELIMITERS[family]
         response = f"{delimiter}\\boxed{{42}}" + " " * 30_000

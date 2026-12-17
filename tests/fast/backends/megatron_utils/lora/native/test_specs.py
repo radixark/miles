@@ -250,6 +250,7 @@ def _native_run_args(tmp_path, model_type, **overrides):
         untie_embeddings_and_output_weights=False,
         save_hf=None,
         eval_uses_snapshots=False,
+        check_weight_update_replay_dir=None,
         eval_hf_dir=None,
         vocab_size=32,
     )

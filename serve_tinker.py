@@ -79,6 +79,7 @@ async def serve(args, *, disposer: Disposer):
     disposer.add(trainer)
 
     lora_layout = get_hf_lora_targets(full_hf_config.to_dict())
+    sampling_model = args.sglang.models[0] if args.sglang.models else None
     config = GatewayConfig(
         base_model=args.tinker_base_model or args.hf_checkpoint,
         n_slots=args.multi_lora_n_adapters,
@@ -99,6 +100,10 @@ async def serve(args, *, disposer: Disposer):
         trains_attn="attn" in args.tinker_lora_groups,
         trains_mlp="mlp" in args.tinker_lora_groups,
         trains_unembed="unembed" in args.tinker_lora_groups,
+        # sglang rewrites a loaded adapter's slot in place only without pipeline parallelism; other models' engines
+        # never serve the gateway
+        supports_inflight=sampling_model is not None
+        and all(group.pp_size == 1 for group in sampling_model.server_groups),
     )
     router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}" if args.sglang.models else None
     actor_world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
@@ -107,7 +112,18 @@ async def serve(args, *, disposer: Disposer):
         * args.raw_megatron.base_args["pipeline_model_parallel_size"]
         * args.raw_megatron.base_args["context_parallel_size"]
     )
-    service = TinkerService(MilesBackend(trainer, router_url, lora_layout, dp_size=dp_size), config)
+    service = TinkerService(
+        MilesBackend(
+            trainer,
+            router_url,
+            lora_layout,
+            dp_size=dp_size,
+            inference_controller=inference_controller,
+            # resolve_router_addrs sets sglang_router_ip/port to the first model's router
+            model_name=sampling_model.name if sampling_model is not None else None,
+        ),
+        config,
+    )
 
     server = uvicorn.Server(
         uvicorn.Config(

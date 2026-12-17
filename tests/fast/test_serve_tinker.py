@@ -15,6 +15,14 @@ _ = tinker_startup
 
 
 class TestServe:
+    async def test_training_only_startup_without_sampling_engines(self, tinker_startup: SimpleNamespace) -> None:
+        args = tinker_startup.args
+        args.sglang.models = []
+        args.tinker_chess_value_head = True
+        await with_disposer(serve_tinker.serve, args)
+        assert tinker_startup.trainer.request is not None
+        assert not tinker_startup.requests
+
     async def test_observed_engines_initialize_a_client_that_can_sample(self, tinker_startup: SimpleNamespace) -> None:
         """A gateway starting with unknown topology can sample after its engines initialize."""
         args = tinker_startup.args
@@ -28,7 +36,11 @@ class TestServe:
         assert not http_utils._http_clients
         assert http_utils._client_concurrency == 24
         result = await MilesBackend(
-            trainer=tinker_startup.trainer, router_url="http://router:30000", lora_layout=None
+            trainer=tinker_startup.trainer,
+            router_url="http://router:30000",
+            lora_layout=None,
+            inference_controller=None,
+            model_name=None,
         ).sample(
             payload={
                 "prompt_tokens": [1, 2],
