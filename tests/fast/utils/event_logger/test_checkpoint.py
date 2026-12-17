@@ -20,6 +20,8 @@ def _args(
     requested_load: Path | None = None,
     megatron_config: str | None = None,
     finetune: bool = False,
+    train_backend: str = "megatron",
+    ckpt_step: int | None = None,
 ) -> Namespace:
     args = Namespace(
         save_debug_event_data=str(event_dir) if event_dir else None,
@@ -27,11 +29,14 @@ def _args(
         load=str(load) if load else None,
         requested_load=str(one) if (one := requested_load or load) else None,
         megatron_config=megatron_config,
-        train_backend="megatron",
+        train_backend=train_backend,
+        ckpt_step=ckpt_step,
         enable_sample_ownership_checker=True,
         use_critic=False,
     )
-    args.raw_megatron = resolve_megatron_config(args, base_args={"finetune": finetune})
+    # only a Megatron run carries its backend arguments in raw_megatron
+    base_args = {"finetune": finetune, "ckpt_step": ckpt_step} if train_backend == "megatron" else {}
+    args.raw_megatron = resolve_megatron_config(args, base_args=base_args)
     return args
 
 
@@ -77,6 +82,49 @@ class TestSnapshotRestoreRoundtrip:
         event_logger_checkpoint.restore(_args(event_dir=events, load=ckpt, megatron_config=config))
 
         assert (events / "main.jsonl").read_text() == "committed\n"
+
+    def test_an_fsdp_run_restores_the_rollout_before_the_step_its_tracker_names(self, tmp_path: Path) -> None:
+        """FSDP names a step after the rollout a resume starts at; the snapshot sits under the rollout it saved."""
+        ckpt = tmp_path / "ckpt"
+        events = tmp_path / "events"
+        events.mkdir()
+        (events / "main.jsonl").write_text("committed\n")
+        _snapshot(_args(event_dir=events, save=ckpt, train_backend="fsdp"), ckpt=ckpt, iteration=3)
+
+        (events / "main.jsonl").write_text("committed\nrewound-future\n")
+        _write_tracker(ckpt, "4")
+        event_logger_checkpoint.restore(_args(event_dir=events, load=ckpt, train_backend="fsdp"))
+
+        assert events.is_dir()
+        assert (events / "main.jsonl").read_text() == "committed\n"
+
+    def test_restore_follows_the_tracker_also_when_ckpt_step_names_an_older_step(self, tmp_path: Path) -> None:
+        """A trainer that outlived the script reloads the step its tracker names, so the log must be that step's."""
+        ckpt = tmp_path / "ckpt"
+        events = tmp_path / "events"
+        events.mkdir()
+        save_args = _args(event_dir=events, save=ckpt)
+        (events / "main.jsonl").write_text("rollout 3\n")
+        _snapshot(save_args, ckpt=ckpt, iteration=3)
+        (events / "main.jsonl").write_text("rollout 3\nrollout 5\n")
+        _snapshot(save_args, ckpt=ckpt, iteration=5)
+        _write_tracker(ckpt, "5")
+
+        event_logger_checkpoint.restore(_args(event_dir=events, load=ckpt, ckpt_step=3))
+
+        assert (events / "main.jsonl").read_text() == "rollout 3\nrollout 5\n"
+
+    def test_a_step_that_ckpt_step_names_without_a_tracker_restores_no_log(self, tmp_path: Path) -> None:
+        """Without a tracker a take-over finds no checkpoint and sets the live log aside: restore installs none."""
+        ckpt = tmp_path / "ckpt"
+        events = tmp_path / "events"
+        events.mkdir()
+        (events / "main.jsonl").write_text("rollout 7\n")
+        _snapshot(_args(event_dir=events, save=ckpt), ckpt=ckpt, iteration=7)
+
+        event_logger_checkpoint.restore(_args(event_dir=events, load=ckpt, ckpt_step=7))
+
+        assert not events.exists()
 
     def test_snapshot_writes_into_the_directory_it_is_given(self, tmp_path: Path) -> None:
         """The save publishes one directory per rollout, so the event copy has to land inside that directory."""

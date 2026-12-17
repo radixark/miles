@@ -67,22 +67,26 @@ def _restorable_snapshot_dir(args: Namespace) -> Path | None:
     if args.requested_load is None:
         return None
 
-    iteration = _read_checkpoint_iteration(args)
-    if iteration is None:
+    rollout_id = _read_resumed_rollout_id(args)
+    if rollout_id is None:
         return None
 
-    src = _snapshot_dir(Path(args.requested_load), iteration)
+    src = _snapshot_dir(Path(args.requested_load), rollout_id)
     return src if src.is_dir() else None
 
 
-def _read_checkpoint_iteration(args: Namespace) -> int | None:
+def _read_resumed_rollout_id(args: Namespace) -> int | None:
     leader = args.raw_megatron.trainers[0]
     load_dir = (
         compute_trainer_checkpoint_dir(base_dir=args.requested_load, trainer_id=leader.trainer_id)
         if leader.model_id is not None
         else args.requested_load
     )
-    return read_checkpoint_tracker_iteration(load_dir)
+    step = read_checkpoint_tracker_iteration(load_dir)
+    if step is None:
+        return None
+    # Megatron names a step after the rollout it trained, FSDP after the rollout a resume starts at
+    return step - 1 if args.train_backend == "fsdp" else step
 
 
 def _move_aside(dst: Path) -> Path:
@@ -91,7 +95,7 @@ def _move_aside(dst: Path) -> Path:
     return trash
 
 
-def _snapshot_dir(checkpoint_root: Path, iteration: int) -> Path:
+def _snapshot_dir(checkpoint_root: Path, rollout_id: int) -> Path:
     from miles.ray.rollout.rollout_executor import compute_rollout_checkpoint_dir
 
-    return compute_rollout_checkpoint_dir(checkpoint_root, rollout_id=iteration) / SNAPSHOT_DIRNAME
+    return compute_rollout_checkpoint_dir(checkpoint_root, rollout_id=rollout_id) / SNAPSHOT_DIRNAME
