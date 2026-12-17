@@ -207,6 +207,8 @@ def validate_platform_args(args) -> None:
             f"{' or '.join(sorted(modes))} to disaggregated engines; got "
             f"{args.update_weight_transfer_mode!r}{' with --colocate' if args.colocate else ''}"
         )
+    # what no capability expresses: the platform's own reasons
+    platform.validate_args(args)
 
 
 def validate_hybrid_shard_args(args) -> None:

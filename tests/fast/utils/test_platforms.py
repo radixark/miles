@@ -1,12 +1,17 @@
 import importlib.util
 import sys
+from argparse import Namespace
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+import torch
+from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config, parse_megatron_test_config
 
 from miles import platforms
+from miles.backends.fsdp_utils.arguments import validate_platform_args
 from miles.platforms.xpu import XpuPlatform
+from miles.utils.arguments import parse_args
 
 
 def test_an_unknown_accelerator_is_refused(monkeypatch):
@@ -55,3 +60,63 @@ def test_tpu_platform_exposes_non_colocated_capabilities(monkeypatch):
     assert platforms.Platform.ray_accelerator_resource == "GPU"
     assert tpu.ray_accelerator_resource == "TPU"
     assert tpu.weight_transfer_modes == frozenset({"ici", "tpu-sync", "disk-delta"})
+
+
+def test_the_platform_judges_the_resolved_arguments_before_any_worker_starts(monkeypatch):
+    """A platform refuses what it cannot run at parse time, not deep inside a worker."""
+    seen = []
+
+    def refuse(args):
+        seen.append((args.train_backend, args.colocate))
+        raise ValueError("this platform cannot colocate")
+
+    monkeypatch.setattr(platforms.current_platform, "validate_args", refuse)
+    with pytest.raises(ValueError, match="cannot colocate"):
+        parse_fsdp_test_config("--colocate")
+    assert seen == [("fsdp", True)]
+
+
+def test_cuda_accepts_every_argument():
+    assert platforms.Platform().validate_args(object()) is None
+
+
+def _parse_torchtitan_test_config(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    argv = ["--train-backend", "torchtitan", "--rollout-batch-size", "2", "--num-rollout", "1"]
+    argv += ["--actor-num-gpus-per-node", "1", "--micro-batch-size", "1", "--rollout-max-response-len", "1024"]
+    monkeypatch.setattr(sys, "argv", ["test", *argv])
+    return parse_args()
+
+
+@pytest.mark.parametrize(
+    "train_backend",
+    [pytest.param("megatron", id="megatron-where-megatron-lm-is-importable"), "fsdp", "torchtitan"],
+)
+def test_every_train_backend_asks_the_platform_once_while_it_parses(monkeypatch, train_backend):
+    """Each parser calls the hook once, and the hook sees what miles_validate_args derives."""
+    seen = []
+    monkeypatch.setattr(
+        platforms.current_platform,
+        "validate_args",
+        lambda args: seen.append((args.train_backend, args.starts_inference_engines)),
+    )
+    if train_backend == "torchtitan":
+        _parse_torchtitan_test_config(monkeypatch)
+    else:
+        {"megatron": parse_megatron_test_config, "fsdp": parse_fsdp_test_config}[train_backend]()
+    assert seen == [(train_backend, True)]
+
+
+def test_the_startup_check_asks_the_platform_after_its_capability_checks(monkeypatch):
+    """One check holds both kinds of refusal, each as an error of its own: a capability's, then the platform's."""
+
+    def refuse(args):
+        raise ValueError("the platform's own reason")
+
+    args = Namespace(log_probs_backend="fused", colocate=False, update_weight_transfer_mode="broadcast")
+    monkeypatch.setattr(platforms.current_platform, "validate_args", refuse)
+    with pytest.raises(ValueError, match="the platform's own reason"):
+        validate_platform_args(args)
+    monkeypatch.setattr(platforms.current_platform, "triton_kernels", False)
+    with pytest.raises(ValueError, match="--log-probs-backend fused is a Triton kernel"):
+        validate_platform_args(args)

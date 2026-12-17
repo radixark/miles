@@ -385,6 +385,8 @@ def parse_args_and_get_parser(
             )
         megatron_validate_args(args)
         validate_lora_args_after_megatron(args)
+        # FSDP and torchtitan reach the platform's hook through validate_platform_args; Megatron reads no capability
+        current_platform.validate_args(args)
 
         # always use varlen
         args.variable_seq_lengths = True
