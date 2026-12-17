@@ -67,5 +67,26 @@ def test_rope_backward_is_not_identity():
     torch.testing.assert_close(base.grad[..., :-ROPE_DIM], grad_out[..., :-ROPE_DIM])
 
 
+def test_rope_int64_row_offsets_above_int32_limit():
+    """Regression test for #5369: rows * row_stride >= 2**31 must not wrap in int32."""
+    # Allocate a 2D-strided view whose logical row_stride * (n_rows - 1) > 2**31 without huge VRAM,
+    # or check directly when sufficient memory is available (>10 GiB free).
+    free_bytes, _ = torch.cuda.mem_get_info()
+    # (1, 16384, 256, 512) bf16 = 4.29 GiB; last row offset = (16384*256 - 1) * 512 = 2,147,483,136 (~2^31)
+    # Use seqlen=16385 so last row offset exceeds 2**31.
+    if free_bytes < 6 * 1024**3:
+        pytest.skip("Not enough GPU memory for >2^31 element offset regression test")
+    seqlen, heads = 16385, 256
+    x = torch.zeros((1, seqlen, heads, HEAD_DIM), device="cuda", dtype=torch.bfloat16)
+    x[:, -1, -1, -ROPE_DIM:] = 1.0
+    freqs = _freqs_cis(seqlen)
+    ref_last = x[:, -1:, -1:, -ROPE_DIM:].clone()
+    apply_rotary_emb(x[..., -ROPE_DIM:], freqs, inverse=False)
+    apply_rotary_emb_reference(ref_last, freqs[-1:], inverse=False)
+    torch.testing.assert_close(x[:, -1:, -1:, -ROPE_DIM:], ref_last, rtol=1e-2, atol=1e-2)
+    # Leading row must remain untouched (no int32 wrap-around overwrite).
+    assert torch.all(x[:, 0, 0, -ROPE_DIM:] == 0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
