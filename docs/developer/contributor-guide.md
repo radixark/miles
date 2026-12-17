@@ -238,8 +238,10 @@ Before marking a PR ready for review:
 - [ ] A change to a `doc-dev:` governed file updates its document in the same PR.
 - [ ] The PR description carries the CI directives your change needs.
 
-Commenting `/run-lint` on a PR runs the hooks in CI and pushes the autofixes back to your
-branch, which is the quick way out of a red `pre-commit` job.
+A new PR comment that starts with `/run-lint` runs the hooks in CI and pushes the autofixes
+back to your branch, which is the quick way out of a red `pre-commit` job. It runs only when
+the commenter has write access and the PR is open from a branch in this repository; on a
+fork PR, run `pre-commit run --all-files` yourself.
 
 ## Issue triage
 

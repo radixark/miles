@@ -6,6 +6,7 @@ Everything `torch.accelerator` covers (synchronize, empty_cache, memory stats, t
 
 import functools
 import os
+from collections.abc import Callable
 
 import torch
 
@@ -48,6 +49,8 @@ class Platform:
     titan_fp8_rowwise = False
     # --titan-params-on-device (host AdamW over device-resident params) is validated on this platform
     titan_params_on_device = False
+    # Ray cluster resource key advertising accelerator devices on worker nodes
+    ray_accelerator_resource = "GPU"
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
         torch.cuda.set_device(f"cuda:{local_rank}")
@@ -66,6 +69,11 @@ class Platform:
     def optimization_barrier(self, tensor: torch.Tensor) -> torch.Tensor:
         """Keep the compiler from fusing producer/consumer layouts across `tensor` where needed."""
         return tensor
+
+    def spmd_safe(self, fn: Callable) -> Callable:
+        """Lets the platform compile the collectives in `fn` with the code around them. Only for code that issues
+        the same ops, collectives and shapes on every rank."""
+        return fn
 
 
 def _select_platform() -> Platform:

@@ -35,6 +35,7 @@ from miles.rollout.checkpoint_eval import CheckpointEvalFn, EvalSkip
 from miles.rollout.data_source import RolloutDataResumeMismatch
 from miles.rollout.fully_async_data_buffer import Group
 from miles.rollout.inference_rollout.compatibility import load_rollout_function
+from miles.rollout.on_policy_distillation import wait_teachers_ready
 from miles.utils import object_store, observers
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.custom_view import ImmutableNamespace, compute_custom_function_config
@@ -116,6 +117,12 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         """Run the agent functions' ``preflight`` hooks. Needs nothing from ``init``, so it runs before the engine wait."""
         if self.args.load_debug_rollout_data is None:  # replayed rollouts call no agent function
             await call_agent_preflight_hook(self.args)
+
+    async def wait_teachers_ready(self) -> None:
+        """Block until every OPD teacher server answers /health; a no-op for runs without one."""
+        # a train-only run (a rollout replay among them) scores no rollouts, so it runs without its teacher
+        if self.args.use_opd and self.args.opd_type == "sglang" and not self.args.debug_train_only:
+            await wait_teachers_ready(self.args)
 
     @init_once
     async def init(self) -> None:
@@ -465,13 +472,16 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
     # TODO the train and eval rollout functions will become one object, so one save/load is enough here
     # async but never awaits: the RPC layer runs sync methods on a thread, and an await-free coroutine is atomic against the rollout coroutines on this loop
-    async def save(self, rollout_id: int, completed_rollout_ids: dict[str, int] | None = None) -> None:
+    async def save(
+        self, rollout_id: int, completed_rollout_ids: dict[str, int] | None = None, *, save_subdir: str | None = None
+    ) -> None:
         assert self.args.save is not None, "the orchestration only saves when --save is set"
 
         self._output_snapshotter.discard_completed(
             completed_rollout_ids={None: rollout_id} if completed_rollout_ids is None else completed_rollout_ids
         )
-        target = compute_rollout_checkpoint_dir(self.args.save, rollout_id=rollout_id)
+        save_root = self.args.save if save_subdir is None else Path(self.args.save) / save_subdir
+        target = compute_rollout_checkpoint_dir(save_root, rollout_id=rollout_id)
         with atomic_save_folder(target) as dir_temp:
             self.data_source.save(dir_temp / _DATA_SOURCE_DIRNAME)
             if not self.use_legacy_rollout_v1:
