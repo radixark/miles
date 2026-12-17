@@ -317,6 +317,27 @@ class SglangConfig(FrozenStrictBaseModel):
     def get_value(self, name: str, group: ServerGroupConfig) -> Any:
         return group.overrides.get(name, self.base_args[name])
 
+    def values(self, name: str) -> list[Any]:
+        """Effective values of ``name`` across all non-placeholder server groups (or base_args if none)."""
+        groups = [
+            self.base_args | group.overrides
+            for model in self.models
+            for group in model.server_groups
+            if group.worker_type != WorkerType.PLACEHOLDER
+        ]
+        return [g[name] for g in (groups or [self.base_args])]
+
+    def actor_values(self, name: str) -> list[Any]:
+        """Effective values of ``name`` across all updatable actor server groups (or base_args if none)."""
+        groups = [
+            self.base_args | group.overrides
+            for model in self.models
+            if model.update_weights
+            for group in model.server_groups
+            if group.worker_type != WorkerType.PLACEHOLDER
+        ]
+        return [g[name] for g in (groups or [self.base_args])]
+
     def common_value(self, name: str) -> Any:
         values = [
             self.base_args | group.overrides

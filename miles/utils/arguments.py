@@ -372,6 +372,7 @@ def parse_args_and_get_parser(
     args.entry = entry
     if preprocess_args is not None:
         preprocess_args(args)
+    explicit_check_weight_update_selector = args.check_weight_update_selector is not None
     miles_validate_args(args)
 
     if backend == "megatron":
@@ -449,6 +450,17 @@ def parse_args_and_get_parser(
     backend_values = {name: value for name, value in vars(args).items() if name in training_backend_arg_names}
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
     sglang, sglang_scaling = SglangConfig.parse_args(args)
+    if not explicit_check_weight_update_selector:
+        from miles.backends.training_utils.weight_update.session import weight_update_selector
+
+        actor_speculative_algorithm = next(
+            (v for v in sglang.actor_values("speculative_algorithm") if v is not None),
+            None,
+        )
+        args.check_weight_update_selector = weight_update_selector(
+            speculative_algorithm=actor_speculative_algorithm,
+            enable_mtp_training=args.enable_mtp_training,
+        )
     validate_dynamo_frontend_args(args, sglang=sglang)
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
     _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
@@ -456,6 +468,7 @@ def parse_args_and_get_parser(
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
     _check_weight_update_replay_load_format(args, sglang=sglang)
+    _check_pd_weight_update_args(args, sglang=sglang)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
         "raw_fsdp": FsdpArgsNamespace(**backend_values) if backend == "fsdp" else None,
@@ -1265,6 +1278,71 @@ def _apply_custom_config(args, data: dict) -> None:
         setattr(args, k, v)
 
 
+def is_pd_disaggregation_enabled(args, *, sglang: SglangConfig | None = None) -> bool:
+    """Single source of truth for whether Prefill-Decode disaggregation is active."""
+    resolved_sglang = sglang if sglang is not None else getattr(args, "sglang", None)
+    return bool(
+        args.prefill_num_servers is not None
+        or args.rollout_external_router_pd
+        or (resolved_sglang is not None and resolved_sglang.has_pd_disaggregation)
+    )
+
+
+def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) -> None:
+    """Fail loud at startup on unsupported Disaggregated PD + weight-update combinations."""
+    if not is_pd_disaggregation_enabled(args, sglang=sglang):
+        return
+    assert not args.colocate, (
+        "Colocated PD disaggregation (--colocate with prefill/decode server groups) is not supported."
+    )
+    mode = args.update_weight_transfer_mode
+    unsupported_messages = {
+        "p2p": "P2P weight transfer mode has not been tested when PD is enabled.",
+        "disk-delta": "Disk-delta weight transfer mode has not been tested when PD is enabled.",
+        "tpu-sync": "tpu-sync weight transfer does not support PD yet.",
+        "ici": "ICI weight transfer does not support prefill-decode disaggregation.",
+        "http-lora": "--update-weight-transfer-mode=http-lora has not been tested when PD is enabled.",
+    }
+    if mode in unsupported_messages:
+        raise AssertionError(unsupported_messages[mode])
+
+    if sglang is None:
+        return
+
+    # Heterogeneous FP8 MoE scale format check (ue8m0 vs fp32 across P/D groups).
+    quant_values = set(sglang.actor_values("quantization"))
+    is_fp8 = any(isinstance(q, str) and "fp8" in q.lower() for q in quant_values)
+    if not is_fp8 and getattr(args, "hf_checkpoint", None):
+        try:
+            qcfg = getattr(load_hf_config(args.hf_checkpoint), "quantization_config", None)
+            if isinstance(qcfg, dict) and "fp8" in str(qcfg.get("quant_method", "")).lower():
+                is_fp8 = True
+        except Exception:
+            pass
+    if is_fp8:
+        moe_scale_formats = {
+            (
+                "ue8m0"
+                if (
+                    runner_backend == "deep_gemm"
+                    or (runner_backend == "auto" and a2a_backend in ("deepep", "mooncake"))
+                )
+                else "fp32"
+            )
+            for runner_backend, a2a_backend in zip(
+                sglang.actor_values("moe_runner_backend"),
+                sglang.actor_values("moe_a2a_backend"),
+                strict=True,
+            )
+        }
+        if len(moe_scale_formats) > 1:
+            raise ValueError(
+                "Heterogeneous FP8 MoE scale formats across PD server groups are not supported: "
+                f"resolved {sorted(moe_scale_formats)}. Align moe_runner_backend / moe_a2a_backend "
+                "across prefill and decode groups or use BF16."
+            )
+
+
 def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> None:
     """The replay reload reads with the engines' launch load format; a dummy one would load random weights."""
     if args.check_weight_update_replay_dir is None:
@@ -1858,7 +1936,7 @@ def miles_validate_args(args):
             "P2P weight transfer mode is not compatible with --colocate. "
             "Please use broadcast mode or disable colocate."
         )
-        assert args.prefill_num_servers is None, "P2P weight transfer mode has not been tested when PD is enabled."
+        assert not is_pd_disaggregation_enabled(args), "P2P weight transfer mode has not been tested when PD is enabled."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for p2p (RDMA) weight transfer."
 
     if args.update_weight_transfer_mode == "disk-delta":
@@ -1867,8 +1945,8 @@ def miles_validate_args(args):
             "weights via CUDA IPC (only a handle crosses processes), so the delta bookkeeping "
             "(snapshot + diff + encode) is pure overhead."
         )
-        assert (
-            args.prefill_num_servers is None
+        assert not is_pd_disaggregation_enabled(
+            args
         ), "Disk-delta weight transfer mode has not been tested when PD is enabled."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for disk-delta weight transfer."
         assert args.update_weight_disk_dir, (
@@ -1893,7 +1971,7 @@ def miles_validate_args(args):
             args.train_backend == "torchtitan"
         ), "tpu-sync weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "tpu-sync weight transfer needs disaggregated engines; drop --colocate."
-        assert args.prefill_num_servers is None, "tpu-sync weight transfer does not support PD yet."
+        assert not is_pd_disaggregation_enabled(args), "tpu-sync weight transfer does not support PD yet."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for tpu-sync weight transfer."
         assert (
             args.pipeline_model_parallel_size == 1
@@ -1907,7 +1985,9 @@ def miles_validate_args(args):
             args.train_backend == "torchtitan"
         ), "ICI weight transfer is implemented for the torchtitan trainer only."
         assert not args.colocate, "ICI weight transfer needs the engine on its own devices of the shared slice."
-        assert args.prefill_num_servers is None, "ICI weight transfer does not support prefill-decode disaggregation."
+        assert not is_pd_disaggregation_enabled(
+            args
+        ), "ICI weight transfer does not support prefill-decode disaggregation."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for ICI weight transfer."
         assert (
             not args.use_critic
@@ -1936,8 +2016,8 @@ def miles_validate_args(args):
             "and does not support multi-LoRA."
         )
         assert not args.colocate, "--update-weight-transfer-mode=http-lora is for non-colocated engines"
-        assert (
-            args.prefill_num_servers is None
+        assert not is_pd_disaggregation_enabled(
+            args
         ), "--update-weight-transfer-mode=http-lora has not been tested when PD is enabled."
         assert args.http_lora_ship == "tensors" or args.update_weight_disk_dir, (
             "--http-lora-ship path requires --update-weight-disk-dir as the staging directory (shared with "

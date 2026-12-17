@@ -119,7 +119,7 @@ class WeightUpdater:
             parallel_state=self.parallel_state,
             placement=self._hf_weight_iterator.placement,
             selector=weight_update_selector(
-                speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
+                speculative_algorithm=self._actor_speculative_algorithm(),
                 enable_mtp_training=self.args.enable_mtp_training,
             ),
         )
@@ -139,8 +139,15 @@ class WeightUpdater:
             engine_gpu_offsets=info.engine_gpu_offsets,
             engine_cell_ids=info.engine_cell_ids,
         )
+        if info.engine_worker_types is not None:
+            for cell_id, worker_type in zip(info.engine_cell_ids, info.engine_worker_types, strict=True):
+                if (cell_updater := self.protocol.cell_updaters_of_cell_id.get(cell_id)) is not None:
+                    cell_updater.worker_type = worker_type
         self.conn_status.mark_reconnected(info.snapshot_cell_id_to_hashes)
         dist.barrier(group=get_gloo_group())
+
+    def _actor_speculative_algorithm(self) -> str | None:
+        return next((v for v in self.args.sglang.actor_values("speculative_algorithm") if v is not None), None)
 
     def verify_engine_version(self, rollout_engines: Sequence[SGLangApiClient], *, weight_version: int) -> None:
         if not rollout_engines:
@@ -215,7 +222,7 @@ class WeightUpdater:
             begin_weight_update(
                 cell_updaters,
                 weight_update_selector(
-                    speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
+                    speculative_algorithm=self._actor_speculative_algorithm(),
                     enable_mtp_training=self.args.enable_mtp_training,
                 ),
                 sync_base=sync_base,
@@ -285,7 +292,9 @@ class WeightUpdater:
                 rollout_engines,
                 lora_name=lora_name,
                 lora_config=config,
-                pinned=sglang_attention_dp_enabled(attn_dp_size=self.args.sglang.base_args["attn_dp_size"]),
+                pinned=any(
+                    sglang_attention_dp_enabled(attn_dp_size=v) for v in self.args.sglang.actor_values("attn_dp_size")
+                ),
             )
             self._registered_adapters.add(lora_name)
 

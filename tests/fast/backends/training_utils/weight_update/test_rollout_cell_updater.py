@@ -239,3 +239,50 @@ class TestFaultToleranceDisabled:
 
         assert future.done()
         assert not updater.is_errored
+
+
+class TestPdOrderedPauseResume:
+    """In PD disaggregation, Prefill engines must pause/flush/resume strictly before Decode engines."""
+
+    @pytest.mark.parametrize("pause_mode", ["in_place", "retract"])
+    def test_prefill_runs_before_decode_even_when_decode_is_listed_first(self, pause_mode: str) -> None:
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+        from miles.backends.training_utils.weight_update.session import maybe_pause_engines, maybe_resume_engines
+
+        events: list[tuple[str, str]] = []
+
+        class _OrderClient:
+            def __init__(self, role: str) -> None:
+                self._role = role
+
+            def __getattr__(self, name: str):
+                async def method(**_kwargs: Any) -> dict[str, bool]:
+                    events.append((self._role, name))
+                    return {"success": True}
+
+                return method
+
+        args = Namespace(
+            ft_components=[],
+            update_weight_engine_request_timeout=10.0,
+            pause_generation_mode=pause_mode,
+            colocate=False,
+            fully_async=True,
+        )
+        updaters = list(
+            create_rollout_cell_updaters(
+                args,
+                [_OrderClient("decode"), _OrderClient("prefill")],
+                ["cell-d", "cell-p"],
+                engine_worker_types=[WorkerType.DECODE, WorkerType.PREFILL],
+            ).values()
+        )
+
+        maybe_pause_engines(args, updaters)
+        maybe_resume_engines(args, updaters)
+
+        expected = [("prefill", "pause_generation"), ("decode", "pause_generation")]
+        if pause_mode != "in_place":
+            expected.extend([("prefill", "flush_cache"), ("decode", "flush_cache")])
+        expected.extend([("prefill", "continue_generation"), ("decode", "continue_generation")])
+        assert events == expected

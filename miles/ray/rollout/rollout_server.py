@@ -5,7 +5,7 @@ from typing import Any
 
 import httpx
 
-from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType
 from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
 from miles.ray.rollout.serving_registry import ServingRegistryFactory
@@ -121,6 +121,11 @@ class RolloutServer:
 
     @property
     @requires_lock
+    def engine_worker_types(self) -> list[WorkerType]:
+        return [cell.meta.worker_type for cell in self._cells_by_gpu_offset()]
+
+    @property
+    @requires_lock
     def normal_server_cells(self) -> dict[str, ServerCell]:
         return {cell_id: cell for cell_id, cell in self.all_server_cells.items() if not cell.is_errored}
 
@@ -175,15 +180,39 @@ class RolloutServer:
 
     @requires_lock
     async def pause_generation(self, mode: str):
-        return await asyncio.gather(*[cell.pause_generation(mode=mode) for cell in self._addressable_cells()])
+        cells = self._addressable_cells()
+        prefill_and_other = [cell for cell in cells if cell.meta.worker_type != WorkerType.DECODE]
+        decode = [cell for cell in cells if cell.meta.worker_type == WorkerType.DECODE]
+        results = []
+        if prefill_and_other:
+            results.extend(await asyncio.gather(*[cell.pause_generation(mode=mode) for cell in prefill_and_other]))
+        if decode:
+            results.extend(await asyncio.gather(*[cell.pause_generation(mode=mode) for cell in decode]))
+        return results
 
     @requires_lock
     async def continue_generation(self):
-        return await asyncio.gather(*[cell.continue_generation() for cell in self._addressable_cells()])
+        cells = self._addressable_cells()
+        prefill_and_other = [cell for cell in cells if cell.meta.worker_type != WorkerType.DECODE]
+        decode = [cell for cell in cells if cell.meta.worker_type == WorkerType.DECODE]
+        results = []
+        if prefill_and_other:
+            results.extend(await asyncio.gather(*[cell.continue_generation() for cell in prefill_and_other]))
+        if decode:
+            results.extend(await asyncio.gather(*[cell.continue_generation() for cell in decode]))
+        return results
 
     @requires_lock
     async def flush_cache(self):
-        return await asyncio.gather(*[cell.flush_cache() for cell in self._addressable_cells()])
+        cells = self._addressable_cells()
+        prefill_and_other = [cell for cell in cells if cell.meta.worker_type != WorkerType.DECODE]
+        decode = [cell for cell in cells if cell.meta.worker_type == WorkerType.DECODE]
+        results = []
+        if prefill_and_other:
+            results.extend(await asyncio.gather(*[cell.flush_cache() for cell in prefill_and_other]))
+        if decode:
+            results.extend(await asyncio.gather(*[cell.flush_cache() for cell in decode]))
+        return results
 
     @requires_lock
     def engine_keys(self) -> list[str]:

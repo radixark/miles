@@ -204,9 +204,26 @@ def _get_scale_format(args, name, weight_block_size):
         # Non-MoE linear weights: ue8m0 when deepgemm is enabled
         return "ue8m0"
 
-    # MoE expert weights: only ue8m0 when runner is deep_gemm
-    is_deepgemm_moe_backend = args.sglang.common_value("moe_runner_backend") == "deep_gemm" or (
-        args.sglang.common_value("moe_runner_backend") == "auto"
-        and args.sglang.common_value("moe_a2a_backend") in ["deepep", "mooncake"]
+    # MoE expert weights: only ue8m0 when runner is deep_gemm.
+    # Resolve per actor server group so heterogeneous PD configs with mixed FP8 scale formats fail loudly.
+    moe_scale_formats = {
+        (
+            "ue8m0"
+            if (
+                runner_backend == "deep_gemm"
+                or (runner_backend == "auto" and a2a_backend in ("deepep", "mooncake"))
+            )
+            else None
+        )
+        for runner_backend, a2a_backend in zip(
+            args.sglang.actor_values("moe_runner_backend"),
+            args.sglang.actor_values("moe_a2a_backend"),
+            strict=True,
+        )
+    }
+    assert len(moe_scale_formats) == 1, (
+        "Heterogeneous FP8 MoE scale formats across rollout server groups are not supported: "
+        f"resolved scale formats {sorted(str(fmt) for fmt in moe_scale_formats)}. "
+        "Align moe_runner_backend / moe_a2a_backend across prefill and decode groups or use BF16."
     )
-    return "ue8m0" if is_deepgemm_moe_backend else None
+    return next(iter(moe_scale_formats))
