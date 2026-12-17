@@ -1,4 +1,6 @@
+import errno
 import functools
+import os
 from datetime import timedelta
 from pathlib import Path
 
@@ -134,9 +136,9 @@ def test_a_batch_holds_at_most_the_budget_in_read_buffers(tmp_path, monkeypatch)
     batches = []
     read_batch = PreadHuggingFaceStorageReader._read_batch
 
-    def recording(self, batch, fds, planner, pool):
+    def recording(self, batch, planner, pool):
         batches.append([block.num_bytes for _, block in batch])
-        return read_batch(self, batch, fds, planner, pool)
+        return read_batch(self, batch, planner, pool)
 
     monkeypatch.setattr(PreadHuggingFaceStorageReader, "_read_batch", recording)
     state = {name: torch.zeros_like(t) for name, t in _tensors().items()}
@@ -145,6 +147,56 @@ def test_a_batch_holds_at_most_the_budget_in_read_buffers(tmp_path, monkeypatch)
     assert all(sum(sizes) <= 300 or len(sizes) == 1 for sizes in batches), batches
     for name, full in _tensors().items():
         assert torch.equal(state[name].view(-1).view(torch.uint8), full.view(-1).view(torch.uint8)), name
+
+
+def _write_one_tensor_per_file(path: Path) -> None:
+    for index, (name, tensor) in enumerate(sorted(_tensors().items())):
+        safetensors.torch.save_file({name: tensor}, str(path / f"model-{index:05d}.safetensors"))
+
+
+def _track_shard_opens(monkeypatch, fail_at: int | None = None):
+    opened, live = [], set()
+    real_open, real_close = os.open, os.close
+
+    def tracking_open(path, *args, **kwargs):
+        if not str(path).endswith(".safetensors"):
+            return real_open(path, *args, **kwargs)
+        if len(opened) == fail_at:
+            raise OSError(errno.EMFILE, "Too many open files")
+        fd = real_open(path, *args, **kwargs)
+        opened.append(fd)
+        live.add(fd)
+        tracking_open.peak = max(tracking_open.peak, len(live))
+        return fd
+
+    def tracking_close(fd):
+        live.discard(fd)
+        return real_close(fd)
+
+    tracking_open.peak = 0
+    monkeypatch.setattr(hf_checkpoint_load.os, "open", tracking_open)
+    monkeypatch.setattr(hf_checkpoint_load.os, "close", tracking_close)
+    return opened, live, tracking_open
+
+
+def test_a_batch_keeps_at_most_the_file_cap_open(tmp_path, monkeypatch):
+    _write_one_tensor_per_file(tmp_path)
+    monkeypatch.setattr(hf_checkpoint_load, "_MAX_OPEN_FILES", 2)
+    opened, live, tracking_open = _track_shard_opens(monkeypatch)
+    state = {name: torch.zeros_like(t) for name, t in _tensors().items()}
+    load_hf_checkpoint(state, lambda: HuggingFaceStorageReader(str(tmp_path)), pread=True, timeout=_TIMEOUT)
+    assert len(opened) == len(_tensors()) and tracking_open.peak == 2 and not live
+    for name, full in _tensors().items():
+        assert torch.equal(state[name].view(-1).view(torch.uint8), full.view(-1).view(torch.uint8)), name
+
+
+def test_a_failed_open_closes_the_files_already_open(tmp_path, monkeypatch):
+    _write_one_tensor_per_file(tmp_path)
+    opened, live, _ = _track_shard_opens(monkeypatch, fail_at=3)
+    state = {name: torch.zeros_like(t) for name, t in _tensors().items()}
+    with pytest.raises(RanksFailedError, match="Too many open files"):
+        load_hf_checkpoint(state, lambda: HuggingFaceStorageReader(str(tmp_path)), pread=True, timeout=_TIMEOUT)
+    assert len(opened) == 3 and not live
 
 
 def test_two_ranks_local_plans_are_already_their_central_plans(tmp_path):
