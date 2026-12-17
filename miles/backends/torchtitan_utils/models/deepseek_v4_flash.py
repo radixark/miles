@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models import deepseek_v4
 from torchtitan.models.deepseek_v4.attention import DSV4InnerAttention
 
@@ -47,23 +48,33 @@ class PackedV4Attention(DSV4InnerAttention):
         return latent_attention(q, kv, visible, self.softmax_scale, sink=args[-1])
 
 
-def v4_config(text, ids, parallelism, seq_len):
-    config = deepseek_v4.build_model_config(
+def build_model_config(
+    flavor: str, *, parallelism: ParallelismConfig, seq_len: int, attn_backend: str = "flex", hf_config
+):
+    text = hf_config.get_text_config()
+    config = flash_config(parallelism, seq_len)
+    if text.num_hidden_layers != len(config.layers):
+        raise ValueError("Expected a full DeepSeek V4 Flash checkpoint")
+    return configure_packed_layers(config, text)
+
+
+def flash_config(parallelism, seq_len):
+    return deepseek_v4.build_model_config(
         "deepseek_v4_flash", parallelism=parallelism, seq_len=seq_len, indexer_loss_coeff=0.0
     )
-    hash_limit = config.layers[0].feed_forward.router.n_hash_layers
-    if (
-        ids not in ([0, 2, 3, 4], list(range(6)), list(range(8)))
-        or text.mlp_layer_types != ["hash_moe" if i < hash_limit else "moe" for i in ids]
-        or text.hc_mult != config.hc_mult
-    ):
-        raise ValueError("Expected V4 Flash mHC and the selected hash and learned routers")
-    config.layers = [config.layers[i] for i in ids]
-    config.compress_ratios = tuple(config.compress_ratios[i] for i in ids)
+
+
+def configure_packed_layers(config, text):
+    expected = [
+        "hash_moe" if layer.feed_forward.router.layer_id < layer.feed_forward.router.n_hash_layers else "moe"
+        for layer in config.layers
+    ]
+    if text.mlp_layer_types != expected or text.hc_mult != config.hc_mult:
+        raise ValueError("Expected V4 Flash mHC and matching hash and learned routers")
     kinds = {1: "sliding_attention", 4: "compressed_sparse_attention", 128: "heavily_compressed_attention"}
     if [kinds[ratio] for ratio in config.compress_ratios] != text.layer_types:
         raise ValueError("V4 compression schedule differs from the selected source layers")
-    config.n_layers = len(ids)
+    config.n_layers = len(config.layers)
     for i, layer in enumerate(config.layers):
         router = layer.feed_forward.router
         router.layer_id = i

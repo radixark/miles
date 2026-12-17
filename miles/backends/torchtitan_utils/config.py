@@ -456,7 +456,7 @@ def _replace_inner_attention(model: BaseModel.Config) -> None:
                 continue
             replacement = replacements.get(type(inner))
             if replacement is None and platforms.IS_TPU:
-                from .models.pruned.deepseek_v4 import PackedV4Attention
+                from .models.deepseek_v4_flash import PackedV4Attention
 
                 if isinstance(inner, PackedV4Attention.Config):
                     continue

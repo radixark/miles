@@ -34,6 +34,16 @@ def packed_mask(positions, dtype, window):
     return torch.zeros_like(distance, dtype=dtype).masked_fill(~allowed, -torch.inf)[None, None]
 
 
+def validate_text_config(text, seq_len, attention_types):
+    if text.num_hidden_layers <= 0 or len(text.layer_types) != text.num_hidden_layers:
+        raise ValueError("Expected one attention type per decoder layer")
+    unsupported = set(text.layer_types) - attention_types
+    if unsupported:
+        raise ValueError(f"Unsupported attention types: {sorted(unsupported)}")
+    if not 0 < seq_len <= text.max_position_embeddings:
+        raise ValueError(f"Expected a sequence length in [1, {text.max_position_embeddings}], got {seq_len}")
+
+
 class TextDecoder(BaseModel):
     supports_pipeline_parallel = False
 
@@ -74,7 +84,7 @@ class TextDecoder(BaseModel):
     def _parallelize(self, parallelism_context):
         # These are plain HF modules. All their placement is handled by the decoder FSDP pass.
         if parallelism_context.tp_enabled or parallelism_context.ep_enabled or parallelism_context.cp_enabled:
-            raise ValueError("The pruned Transformers decoder supports data parallelism only")
+            raise ValueError("The Transformers text decoder supports data parallelism only")
 
     def _apply_fsdp(self, *, parallelism_context, training, parallelism):
         # Plain HF parameters have no SPMD annotations. Use only the data-shard axis.

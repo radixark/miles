@@ -285,6 +285,33 @@ def test_indexed_attention_never_selects_another_document_or_an_unfinished_pool(
         assert mask[row].nonzero().flatten().tolist() == visible
 
 
+def test_full_v4_uses_native_layers_without_a_selection(pruned_builder):
+    from miles.backends.torchtitan_utils.models import deepseek_v4_flash
+
+    _, parallelism = pruned_builder
+    text = SimpleNamespace(
+        num_hidden_layers=43,
+        hc_mult=4,
+        mlp_layer_types=["hash_moe"] * 3 + ["moe"] * 40,
+        layer_types=["sliding_attention"] * 2
+        + ["compressed_sparse_attention", "heavily_compressed_attention"] * 20
+        + ["compressed_sparse_attention"],
+    )
+    hf = SimpleNamespace(get_text_config=lambda: text)
+    model = deepseek_v4_flash.build_model_config(
+        "DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072
+    )
+    assert len(model.layers) == model.n_layers == 43
+    assert [layer.feed_forward.router.layer_id for layer in model.layers] == list(range(43))
+    assert all(
+        isinstance(layer.attention.inner_attention, deepseek_v4_flash.PackedV4Attention.Config)
+        for layer in model.layers
+    )
+    text.num_hidden_layers = 6
+    with pytest.raises(ValueError, match="full DeepSeek"):
+        deepseek_v4_flash.build_model_config("DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072)
+
+
 def test_contiguous_v4_keeps_all_three_hash_routers(pruned_builder):
     build, parallelism = pruned_builder
     text = SimpleNamespace(
@@ -364,11 +391,67 @@ def test_kimi_preserves_attention_residual_boundary(pruned_builder, ids, boundar
         build("Kimi-K3", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
 
 
-@pytest.mark.parametrize("moe", [False, True])
-def test_gemma_packed_decoder_matches_independent_documents(moe, pruned_builder):
-    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+@pytest.mark.parametrize(
+    "family,model_type,depth,moe",
+    [("gemma4", "gemma4", 30, True), ("gemma4", "gemma4", 60, False), ("qwen4", "qwen4_moe", 40, True)],
+)
+def test_full_text_model_from_hf_config(tmp_path, pruned_builder, family, model_type, depth, moe):
+    from miles.backends.torchtitan_utils.config import build_model_config
 
-    from miles.backends.torchtitan_utils.models.pruned.gemma import gemma_config
+    _, parallelism = pruned_builder
+    if family == "gemma4":
+        period = ["sliding_attention"] * 5 + ["full_attention"]
+        text = dict(
+            enable_moe_block=moe, num_kv_shared_layers=0, hidden_size_per_layer_input=0, tie_word_embeddings=True
+        )
+    else:
+        pytest.importorskip("sglang.kernels.ops.quantization.fp4_fake_quant")
+        period = ["linear_attention"] * 3 + ["full_attention"]
+        text = dict(ple_layer_ids=[2], hc_count=4, tie_word_embeddings=False, eos_token_id=1)
+    text.update(num_hidden_layers=depth, layer_types=period * (depth // len(period)))
+    checkpoint = {"model_type": model_type, "text_config": text}
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    args = SimpleNamespace(
+        backend=SimpleNamespace(titan_model_name=family, titan_model_flavor=family, seq_length=2048)
+    )
+    config = build_model_config(args, parallelism=parallelism, hf_assets_path=str(tmp_path))
+    assert len(config.layers) == depth
+    assert config.max_context_length == 2048
+
+
+@pytest.mark.parametrize(
+    "layers,seq_len",
+    [(["full_attention"], 32), (["full_attention", "unknown"], 32), (["full_attention"] * 2, 65)],
+)
+def test_text_decoder_rejects_invalid_metadata(pruned_builder, layers, seq_len):
+    from miles.backends.torchtitan_utils.models.text import validate_text_config
+
+    text = SimpleNamespace(num_hidden_layers=2, layer_types=layers, max_position_embeddings=64)
+    with pytest.raises(ValueError):
+        validate_text_config(text, seq_len, {"full_attention"})
+
+
+def _text_decoder_config(tmp_path, text, model_type, family, ids, pruned_builder):
+    from miles.backends.torchtitan_utils.config import build_model_config
+    from miles.utils.hf_utils.config import load_hf_config
+
+    build_pruned, parallelism = pruned_builder
+    checkpoint = {"model_type": model_type, "text_config": text.to_dict()}
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    args = SimpleNamespace(backend=SimpleNamespace(titan_model_name=family, titan_model_flavor=family, seq_length=32))
+    config = build_model_config(args, parallelism=parallelism, hf_assets_path=str(tmp_path))
+
+    hf = load_hf_config(str(tmp_path))
+    hf.miles_source_layer_ids = ids
+    selected = build_pruned(family, hf_config=hf, parallelism=parallelism, seq_len=32, attn_backend="flex")
+    assert type(config) is type(selected)
+    assert len(config.layers) == len(selected.layers) == len(ids)
+    return config
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_gemma_packed_decoder_matches_independent_documents(moe, pruned_builder, tmp_path):
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
     text = Gemma4TextConfig(
         vocab_size=256,
@@ -389,7 +472,8 @@ def test_gemma_packed_decoder_matches_independent_documents(moe, pruned_builder)
         top_k_experts=2,
         moe_intermediate_size=64,
     )
-    model = gemma_config(text, 32).build().bfloat16()
+    config = _text_decoder_config(tmp_path, text, "gemma4", "gemma4", [0, 5], pruned_builder)
+    model = config.build().bfloat16()
     count, flops = model.config.get_nparams_and_flops(model, 32)
     assert count == sum(p.numel() for p in model.parameters()) and flops > 0
     with torch.no_grad():
@@ -407,9 +491,9 @@ def test_gemma_packed_decoder_matches_independent_documents(moe, pruned_builder)
         assert model.layers["0"].experts.down_proj.grad.count_nonzero() > 0
 
 
-def test_qwen4_train_through_ple_gdn_and_indexed_attention(pruned_builder):
+def test_qwen4_train_through_ple_gdn_and_indexed_attention(pruned_builder, tmp_path):
     pytest.importorskip("sglang.kernels.ops.quantization.fp4_fake_quant")
-    from miles.backends.torchtitan_utils.models.pruned.qwen4 import hf, qwen4_config
+    from miles.backends.torchtitan_utils.models.qwen4 import hf
 
     text = hf.Qwen4ExpTextConfig(
         hidden_size=64,
@@ -447,7 +531,9 @@ def test_qwen4_train_through_ple_gdn_and_indexed_attention(pruned_builder):
             "mrope_section": [2, 3, 3],
         },
     )
-    model = qwen4_config(text, [0, 1, 3], 32, "").build().bfloat16()
+    config = _text_decoder_config(tmp_path, text, "qwen4_moe", "qwen4", [0, 1, 3], pruned_builder)
+    assert config.root == str(tmp_path)
+    model = config.build().bfloat16()
     count, flops = model.config.get_nparams_and_flops(model, 32)
     assert count == sum(p.numel() for p in model.parameters()) and flops > 0
     with torch.no_grad():

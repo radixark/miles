@@ -98,6 +98,26 @@ per-expert widths are unchanged. This changes routing decisions. The original pi
 Kimi reads live KDA parameters and disables kernels that cache copies of trainable weights. Use the [TPU image](../../docker/Dockerfile.tpu) with its
 [weight update patch](../../docker/tpu_patch/sglang_live_weights.patch) for these tests.
 
+### Full text decoders in TitanTrainer
+
+For a full checkpoint, use `train.py --train-backend torchtitan` with the model arguments below and a local
+`--hf-checkpoint`. These entries read the original text decoder or use the native TorchTitan flavor.
+The pruned CI launcher separately validates original layer IDs and delegates to the same implementations.
+
+| Text decoder | `--titan-model-name` | `--titan-model-flavor` |
+|---|---|---|
+| Gemma 4 dense | `gemma4` | `gemma-4-31B-it` |
+| Gemma 4 MoE | `gemma4` | `gemma-4-26B-A4B-it` |
+| Qwen4 | `qwen4` | `Qwen4-35B-A3B` |
+| DeepSeek V4 Flash | `deepseek_v4_flash` | `DeepSeek-V4-Flash` |
+| GLM 5.3 Flash | `glm5_next` | `GLM-5.3-Flash` |
+| Kimi K3 | `kimi_k3` | `Kimi-K3` |
+
+Use BF16 text weights, converting quantized checkpoints before training. Gemma 4 and Qwen4 use FSDP data
+parallelism only. Keep Qwen4's frozen n-gram shards and their index on every training host. The Kimi K3
+entry uses the native expert count. The table describes model construction and weight mapping. Size the
+training and rollout jobs separately for a full checkpoint. The smoke recipes below use reduced models.
+
 ### Pruned policies on two hosts
 
 Use two v7x hosts in the same 2x2x2 slice with the patched image from `docker/Dockerfile.tpu`.

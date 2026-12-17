@@ -9,6 +9,7 @@ import torch
 from safetensors import safe_open
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
 from torch import nn
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.base.module import Module
 from torchtitan.models.base.state_dict_adapter import StateDictAdapter
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
@@ -16,7 +17,7 @@ from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 from miles.kernels.tpu.gated_delta_rule import allow_scan_in_selective_checkpoint, packed_gated_delta_net
 from miles.kernels.tpu.sparse_attention import pool_ends, pool_mask
 
-from .text import GroupedExperts, TextDecoder, packed_mask
+from .text import GroupedExperts, TextDecoder, packed_mask, validate_text_config
 
 _PREFIX = "model.language_model."
 _TABLE = _PREFIX + "layers.1.ple.ple_embedding."
@@ -237,11 +238,17 @@ class Qwen4Decoder(TextDecoder):
         return self.lm_head(self.hyper_connection_mixer(x)[0]).float()
 
 
-def qwen4_config(text, ids, seq_len, root):
-    expected = ["indexed_attention" if i % 4 == 3 else "linear_attention" for i in ids]
-    if ids not in ([0, 1, 3], list(range(4)), list(range(8))) or text.layer_types != expected:
-        raise ValueError("Qwen4 GDN and QSA do not match the selected layers")
-    if text.ple_layer_ids != [2] or text.hc_count != 4:
-        raise ValueError("Expected one PLE on the second layer and four residual streams")
+def build_model_config(
+    flavor: str, *, parallelism: ParallelismConfig, seq_len: int, attn_backend: str = "flex", hf_config
+):
+    text = hf_config.get_text_config()
+    validate_text_config(text, seq_len, {"linear_attention", "indexed_attention"})
+    if text.ple_layer_ids != [2] or text.num_hidden_layers < 2 or text.hc_count != 4 or text.tie_word_embeddings:
+        raise ValueError("Expected untied Qwen4 with one PLE on the second layer and four residual streams")
     text._attn_implementation = "eager"
-    return Qwen4Decoder.Config(text=text, root=root, layers=[Module.Config() for _ in ids], max_context_length=seq_len)
+    return Qwen4Decoder.Config(
+        text=text,
+        root=hf_config._name_or_path,
+        layers=[Module.Config() for _ in text.layer_types],
+        max_context_length=seq_len,
+    )
