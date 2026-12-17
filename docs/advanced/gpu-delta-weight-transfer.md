@@ -1,28 +1,40 @@
 ---
 title: GPU-Delta Weight Transfer
-description: Lossless XOR weight updates compressed on trainer GPUs and applied in place on SGLang rollout GPUs, with recovery, eval snapshots and metrics.
+description: Lossless XOR weight updates compressed on trainer GPUs and applied in place on SGLang rollout GPUs, shipped as the miles-gpu-delta plugin.
 ---
 
-`--update-weight-transfer-mode gpu-delta` is an experimental weight synchronization mode
-for non-colocated Megatron training with SGLang rollout. Each update publishes a lossless
-XOR delta from the previous version. Trainer owners compress the changed bytes on their
-GPUs and write them to shared storage; every SGLang engine prepares the publication while
-it keeps serving, then XORs it into its existing execution-layout buffers during a short
+`miles-gpu-delta` (`packages/miles-gpu-delta`) is a custom weight transfer plugin for
+non-colocated Megatron training with SGLang rollout. Each update publishes a lossless XOR
+delta from the previous version. Trainer owners compress the changed bytes on their GPUs
+and write them to shared storage; every SGLang engine prepares the publication while it
+keeps serving, then XORs it into its existing execution-layout buffers during a short
 pause. Updates neither reload a checkpoint nor requantize weights. See
 [GPU-accelerated weight teleportation](https://humansand.ai/blog/gpu-accelerated-weight-teleportation)
 for the design and motivation.
 
-This page covers the trainer side, recovery, dedicated eval and metrics. The
-[receiver contract](https://github.com/radixark/miles/blob/main/miles/backends/sglang_utils/gpu_delta/README.md)
+This page covers the trainer side, recovery, engine weights export and metrics. The
+[receiver contract](https://github.com/radixark/miles/blob/main/packages/miles-gpu-delta/miles_gpu_delta/receiver/README.md)
 owns layout admission, control APIs, cache lifecycle, decoder scheduling and receipt
 fields; the
 [development guide](https://github.com/radixark/miles/blob/main/tests/manual/gpu_delta/README.md)
-owns development variables, the manual checks, the five-layer E2E test and the benchmark.
+owns development variables, the manual checks, the E2E tests and the benchmark.
 
 ## Usage
 
+Install the plugin distribution in the trainer and serving environment so Python
+discovers its `sglang.srt.plugins` entry point (the CUDA 13 Miles image installs it
+automatically along with the pinned `nvidia-libnvcomp-cu13==6.0.0.12` wheel; no C++/CUDA
+extension is built):
+
 ```bash
---update-weight-transfer-mode gpu-delta \
+python -m pip install -e packages/miles-gpu-delta
+```
+
+Enable GPU-delta via Miles's custom weight-transfer protocol mode:
+
+```bash
+--update-weight-transfer-mode custom \
+--custom-weight-transfer-protocol-path miles_gpu_delta.trainer.protocol.UpdateWeightFromGpuDelta \
 --update-weight-delta-encoding xor \
 --update-weight-disk-dir /shared/miles/weight-updates \
 --hf-checkpoint /models/immutable-hf-base
@@ -34,49 +46,45 @@ owns development variables, the manual checks, the five-layer E2E test and the b
 - `--update-weight-disk-dir` must be visible to every trainer and serving rank. For
   storage without cross-host visibility, set `--custom-update-weight-post-write-path`:
   every trainer rank runs it once each GPU-delta directory the trainer writes is complete
-  and before any reader opens it (updates, replacement recovery, eval snapshots, checkpoint
-  companions after their `READY.json`, and the eval stream record). Its `rollout_engines`
-  argument is empty for checkpoint companions, eval snapshots and the stream record, which
-  no connected rollout engine reads.
-- The CUDA 13 Miles image installs the prebuilt nvCOMP library; elsewhere run
-  `python -m pip install --no-deps nvidia-libnvcomp-cu13==6.0.0.12`. No C++/CUDA extension
-  is built.
-- Launch validation (`miles/utils/gpu_delta/admission.py`) requires separate training
+  and before any reader opens it (updates, replacement recovery, and engine weights
+  exports after their `READY.json`). Its `rollout_engines` argument is empty for
+  engine weights exports, which no connected rollout engine reads.
+- Launch validation (`UpdateWeightFromGpuDelta.validate_args`, delegating to
+  `miles_gpu_delta.utils.admission.validate_gpu_delta_args`) requires separate training
   and rollout GPUs, the direct Megatron exporter, `--pause-generation-mode retract`
   (default) or `in_place` and a static MTP draft, and rejects LoRA, PD,
   `--check-weight-update-equal` and trainer fault tolerance.
   Rollout weights must stay resident (no `--offload-rollout`). Supported serving layouts
   and parallelism are part of the receiver contract.
+- The dedicated eval fleet loads standard HF snapshots like every other transfer mode.
 
 The codecs are `snappy-zstd`, `lz4-zstd`, `lz4`, `bitcomp-zstd` (default) and `bitcomp`.
 `*-zstd` wraps the inner codec with GPU Zstd on the trainer and CPU Zstd on the receiver;
 `lz4` and `bitcomp` skip both outer stages. Bitcomp always uses the sparse algorithm with
 lossless U8 bytes and no quantization; LZ4 uses byte input with bitshuffle disabled.
 Neither adds a weight-layout transform. Scalars and vectors carry uncompressed XOR masks;
-the `overwrite` encoding belongs to disk-delta. The trainer reads `GPU_DELTA_CODEC`, `GPU_DELTA_INITIAL_SYNC_CODEC` and `GPU_DELTA_FRAME_BYTES`
-once at launch (see the development guide); receivers take the codec and frame size from each
-authenticated manifest. GPU-delta does not require Blackwell: only
-Snappy and LZ4 decoding use the SM100/SM103 decompression engine, and model or backend
-kernels keep their own hardware requirements.
+the `overwrite` encoding belongs to disk-delta. The trainer reads `GPU_DELTA_CODEC`,
+`GPU_DELTA_INITIAL_SYNC_CODEC` and `GPU_DELTA_FRAME_BYTES` once at launch (see the
+development guide); receivers take the codec and frame size from each authenticated
+manifest. GPU-delta does not require Blackwell: only Snappy and LZ4 decoding use the
+SM100/SM103 decompression engine, and model or backend kernels keep their own hardware
+requirements.
 
-`miles.utils.gpu_delta` owns canonical publication, encoding and the reusable CUDA apply,
-codec, memory and host-staging primitives. The training protocol, the receiver control
-requests, engine activation, eval snapshots and metrics live in
-`miles.backends.training_utils.weight_update.protocols.gpu_delta`, and Megatron export
-ownership in `miles.backends.megatron_utils.update_weight.gpu_delta`.
-SGLang imports the receiver hooks of `miles.backends.sglang_utils.gpu_delta` directly, so
-every serving process needs the matching Miles package.
+`miles_gpu_delta.utils` owns canonical publication, encoding and the reusable CUDA apply,
+codec, memory and host-staging primitives. The training protocol, receiver control
+requests, engine activation, engine weights writer and metrics live in
+`miles_gpu_delta.trainer`. The SGLang receiver hooks live in `miles_gpu_delta.receiver`
+and register themselves automatically via SGLang's `sglang.srt.plugins` entry point
+(`miles_gpu_delta.receiver.integration:register`).
 
-## Startup delta
+## Startup delta and resume
 
-A fresh trainer starts at the immutable HF base, version 0. Its first publication
-moves receivers to version 1. On a checkpoint restore, Miles reads the completed
-GPU-delta companion from the iteration Megatron actually loaded and verifies the
-restored canonical bytes. The new launch publishes on a fresh stream. A receiver
-at the saved `(stream_id, version)` can apply the first delta directly, while a
-fresh HF receiver receives an HF-relative publication for the same target.
-Receivers ahead of the restored checkpoint cannot join that branch in place.
-A checkpoint without saved ancestry uses the HF startup path.
+Every trainer launch starts a fresh stream anchored at the immutable HF base (version 0).
+Its first publication moves fresh receivers at the anchor to version 1. On resume from a
+Megatron training checkpoint, the trainer loads the checkpoint weights and publishes an
+anchor-relative delta against `--hf-checkpoint` for fresh engines; `connect()` marks any
+existing engine at an unknown `(stream_id, version)` errored so rollout fault tolerance
+replaces it with a fresh engine at the anchor.
 
 Initial and learned publications both default to Bitcomp-Zstd. Phase-specific codec
 overrides follow the initial-sync call, not transfer-version arithmetic. Encoder setup is
@@ -88,12 +96,12 @@ publication directory and is not a full-checkpoint bootstrap.
 ## Trainer pipeline
 
 The trainer keeps old canonical weights in pinned CPU RAM and stages each new export
-there asynchronously. At expert TP 1, routed experts stay on their exporter EP/EDP owner;
-expert TP above 1 keeps the existing gather-before-convert path. Non-routed tensors use
-cached PP-local layer ownership over TP × CP × DP ranks and gather only the required TP
-shards to each owner. Contiguous owner slices order decoder and MTP layers before the
-embedding, LM head and remaining tensors, so the tail pairs fewer layers with those
-higher-precision tensors.
+there asynchronously. `UpdateWeightFromGpuDelta` declares
+`WeightUpdatePlacement(gather_pp=False, gather_ep=False, spread_across_replicas=True)` on
+the standard direct Megatron iterator (`HfWeightIteratorDirect`): at expert TP 1, routed
+experts stay on their EP/EDP owner; expert TP above 1 falls back to gathered experts; and
+non-routed tensors are spread across data replicas by byte size, with TP shards gathered
+only to each tensor's owning rank from the second pass onward.
 
 Immutable owner geometry partitions scalar/vector masks and matrix batches once, before
 learned updates. One CPU worker writes the raw scalar/vector XOR masks while the GPU
@@ -146,19 +154,18 @@ PP/MTP names, are rejected rather than deduplicated.
 One Miles coordinator exclusively owns the engine endpoints during an update and submits
 one `update_weights_from_gpu_delta` request per engine. Engines prepare and activate
 independently; each waits for its own original ranks before resuming, so independent
-replicas may briefly serve different versions. Ordinary updates, recovery and eval all
-use this path, and every requester, the eval controller included, asks receivers to
-validate payload hashes exactly when the publication records SHA-256 payloads
-(`payload_checksum_format`). The receiver's phases are defined in its
-[lifecycle contract](https://github.com/radixark/miles/blob/main/miles/backends/sglang_utils/gpu_delta/README.md#ownership-and-lifecycle).
+replicas may briefly serve different versions. Ordinary updates and recovery both use
+this path, and requesters ask receivers to validate payload hashes exactly when the
+publication records SHA-256 payloads (`payload_checksum_format`). The receiver's phases
+are defined in its
+[lifecycle contract](https://github.com/radixark/miles/blob/main/packages/miles-gpu-delta/miles_gpu_delta/receiver/README.md#ownership-and-lifecycle).
 
 Rollout syncs pause each engine in `--pause-generation-mode`. `retract`, the default,
 requeues running requests and flushes the engine's KV and prefix caches. `in_place`
 skips the flush and keeps running requests, their KV and the prefix cache, so generation
 continues on KV computed with older weights, as an in-place pause does in the other
-transfer modes. Replacement recovery and dedicated eval pins always use the receiver's
-defaults, retract and flush, so eval never reuses KV or prefix cache computed with older
-weights.
+transfer modes. Replacement recovery always uses the receiver's defaults, retract and
+flush.
 
 Every rank checks the publication's source stream and version before writing weights.
 If preparation fails before apply dispatch, the tokenizer cancels the attempt, drains
@@ -184,82 +191,50 @@ trainer blocking. Receiver preparation runs before the pause; inner decompressio
 in-place mutation run within it. Do not sum nested phases or add trainer and receiver
 times from different workloads.
 
-## Recovery and checkpoint companions
+## Recovery and engine weights export
 
 Each trainer owner keeps an immutable copy of its canonical HF-base bytes besides the
 rolling committed snapshot and the pending target. Owners compress HF-base to current
-bytes only when a replacement engine, checkpoint or eval snapshot needs them, using the
-initial-sync codec and the already captured target. Healthy updates perform no recovery
-compression. The result is cached for reuse at the same target step and dropped when a
-commit moves to another step, so a step repeated after a `load_state` rollback is
-compressed again.
+bytes only when a replacement engine or an engine weights export needs them, using the
+initial-sync codec and the already captured target. Healthy updates without an export
+perform no recovery compression. The result is cached for reuse at the same
+`weight_version` and dropped when a commit moves to another version.
 
 A fresh engine starts from the HF checkpoint; its next update supplies a base-relative
 payload while existing engines receive the rolling delta, through the same endpoint and
 captured participant identities. That payload is always a recovery publication
-(`recovery_v*`) under `--update-weight-disk-dir`, never a checkpoint companion. Recovery
-keeps the receiver cache for later updates.
-The trainer settles every engine request before committing its rolling baseline, which
-requires live trainer snapshots and the same canonical plan. With `--use-fault-tolerance`
-and the `weight_update` component, an unresolved activation error marks only
-its rollout cell failed, and the trainer commits the target for healthy receivers and
-future replacements; without it, a receiver error fails the update. Existing Miles fault
-tolerance replaces the failed cell while healthy cells keep their progress, and the next
-update initializes the replacement from the HF baseline without replaying the uncertain
-XOR. One trainer-side sender serves the whole receiver pool; P2P's partial-target sender
-dispatch is not used. Losing the trainer's canonical baseline requires a job or
-checkpoint restart, and live trainer failover is not supported. Existing all-target
-failure and dedicated-eval fault-tolerance restrictions are unchanged.
+(`recovery_v*`) under `--update-weight-disk-dir`. Recovery keeps the receiver cache for
+later updates.
 
-On an ordinary Megatron save, the stable target is captured and compressed ahead of the
-next weight sync, which reuses that capture; a final save also produces a companion when
-no later sync runs. Owner payloads, `catalog.json`, `metadata.safetensors` and
-`manifest.json` live in the checkpoint iteration's `gpu_delta/` directory, and
-`READY.json` appears only after the Megatron writer finishes. A save replaces any
-companion already in that directory, such as an unfinalized one a crashed job left. The
-manifest records the HF-base path, training step and separate transfer version. Ship the
-completed directory together with the unchanged HF base that both sides trust.
+`UpdateWeightFromGpuDelta` declares `supports_partial_target = True` and
+`supports_sender_failover = False`. With `--use-fault-tolerance` and the `weight_update`
+component, an unresolved activation error marks only its rollout cell failed, and the
+trainer commits the target for healthy receivers and future replacements; without it, a
+receiver error fails the update. Existing Miles fault tolerance replaces the failed cell
+while healthy cells keep their progress, and the next update initializes the replacement
+from the HF baseline without replaying the uncertain XOR. Losing the trainer's canonical
+baseline requires a job or checkpoint restart, and live trainer failover is not
+supported.
 
-## Dedicated eval snapshots
-
-Dedicated GPU-delta eval uses the ordinary asynchronous snapshot queue, including its
-in-flight limit, overflow policy and snapshot retention. Instead of a full HF export, an
-eval snapshot holds a `gpu_delta/READY.json` descriptor that references the target's
-delta from the immutable HF checkpoint in the shared publication directory. The trainer
-reuses its HF-relative recovery payload; eval has no separate rolling baseline or
-transfer counter. Full HF exports remain available for custom checkpoint evaluators.
-Without `--eval-hf-dir`, eval reuses the `--save-hf` directories: each save also writes
-the eval snapshot there, while a failed HF export leaves its directory unmarked and
-without a snapshot, so that eval point is skipped rather than failing the trainer. With
-`--eval-hf-dir`, the `--save-hf` directories get no GPU-delta snapshot.
-
-The trainer records its stream and the exact checkpoint it restored in
-`--update-weight-disk-dir` (`eval-stream-<run uuid>/STREAM`). Dedicated eval can
-pin snapshots from the current stream and the restored checkpoint. An unrelated
-stream or an old launch's later checkpoint is rejected before contacting engines.
-
-The eval executor holds its existing eval lock across pinning and generation. To pin a
-new snapshot, the controller calls the ordinary update API twice, each time with a fresh
-session ID: it requests the reverse direction on the previous snapshot to return to the HF base, then applies
-the new one. No eval generation runs between those calls. Scalars, vectors and compact
-UE8M0 scales also carry XOR masks, so cancellation is the same operation, and derived
-scalar values are prepared before each pause. Skipped eval points need no intermediate
-updates.
-
-Queue cleanup removes staging descriptors; the publications stay in shared storage for
-later cancellation, with the same lifetime as other GPU-delta publications. Lost replies use the same all-rank version and receipt check as rollout. An
-unsettled engine requires replacement. Dedicated eval gains no automatic fault tolerance.
+To export committed step weights alongside a checkpoint as an anchor-relative GPU-delta
+publication, pass `--save-engine-weights-interval <N> --save-engine-weights-format gpu-delta`.
+`GpuDeltaWeightsWriter` publishes the committed snapshot against `--hf-checkpoint` (owner
+shards, `catalog.json`, `metadata.safetensors`, `manifest.json`, and `READY.json`) into
+the checkpointer's `weights` directory once the update finishes, without running a second
+export or touching the live rollout stream. Ship the completed directory together with
+the unchanged HF base that both sides trust.
 
 ## Training metrics
 
-Successful updates publish `perf/gpu_delta/*` through the existing tracking backend,
+Successful updates populate `perf/gpu_delta/*` on the protocol for the actor's step log
+(`WeightUpdater.pop_metrics()`), publishing through the existing tracking backend
 including W&B. Receiver summaries reuse the activation broadcast and producer summaries
 reuse the existing owner gather, so no engine RPC, device synchronization or collective
 is added. Distributions have `/min`, `/p50` and `/max`.
 
 - `receiver_<field>` reduces receipt field `<field>` over every original rank's RESUMED
   receipt, and appears only when every rank reports it. Field meanings are only in the
-  receiver's [receipt tables](https://github.com/radixark/miles/blob/main/miles/backends/sglang_utils/gpu_delta/README.md#configuration-and-observations).
+  receiver's [receipt tables](https://github.com/radixark/miles/blob/main/packages/miles-gpu-delta/miles_gpu_delta/receiver/README.md#configuration-and-observations).
   The rank work totals `host_rank_outer_zstd_{encoded_bytes,decoded_bytes,tensors,frames}`,
   `host_rank_allocation_{calls,bytes}`, `host_rank_{arena,capacity,private_capacity}_bytes`
   and `host_rank_staging_copy_bytes` also add `/sum`.
@@ -295,30 +270,23 @@ changed over canonical bytes, and `perf/update_weights_gpu_delta_s` is the local
 interval from that publication setup to the activation commit, before the final barrier.
 
 All seconds use local monotonic clocks. Nested phases are not additive, and no metric
-implies GPU-idle time or an RL throughput improvement. After the final trainer barrier,
-the protocol logs the summary on the usual metrics rank (TP0, last PP stage, effective
-DP-CP rank 0) on the existing `rollout/step` axis of the last trained rollout, including
-a final update that no train call follows. Initial sync has no trained rollout step: the
-metrics rank logs only its payload breakdown (masks, matrix payload, file alignment,
-canonical and changed bytes, inner arena) to the process log and never invents a step. A
-tracking failure is logged with version context and never retries an applied publication.
-The next train call cannot emit the same summary again.
+implies GPU-idle time or an RL throughput improvement.
 
 ## Limits
 
 - Receiver admission, including its routed-expert-only quantization contract and
-  primary recipe, the admitted model mappings (DeepSeek-V4.1 and Kimi-K3 are best-effort
-  placeholders without end-to-end coverage) and parallel layouts, and the excluded
-  serving features (pipeline parallelism, CP decode-attention-TP caches, EPLB,
-  redundant experts and elastic joins, among others) are listed in the
-  [receiver contract](https://github.com/radixark/miles/blob/main/miles/backends/sglang_utils/gpu_delta/README.md#admission-and-supported-layouts).
+  primary recipe, the admitted model mappings (DeepSeek-V4.1 and Kimi-K3.1) and parallel
+  layouts, and the excluded serving features (pipeline parallelism, CP
+  decode-attention-TP caches, EPLB, redundant experts and elastic joins, among others)
+  are listed in the
+  [receiver contract](https://github.com/radixark/miles/blob/main/packages/miles-gpu-delta/miles_gpu_delta/receiver/README.md#admission-and-supported-layouts).
 - The trainer's canonical plan and every receiver read one static-tensor policy,
-  `static_policy` in `miles/utils/gpu_delta/publication.py`, selected by the checkpoint's
-  exact `config.json` `architectures[0]`. It decides which tensors never carry an update
-  (bundled MTP drafts, computed rotary buffers and frozen modules); a checkpoint
-  architecture without a policy row is rejected. Activation calibration never carries
-  one either, under every policy: the plan omits each `.input_scale`, and receivers keep
-  serving the checkpoint's NVFP4 activation scales.
+  `static_policy` in `packages/miles-gpu-delta/miles_gpu_delta/utils/publication.py`,
+  selected by the checkpoint's exact `config.json` `architectures[0]`. It decides which
+  tensors never carry an update (bundled MTP drafts, computed rotary buffers and frozen
+  modules); a checkpoint architecture without a policy row is rejected. Activation
+  calibration never carries one either, under every policy: the plan omits each
+  `.input_scale`, and receivers keep serving the checkpoint's NVFP4 activation scales.
 - Frozen modules are tensors the trainer never exports, matched by the static-tensor
   policy. Receivers keep serving their checkpoint bytes, and an export that includes one
   fails the plan's inventory check; training them needs a converter and a policy change

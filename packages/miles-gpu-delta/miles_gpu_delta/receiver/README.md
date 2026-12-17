@@ -12,8 +12,8 @@ for the end-to-end design and performance motivation.
 This is the receiver contract. The [user guide](../../../../docs/advanced/gpu-delta-weight-transfer.md)
 covers the trainer side, metrics and package ownership, and the
 [development guide](../../../../tests/manual/gpu_delta/README.md) the manual checks, E2E
-test and benchmark. The companion tree is the paired SGLang branch that registers these
-hooks; where stated, admission also identifies SGLang main's storage.
+tests and benchmark. The receiver installs its SGLang hooks via the `sglang.srt.plugins`
+entry point (`miles_gpu_delta.receiver.integration:register`).
 
 ## Admission and supported layouts
 
@@ -232,10 +232,8 @@ it is not a bounded-memory CPU-offload implementation. Prefetched group
 offloading is rejected because it retains independent GPU copies. Dynamic
 offloader integration is not covered by the mixed-residency tensor tests.
 
-Dedicated eval uses the same API, phases and host arena; the receiver does not
-interpret eval or rollout modes. Miles sequences it as the
-[eval contract](../../../../docs/advanced/gpu-delta-weight-transfer.md#dedicated-eval-snapshots)
-describes.
+The receiver supports both forward and reverse XOR (`reverse=True`) through the same API,
+phases and host arena without interpreting caller modes.
 
 The tokenizer serializes update, info and clear controls independently of generation.
 After a lost HTTP reply, Miles can read the original activation receipts when the
@@ -531,7 +529,7 @@ shows how to profile a receiver.
 
 ## Validation
 
-CPU tests live in `tests/fast/packages/miles_gpu_delta/utils` and
-`tests/fast/packages/miles_gpu_delta/receiver`; the
+CPU tests live in `tests/fast/utils/gpu_delta` and
+`tests/fast/backends/sglang_utils/gpu_delta`; the
 [development guide](../../../../tests/manual/gpu_delta/README.md#manual-checks) lists
 the manual CUDA checks.
