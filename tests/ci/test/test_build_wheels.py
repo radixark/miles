@@ -328,6 +328,10 @@ def test_sglang_publish_uploads_into_the_history_release(tmp_path, arch, build_a
 
 @pytest.mark.parametrize("job", ["publish", "publish-sglang"])
 def test_wheels_publish_scopes_the_ci_app_token(job):
+    assert (
+        WORKFLOW["jobs"][job]["environment"]
+        == "${{ github.event_name == 'workflow_dispatch' && 'release' || 'publish' }}"
+    )
     token = next(
         step["with"]
         for step in WORKFLOW["jobs"][job]["steps"]
