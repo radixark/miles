@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")"
+script_dir=$(dirname "$0")
 export MILES_ACCELERATOR=tpu SGLANG_PLATFORM=tpu
 export LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:---xla_tpu_use_associative_scan_emitter=false}"
 export TORCHINDUCTOR_FORCE_DISABLE_CACHES=1
@@ -16,5 +16,5 @@ for model in "$@"; do
         Kimi-K3) test=kimi ;;
         *) echo "Unknown case $model" >&2; exit 1 ;;
     esac
-    python3 -u "$test.py" "$model"
+    python3 -u "$script_dir/$test.py" "$model"
 done
