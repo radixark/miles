@@ -380,6 +380,7 @@ contract, session behavior, and model-family selection.
 | `--log-interval` | int | `1` | Stdout log cadence (rollouts). |
 | `--custom-rollout-log-function-path` | str | – | Custom train logger. |
 | `--custom-eval-rollout-log-function-path` | str | – | Custom eval logger. |
+| `--custom-megatron-train-step-log-function-path` | str | – | Custom Megatron train-step logger, called on every rank. |
 
 ### Profiling
 

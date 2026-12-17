@@ -21,6 +21,17 @@ class CustomMegatronPluginsConfig(BaseConfig):
         CustomFunctionConfig | None,
         Arg(),
     ] = None
+    custom_megatron_train_step_log_function_path: A[
+        CustomFunctionConfig | None,
+        Arg(
+            help=(
+                "The custom function for logging a training step, called on every rank after each step. "
+                "Signature: def log_train_step(rollout_id, step_id, args, model, optimizer, opt_param_scheduler, "
+                "num_microbatches, extra_metrics) -> None. Metrics it adds to extra_metrics are logged with the "
+                "step's."
+            ),
+        ),
+    ] = None
     custom_megatron_before_train_step_hook_path: A[
         CustomFunctionConfig | None,
         Arg(),
