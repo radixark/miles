@@ -651,7 +651,7 @@ def test_the_actor_starts_after_the_restored_rollout_and_saves_lora_as_adapter_d
         monkeypatch.setattr(titan_actor, name, value)
     monkeypatch.setattr(titan_actor.TorchNativeTrainRayActor, "_init_common", lambda *a, **k: None)
     monkeypatch.setattr(titan_actor.TorchtitanTrainRayActor, "load_hf_assets", lambda self: None)
-    monkeypatch.setattr(titan_actor.TorchtitanTrainRayActor, "_build_weight_updater", lambda *a: None)
+    monkeypatch.setattr(titan_actor.TorchtitanTrainRayActor, "_init_weight_export", lambda *a: None)
     monkeypatch.setattr(titan_actor, "TorchtitanArgsNamespace", SimpleNamespace)
     args = SimpleNamespace(
         backend=SimpleNamespace(load=None, save=save),
