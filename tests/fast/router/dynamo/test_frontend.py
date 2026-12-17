@@ -1,7 +1,12 @@
+import json
+import os
+import subprocess
+import sys
+
 import pytest
 
 from miles.router.dynamo.config import Address, DynamoConfig, LaunchOptions
-from miles.router.dynamo.frontend import frontend_env, frontend_launch, launch_args, runtime_env
+from miles.router.dynamo.frontend import frontend_command, frontend_env, frontend_launch, launch_args, runtime_env
 
 
 @pytest.fixture
@@ -50,10 +55,10 @@ def test_explicit_options_override_inherited_non_owned_env(config):
 
 
 def test_frontend_listener_is_supplied_only_through_argv(config):
-    env = frontend_env(config, inherited_env={"DYN_HTTP_HOST": "old-host", "DYN_HTTP_PORT": "9999", "OTHER": "kept"})
+    env = frontend_env(config)
     assert "DYN_HTTP_HOST" not in env
     assert "DYN_HTTP_PORT" not in env
-    assert env["OTHER"] == "kept"
+    assert "OTHER" not in env
     argv = frontend_launch(config, address=Address(host="127.0.0.1", port=18000), interpreter_prefix=["python"])
     assert argv[:3] == ["python", "-m", "dynamo.frontend"]
     assert argv[argv.index("--http-host") + 1] == "127.0.0.1"
@@ -68,4 +73,29 @@ def test_frontend_rejects_explicit_listener_env(config, key, value, scope):
     else:
         config = config.model_copy(update={"frontend": config.frontend.model_copy(update={"env": {key: value}})})
     with pytest.raises(ValueError, match=key):
-        frontend_env(config, inherited_env={})
+        frontend_env(config)
+
+
+def test_frontend_clears_inherited_values_on_the_worker(config):
+    config = config.model_copy(update={"env": {"EXPLICIT_OPTION": "configured"}})
+    inherited = {
+        "DYN_HTTP_PORT": "9999",
+        "DYN_HTTP_HOST": "wrong",
+        "NATS_SERVER": "nats://wrong:4222",
+        "DYN_NAMESPACE_PREFIX": "wrong",
+        "DYN_FILE_KV": "/wrong",
+        "WORKER_ONLY": "kept",
+    }
+    argv = frontend_command(
+        config,
+        address=Address(host="127.0.0.1", port=18000),
+        interpreter_prefix=[sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+    )
+    result = subprocess.run(
+        argv, env={**os.environ, **inherited, **frontend_env(config)}, capture_output=True, text=True, check=True
+    )
+    env = json.loads(result.stdout)
+    assert not ({"DYN_HTTP_PORT", "DYN_HTTP_HOST", "NATS_SERVER", "DYN_NAMESPACE_PREFIX", "DYN_FILE_KV"} & env.keys())
+    assert env["WORKER_ONLY"] == "kept"
+    assert env["EXPLICIT_OPTION"] == "configured"
+    assert env["DYN_NAMESPACE"] == config.namespace
