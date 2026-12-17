@@ -901,6 +901,50 @@ def test_gpt_oss_static_bias_matches_torchtitan_forward_and_backward(offsets, ro
     torch.testing.assert_close(torch.autograd.grad(actual, bias, grad), torch.autograd.grad(expected, bias, grad))
 
 
+def test_gpt_oss_tpu_sinks_follow_the_local_query_heads(rank_1_of_4_mesh):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.gpt_oss import build_model_config
+
+    from miles.backends.torchtitan_utils.config import _local_attention_sinks
+
+    attention = build_model_config("debugmodel", parallelism=ParallelismConfig()).layers[0].attention.build()
+    heads = attention.sinks.numel()
+    assert _local_attention_sinks(None, heads) is None
+    assert _local_attention_sinks(attention._apply_sinks, heads) is attention.sinks
+
+    local = torch.arange(heads // 4, dtype=torch.float32)
+    attention.sinks = torch.nn.Parameter(DTensor.from_local(local, rank_1_of_4_mesh, [Shard(0)]))
+    torch.testing.assert_close(_local_attention_sinks(attention._apply_sinks, heads // 4), local)
+    with pytest.raises(AssertionError, match="one sink per local head"):
+        _local_attention_sinks(attention._apply_sinks, heads)
+
+
+def test_tpu_flash_rejects_a_different_transform_with_the_same_name():
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.config import _local_attention_sinks
+
+    class GptOssAttention:
+        def _apply_sinks(self, out, lse):
+            return out
+
+    with pytest.raises(NotImplementedError, match="out_transform"):
+        _local_attention_sinks(GptOssAttention()._apply_sinks, 4)
+
+
+def test_gpt_oss_refuses_ulysses_on_tpu(on_tpu):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    from miles.backends.torchtitan_utils.config import build_model_config
+
+    with pytest.raises(NotImplementedError, match="sinks are not sharded over CP"):
+        build_model_config(
+            _config_args(titan_model_name="gpt_oss", titan_model_flavor="debugmodel"),
+            parallelism=ParallelismConfig(context_parallel_degree=2),
+        )
+
+
 def test_sliding_window_layers_get_tpu_flash_attention_with_their_window(on_tpu):
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig

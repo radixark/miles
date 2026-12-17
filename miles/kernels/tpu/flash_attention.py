@@ -352,7 +352,7 @@ def _packed_training(q, k, v, segment_ids, *, kernel, sinks=None, scale=None):
 def bind_packed_attention(*, window_size: int | None = None, engine_forward=None):
     """Bind before compilation. Both paths take [tokens, heads, dim] Q/K/V and per-token segment ids.
 
-    Training accepts per-head sinks and an optional scale. True on-policy also needs the same segments' start offsets for the
+    Training accepts sinks and scale. True on-policy also needs the segments' start offsets for the
     engine, which only supports causal attention at head_dim**-0.5. Inject it to keep SGLang optional.
     """
     if engine_forward is None:
