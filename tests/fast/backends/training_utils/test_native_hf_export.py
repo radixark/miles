@@ -1,4 +1,5 @@
 import json
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,6 +12,7 @@ from miles.backends.fsdp_utils.hf_weight_iterator import FSDPHfWeightIterator
 from miles.backends.torchtitan_utils import hf_weight_iterator as titan
 from miles.backends.training_utils.torch_native import actor as native
 from miles.backends.training_utils.weight_update.protocols.ici import UpdateWeightFromIci
+from miles.utils.arguments import parse_args_and_get_parser
 from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER, is_complete_hf_export
 
 
@@ -29,6 +31,7 @@ def actor(tmp_path, monkeypatch):
         debug_rollout_only=False,
         save_hf=str(tmp_path / "hf-{rollout_id:03d}"),
         hf_checkpoint=str(source),
+        hf_checkpoint_revision=None,
         model_name=None,
         lora_rank=0,
         lora_adapter_path=None,
@@ -71,6 +74,7 @@ def test_hub_id_exports_cached_metadata_and_reloads_offline(actor, tmp_path, mon
     actor.hf_config.save_pretrained(snapshot)
     (snapshot / "tokenizer_config.json").write_text("{}")
     actor.args.hf_checkpoint = "example/tiny"
+    actor.args.hf_checkpoint_revision = revision
     model = GPT2LMHeadModel(actor.hf_config)
     actor._init_weight_export(model, FSDPHfWeightIterator.build)
 
@@ -85,6 +89,50 @@ def test_hub_id_exports_cached_metadata_and_reloads_offline(actor, tmp_path, mon
     with pytest.raises(FileNotFoundError, match="config.json"):
         actor.export_hf(2, str(tmp_path / "missing"))
     assert not (tmp_path / "missing").exists()
+
+
+def test_hub_export_keeps_the_loaded_revision_when_the_cache_advances(actor, tmp_path, monkeypatch):
+    cache = tmp_path / "hub"
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", True)
+    monkeypatch.setattr("miles.backends.fsdp_utils.dtensor.current_platform.current_device", lambda: "cpu")
+    repo = cache / "models--example--moving"
+    ref = repo / "refs/main"
+    ref.parent.mkdir(parents=True)
+    original, newer = "a" * 40, "b" * 40
+    ref.write_text(original)
+    model = GPT2LMHeadModel(actor.hf_config)
+    model.save_pretrained(repo / "snapshots" / original)
+    GPT2Config(vocab_size=24).save_pretrained(repo / "snapshots" / newer)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train.py",
+            "--train-backend",
+            "fsdp",
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--hf-checkpoint",
+            "example/moving",
+            "--save-hf",
+            actor.args.save_hf,
+        ],
+    )
+    args, _ = parse_args_and_get_parser()
+    actor.args.hf_checkpoint = args.hf_checkpoint
+    actor.args.hf_checkpoint_revision = args.hf_checkpoint_revision
+
+    ref.write_text(newer)
+    actor._init_weight_export(model, FSDPHfWeightIterator.build)
+    destination = tmp_path / "export"
+    actor.export_hf(1, str(destination))
+
+    assert args.hf_checkpoint_revision == original
+    restored = GPT2LMHeadModel.from_pretrained(destination, local_files_only=True)
+    torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
 
 
 def test_titan_eval_gathers_all_experts_even_with_ici_transfer(actor, tmp_path, monkeypatch):

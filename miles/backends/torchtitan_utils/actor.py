@@ -6,6 +6,7 @@ from contextlib import contextmanager
 
 import torch
 import torch.distributed as dist
+from huggingface_hub import snapshot_download
 
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.torchtitan_utils import compat
@@ -65,6 +66,12 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         assert ckpt_load_config is None, "torchtitan backend does not support checkpoint healing"
         assert isinstance(args.backend, TorchtitanArgsNamespace)
         compat.install()
+        if args.hf_checkpoint_revision is not None:
+            # TorchTitan opens shards by filename. Give its trainer and both iterators the same local snapshot.
+            snapshot = snapshot_download(
+                args.hf_checkpoint, revision=args.hf_checkpoint_revision, local_files_only=True
+            )
+            args = args.model_copy(update={"hf_checkpoint": snapshot, "hf_checkpoint_revision": None})
         super()._init_common(args, role, with_ref, with_opd_teacher=with_opd_teacher)
         assert indep_dp_info.quorum_id == 0
         assert indep_dp_store_addr is None

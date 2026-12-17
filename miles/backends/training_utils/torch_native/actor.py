@@ -123,8 +123,12 @@ class TorchNativeTrainRayActor(TrainRayActor):
             self.hf_config, "quantization_config", None
         )  # config-access-exempt: unquantized HF checkpoints omit quantization_config
         if self.role == "actor" and exports_hf_snapshots(self.args):
-            # Pin metadata to the local snapshot that supplied the training config, including for Hub IDs.
-            config_file = cached_file(self.args.hf_checkpoint, "config.json", local_files_only=True)
+            config_file = cached_file(
+                self.args.hf_checkpoint,
+                "config.json",
+                revision=self.args.hf_checkpoint_revision,
+                local_files_only=True,
+            )
             self._hf_export_source = Path(config_file).parent
             # The transfer protocol may send only one pipeline stage or shard per rank.
             iterator = iterator_factory(

@@ -182,14 +182,18 @@ class TrainRayActor(NodeProbeMixin):
         # A local directory usually downloads nothing (an `auto_map` naming another hub repo still does), so only
         # ranks on one node, which share its Hugging Face modules cache, take turns.
         with one_rank_per_node_at_a_time(per_node=os.path.isdir(self.args.hf_checkpoint)):
-            self.hf_config = load_hf_config(self.args.hf_checkpoint)
+            revision = self.args.hf_checkpoint_revision
+            self.hf_config = load_hf_config(self.args.hf_checkpoint, revision=revision)
             self.tokenizer = load_tokenizer(
-                self.args.hf_checkpoint, chat_template_path=self.args.chat_template_path, trust_remote_code=True
+                self.args.hf_checkpoint,
+                chat_template_path=self.args.chat_template_path,
+                trust_remote_code=True,
+                revision=revision,
             )
             if with_processor and hasattr(
                 self.hf_config, "vision_config"
             ):  # config-access-exempt: HF text-only configurations omit vision_config
-                self.processor = load_processor(self.args.hf_checkpoint, trust_remote_code=True)
+                self.processor = load_processor(self.args.hf_checkpoint, trust_remote_code=True, revision=revision)
         # Built once per rank: it carries the processor clones and I/O threads every rebuild shares.
         self.token_space_processor = (
             build_trainer_processor(

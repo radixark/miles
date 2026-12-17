@@ -7,6 +7,7 @@ from miles.utils.args.schema import A, Arg, BaseConfig
 
 class TrainConfig(BaseConfig):
     trainer_id: str
+    hf_checkpoint_revision: str | None = None
     trainer_model_id: str | None
     entry: Literal["train", "serve"] = "train"
 
