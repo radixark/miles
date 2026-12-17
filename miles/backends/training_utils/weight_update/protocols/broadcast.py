@@ -22,7 +22,7 @@ from miles.utils.distributed_utils import init_process_group
 
 class UpdateWeightFromDistributed(WeightTransferProtocol):
     """
-    Update distributed engines via NCCL. Each PP rank: group "miles-pp_{pp_rank}",
+    Update distributed engines over the weight-sync group. Each PP rank: group "miles-pp_{pp_rank}",
     only DP=TP=0 broadcasts. Non-expert (TP) and expert (EP) params separate.
     """
 
@@ -56,14 +56,14 @@ class UpdateWeightFromDistributed(WeightTransferProtocol):
         selector: str,
     ) -> None:
         """
-        Create NCCL "miles-pp_{pp_rank}" if PP source (DP=TP=0). Lock prevents concurrent broadcasts.
+        Create the weight-sync group "miles-pp_{pp_rank}" if PP source (DP=TP=0). Lock prevents concurrent broadcasts.
         """
         self.rollout_engines = rollout_engines
         self.cell_updaters_of_cell_id = create_rollout_cell_updaters(self.args, self.rollout_engines, engine_cell_ids)
         self._selector = selector
         self._engine_gpu_counts = engine_gpu_counts
 
-        # One sender per replica set; one NCCL group (sender + all engines) per shard.
+        # One sender per replica set; one weight-sync group (sender + all engines) per shard.
         replica_rank, _ = get_data_replica_rank_and_size(parallel_state, placement)
         self.is_sender = replica_rank == 0
         shard = 0 if placement.gather_pp else parallel_state.pp.rank
@@ -77,7 +77,7 @@ class UpdateWeightFromDistributed(WeightTransferProtocol):
             )
 
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
-        """Lock → broadcast → clear → unlock. Lock prevents NCCL deadlock."""
+        """Lock → broadcast → clear → unlock. Lock prevents a collective deadlock."""
         with self._engine_lock:
             futures = update_weights_from_distributed(
                 self.group_name,
@@ -97,11 +97,12 @@ def connect_rollout_engines_from_distributed(
     engine_gpu_counts: Sequence[int] | None = None,
 ) -> dist.ProcessGroup:
     """
-    Create the weight-sync group (nccl/xccl): training rank 0 + all engine GPUs. Blocks until joined.
+    Create the group of training rank 0 + all engine GPUs, on the platform's weight-sync backend (NCCL on CUDA).
+    Blocks until joined.
 
     ``engine_gpu_counts`` gives the number of GPUs per engine.  When engines
     have heterogeneous TP sizes (e.g. prefill TP=2, decode TP=4), each engine
-    occupies a different number of ranks in the NCCL group.
+    occupies a different number of ranks in the group.
     """
     assert engine_gpu_counts is not None and len(engine_gpu_counts) == len(rollout_engines)
     master_address = ray._private.services.get_node_ip_address()
@@ -112,6 +113,7 @@ def connect_rollout_engines_from_distributed(
 
     futures = []
     rank_cursor = 1
+    backend = current_platform.weight_sync_backend or current_platform.dist_backend
     for i, api_client in enumerate(rollout_engines):
         futures.append(
             async_utils.submit(
@@ -121,13 +123,13 @@ def connect_rollout_engines_from_distributed(
                     rank_cursor,
                     world_size,
                     group_name,
-                    backend=current_platform.dist_backend,
+                    backend=backend,
                 )
             )
         )
         rank_cursor += engine_gpu_counts[i]
     model_update_groups = init_process_group(
-        backend=current_platform.dist_backend,
+        backend=backend,
         init_method=f"tcp://{master_address}:{master_port}",
         world_size=world_size,
         rank=0,
@@ -139,7 +141,7 @@ def connect_rollout_engines_from_distributed(
 
 def disconnect_rollout_engines_from_distributed(group_name, model_update_groups, rollout_engines):
     """
-    Destroy NCCL on training and engines.
+    Destroy the weight-sync group on training and engines.
     """
     futures = [async_utils.submit(client.destroy_weights_update_group(group_name)) for client in rollout_engines]
     try:
@@ -158,7 +160,7 @@ def update_weights_from_distributed(
     transfer_mode: str = "broadcast",
 ) -> list[Future]:
     """
-    Send metadata (HTTP), broadcast tensors (NCCL rank 0 → engines).
+    Send metadata (HTTP), broadcast tensors (group rank 0 → engines).
     """
     if transfer_mode not in ("broadcast", "broadcast_packed"):
         raise ValueError(f"Expected a broadcast transfer mode, got {transfer_mode!r}")
@@ -170,6 +172,7 @@ def update_weights_from_distributed(
     else:
         tensors = [param.data.contiguous() for _, param in converted_named_tensors]
         format_kwargs = {}
+    tensors = _stage_for_weight_sync(tensors)
 
     futures = [
         async_utils.submit(
@@ -192,6 +195,13 @@ def update_weights_from_distributed(
         handle.wait()
 
     return futures
+
+
+def _stage_for_weight_sync(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
+    """The tensors on the platform's weight-sync device: another device than the trainer's when the platform's group
+    broadcasts host tensors over gloo (``Platform.weight_sync_device``), else the tensors as they are."""
+    device = current_platform.weight_sync_device
+    return tensors if device is None else [tensor.to(device) for tensor in tensors]
 
 
 def _flatten_weight_bucket(named_tensors: Sequence[tuple[str, torch.Tensor]]) -> torch.Tensor:

@@ -54,6 +54,11 @@ class Platform:
     titan_auto_skip_actor_forward_only = False
     # Ray cluster resource key advertising accelerator devices on worker nodes
     ray_accelerator_resource = "GPU"
+    # the backend of the group the broadcast weight sync forms with the rollout engines (None: dist_backend, the
+    # training world's default), and the device it broadcasts from (None: the tensors stay where the trainer holds
+    # them); a platform whose devices no shared group spans broadcasts host tensors over gloo
+    weight_sync_backend: str | None = None
+    weight_sync_device: str | None = None
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
         torch.cuda.set_device(f"cuda:{local_rank}")
