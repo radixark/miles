@@ -1,6 +1,8 @@
 torchtitan on torch_tpu, applied by docker/Dockerfile.tpu at TORCHTITAN_COMMIT; rebase it whenever that commit moves.
 `patch` skips this text. Each hunk, and where it should end up:
 
+- attn_gym.py defers the missing optional CUDA cutlass backend on lazy symbol lookup, as for eager imports.
+  Remove when TorchTitan handles lazy backend failures. Calling the missing kernel still raises.
 - moe.py skips optimizer hook setup for frozen routers. V4 hash layers have no expert bias to balance.
 - fsdp.py final norm in the root unit, not with the vocab-sized weight (tied unit, or lm_head when untied): TPU compile
   time (its dim / world elements misalign that unit's per-rank buffer; a Qwen3-4B trainer cold-compiled ~33 min before,
@@ -223,3 +225,17 @@ diff --git a/torchtitan/models/common/moe/moe.py b/torchtitan/models/common/moe/
      balanced_layers = [moe for moe in moe_layers if moe.load_balance_coeff is not None]
      if 0 < len(balanced_layers) < len(moe_layers):
          raise ValueError(
+--- a/torchtitan/models/common/attn_gym.py
++++ b/torchtitan/models/common/attn_gym.py
+@@ -214,3 +214,10 @@
+     if module is not None:
+-        value = getattr(module, name)
++        try:
++            value = getattr(module, name)
++        except ImportError as error:
++            cause = error.__cause__
++            if not isinstance(cause, ModuleNotFoundError) or cause.name != "cutlass":
++                raise
++            _BACKEND_ERRORS.setdefault(module_name, cause)
++            value = _missing_backend_kernel(module_name)
+     elif module_name in _BACKEND_ERRORS:

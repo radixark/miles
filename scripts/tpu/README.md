@@ -98,6 +98,29 @@ per-expert widths are unchanged. This changes routing decisions. The original pi
 Kimi reads live KDA parameters and disables kernels that cache copies of trainable weights. Use the [TPU image](../../docker/Dockerfile.tpu) with its
 [weight update patch](../../docker/tpu_patch/sglang_live_weights.patch) for these tests.
 
+### Pruned policies on two hosts
+
+Use two v7x hosts in the same 2x2x2 slice with the patched image from `docker/Dockerfile.tpu`.
+Host 0 runs the trainer and its local Ray cluster with `MILES_RAY_NODE_RANK=0`. Host 1 runs the external SGLang engine.
+Use the same admin key in both environments. Keep the slice ports private and reachable between hosts.
+Each host uses local devices 0–7. The slice assigns ranks 0–7 to training and 8–15 to rollout.
+
+Set `TRAINER_IP` and `ENGINE_IP` to the hosts' distinct IPv4 addresses in both shells. Put identical
+prepared checkpoints on both hosts. For example, set up the same command on each host with
+
+```bash
+launcher=(python scripts/tpu/run_pruned_torchtitan.py)
+flags=(--model-name DeepSeek-V4-Flash --recipe smoke --prepared-checkpoint v4-six-layer
+       --trainer-host "$TRAINER_IP" --engine-host "$ENGINE_IP")
+"${launcher[@]}" prepare "${flags[@]}"
+```
+
+Start `"${launcher[@]}" sglang "${flags[@]}"` on host 1 and immediately run
+`"${launcher[@]}" train "${flags[@]}"` on host 0. The two jobs wait for each other at startup.
+Default ports are 30100–30107 on each host, 30116 for the trainer's store and 30000 for the engine.
+Omit both host flags for the single-host layout. The two-host run excludes `--opd` and `--true-on-policy`.
+
+### Single-host example
 
 The Qwen3 and GLM-4.7 MoE trainers use EP 1. SGLang serves them with EP 4. The Qwen3-30B-A3B and GLM-4.7-Flash launchers run the
 smoke recipe end to end on one v7x 2x2x1 host (cold compile caches; steps 1-2): Qwen3-30B-A3B at 266-313 s a step (measured before `--titan-params-on-device`)

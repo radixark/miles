@@ -1,4 +1,5 @@
 import json
+import os
 from types import SimpleNamespace
 from typing import get_args
 from unittest.mock import MagicMock
@@ -28,6 +29,8 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, recipe, 
     )
     path = f"{args.model_dir}/{args.model.name}"
     assert f"--model-path {path} " in commands[-1]
+    assert "--tp-size 4 --base-gpu-id 4 " in commands[-1]
+    assert "SGLANG_TPU_SHARED_SLICE=4,8,localhost:30108 " in commands[-1]
     train = backend.execute_train.call_args.kwargs["train_args"]
     assert f"--hf-checkpoint {path} " in train
     assert f"--num-rollout {steps} " in train
@@ -52,6 +55,73 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, recipe, 
     if name.startswith("Qwen4"):
         assert "--context-length 2048 " in commands[-1]
         assert "--seq-length 2048 " in train
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["gemma-4-31B-it", "gemma-4-26B-A4B-it", "DeepSeek-V4-Flash", "GLM-5.3-Flash", "Kimi-K3", "Qwen4-35B-A3B"],
+)
+def test_two_hosts_share_one_slice_but_use_local_devices(monkeypatch, name):
+    backend = MagicMock()
+    monkeypatch.setattr(PrunedArgs, "create_backend", lambda self: backend)
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "worker0,worker1")
+    args = PrunedArgs(
+        model_name=name,
+        recipe="smoke",
+        prepared_checkpoint="expanded",
+        trainer_host="192.0.2.1",
+        engine_host="192.0.2.2",
+        slice_port_base=32000,
+    )
+    serve_sglang(args, args.model)
+    server = backend.exec_command_cpu.call_args.args[0]
+    assert "SGLANG_TPU_SHARED_SLICE=8,16,192.0.2.1:32016 " in server
+    assert "--tp-size 8 --base-gpu-id 0 " in server
+    assert "TPU_WORKER_HOSTNAMES" not in os.environ
+    execute_train(args, args.model, launcher_file=__file__)
+    call = backend.execute_train.call_args.kwargs
+    assert call["num_gpus_per_node"] == 8
+    env = call["extra_env_vars"]
+    assert env["MILES_TPU_SHARED_SLICE"] == "0,16,192.0.2.1:32016"
+    addresses = [f"192.0.2.{host}:{port}" for host in (1, 2) for port in range(32000, 32008)]
+    assert (
+        env["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
+        == os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
+        == ",".join(addresses)
+    )
+    assert env["TORCH_TPU_TOPOLOGY"] == os.environ["TORCH_TPU_TOPOLOGY"] == "2,2,2,2"
+    assert env["TORCH_TPU_DEVICES_PER_HOST"] == os.environ["TORCH_TPU_DEVICES_PER_HOST"] == "8"
+    train = call["train_args"]
+    assert "--rollout-external-engine-addrs http://192.0.2.2:30000 " in train
+    assert "--rollout-num-gpus-per-engine 8 " in train
+    assert "--num-rollout 3 " in train
+    assert ("--ep-size 8 " in server) == (name != "gemma-4-31B-it")
+    assert ("--sglang-ep-size 8 " in train) == (name != "gemma-4-31B-it")
+    sparse = name.startswith(("DeepSeek", "Kimi", "GLM"))
+    assert ("--expert-model-parallel-size 8 " in train) == sparse
+    assert ("--rollout-external-engine-discovery-timeout 1800 " in train) == sparse
+
+
+@pytest.mark.parametrize(
+    "trainer,engine",
+    [
+        (None, "192.0.2.2"),
+        ("192.0.2.1", None),
+        ("192.0.2.1", "192.0.2.1"),
+        ("192.0.2.1", "127.0.0.1"),
+        ("192.0.2.1", "192.0.2.2:30000"),
+    ],
+)
+def test_reject_invalid_two_host_layout(trainer, engine):
+    with pytest.raises(ValueError):
+        PrunedArgs(trainer_host=trainer, engine_host=engine)
+
+
+@pytest.mark.parametrize("mode", ["opd", "true_on_policy"])
+def test_two_hosts_exclude_single_host_modes(mode):
+    with pytest.raises(ValueError, match="Two hosts"):
+        PrunedArgs(trainer_host="192.0.2.1", engine_host="192.0.2.2", **{mode: True})
 
 
 def test_prepared_checkpoint_is_shared_without_downloading_or_converting(monkeypatch):

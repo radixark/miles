@@ -1,10 +1,11 @@
-"""What the TPU launchers share: GRPO on one TPU v7x 2x2x1 host, torchtitan trainer + sglang-torchtpu rollout.
+"""What the TPU launchers share: GRPO on TPU v7x, torchtitan trainer + sglang-torchtpu rollout.
 
-The host's 8 TensorCores form one slice that the two jobs share. sglang serves the policy on devices 4-7 (chips 2-3);
+By default the host's 8 TensorCores form one slice that the two jobs share. sglang serves the policy on devices 4-7 (chips 2-3);
 the torchtitan trainer runs as 4 ranks on devices 0-3 (chips 0-1) and drives that server as an external rollout
 engine. Weights reach the server device to device over ICI (`--update-weight-transfer-mode ici`). With
 `--true-on-policy` the two jobs share one chip instead: the trainer on core 0, a TP1 engine on core 1. With `--opd`
 a third job joins the slice: the trainer on devices 0-1, a TP4 engine on 2-5 and a TP2 teacher on 6-7.
+Pruned policies can also use two hosts in one slice, one per job.
 scripts/tpu/README.md describes the environment both expect.
 """
 
@@ -24,7 +25,7 @@ SEQ_LEN = 8192
 
 @dataclass(frozen=True)
 class _Layout:
-    """Which devices of the host each job takes; together they form the shared slice."""
+    """Which devices each job takes; together they form the shared slice."""
 
     trainer_devices: int
     engine_devices: int
@@ -48,6 +49,8 @@ class _Layout:
 
 # the whole host: trainer on devices 0-3, a TP4 engine on devices 4-7
 _WHOLE_HOST = _Layout(trainer_devices=4, engine_devices=4, topology="2,2,1,2")
+# two v7x hosts: the trainer and the engine each own all eight local devices
+_TWO_HOSTS = _Layout(trainer_devices=8, engine_devices=8, topology="2,2,2,2")
 # one chip: trainer on core 0, a TP1 engine on core 1. True on-policy serves TP1 only (a TP split rounds partial
 # sums), and ICI weight sync pairs trainer rank i with engine TP rank i.
 _ONE_CHIP = _Layout(trainer_devices=1, engine_devices=1, topology="1,1,1,2")
@@ -156,6 +159,14 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
         # the warmup's synthetic batch carries neither rollout top-k log-probs nor teacher log-probs (--use-opd)
         return self.compile_warmup and not self.score_centering and not self.opd
 
+    @property
+    def slice_hosts(self) -> tuple[str, ...]:
+        return ("localhost",)
+
+    @property
+    def engine_devices(self) -> int:
+        return _layout(self).engine_devices
+
     def __post_init__(self) -> None:
         if self.titan_fp8_recipe is not None and not self.train_fp8:
             raise ValueError("--titan-fp8-recipe requires --train-fp8")
@@ -203,6 +214,8 @@ _TRAINER_LIBTPU_ARGS = _SCAN_EMITTER_OFF
 
 
 def _layout(args: ScriptArgs) -> _Layout:
+    if len(args.slice_hosts) == 2:
+        return _TWO_HOSTS
     if args.true_on_policy:
         return _ONE_CHIP
     return _OPD if args.opd else _WHOLE_HOST
@@ -211,10 +224,14 @@ def _layout(args: ScriptArgs) -> _Layout:
 def _shared_slice(args: ScriptArgs, rank_offset: int) -> str:
     """The shared-slice spec of a job whose ranks start at `rank_offset`; the store sits after the builders."""
     size = _layout(args).slice_size
-    return f"{rank_offset},{size},localhost:{args.slice_port_base + size}"
+    return f"{rank_offset},{size},{args.slice_hosts[0]}:{args.slice_port_base + size}"
 
 
-def _clear_chip_masks() -> None:
+def _clear_chip_masks(args: ScriptArgs | None = None) -> None:
+    if args is not None and len(args.slice_hosts) == 2:
+        # Each job is local to one host. Only the slice builders span hosts.
+        os.environ.pop("TPU_WORKER_HOSTNAMES", None)
+        os.environ.pop("TPU_VISIBLE_DEVICES", None)
     # both jobs address the whole host's slice; a chip mask hangs libtpu's session setup
     for key in ("TPU_VISIBLE_CHIPS", "TPU_CHIPS_PER_HOST_BOUNDS", "TPU_HOST_BOUNDS"):
         os.environ.pop(key, None)
@@ -278,15 +295,23 @@ def tpu_trainer_env(
     }
 
 
+def _slice_builders(args: ScriptArgs) -> tuple[str, dict[str, str]]:
+    """Enumerate slice ranks in host order and map each rank back to a local device."""
+    hosts = args.slice_hosts
+    devices = _layout(args).slice_size // len(hosts)
+    addresses = ",".join(f"{host}:{args.slice_port_base + index}" for host in hosts for index in range(devices))
+    host_env = {"TORCH_TPU_DEVICES_PER_HOST": str(devices)} if len(hosts) > 1 else {}
+    return addresses, host_env
+
+
 def _slice_env(args: ScriptArgs, libtpu_args: str) -> dict[str, str]:
-    """What both jobs share: one topology and the slice builders; each job brings its own libtpu flags."""
-    return tpu_slice_env(
+    addresses, host_env = _slice_builders(args)
+    env = tpu_slice_env(
         topology=_layout(args).topology,
-        slicebuilder_addresses=",".join(
-            f"localhost:{args.slice_port_base + index}" for index in range(_layout(args).slice_size)
-        ),
+        slicebuilder_addresses=addresses,
         libtpu_args=libtpu_args,
     )
+    return env | host_env
 
 
 # Shared Qwen3.5 / Qwen3.6 / Qwen3.8 GDN engine & FP8 settings (reused by single-host and multi-slice launchers).
@@ -337,7 +362,7 @@ def serve_opd_teacher(args: ScriptArgs) -> None:
     """
     args = dataclasses.replace(args, opd=True)  # the teacher exists only in the --opd layout
     U = args.create_backend()
-    _clear_chip_masks()
+    _clear_chip_masks(args)
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
     layout = _layout(args)
     U.exec_command_cpu(
@@ -357,9 +382,9 @@ def serve_opd_teacher(args: ScriptArgs) -> None:
 
 
 def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
-    """Serve the policy in the foreground on devices 4-7 (2-5 with --opd, core 1 with --true-on-policy)."""
+    """Serve the policy on the engine's local devices, keeping its global slice offset for ICI."""
     U = args.create_backend()
-    _clear_chip_masks()
+    _clear_chip_masks(args)
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
     compile_cache_env, compile_cache_args = "", ""
     # the direct tracer's store hands back each warmup program it holds and traces, compiles and saves the rest;
@@ -380,8 +405,8 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         "python3 -m sglang.launch_server "
         f"--model-path {args.model_dir}/{model.name} "
         f"{_engine_flags(args, model.compile_tracer)}"
-        f"--tp-size {_layout(args).engine_devices} "
-        f"--base-gpu-id {_layout(args).engine_base_device} "
+        f"--tp-size {args.engine_devices} "
+        f"--base-gpu-id {0 if len(args.slice_hosts) == 2 else _layout(args).engine_base_device} "
         "--gpu-id-step 1 "
         # no other job shares the engine's devices; the rest of HBM holds XLA's program buffers
         "--mem-fraction-static 0.7 "
@@ -415,13 +440,13 @@ def prepare_model_and_data(
 
 
 def _trainer_env(args: ScriptArgs) -> dict[str, str]:
+    addresses, host_env = _slice_builders(args)
     return tpu_trainer_env(
         topology=_layout(args).topology,
-        slicebuilder_addresses=",".join(
-            f"localhost:{args.slice_port_base + index}" for index in range(_layout(args).slice_size)
-        ),
+        slicebuilder_addresses=addresses,
         compile_cache_dir=args.compile_cache_dir,
         shared_slice=_shared_slice(args, rank_offset=0),
+        extra_env=host_env,
     )
 
 
@@ -458,7 +483,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         if args.recipe not in ("two_step", "smoke") or length <= 1024:
             raise ValueError("Short-context policies require a smoke recipe and space for a 1024-token prompt")
         recipe = _Recipe(recipe.num_rollout, 4, 4, length - 1024, 16, False)
-    _clear_chip_masks()
+    _clear_chip_masks(args)
 
     model_path = f"{args.model_dir}/{model.name}"
     ckpt_args = f"--hf-checkpoint {model_path}"
@@ -511,9 +536,9 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
     )
 
     sglang_args = (
-        f"--rollout-external-engine-addrs http://localhost:{args.sglang_port} "
-        f"--rollout-num-gpus {_layout(args).engine_devices} "
-        f"--rollout-num-gpus-per-engine {_layout(args).engine_devices} "
+        f"--rollout-external-engine-addrs http://{args.slice_hosts[-1]}:{args.sglang_port} "
+        f"--rollout-num-gpus {args.engine_devices} "
+        f"--rollout-num-gpus-per-engine {args.engine_devices} "
         f"--update-weight-transfer-mode {WEIGHT_TRANSFER_MODE} "
     )
 

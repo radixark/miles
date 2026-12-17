@@ -72,3 +72,12 @@
 
      onorm = 0
      for layer in model.model.layers:
+--- a/sglang_tpu/shared_slice.py
++++ b/sglang_tpu/shared_slice.py
+@@ -58,3 +58,5 @@
+     job = JobRank(int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"]))
+-    os.environ["RANK"] = os.environ["LOCAL_RANK"] = str(shared.rank_offset + job.rank)
++    devices = int(os.environ.get("TORCH_TPU_DEVICES_PER_HOST", shared.size))
++    os.environ["RANK"] = str(shared.rank_offset + job.rank)
++    os.environ["LOCAL_RANK"] = str((shared.rank_offset + job.rank) % devices)
+     os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(shared.size)
