@@ -325,9 +325,12 @@ class TpuKimiDeltaInnerAttention(InnerAttention):
 
     def __init__(self, config: Config) -> None:
         super().__init__()
-        from miles.kernels.tpu.gated_delta_rule import allow_scan_in_selective_checkpoint
+        # Defer the TPU scan hooks until a model actually builds this attention.
+        from miles.kernels.tpu.gated_delta_rule import allow_scan_in_selective_checkpoint, gated_delta_rule, short_conv
 
         allow_scan_in_selective_checkpoint()
+        self.gated_delta_rule = gated_delta_rule
+        self.short_conv = short_conv
         self.lower_bound = config.lower_bound
 
     def forward(
@@ -345,14 +348,12 @@ class TpuKimiDeltaInnerAttention(InnerAttention):
         *,
         attention_metadata,
     ):
-        from miles.kernels.tpu.gated_delta_rule import gated_delta_rule, short_conv
-
         def conv(x, weight):
-            return short_conv(x, weight, segment_ids=attention_metadata).reshape_as(raw_gate_THK)
+            return self.short_conv(x, weight, segment_ids=attention_metadata).reshape_as(raw_gate_THK)
 
         rate = A_log_H.float().exp()[:, None]
         g = self.lower_bound * torch.sigmoid(rate * (raw_gate_THK.float() + dt_bias_HK.float()))
-        return gated_delta_rule(
+        return self.gated_delta_rule(
             conv(query_TC, conv_q_weight_C1W),
             conv(key_TC, conv_k_weight_C1W),
             conv(value_TC, conv_v_weight_C1W),
