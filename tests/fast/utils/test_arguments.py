@@ -5495,3 +5495,121 @@ class TestNonGpuWholeHostArgValidation:
         )
         ici_config, _ = parse_args_and_get_parser()
         assert ici_config.update_weight_transfer_mode == "ici"
+
+
+class TestPdWeightUpdateValidation:
+    """Startup fail-loud gates for Disaggregated PD across all three PD configuration paths."""
+
+    @staticmethod
+    def _make_pd_sglang(*, prefill_overrides: dict | None = None, decode_overrides: dict | None = None):
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+        from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
+
+        return SglangConfig(
+            models=[
+                ModelConfig(
+                    name="default",
+                    model_path=None,
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.PREFILL,
+                            num_gpus_per_engine=4,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides=prefill_overrides or {},
+                        ),
+                        ServerGroupConfig(
+                            worker_type=WorkerType.DECODE,
+                            num_gpus_per_engine=8,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides=decode_overrides or {},
+                        ),
+                    ],
+                    update_weights=True,
+                )
+            ],
+            base_args={"moe_runner_backend": "auto", "moe_a2a_backend": "none", "quantization": None},
+        )
+
+    @staticmethod
+    def _ns(**overrides):
+        base = dict(
+            prefill_num_servers=None,
+            rollout_external_router_pd=False,
+            rollout_routed_expert_format=None,
+            update_weight_transfer_mode="broadcast_packed",
+            hf_checkpoint=None,
+        )
+        base.update(overrides)
+        return argparse.Namespace(**base)
+
+    def test_is_pd_disaggregation_enabled_detects_all_three_config_paths(self) -> None:
+        from miles.utils.arguments import is_pd_disaggregation_enabled
+
+        assert not is_pd_disaggregation_enabled(self._ns())
+        assert is_pd_disaggregation_enabled(self._ns(prefill_num_servers=1))
+        assert is_pd_disaggregation_enabled(self._ns(rollout_external_router_pd=True))
+        assert is_pd_disaggregation_enabled(self._ns(), sglang=self._make_pd_sglang())
+
+    @pytest.mark.parametrize("mode", ["p2p", "disk-delta", "tpu-sync", "ici", "http-lora"])
+    def test_unsupported_transfer_modes_with_pd_sglang_config_fail_loud(self, mode: str) -> None:
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        with pytest.raises(AssertionError):
+            _check_pd_weight_update_args(self._ns(update_weight_transfer_mode=mode), sglang=self._make_pd_sglang())
+
+    def test_bf16_broadcast_packed_with_pd_passes(self) -> None:
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        _check_pd_weight_update_args(self._ns(), sglang=self._make_pd_sglang())
+
+    def test_frozen_pd_model_does_not_trip_weight_update_pd_gates(self) -> None:
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+        from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
+        from miles.utils.arguments import _check_pd_weight_update_args, is_pd_disaggregation_enabled
+
+        frozen_pd_sglang = SglangConfig(
+            models=[
+                ModelConfig(
+                    name="default",
+                    model_path=None,
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.REGULAR,
+                            num_gpus_per_engine=4,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={},
+                        )
+                    ],
+                    update_weights=True,
+                ),
+                ModelConfig(
+                    name="reward",
+                    model_path="/frozen-reward",
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.PREFILL,
+                            num_gpus_per_engine=2,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={},
+                        ),
+                        ServerGroupConfig(
+                            worker_type=WorkerType.DECODE,
+                            num_gpus_per_engine=2,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={},
+                        ),
+                    ],
+                    update_weights=False,
+                ),
+            ],
+            base_args={"moe_runner_backend": "auto", "moe_a2a_backend": "none", "quantization": None},
+        )
+        args = self._ns(update_weight_transfer_mode="disk-delta")
+        assert is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang)
+        assert not is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang, weight_updates_only=True)
+        _check_pd_weight_update_args(args, sglang=frozen_pd_sglang)
