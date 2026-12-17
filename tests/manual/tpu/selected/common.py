@@ -4,10 +4,12 @@ import math
 import os
 import sys
 import time
-from pathlib import Path
+from functools import cache
 
 import torch
 import torch_tpu  # noqa: F401
+from safetensors import safe_open
+from stage import snapshot
 from tokenizers import Tokenizer
 from torchtitan.distributed.spmd_types import _spmd_mesh_stack
 
@@ -33,41 +35,21 @@ torch.autograd.set_multithreading_enabled(False)
 torch.manual_seed(42)
 torch.set_num_threads(24)
 name = sys.argv[1]
-case = json.loads(Path(__file__).with_name("cases.json").read_text())[name]
-layer_ids = case["layers"]
-path = Path(os.environ.get("TPU_MODEL_DIR", "/dev/shm/models")) / name
-layout = json.loads((path / "tensors.json").read_text())
-layer_prefix = case["prefix"]
-staged = {int(k[len(layer_prefix) :].split(".", 1)[0]) for k in layout if k.startswith(layer_prefix)}
-if (path / "rev").read_text().strip() != case["rev"] or sorted(staged) != layer_ids:
-    raise ValueError(f"Staged weights for {name} do not match cases.json. Run stage.py again in a fresh TPU_MODEL_DIR")
+path = snapshot(name, local_files_only=True)
 conf = json.loads((path / "config.json").read_text())
 cfg = conf.get("text_config", conf)
-maps = {}
+source_ids = conf["miles_source_layer_ids"]
+layer_ids = range(cfg["num_hidden_layers"])
+layout = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
 
 
-def titan_key(key):
-    """TorchTitan numbers the selected decoder layers consecutively, starting at zero."""
-    if not key.startswith(layer_prefix):
-        return key
-    source, suffix = key[len(layer_prefix) :].split(".", 1)
-    return f"{layer_prefix}{layer_ids.index(int(source))}.{suffix}"
+@cache
+def shard(filename):
+    return safe_open(path / filename, framework="pt")
 
 
 def raw(k):
-    f, o, shape, d = layout[k]
-    if f not in maps:
-        maps[f] = torch.from_file(str(path / f), shared=False, size=(path / f).stat().st_size, dtype=torch.uint8)
-    dt = {
-        "BF16": torch.bfloat16,
-        "F32": torch.float32,
-        "F8_E4M3": torch.float8_e4m3fn,
-        "F8_E8M0": torch.float8_e8m0fnu,
-        "I8": torch.int8,
-        "U8": torch.uint8,
-        "I64": torch.int64,
-    }[d]
-    return maps[f][o : o + math.prod(shape) * dt.itemsize].view(dt).view(shape)
+    return shard(layout[k]).get_tensor(k)
 
 
 def weight(k):
@@ -191,7 +173,8 @@ def train(stages, x, gold, pos=None, *, fused_head=False):
                     optimizer=type(t.optimizers.optimizers[0]).__name__,
                     params=sum(p.numel() for p in params.values()),
                     tokens=x.numel(),
-                    revision=(path / "rev").read_text(),
+                    revision=path.name,
+                    source_layers=source_ids,
                     loss=losses,
                     grad_norm=norms,
                     check=history,
@@ -234,7 +217,9 @@ def unpack(w, s):
 
 
 def single(n):
-    t = Tokenizer.from_file(str(path / "tokenizer.json"))
+    t = Tokenizer.from_file(
+        str(path / ("tokenizer-compat/tokenizer.json" if name.startswith("Qwen4-") else "tokenizer.json"))
+    )
     tokens = t.encode(
         "The garden gate is blue. Every day the blue bird sings near the green tree. " * 200,
         add_special_tokens=False,

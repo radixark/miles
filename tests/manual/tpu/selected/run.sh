@@ -11,7 +11,7 @@ for model in "$@"; do
         DeepSeek-V3.1|DeepSeek-R1-0528) test=ds ;;
         DeepSeek-V4-Flash|GLM-5.3-Flash) test=hybrid ;;
         gemma-4-31B-it|gemma-4-26B-A4B-it) test=gem ;;
-        Qwen3.5-122B-A10B|Qwen3.5-397B-A17B) test=q35 ;;
+        Qwen3.5-35B-A3B|Qwen3.5-122B-A10B|Qwen3.5-397B-A17B) test=q35 ;;
         Qwen4-35B-A3B) test=qw ;;
         Kimi-K3) test=kimi ;;
         *) echo "Unknown case $model" >&2; exit 1 ;;

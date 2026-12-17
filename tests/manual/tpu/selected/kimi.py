@@ -26,8 +26,6 @@ D, H, K = cfg["hidden_size"], linear_cfg["num_heads"], linear_cfg["head_dim"]
 E, L, R = cfg["num_experts"], cfg["routed_expert_hidden_size"], cfg["num_experts_per_token"]
 expert_width = cfg["moe_intermediate_size"]
 experts_per_shard = 128
-if layer_ids[0] != 0 or layer_ids[-1] >= cfg["attn_res_block_size"]:
-    raise ValueError("Kimi replay needs layer 0 and only supports the first residual block")
 
 
 def norm(x, w):
@@ -36,10 +34,10 @@ def norm(x, w):
     )
 
 
-def mix(a, b, p, tag):
-    values = torch.stack((a, b), 1).float()
+def mix(x, p, tag):
+    values = x.unflatten(-1, (-1, D)).float()
     scores = (norm(values, p[tag + "norm.weight"]) * p[tag + "proj.weight"].float()).sum(-1)
-    return (values * scores.softmax(-1).unsqueeze(-1)).sum(1).to(a.dtype)
+    return (values * scores.softmax(-1).unsqueeze(-1)).sum(1).to(x.dtype)
 
 
 def act(g, u):
@@ -94,16 +92,15 @@ def mla(x, p):
 
 
 def dense_or_route(i, p, bias, x):
-    if i == 0:
-        res = h = x
-    else:
-        res, prev = x.chunk(2, -1)
-        h = mix(res, prev, p, "self_attention_res_")
+    # Completed blocks stay on the left. The last D channels hold the running sum of the current block.
+    boundary = i % cfg["attn_res_block_size"] == 0
+    res = x if boundary else x[..., :-D]
+    h = x if i == 0 else mix(x, p, "self_attention_res_")
     h = norm(h, p["input_layernorm.weight"])
     z = linear(h, p) if i + 1 in linear_cfg["kda_layers"] else mla(h, p)
-    if i:
-        z = prev + z
-    h = norm(mix(res, z, p, "mlp_res_"), p["post_attention_layernorm.weight"])
+    if not boundary:
+        z = x[..., -D:] + z
+    h = norm(mix(torch.cat((res, z), -1), p, "mlp_res_"), p["post_attention_layernorm.weight"])
     if i == 0:
         return torch.cat((res, z + feed(h, p, "mlp.")), -1)
     scores = F.linear(h.float(), p["block_sparse_moe.gate.weight"].float()).sigmoid()
@@ -116,7 +113,7 @@ def dense_or_route(i, p, bias, x):
 
 
 def shard(x, wu, wd, offset):
-    base, low, y, s, indices = x.split((3 * D, L, L, R, R), -1)
+    base, low, y, s, indices = x.split((x.size(-1) - 2 * (L + R), L, L, R, R), -1)
     # Keep global top-k scores. Give out-of-shard slots zero mass before clamping ids.
     local = indices.int() - offset
     probs = s * ((local >= 0) & (local < wu.shape[0]))
@@ -126,7 +123,8 @@ def shard(x, wu, wd, offset):
 
 
 def merge(x, p):
-    res, z, shared, _, y, _, _ = x.bfloat16().split((D, D, D, L, L, R, R), -1)
+    history = x.size(-1) - 2 * (D + L + R)
+    res, z, shared, _, y, _, _ = x.bfloat16().split((history, D, D, L, L, R, R), -1)
     routed = F.linear(norm(y, p["routed_expert_norm.weight"]), p["routed_expert_up_proj.weight"])
     return torch.cat((res, z + (shared + routed)), -1)
 
@@ -180,7 +178,7 @@ end = {
 
 
 def finish(x):
-    h = mix(*x.chunk(2, -1), end, "output_attn_res_")
+    h = mix(x, end, "output_attn_res_")
     return F.linear(norm(h, end["norm.weight"]), lm)
 
 
