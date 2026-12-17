@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 
@@ -8,6 +8,8 @@ if TYPE_CHECKING:
 
 
 class ServingRegistry(Protocol):
+    withdraw_before_update: bool
+
     async def register(
         self,
         *,
@@ -19,10 +21,6 @@ class ServingRegistry(Protocol):
 
     async def unregister(self, *, worker_url: str) -> None: ...
 
-    async def prepare_update(self, *, worker_url: str) -> None: ...
-
-    async def finish_update(self, *, worker_url: str, weight_version: str | None) -> None: ...
-
     async def check_health(self, *, worker_url: str, serving: bool) -> None: ...
 
 
@@ -32,6 +30,7 @@ class ServingRegistryFactory(Protocol):
 
 @dataclass(frozen=True)
 class SGLangServingRegistry:
+    withdraw_before_update: ClassVar[bool] = False
     client: "SGLangRouterApiClient"
 
     def for_worker(self, *, worker_name: str, api_key: str | None) -> "SGLangServingRegistry":
@@ -53,12 +52,6 @@ class SGLangServingRegistry:
 
     async def unregister(self, *, worker_url: str) -> None:
         await self.client.remove_worker(worker_url=worker_url)
-
-    async def prepare_update(self, *, worker_url: str) -> None:
-        pass
-
-    async def finish_update(self, *, worker_url: str, weight_version: str | None) -> None:
-        pass
 
     async def check_health(self, *, worker_url: str, serving: bool) -> None:
         pass

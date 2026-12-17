@@ -1,13 +1,14 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
-from tests.fast.ray.rollout.conftest import make_args, track_server_cell
+from tests.fast.ray.rollout.conftest import make_args, make_serving_registry, track_server_cell
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.ray.rollout.cell_state import CellAddrInfo, StateDisposed, StatePendingWeights, StateServing
 from miles.ray.rollout.inference_controller import InferenceController
-from miles.ray.rollout.rollout_server import create_rollout_servers
+from miles.ray.rollout.rollout_server import RolloutServer, create_rollout_servers
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
 from miles.ray.rollout.serving_registry import SGLangServingRegistry
 from miles.router.dynamo.config import DynamoConfig
@@ -19,6 +20,8 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("dispose_tracked_serv
 
 
 class _RecordingRegistry:
+    withdraw_before_update = False
+
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
 
@@ -158,7 +161,7 @@ async def test_registry_is_injected_at_creation_and_isolates_engine_incarnations
 
 
 @pytest.mark.parametrize("already_serving", [False, True], ids=["first-sync", "subsequent-sync"])
-@pytest.mark.parametrize("outcome", ["success", "failed", "replaced", "missing-version"])
+@pytest.mark.parametrize("outcome", ["success", "failed", "replaced", "missing-version", "withdraw-failed"])
 async def test_only_successful_matching_sync_admits_once_with_the_trainers_version(already_serving, outcome):
     args = make_args(ft_components=[])
     registry = DynamoServingRegistry(provider=AsyncMock(), worker_name="engine-0-0", api_key=None, timeout_seconds=1)
@@ -187,8 +190,20 @@ async def test_only_successful_matching_sync_admits_once_with_the_trainers_versi
     cell._state = state_type(
         addr_info=CellAddrInfo(server_url="http://engine:8000", bootstrap_port=None, gate_url=None)
     )
+    if outcome == "withdraw-failed":
+        registry._change_admission.side_effect = RuntimeError("withdrawal not confirmed")
+        try:
+            with pytest.raises(RuntimeError, match="withdrawal not confirmed"):
+                await cell.prepare_weight_update()
+            assert isinstance(cell._state, state_type)
+        finally:
+            registry._change_admission.side_effect = None
+        return
     await cell.prepare_weight_update()
     registry._change_admission.assert_awaited_once_with(admit=False)
+    assert isinstance(cell._state, StatePendingWeights)
+    if outcome == "failed":
+        registry._change_admission.side_effect = RuntimeError("sidecar disappeared during transfer")
     controller = InferenceController.__new__(InferenceController)
     controller.context_lock = ContextLock("test-admission-update")
     controller.servers = {"default": SimpleNamespace(all_server_cells={"engine-0": cell})}
@@ -210,4 +225,44 @@ async def test_only_successful_matching_sync_admits_once_with_the_trainers_versi
         assert admissions == [call(admit=True, expected_version="8")]
     else:
         assert admissions == []
+    assert len([c for c in registry._change_admission.await_args_list if not c.kwargs["admit"]]) == 1
     assert not controller.context_lock.locked
+
+
+async def test_failed_withdrawal_waits_for_the_other_receivers():
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_withdrawal():
+        started.set()
+        await release.wait()
+
+    cells = {
+        "failed": SimpleNamespace(
+            meta=SimpleNamespace(cell_id="failed"),
+            is_pending_weights_or_serving=True,
+            prepare_weight_update=AsyncMock(side_effect=RuntimeError("withdraw failed")),
+        ),
+        "slow": SimpleNamespace(
+            meta=SimpleNamespace(cell_id="slow"),
+            is_pending_weights_or_serving=True,
+            prepare_weight_update=AsyncMock(side_effect=slow_withdrawal),
+        ),
+    }
+    lock = ContextLock("withdraw-before-transfer")
+    server = RolloutServer(
+        all_server_cells=cells,
+        args=make_args(),
+        context_lock=lock,
+        engine_provider=MagicMock(),
+        serving_registry=make_serving_registry(),
+    )
+    async with lock:
+        task = asyncio.create_task(server.prepare_weight_update())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError, match="withdraw failed"):
+            await task
+    cells["slow"].prepare_weight_update.assert_awaited_once()

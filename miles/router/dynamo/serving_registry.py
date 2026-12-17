@@ -6,6 +6,7 @@ Native SGLang pause/update/resume still owns execution safety for in-flight requ
 
 import asyncio
 from dataclasses import dataclass
+from typing import ClassVar
 
 import httpx
 
@@ -33,12 +34,15 @@ class DynamoServingRegistryFactory:
 
 @dataclass
 class DynamoServingRegistry:
+    withdraw_before_update: ClassVar[bool] = True
     provider: BaseWorkerProvider
     worker_name: str
     api_key: str | None
     timeout_seconds: float
     require_trainer_version: bool = True
     _session: str | None = None
+    # Only a reconciled withdrawal permits cleanup without contacting the sidecar again.
+    _withdrawal_confirmed: bool = False
 
     async def _endpoint(self) -> str:
         address = (await self.provider.get_addrs(worker_name=self.worker_name))["dynamo_system"]
@@ -133,21 +137,22 @@ class DynamoServingRegistry:
                 ).get_weight_version()
         if not isinstance(weight_version, str) or not weight_version:
             raise ValueError("SGLang must publish a non-empty weight version before admission")
-        await self._change_admission(admit=True, expected_version=weight_version)
+        # A failed/lost admit reply can still have published the worker. Revoke that uncertainty here.
+        self._withdrawal_confirmed = False
+        try:
+            await self._change_admission(admit=True, expected_version=weight_version)
+        except BaseException as error:
+            try:
+                await self.unregister(worker_url=worker_url)
+            except Exception as cleanup_error:
+                error.add_note(f"Dynamo admission withdrawal after failed registration also failed: {cleanup_error!r}")
+            raise
 
     async def unregister(self, *, worker_url: str) -> None:
+        if self._withdrawal_confirmed:
+            return
         await self._change_admission(admit=False)
-
-    async def prepare_update(self, *, worker_url: str) -> None:
-        await self.unregister(worker_url=worker_url)
-
-    async def finish_update(self, *, worker_url: str, weight_version: str | None) -> None:
-        await self.register(
-            worker_url=worker_url,
-            worker_type=WorkerType.REGULAR,
-            bootstrap_port=None,
-            weight_version=weight_version,
-        )
+        self._withdrawal_confirmed = True
 
     async def check_health(self, *, worker_url: str, serving: bool) -> None:
         async with asyncio.timeout(self.timeout_seconds) as deadline:

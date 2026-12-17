@@ -6,11 +6,10 @@ from typing import Any
 import httpx
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
-from miles.backends.sglang_utils.sglang_router_api_client import SGLangRouterApiClient
 from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
-from miles.ray.rollout.serving_registry import ServingRegistryFactory, SGLangServingRegistry
-from miles.router.dynamo.serving_registry import DynamoServingRegistryFactory
+from miles.ray.rollout.serving_registry import ServingRegistryFactory
+from miles.router.backend import make_router_backend
 from miles.utils import async_utils
 from miles.utils.context_lock import ContextLock, enforce_lock_discipline, lock_exempt, requires_lock
 from miles.utils.ft_utils.health_checker import ActivenessTracker
@@ -37,27 +36,20 @@ async def create_rollout_servers(
 ) -> dict[str, "RolloutServer"]:
     """Create rollout servers: one per model, each with its own router."""
     config = args.sglang
+    router_backend = make_router_backend(args)
 
     servers: dict[str, RolloutServer] = {}
 
     for model_cfg in config.models:
         router_addr = router_addrs[model_cfg.name]
-        registry: ServingRegistryFactory
-        if args.dynamo_config is not None:
-            registry = DynamoServingRegistryFactory(
-                provider=engine_provider,
-                timeout_seconds=args.dynamo_config.control_timeout_seconds,
-                require_trainer_version=model_cfg.update_weights and not args.debug_rollout_only,
-            )
-        else:
-            registry = SGLangServingRegistry(client=SGLangRouterApiClient(router_url=router_addr.addr))
-
         servers[model_cfg.name] = RolloutServer(
             all_server_cells={},
             args=args,
             context_lock=context_lock,
             engine_provider=engine_provider,
-            serving_registry=registry,
+            serving_registry=router_backend.serving_registry_factory(
+                provider=engine_provider, model_cfg=model_cfg, router_addr=router_addr
+            ),
             router_ip=router_addr.host,
             router_port=router_addr.port,
             model_name=model_cfg.name,
@@ -218,7 +210,11 @@ class RolloutServer:
 
     @requires_lock
     async def prepare_weight_update(self):
-        await asyncio.gather(*[cell.prepare_weight_update() for cell in self._addressable_cells()])
+        cells = self._addressable_cells()
+        await async_utils.gather_and_raise_first(
+            [cell.prepare_weight_update() for cell in cells],
+            describe_failure=lambda index: f"Withdrawing cell {cells[index].meta.cell_id} before weight transfer failed",
+        )
 
     @requires_lock
     async def abort_all(self) -> None:

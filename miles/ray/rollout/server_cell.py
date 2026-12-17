@@ -291,10 +291,12 @@ class ServerCell:
             )
 
     async def prepare_weight_update(self) -> None:
-        await self.serving_registry.prepare_update(worker_url=self.server_url)
-
-    async def finish_weight_update(self, weight_version: str | None) -> None:
-        await self.serving_registry.finish_update(worker_url=self.server_url, weight_version=weight_version)
+        if self.serving_registry.withdraw_before_update:
+            await self.serving_registry.unregister(worker_url=self.server_url)
+            if self.is_serving:
+                self._change_state(
+                    "withdraw_for_weight_update", StateServing, StatePendingWeights(addr_info=self._state.addr_info)
+                )
 
     async def _register_with_router(self, addr_info: CellAddrInfo, *, weight_version: str | None = None) -> None:
         await self.serving_registry.register(
@@ -329,7 +331,7 @@ class ServerCell:
         )
 
     async def _leave_service(self) -> None:
-        if self.is_serving:
+        if self.is_serving or (self.is_pending_weights and self.serving_registry.withdraw_before_update):
             await self._unregister_from_router()
         self._health_checker.stop()
 
