@@ -6,7 +6,9 @@ file write) stalls every other episode, long enough under many episodes for thei
 sandbox SDK requests to time out. ``subproc`` gives each call a fresh child
 process, so a slow step, a crash or leaked state stays inside its own episode.
 It is a plain subprocess rather than a Ray task because
-``--cluster-backend kubernetes`` runs the rollout without Ray.
+``--cluster-backend kubernetes`` runs the rollout without Ray. ``forkserver``
+(``forked_agent_function``) forks the same process from a server that preloaded
+the agent's modules.
 """
 
 import asyncio
@@ -27,7 +29,7 @@ from miles.utils.logging_utils import configure_logger_raw
 
 logger = logging.getLogger(__name__)
 
-AGENT_FUNCTION_MODES = ("subproc", "inline")
+AGENT_FUNCTION_MODES = ("subproc", "inline", "forkserver")
 
 # A cancelled agent gets this long to run its own cleanup (closing its sandbox) before its process exits.
 _CANCEL_GRACE_S = 120.0
@@ -66,7 +68,7 @@ class _ResultPipe:
             self._file.close()
 
 
-# set in a ``subproc`` agent process only (see report_to_caller)
+# set in an agent process only, under ``subproc`` or ``forkserver`` (see report_to_caller)
 _result_pipe: _ResultPipe | None = None
 
 
@@ -82,10 +84,10 @@ class _RemoteTraceback(Exception):
 
 
 def report_to_caller(item: Any) -> bool:
-    """Send a picklable ``item`` to the process that made this ``subproc`` agent call.
+    """Send a picklable ``item`` to the process that made this agent call, under ``subproc`` or ``forkserver``.
 
     The caller gets it right away, while the call still runs, through ``on_child_reports``.
-    Returns False, sending nothing, when not inside a ``subproc`` agent call."""
+    Returns False, sending nothing, when not inside such an agent call."""
     if _result_pipe is None:
         return False
     _result_pipe.send(_REPORT_FRAME, pickle.dumps(item))
@@ -99,22 +101,32 @@ async def call_agent_function(
     on_child_reports: Callable[[list[Any]], None] | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Await ``fn(**kwargs)`` on this loop (``inline``) or in a child process of its own (``subproc``).
+    """Await ``fn(**kwargs)`` on this loop (``inline``) or in a child process of its own (``subproc``,
+    ``forkserver``).
 
-    Under ``subproc``, ``on_child_reports`` receives each item the agent sends with ``report_to_caller``."""
+    Under ``subproc`` and ``forkserver``, ``on_child_reports`` receives each item the agent sends with
+    ``report_to_caller``."""
     if mode == "inline":
         return await fn(**kwargs)
     # pickled before the process starts, so an unpicklable argument fails here
     call = pickle.dumps(sys.path) + pickle.dumps((fn, kwargs, _CANCEL_GRACE_S, _LEFTOVER_CLEANUP_S))
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        _CHILD_BOOTSTRAP,
-        str(os.getpid()),
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        env={**os.environ, rollout_limits.SCOPE_ENV_VAR: rollout_limits.current_scope()},
-    )
+    env = {**os.environ, rollout_limits.SCOPE_ENV_VAR: rollout_limits.current_scope()}
+    proc = None
+    if mode == "forkserver":
+        # imported here, since it imports this module for the processes it forks
+        from miles.rollout.agentic import forked_agent_function
+
+        proc = await forked_agent_function.fork_agent_process(fn, kwargs, env)
+    if proc is None:  # subproc, or a forkserver that cannot fork safely
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            _CHILD_BOOTSTRAP,
+            str(os.getpid()),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            env=env,
+        )
     try:
         await _send_call(proc, call)
         # not cancelled with the call, so reports from the agent's cancel cleanup (its teardown) still arrive
