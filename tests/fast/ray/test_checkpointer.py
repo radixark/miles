@@ -101,6 +101,29 @@ class TestPeriodicCheckpointer:
             await checkpointer.after_train(0)
         assert sentinel.exists()
 
+    async def test_a_sentinel_removed_during_the_save_does_not_fail_the_saved_rollout(self, tmp_path):
+        """A save takes minutes, in which an operator or a second run watching the path may remove the sentinel."""
+        sentinel = tmp_path / "save_now"
+        sentinel.touch()
+        saves = []
+
+        async def save_parts(rollout_id: int, force_sync: bool, save_subdir: str | None) -> None:
+            sentinel.unlink()
+            saves.append((rollout_id, force_sync, save_subdir))
+
+        checkpointer = PeriodicCheckpointer(
+            _args(tmp_path, save_trigger_sentinel=str(sentinel)),
+            save_parts=save_parts,
+            num_rollout_per_epoch=None,
+            trainers=[],
+            weights_exporter=None,
+        )
+
+        await checkpointer.after_train(0)
+
+        assert saves == [(0, True, None)]
+        assert not sentinel.exists()
+
     async def test_a_sentinel_that_appears_after_save_due_waits_for_the_next_rollout(self, tmp_path):
         """train_async settles the prefetch only when save_due says so; a save it did not settle for loses prompts."""
         sentinel = tmp_path / "save_now"

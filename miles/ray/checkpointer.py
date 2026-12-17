@@ -136,7 +136,8 @@ class PeriodicCheckpointer:
                 pin_saved=external_save,
             )
         if external_save:
-            os.remove(args.save_trigger_sentinel)
+            # the sentinel may already be gone: its writer can remove it during the save
+            Path(args.save_trigger_sentinel).unlink(missing_ok=True)
 
     async def engine_weights_export_dir(self, rollout_id: int) -> str | None:
         if not self.exports_engine_weights(rollout_id):
