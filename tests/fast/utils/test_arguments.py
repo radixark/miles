@@ -20,6 +20,7 @@ from tests.fast.fixtures.megatron_config_fixtures import encode_megatron_config,
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.backends.fsdp_utils.arguments import build_fsdp_parser
+from miles.backends.megatron_utils.arguments import set_default_megatron_args
 from miles.backends.megatron_utils.megatron_config import (
     MegatronConfig,
     MegatronTrainerConfig,
@@ -2036,6 +2037,36 @@ def test_dynamic_global_batch_size_requires_dynamic_batch_size():
         miles_validate_args(args)
 
 
+def test_async_staleness_rejects_two_dynamic_steps_even_if_the_static_batch_matches():
+    args = _parse_megatron_args(
+        DYNAMIC_BATCH_ARGS
+        + [
+            "--use-dynamic-global-batch-size",
+            "--dynamic-global-batch-steps",
+            "2",
+            "--fully-async",
+            "--async-submit-within-staleness",
+            "--max-weight-staleness",
+            "1",
+            "--n-samples-per-prompt",
+            "2",
+            "--global-batch-size",
+            "128",
+        ]
+    )
+    with pytest.raises(AssertionError, match="one optimizer step per rollout"):
+        miles_validate_args(args)
+
+
+def test_dynamic_global_batch_steps_require_rollout_trimming():
+    args = _parse_megatron_args(
+        DYNAMIC_BATCH_ARGS
+        + ["--use-dynamic-global-batch-size", "--dynamic-global-batch-steps", "2", "--disable-rollout-trim-samples"]
+    )
+    with pytest.raises(AssertionError, match="--disable-rollout-trim-samples"):
+        miles_validate_args(args)
+
+
 def test_shared_actor_critic_ppo_rejects_indep_dp():
     """Multi-cell PPO used to pass validation and fail only at the first training step's external-data assert."""
     args = _parse_megatron_args(["--advantage-estimator", "ppo", "--indep-dp"] + DYNAMIC_BATCH_ARGS)
@@ -2343,6 +2374,20 @@ class TestRowsWithoutGradientValidation:
 
         assert args.enable_sample_ownership_checker
         assert not args.sample_without_loss_has_no_gradient
+
+    @pytest.mark.parametrize("mode", ["raw", "bridge"])
+    def test_omitted_router_loss_flags_still_drop_rows_without_loss(self, mode):
+        """Bridge mode leaves an omitted router-loss flag None for the provider to fill, and the checks run on those
+        args, so they must read None as no router loss, as they read the raw path's Megatron defaults."""
+        args = get_megatron_arg_parser().parse_args(
+            ["--megatron-to-hf-mode", mode, "--num-rollout", "1"] + DYNAMIC_BATCH_ARGS + REQUIRED_ARGS
+        )
+        _set_megatron_parallel_sizes(args)
+        set_default_megatron_args(args)
+
+        miles_validate_args(args)
+
+        assert args.sample_without_loss_has_no_gradient
 
 
 class TestMtpTrainingValidation:
@@ -3883,6 +3928,10 @@ class TestValidateSkipActorForwardOnly:
 
     def test_zero_moe_input_jitter_passes(self):
         validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(moe_input_jitter_eps=0.0))
+
+    def test_an_omitted_load_balancing_type_passes(self):
+        # miles leaves an omitted --moe-router-load-balancing-type None in bridge mode.
+        validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(moe_router_load_balancing_type=None))
 
     def test_tis_configuration_passes(self):
         validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(use_tis=True))

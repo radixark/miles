@@ -117,7 +117,7 @@ class TestPostprocessRolloutData:
 
     def test_dynamic_batch_size_with_two_steps_trims_to_two_global_batches(self):
         args = make_args(
-            global_batch_size=64,
+            global_batch_size=None,
             disable_rollout_trim_samples=False,
             use_dynamic_global_batch_size=True,
             dynamic_global_batch_steps=2,

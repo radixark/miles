@@ -36,14 +36,15 @@ def postprocess_rollout_data(
         )
 
     if not args.disable_rollout_trim_samples and not is_compact:
-        global_batch_size = args.global_batch_size
-        num_steps = len(data) // global_batch_size
         if args.use_dynamic_global_batch_size:
             logger.info(f"Collected {len(data)} samples from rollout to train with dynamic global batch size")
             global_batch_size, num_steps = _compute_dynamic_global_batch(
                 args, train_parallel_config=train_parallel_config, num_samples=len(data)
             )
             metadata["dynamic_global_batch_size"] = global_batch_size
+        else:
+            global_batch_size = args.global_batch_size
+            num_steps = len(data) // global_batch_size
 
         # the trainer runs one step per global batch it receives, so keep exactly num_steps of them
         trim_len = num_steps * global_batch_size

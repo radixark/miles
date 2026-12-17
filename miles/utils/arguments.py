@@ -36,6 +36,7 @@ from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
 from miles.router.backend import RouterKind
+from miles.router.dynamo.arguments import validate_frontend_args as validate_dynamo_frontend_args
 from miles.router.dynamo.arguments import validate_rollout_args as validate_dynamo_rollout_args
 from miles.utils.args.checkpointer_args import prepare_checkpointer_args
 from miles.utils.args.configs.data import DataConfig
@@ -448,6 +449,7 @@ def parse_args_and_get_parser(
     backend_values = {name: value for name, value in vars(args).items() if name in training_backend_arg_names}
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
     sglang, sglang_scaling = SglangConfig.parse_args(args)
+    validate_dynamo_frontend_args(args, sglang=sglang)
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
     _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
     check_output_store_args(args, sglang=sglang, megatron=raw_megatron)
@@ -1694,6 +1696,9 @@ def miles_validate_args(args):
             "a fixed --global-batch-size already sets the number of steps per rollout"
         )
         assert not args.multi_lora, "--dynamic-global-batch-steps is not supported with multi-LoRA"
+        assert (
+            not args.disable_rollout_trim_samples
+        ), "--dynamic-global-batch-steps requires rollout trimming, which --disable-rollout-trim-samples bypasses"
 
     if args.use_dynamic_global_batch_size and not args.multi_lora:
         assert args.use_dynamic_batch_size, (
@@ -2202,8 +2207,9 @@ def miles_validate_args(args):
             args.fully_async and args.max_weight_staleness is not None and args.max_weight_staleness >= 0
         ), "--async-submit-within-staleness requires --fully-async and --max-weight-staleness >= 0"
         assert args.update_weights_interval == 1 and (
-            (args.use_dynamic_global_batch_size and args.dynamic_global_batch_steps == 1)
-            or args.global_batch_size == args.rollout_batch_size * args.n_samples_per_prompt
+            args.dynamic_global_batch_steps == 1
+            if args.use_dynamic_global_batch_size
+            else args.global_batch_size == args.rollout_batch_size * args.n_samples_per_prompt
         ), (
             "--async-submit-within-staleness requires one weight version per step: --update-weights-interval 1 and "
             "one optimizer step per rollout"
@@ -2433,7 +2439,7 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
             ("--moe-router-force-biased", args.moe_router_force_biased is not None),
             (
                 "--moe-router-load-balancing-type sinkhorn",
-                "sinkhorn" in args.moe_router_load_balancing_type,
+                "sinkhorn" in (args.moe_router_load_balancing_type or ()),
             ),
             ("--use-rollout-entropy", args.use_rollout_entropy),
             # only the forward-only pass scores the rows left out of training

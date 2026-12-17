@@ -84,4 +84,6 @@ jobs:
       ref: ${{ needs.plan.outputs.ref }}
       cadence: ${{ inputs.cadence }}
       raw_labels: ${{ inputs.raw_labels }}
-    secrets: inherit
+    secrets:
+      WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
+      NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}

@@ -906,6 +906,8 @@ def train(
     if parallel_state.indep_dp.size > 1:
         assert num_steps_per_rollout == 1, "indep_dp is incompatible with num_steps_per_rollout>1 currently"
 
+    train_step_log_function = _load_train_step_log_function(args)
+
     # Run training iterations till done.
     for step_id in range(num_steps_per_rollout):
 
@@ -954,6 +956,20 @@ def train(
 
                     check_mtp_loss(mtp_depth_losses[0])
 
+        # On every rank and every step, since the function may run collectives; the rank that logs the step logs what
+        # it adds.
+        log_function_metrics: dict[str, float] = {}
+        if train_step_log_function is not None:
+            train_step_log_function(
+                rollout_id,
+                step_id,
+                model,
+                optimizer,
+                opt_param_scheduler,
+                num_microbatches[step_id],
+                log_function_metrics,
+            )
+
         # per train step log.
         if (train_step_outcome == TrainStepOutcome.NORMAL) and is_first_replica_megatron_main_rank():
             accumulated_step_id = compute_accumulated_step_id(
@@ -974,6 +990,13 @@ def train(
             if not disable_optimizer:
                 for param_group_id, param_group in enumerate(optimizer.param_groups):
                     extra_metrics[f"lr-pg_{param_group_id}"] = opt_param_scheduler.get_lr(param_group)
+            if clash := log_function_metrics.keys() & (
+                loss_dict.keys() | extra_metrics.keys() | {"grad_norm", "step"}
+            ):
+                raise ValueError(
+                    f"--custom-megatron-train-step-log-function-path logged metrics miles logs: {sorted(clash)}"
+                )
+            extra_metrics.update(log_function_metrics)
 
             log_dict = log_train_step(
                 args=args,
@@ -1010,6 +1033,21 @@ def train(
         optimizer.offload_optimizer_state_for_forward()
 
     return train_step_outcome
+
+
+def _load_train_step_log_function(args: TrainerConfig) -> Callable[..., None] | None:
+    if (x := args.custom_megatron_train_step_log_function_path) is None:
+        return None
+    from miles.utils.args.custom_view import compute_custom_function_config
+    from miles.utils.function_registry import load_function
+
+    log_function = load_function(x)
+    fn_args = compute_custom_function_config(args, x)
+
+    def call(rollout_id: int, step_id: int, *operands: object) -> None:
+        log_function(rollout_id, step_id, fn_args, *operands)
+
+    return call
 
 
 def save(
