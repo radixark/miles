@@ -29,11 +29,16 @@ def frontend_launch(
     return argv
 
 
-def frontend_env(
-    config: DynamoConfig,
-    *,
-    inherited_env: Mapping[str, str],
-) -> dict[str, str]:
+def frontend_command(config: DynamoConfig, *, address: Address, interpreter_prefix: Sequence[str]) -> list[str]:
+    removals = [arg for key, value in _frontend_env_overrides(config).items() if value is None for arg in ("-u", key)]
+    return ["env", *removals, *frontend_launch(config, address=address, interpreter_prefix=interpreter_prefix)]
+
+
+def frontend_env(config: DynamoConfig) -> dict[str, str]:
+    return {key: value for key, value in _frontend_env_overrides(config).items() if value is not None}
+
+
+def _frontend_env_overrides(config: DynamoConfig) -> dict[str, str | None]:
     managed = {
         # Listener addresses arrive via argv after worker port allocation.
         "DYN_HTTP_HOST": None,
@@ -45,7 +50,7 @@ def frontend_env(
     }
     if config.frontend.router_mode is not None:
         managed["DYN_ROUTER_MODE"] = config.frontend.router_mode
-    return runtime_env(config, inherited_env=inherited_env, options=config.frontend, managed_env=managed)
+    return runtime_env_overrides(config, options=config.frontend, managed_env=managed)
 
 
 def runtime_env(

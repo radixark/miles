@@ -36,6 +36,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           submodules: true
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -72,6 +73,7 @@ jobs:
           ref: ${{ github.sha }}
           path: .ci-actions
           sparse-checkout: .github/actions
+          persist-credentials: false
 
       - name: Install uv
         if: ${{ inputs.plan_already_resolved || steps.plan.outputs.has_tests == 'true' }}
@@ -93,6 +95,7 @@ jobs:
           repository: sgl-project/sglang
           ref: ${{ steps.resolve-refs.outputs.ci_sglang_pr }}
           path: sglang
+          persist-credentials: false
 
       - name: Checkout Megatron-LM
         if: ${{ inputs.plan_already_resolved || steps.plan.outputs.has_tests == 'true' }}
@@ -101,6 +104,7 @@ jobs:
           repository: radixark/Megatron-LM
           ref: ${{ steps.resolve-refs.outputs.ci_megatron_pr }}
           path: Megatron-LM
+          persist-credentials: false
 
       - name: Install dependencies
         if: ${{ inputs.plan_already_resolved || steps.plan.outputs.has_tests == 'true' }}
