@@ -1,4 +1,4 @@
-"""Single-rank selected-layer training for models larger than the TPU's HBM.
+"""Single-rank test helper for selected layers that exceed one TPU device's memory.
 
 Keep optimizer parameters on CPU. Only one deterministic stage's compute weights are
 live at a time. The decoder is bound to one packed batch because model-specific

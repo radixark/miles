@@ -5,7 +5,7 @@ import torch
 from torch import nn
 
 pytest.importorskip("torchtitan")
-from miles.backends.torchtitan_utils.models.streamed import Stage, StreamedDecoder  # noqa: E402
+from tests.manual.tpu.selected.streamed import Stage, StreamedDecoder  # noqa: E402
 
 
 def _model(stages, **kwargs):

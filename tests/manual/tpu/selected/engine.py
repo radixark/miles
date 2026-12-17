@@ -4,10 +4,10 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import torch
+from streamed import Stage, StreamedDecoder
 from torchtitan.components.optim.optimizer import BaseOptimizer
 
 from miles.backends.torchtitan_utils import config as c
-from miles.backends.torchtitan_utils.models.streamed import Stage, StreamedDecoder
 from miles.platforms import current_platform
 
 
