@@ -9,6 +9,7 @@ import pytest
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
 from miles.utils import async_utils
@@ -81,6 +82,9 @@ def _make_updater(
     pause_generation_mode: str = "retract",
     begin_sync_result: bool = True,
     weight_update_ft: bool = False,
+    placement: WeightUpdatePlacement | None = None,
+    yields_rank_local_experts: bool = False,
+    **config_overrides,
 ) -> WeightUpdater:
     begin_sync_versions: list[int] = []
 
@@ -110,7 +114,10 @@ def _make_updater(
         finalize=MagicMock(),
         after_engines_resumed=MagicMock(),
     )
-    iterator = MagicMock()
+    iterator = MagicMock(
+        placement=placement or WeightUpdatePlacement(gather_pp=True),
+        yields_rank_local_experts=yields_rank_local_experts,
+    )
     iterator.iter_hf_weights.return_value = iter([])
     args = TrainerConfig.model_construct(
         pause_generation_mode=pause_generation_mode,
@@ -120,6 +127,7 @@ def _make_updater(
         fully_async=False,
         colocate=True,
         update_weight_transfer_mode="broadcast",
+        **config_overrides,
     )
     with patch(f"{_UPDATER_MODULE}.get_weight_transfer_protocol", return_value=protocol):
         return WeightUpdater(
@@ -384,3 +392,16 @@ def test_weight_sync_keeps_the_global_selector_with_group_overrides(
     begins = [kwargs for _, name, kwargs in calls if name == "begin_weight_update"]
     assert len(begins) == _ENGINE_COUNT
     assert all(kwargs["selector"] == selector for kwargs in begins)
+
+
+@pytest.mark.parametrize("gather_ep,buckets_sent", [(True, 0), (False, 1)])
+def test_a_rank_that_does_not_send_gathered_tensors_still_sends_the_experts_only_it_holds(gather_ep, buckets_sent):
+    """Without the EP gather a bucket on a non-sender rank is that rank's own experts; dropping it would lose them."""
+    updater = _make_updater(_make_engines([]))
+    updater.protocol.is_sender = False
+    updater._hf_weight_iterator.placement = SimpleNamespace(gather_pp=False, gather_ep=gather_ep)
+    updater._hf_weight_iterator.iter_hf_weights.return_value = iter([[("experts.0.weight", MagicMock())]])
+
+    _run(updater, rank=1)
+
+    assert updater.protocol.send_bucket.call_count == buckets_sent

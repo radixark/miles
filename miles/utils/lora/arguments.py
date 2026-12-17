@@ -18,6 +18,7 @@ from miles.utils.hf_utils.config import load_hf_config
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
 from miles.utils.lora.hf_lora_targets import (
     LORA_TARGET_GROUPS,
+    assert_unembed_lora_is_supported,
     exclude_hf_lora_targets,
     expand_hf_lora_targets,
     expand_packed_hf_lora_targets,
@@ -75,6 +76,8 @@ def validate_lora_args(args):
     assert args.lora_rank > 0, "LoRA requires a positive --lora-rank, including when loading an adapter"
     hf_config = load_hf_config(args.hf_checkpoint)
     args.hf_lora_targets = _resolve_lora_targets(args, hf_config)
+    if not args.debug_rollout_only:
+        assert_unembed_lora_is_supported(args.hf_lora_targets, hf_config.to_dict())
     args.lora_adapter_targets = list(args.hf_lora_targets)
     if args.lora_adapter_path is not None and not args.debug_rollout_only:
         _validate_megatron_bridge_source(args)
@@ -341,7 +344,7 @@ def _resolve_lora_targets(args, hf_config) -> list[str]:
         )
     else:
         layout = get_hf_lora_targets(hf_config.to_dict())
-        hf_targets = exclude_hf_lora_targets(expand_hf_lora_targets(targets, layout), exclusions)
+        hf_targets = exclude_hf_lora_targets(expand_hf_lora_targets(targets, layout), exclusions, reject_partial=True)
     return hf_targets
 
 
@@ -390,14 +393,10 @@ def validate_multi_lora_args(args: Any) -> None:
         "Multi-LoRA requires --sglang-tokenizer-worker-num 1: dynamic adapter loading "
         "requires a single tokenizer-side LoRA registry."
     )
-    assert not sglang_attention_dp_enabled(
-        attn_dp_size=args.sglang_attn_dp_size,
-        enable_dp_attention=getattr(args, "sglang_enable_dp_attention", False),
-        dp_size=args.sglang_dp_size,
-    ), (
+    assert not sglang_attention_dp_enabled(attn_dp_size=args.sglang_attn_dp_size), (
         "Multi-LoRA cannot run on SGLang attention DP: SGLang serves only pinned adapters there, and a pinned "
         "adapter is never evicted, so the engine could not swap adapters through its LoRA slots. "
-        "Drop --sglang-attn-dp-size / --sglang-enable-dp-attention for multi-LoRA."
+        "Drop --sglang-attn-dp-size for multi-LoRA."
     )
     assert not args.calculate_per_token_loss, (
         "Multi-LoRA normalizes each sample by its adapter batch "

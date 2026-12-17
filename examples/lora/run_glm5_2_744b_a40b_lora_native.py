@@ -9,7 +9,7 @@ native provider.
 
 DSA notes carried over from the bridge script: the kernel backend dictates the
 query layout (tilelang => thd, megatron => bshd), both forbid
---use-dynamic-batch-size, and serving needs the nsa attention backend with
+--use-dynamic-batch-size, and serving needs the dsa attention backend with
 flashmla_sparse kernels.
 
 Usage:

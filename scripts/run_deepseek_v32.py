@@ -186,11 +186,7 @@ def _execute_train(args: ScriptArgs):
         hf_checkpoint = f"{args.model_dir}/{args.model_name}"
     ckpt_args = f"--hf-checkpoint {hf_checkpoint}/ " f"--ref-load {ref_load_path} " f"--load {load_save_path} "
     if not args.no_save:
-        ckpt_args += (
-            f"--save {load_save_path} "
-            f"--save-interval {2 if args.mode == 'debug_minimal' else 20} "
-            f"--save-retain-interval {2 if args.mode == 'debug_minimal' else 20} "
-        )
+        ckpt_args += f"--save {load_save_path} " f"--save-interval {2 if args.mode == 'debug_minimal' else 20} "
 
     rollout_args = (
         f"--prompt-data {args.data_dir}/dapo-math-17k/dapo-math-17k.jsonl "
@@ -328,7 +324,7 @@ def _execute_train(args: ScriptArgs):
 
             sglang_args = (
                 "--sglang-mem-fraction-static 0.8 "
-                "--sglang-attention-backend nsa "
+                "--sglang-attention-backend dsa "
                 "--sglang-dsa-decode-backend flashmla_sparse "
                 "--sglang-dsa-prefill-backend flashmla_sparse "
                 "--sglang-kv-cache-dtype bf16 "
@@ -347,8 +343,7 @@ def _execute_train(args: ScriptArgs):
                     "--sglang-fp8-gemm-backend flashinfer_trtllm "
                     "--sglang-moe-runner-backend flashinfer_trtllm_routed "
                     f"--sglang-tp-size {sglang_world_size} "
-                    f"--sglang-dp-size {sglang_world_size} "
-                    "--sglang-enable-dp-attention "
+                    f"--sglang-attn-dp-size {sglang_world_size} "
                     "--sglang-enable-dp-lm-head "
                     # f"--sglang-max-running-requests {sglang_world_size * sglang_decode_max_bs // sglang_attn_tp_size} "
                     # f"--sglang-chunked-prefill-size {sglang_world_size * sglang_decode_max_bs} "
@@ -402,8 +397,7 @@ matchers:
                     f"--rollout-num-gpus-per-engine {sglang_world_size} "
                     f"--sglang-moe-runner-backend {sglang_moe_runner_backend} "
                     f"--sglang-tp-size {sglang_world_size} "
-                    f"--sglang-dp-size {sglang_world_size} "
-                    "--sglang-enable-dp-attention "
+                    f"--sglang-attn-dp-size {sglang_world_size} "
                     "--sglang-enable-dp-lm-head "
                     # f"--sglang-max-running-requests {sglang_world_size * sglang_decode_max_bs // sglang_attn_tp_size} "
                     # f"--sglang-chunked-prefill-size {sglang_world_size * sglang_decode_max_bs} "

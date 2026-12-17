@@ -212,6 +212,38 @@ def test_mla_with_dsa_caps_keys_at_topk_and_charges_the_indexer_only_where_it_ru
     assert per_layer(flops, 1).indexer_per_token == 0
 
 
+def test_glm5_next_indexed_attention_is_sized_as_deepseek_sparse_attention():
+    """transformers loads GLM-5.3-Flash's DSA layers as indexed_attention; MFU used to fail on that name."""
+    glm53_flash = dict(
+        model_type="glm5_next_text",
+        hidden_size=4096,
+        num_attention_heads=64,
+        q_lora_rank=1536,
+        kv_lora_rank=512,
+        qk_nope_head_dim=256,
+        qk_rope_head_dim=0,
+        v_head_dim=256,
+        head_dim=0,
+        intermediate_size=12288,
+        num_hidden_layers=4,
+        vocab_size=154880,
+        index_topk=2048,
+        index_n_heads=32,
+        index_head_dim=128,
+        index_kpool=4,
+        indexer_types=["full"] * 4,
+        linear_attn_config={"num_heads": 64, "head_dim": 128, "short_conv_kernel_size": 4, "kda_layers": [0, 1, 2]},
+    )
+    as_loaded = model_flops_from_hf_config(
+        config(**glm53_flash, layer_types=["linear_attention"] * 3 + ["indexed_attention"])
+    )
+    as_on_disk = model_flops_from_hf_config(
+        config(**glm53_flash, layer_types=["linear_attention"] * 3 + ["deepseek_sparse_attention"])
+    )
+    assert as_loaded == as_on_disk
+    assert per_layer(as_loaded, 3).indexer_per_token > 0
+
+
 def test_kda_layers_are_one_indexed_and_mla_fills_the_rest():
     kimi_linear = config(
         model_type="kimi_linear",
@@ -466,3 +498,30 @@ def test_a_model_without_an_indexer_trains_at_three_forwards():
     assert flops.train_flops([4096, 8192]) == pytest.approx(3 * flops.fwd_flops([4096, 8192]))
     assert not flops.has_indexers
     assert released_model_flops("deepseek-ai/DeepSeek-V3.2-Exp").has_indexers
+
+
+def test_kimi_k31_dsa_config_sizes_sparse_mla_and_frozen_indexer():
+    with open(hf_hub_download("moonshotai/Kimi-K3", "config.json")) as f:
+        k3_cfg = json.load(f)
+    k31_cfg = json.loads(json.dumps(k3_cfg))
+    k31_cfg["text_config"]["dsa_config"] = {
+        "dsa_layers": [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 93],
+        "index_topk": 2048,
+        "index_num_heads": 32,
+        "index_head_dim": 128,
+        "index_skip_topk_offset": 1,
+    }
+    k3_flops = model_flops_from_hf_config(k3_cfg)
+    k31_flops = model_flops_from_hf_config(k31_cfg)
+
+    assert not k3_flops.has_indexers
+    assert k31_flops.has_indexers
+    assert per_layer(k31_flops, 0) == per_layer(k3_flops, 0)
+    mla_per_key = per_layer(k3_flops, 3).key_terms[0].flops_per_key
+    assert per_layer(k31_flops, 3).key_terms == (
+        KeyTerm(mla_per_key, cap=2048),
+        KeyTerm(2 * 32 * 128, pool=1, indexer=True),
+    )
+    assert k31_flops.fwd_flops([131072]) < k3_flops.fwd_flops([131072])
+    assert k31_flops.train_flops([131072]) < 3 * k31_flops.fwd_flops([131072])
+    assert k31_flops.train_flops([131072], trains_indexers=True) == pytest.approx(3 * k31_flops.fwd_flops([131072]))

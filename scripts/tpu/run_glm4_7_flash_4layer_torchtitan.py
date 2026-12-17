@@ -9,12 +9,14 @@ healthy only once `train` joins.
 scripts/tpu/README.md describes the environment both expect.
 
 Args:
-  --recipe: smoke (3 short rollouts), bench (4 full-shape rollouts, no eval) or full.
+  --recipe: smoke (3 short rollouts), bench (4 full-shape rollouts, no eval), full, or two_step (2 rollouts and
+    2 training steps).
   --model-dir / --data-dir: directories holding GLM-4.7-Flash and its 4-layer cut / dapo-math-17k and aime-2024.
   --sglang-port: port of the sglang server `train` connects to.
   --kv-cache-dtype: the engine's KV cache dtype; bfloat16 (default) or fp8_e4m3 for capacity.
   --sglang-env-script: sglang-torchtpu's environment script, sourced before the server starts.
   --slice-port-base: first of the 9 local ports the shared slice uses (8 slice builders, 1 store).
+  --rollout-fp8 / --train-fp8 / --titan-fp8-recipe: channelwise W8A8 FP8 on sglang and/or the trainer.
   --extra-args: more train.py flags, appended last.
 
 Examples:
@@ -41,8 +43,9 @@ MODEL = TitanTpuModel(
     name=f"{_FULL_MODEL}-{_NUM_LAYERS}layer",
     titan_model_name="glm4_moe_lite",
     titan_model_flavor=f"{_NUM_LAYERS}layer",
-    # the direct tracer fails a torch_tpu argument check compiling the MLA backend and aborts the engine
-    sglang_args="--ep-size 4 --attention-backend pallas_tpu_mla --tpu-compile-tracer dynamo ",
+    sglang_args="--ep-size 4 --attention-backend pallas_tpu_mla ",
+    # under the direct tracer the engine refuses weight updates: its programs bind MLA's w_kc and w_vc
+    compile_tracer="dynamo",
     # ICI sends each engine rank its own experts, so the trainer must know the engine runs one EP rank per device
     train_args="--sglang-ep-size 4 ",
 )

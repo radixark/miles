@@ -25,8 +25,12 @@ def is_lora_enabled(args: Namespace) -> bool:
 
 
 def exports_hf_snapshots(args: Namespace) -> bool:
-    """The trainer writes HF snapshots: --save-hf and eval snapshots."""
-    return args.save_hf is not None or (args.eval_uses_snapshots and args.eval_hf_dir is not None)
+    """The trainer writes HF snapshots: --save-hf, eval snapshots and weight-update replay checks."""
+    return (
+        args.save_hf is not None
+        or (args.eval_uses_snapshots and args.eval_hf_dir is not None)
+        or args.check_weight_update_replay_dir is not None
+    )
 
 
 def reads_adapter_slots(args: Namespace, save: str | None) -> bool:
@@ -53,7 +57,9 @@ def _sglang_updates_adapters_in_place() -> bool:
     # local: this module is imported where SGLang is not installed
     from sglang.srt.managers import io_struct
 
-    return hasattr(io_struct, "RegisterLoRAAdapterReqInput")
+    return hasattr(
+        io_struct, "RegisterLoRAAdapterReqInput"
+    )  # config-access-exempt: only sglang-miles registers adapters
 
 
 def installed_sglang_is_upstream() -> bool:

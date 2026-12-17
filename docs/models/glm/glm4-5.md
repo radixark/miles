@@ -101,8 +101,7 @@ Neither launcher enables `--use-rollout-routing-replay` by default. `run_glm45_3
 ```bash
 --rollout-num-gpus-per-engine 32
 --sglang-mem-fraction-static 0.7
---sglang-enable-dp-attention
---sglang-dp-size 4
+--sglang-attn-dp-size 4
 --sglang-ep-size 32
 --sglang-enable-dp-lm-head
 --sglang-moe-dense-tp-size 1

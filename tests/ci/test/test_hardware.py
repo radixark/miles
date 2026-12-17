@@ -117,6 +117,8 @@ def test_absorb_false_never_leaves_the_home_stage():
         # Narrower stages use one of the two Blackwell half-node runners.
         ("stage-b-2-gpu-h200", "blackwell", "stage-c-4-gpu-b200"),
         ("stage-c-4-gpu-h200", "blackwell", "stage-c-4-gpu-b200"),
+        # The Kubernetes stage is as wide as its Ray siblings and must never absorb their tests.
+        ("stage-c-8-gpu-b200", "hopper", "stage-c-8-gpu-h100"),
     ],
 )
 def test_target_stage(home, arch, expected):

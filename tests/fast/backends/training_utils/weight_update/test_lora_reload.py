@@ -131,7 +131,7 @@ def test_a_failed_load_raises(reload_protocol):
 def test_only_upstream_sglang_colocated_lora_reloads_the_adapter(monkeypatch, in_place):
     """sglang-miles refreshes a served adapter in place (register_lora_adapter); upstream SGLang cannot, so a
     colocated LoRA run there must take the reload sync, and every other run keeps its sync."""
-    from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol
+    from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
     from miles.utils.lora import utils as lora_utils
 
     monkeypatch.setattr(lora_utils, "_sglang_updates_adapters_in_place", lambda: in_place)
@@ -140,11 +140,11 @@ def test_only_upstream_sglang_colocated_lora_reloads_the_adapter(monkeypatch, in
     assert not lora_utils.lora_sync_reloads_adapter(Namespace(colocate=False, **lora))
     assert not lora_utils.lora_sync_reloads_adapter(Namespace(colocate=True, **{**lora, "lora_train_only": True}))
 
-    chosen = []
-    monkeypatch.setattr(lora_reload, "UpdateLoraFromTensorsReload", lambda args: chosen.append("reload"))
-    monkeypatch.setattr(cuda_ipc, "UpdateWeightFromTensor", lambda args: chosen.append("in_place"))
-    get_weight_transfer_protocol(Namespace(update_weight_transfer_mode="broadcast", colocate=True, **lora))
-    assert chosen == ["in_place" if in_place else "reload"]
+    args = Namespace(
+        update_weight_transfer_mode="broadcast", custom_weight_transfer_protocol_path=None, colocate=True, **lora
+    )
+    chosen = get_weight_transfer_protocol_class(args)
+    assert chosen is (cuda_ipc.UpdateWeightFromTensor if in_place else UpdateLoraFromTensorsReload)
 
 
 @pytest.mark.parametrize("in_place", [True, False])

@@ -10,6 +10,8 @@ pytest.importorskip("torchtitan")
 
 from tests.fast.backends.inkling2_tiny import TEXT_CONFIG, model_config, random_model  # noqa: E402
 
+from miles.backends.torchtitan_utils.models.inkling2 import layers  # noqa: E402
+
 _PROJECTIONS = [
     f"attn.{p}.weight" for p in ("wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "attn_sink_proj", "wo_ud")
 ]
@@ -168,3 +170,38 @@ def test_row_norm_projection_restores_the_norms_recorded_at_the_first_call(tmp_p
     torch.testing.assert_close(projected.norm(dim=-1), before["wq"])
     torch.testing.assert_close(experts.norm(dim=-1), before["experts"])
     assert torch.equal(untouched, untouched_after_step)
+
+
+@pytest.mark.parametrize("with_partial", [False, True])
+def test_block_attn_res_chunking_preserves_outputs_and_gradients(monkeypatch, with_partial):
+    tokens, dim = 11, 16
+    inputs = [torch.randn(tokens, dim, requires_grad=True) for _ in range(3)]
+    query = torch.randn(dim, requires_grad=True)
+    addend = torch.randn_like(inputs[0], requires_grad=True) if with_partial else None
+    params = [*inputs, query] + ([addend] if with_partial else [])
+    grad = torch.randn_like(inputs[0])
+
+    def run():
+        blocks = inputs[:-1] if with_partial else inputs
+        partial = inputs[-1] if with_partial else None
+        out = layers.block_attn_res(blocks, partial, query, partial_addend=addend)
+        return out, torch.autograd.grad(out, params, grad)
+
+    expected = run()
+    monkeypatch.setattr(layers, "_MAX_BMM_ELEMENTS", 4 * len(inputs) * dim)
+    torch.testing.assert_close(run(), expected)
+
+
+def test_long_block_attn_res_keeps_each_stack_within_int32(monkeypatch):
+    sources = [torch.empty(187000, 2304, device="meta") for _ in range(5)]
+    query = torch.empty(2304, device="meta")
+    sizes = []
+    mix = layers._mix_residuals
+
+    def checked_mix(chunk, query, addend):
+        sizes.append(sum(source.numel() for source in chunk))
+        return mix(chunk, query, addend)
+
+    monkeypatch.setattr(layers, "_mix_residuals", checked_mix)
+    assert layers.block_attn_res(sources, None, query).shape == sources[0].shape
+    assert len(sizes) == 2 and max(sizes) < 2**31

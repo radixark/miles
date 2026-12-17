@@ -40,6 +40,16 @@ class UpdateLoraFromTensorsReload(UpdateWeightFromTensor):
     """Upstream SGLang (lora_sync_reloads_adapter): every sync replaces the served adapter with the trainer's."""
 
     use_weight_update_session = False
+    supports_sender_failover = False
+
+    @classmethod
+    def validate_args(cls, args: Namespace) -> None:
+        upstream = "upstream SGLang has no in-place adapter update, so each sync reloads the served adapter"
+        assert not args.multi_lora, f"{upstream}: it serves one adapter, not multi-LoRA"
+        assert args.lora_base_cpu_backup, f"{upstream} and sends no base weights: it needs --lora-base-cpu-backup"
+        assert not args.check_weight_update_equal, f"{upstream}: --check-weight-update-equal rewrites the base"
+        # SGLang's unload waits until no request holds the adapter; a request kept across the sync would hang it
+        assert not args.partial_rollout, f"{upstream}: no request may span a sync, so no --partial-rollout"
 
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)

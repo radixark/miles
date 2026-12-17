@@ -98,7 +98,7 @@ def execute():
     teacher_process = None
 
     # Restrict CUDA_VISIBLE_DEVICES to training GPUs before Ray starts
-    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(train_gpus)
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(train_gpus)  # backend-parity-exempt: ray start reads it
 
     def launch_teacher():
         nonlocal teacher_process

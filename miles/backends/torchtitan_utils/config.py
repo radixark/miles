@@ -4,7 +4,8 @@ import inspect
 import logging
 import os
 import tempfile
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, fields
 from pathlib import Path
 from types import ModuleType
 
@@ -16,22 +17,32 @@ from torchtitan.components.optim import AdamW, DistMuon, LRSchedulersContainer, 
 from torchtitan.config import TrainingConfig
 from torchtitan.config.configs import DebugConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.transform import ContextParallelTransform
+from torchtitan.config.transform import ContextParallelTransform, TokenDispatcherTransform
 from torchtitan.config.transform.apply import transform_model_config_
 from torchtitan.distributed.activation_remat import FullActivationRematConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base import BaseModel
-from torchtitan.models.common.attention import FlexInnerAttention, GQAttention, InnerAttention, MLAAttention
+from torchtitan.models.common.activation import SwiGLU
+from torchtitan.models.common.attention import (
+    FlexInnerAttention,
+    GQAttention,
+    InnerAttention,
+    MLAAttention,
+    SlidingWindowFlexInnerAttention,
+)
 from torchtitan.models.common.attention.cp_attention import AllGatherKVFlexInnerAttention, Ulysses
 from torchtitan.models.common.attention.gdn import InnerGDN
 from torchtitan.models.common.linear import Linear
-from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.moe import MoE, RoutedExperts
 from torchtitan.models.common.multimodal import MultimodalModel
 
 from miles import platforms
-from miles.backends.torchtitan_utils import lora
+from miles.backends.torchtitan_utils import float8, lora
+from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
+from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_step_dir
 from miles.backends.torchtitan_utils.components import TiedCheckpointManager
+from miles.backends.torchtitan_utils.hf_weight_iterator import adapter_splits_experts_per_rank
 from miles.backends.torchtitan_utils.loss import RLLossAdapter
 from miles.backends.torchtitan_utils.trainer import TitanTrainer
 from miles.utils.args.runtime import TrainerConfig
@@ -74,10 +85,22 @@ def build_model_config(
         kwargs["hf_config"] = load_hf_config(hf_assets_path)
     model = builder(args.backend.titan_model_flavor, **kwargs)
     _disable_load_balancing(model)
+    if not platforms.current_platform.grouped_mm:
+        _use_neuron_routed_experts(model, seq_len=args.backend.seq_length)
+    if parallelism.expert_parallel_degree > 1 and not platforms.current_platform.dynamic_shapes:
+        dispatcher = TokenDispatcherTransform(
+            dispatcher=AllGatherTokenDispatcher, kwargs={"capacity_factor": args.backend.titan_moe_capacity_factor}
+        )
+        model = transform_model_config_(model, [dispatcher])
     if not platforms.current_platform.flex_attention:
         _replace_inner_attention(model)
         _check_gated_delta_runs_without_tp(model, tp=parallelism.tensor_parallel_degree)
     if parallelism.context_parallel_degree > 1:
+        if not platforms.current_platform.flex_attention and not platforms.IS_TPU:
+            raise NotImplementedError(
+                f"--context-parallel-size {parallelism.context_parallel_degree} is not supported on "
+                f"{platforms.current_platform.device_type}"
+            )
         if platforms.current_platform.flex_attention:
             cp_attention = {FlexInnerAttention: AllGatherKVFlexInnerAttention}
         else:
@@ -109,21 +132,29 @@ class _SegmentIdsConfig(InnerAttention.Config):
 
 
 class TpuFlashInnerAttention(InnerAttention):
-    """torchtitan's inner attention on miles.kernels.tpu; its metadata is each token's segment id."""
+    """torchtitan's inner attention on miles.kernels.tpu, causal or with a sliding window (`window_size` tokens, the
+    current one included); its metadata is each token's segment id, shared by the full and sliding-window layers."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(_SegmentIdsConfig):
+        window_size: int | None = None
+
         @property
         def is_full_attention(self) -> bool:
-            return True
+            return self.window_size is None
 
     def __init__(self, config: Config) -> None:
         super().__init__()
         # imported here, eagerly and on TPU only: it needs jax and torch_tpu, and registers its torch ops at import,
         # which a compiled region cannot trace
-        from miles.kernels.tpu.flash_attention import flash_attention
+        from miles.kernels.tpu import flash_attention
 
-        self.flash_attention = flash_attention
+        self.window_size = config.window_size
+        self.flash_attention = (
+            flash_attention.flash_attention
+            if config.window_size is None
+            else flash_attention.sliding_window_flash_attention(config.window_size)
+        )
 
     def forward(
         self,
@@ -148,6 +179,47 @@ class TpuFlashInnerAttention(InnerAttention):
             scale=scale,
         )
         return out.squeeze(0).transpose(0, 1)
+
+
+class NeuronFlashInnerAttention(InnerAttention):
+    """torchtitan's inner attention on the nkilib flash kernels; its metadata is each token's segment id."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(_SegmentIdsConfig):
+        @property
+        def is_full_attention(self) -> bool:
+            return True
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        # imported here, eagerly and on neuron only: it needs nkilib and torch_neuronx
+        from miles.kernels.neuron.flash_attention import packed_causal_attention
+
+        self.packed_causal_attention = packed_causal_attention
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        attention_metadata: torch.Tensor,
+        score_mod=None,
+        scale: float | None = None,
+        enable_gqa: bool = False,
+        out_transform=None,
+    ) -> torch.Tensor:
+        if score_mod is not None or out_transform is not None:
+            raise NotImplementedError("the Neuron flash attention takes no score_mod or out_transform")
+        # torchtitan passes [tokens, heads, dim]; the kernels take [heads, tokens, dim] and run GQA themselves
+        out_HTD, _ = self.packed_causal_attention(
+            q.transpose(0, 1),
+            k.transpose(0, 1),
+            v.transpose(0, 1),
+            attention_metadata,
+            scale if scale is not None else q.shape[-1] ** -0.5,
+        )
+        return out_HTD.transpose(0, 1)
 
 
 class UlyssesTpuFlashInnerAttention(Ulysses, TpuFlashInnerAttention):
@@ -256,12 +328,89 @@ class TpuGatedDeltaInnerAttention(InnerAttention):
         )
 
 
+class NeuronRoutedExperts(RoutedExperts):
+    """`RoutedExperts` on the NKI blockwise kernels (miles.kernels.neuron); the token dispatcher is not used.
+
+    Keeps torchtitan's `w13` [E, 2, F, D] / `w2` [E, D, F], so checkpoints, the HF adapter and weight sync are
+    unchanged; each forward copies them into the kernel's layout.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(RoutedExperts.Config):
+        def __post_init__(self) -> None:
+            RoutedExperts.Config.__post_init__(self)
+            if not isinstance(self.activation_fn, SwiGLU.Config) or self.output_postprocess is not None:
+                raise NotImplementedError("the NKI MoE kernels compute SwiGLU experts with no output postprocess")
+
+        @classmethod
+        def from_routed_experts(cls, config: RoutedExperts.Config) -> "NeuronRoutedExperts.Config":
+            return cls(
+                **{
+                    field.name: getattr(config, field.name)  # config-access-exempt: copies every dataclass field
+                    for field in fields(config)
+                }
+            )
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        # imported here, eagerly and on neuron only: it needs nkilib and torch_neuronx
+        from miles.kernels.neuron.routed_experts import routed_experts
+
+        self.routed_experts = routed_experts
+
+    def forward(
+        self,
+        x_TD: torch.Tensor,
+        topk_scores_TK: torch.Tensor,
+        topk_expert_ids_TK: torch.Tensor,
+        num_local_tokens_per_expert_E: torch.Tensor,
+        *,
+        padding_mask_T: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # padding rows are computed like real tokens, as RoutedExperts does
+        del num_local_tokens_per_expert_E, padding_mask_T
+        masked_scores_TE = torch.zeros(
+            x_TD.shape[0], self.w13.weight.shape[0], dtype=topk_scores_TK.dtype, device=topk_scores_TK.device
+        ).scatter(1, topk_expert_ids_TK.to(torch.int64), topk_scores_TK)
+        output_TD = self.routed_experts(
+            x_TD.bfloat16(),
+            masked_scores_TE,
+            self.w13.weight.bfloat16().permute(0, 3, 1, 2).contiguous(),
+            self.w2.weight.bfloat16().transpose(1, 2).contiguous(),
+            topk_expert_ids_TK.shape[1],
+        )
+        return output_TD.type_as(x_TD)
+
+
+# the NKI blockwise MoE kernels take a multiple of this many tokens a call
+_NEURON_MOE_TOKEN_MULTIPLE = 8192
+
+
+def _use_neuron_routed_experts(model: BaseModel.Config, *, seq_len: int) -> None:
+    for layer in model.layers:
+        for _, experts, parent, field_name in layer.traverse(RoutedExperts.Config, recurse=True):
+            # every microbatch pads to --seq-length (static shapes)
+            if seq_len % _NEURON_MOE_TOKEN_MULTIPLE:
+                raise ValueError(
+                    f"--seq-length {seq_len} must be a multiple of {_NEURON_MOE_TOKEN_MULTIPLE} for MoE on neuron: "
+                    "its MoE kernels take that many tokens a call"
+                )
+            setattr(parent, field_name, NeuronRoutedExperts.Config.from_routed_experts(experts))
+
+
 def _replace_inner_attention(model: BaseModel.Config) -> None:
     """Swap in inner attentions keyed on segment ids, for platforms without sparse FlexAttention or attn_gym."""
-    replacements: dict[type[InnerAttention.Config], type[InnerAttention.Config]] = {
-        FlexInnerAttention.Config: TpuFlashInnerAttention.Config,
-        InnerGDN.Config: TpuGatedDeltaInnerAttention.Config,
-    }
+    replacements: dict[type[InnerAttention.Config], Callable[[InnerAttention.Config], InnerAttention.Config]] = (
+        {
+            FlexInnerAttention.Config: lambda _: TpuFlashInnerAttention.Config(),
+            SlidingWindowFlexInnerAttention.Config: lambda inner: TpuFlashInnerAttention.Config(
+                window_size=inner.window_size
+            ),
+            InnerGDN.Config: lambda _: TpuGatedDeltaInnerAttention.Config(),
+        }
+        if platforms.IS_TPU
+        else {FlexInnerAttention.Config: lambda _: NeuronFlashInnerAttention.Config()}
+    )
     for layer in model.layers:
         for _, inner, parent, field_name in layer.traverse(InnerAttention.Config, recurse=True):
             # MLA wraps the attention kernel it runs
@@ -273,7 +422,7 @@ def _replace_inner_attention(model: BaseModel.Config) -> None:
                     f"on {platforms.current_platform.device_type} {type(inner).__qualname__} has no replacement; "
                     f"only {', '.join(c.__qualname__ for c in replacements)} do"
                 )
-            setattr(parent, field_name, replacement())
+            setattr(parent, field_name, replacement(inner))
 
 
 def _without_multimodal_encoders(model: BaseModel.Config) -> BaseModel.Config:
@@ -297,14 +446,6 @@ def _disable_load_balancing(model: BaseModel.Config) -> None:
     for _, moe, _, _ in model.traverse(MoE.Config):
         moe.router.aux_loss = None
         moe.freeze_expert_bias = True
-
-
-def _latest_step_dir(load_root: str, dump_subdir: str) -> str | None:
-    folder = os.path.join(load_root, "torchtitan", dump_subdir, "checkpoint")
-    if not os.path.isdir(folder):
-        return None
-    steps = [int(name.removeprefix("step-")) for name in os.listdir(folder) if name.startswith("step-")]
-    return os.path.join(folder, f"step-{max(steps)}") if steps else None
 
 
 def _parallelism_config(args: TrainerConfig) -> ParallelismConfig:
@@ -384,25 +525,28 @@ def _optim_config(args: TrainerConfig, model: BaseModel.Config, parallelism: Par
 
 
 def _checkpointer_config(args: TrainerConfig, *, dump_subdir: str, with_lora: bool) -> TiedCheckpointManager.Config:
-    resume_from = _latest_step_dir(args.backend.load, dump_subdir) if args.backend.load else None
+    resume_from = latest_torchtitan_step_dir(args.backend.load, dump_subdir)
     if with_lora:
         _assert_lora_not_resumed_by_checkpointer(args, dump_subdir, resume_from)
         resume_from = None
+    # torchtitan writes last-step saves synchronously
+    save_mode = dict(async_mode="async", interval=1) if args.backend.async_save else dict(async_mode="disabled")
     if resume_from is None:
         return TiedCheckpointManager.Config(
-            last_save_model_only=False, initial_load_model_only=True, initial_load_in_hf=True
+            last_save_model_only=False, initial_load_model_only=True, initial_load_in_hf=True, **save_mode
         )
     return TiedCheckpointManager.Config(
         last_save_model_only=False,
         initial_load_path=resume_from,
         initial_load_model_only=False,
         initial_load_in_hf=False,
+        **save_mode,
     )
 
 
 def _assert_lora_not_resumed_by_checkpointer(args: TrainerConfig, dump_subdir: str, load_step: str | None) -> None:
     # torchtitan's checkpointer resumes from the latest step dir under --save whatever initial_load_path says
-    save_step = args.backend.save and _latest_step_dir(args.backend.save, dump_subdir)
+    save_step = latest_torchtitan_step_dir(args.backend.save, dump_subdir)
     if save_step:
         raise ValueError(
             f"--save holds the torchtitan checkpoint {save_step}, which torchtitan's checkpointer would resume from "
@@ -441,6 +585,21 @@ def _prepare_blocks_for_compile(model: BaseModel.Config) -> None:
             linear.inplace_wgrad_accum = False
 
 
+def _tpu_sync_splits_experts(model: BaseModel.Config) -> bool:
+    """Whether ``model`` has routed experts whose state_dict_adapter splits them per rank."""
+    has_routed_experts = any(
+        True for layer in model.layers for _ in layer.traverse(RoutedExperts.Config, recurse=True)
+    )
+    if not has_routed_experts:
+        return False
+    adapter_cls = getattr(
+        type(model)._owner, "state_dict_adapter_cls", None
+    )  # config-access-exempt: model classes without HF checkpoint conversion omit state_dict_adapter_cls
+    if adapter_cls is None:
+        return False
+    return adapter_splits_experts_per_rank(adapter_cls(model, None))
+
+
 def build_trainer_config(
     args: TrainerConfig,
     *,
@@ -457,19 +616,43 @@ def build_trainer_config(
             "and offloading the trainer to the host between steps reallocates it"
         )
 
-    ties_embeddings = load_hf_config(hf_assets_path).tie_word_embeddings
+    params_on_device = args.backend.titan_params_on_device
+    hf_config = load_hf_config(hf_assets_path)
+    ties_embeddings = hf_config.tie_word_embeddings
     if ties_embeddings and args.backend.pipeline_model_parallel_size > 1:
         raise ValueError(
             "the checkpoint ties lm_head to the embedding, which torchtitan cannot do across pipeline "
             "stages: it would train a separate lm_head that the HF export then has no tensor to ship "
             "into. Use --pipeline-model-parallel-size 1 or an untied checkpoint."
         )
+    if args.backend.titan_fp8_recipe is not None:
+        quant_config = hf_config.to_dict().get("quantization_config")
+        if isinstance(quant_config, dict):
+            raise ValueError(
+                f"--hf-checkpoint {hf_assets_path} is pre-quantized "
+                f"(quant_method={quant_config.get('quant_method')!r}); --titan-fp8-recipe trains BF16 weights with "
+                "dynamic rowwise FP8 GEMMs and exports BF16 weights over ICI, so pass an unquantized BF16 checkpoint "
+                "(and serve it with --quantization fp8 --tpu-fp8-runtime channelwise)"
+            )
 
     parallelism = _parallelism_config(args)
     model = build_model_config(args, parallelism=parallelism, hf_assets_path=hf_assets_path)
+    if args.update_weight_transfer_mode == "tpu-sync" and _tpu_sync_splits_experts(model):
+        adapter_cls = type(model)._owner.state_dict_adapter_cls
+        raise ValueError(
+            f"tpu-sync weight transfer does not support {adapter_cls.__name__}: its state_dict_adapter splits "
+            "MoE routed experts per rank, so trainer ranks emit different HF weight manifests."
+        )
     model.enable_weight_tying = ties_embeddings
     if ties_embeddings:
         logger.info("Checkpoint ties lm_head to the embedding; excluding lm_head.weight from the HF export")
+    if args.backend.titan_fp8_recipe is not None:
+        float8.apply_float8_to_model_config(
+            model,
+            recipe_name=args.backend.titan_fp8_recipe,
+            filter_fqns=args.backend.titan_fp8_filter_fqns,
+            tp_degree=parallelism.tensor_parallel_degree,
+        )
     if with_lora:
         model = lora.convert_model_config(
             model,
@@ -492,6 +675,8 @@ def build_trainer_config(
         hf_assets_path=hf_assets_path,
         compile_backend=compile_backend,
         row_norm_projection=args.backend.titan_row_norm_projection,
+        true_on_policy=args.true_on_policy_mode,
+        params_on_device=params_on_device,
         output_dir=os.path.join(
             args.backend.save or tempfile.mkdtemp(prefix="miles-torchtitan-"), "torchtitan", dump_subdir
         ),
@@ -501,7 +686,7 @@ def build_trainer_config(
             max_context_length=args.backend.seq_length,
             mixed_precision_reduce=args.backend.titan_fsdp_reduce_dtype,
             steps=max(lr_total_steps, 1),
-            enable_cpu_offload=args.backend.optimizer_cpu_offload,
+            enable_cpu_offload=args.backend.optimizer_cpu_offload and not params_on_device,
             disable_cuda_graphs=True,
         ),
         optim=_optim_config(args, trained_model, parallelism),

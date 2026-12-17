@@ -5,7 +5,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from tests.fast.ray.rollout.conftest import make_args, track_server_cell
+from tests.fast.ray.rollout.conftest import make_args, make_serving_registry, track_server_cell
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.ray.rollout import server_cell as server_cell_module
@@ -81,7 +81,7 @@ class _RecordingRouterApiClient:
 class _RecordingApiClient:
     calls: list[tuple[str, dict]] = []
 
-    def __init__(self, server_url: str, api_key: str | None = None):
+    def __init__(self, server_url: str, api_key: str | None = None, admin_api_key: str | None = None):
         self.server_url = server_url
         self.api_key = api_key
 
@@ -100,7 +100,7 @@ class _ResultApiClient:
     results: dict[str, dict] = {}
     errors: dict[str, Exception] = {}
 
-    def __init__(self, server_url: str, api_key: str | None = None):
+    def __init__(self, server_url: str, api_key: str | None = None, admin_api_key: str | None = None):
         self.server_url = server_url
         self.api_key = api_key
 
@@ -115,6 +115,9 @@ class _ResultApiClient:
             "check_weights",
             dict(action=action, allow_quant_error=allow_quant_error, selector=selector, skip_list=skip_list),
         )
+
+    async def get_server_info(self):
+        return await self._record("get_server_info", {})
 
     async def _record(self, name: str, kwargs: dict):
         _ResultApiClient.calls.append((name, kwargs))
@@ -165,7 +168,7 @@ def _make_cell(
         ServerCell(
             args=make_args(**(args_overrides or {})),
             meta=_make_meta(**meta_overrides),
-            router_api_client=router or _RecordingRouterApiClient(),
+            serving_registry=make_serving_registry(router or _RecordingRouterApiClient()),
             provider=_StubProvider(),
         )
     )
@@ -629,6 +632,47 @@ class TestTick:
         await cell.tick()
 
         assert isinstance(cell._state, StatePendingWeights)
+
+
+class TestRoutedExpertsForcingCapability:
+    _FORCING = dict(use_rollout_routing_replay_forcing=True)
+
+    async def test_a_trained_engine_reporting_the_capability_joins_the_router(self, result_api_client):
+        result_api_client.results["get_server_info"] = {"routed_experts_forcing": {"version": 1, "max_tokens": 4096}}
+        router = _RecordingRouterApiClient()
+        cell = _make_cell(router=router, args_overrides=self._FORCING)
+        await cell.init()
+        await cell.tick()
+
+        await cell.mark_weights_ready()
+
+        assert cell.is_serving
+        assert [name for name, _kwargs in router.calls] == ["add_worker"]
+
+    async def test_a_trained_engine_without_the_capability_fails_the_weight_sync(self, result_api_client):
+        """Miles drops the launch arg for an SGLang without forcing, so the weight sync fails instead of
+        publishing the engine."""
+        result_api_client.results["get_server_info"] = {}
+        router = _RecordingRouterApiClient()
+        cell = _make_cell(router=router, args_overrides=self._FORCING)
+        await cell.init()
+        await cell.tick()
+        assert cell.is_pending_weights
+
+        with pytest.raises(RuntimeError, match="reports no routed_experts_forcing capability"):
+            await cell.mark_weights_ready()
+
+        assert router.calls == []
+
+    async def test_a_frozen_engine_serves_without_the_capability(self, result_api_client):
+        """Sessions reach only the trained model; a frozen model's engines run without forcing."""
+        result_api_client.results["get_server_info"] = {}
+        cell = _make_cell(update_weights=False, args_overrides=self._FORCING)
+        await cell.init()
+
+        await cell.tick()
+
+        assert cell.is_serving
 
 
 @pytest.fixture
