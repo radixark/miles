@@ -7,6 +7,7 @@ python scripts/run_qwen3_8_next.py train --model-name Qwen4-35B-A3B --train-mode
 """
 
 import os
+import sys
 from dataclasses import dataclass
 from typing import Literal
 
@@ -207,7 +208,6 @@ def _train(args: ScriptArgs):
     extra_env_vars = {
         "SGLANG_HEALTH_CHECK_TIMEOUT": "120",
         "SGLANG_DISABLE_MULTIMEM_AG": "1",
-        "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
         # inductor's subprocess compile pool deadlocks under the torch_memory_saver LD_PRELOAD
         "TORCHINDUCTOR_COMPILE_THREADS": "1",
     }
@@ -226,11 +226,6 @@ def _train(args: ScriptArgs):
     )
 
 
-# a lone command would otherwise collapse into the app, rejecting the `train` subcommand
-@app.callback()
-def _cli(): ...
-
-
 @app.command()
 @U.dataclass_cli
 def train(args: ScriptArgs):
@@ -238,4 +233,5 @@ def train(args: ScriptArgs):
 
 
 if __name__ == "__main__":
-    app()
+    # Typer flattens a single command. Both the original CLI and the documented train form are in use.
+    app(args=sys.argv[2:] if sys.argv[1:2] == ["train"] else None)

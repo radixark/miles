@@ -10,6 +10,7 @@ import logging
 import random
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -33,6 +34,13 @@ from miles.backends.training_utils.weight_update.session import (
     weight_update_selector,
 )
 from miles.backends.training_utils.weight_update.utils import record_lora_checksums
+from miles.backends.training_utils.weight_update.weights_export import (
+    HF_FORMAT,
+    EngineWeightsWriter,
+    WeightsExport,
+    WeightsExportWriter,
+    hf_export_refusal,
+)
 from miles.utils import async_utils
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.lora.utils import LORA_ADAPTER_NAME
@@ -72,6 +80,16 @@ class WeightUpdater:
             model_name=model_name,
             quantization_config=quantization_config,
         )
+        if args.save_engine_weights_interval is not None and args.save_engine_weights_format == HF_FORMAT:
+            # the placement is resolved only now, so this is the first point the check can be made
+            refusal = hf_export_refusal(
+                self._hf_weight_iterator.placement,
+                yields_rank_local_experts=self._hf_weight_iterator.yields_rank_local_experts,
+            )
+            if refusal is not None:
+                raise ValueError(f"--save-engine-weights-interval: {refusal}.")
+        # the last export, kept until the next one: a poll may find only some ranks done
+        self._weights_export: EngineWeightsWriter | None = None
         self.weights_getter = weights_getter
         self.is_lora = is_lora
         if is_lora:
@@ -137,11 +155,54 @@ class WeightUpdater:
         return self.protocol.pop_metrics()
 
     @torch.no_grad()
-    def update_weights(self, weight_version: int) -> bool:
-        """Run one weight sync: session frame + base-bucket stream + adapter pushes for LoRA."""
+    def update_weights(self, weight_version: int, export_dir: str | None = None) -> bool:
+        """Run one weight sync: session frame + base-bucket stream + adapter pushes for LoRA. With ``export_dir``,
+        the weights are also exported there in --save-engine-weights-format (finalize_weights_export)."""
+        writer = self._start_export(export_dir)
+        try:
+            if not self.protocol.begin_sync(weight_version, self._iter_base_buckets):
+                if writer is not None:
+                    writer.close(failed=RuntimeError("the weight update skipped this round"))
+                return False
+            self._sync(weight_version, writer)
+        except BaseException as error:
+            if writer is not None:
+                writer.close(failed=error)
+            raise
+        if writer is not None:
+            writer.close()
+        return True
+
+    def finalize_weights_export(self, export_dir: str, *, wait: bool) -> WeightsExport | None:
+        """This rank's share of the export into ``export_dir``; None when it did not run here."""
+        export = self._weights_export
+        if export is None or export.path != Path(export_dir):
+            return None
+        return export.poll(wait=wait)
+
+    def _start_export(self, export_dir: str | None) -> EngineWeightsWriter | None:
+        """The writer this update exports through, or None."""
+        if export_dir is None:
+            return None
+        previous = self._weights_export
+        # replacing a live writer would orphan its thread and host copies; this export's share reads as not run
+        if previous is not None and previous.poll(wait=False).state == "writing":
+            logger.error(f"refusing the export into {export_dir}: the export into {previous.path} is still writing")
+            return None
+        export_format = self.args.save_engine_weights_format
+        if export_format == HF_FORMAT:
+            self._weights_export = WeightsExportWriter(
+                export_dir,
+                rank=dist.get_rank(),
+                world_size=dist.get_world_size(),
+                split_by_index=not self._hf_weight_iterator.placement.spread_across_replicas,
+            )
+        else:
+            self._weights_export = self.protocol.engine_weights_writer(Path(export_dir), export_format)
+        return self._weights_export
+
+    def _sync(self, weight_version: int, writer: EngineWeightsWriter | None) -> None:
         protocol = self.protocol
-        if not protocol.begin_sync(weight_version, self._iter_base_buckets):
-            return False
 
         sync_base = not self.is_lora or protocol.needs_base_resync_for_lora
         adapters = self._get_updated_adapters()
@@ -167,17 +228,24 @@ class WeightUpdater:
         records_checksums = protocol.is_sender and (driver or not self._hf_weight_iterator.placement.gather_pp)
         with timer("update_weights_implementation"):
             pbar = tqdm(desc=f"[{protocol.group_name}] Update weights", total=0) if protocol.is_sender else None
-            for bucket in self._hf_weight_iterator.iter_hf_weights(
-                self.weights_getter(),
-                include_base=sync_base,
-                adapters=adapters,
-                materialize=protocol.is_sender,
+            for index, bucket in enumerate(
+                self._hf_weight_iterator.iter_hf_weights(
+                    self.weights_getter(),
+                    include_base=sync_base,
+                    adapters=adapters,
+                    # an hf export needs the converted tensors on every rank, not only on the senders
+                    materialize=protocol.is_sender or (writer is not None and writer.consumes_buckets),
+                )
             ):
-                if protocol.is_sender:
+                if writer is not None:
+                    writer.add(index, bucket)
+                # a rank that does not send the gathered tensors still sends the experts only it holds
+                if protocol.is_sender or not self._hf_weight_iterator.placement.gather_ep:
                     if checksums is not None and records_checksums:
                         record_lora_checksums(bucket, checksums)
                     protocol.send_bucket(bucket)
-                    pbar.update(1)
+                    if pbar is not None:
+                        pbar.update(1)
             protocol.after_base_weights()
             dist.barrier(group=get_gloo_group())
         if checksums is not None:
@@ -193,7 +261,6 @@ class WeightUpdater:
             _mark_cells_errored_on_any_rank(cell_updaters)
             dist.barrier(group=get_gloo_group())
         protocol.after_engines_resumed()
-        return True
 
     def _iter_base_buckets(self, *, materialize: bool):
         return self._hf_weight_iterator.iter_hf_weights(self.weights_getter(), materialize=materialize)

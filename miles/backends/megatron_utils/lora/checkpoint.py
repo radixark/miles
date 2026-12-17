@@ -4,6 +4,7 @@ A multi-LoRA slot's LayerWiseDistributedOptimizer keeps each parameter whole on 
 fp32 master (a Float16 child's ``fp32_from_float16_groups``) and its Adam state; ``step`` lives per param group.
 """
 
+import gc
 import json
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, replace
@@ -56,6 +57,7 @@ from miles.backends.training_utils.checkpoint.adapter.readers import AdapterSour
 from miles.backends.training_utils.checkpoint.adapter.source_error import AdapterSourceError, require_fields
 from miles.backends.training_utils.model_companion import ModelCompanionWeightVersionUtils
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.bf16_stochastic_rounding import matches_master
 from miles.utils.hf_utils.config import load_hf_config
 
 _WEIGHTS_KEY = "adapter_weights"
@@ -119,8 +121,8 @@ class LayerWiseSlotMembers:
         for weight, (index, offsets) in zip(weights, sources, strict=True):
             bf16 = cut(params[index], offsets)
             # NaN-safe: a slot that diverged still saves what it holds
-            assert torch.allclose(
-                weight.to(bf16.dtype), bf16.reshape(weight.shape), rtol=0, atol=0, equal_nan=True
+            assert matches_master(
+                param=bf16.reshape(weight.shape), master=weight
             ), "a bf16 adapter parameter is not its master"
         steps = {group.get("step", 0) for _, _, group in owned.values()}
         assert len(steps) <= 1, f"a slot's param groups disagree on the Adam step: {steps}"
@@ -250,8 +252,8 @@ class DistributedOptimizerMembers:
         for weight, (index, offsets) in zip(weights, sources, strict=True):
             bf16 = cut(params[index], offsets)
             # NaN-safe: a slot that diverged still saves what it holds
-            assert torch.allclose(
-                weight.to(bf16), bf16.reshape(weight.shape), rtol=0, atol=0, equal_nan=True
+            assert matches_master(
+                param=bf16.reshape(weight.shape), master=weight
             ), "a bf16 adapter parameter is not its master"
         if not self._save_moments:
             return AdapterState(specs, weights, [], [], step=step, has_optimizer_state=False)
@@ -291,6 +293,16 @@ class DistributedOptimizerMembers:
             sub.load_parameter_state_from_dp_zero(gathered)
             _set_distributed_optimizer_step(sub, step)
         _build_cast_main_to_params_fn(self._optimizer, precision_aware=self._precision_aware)()
+        # Return PyTorch's cached blocks (left by the base load and the scatter above) before the first parameter
+        # all-gather: NCCL sets up that collective's buffers on first use with its own CUDA allocation, which fails
+        # when the cache holds the free memory (resuming Inkling 2 Small LoRA on 16 H200 GPUs: "NCCL WARN Cuda failure
+        # 'out of memory'" here on all 16 ranks). A fresh run reaches its first all-gather after load_model_state's
+        # clear_memory(). Not clear_memory() itself: its device synchronize fails when no device is visible, while
+        # empty_cache() only returns blocks that are already free and does nothing before the allocator is first used
+        # (CPU tests).
+        del pieces_by_param
+        gc.collect()
+        torch.accelerator.empty_cache()
         for chunk in self._model:
             chunk.start_param_sync(force_sync=True)
 
@@ -376,6 +388,8 @@ def _set_distributed_optimizer_step(sub, step: int) -> None:
             for state in optimizer.state.values():
                 state["step"] = torch.tensor(float(step))
             continue
+        for state in optimizer.state.values():
+            state.pop("step", None)
         for group in optimizer.param_groups:
             if group["params"]:
                 group["step"] = step

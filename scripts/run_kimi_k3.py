@@ -7,7 +7,7 @@ python scripts/run_kimi_k3.py train --model-name Kimi-K3-4layer-64experts --trai
 """
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -23,14 +23,31 @@ _DEFAULT_MODEL_ORG = {
     # experts or the first 64 of them
     "Kimi-K3-4layer": "Pinaster",
     "Kimi-K3-4layer-64experts": "Pinaster",
+    # exported locally from moonshotai/Kimi-K3.1 with the 64-expert cut above; not on the Hub
+    "Kimi-K3.1-4layer-64experts": "",
+    "Kimi-K3.1": "moonshotai",
 }
 _MEGATRON_MODEL_TYPE = {
     "Kimi-K3": "kimi-k3",
     "Kimi-K3-4layer": "kimi-k3-4layer",
     "Kimi-K3-4layer-64experts": "kimi-k3-4layer-64experts",
+    "Kimi-K3.1-4layer-64experts": "kimi-k31-4layer-64experts",
+    "Kimi-K3.1": "kimi-k31",
 }
-_NUM_LAYERS = {"Kimi-K3": 93, "Kimi-K3-4layer": 4, "Kimi-K3-4layer-64experts": 4}
-_NUM_EXPERTS = {"Kimi-K3": 896, "Kimi-K3-4layer": 896, "Kimi-K3-4layer-64experts": 64}
+_NUM_LAYERS = {
+    "Kimi-K3": 93,
+    "Kimi-K3-4layer": 4,
+    "Kimi-K3-4layer-64experts": 4,
+    "Kimi-K3.1-4layer-64experts": 4,
+    "Kimi-K3.1": 93,
+}
+_NUM_EXPERTS = {
+    "Kimi-K3": 896,
+    "Kimi-K3-4layer": 896,
+    "Kimi-K3-4layer-64experts": 64,
+    "Kimi-K3.1-4layer-64experts": 64,
+    "Kimi-K3.1": 896,
+}
 _NUM_ATTENTION_HEADS = 96
 _VALIDATED_FULL_MODEL_GPUS = 64
 
@@ -38,9 +55,12 @@ _VALIDATED_FULL_MODEL_GPUS = 64
 @dataclass
 class ScriptArgs(U.ExecuteTrainConfig):
     mode: Literal["normal", "debug_minimal"] = "debug_minimal"
-    run_id: str = U.create_run_id()
+    # Looked up per instance: subclasses import this module once, and snapshot tests freeze create_run_id later.
+    run_id: str = field(default_factory=lambda: U.create_run_id())
     model_org: str = ""
-    model_name: Literal["Kimi-K3", "Kimi-K3-4layer", "Kimi-K3-4layer-64experts"] = "Kimi-K3-4layer-64experts"
+    model_name: Literal[
+        "Kimi-K3", "Kimi-K3-4layer", "Kimi-K3-4layer-64experts", "Kimi-K3.1-4layer-64experts", "Kimi-K3.1"
+    ] = "Kimi-K3-4layer-64experts"
     train_mode: Literal["lora", "full"] = "lora"
     task: Literal["gsm8k", "dapo-math"] = "gsm8k"
     hardware: Literal["auto", "H100", "H200", "B200", "B300", "GB200", "GB300"] = "auto"
@@ -65,6 +85,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
     ep_size_override: int | None = None
     rollout_tp_size: int | None = None
     rollout_ep_size: int | None = None
+    # attention DP inside each engine: attention runs on rollout_tp_size / rollout_attn_dp_size ranks per DP group,
+    # the FFN on the whole engine
+    rollout_attn_dp_size: int = 1
     rollout_max_concurrency: int = 64
 
     lora_rank: int = 16
@@ -72,6 +95,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     lora_dropout: float = 0.0
     target_modules: str = "all-linear"
     experts_shared_outer_loras: bool = True
+    # host mirror of the rollout base, so releasing it does not re-ship the base every step
+    lora_base_cpu_backup: bool = True
 
     reward_model: Literal["deterministic_random", "deepscaler", "math"] | None = None
     num_rollout: int | None = None
@@ -123,17 +148,16 @@ class ScriptArgs(U.ExecuteTrainConfig):
                 f"rollout_tp_size must divide {self.num_gpus} GPUs and {_NUM_ATTENTION_HEADS} attention heads, "
                 f"got {self.rollout_tp_size}"
             )
+        if self.rollout_tp_size % self.rollout_attn_dp_size != 0:
+            raise ValueError(
+                f"rollout_attn_dp_size must divide rollout_tp_size {self.rollout_tp_size}, got {self.rollout_attn_dp_size}"
+            )
         if self.rollout_tp_size % self.rollout_ep_size != 0 or self.num_experts % self.rollout_ep_size != 0:
             raise ValueError(
                 f"rollout_ep_size must divide rollout_tp_size and {self.num_experts} experts, got {self.rollout_ep_size}"
             )
 
-        if self.is_4layer:
-            if self.pipeline_parallel_size != 1 or self.context_parallel_size != 1:
-                raise NotImplementedError("Pipeline and context parallelism are only wired for the full model")
-            return
-
-        if self.num_gpus != _VALIDATED_FULL_MODEL_GPUS and self.tp_size_override is None:
+        if not self.is_4layer and self.num_gpus != _VALIDATED_FULL_MODEL_GPUS and self.tp_size_override is None:
             raise ValueError(
                 f"The full-model layout is derived for {_VALIDATED_FULL_MODEL_GPUS} GPUs; pass --tp-size-override "
                 f"(and --ep-size-override) for {self.num_gpus} GPUs"
@@ -160,7 +184,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     @property
     def is_4layer(self) -> bool:
-        return self.model_name != "Kimi-K3"
+        return self.num_layers < _NUM_LAYERS["Kimi-K3"]
 
     @property
     def num_layers(self) -> int:
@@ -187,7 +211,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
         if self.tp_size_override is not None:
             return self.tp_size_override
         if self.is_4layer:
-            return min(8, self.num_gpus)
+            return max(1, min(8, self.num_gpus) // (self.pipeline_parallel_size * self.context_parallel_size))
         if self.pipeline_parallel_size == 1:
             return 32
         return self.num_gpus // (self.pipeline_parallel_size * self.context_parallel_size)
@@ -229,9 +253,15 @@ def prepare_data(args: ScriptArgs) -> None:
 
 def _prepare_download(args: ScriptArgs) -> None:
     """Native MXFP4 checkpoint + task dataset. Idempotent: hf skips existing blobs."""
+    default_hf = args.hf_checkpoint == f"{args.model_dir}/{args.model_name}"
+    if default_hf and not args.model_org and not (Path(args.hf_checkpoint) / "config.json").exists():
+        raise ValueError(
+            f"{args.model_name} is not hosted on HuggingFace by default; "
+            "pass --hf-checkpoint to a local export or --model-org to download from a custom repo"
+        )
     backend = args.create_backend()
     backend.exec_command_cpu(f"mkdir -p {args.model_dir} {args.data_dir}")
-    if args.hf_checkpoint == f"{args.model_dir}/{args.model_name}":
+    if default_hf and args.model_org:
         backend.exec_command_cpu(f"hf download {args.model_org}/{args.model_name} --local-dir {args.hf_checkpoint}")
     _download_dataset(args)
 
@@ -289,7 +319,7 @@ def prepare_torch_dist(args: ScriptArgs) -> None:
     _prepare_torch_dist(args)
 
 
-def _train(args: ScriptArgs) -> None:
+def _train(args: ScriptArgs, *, extra_env_vars: dict[str, str] | None = None) -> None:
     is_debug = args.mode == "debug_minimal"
     is_lora = args.train_mode == "lora"
     if args.task == "gsm8k":
@@ -314,9 +344,9 @@ def _train(args: ScriptArgs) -> None:
             f"--lora-dropout {args.lora_dropout} "
             f'--target-modules "{args.target_modules}" '
             "--no-gradient-accumulation-fusion "
-            # host mirror of the rollout base, so releasing it does not re-ship the base every step
-            "--lora-base-cpu-backup "
         )
+        if args.lora_base_cpu_backup:
+            lora_args += "--lora-base-cpu-backup "
         if args.experts_shared_outer_loras:
             lora_args += "--experts-shared-outer-loras "
         if args.check_lora_weight_equal:
@@ -420,20 +450,34 @@ def _train(args: ScriptArgs) -> None:
     update_weight_buffer_size = args.update_weight_buffer_size
     if update_weight_buffer_size is None:
         update_weight_buffer_size = 2 * 1024**3 if args.is_4layer or not is_lora else 256 * 1024**2
+    # the 4-layer model takes 16 requests per attention-DP group, so a group still fills its attention-TP-wide batch
+    sglang_request_capacity = 16 * args.rollout_attn_dp_size if args.is_4layer else args.rollout_max_concurrency
     # the radix extra-buffer strategy needs five KDA cache slots per running request
-    sglang_request_capacity = 16 if args.is_4layer else args.rollout_max_concurrency
-    sglang_mamba_capacity = 16 if args.is_4layer else 5 * args.rollout_max_concurrency
+    sglang_mamba_capacity = sglang_request_capacity if args.is_4layer else 5 * args.rollout_max_concurrency
     graph_bs = " ".join(str(b) for b in (1, 2, 4, 8, 16, 32) if b <= max(1, args.rollout_max_concurrency))
+    if args.rollout_attn_dp_size > 1:
+        # a DP group's decode batch is padded to a multiple of its attention TP width, and holds at most its
+        # share of the engine's running requests
+        attn_tp = args.rollout_tp_size // args.rollout_attn_dp_size
+        per_group_cap = max(attn_tp, sglang_request_capacity // args.rollout_attn_dp_size)
+        graph_bs = " ".join(str(b) for b in range(attn_tp, per_group_cap + 1, attn_tp))
 
     sglang_args = (
         f"--rollout-num-gpus-per-engine {args.rollout_tp_size} "
         f"--sglang-tp-size {args.rollout_tp_size} "
         f"--sglang-ep-size {args.rollout_ep_size} "
-        "--sglang-server-concurrency 16 "
+        f"--sglang-server-concurrency {16 if args.rollout_attn_dp_size == 1 else sglang_request_capacity} "
         f"--sglang-max-running-requests {sglang_request_capacity} "
         f"--sglang-max-mamba-cache-size {sglang_mamba_capacity} "
-        "--use-miles-router "
     )
+    if args.rollout_attn_dp_size == 1:
+        sglang_args += "--use-miles-router "
+    else:
+        # running requests, mamba slots and chunked prefill are engine-wide and split over the DP groups;
+        # --sglang-max-total-tokens is per group
+        sglang_args += (
+            f"--sglang-attn-dp-size {args.rollout_attn_dp_size} " "--sglang-load-balance-method total_requests "
+        )
     if is_lora:
         sglang_args += (
             "--sglang-lora-backend triton " "--sglang-lora-strict-loading " f"--sglang-max-lora-rank {args.lora_rank} "
@@ -448,13 +492,17 @@ def _train(args: ScriptArgs) -> None:
     sglang_args += f"--sglang-moe-runner-backend {'triton' if args.rollout_bf16 else 'marlin'} "
     if args.is_4layer:
         sglang_args += (
-            "--sglang-cuda-graph-bs-decode 1 2 4 8 16 "
+            f"--sglang-cuda-graph-bs-decode {graph_bs if args.rollout_attn_dp_size > 1 else '1 2 4 8 16'} "
             "--sglang-mem-fraction-static 0.7 "
             "--sglang-disable-shared-experts-fusion "
         )
     else:
+        if args.hardware not in ("H100", "H200") and not args.model_name.startswith("Kimi-K3.1"):
+            # TRT-LLM MLA kernels are Blackwell-only; Hopper keeps SGLang's default backend. K3.1's MLA layers
+            # carry a DSA indexer: naming any attention backend stops SGLang defaulting them to its sparse "dsa"
+            # backend, so decode would attend densely while the trainer attends to the indexer's top-k
+            sglang_args += "--sglang-decode-attention-backend trtllm_mla "
         sglang_args += (
-            "--sglang-decode-attention-backend trtllm_mla "
             "--sglang-mamba-radix-cache-strategy extra_buffer "
             f"--sglang-cuda-graph-bs-decode {graph_bs} "
             "--sglang-cuda-graph-backend-prefill disabled "
@@ -509,21 +557,27 @@ def _train(args: ScriptArgs) -> None:
         f"{misc_args} "
         f"{args.extra_args} "
     )
-    extra_env_vars = {
+    env_vars = {
         "NCCL_TIMEOUT": "3600",
-        "PYTHONPATH": os.pathsep.join((str(Path(__file__).resolve().parents[1]), args.sglang_path)),
         "SGLANG_JIT_ROUTE_RADIX": "1",
         # sglang's membind pins the whole TMS host backup to one NUMA node, which cannot hold it
         "SGLANG_NUMA_BIND_V2": os.environ.get("SGLANG_NUMA_BIND_V2", "0"),
     }
     if is_lora:
         # the LoRA wrapper bypasses the o_proj.forward patch the K3 all-reduce fusion relies on
-        extra_env_vars["SGLANG_K3_AR_FUSION"] = "0"
+        env_vars["SGLANG_K3_AR_FUSION"] = "0"
+    if args.rollout_attn_dp_size > 1 and args.model_name.startswith("Kimi-K3.1"):
+        # Without a top-k capturer each attention-TP rank selects its own DSA top-k, and the ranks of a DP group can
+        # disagree past index_topk keys; every rank attending rank 0's selection cut the far-context logprob gap to
+        # the trainer (attention DP 4: p99 0.54 -> 0.13, TP32 without it 0.33).
+        env_vars["SGLANG_DSA_TOPK_BROADCAST"] = "1"
+    if extra_env_vars:
+        env_vars.update(extra_env_vars)
     # Ray's runtime_env replaces the actor env; without the JIT cache dirs the KDA kernels recompile every run
     for cache_var in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
         cache_dir = os.environ.get(cache_var)
         if cache_dir:
-            extra_env_vars[cache_var] = cache_dir
+            env_vars[cache_var] = cache_dir
 
     backend = args.create_backend()
     backend.execute_train(
@@ -531,7 +585,9 @@ def _train(args: ScriptArgs) -> None:
         config=args,
         num_gpus_per_node=args.num_gpus_per_node,
         megatron_model_type=args.megatron_model_type,
-        extra_env_vars=extra_env_vars,
+        extra_env_vars=env_vars,
+        # a tree missing where the job runs, as the default is in the image, leaves the image's sglang in charge
+        extra_python_paths=[args.sglang_path],
         megatron_path=args.megatron_path,
     )
 
