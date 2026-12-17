@@ -23,6 +23,7 @@ def make_args(**overrides: Any) -> Namespace:
         eval_num_gpus=0,
         eval_num_gpus_per_engine=1,
         eval_uses_snapshots=False,
+        check_weight_update_replay_dir=None,
         num_gpus_per_node=8,
         rollout_batch_size=8,
         n_samples_per_prompt=4,
@@ -56,6 +57,7 @@ def make_args(**overrides: Any) -> Namespace:
         mooncake_store_init_kwargs=None,
         mooncake_replica_num=1,
         # advantage / reward
+        loss_type="policy_loss",
         advantage_estimator="grpo",
         rewards_normalization=True,
         grpo_std_normalization=False,
@@ -131,6 +133,7 @@ def make_args(**overrides: Any) -> Namespace:
         rollout_external=False,
         rollout_external_engine_addrs=None,
         rollout_external_router_pd=False,
+        rollout_external_engine_discovery_timeout=600.0,
         custom_inference_engine_provider_path="miles.ray.specs.inference.backend_inference_engine_provider",
         # offload / fault tolerance
         offload_rollout=False,

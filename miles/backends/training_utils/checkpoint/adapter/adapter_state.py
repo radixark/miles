@@ -1,6 +1,5 @@
 """``adapter_state/``: fp32 adapter weights, Adam moments and step as plain DCP, keyed by HF module path."""
 
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -12,6 +11,9 @@ from torch.distributed._shard.sharded_tensor import Shard, ShardedTensor, Sharde
 from torch.distributed._shard.sharded_tensor.metadata import TensorProperties
 
 from miles.backends.training_utils.checkpoint.adapter.source_error import AdapterSourceError
+from miles.utils.distributed_utils import RanksFailedError  # noqa: F401
+from miles.utils.distributed_utils import agree_on_failure_context as _agree_on_failure_context
+from miles.utils.distributed_utils import raise_if_any_rank_failed as _raise_if_any_rank_failed
 
 ADAPTER_STATE_DIRNAME = "adapter_state"
 STEP_KEY = "optimizer.step"
@@ -90,41 +92,13 @@ def broadcast_from_rank0(value):
     return box[0]
 
 
-class RanksFailedError(RuntimeError):
-    pass
-
-
 def raise_if_any_rank_failed(error: BaseException | None) -> None:
-    if isinstance(error, RanksFailedError):
-        # every rank raised it from the same agreement; gathering it again would nest N copies of it
-        raise error
-    errors = [error]
-    if dist.is_initialized():
-        errors = [None] * dist.get_world_size()
-        # waits for every rank; a rank-local failure must not leave the others in a collective
-        dist.all_gather_object(
-            errors, None if error is None else f"{type(error).__name__}: {error}", group=gloo_group()
-        )
-    ranks_by_error = {}
-    for rank, e in enumerate(errors):
-        if e is not None:
-            ranks_by_error.setdefault(str(e), []).append(str(rank))
-    if ranks_by_error:
-        message = "adapter checkpoint failed: " + "; ".join(
-            f"rank {','.join(ranks)}: {e}" for e, ranks in ranks_by_error.items()
-        )
-        raise RanksFailedError(message) from error
+    _raise_if_any_rank_failed(error, context="adapter checkpoint")
 
 
-@contextmanager
 def agree_on_failure_context():
     """Every rank leaves together: a failure on any rank raises ``RanksFailedError`` on all of them."""
-    error = None
-    try:
-        yield
-    except Exception as exc:
-        error = exc
-    raise_if_any_rank_failed(error)
+    return _agree_on_failure_context(context="adapter checkpoint")
 
 
 def _agree_on_step(step: int | None) -> int:

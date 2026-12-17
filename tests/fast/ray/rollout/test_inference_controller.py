@@ -335,6 +335,51 @@ def _make_controller(
     return controller
 
 
+class TestAbortModel:
+    @pytest.mark.asyncio
+    async def test_aborting_one_policy_preserves_other_policies_and_evaluation(self, monkeypatch):
+        started, completed = [], []
+        controller = _make_controller(
+            {
+                name: _AbortRecordingServer(name, started=started, completed=completed)
+                for name in ("policy-a", "policy-b", "eval")
+            }
+        )
+        from miles.rollout.inference_rollout import inference_rollout_train
+
+        async def agent_cleanup(args):
+            pass
+
+        monkeypatch.setattr(inference_rollout_train, "call_agent_abort_hook", agent_cleanup)
+        args = Namespace(
+            dynamo_config=object(),
+            partial_rollout=True,
+            sglang_router_ip="train-a",
+            sglang_router_port=8000,
+            sglang_model_routers={
+                "policy-a": ("train-a", 8000),
+                "policy-b": ("train-b", 8000),
+                "eval": ("eval", 8000),
+            },
+        )
+        state = SimpleNamespace(
+            args=args, aborted=False, inference_controller_provider=SimpleNamespace(get_handle=lambda name: controller)
+        )
+        await inference_rollout_train.abort(state, set(), rollout_id=0)
+        assert started == completed == ["policy-a"]
+
+    @pytest.mark.parametrize("model_id", [None, "", "missing"])
+    @pytest.mark.asyncio
+    async def test_missing_or_unknown_model_never_falls_back_to_global_abort(self, model_id):
+        started, completed = [], []
+        controller = _make_controller(
+            {"policy-a": _AbortRecordingServer("policy-a", started=started, completed=completed)}
+        )
+        with pytest.raises(ValueError, match="Unknown inference model"):
+            await controller.abort_model(model_id=model_id)
+        assert started == completed == []
+
+
 class TestAbortAll:
     async def test_abort_all_reaches_every_server_before_propagating_the_first_failure(self) -> None:
         """Every server is aborted to completion before the first fleet failure is propagated."""
