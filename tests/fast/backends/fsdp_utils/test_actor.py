@@ -165,7 +165,9 @@ class TestFSDPTrainParallelConfigWiring:
         assert not received[0].independent_dp
         assert received[0].supports_precomputed_schedule
 
-    def test_pipeline_stages_keep_their_fixed_microbatch_count(self, fsdp_three_rank_state, fsdp_debug_actor, monkeypatch):
+    def test_pipeline_stages_keep_their_fixed_microbatch_count(
+        self, fsdp_three_rank_state, fsdp_debug_actor, monkeypatch
+    ):
         fsdp_three_rank_state.pp = fsdp_three_rank_state.intra_dp
         monkeypatch.setattr(base_module, "get_parallel_state", lambda: fsdp_three_rank_state)
         assert not fsdp_debug_actor.train_parallel_config.supports_precomputed_schedule
