@@ -92,6 +92,33 @@ def test_hub_id_exports_cached_metadata_and_reloads_offline(actor, tmp_path, mon
     assert not (tmp_path / "missing").exists()
 
 
+def _parse_export_args(monkeypatch, backend, checkpoint, save_hf):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train.py",
+            "--train-backend",
+            backend,
+            "--rollout-batch-size",
+            "2",
+            "--rollout-max-response-len",
+            "1024",
+            "--use-dynamic-batch-size",
+            "--max-tokens-per-gpu",
+            "4096",
+            "--num-rollout",
+            "1",
+            "--hf-checkpoint",
+            checkpoint,
+            "--save-hf",
+            save_hf,
+        ],
+    )
+    args, _ = parse_args_and_get_parser()
+    return args
+
+
 def test_hub_export_keeps_the_loaded_revision_when_the_cache_advances(actor, tmp_path, monkeypatch):
     cache = tmp_path / "hub"
     monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(cache))
@@ -105,24 +132,7 @@ def test_hub_export_keeps_the_loaded_revision_when_the_cache_advances(actor, tmp
     model = GPT2LMHeadModel(actor.hf_config)
     model.save_pretrained(repo / "snapshots" / original)
     GPT2Config(vocab_size=24).save_pretrained(repo / "snapshots" / newer)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "train.py",
-            "--train-backend",
-            "fsdp",
-            "--rollout-batch-size",
-            "2",
-            "--num-rollout",
-            "1",
-            "--hf-checkpoint",
-            "example/moving",
-            "--save-hf",
-            actor.args.save_hf,
-        ],
-    )
-    args, _ = parse_args_and_get_parser()
+    args = _parse_export_args(monkeypatch, "fsdp", "example/moving", actor.args.save_hf)
     actor.args.hf_checkpoint = args.hf_checkpoint
     actor.args.hf_checkpoint_revision = args.hf_checkpoint_revision
 
@@ -133,6 +143,52 @@ def test_hub_export_keeps_the_loaded_revision_when_the_cache_advances(actor, tmp
 
     assert args.hf_checkpoint_revision == original
     restored = GPT2LMHeadModel.from_pretrained(destination, local_files_only=True)
+    torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", ["fsdp", "torchtitan"])
+def test_local_checkpoint_symlink_is_pinned_before_loading(actor, tmp_path, monkeypatch, backend):
+    monkeypatch.setattr("miles.backends.fsdp_utils.dtensor.current_platform.current_device", lambda: "cpu")
+    original = tmp_path / "original"
+    GPT2LMHeadModel(actor.hf_config).save_pretrained(original)
+    newer = tmp_path / "newer"
+    GPT2Config(vocab_size=24).save_pretrained(newer)
+    latest = tmp_path / "latest"
+    latest.symlink_to(original)
+    with monkeypatch.context() as cli:
+        # CPU CI runs an older torch. Only exercise TorchTitan argument validation here.
+        if backend == "torchtitan":
+            cli.setattr(torch, "__version__", "2.14.0")
+        args = _parse_export_args(cli, backend, str(latest), actor.args.save_hf)
+    actor.args.hf_checkpoint = args.hf_checkpoint
+    model = GPT2LMHeadModel.from_pretrained(args.hf_checkpoint)
+    latest.unlink()
+    latest.symlink_to(newer)
+
+    actor._init_weight_export(model, FSDPHfWeightIterator.build)
+    destination = tmp_path / "export"
+    actor.export_hf(1, str(destination))
+
+    assert args.hf_checkpoint == str(original)
+    assert args.hf_checkpoint_revision is None
+    restored = GPT2LMHeadModel.from_pretrained(destination, local_files_only=True)
+    torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+
+
+def test_exporter_keeps_the_local_source_when_a_link_moves_after_init(actor, tmp_path, monkeypatch):
+    monkeypatch.setattr("miles.backends.fsdp_utils.dtensor.current_platform.current_device", lambda: "cpu")
+    latest = tmp_path / "latest"
+    latest.symlink_to(actor.args.hf_checkpoint)
+    actor.args.hf_checkpoint = str(latest)
+    model = GPT2LMHeadModel(actor.hf_config)
+    actor._init_weight_export(model, FSDPHfWeightIterator.build)
+
+    latest.unlink()
+    latest.symlink_to(tmp_path / "newer")
+    GPT2Config(vocab_size=24).save_pretrained(tmp_path / "newer")
+    actor.save_model(2)
+
+    restored = GPT2LMHeadModel.from_pretrained(tmp_path / "hf-002", local_files_only=True)
     torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
 
 

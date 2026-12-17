@@ -58,7 +58,7 @@ from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_config
 from miles.utils.file_arg_utils import resolve_file_arg
 from miles.utils.file_utils import resolve_checkpoint_destination
 from miles.utils.function_registry import load_function
-from miles.utils.hf_utils.config import is_dsa, load_hf_config, resolve_hf_revision, validate_hf_export_dirs
+from miles.utils.hf_utils.config import is_dsa, load_hf_config, resolve_hf_checkpoint, validate_hf_export_dirs
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_after_megatron
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
@@ -357,11 +357,9 @@ def parse_args_and_get_parser(
         args.world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
 
         if args.hf_checkpoint:
-            args.hf_checkpoint_revision = (
-                resolve_hf_revision(args.hf_checkpoint)
-                if args.save_hf is not None or args.eval_hf_dir is not None
-                else None
-            )
+            args.hf_checkpoint_revision = None
+            if args.save_hf is not None or args.eval_hf_dir is not None:
+                args.hf_checkpoint, args.hf_checkpoint_revision = resolve_hf_checkpoint(args.hf_checkpoint)
             args.num_layers = resolve_fsdp_num_layers(
                 load_hf_config(args.hf_checkpoint, revision=args.hf_checkpoint_revision)
             )

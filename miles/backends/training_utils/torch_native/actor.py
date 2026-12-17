@@ -129,7 +129,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
                 revision=self.args.hf_checkpoint_revision,
                 local_files_only=True,
             )
-            self._hf_export_source = Path(config_file).parent
+            # Resolve the directory only. Hub snapshots link individual files into blobs/.
+            self._hf_export_source = Path(config_file).parent.resolve(strict=True)
             # The transfer protocol may send only one pipeline stage or shard per rank.
             iterator = iterator_factory(
                 self.args,

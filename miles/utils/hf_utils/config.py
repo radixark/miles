@@ -140,15 +140,16 @@ def register_hf_config_aliases() -> None:
         AutoConfig.register("beam", BeamConfig, exist_ok=True)
 
 
-def resolve_hf_revision(checkpoint: str) -> str | None:
-    """Pin a Hub ID once on the driver. Each trainer may have its own cache directory."""
-    if Path(checkpoint).is_dir():
-        return None
+def resolve_hf_checkpoint(checkpoint: str) -> tuple[str, str | None]:
+    """Pin a local directory or Hub commit before loading any training assets."""
+    directory = Path(checkpoint)
+    if directory.is_dir():
+        return str(directory.resolve(strict=True)), None
     config = cached_file(checkpoint, "config.json")
     revision = extract_commit_hash(config, None)
     if revision is None:
         raise ValueError(f"Cannot identify the Hub revision of {checkpoint} for HF export")
-    return revision
+    return checkpoint, revision
 
 
 def load_hf_config(
