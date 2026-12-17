@@ -37,6 +37,7 @@ CLEARED_ENV = (
     "GITHUB_COMMIT_NAME",
     "GLOO_SOCKET_IFNAME",
     "KEEP_MOE_LORA",
+    "LIBTPU_INIT_ARGS",
     "MILES_SCRIPT_EXTERNAL_RAY",
     "MILES_USE_LEGACY_ROLLOUT_V1",
     "MLP_SOCKET_IFNAME",
@@ -57,8 +58,14 @@ CLEARED_ENV = (
     "RAY_AUTH_TOKEN_PATH",
     "ROTARY_SCALING_FACTOR",
     "SGLANG_ADMIN_API_KEY",
+    "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION",
+    "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE",
+    "SGLANG_TIMEOUT_KEEP_ALIVE",
     "SLURM_JOB_NUM_NODES",
+    "TF_CPP_MIN_LOG_LEVEL",
     "TORCHINDUCTOR_CACHE_DIR",
+    "TPU_MIN_LOG_LEVEL",
+    "TPU_STDERR_LOG_LEVEL",
     "TRITON_CACHE_DIR",
 )
 
@@ -84,6 +91,7 @@ def iter_py_launch_scripts() -> list[PyLaunchScript]:
         [
             *(REPO_ROOT / "scripts").rglob("run_*.py"),
             REPO_ROOT / "examples/multi_lora/serve_qwen3_30b_a3b_tinker.py",
+            REPO_ROOT / "examples/experimental/beam_swe/run_beam_swe.py",
             REPO_ROOT / "examples/geo3k_vlm/run_geo3k_qwen3_8_27b.py",
             REPO_ROOT / "examples/geo3k_vlm/multi_turn/run_geo3k_vlm_multi_turn_token_space.py",
         ]

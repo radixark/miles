@@ -20,6 +20,7 @@ from tests.fast.fixtures.megatron_config_fixtures import encode_megatron_config,
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.backends.fsdp_utils.arguments import build_fsdp_parser
+from miles.backends.megatron_utils.arguments import set_default_megatron_args
 from miles.backends.megatron_utils.megatron_config import (
     MegatronConfig,
     MegatronTrainerConfig,
@@ -2344,6 +2345,20 @@ class TestRowsWithoutGradientValidation:
         assert args.enable_sample_ownership_checker
         assert not args.sample_without_loss_has_no_gradient
 
+    @pytest.mark.parametrize("mode", ["raw", "bridge"])
+    def test_omitted_router_loss_flags_still_drop_rows_without_loss(self, mode):
+        """Bridge mode leaves an omitted router-loss flag None for the provider to fill, and the checks run on those
+        args, so they must read None as no router loss, as they read the raw path's Megatron defaults."""
+        args = get_megatron_arg_parser().parse_args(
+            ["--megatron-to-hf-mode", mode, "--num-rollout", "1"] + DYNAMIC_BATCH_ARGS + REQUIRED_ARGS
+        )
+        _set_megatron_parallel_sizes(args)
+        set_default_megatron_args(args)
+
+        miles_validate_args(args)
+
+        assert args.sample_without_loss_has_no_gradient
+
 
 class TestMtpTrainingValidation:
     """--mtp-num-layers describes the model; only --enable-mtp-training builds and trains the MTP layers."""
@@ -3882,6 +3897,10 @@ class TestValidateSkipActorForwardOnly:
 
     def test_zero_moe_input_jitter_passes(self):
         validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(moe_input_jitter_eps=0.0))
+
+    def test_an_omitted_load_balancing_type_passes(self):
+        # miles leaves an omitted --moe-router-load-balancing-type None in bridge mode.
+        validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(moe_router_load_balancing_type=None))
 
     def test_tis_configuration_passes(self):
         validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(use_tis=True))

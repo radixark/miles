@@ -100,3 +100,8 @@ def test_a_path_that_is_not_a_protocol_class_is_rejected():
 
     with function_registry.temporary(_PLUGIN_PATH, dict), pytest.raises(AssertionError, match="not a WeightTransfer"):
         get_weight_transfer_protocol_class(args)
+
+
+def test_tpu_sync_does_not_resend_a_failed_sync_from_another_cell():
+    """Its receivers cannot continue under a new sender, so the controller must not retry elsewhere."""
+    assert get_weight_transfer_protocol_class(_args("tpu-sync")).supports_sender_failover is False

@@ -33,7 +33,7 @@ from miles.utils.context_lock import (
 from miles.utils.ft_utils.api_server.models import CellStatus
 from miles.utils.init_once import InitOnce, init_once
 from miles.utils.logging_utils import configure_logger
-from miles.utils.misc import SimpleTicker, partition
+from miles.utils.misc import SimpleTicker
 from miles.utils.retry_utils import retry
 from miles.utils.workers.registration.hub import RegistrationHub
 from miles.utils.workers.registration.models import RegistrationSnapshot
@@ -255,6 +255,7 @@ class InferenceController:
                 receiver_pool=receiver_pool,
             )
 
+        await srv.prepare_weight_update()
         return UpdatableEngines(
             rollout_engines=srv.api_clients,
             engine_gpu_counts=srv.engine_gpu_counts,
@@ -277,6 +278,7 @@ class InferenceController:
         failed_cell_ids: Sequence[str],
         checksum_model_id: str | None = None,
         collect_checksums: bool = False,
+        weight_version: str | None = None,
         replay_checkpoint_dir: str | None = None,
         replay_weight_version: str | None = None,
     ) -> list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure:
@@ -308,9 +310,26 @@ class InferenceController:
             for cell_id, cell in srv.all_server_cells.items()
             if cell_id in snapshot_cell_id_to_hashes and snapshot_cell_id_to_hashes[cell_id] == cell.meta.workers_hash
         ]
-        failed_cells, updated_cells = partition(cells, lambda kv: kv[0] not in failed_cell_ids)
-        await asyncio.gather(*[cell.mark_errored() for _, cell in failed_cells])
-        await asyncio.gather(*[cell.mark_weights_ready() for _, cell in updated_cells if cell.is_pending_weights])
+
+        async def finish_cell(cell_id: str, cell: ServerCell) -> None:
+            if cell_id in failed_cell_ids:
+                await cell.mark_errored()
+            elif cell.is_pending_weights:
+                try:
+                    await cell.mark_weights_ready(weight_version=weight_version)
+                except BaseException as error:
+                    try:
+                        await cell.mark_errored()
+                    except Exception as cleanup_error:
+                        error.add_note(
+                            f"Cleaning up cell {cell_id} after admission failure also failed: {cleanup_error!r}"
+                        )
+                    raise
+
+        await async_utils.gather_and_raise_first(
+            [finish_cell(cell_id, cell) for cell_id, cell in cells],
+            describe_failure=lambda index: f"Completing weight update for cell {cells[index][0]} failed",
+        )
 
         return checksum_results
 
