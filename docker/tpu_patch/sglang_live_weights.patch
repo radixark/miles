@@ -81,3 +81,23 @@
 +    os.environ["RANK"] = str(shared.rank_offset + job.rank)
 +    os.environ["LOCAL_RANK"] = str((shared.rank_offset + job.rank) % devices)
      os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(shared.size)
+--- a/python/sglang/srt/layers/moe/hash_topk.py
++++ b/python/sglang/srt/layers/moe/hash_topk.py
+@@ -9,2 +9,3 @@
+ from sglang.srt.environ import envs
++from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+ from sglang.srt.eplb.expert_distribution import (
+@@ -270,2 +271,5 @@
+         )
++        # Capture logical routed IDs before EP remapping, without shared expert slots.
++        if not self.is_draft and (capturer := get_global_experts_capturer()) is not None:
++            capturer.capture(layer_id=self.layer_id, topk_indices=routed_ids)
+         log2phy_prob = None
+--- a/python/sglang/srt/state_capturer/routed_experts.py
++++ b/python/sglang/srt/state_capturer/routed_experts.py
+@@ -97,3 +97,4 @@
+         self.is_pipelined = get_parallel().pp_size > 1
+-        topk_size = model_config.hf_text_config.num_experts_per_tok
++        text = model_config.hf_text_config
++        topk_size = text.top_k_experts if text.model_type == "gemma4_text" else text.num_experts_per_tok
+         num_layers = model_config.hf_text_config.num_hidden_layers

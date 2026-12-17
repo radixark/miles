@@ -41,6 +41,8 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, recipe, 
     no_ep = name.startswith("gemma-") or name in {"Qwen3.5-35B-A3B", "Qwen4-35B-A3B"}
     assert ("--expert-model-parallel-size 4 " in train) == (not no_ep)
     assert any("prepare_deepseek_bf16" in cmd for cmd in commands) == name.startswith(("DeepSeek-", "Kimi-", "GLM-"))
+    assert ("--enable-return-routed-experts" in commands[-1].split()) == (name != "gemma-4-31B-it")
+    assert ("--use-rollout-routing-replay" in train.split()) == (name != "gemma-4-31B-it")
     assert ("--sglang-ep-size 4 " in train) == (name != "gemma-4-31B-it")
     assert ("--ep-size 4 " in commands[-1]) == (name != "gemma-4-31B-it")
     if name == "Kimi-K3":
@@ -98,6 +100,8 @@ def test_two_hosts_share_one_slice_but_use_local_devices(monkeypatch, name):
     assert "--num-rollout 3 " in train
     assert ("--ep-size 8 " in server) == (name != "gemma-4-31B-it")
     assert ("--sglang-ep-size 8 " in train) == (name != "gemma-4-31B-it")
+    assert ("--enable-return-routed-experts" in server.split()) == (name != "gemma-4-31B-it")
+    assert ("--use-rollout-routing-replay" in train.split()) == (name != "gemma-4-31B-it")
     sparse = name.startswith(("DeepSeek", "Kimi", "GLM"))
     assert ("--expert-model-parallel-size 8 " in train) == sparse
     assert ("--rollout-external-engine-discovery-timeout 1800 " in train) == sparse
@@ -573,3 +577,53 @@ def test_titan_v4_fused_weights_stay_together_before_sglang_remaps_keys():
     assert [[name for name, _ in bucket] for bucket in buckets] == names
     with pytest.raises(AssertionError, match="Incomplete atomic update"):
         list(assemble_atomic_update_groups(units[:-1], groups))
+
+
+@pytest.mark.parametrize("family", ["gemma4", "qwen4"])
+def test_text_router_replays_ids_and_recomputes_weights(family, monkeypatch, pruned_builder):
+    from miles.backends.torchtitan_utils.routing_replay import install, router_top_k, routing_replay_manager
+
+    if family == "gemma4":
+        from transformers.models.gemma4.modeling_gemma4 import Gemma4TextRouter
+
+        from miles.backends.torchtitan_utils.models.gemma4 import GemmaRouter
+
+        cfg = SimpleNamespace(hidden_size=8, num_experts=4, top_k_experts=2, rms_norm_eps=1e-6)
+        router, reference = GemmaRouter(cfg), Gemma4TextRouter(cfg)
+    else:
+        pytest.importorskip("sglang.kernels.ops.quantization.fp4_fake_quant")
+        from miles.backends.torchtitan_utils.models.qwen4 import Qwen4Router, hf
+
+        cfg = SimpleNamespace(hidden_size=8, num_experts=4, num_experts_per_tok=2, norm_topk_prob=True)
+        router, reference = Qwen4Router(cfg), hf.Qwen4ExpTextTopKRouter(cfg)
+    torch.manual_seed(4)
+    with torch.no_grad():
+        for param in router.parameters():
+            param.normal_()
+    reference.load_state_dict(router.state_dict())
+    x = torch.randn(3, 8, requires_grad=True)
+    torch.testing.assert_close(router(x), reference(x))
+
+    part = torch.nn.Sequential(torch.nn.Identity(), router)
+    replay = routing_replay_manager
+    monkeypatch.setattr(replay, "enabled", True)
+    monkeypatch.setattr(replay, "replays", [])
+    monkeypatch.setattr(replay, "current", None)
+    assert install([part]) == 1
+    assert router_top_k([part]) == 2
+    assert replay.replays[0].stream_idx == 1
+    # Force the bottom two experts so a new top-k decision would fail the check.
+    raw = reference(x)[0]
+    scores = raw if family == "gemma4" else raw.softmax(-1)
+    ids = scores.argsort(dim=-1)[:, :2].flip(-1)
+    monkeypatch.setattr(replay, "get_replay_indices", lambda rows, k: ids)
+    _, weights, chosen = part(x)
+    torch.testing.assert_close(chosen, ids)
+    expected = scores.gather(-1, ids)
+    expected = expected / expected.sum(-1, keepdim=True)
+    if family == "gemma4":
+        expected = expected * reference.per_expert_scale[ids]
+    torch.testing.assert_close(weights, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(weights[:, 0].sum(), x), torch.autograd.grad(expected[:, 0].sum(), x)
+    )

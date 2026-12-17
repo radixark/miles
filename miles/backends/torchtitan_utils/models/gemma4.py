@@ -14,9 +14,10 @@ from transformers.models.gemma4.modeling_gemma4 import (
     Gemma4TextDecoderLayer,
     Gemma4TextExperts,
     Gemma4TextRotaryEmbedding,
+    Gemma4TextRouter,
 )
 
-from .text import GroupedExperts, TextDecoder, packed_mask, validate_text_config
+from .text import GroupedExperts, TextDecoder, TextRouter, packed_mask, validate_text_config
 
 
 class GemmaWeights(StateDictAdapter):
@@ -41,6 +42,18 @@ class GemmaWeights(StateDictAdapter):
         return weights
 
 
+class GemmaRouter(TextRouter, Gemma4TextRouter):
+    def __init__(self, config):
+        super().__init__(config)
+        self.top_k = config.top_k_experts
+
+    def forward(self, hidden_states):
+        logits = self.proj(self.norm(hidden_states) * self.scale * self.scalar_root_size)
+        scores = logits.softmax(dim=-1, dtype=torch.float32)
+        weights, indices = self.route(scores, normalize=True)
+        return scores, weights * self.per_expert_scale[indices], indices
+
+
 class GemmaExperts(GroupedExperts, Gemma4TextExperts):
     def __init__(self, config):
         super().__init__(config)
@@ -53,6 +66,7 @@ class GemmaBlock(Gemma4TextDecoderLayer, Module):
         # No layer reads shared KV in these checkpoints. Keep rematerialized forwards side-effect free.
         self.self_attn.store_full_length_kv = False
         if config.enable_moe_block:
+            self.router = GemmaRouter(config)
             self.experts = GemmaExperts(config)
 
     @property

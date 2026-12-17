@@ -52,6 +52,7 @@ MODEL = TitanTpuModel(
     name="Qwen3-4B",
     titan_model_name="qwen3",
     titan_model_flavor="4B",
+    is_moe=False,
     train_args="--titan-fsdp-gather-once ",
     opd_eval_rm_type="math",
 )

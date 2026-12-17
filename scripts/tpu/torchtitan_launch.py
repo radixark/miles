@@ -68,6 +68,7 @@ class TitanTpuModel:
     name: str
     titan_model_name: str
     titan_model_flavor: str
+    is_moe: bool
     sglang_args: str = ""
     # environment assignments for the sglang server, e.g. "NAME=value "
     sglang_env: str = ""
@@ -86,11 +87,14 @@ class TitanTpuModel:
     train_args: str = ""
     # Bound the attention matrix for short integration checks that use the eager attention reference.
     smoke_context: int | None = None
-    # MoE: replay the engine's expert routing (R3)
-    routing_replay: bool = False
+
     # direct traces the engine's programs without dynamo: faster decode, a shorter startup, and warmup programs kept
     # across runs (--compile-cache-dir)
     compile_tracer: Literal["direct", "dynamo"] = "direct"
+
+    def replay_routing(self, *, true_on_policy: bool) -> bool:
+        # True on-policy already uses the engine's routing in both MoE passes.
+        return self.is_moe and not true_on_policy
 
 
 @dataclass(frozen=True)
@@ -415,7 +419,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         "--torch-compile-max-bs 128 "
         f"{model.sglang_args}"
         f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if args.rollout_fp8 else ''}"
-        f"{'--enable-return-routed-experts ' if model.routing_replay else ''}"
+        f"{'--enable-return-routed-experts ' if model.replay_routing(true_on_policy=args.true_on_policy) else ''}"
         f"{'--enable-fp32-lm-head ' if args.score_centering else ''}"
         f"{compile_cache_args}"
         f"--host 0.0.0.0 --port {args.sglang_port}"
@@ -553,7 +557,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         "--gradient-checkpointing "
         "--distributed-backend tpu_dist "
         f"{'--compile-warmup ' if args.compile_warmup_enabled else ''}"
-        f"{'--use-rollout-routing-replay ' if model.routing_replay else ''}"
+        f"{'--use-rollout-routing-replay ' if model.replay_routing(true_on_policy=args.true_on_policy) else ''}"
         "--use-dynamic-batch-size "
         f"--max-tokens-per-gpu {length} "
         f"{fp8_args if args.train_fp8 else ''}"

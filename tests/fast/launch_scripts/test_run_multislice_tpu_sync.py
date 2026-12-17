@@ -41,6 +41,7 @@ def test_multihost_35b_fp8_async_train_and_sglang_commands(monkeypatch: pytest.M
     assert "SGLANG_TPU_SHARED_SLICE=6,8,127.0.0.1:30108" in sglang_cmd
     assert "wait -n; rc=$?;" in sglang_cmd
     assert "exec python3 -m sglang.launch_server" in sglang_cmd
+    assert "--enable-return-routed-experts" in sglang_cmd
     assert "--ep-size 2" in sglang_cmd
     assert "--quantization fp8 --tpu-fp8-runtime channelwise" in sglang_cmd
     assert "--mem-fraction-static 0.32" in sglang_cmd
@@ -54,6 +55,7 @@ def test_multihost_35b_fp8_async_train_and_sglang_commands(monkeypatch: pytest.M
     assert len(submit_cmds) == 1
     submit = submit_cmds[0]
     assert "train_async.py" in submit
+    assert "--use-rollout-routing-replay" in submit
     assert "--fully-async" in submit
     assert "--rollout-external " not in submit
     assert "--rollout-external-engine-addrs http://10.0.1.1:30000" in submit
@@ -137,6 +139,8 @@ def test_validation_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
         launcher.ScriptArgs(model_name="Qwen3-4B", tp_size=16, ep_size=1)
     with pytest.raises(ValueError, match="--max-running-requests"):
         launcher.ScriptArgs(model_name="Qwen3-4B", max_running_requests=0)
+    with pytest.raises(ValueError, match="--routing-replay"):
+        launcher.ScriptArgs(model_name="Qwen3-4B", routing_replay=True)
     with pytest.raises(ValueError, match="--ep-size"):
         launcher.ScriptArgs(model_name="Qwen3-4B", tp_size=4, ep_size=2)
     with pytest.raises(ValueError, match="--train-fp8 requires --rollout-fp8"):

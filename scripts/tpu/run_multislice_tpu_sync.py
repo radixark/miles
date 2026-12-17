@@ -51,8 +51,7 @@ Args:
   --rollout-fp8 / --train-fp8 / --titan-fp8-recipe: online channelwise W8A8 FP8 on rollout and/or
     trainer (rollout_fp8 defaults to True for Qwen3.5-35B-A3B, False for dense models).
   --fully-async: launch `train_async.py` with `--fully-async`.
-  --routing-replay: enable MoE rollout routing replay (`--enable-return-routed-experts` /
-    `--use-rollout-routing-replay`).
+  MoE policies always replay the rollout expert IDs. The existing --routing-replay flag is optional.
   --optimizer-cpu-offload: offload optimizer state to host RAM (`--optimizer-cpu-offload`). Combine
     with `--extra-args "--titan-params-on-device"` to keep params/grads on device under `HostAdamW`
     when extra HBM headroom is needed (fused AdamW on 0-element FSDP shards is fixed in `dev-tpu` via #5332).
@@ -135,6 +134,7 @@ class _MultiSliceModel:
     name: str
     titan_model_name: str
     titan_model_flavor: str
+    is_moe: bool
     default_tp: int
     default_ep: int
     seq_len: int
@@ -160,6 +160,7 @@ _MODELS: dict[str, _MultiSliceModel] = {
         name="Qwen3-4B",
         titan_model_name="qwen3",
         titan_model_flavor="4B",
+        is_moe=False,
         default_tp=4,
         default_ep=1,
         seq_len=8192,
@@ -174,6 +175,7 @@ _MODELS: dict[str, _MultiSliceModel] = {
         name="Qwen3.5-0.8B",
         titan_model_name="qwen3_5",
         titan_model_flavor="0.8B",
+        is_moe=False,
         default_tp=2,
         default_ep=1,
         seq_len=8192,
@@ -204,6 +206,7 @@ _MODELS: dict[str, _MultiSliceModel] = {
         # TP=2/EP=2 + online FP8 reload (#2431): leaves room for transient BF16 restore + tpu-sync staging
         # during the weight-update window on a 96 GiB TPU v7x chip.
         default_mem_fraction_static=0.32,
+        is_moe=True,
         default_rollout_fp8=True,
         # Qwen3.5 has 30/40 GDN/Mamba layers; with RadixCache enabled SGLang reserves 5 Mamba slots
         # per request, clamping concurrency to 38 at mem_fraction_static=0.32 instead of 128.
@@ -309,6 +312,9 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     def __post_init__(self) -> None:
         if self.model_name not in _MODELS:
             raise ValueError(f"--model-name {self.model_name!r}: expected one of {tuple(_MODELS)}")
+        if self.routing_replay and not self.model.is_moe:
+            raise ValueError("--routing-replay requires a MoE policy")
+        self.routing_replay = self.model.is_moe
         if self.recipe not in _RECIPES:
             raise ValueError(f"--recipe {self.recipe!r}: expected one of {tuple(_RECIPES)}")
         if self.num_nodes is not None and self.num_nodes < 1:
