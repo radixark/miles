@@ -2400,7 +2400,10 @@ def _compute_unrequested_skip_blockers(args) -> list[str]:
     """What keeps the pass in a run that did not ask to skip it, beyond what rejects an explicit request."""
     blockers = []
     if args.train_backend == "torchtitan":
-        blockers.append("TorchTitan requires an explicit --skip-actor-forward-only")
+        if not current_platform.titan_auto_skip_actor_forward_only:
+            blockers.append("TorchTitan requires an explicit --skip-actor-forward-only on this platform")
+        if args.use_pytorch_profiler and "train_log_probs" in args.profile_target:
+            blockers.append("--profile-target train_log_probs needs the scoring pass")
     if args.debug_rollout_only:
         blockers.append("a rollout-only run has no trainer, so no pass to skip")
     # An explicit request trusts the rollout to fill one step and asserts it in the trainer; nobody asked here.

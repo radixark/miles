@@ -141,6 +141,7 @@ _TPU_FACTS = (
     "weight_transfer_modes",
     "titan_fp8_rowwise",
     "titan_params_on_device",
+    "titan_auto_skip_actor_forward_only",
 )
 
 
@@ -525,7 +526,19 @@ def test_ici_sends_moe_experts_only_to_engines_of_one_expert_shard_group(
         parse_args_and_get_parser()
 
 
-def test_tpu_sync_launch_args_defaults(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("flags", "skip"),
+    [
+        ([], True),
+        (["--fully-async", "--use-tis", "--max-weight-staleness", "4"], True),
+        (["--no-skip-actor-forward-only"], False),
+        (["--global-batch-size", "4"], False),
+        (["--use-opd", "--opd-type", "sglang"], False),
+        (["--ci-test", "--no-enable-sample-ownership-checker"], False),
+        (["--use-pytorch-profiler", "--profile-target", "train_log_probs"], False),
+    ],
+)
+def test_tpu_sync_launch_args_defaults(tmp_path, monkeypatch, on_tpu, flags, skip):
     from transformers import Qwen3Config
 
     Qwen3Config(num_hidden_layers=1).save_pretrained(tmp_path)
@@ -548,16 +561,20 @@ def test_tpu_sync_launch_args_defaults(tmp_path, monkeypatch):
             "--rollout-num-gpus-per-engine",
             "4",
             "--rollout-batch-size",
-            "2",
+            "8",
             "--num-rollout",
             "1",
             "--micro-batch-size",
             "1",
             "--rollout-max-response-len",
             "1024",
+            "--global-batch-size",
+            "8",
+            *flags,
         ],
     )
     args, _ = parse_args_and_get_parser()
+    assert args.skip_actor_forward_only is skip
     assert args.tpu_sync_parallelism == 8
     assert args.tpu_sync_group_size == 16
     assert args.tpu_sync_registration_timeout == 120.0

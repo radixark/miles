@@ -264,8 +264,9 @@ class AlgoConfig(BaseConfig):
         Arg(
             action=argparse.BooleanOptionalAction,
             help=(
-                "Skip the actor scoring pass for a single optimizer step per rollout. TorchTitan requires "
-                "explicit opt-in. Megatron skips by default when no option needs the pass or changes the scores. "
+                "Skip the actor scoring pass for a single optimizer step per rollout. This is automatic for "
+                "Megatron and for TorchTitan on TPU when no option needs the pass or changes the scores. "
+                "TorchTitan on other platforms requires explicit opt-in. "
                 "With --use-rollout-logprobs the rollout scores remain the old-policy baseline. Otherwise the "
                 "loss reuses detached training log-probs and the actor importance log-ratio is exactly zero. "
                 "The skipped pass emits no rollout/log_probs metric. Custom model providers and before-train-step "
