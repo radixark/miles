@@ -316,7 +316,7 @@ def test_periodic_export_protects_eval_staging(parallel_state, tmp_path):
     snapshot = tmp_path / "2/step_1"
     snapshot.mkdir(parents=True)
     (snapshot / ".complete").touch()
-    args = Namespace(save_hf=str(tmp_path / "{rollout_id}/step_1"), eval_hf_dir=str(snapshot.parent))
+    args = make_trainer_args(save_hf=str(tmp_path / "{rollout_id}/step_1"), eval_hf_dir=str(snapshot.parent))
 
     with pytest.raises(ValueError, match="overlaps protected checkpoint"):
         save_hf_model(args, 2, [], publisher=MagicMock(), adapter_slots=None, raise_on_error=True)
