@@ -17,7 +17,6 @@ import torch
 import torch.distributed as dist
 from tqdm import tqdm
 
-from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.conn_status import ConnStatusManager
@@ -289,7 +288,7 @@ class WeightUpdater:
                 rollout_engines,
                 lora_name=lora_name,
                 lora_config=config,
-                pinned=sglang_attention_dp_enabled(attn_dp_size=self.args.sglang.base_args["attn_dp_size"]),
+                pinned=self.args.sglang.actor_has_attention_dp(),
             )
             self._registered_adapters.add(lora_name)
 

@@ -3,6 +3,7 @@
 import argparse
 import logging
 from argparse import Namespace
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,6 +15,7 @@ from miles.backends.sglang_utils.arguments import (
     _SKIPPED_SERVER_ARGS,
     _add_prefixed_server_args,
     collect_eval_sglang_overrides,
+    sglang_attention_dp_enabled,
 )
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_scaling_config import ServerGroupScalingConfig, SglangScalingConfig
@@ -365,6 +367,10 @@ class SglangConfig(FrozenStrictBaseModel):
     def actor_speculative_algorithm(self) -> str | None:
         """Effective speculative decoding algorithm for actor engines, or None when none enables it."""
         return next((v for v in self.actor_values("speculative_algorithm") if v is not None), None)
+
+    def actor_has_attention_dp(self, *, is_enabled: Callable[..., bool] = sglang_attention_dp_enabled) -> bool:
+        """Whether any updatable actor server group enables attention DP."""
+        return any(is_enabled(attn_dp_size=v) for v in self.actor_values("attn_dp_size"))
 
     def fp8_moe_scale_formats(self) -> set[str | None]:
         """Distinct FP8 MoE scale formats (``"ue8m0"`` or ``None`` for FP32) required by actor server groups."""
