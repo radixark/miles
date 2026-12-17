@@ -82,6 +82,7 @@ def test_modelexpress_capabilities_before_connect(pull):
     assert cls is pull.UpdateWeightFromModelExpressNixl
     assert not cls.supports_partial_target
     assert not cls.supports_sender_failover
+    assert cls.required_placement.gather_pp
     assert cls.required_placement.gather_ep
     assert not cls.required_placement.spread_across_replicas
 
@@ -110,6 +111,31 @@ def test_connect_uses_rank_layouts_without_transport_discovery(
     for rank, slot in enumerate(protocol._transfer_buffers.buffers):
         # The fake rank loader adds 100 per TP rank.
         assert slot[:16].view(torch.float32).tolist() == [v + 100 * rank for v in (1, 2, 3, 4)]
+
+
+@pytest.mark.parametrize("is_sender", [True, False])
+def test_setup_failure_stops_all_ranks_before_mesh(protocol, pull, monkeypatch, is_sender):
+    from miles.utils import distributed_utils
+
+    protocol._version = None
+    protocol.is_sender = is_sender
+    protocol._transfer_buffers = None
+    protocol._compute_transfer_buffer_nbytes = Mock(return_value=8)
+    protocol._create_transfer_buffers = Mock(side_effect=MemoryError("allocation failed"))
+    protocol._ensure_mesh = Mock(side_effect=AssertionError("entered mesh setup"))
+    monkeypatch.setattr(distributed_utils, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(pull.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(pull.dist, "get_world_size", lambda group=None: 2)
+
+    def gather(errors, local, group):
+        assert protocol._hf_tensor_specs == {}
+        assert local == ("MemoryError: allocation failed" if is_sender else None)
+        errors[:] = ["MemoryError: allocation failed", None]
+
+    monkeypatch.setattr(pull.dist, "all_gather_object", gather)
+    with pytest.raises(distributed_utils.RanksFailedError, match="rank 0: MemoryError: allocation failed"):
+        protocol.begin_sync(1, lambda materialize: [])
+    protocol._ensure_mesh.assert_not_called()
 
 
 def test_discovery_failure_is_shared_before_mesh_binding(protocol, pull, monkeypatch):

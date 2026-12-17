@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 import torch.distributed as dist
 
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocols.p2p import UpdateWeightP2P
 from miles.backends.training_utils.weight_update.protocols.utils.modelexpress_packing import (
     _build_runner_senders,
@@ -23,7 +24,7 @@ from miles.backends.training_utils.weight_update.session import (
 )
 from miles.platforms import current_platform
 from miles.utils.async_utils import wait_futures
-from miles.utils.distributed_utils import get_gloo_group
+from miles.utils.distributed_utils import agree_on_failure_context, get_gloo_group
 
 if TYPE_CHECKING:
     import torch
@@ -71,6 +72,8 @@ class UpdateWeightFromModelExpressNixl(UpdateWeightP2P):
     resumes generation.
     """
 
+    # One sender must publish every layer for its assigned rollout rank.
+    required_placement = WeightUpdatePlacement(gather_pp=True)
     use_weight_update_session = False
     # Each slot needs all assigned readers to acknowledge it. A replacement
     # sender cannot take over the original sender's live registrations.
@@ -138,6 +141,11 @@ class UpdateWeightFromModelExpressNixl(UpdateWeightP2P):
 
     def _create_transfer_buffers(self, buffer_nbytes: int) -> _MilesTensorSource:
         return _MilesTensorSource(buffer_nbytes)
+
+    def _prepare_transfer(self) -> None:
+        # All ranks have finished the iterator collectives and must agree before mesh setup.
+        with agree_on_failure_context(context="ModelExpress sender setup"):
+            super()._prepare_transfer()
 
     def begin_sync(self, weight_version: int, iter_buckets: Callable[..., Iterator[_NamedTensors]]) -> bool:
         if self._version is not None:
