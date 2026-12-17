@@ -6,6 +6,7 @@ import itertools
 import json
 import logging
 import shutil
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -62,8 +63,21 @@ def resolve_remote_load(args, *, adapter_uri: str | None = None) -> None:
         raise ValueError(
             f"With a remote {source}, the critic is restored from the same step; do not set --critic-load."
         )
+    download_dir = Path(args.load_download_dir)
+    if adapter_uri:
+        # A previously downloaded base can have the same step number as the adapter.
+        download_dir = download_dir / "adapters"
+        cache = download_dir.resolve()
+        for flag, base in (("--load", args.load), ("--hf-checkpoint", args.hf_checkpoint)):
+            if base is None:
+                continue
+            local = Path(base).resolve()
+            if cache.is_relative_to(local) or local.is_relative_to(cache):
+                raise ValueError(
+                    f"Adapter download directory {cache} overlaps {flag} {base}. Use a separate --load-download-dir."
+                )
     for flag, save_root in (("--save", args.save), ("--critic-save", args.critic_save)):
-        if save_root is not None and Path(args.load_download_dir).resolve().is_relative_to(Path(save_root).resolve()):
+        if save_root is not None and download_dir.resolve().is_relative_to(Path(save_root).resolve()):
             raise ValueError(
                 f"--load-download-dir {args.load_download_dir} is inside {flag} {save_root}: the first commit "
                 f"removes its step directories, which have no manifest there. Download outside {flag}."
@@ -74,9 +88,7 @@ def resolve_remote_load(args, *, adapter_uri: str | None = None) -> None:
     uploads_back = args.save_upload_uri is not None and args.save_upload_uri.rstrip("/") == uri.rstrip("/")
     if uploads_back and requested_step is not None:
         _refuse_saving_newer_steps_again(store, uri=uri, step=requested_step)  # before a long download
-    step, step_dir, rejected = download_committed_step(
-        store, download_dir=Path(args.load_download_dir), step=requested_step
-    )
+    step, step_dir, rejected = download_committed_step(store, download_dir=download_dir, step=requested_step)
     files_by_label = json.loads((step_dir / _REMOTE_MANIFEST_FILENAME).read_text())["files"]
     root = step_dir / "save"
     if adapter_uri:
@@ -161,8 +173,20 @@ def _download_step(store: ObjectStore, *, step: int, download_dir: Path) -> Path
         return final
     if unverified := find_unverified_objects(store, manifest):
         raise StepVerificationError(f"{len(unverified)} objects are missing or differ, e.g. {unverified[:3]}")
-    partial = download_dir / f"{step_name(step)}.partial"
-    shutil.rmtree(partial, ignore_errors=True)
+    download_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=download_dir, prefix=f"{final.name}.partial-") as staging:
+        partial = Path(staging) / "checkpoint"
+        _download_files(store, manifest, partial)
+        if final.exists():
+            record = final / _REMOTE_MANIFEST_FILENAME
+            if final.is_symlink() or record.is_symlink() or not record.is_file():
+                raise ValueError(f"Refusing to replace {final}: it is not a checkpoint download.")
+            shutil.rmtree(final)
+        partial.rename(final)
+    return final
+
+
+def _download_files(store: ObjectStore, manifest: dict, partial: Path) -> None:
     entries = [(label, entry) for label, files in manifest["files"].items() for entry in files]
     with ThreadPoolExecutor(max_workers=_DOWNLOAD_CONCURRENCY) as pool:
         futures = [
@@ -175,9 +199,6 @@ def _download_step(store: ObjectStore, *, step: int, download_dir: Path) -> Path
             pool.shutdown(cancel_futures=True)  # a bad file fails the step now, not after every download
             raise
     (partial / _REMOTE_MANIFEST_FILENAME).write_text(json.dumps(manifest, sort_keys=True))
-    shutil.rmtree(final, ignore_errors=True)
-    partial.rename(final)
-    return final
 
 
 def _download_file(store: ObjectStore, path: Path, entry: dict[str, Any]) -> None:

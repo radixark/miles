@@ -31,6 +31,18 @@ def _remote_with_steps(tmp_path, *steps) -> FakeObjectStore:
 
 
 class TestDownload:
+    def test_a_download_never_deletes_unowned_step_or_staging_directories(self, tmp_path):
+        store = _remote_with_steps(tmp_path, 0)
+        cache = tmp_path / "dl"
+        paths = [cache / name / "weights" for name in ("step_000000000", "step_000000000.partial")]
+        for path in paths:
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"original")
+
+        with pytest.raises(ValueError, match="Refusing to replace"):
+            download_committed_step(store, download_dir=cache, step=0)
+        assert all(path.read_bytes() == b"original" for path in paths)
+
     def test_the_newest_step_is_downloaded_and_renamed_into_place(self, tmp_path):
         store = _remote_with_steps(tmp_path, 0, 1)
 

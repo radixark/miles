@@ -122,6 +122,7 @@ def _validation_args(**overrides) -> SimpleNamespace:
             "save_retain_interval": None,
             "custom_megatron_post_save_hook_path": None,
             "lora_rank": 0,
+            "hf_checkpoint": None,
             "lora_adapter_path": None,
             "save": "/ckpt/run",
             "critic_save": None,
@@ -312,7 +313,7 @@ def test_lora_upload_restores_adapter_optimizer_and_rollout_without_replacing_th
 
     assert args.load == "/base" and args.ckpt_step is None
     restored = Path(args.lora_adapter_path)
-    assert restored == tmp_path / "dl/step_000000000/save/iter_0000000/adapter"
+    assert restored == tmp_path / "dl/adapters/step_000000000/save/iter_0000000/adapter"
     assert not restored.is_symlink() and read_training_state(restored) == state
     rollout_root = Path(_resumed_checkpoint_root(args, 0))
     assert (rollout_root / "rollout/0/state.pt").read_bytes() == b"rollout"
@@ -372,3 +373,37 @@ def test_a_direct_adapter_path_leaves_the_base_step_alone(tmp_path):
 def test_unsupported_remote_adapter_loads_fail_before_download(overrides, message):
     with pytest.raises(ValueError, match=message):
         prepare_args(_validation_args(lora_adapter_path="s3://bucket/run", **overrides))
+
+
+def test_downloading_an_adapter_preserves_a_cached_base_at_the_same_step(tmp_path, monkeypatch):
+    cache = tmp_path / "dl"
+    base = cache / "step_000000000/save"
+    base.mkdir(parents=True)
+    weights = base / "model.distcp"
+    weights.write_bytes(b"frozen")
+    (base.parent / "remote_manifest.json").write_text("{}")
+    save = tmp_path / "run"
+    _commit_adapter(save, 0)
+    store = FakeObjectStore()
+    uploader, _ = make_uploader(save, store)
+    uploader.start()
+    assert uploader.drain(timeout_s=10)
+    monkeypatch.setattr(checkpoint_download, "open_object_store", lambda *a, **kw: store)
+    args = _validation_args(load=str(base), lora_adapter_path="s3://bucket/run", load_download_dir=str(cache))
+    prepare_args(args)
+    assert weights.read_bytes() == b"frozen"
+    assert read_training_state(Path(args.lora_adapter_path))["iteration"] == 0
+
+
+@pytest.mark.parametrize("flag", ["load", "hf_checkpoint"])
+def test_adapter_download_refuses_a_cache_aliasing_the_base(tmp_path, monkeypatch, flag):
+    base = tmp_path / "base"
+    commit_local_step(base, 0)
+    cache = tmp_path / "dl"
+    cache.mkdir()
+    (cache / "adapters").symlink_to(base)
+    monkeypatch.setattr(checkpoint_download, "open_object_store", lambda *a, **kw: pytest.fail("opened store"))
+    args = _validation_args(**{flag: str(base)}, lora_adapter_path="gs://bucket/run", load_download_dir=str(cache))
+    with pytest.raises(ValueError, match="overlaps"):
+        prepare_args(args)
+    assert (base / "step_000000000/run-0/iter_0000000/model.distcp").read_bytes() == b"weights of 0"
