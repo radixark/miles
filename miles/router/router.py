@@ -143,15 +143,16 @@ class MilesRouter:
         """Core proxy logic. Returns dict with request_body, response_body, status_code, headers."""
         worker_url = self._use_url()
         url = f"{worker_url}/{path}"
-
-        if body is None:
-            body = await request.body()
-        if headers is None:
-            headers = dict(request.headers)
-        if body is not None:
-            headers = {k: v for k, v in headers.items() if k.lower() not in ("content-length", "transfer-encoding")}
-
         try:
+            if body is None:
+                body = await request.body()
+            if headers is None:
+                headers = dict(request.headers)
+            if body is not None:
+                headers = {
+                    k: v for k, v in headers.items() if k.lower() not in ("content-length", "transfer-encoding")
+                }
+
             response = await self.client.request(request.method, url, content=body, headers=headers)
             content = await response.aread()
             return {

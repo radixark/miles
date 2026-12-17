@@ -7,6 +7,7 @@ import pytest
 import requests
 import sglang_router
 from fastapi import Request
+from starlette.requests import ClientDisconnect
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_router_api_client import SGLangRouterApiClient
@@ -51,6 +52,14 @@ def make_add_worker_request(worker_url: str) -> Request:
         "headers": [],
     }
     return Request(scope)
+
+
+def make_request_of_a_client_that_disconnects() -> Request:
+    async def receive() -> dict:
+        return {"type": "http.disconnect"}
+
+    scope = {"type": "http", "method": "POST", "path": "/generate", "query_string": b"", "headers": []}
+    return Request(scope, receive)
 
 
 class RouterEnv:
@@ -335,6 +344,18 @@ class TestFinishingARequestAfterDeregistration:
 
         assert router.worker_request_counts[worker_url] == 0
         assert router._use_url() == worker_url
+
+
+class TestProxyInFlightCount:
+    async def test_a_request_whose_body_never_arrives_returns_its_in_flight_slot(self, router_factory):
+        """A client that drops the connection mid-body must not leave its worker looking busier for good."""
+        router = router_factory()
+        router.worker_request_counts = {"http://w1:8000": 0, "http://w2:8000": 0}
+
+        with pytest.raises(ClientDisconnect):
+            await router.do_proxy(make_request_of_a_client_that_disconnects(), "generate")
+
+        assert router.worker_request_counts == {"http://w1:8000": 0, "http://w2:8000": 0}
 
 
 class FakeSleepClock:
