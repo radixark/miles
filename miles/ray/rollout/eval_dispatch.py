@@ -4,10 +4,37 @@ import os
 import shutil
 import time
 from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
 
-from miles.utils.hf_utils.config import validate_hf_export_dirs
+from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER, validate_hf_export_dirs
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _EvalSnapshot:
+    path: Path
+    marker: os.stat_result
+
+    @classmethod
+    def capture(cls, path: Path) -> "_EvalSnapshot | None":
+        # The driver may not see a trainer's node-local files. Never claim an unseen directory.
+        try:
+            return cls(path, (path / HF_EXPORT_COMPLETE_MARKER).stat())
+        except OSError as exc:
+            logger.warning("Cannot track eval snapshot %s for cleanup: %s", path, exc)
+            return None
+
+    def remove(self) -> None:
+        try:
+            current = (self.path / HF_EXPORT_COMPLETE_MARKER).stat()
+            if not os.path.samestat(self.marker, current) or self.marker.st_ctime_ns != current.st_ctime_ns:
+                logger.warning("Leaving replaced eval snapshot at %s", self.path)
+                return
+            shutil.rmtree(self.path)
+        except OSError as exc:
+            logger.warning("Cannot remove eval snapshot %s: %s", self.path, exc)
 
 
 class EvalDispatcher:
@@ -23,8 +50,8 @@ class EvalDispatcher:
         self.args = args
         self.actor_model = actor_model
         self.rollout_manager = rollout_manager
-        self.pending: deque[tuple[int, asyncio.Task, str | None]] = deque()
-        self._exported: list[str] = []
+        self.pending: deque[tuple[int, asyncio.Task, _EvalSnapshot | None]] = deque()
+        self._exported: list[_EvalSnapshot] = []
 
     async def dispatch(self, rollout_id: int, hf_dir: str | None = None, force: bool = False) -> None:
         """A caller-supplied ``hf_dir`` is an existing checkpoint, not one of our exports."""
@@ -46,16 +73,17 @@ class EvalDispatcher:
             if self.args.eval_hf_dir is None:
                 hf_dir = self.args.save_hf.format(rollout_id=rollout_id)
             else:
-                hf_dir = os.path.join(self.args.eval_hf_dir, f"step_{rollout_id}")
                 try:
-                    # Check the actual step and any symlinks created since launch before taking ownership.
-                    validate_hf_export_dirs(self.args.save_hf, self.args.eval_hf_dir, rollout_id)
+                    # Use the same resolved parent for export, evaluation and eventual cleanup.
+                    staging = validate_hf_export_dirs(self.args.save_hf, self.args.eval_hf_dir, rollout_id)
+                    path = staging / f"step_{rollout_id}"
+                    hf_dir = str(path)
                     export_time = await self._export(rollout_id, hf_dir)
                 except Exception as e:
                     logger.error(f"HF snapshot export for eval {rollout_id} failed: {e}")
                     await self.rollout_manager.report_eval_skip(rollout_id, "export_failed")
                     return
-                exported_dir = hf_dir
+                exported_dir = _EvalSnapshot.capture(path)
 
         task = asyncio.ensure_future(
             self.rollout_manager.eval(
@@ -85,7 +113,7 @@ class EvalDispatcher:
                 break
             await self._settle(*self.pending.popleft())
 
-    async def _settle(self, rollout_id: int, task: asyncio.Task, exported_dir: str | None) -> None:
+    async def _settle(self, rollout_id: int, task: asyncio.Task, exported_dir: _EvalSnapshot | None) -> None:
         try:
             await task
         except Exception:
@@ -94,12 +122,10 @@ class EvalDispatcher:
         finally:
             self._retire(exported_dir)
 
-    def _retire(self, exported_dir: str | None) -> None:
+    def _retire(self, exported_dir: _EvalSnapshot | None) -> None:
         """Every settled point retires exactly one snapshot, whatever its outcome."""
         if exported_dir is None:
             return
         self._exported.append(exported_dir)
         while len(self._exported) > self.args.eval_keep_snapshots:
-            victim = self._exported.pop(0)
-            shutil.rmtree(victim, ignore_errors=True)
-            logger.info(f"GC'd consumed eval snapshot {victim}")
+            self._exported.pop(0).remove()

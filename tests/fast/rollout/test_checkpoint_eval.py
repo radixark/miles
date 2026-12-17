@@ -569,6 +569,7 @@ class TestSnapshotOwnership:
     async def _dispatch_and_finish(self, dispatcher, manager, rollout_id, tmp_path, *, crash=False):
         snapshot = tmp_path / f"step_{rollout_id}"
         snapshot.mkdir()
+        (snapshot / ".complete").touch()
         await dispatcher.dispatch(rollout_id)
         index = len(manager._futures) - 1
         if crash:
@@ -577,6 +578,37 @@ class TestSnapshotOwnership:
             manager.finish(index)
         await dispatcher.drain()
         return snapshot
+
+    async def test_retargeting_staging_does_not_redirect_eval_or_cleanup(self, dispatcher_env, tmp_path):
+        original = tmp_path / "original"
+        saved = tmp_path / "saved"
+        staging = tmp_path / "staging"
+        staging.symlink_to(original)
+        for root in (original, saved):
+            (root / "step_4").mkdir(parents=True)
+            (root / "step_4/.complete").touch()
+        dispatcher, manager = self._make(dispatcher_env, staging, eval_keep_snapshots=0)
+
+        await dispatcher.dispatch(4)
+        staging.unlink()
+        staging.symlink_to(saved)
+        manager.finish()
+        await dispatcher.drain()
+
+        assert (saved / "step_4/.complete").is_file()
+        assert manager.eval_calls[0][1] == str(original / "step_4")
+        assert not (original / "step_4").exists()
+
+    async def test_retention_leaves_a_replacement_at_the_same_path(self, dispatcher_env, tmp_path):
+        dispatcher, manager = self._make(dispatcher_env, tmp_path, eval_keep_snapshots=1)
+        first = await self._dispatch_and_finish(dispatcher, manager, 1, tmp_path)
+        first.rename(tmp_path / "previous")
+        first.mkdir()
+        (first / ".complete").touch()
+
+        await self._dispatch_and_finish(dispatcher, manager, 2, tmp_path)
+
+        assert (first / ".complete").is_file()
 
     async def test_keeps_only_the_ring(self, dispatcher_env, tmp_path):
         dispatcher, manager = self._make(dispatcher_env, tmp_path, eval_keep_snapshots=2)

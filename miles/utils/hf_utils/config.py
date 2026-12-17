@@ -194,16 +194,17 @@ def is_complete_hf_export(path: str | Path) -> bool:
     return (Path(path) / HF_EXPORT_COMPLETE_MARKER).exists()
 
 
-def validate_hf_export_dirs(save_hf: str | None, eval_hf_dir: str, rollout_id: int) -> None:
+def validate_hf_export_dirs(save_hf: str | None, eval_hf_dir: str, rollout_id: int) -> Path:
     """Eval retires its snapshots, so its staging tree must not own periodic exports."""
     if not eval_hf_dir.strip():
         raise ValueError("--eval-hf-dir requires a nonempty staging directory")
-    if save_hf is None:
-        return
-    periodic = Path(save_hf.format(rollout_id=rollout_id)).resolve()
     staging = Path(eval_hf_dir).resolve()
+    if save_hf is None:
+        return staging
+    periodic = Path(save_hf.format(rollout_id=rollout_id)).resolve()
     if periodic.is_relative_to(staging) or staging.is_relative_to(periodic):
         raise ValueError(
             f"--save-hf {periodic} overlaps --eval-hf-dir {staging}. "
             "Choose separate directories or omit --eval-hf-dir to reuse periodic checkpoints."
         )
+    return staging
