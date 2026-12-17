@@ -133,7 +133,9 @@ class _SegmentIdsConfig(InnerAttention.Config):
         )
 
 
-def _local_attention_sinks(out_transform, num_heads: int) -> torch.Tensor | None:
+def _local_attention_sinks(
+    out_transform, num_heads: int, cp_group: dist.ProcessGroup | None = None
+) -> torch.Tensor | None:
     if out_transform is None:
         return None
     if not isinstance(out_transform, MethodType) or out_transform.__func__ is not GptOssAttention._apply_sinks:
@@ -142,8 +144,11 @@ def _local_attention_sinks(out_transform, num_heads: int) -> torch.Tensor | None
     sinks = out_transform.__self__.sinks
     if isinstance(sinks, DTensor):
         sinks = sinks.to_local()
+    if cp_group is not None:
+        # Match the contiguous query heads received by Ulysses' all-to-all.
+        num_heads *= cp_group.size()
     assert sinks.shape == (num_heads,), f"expected one sink per local head ({num_heads},), got {tuple(sinks.shape)}"
-    return sinks
+    return sinks if cp_group is None else sinks.chunk(cp_group.size())[cp_group.rank()]
 
 
 class TpuFlashInnerAttention(InnerAttention):
@@ -178,11 +183,12 @@ class TpuFlashInnerAttention(InnerAttention):
         scale: float | None = None,
         enable_gqa: bool = False,
         out_transform=None,
+        cp_group: dist.ProcessGroup | None = None,
     ) -> torch.Tensor:
         if score_mod is not None:
             raise NotImplementedError("the TPU flash attention takes no score_mod")
         return self.packed_attention(
-            q, k, v, attention_metadata, sinks=_local_attention_sinks(out_transform, q.shape[1]), scale=scale
+            q, k, v, attention_metadata, sinks=_local_attention_sinks(out_transform, q.shape[1], cp_group), scale=scale
         )
 
 
@@ -239,7 +245,7 @@ class UlyssesTpuFlashInnerAttention(Ulysses, TpuFlashInnerAttention):
         group = spmd_mesh_group(MeshAxisName.CP)
         # [tokens / cp, heads, dim] -> [tokens, heads / cp, dim]
         q, k, v = (_cp_all_to_all(x, group, split_dim=1, concat_dim=0) for x in (q, k, v))
-        out = super().forward(q, k, v, **kwargs)
+        out = super().forward(q, k, v, cp_group=group, **kwargs)
         return _cp_all_to_all(out, group, split_dim=0, concat_dim=1)
 
 
@@ -263,12 +269,9 @@ def _cp_all_to_all(x: torch.Tensor, group: dist.ProcessGroup, *, split_dim: int,
 
 def _check_heads_divide_across_cp(model: BaseModel.Config, *, cp: int, tp: int) -> None:
     """Ulysses splits each rank's heads (a tensor-parallel share of them) across the CP ranks."""
-    if isinstance(model, GptOssModel.Config):
-        raise NotImplementedError(
-            "GPT-OSS does not support Ulysses context parallelism on TPU because its per-head sinks are not sharded over CP."
-        )
+    attention_config = GptOssAttention.Config if isinstance(model, GptOssModel.Config) else GQAttention.Config
     for layer in model.layers:
-        for _, attention, _, _ in layer.traverse(GQAttention.Config):
+        for _, attention, _, _ in layer.traverse(attention_config):
             n_kv_heads = attention.n_heads if attention.n_kv_heads is None else attention.n_kv_heads
             if attention.n_heads % (tp * cp) or n_kv_heads % (tp * cp):
                 raise ValueError(

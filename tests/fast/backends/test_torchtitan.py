@@ -932,23 +932,38 @@ def test_tpu_flash_rejects_a_different_transform_with_the_same_name():
         _local_attention_sinks(GptOssAttention()._apply_sinks, 4)
 
 
-def test_gpt_oss_refuses_ulysses_on_tpu(on_tpu):
+def test_gpt_oss_tpu_sinks_and_gradients_follow_the_cp_head_shard(rank_1_of_4_mesh):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.gpt_oss import build_model_config
+
+    from miles.backends.torchtitan_utils.config import _local_attention_sinks
+
+    attention = build_model_config("debugmodel", parallelism=ParallelismConfig()).layers[0].attention.build()
+    attention.sinks = torch.nn.Parameter(torch.arange(8.0))
+    sinks = _local_attention_sinks(attention._apply_sinks, 2, rank_1_of_4_mesh.get_group())
+    torch.testing.assert_close(sinks, torch.tensor([2.0, 3.0]))
+    sinks.sum().backward()
+    torch.testing.assert_close(attention.sinks.grad, torch.tensor([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]))
+
+
+def test_gpt_oss_rejects_uneven_ulysses_kv_heads_on_tpu(on_tpu):
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig
 
     from miles.backends.torchtitan_utils.config import build_model_config
 
-    with pytest.raises(NotImplementedError, match="sinks are not sharded over CP"):
+    with pytest.raises(ValueError, match="8 key/value heads do not divide by 16"):
         build_model_config(
-            _config_args(titan_model_name="gpt_oss", titan_model_flavor="debugmodel"),
-            parallelism=ParallelismConfig(context_parallel_degree=2),
+            _config_args(titan_model_name="gpt_oss", titan_model_flavor="20b"),
+            parallelism=ParallelismConfig(context_parallel_degree=16),
         )
 
 
-def test_sliding_window_layers_get_tpu_flash_attention_with_their_window(on_tpu):
+@pytest.mark.parametrize("cp", [1, 2, 4])
+def test_sliding_window_layers_get_tpu_flash_attention_with_their_window(on_tpu, cp):
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig
-    from torchtitan.config.transform.base import convert_config_type
 
     from miles.backends.torchtitan_utils.config import (
         TpuFlashInnerAttention,
@@ -958,13 +973,14 @@ def test_sliding_window_layers_get_tpu_flash_attention_with_their_window(on_tpu)
 
     # gpt-oss: sliding windows of 128 tokens on the even layers, full attention on the odd ones
     model = build_model_config(
-        _config_args(titan_model_name="gpt_oss", titan_model_flavor="debugmodel"), parallelism=ParallelismConfig()
+        _config_args(titan_model_name="gpt_oss", titan_model_flavor="20b"),
+        parallelism=ParallelismConfig(context_parallel_degree=cp),
     )
     inner = [layer.attention.inner_attention for layer in model.layers]
-    assert {type(config) for config in inner} == {TpuFlashInnerAttention.Config}
+    expected = UlyssesTpuFlashInnerAttention if cp > 1 else TpuFlashInnerAttention
+    assert {type(config) for config in inner} == {expected.Config}
     assert [config.window_size for config in inner] == [128 if i % 2 == 0 else None for i in range(len(inner))]
     assert model.first_full_attention is model.layers[1].attention
-    assert convert_config_type(inner[0], UlyssesTpuFlashInnerAttention).window_size == 128
 
 
 @pytest.mark.parametrize("tpu", [True, False], ids=["tpu", "gpu"])
