@@ -89,6 +89,8 @@ def get(repo, layers, prefix=None):
             and (p / (path.name + ".ok")).exists()
         ):
             continue
+        # A failed refill must not leave an old success marker on a preallocated file.
+        (p / (path.name + ".ok")).unlink(missing_ok=True)
         with open(path, "wb") as f:
             f.truncate(b - a)
         for x in range(a, b, 64 << 20):
