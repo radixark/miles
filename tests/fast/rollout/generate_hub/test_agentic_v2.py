@@ -44,6 +44,7 @@ def _generate_input(
             "custom_agent_function_path": "test.fake_agent",
             "custom_agent_function_mode": "inline",
             "max_seq_len": None,
+            "session_fit_max_seq_len": False,
             "partial_rollout": False,
             "use_session_server": "v2",
             "sglang": make_sglang_config(speculative_algorithm=speculative_algorithm),
@@ -77,10 +78,13 @@ def _session_metadata(spec_info=None):
 def _patch_agent(monkeypatch, tracer) -> list[str | None]:
     extra_keys: list[str | None] = []
 
-    async def fake_create(args, *, evaluation=False, sampling_params=None, extra_key=None, priority=None):
+    async def fake_create(
+        args, *, evaluation=False, sampling_params=None, extra_key=None, priority=None, max_seq_len=None
+    ):
         tracer.evaluation = evaluation
         tracer.sampling_params = sampling_params
         tracer.priority = priority
+        tracer.max_seq_len = max_seq_len
         extra_keys.append(extra_key)
         return tracer
 
@@ -131,6 +135,24 @@ async def test_a_max_seq_len_warns_once_that_miles_does_not_stop_the_agent(monke
             await agentic_tool_call.generate(_generate_input(max_seq_len=4096))
 
     assert caplog.text.count("does not stop the agent") == 1
+
+
+@pytest.mark.asyncio
+async def test_under_session_fit_max_seq_len_the_session_gets_the_sample_limit_and_no_warning(monkeypatch, caplog):
+    """The session fits turns to the tighter of --max-seq-len and the dataset's limit, so nothing to warn about."""
+    warn = agentic_tool_call._warn_max_seq_len_does_not_stop_the_agent
+    monkeypatch.setattr(agentic_tool_call, warn.__name__, functools.cache(warn.__wrapped__))
+    sample = Sample(status=Sample.Status.COMPLETED, response_length=1, tokens=[1])
+    tracer = _Tracer(SamplesReply(samples=[sample], session_metadata={}, empty_reason=None))
+    _patch_agent(monkeypatch, tracer)
+    generate_input = _generate_input(max_seq_len=8192, session_fit_max_seq_len=True)
+    generate_input.sample.max_seq_len = 4096
+
+    with caplog.at_level(logging.WARNING, logger=agentic_tool_call.__name__):
+        await agentic_tool_call.generate(generate_input)
+
+    assert tracer.max_seq_len == 4096
+    assert "does not stop the agent" not in caplog.text
 
 
 @pytest.mark.asyncio

@@ -51,6 +51,15 @@ should be supplied via Ray's `env_vars` rather than baked into the launch script
 Panel names follow what `loss.py` and the rollout logger emit; Miles's wandb metrics
 live under `train/`, `rollout/`, `perf/`, `multi_turn/`, `passrate/` namespaces.
 
+Two trainer phases time how a step's batch reaches the device: `perf/rollout_data_fetch_time` (the object-store
+read of this rank's shard) and `perf/rollout_data_prepare_time` (the per-sample lists becoming tensors). On the
+torch-native trainers (FSDP, torchtitan) they are the first phases of `perf/train_time`, before
+`perf/log_probs_time` (when that pass runs) and `perf/actor_train_time`. On Megatron they run before the train
+step, inside `perf/data_preprocess_time`. On the rollout side, the executor times two phases between the end of
+generation and the batch being ready for the trainer, `convert_train_data` (samples to train data) and
+`store_train_data` (DP split and object-store put), prefixed with the trainer model id in multi-policy runs like
+the `rollout` phase. These two are not wandb metrics: they reach only the dashboard, when an observer is active.
+
 ## Custom loggers
 
 Replace the default rollout logger with your own to push to internal systems:

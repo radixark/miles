@@ -182,7 +182,7 @@ def _orchestrator_payload_args(args: Any) -> dict[str, Any]:
     return parse_orchestrator_argv(command).args
 
 
-def _record_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, ci_run: bool) -> list[list[str]]:
+def _record_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, ci_runner: str) -> list[list[str]]:
     commands: list[list[str]] = []
 
     def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
@@ -214,7 +214,9 @@ def _record_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, ci_run: b
 
     entrypoint.execute_train(
         request=_request(namespace="rl", run_id="260101-000000-000"),
-        config=ExecuteTrainConfig(namespace="rl", run_id="260101-000000-000", helm_values=(infra,), ci_run=ci_run),
+        config=ExecuteTrainConfig(
+            namespace="rl", run_id="260101-000000-000", helm_values=(infra,), ci_runner=ci_runner
+        ),
     )
     return [command for command in commands if command[0] == "helm"]
 
@@ -222,7 +224,7 @@ def _record_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, ci_run: b
 class TestCiRunCleanup:
     def test_removes_the_leftover_ci_releases_before_installing_this_one(self, monkeypatch, tmp_path):
         """A runner reuses one namespace, and installing first means the cleanup could uninstall the new run."""
-        commands = _record_launch(monkeypatch, tmp_path, ci_run=True)
+        commands = _record_launch(monkeypatch, tmp_path, ci_runner="runner-a")
         verbs = [command[1] for command in commands]
 
         assert "list" in verbs
@@ -230,24 +232,26 @@ class TestCiRunCleanup:
 
     def test_asks_only_for_the_ci_releases_of_this_namespace(self, monkeypatch, tmp_path):
         """The same namespace holds human runs, and a broader listing would uninstall someone's experiment."""
-        listing = [command for command in _record_launch(monkeypatch, tmp_path, ci_run=True) if command[1] == "list"]
+        listing = [
+            command for command in _record_launch(monkeypatch, tmp_path, ci_runner="runner-a") if command[1] == "list"
+        ]
 
         assert listing[0][:2] == ["helm", "list"]
         assert listing[0][listing[0].index("--namespace") + 1] == "rl"
 
     def test_a_normal_launch_cleans_up_nothing(self, monkeypatch, tmp_path):
         """Outside CI the neighbouring releases are other people's runs, and none of them is ours to delete."""
-        verbs = [command[1] for command in _record_launch(monkeypatch, tmp_path, ci_run=False)]
+        verbs = [command[1] for command in _record_launch(monkeypatch, tmp_path, ci_runner="")]
 
         assert "list" not in verbs
         assert "uninstall" not in verbs
 
     def test_labels_the_release_it_installs_so_the_next_run_can_find_it(self, monkeypatch, tmp_path):
         """The cleanup selects on this label, and an unlabelled CI release is one nothing will ever remove."""
-        commands = _record_launch(monkeypatch, tmp_path, ci_run=True)
+        commands = _record_launch(monkeypatch, tmp_path, ci_runner="runner-a")
         installed = [command for command in commands if command[1] == "upgrade" and "--dry-run" not in command]
 
-        assert installed[0][installed[0].index("--labels") + 1] == f"{command_wrapper.CI_LABEL}=true"
+        assert installed[0][installed[0].index("--labels") + 1] == f"{command_wrapper.CI_LABEL}=runner-a"
 
 
 class _FakeObservability:

@@ -129,6 +129,31 @@ def test_lax_wire_values_are_read_as_the_sdk_parses_them():
     assert (params["temperature"], params["top_k"], "bogus" in params) == (0.5, 5, False)
 
 
+@pytest.mark.parametrize("path", [None, "sampler-1"])
+def test_save_weights_for_sampler_accepts_snapshot_kind(path):
+    """The 0.39 SDK sends kind="snapshot" on every sampler save, named or not."""
+    payload = {"model_id": "m", "seq_id": 1, "kind": "snapshot"} | ({"path": path} if path else {})
+    _, decoded = decode_command("save_weights_for_sampler", payload)
+    assert "validation_error" not in decoded and (decoded["sampler_path"], decoded["kind"]) == (path, "snapshot")
+
+
+def test_save_weights_for_sampler_accepts_inflight_kind():
+    _, decoded = decode_command("save_weights_for_sampler", {"model_id": "m", "seq_id": 1, "kind": "inflight"})
+    assert "validation_error" not in decoded and decoded["kind"] == "inflight"
+
+
+@pytest.mark.parametrize("option", [{"path": "sampler-1"}, {"ttl_seconds": 3600}])
+def test_an_inflight_save_takes_neither_a_name_nor_a_ttl(option):
+    payload = {"model_id": "m", "seq_id": 1, "kind": "inflight"} | option
+    _, decoded = decode_command("save_weights_for_sampler", payload)
+    assert "neither path nor ttl_seconds" in decoded["validation_error"]
+
+
+def test_save_weights_for_sampler_rejects_an_unknown_kind():
+    _, decoded = decode_command("save_weights_for_sampler", {"model_id": "m", "seq_id": 1, "kind": "bogus"})
+    assert "kind" in decoded["validation_error"]
+
+
 def test_an_off_model_key_is_rejected():
     _, decoded = decode_command("save_state", {"model_id": "m", "seq_id": 1, "bogus": 1})
     assert "bogus" in decoded["validation_error"]
