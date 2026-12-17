@@ -41,6 +41,7 @@ def _args(**overrides) -> Namespace:
         colocate=False,
         update_weight_transfer_mode="broadcast",
         titan_fsdp_gather_once=False,
+        titan_moe_capacity_factor=None,
         pipeline_model_parallel_size=1,
         context_parallel_size=1,
         expert_model_parallel_size=1,
@@ -220,6 +221,19 @@ def test_tpu_expert_parallelism_spans_every_trainer_rank(monkeypatch, on_tpu):
     monkeypatch.setattr(platforms.current_platform, "grouped_mm", False)
     with pytest.raises(NotImplementedError, match="own MoE kernels"):
         validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4))
+
+
+def test_moe_capacity_factor_needs_the_static_shape_ep_dispatcher(monkeypatch, on_tpu):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4, titan_moe_capacity_factor=2.0))
+    for bad in (0.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="expected a finite value > 0"):
+            validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4, titan_moe_capacity_factor=bad))
+    with pytest.raises(ValueError, match="static-shape EP dispatcher"):
+        validate_torchtitan_args(_tpu_args(titan_moe_capacity_factor=2.0))
+    monkeypatch.setattr(platforms.current_platform, "dynamic_shapes", True)
+    with pytest.raises(ValueError, match="static-shape EP dispatcher"):
+        validate_torchtitan_args(_tpu_args(expert_model_parallel_size=4, titan_moe_capacity_factor=2.0))
 
 
 @pytest.mark.parametrize(
@@ -670,6 +684,7 @@ def _config_args(*, update_weight_transfer_mode: str = "broadcast", **overrides:
         gradient_checkpointing=False,
         optimizer_cpu_offload=False,
         titan_fsdp_gather_once=False,
+        titan_moe_capacity_factor=None,
         titan_fsdp_reduce_dtype="float32",
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
@@ -804,6 +819,28 @@ def test_mla_keeps_its_wrapper_and_runs_tpu_flash_attention_inside_it(on_tpu):
     mla = [layer.attention.inner_attention for layer in model.layers]
     assert {type(wrapper) for wrapper in mla} == {MLAAttention.Config}
     assert {type(wrapper.inner_attention) for wrapper in mla} == {TpuFlashInnerAttention.Config}
+
+
+def test_build_model_config_passes_moe_capacity_factor_to_allgather_dispatcher(on_tpu):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.common.moe import RoutedExperts
+
+    from miles.backends.torchtitan_utils.allgather_token_dispatcher import AllGatherTokenDispatcher
+    from miles.backends.torchtitan_utils.config import build_model_config
+
+    model = build_model_config(
+        _config_args(titan_model_name="glm4_moe_lite", titan_model_flavor="4layer", titan_moe_capacity_factor=2.0),
+        parallelism=ParallelismConfig(expert_parallel_degree=2),
+    )
+    dispatchers = [
+        experts.token_dispatcher
+        for layer in model.layers
+        for _, experts, _, _ in layer.traverse(RoutedExperts.Config, recurse=True)
+    ]
+    assert dispatchers
+    assert {type(d) for d in dispatchers} == {AllGatherTokenDispatcher.Config}
+    assert {d.capacity_factor for d in dispatchers} == {2.0}
 
 
 def test_gated_delta_layers_get_the_tpu_gated_delta_and_attention_layers_tpu_flash(on_tpu):
