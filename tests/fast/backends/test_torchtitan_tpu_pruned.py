@@ -267,6 +267,66 @@ def test_gemma_packed_decoder_matches_independent_documents(moe, pruned_builder)
         assert model.layers["0"].experts.down_proj.grad.count_nonzero() > 0
 
 
+def test_qwen4_train_through_ple_gdn_and_indexed_attention(pruned_builder):
+    pytest.importorskip("sglang.kernels.ops.quantization.fp4_fake_quant")
+    from miles.backends.torchtitan_utils.models.pruned.qwen4 import hf, qwen4_config
+
+    text = hf.Qwen4ExpTextConfig(
+        hidden_size=64,
+        vocab_size=512,
+        bos_token_id=0,
+        eos_token_id=1,
+        num_hidden_layers=3,
+        head_dim=32,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        num_experts_per_tok=2,
+        num_experts=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        indexer_budget=8,
+        indexer_compress_ratio=4,
+        indexer_head_dim=32,
+        indexer_kv_heads=1,
+        indexer_n_heads=2,
+        ngram_vocab_size_base=256,
+        ple_embed_dim=64,
+        heads_per_ngram=2,
+        split_ngram_parts=2,
+        layer_types=["linear_attention", "linear_attention", "full_attention"],
+        ple_layer_ids=[2],
+        hc_count=4,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10000000,
+            "partial_rotary_factor": 0.5,
+            "mrope_section": [2, 3, 3],
+        },
+    )
+    model = qwen4_config(text, [0, 1, 3], 32, "").build().bfloat16()
+    count, flops = model.config.get_nparams_and_flops(model, 32)
+    assert count == sum(p.numel() for p in model.parameters()) and flops > 0
+    with torch.no_grad():
+        for p in model.parameters():
+            p.normal_(0, 0.05)
+    # The first document ends mid-pool. The second is longer than the indexer budget.
+    tokens = torch.randint(0, 512, (19,))
+    positions = torch.tensor([*range(5), *range(14)])
+    rows = torch.randn(1, len(tokens), 64, dtype=torch.bfloat16, requires_grad=True)
+    model(tokens, positions, rows)[-1].sum().backward()
+    assert rows.grad[:, :5].count_nonzero() == 0 and rows.grad[:, 5:].count_nonzero() > 0
+    for weight in (
+        model.layers["0"].linear_attn.in_proj_qkv.weight,
+        model.layers["1"].ple.key_proj.weight,
+        model.layers["2"].self_attn.q_proj.weight,
+    ):
+        assert torch.isfinite(weight.grad).all() and weight.grad.count_nonzero() > 0
+
+
 def test_titan_v4_fused_weights_stay_together_before_sglang_remaps_keys():
     from miles.backends.torchtitan_utils.hf_weight_iterator import TitanHfWeightIterator
     from miles.backends.training_utils.weight_update.hf_weight_iterator.bucketing import assemble_atomic_update_groups

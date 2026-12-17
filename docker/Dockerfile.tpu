@@ -45,10 +45,12 @@ ARG TARGETARCH
 # The base image's /sgl-workspace/sglang is a source tree without git history, installed editable. The reinstall
 # takes the commit's python/pyproject_tpu.toml dependencies except its TPU stack (torch, torch_tpu, libtpu,
 # tpu-sync-torch), which stays the release's until the torch steps below replace torch, torch_tpu and tpu-sync-torch.
+COPY docker/tpu_patch/sglang_live_weights.patch /tmp/sglang_live_weights.patch
 RUN SGLANG_VERSION=$(python3 -c 'import importlib.metadata as m; print(m.version("sglang"))') && \
     SGLANG_TPU_VERSION=$(python3 -c 'import importlib.metadata as m; print(m.version("sglang-tpu"))') && \
     rm -rf /sgl-workspace/sglang && git init -q /sgl-workspace/sglang && cd /sgl-workspace/sglang && \
     git fetch -q --depth 1 https://github.com/${SGLANG_TPU_REPO}.git ${SGLANG_TPU_COMMIT} && git checkout -q FETCH_HEAD && \
+    patch --fuzz=0 -p1 < /tmp/sglang_live_weights.patch && rm /tmp/sglang_live_weights.patch && \
     cp python/pyproject_tpu.toml python/pyproject.toml && \
     python3 -c 'import re, tomllib; \
 tpu_stack = {"torch", "torchvision", "torchaudio", "torch-tpu", "libtpu", "tpu-sync-torch"}; \
