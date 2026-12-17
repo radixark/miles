@@ -18,7 +18,7 @@ from miles.utils import dumper_utils
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
 from miles.utils.function_registry import load_function
 from miles.utils.http_utils import get, post, router_worker_base_urls
-from miles.utils.misc import as_completed_async, call_agent_abort_hook
+from miles.utils.misc import call_agent_abort_hook
 from miles.utils.output_store.dropped import record_dropped_samples
 from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample
@@ -68,7 +68,28 @@ async def abort(state: GenerateState, pendings: set, rollout_id: int) -> list[li
 
     # make sure all the pending tasks are finished
     aborted_samples = []
-    async for group in as_completed_async(pendings):
+    non_retryable_error = None
+    # Each pending task queues itself when it ends, so the tasks are handled in the order they ended. How a task
+    # ended is read from it, never by awaiting it: its cancellation would look like the rollout's.
+    ended: asyncio.Queue[asyncio.Task] = asyncio.Queue()
+    # the set order of asyncio.as_completed: tasks that ended before the drain keep their order
+    for pending in {task for task in set(pendings)}:
+        pending.add_done_callback(ended.put_nowait)
+    for _ in range(len(pendings)):
+        finished = await ended.get()
+        if finished.cancelled():
+            logger.error("[rollout] Pending task was cancelled during abort")
+            continue
+        error = finished.exception()
+        if isinstance(error, NonRetryableError):
+            # still fatal, but only after every pending task has finished
+            non_retryable_error = non_retryable_error or error
+            continue
+        if isinstance(error, Exception):
+            logger.error(f"[rollout] Pending task raised exception during abort: {error!r}", exc_info=error)
+            continue
+        group = finished.result()
+
         if not args.partial_rollout:
             record_dropped_samples(group)
             SampleOwnershipRecorder.log_dropped_samples(
@@ -86,6 +107,9 @@ async def abort(state: GenerateState, pendings: set, rollout_id: int) -> list[li
 
     if args.partial_rollout:
         logger.info(f"Collected {sum(len(x) for x in aborted_samples)} partial samples into the data buffer")
+
+    if non_retryable_error is not None:
+        raise non_retryable_error
 
     return aborted_samples
 
@@ -203,16 +227,18 @@ async def generate_rollout_async(
     )
 
     # there are still some unfinished requests, abort them
-    aborted_samples = await abort(state, pendings, rollout_id)
+    try:
+        aborted_samples = await abort(state, pendings, rollout_id)
+    finally:
+        # reset the global state to prevent effects on the next rollout or eval, once no task still runs
+        if all(task.done() for task in pendings):
+            state.reset()
 
     assert len(data) == args.rollout_batch_size, f"Got {len(data)} samples, expected {args.rollout_batch_size}"
     data = sorted(data, key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index)
     all_samples = sorted(
         all_data, key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index
     )
-
-    # reset the global state to prevent effects on the next rollout or eval.
-    state.reset()
 
     before_filter = SampleOwnershipRecorder.flatten_samples(data)
     if f := load_function(args.rollout_sample_filter_path):
