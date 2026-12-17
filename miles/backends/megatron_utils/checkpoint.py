@@ -19,6 +19,11 @@ from megatron.training.checkpointing import save_checkpoint
 from torch.serialization import safe_globals
 
 from miles.backends.megatron_utils.megatron_config import MegatronArgsNamespace, has_hf_checkpoint
+from miles.backends.training_utils.checkpoint.tracker import (
+    CHECKPOINT_TRACKER_FILENAME,
+    find_tracked_checkpoint,
+    tracked_checkpoint_dir,
+)
 from miles.backends.training_utils.model_companion import (
     ModelCompanionInstallationUtils,
     ModelCompanionSampleConsumptionUtils,
@@ -27,6 +32,7 @@ from miles.utils import megatron_bridge_utils
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
+from miles.utils.file_utils import fsync_path
 from miles_plugins.models.deepseek_v4.arguments import assert_checkpoint_is_current, is_dsv4_model
 
 from .model_provider import LinearForLastLayer
@@ -182,6 +188,18 @@ def load_checkpoint(
     return _CheckpointLoadResult(iteration=result_iteration, restored_trained_iteration=restored_trained_iteration)
 
 
+def fsync_save_metadata(save_root: str, iteration: int) -> None:
+    """Call on rank 0 once a save finished. Megatron's rank 0 writes the tracker and the iteration's small
+    files (metadata.json, the integrity manifest) without fsync; with --ckpt-format torch_dist the .distcp writers
+    fsync their own, other formats' shards are not fsynced."""
+    iteration_dir = Path(get_checkpoint_name(save_root, iteration, return_base_dir=True))
+    files = [path for path in iteration_dir.iterdir() if path.is_file() and path.suffix != ".distcp"]
+    for path in [*files, Path(save_root) / CHECKPOINT_TRACKER_FILENAME]:
+        fsync_path(path)
+    fsync_path(iteration_dir)
+    fsync_path(save_root)
+
+
 def publish_as_release(save_dir: str) -> None:
     """Rename this run's iteration directory to ``release``, replacing an earlier conversion.
 
@@ -207,11 +225,7 @@ def assert_linear_attn_checkpoint_is_current(load_dir: str) -> None:
     such a checkpoint would load scrambled or half-initialized instead of failing."""
     from torch.distributed.checkpoint import FileSystemReader
 
-    path = Path(load_dir)
-    step_file = path / "latest_checkpointed_iteration.txt"
-    if step_file.is_file():
-        step = step_file.read_text().strip()
-        path = path / (step if step == "release" else f"iter_{int(step):07d}")
+    path = tracked_checkpoint_dir(load_dir)
     if not path.is_dir():
         return
     if not any(
@@ -224,9 +238,7 @@ def assert_linear_attn_checkpoint_is_current(load_dir: str) -> None:
 
 
 def _is_megatron_checkpoint(path: str | Path) -> bool:
-    return (Path(path) / "latest_checkpointed_iteration.txt").is_file() or bool(
-        re.fullmatch(r"iter_\d{7}", Path(path).name)
-    )
+    return find_tracked_checkpoint(path) is not None or bool(re.fullmatch(r"iter_\d{7}", Path(path).name))
 
 
 @contextmanager
@@ -290,6 +302,7 @@ def _load_hf_weights_with_mbridge(ddp_model, args, load_path: str) -> None:
     else:
         bypass = nullcontext()
     logger.info(f"Load checkpoint from HuggingFace model into Megatron via mbridge (path={load_path})")
+    slots = _plain_tensor_slots(ddp_model) if args.offload_train else []
     with (
         ModelCompanionInstallationUtils.hide(ddp_model),
         _hide_critic_value_head_from_hf_load(ddp_model),
@@ -298,7 +311,31 @@ def _load_hf_weights_with_mbridge(ddp_model, args, load_path: str) -> None:
     ):
         bridge = create_mbridge_for_model(ddp_model, load_path)
         bridge.load_weights(ddp_model, load_path, memory_efficient=True)
+    # a tensor reallocated or rebound during the load (the MoE router rebuilds its FP32 expert bias whenever
+    # mbridge calls state_dict) lives in the bypass pool, outside the memory saver: it is never paused and has
+    # no host backup, and the colocated LoRA weight sync reads that backup, so copy it back under the saver
+    for container, name, address in slots:
+        current = container.get(name)
+        if (
+            current is not None
+            and type(current.data) is torch.Tensor
+            and current.is_cuda
+            and current.data_ptr() != address
+        ):
+            current.data = current.data.clone()
     torch.cuda.synchronize()
+
+
+def _plain_tensor_slots(ddp_model) -> list[tuple[dict[str, torch.Tensor | None], str, int | None]]:
+    """(container, name, data_ptr) for every CUDA plain-tensor or unset parameter/buffer slot."""
+    return [
+        (container, name, None if tensor is None else tensor.data_ptr())
+        for chunk in unwrap_model(ddp_model)
+        for module in chunk.modules()
+        for container in (module._parameters, module._buffers)
+        for name, tensor in container.items()
+        if tensor is None or (type(tensor.data) is torch.Tensor and tensor.is_cuda)
+    ]
 
 
 def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str):

@@ -106,6 +106,10 @@ class CommentCommandError(Exception):
     pass
 
 
+class ClosedPullError(CommentCommandError):
+    """The requested PR belongs to this repository but has closed."""
+
+
 class AddLabel(NamedTuple):
     label: str
 
@@ -539,8 +543,6 @@ class GitHubAPI:
 def _validate_live_pull(pull, pull_number):
     if not isinstance(pull, dict) or pull.get("number") != pull_number:
         raise CommentCommandError("GitHub API returned the wrong pull request")
-    if pull.get("state") != "open":
-        raise CommentCommandError("pull request is not open")
 
     base = pull.get("base")
     base_repository = base.get("repo") if isinstance(base, dict) else None
@@ -548,6 +550,10 @@ def _validate_live_pull(pull, pull_number):
         raise CommentCommandError("pull request base repository is missing")
     if base_repository.get("id") != REPOSITORY_ID or base_repository.get("full_name") != REPOSITORY:
         raise CommentCommandError("pull request base repository does not match radixark/miles")
+    if pull.get("state") == "closed":
+        raise ClosedPullError("pull request is not open")
+    if pull.get("state") != "open":
+        raise CommentCommandError("pull request state is invalid")
 
     head = pull.get("head")
     head_repository = head.get("repo") if isinstance(head, dict) else None
@@ -1267,8 +1273,28 @@ def _file_run_outcome(status):
     return "failed", "No CPU, CUDA, or ROCm execution job ran."
 
 
-def announce_file_run(api, status):
+def announce_file_run(api, status, *, head_sha):
+    if not isinstance(head_sha, str) or SHA_PATTERN.fullmatch(head_sha) is None:
+        raise CommentCommandError("requested file run SHA is invalid")
     run_url = f"https://github.com/{REPOSITORY}/actions/runs/{status.run_id}"
+
+    # A failed announcement skips the reporter. Notify only a verified PR and emit no job outputs.
+    def reject(reason):
+        api.create_issue_comment(
+            status.pull_number,
+            f"⚪ `{status.test_file}` **did not start** — [workflow run]({run_url})\n\n"
+            f"{reason}\n\n{_file_run_marker(status.run_id)}",
+        )
+        raise CommentCommandError(reason)
+
+    pull = api.get_pull(status.pull_number)
+    try:
+        _, live_sha, head_repository_id, _, _ = _validate_live_pull(pull, status.pull_number)
+    except ClosedPullError:
+        reject("The PR is closed.")
+    if head_sha != live_sha:
+        reject("The requested commit is no longer the PR head. Request a new file run for the latest commit.")
+
     body = (
         f"⏳ `{status.test_file}` is **running** — [workflow run]({run_url})\n\n"
         f"Started at {_utc_now().strftime('%Y-%m-%d %H:%M:%S')} UTC; "
@@ -1279,6 +1305,7 @@ def announce_file_run(api, status):
     return {
         "comment_id": comment_id,
         "decision": "FILE_RUN_ANNOUNCED",
+        "same_repo": head_repository_id == REPOSITORY_ID,
         "pull_number": status.pull_number,
         "run_id": status.run_id,
         "test_file": status.test_file,
@@ -1327,7 +1354,7 @@ def _write_routing(capability, success_reaction):
         raise CommentCommandError(f"cannot write GITHUB_OUTPUT: {error}") from error
 
 
-def _write_file_run_comment_id(comment_id):
+def _write_file_run_outputs(comment_id, same_repo):
     comment_id = _positive_int(comment_id, "comment ID")
     output_path = os.environ.get("GITHUB_OUTPUT")
     if not output_path:
@@ -1335,6 +1362,7 @@ def _write_file_run_comment_id(comment_id):
     try:
         with Path(output_path).open("a", encoding="utf-8") as output:
             output.write(f"comment_id={comment_id}\n")
+            output.write(f"same_repo={json.dumps(same_repo)}\n")
     except OSError as error:
         raise CommentCommandError(f"cannot write GITHUB_OUTPUT: {error}") from error
 
@@ -1347,8 +1375,8 @@ def main():
             mode, status, comment_id = _file_run_status_inputs(os.environ)
             api = GitHubAPI(os.environ["CI_COMMAND_API_TOKEN"])
             if mode == "announce":
-                result = announce_file_run(api, status)
-                _write_file_run_comment_id(result["comment_id"])
+                result = announce_file_run(api, status, head_sha=os.environ.get("FILE_RUN_HEAD_SHA"))
+                _write_file_run_outputs(result["comment_id"], result["same_repo"])
             else:
                 result = report_file_run(api, status, comment_id)
             print(json.dumps(result, sort_keys=True, separators=(",", ":")))

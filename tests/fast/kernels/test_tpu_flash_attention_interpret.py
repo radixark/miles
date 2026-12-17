@@ -85,18 +85,24 @@ def test_skip_blocks_zeroes_exactly_the_blocks_sharing_no_segment(segment_ids, i
             np.testing.assert_array_equal(np.asarray(getattr(info, field)), np.asarray(getattr(causal, field)))
 
 
-def _dense_attention(q, k, v, segment_ids):
-    """Causal attention within each segment, in float32 at full matmul precision. q: [B, Hq, L, D]."""
+def _dense_attention(q, k, v, segment_ids, window_size=None):
+    """Causal (sliding-window) attention within each segment, in float32 at full matmul precision. q: [B, Hq, L, D]."""
     k, v = (jnp.repeat(x, q.shape[1] // k.shape[1], axis=1) for x in (k, v))
     scores = jnp.einsum("bhqd,bhkd->bhqk", q, k, precision="highest") / math.sqrt(q.shape[-1])
     positions = jnp.arange(q.shape[2])
     same_segment = segment_ids[:, :, None] == segment_ids[:, None, :]
-    mask = same_segment[:, None] & (positions[:, None] >= positions[None, :])
+    distance = positions[:, None] - positions[None, :]
+    in_window = (distance >= 0) & (distance < (q.shape[2] if window_size is None else window_size))
+    mask = same_segment[:, None] & in_window
     probs = jax.nn.softmax(jnp.where(mask, scores, -jnp.inf), axis=-1)
     return jnp.einsum("bhqk,bhkd->bhqd", probs, v, precision="highest")
 
 
-def test_interpreted_kernel_matches_dense_attention():
+# windows of exactly one lane (128), one that pads its reach to 384 rows, and one wider than the band block (256)
+@pytest.mark.parametrize(
+    "window_size", [None, 128, 300, 1500], ids=["causal", "window-128", "window-300", "window-1500"]
+)
+def test_interpreted_kernel_matches_dense_attention(window_size):
     batch, q_heads, kv_heads, seq_len, head_dim = 2, 4, 2, 2 * fa.BLOCK, 128
     # row 0: segments cross the block boundary at 1024; row 1: a segment ends on it, so its row skips block (1, 0).
     # Both end in a padding segment.
@@ -105,10 +111,11 @@ def test_interpreted_kernel_matches_dense_attention():
     q, grad_out = (jax.random.normal(key, (batch, q_heads, seq_len, head_dim)) for key in keys[:2])
     k, v = (jax.random.normal(key, (batch, kv_heads, seq_len, head_dim)) for key in keys[2:])
 
-    out, lse = jax.jit(functools.partial(fa._forward, interpret=True))(q, k, v, segment_ids)
-    grads = jax.jit(functools.partial(fa._backward, interpret=True))(q, k, v, out, lse, grad_out, segment_ids)
+    kw = dict(window_size=window_size, interpret=True)
+    out, lse = jax.jit(functools.partial(fa._forward, **kw))(q, k, v, segment_ids)
+    grads = jax.jit(functools.partial(fa._backward, **kw))(q, k, v, out, lse, grad_out, segment_ids)
 
-    ref_out, ref_vjp = jax.vjp(lambda q, k, v: _dense_attention(q, k, v, segment_ids), q, k, v)
+    ref_out, ref_vjp = jax.vjp(lambda q, k, v: _dense_attention(q, k, v, segment_ids, window_size), q, k, v)
     # float32 throughout and full-precision matmuls on CPU, so the kernel differs from the reference only in summation
     # order and the online-softmax rescaling: <= 5e-6 absolute on values up to ~7. A wrong mask, head mapping or scale
     # is off by O(1).

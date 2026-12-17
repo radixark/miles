@@ -83,11 +83,14 @@ class Inkling2LMHeadSpec:
         if not model.post_process:
             return 0
         output_layer = model.output_layer
-        adapter = LoRAOutputHead(
-            hf_prefix="model.llm.unembed.",
-            reference=output_layer.weight,
-            context=context,
-            vocab_local=output_layer.weight.shape[0],
+        adapter = build_adapter(
+            lambda slot_context: LoRAOutputHead(
+                hf_prefix="model.llm.unembed.",
+                reference=output_layer.weight,
+                context=slot_context,
+                vocab_local=output_layer.weight.shape[0],
+            ),
+            context,
         )
         model.lora_lm_head_adapter = adapter
         attach_adapter_forward(output_layer, adapter)
