@@ -47,6 +47,8 @@ def save_hf_model(
     unless ``raise_on_error`` is set.
     """
     should_log = get_parallel_state().effective_dp_cp.rank == 0 and get_parallel_state().tp.rank == 0
+    # Only periodic saves must stay out of the directory owned by eval.
+    protected_paths = (args.eval_hf_dir,) if path is None else ()
     path = Path(path if path is not None else args.save_hf.format(rollout_id=rollout_id))
 
     def write_weights(checkpoint_dir: Path):
@@ -96,7 +98,9 @@ def save_hf_model(
     if should_log:
         logger.info(f"Saving model in HuggingFace format to {path}")
     try:
-        write_checkpoint_dir(path, write_weights, completion_marker=HF_EXPORT_COMPLETE_MARKER)
+        write_checkpoint_dir(
+            path, write_weights, completion_marker=HF_EXPORT_COMPLETE_MARKER, protected_paths=protected_paths
+        )
     except Exception as e:
         if raise_on_error:
             raise

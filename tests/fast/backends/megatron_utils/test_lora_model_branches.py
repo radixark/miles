@@ -309,6 +309,21 @@ class TestSaveLoRaBranch:
 _HF_EXPORT_MODULE = "miles.backends.megatron_utils.hf_export"
 
 
+@patch(f"{_HF_EXPORT_MODULE}.get_parallel_state")
+def test_periodic_export_protects_eval_staging(parallel_state, tmp_path):
+    from miles.backends.megatron_utils.hf_export import save_hf_model
+
+    snapshot = tmp_path / "2/step_1"
+    snapshot.mkdir(parents=True)
+    (snapshot / ".complete").touch()
+    args = Namespace(save_hf=str(tmp_path / "{rollout_id}/step_1"), eval_hf_dir=str(snapshot.parent))
+
+    with pytest.raises(ValueError, match="overlaps protected checkpoint"):
+        save_hf_model(args, 2, [], publisher=MagicMock(), adapter_slots=None, raise_on_error=True)
+
+    assert (snapshot / ".complete").is_file()
+
+
 class TestSaveHfModelRawLoRA:
     @patch(f"{_HF_EXPORT_MODULE}.write_sampler_export")
     @patch(f"{_HF_EXPORT_MODULE}._get_hf_bridge")

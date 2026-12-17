@@ -32,6 +32,7 @@ def actor(tmp_path, monkeypatch):
         save_hf=str(tmp_path / "hf-{rollout_id:03d}"),
         hf_checkpoint=str(source),
         hf_checkpoint_revision=None,
+        eval_hf_dir=None,
         model_name=None,
         lora_rank=0,
         lora_adapter_path=None,
@@ -133,6 +134,23 @@ def test_hub_export_keeps_the_loaded_revision_when_the_cache_advances(actor, tmp
     assert args.hf_checkpoint_revision == original
     restored = GPT2LMHeadModel.from_pretrained(destination, local_files_only=True)
     torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+
+
+def test_periodic_export_cannot_replace_an_earlier_eval_snapshot(actor, tmp_path, caplog):
+    actor.args.save_hf = str(tmp_path / "by_step/{rollout_id}/step_1")
+    actor.args.eval_hf_dir = str(tmp_path / "by_step/2")
+    actor._snapshot_publisher = Mock()
+    snapshot = tmp_path / "by_step/2/step_1"
+    actor.export_hf(1, str(snapshot))
+    weights = snapshot / "weights"
+    weights.write_bytes(b"eval 1")
+
+    actor.save_model(2, force_sync=True)
+
+    assert weights.read_bytes() == b"eval 1"
+    assert "overlaps protected checkpoint" in caplog.text
+    actor._snapshot_publisher.write_model.assert_called_once()
+    actor._save_checkpoint.assert_called_once()
 
 
 def test_titan_eval_gathers_all_experts_even_with_ici_transfer(actor, tmp_path, monkeypatch):
@@ -251,6 +269,6 @@ def test_next_hf_export_preserves_previous_native_step(actor, tmp_path, caplog):
 def test_only_the_training_actor_exports(actor, role, rollout_only):
     actor.role = role
     actor.args.debug_rollout_only = rollout_only
-    actor.export_hf = Mock()
+    actor._snapshot_publisher = Mock()
     actor.save_model(7)
-    actor.export_hf.assert_not_called()
+    actor._snapshot_publisher.write_model.assert_not_called()

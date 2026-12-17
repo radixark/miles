@@ -170,7 +170,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
 
         if self.args.save_hf is not None and self.role == "actor":
             try:
-                self.export_hf(rollout_id, self.args.save_hf.format(rollout_id=rollout_id))
+                path = self.args.save_hf.format(rollout_id=rollout_id)
+                self._write_hf(path, protected_eval_dir=self.args.eval_hf_dir)
             except Exception:
                 # As on Megatron, a periodic HF failure must not discard the native save.
                 logger.exception("Failed to export HF checkpoint for rollout %s to %s", rollout_id, self.args.save_hf)
@@ -179,12 +180,20 @@ class TorchNativeTrainRayActor(TrainRayActor):
 
     def export_hf(self, rollout_id: int, path: str) -> None:
         """Collectively export the live model. Eval needs failures to reach its dispatcher."""
+        self._write_hf(path)
+
+    def _write_hf(self, path: str, *, protected_eval_dir: str | None = None) -> None:
         assert self._snapshot_publisher is not None, "HF export requires a snapshot publisher"
         write_checkpoint_dir(
             path,
             partial(self._snapshot_publisher.write_model, weights=None, hf_checkpoint=str(self._hf_export_source)),
             completion_marker=HF_EXPORT_COMPLETE_MARKER,
-            protected_paths=(self._hf_export_source, self.args.backend.load, self.args.backend.save),
+            protected_paths=(
+                self._hf_export_source,
+                self.args.backend.load,
+                self.args.backend.save,
+                protected_eval_dir,
+            ),
         )
 
     def _restore_published_weight_version(self, start_rollout_id: int) -> None:
