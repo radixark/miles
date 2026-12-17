@@ -89,6 +89,10 @@ class UpdateWeightP2P(WeightTransferProtocol):
                 for bucket in iter_buckets(materialize=True)
                 for hf_name, tensor in bucket
             }
+        self._prepare_transfer()
+        return True
+
+    def _prepare_transfer(self) -> None:
         if self.is_sender:
             for runner_sender in self._runner_senders:
                 runner_sender.model_replicas.map_hf_names(self._hf_tensor_specs)
@@ -100,7 +104,6 @@ class UpdateWeightP2P(WeightTransferProtocol):
             elif self._transfer_buffers.buffer_nbytes < buffer_nbytes:
                 self._transfer_buffers.release()
                 self._transfer_buffers = self._create_transfer_buffers(buffer_nbytes)
-        return True
 
     def after_base_weights(self) -> None:
         """Wait for healthy cells and isolate cells with failed or timed-out writes."""
