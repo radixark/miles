@@ -16,7 +16,7 @@ from torch.distributed.tensor import Replicate, Shard, distribute_tensor
 
 from miles.backends.torchtitan_utils import hf_weight_iterator
 
-register_cpu_ci(est_time=60, suite="stage-a-cpu", labels=[])
+register_cpu_ci(est_time=60, suite="stage-b-cpu", labels=["torchtitan", "weight-update"])
 
 _KEY = "layers.1.feed_forward.routed_experts.w13.weight"
 _PREFIX = "model.language_model.layers.1.mlp.experts"
@@ -83,7 +83,7 @@ def _export_every_layout(rank, world_size, port):
                     {_KEY: w13},
                     [_KEY],
                     engine_size=engine_size,
-                    export_dtypes={f"{_PREFIX}.gate_up_proj": dtype} if dtype else None,
+                    engine_dtypes={f"{_PREFIX}.gate_up_proj": dtype} if dtype else {},
                 )
             )
             per_engine = num_experts // engine_size

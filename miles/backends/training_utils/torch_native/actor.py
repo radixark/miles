@@ -1,5 +1,4 @@
 import logging
-import os
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
@@ -12,6 +11,7 @@ from tqdm import tqdm
 from transformers import PretrainedConfig, PreTrainedTokenizerBase
 
 from miles import platforms
+from miles.backends.training_utils.checkpoint.pending_save import PendingSave
 from miles.backends.training_utils.data.rollout import (
     DataIterator,
     get_batch,
@@ -46,6 +46,7 @@ from miles.ray.train_actor import TrainRayActor, WeightUpdateOutput
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.dp_schedule import TrainParallelConfig
+from miles.utils.file_utils import atomic_write_text, fsync_path, mkdir_durable
 from miles.utils.lora.utils import build_lora_config, lora_rollout_enabled
 from miles.utils.memory_utils import clear_memory, print_memory
 from miles.utils.object_store import StoreObjectRef
@@ -69,6 +70,7 @@ TRAIN_KEYS = FORWARD_ONLY_KEYS + [
     "returns",
     "ref_log_probs",
     "rollout_log_probs",
+    "opd_reverse_kl",
     *ROLLOUT_TOPK_KEYS,
 ]
 SAMPLING_MASK_KEYS = ["rollout_sampling_mask_ids", "rollout_sampling_mask_offsets"]
@@ -88,6 +90,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
     dumps_train_data: bool = True
     # the most samples one microbatch may pack; a backend whose step holds a fixed number of sequences sets it
     max_samples_per_microbatch: int | None = None
+    _pending_save: PendingSave | None = None
 
     def _step_runner(self) -> StepRunner:
         raise NotImplementedError
@@ -126,15 +129,19 @@ class TorchNativeTrainRayActor(TrainRayActor):
             ),
         )
 
-    def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
+    def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
         if self.args.debug_rollout_only or self.args.backend.save is None:
             return
-        assert not self.args.backend.async_save, f"{type(self).__name__} does not support async_save yet."
+        # one save in flight at a time
+        self.finalize_save(wait=True)
+        save_root = self._save_root(save_subdir)
         if dist.get_rank() == 0:
             _write_published_weight_version(
-                self.args.backend.save, rollout_id=rollout_id, weight_version=self._published_weight_version
+                save_root, rollout_id=rollout_id, weight_version=self._published_weight_version
             )
-        self._save_checkpoint(rollout_id)
+        self._pending_save = self._save_checkpoint(rollout_id, save_root=save_root)
+        if force_sync:
+            self.finalize_save(wait=True)
 
     def _restore_published_weight_version(self, start_rollout_id: int) -> None:
         """Continue the version counter of the checkpoint the resumed rollout state was saved with."""
@@ -153,8 +160,25 @@ class TorchNativeTrainRayActor(TrainRayActor):
         self._published_weight_version = int(path.read_text())
         logger.info(f"Restored the published weight version {self._published_weight_version} from {path}")
 
-    def _save_checkpoint(self, rollout_id: int) -> None:
+    def _save_checkpoint(self, rollout_id: int, *, save_root: str) -> PendingSave | None:
+        """Save, or with --async-save start saving; returns the save still being written, if any."""
         raise NotImplementedError
+
+    def finalize_save(self, wait: bool = False) -> bool:
+        pending = self._pending_save
+        if pending is None:
+            return True
+        # every rank must answer alike: publishing runs collectives
+        if not wait and not _true_on_every_rank(all(future.done() for future in pending.futures)):
+            return False
+        self._pending_save = None
+        error = next((e for future in pending.futures if (e := future.exception()) is not None), None)
+        if not _true_on_every_rank(error is None):
+            raise RuntimeError(
+                "an async checkpoint write failed on at least one rank; the step was not published"
+            ) from error
+        pending.publish()
+        return True
 
     @timer
     def sleep(self) -> None:
@@ -390,14 +414,18 @@ class TorchNativeTrainRayActor(TrainRayActor):
 
     @timer
     def update_weights(
-        self, info: UpdatableEngines, debug_weight_update_id: str, rollout_id: int | None
+        self,
+        info: UpdatableEngines,
+        debug_weight_update_id: str,
+        rollout_id: int | None,
+        export_dir: str | None = None,
     ) -> WeightUpdateOutput:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return WeightUpdateOutput(weight_version=None, failed_cell_ids=())
         self.weight_updater.reconnect_if_needed(info)
         print_memory("before update_weights")
         next_version = self._published_weight_version + 1
-        if self.weight_updater.update_weights(weight_version=next_version):
+        if self.weight_updater.update_weights(weight_version=next_version, export_dir=export_dir):
             self._published_weight_version = next_version
         print_memory("after update_weights")
 
@@ -405,7 +433,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
             self.weight_updater.verify_engine_version(
                 info.rollout_engines, weight_version=self._published_weight_version
             )
-        clear_memory()
+        # only a colocated engine, which onloads its KV cache next, needs the memory the sync left cached
+        if self.args.colocate:
+            clear_memory()
         return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=())
 
 
@@ -414,11 +444,11 @@ def _published_weight_version_path(directory: str, *, rollout_id: int) -> Path:
 
 
 def _write_published_weight_version(directory: str, *, rollout_id: int, weight_version: int) -> None:
+    # durable here: another node's commit cannot fsync what this node wrote
     path = _published_weight_version_path(directory, rollout_id=rollout_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f"{path.name}.tmp-{os.getpid()}")
-    tmp_path.write_text(str(weight_version))
-    tmp_path.replace(path)
+    mkdir_durable(path.parent)
+    atomic_write_text(path, str(weight_version))
+    fsync_path(path.parent)
 
 
 def _count_step_loss_tokens(data_iterator: DataIterator, num_microbatches: list[int]) -> torch.Tensor:
@@ -448,3 +478,9 @@ def _step_loss(
         num_step_tokens=num_step_tokens,
     )
     return loss, log_dict
+
+
+def _true_on_every_rank(flag: bool) -> bool:
+    value = torch.tensor([int(flag)], dtype=torch.int32)
+    dist.all_reduce(value, op=dist.ReduceOp.MIN, group=get_gloo_group())
+    return bool(value.item())

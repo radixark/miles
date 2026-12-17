@@ -112,10 +112,12 @@ def _connected_protocol(
     engine_gpu_offsets: tuple[int, ...] | None = None,
     sglang_ep_size: int = 1,
     dp_replicate_size: int = 1,
+    rollout_num_gpus_per_engine: int | None = None,
 ) -> UpdateWeightFromIci:
     protocol = UpdateWeightFromIci(
         Namespace(
             update_weight_engine_request_timeout=10,
+            rollout_num_gpus_per_engine=rollout_num_gpus_per_engine or engine_gpu_counts[0],
             ft_components=(),
             backend=SimpleNamespace(titan_fp8_recipe=titan_fp8_recipe, dp_replicate_size=dp_replicate_size),
             sglang=SimpleNamespace(actor_value={"ep_size": sglang_ep_size}.__getitem__),
@@ -283,8 +285,29 @@ def test_moe_engines_of_mixed_sizes_are_refused(membership):
     shared = tpu_shared_slice.SharedSlice(0, 12, "localhost", 29600)
     with pytest.raises(ValueError, match="engines of one size k"):
         _connected_protocol(_Engine(), rank=0, shared=shared, engine_gpu_counts=(4, 2), sglang_ep_size=4)
+    with pytest.raises(ValueError, match="engines of one size k"):
+        _connected_protocol(_Engine(), rank=0, shared=shared, engine_gpu_counts=(2, 4), sglang_ep_size=4)
     _connected_protocol(_Engine(), rank=0, shared=shared, engine_gpu_counts=(4, 4), sglang_ep_size=4)
     _connected_protocol(_Engine(), rank=0, shared=shared, engine_gpu_counts=(2, 2), sglang_ep_size=2)
+
+
+@pytest.mark.parametrize(("rollout_num_gpus_per_engine", "accepted"), [(2, True), (4, False)], ids=["EP2", "EP4"])
+def test_moe_engines_must_report_the_configured_engine_size(membership, rollout_num_gpus_per_engine, accepted):
+    """The trainer splits its experts by --rollout-num-gpus-per-engine: two EP2 engines behind 4 trainer ranks
+    configured as EP4 would each get only half of the experts their EP ranks load."""
+    shared = tpu_shared_slice.SharedSlice(0, 8, "localhost", 29600)
+    connect = dict(
+        rank=0,
+        shared=shared,
+        engine_gpu_counts=(2, 2),
+        sglang_ep_size=2,
+        rollout_num_gpus_per_engine=rollout_num_gpus_per_engine,
+    )
+    if accepted:
+        _connected_protocol(_Engine(), **connect)
+        return
+    with pytest.raises(ValueError, match=r"k = --rollout-num-gpus-per-engine \(4\)"):
+        _connected_protocol(_Engine(), **connect)
 
 
 @pytest.mark.parametrize(
@@ -323,7 +346,7 @@ def test_a_moe_engine_under_hsdp_divides_a_shard_group(membership, engine_gpu_co
     if accepted:
         _connected_protocol(_Engine(), **connect)
         return
-    with pytest.raises(ValueError, match="engines of one size k that divides the trainer's expert shard group"):
+    with pytest.raises(ValueError, match="that divides the trainer's expert shard group"):
         _connected_protocol(_Engine(), **connect)
 
 
