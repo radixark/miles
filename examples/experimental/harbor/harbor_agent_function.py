@@ -40,7 +40,6 @@ Env vars (read on the rollout worker):
                          wall-clock cap AGENT_TRIAL_TIMEOUT (default 7200) sits
                          above it and scores the trial 0 if Harbor never returns
   AGENT_MODEL_NAME       model name handed to the agent (default "model")
-  AGENT_API_KEY          fallback inference API key when not passed per session (default "dummy")
   AGENT_MAX_INPUT_TOKENS / AGENT_MAX_OUTPUT_TOKENS, HARBOR_MAX_SEQ_LEN,
   HARBOR_AGENT_MAX_ITERATIONS, HARBOR_RESPONSE_LENGTH_POLICY,
   HARBOR_TERMINUS_2_ENABLE_SUMMARIZE, HARBOR_TERMINUS_2_LINEAR_HISTORY,
@@ -384,7 +383,8 @@ def build_trial_config(
     tasks_dir = _tasks_dir()
     agent_name = str(metadata.get("agent_name") or "mini-swe-agent")
     model = f"openai/{os.getenv('AGENT_MODEL_NAME', 'model')}"
-    resolved_api_key = api_key or os.getenv("AGENT_API_KEY", "").strip() or "dummy"
+    # A trial without session authentication must not inherit the worker's credentials.
+    resolved_api_key = api_key or "dummy"
     binding = HARNESS_BINDINGS.get(agent_name, _DEFAULT_BINDING)
 
     raw_max_seq_len = metadata.get("max_seq_len") or _env_int("HARBOR_MAX_SEQ_LEN")
