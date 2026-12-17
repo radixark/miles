@@ -3,7 +3,6 @@ miles.utils.checkpoint_service.plugin.create_checkpointer``: every save writes a
 step exists once its manifest is committed (miles.utils.checkpoint_service.manifest)."""
 
 import logging
-import os
 from argparse import Namespace
 
 from miles.ray.checkpointer import CheckpointerContext
@@ -17,7 +16,11 @@ from miles.utils.checkpoint_service.manifest import (
     resolve_committed_attempt,
 )
 from miles.utils.checkpoint_service.upload.download import resolve_remote_load
-from miles.utils.checkpoint_service.upload.object_store import is_remote_uri, split_uri
+from miles.utils.checkpoint_service.upload.object_store import (
+    DEFAULT_DOWNLOAD_RANGE_CONCURRENCY,
+    is_remote_uri,
+    split_uri,
+)
 from miles.utils.lora.utils import is_lora_enabled
 from miles.utils.workers.types import ClusterBackend, DeployComponent
 
@@ -25,17 +28,6 @@ logger = logging.getLogger(__name__)
 
 
 class CheckpointServiceConfig(BaseConfig):
-    save_engine_weights_interval: A[
-        int | None,
-        Arg(
-            help=(
-                "Every N rollouts, the weight update also writes the weights it streams to the rollout engines into "
-                "that step's checkpoint (weights/: an HF checkpoint in the engines' format, quantized ones included), "
-                "so an eval service can start from committed steps. "
-                "Must be a multiple of --save-interval and --update-weights-interval. Off when unset."
-            )
-        ),
-    ] = None
     save_upload_uri: A[
         str | None,
         Arg(
@@ -66,12 +58,21 @@ class CheckpointServiceConfig(BaseConfig):
         str | None,
         Arg(help="Local directory a remote --load (s3:// or gs://) downloads its committed step into."),
     ] = None
+    load_download_range_concurrency: A[
+        int | None,
+        Arg(
+            help=(
+                "Concurrent byte-range GET streams shared across files when downloading an s3:// --load "
+                f"(default: {DEFAULT_DOWNLOAD_RANGE_CONCURRENCY})."
+            )
+        ),
+    ] = None
 
 
 def create_checkpointer(args: Namespace, context: CheckpointerContext) -> CheckpointCommitter:
     config: CheckpointServiceConfig = args.custom_checkpointer_path.config
     return CheckpointCommitter(
-        args, context, save_engine_weights_interval=config.save_engine_weights_interval, upload_config=config
+        args, context, save_engine_weights_interval=args.save_engine_weights_interval, upload_config=config
     )
 
 
@@ -99,7 +100,6 @@ def prepare_args(args: Namespace) -> None:
             "The checkpoint service does not run --custom-megatron-post-save-hook-path: the hook would see a step "
             "before it commits. Read committed steps from <save>/_manifests instead."
         )
-    _validate_engine_weights_export_args(args)
     _validate_checkpoint_upload_args(args)
     _download_remote_load(args)
 
@@ -137,60 +137,6 @@ def resolve_load(request: LoadRequest) -> LoadRequest:
     return request.model_copy(
         update={"load": attempt_dirs["save"], "critic_load": attempt_dirs.get("critic_save", request.critic_load)}
     )
-
-
-def _validate_engine_weights_export_args(args: Namespace) -> None:
-    interval = args.save_engine_weights_interval
-    if interval is None:
-        return
-    if interval <= 0:
-        raise ValueError(f"--save-engine-weights-interval must be positive, got {interval}.")
-    if args.save_interval is None or interval % args.save_interval != 0:
-        raise ValueError(
-            f"--save-engine-weights-interval {interval} must be a multiple of --save-interval {args.save_interval}: "
-            "the engine weights are a part of a checkpoint step."
-        )
-    if interval % args.update_weights_interval != 0:
-        raise ValueError(
-            f"--save-engine-weights-interval {interval} must be a multiple of --update-weights-interval "
-            f"{args.update_weights_interval}: the export writes the weights a weight update streams."
-        )
-    if args.hf_checkpoint is None or not os.path.isdir(args.hf_checkpoint):
-        raise ValueError(
-            "--save-engine-weights-interval copies the config and tokenizer files of --hf-checkpoint next to the "
-            f"exported weights, so --hf-checkpoint must be a local directory, got {args.hf_checkpoint!r}."
-        )
-    if is_lora_enabled(args):
-        raise ValueError(
-            "--save-engine-weights-interval does not support LoRA: the export would hold the base weights without "
-            "the adapter."
-        )
-    if (refusal := _engine_weights_export_refusal(args)) is not None:
-        raise ValueError(f"--save-engine-weights-interval: {refusal}.")
-    # --load-debug-rollout-data sets --debug-train-only only after this check
-    for flag, enabled in [
-        ("--debug-train-only", args.debug_train_only),
-        ("--load-debug-rollout-data", args.load_debug_rollout_data is not None),
-        ("--debug-rollout-only", args.debug_rollout_only),
-        ("--debug-skip-weight-update", args.debug_skip_weight_update),
-    ]:
-        if enabled:
-            raise ValueError(f"--save-engine-weights-interval writes during weight updates; {flag} runs none.")
-
-
-def _engine_weights_export_refusal(args: Namespace) -> str | None:
-    """WeightUpdater._export_refusal, decided from the flags: every rank must stream every bucket."""
-    mode = args.update_weight_transfer_mode
-    # colocated (cuda_ipc) and ici updates gather the pipeline stages; Megatron's bridge iterator always does
-    megatron_bridge = args.train_backend == "megatron" and args.megatron_to_hf_mode == "bridge"
-    if not (args.colocate or mode == "ici" or megatron_bridge):
-        return (
-            f"non-colocated {mode!r} weight transfer leaves each pipeline stage its own buckets, so every export "
-            "would fail; use --colocate, or --megatron-to-hf-mode bridge on Megatron"
-        )
-    if args.train_backend == "torchtitan" and mode == "ici":
-        return "'ici' weight transfer on torchtitan streams each rank's own experts, so a split export drops experts"
-    return None
 
 
 def _validate_checkpoint_upload_args(args: Namespace) -> None:
