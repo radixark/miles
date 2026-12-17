@@ -1828,6 +1828,14 @@ class TestStartAndStopCells:
 
         assert fake_ray_cluster.handles == handles_before
 
+    async def test_duplicate_cell_ids_in_one_stop_release_the_workers_once(self, fake_ray_cluster: FakeRayCluster):
+        manager = await _launch([_make_spec("engine")])
+
+        await manager.stop_cells(["engine-00000", "engine-00000"])
+
+        assert fake_ray_cluster.events.count(EVENT_KILL) == 1
+        assert not manager.get_cell_infos(pool_ids=["engine"])["engine-00000"].alive
+
     async def test_stopping_an_already_stopped_cell_is_a_noop(self, fake_ray_cluster: FakeRayCluster):
         """Heal loops retry, so a redundant suspend must not blow up on missing actors."""
         manager = await _launch([_make_spec("engine")])

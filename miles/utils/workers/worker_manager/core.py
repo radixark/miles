@@ -93,7 +93,7 @@ class WorkerManager:
 
     async def stop_cells(self, cell_ids: list[str]) -> None:
         async with self._membership_lock:
-            await asyncio.gather(*[self._find_cell(cell_id).stop() for cell_id in cell_ids])
+            await asyncio.gather(*[self._find_cell(cell_id).stop() for cell_id in dict.fromkeys(cell_ids)])
 
     async def shutdown(self) -> None:
         async with self._membership_lock:
