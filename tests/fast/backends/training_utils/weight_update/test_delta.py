@@ -167,6 +167,22 @@ def _make_protocol(checkpoint: Path, tmp_path: Path) -> UpdateWeightFromDiskDelt
     return protocol
 
 
+def _make_protocol_with_receiver(
+    tmp_path: Path, baseline: dict[str, torch.Tensor]
+) -> tuple[UpdateWeightFromDiskDelta, _DeltaReceiver]:
+    """A protocol past its baseline capture, and the one engine that applies what it publishes."""
+    checkpoint = tmp_path / "hf"
+    checkpoint.mkdir()
+    safetensors.torch.save_file(baseline, checkpoint / "model.safetensors")
+    protocol = _make_protocol(checkpoint, tmp_path)
+    receiver = _DeltaReceiver({name: _bytes(tensor) for name, tensor in baseline.items()})
+    protocol.rollout_engines = [receiver]
+    protocol._baseline_captured = True
+    protocol._checkpoint_index = CheckpointIndex(str(checkpoint))
+    protocol._snapshot = {name: t.reshape(-1).view(torch.uint8).numpy().copy() for name, t in baseline.items()}
+    return protocol, receiver
+
+
 class TestDeltaPublicationLifecycle:
     def test_repeat_jump_and_rewind_versions_preserve_the_delta_chain(self, tmp_path: Path) -> None:
         """Real finalize advances transport state while the receiver reconstructs each published model."""
@@ -203,6 +219,31 @@ class TestDeltaPublicationLifecycle:
 
         assert receiver.transport_version == 4
         assert receiver.served_versions == ["8", "8", "15", "2"]
+
+    def test_weights_changed_in_place_between_two_updates_reach_the_receiver(self, tmp_path: Path) -> None:
+        """A trainer whose tensors are on the host hands every update the same memory. Without pinned staging
+        buffers, as here, the snapshot must still hold its own bytes, or the second update diffs the weights
+        against themselves and publishes an empty delta."""
+        baseline = {"weight": torch.tensor([0, 1, 2, 3], dtype=torch.uint8), "scale": torch.tensor(0.0)}
+        protocol, receiver = _make_protocol_with_receiver(tmp_path, baseline)
+        model = {"weight": torch.tensor([9, 1, 2, 3], dtype=torch.uint8), "scale": torch.tensor(1.0)}
+
+        with _single_rank():
+            for weight_version in [1, 2]:
+                weights = list(model.items())
+                assert protocol.begin_sync(
+                    weight_version=weight_version, iter_buckets=lambda weights=weights, **kwargs: [weights]
+                )
+                protocol.send_bucket(weights)
+                protocol.after_base_weights()
+                protocol.finalize(weight_version=weight_version)
+                for name, tensor in model.items():
+                    assert receiver.weights[name] == _bytes(tensor), f"{name} of version {weight_version}"
+                # the optimizer step: same tensors, new values
+                model["weight"].add_(1)
+                model["scale"].mul_(2)
+
+        assert receiver.served_versions == ["1", "2"]
 
 
 @pytest.mark.parametrize(

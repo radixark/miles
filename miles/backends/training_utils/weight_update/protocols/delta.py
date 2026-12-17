@@ -179,6 +179,10 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                 buf[:nbytes].copy_(flat, non_blocking=True)
                 torch.accelerator.current_stream().synchronize()
                 payload, pinned = buf, True
+            elif flat.device.type == "cpu":
+                # already on the host: .cpu() would hand back the model's own memory, the snapshot would then
+                # follow every later change of the weights, and the next sync would find nothing changed
+                payload, pinned = flat.numpy().copy(), False
             else:
                 payload, pinned = flat.cpu().numpy(), False
             self.total_bytes += nbytes
