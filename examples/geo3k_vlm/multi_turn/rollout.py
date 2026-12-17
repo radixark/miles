@@ -76,6 +76,7 @@ def _encode_observation_for_generation(
     apply_chat_template_kwargs: dict | None,
     token_space: bool,
     media_dir: str | None,
+    inline_media: bool,
 ):
     """
     Encode a single observation turn that may include images/videos in the content list.
@@ -120,7 +121,7 @@ def _encode_observation_for_generation(
         } or None
     else:
         # Token space: the media ride along as references and SGLang expands the placeholders on the next request.
-        multimodal_inputs = collect_media_refs([message], media_dir) if token_space else None
+        multimodal_inputs = collect_media_refs([message], media_dir, inline=inline_media) if token_space else None
         prompt_ids = tokenizer.encode(formatted_prompt, add_special_tokens=False)
 
     if trim_length:
@@ -271,6 +272,7 @@ def _process_env_step(env: BaseInteractionEnv, response_text: str, tokenizer, pr
             args.apply_chat_template_kwargs,
             args.multimodal_token_space_processing,
             args.shared_media_dir,
+            args.inline_media,
         )
     )
 

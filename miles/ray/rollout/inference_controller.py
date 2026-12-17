@@ -15,7 +15,11 @@ from miles.ray.rollout.router_manager import resolve_router_addrs
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
 from miles.utils import async_utils, observers
 from miles.utils.args.component_rollout import InferenceRuntimeImmutState
-from miles.utils.audit_utils.checksum_utils import ChecksumCollectionFailure
+from miles.utils.audit_utils.checksum_utils import (
+    ChecksumCollectionFailure,
+    diff_inference_engine_checksums,
+    merge_inference_engine_ranks,
+)
 from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.context_lock import (
     ContextLock,
@@ -29,7 +33,7 @@ from miles.utils.context_lock import (
 from miles.utils.ft_utils.api_server.models import CellStatus
 from miles.utils.init_once import InitOnce, init_once
 from miles.utils.logging_utils import configure_logger
-from miles.utils.misc import SimpleTicker, partition
+from miles.utils.misc import SimpleTicker
 from miles.utils.retry_utils import retry
 from miles.utils.workers.registration.hub import RegistrationHub
 from miles.utils.workers.registration.models import RegistrationSnapshot
@@ -103,6 +107,12 @@ class InferenceController:
     @with_lock
     async def abort_all(self) -> None:
         await async_utils.gather_and_raise_first([srv.abort_all() for srv in self.servers.values()])
+
+    @with_lock
+    async def abort_model(self, *, model_id: str) -> None:
+        if not model_id or model_id not in self.servers:
+            raise ValueError(f"Unknown inference model for abort: {model_id!r}")
+        await self.servers[model_id].abort_all()
 
     # -------------------------- registration -----------------------------
 
@@ -245,6 +255,7 @@ class InferenceController:
                 receiver_pool=receiver_pool,
             )
 
+        await srv.prepare_weight_update()
         return UpdatableEngines(
             rollout_engines=srv.api_clients,
             engine_gpu_counts=srv.engine_gpu_counts,
@@ -267,14 +278,27 @@ class InferenceController:
         failed_cell_ids: Sequence[str],
         checksum_model_id: str | None = None,
         collect_checksums: bool = False,
+        weight_version: str | None = None,
+        replay_checkpoint_dir: str | None = None,
+        replay_weight_version: str | None = None,
     ) -> list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure:
+        updated_cell_ids = sorted(set(snapshot_cell_id_to_hashes) - set(failed_cell_ids))
+        if replay_checkpoint_dir is not None:
+            assert replay_weight_version is not None
+            async with asyncio.timeout(self.args.check_weight_update_replay_timeout):
+                await self._check_weight_update_replay(
+                    model_id=checksum_model_id,
+                    cell_ids=updated_cell_ids,
+                    checkpoint_dir=replay_checkpoint_dir,
+                    weight_version=replay_weight_version,
+                )
+
         checksum_results: list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure = []
         if collect_checksums:
             try:
                 async with asyncio.timeout(self.args.update_weight_engine_request_timeout):
                     checksum_results = await self._collect_update_checksums(
-                        model_id=checksum_model_id,
-                        cell_ids=sorted(set(snapshot_cell_id_to_hashes) - set(failed_cell_ids)),
+                        model_id=checksum_model_id, cell_ids=updated_cell_ids
                     )
             except Exception as error:
                 logger.exception("Could not collect inference engine checksum observation")
@@ -286,11 +310,70 @@ class InferenceController:
             for cell_id, cell in srv.all_server_cells.items()
             if cell_id in snapshot_cell_id_to_hashes and snapshot_cell_id_to_hashes[cell_id] == cell.meta.workers_hash
         ]
-        failed_cells, updated_cells = partition(cells, lambda kv: kv[0] not in failed_cell_ids)
-        await asyncio.gather(*[cell.mark_errored() for _, cell in failed_cells])
-        await asyncio.gather(*[cell.mark_weights_ready() for _, cell in updated_cells if cell.is_pending_weights])
+
+        async def finish_cell(cell_id: str, cell: ServerCell) -> None:
+            if cell_id in failed_cell_ids:
+                await cell.mark_errored()
+            elif cell.is_pending_weights:
+                try:
+                    await cell.mark_weights_ready(weight_version=weight_version)
+                except BaseException as error:
+                    try:
+                        await cell.mark_errored()
+                    except Exception as cleanup_error:
+                        error.add_note(
+                            f"Cleaning up cell {cell_id} after admission failure also failed: {cleanup_error!r}"
+                        )
+                    raise
+
+        await async_utils.gather_and_raise_first(
+            [finish_cell(cell_id, cell) for cell_id, cell in cells],
+            describe_failure=lambda index: f"Completing weight update for cell {cells[index][0]} failed",
+        )
 
         return checksum_results
+
+    @requires_lock
+    async def _check_weight_update_replay(
+        self, *, model_id: str | None, cell_ids: list[str], checkpoint_dir: str, weight_version: str
+    ) -> None:
+        """Reload the version the trainer just synced through the engines' standard load path and require that
+        nothing their kernels read changes: the transfer protocol and the loader must produce the same bytes."""
+        srv = self._get_updatable_server(model_id=model_id)
+        assert srv is not None, "a weight-update replay check needs the engines that were updated"
+
+        async def kernel_state() -> dict[str, dict[str, str]]:
+            bodies = await srv.check_weights(
+                action="kernel_state_checksum", selector=self.args.check_weight_update_selector, cell_ids=cell_ids
+            )
+            return {meta.cell_id: merge_inference_engine_ranks(body) for meta, body in bodies}
+
+        synced = await kernel_state()
+        await srv.reload_weights_from_disk(checkpoint_dir, weight_version, cell_ids)
+        reloaded = await kernel_state()
+
+        assert (
+            synced.keys() == reloaded.keys()
+        ), f"cells changed during the replay: {sorted(synced)} -> {sorted(reloaded)}"
+        mismatches = {
+            cell_id: names
+            for cell_id in synced
+            if (names := diff_inference_engine_checksums(reloaded[cell_id], synced[cell_id]))
+        }
+        if mismatches:
+            raise RuntimeError(
+                f"Weight update to version {weight_version} left the engines with different bytes than a reload "
+                f"of the same weights from {checkpoint_dir}: "
+                + "; ".join(
+                    f"cell {cell_id}: {len(names)} tensors differ, e.g. {names[:20]}"
+                    for cell_id, names in mismatches.items()
+                )
+            )
+
+        logger.info(
+            f"Weight update replay check passed for version {weight_version}: "
+            f"{sum(len(checksums) for checksums in synced.values())} tensors on {len(synced)} cells"
+        )
 
     @requires_lock
     async def _collect_update_checksums(
