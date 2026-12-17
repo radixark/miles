@@ -37,6 +37,8 @@ CODECS = {
     "lz4": ("lz4", None),
     "bitcomp": ("bitcomp", None),
     "bitcomp-zstd": ("bitcomp", "zstd"),
+    "gap": ("gap", None),
+    "gap-zstd": ("gap", "zstd"),
 }
 DTYPE_BYTES = {
     "BOOL": 1,
