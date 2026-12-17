@@ -31,15 +31,15 @@ import numpy as np
 import orjson
 import zstandard
 
-from miles.backends.training_utils.weight_update.protocols.gpu_delta.client import (
+from miles_gpu_delta.trainer.client import (
     clear_gpu_delta_state,
     get_gpu_delta_info,
 )
-from miles.backends.training_utils.weight_update.protocols.gpu_delta.session import (
+from miles_gpu_delta.trainer.session import (
     activate_publication,
     engine_identities,
 )
-from miles.utils.gpu_delta.publication import (
+from miles_gpu_delta.utils.publication import (
     CODECS,
     DTYPE_BYTES,
     FRAME_BYTES,
@@ -780,7 +780,7 @@ def _encode_version_synthetic(args, owner, encoder, metadata, version):
     )
     started, changed, input_read_s = time.monotonic(), 0, 0.0
     batch_wall_s, publication_write_s = 0.0, 0.0
-    from miles.utils.gpu_delta.transfer import preferred_device_numa
+    from miles_gpu_delta.utils.transfer import preferred_device_numa
 
     batch_limit = 512 * 1024**2
     slab_cap = max(batch_limit, max_matrix_bytes)
@@ -877,7 +877,7 @@ def _encode_owner(args, owner, index, metadata):
     # Spawned workers own CUDA contexts; the parent seals their publications.
     import torch
 
-    from miles.utils.gpu_delta.encoder import GpuBatchEncoder
+    from miles_gpu_delta.utils.encoder import GpuBatchEncoder
 
     results = []
     encode_versions = 1 if args.repeat_single_delta else args.versions

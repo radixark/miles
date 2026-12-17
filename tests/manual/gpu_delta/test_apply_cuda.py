@@ -11,10 +11,10 @@ import pytest
 import torch
 import triton
 import triton.language as tl
-from tests.fast.utils.gpu_delta.test_gpu_delta_apply import owner
+from tests.fast.packages.miles_gpu_delta.utils.test_gpu_delta_apply import owner
 
-from miles.backends.sglang_utils.gpu_delta.bindings import _direct_binding
-from miles.utils.gpu_delta.apply import (
+from miles_gpu_delta.receiver.bindings import _direct_binding
+from miles_gpu_delta.utils.apply import (
     BLOCK,
     BLOCKED_2D_WAVES,
     PACKED_BLOCK,
@@ -465,7 +465,7 @@ def test_blocked_2d_family_exactness_tail_masking_and_error_gate():
 
 
 def test_batched_derived_transpose_exactness_cache_and_error_gate():
-    from miles.backends.sglang_utils.gpu_delta.bindings import DerivedImage
+    from miles_gpu_delta.receiver.bindings import DerivedImage
 
     device = torch.device("cuda")
     # Mix multiple-of-32 and non-multiple-of-32 3D strided BF16 views plus a non-3D fallback.
@@ -509,8 +509,8 @@ def test_refresh_kernels_varying_active_subsets_odd_counts_and_zero_recompilatio
     recompilation across empty steps, single-item fallbacks, odd counts (where
     int64 metadata rows have 8-byte alignment), and changing active subsets.
     """
-    from miles.backends.sglang_utils.gpu_delta.bindings import ComputedImage, DerivedImage
-    from miles.backends.sglang_utils.gpu_delta.derived import DerivedUpdate, PreparedCopy
+    from miles_gpu_delta.receiver.bindings import ComputedImage, DerivedImage
+    from miles_gpu_delta.receiver.derived import DerivedUpdate, PreparedCopy
 
     dev = torch.cuda.current_device()
     device = torch.device("cuda", dev)
@@ -690,7 +690,7 @@ def test_refresh_kernels_varying_active_subsets_odd_counts_and_zero_recompilatio
 
 def test_transfer_and_encoder_kernels_varying_counts_and_zero_recompilation():
     """Verify H2D gather, GPU arena pack, and encoder XOR+count never recompile across varying counts."""
-    from miles.utils.gpu_delta import encoder, transfer
+    from miles_gpu_delta.utils import encoder, transfer
 
     dev = torch.cuda.current_device()
     device = torch.device("cuda", dev)
@@ -803,7 +803,7 @@ def test_transfer_and_encoder_kernels_varying_counts_and_zero_recompilation():
 
 def test_batch_memcpy_h2d_and_pinned_buffers():
     """Verify CUDA 13 cuMemcpyBatchAsync_v2 (when present), PinnedByteBuffer reuse/growth, and NUMA helper."""
-    from miles.utils.gpu_delta import transfer
+    from miles_gpu_delta.utils import transfer
 
     dev = torch.cuda.current_device()
     device = torch.device("cuda", dev)

@@ -17,8 +17,8 @@ _REPORT_FILENAME = "ci-performance.json"
 
 
 def _install_gpu_delta_performance_check(args):
-    from miles.backends.training_utils.weight_update.protocols.gpu_delta import session
-    from miles.utils.gpu_delta.publication import configured_codec
+    from miles_gpu_delta.trainer import session
+    from miles_gpu_delta.utils.publication import configured_codec
 
     activate = session.activate_publication
     ordinary_codec = configured_codec()
@@ -114,7 +114,7 @@ def assert_gpu_delta_weights_changed(args, version_dir, _rollout_engines):
     """Reject a successful-looking E2E whose learned publications were all no-ops."""
     import torch.distributed as dist
 
-    from miles.utils.gpu_delta.publication import read_publication_metadata
+    from miles_gpu_delta.utils.publication import read_publication_metadata
 
     # The trainer also runs this hook for recovery, checkpoint and eval publications.
     if dist.get_rank() != 0 or not Path(version_dir).name.startswith("weight_v"):

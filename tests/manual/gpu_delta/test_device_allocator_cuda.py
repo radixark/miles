@@ -14,7 +14,7 @@ import weakref
 import pytest
 import torch
 
-from miles.utils.gpu_delta.memory import _device_owners, device_empty, record_device_stream, require_de_capable
+from miles_gpu_delta.utils.memory import _device_owners, device_empty, record_device_stream, require_de_capable
 
 
 def _allocator_state():
@@ -73,7 +73,7 @@ def test_foreign_storage_leases_and_ambient_allocator_are_independent():
 
 
 def test_allocation_and_finalization_restore_callers_cuda_context():
-    from miles.utils.gpu_delta.memory import _driver
+    from miles_gpu_delta.utils.memory import _driver
 
     assert torch.cuda.device_count() >= 2, "context restoration test requires two GPUs"
     torch.cuda.set_device(0)

@@ -14,11 +14,11 @@ import numpy as np
 import pytest
 import torch
 
-from miles.backends.sglang_utils.gpu_delta.receiver import PreparedDelta, _PreparedBatch
-from miles.utils.gpu_delta.apply import prepare_status_check
-from miles.utils.gpu_delta.codec import NvcompDecoder
-from miles.utils.gpu_delta.memory import HostAllocation, device_empty
-from miles.utils.gpu_delta.publication import CODECS
+from miles_gpu_delta.receiver.receiver import PreparedDelta, _PreparedBatch
+from miles_gpu_delta.utils.apply import prepare_status_check
+from miles_gpu_delta.utils.codec import NvcompDecoder
+from miles_gpu_delta.utils.memory import HostAllocation, device_empty
+from miles_gpu_delta.utils.publication import CODECS
 
 
 def _frame_table(batches):
@@ -192,8 +192,8 @@ def test_batched_plans_share_metadata_and_reuse_tensor_scratch(codec, sort_chunk
 
 @pytest.mark.parametrize("algorithm", ["bitcomp", "snappy", "lz4"])
 def test_cuda_decode_overlaps_h2d_and_reuses_double_buffer(algorithm, monkeypatch):
-    from miles.utils.gpu_delta import codec
-    from miles.utils.gpu_delta.nvcomp import NvcompCompressor
+    from miles_gpu_delta.utils import codec
+    from miles_gpu_delta.utils.nvcomp import NvcompCompressor
 
     # Force the CUDA path for Snappy/LZ4 even on the Blackwell validation node.
     monkeypatch.setattr(codec, "decoder_backend", lambda device, inner_codec: "cuda")

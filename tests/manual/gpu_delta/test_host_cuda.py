@@ -37,12 +37,12 @@ def tiny_receiver(monkeypatch, directory, rank_id, weights, extra):
     """
     import torch
 
-    from miles.backends.sglang_utils.gpu_delta import receiver
-    from miles.backends.sglang_utils.gpu_delta.bindings import CanonicalShadows
-    from miles.backends.sglang_utils.gpu_delta.checkpoint import CanonicalCheckpoint
-    from miles.backends.sglang_utils.gpu_delta.receiver import GpuDeltaBackend
-    from miles.utils.gpu_delta.host import host_cache_id
-    from miles.utils.gpu_delta.publication import static_policy
+    from miles_gpu_delta.receiver import receiver
+    from miles_gpu_delta.receiver.bindings import CanonicalShadows
+    from miles_gpu_delta.receiver.checkpoint import CanonicalCheckpoint
+    from miles_gpu_delta.receiver.receiver import GpuDeltaBackend
+    from miles_gpu_delta.utils.host import host_cache_id
+    from miles_gpu_delta.utils.publication import static_policy
 
     device = torch.device("cuda", torch.cuda.current_device())
     model = torch.nn.Module()
@@ -90,7 +90,7 @@ def publish(
     encoder, codec, directory, stream_id, base_version, target_version, inventory, before, after, base_stream_id=None
 ):
     """Seal the canonical XOR publication between `before` and `after` byte views of every tensor."""
-    from miles.utils.gpu_delta.publication import PublicationWriter, plan_digest
+    from miles_gpu_delta.utils.publication import PublicationWriter, plan_digest
 
     definitions = [
         dict(name=name, **meta, encoding="xor_raw_bytes" if len(meta["shape"]) <= 1 else "xor_bytes")
@@ -128,7 +128,7 @@ def test_bitcomp_receiver_double_buffer_exact_updates_and_stale_target(codec, re
     """Real producer/receiver, five batches, omitted frames and small XOR masks."""
     import torch
 
-    from miles.utils.gpu_delta.encoder import GpuBatchEncoder
+    from miles_gpu_delta.utils.encoder import GpuBatchEncoder
 
     device = torch.device("cuda", torch.cuda.current_device())
     frame_bytes = 1 << 16
@@ -243,11 +243,11 @@ def test_hf_relative_snapshots_are_reversible_with_the_same_update_api(monkeypat
 
     import torch
 
-    from miles.backends.sglang_utils.gpu_delta.bindings import DerivedImage
-    from miles.backends.sglang_utils.gpu_delta.derived import DerivedUpdate, plan_updates
-    from miles.backends.sglang_utils.gpu_delta.session import DeltaSession
-    from miles.utils.gpu_delta import apply
-    from miles.utils.gpu_delta.encoder import GpuBatchEncoder
+    from miles_gpu_delta.receiver.bindings import DerivedImage
+    from miles_gpu_delta.receiver.derived import DerivedUpdate, plan_updates
+    from miles_gpu_delta.receiver.session import DeltaSession
+    from miles_gpu_delta.utils import apply
+    from miles_gpu_delta.utils.encoder import GpuBatchEncoder
 
     device = torch.device("cuda", torch.cuda.current_device())
     frame_bytes = 1 << 16
@@ -360,8 +360,8 @@ def test_bitcomp_failed_transaction_requires_fresh_receiver_recovery(failure, mo
     """Exercise transaction recovery around real CUDA writes, not fake payloads."""
     import torch
 
-    from miles.backends.sglang_utils.gpu_delta.session import DeltaSession
-    from miles.utils.gpu_delta.encoder import GpuBatchEncoder
+    from miles_gpu_delta.receiver.session import DeltaSession
+    from miles_gpu_delta.utils.encoder import GpuBatchEncoder
 
     device = torch.device("cuda", torch.cuda.current_device())
     frame_bytes = 1 << 20
@@ -488,10 +488,10 @@ def test_bitcomp_failed_transaction_requires_fresh_receiver_recovery(failure, mo
 def test_bitcomp_prewrite_reset_reuses_committed_receiver(monkeypatch):
     import torch
 
-    from miles.backends.sglang_utils.gpu_delta.bindings import CanonicalShadows
-    from miles.backends.sglang_utils.gpu_delta.receiver import GpuDeltaBackend
-    from miles.backends.sglang_utils.gpu_delta.session import DeltaSession
-    from miles.utils.gpu_delta.encoder import GpuBatchEncoder
+    from miles_gpu_delta.receiver.bindings import CanonicalShadows
+    from miles_gpu_delta.receiver.receiver import GpuDeltaBackend
+    from miles_gpu_delta.receiver.session import DeltaSession
+    from miles_gpu_delta.utils.encoder import GpuBatchEncoder
 
     device = torch.device("cuda", torch.cuda.current_device())
     codec, stream, frame_bytes = "bitcomp-zstd", "same-engine", 1 << 16
@@ -555,7 +555,7 @@ def test_bitcomp_prewrite_reset_reuses_committed_receiver(monkeypatch):
 def _pinned_mapping_consumer(rank, path, expected, barrier, output):
     import torch
 
-    from miles.utils.gpu_delta.memory import HostMapping
+    from miles_gpu_delta.utils.memory import HostMapping
 
     torch.cuda.set_device(rank)
     stream = torch.cuda.Stream()
@@ -623,7 +623,7 @@ def test_shared_pinned_mapping_survives_peer_unregister():
 
 def _publication(directory, version, repeat, codec):
     """Real Snappy or LZ4 inner frames; the DE oracle decodes Snappy after 1 MiB outer Zstd chunks."""
-    from miles.utils.gpu_delta.publication import PublicationWriter
+    from miles_gpu_delta.utils.publication import PublicationWriter
 
     expected = {f"tensor-{i}": random.Random(i + version).randbytes(256 * repeat) for i in range(8)}
     writer = PublicationWriter(
@@ -675,11 +675,11 @@ def _publication(directory, version, repeat, codec):
 def _consumer(rank, engine, workers, publications, cache, barrier, output):
     import torch
 
-    from miles.utils.gpu_delta import host as host
-    from miles.utils.gpu_delta import host_worker as host_worker
-    from miles.utils.gpu_delta import memory as memory
-    from miles.utils.gpu_delta.codec import NvcompDecoder
-    from miles.utils.gpu_delta.publication import CODECS
+    from miles_gpu_delta.utils import host as host
+    from miles_gpu_delta.utils import host_worker as host_worker
+    from miles_gpu_delta.utils import memory as memory
+    from miles_gpu_delta.utils.codec import NvcompDecoder
+    from miles_gpu_delta.utils.publication import CODECS
 
     os.environ["GPU_DELTA_HOST_CACHE_DIR"] = cache
     # Exercise the exact capacity-growth algorithm with small oracle tensors in this rank.

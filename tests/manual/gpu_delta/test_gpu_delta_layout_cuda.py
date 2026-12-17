@@ -12,12 +12,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from miles.backends.sglang_utils.gpu_delta.kernel_backends.flashinfer import (
+from miles_gpu_delta.receiver.kernel_backends.flashinfer import (
     _CUTEDSL_SWAP_AB,
     FlashInferLayout,
     nvfp4_derived_update,
 )
-from miles.utils.gpu_delta.publication import canonical_encoding
+from miles_gpu_delta.utils.publication import canonical_encoding
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -25,8 +25,8 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 @torch.no_grad()
 def apply_prepared_masks(bindings, masks, derived=(), *, check_gate=False):
     """Exercise the prepared grouped path without autograd, as PreparedDelta.apply does."""
-    from miles.backends.sglang_utils.gpu_delta.receiver import PreparedDelta, _PreparedBatch
-    from miles.utils.gpu_delta.apply import plan_apply, prepare_status_check
+    from miles_gpu_delta.receiver.receiver import PreparedDelta, _PreparedBatch
+    from miles_gpu_delta.utils.apply import plan_apply, prepare_status_check
 
     outputs, size = [], 0
     for binding, mask in zip(bindings, masks, strict=True):
@@ -93,7 +93,7 @@ def apply_prepared_masks(bindings, masks, derived=(), *, check_gate=False):
 
 
 def _raw_backend(device, items):
-    from miles.backends.sglang_utils.gpu_delta.receiver import _BindingTable
+    from miles_gpu_delta.receiver.receiver import _BindingTable
 
     layout = SimpleNamespace(bindings=[binding for binding, _ in items], derived=[], computed=[])
     entries = {binding.name: (i, {"nbytes": mask.numel()}) for i, (binding, mask) in enumerate(items)}
@@ -106,9 +106,9 @@ def _raw_backend(device, items):
 def test_converted_small_xor_uses_prebound_kernel_and_is_exactly_reversible(kind):
     from unittest.mock import patch
 
-    from miles.backends.sglang_utils.gpu_delta.bindings import TensorBinding, _direct_binding, prepare_raw_xor
-    from miles.backends.sglang_utils.gpu_delta.receiver import PreparedDelta
-    from miles.utils.gpu_delta import apply
+    from miles_gpu_delta.receiver.bindings import TensorBinding, _direct_binding, prepare_raw_xor
+    from miles_gpu_delta.receiver.receiver import PreparedDelta
+    from miles_gpu_delta.utils import apply
 
     device = torch.device("cuda", torch.cuda.current_device())
     if kind == "ue8m0":
@@ -289,9 +289,9 @@ def _canonical(seed):
 @pytest.mark.parametrize("independent_mma", [False, True])
 @pytest.mark.parametrize("tp_size,tp_rank", [(1, 0), (2, 1)])
 def test_expert_delta_matches_full_loader_layout_and_scale_refresh(swap_ab, independent_mma, tp_size, tp_rank):
-    from miles.backends.sglang_utils.gpu_delta.bindings import _moe_binding, prepare_raw_xor
-    from miles.backends.sglang_utils.gpu_delta.derived import plan_updates, prepare_updates
-    from miles.backends.sglang_utils.gpu_delta.receiver import PreparedDelta
+    from miles_gpu_delta.receiver.bindings import _moe_binding, prepare_raw_xor
+    from miles_gpu_delta.receiver.derived import plan_updates, prepare_updates
+    from miles_gpu_delta.receiver.receiver import PreparedDelta
 
     old, new = _canonical(13), _canonical(29)
     live, expected = (
@@ -361,7 +361,7 @@ def test_expert_delta_matches_full_loader_layout_and_scale_refresh(swap_ab, inde
 def test_scale_binding_matches_loader_padding():
     from sglang.srt.layers.quantization.utils import swizzle_blockscale
 
-    from miles.backends.sglang_utils.gpu_delta.bindings import _moe_binding
+    from miles_gpu_delta.receiver.bindings import _moe_binding
 
     for shape in ((17, 3), (128, 64), (129, 8)):
         values = torch.randint(1, 120, shape, dtype=torch.uint8, device="cuda")
@@ -392,8 +392,8 @@ def test_scale_binding_matches_loader_padding():
 
 
 def test_cached_mla_refresh_survives_graph_replay_and_failure_gate():
-    from miles.backends.sglang_utils.gpu_delta.bindings import _direct_binding
-    from miles.backends.sglang_utils.gpu_delta.models.deepseek_v2 import mla_derived_images
+    from miles_gpu_delta.receiver.bindings import _direct_binding
+    from miles_gpu_delta.receiver.models.deepseek_v2 import mla_derived_images
 
     weight = torch.zeros((2 * (4 + 6), 8), dtype=torch.bfloat16, device="cuda")
     key, value = weight.unflatten(0, (2, 10)).split([4, 6], dim=1)
@@ -459,8 +459,8 @@ def _assert_refresh_survives_graph_replay(images, pairs, change_sources):
 
 def test_main_dcp_replicas_apply_once_through_the_kernel():
     """SGLang main's DCP storage through the prepared CUDA apply: aliased local q_b rows and transposed V."""
-    from miles.backends.sglang_utils.gpu_delta.bindings import _direct_binding
-    from miles.backends.sglang_utils.gpu_delta.models.deepseek_v2 import DcpReplica, with_dcp_replicas
+    from miles_gpu_delta.receiver.bindings import _direct_binding
+    from miles_gpu_delta.receiver.models.deepseek_v2 import DcpReplica, with_dcp_replicas
 
     heads, nope, rope, value_dim, lora = 8, 128, 64, 128, 512
     old_q, new_q = (torch.randn(heads * (nope + rope), lora, device="cuda").bfloat16() for _ in range(2))
@@ -518,8 +518,8 @@ def test_main_dcp_replicas_apply_once_through_the_kernel():
 def test_canonical_shadow_first_fill_orders_its_allocation_stream_across_threads(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
-    from miles.backends.sglang_utils.gpu_delta.bindings import CanonicalShadows
-    from miles.backends.sglang_utils.gpu_delta.layout import _side_stream
+    from miles_gpu_delta.receiver.bindings import CanonicalShadows
+    from miles_gpu_delta.receiver.layout import _side_stream
 
     name, meta = "model.norm.weight", {"dtype": "F32", "shape": [8]}
     expected = torch.arange(8, dtype=torch.float32)
@@ -562,11 +562,11 @@ def test_v41_gains_require_serving_checkpoint_precision(monkeypatch):
     from sglang.srt import runtime_context
     from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 
-    from miles.backends.sglang_utils.gpu_delta.bindings import CanonicalShadows
-    from miles.backends.sglang_utils.gpu_delta.checkpoint import CanonicalCheckpoint
-    from miles.backends.sglang_utils.gpu_delta.layout import GpuDeltaLayout
-    from miles.backends.sglang_utils.gpu_delta.models.deepseek_v4 import DeepseekV4Mapping
-    from miles.utils.gpu_delta.publication import static_policy
+    from miles_gpu_delta.receiver.bindings import CanonicalShadows
+    from miles_gpu_delta.receiver.checkpoint import CanonicalCheckpoint
+    from miles_gpu_delta.receiver.layout import GpuDeltaLayout
+    from miles_gpu_delta.receiver.models.deepseek_v4 import DeepseekV4Mapping
+    from miles_gpu_delta.utils.publication import static_policy
 
     model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
     torch.nn.Module.__init__(model)
@@ -610,8 +610,8 @@ def test_v41_gains_require_serving_checkpoint_precision(monkeypatch):
 
 
 def test_computed_images_survive_graph_replay_and_failure_gate():
-    from miles.backends.sglang_utils.gpu_delta import layout
-    from miles.backends.sglang_utils.gpu_delta.bindings import ComputedImage, ConsumerSnapshot, _direct_binding
+    from miles_gpu_delta.receiver import layout
+    from miles_gpu_delta.receiver.bindings import ComputedImage, ConsumerSnapshot, _direct_binding
 
     # An FP32 A = -exp(A_log) of a BF16 tensor, and Kimi-K3's F32 o_norm served as BF16 plus an FP32 decode copy.
     a_log = torch.randn(8, device="cuda").bfloat16()
@@ -819,7 +819,7 @@ def _matrix_loader_reference(values, layout, hidden, intermediate):
 )
 @pytest.mark.parametrize("tp_size,tp_rank", [(1, 0), (2, 1)])
 def test_flashinfer_matrix_matches_native_preprocessing(format, backend, intermediate, quant_mode, tp_size, tp_rank):
-    from miles.backends.sglang_utils.gpu_delta.bindings import _moe_binding, prepare_raw_xor
+    from miles_gpu_delta.receiver.bindings import _moe_binding, prepare_raw_xor
 
     hidden = 384
     layout = FlashInferLayout(

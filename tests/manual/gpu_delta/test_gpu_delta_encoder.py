@@ -19,10 +19,10 @@ import torch
 import torch.distributed as dist
 import zstandard
 
-from miles.backends.training_utils.weight_update.protocols.gpu_delta import protocol as gpu_delta
-from miles.utils.gpu_delta import encoder as gpu_delta_encoder
-from miles.utils.gpu_delta.nvcomp import NvcompCompressor, _load_library
-from miles.utils.gpu_delta.publication import (
+from miles_gpu_delta.trainer import protocol as gpu_delta
+from miles_gpu_delta.utils import encoder as gpu_delta_encoder
+from miles_gpu_delta.utils.nvcomp import NvcompCompressor, _load_library
+from miles_gpu_delta.utils.publication import (
     CODECS,
     FRAME_BYTES,
     PublicationWriter,
