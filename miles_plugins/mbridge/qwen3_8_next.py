@@ -106,6 +106,26 @@ class Qwen38NextBridge(Qwen3_5Bridge):
         # first use, so they never enter the torch_dist checkpoint
     }
 
+    _MTP_DIRECT_MAPPING = {
+        "enorm.weight": "mtp.pre_fc_norm_embedding.weight",
+        "hnorm.weight": "mtp.pre_fc_norm_hidden.weight",
+        "e_proj.weight": "mtp.fc_embedding.weight",
+        "h_proj.weight": "mtp.fc_hidden.weight",
+        "hc_head_contraction.hc_norm_weight": "mtp.hyper_connection_mixer.hc_norm.weight",
+        "hc_head_contraction.input_mix_weight_down": "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+        "hc_head_contraction.input_mix_weight_up": "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+    }
+
+    _MTP_OTHER_MAPPING = {
+        k: [t.replace("model.language_model.layers.", "mtp.layers.") for t in v]
+        for k, v in _OTHER_MAPPING.items()
+        if not k.startswith("self_attention_hyper_connection.ple.")
+    } | {
+        k: [t.replace("model.language_model.layers.", "mtp.layers.") for t in v]
+        for k, v in _ATTENTION_MAPPING.items()
+        if k.startswith("self_attention.indexer.")
+    }
+
     # vision tower: resolved only for parameters the model creates, so text-only runs skip it
     _VISION_DIRECT_MAPPING = {
         "vision_model.patch_embed.proj.weight": "model.visual.patch_embed.proj.weight",
@@ -183,13 +203,54 @@ class Qwen38NextBridge(Qwen3_5Bridge):
 
         raise NotImplementedError(f"Unsupported parameter name: {mcore_weights_name}")
 
+    def _weight_name_mapping_mtp(self, mcore_weights_name: str) -> list[str]:
+        """Map Qwen3.8-Next ``mtp.layers.{idx}.*`` parameters to HF ``mtp.*`` keys."""
+        if not mcore_weights_name.startswith("mtp.layers."):
+            raise NotImplementedError(f"Unsupported MTP parameter name: {mcore_weights_name}")
+        parts = mcore_weights_name.split(".")
+        layer_idx = int(parts[2])
+        rest = ".".join(parts[3:])
+        if rest in self._MTP_DIRECT_MAPPING:
+            return [self._MTP_DIRECT_MAPPING[rest]]
+        for inner in ("mtp_model_layer.", "transformer_layer."):
+            if rest.startswith(inner):
+                sub = rest[len(inner) :]
+                if sub in self._MTP_OTHER_MAPPING:
+                    return [t.format(layer_number=layer_idx) for t in self._MTP_OTHER_MAPPING[sub]]
+                return super()._convert_mtp_param(mcore_weights_name)
+        raise NotImplementedError(f"Unsupported MTP parameter name: {mcore_weights_name}")
+
     def _weight_name_mapping_mcore_to_hf(self, mcore_weights_name: str) -> list[str]:
         if mcore_weights_name.startswith("vision_model."):
             return self._weight_name_mapping_vision(mcore_weights_name)
+        if mcore_weights_name.startswith("mtp."):
+            return self._weight_name_mapping_mtp(mcore_weights_name)
         try:
             return super()._weight_name_mapping_mcore_to_hf(mcore_weights_name)
         except NotImplementedError:
             return self._weight_name_mapping_other(mcore_weights_name)
+
+    def _get_gptmodel_args(self) -> dict:
+        """Override to build the Qwen3.8-Next MTP block spec instead of the stock GPT spec."""
+        ret = super(Qwen3_5Bridge, self)._get_gptmodel_args()
+        text_config = self._get_text_config()
+        mtp_num_layers = getattr(
+            self.config, "mtp_num_layers", None
+        )  # config-access-exempt: Megatron TransformerConfig sets mtp_num_layers only when enabled
+        if mtp_num_layers is None:
+            mtp_num_layers = getattr(
+                text_config, "mtp_num_hidden_layers", None
+            )  # config-access-exempt: only MTP checkpoints declare mtp_num_hidden_layers
+        if mtp_num_layers:
+            from miles_plugins.models.qwen3_8_next.mtp import get_qwen3_8_next_mtp_block_spec
+
+            transformer_layer_spec = getattr(
+                self, "_last_transformer_layer_spec", None
+            )  # config-access-exempt: the layer spec is cached after its first construction
+            if transformer_layer_spec is None:
+                transformer_layer_spec = self._get_transformer_layer_spec()
+            ret["mtp_block_spec"] = get_qwen3_8_next_mtp_block_spec(self.config, transformer_layer_spec)
+        return ret
 
     # every per-expert mcore param slices the same fused HF tensor, so one upload serves
     # a layer's experts; two entries because the loop alternates gate_up and down
@@ -250,6 +311,7 @@ class Qwen38NextBridge(Qwen3_5Bridge):
 
         config.enable_hyper_connections = True
         config.num_residual_streams = text_config.hc_count
+        config.mhc_num_residual_streams = text_config.hc_count
         config.qwen3_8_next_hc_lowrank = text_config.hc_lowrank
 
         config.qwen3_8_next_ple_layer_ids = self._ple_layer_ids()
