@@ -1312,6 +1312,57 @@ def _check_pd_transfer_mode(args, *, sglang: SglangConfig | None = None) -> None
 def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) -> None:
     """Fail loud at startup on unsupported Disaggregated PD + weight-update combinations."""
     _check_pd_transfer_mode(args, sglang=sglang)
+    if sglang is None or not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
+        return
+
+    # Only inspect checkpoint/device metadata when actor server groups would disagree on FP8 MoE scale format
+    # and routed experts actually go through the blockwise FP8 quantizer (not mxfp8/mxfp4).
+    if args.rollout_routed_expert_format is not None or len(sglang.fp8_moe_scale_formats()) <= 1:
+        return
+
+    has_cli_fp8 = any(isinstance(q, str) and q.lower() == "fp8" for q in sglang.actor_values("quantization"))
+    weight_block_size: Any = [128, 128]
+    if args.hf_checkpoint:
+        hf_config = load_hf_config(args.hf_checkpoint)
+        text_cfg = hf_config.get_text_config()
+        is_moe = any(
+            getattr(text_cfg, name, None)  # config-access-exempt: model families name the expert count differently
+            for name in ("n_routed_experts", "num_experts", "num_local_experts")
+        )
+        if not is_moe:
+            return
+        qcfg = getattr(
+            hf_config, "quantization_config", None
+        )  # config-access-exempt: HF PretrainedConfig sets quantization_config only on quantized checkpoints
+        if isinstance(qcfg, dict):
+            quant_method = str(qcfg.get("quant_method", "")).lower()
+            if quant_method == "fp8":
+                weight_block_size = qcfg.get("weight_block_size")
+                is_blockwise_fp8 = weight_block_size is not None
+            else:
+                is_blockwise_fp8 = has_cli_fp8 and not quant_method
+        else:
+            is_blockwise_fp8 = has_cli_fp8
+    else:
+        is_blockwise_fp8 = has_cli_fp8
+
+    if not is_blockwise_fp8:
+        return
+
+    import torch
+
+    if not torch.cuda.is_available():
+        return
+
+    from miles.backends.megatron_utils.sglang import should_deepgemm_weight_requant_ue8m0
+
+    if not (
+        should_deepgemm_weight_requant_ue8m0
+        and should_deepgemm_weight_requant_ue8m0(weight_block_size=weight_block_size, grouped_moe=True)
+    ):
+        return
+
+    sglang.resolve_fp8_moe_scale_format()
 
 
 def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> None:

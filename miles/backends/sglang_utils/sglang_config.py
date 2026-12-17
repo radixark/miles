@@ -366,6 +366,35 @@ class SglangConfig(FrozenStrictBaseModel):
         """Effective speculative decoding algorithm for actor engines, or None when none enables it."""
         return next((v for v in self.actor_values("speculative_algorithm") if v is not None), None)
 
+    def fp8_moe_scale_formats(self) -> set[str | None]:
+        """Distinct FP8 MoE scale formats (``"ue8m0"`` or ``None`` for FP32) required by actor server groups."""
+        runner_backends = self.actor_values("moe_runner_backend")
+        a2a_backends = (
+            self.actor_values("moe_a2a_backend")
+            if any(runner == "auto" for runner in runner_backends)
+            else [None] * len(runner_backends)
+        )
+        return {
+            (
+                "ue8m0"
+                if (
+                    runner_backend == "deep_gemm"
+                    or (runner_backend == "auto" and a2a_backend in ("deepep", "mooncake"))
+                )
+                else None
+            )
+            for runner_backend, a2a_backend in zip(runner_backends, a2a_backends, strict=True)
+        }
+
+    def resolve_fp8_moe_scale_format(self) -> str | None:
+        """Resolve the single FP8 MoE scale format across actor server groups; fail loud if groups disagree."""
+        moe_scale_formats = self.fp8_moe_scale_formats()
+        assert len(moe_scale_formats) == 1, (
+            "Heterogeneous FP8 MoE scale formats across rollout server groups are not supported: "
+            f"resolved {sorted('fp32' if fmt is None else fmt for fmt in moe_scale_formats)}. "
+            "Align moe_runner_backend / moe_a2a_backend across prefill and decode groups or use BF16."
+        )
+        return next(iter(moe_scale_formats))
 
     @classmethod
     def add_arguments(cls, parser: argparse.ArgumentParser) -> None:
