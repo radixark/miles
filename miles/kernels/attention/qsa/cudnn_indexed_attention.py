@@ -107,9 +107,9 @@ def _init_launch_plan_g8(
 
     t_len = int(seq_len)
     assert hkv == 1 and gq == 8
-    assert 1 <= t_len <= b_mod.max_packed_len(hkv, gq), (
-        f"sequence length {t_len} outside [1, {b_mod.max_packed_len(hkv, gq)}]"
-    )
+    assert (
+        1 <= t_len <= b_mod.max_packed_len(hkv, gq)
+    ), f"sequence length {t_len} outside [1, {b_mod.max_packed_len(hkv, gq)}]"
     assert not rubin or arch == 107
 
     hq = gq * hkv
@@ -131,7 +131,9 @@ def _init_launch_plan_g8(
     dense_tokens = t_len if seq_mode != b_mod.SEQ_SINGLE else min(t_len, dense_cap)
     self.dense_tiles = (dense_tokens + b_mod.DP_TT - 1) // b_mod.DP_TT
     gd = (dense_cap + b_mod.DP_G - 1) // b_mod.DP_G
-    causal_work = hkv * sum(gd - t * (b_mod.DP_TT // b_mod.DP_G) for t in range((dense_cap + b_mod.DP_TT - 1) // b_mod.DP_TT))
+    causal_work = hkv * sum(
+        gd - t * (b_mod.DP_TT // b_mod.DP_G) for t in range((dense_cap + b_mod.DP_TT - 1) // b_mod.DP_TT)
+    )
     self.dense_unit = b_mod.DP_U if self.has_sparse else max(1, min(b_mod.DP_U_MAX, -(-causal_work // (num_sms // 2))))
     self.num_sms = num_sms
     reach = (b_mod.DP_TT + dense_cap + b_mod.DP_G - 1) // b_mod.DP_G
