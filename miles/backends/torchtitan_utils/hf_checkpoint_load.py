@@ -11,7 +11,8 @@ import os
 import struct
 import warnings
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -26,6 +27,8 @@ from miles.utils.distributed_utils import get_gloo_group, raise_if_any_rank_fail
 _CHUNK_BYTES = 64 << 20
 # bytes of read buffers held at once per rank (one item larger than this is read alone)
 _BATCH_BYTES = 1 << 30
+# files one batch keeps open; blocks are sorted by file, so most batches open one or two
+_MAX_OPEN_FILES = 16
 _THREADS = 16
 
 
@@ -84,17 +87,26 @@ class PreadHuggingFaceStorageReader(HuggingFaceStorageReader):
                 raise OSError(f"short read at byte {offset + done}")
             done += n
 
-    def _read_batch(self, batch: list, fds: dict, planner, pool: ThreadPoolExecutor) -> None:
+    def _read_batch(self, batch: list, planner, pool: ThreadPoolExecutor) -> None:
         jobs, items = [], []
-        for req, block in batch:
-            buf = torch.empty(block.num_bytes, dtype=torch.uint8)
-            view = memoryview(buf.numpy())
-            for start in range(0, block.num_bytes, _CHUNK_BYTES):
-                piece = view[start : start + _CHUNK_BYTES]
-                jobs.append(pool.submit(self._pread_into, fds[block.file_name], piece, block.offset + start))
-            items.append((req, block, buf))
-        for job in jobs:
-            job.result()
+        with ExitStack() as stack:
+            fds = {}
+            for name in dict.fromkeys(block.file_name for _, block in batch):
+                fds[name] = os.open(name, os.O_RDONLY)
+                stack.callback(os.close, fds[name])
+            try:
+                for req, block in batch:
+                    buf = torch.empty(block.num_bytes, dtype=torch.uint8)
+                    view = memoryview(buf.numpy())
+                    for start in range(0, block.num_bytes, _CHUNK_BYTES):
+                        piece = view[start : start + _CHUNK_BYTES]
+                        jobs.append(pool.submit(self._pread_into, fds[block.file_name], piece, block.offset + start))
+                    items.append((req, block, buf))
+            finally:
+                # no read may still use a descriptor when the stack closes it
+                wait(jobs)
+            for job in jobs:
+                job.result()
 
         for req, block, buf in items:
             tensor = buf.view(block.dtype).reshape([block.num_rows, *block.shape[1:]] if block.shape else [])
@@ -108,21 +120,20 @@ class PreadHuggingFaceStorageReader(HuggingFaceStorageReader):
 
     def read_data(self, plan, planner) -> Future:
         blocks = sorted(((req, self._row_block(req)) for req in plan.items), key=lambda rb: rb[1].file_name)
-        fds = {name: os.open(name, os.O_RDONLY) for name in {block.file_name for _, block in blocks}}
-        try:
-            with ThreadPoolExecutor(self.thread_count) as pool:
-                batch, batch_bytes = [], 0
-                for req, block in blocks:
-                    if batch and batch_bytes + block.num_bytes > _BATCH_BYTES:
-                        self._read_batch(batch, fds, planner, pool)
-                        batch, batch_bytes = [], 0
-                    batch.append((req, block))
-                    batch_bytes += block.num_bytes
-                if batch:
-                    self._read_batch(batch, fds, planner, pool)
-        finally:
-            for fd in fds.values():
-                os.close(fd)
+        with ThreadPoolExecutor(self.thread_count) as pool:
+            batch, batch_bytes, batch_files = [], 0, set()
+            for req, block in blocks:
+                new_file = block.file_name not in batch_files
+                if batch and (
+                    batch_bytes + block.num_bytes > _BATCH_BYTES or (new_file and len(batch_files) >= _MAX_OPEN_FILES)
+                ):
+                    self._read_batch(batch, planner, pool)
+                    batch, batch_bytes, batch_files = [], 0, set()
+                batch.append((req, block))
+                batch_bytes += block.num_bytes
+                batch_files.add(block.file_name)
+            if batch:
+                self._read_batch(batch, planner, pool)
         fut: Future = Future()
         fut.set_result(None)
         return fut
