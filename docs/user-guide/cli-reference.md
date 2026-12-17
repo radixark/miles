@@ -343,6 +343,8 @@ contract, session behavior, and model-family selection.
 | `--session-server-external-host` | str | – | Host that peers outside the cluster reach every session server on. Keeps the session servers on the head node. Leave unset when each node sets `MILES_NODE_EXTERNAL_IP`. |
 | `--session-server-port` | int | auto | First port for standalone session-server instances. When unset, each worker port is auto-allocated. |
 | `--session-server-workers` | int | `32` | Number of instances, at least 1; an explicit `--session-server-port` anchors a consecutive range. |
+| `--session-server-auth` | flag | off | Require authentication on session servers: control routes require a shared control token read on each node from `--session-server-auth-token-file`, `MILES_SESSION_SERVER_AUTH_TOKEN`, or `MILES_SESSION_SERVER_AUTH_TOKEN_FILE`, and inference routes require the per-session API key returned by `POST /sessions`. |
+| `--session-server-auth-token-file` | path | – | File readable on every node containing the session server control token. Implies `--session-server-auth`. |
 | `--session-sample-picker-path` | `<module>.<fn>` | `drop_same_prompt_retries` | v2 only: selects leaf samples before post-processing. The default trims identical re-sends, including a re-sent first turn; `drop_rolled_back_leaves` also trims a leaf whose later sibling sent a different request. |
 | `--session-sample-postprocessor-path` | `<module>.<fn>` | `default_postprocess` | v2 only: finalizes loss masks and rewards. |
 

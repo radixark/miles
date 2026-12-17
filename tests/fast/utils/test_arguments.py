@@ -4803,6 +4803,26 @@ def test_checkpoint_decay_rejects_megatron_save_retain_interval() -> None:
         miles_validate_args(_parse_megatron_args(decay_args + ["--save-retain-interval", "20"]))
 
 
+def test_session_server_auth_requires_session_server_and_token_file_enables_it() -> None:
+    """Auth flags must fail fast without --use-session-server, and a token file enables auth on its own."""
+    with pytest.raises(ValueError, match="--session-server-auth requires --use-session-server"):
+        miles_validate_args(_parse_megatron_args(["--session-server-auth"]))
+    with pytest.raises(ValueError, match="--session-server-auth requires --use-session-server"):
+        miles_validate_args(_parse_megatron_args(["--session-server-auth-token-file", "/run/secrets/token"]))
+
+    args = _parse_megatron_args(
+        [
+            "--use-session-server",
+            "--hf-checkpoint",
+            "/fake/model",
+            "--session-server-auth-token-file",
+            "/run/secrets/token",
+        ]
+    )
+    miles_validate_args(args)
+    assert args.session_server_auth is True
+
+
 def test_async_save_without_the_persistent_worker_is_refused() -> None:
     """Megatron would silently turn async saving off, making every save block training."""
     with pytest.raises(ValueError, match="--async-save requires --use-persistent-ckpt-worker"):

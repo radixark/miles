@@ -123,6 +123,8 @@ def make_args(**overrides: Any) -> Namespace:
         session_server_external_host=None,
         session_server_port=None,
         session_server_workers=1,
+        session_server_auth=False,
+        session_server_auth_token_file=None,
         run_uuid="0123456789abcdef",
         # deployment
         deploy_component="all",
