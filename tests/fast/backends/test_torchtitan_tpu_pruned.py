@@ -35,7 +35,7 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, monkeypa
     assert "--update-weight-transfer-mode ici " in train
 
     qwen = name.startswith("Qwen")
-    assert ("--expert-model-parallel-size 4 " in train) == (not qwen)
+    assert ("--expert-model-parallel-size 4 " in train) == (name != "Qwen3.5-35B-A3B")
     assert any("prepare_deepseek_bf16" in cmd for cmd in commands) == (not qwen)
 
 
@@ -55,7 +55,7 @@ def test_pruned_layer_kinds(name, pruned_builder):
     build_model_config, parallelism = pruned_builder
     args = PrunedArgs(model_name=name)
     qwen = name.startswith("Qwen")
-    if not qwen:
+    if name != "Qwen3.5-35B-A3B":
         parallelism.expert_parallel_degree = 4
     hf = SimpleNamespace(
         model_type="qwen3_5_moe" if qwen else "deepseek_v3",
