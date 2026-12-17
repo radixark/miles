@@ -110,7 +110,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
     def train_parallel_config(self) -> TrainParallelConfig:
         # Rollout packing does not enforce fixed shapes or a sequence cap per microbatch.
         return get_parallel_state().train_parallel_config(
-            supports_precomputed_schedule=platforms.current_platform.dynamic_shapes and self.max_samples_per_microbatch is None
+            supports_precomputed_schedule=platforms.current_platform.dynamic_shapes
+            and self.max_samples_per_microbatch is None
         )
 
     def _build_weight_updater(self, model, iterator_factory: Callable) -> WeightUpdater:
@@ -363,7 +364,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
         args = self.args
         state = get_parallel_state()
 
-        trained_rollouts = None if args.backend.calculate_per_token_loss else data_iterator.rollout_data.get("num_trained_rollouts")
+        trained_rollouts = (
+            None if args.backend.calculate_per_token_loss else data_iterator.rollout_data.get("num_trained_rollouts")
+        )
 
         def apply_step(step_id: int, losses_reduced: list[dict]) -> None:
             metrics = runner.apply_step()

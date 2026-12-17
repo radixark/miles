@@ -137,7 +137,8 @@ def test_score_only_microbatches_reach_both_log_prob_passes_and_no_optimizer_ste
     actor._train_core(rollout_id=3, rollout_data=shard)
 
     assert [(call.args[0], call.args[2]) for call in log_probs.call_args_list] == [
-        (actor.ref_runner, [2, 1]), (actor.runner, [2, 1])
+        (actor.ref_runner, [2, 1]),
+        (actor.runner, [2, 1]),
     ]
     assert optimize.call_args.args[2] == [2]
     assert shard["train_rollout_logprob_abs_diff"][0].item() == 1.0
@@ -283,7 +284,9 @@ def _train_one_dp_rank(rank: int, world_size: int, port: int) -> None:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(base_module, "get_batch", _cpu_batch)
         logged_losses = []
-        patch.setattr(base_module, "log_train_step", lambda **kwargs: logged_losses.append(kwargs["loss_dict"]["loss"]))
+        patch.setattr(
+            base_module, "log_train_step", lambda **kwargs: logged_losses.append(kwargs["loss_dict"]["loss"])
+        )
         # the gloo ranks have no accelerator to reduce the token counts on
         patch.setattr(base_module.platforms.current_platform, "current_device", lambda: torch.device("cpu"))
         # The first sample on each rank belongs to one rollout with 4 + 2 loss tokens.
