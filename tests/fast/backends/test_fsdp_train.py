@@ -23,7 +23,7 @@ def _noop_timer(_name: str) -> Iterator[None]:
 def test_fsdp_train_debug_rollout_only_returns_a_normal_output(monkeypatch):
     """A debug-rollout-only FSDP step trains nothing yet answers the driver with a NORMAL output."""
     actor = object.__new__(actor_module.FSDPTrainRayActor)
-    actor.args = Namespace(offload_train=False, debug_rollout_only=True)
+    actor.args = Namespace(offload_train=False, debug_rollout_only=True, allow_partial_train_step=False)
     actor._config_snapshot_train_recorded = True
     monkeypatch.setattr(
         base_module,

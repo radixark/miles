@@ -130,14 +130,21 @@ class TestFSDPModelInputs:
 
 
 class TestFSDPTrainParallelConfigWiring:
+    @pytest.mark.parametrize("allow_partial_train_step", [False, True])
     def test_train_forwards_the_live_dp_layout_and_schedule_support(
         self,
         monkeypatch: pytest.MonkeyPatch,
         fsdp_three_rank_state: ParallelState,
         fsdp_debug_actor: actor_module.FSDPTrainRayActor,
+        allow_partial_train_step: bool,
     ) -> None:
         args = make_trainer_args(
-            train_backend="fsdp", dumper_enable=False, seed=0, offload_train=False, debug_rollout_only=True
+            train_backend="fsdp",
+            dumper_enable=False,
+            seed=0,
+            offload_train=False,
+            debug_rollout_only=True,
+            allow_partial_train_step=allow_partial_train_step,
         )
         received: list[TrainParallelConfig] = []
 
@@ -163,7 +170,7 @@ class TestFSDPTrainParallelConfigWiring:
         assert received[0].dp_size == fsdp_three_rank_state.effective_dp.size == 3
         assert received[0].cp_size == 1
         assert not received[0].independent_dp
-        assert received[0].supports_precomputed_schedule
+        assert received[0].supports_precomputed_schedule is (not allow_partial_train_step)
 
     def test_pipeline_stages_keep_their_fixed_microbatch_count(
         self, fsdp_three_rank_state, fsdp_debug_actor, monkeypatch

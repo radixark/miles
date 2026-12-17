@@ -31,7 +31,7 @@ class TestFsdpTrainingCapturePath:
             args=settings, source=TrainProcessIdentity(component="actor", cell_index=0, rank_within_cell=0)
         )
         worker = object.__new__(FSDPTrainRayActor)
-        worker.args = Namespace(lr=0.1, offload_train=False, debug_rollout_only=True)
+        worker.args = Namespace(lr=0.1, offload_train=False, debug_rollout_only=True, allow_partial_train_step=False)
         worker.role = "actor"
         worker._config_snapshot_train_recorded = False
         worker._heartbeat = SimpleHeartbeat()
