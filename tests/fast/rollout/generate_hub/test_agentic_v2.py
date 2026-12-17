@@ -288,6 +288,55 @@ async def test_v2_rejects_unavailable_metrics_from_successful_collect(monkeypatc
         await agentic_tool_call.generate(_generate_input(speculative_algorithm="EAGLE"))
 
 
+@pytest.mark.asyncio
+async def test_v2_ignores_frozen_non_actor_speculative_algorithm(monkeypatch):
+    """A frozen reward/eval model enabling speculation must not make actor rollouts expect server spec metrics."""
+    from miles.backends.sglang_utils.sglang_api_client import WorkerType
+    from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
+
+    tracer = _Tracer(SamplesReply(samples=[Sample()], session_metadata={}, empty_reason=None))
+    _patch_agent(monkeypatch, tracer)
+    generate_input = _generate_input(speculative_algorithm=None)
+    generate_input.args.sglang = SglangConfig(
+        models=[
+            ModelConfig(
+                name="actor",
+                model_path="/actor",
+                server_groups=[
+                    ServerGroupConfig(
+                        worker_type=WorkerType.REGULAR,
+                        num_gpus_per_engine=1,
+                        pp_size=1,
+                        needs_offload=False,
+                        overrides={"speculative_algorithm": None},
+                    )
+                ],
+                update_weights=True,
+            ),
+            ModelConfig(
+                name="reward",
+                model_path="/reward",
+                server_groups=[
+                    ServerGroupConfig(
+                        worker_type=WorkerType.REGULAR,
+                        num_gpus_per_engine=1,
+                        pp_size=1,
+                        needs_offload=False,
+                        overrides={"speculative_algorithm": "EAGLE"},
+                    )
+                ],
+                update_weights=False,
+            ),
+        ],
+        base_args={"speculative_algorithm": None},
+    )
+
+    output = await agentic_tool_call.generate(generate_input)
+
+    assert len(output.samples) == 1
+    assert SESSION_ROLLOUT_METRICS_KEY not in output.samples[0].metadata
+
+
 def _empty_tracer() -> _Tracer:
     return _Tracer(SamplesReply(samples=[], session_metadata={}, empty_reason="no_records"))
 

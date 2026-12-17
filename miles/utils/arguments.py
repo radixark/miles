@@ -375,7 +375,7 @@ def parse_args_and_get_parser(
     args.entry = entry
     if preprocess_args is not None:
         preprocess_args(args)
-    miles_validate_args(args)
+    miles_validate_args(args, resolve_check_weight_update_selector=False)
 
     if backend == "megatron":
         previous_arg_names = set(vars(args))
@@ -457,6 +457,13 @@ def parse_args_and_get_parser(
     backend_values = {name: value for name, value in vars(args).items() if name in training_backend_arg_names}
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
     sglang, sglang_scaling = SglangConfig.parse_args(args)
+    if args.check_weight_update_selector is None:
+        from miles.backends.training_utils.weight_update.session import weight_update_selector
+
+        args.check_weight_update_selector = weight_update_selector(
+            speculative_algorithm=sglang.actor_speculative_algorithm(),
+            enable_mtp_training=args.enable_mtp_training,
+        )
     validate_dynamo_frontend_args(args, sglang=sglang)
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
     _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
@@ -1422,7 +1429,7 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
         )
 
 
-def miles_validate_args(args):
+def miles_validate_args(args, *, resolve_check_weight_update_selector: bool = True):
     from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
@@ -1930,7 +1937,7 @@ def miles_validate_args(args):
     if args.check_weight_transfer_checksum is None:
         args.check_weight_transfer_checksum = args.ci_test
 
-    if args.check_weight_update_selector is None:
+    if resolve_check_weight_update_selector and args.check_weight_update_selector is None:
         # reset_tensors scrambles every tensor it covers, so it must cover only what the sync rewrites
         args.check_weight_update_selector = weight_update_selector(
             speculative_algorithm=args.sglang_speculative_algorithm, enable_mtp_training=args.enable_mtp_training

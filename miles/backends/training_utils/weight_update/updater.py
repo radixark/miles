@@ -121,7 +121,7 @@ class WeightUpdater:
             parallel_state=self.parallel_state,
             placement=self._hf_weight_iterator.placement,
             selector=weight_update_selector(
-                speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
+                speculative_algorithm=self.args.sglang.actor_speculative_algorithm(),
                 enable_mtp_training=self.args.enable_mtp_training,
             ),
         )
@@ -244,7 +244,7 @@ class WeightUpdater:
             begin_weight_update(
                 cell_updaters,
                 weight_update_selector(
-                    speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
+                    speculative_algorithm=self.args.sglang.actor_speculative_algorithm(),
                     enable_mtp_training=self.args.enable_mtp_training,
                 ),
                 sync_base=sync_base,
