@@ -136,8 +136,12 @@ def train(stages, x, gold, pos=None, *, fused_head=False):
                     digest = hashlib.sha256(p.grad.contiguous().view(torch.uint8).numpy()).hexdigest()
                     print("HASH", step, key, digest)
             probes = {}
+            probed = set()
             for i, stage in enumerate(model.stages):
                 for key in stage.weights:
+                    # A tied embedding cannot also witness the output stage's gradient.
+                    if key in probed:
+                        continue
                     param = params[key]
                     if param.grad is None:
                         continue
@@ -145,6 +149,7 @@ def train(stages, x, gold, pos=None, *, fused_head=False):
                         j = chunk.abs().argmax().item()
                         if chunk[j] != 0:
                             index = (start << 23) + j
+                            probed.add(key)
                             probes[i] = (key, index, param.detach().view(-1)[index].item(), chunk[j].item())
                             break
                     if i in probes:
