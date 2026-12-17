@@ -2305,6 +2305,16 @@ class TestScoreUntrainedSamplesValidation:
         miles_validate_args(args)
         return args
 
+    @pytest.mark.parametrize("backend,build_parser", [("fsdp", build_fsdp_parser), ("torchtitan", build_torchtitan_parser)])
+    def test_torch_native_can_score_untrained_samples(self, backend, build_parser):
+        parser = build_parser(extra_args_provider=get_miles_extra_args_provider())
+        args = parser.parse_args(
+            ["--train-backend", backend, "--score-untrained-samples", "--num-rollout", "1"]
+            + DYNAMIC_BATCH_ARGS + REQUIRED_ARGS
+        )
+        miles_validate_args(args)
+        assert args.score_untrained_samples
+
     def test_one_pipeline_stage_is_accepted(self):
         assert self._validate(DYNAMIC_BATCH_ARGS).score_untrained_samples
 

@@ -217,7 +217,7 @@ class DataConfig(BaseConfig):
             help=(
                 "Train the trailing rollouts that don't fill a whole global_batch_size step as one "
                 "smaller final step instead of dropping them (rollout-side schedule + dynamic batch "
-                "size only). Loss normalization and the LR scheduler use the true per-step count."
+                "size only). Loss normalization uses the true per-step count. Megatron also uses it for the LR scheduler."
             )
         ),
     ] = False
