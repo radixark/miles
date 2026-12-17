@@ -234,6 +234,85 @@ class TestPipelinedGeneration:
         assert events.index("update_weights:1") < events.index("generate_start:2")
         assert components.actor_model.trained == [0, 1, 2]
 
+    async def test_shared_engine_eval_off_the_update_cadence_starts_after_the_inflight_next_rollout_settles(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A rollout that fills its batch aborts every request on its engines, so an eval on those engines
+        must not overlap it; off the update cadence no weight update has settled the next rollout."""
+        events: list[str] = []
+        args = _make_args(
+            num_rollout=2,
+            update_weights_interval=2,
+            eval_interval=1,
+            eval_uses_snapshots=False,
+            skip_eval_before_train=True,
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+        held_generation = asyncio.Event()
+        components.rollout_executor.generation_gates[1] = held_generation
+        generating_at_eval_start: dict[int, list[int]] = {}
+        orig_eval = components.rollout_executor.eval
+
+        async def record_eval(rollout_id: int, **kwargs: Any) -> None:
+            generating_at_eval_start[rollout_id] = [
+                x
+                for x in range(args.num_rollout)
+                if f"generate_start:{x}" in events and f"generate_done:{x}" not in events
+            ]
+            await orig_eval(rollout_id, **kwargs)
+
+        components.rollout_executor.eval = FakeRemoteMethod(record_eval)
+
+        driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
+        await asyncio.wait_for(components.actor_model.train_started[0].wait(), timeout=10)
+
+        assert "generate_start:1" in events
+        assert "generate_done:1" not in events
+        assert "update_weights:0" not in events
+
+        held_generation.set()
+        await asyncio.wait_for(driver, timeout=10)
+
+        assert generating_at_eval_start == {0: [], 1: []}
+        assert events.index("generate_done:1") < events.index("eval:0") < events.index("actor_train:1")
+        assert "update_weights:0" not in events
+        assert components.actor_model.trained == [0, 1]
+
+    async def test_snapshot_eval_off_the_update_cadence_does_not_wait_for_the_inflight_next_rollout(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ):
+        """An eval on its own engines is out of reach of the rollout's abort, so it keeps overlapping generation."""
+        events: list[str] = []
+        args = _make_args(
+            num_rollout=2,
+            update_weights_interval=2,
+            eval_interval=1,
+            eval_hf_dir=str(tmp_path),
+            skip_eval_before_train=True,
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+        held_generation = asyncio.Event()
+        components.rollout_executor.generation_gates[1] = held_generation
+        eval_started = asyncio.Event()
+        orig_eval = components.rollout_executor.eval
+
+        async def signal_eval(rollout_id: int, **kwargs: Any) -> None:
+            await orig_eval(rollout_id, **kwargs)
+            eval_started.set()
+
+        components.rollout_executor.eval = FakeRemoteMethod(signal_eval)
+
+        driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
+        await asyncio.wait_for(eval_started.wait(), timeout=10)
+
+        assert "eval:0" in events
+        assert "generate_done:1" not in events
+
+        held_generation.set()
+        await asyncio.wait_for(driver, timeout=10)
+
+        assert components.actor_model.trained == [0, 1]
+
 
 class TestCheckpointPublication:
     async def test_the_actor_is_saved_during_critic_only_steps(self, monkeypatch: pytest.MonkeyPatch, tmp_path):

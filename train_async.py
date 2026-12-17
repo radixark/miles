@@ -213,6 +213,10 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             await checkpointer.after_update_weights(rollout_id)
 
         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout):
+            if not args.fully_async and not args.eval_uses_snapshots and rollout_data_next_future is not None:
+                # sync generate before a shared-engine eval: the rollout's abort would end the eval's requests too
+                rollout_data_curr_ref = await rollout_data_next_future
+                rollout_data_next_future = None
             await inference_controller.prepare_eval()
             await eval_dispatcher.dispatch(rollout_id, force=rollout_id == args.num_rollout - 1)
 
