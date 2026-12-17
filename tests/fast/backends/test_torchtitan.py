@@ -414,6 +414,7 @@ def test_lora_targets_bypass_megatrons_native_spec(monkeypatch):
         exclude_modules=None,
         experts_shared_outer_loras=False,
         multi_lora_n_adapters=0,
+        tinker_chess_value_head=False,
     )
     lora_arguments.validate_lora_args(args)
     assert args.lora_adapter_targets == ["q_proj"]

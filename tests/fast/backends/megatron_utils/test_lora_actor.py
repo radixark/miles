@@ -9,6 +9,7 @@ def _lora_actor_module(monkeypatch, *, model=None, checkpoint=None):
     dependencies = {
         "miles.backends.megatron_utils.actor": {"MegatronTrainRayActor": object},
         "miles.backends.megatron_utils.lora": {"checkpoint": checkpoint, "model": model},
+        "miles.backends.megatron_utils.lora.chess_value": {"ChessValueHeadState": object},
         "miles.backends.megatron_utils.lora.optimizer": {"SlotOptimizer": object},
         "miles.backends.training_utils.checkpoint.adapter.adapter_dir": {
             "save_adapter_dir": None,

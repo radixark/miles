@@ -46,18 +46,34 @@ def _model(role):
     ids=["fused", "torch", "critic"],
 )
 def test_the_model_keeps_its_output_unless_fused_lm_head_on_the_actor(backend, role):
-    assert lm_head_forward_kwargs(SimpleNamespace(log_probs_backend=backend), _model(role)) == ({}, None)
+    assert lm_head_forward_kwargs(
+        SimpleNamespace(tinker_chess_value_head=False, log_probs_backend=backend), _model(role)
+    ) == ({}, None)
 
 
 def test_other_backends_never_read_the_role():
-    assert lm_head_forward_kwargs(SimpleNamespace(log_probs_backend="fused"), [_ModelWithHook()]) == ({}, None)
+    assert lm_head_forward_kwargs(
+        SimpleNamespace(tinker_chess_value_head=False, log_probs_backend="fused"), [_ModelWithHook()]
+    ) == ({}, None)
 
 
 def test_fused_lm_head_on_the_actor_passes_the_processor_and_its_context():
-    kwargs, context = lm_head_forward_kwargs(SimpleNamespace(log_probs_backend="fused_lm_head"), _model("actor"))
+    kwargs, context = lm_head_forward_kwargs(
+        SimpleNamespace(tinker_chess_value_head=False, log_probs_backend="fused_lm_head"), _model("actor")
+    )
     assert kwargs["output_processor"] is hidden_states_output_processor
     assert kwargs["output_processor_context"] is context
     assert isinstance(context, LMHeadContext) and context.output_layer is None
+
+
+def test_chess_head_projects_hidden_states_to_batch_first_logits():
+    model = _model("actor")
+    model[0].chess_value_head = torch.nn.Linear(8, 128)
+    hidden = torch.randn(4, 2, 8)
+    kwargs, context = lm_head_forward_kwargs(SimpleNamespace(tinker_chess_value_head=True), model)
+    logits = kwargs["output_processor"](hidden_states=hidden)
+    assert context is None
+    torch.testing.assert_close(logits, model[0].chess_value_head(hidden).transpose(0, 1))
 
 
 @pytest.mark.parametrize("scale", [None, 0.5], ids=["megatron_without_mup", "mup"])

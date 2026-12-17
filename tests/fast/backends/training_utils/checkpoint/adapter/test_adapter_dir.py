@@ -376,6 +376,18 @@ def _one_rank_fails(rank, world_size, port, *, peft, torchtitan, scratch):
             Path(scratch, "blocker" if rank == 0 else "ok"), "w", FakeMembers(), 0, RUN, tenant_digest=None
         )
 
+    def fail_extra_state(path):
+        assert rank == 0
+        (path / "extra.pt").touch()
+        raise OSError("extra state write failed")
+
+    with pytest.raises(RuntimeError, match="rank 0: OSError: extra state write failed"):
+        save_adapter_dir(
+            Path(scratch), "extra", FakeMembers(), 0, RUN, tenant_digest=None, write_extra_state=fail_extra_state
+        )
+    if rank == 0:
+        assert not list(Path(scratch).glob(".extra.*"))
+
     with pytest.raises(RuntimeError, match="adapter checkpoint failed: rank 1"):
         load_adapter_source(
             Path(peft, "missing") if rank else Path(peft), FakeMembers(), 0, RUN, TARGETS, load_optimizer=False

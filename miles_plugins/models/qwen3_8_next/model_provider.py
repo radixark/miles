@@ -28,7 +28,9 @@ def _find_ple_embedding(model):
 
 
 def install_ple_context_hooks(model: GPTModel) -> None:
-    if getattr(model, "_ple_context_hooks_installed", False):
+    if getattr(
+        model, "_ple_context_hooks_installed", False
+    ):  # config-access-exempt: the first hook installation adds this marker to GPTModel
         return
     ple_embedding = _find_ple_embedding(model)
     if ple_embedding is None:

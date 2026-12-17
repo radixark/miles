@@ -51,6 +51,7 @@ async def tinker_startup(monkeypatch: pytest.MonkeyPatch, tmp_path) -> AsyncIter
         lora_type="lora",
         experts_shared_outer_loras=False,
         tinker_lora_groups=["attn"],
+        tinker_chess_value_head=False,
         sglang_router_ip="router",
         sglang_router_port=30000,
         actor_num_nodes=1,

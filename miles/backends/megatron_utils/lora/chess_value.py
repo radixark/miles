@@ -3,7 +3,6 @@
 from pathlib import Path
 
 import torch
-from megatron.core.utils import unwrap_model
 
 HEAD_FILENAME = "chess_value_head.pt"
 
@@ -15,6 +14,9 @@ def add_chess_value_head(model) -> None:
 
 class ChessValueHeadState:
     def __init__(self, model) -> None:
+        # Native LoRA argument validation also imports this module on hosts without Megatron.
+        from megatron.core.utils import unwrap_model
+
         self.head = unwrap_model(model[0]).chess_value_head
         self.parameters = list(self.head.parameters())
         self.initial = [parameter.detach().clone() for parameter in self.parameters]
@@ -34,7 +36,9 @@ class ChessValueHeadState:
 
     @staticmethod
     def _zero_grad(parameter: torch.nn.Parameter) -> None:
-        if (main_grad := getattr(parameter, "main_grad", None)) is not None:
+        if (
+            main_grad := getattr(parameter, "main_grad", None)
+        ) is not None:  # config-access-exempt: only Megatron DDP attaches a main_grad buffer
             main_grad.zero_()
         parameter.grad = None
 
@@ -45,7 +49,9 @@ class ChessValueHeadState:
             group["eps"] = adam_params["eps"]
             group["weight_decay"] = adam_params["weight_decay"]
         for parameter, master in zip(self.parameters, self.masters, strict=True):
-            grad = getattr(parameter, "main_grad", None)
+            grad = getattr(
+                parameter, "main_grad", None
+            )  # config-access-exempt: unwrapped torch parameters store gradients in grad only
             if grad is None:
                 grad = parameter.grad
             assert grad is not None, "chess_value head has no gradient"

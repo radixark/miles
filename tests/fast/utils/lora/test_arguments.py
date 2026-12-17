@@ -142,6 +142,7 @@ def _single_lora_args(**overrides):
     args = dict(
         lora_type="lora",
         multi_lora_n_adapters=0,
+        tinker_chess_value_head=False,
         lora_rank=8,
         lora_alpha=16.0,
         lora_adapter_path=None,

@@ -1,8 +1,6 @@
 from contextlib import ExitStack
 from pathlib import Path
 
-import torch.distributed as dist
-
 from miles.backends.megatron_utils.actor import MegatronTrainRayActor
 from miles.backends.megatron_utils.lora import checkpoint as lora_checkpoint
 from miles.backends.megatron_utils.lora import model as lora_model
@@ -116,17 +114,15 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
         self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
     ) -> UncommittedAdapterDir:
         """Write the slot's adapter state under ``root``, uncommitted; the gateway commits it."""
-        written = save_adapter_dir(
+        return save_adapter_dir(
             Path(root),
             name,
             self._checkpoint_members(),
             slot,
             self.adapter_slots.parametrization(**parametrization_fields),
             tenant_digest=tenant_digest,
+            write_extra_state=self.chess_head.save if self.chess_head is not None else None,
         )
-        if self.chess_head is not None and dist.get_rank() == 0:
-            self.chess_head.save(written.path)
-        return written
 
     def _checkpoint_members(self) -> "lora_checkpoint.LayerWiseSlotMembers":
         return lora_checkpoint.LayerWiseSlotMembers(self.adapter_slots, self.slot_optimizers)

@@ -105,6 +105,7 @@ def bridge_args(tmp_path: Path) -> Namespace:
         hf_checkpoint=tmp_path,
         enable_mtp_training=False,
         multi_lora=False,
+        tinker_chess_value_head=False,
         hf_lora_targets=["q_proj"],
         lora_type="lora",
         offload_train=False,

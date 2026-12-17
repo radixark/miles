@@ -64,6 +64,24 @@ class TestRequiredArgumentConstraints:
         with pytest.raises(AssertionError, match="sglang_config and prefill_num_servers are mutually exclusive"):
             miles_validate_args(args)
 
+    @pytest.mark.parametrize(
+        "slots,tp,cp,flag",
+        [
+            (0, 1, 1, "--multi-lora-n-adapters"),
+            (2, 1, 1, "--multi-lora-n-adapters"),
+            (1, 2, 1, "--tensor-model-parallel-size"),
+            (1, 1, 2, "--context-parallel-size"),
+        ],
+    )
+    def test_chess_head_requires_a_single_unsharded_slot(self, slots: int, tp: int, cp: int, flag: str) -> None:
+        args = _parse_megatron_args(
+            ["--tinker-chess-value-head", "--multi-lora-n-adapters", str(slots), "--lora-rank", "8"]
+        )
+        args.tensor_model_parallel_size = tp
+        args.context_parallel_size = cp
+        with pytest.raises(AssertionError, match=flag):
+            validate_multi_lora_args(args)
+
     @pytest.mark.parametrize("field,message", [("indep_dp", "independent-DP"), ("enable_witness", "witness module")])
     def test_multi_adapter_training_refuses_state_machines_that_assume_a_shared_optimizer(
         self, field: str, message: str

@@ -130,8 +130,12 @@ def save_adapter_dir(
     *,
     tenant_digest: str | None,
     training_state: dict | None = None,
+    write_extra_state: Callable[[Path], None] | None = None,
 ) -> UncommittedAdapterDir:
-    """All ranks call; the caller's committer then runs ``commit_adapter_dir``."""
+    """All ranks call; the caller's committer then runs ``commit_adapter_dir``.
+
+    Rank 0 writes any extra state before the directory is synced and all ranks agree on success.
+    """
     assert parametrization.lora_alpha is not None, "lora_alpha must be resolved before an adapter dir is saved"
     with write_adapter_dir(root, name, tenant_digest=tenant_digest) as written:
         # agree before any collective, so one rank's failure cannot leave the others waiting in it
@@ -152,6 +156,8 @@ def save_adapter_dir(
         if training_state is not None:
             (written.path / TRAINING_STATE_FILENAME).write_text(json.dumps(training_state, indent=2))
         write_parametrization(written.path, parametrization)
+        if write_extra_state is not None:
+            write_extra_state(written.path)
     return written
 
 

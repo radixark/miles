@@ -349,6 +349,9 @@ def validate_multi_lora_args(args: Any) -> None:
     """Set ``args.multi_lora``, then validate the trainer-side constraints of
     the slot machinery. A no-op for normal runs."""
     args.multi_lora = args.multi_lora_n_adapters > 0
+    if args.tinker_chess_value_head:
+        # Both native and bridge attach a single unsharded head and optimizer to slot 0.
+        assert args.multi_lora_n_adapters == 1, "--tinker-chess-value-head requires --multi-lora-n-adapters 1"
     if not args.multi_lora:
         return
 
@@ -357,6 +360,11 @@ def validate_multi_lora_args(args: Any) -> None:
         args.lora_adapter_path is None
     ), "Multi-LoRA loads adapters into its slots through the Tinker gateway; --lora-adapter-path is single LoRA only"
     assert args.train_backend == "megatron", "Multi-LoRA currently requires --train-backend megatron"
+    if args.tinker_chess_value_head:
+        assert (
+            args.tensor_model_parallel_size == 1
+        ), "--tinker-chess-value-head requires --tensor-model-parallel-size 1"
+        assert args.context_parallel_size == 1, "--tinker-chess-value-head requires --context-parallel-size 1"
     assert (
         not args.allgather_cp
     ), "Multi-LoRA does not support --allgather-cp: per-adapter token spans assume the zigzag CP layout."
