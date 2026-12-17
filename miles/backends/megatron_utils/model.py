@@ -1107,7 +1107,8 @@ def build_model_and_optimizer(
     model[0].role = role
     if args.log_probs_backend == "fused_lm_head":
         check_model_takes_output_processor(model)
-    tile_mtp_loss(args, model)
+    if args.enable_mtp_training:
+        tile_mtp_loss(args, model)
     clear_memory()
     return model, optimizer, opt_param_scheduler
 

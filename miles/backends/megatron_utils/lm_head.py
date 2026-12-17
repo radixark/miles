@@ -16,10 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from megatron.core.fusions.fused_linear_cross_entropy import Platform as LinearCrossEntropyPlatform
-from megatron.core.tensor_parallel import ColumnParallelLinear
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
-from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
 from megatron.core.utils import unwrap_model
 
 from miles.backends.megatron_utils.megatron_config import ACTOR_ROLE
@@ -149,10 +146,13 @@ def tile_mtp_loss(args: Any, model_chunks: Sequence[torch.nn.Module]) -> None:
 def _megatron_computes_linear_cross_entropy(output_layer: torch.nn.Module) -> bool:
     """Whether Megatron's own kernel answers the layer's loss call: ``GPTModel``'s layer, on a GPU Megatron has a
     kernel for. Megatron is asked, so a GPU it adds a kernel for keeps that kernel."""
+    from megatron.core.fusions.fused_linear_cross_entropy import Platform
+    from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
+
     if not isinstance(output_layer, LinearCrossEntropyModule):
         return False
     try:
-        LinearCrossEntropyPlatform()  # picks the kernel for this GPU, as the first loss call would
+        Platform()  # picks the kernel for this GPU, as the first loss call would
     except ValueError as error:  # "Unsupported architecture"
         logger.info(f"Megatron has no linear cross entropy kernel for this GPU ({error}): tiling the MTP loss")
         return False
@@ -162,6 +162,8 @@ def _megatron_computes_linear_cross_entropy(output_layer: torch.nn.Module) -> bo
 def _check_output_layer_can_be_tiled(output_layer: torch.nn.Module, config: Any) -> None:
     """Fail at model build on what the tiles do not cover. Megatron's kernel has neither limit, so both are checked
     here, where the GPU and the layer are known, and not at launch."""
+    from megatron.core.tensor_parallel import ColumnParallelLinear
+
     # Megatron stashes the output layer's input on each call, and the tiles' checkpoint replay stashes it twice
     if config.defer_embedding_wgrad_compute:
         raise ValueError(

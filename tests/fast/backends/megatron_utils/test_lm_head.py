@@ -5,10 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from megatron.core.fusions import fused_linear_cross_entropy
 from megatron.core.tensor_parallel import ColumnParallelLinear
 from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
-
-from miles.backends.megatron_utils import lm_head
 
 from miles.backends.megatron_utils.lm_head import (
     LMHeadContext,
@@ -147,7 +146,7 @@ def megatron_kernel(monkeypatch):
             if not supported:
                 raise ValueError("Unsupported architecture: 9")
 
-        monkeypatch.setattr(lm_head, "LinearCrossEntropyPlatform", platform)
+        monkeypatch.setattr(fused_linear_cross_entropy, "Platform", platform)
 
     set_supported(False)
     return set_supported
