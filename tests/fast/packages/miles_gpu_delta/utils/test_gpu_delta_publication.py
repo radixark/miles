@@ -525,8 +525,6 @@ def _admission_args(tmp_path, **overrides):
                 "update_weight_delta_encoding": "xor",
                 "colocate": False,
                 "offload_rollout": None,
-                "debug_train_only": False,
-                "eval_num_gpus": 0,
                 "ft_components": [],
                 "train_backend": "megatron",
                 "megatron_to_hf_mode": "raw",
@@ -550,8 +548,6 @@ def _admission_args(tmp_path, **overrides):
     [
         "sglang_load_format",
         "sglang_speculative_draft_load_format",
-        "eval_sglang_load_format",
-        "eval_sglang_speculative_draft_load_format",
     ],
 )
 def test_dummy_target_or_draft_cannot_establish_delta_baseline(tmp_path, field):
@@ -574,8 +570,6 @@ def test_receiver_pause_modes_are_admitted_and_abort_is_rejected(tmp_path, mode,
 def test_unsupported_launch_configuration_fails_before_startup(tmp_path, monkeypatch):
     from miles_gpu_delta.utils.admission import validate_gpu_delta_args
 
-    with pytest.raises(AssertionError, match="snapshot publisher"):
-        validate_gpu_delta_args(_admission_args(tmp_path, debug_train_only=True, eval_num_gpus=2))
     with pytest.raises(AssertionError, match="sender baseline loss"):
         validate_gpu_delta_args(_admission_args(tmp_path, ft_components=["train"]))
     with pytest.raises(AssertionError, match="static receiver MTP"):

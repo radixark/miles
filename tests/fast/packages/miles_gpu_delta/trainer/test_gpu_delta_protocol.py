@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import shutil
 import threading
 import time
 from argparse import Namespace
@@ -20,7 +19,6 @@ import torch
 from miles_gpu_delta.trainer import protocol as gpu_delta
 from miles_gpu_delta.utils import encoder as gpu_delta_encoder
 from miles_gpu_delta.utils import publication as gpu_delta_publication
-from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
 
 _PARALLEL_STATE = SimpleNamespace(is_metrics_rank=True)
 
@@ -197,7 +195,7 @@ def test_v41_fp32_trainer_gain_follows_hf_checkpoint_dtype(tmp_path, dtype):
     assert torch.equal(canonical.view(torch.uint8), exported.to(dtype).view(torch.uint8))
 
 
-def test_kimi_k3_narrowed_a_log_preserves_hf_tail_and_checkpoint_restore(tmp_path, single_rank, monkeypatch):
+def test_kimi_k3_narrowed_a_log_preserves_hf_tail(tmp_path, single_rank, monkeypatch):
     from safetensors.torch import save_file
 
     name = "language_model.model.layers.0.self_attn.A_log"
@@ -254,20 +252,15 @@ def test_kimi_k3_narrowed_a_log_preserves_hf_tail_and_checkpoint_restore(tmp_pat
         assert materialize
         yield [(name, updated_heads)]
 
-    original = make_protocol()
-    checkpoint = tmp_path / "iter_0000001"
-    original.prepare_checkpoint(checkpoint, 1, 1, updated_buckets)
-    original.finalize_checkpoint()
+    protocol = make_protocol()
+    protocol._capture_baseline(updated_buckets)
+    protocol._seen.clear()
+    protocol._staging_stream = torch.cuda.Stream()
+    protocol.send_bucket(next(updated_buckets(True)))
     # The active heads carry the update while the unused HF tail [4:6] stays bit-exact zero-delta.
     expected = torch.cat((updated_heads, hf_tensor[4:]), dim=0).view(torch.uint8)
-    assert torch.equal(original._next_snapshot[name], expected)
-    assert original._host_tail_bytes == hf_tensor.nbytes - updated_heads.nbytes
-    xor_bytes = (checkpoint / "gpu_delta/owner-00000.bin").read_bytes()
-    assert xor_bytes[updated_heads.nbytes :] == b"\x00" * (hf_tensor.nbytes - updated_heads.nbytes)
-
-    resumed = make_protocol()
-    resumed.restore_checkpoint(checkpoint, 1, updated_buckets)
-    assert torch.equal(resumed._snapshot[name], expected)
+    assert torch.equal(protocol._next_snapshot[name], expected)
+    assert protocol._host_tail_bytes == hf_tensor.nbytes - updated_heads.nbytes
 
 
 @pytest.mark.parametrize("duplicate_owner", [False, True])
@@ -347,7 +340,7 @@ def test_initial_delta_publishes_loaded_trainer_then_switches_to_cached_update_c
     read_baseline = Mock(wraps=gpu_delta_publication.make_checkpoint_reader(str(tmp_path)))
     monkeypatch.setattr(gpu_delta_publication, "make_checkpoint_reader", lambda _: read_baseline)
 
-    protocol.connect(protocol.rollout_engines, None, [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, None, None)
+    protocol.connect(protocol.rollout_engines, None, [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, gpu_delta.UpdateWeightFromGpuDelta.required_placement, None)
     assert set(protocol.cell_updaters_of_cell_id) == {"cell-0", "cell-1"}
     assert all(not updater.is_errored for updater in protocol.cell_updaters_of_cell_id.values())
     assert set(encoders) == {initial_codec}
@@ -651,7 +644,7 @@ def _ready_protocol(tmp_path, monkeypatch, receiver_version=0, connect=True, eva
         return protocol
     for client in protocol.rollout_engines:
         client.delta_version = receiver_version
-    protocol.connect(protocol.rollout_engines, [1, 1], [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, None, None)
+    protocol.connect(protocol.rollout_engines, [1, 1], [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, gpu_delta.UpdateWeightFromGpuDelta.required_placement, None)
     protocol._error, protocol._seen = None, set()
     protocol._capture_baseline(_buckets)
     return protocol
@@ -675,7 +668,7 @@ def test_failed_receiver_description_keeps_healthy_cohort_and_failed_cell(tmp_pa
     monkeypatch.setattr(gpu_delta, "get_data_replica_rank_and_size", lambda *a: (0, 1))
     committed = failure.startswith("committed")
     if committed:
-        protocol.connect(protocol.rollout_engines, [1, 1], [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, None, None)
+        protocol.connect(protocol.rollout_engines, [1, 1], [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, gpu_delta.UpdateWeightFromGpuDelta.required_placement, None)
         protocol._committed_incarnations = protocol._incarnations()
         protocol._base_stream_id = "old-stream"
         protocol._publication_version = 3
@@ -701,7 +694,7 @@ def test_failed_receiver_description_keeps_healthy_cohort_and_failed_cell(tmp_pa
 
     monkeypatch.setattr(_Engine, "get_gpu_delta_info", describe_once)
     original_clients = list(protocol.rollout_engines)
-    protocol.connect(original_clients, [1, 1], [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, None, None)
+    protocol.connect(original_clients, [1, 1], [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, gpu_delta.UpdateWeightFromGpuDelta.required_placement, None)
     assert sorted(calls) == ["engine-00000", "engine-00001"]
     assert protocol.rollout_engines == original_clients[:1]
     assert protocol._engine_cell_ids == ("cell-0",)
@@ -721,97 +714,6 @@ def test_sender_baseline_loss_never_relabels_existing_receiver_weights(tmp_path,
         _ready_protocol(tmp_path, monkeypatch, receiver_version=4).begin_sync(1, _buckets)
 
 
-def test_disk_resume_branches_from_exact_saved_bytes_and_keeps_fresh_receivers(tmp_path, single_rank, monkeypatch):
-    original = _ready_protocol(tmp_path, monkeypatch)
-    checkpoint = tmp_path / "iter_0000007"
-    original.prepare_checkpoint(checkpoint, 7, 17, _buckets)
-    original.finalize_checkpoint()
-    saved = json.loads((checkpoint / "gpu_delta/READY.json").read_text())
-    original.begin_sync(17, _buckets, rollout_id=7)
-    original.after_base_weights()
-    original._commit_baseline()
-    # Saving the same step after activation records its committed coordinate, not the next version.
-    original.prepare_checkpoint(checkpoint, 7, 17, _buckets)
-    original.finalize_checkpoint()
-    assert (
-        json.loads((checkpoint / "gpu_delta/READY.json").read_text())["target_version"] == saved["target_version"] == 1
-    )
-
-    resumed = _ready_protocol(tmp_path, monkeypatch, connect=False)
-    # A local expert owner can restore through a direct callback on a non-sender.
-    resumed.is_sender = False
-
-    def local_export(materialize):
-        assert not materialize
-        resumed.send_bucket(next(_buckets(True)))
-        return ()
-
-    resumed.restore_checkpoint(checkpoint, 7, local_export)
-    assert resumed._base_stream_id == saved["stream_id"] != resumed._stream_id
-    first, fresh = resumed.rollout_engines
-    first.stream_id, first.delta_version = saved["stream_id"], 1
-    resumed.connect([first, fresh], [1, 1], [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, None, None)
-    publications = {}
-
-    async def activate(_clients, cohort, publication, **options):
-        for engine_id in cohort.engine_ids:
-            publications[engine_id] = publication
-        return _activation_result(cohort)
-
-    monkeypatch.setattr(gpu_delta.gpu_delta_session, "activate_publication", activate)
-    resumed.begin_sync(18, _buckets, rollout_id=8)
-    target = [9, 10, 11, 12]
-    resumed.send_bucket([("w", torch.tensor(target, dtype=torch.uint8))])
-    resumed.after_base_weights()
-    resumed.finalize(18)
-    for engine_id, old_bytes, parent, version in [
-        ("engine-00000", [5, 6, 7, 8], saved["stream_id"], 1),
-        ("engine-00001", [1, 2, 3, 4], None, 0),
-    ]:
-        desc = publications[engine_id]
-        assert (desc["base_stream_id"], desc["base_version"]) == (parent, version)
-        assert (desc["stream_id"], desc["target_version"]) == (resumed._stream_id, 2)
-        xor = (Path(desc["manifest_path"]).parent / "owner-00000.bin").read_bytes()
-        assert [a ^ b for a, b in zip(old_bytes, xor, strict=True)] == target
-
-    # The old launch could also have reached v2; the matching integer gives it no claim on this fork.
-    first.stream_id, first.delta_version = saved["stream_id"], 2
-    with pytest.raises(RuntimeError, match="replacement required"):
-        resumed._describe(["engine-00000", "engine-00001"])
-
-
-def test_only_selected_restored_cell_publishes_eval_stream(tmp_path, single_rank, monkeypatch):
-    models = [SimpleNamespace(name="eval")]
-    original = _ready_protocol(tmp_path, monkeypatch, connect=False, eval_models=models)
-    original.initialize_export(None, gpu_delta.UpdateWeightFromGpuDelta.required_placement)
-    checkpoint = tmp_path / "iter_0000007"
-    original.prepare_checkpoint(checkpoint, 7, 17, _buckets)
-    original.finalize_checkpoint()
-    first, standby = [_ready_protocol(tmp_path, monkeypatch, connect=False, eval_models=models) for _ in range(2)]
-    first.restore_checkpoint(checkpoint, 7, _buckets, publish_eval_stream=True)
-    standby.restore_checkpoint(checkpoint, 7, _buckets, publish_eval_stream=False)
-    record = tmp_path / "delta" / "eval-stream-run" / "STREAM"
-    predecessor = {"stream_id": original._stream_id, "target_version": 1, "training_step": 7}
-    assert json.loads(record.read_bytes()) == {"stream_id": first._stream_id, "predecessor": predecessor}
-
-    # The controller can select the standby for an eval export before that cell reconnects to rollout.
-    standby.initialize_export(None, gpu_delta.UpdateWeightFromGpuDelta.required_placement)
-    snapshot = standby.export_snapshot(tmp_path / "eval", 8, 18, _buckets)
-    assert json.loads(record.read_bytes()) == {"stream_id": snapshot["stream_id"], "predecessor": predecessor}
-
-
-def test_checkpoint_ancestry_requires_matching_step_and_reexported_bytes(tmp_path, single_rank, monkeypatch):
-    original = _ready_protocol(tmp_path, monkeypatch)
-    checkpoint = tmp_path / "iter_0000007"
-    original.prepare_checkpoint(checkpoint, 7, 17, _buckets)
-    original.finalize_checkpoint()
-    resumed = _ready_protocol(tmp_path, monkeypatch, connect=False)
-    with pytest.raises(RuntimeError, match="loaded step"):
-        resumed.restore_checkpoint(checkpoint, 8, _buckets)
-    with pytest.raises(ValueError, match="canonical bytes"):
-        resumed.restore_checkpoint(checkpoint, 7, lambda materialize: [[("w", torch.zeros(4, dtype=torch.uint8))]])
-
-
 def test_failed_activation_keeps_baseline_and_forbids_replay(tmp_path, single_rank, monkeypatch):
     protocol = _ready_protocol(tmp_path, monkeypatch)
 
@@ -819,7 +721,7 @@ def test_failed_activation_keeps_baseline_and_forbids_replay(tmp_path, single_ra
         raise RuntimeError("uncertain receiver resume")
 
     monkeypatch.setattr(gpu_delta.gpu_delta_session, "activate_publication", activate)
-    assert protocol.begin_sync(1, _buckets, rollout_id=0)
+    assert protocol.begin_sync(1, _buckets)
     protocol.send_bucket(next(_buckets(True)))
     protocol.after_base_weights()
     old, target = protocol._snapshot, protocol._next_snapshot
@@ -827,305 +729,43 @@ def test_failed_activation_keeps_baseline_and_forbids_replay(tmp_path, single_ra
         protocol.finalize(1)
     assert protocol._snapshot is old and protocol._next_snapshot is target and protocol._uncommitted
     with pytest.raises(RuntimeError, match="automatic replay is forbidden"):
-        protocol.begin_sync(2, _buckets, rollout_id=1)
+        protocol.begin_sync(2, _buckets)
 
 
-@pytest.mark.parametrize("site", ["plan", "reused-target"])
-def test_rank_local_setup_failure_reaches_every_rank(tmp_path, single_rank, monkeypatch, site):
+def test_rank_local_setup_failure_reaches_every_rank(tmp_path, single_rank, monkeypatch):
     protocol = _ready_protocol(tmp_path, monkeypatch)
-    if site == "plan":
-        # For example, --hf-checkpoint is missing on one trainer node.
-        protocol._plan, protocol.args.hf_checkpoint = {}, str(tmp_path / "missing")
-        with pytest.raises(RuntimeError, match="canonical plan failed on rank 0: FileNotFoundError"):
-            protocol.initialize_export(None, gpu_delta.UpdateWeightFromGpuDelta.required_placement)
-    else:
-        protocol.prepare_checkpoint(tmp_path / "iter_0000001", 0, 1, _buckets)
-        monkeypatch.setattr(protocol, "_enqueue_ready_batches", Mock(side_effect=RuntimeError("enqueue failed")))
-        with pytest.raises(RuntimeError, match="publication setup failed on rank 0: RuntimeError: enqueue failed"):
-            protocol.begin_sync(1, _buckets, rollout_id=0)
+    # For example, --hf-checkpoint is missing on one trainer node.
+    protocol._plan, protocol.args.hf_checkpoint = {}, str(tmp_path / "missing")
+    with pytest.raises(RuntimeError, match="canonical plan failed on rank 0: FileNotFoundError"):
+        protocol.initialize_export(None, gpu_delta.UpdateWeightFromGpuDelta.required_placement)
 
 
-def test_checkpoint_target_reuse_and_healthy_updates_skip_recovery_encoding(tmp_path, single_rank, monkeypatch):
+def test_healthy_updates_skip_recovery_encoding(tmp_path, single_rank, monkeypatch):
     protocol = _ready_protocol(tmp_path, monkeypatch)
-    exports = []
-
-    def export(materialize):
-        exports.append(True)
-        yield from _buckets(materialize)
-
-    checkpoint = tmp_path / "iter_0000001"
-    assert protocol.requires_export  # Captures outside an update always export.
-    protocol.prepare_checkpoint(checkpoint, 0, 1, export)
-    protocol.finalize_checkpoint()
-    stale = json.loads((checkpoint / "gpu_delta/READY.json").read_text())
-    # Like Megatron, a save replaces the companion an earlier job left here, even a finalized one (--ckpt-step).
-    protocol._recovery_step = None
-    inside_root, removals, on_root, rmtree = [], [], gpu_delta._on_root, shutil.rmtree
-
-    def recording_on_root(action, broadcast_value=True):
-        inside_root.append(True)
-        try:
-            return on_root(action, broadcast_value)
-        finally:
-            inside_root.pop()
-
-    monkeypatch.setattr(gpu_delta, "_on_root", recording_on_root)
-    monkeypatch.setattr(
-        gpu_delta.shutil, "rmtree", lambda *a, **k: removals.append(bool(inside_root)) or rmtree(*a, **k)
-    )
-    protocol.prepare_checkpoint(checkpoint, 0, 1, export)
-    cached = protocol._recovery_payload
-    # Only rank 0 removes it, inside _on_root: peers wait on its broadcast before any owner writes.
-    assert exports == [True] and removals == [True]
-    assert (checkpoint / "gpu_delta/owner-00000.bin").read_bytes() == bytes([4, 4, 4, 12])
-    assert not (checkpoint / "gpu_delta/READY.json").exists()
-    protocol.finalize_checkpoint()
-    assert json.loads((checkpoint / "gpu_delta/READY.json").read_text())["publication_id"] != stale["publication_id"]
-    protocol.finalize_checkpoint()  # No pending Megatron save, no second publication.
-    assert protocol.begin_sync(1, export, rollout_id=0)
-    assert not protocol.requires_export and exports == [True]
-    protocol.after_base_weights()
 
     async def activate(clients, cohort, publication, weight_version=None, **options):
         return _activation_result(cohort)
 
     monkeypatch.setattr(gpu_delta.gpu_delta_session, "activate_publication", activate)
-    protocol.finalize(1)
-    assert protocol.requires_export  # The skip ends with the update that reused the capture.
-    assert protocol._recovery_payload is cached
-    assert protocol._snapshot is not protocol._hf_snapshot
-    assert protocol._next_snapshot == {}
-    assert protocol._hf_snapshot["w"].tolist() == [1, 2, 3, 4]
-    assert protocol._snapshot["w"].tolist() == [5, 6, 7, 8]
-
-    assert protocol.begin_sync(2, export, rollout_id=1) and protocol.requires_export
-    protocol.send_bucket([("w", torch.tensor([9, 10, 11, 12], dtype=torch.uint8))])
-    protocol.after_base_weights()
     encode = Mock(side_effect=AssertionError("Healthy updates must not encode an unused HF-relative payload"))
-    cache_recovery = protocol._cache_recovery_payload
     monkeypatch.setattr(protocol, "_cache_recovery_payload", encode)
-    protocol.finalize(2)
+    for version, values in ((1, [5, 6, 7, 8]), (2, [9, 10, 11, 12])):
+        assert protocol.begin_sync(version, _buckets)
+        protocol.send_bucket([("w", torch.tensor(values, dtype=torch.uint8))])
+        protocol.after_base_weights()
+        protocol.finalize(version)
+        assert protocol._snapshot["w"].tolist() == values
     encode.assert_not_called()
     assert protocol.update_weight_metrics["perf/update_weights_wire_bytes"] == 4
-    assert protocol._hf_snapshot["w"].tolist() == [1, 2, 3, 4]
-    assert protocol._snapshot["w"].tolist() == [9, 10, 11, 12]
-    assert cached.raw["w"] == bytes([4, 4, 4, 12])
-    assert protocol._recovery_payload is None  # Only the committed step's payload is kept.
     assert protocol.update_weight_metrics["perf/gpu_delta/recovery_owner_encode_s"] == 0
-    # The earlier checkpoint remains intact; no recovery publication is needed.
+    assert protocol._hf_snapshot["w"].tolist() == [1, 2, 3, 4]
+    assert protocol._recovery_payload is None
     assert not (protocol._stream_dir / "recovery_v000002").exists()
-    # Eval after commit uses the already captured current target, even though
-    # the healthy update did not encode an HF-relative recovery payload.
-    monkeypatch.setattr(protocol, "_cache_recovery_payload", cache_recovery)
-    exports.clear()
-    current, reusable = protocol._snapshot, protocol._next_snapshot
-    incarnations = protocol._committed_incarnations.copy()
-    evaluation = protocol.export_snapshot(tmp_path / "eval-committed", 1, 2, export)
-    assert exports == [] and evaluation["base_version"] == 0 and evaluation["target_version"] == 2
-    assert protocol._recovery_payload.raw["w"] == bytes([8, 8, 8, 8])
-    assert protocol._snapshot is current and protocol._next_snapshot is reusable
-    assert protocol._publication_version == 2 and protocol._target_step is None
-    assert protocol._committed_incarnations == incarnations and not protocol._uncommitted
-    # A load_state rollback repeats (rollout, model version) with other weights; the
-    # first sync after a hot restart has no rollout and drops the stale payload.
-    assert protocol.begin_sync(3, export, rollout_id=None)
-    protocol.send_bucket([("w", torch.tensor([2, 2, 2, 2], dtype=torch.uint8))])
-    protocol.after_base_weights()
-    protocol.finalize(3)
-    protocol.export_snapshot(tmp_path / "eval-rolled-back", 1, 2, export)
-    assert exports == [True] and protocol._recovery_payload.raw["w"] == bytes([4, 4, 4, 12])
 
 
-def test_eval_snapshot_needs_no_receivers_and_shares_checkpoint_payload(tmp_path, single_rank, monkeypatch):
-    protocol = _ready_protocol(tmp_path, monkeypatch, connect=False)
-    protocol.is_sender = None
-    describe = Mock(side_effect=AssertionError("Snapshot export must not contact receivers"))
-    monkeypatch.setattr(protocol, "_describe", describe)
-    published = []
-    protocol._post_write_hook = lambda args, directory, readers: published.append(
-        (Path(directory).resolve(), readers, (Path(directory) / "READY.json").exists())
-    )
-    monkeypatch.setattr(gpu_delta, "compute_custom_function_config", lambda args, path: args)
-    exports = []
-
-    def export(materialize):
-        exports.append(True)
-        yield from _buckets(materialize)
-
-    assert not protocol._baseline_captured
-    protocol.initialize_export(None, gpu_delta.UpdateWeightFromGpuDelta.required_placement)
-    build_catalog = Mock(wraps=gpu_delta_publication.build_cached_catalog)
-    monkeypatch.setattr(gpu_delta_publication, "build_cached_catalog", build_catalog)
-    first = protocol.export_snapshot(str(tmp_path / "eval-first"), 0, 1, export)
-    assert exports == [True, True]  # Once for HF ownership, once for current weights.
-    cached = protocol._recovery_payload
-    assert cached.raw["w"] == bytes([4, 4, 4, 12])
-    assert (tmp_path / "eval-first/gpu_delta/READY.json").is_file()
-    assert not (tmp_path / "eval-first/.complete").exists()  # The actor owns snapshot completion.
-    again = protocol.export_snapshot(str(tmp_path / "eval-again"), 0, 1, export)
-    # Retiring the eval queue's staging directory must not remove the XOR
-    # publication needed to cancel a previously applied snapshot.
-    first_manifest = Path(first["manifest_path"])
-    assert first_manifest.parent.parent == protocol._stream_dir
-    shutil.rmtree(tmp_path / "eval-first")
-    assert first_manifest.is_file()
-    assert (first_manifest.parent / "owner-00000.bin").read_bytes() == cached.raw["w"]
-    protocol.prepare_checkpoint(tmp_path / "checkpoint", 0, 1, export)
-    assert not (tmp_path / "checkpoint/gpu_delta/READY.json").exists() and len(published) == 2
-    protocol.finalize_checkpoint()
-    assert (tmp_path / "checkpoint/gpu_delta/READY.json").is_file()
-    # The first eval can precede rollout. Its catalog is reused, but every
-    # publication must remain independently readable after eval queue cleanup.
-    build_catalog.assert_called_once()
-    catalog = (first_manifest.parent / "catalog.json").read_bytes()
-    assert (Path(again["manifest_path"]).parent / "catalog.json").read_bytes() == catalog
-    assert (tmp_path / "checkpoint/gpu_delta/catalog.json").read_bytes() == catalog
-    assert first["publication_id"] != again["publication_id"]
-    assert first["stream_id"] == again["stream_id"] == protocol._stream_id
-    assert first["base_version"] == again["base_version"] == 0
-    assert first["target_version"] == again["target_version"] == 1
-    assert exports == [True, True] and protocol._recovery_payload is cached
-    assert protocol._gpu_encoders[protocol._initial_sync_codec].finish_device.call_count == 1
-    assert protocol._publication_version == 0 and protocol._snapshot is protocol._hf_snapshot
-    assert protocol._target_step == (0, 1) and not protocol._committed_incarnations
-    assert [engine.version for engine in protocol.rollout_engines] == ["default", "default"]
-    describe.assert_not_called()
-    # Every publication passes the post-write hook once, complete and before any reader: a companion only after
-    # its READY. No rollout engine reads these.
-    assert published == [
-        (Path(first["manifest_path"]).parent, [], False),
-        (Path(again["manifest_path"]).parent, [], False),
-        ((tmp_path / "checkpoint/gpu_delta").resolve(), [], True),
-    ]
-
-
-@pytest.mark.parametrize(
-    "rank,rank0_marked,locally_marked", [(0, False, False), (0, True, True), (1, False, True), (1, True, False)]
-)
-def test_save_hf_eval_snapshot_follows_rank0s_hf_export_completion(
-    tmp_path, single_rank, monkeypatch, rank, rank0_marked, locally_marked
-):
-    protocol = _ready_protocol(tmp_path, monkeypatch)
-    hf_export = tmp_path / "hf" / "6"
-    hf_export.mkdir(parents=True)
-    if locally_marked:
-        (hf_export / HF_EXPORT_COMPLETE_MARKER).touch()
-    exports = []
-
-    def export(materialize):
-        exports.append(True)
-        if rank:
-            raise RuntimeError("peer joined snapshot capture")
-        yield from _buckets(materialize)
-
-    if rank:
-        # Only rank 0 writes the marker; peers receive its answer, whatever their own filesystem view.
-        monkeypatch.setattr(gpu_delta.dist, "get_rank", lambda: rank)
-        monkeypatch.setattr(
-            gpu_delta.dist, "broadcast_object_list", lambda out, **kwargs: out.__setitem__(0, {"value": rank0_marked})
-        )
-    if rank and rank0_marked:
-        with pytest.raises(RuntimeError, match="peer joined snapshot capture"):
-            protocol.export_snapshot(hf_export, 6, 42, export, in_hf_export=True)
-        return
-    descriptor = protocol.export_snapshot(hf_export, 6, 42, export, in_hf_export=True)
-    # A failed HF export stays a skipped eval point with no snapshot, capture or publication.
-    assert (descriptor is not None) == rank0_marked
-    assert exports == ([True] if rank0_marked else [])
-    assert (hf_export / "gpu_delta" / "READY.json").exists() == rank0_marked
-    assert len(list(protocol._stream_dir.glob("eval-*"))) == int(rank0_marked)
-
-
-@pytest.mark.parametrize("dedicated_eval", [True, False])
-def test_trainer_records_each_stream_it_starts_for_dedicated_eval(tmp_path, single_rank, monkeypatch, dedicated_eval):
-    models = [SimpleNamespace(name="eval")] if dedicated_eval else []
-    protocol = _ready_protocol(tmp_path, monkeypatch, connect=False, eval_models=models)
-    record = tmp_path / "delta" / "eval-stream-run" / "STREAM"
-    published = []
-    protocol._post_write_hook = lambda args, directory, readers: published.append(
-        (Path(directory), readers, record.read_text() if record.exists() else None)
-    )
-    monkeypatch.setattr(gpu_delta, "compute_custom_function_config", lambda args, path: args)
-    protocol.initialize_export(None, gpu_delta.UpdateWeightFromGpuDelta.required_placement)
-
-    descriptor = protocol.export_snapshot(tmp_path / "eval", 0, 1, _buckets)
-
-    if dedicated_eval:
-        # The record names this trainer's stream and passes the hook, complete, before any snapshot of that stream.
-        assert json.loads(record.read_bytes()) == {"stream_id": descriptor["stream_id"], "predecessor": None}
-        assert published[0] == (record.parent, [], record.read_text())
-        assert len(published) == 2
-    else:
-        assert not record.parent.exists() and len(published) == 1
-
-
-@pytest.mark.parametrize("failure", ["capture", "stream-setup", "stream-drain", "compression", "peer-compression"])
-def test_failed_snapshot_preserves_baseline_and_previous_recovery_payload(tmp_path, single_rank, monkeypatch, failure):
-    protocol = _ready_protocol(tmp_path, monkeypatch)
-    protocol.export_snapshot(tmp_path / "valid", 0, 1, _buckets)
-    cached, baseline = protocol._recovery_payload, protocol._snapshot
-
-    def export(materialize):
-        yield [("w", torch.tensor([9, 10, 11, 12], dtype=torch.uint8))]
-        if failure == "capture":
-            yield [("w", torch.tensor([13, 14, 15, 16], dtype=torch.uint8))]
-
-    if failure == "stream-setup":
-        protocol._staging_stream = None
-        monkeypatch.setattr(torch.cuda, "Stream", Mock(side_effect=RuntimeError("stream unavailable")))
-    elif failure == "stream-drain":
-        protocol._staging_stream.synchronize.side_effect = RuntimeError("staging failed")
-    elif failure == "compression":
-        monkeypatch.setattr(
-            gpu_delta_encoder.RecoveryPayload, "encode", Mock(side_effect=RuntimeError("encode failed"))
-        )
-    elif failure == "peer-compression":
-        collective_check = gpu_delta._collective_check
-        compression_checks = []
-
-        def fail_peer_once(error, phase):
-            collective_check(error, phase)
-            if phase == "snapshot compression":
-                compression_checks.append(True)
-                if len(compression_checks) == 1:
-                    raise RuntimeError("snapshot compression failed on peer")
-
-        monkeypatch.setattr(gpu_delta, "_collective_check", fail_peer_once)
-    with pytest.raises(RuntimeError, match="snapshot (capture|compression)"):
-        protocol.export_snapshot(tmp_path / "failed", 1, 2, export)
-    assert protocol._snapshot is baseline and baseline["w"].tolist() == [1, 2, 3, 4]
-    assert protocol._recovery_payload is cached and protocol._recovery_step == (0, 1)
-    assert cached.raw["w"] == bytes([4, 4, 4, 12])
-    assert protocol._target_step == ((1, 2) if failure.endswith("compression") else None)
-    assert not protocol._capture_only and not protocol._uncommitted and protocol._publication_version == 0
-    assert not (tmp_path / "failed/gpu_delta/READY.json").exists()
-    if failure == "capture":
-        checkpoint = tmp_path / "ckpt-after-failed-export"
-        protocol.prepare_checkpoint(checkpoint, 0, 1, _buckets)
-        protocol.finalize_checkpoint()
-        descriptor = json.loads((checkpoint / "gpu_delta/READY.json").read_bytes())
-        assert descriptor["target_version"] == 2
-        assert protocol._recovery_payload.raw["w"] == bytes([4, 4, 4, 12])
-        assert descriptor["state_sha256"] == protocol._state_digest(protocol._next_snapshot)
-    if failure == "peer-compression":
-        protocol.export_snapshot(tmp_path / "retry", 1, 2, export)
-        assert compression_checks == [True, True]  # A local cache hit must not skip the retry collective.
-        assert protocol._recovery_step == (1, 2)
-        assert protocol._recovery_payload.raw["w"] == bytes([8, 8, 8, 8])
-        assert (tmp_path / "retry/gpu_delta/READY.json").is_file()
-
-
-@pytest.mark.parametrize(
-    "rollout_id,model_version,reuse_payload,recovery_fails",
-    [
-        pytest.param(0, 17, True, False, id="same-snapshot"),
-        pytest.param(0, 42, False, False, id="same-rollout-new-model"),
-        pytest.param(1, 42, False, True, id="failed-recovery"),
-    ],
-)
-def test_restarted_engine_uses_negotiated_update_and_retains_cache(
-    tmp_path, single_rank, monkeypatch, recovery_fails, rollout_id, model_version, reuse_payload
-):
+@pytest.mark.parametrize("recovery_fails", [False, True], ids=["recovered", "failed-recovery"])
+def test_replacement_engine_gets_an_anchor_relative_recovery(tmp_path, single_rank, monkeypatch, recovery_fails):
+    model_version = 42
     protocol = _ready_protocol(tmp_path, monkeypatch)
     protocol.args.ft_components = ["rollout", "weight_update"]
     protocol.args.pause_generation_mode = "in_place"
@@ -1159,11 +799,8 @@ def test_restarted_engine_uses_negotiated_update_and_retains_cache(
         return _activation_result(cohort)
 
     monkeypatch.setattr(gpu_delta.gpu_delta_session, "activate_publication", activate)
-    # Checkpoints remain an explicit consumer of the cached HF-relative target.
-    protocol.prepare_checkpoint(tmp_path / "checkpoint-initial", 0, 17, _buckets)
-    protocol.finalize_checkpoint()
-    assert protocol.begin_sync(17, _buckets, rollout_id=0)
-    assert not protocol.requires_export
+    assert protocol.begin_sync(17, _buckets)
+    protocol.send_bucket(next(_buckets(True)))
     protocol.after_base_weights()
     protocol.finalize(17)
     assert calls == [(("engine-00000", "engine-00001"), 0, 1)]
@@ -1174,24 +811,14 @@ def test_restarted_engine_uses_negotiated_update_and_retains_cache(
     assert set(protocol._committed_incarnations) == {"engine-00000"}
     calls.clear()
     assert model_versions == ["17"]
-    previous_descriptor = protocol._recovery_descriptor()
-    cached_payload = protocol._recovery_payload
-    assert previous_descriptor["target_version"] == 1
-    # A checkpoint can capture this rollout before the next sync, even before its model version
-    # changes. That sync must not reuse a stale target, its HF-relative bytes or the companion.
-    if rollout_id == 0:
-        protocol.prepare_checkpoint(tmp_path / "checkpoint-before-change", 0, 17, _buckets)
-        protocol.finalize_checkpoint()
-        assert protocol._recovery_payload is cached_payload
 
     # Existing Miles FT replaced one engine between ordinary weight updates.
     protocol.rollout_engines[1].index = 2
     protocol.rollout_engines[0].stream_id = protocol._stream_id
     protocol.rollout_engines[0].delta_version = 1
-    protocol.connect(protocol.rollout_engines, [1, 1], [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, None, None)
-    assert protocol.begin_sync(model_version, _buckets, rollout_id=rollout_id)
-    assert protocol.requires_export
-    expected = bytes([5, 6, 7, 8] if reuse_payload else [9, 10, 11, 12])
+    protocol.connect(protocol.rollout_engines, [1, 1], [0, 1], ["cell-0", "cell-1"], _PARALLEL_STATE, gpu_delta.UpdateWeightFromGpuDelta.required_placement, None)
+    assert protocol.begin_sync(model_version, _buckets)
+    expected = bytes([9, 10, 11, 12])
     protocol.send_bucket([("w", torch.tensor(list(expected), dtype=torch.uint8))])
     protocol.after_base_weights()
     old, target = protocol._snapshot, protocol._next_snapshot
@@ -1200,12 +827,11 @@ def test_restarted_engine_uses_negotiated_update_and_retains_cache(
     async def load(publication, weight_version):
         assert weight_version == str(model_version)
         assert protocol._snapshot is old and protocol._next_snapshot is target
-        # The replacement reads a recovery publication under the shared publication directory, never a
-        # checkpoint companion, and the post-write hook made it visible just before.
+        # The replacement reads a recovery publication under the shared publication directory, and the post-write
+        # hook made it visible just before.
         recovery = (protocol._stream_dir / "recovery_v000002").resolve()
         assert Path(publication["manifest_path"]).parent == recovery
         assert (Path(hook.call_args.args[1]).resolve(), hook.call_args.args[2]) == (recovery, protocol.rollout_engines)
-        assert (protocol._recovery_payload is cached_payload) == reuse_payload
         assert protocol._recovery_payload.raw["w"] == bytes(
             base ^ target for base, target in zip((1, 2, 3, 4), expected, strict=True)
         )
@@ -1229,14 +855,13 @@ def test_restarted_engine_uses_negotiated_update_and_retains_cache(
         assert protocol._committed_incarnations == protocol._incarnations()
         # The retained recovery cache leaves this incarnation on the ordinary
         # rolling path at the next update; HF-relative recovery is not repeated.
-        assert protocol.begin_sync(3, _buckets, rollout_id=2)
+        assert protocol.begin_sync(3, _buckets)
         protocol.send_bucket([("w", torch.tensor([13, 14, 15, 16], dtype=torch.uint8))])
         protocol.after_base_weights()
         protocol.finalize(3)
         assert calls[-1] == (("engine-00000", "engine-00001"), 2, 3)
     assert calls[:2] == [(("engine-00000",), 1, 2), (("engine-00001",), 0, 2)]
     assert model_versions[1:3] == [str(model_version), str(model_version)]
-    assert previous_descriptor["target_version"] == 1
     assert loads == [(0, 2, "bitcomp-zstd")]
     assert protocol._hf_snapshot["w"].tolist() == [1, 2, 3, 4]
 

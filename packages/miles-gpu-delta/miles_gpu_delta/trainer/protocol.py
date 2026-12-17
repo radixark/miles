@@ -10,11 +10,8 @@ adds GPU Zstd, then packs the final payload for one D2H transfer.
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import json
 import logging
-import os
-import shutil
 import time
 import uuid
 from collections import Counter
@@ -31,10 +28,6 @@ from miles.backends.training_utils.weight_update.protocol import WeightTransferP
 from miles_gpu_delta.trainer import client as gpu_delta_client
 from miles_gpu_delta.trainer import metrics as gpu_delta_metrics
 from miles_gpu_delta.trainer import session as gpu_delta_session
-from miles_gpu_delta.trainer.eval import (
-    record_eval_stream,
-    uses_gpu_delta_eval,
-)
 from miles.backends.training_utils.weight_update.protocols.utils.data_replica import get_data_replica_rank_and_size
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
 from miles.backends.training_utils.weight_update.session import set_weight_version
@@ -46,7 +39,6 @@ from miles_gpu_delta.utils.admission import validate_gpu_delta_args
 from miles_gpu_delta.utils import encoder as gpu_delta_encoder
 from miles_gpu_delta.utils import publication as gpu_delta_publication
 from miles_gpu_delta.utils.transfer import preferred_device_numa
-from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 
@@ -100,7 +92,6 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
     """Publish owner-local GPU deltas and commit baselines after activation."""
 
     use_weight_update_session = False
-    accepts_rollout_id = True
     # Each owner encodes the tensors it holds: experts stay on their ranks and the gathered tensors are divided among
     # their data replicas, so no rank gathers or encodes the whole model.
     required_placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, spread_across_replicas=True)
@@ -131,8 +122,6 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._target_step = None
         self._recovery_step = None
         self._recovery_payload = self._recovery_publication = None
-        self._checkpoint = None
-        self._capture_only = False
         self._committed_incarnations = {}
         self._raw_names = self._gpu_batch_names = ()
         self._batch_by_name = {}
@@ -140,7 +129,6 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._kimi_k3_linear_num_heads = None
         self._capturing = False
         self._baseline_captured = False
-        self._eval_predecessor = None
         self._base_stream_id = None
         self._publication_version = 0
         self._reserved_version = 0
@@ -196,7 +184,6 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self.cell_updaters_of_cell_id = create_rollout_cell_updaters(self.args, rollout_engines, engine_cell_ids)
         engine_ids = tuple(f"engine-{offset:05d}" for offset in engine_gpu_offsets)
         self.group_name = "miles-gpu-delta"
-        self._is_metrics_rank = parallel_state.is_metrics_rank
         self.initialize_export(parallel_state, placement)
         descriptions = _on_root(lambda: self._describe(engine_ids))
         active = [i for i, description in enumerate(descriptions) if description is not None]
@@ -209,8 +196,6 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             for engine_id, i in zip(self._receivers.engine_ids, active, strict=True)
             if descriptions[i]["participants"][0]["version"] != 0
         }
-        if self._baseline_captured:
-            self._record_eval_stream()
 
     def initialize_export(self, parallel_state, placement):
         """Initialize producer ownership, the canonical plan and the recovery encoder before any receiver contact."""
@@ -286,15 +271,12 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             descriptions.append(description)
         return descriptions
 
-    def begin_sync(self, weight_version, iter_buckets, rollout_id=None):
+    def begin_sync(self, weight_version, iter_buckets):
         if self._uncommitted:
             raise RuntimeError("Previous GPU delta did not commit; automatic replay is forbidden")
         self._reset_sync()
-        # Checkpoint capture and sync can reuse only the same actor snapshot.
-        # A rollout can contain multiple model versions; external benchmarks
-        # without a rollout identity always export.
-        self._source_step = (rollout_id, weight_version) if rollout_id is not None else object()
-        self._rollout_id = rollout_id
+        # weight_version changes with every optimizer step, so it alone names the weights this update sends
+        self._source_step = weight_version
         initial_sync = self._publication_version == 0
         if not self._baseline_captured:
             self._capture_baseline(iter_buckets)
@@ -329,10 +311,6 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             )
             if self._gpu_batch_names and self._encoder_pool is None:
                 self._encoder_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu-delta-encode")
-            if not self.requires_export:
-                # A checkpoint already captured this target; encode it without another export.
-                self._seen = set(self._next_snapshot)
-                self._enqueue_ready_batches(self._next_snapshot)
         except Exception as error:
             self._error = error
         try:
@@ -343,28 +321,14 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             raise
         return True
 
-    @property
-    def requires_export(self):
-        """False while an update encodes a target that a checkpoint or eval snapshot already captured.
-
-        The owner exporter then runs no export; every capture outside an update exports.
-        """
-        return not (self._uncommitted and self._target_step == self._source_step)
-
-    def _capture_buckets(self, iter_buckets, baseline, stage):
-        """Read the HF prior and/or stage exported bytes in one traversal."""
-        self._capturing, self._capture_only = baseline, stage
+    def _capture_buckets(self, iter_buckets):
+        """Read the HF prior of every tensor this rank owns, in one traversal of the export."""
+        self._capturing = True
         try:
             with ExitStack() as cleanup:
                 try:
-                    # Local expert callbacks can own tensors even when is_sender is false.
-                    if baseline:
-                        self._read_baseline = gpu_delta_publication.make_checkpoint_reader(self.args.hf_checkpoint)
-                        cleanup.callback(self._read_baseline.close)
-                    if stage:
-                        if self._staging_stream is None:
-                            self._staging_stream = torch.cuda.Stream(device=torch.cuda.current_device())
-                        cleanup.callback(self._staging_stream.synchronize)
+                    self._read_baseline = gpu_delta_publication.make_checkpoint_reader(self.args.hf_checkpoint)
+                    cleanup.callback(self._read_baseline.close)
                 except Exception as error:
                     # Finish the export collectives even if this owner's local setup failed.
                     self.record_export_error(error)
@@ -374,13 +338,12 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 if self._error is not None:
                     raise self._error
         finally:
-            self._capturing = self._capture_only = False
+            self._capturing = False
             self._read_baseline = None
 
-    def _capture_baseline(self, iter_buckets, restoring=False):
-        # Resume stages the restored export before any trainer step can change it.
+    def _capture_baseline(self, iter_buckets):
         with _collective_phase("baseline capture"):
-            self._capture_buckets(iter_buckets, baseline=True, stage=restoring)
+            self._capture_buckets(iter_buckets)
             self._prepare_gpu_schedule()
         inventory = _gather_all(list(self._snapshot))
         names = [name for shard in inventory for name in shard]
@@ -404,31 +367,12 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 self._stream_id,
             )
 
-        if not restoring:
-            self._record_eval_stream()
-
-    def _record_eval_stream(self):
-        if uses_gpu_delta_eval(self.args):
-            directory = _on_root(
-                lambda: record_eval_stream(
-                    self.args.update_weight_disk_dir, self.args.run_uuid, self._stream_id, self._eval_predecessor
-                )
-            )
-            if directory is not None:
-                self._after_write(directory, ())
-
     def _reserve_version(self, source_step):
-        # A checkpoint/eval export can precede a sync or be the only export of a step.
-        # Never hand a different snapshot its already published coordinate.
+        # Never hand a different snapshot an already published coordinate.
         if self._reserved_step != source_step:
             self._reserved_version += 1
             self._reserved_step = source_step
         return self._reserved_version
-
-    def _snapshot_version(self, source_step):
-        if self._snapshot_step == source_step:
-            return self._publication_version
-        return self._reserve_version(source_step)
 
     def _declare_receiver_baseline(self):
         # Fresh-launch receivers start on the immutable HF prior. Wait for every engine's
@@ -462,7 +406,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             and target_dtype in _PLAIN_FLOAT_DTYPE_BY_SAFETENSORS_DTYPE
         ):
             # Cold inventory capture reads the HF prior and discards the export.
-            if self._capturing and not self._capture_only:
+            if self._capturing:
                 return tensor
             return tensor.to(_PLAIN_FLOAT_DTYPE_BY_SAFETENSORS_DTYPE[target_dtype])
         raise ValueError(f"Exporter/checkpoint packed dtype differs for {name!r}")
@@ -482,15 +426,10 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 self._seen.add(name)
                 if self._capturing:
                     original = gpu_delta_publication.read_canonical_tensor(self._read_baseline, name, self._plan[name])
-                    # Restoring keeps the HF prior strictly for rare recovery/checkpoint exports; keep it pageable.
-                    if self._capture_only:
-                        self._snapshot[name] = torch.from_numpy(original.copy())
-                    else:
-                        dev_idx = torch.cuda.current_device() if torch.cuda.is_available() else None
-                        with preferred_device_numa(dev_idx):
-                            self._snapshot[name] = torch.from_numpy(original).pin_memory()
-                    if not self._capture_only:
-                        continue
+                    dev_idx = torch.cuda.current_device() if torch.cuda.is_available() else None
+                    with preferred_device_numa(dev_idx):
+                        self._snapshot[name] = torch.from_numpy(original).pin_memory()
+                    continue
                 if name not in self._snapshot:
                     raise ValueError(f"Canonical ownership changed for {name!r}")
                 flat = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
@@ -523,8 +462,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                         destination.copy_(flat, non_blocking=True)
                         # Keep each source allocation alive through its D2H read.
                         flat.record_stream(self._staging_stream)
-                if not self._capture_only:
-                    self._enqueue_ready_batches(staged)
+                self._enqueue_ready_batches(staged)
             except Exception as error:
                 self._error = error
 
@@ -769,7 +707,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         self._recovery_publication = None
         self._recovery_encode_s = elapsed
 
-    def _publish_recovery(self, directory, target_version, training_step=None, state_sha256=None):
+    def _publish_recovery(self, directory, target_version):
         """Persist each owner's cached bytes; gather only the manifest records. The caller runs the hook."""
         metadata = dict(
             stream_id=self._stream_id,
@@ -784,9 +722,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             shard = self._recovery_payload.write(
                 directory, metadata, dist.get_rank(), self._plan, include_tensors=not self._catalog_cached
             )
-            shard["metadata"].update(base_checkpoint=str(self.args.hf_checkpoint), training_step=training_step)
-            if state_sha256 is not None:
-                shard["metadata"]["state_sha256"] = state_sha256
+            shard["metadata"].update(base_checkpoint=str(self.args.hf_checkpoint))
             return shard
 
         return self._seal_shards(directory, write_owner, "recovery publication")
@@ -808,151 +744,6 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             self._after_write(directory, self.rollout_engines)
             self._recovery_publication = descriptor
         return self._recovery_publication
-
-    def _capture_recovery_payload(self, rollout_id, weight_version, iter_buckets):
-        """Reuse the same HF-relative bytes for checkpoints, eval and receiver recovery."""
-        if self._uncommitted:
-            raise RuntimeError("Cannot export a GPU-delta snapshot during incomplete activation")
-        source_step = (rollout_id, weight_version)
-        if self._recovery_step == source_step:
-            return
-        self._error, self._seen = None, set()
-        if not self._baseline_captured:
-            self._capture_baseline(iter_buckets)
-        if self._snapshot_step == source_step:
-            target = self._snapshot
-        elif self._target_step == source_step:
-            target = self._next_snapshot
-        else:
-            self._capture_current(iter_buckets)
-            self._target_step = source_step
-            target = self._next_snapshot
-        self._cache_recovery_payload(target, source_step, collective=True)
-
-    def _capture_current(self, iter_buckets):
-        # A failed capture must never leave an older identity attached to
-        # buffers that now contain only part of the new target.
-        self._target_step = None
-        self._seen.clear()
-        with _collective_phase("snapshot capture"):
-            self._capture_buckets(iter_buckets, baseline=False, stage=True)
-            if self._seen != self._snapshot.keys():
-                raise ValueError("Snapshot export omitted owner tensors")
-
-    def export_snapshot(self, path, rollout_id, weight_version, iter_buckets, in_hf_export=False):
-        """Publish an immutable HF-relative eval snapshot without contacting receivers.
-
-        With ``in_hf_export``, ``path`` holds this step's HF export, which eval skips unless it completed. Only rank 0
-        writes its completion marker, so every rank follows rank 0, and an incomplete export gets no snapshot.
-        """
-        if in_hf_export and not _on_root(lambda: (Path(path) / HF_EXPORT_COMPLETE_MARKER).exists()):
-            return None
-        self._capture_recovery_payload(rollout_id, weight_version, iter_buckets)
-        # Only the controller's selected trainer exports eval. It may have taken over before its first sync.
-        self._record_eval_stream()
-        # Payloads share the rollout publication lifetime. Eval queue GC owns
-        # only the small descriptor, so later snapshots can still cancel this one.
-        directory = self._stream_dir / f"eval-{_on_root(lambda: uuid.uuid4().hex)}"
-        descriptor = self._publish_recovery(
-            directory, self._snapshot_version((rollout_id, weight_version)), rollout_id
-        )
-        # The dedicated eval engines that read it are not this trainer's clients.
-        self._after_write(directory, ())
-
-        def complete():
-            snapshot = Path(path) / "gpu_delta"
-            snapshot.mkdir(parents=True, exist_ok=True)
-            gpu_delta_publication.write_checkpoint_ready(snapshot, descriptor)
-
-        _on_root(complete, broadcast_value=False)
-        return descriptor
-
-    def prepare_checkpoint(self, checkpoint_dir, rollout_id, weight_version, iter_buckets):
-        """Capture the saved training step once, before its ordinary weight sync."""
-        step = (rollout_id, weight_version)
-        if self._recovery_step == step and step not in (self._snapshot_step, self._target_step):
-            # A later failed export can leave the old compressed bytes intact but overwrite their CPU source.
-            # The saved checksum and payload must both come from the same fresh capture.
-            self._recovery_step = self._reserved_step = None
-        self._capture_recovery_payload(rollout_id, weight_version, iter_buckets)
-        directory = Path(checkpoint_dir) / "gpu_delta"
-        # Like Megatron, replace any companion an earlier save left at this iteration: an unfinalized one a
-        # crashed job left, or a finalized one before a --ckpt-step rollback.
-        _on_root(lambda: shutil.rmtree(directory, ignore_errors=True), broadcast_value=False)
-        target = self._snapshot if self._snapshot_step == step else self._next_snapshot
-        self._checkpoint = directory, self._publish_recovery(
-            directory, self._snapshot_version(step), rollout_id, self._state_digest(target)
-        )
-
-    @staticmethod
-    def _state_digest(snapshot):
-        # Only at save/restore. Hash existing pinned bytes in place and send hashes rather than tensors.
-        # Sort by canonical name, so a different trainer parallelism can restore the same checkpoint.
-        with _collective_phase("checkpoint state digest"):
-            items = list(snapshot.items())
-            if len(items) > 1:
-                workers = min(16, os.cpu_count() or 4, len(items))
-                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="gpu-delta-digest") as pool:
-                    local = list(pool.map(lambda pair: (pair[0], hashlib.sha256(pair[1].numpy()).hexdigest()), items))
-            else:
-                local = [(name, hashlib.sha256(value.numpy()).hexdigest()) for name, value in items]
-        gathered = _gather_on_root(local)
-
-        def digest():
-            entries = sorted(entry for shard in gathered for entry in shard)
-            return hashlib.sha256(gpu_delta_publication.canonical_json(entries)).hexdigest()
-
-        return _on_root(digest)
-
-    def restore_checkpoint(self, checkpoint_dir, rollout_id, iter_buckets, publish_eval_stream=True):
-        """Capture the loaded actor before training and verify its exact bytes against the saved rollout point."""
-
-        def load():
-            directory = Path(checkpoint_dir) / "gpu_delta"
-            ready = directory / "READY.json"
-            if not ready.is_file():
-                return None
-            descriptor = json.loads(ready.read_bytes())
-            if "state_sha256" not in descriptor:
-                return None  # Older checkpoint without proven rollout ancestry: start from HF.
-            raw = (directory / "manifest.json").read_bytes()
-            header = json.loads(raw)
-            if (
-                hashlib.sha256(raw).hexdigest() != descriptor["manifest_sha256"]
-                or header["training_step"] != rollout_id
-                or header["base_stream_id"] is not None
-                or header["base_version"] != 0
-                or header["target_version"] < 1
-                or header["plan_digest"] != self._plan_digest
-                or any(header[key] != descriptor[key] for key in ("stream_id", "target_version", "state_sha256"))
-            ):
-                raise ValueError("GPU-delta checkpoint companion differs from the loaded step or canonical base")
-            return {key: header[key] for key in ("stream_id", "target_version", "training_step", "state_sha256")}
-
-        predecessor = _on_root(load)
-        if predecessor is None:
-            return
-        self._capture_baseline(iter_buckets, restoring=True)
-        if self._state_digest(self._next_snapshot) != predecessor.pop("state_sha256"):
-            raise ValueError("Restored trainer canonical bytes differ from the saved GPU-delta state")
-        self._snapshot, self._next_snapshot = self._next_snapshot, {}
-        self._base_stream_id = predecessor["stream_id"]
-        self._publication_version = self._reserved_version = predecessor["target_version"]
-        self._eval_predecessor = predecessor
-        # All independent trainer cells restore. Only the first alive cell publishes for this run.
-        if publish_eval_stream:
-            self._record_eval_stream()
-
-    def finalize_checkpoint(self):
-        """Called collectively after the matching Megatron writer has drained."""
-        if self._checkpoint is None:
-            return
-        directory, descriptor = self._checkpoint
-        _on_root(lambda: gpu_delta_publication.write_checkpoint_ready(directory, descriptor), broadcast_value=False)
-        self._checkpoint = None
-        # The hook sees the whole companion, READY included. No rollout engine reads it: replacement engines
-        # get their own recovery publication.
-        self._after_write(directory, ())
 
     def _activate_subset(self, publication, engine_ids, weight_version, pause_mode=None):
         selected = set(engine_ids)
@@ -1183,9 +974,6 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                 "perf/gpu_delta/trainer_logging_rank": dist.get_rank(),
                 "perf/gpu_delta/trainer_logging_rank_blocked_s": time.monotonic() - self._started,
             }
-        )
-        gpu_delta_metrics.log_completed_update(
-            self.args, self.pop_metrics(), rollout_id=self._rollout_id, is_primary_rank=self._is_metrics_rank
         )
 
 

@@ -5,13 +5,8 @@ spans remain separate. Shared cache work is reported by its engine-host creator;
 rank-mapped capacities may alias the same physical host pages.
 """
 
-import logging
 from statistics import median
 
-from miles.utils.metric_utils import compute_rollout_step, namespace_metrics
-from miles.utils.tracking_utils import tracking
-
-logger = logging.getLogger(__name__)
 _PREFIX = "perf/gpu_delta/"
 _RANK_TIMINGS = (
     "host_prepare_s",
@@ -173,44 +168,3 @@ def producer_metrics(owners):
     for name in ("producer_wall_s", "export_staging_wait_s", "encoding_tail_wait_s", "owner_seal_s"):
         _distribution(metrics, "producer_prefix_" + name, [owner[name] for owner in owners])
     return metrics
-
-
-def log_completed_update(args, metrics, rollout_id, is_primary_rank):
-    """Log completed metrics, including a final update with no subsequent train call."""
-    if not is_primary_rank:
-        return
-    if rollout_id is None:
-        # An initial delta precedes any trained rollout. Report it without
-        # assigning an invented rollout step to the tracking series.
-        # Payload totals count each owner shard once, not receiver fanout.
-        # Inner compressed arenas precede optional Zstd and are not additive
-        # with the final matrix payload. Wire bytes exclude the manifest.
-        payload = {
-            key.removeprefix(_PREFIX + "payload_"): value
-            for key, value in metrics.items()
-            if key.startswith(_PREFIX + "payload_")
-        }
-        payload["wire_bytes"] = metrics["perf/update_weights_wire_bytes"]
-        payload["file_alignment_bytes"] = (
-            payload["wire_bytes"] - payload["raw_bytes"] - payload["matrix_payload_bytes"]
-        )
-        logger.info(
-            "GPU-delta initial sync completed before the first rollout (owner payload totals; "
-            "wire=raw+matrix_payload+file_alignment; inner arena is before optional Zstd): %s",
-            payload,
-        )
-        return
-    log_dict, step_key = namespace_metrics(
-        metrics,
-        trainer_model_id=args.trainer_model_id,
-        step_name="rollout/step",
-        step=compute_rollout_step(args, rollout_id),
-    )
-    try:
-        tracking.log(args, log_dict, step_key=step_key)
-    except Exception:
-        # The engines have already resumed. A reporting failure must not cause
-        # the actor controller to retry an already-applied weight publication.
-        logger.exception(
-            "Tracking failed for completed GPU-delta target version %s", metrics.get(_PREFIX + "target_version")
-        )
