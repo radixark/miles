@@ -28,7 +28,8 @@ seg = torch.arange(n, dtype=torch.int32, device="tpu") - pos
 
 def setup(layer):
     if hasattr(layer.feed_forward, "router"):
-        layer.feed_forward.router.tokens_per_expert_E = torch.zeros(256, device="tpu")
+        router = layer.feed_forward.router
+        router.tokens_per_expert_E = torch.zeros(router.gate.weight.shape[0], device="tpu")
         layer.feed_forward.expert_bias_E = layer.feed_forward.expert_bias_E.float().to("tpu")
     rope = layer.attention.rope
     rope._init_self_buffers(buffer_device=torch.device("cpu"))
