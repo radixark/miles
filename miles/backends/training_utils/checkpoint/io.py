@@ -4,7 +4,7 @@
 
 import logging
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import torch.distributed as dist
@@ -20,6 +20,7 @@ def write_checkpoint_dir(
     *,
     overwrite: bool = True,
     completion_marker: str | None = None,
+    protected_paths: Sequence[str | Path | None] = (),
 ) -> None:
     """Replace a checkpoint; callers must exclude concurrent readers.
 
@@ -31,6 +32,13 @@ def write_checkpoint_dir(
     prepare_error = [None]
     if is_rank0:
         try:
+            for source in protected_paths:
+                if source is None:
+                    continue
+                protected = Path(source).expanduser().resolve()
+                target = checkpoint_dir.resolve()
+                if protected.is_relative_to(target) or target.is_relative_to(protected):
+                    raise ValueError(f"Checkpoint destination {target} overlaps protected checkpoint {protected}")
             if checkpoint_dir.exists():
                 if not overwrite:
                     raise FileExistsError(f"checkpoint {checkpoint_dir} already exists")

@@ -25,7 +25,7 @@ def actor(tmp_path, monkeypatch):
     actor.hf_config.save_pretrained(source)
     (source / HF_EXPORT_COMPLETE_MARKER).write_text("old")
     actor.args = SimpleNamespace(
-        backend=SimpleNamespace(save=str(tmp_path / "native")),
+        backend=SimpleNamespace(save=str(tmp_path / "native"), load=None),
         debug_rollout_only=False,
         save_hf=str(tmp_path / "hf-{rollout_id:03d}"),
         hf_checkpoint=str(source),
@@ -104,9 +104,25 @@ def test_failed_export_cleans_up_and_only_eval_propagates_the_error(actor, tmp_p
 
 def test_export_cannot_replace_an_input_or_the_native_checkpoint(actor, tmp_path):
     actor._snapshot_publisher = Mock()
-    for path in (actor.args.hf_checkpoint, actor.args.backend.save, str(tmp_path)):
-        with pytest.raises(ValueError, match="would delete checkpoint"):
+    actor.args.backend.load = str(tmp_path / "resume")
+    for path in (actor.args.hf_checkpoint, actor.args.backend.save, str(tmp_path), tmp_path / "resume/step-1"):
+        with pytest.raises(ValueError, match="overlaps protected checkpoint"):
             actor.export_hf(3, path)
+    actor._snapshot_publisher.write_model.assert_not_called()
+
+
+def test_next_hf_export_preserves_previous_native_step(actor, tmp_path, caplog):
+    actor.args.save_hf = str(tmp_path / "native/iter_{rollout_id:07d}")
+    actor._snapshot_publisher = Mock()
+    previous = tmp_path / "native/iter_0000001/model"
+    previous.mkdir(parents=True)
+    shard = previous / "weights.distcp"
+    shard.write_bytes(b"native weights")
+
+    actor.save_model(1)
+
+    assert "overlaps protected checkpoint" in caplog.text
+    assert shard.read_bytes() == b"native weights"
     actor._snapshot_publisher.write_model.assert_not_called()
 
 

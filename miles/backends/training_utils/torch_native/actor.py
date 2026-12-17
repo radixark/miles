@@ -172,14 +172,11 @@ class TorchNativeTrainRayActor(TrainRayActor):
     def export_hf(self, rollout_id: int, path: str) -> None:
         """Collectively export the live model. Eval needs failures to reach its dispatcher."""
         assert self._snapshot_publisher is not None, "HF export requires a snapshot publisher"
-        # write_checkpoint_dir replaces the destination, including its contents.
-        for source in (self.args.hf_checkpoint, self.args.backend.save):
-            if source is not None and Path(source).resolve().is_relative_to(Path(path).resolve()):
-                raise ValueError(f"HF export to {path} would delete checkpoint {source}")
         write_checkpoint_dir(
             path,
             partial(self._snapshot_publisher.write_model, weights=None, hf_checkpoint=self.args.hf_checkpoint),
             completion_marker=HF_EXPORT_COMPLETE_MARKER,
+            protected_paths=(self.args.hf_checkpoint, self.args.backend.load, self.args.backend.save),
         )
 
     def _restore_published_weight_version(self, start_rollout_id: int) -> None:
