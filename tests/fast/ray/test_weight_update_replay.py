@@ -73,6 +73,7 @@ def test_the_diff_names_changed_and_one_sided_tensors():
 class _Recorder:
     def __init__(self, calls: list, *, end_error: Exception | None = None) -> None:
         self.calls = calls
+        self.admission_versions = []
         self._end_error = end_error
 
     async def start_update_weights(self, model_id=None):
@@ -90,6 +91,7 @@ class _Recorder:
         self.calls.append("abort")
 
     async def end_update_weights(self, **kwargs):
+        self.admission_versions.append(kwargs["weight_version"])
         self.calls.append(("end", kwargs["replay_checkpoint_dir"], kwargs["replay_weight_version"]))
         if self._end_error is not None:
             raise self._end_error
@@ -121,6 +123,7 @@ class TestDriverExportsTheSyncedVersionForTheReplay:
             ("set_weight_version", 7),
         ]
         assert not (tmp_path / "weight_v7").exists()
+        assert recorder.admission_versions == ["7"]
 
     async def test_a_failed_check_still_deletes_the_export(self, tmp_path):
         recorder = _Recorder([], end_error=RuntimeError("tensors differ"))
@@ -129,6 +132,7 @@ class TestDriverExportsTheSyncedVersionForTheReplay:
             await placement_group.update_weights(_args(tmp_path), recorder, recorder, recorder)
 
         assert not (tmp_path / "weight_v7").exists()
+        assert recorder.admission_versions == ["7"]
 
     async def test_without_the_flag_nothing_is_exported_or_replayed(self, tmp_path):
         calls: list = []
@@ -137,3 +141,4 @@ class TestDriverExportsTheSyncedVersionForTheReplay:
         await placement_group.update_weights(_args(None), recorder, recorder, recorder)
 
         assert calls == ["update_weights", ("end", None, None), ("set_weight_version", 7)]
+        assert recorder.admission_versions == ["7"]
