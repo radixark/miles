@@ -219,10 +219,15 @@ def test_rolling_push_builds_only_supported_variants_with_changed_inputs(
     git("remote", "add", "origin", str(root))
     (root / "docker/image_inputs.py").write_text((ROOT / "docker/image_inputs.py").read_text())
     workflow = yaml.safe_load((ROOT / ".github/workflows/docker-build.yml").read_text())
-    step = next(step for step in workflow["jobs"]["push-variants"]["steps"] if step.get("id") == "pick")
+    job = workflow["jobs"]["push-variants"]
+    assert job["env"] == {"BEFORE": "${{ github.event.before }}"}
+    fetch, pick = [step for step in job["steps"] if "run" in step]
+    assert fetch["env"] == {"GH_TOKEN": "${{ github.token }}"}
+    assert "github.token" not in str(pick)
+    subprocess.run(["bash", "-ec", fetch["run"]], cwd=root, check=True, env={**os.environ, "BEFORE": before})
     output = root / "output"
     subprocess.run(
-        ["bash", "-c", step["run"]],
+        ["bash", "-c", pick["run"]],
         cwd=root,
         check=True,
         env={**os.environ, "BEFORE": before, "GITHUB_REPOSITORY": github_repository, "GITHUB_OUTPUT": str(output)},

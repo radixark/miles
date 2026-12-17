@@ -70,6 +70,7 @@ TRAIN_KEYS = FORWARD_ONLY_KEYS + [
     "returns",
     "ref_log_probs",
     "rollout_log_probs",
+    "opd_reverse_kl",
     *ROLLOUT_TOPK_KEYS,
 ]
 SAMPLING_MASK_KEYS = ["rollout_sampling_mask_ids", "rollout_sampling_mask_offsets"]
@@ -238,6 +239,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
             args=self.args,
             is_primary_rank=dist.get_rank() == 0,
             compute_total_fwd_flops=self._fwd_tflops,
+            extra_metrics=self.weight_updater.pop_metrics() if self.weight_updater is not None else {},
             compute_total_train_flops=self._train_tflops,
         )
         self._heartbeat.bump()
