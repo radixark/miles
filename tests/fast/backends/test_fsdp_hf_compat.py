@@ -705,3 +705,84 @@ def test_a_per_tower_attention_mapping_keeps_the_varlen_kwargs():
         **_packed_boundaries(3, 2), attn_implementation={"text_config": "sdpa", "vision_config": "eager"}
     )
     assert "cu_seq_lens_q" in kwargs
+
+
+def _tiny_model_on_sdpa(model_type):
+    """A tiny random model for an adapter that passes no varlen kwargs on sdpa (Qwen3-VL: its text tower)."""
+    torch.manual_seed(0)
+    sizes = dict(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+    )
+    if model_type == "qwen3":
+        from transformers import Qwen3Config
+        from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
+
+        cfg, cls = Qwen3Config(**sizes), Qwen3ForCausalLM
+    elif model_type == "qwen3_moe":
+        from transformers import Qwen3MoeConfig
+        from transformers.models.qwen3_moe import Qwen3MoeForCausalLM
+
+        moe = dict(moe_intermediate_size=8, num_experts=2, num_experts_per_tok=2, decoder_sparse_step=1)
+        cfg, cls = Qwen3MoeConfig(**sizes, **moe), Qwen3MoeForCausalLM
+    elif model_type == "glm4_moe_lite":
+        from transformers import Glm4MoeLiteConfig
+        from transformers.models.glm4_moe_lite import Glm4MoeLiteForCausalLM
+
+        moe = dict(
+            moe_intermediate_size=8,
+            n_routed_experts=2,
+            num_experts_per_tok=2,
+            first_k_dense_replace=1,
+            n_shared_experts=1,
+        )
+        # its attention has as many key-value heads as attention heads, and its own head sizes
+        attention = dict(num_key_value_heads=4, qk_nope_head_dim=4, v_head_dim=8, kv_lora_rank=8)
+        cfg, cls = Glm4MoeLiteConfig(**{**sizes, **moe, **attention}), Glm4MoeLiteForCausalLM
+    else:
+        from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
+        from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextModel
+
+        cfg, cls = Qwen3VLTextConfig(**sizes), Qwen3VLTextModel
+    cfg._attn_implementation = "sdpa"
+    return cls(cfg).eval()
+
+
+@pytest.mark.parametrize("model_type", ["qwen3", "qwen3_moe", "glm4_moe_lite", "qwen3_vl"])
+def test_each_adapter_without_varlen_kwargs_on_sdpa_gives_the_same_outputs_and_keeps_documents_apart(model_type):
+    """Three packed documents and a pad tail, as the FSDP actor feeds them; the control: positions do not restart."""
+    lengths, pad = (5, 3, 4), 4
+    model = _tiny_model_on_sdpa(model_type)
+    input_ids = torch.randint(0, 64, (1, sum(lengths) + pad), generator=torch.Generator().manual_seed(1))
+    position_ids = torch.cat([*(torch.arange(n) for n in lengths), torch.zeros(pad, dtype=torch.long)]).view(1, -1)
+    inputs = dict(input_ids=input_ids, position_ids=position_ids, attention_mask=None, use_cache=False)
+    boundaries = _packed_boundaries(*lengths, pad=pad)
+    adapter = _adapter(model_type)
+
+    def outputs(**model_inputs):
+        result = model(**model_inputs)
+        return result.logits if hasattr(result, "logits") else result.last_hidden_state
+
+    with torch.no_grad():
+        before = outputs(**inputs, **adapter.packing_kwargs(**boundaries))
+        on_sdpa = outputs(**inputs, **adapter.packing_kwargs(**boundaries, attn_implementation="sdpa"))
+        alone = torch.cat(
+            [
+                outputs(input_ids=doc, position_ids=torch.arange(doc.size(1)).view(1, -1), use_cache=False)
+                for doc in input_ids[:, : sum(lengths)].split(lengths, dim=1)
+            ],
+            dim=1,
+        )
+        one_document = outputs(**{**inputs, "position_ids": torch.arange(sum(lengths) + pad).view(1, -1)})
+    assert "cu_seq_lens_q" in adapter.packing_kwargs(**boundaries)
+    assert adapter.packing_kwargs(**boundaries, attn_implementation="sdpa") == {}
+    torch.testing.assert_close(on_sdpa, before, rtol=0, atol=0)
+    torch.testing.assert_close(on_sdpa[:, : sum(lengths)], alone, rtol=1e-5, atol=1e-6)
+    first = lengths[0]
+    torch.testing.assert_close(one_document[:, :first], alone[:, :first], rtol=1e-5, atol=1e-6)  # nothing before
+    assert (one_document[:, first : sum(lengths)] - alone[:, first:]).abs().max() > 1e-2
