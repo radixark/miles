@@ -28,6 +28,7 @@ from miles.backends.training_utils.weight_update.protocol import WeightTransferP
 from miles_gpu_delta.trainer import client as gpu_delta_client
 from miles_gpu_delta.trainer import metrics as gpu_delta_metrics
 from miles_gpu_delta.trainer import session as gpu_delta_session
+from miles_gpu_delta.trainer.weights_export import GPU_DELTA_FORMAT, GpuDeltaWeightsWriter
 from miles.backends.training_utils.weight_update.protocols.utils.data_replica import get_data_replica_rank_and_size
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
 from miles.backends.training_utils.weight_update.session import set_weight_version
@@ -99,6 +100,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
     supports_partial_target = True
     # The receivers' base is the GPU tensors patched in place, which a new sender's stream does not know.
     supports_sender_failover = False
+    engine_weights_formats = (GPU_DELTA_FORMAT,)
 
     @classmethod
     def validate_args(cls, args):
@@ -690,7 +692,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
         """Compress the captured target, committing a snapshot cache only after all owners succeed."""
         if self._recovery_step == source_step:
             return
-        # Eval/checkpoint capture can be retried. On peer failure every rank must
+        # An engine weights export can be retried. On peer failure every rank must
         # retain the prior cache identity. FT activation instead drains HTTP first.
         with _collective_phase("snapshot compression") if collective else nullcontext():
             started = time.monotonic()
@@ -744,6 +746,23 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             self._after_write(directory, self.rollout_engines)
             self._recovery_publication = descriptor
         return self._recovery_publication
+
+    def engine_weights_writer(self, export_dir, format):
+        assert format == GPU_DELTA_FORMAT, format
+        return GpuDeltaWeightsWriter(self, export_dir)
+
+    def publish_committed_weights(self, directory):
+        """Write the committed weights into ``directory`` as one publication against the anchor, which an engine
+        started from --hf-checkpoint applies; the same bytes a replacement engine's recovery uses."""
+        if self._uncommitted:
+            raise RuntimeError("Cannot export GPU-delta weights during incomplete activation")
+        # the updater closes the writer only after finalize committed this update
+        assert self._snapshot_step is not None, "no committed GPU-delta update to export"
+        self._cache_recovery_payload(self._snapshot, self._snapshot_step, collective=True)
+        descriptor = self._publish_recovery(directory, self._publication_version)
+        _on_root(lambda: gpu_delta_publication.write_checkpoint_ready(directory, descriptor), broadcast_value=False)
+        # No rollout engine reads it, so the hook gets no readers.
+        self._after_write(directory, ())
 
     def _activate_subset(self, publication, engine_ids, weight_version, pause_mode=None):
         selected = set(engine_ids)

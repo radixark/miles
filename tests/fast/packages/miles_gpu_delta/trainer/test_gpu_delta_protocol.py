@@ -763,6 +763,40 @@ def test_healthy_updates_skip_recovery_encoding(tmp_path, single_rank, monkeypat
     assert not (protocol._stream_dir / "recovery_v000002").exists()
 
 
+def test_engine_weights_export_publishes_committed_weights_against_the_anchor(tmp_path, single_rank, monkeypatch):
+    protocol = _ready_protocol(tmp_path, monkeypatch)
+
+    async def activate(clients, cohort, publication, weight_version=None, **options):
+        return _activation_result(cohort)
+
+    monkeypatch.setattr(gpu_delta.gpu_delta_session, "activate_publication", activate)
+    assert gpu_delta.UpdateWeightFromGpuDelta.engine_weights_formats == ("gpu-delta",)
+    for version, values in ((1, [5, 6, 7, 8]), (2, [9, 10, 11, 12])):
+        assert protocol.begin_sync(version, _buckets)
+        protocol.send_bucket([("w", torch.tensor(values, dtype=torch.uint8))])
+        protocol.after_base_weights()
+        protocol.finalize(version)
+    export_dir = tmp_path / "weights" / "step_2"
+    writer = protocol.engine_weights_writer(export_dir, "gpu-delta")
+    assert not writer.consumes_buckets
+    writer.close()
+    export = writer.poll(wait=True)
+    assert (export.state, export.format, export.error) == ("saved", "gpu-delta", None)
+    assert export.files == {"manifest.json": "manifest.json", "READY.json": "READY.json"}
+    manifest = json.loads((export_dir / "manifest.json").read_text())
+    # Relative to the anchor, not to the previous update: an engine started from --hf-checkpoint applies it.
+    assert (manifest["base_version"], manifest["target_version"]) == (0, 2)
+    assert (export_dir / "owner-00000.bin").read_bytes() == bytes(b ^ t for b, t in zip((1, 2, 3, 4), (9, 10, 11, 12)))
+    assert json.loads((export_dir / "READY.json").read_text())["manifest_sha256"]
+    # The live stream is untouched: no recovery publication, and the next update still rolls from step 2.
+    assert not (protocol._stream_dir / "recovery_v000002").exists()
+    assert protocol._snapshot["w"].tolist() == [9, 10, 11, 12] and protocol._publication_version == 2
+
+    failed = protocol.engine_weights_writer(tmp_path / "weights" / "step_3", "gpu-delta")
+    failed.close(failed=RuntimeError("update stopped"))
+    assert failed.poll(wait=True).state == "failed" and not (tmp_path / "weights" / "step_3").exists()
+
+
 @pytest.mark.parametrize("recovery_fails", [False, True], ids=["recovered", "failed-recovery"])
 def test_replacement_engine_gets_an_anchor_relative_recovery(tmp_path, single_rank, monkeypatch, recovery_fails):
     model_version = 42
