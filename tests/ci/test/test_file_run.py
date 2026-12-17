@@ -532,6 +532,15 @@ def test_main_fails_closed_on_an_unregistered_file(monkeypatch, tmp_path, capsys
     assert "::error::" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("ref", ["refs/heads/main", "refs/heads/feature", "refs/tags/main", "refs/heads/Main"])
+def test_file_run_requires_default_branch_before_checkout(ref):
+    workflow = yaml.safe_load((Path(__file__).parents[3] / ".github/workflows/run-ci-file.yml").read_text())
+    guard = workflow["jobs"]["announce-file-run"]["steps"][0]
+    assert guard["env"]["DEFAULT_BRANCH"] == "${{ github.event.repository.default_branch }}"
+    result = subprocess.run(["bash", "-c", guard["run"]], env={"GITHUB_REF": ref, "DEFAULT_BRANCH": "main"})
+    assert result.returncode == (0 if ref == "refs/heads/main" else 1)
+
+
 def test_target_workflow_keeps_orchestration_trusted_and_checks_out_exact_head() -> None:
     """Resolved file jobs preserve trust boundaries and use the snapshot-aware CUDA entrypoint."""
     root = Path(__file__).parents[3]
@@ -553,22 +562,22 @@ def test_target_workflow_keeps_orchestration_trusted_and_checks_out_exact_head()
     assert "secrets: inherit" not in workflow
     assert "CI_APP_PRIVATE_KEY" not in workflow
     assert (
-        "NEON_DATABASE_URL: ${{ needs.resolve-file-run.outputs.head_is_fork != 'true' && secrets.NEON_DATABASE_URL || '' }}"
+        "NEON_DATABASE_URL: ${{ needs.resolve-file-run.outputs.same_repo == 'true' && secrets.NEON_DATABASE_URL || '' }}"
     ) in workflow
     assert "NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}" not in workflow
-    # Fork-ness comes from the live PR, and fork heads run without repository
-    # secrets, matching the pr-test fork policy.
-    assert "head_is_fork: ${{ steps.head-repo.outputs.head_is_fork }}" in workflow
+    assert "FILE_RUN_HEAD_SHA: ${{ inputs.head_sha }}" in workflow
+    assert "same_repo: ${{ steps.announce.outputs.same_repo }}" in workflow
+    assert "same_repo: ${{ needs.announce-file-run.outputs.same_repo }}" in workflow
     assert (
-        "WANDB_API_KEY: ${{ needs.resolve-file-run.outputs.head_is_fork != 'true' && secrets.WANDB_API_KEY || '' }}"
+        "WANDB_API_KEY: ${{ needs.resolve-file-run.outputs.same_repo == 'true' && secrets.WANDB_API_KEY || '' }}"
     ) in workflow
     rocm = workflow.split("  run-rocm-file:\n", 1)[1].split("  run-cpu-file:\n", 1)[0]
     assert (
-        "AMD_WANDB_API_KEY: ${{ needs.resolve-file-run.outputs.head_is_fork != 'true' && secrets.AMD_WANDB_API_KEY || '' }}"
+        "AMD_WANDB_API_KEY: ${{ needs.resolve-file-run.outputs.same_repo == 'true' && secrets.AMD_WANDB_API_KEY || '' }}"
     ) in rocm
     assert "secrets.WANDB_API_KEY" not in rocm
     assert (
-        "HF_TOKEN: ${{ needs.resolve-file-run.outputs.head_is_fork != 'true' && secrets.HF_TOKEN || '' }}"
+        "HF_TOKEN: ${{ needs.resolve-file-run.outputs.same_repo == 'true' && secrets.HF_TOKEN || '' }}"
     ) in workflow
     assert "WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}" not in workflow
     assert "HF_TOKEN: ${{ secrets.HF_TOKEN }}" not in workflow
@@ -599,11 +608,11 @@ def test_target_workflow_keeps_orchestration_trusted_and_checks_out_exact_head()
     assert "queue: max" in rocm_job
     assert "inputs.hw == 'rocm' && '-rocm' || ''" in workflow
     assert "FILE_RUN_ROCM_TIMEOUT: ${{ needs.resolve-file-run.outputs.rocm_timeout }}" in report_job
-    assert "withhold_runner_secrets: ${{ needs.resolve-file-run.outputs.head_is_fork == 'true' }}" in rocm_job
+    assert "withhold_runner_secrets: ${{ needs.resolve-file-run.outputs.same_repo != 'true' }}" in rocm_job
     assert "num_gpus: ${{ fromJSON(needs.resolve-file-run.outputs.num_gpus) }}" in rocm_job
     assert "execute_command: ${{ needs.resolve-file-run.outputs.execute_command }}" in rocm_job
     assert "execute_command: ${{ steps.resolve.outputs.execute_command }}" in workflow
-    assert "if: always()" in report_job
+    assert "if: always() && needs.announce-file-run.result == 'success'" in report_job
     assert "pytest '${{ inputs.test_file }}' -v -x" in workflow
     # CPU wraps pytest in the file timeout; CUDA hands the resolver's run_suite command the
     # timeout, whose per-file timer covers only the test, as in stage runs.
