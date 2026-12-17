@@ -91,6 +91,23 @@ def test_tpu_launcher_fp8_flags_wire_engine_and_trainer_and_reject_mismatched_tr
     assert captured_train_envs[-1]["SGLANG_ADMIN_API_KEY"] == "tpu-admin-secret"
 
 
+def test_score_centering_requests_matching_engine_and_trainer_settings(monkeypatch):
+    backend = MagicMock()
+    monkeypatch.setattr(ScriptArgs, "create_backend", lambda self: backend)
+    model = TitanTpuModel(name="Qwen3-4B", titan_model_name="qwen3", titan_model_flavor="4B")
+    args = ScriptArgs(score_centering=True)
+    serve_sglang(args, model)
+    assert "--enable-fp32-lm-head " in backend.exec_command_cpu.call_args.args[0]
+    execute_train(args, model, launcher_file="run_qwen3_4b_torchtitan.py")
+    flags = backend.execute_train.call_args.kwargs["train_args"]
+    assert "--loss-type score_centering --rollout-top-logprobs-num 128 " in flags
+    assert "--compile-warmup " not in flags
+    with pytest.raises(ValueError, match="--true-on-policy"):
+        ScriptArgs(score_centering=True, true_on_policy=True)
+    with pytest.raises(ValueError, match="--opd"):
+        ScriptArgs(score_centering=True, opd=True)
+
+
 def test_tpu_launcher_refuses_opd_for_a_model_without_an_opd_eval_grader(monkeypatch):
     monkeypatch.setattr(ScriptArgs, "create_backend", lambda self: MagicMock())
     qwen35 = Qwen35ScriptArgs(model_name="Qwen3.5-2B", opd=True)
