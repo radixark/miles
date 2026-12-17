@@ -61,7 +61,7 @@ class _DataIterator:
 
 
 class _Provider(TorchNativeTrainRayActor):
-    def __init__(self):
+    def __init__(self, *, skip_actor_forward_only: bool = False):
         self.args = SimpleNamespace(
             micro_batch_size=1,
             offload_train=False,
@@ -73,6 +73,7 @@ class _Provider(TorchNativeTrainRayActor):
             use_sampling_support_replay=False,
             score_untrained_samples=False,
             save_debug_train_data=None,
+            skip_actor_forward_only=skip_actor_forward_only,
         )
         self.model_parts = [MagicMock()]
         self.optimizers = [object()]
@@ -168,6 +169,48 @@ def test_the_rollout_step_runs_ref_then_actor_then_optimizer_under_the_right_sta
     assert step["steps"] == [actor.runner]
     assert rollout_data == {"ref_log_probs": [1], "log_probs": [1], "adv": True}
     assert step["replay"].attach.call_args.kwargs["align"] is actor.align_token_side_channel
+
+
+def test_skip_actor_forward_only_drops_actor_log_probs_and_keeps_ref_and_replay(step):
+    """Skipping the actor pass keeps ref scoring, replay attachment, advantage computation, and training."""
+    actor = _Provider(skip_actor_forward_only=True)
+    actor.ref_runner = object()
+    actor._ref_context = lambda: _recording(step["stages"], "ref")
+    rollout_data = {}
+
+    actor._train_core(rollout_id=3, rollout_data=rollout_data)
+
+    assert step["stages"] == [
+        "attach",
+        "enter:fallthrough",
+        "enter:ref",
+        "exit:ref",
+        "exit:fallthrough",
+        "enter:replay_backward",
+        "exit:replay_backward",
+    ]
+    assert step["log_probs"] == [(actor.ref_runner, "ref_")]
+    assert step["steps"] == [actor.runner]
+    assert rollout_data == {"ref_log_probs": [1], "adv": True}
+
+
+def test_skip_actor_forward_only_rejects_multiple_optimizer_steps(step, monkeypatch):
+    monkeypatch.setattr(
+        base_module, "get_data_iterator", lambda args, parts, data, max_samples_per_microbatch: ([object()], [1, 1])
+    )
+    actor = _Provider(skip_actor_forward_only=True)
+
+    with pytest.raises(AssertionError, match="--skip-actor-forward-only requires 1 optimizer step, got 2"):
+        actor._train_core(rollout_id=0, rollout_data={})
+
+
+def test_skip_actor_forward_only_rejects_prepopulated_actor_log_probs(step):
+    actor = _Provider(skip_actor_forward_only=True)
+
+    with pytest.raises(
+        AssertionError, match="--skip-actor-forward-only requires rollout data without actor log probs"
+    ):
+        actor._train_core(rollout_id=0, rollout_data={"log_probs": [torch.zeros(2)]})
 
 
 @pytest.mark.parametrize("dumps_train_data", [True, False])
@@ -322,9 +365,10 @@ def _train_one_dp_rank(rank: int, world_size: int, port: int) -> None:
     assert logged_losses[2:] == pytest.approx([first.item() / 3, last.item() / 2])
 
 
-def test_the_compile_warmup_runs_the_step_passes_but_leaves_the_weights_logs_and_timers_alone(step, monkeypatch):
+@pytest.mark.parametrize("skip", [False, True])
+def test_compile_warmup_preserves_weights_logs_and_timers(step, monkeypatch, skip):
     """--compile-warmup runs a real step's passes on a synthetic shard, and rollout 0 still trains from the same state."""
-    actor = _Provider()
+    actor = _Provider(skip_actor_forward_only=skip)
     actor.ref_runner = object()
     actor._ref_context = lambda: _recording(step["stages"], "ref")
     actor.runner = MagicMock()
@@ -356,7 +400,10 @@ def test_the_compile_warmup_runs_the_step_passes_but_leaves_the_weights_logs_and
     log_train_step.assert_not_called()
     # the gradients are zeroed before the step and freed after it
     assert actor.runner.zero_grad.call_count == 2
-    assert step["log_probs"] == [(actor.ref_runner, "ref_"), (actor.runner, "")]
+    expected = [(actor.ref_runner, "ref_")]
+    if not skip:
+        expected.append((actor.runner, ""))
+    assert step["log_probs"] == expected
     assert Timer().timers == {"train_wait": 1.0}
 
 

@@ -2399,6 +2399,8 @@ def _resolve_skip_actor_forward_only(args) -> bool:
 def _compute_unrequested_skip_blockers(args) -> list[str]:
     """What keeps the pass in a run that did not ask to skip it, beyond what rejects an explicit request."""
     blockers = []
+    if args.train_backend == "torchtitan":
+        blockers.append("TorchTitan requires an explicit --skip-actor-forward-only")
     if args.debug_rollout_only:
         blockers.append("a rollout-only run has no trainer, so no pass to skip")
     # An explicit request trusts the rollout to fill one step and asserts it in the trainer; nobody asked here.
@@ -2425,24 +2427,19 @@ def _compute_unrequested_skip_blockers(args) -> list[str]:
 def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
     """Why these arguments cannot skip the actor's forward-only pass; empty when they can."""
     option = "--skip-actor-forward-only"
-    if args.train_backend != "megatron":
-        # the options below are megatron's, so other backends are not asked about them
-        return [f"{option} only supports --train-backend megatron"]
+    if args.train_backend not in ("megatron", "torchtitan"):
+        return [f"{option} only supports --train-backend megatron or torchtitan"]
     blockers = []
     if args.loss_type != "policy_loss":
         blockers.append(f"{option} only supports --loss-type policy_loss")
     if not args.compute_advantages_and_returns:
         blockers.append(f"{option} requires actor advantage computation")
 
-    incompatible_options = [
-        name
-        for name, enabled in (
-            ("--keep-old-actor", args.keep_old_actor),
-            ("--kl-coef", args.kl_coef != 0),
-            ("--use-opd", args.use_opd),
+    megatron_checks = ()
+    if args.train_backend == "megatron":
+        megatron_checks = (
             ("--hidden-dropout", args.hidden_dropout != 0),
             ("--attention-dropout", args.attention_dropout != 0),
-            ("--lora-dropout", args.lora_dropout != 0),
             ("--moe-input-jitter-eps", args.moe_input_jitter_eps not in (None, 0)),
             ("--moe-router-force-load-balancing", args.moe_router_force_load_balancing),
             ("--moe-router-force-biased", args.moe_router_force_biased is not None),
@@ -2450,6 +2447,15 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
                 "--moe-router-load-balancing-type sinkhorn",
                 "sinkhorn" in (args.moe_router_load_balancing_type or ()),
             ),
+        )
+    incompatible_options = [
+        name
+        for name, enabled in (
+            ("--keep-old-actor", args.keep_old_actor),
+            ("--kl-coef", args.kl_coef != 0),
+            ("--use-opd", args.use_opd),
+            *megatron_checks,
+            ("--lora-dropout", args.lora_dropout != 0),
             ("--use-rollout-entropy", args.use_rollout_entropy),
             # only the forward-only pass scores the rows left out of training
             ("--score-untrained-samples", args.score_untrained_samples),
