@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from argparse import Namespace
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -40,6 +41,7 @@ from miles.utils.context_lock import ContextLock
 from miles.utils.init_once import InitState
 from miles.utils.test_utils.fault_injector.models import FaultHookName
 from miles.utils.workers.types import DeployComponent, DeploymentIdentity
+from miles.utils.workers.worker_handle import WorkerUnreachableError
 from miles.utils.workers.worker_spec import HostAndPort
 
 
@@ -1006,6 +1008,27 @@ class TestNonGpuPlacementGroups:
         assert non_gpu_calls == [expected_call]
 
 
+class _OwnTaskHandle:
+    """Like a worker handle: a call runs in a task of its own, so it finishes although its caller was cancelled."""
+
+    def __init__(self, worker: object, *, on_return: Callable[[str], None] = lambda method_name: None) -> None:
+        self._worker = worker
+        self._on_return = on_return
+
+    def __getattr__(self, method_name: str):
+        method = getattr(self._worker, method_name)
+
+        async def _run(*args, **kwargs):
+            result = await method(*args, **kwargs)
+            self._on_return(method_name)
+            return result
+
+        async def _call(*args, **kwargs):
+            return await asyncio.shield(asyncio.ensure_future(_run(*args, **kwargs)))
+
+        return _call
+
+
 class TestUpdateWeights:
     def _fakes(self, *, weight_version: int | None):
         actor_model = MagicMock()
@@ -1237,6 +1260,94 @@ class TestUpdateWeights:
         inference_controller.abort_update_weights.assert_awaited_once_with()
         inference_controller.end_update_weights.assert_not_awaited()
         rollout_executor.set_weight_version.assert_not_awaited()
+
+    @staticmethod
+    def _controller() -> InferenceController:
+        return InferenceController(SimpleNamespace(colocate=False), engine_provider=None, router_providers=[])
+
+    async def test_a_script_cancelled_as_the_window_opens_can_still_dispose_the_controller(self):
+        """The controller opened the window for a script that never heard the answer, so nobody will end it."""
+        from miles.ray.placement_group import update_weights
+
+        def cancel_the_script_once_the_window_is_open(method_name: str) -> None:
+            if method_name == "start_update_weights":
+                script.cancel()
+
+        controller = self._controller()
+        handle = _OwnTaskHandle(controller, on_return=cancel_the_script_once_the_window_is_open)
+        actor_model, rollout_executor = self._fakes(weight_version=7)
+        script = asyncio.create_task(update_weights(self._args(), actor_model, rollout_executor, handle))
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(script, timeout=1)
+
+        actor_model.update_weights.assert_not_awaited()
+        # the script sends no abort: it cannot tell whether a window that is open now is its own
+        assert controller.context_lock.locked
+        await asyncio.wait_for(controller.dispose(), timeout=1)
+        assert not controller.context_lock.locked
+
+    async def test_an_end_call_that_never_reaches_the_controller_does_not_wedge_its_dispose(self):
+        """Only the script knows its end call was lost, and all it does next is dispose the controller."""
+        from miles.ray.placement_group import update_weights
+
+        controller = self._controller()
+        handle = _OwnTaskHandle(controller)
+        handle.end_update_weights = AsyncMock(side_effect=WorkerUnreachableError("end_update_weights submit failed"))
+        actor_model, rollout_executor = self._fakes(weight_version=7)
+
+        with pytest.raises(WorkerUnreachableError, match="end_update_weights submit failed"):
+            await asyncio.wait_for(update_weights(self._args(), actor_model, rollout_executor, handle), timeout=1)
+
+        rollout_executor.set_weight_version.assert_not_awaited()
+        assert controller.context_lock.locked
+        await asyncio.wait_for(controller.dispose(), timeout=1)
+        assert not controller.context_lock.locked
+
+    async def test_a_cancelled_start_leaves_the_window_of_another_update_open(self):
+        """An abort names no update: sent for a start that still waited, it would end the update that is running."""
+        from miles.ray.placement_group import update_weights
+
+        async def let_the_other_tasks_run() -> None:
+            for _ in range(10):
+                await asyncio.sleep(0)
+
+        syncing, synced = asyncio.Event(), asyncio.Event()
+
+        async def sync_until_told(**kwargs) -> WeightUpdateOutput:
+            syncing.set()
+            await synced.wait()
+            return first_output
+
+        controller = self._controller()
+        handle = _OwnTaskHandle(controller)
+        first_actor, rollout_executor = self._fakes(weight_version=7)
+        first_output = first_actor.update_weights.return_value
+        first_actor.update_weights = AsyncMock(side_effect=sync_until_told)
+        second_actor, _ = self._fakes(weight_version=8)
+
+        first = asyncio.create_task(update_weights(self._args(), first_actor, rollout_executor, handle))
+        await asyncio.wait_for(syncing.wait(), timeout=1)
+        # waits for the window ahead of the second update's start, so it is the first to run if the window closes
+        waiting_call = asyncio.create_task(controller.prepare_rollout(rollout_id=0))
+        second = asyncio.create_task(update_weights(self._args(), second_actor, rollout_executor, handle))
+        await let_the_other_tasks_run()
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(second, timeout=1)
+        await let_the_other_tasks_run()
+
+        assert not waiting_call.done()
+        assert controller.context_lock.locked
+        second_actor.update_weights.assert_not_awaited()
+
+        synced.set()
+        await asyncio.wait_for(first, timeout=1)
+        await asyncio.wait_for(waiting_call, timeout=1)
+        rollout_executor.set_weight_version.assert_awaited_once_with(7, trainer_model_id=None)
+        # the second update's start, which nobody waits for any more, opens its own window now: dispose closes it
+        await asyncio.wait_for(controller.dispose(), timeout=1)
+        assert not controller.context_lock.locked
 
 
 def _make_trainer_handle(

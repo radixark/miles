@@ -14,6 +14,7 @@ import httpx
 import pytest
 from tests.fast.ray.rollout.conftest import make_serving_registry
 
+from miles.ray.rollout import inference_controller as inference_controller_module
 from miles.ray.rollout.inference_controller import InferenceController
 from miles.ray.rollout.rollout_executor import RolloutExecutor
 from miles.ray.rollout.rollout_server import RolloutServer
@@ -33,7 +34,7 @@ from miles.utils.workers.rpc.client.handle import RpcWorkerHandle
 from miles.utils.workers.rpc.client.misc import ServerRestartedError
 from miles.utils.workers.rpc.common.metadata import collect_rpc_method_specs
 from miles.utils.workers.rpc.server.app import create_rpc_app
-from miles.utils.workers.worker_handle import WorkerUnreachableError
+from miles.utils.workers.worker_handle import WorkerStillBusyError, WorkerUnreachableError
 from miles.utils.workers.worker_spec import NamedHostAndPorts
 
 _TRAINER_ID = "policy_a-actor"
@@ -828,6 +829,87 @@ class TestAnInterruptedWeightUpdateIsDrainedBeforeTakeOver:
         with controller._init_once.guarding():
             pass
         return controller
+
+    @staticmethod
+    def _controller_without_engines(monkeypatch: pytest.MonkeyPatch) -> InferenceController:
+        """A real controller of a run that starts no engine: its init builds no server, so it has no cell."""
+        monkeypatch.setattr(inference_controller_module, "configure_logger", lambda *args, **kwargs: None)
+        monkeypatch.setattr(inference_controller_module.observers, "start_process", lambda name: None)
+        args = SimpleNamespace(starts_inference_engines=False, colocate=False)
+        return InferenceController(args, engine_provider=None, router_providers=[])
+
+    async def test_dispose_ends_a_window_and_a_start_queued_behind_it_and_the_next_script_takes_over(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A multi-policy script leaves with the window of one update open and the start of another queued behind
+        it. Its dispose must end both, and the script that takes the controller over then opens its own window."""
+        monkeypatch.setattr(rpc_handle_module, "_IDLE_POLL_INTERVAL_SECONDS", 0.02)
+        controller = self._controller_without_engines(monkeypatch)
+
+        async with _handle_onto_running_worker(controller, InferenceController) as handle:
+            # the script that leaves: a cold start, the window of one update, and the start of a second update
+            await init_or_reset_inference_controller(handle, args=_BROADCAST_ARGS, trainers=[])
+            await handle.start_update_weights()
+            await handle.submit_without_result("start_update_weights")
+            with pytest.raises(WorkerStillBusyError):
+                await handle.wait_idle(timeout=0.1)
+
+            await asyncio.wait_for(handle.dispose(), timeout=2)
+            await handle.wait_idle(timeout=2)
+            assert not controller.context_lock.locked
+
+            # the script that takes over
+            await init_or_reset_inference_controller(handle, args=_BROADCAST_ARGS, trainers=[])
+            await handle.start_update_weights()
+            window_open = controller.context_lock.locked
+            await handle.end_update_weights(snapshot_cell_id_to_hashes={}, failed_cell_ids=[])
+
+            assert window_open
+            assert not controller.context_lock.locked
+
+    async def test_a_controller_without_cells_is_taken_over_after_its_script_disposed_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A run that starts no engine has no cell to wait for, so a script can take over the controller that the
+        script before it disposed. It then opens and ends its update windows, as the script before it did."""
+        controller = self._controller_without_engines(monkeypatch)
+
+        async with _handle_onto_running_worker(controller, InferenceController) as handle:
+            # the first script: a cold start, one weight update, and its Disposer on the way out
+            await init_or_reset_inference_controller(handle, args=_BROADCAST_ARGS, trainers=[])
+            await handle.start_update_weights()
+            await handle.end_update_weights(snapshot_cell_id_to_hashes={}, failed_cell_ids=[])
+            await asyncio.wait_for(handle.dispose(), timeout=2)
+
+            # the script that takes over
+            await init_or_reset_inference_controller(handle, args=_BROADCAST_ARGS, trainers=[])
+            await handle.start_update_weights()
+            window_open = controller.context_lock.locked
+            await handle.end_update_weights(snapshot_cell_id_to_hashes={}, failed_cell_ids=[])
+
+            assert window_open
+            assert not controller.context_lock.locked
+
+    async def test_a_controller_disposed_before_its_init_opens_windows_for_the_script_that_initializes_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A script that fails before the controller's init still disposes the controller. The next script
+        initializes it and makes no take-over call, so that dispose must leave the update windows as they were."""
+        controller = self._controller_without_engines(monkeypatch)
+
+        async with _handle_onto_running_worker(controller, InferenceController) as handle:
+            # the first script fails before it initializes the controller; its Disposer still disposes the controller
+            await asyncio.wait_for(handle.dispose(), timeout=2)
+            assert not await handle.is_initialized()
+
+            # the next script: a cold start
+            await init_or_reset_inference_controller(handle, args=_BROADCAST_ARGS, trainers=[])
+            await handle.start_update_weights()
+            window_open = controller.context_lock.locked
+            await handle.end_update_weights(snapshot_cell_id_to_hashes={}, failed_cell_ids=[])
+
+            assert window_open
+            assert not controller.context_lock.locked
 
     async def test_take_over_releases_the_orphaned_lock_only_after_every_transfer_finishes(self) -> None:
         """A surviving trainer must finish its transfer before the new script unlocks inference."""

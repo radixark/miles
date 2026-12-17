@@ -254,6 +254,23 @@ class _TickingCell:
         self.tick_count += 1
 
 
+class _GatedInitCell:
+    """A colocated cell whose engine is up as soon as its init, held back by the gate, returns."""
+
+    def __init__(self, init_gate: asyncio.Event):
+        self.is_errored = False
+        self.is_uninitialized = True
+        self.is_pending_weights_or_serving = False
+        self.init_started = asyncio.Event()
+        self._init_gate = init_gate
+
+    async def init(self) -> None:
+        self.init_started.set()
+        await self._init_gate.wait()
+        self.is_uninitialized = False
+        self.is_pending_weights_or_serving = True
+
+
 class _RecordingEvalFleet:
     def __init__(self, args: Namespace, *, srv):
         self.args = args
@@ -886,6 +903,45 @@ class TestUpdateWeightsLockWindow:
             await asyncio.create_task(controller.abort_update_weights())
             assert controller.context_lock.locked
             assert controller.context_lock.held_in_current_context
+
+    @staticmethod
+    def _disposable_controller(srv: _RecordingServer, **arg_overrides: Any) -> InferenceController:
+        controller = InferenceController(
+            make_args(**arg_overrides), engine_provider=_FakeWorkerProvider([]), router_providers=[]
+        )
+        controller.servers = {"default": srv}
+        return controller
+
+    async def test_dispose_closes_a_window_its_script_left_open(self) -> None:
+        """The script disposes the controller as it leaves, so nobody is left to end the update dispose waits for."""
+        srv = _RecordingServer()
+        controller = self._disposable_controller(srv)
+        await controller.start_update_weights()
+
+        await asyncio.wait_for(controller.dispose(), timeout=1)
+
+        assert srv.dispose_count == 1
+        assert not controller.context_lock.locked
+
+    async def test_dispose_is_not_wedged_by_a_window_that_opens_while_it_waits(self) -> None:
+        """A script cancelled while its update starts disposes at once, and the start still finishes afterwards."""
+        init_gate = asyncio.Event()
+        cell = _GatedInitCell(init_gate)
+        srv = _RecordingServer({"engine-0": cell})
+        controller = self._disposable_controller(srv, colocate=True)
+
+        starting = asyncio.create_task(controller.start_update_weights())
+        await asyncio.wait_for(cell.init_started.wait(), timeout=1)
+        disposing = asyncio.create_task(controller.dispose())
+        await asyncio.sleep(0)
+        assert not disposing.done()
+        init_gate.set()
+
+        await asyncio.wait_for(starting, timeout=1)
+        await asyncio.wait_for(disposing, timeout=1)
+
+        assert srv.dispose_count == 1
+        assert not controller.context_lock.locked
 
     @pytest.mark.asyncio
     async def test_reconcile_waits_while_the_update_weights_window_is_open(self):

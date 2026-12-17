@@ -5,7 +5,7 @@ import functools
 import inspect
 import logging
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from types import TracebackType
 from typing import Any, NamedTuple
 
@@ -37,6 +37,7 @@ class ContextLock:
         self._generation_counter: int = 0
         self._active_generation: int | None = None
         self._detached = False
+        self._detach_disabled = False
 
     @property
     def name(self) -> str:
@@ -99,6 +100,9 @@ class ContextLock:
 
     def detach(self) -> None:
         self._assert_held_in_current_context()
+        if self._detach_disabled:
+            self.release()
+            return
         self._detached = True
         self._active_generation = None
         _held_lock.set(None)
@@ -114,6 +118,16 @@ class ContextLock:
         if self._detached:
             self.reattach()
             self.release()
+
+    @contextlib.contextmanager
+    def detach_disabled(self) -> Iterator[None]:
+        # For a caller that leaves no call to reattach: a detached lock is released, now and at each detach inside.
+        self._detach_disabled = True
+        try:
+            self.release_if_detached()
+            yield
+        finally:
+            self._detach_disabled = False
 
     def _issue_generation(self) -> int:
         self._generation_counter += 1

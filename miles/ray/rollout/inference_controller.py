@@ -146,8 +146,15 @@ class InferenceController:
     async def prepare_eval(self, model_id: str | None = None) -> None:
         await self._health_monitoring_resume(model_id)
 
-    @with_lock
+    @lock_exempt
     async def dispose(self) -> None:
+        # The script is leaving, so no call will end an update window: the open one is closed here, and a start
+        # that ends while this dispose waits for the lock opens none.
+        with self.context_lock.detach_disabled():
+            await self._dispose()
+
+    @with_lock
+    async def _dispose(self) -> None:
         if (ticker := self._ticker) is not None:
             self._ticker = None
             await ticker.dispose()
