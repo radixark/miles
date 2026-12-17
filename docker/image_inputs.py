@@ -33,6 +33,7 @@ COMMON_INPUT_GLOBS = (
     "docker/build.py",
     "docker/image_inputs.py",
     "docker/install-kube-tools.sh",
+    "docker/install_checkpoint_upload.py",
     "requirements.txt",
 )
 

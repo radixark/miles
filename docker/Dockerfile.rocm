@@ -235,6 +235,9 @@ RUN pip install "typer==0.25.1" "click==8.2.1"
 COPY docker/install-kube-tools.sh /tmp/install-kube-tools.sh
 RUN bash /tmp/install-kube-tools.sh "${TARGETARCH}" && rm -f /tmp/install-kube-tools.sh
 
+RUN --mount=type=bind,source=docker/install_checkpoint_upload.py,target=/tmp/install_checkpoint_upload.py \
+    python3 /tmp/install_checkpoint_upload.py
+
 # ====================================== Install main package ===================================
 
 # the dashboard plugin is installed only when MILES_COMMIT already has it
@@ -246,7 +249,7 @@ RUN git clone https://github.com/radixark/miles.git /root/miles && \
 
 RUN pip install /root/miles/miles/kernels/quant/int4_fake --no-build-isolation --no-deps
 
-RUN python -c "import miles.backends.fsdp_utils.actor; import miles.backends.fsdp_utils.arguments; import miles.backends.megatron_utils; print('miles backends: OK')"
+RUN python -c "import miles.backends.fsdp_utils.actor; import miles.backends.fsdp_utils.arguments; import miles.backends.megatron_utils; import miles.utils.checkpoint_service.upload.s3_store; import miles.utils.checkpoint_service.upload.gcs_store; print('miles backends: OK')"
 
 # ====================================== Install sgl-model-gateway ============================================
 # SGL_ROUTER_USE_WHEELS=1 (default): prebuilt sgl-router wheel + gateway binary; 0: build from source.
