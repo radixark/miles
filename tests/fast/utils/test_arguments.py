@@ -5712,6 +5712,19 @@ class TestPdWeightUpdateValidation:
         with pytest.raises(AssertionError):
             _check_pd_weight_update_args(self._ns(update_weight_transfer_mode=mode), sglang=self._make_pd_sglang())
 
+    def test_heterogeneous_fp8_moe_scale_formats_fail_loud_in_pd(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from miles.backends.megatron_utils import sglang as megatron_sglang_module
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(megatron_sglang_module, "should_deepgemm_weight_requant_ue8m0", lambda **_kw: True)
+        sglang = self._make_pd_sglang(
+            prefill_overrides={"quantization": "fp8", "moe_runner_backend": "deep_gemm"},
+            decode_overrides={"quantization": "fp8", "moe_runner_backend": "auto"},
+        )
+        with pytest.raises(AssertionError, match="Heterogeneous FP8 MoE scale formats"):
+            _check_pd_weight_update_args(self._ns(), sglang=sglang)
+
     def test_bf16_broadcast_packed_with_pd_passes(self) -> None:
         from miles.utils.arguments import _check_pd_weight_update_args
 
@@ -5737,6 +5750,149 @@ class TestPdWeightUpdateValidation:
         args = self._ns(update_weight_transfer_mode="disk-delta", pause_generation_mode="retract")
         assert not is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang)
         _check_pd_weight_update_args(args, sglang=frozen_pd_sglang)
+
+    @pytest.mark.parametrize(
+        "quant_cli,hf_cfg,routed_expert_format,cuda_avail,deepgemm_ue8m0,should_raise",
+        [
+            ("mxfp8", None, None, False, True, False),
+            (
+                None,
+                SimpleNamespace(
+                    quantization_config={"quant_method": "mxfp8", "weight_block_size": [128, 128]},
+                    get_text_config=lambda: SimpleNamespace(num_experts=64),
+                ),
+                None,
+                False,
+                True,
+                False,
+            ),
+            (
+                None,
+                SimpleNamespace(
+                    quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+                    get_text_config=lambda: SimpleNamespace(),
+                ),
+                None,
+                False,
+                True,
+                False,
+            ),
+            (
+                None,
+                SimpleNamespace(
+                    quantization_config={"quant_method": "fp8"},
+                    get_text_config=lambda: SimpleNamespace(num_experts=64),
+                ),
+                None,
+                False,
+                True,
+                False,
+            ),
+            (
+                "fp8",
+                SimpleNamespace(
+                    quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+                    get_text_config=lambda: SimpleNamespace(num_experts=64),
+                ),
+                "mxfp8",
+                True,
+                True,
+                False,
+            ),
+            (
+                "fp8",
+                SimpleNamespace(
+                    quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+                    get_text_config=lambda: SimpleNamespace(num_experts=64),
+                ),
+                None,
+                False,
+                True,
+                False,
+            ),
+            (
+                "fp8",
+                SimpleNamespace(
+                    quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+                    get_text_config=lambda: SimpleNamespace(num_experts=64),
+                ),
+                None,
+                True,
+                False,
+                False,
+            ),
+            (
+                "fp8",
+                SimpleNamespace(
+                    quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+                    get_text_config=lambda: SimpleNamespace(num_experts=64),
+                ),
+                None,
+                True,
+                True,
+                True,
+            ),
+        ],
+        ids=[
+            "mxfp8_cli",
+            "mxfp8_ckpt",
+            "dense_fp8",
+            "per_tensor_fp8",
+            "mxfp8_routed_experts",
+            "cpu_driver_deferred",
+            "hopper_sm90_fp32",
+            "blackwell_ue8m0",
+        ],
+    )
+    def test_fp8_moe_scale_format_gate_filters_non_ue8m0_and_non_moe_cases(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        quant_cli: str | None,
+        hf_cfg: object,
+        routed_expert_format: str | None,
+        cuda_avail: bool,
+        deepgemm_ue8m0: bool,
+        should_raise: bool,
+    ) -> None:
+        from miles.backends.megatron_utils import sglang as megatron_sglang_module
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_avail)
+        monkeypatch.setattr(
+            megatron_sglang_module, "should_deepgemm_weight_requant_ue8m0", lambda **_kw: deepgemm_ue8m0
+        )
+        if hf_cfg is not None:
+            monkeypatch.setattr(arguments_module, "load_hf_config", lambda _path: hf_cfg)
+
+        sglang = self._make_pd_sglang(
+            prefill_overrides={"quantization": quant_cli, "moe_runner_backend": "deep_gemm"},
+            decode_overrides={"quantization": quant_cli, "moe_runner_backend": "auto"},
+        )
+        args = self._ns(
+            hf_checkpoint="/fake/ckpt" if hf_cfg is not None else None,
+            rollout_routed_expert_format=routed_expert_format,
+        )
+        if should_raise:
+            with pytest.raises(AssertionError, match="Heterogeneous FP8 MoE scale formats"):
+                _check_pd_weight_update_args(args, sglang=sglang)
+        else:
+            _check_pd_weight_update_args(args, sglang=sglang)
+
+    def test_broken_hf_checkpoint_raises_loudly_when_pd_moe_runners_disagree(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        def _broken_load(_path: str) -> object:
+            raise OSError("missing config.json")
+
+        monkeypatch.setattr(arguments_module, "load_hf_config", _broken_load)
+        sglang = self._make_pd_sglang(
+            prefill_overrides={"moe_runner_backend": "deep_gemm"},
+            decode_overrides={"moe_runner_backend": "auto"},
+        )
+        with pytest.raises(OSError, match="missing config.json"):
+            _check_pd_weight_update_args(self._ns(hf_checkpoint="/broken/ckpt"), sglang=sglang)
 
     def test_replay_load_format_checks_every_actor_group(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from miles.utils.arguments import _check_weight_update_replay_load_format
