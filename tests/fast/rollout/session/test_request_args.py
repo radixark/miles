@@ -11,12 +11,14 @@ from miles.rollout.session.request_args import (
     ClientResponseIntent,
     apply_session_sampling_defaults,
     filter_turn_args,
+    fit_reply_to_max_seq_len,
     parse_chat_request,
     prepare_chat_request,
     resolve_request_args_by_config,
 )
 from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizer, extract_template_args
 from miles.utils.lora.utils import LORA_ADAPTER_NAME
+from miles.utils.output_store.plan import OUTPUT_STORE_REQUEST_KEY, REPLAY_LAYER_SPLITS_KEY
 
 
 class TestResolveRequestArgsByConfig:
@@ -60,7 +62,10 @@ class TestResolveRequestArgsByConfig:
         assert wire["return_routed_experts"] is True
         assert wire["return_indexer_topk"] is True
 
-    @pytest.mark.parametrize("field", ["input_ids", "routed_experts_start_len", "logprob_start_len", "lora_path"])
+    @pytest.mark.parametrize(
+        "field",
+        ["input_ids", "routed_experts_start_len", "routed_experts_session_key", "logprob_start_len", "lora_path"],
+    )
     def test_client_tito_control_fields_are_rejected(self, field):
         with pytest.raises(MessageValidationError, match=f"{field}="):
             resolve_request_args_by_config({field: 1}, make_session_server_config())
@@ -94,9 +99,18 @@ class TestResolveRequestArgsByConfig:
                 {"input_ids": [1], "chat_template_kwargs": "oops"}, make_session_server_config()
             )
 
-    @pytest.mark.parametrize("field", ["input_ids", "routed_experts_start_len", "logprob_start_len", "lora_path"])
+    @pytest.mark.parametrize(
+        "field",
+        ["input_ids", "routed_experts_start_len", "routed_experts_session_key", "logprob_start_len", "lora_path"],
+    )
     def test_null_control_fields_are_removed(self, field):
         wire, _ = resolve_request_args_by_config({field: None}, make_session_server_config())
+        assert field not in wire
+
+    @pytest.mark.parametrize("field", ["routed_experts_start_len", "routed_experts_session_key"])
+    def test_evaluation_drops_client_replay_fields(self, field):
+        """Evaluation never replays, so a client's replay field is dropped instead of refused."""
+        wire, _ = resolve_request_args_by_config({field: 1}, make_session_server_config(), evaluation=True)
         assert field not in wire
 
     def test_selected_lora_path_is_accepted(self):
@@ -156,6 +170,37 @@ class TestPrepareChatRequest:
         )
 
         assert prepared.body["return_sampling_mask"] is True
+
+    @pytest.mark.parametrize(
+        ("store", "routed_experts", "evaluation", "expected"),
+        [
+            (True, True, False, True),
+            (True, True, True, False),
+            (True, False, False, False),
+            (False, True, False, False),
+        ],
+        ids=["training-replay", "evaluation", "no-replay-field", "switch-off"],
+    )
+    def test_the_output_store_follows_the_launch_and_replaces_the_client_value(
+        self, store, routed_experts, evaluation, expected
+    ):
+        config = make_session_server_config(
+            use_rollout_routing_replay=routed_experts,
+            output_store_backend_config={"master_server_address": "unused"} if store else None,
+            replay_layer_splits=[12, 24, 36],
+        )
+
+        prepared = prepare_chat_request(
+            {OUTPUT_STORE_REQUEST_KEY: not expected, REPLAY_LAYER_SPLITS_KEY: [5]},
+            self._tito(),
+            config=config,
+            turn_args=None,
+            evaluation=evaluation,
+        )
+
+        assert prepared.body.get(OUTPUT_STORE_REQUEST_KEY, False) is expected
+        # The run's pipeline layout owns the splits, sent only with the store.
+        assert prepared.body.get(REPLAY_LAYER_SPLITS_KEY) == ([12, 24, 36] if expected else None)
 
     def test_bounded_request_requires_session_sampling_replay(self):
         with pytest.raises(MessageValidationError, match="bounded training-request sampling"):
@@ -380,3 +425,26 @@ def test_parse_chat_request_rejects_invalid_json(body):
 def test_parse_chat_request_preserves_unicode_and_empty_body():
     assert parse_chat_request(b"") == {}
     assert parse_chat_request(rb'{"content":"\u4f60\u597d \ud83d\ude00"}') == {"content": "你好 😀"}
+
+
+class TestFitReplyToMaxSeqLen:
+    @pytest.mark.parametrize(
+        "request_args, max_seq_len, expected",
+        [
+            ({"max_tokens": 100_000}, None, {"max_tokens": 100_000}),
+            ({"max_tokens": 1_000}, 32_768, {"max_tokens": 1_000}),
+            ({"max_tokens": 32_768}, 32_768, {"max_tokens": 2_768}),
+            ({}, 32_768, {"max_tokens": 2_768}),
+            ({"max_completion_tokens": 5_000}, 32_768, {"max_completion_tokens": 2_768}),
+            ({"max_tokens": 8_000, "min_tokens": 4_000}, 32_768, {"max_tokens": 2_768, "min_tokens": 2_768}),
+            ({"max_tokens": 8_000, "min_tokens": 100}, 32_768, {"max_tokens": 2_768, "min_tokens": 100}),
+        ],
+    )
+    def test_the_reply_cap_fits_the_room_left(self, request_args, max_seq_len, expected):
+        fit_reply_to_max_seq_len(request_args, prompt_len=30_000, max_seq_len=max_seq_len)
+        assert request_args == expected
+
+    def test_a_prompt_that_leaves_no_room_is_refused_with_a_context_length_error(self):
+        with pytest.raises(MessageValidationError, match="Please reduce the length of the input messages") as e:
+            fit_reply_to_max_seq_len({"max_tokens": 10}, prompt_len=32_768, max_seq_len=32_768)
+        assert e.value.status_code == 400

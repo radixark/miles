@@ -95,6 +95,32 @@ async def retry_until_deadline(
             delay = min(delay * backoff_factor, max_delay)
 
 
+def retry_until_deadline_sync(
+    fn: Callable[[], _T],
+    *,
+    total_seconds: float,
+    retry_if: Callable[[Exception], bool],
+    interval_seconds: float = _DEFAULT_INITIAL_DELAY,
+) -> _T:
+    # The window opens at the first retryable failure, not at the call: one attempt can block longer than the
+    # whole window, and the retry after it is the one that sees the failure's cause already resolved.
+    deadline: float | None = None
+    while True:
+        try:
+            return fn()
+        except Exception as error:
+            if not retry_if(error):
+                raise
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + total_seconds
+            remaining = deadline - now
+            if remaining <= 0:
+                raise
+            logger.warning("Operation failed; retrying within %.1fs", remaining, exc_info=True)
+            time.sleep(min(interval_seconds, remaining))
+
+
 async def _run_attempt(fn: Callable[[float], Awaitable[_T]], *, remaining: float, attempt_seconds: float | None) -> _T:
     if attempt_seconds is None:
         return await fn(remaining)

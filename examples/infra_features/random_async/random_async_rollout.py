@@ -34,12 +34,12 @@ import threading
 import time
 
 import numpy as np
-import pybase64
 from random_async_sglang_metrics import SGLangMetricsReporter, record_agent_request
 
 from miles.rollout.data_source import DataSource
 from miles.utils.async_utils import run
 from miles.utils.http_utils import post as http_post
+from miles.utils.routed_experts import decode_routed_experts
 from miles.utils.types import Sample, WeightVersionsPerCall
 
 logger = logging.getLogger(__name__)
@@ -70,11 +70,8 @@ def _decode_routed_experts(args, encoded: str, token_count: int, start_len: int 
     row_count = token_count - 1 - start_len
     if row_count < 0:
         raise ValueError(f"routed_experts_start_len={start_len} exceeds token_count - 1 ({token_count - 1})")
-    return np.frombuffer(pybase64.b64decode(encoded.encode("ascii")), dtype=np.int32).reshape(
-        row_count,
-        args.num_layers,
-        args.moe_router_topk,
-    )
+    rows = decode_routed_experts(encoded, row_count, args.num_layers)
+    return rows.reshape(row_count, args.num_layers, args.raw_megatron.base_args["moe_router_topk"])
 
 
 async def _generate_one_random_sample(args, sample: Sample) -> Sample:
@@ -94,7 +91,7 @@ async def _generate_one_random_sample(args, sample: Sample) -> Sample:
     turns = 0
     perfect_cacheable_prefix_len = 0
     sticky_dp_rank = sample.index % args.rollout_num_gpus_per_engine
-    use_routing_replay = getattr(args, "use_rollout_routing_replay", False)
+    use_routing_replay = args.use_rollout_routing_replay
     routed_experts_chunks: list[np.ndarray] = []
     routed_experts_start_len = 0
 
@@ -283,7 +280,7 @@ class AsyncRandomRolloutWorker:
         self._sample_index = 0
         self._group_index = 0
 
-        if args.sglang_enable_metrics:
+        if args.sglang.common_value("enable_metrics"):
             router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
             self.metrics_reporter = SGLangMetricsReporter(
                 router_url=router_url,

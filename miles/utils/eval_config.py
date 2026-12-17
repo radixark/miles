@@ -4,6 +4,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from miles.utils.args.custom_function import CustomFunctionConfig
+from miles.utils.types import RewardSpec
+
 _MISSING = object()
 
 # TODO: This is ugly, temporarily leave this. We should unify all the config name for dataset, default, and args. (advice from Tom.)
@@ -77,7 +80,7 @@ def _pick_from_mapping(data: dict[str, Any], key_names: tuple[str, ...] | None) 
 
 def pick_from_args(args: Any, attrs: tuple[str, ...]) -> Any:
     for attr in attrs:
-        value = getattr(args, attr, None)
+        value = getattr(args, attr, None)  # config-access-exempt: attribute selected at runtime from attr
         if value is not None:
             return value
     return None
@@ -116,7 +119,9 @@ class EvalDatasetConfig:
     min_new_tokens: int | None = None
 
     # per-dataset custom generate function (e.g., for tool calling)
-    custom_generate_function_path: str | None = None
+    custom_generate_function_path: CustomFunctionConfig | None = None
+    # set as this dataset's Sample.reward_spec: custom_rm_path wins over --custom-rm-path
+    custom_rm_path: str | None = None
 
     metadata_overrides: dict[str, Any] = field(default_factory=dict)
 
@@ -134,6 +139,10 @@ class EvalDatasetConfig:
             self.tool_key,
             self.metadata_key,
         )
+
+    @property
+    def reward_spec(self) -> RewardSpec | None:
+        return RewardSpec(custom_rm_path=self.custom_rm_path) if self.custom_rm_path is not None else None
 
     def inject_metadata(self, sample_metadata: Any) -> dict[str, Any]:
         """Return updated metadata merging overrides."""
@@ -203,6 +212,9 @@ def build_eval_dataset_configs(
         cfg_dict = dict(cfg or {})
         combined_specs = {**DATASET_RUNTIME_SPECS, **DATASET_SAMPLE_SPECS}
         _apply_dataset_field_overrides(args, cfg_dict, defaults, combined_specs)
+        # TODO: Handle eval config after Jiajun's args refactor.
+        if (path := cfg_dict.get("custom_generate_function_path")) is not None:
+            cfg_dict["custom_generate_function_path"] = CustomFunctionConfig(path=path, config=None)
         dataset = EvalDatasetConfig(**cfg_dict)
         datasets.append(dataset)
     return datasets

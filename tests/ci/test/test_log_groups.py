@@ -25,7 +25,7 @@ import pytest
 from tests.ci.ci_register import register_cpu_ci
 from tests.ci.ci_utils import TestFile, _gha_emit_endgroup, _gha_emit_group, _gha_emit_summary, run_unittest_files
 
-register_cpu_ci(est_time=1, suite="stage-a-cpu", labels=[])
+register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
 
 # ---------------------------------------------------------------------------
 # Helpers used by integration tests
@@ -255,6 +255,7 @@ class TestIntegrationStatusMatrix:
 
         rc = run_unittest_files(
             files,
+            snapshot_hardware="cpu",
             timeout_per_file=2,
             continue_on_error=True,
             enable_retry=False,
@@ -354,6 +355,7 @@ class TestIntegrationTimeoutClosesGroup:
 
         rc = run_unittest_files(
             files,
+            snapshot_hardware="cpu",
             timeout_per_file=2,
             continue_on_error=False,
             enable_retry=False,
@@ -412,6 +414,7 @@ class TestIntegrationRetryFailThenPass:
 
         rc = run_unittest_files(
             files,
+            snapshot_hardware="cpu",
             timeout_per_file=10,
             continue_on_error=False,
             enable_retry=True,
@@ -481,6 +484,7 @@ class TestIntegrationBaselineLocalMode:
 
         rc = run_unittest_files(
             files,
+            snapshot_hardware="cpu",
             timeout_per_file=10,
             continue_on_error=True,
             enable_retry=False,
@@ -513,6 +517,7 @@ class TestIntegrationBaselineLocalMode:
 
         rc = run_unittest_files(
             files,
+            snapshot_hardware="cpu",
             timeout_per_file=10,
             continue_on_error=True,
             enable_retry=False,

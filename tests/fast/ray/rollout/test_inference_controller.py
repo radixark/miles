@@ -3,13 +3,14 @@ from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
-from tests.fast.ray.rollout.conftest import make_args
+from tests.fast.ray.rollout.conftest import make_args, make_serving_registry
 
-from miles.dashboard import hooks as dashboard_hooks
 from miles.ray.rollout import inference_controller as inference_controller_module
+from miles.ray.rollout.engine_topology_reporter import EngineTopologyReporter
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, EvalFleetPin
 from miles.ray.rollout.inference_controller import (
     InferenceController,
@@ -18,7 +19,8 @@ from miles.ray.rollout.inference_controller import (
 )
 from miles.ray.rollout.rollout_server import RolloutServer
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
-from miles.ray.specs.inference import compute_engine_pool_ids, compute_router_pool_id, specs_inference_engine
+from miles.ray.specs.inference import InferenceEngineSpec, compute_router_pool_id
+from miles.utils.args.configs.scaling import ScalingConfig
 from miles.utils.audit_utils.checksum_utils import ChecksumCollectionFailure
 from miles.utils.context_lock import ContextLock
 from miles.utils.ft_utils.health_checker import ActivenessTracker
@@ -28,7 +30,7 @@ from miles.utils.workers.rpc.client.handle import RpcWorkerHandle
 from miles.utils.workers.rpc.common.metadata import collect_rpc_method_specs
 from miles.utils.workers.worker_info import WorkerInfo
 from miles.utils.workers.worker_provider.base import BaseWorkerProvider, CellInfo, CellReconcileFn, StopWatchFn
-from miles.utils.workers.worker_spec import HostAndPort, NamedHostAndPorts, WorkerMetaContext
+from miles.utils.workers.worker_spec import HostAndPort, NamedHostAndPorts
 
 _RUN_UUID = "run-uuid-1"
 
@@ -55,6 +57,7 @@ def _make_cell_info(
             sglang_api_key=None,
             needs_offload=False,
             update_weights=True,
+            health_check_timeout_seconds=20,
         ),
     )
 
@@ -70,6 +73,7 @@ def _make_cell_meta(info: CellInfo) -> ServerCellMetadata:
         worker_name=info.worker_names[0],
         needs_offload=info.meta["needs_offload"],
         update_weights=info.meta["update_weights"],
+        health_check_timeout_seconds=20,
         workers_hash=info.workers_hash,
     )
 
@@ -132,6 +136,9 @@ class _RecordingServer:
 
     async def onload(self, tags=None):
         self.onload_tags.append(tags)
+
+    async def prepare_weight_update(self):
+        pass
 
     async def dispose(self):
         self.dispose_count += 1
@@ -218,13 +225,16 @@ class _FakeUpdatableCell:
         self.api_client = api_client
         self.marked_ready = 0
         self.marked_errored = 0
+        self.finished_versions: list[str | None] = []
         self.mark_errored_error: Exception | None = None
         self.is_errored = False
         self.is_pending_weights = True
+        self.is_serving = False
         self.is_pending_weights_or_serving = True
 
-    async def mark_weights_ready(self) -> None:
+    async def mark_weights_ready(self, *, weight_version=None) -> None:
         self.marked_ready += 1
+        self.finished_versions.append(weight_version)
 
     async def mark_errored(self) -> None:
         self.marked_errored += 1
@@ -251,6 +261,10 @@ class _RecordingEvalFleet:
 
     async def dispose(self) -> None:
         return None
+
+
+def _engine_pool_ids(args: Namespace) -> list[str]:
+    return [spec.name for spec in InferenceEngineSpec.create(args)]
 
 
 class _FakeWorkerProvider(BaseWorkerProvider):
@@ -286,9 +300,12 @@ class _FakeWorkerProvider(BaseWorkerProvider):
 
 class _RecordingInferenceControllerEvalFleet:
     def __init__(self, info: EvalFleetInfo):
-        self.info = info
+        self._info = info
         self.pins: list[dict] = []
         self.checked_versions: list[str] = []
+
+    async def info(self) -> EvalFleetInfo:
+        return self._info
 
     async def pin(self, checkpoint_dir: str, weight_version: str) -> EvalFleetPin:
         self.pins.append(dict(checkpoint_dir=checkpoint_dir, weight_version=weight_version))
@@ -321,7 +338,53 @@ def _make_controller(
     controller.context_lock = ContextLock("InferenceController")
     controller._engine_provider = engines
     controller._router_providers = [_FakeWorkerProvider([])]
+    controller._engine_topology_reporter = EngineTopologyReporter()
     return controller
+
+
+class TestAbortModel:
+    @pytest.mark.asyncio
+    async def test_aborting_one_policy_preserves_other_policies_and_evaluation(self, monkeypatch):
+        started, completed = [], []
+        controller = _make_controller(
+            {
+                name: _AbortRecordingServer(name, started=started, completed=completed)
+                for name in ("policy-a", "policy-b", "eval")
+            }
+        )
+        from miles.rollout.inference_rollout import inference_rollout_train
+
+        async def agent_cleanup(args):
+            pass
+
+        monkeypatch.setattr(inference_rollout_train, "call_agent_abort_hook", agent_cleanup)
+        args = Namespace(
+            dynamo_config=object(),
+            partial_rollout=True,
+            sglang_router_ip="train-a",
+            sglang_router_port=8000,
+            sglang_model_routers={
+                "policy-a": ("train-a", 8000),
+                "policy-b": ("train-b", 8000),
+                "eval": ("eval", 8000),
+            },
+        )
+        state = SimpleNamespace(
+            args=args, aborted=False, inference_controller_provider=SimpleNamespace(get_handle=lambda name: controller)
+        )
+        await inference_rollout_train.abort(state, set(), rollout_id=0)
+        assert started == completed == ["policy-a"]
+
+    @pytest.mark.parametrize("model_id", [None, "", "missing"])
+    @pytest.mark.asyncio
+    async def test_missing_or_unknown_model_never_falls_back_to_global_abort(self, model_id):
+        started, completed = [], []
+        controller = _make_controller(
+            {"policy-a": _AbortRecordingServer("policy-a", started=started, completed=completed)}
+        )
+        with pytest.raises(ValueError, match="Unknown inference model"):
+            await controller.abort_model(model_id=model_id)
+        assert started == completed == []
 
 
 class TestAbortAll:
@@ -392,17 +455,17 @@ class TestHealthCheckerActiveness:
         assert srv.health_checker_activeness.get().active
 
     @pytest.mark.asyncio
-    async def test_preparing_a_rollout_awaits_the_dashboard_engine_registration(self, monkeypatch):
-        """The dashboard hook is a coroutine, so prepare_rollout must await it instead of leaving it unscheduled."""
+    async def test_preparing_a_rollout_awaits_the_engine_topology_report(self, monkeypatch):
+        """The topology report is a coroutine, so prepare_rollout must await it instead of leaving it unscheduled."""
         awaited: list[tuple[dict, _FakeWorkerProvider]] = []
 
         async def _record(servers: dict, *, provider: _FakeWorkerProvider) -> None:
             awaited.append((servers, provider))
 
-        monkeypatch.setattr(dashboard_hooks, "register_engines", _record)
         servers = {"default": _RecordingServer()}
         engine_provider = _FakeWorkerProvider([])
         controller = _make_controller(servers, engine_provider=engine_provider)
+        monkeypatch.setattr(controller._engine_topology_reporter, "report_if_changed", _record)
 
         await controller.prepare_rollout(rollout_id=0)
 
@@ -551,6 +614,7 @@ class TestReconcileAfterAFailedInit:
 
         controller = _make_controller({})
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=False, ft_components=[]),
             context_lock=controller.context_lock,
@@ -576,6 +640,7 @@ class TestReconcileAfterAFailedInit:
         """A dropped cell must vanish from the status surface, otherwise the dashboard shows an engine nobody owns."""
         controller = _make_controller({})
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=False, ft_components=[]),
             context_lock=controller.context_lock,
@@ -696,7 +761,7 @@ class TestInitSubscription:
         monkeypatch.setattr(inference_controller_module, "create_rollout_servers", _fake_create_rollout_servers)
         monkeypatch.setattr(inference_controller_module, "resolve_router_addrs", _fake_resolve_router_addrs)
         args = make_args()
-        provider = _OrderRecordingProvider([], pool_ids=compute_engine_pool_ids(args))
+        provider = _OrderRecordingProvider([], pool_ids=_engine_pool_ids(args))
 
         await _init_controller(args, engine_provider=provider)
 
@@ -706,12 +771,12 @@ class TestInitSubscription:
     async def test_init_watches_the_engine_provider_it_was_handed(self, monkeypatch: pytest.MonkeyPatch):
         """The pools are the provider's own, so the controller may only open a watch on what it was given."""
         args = make_args()
-        provider = _FakeWorkerProvider([], pool_ids=compute_engine_pool_ids(args))
+        provider = _FakeWorkerProvider([], pool_ids=_engine_pool_ids(args))
         _patch_init(monkeypatch, servers={"default": _RecordingServer()})
 
         await _init_controller(args, engine_provider=provider)
 
-        assert provider.watched_pool_ids == compute_engine_pool_ids(args)
+        assert provider.watched_pool_ids == _engine_pool_ids(args)
         assert compute_router_pool_id(0) not in provider.watched_pool_ids
         assert "session-server" not in provider.watched_pool_ids
 
@@ -720,7 +785,7 @@ class TestInitSubscription:
         """A router cell carries no engine meta, so reading one as engine meta would kill startup; the
         controller is safe because it subscribes to the engine pools alone."""
         args = make_args()
-        assert compute_router_pool_id(0) not in compute_engine_pool_ids(args)
+        assert compute_router_pool_id(0) not in _engine_pool_ids(args)
 
         router_info = CellInfo(
             cell_id="inference-router-0-0",
@@ -730,8 +795,8 @@ class TestInitSubscription:
             workers_hash="pseudo-hash-router",
             meta={},
         )
-        engine_info = _make_cell_info(model_id="default", pool_id=compute_engine_pool_ids(args)[0])
-        provider = _FakeWorkerProvider([router_info, engine_info], pool_ids=compute_engine_pool_ids(args))
+        engine_info = _make_cell_info(model_id="default", pool_id=_engine_pool_ids(args)[0])
+        provider = _FakeWorkerProvider([router_info, engine_info], pool_ids=_engine_pool_ids(args))
         srv = _RecordingServer()
         _patch_init(monkeypatch, servers={"default": srv})
 
@@ -753,7 +818,7 @@ class TestEngineMetaContract:
             "        num_gpus_per_engine: 2\n"
         )
         args = make_args(sglang_config=str(config_path), rollout_num_gpus=4, sglang_api_key="from-args")
-        (spec,) = specs_inference_engine(args)
+        (spec,) = InferenceEngineSpec.create(args)
 
         info = CellInfo(
             cell_id="inference-engine-0-0-1",
@@ -761,7 +826,7 @@ class TestEngineMetaContract:
             alive=True,
             worker_names=["inference-engine-0-0-1-0"],
             workers_hash="pseudo-hash-0",
-            meta=spec.meta(WorkerMetaContext(cell_index=1)),
+            meta=spec.compute_static_meta(ScalingConfig(sglang_scaling=args.sglang_scaling)).resolve(cell_index=1),
         )
 
         assert _compute_server_cell_meta_from_info(info) == ServerCellMetadata(
@@ -774,6 +839,7 @@ class TestEngineMetaContract:
             worker_name="inference-engine-0-0-1-0",
             needs_offload=False,
             update_weights=True,
+            health_check_timeout_seconds=20,
             workers_hash="pseudo-hash-0",
         )
 
@@ -802,6 +868,24 @@ class TestUpdateWeightsLockWindow:
 
         await controller.abort_update_weights()
         assert not controller.context_lock.locked
+
+    async def test_aborting_without_a_pending_update_leaves_the_controller_usable(self) -> None:
+        """A takeover without an interrupted weight update must still reset the fleet."""
+        controller = _make_controller({})
+
+        await controller.abort_update_weights()
+        await controller.prepare_eval()
+
+        assert not controller.context_lock.locked
+
+    async def test_aborting_an_update_does_not_release_an_ordinary_active_call(self) -> None:
+        """Recovery may release an abandoned update window but never another call's lock."""
+        controller = _make_controller({})
+
+        async with controller.context_lock:
+            await asyncio.create_task(controller.abort_update_weights())
+            assert controller.context_lock.locked
+            assert controller.context_lock.held_in_current_context
 
     @pytest.mark.asyncio
     async def test_reconcile_waits_while_the_update_weights_window_is_open(self):
@@ -833,6 +917,7 @@ class TestServersShareTheControllerLock:
         """The controller lock is the very lock its servers require, so reconcile works end to end."""
         controller = _make_controller({})
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=SimpleNamespace(),
             context_lock=controller.context_lock,
@@ -849,6 +934,7 @@ class TestServersShareTheControllerLock:
         """A server wired up with its own lock instead of the controller's is a wiring bug."""
         controller = _make_controller({})
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=SimpleNamespace(),
             context_lock=ContextLock("InferenceController"),
@@ -1288,9 +1374,6 @@ class TestInitLifecycle:
 
         monkeypatch.setattr(inference_controller_module, "create_rollout_servers", _no_servers)
         monkeypatch.setattr(inference_controller_module, "resolve_router_addrs", _no_router_addrs)
-        monkeypatch.setattr(
-            dashboard_hooks, "register_router", lambda args: pytest.fail("debug_train_only has no router")
-        )
         provider = _RefusingWorkerProvider()
         controller = InferenceController(
             make_args(debug_train_only=True),
@@ -1325,12 +1408,15 @@ class TestInitLifecycle:
         assert received["context_lock"] is controller.context_lock
 
     @pytest.mark.asyncio
-    async def test_init_creates_the_eval_fleet_from_the_eval_server(self, monkeypatch: pytest.MonkeyPatch):
+    @pytest.mark.parametrize("eval_num_gpus", [0, 2])
+    async def test_init_creates_the_eval_fleet_from_the_eval_server(
+        self, monkeypatch: pytest.MonkeyPatch, eval_num_gpus: int
+    ) -> None:
         """The eval fleet drives the dedicated eval engines, so it must be handed that server and no other."""
         monkeypatch.setattr(inference_controller_module, "InferenceControllerEvalFleet", _RecordingEvalFleet)
         default, eval_srv = _RecordingServer(model_name="default"), _RecordingServer(model_name="eval")
         _patch_init(monkeypatch, servers={"default": default, "eval": eval_srv})
-        controller = self._controller(make_args(eval_num_gpus=2))
+        controller = self._controller(make_args(eval_num_gpus=eval_num_gpus))
 
         await controller.init()
         await controller.dispose()
@@ -1340,15 +1426,18 @@ class TestInitLifecycle:
         assert controller._eval_fleet.args is controller.args
 
     @pytest.mark.asyncio
-    async def test_init_without_eval_gpus_creates_no_eval_fleet(self, monkeypatch: pytest.MonkeyPatch):
+    @pytest.mark.parametrize("eval_num_gpus", [0, 2])
+    async def test_init_without_an_eval_server_creates_no_eval_fleet(
+        self, monkeypatch: pytest.MonkeyPatch, eval_num_gpus: int
+    ) -> None:
         """A run without dedicated eval engines has no eval server to build a fleet from."""
         monkeypatch.setattr(
             inference_controller_module,
             "InferenceControllerEvalFleet",
-            lambda *args, **kwargs: pytest.fail("no eval fleet without eval gpus"),
+            lambda *args, **kwargs: pytest.fail("no eval fleet without an eval server"),
         )
         _patch_init(monkeypatch, servers={"default": _RecordingServer()})
-        controller = self._controller(make_args(eval_num_gpus=0))
+        controller = self._controller(make_args(eval_num_gpus=eval_num_gpus))
 
         await controller.init()
         await controller.dispose()
@@ -1356,15 +1445,12 @@ class TestInitLifecycle:
         assert controller._eval_fleet is None
 
     @pytest.mark.asyncio
-    async def test_init_registers_routing_and_waits_for_every_startup_gate(self, monkeypatch: pytest.MonkeyPatch):
+    async def test_init_waits_for_every_startup_gate(self, monkeypatch: pytest.MonkeyPatch):
         """Returning before every server has its cells would start a rollout against engines that are not up."""
-        registered: list[Namespace] = []
-        monkeypatch.setattr(dashboard_hooks, "register_router", registered.append)
         gate = asyncio.Event()
         ready, blocked = _RecordingServer(), _RecordingServer(cells_gate=gate)
         _patch_init(monkeypatch, servers={"default": ready, "frozen": blocked})
-        args = make_args()
-        controller = self._controller(args)
+        controller = self._controller(make_args())
 
         task = asyncio.create_task(controller.init())
         for _ in range(20):
@@ -1375,7 +1461,6 @@ class TestInitLifecycle:
         await asyncio.wait_for(task, timeout=5)
         await controller.dispose()
 
-        assert registered == [args]
         assert blocked.waited_init_expected_num_cells == 1
 
     @pytest.mark.asyncio
@@ -1535,7 +1620,7 @@ class TestEvalFleetSurface:
     def test_the_fleet_description_survives_the_wire(self):
         """The executor retargets its eval args to what it decodes, so every field must round-trip."""
         serializer = collect_rpc_method_specs(InferenceController)["get_eval_fleet_info"].serializer
-        info = EvalFleetInfo(router=HostAndPort(host="10.0.0.2", port=31000), num_gpus=2, num_gpus_per_engine=1)
+        info = EvalFleetInfo(router=HostAndPort(host="10.0.0.2", port=31000), engine_gpu_counts=[1, 1])
 
         assert serializer.decode_result(serializer.encode_result(info)) == info
         assert serializer.decode_result(serializer.encode_result(None)) is None
@@ -1578,7 +1663,7 @@ class TestEvalFleetSurface:
     async def test_the_fleet_answers_and_pins_through_the_controller(self):
         """The fleet lives beside its engines: the executor only ever addresses it through the controller."""
         controller = _make_controller({})
-        info = EvalFleetInfo(router=HostAndPort(host="10.0.0.2", port=31000), num_gpus=2, num_gpus_per_engine=1)
+        info = EvalFleetInfo(router=HostAndPort(host="10.0.0.2", port=31000), engine_gpu_counts=[1, 1])
         controller._eval_fleet = _RecordingInferenceControllerEvalFleet(info)
 
         assert await controller.get_eval_fleet_info() == info
@@ -1628,6 +1713,7 @@ def _registration_snapshot(*, model_id: str = "model-a", run_uuid: str = _RUN_UU
         sglang_api_key=None,
         needs_offload=False,
         update_weights=True,
+        health_check_timeout_seconds=20,
     )
 
     cell = RegisteredCellInfo(
@@ -1786,10 +1872,14 @@ class TestEndUpdateWeightsTakesFailedCellsOutOfService:
 
         updatable = await controller.start_update_weights()
         await controller.end_update_weights(
-            snapshot_cell_id_to_hashes=updatable.snapshot_cell_id_to_hashes, failed_cell_ids=["engine-1"]
+            snapshot_cell_id_to_hashes=updatable.snapshot_cell_id_to_hashes,
+            failed_cell_ids=["engine-1"],
+            weight_version="7",
         )
 
         assert (cells["engine-0"].marked_ready, cells["engine-0"].marked_errored) == (1, 0)
+        assert cells["engine-0"].finished_versions == ["7"]
+        assert cells["engine-1"].finished_versions == []
 
     @pytest.mark.asyncio
     async def test_an_update_that_reached_everything_errors_nothing(self):
@@ -1845,3 +1935,91 @@ class TestRemovedWeightUpdateInterruptionGuards:
     def test_the_controller_module_no_longer_knows_about_failure_modes(self) -> None:
         """Only the removed injection entry point needed a FailureMode here; the worker manager owns it now."""
         assert not hasattr(inference_controller_module, "FailureMode")
+
+
+class TestAdmissionUpdateCompletion:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["admission", "failed-cell-cleanup"])
+    async def test_one_failure_waits_for_healthy_admissions_before_unlocking(self, failure):
+        bad, healthy = _FakeUpdatableCell("bad"), _FakeUpdatableCell("healthy")
+        controller = _make_controller({"actor": _RecordingServer({"bad": bad, "healthy": healthy})})
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def admit_healthy(*, weight_version):
+            started.set()
+            await release.wait()
+            assert controller.context_lock.locked
+
+        healthy.mark_weights_ready = AsyncMock(side_effect=admit_healthy)
+        if failure == "admission":
+            bad.mark_weights_ready = AsyncMock(side_effect=RuntimeError("admission failed"))
+        else:
+            bad.mark_errored_error = RuntimeError("failed-cell cleanup failed")
+        await controller.context_lock.acquire()
+        controller.context_lock.detach()
+        task = asyncio.create_task(
+            controller.end_update_weights(
+                snapshot_cell_id_to_hashes={"bad": "bad", "healthy": "healthy"},
+                failed_cell_ids=["bad"] if failure == "failed-cell-cleanup" else [],
+                weight_version="7",
+            )
+        )
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            assert not task.done()
+            assert controller.context_lock.locked
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError, match="failed"):
+            await task
+        healthy.mark_weights_ready.assert_awaited_once_with(weight_version="7")
+        assert bad.marked_errored == 1
+        assert not controller.context_lock.locked
+
+    @pytest.mark.asyncio
+    async def test_cancelled_admission_finishes_cleanup_before_unlocking(self):
+        cell = _FakeUpdatableCell("hash")
+        controller = _make_controller({"actor": _RecordingServer({"cell": cell})})
+        started, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def admit(*, weight_version):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelling.set()
+                await release.wait()
+                assert controller.context_lock.locked
+
+        cell.mark_weights_ready = AsyncMock(side_effect=admit)
+        await controller.context_lock.acquire()
+        controller.context_lock.detach()
+        task = asyncio.create_task(
+            controller.end_update_weights(
+                snapshot_cell_id_to_hashes={"cell": "hash"},
+                failed_cell_ids=[],
+                weight_version="7",
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=1)
+        task.cancel()
+        try:
+            await asyncio.wait_for(cancelling.wait(), timeout=1)
+            assert controller.context_lock.locked
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert cell.marked_errored == 1
+        assert not controller.context_lock.locked
+
+    @pytest.mark.asyncio
+    async def test_failed_withdrawal_does_not_return_engines_for_transfer(self):
+        server = _RecordingServer({"cell": _FakeUpdatableCell("hash")}, update_weights=True)
+        server.prepare_weight_update = AsyncMock(side_effect=RuntimeError("withdrawal not confirmed"))
+        controller = _make_controller({"actor": server})
+        with pytest.raises(RuntimeError, match="withdrawal not confirmed"):
+            await controller.start_update_weights()
+        assert server.engine_cells_calls == 0
+        assert not controller.context_lock.locked

@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,9 +15,12 @@ from tests.fast.train_parallel_config_utils import make_train_parallel_config
 
 import miles.ray.train.group as group_module
 import miles.utils.test_utils.fault_injector.controller as fault_hook_module
+from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
+from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.train.group import TrainerController, compute_trainer_health_checker_config
+from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.ray.train_actor import WeightUpdateOutput
 from miles.utils import object_store
 from miles.utils.audit_utils.event_logger.logger import EventLogger, read_events, set_event_logger
@@ -29,16 +33,17 @@ from miles.utils.audit_utils.process_identity import SimpleProcessIdentity
 from miles.utils.audit_utils.witness.allocator import WitnessIdAllocator
 from miles.utils.data import RolloutDataPack
 from miles.utils.dp_schedule import TrainParallelConfig
+from miles.utils.function_registry import function_registry
 from miles.utils.object_store import _MooncakeStoreObjectRef
 from miles.utils.ray_utils import Box
-from miles.utils.retry_utils import NonRetryableError
+from miles.utils.retry_utils import NonRetryableError, retry
 from miles.utils.test_utils.fault_injector.actions.cell import StopCellAction
 from miles.utils.test_utils.fault_injector.controller import _FaultHookController
 from miles.utils.test_utils.fault_injector.models import FaultHookName, FaultHookRequest
 from miles.utils.test_utils.fault_injector.static_source import render_fault_hooks
 from miles.utils.workers.naming import compute_cell_id
 
-register_cpu_ci(est_time=60, suite="stage-b-cpu", labels=["megatron"])
+register_cpu_ci(est_time=700, suite="stage-b-cpu", labels=["algorithm", "megatron"])
 
 pytestmark = pytest.mark.asyncio
 
@@ -55,6 +60,9 @@ def _make_mock_args(
     ci_fault_hooks_path: str | None = None,
     colocate: bool = True,
     update_weight_transfer_mode: str = "broadcast",
+    trainer_id: str = "actor",
+    use_kl_loss: bool = False,
+    use_opd: bool = False,
 ) -> SimpleNamespace:
     # Use SimpleNamespace (not MagicMock) so the args object is picklable. TrainerCell.init
     # passes self.args through Ray to the remote actor; pickling a MagicMock blows the
@@ -81,12 +89,26 @@ def _make_mock_args(
         context_parallel_size=gpus_per_cell,
         actor_num_nodes=1,
         actor_num_gpus_per_node=num_cells * gpus_per_cell,
+        trainer_init_expected_num_cells=num_cells,
+        ci_test=False,
+        ci_disable_config_snapshot=False,
+        save_debug_event_data=None,
+        enable_event_analyzer=False,
+        enable_sample_ownership_checker=False,
         object_store_backend="ray",
         worker_comm_backend="ray",
         trainer_model_id=None,
         colocate=colocate,
         update_weight_transfer_mode=update_weight_transfer_mode,
+        custom_weight_transfer_protocol_path=None,
+        train_backend="megatron",
         update_weights_timeout=None,
+        trainer_id=trainer_id,
+        trainer_role="actor",
+        kl_coef=0,
+        use_kl_loss=use_kl_loss,
+        use_opd=use_opd,
+        opd_type="megatron",
     )
 
 
@@ -102,25 +124,21 @@ def _make_controller(
     train_conftest.fake_worker_manager.num_cells = num_cells
     train_conftest.fake_worker_manager.actor_count_per_cell = actor_count_per_cell
     group = TrainerController(
+        args=_make_mock_args(
+            indep_dp=True,
+            gpus_per_cell=actor_count_per_cell,
+            num_cells=num_cells,
+            ci_fault_hooks=ci_fault_hooks,
+            ci_fault_hooks_path=None,
+            use_kl_loss=with_ref,
+            use_opd=with_opd_teacher,
+        ),
         deployment_identity=make_deployment_identity(),
-        trainer_id="actor",
-        role="actor",
-        with_ref=with_ref,
-        with_opd_teacher=with_opd_teacher,
         cell_provider=make_provider(),
         cell_operations=AsyncMock(),
     )
-    group.args = _make_mock_args(
-        indep_dp=True,
-        gpus_per_cell=actor_count_per_cell,
-        num_cells=num_cells,
-        ci_fault_hooks=ci_fault_hooks,
-        ci_fault_hooks_path=None,
-    )
-    group._health_checker_config = compute_trainer_health_checker_config(
-        group.args, expected_num_cells=group._expected_num_cells
-    )
-    if group._expected_num_cells > 1:
+    group._health_checker_config = compute_trainer_health_checker_config(group.args)
+    if group.args.indep_dp:
         group._indep_dp_store, group._indep_dp_store_addr = group_module.create_tcp_store()
     for cell_index in range(num_cells):
         cell = group._create_cell(
@@ -167,7 +185,7 @@ def _was_killed(group: TrainerController, cell_index: int) -> bool:
 
 async def _init_controller(group: TrainerController) -> None:
     """Call init and wait for all cells to become alive."""
-    await group.init(group.args)
+    await group.init(TrainerControllerInitRequest(num_rollout=None, wandb_run_id=None, mlflow_run_id=None))
 
 
 async def _make_alive_controller(*, num_cells: int = 3, **kwargs) -> TrainerController:
@@ -192,6 +210,8 @@ def _make_broadcast_args() -> SimpleNamespace:
         trainer_model_id=None,
         colocate=True,
         update_weight_transfer_mode="broadcast",
+        custom_weight_transfer_protocol_path=None,
+        train_backend="megatron",
         update_weights_timeout=None,
     )
 
@@ -203,22 +223,19 @@ class TestIndepDPStore:
 
         assert group._indep_dp_store_addr == train_conftest.FAKE_STORE_ADDR
 
-    def test_a_single_cell_pool_needs_no_quorum_store(self):
-        """One cell never renegotiates a quorum, so binding a port for it would be pure waste."""
+    def test_a_single_cell_independent_dp_pool_gets_a_quorum_store(self):
+        """An independent DP pool needs its store even when only one cell starts."""
         group = _make_controller(num_cells=1)
 
-        assert group._indep_dp_store_addr is None
+        assert group._indep_dp_store_addr == train_conftest.FAKE_STORE_ADDR
 
 
 class TestInit:
     def test_the_controller_watches_the_pool_of_its_trainer_id(self):
         """A policy's controller owns the pool named after its trainer id, which the role no longer determines."""
         group = TrainerController(
+            args=_make_mock_args(trainer_id="alpha-actor"),
             deployment_identity=make_deployment_identity(),
-            trainer_id="alpha-actor",
-            role="actor",
-            with_ref=False,
-            with_opd_teacher=False,
             cell_provider=make_provider(),
             cell_operations=AsyncMock(),
         )
@@ -865,6 +882,19 @@ class TestExecuteFirstAliveFallback:
             calls = ray.get(handle.get_calls.remote())
             assert any(c[0] == "save_model" for c in calls)
 
+    async def test_a_save_into_a_subdir_is_not_retried_in_that_subdir(self):
+        """The failed cell may still be writing into the subdir, so the checkpointer saves the step into another."""
+        group = await _make_alive_controller(num_cells=3)
+        for handle in get_raw_actor_handles(_cell(group, 0)):
+            ray.get(handle.set_fail_methods.remote(["save_model"]))
+
+        with pytest.raises(SaveCellLostError):
+            await group.save_model(rollout_id=42, save_subdir="step_000000042/run-0001")
+
+        assert _was_killed(group, 0)
+        for handle in get_raw_actor_handles(_cell(group, 1)):
+            assert not any(c[0] == "save_model" for c in ray.get(handle.get_calls.remote()))
+
     async def test_single_execute_first_alive_raises_on_failure(self):
         """A single _execute_first_alive call raises (no retry) when the first cell fails."""
         group = await _make_alive_controller(num_cells=2)
@@ -911,14 +941,14 @@ class TestExecuteFirstAliveFallback:
             ray.get(handle.set_fail_methods.remote(["save_model"]))
 
         attempts = 0
-        execute_first_alive = group._execute_first_alive
+        execute_on = group._execute_on
 
-        async def _counting_execute_first_alive(fn_name: str, **kwargs: object) -> object:
+        async def _counting_execute_on(cell, fn_name: str, **kwargs: object) -> object:
             nonlocal attempts
             attempts += 1
-            return await execute_first_alive(fn_name, **kwargs)
+            return await execute_on(cell, fn_name, **kwargs)
 
-        group._execute_first_alive = _counting_execute_first_alive
+        group._execute_on = _counting_execute_on
 
         with pytest.raises(NonRetryableError):
             await group.save_model(rollout_id=42)
@@ -1281,13 +1311,18 @@ class TestCellStatusesUnderConcurrentReconcile:
         assert set(statuses) == {compute_cell_id(pool_id=controller._pool_id, cell_index=i) for i in range(3)}
 
 
+def _one_alive_cell() -> dict[str, SimpleNamespace]:
+    return {"cell-0": SimpleNamespace(cell_id="cell-0", cell_index=0, is_alive=True)}
+
+
 class TestUpdateWeightsReturnsTheVersion:
     def _make_group(self, *, per_worker_outputs: list[WeightUpdateOutput]) -> TrainerController:
         group = TrainerController.__new__(TrainerController)
         group.args = _make_broadcast_args()
         group._trainer_id = "trainer-0"
         group._debug_trainer_load_state_timestamp = 0.0
-        group._execute_first_alive = AsyncMock(return_value=per_worker_outputs)
+        group._cells_by_id = _one_alive_cell()
+        group._execute_on = AsyncMock(return_value=per_worker_outputs)
         return group
 
     async def test_the_controller_answers_the_version_the_engines_now_serve(self):
@@ -1309,13 +1344,51 @@ class TestUpdateWeightsReturnsTheVersion:
 
         await group.update_weights(info=info)
 
-        group._execute_first_alive.assert_awaited_once_with(
+        group._execute_on.assert_awaited_once_with(
+            ANY,
             "update_weights",
             timeout=group.args.update_weights_timeout,
             info=info,
             debug_weight_update_id=ANY,
             rollout_id=None,
+            export_dir=None,
         )
+
+
+class TestAFailedSyncChangesSendersOnlyWhereTheProtocolAllowsIt:
+    class _SingleSenderProtocol(WeightTransferProtocol):
+        supports_sender_failover = False
+
+    def _make_group(self, protocol_class: type[WeightTransferProtocol]) -> TrainerController:
+        group = TrainerController.__new__(TrainerController)
+        group.args = _make_broadcast_args()
+        group.args.colocate = False
+        group.args.update_weight_transfer_mode = "custom"
+        group.args.custom_weight_transfer_protocol_path = "test:protocol"
+        group._cells_by_id = _one_alive_cell()
+        group._execute_on = AsyncMock(side_effect=[RuntimeError("cell died"), [_output(1)]])
+        self._protocol_class = protocol_class
+        return group
+
+    async def _update(self, group: TrainerController) -> WeightUpdateOutput:
+        with function_registry.temporary("test:protocol", self._protocol_class):
+            return await group._update_weights_on_first_alive_cell(
+                _make_engines(1), debug_weight_update_id="id", rollout_id=None, export_dir=None
+            )
+
+    async def test_by_default_the_sync_is_retried_on_the_next_cell(self):
+        group = self._make_group(WeightTransferProtocol)
+
+        assert _outcome_of(await self._update(group)) == _outcome_of(_output(1))
+        assert group._execute_on.await_count == 2
+
+    async def test_a_protocol_without_sender_failover_fails_on_the_first_error(self):
+        """Its receivers cannot be brought back to a point the next cell's sender knows, so resending is wrong."""
+        group = self._make_group(self._SingleSenderProtocol)
+
+        with pytest.raises(RuntimeError, match="cell died"):
+            await self._update(group)
+        assert group._execute_on.await_count == 1
 
 
 class TestModelOwnedWeightVersions:
@@ -1326,15 +1399,14 @@ class TestModelOwnedWeightVersions:
         controller.args = _make_broadcast_args()
         controller._trainer_id = "trainer-0"
         controller._debug_trainer_load_state_timestamp = 0.0
-        controller._execute_first_alive = AsyncMock(
-            side_effect=[[_output(version), _output(version)] for version in versions]
-        )
+        controller._cells_by_id = _one_alive_cell()
+        controller._execute_on = AsyncMock(side_effect=[[_output(version), _output(version)] for version in versions])
         info = _make_engines(1)
 
         outputs = [await controller.update_weights(info=info) for _ in versions]
 
         assert [output.weight_version for output in outputs] == versions
-        assert all(call.kwargs["info"] is info for call in controller._execute_first_alive.await_args_list)
+        assert all(call.kwargs["info"] is info for call in controller._execute_on.await_args_list)
 
     async def test_retry_reads_the_recovered_models_version(self) -> None:
         """A failed trainer does not reserve a version for its replacement."""
@@ -1342,9 +1414,8 @@ class TestModelOwnedWeightVersions:
         controller.args = _make_broadcast_args()
         controller._trainer_id = "trainer-0"
         controller._debug_trainer_load_state_timestamp = 0.0
-        controller._execute_first_alive = AsyncMock(
-            side_effect=[RuntimeError("cell died"), [_output(12), _output(12)]]
-        )
+        controller._cells_by_id = _one_alive_cell()
+        controller._execute_on = AsyncMock(side_effect=[RuntimeError("cell died"), [_output(12), _output(12)]])
 
         assert (await controller.update_weights(info=_make_engines(1))).weight_version == 12
 
@@ -1457,11 +1528,13 @@ class TestSaveModel:
         """An async save that the caller asked to block on would let training race the checkpoint writer."""
         group = await _make_alive_controller(num_cells=2)
 
-        await group.save_model(rollout_id=9, force_sync=True)
+        await group.save_model(rollout_id=9, force_sync=True, save_subdir="step_000000009/run-0001")
 
         for handle in get_raw_actor_handles(_cell(group, 0)):
             save_calls = [c for c in ray.get(handle.get_calls.remote()) if c[0] == "save_model"]
-            assert [c[2] for c in save_calls] == [{"rollout_id": 9, "force_sync": True}]
+            assert [c[2] for c in save_calls] == [
+                {"rollout_id": 9, "force_sync": True, "save_subdir": "step_000000009/run-0001"}
+            ]
 
 
 class TestExportHf:
@@ -1505,7 +1578,7 @@ class TestUpdateWeightsReachesTheWorker:
             ray.get(handle.set_update_weights_return_value.remote(_output(1)))
         assert _outcome_of(await group.update_weights(info=info)) == _outcome_of(_output(1))
 
-        await group.load_state()
+        await group.load_state(TrainerControllerInitRequest(num_rollout=None, wandb_run_id=None, mlflow_run_id=None))
         for handle in handles:
             ray.get(handle.set_update_weights_return_value.remote(_output(2)))
 
@@ -1586,6 +1659,7 @@ def _make_partial_target_controller(cells: list[_FakeTrainerCell], *, timeout: f
         trainer_model_id=None,
         colocate=False,
         update_weight_transfer_mode="p2p",
+        custom_weight_transfer_protocol_path=None,
         update_weights_timeout=timeout,
     )
     controller._trainer_id = "trainer-0"
@@ -1607,6 +1681,31 @@ def _make_engines(num_engines: int) -> UpdatableEngines:
 
 def _targets_of(cell: _FakeTrainerCell) -> list[list[str]]:
     return [info.engine_cell_ids for info in cell.received_infos]
+
+
+class TestUpdateWeightsOnFirstAliveCell:
+    async def test_a_retried_update_exports_nothing_and_fails_the_export(self, monkeypatch):
+        """The failed cell may still be writing into the export directory, so a retry writing there would tear it."""
+        monkeypatch.setattr(group_module, "retry", functools.partial(retry, sleep_fn=lambda _: asyncio.sleep(0)))
+        cells = [_FakeTrainerCell(cell_index=i) for i in range(2)]
+        controller = _make_partial_target_controller(cells)
+        controller.args.update_weight_transfer_mode = "broadcast"
+
+        async def die_on_first_cell(cell, fn_name, **kwargs):
+            if cell is cells[0]:
+                cell.is_alive = False
+                raise RuntimeError("cell died")
+            return [_output(3)]
+
+        controller._execute_on = AsyncMock(side_effect=die_on_first_cell)
+
+        await controller.update_weights(info=_make_engines(2), export_dir="/ckpt/step_3/weights")
+
+        export_dirs = [call.kwargs["export_dir"] for call in controller._execute_on.await_args_list]
+        assert export_dirs == ["/ckpt/step_3/weights", None]
+        export = await controller.finalize_weights_export()
+        assert export.state == "failed" and "lost the export" in export.error
+        assert await controller.finalize_weights_export() is None, "reported once"
 
 
 class TestUpdateWeightsFromEveryAliveCell:
@@ -1702,13 +1801,19 @@ class TestUpdateWeightsFromEveryAliveCell:
         cells = [_FakeTrainerCell(cell_index=i) for i in range(2)]
         controller = _make_partial_target_controller(cells)
         controller.args.update_weight_transfer_mode = "broadcast"
-        controller._execute_first_alive = AsyncMock(return_value=[_output(3), _output(3)])
+        controller._execute_on = AsyncMock(return_value=[_output(3), _output(3)])
         info = _make_engines(4)
 
         assert _outcome_of(await controller.update_weights(info=info)) == _outcome_of(_output(3))
 
-        controller._execute_first_alive.assert_awaited_once_with(
-            "update_weights", timeout=60.0, info=info, debug_weight_update_id=ANY, rollout_id=None
+        controller._execute_on.assert_awaited_once_with(
+            cells[0],
+            "update_weights",
+            timeout=60.0,
+            info=info,
+            debug_weight_update_id=ANY,
+            rollout_id=None,
+            export_dir=None,
         )
         assert _targets_of(cells[0]) == []
 
@@ -1743,7 +1848,7 @@ class TestUpdateWeightsFromEveryAliveCell:
         cells = [_FakeTrainerCell(cell_index=i) for i in range(2)]
         controller = _make_partial_target_controller(cells)
         controller.args.colocate = True
-        controller._execute_first_alive = AsyncMock(return_value=[_output(3)])
+        controller._execute_on = AsyncMock(return_value=[_output(3)])
 
         assert _outcome_of(await controller.update_weights(info=_make_engines(4))) == _outcome_of(_output(3))
 
@@ -2026,13 +2131,14 @@ class TestWeightUpdateResultEvent:
         group.args = _make_broadcast_args()
         group._trainer_id = "trainer-0"
         group._debug_trainer_load_state_timestamp = 7.0
-        group._execute_first_alive = AsyncMock(return_value=[_output(2, "rollout-1"), _output(2, "rollout-1")])
+        group._cells_by_id = _one_alive_cell()
+        group._execute_on = AsyncMock(return_value=[_output(2, "rollout-1"), _output(2, "rollout-1")])
 
         output = await group.update_weights(info=_make_engines(2), rollout_id=1)
 
         [event] = self._results(_event_log_dir)
         assert event.debug_weight_update_id == output.debug_weight_update_id
-        assert group._execute_first_alive.await_args.kwargs["debug_weight_update_id"] == output.debug_weight_update_id
+        assert group._execute_on.await_args.kwargs["debug_weight_update_id"] == output.debug_weight_update_id
         assert (event.updated_cell_ids, event.failed_cell_ids) == (["rollout-0"], ["rollout-1"])
         assert event.debug_trainer_load_state_timestamp == 7.0
 
@@ -2050,7 +2156,7 @@ class TestWeightUpdateResultEvent:
             ray.get(handle.set_update_weights_return_value.remote(_output(1)))
         before = await group.update_weights(info=info)
 
-        await group.load_state()
+        await group.load_state(TrainerControllerInitRequest(num_rollout=None, wandb_run_id=None, mlflow_run_id=None))
         after = await group.update_weights(info=info)
 
         first, second = self._results(_event_log_dir)
@@ -2077,3 +2183,74 @@ class TestStepEndRecordsCellIncarnations:
         [event] = [e for e in read_events(tmp_path) if isinstance(e, TrainGroupStepEndEvent)]
         assert event.cell_incarnations == {"trainer-0": "hash-0", "trainer-2": "hash-2b"}
         assert event.cell_outcomes == {0: [TrainStepOutcome.NORMAL], 2: "error"}
+
+
+class TestRuntimeCheckpointRequests:
+    async def test_each_reload_forwards_its_request_without_retaining_checkpoint_state(self) -> None:
+        """Consecutive reloads deliver their own checkpoint options through every cell to each actor."""
+        from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
+
+        group = await _make_alive_controller(num_cells=2)
+        cells = list(group._cells)
+        original_args = dict(vars(group.args))
+        configs = [
+            MegatronCkptLoadConfig(
+                load=path,
+                resume_from_ckpt=True,
+                no_load_optim=False,
+                no_load_rng=False,
+                finetune=False,
+                ckpt_step=step,
+                adapter_no_load_optim=False,
+            )
+            for path, step in [("/checkpoint/first", 3), ("/checkpoint/second", 9)]
+        ]
+
+        for config in configs:
+            await group.load_state(
+                TrainerControllerInitRequest(
+                    num_rollout=None, wandb_run_id=None, mlflow_run_id=None, ckpt_load_config=config
+                )
+            )
+
+        for cell in cells:
+            for handle in get_raw_actor_handles(cell):
+                calls = [call for call in ray.get(handle.get_calls.remote()) if call[0] == "load_state"]
+                assert [call[2]["ckpt_load_config"] for call in calls] == configs
+            assert not {"ckpt_load_config", "_ckpt_load_config"} & vars(cell).keys()
+            assert "ckpt_load_config" not in vars(cell.args)
+        assert vars(group.args) == original_args
+        assert not {"ckpt_load_config", "_ckpt_load_config"} & vars(group).keys()
+
+
+class TestIndependentDpInitialization:
+    @pytest.mark.parametrize("indep_dp,num_cells", [(True, 1), (True, 3), (False, 1)])
+    async def test_real_initialization_owns_the_store_independently_of_startup_quorum(
+        self, monkeypatch: pytest.MonkeyPatch, indep_dp: bool, num_cells: int
+    ) -> None:
+        """Real controller initialization creates independent-DP resources even with a single starting cell."""
+        train_conftest.fake_worker_manager.num_cells = num_cells
+        train_conftest.fake_worker_manager.actor_count_per_cell = 1
+        store = object()
+        create_store = MagicMock(return_value=(store, train_conftest.FAKE_STORE_ADDR))
+        monkeypatch.setattr(group_module, "create_tcp_store", create_store)
+        group = TrainerController(
+            args=_make_mock_args(indep_dp=indep_dp, num_cells=num_cells),
+            deployment_identity=make_deployment_identity(),
+            cell_provider=make_provider(),
+            cell_operations=AsyncMock(),
+        )
+        assert group._indep_dp_store is None
+        assert group._indep_dp_store_addr is None
+
+        try:
+            await group.init(TrainerControllerInitRequest(num_rollout=None, wandb_run_id=None, mlflow_run_id=None))
+
+            assert create_store.call_count == int(indep_dp)
+            assert group._indep_dp_store is (store if indep_dp else None)
+            assert group._indep_dp_store_addr == (train_conftest.FAKE_STORE_ADDR if indep_dp else None)
+            assert (group._health_checker_config is not None) is indep_dp
+            assert len(group._cells) == num_cells
+            assert all(cell.is_alive for cell in group._cells)
+        finally:
+            await group.dispose()

@@ -14,7 +14,7 @@ from tests.e2e.megatron.test_qwen3_5_35B_A3B._common import CaseConfig, execute,
 # grad clip's multi_tensor_applier call then exceeds the image's fixed TransformerEngine
 # tensor-handle pool (20321; configurable only from NVIDIA/TransformerEngine#3090 on).
 register_cuda_ci(
-    est_time=2400,
+    est_time=1200,
     suite="stage-c-8-gpu-h200",
     labels=["megatron", "qwen35", "weight-update", "fully-async", "replay"],
     hardware=["hopper", "blackwell"],
@@ -22,8 +22,9 @@ register_cuda_ci(
 )
 register_rocm_ci(
     est_time=1400,
-    suite="nightly-stage-c-8-gpu-mi350",
+    suite="stage-c-8-gpu-mi350",
     labels=["megatron", "qwen35", "weight-update", "fully-async", "replay"],
+    nightly=True,
 )
 
 register_ci_gate(metric_key="train/grad_norm")
@@ -31,6 +32,7 @@ register_ci_gate(metric_key="train/ppo_kl")
 register_ci_gate(metric_key="train/train_rollout_logprob_abs_diff")
 register_ci_gate(metric_key="train/train_rollout_kl")
 register_ci_gate(metric_key="rollout/raw_reward")
+register_ci_gate(metric_key="perf/actor_train_mfu")
 
 CASE = CaseConfig(
     num_gpus_per_node=4,
@@ -42,13 +44,13 @@ CASE = CaseConfig(
     colocate=False,
     rollout_num_gpus=4,
     rollout_num_gpus_per_engine=4,
-    sglang_dp_size=4,
-    sglang_enable_dp_attention=True,
+    sglang_attn_dp_size=4,
     sglang_ep_size=4,
     fully_async=True,
     use_spec=False,
     enable_mtp_training=False,
     use_r3=True,
+    use_output_store=True,
     # miles has no VLM/vision implementation on the training side, so vision weights are
     # never synced; exclude them from the weight-equality check.
     check_weight_update_skip_list=("visual",),

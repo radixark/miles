@@ -8,7 +8,6 @@ from miles.backends.training_utils.parallel import GroupInfo, ParallelState
 from miles.ray.train_actor import TrainRayActor
 from miles.utils.ft_utils.heartbeat_utils import SimpleHeartbeat
 from miles.utils.init_once import InitOnce
-from miles.utils.timer import Timer
 
 
 @pytest.fixture
@@ -37,8 +36,6 @@ def fsdp_three_rank_state(monkeypatch: pytest.MonkeyPatch) -> ParallelState:
         self.role = role
 
     monkeypatch.setattr(parallel_module, "_parallel_state", None)
-    monkeypatch.setattr(Timer(), "start_time", {})
-    monkeypatch.setattr(Timer(), "timers", {})
     monkeypatch.setattr(TrainRayActor, "_init_common", init_common)
     monkeypatch.setattr(actor_module, "create_fsdp_parallel_state", lambda _args: state)
     return state
@@ -49,4 +46,5 @@ def fsdp_debug_actor() -> actor_module.FSDPTrainRayActor:
     actor = object.__new__(actor_module.FSDPTrainRayActor)
     actor._heartbeat = SimpleHeartbeat()
     actor._init_once = InitOnce(type(actor).__name__)
+    actor._config_snapshot_train_recorded = True
     return actor

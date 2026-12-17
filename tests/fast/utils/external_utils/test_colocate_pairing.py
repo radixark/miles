@@ -23,9 +23,11 @@ from miles.utils.external_utils.colocate_pairing.controller import (
 from miles.utils.external_utils.colocate_pairing.pods import PodCoordinate
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.colocate import _assert_colocate_supported
 from miles.utils.test_utils.clock import FakeClock
+from miles.utils.workers.connection_config import WORKER_METADATA_ANNOTATION, WorkerPodMetadata
 from miles.utils.workers.reconcile.loop import ReconcileLoop
 from miles.utils.workers.reconcile.source_event import DeleteEvent, UpsertEvent
 from miles.utils.workers.worker_provider.kubernetes.helm.env import DEFAULT_LABEL_KEYS
+from miles.utils.workers.worker_spec import StaticMeta
 
 TRAINER_POOL_ID = "trainer-engine-actor"
 INFERENCE_POOL_ID = "inference-inference"
@@ -638,6 +640,7 @@ class TestAssertColocateSupported:
         """What the launcher checks before rendering: whole-node pods and an inference pool_id that tiles."""
         _assert_colocate_supported(
             num_gpus_per_node=GPUS_PER_NODE,
+            trainer_num_gpus_per_node=GPUS_PER_NODE,
             gpus_per_inference_pod=8,
             gpus_per_trainer_pod=8,
         )
@@ -646,6 +649,7 @@ class TestAssertColocateSupported:
         """Several small inference pods may share one trainer node, each paired with the pod running there."""
         _assert_colocate_supported(
             num_gpus_per_node=GPUS_PER_NODE,
+            trainer_num_gpus_per_node=GPUS_PER_NODE,
             gpus_per_inference_pod=4,
             gpus_per_trainer_pod=8,
         )
@@ -662,6 +666,7 @@ class TestAssertColocateSupported:
         with pytest.raises(AssertionError, match="reaches past the node it is pinned to"):
             _assert_colocate_supported(
                 num_gpus_per_node=GPUS_PER_NODE,
+                trainer_num_gpus_per_node=GPUS_PER_NODE,
                 gpus_per_inference_pod=16,
                 gpus_per_trainer_pod=8,
             )
@@ -671,7 +676,18 @@ class TestAssertColocateSupported:
         with pytest.raises(AssertionError, match="sub-node pod"):
             _assert_colocate_supported(
                 num_gpus_per_node=GPUS_PER_NODE,
+                trainer_num_gpus_per_node=GPUS_PER_NODE,
                 gpus_per_inference_pod=8,
+                gpus_per_trainer_pod=4,
+            )
+
+    def test_refuses_a_trainer_counting_a_different_node_size(self):
+        """The layout splits a gpu index into trainer pod and card by the trainer's count, so it must be the node's."""
+        with pytest.raises(AssertionError, match="the two must agree"):
+            _assert_colocate_supported(
+                num_gpus_per_node=4,
+                trainer_num_gpus_per_node=8,
+                gpus_per_inference_pod=4,
                 gpus_per_trainer_pod=4,
             )
 
@@ -836,6 +852,17 @@ class TestCoordinateOf:
         assert pairing_pods.coordinate_of(_unlabelled_pod("r-miles-run-orchestrator-0")) is None
 
 
+_WORKER_METADATA = WorkerPodMetadata(
+    workers_per_pod=1,
+    pods_per_cell=1,
+    gpu_slots_per_worker=1,
+    dynamic_pool=True,
+    worker_class=None,
+    port_infos=[],
+    static_meta=StaticMeta(),
+)
+
+
 def _pod(
     pool_id: str,
     cell_index: int = 0,
@@ -856,7 +883,10 @@ def _pod(
         DEFAULT_LABEL_KEYS.cell_index: str(cell_index),
         DEFAULT_LABEL_KEYS.pod_in_cell_index: str(pod_index),
     }
-    pod.metadata.annotations = {f"{DEFAULT_LABEL_KEYS.meta_annotation_prefix}{DEFAULT_LABEL_KEYS.gpu_ids_meta}": "0"}
+    pod.metadata.annotations = {
+        f"{DEFAULT_LABEL_KEYS.meta_annotation_prefix}{DEFAULT_LABEL_KEYS.gpu_ids_meta}": "0",
+        WORKER_METADATA_ANNOTATION: _WORKER_METADATA.model_dump_json(),
+    }
     return pod
 
 
@@ -1111,7 +1141,7 @@ class TestKeyOf:
         assert controller.key_of(_pod(TRAINER_POOL_ID, 1)) == _key(TRAINER_POOL_ID, 1)
 
     def test_keys_every_sub_node_inference_pod_of_one_node_by_the_same_trainer(self):
-        """The loop hands a pod exactly one key, so a trainer seating several inference pods needs one key."""
+        """`key_of` gives a pod exactly one key, so a trainer seating several inference pods needs one key."""
         controller = _controller(FakeCoreV1(), _sub_node_layout())
 
         assert [controller.key_of(_pod(INFERENCE_POOL_ID, index)) for index in range(4)] == [
@@ -1293,7 +1323,7 @@ class PairingHarness:
         self.loop = ReconcileLoop(
             source=self.source,
             reconcile=self.controller.reconcile,
-            key_map=self.controller.key_of,
+            key_map=lambda pod: frozenset({self.controller.key_of(pod)}),
             clock=self.clock,
             resync_period=60.0,
         )

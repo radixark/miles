@@ -5,13 +5,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from tests.fast.ray.rollout.conftest import make_args
+from tests.fast.fixtures.sglang_config_fixtures import resolve_sglang_config, resolve_sglang_config_and_scaling
+from tests.fast.ray.rollout.conftest import make_args, make_serving_registry
 
-from miles.backends.sglang_utils.sglang_config import (
-    _compute_megatron_num_gpus,
-    _compute_rollout_offset,
-    resolve_sglang_config,
-)
+from miles.backends.sglang_utils.sglang_config import _compute_megatron_num_gpus, _compute_rollout_offset
 from miles.ray.rollout.cell_state import CellAddrInfo, StateServing
 from miles.ray.rollout.rollout_server import RolloutServer, create_rollout_servers
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
@@ -31,22 +28,23 @@ class TestRolloutServerPureFunctions:
             "        num_gpus: 4\n"
             "        num_gpus_per_engine: 1\n"
         )
-        args = make_args(sglang_config=str(cfg_path), rollout_num_gpus=8)
         with pytest.raises(AssertionError, match="total GPUs"):
-            resolve_sglang_config(args)
+            resolve_sglang_config(make_args(sglang_config=str(cfg_path), rollout_num_gpus=8))
 
     def test_eval_fleet_inherits_rollout_engine_settings(self):
         """The eval model carries only what makes it an eval fleet; the rest is inherited."""
         args = make_args(eval_num_gpus=2, eval_num_gpus_per_engine=2)
-        config = resolve_sglang_config(args)
+        config, scaling = resolve_sglang_config_and_scaling(args)
 
         [eval_model] = [m for m in config.models if m.name == "eval"]
         assert eval_model.update_weights is False
         [group] = eval_model.server_groups
-        assert (group.num_gpus, group.num_gpus_per_engine) == (2, 2)
+        [group_scaling] = scaling.groups["eval"]
+        assert (group_scaling.num_gpus, group.num_gpus_per_engine) == (2, 2)
         # Eval samples never feed training, so the replay side-channels are forced off.
         assert group.overrides["enable_return_routed_experts"] is False
         assert group.overrides["enable_return_indexer_topk"] is False
+        assert group.overrides["enable_routed_experts_forcing"] is False
 
         # The fleet boots on --hf-checkpoint; every eval overwrites those weights anyway.
         assert group.model_path == args.hf_checkpoint
@@ -88,10 +86,10 @@ class TestRolloutServerPureFunctions:
     def test_debug_train_only_builds_only_the_eval_model(self):
         args = make_args(debug_train_only=True, eval_num_gpus=8, eval_num_gpus_per_engine=1)
 
-        config = resolve_sglang_config(args)
+        config, scaling = resolve_sglang_config_and_scaling(args)
 
         assert [model.name for model in config.models] == ["eval"]
-        assert sum(group.num_gpus for model in config.models for group in model.server_groups) == 8
+        assert sum(group.num_gpus for groups in scaling.groups.values() for group in groups) == 8
 
     def test_debug_train_only_without_eval_fleet_builds_no_model(self):
         args = make_args(debug_train_only=True, eval_num_gpus=0)
@@ -164,23 +162,17 @@ class TestRolloutServerPureFunctions:
         )
         assert _compute_rollout_offset(args) == 0
 
-    def test_compute_rollout_offset_critic_train_only(self):
-        args = make_args(
-            colocate=False,
-            debug_train_only=False,
-            debug_rollout_only=False,
-            critic_train_only=True,
-            critic_num_nodes=1,
-            critic_num_gpus_per_node=4,
-        )
-        assert _compute_rollout_offset(args) == 4
+    def test_compute_rollout_offset_refuses_the_removed_critic_train_only_field(self):
+        args = make_args(colocate=False, debug_train_only=False, debug_rollout_only=False)
+        args.critic_train_only = True
+        with pytest.raises(AssertionError, match="critic_train_only is not supported"):
+            _compute_rollout_offset(args)
 
     def test_compute_rollout_offset_shared_actor_critic(self):
         args = make_args(
             colocate=False,
             debug_train_only=False,
             debug_rollout_only=False,
-            critic_train_only=False,
             use_critic=True,
             actor_num_nodes=1,
             actor_num_gpus_per_node=8,
@@ -195,7 +187,6 @@ class TestRolloutServerPureFunctions:
             actor_num_gpus_per_node=8,
             use_critic=False,
             debug_rollout_only=False,
-            critic_train_only=False,
         )
         assert _compute_megatron_num_gpus(args) == 16
 
@@ -207,7 +198,6 @@ class TestRolloutServerPureFunctions:
             critic_num_nodes=1,
             critic_num_gpus_per_node=4,
             debug_rollout_only=False,
-            critic_train_only=False,
         )
         assert _compute_megatron_num_gpus(args) == 8
 
@@ -277,6 +267,7 @@ class TestEngineListOrdering:
                 meta=meta, api_client=f"client-{index}", is_errored=False
             )
         return RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells=cells,
             args=SimpleNamespace(),
             context_lock=_make_lock(),
@@ -308,6 +299,7 @@ class TestAddCellRollback:
             worker_name=f"{cell_id}-0",
             needs_offload=needs_offload,
             update_weights=True,
+            health_check_timeout_seconds=20,
             workers_hash="pseudo-hash-0",
         )
 
@@ -315,6 +307,7 @@ class TestAddCellRollback:
     async def test_disposing_the_server_removes_every_cell_it_tracks(self, monkeypatch):
         """Controller teardown must reach each cell so its health checker task stops with it."""
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=True, ft_components=[]),
             context_lock=_make_lock(),
@@ -337,6 +330,7 @@ class TestAddCellRollback:
             disposed.append(cell)
 
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=False, ft_components=[]),
             context_lock=_make_lock(),
@@ -362,6 +356,7 @@ class TestAddCellRollback:
             raise RuntimeError("injected init failure")
 
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=False, ft_components=["rollout"]),
             context_lock=_make_lock(),
@@ -381,6 +376,7 @@ class TestAddCellRollback:
     async def test_a_failed_add_leaves_the_cells_already_tracked_alone(self, monkeypatch):
         """Only the cell that failed may be dropped, or a single bad engine unmanages the healthy ones too."""
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=False, ft_components=[]),
             context_lock=_make_lock(),
@@ -408,6 +404,7 @@ class TestAddCellRollback:
             raise RuntimeError("injected dispose failure")
 
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=False, ft_components=[]),
             context_lock=_make_lock(),
@@ -426,6 +423,7 @@ class TestAddCellRollback:
     async def test_a_dropped_cell_id_can_be_added_again(self, monkeypatch):
         """Retrying is the whole point: the next observation of the same cell must be able to build it again."""
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=False, ft_components=[]),
             context_lock=_make_lock(),
@@ -448,6 +446,7 @@ class TestAddCellRollback:
     async def test_a_successful_add_commits_the_cell(self, monkeypatch):
         """After the failure is gone the same cell id can be added normally."""
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=False, ft_components=[]),
             context_lock=_make_lock(),
@@ -467,6 +466,7 @@ class TestDuplicateCellId:
     async def test_adding_a_duplicate_cell_id_preserves_the_original_cell(self, monkeypatch):
         """Overwriting the entry would drop the first cell's health checker task and router registration on the floor."""
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=True, ft_components=[]),
             context_lock=_make_lock(),
@@ -499,6 +499,7 @@ class TestRemoveCellDisposal:
             await real_dispose(cell)
 
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=True, ft_components=[]),
             context_lock=_make_lock(),
@@ -531,6 +532,7 @@ class TestAddCellInitTiming:
             initialized.append(self.meta.cell_id)
 
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=False, ft_components=[]),
             context_lock=_make_lock(),
@@ -553,6 +555,7 @@ class TestAddCellInitTiming:
             initialized.append(self.meta.cell_id)
 
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=True, ft_components=[]),
             context_lock=_make_lock(),
@@ -576,6 +579,7 @@ class TestAddCellInitTiming:
             initialized.append(self.meta.cell_id)
 
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=True, ft_components=[]),
             context_lock=_make_lock(),
@@ -612,6 +616,7 @@ class TestDeferredInitMatchesTheStartupBarrier:
             initialized.append(self.meta.cell_id)
 
         srv = RolloutServer(
+            serving_registry=make_serving_registry(),
             all_server_cells={},
             args=make_args(colocate=colocate, ft_components=[]),
             context_lock=_make_lock(),
@@ -630,11 +635,11 @@ class TestDeferredInitMatchesTheStartupBarrier:
 async def _make_serving_server(monkeypatch, *, num_cells: int) -> RolloutServer:
     """A server whose cells are all registered and serving, without dialling anything."""
     router = _RecordingRouterApiClient()
-    monkeypatch.setattr(RolloutServer, "_router_api_client", property(lambda self: router))
 
     srv = RolloutServer(
+        serving_registry=make_serving_registry(router),
         all_server_cells={},
-        args=make_args(colocate=True, ft_components=[], use_miles_router=False),
+        args=make_args(colocate=True, ft_components=[], router="sglang"),
         context_lock=_make_lock(),
         engine_provider=_StubProvider(),
     )
@@ -651,6 +656,7 @@ async def _make_serving_server(monkeypatch, *, num_cells: int) -> RolloutServer:
                     worker_name=f"default-{cell_index}-0",
                     needs_offload=True,
                     update_weights=True,
+                    health_check_timeout_seconds=20,
                     workers_hash=f"pseudo-hash-{cell_index}",
                 )
             )
@@ -705,6 +711,7 @@ def _fake_cell(*, cell_id: str, gpu_offset: int, errored: bool = False, serving:
 
 def _server_of(cells: dict[str, SimpleNamespace]) -> RolloutServer:
     return RolloutServer(
+        serving_registry=make_serving_registry(),
         all_server_cells=cells,
         args=SimpleNamespace(colocate=False),
         context_lock=_make_lock(),

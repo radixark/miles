@@ -1,4 +1,3 @@
-import os
 import re
 import shlex
 import subprocess
@@ -20,13 +19,15 @@ from tests.fast.charts.utils import (
     requires_helm,
 )
 from tests.fast.launch_scripts.sh_harness import REPO_ROOT, SANDBOX_PLACEHOLDER, assert_matches_snapshot
+from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.values.utils import build_values_as_launched
 
 from miles.ray.specs.entrypoint import compute_specs
+from miles.utils.args.configs.scaling import ScalingConfig
 from miles.utils.arguments import parse_args
 from miles.utils.external_utils.command_utils.common import rsync_cmd
-from miles.utils.external_utils.command_utils.helm_backend.launcher.values.builder import build_values
 from miles.utils.external_utils.command_utils.helm_backend.launcher.values.misc import LaunchPlan
 from miles.utils.external_utils.model_args_utils import load_model_args
+from miles.utils.tracking_utils.ci_history import RECORD_DIR_ENV
 from miles.utils.workers.serving.utils import override_argv
 
 SNAPSHOT_DIR = REPO_ROOT / "tests" / "snapshots" / "charts" / "miles-run"
@@ -166,20 +167,14 @@ SCENARIO_ARGV = [
 @pytest.fixture(autouse=True)
 def parser_process_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(sys, "orig_argv", [sys.executable, "-m", "pytest"])
+    monkeypatch.delenv(RECORD_DIR_ENV, raising=False)
     for name, value in PARSER_ENV.items():
         monkeypatch.setenv(name, value)
-    tuning_env_name = "SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2"
-    tuning_env_value = os.environ.pop(tuning_env_name, None)
     # megatron validates the arguments against the local accelerator, which the cpu lane that
     # runs this snapshot has none of; the rendered values do not depend on the answer
     monkeypatch.setattr(megatron_arguments, "get_device_arch_version", lambda: _DEVICE_ARCH_VERSION)
 
     yield
-
-    if tuning_env_value is None:
-        os.environ.pop(tuning_env_name, None)
-    else:
-        os.environ[tuning_env_name] = tuning_env_value
 
 
 _DEVICE_ARCH_VERSION = 9
@@ -194,14 +189,11 @@ def _dump_values(values: dict[str, Any]) -> str:
 _NO_WRAP = 1 << 30
 
 
-def synthetic_specs() -> list[Any]:
-    with override_argv(SCENARIO_ARGV):
-        return compute_specs(parse_args())
-
-
 def synthetic_run_values() -> dict[str, Any]:
-    return build_values(
-        synthetic_specs(),
+    with override_argv(SCENARIO_ARGV):
+        args = parse_args()
+    return build_values_as_launched(
+        compute_specs(args),
         LaunchPlan(
             run_id=RUN_ID,
             release=RUN_RELEASE_NAME,
@@ -213,6 +205,7 @@ def synthetic_run_values() -> dict[str, Any]:
             colocate=True,
             prepare_cmd=PREPARE_CMD,
         ),
+        scaling=ScalingConfig.slice_from(args),
     ).as_values()
 
 

@@ -8,13 +8,14 @@ cross-replica consistency verification.
 
 import logging
 from argparse import Namespace
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.optimizer.optimizer import MegatronOptimizer
 
+from miles.backends.megatron_utils.optimizer_utils import non_stub_optimizers
 from miles.backends.training_utils.weight_update.checksum_utils import hash_tensor_sha256
 
 if TYPE_CHECKING:
@@ -88,7 +89,9 @@ def _hash_named_tensors(model: Sequence[DDP], *, accessor: str) -> dict[str, str
     """
     hashes: dict[str, str] = {}
     for pp_idx, model_chunk in enumerate(model):
-        for name, tensor in sorted(getattr(model_chunk, accessor)(), key=lambda x: x[0]):
+        for name, tensor in sorted(
+            getattr(model_chunk, accessor)(), key=lambda x: x[0]
+        ):  # config-access-exempt: attribute selected at runtime from accessor
             assert tensor is not None, f"pp{pp_idx}.{name}: tensor is None"
             hashes[f"pp{pp_idx}.{name}"] = hash_tensor_sha256(tensor)
     return hashes
@@ -104,7 +107,7 @@ def _collect_optimizer_hashes(
     name_by_tensor_id = _build_name_by_tensor_id(model, skip_no_grad_param=True)
     result: list[OptimizerStateInfo] = []
 
-    for sub_opt in _iter_sub_optimizers(optimizer):
+    for sub_opt in non_stub_optimizers(optimizer):
         inner = sub_opt.optimizer
         assert isinstance(inner, torch.optim.Optimizer), f"Expected torch.optim.Optimizer, got {type(inner)}"
 
@@ -130,10 +133,14 @@ def _build_name_by_tensor_id(model: Sequence[DDP], *, skip_no_grad_param: bool) 
             assert param is not None, f"pp{pp_idx}.{name}: param is None"
             if skip_no_grad_param and not param.requires_grad:
                 continue
-            main_param = getattr(param, "main_param", None)
+            main_param = getattr(
+                param, "main_param", None
+            )  # config-access-exempt: main_param is optional backend-attached tensor metadata
             if main_param is None:
                 # Megatron keeps requires_grad=False params out of the optimizer, so they have no main_param.
-                assert getattr(param, "main_param_sharded", False), (
+                assert getattr(
+                    param, "main_param_sharded", False
+                ), (  # config-access-exempt: main_param_sharded is optional backend-attached tensor metadata
                     f"pp{pp_idx}.{name}: main_param is None but main_param_sharded is not set. "
                     "Expected only for distributed optimizer params not owned by this DP rank."
                 )
@@ -168,12 +175,3 @@ def _transform_tensor_to_hash(obj: Any) -> Any:
     if isinstance(obj, (list, tuple)):
         return type(obj)(_transform_tensor_to_hash(v) for v in obj)
     return obj
-
-
-def _iter_sub_optimizers(optimizer: MegatronOptimizer) -> Iterator[MegatronOptimizer]:
-    """Flatten ChainedOptimizer into individual sub-optimizers."""
-    if hasattr(optimizer, "chained_optimizers"):
-        for sub in optimizer.chained_optimizers:
-            yield from _iter_sub_optimizers(sub)
-    else:
-        yield optimizer

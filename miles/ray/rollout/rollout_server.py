@@ -3,15 +3,17 @@ import dataclasses
 import logging
 from typing import Any
 
+import httpx
+
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
-from miles.backends.sglang_utils.sglang_config import resolve_sglang_config
-from miles.backends.sglang_utils.sglang_router_api_client import SGLangRouterApiClient
+from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
+from miles.ray.rollout.serving_registry import ServingRegistryFactory
+from miles.router.backend import make_router_backend
 from miles.utils import async_utils
 from miles.utils.context_lock import ContextLock, enforce_lock_discipline, lock_exempt, requires_lock
 from miles.utils.ft_utils.health_checker import ActivenessTracker
 from miles.utils.retry_utils import retry_until_deadline
-from miles.utils.workers.types import DeployComponent
 from miles.utils.workers.worker_provider.base import BaseWorkerProvider
 from miles.utils.workers.worker_spec import HostAndPort
 
@@ -33,18 +35,21 @@ async def create_rollout_servers(
     router_addrs: dict[str, HostAndPort],
 ) -> dict[str, "RolloutServer"]:
     """Create rollout servers: one per model, each with its own router."""
-    config = resolve_sglang_config(args)
+    config = args.sglang
+    router_backend = make_router_backend(args)
 
     servers: dict[str, RolloutServer] = {}
 
     for model_cfg in config.models:
         router_addr = router_addrs[model_cfg.name]
-
         servers[model_cfg.name] = RolloutServer(
             all_server_cells={},
             args=args,
             context_lock=context_lock,
             engine_provider=engine_provider,
+            serving_registry=router_backend.serving_registry_factory(
+                provider=engine_provider, model_cfg=model_cfg, router_addr=router_addr
+            ),
             router_ip=router_addr.host,
             router_port=router_addr.port,
             model_name=model_cfg.name,
@@ -56,13 +61,18 @@ async def create_rollout_servers(
 
 
 def _compute_init_expected_num_cells(args, engine_provider: BaseWorkerProvider, *, model_cfg) -> int:
-    if (declared := args.init_expected_num_cells) is not None:
+    declared = args.init_expected_num_cells
+    if isinstance(declared, dict):
+        declared = declared.get(model_cfg.name)
+    if declared is not None:
         return declared
     if (answered := engine_provider.expected_num_cells(group_id=model_cfg.name)) is not None:
         return answered
-    if DeployComponent(args.deploy_component).deploys_own_inference_engines():
-        return model_cfg.num_server_cells
     return _DEFAULT_INIT_EXPECTED_NUM_CELLS
+
+
+def _engine_key(cell: ServerCell) -> str:
+    return f"{cell.meta.cell_id}@{cell.meta.workers_hash}"
 
 
 @dataclasses.dataclass
@@ -77,6 +87,7 @@ class RolloutServer:
     args: Any
     context_lock: ContextLock
     engine_provider: BaseWorkerProvider
+    serving_registry: ServingRegistryFactory
     router_ip: str | None = None
     router_port: int | None = None
     model_name: str = "default"
@@ -123,10 +134,12 @@ class RolloutServer:
         assert cell_id not in self.all_server_cells
         cell = ServerCell(
             args=self.args,
-            router_api_client=self._router_api_client,
             meta=cell_meta,
             provider=self.engine_provider,
             health_checker_activeness=self.health_checker_activeness.get,
+            serving_registry=self.serving_registry.for_worker(
+                worker_name=cell_meta.worker_name, api_key=cell_meta.sglang_api_key
+            ),
         )
         self.all_server_cells[cell_id] = cell
         if not (self.args.colocate and cell_meta.needs_offload):
@@ -173,6 +186,37 @@ class RolloutServer:
         return await asyncio.gather(*[cell.flush_cache() for cell in self._addressable_cells()])
 
     @requires_lock
+    def engine_keys(self) -> list[str]:
+        """One key per addressable engine; a restarted engine comes back under a new key."""
+        return [_engine_key(cell) for cell in self._addressable_cells()]
+
+    @requires_lock
+    async def upsert_lora_adapter(self, lora_name: str, lora_path: str) -> dict[str, str | None]:
+        """Load the adapter on every addressable engine, replacing a same-name one in place; engine key -> error."""
+
+        async def _upsert(cell: ServerCell) -> str | None:
+            try:
+                await cell.upsert_lora_adapter(lora_name, lora_path)
+            except httpx.HTTPStatusError as error:
+                # a value, not a raise: one engine's refusal must not hide what the other engines did
+                return f"{error}: {error.response.text}"
+            except httpx.HTTPError as error:
+                return repr(error)
+            return None
+
+        cells = self._addressable_cells()
+        errors = await asyncio.gather(*[_upsert(cell) for cell in cells])
+        return {_engine_key(cell): error for cell, error in zip(cells, errors, strict=True)}
+
+    @requires_lock
+    async def prepare_weight_update(self):
+        cells = self._addressable_cells()
+        await async_utils.gather_and_raise_first(
+            [cell.prepare_weight_update() for cell in cells],
+            describe_failure=lambda index: f"Withdrawing cell {cells[index].meta.cell_id} before weight transfer failed",
+        )
+
+    @requires_lock
     async def abort_all(self) -> None:
         cells = self._addressable_cells()
         await async_utils.gather_and_raise_first(
@@ -204,6 +248,20 @@ class RolloutServer:
         return [(cell.meta, body) for cell, body in zip(cells, bodies, strict=True)]
 
     @requires_lock
+    async def reload_weights_from_disk(self, checkpoint_dir: str, weight_version: str, cell_ids: list[str]) -> None:
+        cells = [cell for cell in self._addressable_cells() if cell.meta.cell_id in cell_ids]
+        wave = self.args.update_weight_disk_reload_wave or max(1, len(cells))
+        results = []
+        for start in range(0, len(cells), wave):
+            results += await asyncio.gather(
+                *[
+                    cell.api_client.update_weights_from_disk(model_path=checkpoint_dir, weight_version=weight_version)
+                    for cell in cells[start : start + wave]
+                ]
+            )
+        check_weight_sync_results(results, is_lora=False)
+
+    @requires_lock
     def _addressable_cells(self) -> list[ServerCell]:
         return [cell for cell in self.all_server_cells.values() if cell.is_pending_weights_or_serving]
 
@@ -231,8 +289,3 @@ class RolloutServer:
             if not cell.is_errored
             and ((self.args.colocate and cell.meta.needs_offload) or cell.is_pending_weights_or_serving)
         )
-
-    @property
-    @requires_lock
-    def _router_api_client(self) -> SGLangRouterApiClient:
-        return SGLangRouterApiClient(router_url=f"http://{self.router_ip}:{self.router_port}")

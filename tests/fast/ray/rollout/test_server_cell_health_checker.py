@@ -3,11 +3,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections.abc import Callable, Coroutine
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from tests.fast.ray.rollout.conftest import make_args, track_server_cell
+from tests.fast.ray.rollout.conftest import make_args, make_serving_registry, track_server_cell
 
 from miles.ray.rollout import server_cell as server_cell_module
 from miles.ray.rollout.cell_state import (
@@ -48,6 +49,7 @@ def _make_meta(*, needs_offload: bool = False) -> ServerCellMetadata:
         worker_name="inference-engine-0-0-0-0",
         needs_offload=needs_offload,
         update_weights=True,
+        health_check_timeout_seconds=20,
         workers_hash="pseudo-hash-0",
     )
 
@@ -65,7 +67,7 @@ def _make_cell(*, ft_components: list[str], global_activeness: bool = True, **ar
         ServerCell(
             args=make_args(ft_components=ft_components, **arg_overrides),
             meta=_make_meta(),
-            router_api_client=MagicMock(remove_worker=AsyncMock()),
+            serving_registry=make_serving_registry(MagicMock(remove_worker=AsyncMock())),
             provider=_StubProvider(),
             health_checker_activeness=lambda: ActiveAndEpoch(active=global_activeness, epoch=0),
         )
@@ -77,7 +79,7 @@ def _addr_info() -> CellAddrInfo:
 
 
 class _RecordingApiClient:
-    def __init__(self, server_url: str, api_key: str | None = None) -> None:
+    def __init__(self, server_url: str, api_key: str | None = None, admin_api_key: str | None = None) -> None:
         self.server_url = server_url
         self.api_key = api_key
 
@@ -87,7 +89,7 @@ class _RecordingApiClient:
 
 
 class _NoopEngineApiClient:
-    def __init__(self, server_url: str, api_key: str | None = None) -> None:
+    def __init__(self, server_url: str, api_key: str | None = None, admin_api_key: str | None = None) -> None:
         self.server_url = server_url
         self.api_key = api_key
 
@@ -175,6 +177,20 @@ class TestRolloutCellHealthCheckerProbeEndpoint:
         await cell._health_checker._check_fn()
 
         assert _ENDPOINT_CALLS == [("health_generate", "http://10.0.0.1:30000")]
+
+
+async def test_lost_admission_fails_the_existing_cell_health_probe(monkeypatch):
+    monkeypatch.setattr(server_cell_module, "SGLangApiClient", _RecordingApiClient)
+    cell = _make_cell(ft_components=["rollout"])
+    cell._state = StateServing(addr_info=_addr_info())
+    cell.serving_registry = SimpleNamespace(
+        needs_cleanup=False,
+        check_health=AsyncMock(side_effect=RuntimeError("serving grant revoked")),
+        unregister=AsyncMock(),
+    )
+    with pytest.raises(RuntimeError, match="serving grant revoked"):
+        await cell._health_checker._check_fn()
+    cell.serving_registry.check_health.assert_awaited_once_with(worker_url="http://10.0.0.1:30000", serving=True)
 
 
 class TestRolloutCellHealthCheckerPause:
@@ -289,7 +305,7 @@ class TestRolloutCellHealthCheckerAfterAnError:
         """A cell taken out of service is never healed back, so its probe loop would poll a dead engine forever."""
         monkeypatch.setattr(server_cell_module, "SGLangApiClient", _NoopEngineApiClient)
         cell = _make_cell(ft_components=["rollout"])
-        cell.router_api_client = _NoopRouterApiClient()
+        cell.serving_registry = make_serving_registry(_NoopRouterApiClient())
         cell._state = StateServing(addr_info=_addr_info())
         assert cell._health_checker._task is not None
 
@@ -301,7 +317,7 @@ class TestRolloutCellHealthCheckerAfterAnError:
         """The global activeness flips back on after every weight update, and must not revive this cell."""
         monkeypatch.setattr(server_cell_module, "SGLangApiClient", _NoopEngineApiClient)
         cell = _make_cell(ft_components=["rollout"], global_activeness=True)
-        cell.router_api_client = _NoopRouterApiClient()
+        cell.serving_registry = make_serving_registry(_NoopRouterApiClient())
         cell._state = StateServing(addr_info=_addr_info())
 
         await cell.mark_errored()
@@ -344,6 +360,7 @@ async def _make_controller_with_serving_cell(
     controller.context_lock = ContextLock("InferenceController")
 
     srv = RolloutServer(
+        serving_registry=make_serving_registry(),
         all_server_cells={},
         args=args,
         context_lock=controller.context_lock,
@@ -355,7 +372,7 @@ async def _make_controller_with_serving_cell(
         await srv.add_cell(_make_meta(needs_offload=True))
 
     cell: ServerCell = track_server_cell(srv.all_server_cells["inference-engine-0-0-0"])
-    cell.router_api_client = _NoopRouterApiClient()
+    cell.serving_registry = make_serving_registry(_NoopRouterApiClient())
     cell._state = StateServing(addr_info=_addr_info())
     return controller, cell
 

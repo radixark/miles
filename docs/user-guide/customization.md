@@ -34,6 +34,7 @@ and the default it replaces.
 | **Logging** | `--custom-rollout-log-function-path` | Train-rollout logging |
 | | `--custom-eval-rollout-log-function-path` | Eval-rollout logging |
 | **Model** | `--custom-model-provider-path` | Megatron model factory |
+| **Checkpointing** | `--custom-checkpointer-path` | When and where checkpoints are saved |
 
 ---
 
@@ -54,6 +55,8 @@ def generate_rollout(args, rollout_id, data_source, evaluation=False) \
 
 Plain functions with the signature above are wrapped in a legacy adapter. A class-based rollout
 function needs to subclass `miles.rollout.base_types.BaseRolloutFn`.
+
+`rollout/raw_reward` comes only from `RolloutFnTrainOutput.metrics`: the default rollouts fill it with `miles.rollout.filter_hub.base_types.MetricGatherer`, which collects rewards before dynamic sampling filters. A replacement must report it the same way; the trainer logs only the retained-batch mean, as `rollout/raw_reward_filtered`. A function that returns a bare sample list reports no metrics, so its run has no `rollout/raw_reward`.
 
 **Reference:** [`examples/experimental/multi_agent/rollout_with_multi_agents.py`](https://github.com/radixark/miles/blob/main/examples/experimental/multi_agent/rollout_with_multi_agents.py).
 
@@ -141,6 +144,12 @@ async def custom_rm(args, sample: Sample) -> float:
 async def batched_custom_rm(args, samples: list[Sample]) -> list[float]:
     ...
 ```
+
+**Per-sample override:** a data source can set `Sample.reward_spec` to choose a sample's grader:
+`reward_spec.custom_rm_path` names a reward function and `reward_spec.rm_type` a built-in one, and each wins
+over the matching flag. A spec cannot carry hook config, so a per-sample function that declares its own config
+(`config_class` or `add_arguments`) must be the `--custom-rm-path` one. Under `--group-rm`, a batched
+`--custom-rm-path` scores the whole group, so samples naming a different function are rejected.
 
 **Built-in `--rm-type` options:** `math`, `dapo`, `deepscaler`, `gemma_math`, `f1`,
 `gpqa`, `ifbench`, `remote_rm` (with `--rm-url`), `random`, `deterministic_random`.
@@ -257,6 +266,7 @@ def convert_samples_to_train_data(args, samples) -> dict:
         "rollout_routed_experts":  [...],
         "metadata":                [...],
         "multimodal_train_inputs": [...],
+        "multimodal_inputs":       [...],
         "teacher_log_probs":       [...],
     }
 ```
@@ -276,6 +286,21 @@ The Megatron init, log-prob, and train-step hooks give access to the live model
 and optimizer, useful for custom probes, weight clipping, or surgical interventions.
 The post-save hook runs on rank 0 after checkpoint save completion and receives
 the saved checkpoint paths instead of live model objects.
+
+`--custom-checkpointer-path` replaces the driver's checkpointer, which by default saves in place every
+`--save-interval` rollouts. Signature: `def factory(args, context: CheckpointerContext) -> Checkpointer`, both in
+`miles/ray/checkpointer.py`. The training loop calls the checkpointer after every rollout's training and
+around its weight update; the context carries the function that saves rollout state and every trainer (into a
+subdirectory of each save root, if the checkpointer passes one) and the trainer handles, whose `finalize_save`
+finishes an async save. Like other hooks, the factory may declare its own flags. Two optional attributes run at
+argument validation, on the parsed namespace (the factory's own flags are plain attributes there):
+`prepare_args(args)` validates the arguments, and `resolve_load(request: LoadRequest) -> LoadRequest` points
+`--load`, `--critic-load` and `--ckpt-step` at the checkpoint to resume. A Kubernetes orchestrator calls
+`resolve_load` again at every start; since only a single Megatron actor without a critic takes its load from the
+orchestrator, other Kubernetes runs with `--load` are refused. A checkpointer that keeps its own layout under
+`--save` writes its path to `<save>/.miles-checkpointer` by its first commit (the first step it would resume
+from), and a run with another checkpointer refuses to save there. With a custom checkpointer,
+`--keep-recent-checkpoints` and `--keep-checkpoint-every` are the checkpointer's to honour.
 
 ---
 
@@ -326,5 +351,7 @@ ROLLOUT_ARGS+=(
 ```
 
 That is the entire delta from the stock GRPO recipe, with no source changes to Miles.
+
+For built-in group-relative reward shaping, see [Length penalties](/advanced/algorithms/length-penalties).
 
 → Next: [Server arguments reference](/user-guide/cli-reference)
