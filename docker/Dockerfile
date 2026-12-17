@@ -228,6 +228,9 @@ RUN pip install "spmd_types==0.3.1" "torch_remat==0.2.2" "torch_checkpointing==0
 
 COPY requirements.txt /tmp/requirements.txt
 RUN rm -rf /usr/lib/python3/dist-packages/jwt /usr/lib/python3/dist-packages/PyJWT* && pip install -r /tmp/requirements.txt
+RUN --mount=type=bind,source=docker/install_checkpoint_upload.py,target=/tmp/install_checkpoint_upload.py \
+    --mount=type=bind,source=setup.py,target=/tmp/setup.py \
+    python3 /tmp/install_checkpoint_upload.py /tmp/setup.py
 
 # The apt copy shadows the pip one in ldconfig and the loader interleaves the two,
 # so transformer_engine gets a mixed set of libcudnn sub-libraries. The packages are
@@ -341,7 +344,8 @@ RUN rm -rf /tmp/wheels
 # ==================== Image smoke check ====================
 # The image must import its OpenTelemetry SDK as built: the dev images of 2026-12-04/05 shipped
 # opentelemetry-api 1.46 with sdk 1.45, which fails Ray's dashboard and with it `ray start`, and nothing caught it.
-RUN python3 -c "import opentelemetry.sdk.metrics, opentelemetry.sdk.trace"
+RUN python3 -c "import opentelemetry.sdk.metrics, opentelemetry.sdk.trace, \
+    miles.utils.checkpoint_service.upload.s3_store, miles.utils.checkpoint_service.upload.gcs_store"
 
 # The cu130 sglang base ships its baked Rust toolchain outside the default PATH.
 ENV PATH="/root/.cargo/bin:${PATH}"
