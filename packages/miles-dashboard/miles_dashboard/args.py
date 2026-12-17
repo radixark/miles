@@ -7,6 +7,7 @@ import os
 from typing import Any
 
 from miles.utils.observers import RunRefusedError
+from miles.utils.workers.types import ClusterBackend
 from miles_dashboard.collector import CollectorConfig
 from miles_dashboard.sglang_scraper import DEFAULT_METRIC_WHITELIST
 
@@ -55,9 +56,10 @@ def validate_dashboard_args(args) -> None:
             f"{ENABLE_ENV}=1 writes telemetry under {{dump-details}}/dashboard/ and the "
             "trajectory views read the rollout/train dumps, so --dump-details is required"
         )
-    if args["cluster_backend"] == "kubernetes":
+    if not ClusterBackend(args["cluster_backend"]).provides_ray_cluster():
         raise RunRefusedError(
-            f"{ENABLE_ENV}=1 creates a Ray actor, which --cluster-backend kubernetes has no cluster for"
+            f"{ENABLE_ENV}=1 creates a Ray actor, which --cluster-backend {args['cluster_backend']} has no Ray "
+            "cluster for"
         )
     if not args["use_rollout_entropy"]:
         logger.warning(
