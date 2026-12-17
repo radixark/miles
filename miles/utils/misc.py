@@ -182,7 +182,7 @@ def get_gpu_uuids(gpu_ids: list[int]) -> list[str | None]:
         return [None] * len(gpu_ids)
 
 
-def _to_local_gpu_id(physical_gpu_id: int) -> int:
+def to_local_gpu_id(physical_gpu_id: int) -> int:
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES") or os.environ.get("HIP_VISIBLE_DEVICES")
     if not cvd:
         return physical_gpu_id  # no remapping
@@ -221,7 +221,7 @@ class NodeProbeMixin:
 
     @staticmethod
     def _to_local_gpu_ids(*, gpu_ids: list[int]) -> list[int]:
-        return [_to_local_gpu_id(gpu_id) for gpu_id in gpu_ids]
+        return [to_local_gpu_id(gpu_id) for gpu_id in gpu_ids]
 
     @staticmethod
     def _is_port_available(*, port: int) -> bool:

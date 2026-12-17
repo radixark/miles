@@ -76,6 +76,7 @@ _NO_SNAPSHOTS = dict(
     save_hf=None,
     eval_hf_dir=None,
     eval_uses_snapshots=False,
+    check_weight_update_replay_dir=None,
     save=None,
     lora_rank=8,
     lora_adapter_path=None,
@@ -154,6 +155,31 @@ def _single_lora_args(**overrides):
         hf_checkpoint="/hf",
     )
     return Namespace(**(args | overrides))
+
+
+@pytest.mark.parametrize(
+    "targets,debug_rollout_only,refused",
+    [
+        (["model.layers.*.self_attn.o_proj", "lm_head"], False, True),
+        (["model.layers.*.self_attn.o_proj"], False, False),
+        (["lm_head"], True, False),
+    ],
+    ids=["head_adapter", "no_head_adapter", "rollout_only"],
+)
+def test_beam_training_refuses_an_adapter_on_the_output_layer(monkeypatch, targets, debug_rollout_only, refused):
+    """Beam's trainer would add a head adapter after the logit softcap and SGLang before it, with no error."""
+    hf_config = SimpleNamespace(model_type="beam", to_dict=lambda: {"model_type": "beam"})
+    monkeypatch.setattr(lora_arguments, "load_hf_config", lambda path: hf_config)
+    monkeypatch.setattr(lora_arguments, "_resolve_lora_targets", lambda args, config: targets)
+    monkeypatch.setattr(
+        "miles.backends.megatron_utils.lora.target_modules.check_fused_lora_selection", lambda *a, **k: None
+    )
+    args = _single_lora_args(debug_rollout_only=debug_rollout_only, experts_shared_outer_loras=False)
+    if refused:
+        with pytest.raises(ValueError, match="softcaps the logits"):
+            validate_lora_args(args)
+    else:
+        validate_lora_args(args)
 
 
 def test_a_relative_adapter_path_is_made_absolute_before_alpha_is_resolved(tmp_path, monkeypatch):
@@ -290,6 +316,7 @@ def _bridge_args_without_layout(monkeypatch, *, multi_lora=False, **overrides):
         save_hf=None,
         eval_hf_dir=None,
         eval_uses_snapshots=False,
+        check_weight_update_replay_dir=None,
         save=None,
         load=None,
         indep_dp=False,
@@ -395,6 +422,7 @@ def _gpt_oss_export_args(monkeypatch, **overrides):
         save_hf="/hf_out",
         eval_hf_dir=None,
         eval_uses_snapshots=False,
+        check_weight_update_replay_dir=None,
         multi_lora=False,
         save=None,
         debug_rollout_only=False,
