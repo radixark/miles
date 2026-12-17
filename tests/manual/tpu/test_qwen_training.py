@@ -135,7 +135,7 @@ def _loss(output, batch):
 
 
 def _run(trainer, args):
-    trainer.configure_loss_reduction()
+    trainer.configure_loss_reduction(gather_cp_logits=True)
     batches = [_batch(args.checkpoint, trainer.device)]
     losses, norms = [], []
     norm_layer = trainer.model_parts[0].norm
