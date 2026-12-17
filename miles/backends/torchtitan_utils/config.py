@@ -147,14 +147,10 @@ class TpuFlashInnerAttention(InnerAttention):
         super().__init__()
         # imported here, eagerly and on TPU only: it needs jax and torch_tpu, and registers its torch ops at import,
         # which a compiled region cannot trace
-        from miles.kernels.tpu import flash_attention
+        from miles.kernels.tpu.flash_attention import bind_packed_attention
 
         self.window_size = config.window_size
-        self.flash_attention = (
-            flash_attention.flash_attention
-            if config.window_size is None
-            else flash_attention.sliding_window_flash_attention(config.window_size)
-        )
+        self.packed_attention = bind_packed_attention(window_size=config.window_size)
 
     def forward(
         self,
@@ -170,15 +166,7 @@ class TpuFlashInnerAttention(InnerAttention):
     ) -> torch.Tensor:
         if score_mod is not None or out_transform is not None:
             raise NotImplementedError("the TPU flash attention takes no score_mod or out_transform")
-        # torchtitan passes [tokens, heads, dim]; the kernel takes [batch, heads, tokens, dim] and runs GQA itself
-        out = self.flash_attention(
-            q.transpose(0, 1).unsqueeze(0),
-            k.transpose(0, 1).unsqueeze(0),
-            v.transpose(0, 1).unsqueeze(0),
-            segment_ids=attention_metadata.unsqueeze(0),
-            scale=scale,
-        )
-        return out.squeeze(0).transpose(0, 1)
+        return self.packed_attention(q, k, v, attention_metadata, scale=scale)
 
 
 class NeuronFlashInnerAttention(InnerAttention):

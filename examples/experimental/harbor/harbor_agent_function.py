@@ -371,18 +371,25 @@ def _environment_config():
     return EnvironmentConfig(type=env_type, delete=True, kwargs=kwargs, **overrides, **policies)
 
 
-def build_trial_config(metadata: dict[str, Any], session_url: str, request_kwargs: dict[str, Any]):
+def build_trial_config(
+    metadata: dict[str, Any],
+    session_url: str,
+    request_kwargs: dict[str, Any],
+    *,
+    api_key: str | None = None,
+):
     from harbor.models.trial.config import AgentConfig, TaskConfig, TrialConfig, VerifierConfig
 
     tasks_dir = _tasks_dir()
     agent_name = str(metadata.get("agent_name") or "mini-swe-agent")
     model = f"openai/{os.getenv('AGENT_MODEL_NAME', 'model')}"
-    api_key = "dummy"
+    # A trial without session authentication must not inherit the worker's credentials.
+    resolved_api_key = api_key or "dummy"
     binding = HARNESS_BINDINGS.get(agent_name, _DEFAULT_BINDING)
 
     raw_max_seq_len = metadata.get("max_seq_len") or _env_int("HARBOR_MAX_SEQ_LEN")
     max_seq_len = int(raw_max_seq_len) if raw_max_seq_len is not None else None
-    agent_kwargs = binding.kwargs(session_url, api_key, request_kwargs, model, max_seq_len)
+    agent_kwargs = binding.kwargs(session_url, resolved_api_key, request_kwargs, model, max_seq_len)
     agent_kwargs["model_info"] = {
         "max_input_tokens": int(os.getenv("AGENT_MAX_INPUT_TOKENS", "32768")),
         "max_output_tokens": int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "8192")),
@@ -405,7 +412,7 @@ def build_trial_config(metadata: dict[str, Any], session_url: str, request_kwarg
             name=agent_name,
             model_name=binding.model_name(model),
             override_timeout_sec=float(agent_timeout) if agent_timeout else None,
-            env=binding.env(session_url, api_key),
+            env=binding.env(session_url, resolved_api_key),
             kwargs=agent_kwargs,
             extra_allowed_hosts=_allowed_hosts("HARBOR_AGENT_ALLOWED_HOSTS"),
         ),
@@ -555,6 +562,7 @@ async def run(
     prompt: Any,
     request_kwargs: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
+    api_key: str | None = None,
     **kwargs,
 ) -> dict[str, Any]:
     """Run one Harbor trial for the sample; return its verdict as metadata."""
@@ -568,7 +576,7 @@ async def run(
 
     # not the policy's doing: raising drops the sample instead of scoring it 0
     _ensure_provider_key()
-    config = build_trial_config(metadata, session_url, request_kwargs)
+    config = build_trial_config(metadata, session_url, request_kwargs, api_key=api_key)
 
     try:
         trial = await Trial.create(config)

@@ -102,6 +102,7 @@ def repository(tmp_path):
         "docker/build.py",
         "docker/image_inputs.py",
         "docker/install-kube-tools.sh",
+        "docker/install_checkpoint_upload.py",
         "docker/Dockerfile",
         "docker/Dockerfile.rubin",
         "docker/Dockerfile.rocm",
@@ -112,6 +113,7 @@ def repository(tmp_path):
         "docker/amd/install.py",
         "docker/patch/cuda.patch",
         "requirements.txt",
+        "setup.py",
         "source.py",
     ]
     for name in files:
@@ -130,7 +132,9 @@ def repository(tmp_path):
         ("docker/build.py", None),
         ("docker/image_inputs.py", None),
         ("docker/install-kube-tools.sh", None),
+        ("docker/install_checkpoint_upload.py", None),
         ("requirements.txt", None),
+        ("setup.py", None),
         ("docker/Dockerfile.rocm", [VARIANT]),
         ("docker/amd_patch/latest/fix.patch", [VARIANT]),
         ("docker/amd/install.py", [VARIANT]),
@@ -219,10 +223,15 @@ def test_rolling_push_builds_only_supported_variants_with_changed_inputs(
     git("remote", "add", "origin", str(root))
     (root / "docker/image_inputs.py").write_text((ROOT / "docker/image_inputs.py").read_text())
     workflow = yaml.safe_load((ROOT / ".github/workflows/docker-build.yml").read_text())
-    step = next(step for step in workflow["jobs"]["push-variants"]["steps"] if step.get("id") == "pick")
+    job = workflow["jobs"]["push-variants"]
+    assert job["env"] == {"BEFORE": "${{ github.event.before }}"}
+    fetch, pick = [step for step in job["steps"] if "run" in step]
+    assert fetch["env"] == {"GH_TOKEN": "${{ github.token }}"}
+    assert "github.token" not in str(pick)
+    subprocess.run(["bash", "-ec", fetch["run"]], cwd=root, check=True, env={**os.environ, "BEFORE": before})
     output = root / "output"
     subprocess.run(
-        ["bash", "-c", step["run"]],
+        ["bash", "-c", pick["run"]],
         cwd=root,
         check=True,
         env={**os.environ, "BEFORE": before, "GITHUB_REPOSITORY": github_repository, "GITHUB_OUTPUT": str(output)},

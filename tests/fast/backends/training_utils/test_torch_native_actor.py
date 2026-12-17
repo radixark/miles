@@ -542,3 +542,36 @@ def _finalize_on_ranks_that_disagree(rank, world_size, port):
 
 def test_every_rank_reports_the_same_finalize_state():
     run_multiprocess(_finalize_on_ranks_that_disagree)
+
+
+def test_train_forwards_weight_updater_pop_metrics_to_perf_log(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TorchNativeTrainRayActor.train() drains weight_updater.pop_metrics() into perf logs (parity with Megatron)."""
+    actor = _Provider()
+    actor._before_train = MagicMock()
+    actor._train_core = MagicMock()
+    actor.output_store = None
+    actor.token_space_processor = None
+    actor.weight_updater = MagicMock()
+    actor.weight_updater.pop_metrics.return_value = {"tpu_sync/d2h_net_s": 1.25}
+
+    recorded: list[dict] = []
+
+    monkeypatch.setattr(TorchNativeTrainRayActor, "train_parallel_config", None)
+    monkeypatch.setattr(base_module, "inverse_timer", _noop_timer)
+    monkeypatch.setattr(base_module, "timer", _noop_timer)
+    monkeypatch.setattr(base_module, "response_layout_type", lambda _args: SimpleNamespace(sample_device="cpu"))
+    monkeypatch.setattr(base_module, "get_rollout_data", lambda **_kwargs: ({}, nullcontext()))
+    monkeypatch.setattr(base_module, "routing_replay", SimpleNamespace(reset=lambda: None))
+    monkeypatch.setattr(base_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(base_module.perf, "log_perf_data_raw", lambda **kwargs: recorded.append(kwargs))
+
+    actor.train(rollout_id=7, rollout_data_ref=None)
+
+    actor.weight_updater.pop_metrics.assert_called_once_with()
+    assert len(recorded) == 1
+    assert recorded[0]["extra_metrics"] == {"tpu_sync/d2h_net_s": 1.25}
+
+    # When weight_updater is None (e.g. debug_train_only), an empty dict is passed without error.
+    actor.weight_updater = None
+    actor.train(rollout_id=8, rollout_data_ref=None)
+    assert recorded[1]["extra_metrics"] == {}

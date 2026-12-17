@@ -112,6 +112,10 @@ def register_hf_config_aliases() -> None:
         import sglang.srt.configs.inkling  # noqa: F401
     except ImportError:
         pass
+    try:
+        import sglang.srt.configs.inkling2  # noqa: F401
+    except ImportError:
+        pass
 
     try:
         import sglang.srt.configs.muse_spark  # noqa: F401
@@ -125,6 +129,13 @@ def register_hf_config_aliases() -> None:
         AutoConfig.register(ErgoConfig.model_type, ErgoConfig, exist_ok=True)
     except ImportError:
         pass
+
+    try:
+        from sglang.srt.configs.beam import BeamConfig
+    except ImportError:
+        pass
+    else:
+        AutoConfig.register("beam", BeamConfig, exist_ok=True)
 
 
 def load_hf_config(
