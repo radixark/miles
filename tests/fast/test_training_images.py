@@ -1,4 +1,3 @@
-import ast
 import importlib.util
 import re
 import sys
@@ -14,6 +13,7 @@ CHECKPOINT_UPLOAD_SCRIPT = REPO_ROOT / "docker" / "install_checkpoint_upload.py"
 DEFAULT_DOCKERFILE = "docker/Dockerfile"
 INSTALL_STEP = "install-kube-tools.sh"
 CHECKPOINT_UPLOAD_STEP = "install_checkpoint_upload.py"
+ARCHIVED_DOCKERFILES = frozenset({"Dockerfile.cu12"})
 
 
 def build_module():
@@ -62,6 +62,18 @@ class TestClusterToolsInEveryTrainingImage:
         assert len(training_dockerfiles()) == 4
 
 
+def active_training_dockerfiles() -> list[Path]:
+    paths = {
+        *training_dockerfiles(),
+        *(
+            path
+            for path in (REPO_ROOT / "docker").glob("Dockerfile*")
+            if path.is_file() and not path.name.endswith(".dockerignore") and path.name not in ARCHIVED_DOCKERFILES
+        ),
+    }
+    return sorted(paths)
+
+
 def _checkpoint_upload_module():
     spec = importlib.util.spec_from_file_location("miles_install_checkpoint_upload", CHECKPOINT_UPLOAD_SCRIPT)
     module = importlib.util.module_from_spec(spec)
@@ -69,28 +81,24 @@ def _checkpoint_upload_module():
     return module
 
 
-def _setup_extra_requirements(extra_name: str) -> tuple[str, ...]:
-    tree = ast.parse((REPO_ROOT / "setup.py").read_text())
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setup":
-            for keyword in node.keywords:
-                if keyword.arg == "extras_require":
-                    extras = ast.literal_eval(keyword.value)
-                    return tuple(extras[extra_name])
-    raise AssertionError(f"setup.py has no extras_require[{extra_name!r}]")
-
-
 class TestCheckpointUploadInEveryTrainingImage:
-    @pytest.mark.parametrize("dockerfile", training_dockerfiles(), ids=lambda path: path.name)
+    @pytest.mark.parametrize("dockerfile", active_training_dockerfiles(), ids=lambda path: path.name)
     def test_the_image_installs_checkpoint_upload_sdks(self, dockerfile):
-        """Checkpoint uploads to S3 and GCS must work out of the box in every training image."""
-        assert (
-            CHECKPOINT_UPLOAD_STEP in dockerfile.read_text()
-        ), f"{dockerfile.name} builds an image without {CHECKPOINT_UPLOAD_STEP}"
+        """Checkpoint uploads to S3 and GCS must work out of the box in every active training image."""
+        text = dockerfile.read_text()
+        assert CHECKPOINT_UPLOAD_STEP in text, f"{dockerfile.name} builds an image without {CHECKPOINT_UPLOAD_STEP}"
+        assert "source=setup.py" in text, f"{dockerfile.name} must bind-mount setup.py for {CHECKPOINT_UPLOAD_STEP}"
 
-    def test_the_installer_matches_setup_checkpoint_upload_extra(self):
-        """Drifting between setup.py and the Docker installer would ship the wrong cloud SDK floors."""
-        assert _checkpoint_upload_module().REQUIREMENTS == _setup_extra_requirements("checkpoint-upload")
+    def test_every_active_training_dockerfile_is_covered(self):
+        """A newly added Dockerfile must not silently drop out of the checkpoint-upload guard."""
+        names = {path.name for path in active_training_dockerfiles()}
+        assert {"Dockerfile", "Dockerfile.neuron", "Dockerfile.rocm", "Dockerfile.rubin", "Dockerfile.tpu"} <= names
+
+    def test_checkpoint_upload_requirements_parses_setup_py(self):
+        """Turning setup.py's checkpoint-upload extra non-literal would break image builds at install time."""
+        requirements = _checkpoint_upload_module().checkpoint_upload_requirements(REPO_ROOT / "setup.py")
+        assert any(spec.startswith("boto3[crt]") for spec in requirements)
+        assert any(spec.startswith("google-cloud-storage") for spec in requirements)
 
     def test_installed_constraints_preserves_pinned_packages_and_drops_invalid_entries(self):
         """Non-PEP-440 system packages, duplicates, or constrained targets would break or stall pip resolution."""

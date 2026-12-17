@@ -1,5 +1,6 @@
 """Install ``miles[checkpoint-upload]`` without moving pinned image packages."""
 
+import ast
 import importlib.metadata
 import re
 import subprocess
@@ -9,12 +10,6 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from packaging.requirements import InvalidRequirement, Requirement
-
-# matches setup.py extras_require["checkpoint-upload"]
-REQUIREMENTS = (
-    "boto3[crt]>=1.36",
-    "google-cloud-storage>=2.7",
-)
 
 # unconstrained so older preinstalled copies can reach the floor above; pip keeps satisfied ones
 _UNCONSTRAINED = frozenset(
@@ -30,6 +25,19 @@ _UNCONSTRAINED = frozenset(
 
 def _normalize_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def checkpoint_upload_requirements(setup_py: Path) -> tuple[str, ...]:
+    """Read ``extras_require["checkpoint-upload"]`` from ``setup.py`` without executing it."""
+    tree = ast.parse(setup_py.read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setup":
+            for keyword in node.keywords:
+                if keyword.arg == "extras_require" and isinstance(keyword.value, ast.Dict):
+                    for key_node, value_node in zip(keyword.value.keys, keyword.value.values, strict=True):
+                        if isinstance(key_node, ast.Constant) and key_node.value == "checkpoint-upload":
+                            return tuple(ast.literal_eval(value_node))
+    raise ValueError(f"{setup_py} has no literal extras_require['checkpoint-upload']")
 
 
 def installed_constraints(
@@ -59,7 +67,8 @@ def installed_constraints(
     return sorted(pinned.values())
 
 
-def install_checkpoint_upload() -> None:
+def install_checkpoint_upload(setup_py: Path) -> None:
+    requirements = checkpoint_upload_requirements(setup_py)
     constraints = installed_constraints()
     with tempfile.TemporaryDirectory() as constraint_dir:
         constraints_path = Path(constraint_dir) / "constraints.txt"
@@ -73,7 +82,7 @@ def install_checkpoint_upload() -> None:
                 "--no-cache-dir",
                 "-c",
                 str(constraints_path),
-                *REQUIREMENTS,
+                *requirements,
             ],
             check=True,
         )
@@ -94,4 +103,4 @@ def install_checkpoint_upload() -> None:
 
 
 if __name__ == "__main__":
-    install_checkpoint_upload()
+    install_checkpoint_upload(Path(sys.argv[1]))

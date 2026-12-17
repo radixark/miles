@@ -223,7 +223,8 @@ RUN pip install "spmd_types==0.3.1" "torch_remat==0.2.2" "torch_checkpointing==0
 COPY requirements.txt /tmp/requirements.txt
 RUN rm -rf /usr/lib/python3/dist-packages/jwt /usr/lib/python3/dist-packages/PyJWT* && pip install -r /tmp/requirements.txt
 RUN --mount=type=bind,source=docker/install_checkpoint_upload.py,target=/tmp/install_checkpoint_upload.py \
-    python3 /tmp/install_checkpoint_upload.py
+    --mount=type=bind,source=setup.py,target=/tmp/setup.py \
+    python3 /tmp/install_checkpoint_upload.py /tmp/setup.py
 
 # The apt copy shadows the pip one in ldconfig and the loader interleaves the two,
 # so transformer_engine gets a mixed set of libcudnn sub-libraries. The packages are

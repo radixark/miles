@@ -35,6 +35,7 @@ COMMON_INPUT_GLOBS = (
     "docker/install-kube-tools.sh",
     "docker/install_checkpoint_upload.py",
     "requirements.txt",
+    "setup.py",
 )
 
 INPUT_GLOBS_BY_HARDWARE = {
