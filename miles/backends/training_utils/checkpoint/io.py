@@ -10,6 +10,7 @@ from pathlib import Path
 import torch.distributed as dist
 
 from miles.utils.distributed_utils import get_gloo_group
+from miles.utils.file_utils import resolve_checkpoint_destination
 
 logger = logging.getLogger(__name__)
 
@@ -32,16 +33,19 @@ def write_checkpoint_dir(
     prepare_error = [None]
     if is_rank0:
         try:
+            target = resolve_checkpoint_destination(path)
             for source in protected_paths:
                 if source is None:
                     continue
                 protected = Path(source).expanduser().resolve()
-                target = checkpoint_dir.resolve()
                 if protected.is_relative_to(target) or target.is_relative_to(protected):
                     raise ValueError(f"Checkpoint destination {target} overlaps protected checkpoint {protected}")
             if checkpoint_dir.exists():
                 if not overwrite:
                     raise FileExistsError(f"checkpoint {checkpoint_dir} already exists")
+                if completion_marker is not None and not (checkpoint_dir / completion_marker).is_file():
+                    if any(checkpoint_dir.iterdir()):
+                        raise ValueError(f"Refusing to overwrite nonempty {target} without {completion_marker}")
                 shutil.rmtree(checkpoint_dir)
             checkpoint_dir.mkdir(parents=True)
         except Exception as exc:

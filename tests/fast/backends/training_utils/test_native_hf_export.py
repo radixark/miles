@@ -152,6 +152,38 @@ def test_export_cannot_replace_an_input_or_the_native_checkpoint(actor, tmp_path
     actor._snapshot_publisher.write_model.assert_not_called()
 
 
+@pytest.mark.parametrize("path", ["", ".", "..", "other"])
+def test_export_preserves_the_working_directory_and_unrelated_files(actor, tmp_path, monkeypatch, path):
+    work = tmp_path / "scratch" / "work"
+    work.mkdir(parents=True)
+    monkeypatch.chdir(work)
+    target = (work / path).resolve()
+    target.mkdir(exist_ok=True)
+    sentinel = target / "user-file"
+    sentinel.write_text("keep")
+    actor._snapshot_publisher = Mock()
+
+    with pytest.raises(ValueError):
+        actor.export_hf(1, path)
+
+    assert sentinel.read_text() == "keep"
+    actor._snapshot_publisher.write_model.assert_not_called()
+
+
+def test_export_can_replace_a_completed_snapshot(actor, tmp_path):
+    target = tmp_path / "previous"
+    target.mkdir()
+    (target / HF_EXPORT_COMPLETE_MARKER).touch()
+    (target / "old").touch()
+    actor._snapshot_publisher = Mock()
+
+    actor.export_hf(2, str(target))
+
+    assert is_complete_hf_export(target)
+    assert not (target / "old").exists()
+    actor._snapshot_publisher.write_model.assert_called_once()
+
+
 def test_next_hf_export_preserves_previous_native_step(actor, tmp_path, caplog):
     actor.args.save_hf = str(tmp_path / "native/iter_{rollout_id:07d}")
     actor._snapshot_publisher = Mock()

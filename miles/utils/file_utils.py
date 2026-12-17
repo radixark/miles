@@ -7,6 +7,13 @@ from pathlib import Path
 from typing import IO, Any, Literal
 
 
+def resolve_checkpoint_destination(path: str | Path) -> Path:
+    target = Path(path).resolve()
+    if not str(path).strip() or Path.cwd().is_relative_to(target):
+        raise ValueError(f"Unsafe checkpoint destination {path!r}. Use a dedicated output directory.")
+    return target
+
+
 def atomic_write_text(path: str | Path, text: str) -> None:
     _atomic_write(Path(path), mode="w", write=lambda file: file.write(text))
 

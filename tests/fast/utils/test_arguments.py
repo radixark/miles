@@ -2656,6 +2656,11 @@ class TestSnapshotEvalValidation:
         with pytest.raises(ValueError, match="Invalid --save-hf template"):
             miles_validate_args(args)
 
+    @pytest.mark.parametrize("path", ["", "  ", ".", ".."])
+    def test_save_hf_rejects_unsafe_paths(self, path):
+        with pytest.raises(ValueError, match="--save-hf"):
+            miles_validate_args(self._parse(["--save-hf", path]))
+
     def test_snapshot_eval_rejects_load_debug_rollout_data(self, tmp_path):
         """The replay path loads no rollout functions, so there is nothing to run the eval with."""
         args = self._snapshot_eval_args(tmp_path, "--load-debug-rollout-data", "/tmp/rollout_{rollout_id}.pt")

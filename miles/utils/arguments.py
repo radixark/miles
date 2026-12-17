@@ -56,6 +56,7 @@ from miles.utils.chat_template_utils.tito_tokenizer import TITOTokenizerType
 from miles.utils.environ import use_legacy_rollout_v1
 from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from miles.utils.file_arg_utils import resolve_file_arg
+from miles.utils.file_utils import resolve_checkpoint_destination
 from miles.utils.function_registry import load_function
 from miles.utils.hf_utils.config import is_dsa, load_hf_config
 from miles.utils.logging_utils import configure_logger_raw
@@ -1627,9 +1628,11 @@ def miles_validate_args(args):
 
     if args.save_hf is not None:
         try:
-            args.save_hf.format(rollout_id=0)
+            resolve_checkpoint_destination(args.save_hf.format(rollout_id=0))
         except (AttributeError, LookupError, TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(f"Invalid --save-hf template {args.save_hf!r}. Use {{rollout_id}} for the step.") from exc
+            raise ValueError(
+                f"Invalid --save-hf template {args.save_hf!r}. Use a dedicated directory, e.g. hf/step_{{rollout_id}}."
+            ) from exc
 
     if args.save_interval is not None:
         assert args.save is not None, "'--save' is required when save_interval is set."
