@@ -12,6 +12,8 @@ MONARCH_USING_MODULES = {
     "miles/utils/workers/monarch/manager.py": "the worker manager is a monarch actor that owns every cell",
     "miles/utils/workers/monarch/base.py": "the base class of every monarch actor miles defines",
     "miles/utils/workers/monarch/handles.py": "reading the answers of monarch endpoint calls",
+    "miles/utils/workers/monarch/hosts.py": "attaching to the hosts of the monarch job the run runs in",
+    "miles/utils/workers/monarch/slurm.py": "the entrypoint that submits a multi-node run as a monarch slurm job",
 }
 
 

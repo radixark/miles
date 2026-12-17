@@ -72,6 +72,7 @@ UPPER_LAYER_EXEMPTIONS = {
     "miles/utils/args/checkpointer_args.py": "refuses a --load that a kubernetes restart cannot resolve",
     "miles/utils/checkpoint_service/plugin.py": "refuses a remote --load that a kubernetes launcher would download",
     "miles/utils/args/configs/cluster.py": "declares the --cluster-backend flag the composition roots read",
+    "miles/utils/workers/monarch/slurm.py": "the entrypoint that submits a run, which it starts as --cluster-backend monarch",
     "miles/utils/tracking_utils/base.py": "the prometheus collector is a ray actor and has no kubernetes form",
 }
 

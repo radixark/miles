@@ -149,7 +149,7 @@ class TestATrainerRankBindsTheGpuItsSlotNames:
             hosts=_hosts(*(f"10.0.0.{i}" for i in range(num_hosts)), gpu_ids=host_gpu_ids),
         )
         worker_runtime = MonarchWorkerRuntime(
-            head_host=None, worker_hosts=None, layout=layout, manager=None, capability_factory=None
+            head_host=None, worker_hosts=None, layout=layout, manager=None, capability_factory=None, run_env={}
         )
 
         bound = []
@@ -168,7 +168,7 @@ class TestATrainerRankBindsTheGpuItsSlotNames:
             )
             # the worker's process: the host's environment plus what the runtime starts it with
             with monkeypatch.context() as process_env:
-                for name, value in _compute_env(launch).items():
+                for name, value in _compute_env(launch, run_env={}).items():
                     process_env.setenv(name, value)
                 bound.append(get_local_gpu_id(worker_runtime.physical_gpu_ids(slots)))
 
