@@ -4,7 +4,8 @@ cd "$(dirname "$0")"
 export MILES_ACCELERATOR=tpu SGLANG_PLATFORM=tpu
 export LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:---xla_tpu_use_associative_scan_emitter=false}"
 export TORCHINDUCTOR_FORCE_DISABLE_CACHES=1
-export TORCH_TPU_JOB_DEVICE_IDS=0 SGLANG_TPU_ENABLE_TRUE_ON_POLICY=1 SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1
+export TORCH_TPU_JOB_DEVICE_IDS="${TORCH_TPU_JOB_DEVICE_IDS:-0}"
+export SGLANG_TPU_ENABLE_TRUE_ON_POLICY=1 SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1
 for model in "$@"; do
     case "$model" in
         DeepSeek-V3.1|DeepSeek-R1-0528) test=ds ;;

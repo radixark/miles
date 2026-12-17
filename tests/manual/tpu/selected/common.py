@@ -22,7 +22,9 @@ for key in ("RANK", "LOCAL_RANK"):
 for key in ("WORLD_SIZE", "LOCAL_WORLD_SIZE"):
     os.environ.setdefault(key, "1")
 os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-os.environ.setdefault("MASTER_PORT", str(16317 + int(os.getenv("TPU_VISIBLE_CHIPS", "0"))))
+if "MASTER_PORT" not in os.environ:
+    first_device = os.environ.get("TORCH_TPU_JOB_DEVICE_IDS", "0").split(",")[0]
+    os.environ["MASTER_PORT"] = str(16317 + int(first_device))
 _spmd_mesh_stack()
 compat.install()
 torch._dynamo.config.recompile_limit = 256
