@@ -204,10 +204,13 @@ def _support_reference(logits, rows, targets, support, temperature, entropy_over
 
 @pytest.mark.parametrize("entropy_over_support", [False, True], ids=["vocab_entropy", "support_entropy"])
 @pytest.mark.parametrize("inplace_backward", [True, False])
-def test_support_mode_matches_masked_log_softmax(entropy_over_support, inplace_backward):
+@pytest.mark.parametrize("strided", [False, True])
+def test_support_mode_matches_masked_log_softmax(entropy_over_support, inplace_backward, strided):
     """Log-probs normalized over each row's support, as the torch path's sampling mask does; the
     entropy over the vocabulary (policy loss) or the support (score centering)."""
     logits, rows, targets, support = _support_inputs(200, 50_001, 48, seed=30)
+    if strided:
+        rows, targets, support = rows[::2], targets[::2], support[::2]
     gen = torch.Generator(device="cuda").manual_seed(32)
     g_target = torch.randn(rows.numel(), device="cuda", generator=gen)
     g_support = torch.randn(support.shape, device="cuda", generator=gen)
