@@ -19,17 +19,21 @@ ids = torch.tensor(tokens[:-1], dtype=torch.int32, device="tpu")
 gold = torch.tensor(tokens[1:], dtype=torch.long, device="tpu")
 seg = torch.zeros(n, dtype=torch.int32, device="tpu")
 attn = bind_packed_attention()
-inner = c.TpuKimiDeltaInnerAttention.Config(lower_bound=cfg["linear_attn_config"]["gate_lower_bound"]).build()
+linear_cfg = cfg["linear_attn_config"]
+inner = c.TpuKimiDeltaInnerAttention.Config(lower_bound=linear_cfg["gate_lower_bound"]).build()
 pre = "language_model.model."
-D, H, K = 7168, 96, 128
-E, L, R = 896, 3584, 16
+D, H, K = cfg["hidden_size"], linear_cfg["num_heads"], linear_cfg["head_dim"]
+E, L, R = cfg["num_experts"], cfg["routed_expert_hidden_size"], cfg["num_experts_per_token"]
+expert_width = cfg["moe_intermediate_size"]
 experts_per_shard = 128
 if layer_ids[0] != 0 or layer_ids[-1] >= cfg["attn_res_block_size"]:
     raise ValueError("Kimi replay needs layer 0 and only supports the first residual block")
 
 
 def norm(x, w):
-    return (x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-5) * w.float()).to(x.dtype)
+    return (x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + cfg["rms_norm_eps"]) * w.float()).to(
+        x.dtype
+    )
 
 
 def mix(a, b, p, tag):
@@ -39,7 +43,8 @@ def mix(a, b, p, tag):
 
 
 def act(g, u):
-    return (4 * torch.tanh(g.float() / 4) * g.float().sigmoid() * 25 * torch.tanh(u.float() / 25)).to(g.dtype)
+    gate, up = cfg["activation_situ_beta"], cfg["activation_situ_linear_beta"]
+    return (gate * torch.tanh(g.float() / gate) * g.float().sigmoid() * up * torch.tanh(u.float() / up)).to(g.dtype)
 
 
 def feed(x, p, stem):
@@ -77,10 +82,13 @@ def mla(x, p):
     def proj(z, s):
         return F.linear(z, p["self_attn." + s + "_proj.weight"])
 
-    q = proj(norm(proj(x, "q_a"), p["self_attn.q_a_layernorm.weight"]), "q_b").view(n, H, 192)
-    low, shared = F.linear(x, p["self_attn.kv_a_proj_with_mqa.weight"]).split((512, 64), -1)
-    k, v = proj(norm(low, p["self_attn.kv_a_layernorm.weight"]), "kv_b").view(n, H, 256).chunk(2, -1)
-    k = torch.cat((k, shared[:, None].expand(n, H, 64)), -1)
+    heads = cfg["num_attention_heads"]
+    key_dim, shared_dim, value_dim = cfg["qk_nope_head_dim"], cfg["qk_rope_head_dim"], cfg["v_head_dim"]
+    q = proj(norm(proj(x, "q_a"), p["self_attn.q_a_layernorm.weight"]), "q_b").view(n, heads, key_dim + shared_dim)
+    low, shared = F.linear(x, p["self_attn.kv_a_proj_with_mqa.weight"]).split((cfg["kv_lora_rank"], shared_dim), -1)
+    kv = proj(norm(low, p["self_attn.kv_a_layernorm.weight"]), "kv_b").view(n, heads, key_dim + value_dim)
+    k, v = kv.split((key_dim, value_dim), -1)
+    k = torch.cat((k, shared[:, None].expand(n, heads, shared_dim)), -1)
     z = attn(q, k, v, seg).flatten(1)
     return proj(z * proj(x, "g").sigmoid(), "o")
 
@@ -92,7 +100,7 @@ def dense_or_route(i, p, bias, x):
         res, prev = x.chunk(2, -1)
         h = mix(res, prev, p, "self_attention_res_")
     h = norm(h, p["input_layernorm.weight"])
-    z = linear(h, p) if i + 1 in cfg["linear_attn_config"]["kda_layers"] else mla(h, p)
+    z = linear(h, p) if i + 1 in linear_cfg["kda_layers"] else mla(h, p)
     if i:
         z = prev + z
     h = norm(mix(res, z, p, "mlp_res_"), p["post_attention_layernorm.weight"])
@@ -109,10 +117,10 @@ def dense_or_route(i, p, bias, x):
 
 def shard(x, wu, wd, offset):
     base, low, y, s, indices = x.split((3 * D, L, L, R, R), -1)
-    # Keep global top-16 scores. Give out-of-shard slots zero mass before clamping ids.
+    # Keep global top-k scores. Give out-of-shard slots zero mass before clamping ids.
     local = indices.int() - offset
-    probs = s * ((local >= 0) & (local < experts_per_shard))
-    ix = local.clamp(0, experts_per_shard - 1)
+    probs = s * ((local >= 0) & (local < wu.shape[0]))
+    ix = local.clamp(0, wu.shape[0] - 1)
     y = y + grouped_experts(low.bfloat16(), ix, probs, wu, wd, activation=act, output_dtype=torch.float32)
     return torch.cat((base, low, y, s, indices), -1)
 
@@ -150,10 +158,11 @@ def block(i):
 
 
 def make_shard(src, j):
-    wu = torch.empty(experts_per_shard, 6144, L, dtype=torch.bfloat16)
-    wd = torch.empty(experts_per_shard, L, 3072, dtype=torch.bfloat16)
-    for ix in range(experts_per_shard):
-        for t, mat in [(1, wu[ix, :3072]), (3, wu[ix, 3072:]), (2, wd[ix])]:
+    count = min(experts_per_shard, E - j)
+    wu = torch.empty(count, 2 * expert_width, L, dtype=torch.bfloat16)
+    wd = torch.empty(count, L, expert_width, dtype=torch.bfloat16)
+    for ix in range(count):
+        for t, mat in [(1, wu[ix, :expert_width]), (3, wu[ix, expert_width:]), (2, wd[ix])]:
             key = src + f"block_sparse_moe.experts.{j + ix}.w{t}.weight"
             mat.copy_(unpack(raw(key + "_packed"), raw(key + "_scale")))
     a, b = nn.Parameter(wu), nn.Parameter(wd)
