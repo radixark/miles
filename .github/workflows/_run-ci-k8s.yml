@@ -295,7 +295,7 @@ jobs:
               MILES_SCRIPT_CI_RUN true \
               MILES_TEST_ENABLE_INFINITE_RUN "$MILES_TEST_ENABLE_INFINITE_RUN"
             printf '%s\n' \
-              'export PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT"' \
+              'export PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$GITHUB_WORKSPACE/packages/miles-gpu-delta:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT"' \
               'mkdir -p "$TMPDIR"' \
               'cd "$GITHUB_WORKSPACE"' \
               'python tests/ci/verify_source_resolution.py' \
