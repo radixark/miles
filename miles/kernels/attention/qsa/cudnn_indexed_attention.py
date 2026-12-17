@@ -181,38 +181,62 @@ def _init_launch_plan_g8(
 
 @functools.cache
 def _unlock_cudnn_qsa_g8():
-    """Enable ``GH=8, HKV=1`` in cuDNN's Python wrapper; SM100/SM103 kernels support ``GH<=12``."""
+    """Enable ``GH=8, HKV=1`` in cuDNN 1.33.0's Python wrapper; newer cuDNN supports ``GH=8`` natively."""
     from cudnn.QSA import _backward as b_mod
     from cudnn.QSA.indexed import api as iapi
 
-    if 8 not in iapi.QUERY_HEADS:
-        iapi.QUERY_HEADS = tuple(sorted(set(iapi.QUERY_HEADS) | {8}))
+    # Newer cudnn-frontend (>= 1.34) supports gq=8 natively and renamed QUERY_HEADS -> KV_HEADS.
+    if hasattr(iapi, "QUERY_HEADS"):
+        if 8 not in iapi.QUERY_HEADS:
+            iapi.QUERY_HEADS = tuple(sorted(set(iapi.QUERY_HEADS) | {8}))
 
-    if not getattr(b_mod.LaunchPlan.__init__, "_miles_g8_unlocked", False):
-        orig_init = b_mod.LaunchPlan.__init__
+        if not getattr(b_mod.LaunchPlan.__init__, "_miles_g8_unlocked", False):
+            orig_init = b_mod.LaunchPlan.__init__
 
-        def _patched_init(
-            self,
-            seq_len: int,
-            num_sms: int,
-            hkv: int,
-            seq_mode: int,
-            num_seqs: int = 1,
-            max_seq_len: int | None = None,
-            arch: int = 100,
-            gq: int = b_mod.GQ,
-            rubin: bool = False,
-            deterministic: bool = False,
-        ) -> None:
-            if gq == 8 and hkv == 1:
-                _init_launch_plan_g8(
-                    self, seq_len, num_sms, hkv, seq_mode, num_seqs, max_seq_len, arch, gq, rubin, deterministic
+            def _patched_init(
+                self,
+                seq_len: int,
+                num_sms: int,
+                hkv: int,
+                seq_mode: int,
+                num_seqs: int = 1,
+                max_seq_len: int | None = None,
+                arch: int = 100,
+                gq: int = b_mod.GQ,
+                rubin: bool = False,
+                deterministic: bool = False,
+            ) -> None:
+                if gq == 8 and hkv == 1:
+                    _init_launch_plan_g8(
+                        self,
+                        seq_len,
+                        num_sms,
+                        hkv,
+                        seq_mode,
+                        num_seqs,
+                        max_seq_len,
+                        arch,
+                        gq,
+                        rubin,
+                        deterministic,
+                    )
+                    return
+                orig_init(
+                    self,
+                    seq_len,
+                    num_sms,
+                    hkv,
+                    seq_mode,
+                    num_seqs,
+                    max_seq_len,
+                    arch,
+                    gq,
+                    rubin,
+                    deterministic,
                 )
-                return
-            orig_init(self, seq_len, num_sms, hkv, seq_mode, num_seqs, max_seq_len, arch, gq, rubin, deterministic)
 
-        _patched_init._miles_g8_unlocked = True
-        b_mod.LaunchPlan.__init__ = _patched_init
+            _patched_init._miles_g8_unlocked = True
+            b_mod.LaunchPlan.__init__ = _patched_init
 
     return iapi.qsa_indexed_forward, iapi.qsa_indexed_backward
 
