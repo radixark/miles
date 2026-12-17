@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import json
@@ -9,15 +10,20 @@ import sys
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
+import ray
 from ray import cloudpickle
 from tests.fast.utils.workers.conftest import worker_manager_args
-from tests.fast.utils.workers.fake_ray import EVENT_KILL, FakeRayCluster
+from tests.fast.utils.workers.fake_ray import EVENT_KILL, READINESS_METHOD, FakeRayCluster
 from tests.fast.utils.workers.fake_specs import FakeServeSpec
 
 from miles.ray.placement_group import PlacementGroupInfo
+from miles.utils.tracking_utils import tracking, wandb_utils
+from miles.utils.tracking_utils.base import TrackingManager
 from miles.utils.workers import ray_worker_manager as rwm
 from miles.utils.workers.backend_capability.base import BackendCapability
 from miles.utils.workers.ray_worker_manager import RayWorkerManager
@@ -25,6 +31,7 @@ from miles.utils.workers.rpc.client.handle import RpcWorkerHandle
 from miles.utils.workers.rpc.common.metadata import collect_rpc_method_specs, rpc
 from miles.utils.workers.serving.serve_actor import ServeActor
 from miles.utils.workers.types import WorkerCommBackend
+from miles.utils.workers.worker_manager import core as worker_manager_core
 from miles.utils.workers.worker_manager.core import _build_serve_worker, bootstrapped_worker_class
 from miles.utils.workers.worker_provider.utils import build_rpc_handle_of_worker_info
 from miles.utils.workers.worker_spec import (
@@ -420,13 +427,53 @@ class TestConcurrencyGroupsAreDeclaredOnce:
 
 
 class TestServeWorkersAreStopped:
-    async def test_stopping_kills_the_actor_without_a_graceful_shutdown(self, fake_ray_cluster: FakeRayCluster):
-        """Serve workers expose no shutdown rpc, so asking for one only logs noise."""
-        manager = await _launch([_make_spec()])
+    async def test_final_shutdown_flushes_trainers_even_without_observers(self, fake_ray_cluster: FakeRayCluster):
+        manager = await _launch([_make_spec(num_workers_per_cell=2)])
 
-        await manager.stop_cells(["trainer-00000"])
+        await manager.shutdown()
 
         assert fake_ray_cluster.calls_of("shutdown") == []
+        assert fake_ray_cluster.calls_of("report_process_end") == []
+        flushes = fake_ray_cluster.calls_of("finish_tracking")
+        assert len(flushes) == 2
+        assert {call.handle for call in flushes} == set(fake_ray_cluster.handles)
+        assert all(handle.killed for handle in fake_ray_cluster.handles)
+
+    @pytest.mark.parametrize("failure", ["error", "timeout"])
+    async def test_tracking_failure_still_allows_observer_cleanup_and_kill(
+        self, fake_ray_cluster: FakeRayCluster, monkeypatch: pytest.MonkeyPatch, failure: str
+    ):
+        manager = await _launch([_make_spec()], report_process_ends=True)
+        if failure == "timeout":
+            fake_ray_cluster.handles[0].hanging_methods["finish_tracking"] = 10
+            monkeypatch.setattr(worker_manager_core, "_SHUTDOWN_TIMEOUT", 0.01)
+        else:
+            fake_ray_cluster.method_errors["finish_tracking"] = RuntimeError("tracking backend unavailable")
+
+        await asyncio.wait_for(manager.shutdown(), timeout=2)
+
+        assert fake_ray_cluster.events[-3:] == ["finish_tracking", "report_process_end", EVENT_KILL]
+
+    async def test_mid_run_stops_and_fault_recovery_skip_tracking(self, fake_ray_cluster: FakeRayCluster):
+        manager = await _launch([_make_spec(num_cells=2, num_workers_per_cell=2)], report_process_ends=True)
+        lost = manager._pools["trainer"].cells[1].actors[1].process.native_handle
+        lost.failing_methods[READINESS_METHOD] = ray.exceptions.RayActorError()
+
+        await manager.stop_cells(["trainer-00000"])
+        await manager._pools["trainer"].cells[1]._scan_liveness_once()
+
+        assert fake_ray_cluster.calls_of("finish_tracking") == []
+        assert fake_ray_cluster.calls_of("report_process_end") == []
+        assert fake_ray_cluster.calls_of("shutdown") == []
+        assert fake_ray_cluster.events.count(EVENT_KILL) == 4
+
+    async def test_startup_rollback_skips_tracking(self, fake_ray_cluster: FakeRayCluster):
+        fake_ray_cluster.method_errors["_get_node_ip"] = RuntimeError("node gone")
+
+        with pytest.raises(RuntimeError, match="node gone"):
+            await _launch([_make_spec()], report_process_ends=True)
+
+        assert fake_ray_cluster.calls_of("finish_tracking") == []
         assert fake_ray_cluster.events.count(EVENT_KILL) == 1
 
     @pytest.mark.parametrize("comm_backend", [WorkerCommBackend.RAY, WorkerCommBackend.RPC], ids=["ray", "rpc"])
@@ -438,7 +485,11 @@ class TestServeWorkersAreStopped:
 
         await manager.shutdown()
 
-        assert fake_ray_cluster.events[-2:] == ["report_process_end", EVENT_KILL]
+        if comm_backend is WorkerCommBackend.RAY:
+            assert fake_ray_cluster.events[-3:] == ["finish_tracking", "report_process_end", EVENT_KILL]
+        else:
+            assert fake_ray_cluster.calls_of("finish_tracking") == []
+            assert fake_ray_cluster.events[-2:] == ["report_process_end", EVENT_KILL]
         assert callable(getattr(_actor_classes(fake_ray_cluster)[0], "report_process_end", None))
 
 
@@ -453,6 +504,28 @@ class TestServeAndCommandSpecsCoexist:
 
 
 class TestTheBootstrappedClass:
+    @pytest.mark.parametrize("already_finished", [False, True], ids=["trainer", "disposed-rollout"])
+    async def test_secondary_writer_finishes_once(self, monkeypatch: pytest.MonkeyPatch, already_finished: bool):
+        """A trainer still owns its writer. A rollout executor may have closed its writer during dispose."""
+        sdk = Mock()
+        monkeypatch.setitem(sys.modules, "wandb", sdk)
+        monkeypatch.setattr(wandb_utils, "init_wandb_secondary", Mock())
+        monkeypatch.setattr(tracking, "_manager", TrackingManager(tracking.BACKEND_REGISTRY))
+        worker = _build_serve_worker(
+            worker_class_path=_WORKER_CLASS_PATH,
+            ctor_kwargs=lambda _: {},
+            context=_launch_context(),
+            capability_factory=_ray_capability_factory,
+        )
+        args = SimpleNamespace(use_wandb=True)
+        tracking.init_tracking(args, primary=False)
+        if already_finished:
+            tracking.finish_tracking()
+
+        worker.finish_tracking()
+
+        sdk.finish.assert_called_once_with()
+
     async def test_evaluates_the_handed_ctor_kwargs_with_the_handed_context(self):
         """The class captures nothing: the recipe and the identity both arrive as constructor arguments."""
         probe = _CtorKwargsProbe()
