@@ -16,6 +16,9 @@ dependencies = [
     "nvidia-libnvcomp-cu13==6.0.0.12",
 ]
 
+[project.entry-points."sglang.srt.plugins"]
+miles_gpu_delta = "miles_gpu_delta.receiver.integration:register"
+
 [tool.setuptools.packages.find]
 include = ["miles_gpu_delta*"]
 
