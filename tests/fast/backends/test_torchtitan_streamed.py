@@ -93,3 +93,15 @@ def test_scoring_chooses_the_right_graph(engine_eval):
         out = model(model.tokens)
     torch.testing.assert_close(out, model.tokens.float() + int(engine_eval))
     assert not out.requires_grad and model.w.grad is None and not w.numel()
+
+
+def test_streamed_tied_weights_restore_source_dtype():
+    weight = nn.Parameter(torch.tensor([1.003]))
+    project = Stage({"w": weight}, lambda x: x * weight, torch.bfloat16)
+    scale = Stage({"w": weight}, lambda x: x * weight)
+    model = _model([project, scale])
+    for _ in range(2):
+        out = model(model.tokens)
+        torch.testing.assert_close(out, model.tokens.bfloat16() * model.w)
+        out.sum().backward()
+        assert weight.dtype == torch.float32 and not weight.numel()
