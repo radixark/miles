@@ -24,7 +24,11 @@ from megatron.core.utils import get_model_config
 from megatron.training.training import get_model
 
 from miles.backends.megatron_utils.ft.indep_dp import allreduce_grads_and_losses_across_replicas
-from miles.backends.megatron_utils.lm_head import check_model_takes_output_processor, lm_head_forward_kwargs
+from miles.backends.megatron_utils.lm_head import (
+    check_model_takes_output_processor,
+    lm_head_forward_kwargs,
+    tile_mtp_loss,
+)
 from miles.backends.megatron_utils.local_weight_checksum import dump_local_weight_checksums
 from miles.backends.megatron_utils.lora.native import wrap_model_provider_with_lora
 from miles.backends.megatron_utils.optimizer_state_reset import reset_optimizer_states
@@ -1103,6 +1107,7 @@ def build_model_and_optimizer(
     model[0].role = role
     if args.log_probs_backend == "fused_lm_head":
         check_model_takes_output_processor(model)
+    tile_mtp_loss(args, model)
     clear_memory()
     return model, optimizer, opt_param_scheduler
 
