@@ -18,13 +18,21 @@ ROUTER_REQUEST_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 class SGLangRouterApiClient:
     router_url: str
 
-    async def add_worker(self, worker_url: str, worker_type: WorkerType, bootstrap_port: int | None = None):
+    async def add_worker(
+        self,
+        worker_url: str,
+        worker_type: WorkerType,
+        bootstrap_port: int | None = None,
+        api_key: str | None = None,
+    ):
         payload = {
             "url": worker_url,
             "worker_type": worker_type.value,
         }
         if worker_type == WorkerType.PREFILL:
             payload["bootstrap_port"] = bootstrap_port
+        if api_key is not None:
+            payload["api_key"] = api_key
         response = await GeneralHttpClientProvider.client().post(
             f"{self.router_url}/workers",
             json=payload,

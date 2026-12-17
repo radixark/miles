@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
@@ -36,9 +36,12 @@ class SGLangServingRegistry:
     withdraw_before_update: ClassVar[bool] = False
     needs_cleanup: ClassVar[bool] = False
     client: "SGLangRouterApiClient"
+    api_key: str | None = field(default=None, repr=False)
 
     def for_worker(self, *, worker_name: str, api_key: str | None) -> "SGLangServingRegistry":
-        return self
+        if api_key == self.api_key:
+            return self
+        return SGLangServingRegistry(client=self.client, api_key=api_key)
 
     async def register(
         self,
@@ -48,11 +51,14 @@ class SGLangServingRegistry:
         bootstrap_port: int | None,
         weight_version: str | None = None
     ) -> None:
-        await self.client.add_worker(
+        kwargs: dict[str, object] = dict(
             worker_url=worker_url,
             worker_type=worker_type,
             bootstrap_port=bootstrap_port,
         )
+        if self.api_key is not None:
+            kwargs["api_key"] = self.api_key
+        await self.client.add_worker(**kwargs)
 
     async def unregister(self, *, worker_url: str) -> None:
         await self.client.remove_worker(worker_url=worker_url)
