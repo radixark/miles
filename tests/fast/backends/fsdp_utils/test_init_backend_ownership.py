@@ -15,6 +15,11 @@ __all__ = ["init_backend_capture"]
 
 
 class TestInitBackendOwnership:
+    def test_init_args_preserve_the_resolved_hub_revision(self) -> None:
+        assert _make_fsdp_init_args().hf_checkpoint_revision is None
+        revision = "a" * 40
+        assert _make_fsdp_init_args(hf_checkpoint_revision=revision).hf_checkpoint_revision == revision
+
     def test_debug_initialization_seeds_from_the_backend(
         self, fsdp_three_rank_state: ParallelState, fsdp_debug_actor: FSDPTrainRayActor
     ) -> None:
