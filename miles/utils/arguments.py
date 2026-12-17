@@ -1735,9 +1735,9 @@ def miles_validate_args(args):
             "assume a fixed number of full steps per rollout"
         )
     if args.score_untrained_samples:
-        assert args.train_backend == "megatron" or current_platform.dynamic_shapes, (
-            "--score-untrained-samples requires dynamic shapes for torch-native rollout-side scheduling"
-        )
+        assert (
+            args.train_backend == "megatron" or current_platform.dynamic_shapes
+        ), "--score-untrained-samples requires dynamic shapes for torch-native rollout-side scheduling"
         assert not args.indep_dp, "--score-untrained-samples is unsupported with --indep-dp"
         assert args.train_backend == "fsdp" or all(
             trainer.pipeline_model_parallel_size == 1 for trainer in _trainer_args(args)
