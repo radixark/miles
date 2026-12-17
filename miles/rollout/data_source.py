@@ -322,6 +322,7 @@ class MixedRolloutDataSource(DataSource):
             self.datasets[config.name] = dataset
             logger.info(f"rollout dataset {config.name!r}: {len(dataset)} prompts, weight {config.samples_per_step}")
 
+        self.weights = {config.name: config.samples_per_step for config in self.dataset_configs}
         self.offsets = {name: 0 for name in self.datasets}
         self.epoch_ids = {name: 0 for name in self.datasets}
         self.credits = [0] * len(self.dataset_configs)
@@ -331,9 +332,7 @@ class MixedRolloutDataSource(DataSource):
         self._shuffle_datasets()
 
     def get_samples(self, num_samples: int) -> list[list[Sample]]:
-        counts, self.credits = split_by_weight(
-            num_samples, [config.samples_per_step for config in self.dataset_configs], self.credits
-        )
+        counts, self.credits = split_by_weight(num_samples, list(self.weights.values()), self.credits)
         prompts = [
             (config, prompt)
             for config, count in zip(self.dataset_configs, counts, strict=True)
@@ -348,6 +347,7 @@ class MixedRolloutDataSource(DataSource):
             "offsets": self.offsets,
             "epoch_ids": self.epoch_ids,
             "credits": dict(zip(self.datasets, self.credits, strict=True)),
+            "weights": self.weights,
             "num_requests": self.num_requests,
             "sample_group_index": self.sample_group_index,
             "sample_index": self.sample_index,
@@ -395,11 +395,22 @@ class MixedRolloutDataSource(DataSource):
             )
         self.offsets = dict(state_dict["offsets"])
         self.epoch_ids = dict(state_dict["epoch_ids"])
-        self.credits = [state_dict["credits"][name] for name in self.datasets]
+        self.credits = self._resume_credits(state_dict)
         self.num_requests = state_dict["num_requests"]
         self.sample_group_index = state_dict["sample_group_index"]
         self.sample_index = state_dict["sample_index"]
         self._shuffle_datasets()
+
+    def _resume_credits(self, state_dict: dict) -> list[int]:
+        credits = state_dict["credits"]
+        saved = state_dict.get("weights")
+        if saved is None or saved == self.weights:
+            return [credits[name] for name in self.datasets]
+        # Credits are measured in units of the total weight. Preserve the cycle only for equivalent ratios.
+        old_total, new_total = sum(saved.values()), sum(self.weights.values())
+        if any(saved[name] * new_total != weight * old_total for name, weight in self.weights.items()):
+            return [0] * len(self.datasets)
+        return [credits[name] * new_total // old_total for name in self.datasets]
 
     def load_sample_ids(self, directory: Path) -> None:
         """Instead of ``load``, for a reset: every dataset starts over, but sample ids keep counting past the run's.
