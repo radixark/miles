@@ -165,12 +165,11 @@ class TorchNativeTrainRayActor(TrainRayActor):
             self._pending_save = self._save_checkpoint(rollout_id, save_root=save_root)
 
         if self.args.save_hf is not None and self.role == "actor":
-            path = self.args.save_hf.format(rollout_id=rollout_id)
             try:
-                self.export_hf(rollout_id, path)
+                self.export_hf(rollout_id, self.args.save_hf.format(rollout_id=rollout_id))
             except Exception:
                 # As on Megatron, a periodic HF failure must not discard the native save.
-                logger.exception("Failed to export HF checkpoint to %s", path)
+                logger.exception("Failed to export HF checkpoint for rollout %s to %s", rollout_id, self.args.save_hf)
         if force_sync:
             self.finalize_save(wait=True)
 

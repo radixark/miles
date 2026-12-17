@@ -131,6 +131,18 @@ def test_failed_export_cleans_up_and_only_eval_propagates_the_error(actor, tmp_p
     assert not destination.exists()
 
 
+def test_bad_template_does_not_skip_forced_native_completion(actor, caplog):
+    actor.args.save_hf = "hf/{step}"
+    actor.finalize_save = Mock()
+
+    actor.save_model(2, force_sync=True)
+
+    actor._save_checkpoint.assert_called_once()
+    assert actor.finalize_save.call_count == 2
+    actor.finalize_save.assert_called_with(wait=True)
+    assert "hf/{step}" in caplog.text
+
+
 def test_export_cannot_replace_an_input_or_the_native_checkpoint(actor, tmp_path):
     actor._snapshot_publisher = Mock()
     actor.args.backend.load = str(tmp_path / "resume")

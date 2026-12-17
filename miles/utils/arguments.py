@@ -1625,6 +1625,12 @@ def miles_validate_args(args):
             f"Got {sorted(overrides)} with --eval-num-gpus 0."
         )
 
+    if args.save_hf is not None:
+        try:
+            args.save_hf.format(rollout_id=0)
+        except (AttributeError, LookupError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid --save-hf template {args.save_hf!r}. Use {{rollout_id}} for the step.") from exc
+
     if args.save_interval is not None:
         assert args.save is not None, "'--save' is required when save_interval is set."
 
