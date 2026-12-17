@@ -861,6 +861,46 @@ def test_gated_delta_layers_get_the_tpu_gated_delta_and_attention_layers_tpu_fla
     assert set(inner) == {TpuGatedDeltaInnerAttention.Config, TpuFlashInnerAttention.Config}
 
 
+@pytest.mark.parametrize("tpu", [True, False], ids=["tpu", "gpu"])
+def test_gpt_oss_grouped_linears_use_static_bias_only_on_tpu(request, tpu):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.gpt_oss.moe import GptOssGroupedLinear
+
+    from miles.backends.torchtitan_utils.config import build_model_config
+    from miles.backends.torchtitan_utils.models.gpt_oss.gpt_oss_moe import TpuGptOssGroupedLinear
+
+    if tpu:
+        request.getfixturevalue("on_tpu")
+    model = build_model_config(
+        _config_args(titan_model_name="gpt_oss", titan_model_flavor="debugmodel"), parallelism=ParallelismConfig()
+    )
+    expected = TpuGptOssGroupedLinear if tpu else GptOssGroupedLinear
+    with torch.device("meta"):
+        for layer in model.layers:
+            experts = layer.feed_forward.routed_experts
+            for config in (experts.w13, experts.w2):
+                linear = config.build()
+                assert type(linear) is expected
+                assert linear.bias.shape == linear.weight.shape[:-1]
+
+
+@pytest.mark.parametrize("offsets, rows", [([2, 2, 5], 7), ([0, 0, 0], 4), ([1, 3, 5], 5)])
+def test_gpt_oss_static_bias_matches_torchtitan_forward_and_backward(offsets, rows):
+    pytest.importorskip("torchtitan")
+    from torchtitan.models.gpt_oss.moe import GptOssGroupedLinear
+
+    from miles.backends.torchtitan_utils.models.gpt_oss.gpt_oss_moe import TpuGptOssGroupedLinear
+
+    bias = torch.arange(12.0).reshape(3, 4).requires_grad_()
+    ends = torch.tensor(offsets, dtype=torch.int32)
+    expected = GptOssGroupedLinear._expand_grouped_bias(bias, ends, rows)
+    actual = TpuGptOssGroupedLinear._expand_grouped_bias(bias, ends, rows)
+    torch.testing.assert_close(actual, expected)
+    grad = torch.arange(actual.numel()).reshape_as(actual).float()
+    torch.testing.assert_close(torch.autograd.grad(actual, bias, grad), torch.autograd.grad(expected, bias, grad))
+
+
 def test_sliding_window_layers_get_tpu_flash_attention_with_their_window(on_tpu):
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig
