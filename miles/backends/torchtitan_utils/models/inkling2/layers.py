@@ -10,6 +10,7 @@ from torchtitan.models.common.activation import BinaryActivationFn
 from torchtitan.models.common.linear import Linear
 
 _RMS_EPS = 1e-6
+_MAX_BMM_ELEMENTS = 2**31 - 1
 
 
 class Inkling2RMSNorm(Module):
@@ -47,6 +48,27 @@ def block_attn_res(
     (``attn_res_normalize_values``); the output is fp32.
     """
     sources = [*blocks, partial] if partial is not None else list(blocks)
+    # Torch 2.13/2.14 can index the einsum backward's outer product with int32
+    # offsets. Split before stacking so even the strides fit, without mixing tokens.
+    tokens, dim = sources[0].shape
+    if len(sources) > 1 and len(sources) * tokens * dim > _MAX_BMM_ELEMENTS:
+        rows = _MAX_BMM_ELEMENTS // (len(sources) * dim)
+        return torch.cat(
+            [
+                _mix_residuals(
+                    [source[start : start + rows] for source in sources],
+                    query,
+                    None if partial_addend is None else partial_addend[start : start + rows],
+                )
+                for start in range(0, tokens, rows)
+            ]
+        )
+    return _mix_residuals(sources, query, partial_addend)
+
+
+def _mix_residuals(
+    sources: list[torch.Tensor], query: torch.Tensor, partial_addend: torch.Tensor | None
+) -> torch.Tensor:
     values = torch.stack([source.float() for source in sources])
     if partial_addend is not None:
         values = torch.cat([values[:-1], (values[-1] + partial_addend.float()).unsqueeze(0)])
