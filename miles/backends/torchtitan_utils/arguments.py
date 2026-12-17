@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass, field
 
 import torch
@@ -29,6 +30,9 @@ class TorchtitanArgs(FSDPArgs):
     titan_fsdp_gather_once: bool = False
     # FSDP's gradient reduce dtype: bfloat16 halves the reduce-scatter buffers and bytes
     titan_fsdp_reduce_dtype: str = "float32"
+    # static-shape EP dispatch (AllGatherTokenDispatcher): each rank's expert buffer holds this many times its own
+    # routed rows (tokens x top-k) and drops the rows past it; unset: the worst case, every routed row, nothing dropped
+    titan_moe_capacity_factor: float | None = None
     # dynamic rowwise W8A8 FP8 GEMMs on transformer block projections ("rowwise" or "rowwise_with_gw_hp")
     titan_fp8_recipe: str | None = None
     # module FQN substrings kept in BF16 when --titan-fp8-recipe is set
@@ -75,6 +79,16 @@ def validate_torchtitan_args(args) -> None:
         raise ValueError(
             f"--titan-fsdp-reduce-dtype {args.titan_fsdp_reduce_dtype!r}: expected one of {_FSDP_REDUCE_DTYPES}"
         )
+    if args.titan_moe_capacity_factor is not None:
+        if not math.isfinite(args.titan_moe_capacity_factor) or args.titan_moe_capacity_factor <= 0:
+            raise ValueError(
+                f"--titan-moe-capacity-factor {args.titan_moe_capacity_factor}: expected a finite value > 0"
+            )
+        if args.expert_model_parallel_size == 1 or current_platform.dynamic_shapes:
+            raise ValueError(
+                "--titan-moe-capacity-factor sizes the static-shape EP dispatcher; it needs "
+                "--expert-model-parallel-size > 1 on a static-shape platform (TPU)"
+            )
     if args.titan_fp8_recipe is not None and args.titan_fp8_recipe not in TITAN_FP8_RECIPES:
         raise ValueError(f"--titan-fp8-recipe {args.titan_fp8_recipe!r}: expected one of {TITAN_FP8_RECIPES}")
     if args.titan_fp8_filter_fqns and args.titan_fp8_recipe is None:
@@ -95,6 +109,8 @@ def validate_torchtitan_args(args) -> None:
         )
     if args.ref_update_interval is not None:
         raise ValueError("--ref-update-interval is not supported by the torchtitan backend")
+    if args.async_save and is_lora_enabled(args):
+        raise ValueError("torchtitan saves LoRA adapters synchronously; drop --async-save")
     if args.true_on_policy_mode:
         _validate_true_on_policy_args(args)
     if args.fp16:

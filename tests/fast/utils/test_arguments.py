@@ -20,6 +20,7 @@ from tests.fast.fixtures.megatron_config_fixtures import encode_megatron_config,
 from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.backends.fsdp_utils.arguments import build_fsdp_parser
+from miles.backends.megatron_utils.arguments import set_default_megatron_args
 from miles.backends.megatron_utils.megatron_config import (
     MegatronConfig,
     MegatronTrainerConfig,
@@ -31,8 +32,11 @@ from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
 from miles.backends.torchtitan_utils.arguments import build_torchtitan_parser
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
+from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.router.backend import RouterKind
+from miles.utils import arguments as arguments_module
 from miles.utils.args.configs.router import RouterConfig
+from miles.utils.args.schema import A, Arg, BaseConfig
 from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
 from miles.utils.arguments import (
     CAKE_BACKEND_ARGS,
@@ -66,6 +70,7 @@ from miles.utils.arguments import (
     validate_miles_ext_kernels_args,
     validate_skip_actor_forward_only,
 )
+from miles.utils.checkpoint_service.manifest import commit_step
 from miles.utils.env_report.redaction import _SECRET_ARG_NAMES, _SECRET_ENV_VAR_PATTERN
 from miles.utils.ft_utils.health_checker import SimpleHealthCheckerConfig
 from miles.utils.function_registry import function_registry
@@ -2340,6 +2345,20 @@ class TestRowsWithoutGradientValidation:
         assert args.enable_sample_ownership_checker
         assert not args.sample_without_loss_has_no_gradient
 
+    @pytest.mark.parametrize("mode", ["raw", "bridge"])
+    def test_omitted_router_loss_flags_still_drop_rows_without_loss(self, mode):
+        """Bridge mode leaves an omitted router-loss flag None for the provider to fill, and the checks run on those
+        args, so they must read None as no router loss, as they read the raw path's Megatron defaults."""
+        args = get_megatron_arg_parser().parse_args(
+            ["--megatron-to-hf-mode", mode, "--num-rollout", "1"] + DYNAMIC_BATCH_ARGS + REQUIRED_ARGS
+        )
+        _set_megatron_parallel_sizes(args)
+        set_default_megatron_args(args)
+
+        miles_validate_args(args)
+
+        assert args.sample_without_loss_has_no_gradient
+
 
 class TestMtpTrainingValidation:
     """--mtp-num-layers describes the model; only --enable-mtp-training builds and trains the MTP layers."""
@@ -3020,6 +3039,20 @@ class TestTitoFixedTemplateConfiguration:
         )
         miles_validate_args(args)
         assert args.apply_chat_template_kwargs == {"clear_thinking": False, "enable_thinking": True}
+
+    def test_kimi_k3_uses_native_encoder_and_keeps_launch_kwargs(self):
+        args = self._parse(
+            [
+                "--use-session-server",
+                "--tito-model",
+                "kimi_k3",
+                "--apply-chat-template-kwargs",
+                '{"thinking_effort": "max"}',
+            ]
+        )
+        miles_validate_args(args)
+        assert args.chat_template_path is None
+        assert args.apply_chat_template_kwargs == {"thinking_effort": "max"}
 
     def test_named_family_rejects_custom_template(self):
         args = self._parse(
@@ -3865,6 +3898,10 @@ class TestValidateSkipActorForwardOnly:
     def test_zero_moe_input_jitter_passes(self):
         validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(moe_input_jitter_eps=0.0))
 
+    def test_an_omitted_load_balancing_type_passes(self):
+        # miles leaves an omitted --moe-router-load-balancing-type None in bridge mode.
+        validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(moe_router_load_balancing_type=None))
+
     def test_tis_configuration_passes(self):
         validate_skip_actor_forward_only(_make_skip_actor_forward_only_args(use_tis=True))
 
@@ -4252,6 +4289,74 @@ class TestWeightTransferModeSelection:
         with pytest.raises(ValueError, match=error):
             miles_validate_args(args)
 
+    def test_the_replay_check_rejects_a_trainer_that_cannot_export_hf(self):
+        args = self._parse(["--check-weight-update-replay-dir", "/shared/replay", "--train-backend", "fsdp"])
+        with pytest.raises(AssertionError, match="only the Megatron trainer implements"):
+            miles_validate_args(args)
+
+    def test_the_replay_check_rejects_colocate_which_it_has_not_been_run_on(self):
+        args = self._parse(["--check-weight-update-replay-dir", "/shared/replay", "--colocate"])
+        _set_megatron_parallel_sizes(args)
+        with pytest.raises(AssertionError, match="untested with --colocate"):
+            miles_validate_args(args)
+
+    def _parse_custom(self, extra=()):
+        argv = ["--update-weight-transfer-mode", "custom", "--custom-weight-transfer-protocol-path", "test:protocol"]
+        with patch.object(sys, "argv", ["test", "--num-rollout", "1", *argv, *extra, *REQUIRED_ARGS]):
+            args = get_megatron_arg_parser().parse_args()
+        _set_megatron_parallel_sizes(args)
+        return args
+
+    def test_a_custom_protocol_declares_its_own_flags_and_validates_them(self):
+        """The plugin's validate_args is the only place that knows which of its flag values are unsupported."""
+
+        class PluginConfig(BaseConfig):
+            plugin_frame_bytes: A[int, Arg()] = 4
+
+        class PluginProtocol(WeightTransferProtocol):
+            config_class = PluginConfig
+
+            @classmethod
+            def validate_args(cls, args):
+                if args.plugin_frame_bytes % 4:
+                    raise ValueError(f"--plugin-frame-bytes {args.plugin_frame_bytes} must be a multiple of 4")
+
+        with function_registry.temporary("test:protocol", PluginProtocol):
+            miles_validate_args(self._parse_custom(["--plugin-frame-bytes", "8"]))
+            with pytest.raises(ValueError, match="--plugin-frame-bytes 6 must be a multiple of 4"):
+                miles_validate_args(self._parse_custom(["--plugin-frame-bytes", "6"]))
+
+    def test_a_custom_protocol_that_declares_partial_targets_can_run_under_rollout_fault_tolerance(self):
+        """Fault-tolerance eligibility follows the protocol's declaration, not the mode name."""
+
+        class WholeTargetProtocol(WeightTransferProtocol):
+            pass
+
+        class PartialTargetProtocol(WeightTransferProtocol):
+            supports_partial_target = True
+
+        with function_registry.temporary("test:protocol", PartialTargetProtocol):
+            args = self._parse_custom(["--use-fault-tolerance"])
+            miles_validate_args(args)
+            assert args.ft_components == ["rollout", "weight_update"]
+        with function_registry.temporary("test:protocol", WholeTargetProtocol):
+            with pytest.raises(AssertionError, match="needs a partial-target weight update"):
+                miles_validate_args(self._parse_custom(["--use-fault-tolerance"]))
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            ["--update-weight-transfer-mode", "custom"],
+            ["--custom-weight-transfer-protocol-path", "test:protocol"],
+        ],
+    )
+    def test_custom_mode_and_the_protocol_path_are_rejected_without_each_other(self, extra):
+        with function_registry.temporary("test:protocol", WeightTransferProtocol):
+            with patch.object(sys, "argv", ["test", "--num-rollout", "1", *extra, *REQUIRED_ARGS]):
+                args = get_megatron_arg_parser().parse_args()
+            with pytest.raises(ValueError, match="must be set together"):
+                miles_validate_args(args)
+
     @pytest.mark.parametrize("mode", ["broadcast", "p2p", "disk-delta"])
     def test_mxfp4_routed_experts_cross_nccl_only_in_packed_buckets(self, mode):
         """NCCL rejects float8_e8m0fnu, so the MXFP4 scales can only travel as bucket bytes."""
@@ -4336,8 +4441,8 @@ class TestMilesValidateArgsDiskDeltaResume:
         )
 
     @pytest.mark.parametrize("ckpt_step", [None, 0, 7])
-    def test_resuming_from_a_training_checkpoint_is_rejected(self, tmp_path, ckpt_step):
-        """Initial synchronization does not enable checkpoint recovery."""
+    def test_resuming_from_a_training_checkpoint_is_accepted(self, tmp_path, ckpt_step):
+        """The first sync of a resumed run starts a new stream against the HF base, like any first sync."""
         load_dir = tmp_path / "ckpt"
         load_dir.mkdir()
         if ckpt_step is None:
@@ -4347,8 +4452,7 @@ class TestMilesValidateArgsDiskDeltaResume:
         args = self._parse(load_dir, tmp_path)
         args.ckpt_step = ckpt_step
 
-        with pytest.raises(ValueError, match="cannot resume from a training checkpoint"):
-            miles_validate_args(args)
+        miles_validate_args(args)
 
     def test_a_load_directory_without_a_checkpoint_still_starts(self, tmp_path):
         """A fresh run points --load at a directory megatron has not written yet, and that is the supported shape."""
@@ -4470,7 +4574,12 @@ class TestSupportsPartialTargetWeightUpdate:
         self, colocate: bool, transfer_mode: str, expected: bool
     ) -> None:
         """A broadcast reaches every engine at once and cannot be cut per target, and a colocated run has one sender."""
-        args = SimpleNamespace(colocate=colocate, update_weight_transfer_mode=transfer_mode)
+        args = SimpleNamespace(
+            colocate=colocate,
+            update_weight_transfer_mode=transfer_mode,
+            train_backend="megatron",
+            custom_weight_transfer_protocol_path=None,
+        )
 
         assert supports_partial_target_weight_update(args) is expected
 
@@ -4662,6 +4771,12 @@ def test_checkpoint_decay_rejects_megatron_save_retain_interval() -> None:
         miles_validate_args(_parse_megatron_args(decay_args + ["--save-retain-interval", "20"]))
 
 
+def test_async_save_without_the_persistent_worker_is_refused() -> None:
+    """Megatron would silently turn async saving off, making every save block training."""
+    with pytest.raises(ValueError, match="--async-save requires --use-persistent-ckpt-worker"):
+        parse_megatron_test_config("--save", "/checkpoints/run", "--async-save")
+
+
 @pytest.mark.parametrize("backend", ["fsdp", "torchtitan"])
 @pytest.mark.parametrize("detach_heads", [True, False])
 def test_native_backends_own_the_mtp_detach_heads_argument(
@@ -4727,6 +4842,35 @@ def test_hf_validate_args_rejects_indexer_replay_on_packed_thd_for_deepseek_v41(
     hf_validate_args(args, hf_config)
     args.qkv_format, args.use_dynamic_batch_size = "bshd", True
     hf_validate_args(args, hf_config)
+
+
+@pytest.mark.parametrize(
+    ("num_layers", "dsa_layers", "expected_streams"),
+    [
+        (4, [4], 1),
+        (4, [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 93], 1),
+        (93, [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 93], 24),
+    ],
+)
+def test_resolve_dsa_indexer_args_sizes_kimi_k31_streams(num_layers, dsa_layers, expected_streams) -> None:
+    from miles.utils.arguments import _resolve_dsa_indexer_args
+
+    hf_config = SimpleNamespace(
+        model_type="kimi_k31",
+        text_config=SimpleNamespace(
+            num_hidden_layers=num_layers,
+            dsa_config={"dsa_layers": dsa_layers, "index_topk": 2048},
+        ),
+    )
+    args = SimpleNamespace(
+        indexer_rope_interleave=True,
+        rollout_indexer_topk_num_streams=None,
+        rollout_indexer_topk_width=None,
+    )
+    _resolve_dsa_indexer_args(args, hf_config)
+    assert args.indexer_rope_interleave is False
+    assert args.rollout_indexer_topk_num_streams == expected_streams
+    assert args.rollout_indexer_topk_width == 2048
 
 
 def test_rollout_indexer_replay_under_cp_rejects_non_megatron_backend(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4860,6 +5004,77 @@ class TestWeightUpdateCheckOnTrainedLoad:
 
         assert not args.lora_sync_sends_base
 
+    @pytest.mark.parametrize("step", [0, 25])
+    def test_a_torchtitan_checkpoint_turns_the_check_off(self, tmp_path: Path, step: int):
+        step_dir = tmp_path / "torchtitan" / "actor" / "checkpoint" / f"step-{step}"
+        step_dir.mkdir(parents=True)
+        (step_dir / ".metadata").touch()
+
+        assert not self._check_enabled_after(tmp_path, trainers=[self._trainer()])
+
+    def test_a_torchtitan_incomplete_or_non_actor_step_keeps_the_check(self, tmp_path: Path):
+        """DCP writes .metadata last, so a partial step dir or a ref dir is not a resumable actor checkpoint."""
+        (tmp_path / "torchtitan" / "actor" / "checkpoint" / "step-25").mkdir(parents=True)
+        (tmp_path / "torchtitan" / "actor" / "checkpoint" / "step-tmp").mkdir(parents=True)
+        (tmp_path / "torchtitan" / "actor" / "checkpoint" / "step-tmp" / ".metadata").touch()
+        ref_step = tmp_path / "torchtitan" / "ref" / "checkpoint" / "step-1"
+        ref_step.mkdir(parents=True)
+        (ref_step / ".metadata").touch()
+
+        assert self._check_enabled_after(tmp_path, trainers=[self._trainer()])
+
+    def test_a_torchtitan_parse_path_turns_the_check_off_for_inplace_and_checkpoint_service_loads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(torch, "__version__", "2.14.0")  # the backend's floor; CI's torch is older
+
+        def parse(load_dir: Path, extra: list[str] | None = None):
+            argv = [
+                "test",
+                "--train-backend",
+                "torchtitan",
+                "--rollout-batch-size",
+                "2",
+                "--num-rollout",
+                "1",
+                "--actor-num-gpus-per-node",
+                "1",
+                "--rollout-max-response-len",
+                "1024",
+                "--check-weight-update-equal",
+                "--load",
+                str(load_dir),
+                *(extra or []),
+            ]
+            monkeypatch.setattr(sys, "argv", argv)
+            args, _ = parse_args_and_get_parser()
+            return args
+
+        inplace = tmp_path / "inplace"
+        assert parse(inplace).check_weight_update_equal
+
+        step_dir = inplace / "torchtitan" / "actor" / "checkpoint" / "step-25"
+        step_dir.mkdir(parents=True)
+        (step_dir / ".metadata").touch()
+        assert not parse(inplace).check_weight_update_equal
+
+        # With the checkpoint service, prepare_checkpointer_args resolves --load to the committed attempt dir
+        # before requested_load is captured, so the same check disables the equality check on resume.
+        svc_root = tmp_path / "svc"
+        attempt = svc_root / "step_000000025" / "run-000"
+        svc_step = attempt / "torchtitan" / "actor" / "checkpoint" / "step-25"
+        svc_step.mkdir(parents=True)
+        (svc_step / ".metadata").touch()
+        commit_step(svc_root, step=25, attempt="run-000", run_uuid="run", parts=["rollout", "actor"], files={})
+
+        plugin_args = [
+            "--save",
+            str(svc_root),
+            "--custom-checkpointer-path",
+            "miles.utils.checkpoint_service.plugin.create_checkpointer",
+        ]
+        assert not parse(svc_root, extra=plugin_args).check_weight_update_equal
+
 
 class TestValidateCompileWarmup:
     def test_the_torchtitan_parse_path_reads_every_argument_it_checks(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4932,6 +5147,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
     def test_settings_the_trainer_cannot_follow_are_rejected(self, engine_overrides, external_engines, match):
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
+            inline_media=False,
             rollout_external_engine_addrs=external_engines,
             trainer_mm_processor_worker_num=1,
             trainer_mm_io_worker_num=0,
@@ -4948,6 +5164,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
         """torchtitan has no consumer of multimodal_train_inputs, so it would train on placeholder tokens alone."""
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
+            inline_media=False,
             rollout_external_engine_addrs=None,
             hf_checkpoint="/ckpt",
             train_backend=train_backend,
@@ -4959,6 +5176,40 @@ class TestMultimodalTokenSpaceProcessingArgs:
     def test_supported_settings_pass(self):
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
+            inline_media=False,
+            rollout_external_engine_addrs=None,
+            trainer_mm_processor_worker_num=1,
+            trainer_mm_io_worker_num=0,
+            hf_checkpoint="/ckpt",
+            train_backend="megatron",
+        )
+
+        _check_multimodal_token_space_processing_args(args, sglang=make_sglang_config(**self._SUPPORTED))
+
+    @pytest.mark.parametrize(
+        ("token_space", "shared_media_dir", "match"),
+        [(False, None, "set --multimodal-token-space-processing"), (True, "/shared", "are alternatives")],
+    )
+    def test_inline_media_needs_token_space_and_no_shared_dir(self, token_space, shared_media_dir, match):
+        args = SimpleNamespace(
+            multimodal_token_space_processing=token_space,
+            inline_media=True,
+            shared_media_dir=shared_media_dir,
+            rollout_external_engine_addrs=None,
+            trainer_mm_processor_worker_num=1,
+            trainer_mm_io_worker_num=0,
+            hf_checkpoint="/ckpt",
+            train_backend="megatron",
+        )
+
+        with pytest.raises(ValueError, match=match):
+            _check_multimodal_token_space_processing_args(args, sglang=make_sglang_config(**self._SUPPORTED))
+
+    def test_inline_media_with_token_space_passes(self):
+        args = SimpleNamespace(
+            multimodal_token_space_processing=True,
+            inline_media=True,
+            shared_media_dir=None,
             rollout_external_engine_addrs=None,
             trainer_mm_processor_worker_num=1,
             trainer_mm_io_worker_num=0,
@@ -4973,6 +5224,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
         processor the trainer builds for the actor engines' samples."""
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
+            inline_media=False,
             rollout_external_engine_addrs=None,
             trainer_mm_processor_worker_num=1,
             trainer_mm_io_worker_num=0,
@@ -5016,6 +5268,7 @@ class TestMultimodalTokenSpaceProcessingArgs:
         """The trainer builds one processor, so two engine groups with different settings cannot both be mirrored."""
         args = SimpleNamespace(
             multimodal_token_space_processing=True,
+            inline_media=False,
             rollout_external_engine_addrs=None,
             trainer_mm_processor_worker_num=1,
             trainer_mm_io_worker_num=0,
@@ -5038,3 +5291,207 @@ class TestMultimodalTokenSpaceProcessingArgs:
             _check_multimodal_token_space_processing_args(
                 args, sglang=SglangConfig(models=[actor], base_args=self._SUPPORTED)
             )
+
+
+class TestNonGpuWholeHostArgValidation:
+    """Whole-host non-GPU topology checks run at parse time for disk-delta so invalid runs fail before Ray starts."""
+
+    @staticmethod
+    def _torchtitan_argv(tmp_path: Path, *extra: str, mode: str = "disk-delta") -> list[str]:
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3", "num_hidden_layers": 2}))
+        mode_args = (
+            [
+                "--update-weight-disk-dir",
+                str(tmp_path / "shared"),
+                "--update-weight-local-checkpoint-dir",
+                str(tmp_path / "local"),
+            ]
+            if mode == "disk-delta"
+            else []
+        )
+        return [
+            "test",
+            "--train-backend",
+            "torchtitan",
+            "--hf-checkpoint",
+            str(tmp_path),
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+            "--seq-length",
+            "4096",
+            "--update-weight-transfer-mode",
+            mode,
+            *mode_args,
+            *extra,
+        ]
+
+    @pytest.mark.parametrize(
+        ("rollout_num_gpus", "yaml_body"),
+        [
+            ("8", None),
+            (
+                "16",
+                "sglang:\n"
+                "  - name: default\n"
+                "    server_groups:\n"
+                "      - worker_type: placeholder\n"
+                "        num_gpus: 8\n"
+                "        num_gpus_per_engine: 4\n"
+                "      - worker_type: regular\n"
+                "        num_gpus: 8\n"
+                "        num_gpus_per_engine: 8\n",
+            ),
+        ],
+    )
+    def test_full_parse_accepts_valid_tpu_disk_delta_whole_host_layouts(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rollout_num_gpus: str, yaml_body: str | None
+    ) -> None:
+        extra = [
+            "--actor-num-nodes",
+            "1",
+            "--actor-num-gpus-per-node",
+            "8",
+            "--num-gpus-per-node",
+            "8",
+            "--rollout-num-gpus",
+            rollout_num_gpus,
+            "--rollout-num-gpus-per-engine",
+            "8",
+        ]
+        if yaml_body is not None:
+            sglang_cfg = tmp_path / "sglang_valid.yaml"
+            sglang_cfg.write_text(yaml_body)
+            extra.extend(["--sglang-config", str(sglang_cfg)])
+
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setattr(sys, "argv", self._torchtitan_argv(tmp_path, *extra))
+
+        config, _ = parse_args_and_get_parser()
+        assert config.update_weight_transfer_mode == "disk-delta"
+        if yaml_body is not None:
+            assert config.sglang_scaling.group(model_name="default", group_index=0).num_gpus == 8
+            assert config.sglang_scaling.group(model_name="default", group_index=1).gpu_offset == 8
+
+    @pytest.mark.parametrize(
+        ("extra", "yaml_body", "error_match"),
+        [
+            (
+                [
+                    "--actor-num-nodes",
+                    "1",
+                    "--actor-num-gpus-per-node",
+                    "8",
+                    "--num-gpus-per-node",
+                    "8",
+                    "--rollout-num-gpus",
+                    "8",
+                    "--rollout-num-gpus-per-engine",
+                    "4",
+                ],
+                None,
+                "Whole-slice TPU inference",
+            ),
+            (
+                [
+                    "--actor-num-nodes",
+                    "1",
+                    "--actor-num-gpus-per-node",
+                    "8",
+                    "--num-gpus-per-node",
+                    "8",
+                    "--rollout-num-gpus",
+                    "16",
+                    "--rollout-num-gpus-per-engine",
+                    "8",
+                ],
+                "sglang:\n"
+                "  - name: default\n"
+                "    server_groups:\n"
+                "      - worker_type: placeholder\n"
+                "        num_gpus: 4\n"
+                "      - worker_type: regular\n"
+                "        num_gpus: 8\n"
+                "        num_gpus_per_engine: 8\n"
+                "      - worker_type: placeholder\n"
+                "        num_gpus: 4\n",
+                r"server group 'default'\[0\] \(placeholder\) slots \(num_gpus=4, gpu_offset=0\)",
+            ),
+        ],
+    )
+    def test_full_parse_rejects_invalid_tpu_disk_delta_layouts_before_ray(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        extra: list[str],
+        yaml_body: str | None,
+        error_match: str,
+    ) -> None:
+        args = list(extra)
+        if yaml_body is not None:
+            sglang_cfg = tmp_path / "sglang_unaligned.yaml"
+            sglang_cfg.write_text(yaml_body)
+            args.extend(["--sglang-config", str(sglang_cfg)])
+
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setattr(sys, "argv", self._torchtitan_argv(tmp_path, *args))
+
+        with pytest.raises(ValueError, match=error_match):
+            parse_args_and_get_parser()
+
+    def test_full_parse_skips_whole_host_checks_for_gpu_and_tpu_ici(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        # On GPU, sub-slice disk-delta engines remain allowed.
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "GPU")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            self._torchtitan_argv(
+                tmp_path,
+                "--actor-num-nodes",
+                "1",
+                "--actor-num-gpus-per-node",
+                "8",
+                "--num-gpus-per-node",
+                "8",
+                "--rollout-num-gpus",
+                "8",
+                "--rollout-num-gpus-per-engine",
+                "4",
+            ),
+        )
+        config, _ = parse_args_and_get_parser()
+        assert config.rollout_num_gpus_per_engine == 4
+
+        # On TPU with ICI shared-slice, sub-slice engines remain allowed.
+        monkeypatch.setattr(arguments_module.current_platform, "ray_accelerator_resource", "TPU")
+        monkeypatch.setenv("MILES_TPU_SHARED_SLICE", "0,8,localhost:30108")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            self._torchtitan_argv(
+                tmp_path,
+                "--actor-num-nodes",
+                "1",
+                "--actor-num-gpus-per-node",
+                "4",
+                "--num-gpus-per-node",
+                "4",
+                "--rollout-num-gpus",
+                "4",
+                "--rollout-num-gpus-per-engine",
+                "2",
+                mode="ici",
+            ),
+        )
+        ici_config, _ = parse_args_and_get_parser()
+        assert ici_config.update_weight_transfer_mode == "ici"
