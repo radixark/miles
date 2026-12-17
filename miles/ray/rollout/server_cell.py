@@ -331,7 +331,7 @@ class ServerCell:
         )
 
     async def _leave_service(self) -> None:
-        if self.is_serving or (self.is_pending_weights and self.serving_registry.withdraw_before_update):
+        if self.is_serving or self.serving_registry.needs_cleanup:
             await self._unregister_from_router()
         self._health_checker.stop()
 

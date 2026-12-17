@@ -10,6 +10,9 @@ if TYPE_CHECKING:
 class ServingRegistry(Protocol):
     withdraw_before_update: bool
 
+    @property
+    def needs_cleanup(self) -> bool: ...
+
     async def register(
         self,
         *,
@@ -31,6 +34,7 @@ class ServingRegistryFactory(Protocol):
 @dataclass(frozen=True)
 class SGLangServingRegistry:
     withdraw_before_update: ClassVar[bool] = False
+    needs_cleanup: ClassVar[bool] = False
     client: "SGLangRouterApiClient"
 
     def for_worker(self, *, worker_name: str, api_key: str | None) -> "SGLangServingRegistry":

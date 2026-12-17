@@ -184,6 +184,7 @@ async def test_lost_admission_fails_the_existing_cell_health_probe(monkeypatch):
     cell = _make_cell(ft_components=["rollout"])
     cell._state = StateServing(addr_info=_addr_info())
     cell.serving_registry = SimpleNamespace(
+        needs_cleanup=False,
         check_health=AsyncMock(side_effect=RuntimeError("serving grant revoked")),
         unregister=AsyncMock(),
     )

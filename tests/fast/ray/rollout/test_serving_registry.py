@@ -21,6 +21,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("dispose_tracked_serv
 
 class _RecordingRegistry:
     withdraw_before_update = False
+    needs_cleanup = False
 
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []

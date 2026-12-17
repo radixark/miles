@@ -5,6 +5,7 @@ Native SGLang pause/update/resume still owns execution safety for in-flight requ
 """
 
 import asyncio
+import enum
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -14,6 +15,12 @@ from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, Worke
 from miles.router.dynamo.config import Address
 from miles.utils.http_utils import GeneralHttpClientProvider
 from miles.utils.workers.worker_provider.base import BaseWorkerProvider
+
+
+class _AdmissionState(enum.Enum):
+    NOT_ATTEMPTED = enum.auto()
+    MAY_BE_PUBLISHED = enum.auto()
+    WITHDRAWN = enum.auto()
 
 
 @dataclass(frozen=True)
@@ -41,8 +48,11 @@ class DynamoServingRegistry:
     timeout_seconds: float
     require_trainer_version: bool = True
     _session: str | None = None
-    # Only a reconciled withdrawal permits cleanup without contacting the sidecar again.
-    _withdrawal_confirmed: bool = False
+    _admission_state: _AdmissionState = _AdmissionState.NOT_ATTEMPTED
+
+    @property
+    def needs_cleanup(self) -> bool:
+        return self._admission_state is _AdmissionState.MAY_BE_PUBLISHED
 
     async def _endpoint(self) -> str:
         address = (await self.provider.get_addrs(worker_name=self.worker_name))["dynamo_system"]
@@ -138,7 +148,7 @@ class DynamoServingRegistry:
         if not isinstance(weight_version, str) or not weight_version:
             raise ValueError("SGLang must publish a non-empty weight version before admission")
         # A failed/lost admit reply can still have published the worker. Revoke that uncertainty here.
-        self._withdrawal_confirmed = False
+        self._admission_state = _AdmissionState.MAY_BE_PUBLISHED
         try:
             await self._change_admission(admit=True, expected_version=weight_version)
         except BaseException as error:
@@ -149,10 +159,10 @@ class DynamoServingRegistry:
             raise
 
     async def unregister(self, *, worker_url: str) -> None:
-        if self._withdrawal_confirmed:
+        if self._admission_state is _AdmissionState.WITHDRAWN:
             return
         await self._change_admission(admit=False)
-        self._withdrawal_confirmed = True
+        self._admission_state = _AdmissionState.WITHDRAWN
 
     async def check_health(self, *, worker_url: str, serving: bool) -> None:
         async with asyncio.timeout(self.timeout_seconds) as deadline:
