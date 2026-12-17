@@ -190,7 +190,8 @@ def _run_case(
 
 
 @pytest.mark.parametrize("shapes", [DATUM_SHAPES, EMPTY_RANK_SHAPES], ids=["ragged", "empty_rank"])
-@pytest.mark.parametrize("loss_fn", sorted(tinker_losses.TINKER_LOSS_FUNCTIONS))
+# The chess value head requires CP=1 and never partitions token logits.
+@pytest.mark.parametrize("loss_fn", sorted(tinker_losses.TINKER_LOSS_FUNCTIONS.keys() - {"custom"}))
 def test_tinker_cp2_matches_cp1(loss_fn: str, shapes: list[tuple[int, int]]) -> None:
     run_multiprocess(partial(_run_case, loss_fn=loss_fn, shapes=shapes))
 

@@ -68,6 +68,15 @@ def test_a_zero_loss_mask_removes_the_datum_from_every_objective(monkeypatch, lo
         "response_lengths": [2],
         "sample_indices": [0],
     }
+    if loss_fn == "custom":
+        logprobs = torch.zeros(1, 79, 128, requires_grad=True)
+        batch = {
+            "loss_fn_config": {"batch_size": 1},
+            "total_lengths": [79],
+            "chess_values": [[0.5]],
+            "loss_masks": [torch.zeros(1)],
+            "sample_indices": [0],
+        }
     loss, _ = tinker_losses.TINKER_LOSS_FUNCTIONS[loss_fn](Namespace(qkv_format="thd"), batch, logprobs, None)
     loss.backward()
     assert loss.item() == 0.0
@@ -142,3 +151,26 @@ def test_nonzero_objectives_and_gradients(monkeypatch, recompute, loss_fn, confi
     torch.testing.assert_close(torch.stack([output["loss"] for output in outputs]), expected_losses)
     torch.testing.assert_close(torch.cat([output["logprobs"] for output in outputs]), logprobs.detach())
     assert all(not output["loss"].requires_grad and not output["logprobs"].requires_grad for output in outputs)
+
+
+def test_chess_value_scores_only_the_last_token_of_each_position():
+    make_parallel_state()
+    logits = torch.zeros(1, 158, 128, requires_grad=True)
+    batch = {
+        "loss_fn_config": {"batch_size": 2, "return_distribution": 1},
+        "total_lengths": [79, 79],
+        "chess_values": [[0.0], [1.0]],
+        "loss_masks": [torch.ones(1), torch.ones(1)],
+        "sample_indices": [9, 3],
+    }
+    loss, outputs = tinker_losses.chess_value_loss_function(Namespace(qkv_format="thd"), batch, logits, None)
+    loss.backward()
+
+    torch.testing.assert_close(loss, torch.tensor(128.0).log())
+    assert [row["sample_index"] for row in outputs["per_datum"]] == [9, 3]
+    for row in outputs["per_datum"]:
+        torch.testing.assert_close(row["logprobs"].exp(), torch.full((128,), 1 / 128))
+    grad = logits.grad.reshape(2, 79, 128)
+    assert grad[:, :-1].count_nonzero() == 0
+    assert grad[:, -1].argmin(-1).tolist() == [0, 127]
+    torch.testing.assert_close(grad[:, -1].sum(-1), torch.zeros(2))
