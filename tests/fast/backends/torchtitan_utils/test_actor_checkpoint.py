@@ -38,6 +38,7 @@ def _actor(titan_actor_module: ModuleType, save: Path, *, async_save: bool):
     actor = actor_type.__new__(actor_type)
     actor.args = SimpleNamespace(
         debug_rollout_only=False,
+        save_hf=None,
         lora_rank=0,
         lora_adapter_path=None,
         backend=SimpleNamespace(save=str(save), async_save=async_save),

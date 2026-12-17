@@ -2,13 +2,17 @@ import logging
 import shutil
 from pathlib import Path
 
+from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
+
 logger = logging.getLogger(__name__)
 
 _HF_WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".gguf")
 
 
 def _is_hf_metadata_file(path: Path) -> bool:
-    # the base weight index would overwrite the exported one
+    # Only the destination writer can certify completion or index its shards.
+    if path.name == HF_EXPORT_COMPLETE_MARKER:
+        return False
     return path.is_file() and path.suffix not in _HF_WEIGHT_SUFFIXES and not path.name.endswith(".index.json")
 
 

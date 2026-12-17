@@ -163,7 +163,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         self.model_parts = [self.model]
         self.optimizers = [self.optimizer]
 
-        self.weight_updater = self._build_weight_updater(self.model, FSDPHfWeightIterator.build)
+        self._init_weight_export(self.model, FSDPHfWeightIterator.build)
 
         checkpoint.finalize_load(self, checkpoint_payload)
 

@@ -15,7 +15,7 @@ class SnapshotPublisher:
         assert iterator.placement.is_full_gather, "publishing requires full weights on rank 0"
         self._iterator = iterator
 
-    def write_model(self, path: str | Path, *, weights: Mapping[str, torch.Tensor], hf_checkpoint: str) -> None:
+    def write_model(self, path: str | Path, *, weights: Mapping[str, torch.Tensor] | None, hf_checkpoint: str) -> None:
         """Collectively write HF model shards into the caller's checkpoint directory."""
         path = Path(path)
         is_writer = dist.get_rank() == 0
@@ -30,11 +30,12 @@ class SnapshotPublisher:
             shard_index += 1
             shard_name = f"model-{shard_index:05d}.safetensors"
             shard_tensors = {}
-            for name, tensor in hf_named_tensors:
-                shard_tensors[name] = tensor.detach().to("cpu").contiguous()
-                weight_map[name] = shard_name
-                total_size += shard_tensors[name].numel() * shard_tensors[name].element_size()
             try:
+                for name, tensor in hf_named_tensors:
+                    # Tied weights may share storage on CPU, which safetensors refuses.
+                    shard_tensors[name] = tensor.detach().to("cpu", copy=True, memory_format=torch.contiguous_format)
+                    weight_map[name] = shard_name
+                    total_size += tensor.nbytes
                 safetensors.torch.save_file(shard_tensors, path / shard_name)
             except Exception as exc:
                 # Peers must finish the remaining weight gathers before reporting a write failure.

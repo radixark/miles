@@ -1,0 +1,119 @@
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import safetensors.torch
+import torch
+from transformers import GPT2Config, GPT2LMHeadModel
+
+from miles.backends.fsdp_utils.hf_weight_iterator import FSDPHfWeightIterator
+from miles.backends.torchtitan_utils import hf_weight_iterator as titan
+from miles.backends.training_utils.torch_native import actor as native
+from miles.backends.training_utils.weight_update.protocols.ici import UpdateWeightFromIci
+from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER, is_complete_hf_export
+
+
+@pytest.fixture
+def actor(tmp_path, monkeypatch):
+    actor = object.__new__(native.TorchNativeTrainRayActor)
+    actor.role = "actor"
+    actor.hf_config = GPT2Config(
+        vocab_size=8, n_positions=8, n_embd=4, n_layer=1, n_head=1, bos_token_id=0, eos_token_id=1
+    )
+    source = tmp_path / "source"
+    actor.hf_config.save_pretrained(source)
+    (source / HF_EXPORT_COMPLETE_MARKER).write_text("old")
+    actor.args = SimpleNamespace(
+        backend=SimpleNamespace(save=str(tmp_path / "native")),
+        debug_rollout_only=False,
+        save_hf=str(tmp_path / "hf-{rollout_id:03d}"),
+        hf_checkpoint=str(source),
+        model_name=None,
+        lora_rank=0,
+        lora_adapter_path=None,
+        update_weight_buffer_size=4096,
+    )
+    actor._published_weight_version = 1
+    actor._save_checkpoint = Mock(return_value=None)
+    monkeypatch.setattr(native.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(native, "get_parallel_state", Mock())
+    monkeypatch.setattr(native, "WeightUpdater", Mock())
+    return actor
+
+
+def test_fsdp_periodic_export_reloads_live_tied_weights_alongside_native_save(actor, tmp_path, monkeypatch):
+    monkeypatch.setattr("miles.backends.fsdp_utils.dtensor.current_platform.current_device", lambda: "cpu")
+    model = GPT2LMHeadModel(actor.hf_config)
+    actor._init_weight_export(model, FSDPHfWeightIterator.build)
+    with torch.no_grad():
+        model.transformer.wte.weight.add_(1)
+
+    actor.save_model(7, save_subdir="attempt")
+
+    actor._save_checkpoint.assert_called_once_with(7, save_root=str(tmp_path / "native/attempt"))
+    destination = tmp_path / "hf-007"
+    assert (destination / HF_EXPORT_COMPLETE_MARKER).read_text() == ""
+    restored = GPT2LMHeadModel.from_pretrained(destination)
+    torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+
+
+def test_titan_eval_gathers_all_experts_even_with_ici_transfer(actor, tmp_path, monkeypatch):
+    actor.args.save_hf = actor.args.backend.save = None
+    actor.args.eval_uses_snapshots = True
+    actor.args.eval_hf_dir = str(tmp_path / "eval")
+    actor.args.update_weight_transfer_mode = "ici"
+    weights = {"model.layers.0.mlp.experts.gate_up_proj": torch.arange(8).view(2, 2, 2)}
+    convert = Mock(return_value=weights.items())
+    monkeypatch.setattr(titan, "hf_weights", convert)
+    actor._init_weight_export(object(), titan.TitanHfWeightIterator.build)
+    assert not UpdateWeightFromIci.required_placement.gather_ep
+
+    destination = tmp_path / "eval/step_9"
+    actor.export_hf(9, str(destination))
+
+    assert convert.call_args.kwargs["complete_across_pp"]
+    assert convert.call_args.kwargs["gather_fsdp"]
+    assert not convert.call_args.kwargs["local_experts"]
+    assert is_complete_hf_export(destination)
+    index = json.loads((destination / "model.safetensors.index.json").read_text())
+    for name, expected in weights.items():
+        shard = safetensors.torch.load_file(destination / index["weight_map"][name])
+        assert torch.equal(shard[name], expected)
+    actor._save_checkpoint.assert_not_called()
+
+
+def test_failed_export_cleans_up_and_only_eval_propagates_the_error(actor, tmp_path, caplog):
+    actor._snapshot_publisher = Mock()
+
+    def fail(path, **kwargs):
+        assert not is_complete_hf_export(path)
+        raise OSError("disk full")
+
+    actor._snapshot_publisher.write_model.side_effect = fail
+    destination = tmp_path / "hf-004"
+    destination.mkdir()
+    (destination / HF_EXPORT_COMPLETE_MARKER).touch()
+    actor.save_model(4)
+    assert "disk full" in caplog.text
+    assert not destination.exists()
+    with pytest.raises(OSError, match="disk full"):
+        actor.export_hf(4, str(destination))
+    assert not destination.exists()
+
+
+def test_export_cannot_replace_an_input_or_the_native_checkpoint(actor, tmp_path):
+    actor._snapshot_publisher = Mock()
+    for path in (actor.args.hf_checkpoint, actor.args.backend.save, str(tmp_path)):
+        with pytest.raises(ValueError, match="would delete checkpoint"):
+            actor.export_hf(3, path)
+    actor._snapshot_publisher.write_model.assert_not_called()
+
+
+@pytest.mark.parametrize("role,rollout_only", [("critic", False), ("actor", True)])
+def test_only_the_training_actor_exports(actor, role, rollout_only):
+    actor.role = role
+    actor.args.debug_rollout_only = rollout_only
+    actor.export_hf = Mock()
+    actor.save_model(7)
+    actor.export_hf.assert_not_called()

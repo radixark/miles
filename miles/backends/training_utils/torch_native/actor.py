@@ -11,6 +11,7 @@ from tqdm import tqdm
 from transformers import PretrainedConfig, PreTrainedTokenizerBase
 
 from miles import platforms
+from miles.backends.training_utils.checkpoint.io import write_checkpoint_dir
 from miles.backends.training_utils.checkpoint.pending_save import PendingSave
 from miles.backends.training_utils.data.rollout import (
     DataIterator,
@@ -39,6 +40,8 @@ from miles.backends.training_utils.replay import routing_replay
 from miles.backends.training_utils.torch_native.offload import move_train_state
 from miles.backends.training_utils.torch_native.step_runner import StepRunner
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
+from miles.backends.training_utils.weight_update.snapshot_publisher import SnapshotPublisher
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
 from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.rollout.train_data_conversion import process_rollout_data_shard
@@ -47,7 +50,8 @@ from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.file_utils import atomic_write_text, fsync_path, mkdir_durable
-from miles.utils.lora.utils import build_lora_config, lora_rollout_enabled
+from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
+from miles.utils.lora.utils import build_lora_config, exports_hf_snapshots, lora_rollout_enabled
 from miles.utils.memory_utils import clear_memory, print_memory
 from miles.utils.object_store import StoreObjectRef
 from miles.utils.profile_utils import TrainProfiler
@@ -81,6 +85,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
     model_parts: Sequence[torch.nn.Module]
     optimizers: Sequence[torch.optim.Optimizer]
     weight_updater: WeightUpdater
+    _snapshot_publisher: SnapshotPublisher | None = None
     prof: TrainProfiler
     hf_config: PretrainedConfig
     tokenizer: PreTrainedTokenizerBase
@@ -108,19 +113,31 @@ class TorchNativeTrainRayActor(TrainRayActor):
     def train_parallel_config(self) -> TrainParallelConfig:
         return get_parallel_state().train_parallel_config(supports_precomputed_schedule=False)
 
-    def _build_weight_updater(self, model, iterator_factory: Callable) -> WeightUpdater:
+    def _init_weight_export(self, model, iterator_factory: Callable) -> None:
         model_name = self.args.model_name
         if model_name is None:
             model_name = type(self.hf_config).__name__.lower()
+        quantization_config = getattr(
+            self.hf_config, "quantization_config", None
+        )  # config-access-exempt: unquantized HF checkpoints omit quantization_config
+        if self.role == "actor" and exports_hf_snapshots(self.args):
+            # The transfer protocol may send only one pipeline stage or shard per rank.
+            iterator = iterator_factory(
+                self.args,
+                model,
+                required_placement=WeightUpdatePlacement(gather_pp=True),
+                model_name=model_name,
+                quantization_config=quantization_config,
+            )
+            self._snapshot_publisher = SnapshotPublisher(iterator)
+
         is_lora = lora_rollout_enabled(self.args)
-        return WeightUpdater(
+        self.weight_updater = WeightUpdater(
             self.args,
             model,
             weights_getter=lambda: None,
             model_name=model_name,
-            quantization_config=getattr(
-                self.hf_config, "quantization_config", None
-            ),  # config-access-exempt: unquantized HF checkpoints omit quantization_config
+            quantization_config=quantization_config,
             iterator_factory=iterator_factory,
             parallel_state=get_parallel_state(),
             is_lora=is_lora,
@@ -130,18 +147,40 @@ class TorchNativeTrainRayActor(TrainRayActor):
         )
 
     def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
-        if self.args.debug_rollout_only or self.args.backend.save is None:
+        if self.args.debug_rollout_only:
             return
-        # one save in flight at a time
-        self.finalize_save(wait=True)
-        save_root = self._save_root(save_subdir)
-        if dist.get_rank() == 0:
-            _write_published_weight_version(
-                save_root, rollout_id=rollout_id, weight_version=self._published_weight_version
-            )
-        self._pending_save = self._save_checkpoint(rollout_id, save_root=save_root)
+        if self.args.backend.save is not None:
+            # one save in flight at a time
+            self.finalize_save(wait=True)
+            save_root = self._save_root(save_subdir)
+            if dist.get_rank() == 0:
+                _write_published_weight_version(
+                    save_root, rollout_id=rollout_id, weight_version=self._published_weight_version
+                )
+            self._pending_save = self._save_checkpoint(rollout_id, save_root=save_root)
+
+        if self.args.save_hf is not None and self.role == "actor":
+            path = self.args.save_hf.format(rollout_id=rollout_id)
+            try:
+                self.export_hf(rollout_id, path)
+            except Exception:
+                # As on Megatron, a periodic HF failure must not discard the native save.
+                logger.exception("Failed to export HF checkpoint to %s", path)
         if force_sync:
             self.finalize_save(wait=True)
+
+    def export_hf(self, rollout_id: int, path: str) -> None:
+        """Collectively export the live model. Eval needs failures to reach its dispatcher."""
+        assert self._snapshot_publisher is not None, "HF export requires a snapshot publisher"
+        # write_checkpoint_dir replaces the destination, including its contents.
+        for source in (self.args.hf_checkpoint, self.args.backend.save):
+            if source is not None and Path(source).resolve().is_relative_to(Path(path).resolve()):
+                raise ValueError(f"HF export to {path} would delete checkpoint {source}")
+        write_checkpoint_dir(
+            path,
+            partial(self._snapshot_publisher.write_model, weights=None, hf_checkpoint=self.args.hf_checkpoint),
+            completion_marker=HF_EXPORT_COMPLETE_MARKER,
+        )
 
     def _restore_published_weight_version(self, start_rollout_id: int) -> None:
         """Continue the version counter of the checkpoint the resumed rollout state was saved with."""

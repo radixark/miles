@@ -154,12 +154,13 @@ Sections mirror the launch-script argument groups.
 
 | Flag | Type | Default | Notes |
 |---|---|---|---|
-| `--train-backend` | enum | `megatron` | `megatron` or `fsdp`. |
+| `--train-backend` | enum | `megatron` | `megatron`, `fsdp` or `torchtitan`. |
 | `--hf-checkpoint` | path | – | HF model dir. Provides tokenizer, config, and the weights FSDP loads. |
 | `--ref-load` | path | – | Reference model in `torch_dist` format (Megatron). |
 | `--load` | path | – | Actor checkpoint to resume from. |
 | `--save` | path | – | Actor checkpoint write directory. |
 | `--save-interval` | int | – | Rollouts between saves. |
+| `--save-hf` | path | – | Also export the actor in Hugging Face format on each save. Use a separate directory such as `hf/step_{rollout_id}`. Megatron, FSDP and torchtitan support this. Torchtitan LoRA supports native adapter saves only. |
 | `--async-save` | flag | off | Write checkpoints in the background (Megatron, FSDP, torchtitan); a save is finalized at the next save, or at once at the last rollout and for the sentinel. FSDP and torchtitan stage each rank's share of the step in host memory. Megatron requires `--use-persistent-ckpt-worker`. With `--save-hf`, the native write overlaps the HF export. |
 | `--save-trigger-sentinel` | path | – | If this file exists at a save point, save a checkpoint now (regardless of `--save-interval`) and remove the file. |
 | `--keep-recent-checkpoints` | int | – | Checkpoint decay: after each save, keep this many newest steps (`iter_N` plus `rollout/N`) and delete older ones unless their rollout count (step + 1) is a multiple of `--keep-checkpoint-every`. Set both or neither. Megatron only, not with `--use-critic`, `--megatron-config`, `--save-retain-interval` or multi-policy; at least 2 with `--async-save`. |
