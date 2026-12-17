@@ -70,6 +70,7 @@ TRAIN_KEYS = FORWARD_ONLY_KEYS + [
     "returns",
     "ref_log_probs",
     "rollout_log_probs",
+    "opd_reverse_kl",
     *ROLLOUT_TOPK_KEYS,
 ]
 SAMPLING_MASK_KEYS = ["rollout_sampling_mask_ids", "rollout_sampling_mask_offsets"]
@@ -432,7 +433,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
             self.weight_updater.verify_engine_version(
                 info.rollout_engines, weight_version=self._published_weight_version
             )
-        clear_memory()
+        # only a colocated engine, which onloads its KV cache next, needs the memory the sync left cached
+        if self.args.colocate:
+            clear_memory()
         return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=())
 
 

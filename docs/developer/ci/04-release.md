@@ -115,7 +115,9 @@ If the automatic Docker dispatch must be retried, keep its two manual inputs pai
 gh workflow run release-docker.yml -f version="${EXACT_VERSION}" -f ref="v${EXACT_VERSION}"
 ```
 
-The current manual interface does not cross-check `version` against `ref`; a mismatch could publish one ref's source under another official version tag.
+The workflow refuses any `ref` other than `v${EXACT_VERSION}`, so one ref's source cannot be published under another version's tag.
+
+The release jobs (`release-tag`, `release-branch-cut`, `release-wheel` publish, `release-docker`, `bot-cherry-pick`) run in the `release` deployment environment. Once admins restrict it to `main`, `release/*` and tag `v*` and add required reviewers, each of these runs waits for a maintainer's approval in the Actions UI. A tagged release asks three times: for the tag, the Docker build and the wheel publish.
 
 ## 6. Verify the published wheel
 
