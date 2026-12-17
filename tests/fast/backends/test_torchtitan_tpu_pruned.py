@@ -10,9 +10,6 @@ from scripts.tpu.prepare_deepseek_bf16 import prepare
 from scripts.tpu.pruned_checkpoints import CHECKPOINTS, checkpoint
 from scripts.tpu.run_pruned_torchtitan import Policy, PrunedArgs, _prepare
 from scripts.tpu.torchtitan_launch import execute_train, serve_sglang
-from tests.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=10, suite="stage-a-cpu", labels=[])
 
 
 @pytest.mark.parametrize("name", get_args(Policy))
