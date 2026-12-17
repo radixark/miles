@@ -34,6 +34,7 @@ def actor(tmp_path, monkeypatch):
         lora_adapter_path=None,
         update_weight_buffer_size=4096,
     )
+    actor._hf_export_source = source
     actor._published_weight_version = 1
     actor._save_checkpoint = Mock(return_value=None)
     monkeypatch.setattr(native.dist, "get_rank", lambda: 0)
@@ -56,6 +57,34 @@ def test_fsdp_periodic_export_reloads_live_tied_weights_alongside_native_save(ac
     assert (destination / HF_EXPORT_COMPLETE_MARKER).read_text() == ""
     restored = GPT2LMHeadModel.from_pretrained(destination)
     torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+
+
+def test_hub_id_exports_cached_metadata_and_reloads_offline(actor, tmp_path, monkeypatch):
+    cache = tmp_path / "hub"
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr("miles.backends.fsdp_utils.dtensor.current_platform.current_device", lambda: "cpu")
+    repo = cache / "models--example--tiny"
+    revision = "a" * 40
+    (repo / "refs").mkdir(parents=True)
+    (repo / "refs/main").write_text(revision)
+    snapshot = repo / "snapshots" / revision
+    actor.hf_config.save_pretrained(snapshot)
+    (snapshot / "tokenizer_config.json").write_text("{}")
+    actor.args.hf_checkpoint = "example/tiny"
+    model = GPT2LMHeadModel(actor.hf_config)
+    actor._init_weight_export(model, FSDPHfWeightIterator.build)
+
+    destination = tmp_path / "export"
+    actor.export_hf(1, str(destination))
+
+    assert (destination / "tokenizer_config.json").read_text() == "{}"
+    restored = GPT2LMHeadModel.from_pretrained(destination, local_files_only=True)
+    torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+
+    (snapshot / "config.json").unlink()
+    with pytest.raises(FileNotFoundError, match="config.json"):
+        actor.export_hf(2, str(tmp_path / "missing"))
+    assert not (tmp_path / "missing").exists()
 
 
 def test_titan_eval_gathers_all_experts_even_with_ici_transfer(actor, tmp_path, monkeypatch):

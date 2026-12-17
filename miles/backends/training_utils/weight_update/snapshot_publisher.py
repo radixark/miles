@@ -47,5 +47,7 @@ class SnapshotPublisher:
         if is_writer:
             assert weight_map, f"HF export to {path} produced no weights"
             copy_hf_metadata_files(hf_checkpoint, path)
+            if not (path / "config.json").is_file():
+                raise FileNotFoundError(f"HF export from {hf_checkpoint} is missing config.json")
             index = {"metadata": {"total_size": total_size}, "weight_map": weight_map}
             (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=2))

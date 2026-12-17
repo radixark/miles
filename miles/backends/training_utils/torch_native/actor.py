@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 from tqdm import tqdm
 from transformers import PretrainedConfig, PreTrainedTokenizerBase
+from transformers.utils import cached_file
 
 from miles import platforms
 from miles.backends.training_utils.checkpoint.io import write_checkpoint_dir
@@ -86,6 +87,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
     optimizers: Sequence[torch.optim.Optimizer]
     weight_updater: WeightUpdater
     _snapshot_publisher: SnapshotPublisher | None = None
+    _hf_export_source: Path
     prof: TrainProfiler
     hf_config: PretrainedConfig
     tokenizer: PreTrainedTokenizerBase
@@ -121,6 +123,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
             self.hf_config, "quantization_config", None
         )  # config-access-exempt: unquantized HF checkpoints omit quantization_config
         if self.role == "actor" and exports_hf_snapshots(self.args):
+            # Pin metadata to the local snapshot that supplied the training config, including for Hub IDs.
+            config_file = cached_file(self.args.hf_checkpoint, "config.json", local_files_only=True)
+            self._hf_export_source = Path(config_file).parent
             # The transfer protocol may send only one pipeline stage or shard per rank.
             iterator = iterator_factory(
                 self.args,
@@ -174,9 +179,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
         assert self._snapshot_publisher is not None, "HF export requires a snapshot publisher"
         write_checkpoint_dir(
             path,
-            partial(self._snapshot_publisher.write_model, weights=None, hf_checkpoint=self.args.hf_checkpoint),
+            partial(self._snapshot_publisher.write_model, weights=None, hf_checkpoint=str(self._hf_export_source)),
             completion_marker=HF_EXPORT_COMPLETE_MARKER,
-            protected_paths=(self.args.hf_checkpoint, self.args.backend.load, self.args.backend.save),
+            protected_paths=(self._hf_export_source, self.args.backend.load, self.args.backend.save),
         )
 
     def _restore_published_weight_version(self, start_rollout_id: int) -> None:
