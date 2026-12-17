@@ -741,6 +741,35 @@ def _compute_custom_inference_engine_provider_path(args: argparse.Namespace) -> 
 _DEPLOY_INSTANCE_ID_PATTERN = re.compile(DNS_LABEL_PATTERN)
 
 
+def _resolve_cluster_backend(args: argparse.Namespace) -> None:
+    """Fit the arguments to what --cluster-backend provides.
+
+    Under kubernetes, which has no Ray cluster, this refuses the features that need Ray (distributed post, and
+    multi-LoRA, which drives RayWorkerManager), forces the object store to mooncake in place of the Ray object store,
+    and fills in the mooncake store's init kwargs when this process runs the orchestration script and none were given.
+    """
+    if ClusterBackend(args.cluster_backend) == ClusterBackend.KUBERNETES:
+        assert (
+            not args.use_distributed_post
+        ), "--use-distributed-post reads ray.nodes(), which --cluster-backend kubernetes has no Ray cluster for"
+        assert (
+            args.multi_lora_n_adapters == 0
+        ), "--multi-lora-n-adapters drives RayWorkerManager, which --cluster-backend kubernetes does not use"
+        if ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE:
+            logger.info(
+                f"Overriding --object-store-backend {args.object_store_backend} with "
+                f"{ObjectStoreBackend.MOONCAKE.value} under --cluster-backend {ClusterBackend.KUBERNETES.value}."
+            )
+            args.object_store_backend = ObjectStoreBackend.MOONCAKE.value
+        if (
+            not args.mooncake_store_init_kwargs
+            and DeployComponent(args.deploy_component).deploys_orchestration_script()
+        ):
+            args.mooncake_store_init_kwargs = (
+                compute_mooncake_init_kwargs_vanilla() | compute_mooncake_init_kwargs_from_env()
+            )
+
+
 def _validate_deploy_component(args: argparse.Namespace) -> None:
     component = DeployComponent(args.deploy_component)
 
@@ -2260,26 +2289,7 @@ def miles_validate_args(args):
     ).value
     validate_external_engine_discovery_timeout(args)
 
-    if ClusterBackend(args.cluster_backend) == ClusterBackend.KUBERNETES:
-        assert (
-            not args.use_distributed_post
-        ), "--use-distributed-post reads ray.nodes(), which --cluster-backend kubernetes has no Ray cluster for"
-        assert (
-            args.multi_lora_n_adapters == 0
-        ), "--multi-lora-n-adapters drives RayWorkerManager, which --cluster-backend kubernetes does not use"
-        if ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE:
-            logger.info(
-                f"Overriding --object-store-backend {args.object_store_backend} with "
-                f"{ObjectStoreBackend.MOONCAKE.value} under --cluster-backend {ClusterBackend.KUBERNETES.value}."
-            )
-            args.object_store_backend = ObjectStoreBackend.MOONCAKE.value
-        if (
-            not args.mooncake_store_init_kwargs
-            and DeployComponent(args.deploy_component).deploys_orchestration_script()
-        ):
-            args.mooncake_store_init_kwargs = (
-                compute_mooncake_init_kwargs_vanilla() | compute_mooncake_init_kwargs_from_env()
-            )
+    _resolve_cluster_backend(args)
 
     args.run_uuid = _resolve_run_uuid(args)
 
