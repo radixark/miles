@@ -92,7 +92,7 @@ def resolve_remote_load(args, *, adapter_uri: str | None = None) -> None:
     files_by_label = json.loads((step_dir / _REMOTE_MANIFEST_FILENAME).read_text())["files"]
     root = step_dir / "save"
     if adapter_uri:
-        adapter = resolve_rl_adapter(root, step, files_by_label["save"])
+        adapter = resolve_rl_adapter(root, step, files_by_label["save"], downloaded=True)
     elif adapter_path(root, step).is_dir():
         raise ValueError(
             f"Step {step} of {uri} is a LoRA checkpoint. Pass it as --lora-adapter-path instead of --load."

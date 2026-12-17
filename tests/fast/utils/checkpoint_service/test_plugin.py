@@ -418,3 +418,22 @@ def test_deployments_that_cannot_share_adapter_selection_require_a_direct_path(t
     args = _validation_args(lora_adapter_path=str(adapter), **deployment)
     prepare_args(args)
     assert args.lora_adapter_path == str(adapter)
+
+
+def test_an_old_manifest_omitting_a_required_shard_cannot_resume_or_upload(tmp_path):
+    adapter, _ = _commit_adapter(tmp_path, 1)
+    shard = next((adapter / "adapter_state").glob("*.distcp"))
+    # A previous writer could inventory the attempt after a shard disappeared.
+    shard.unlink()
+    manifest = tmp_path / "_manifests/step_000000001.json"
+    data = json.loads(manifest.read_text())
+    data["files"]["save"] = list_attempt_files(tmp_path, step=1, attempt="run-0")
+    manifest.write_text(json.dumps(data))
+
+    with pytest.raises(ValueError, match="missing or truncated adapter shard"):
+        prepare_args(_validation_args(lora_adapter_path=str(tmp_path)))
+    store = FakeObjectStore()
+    uploader, _ = make_uploader(tmp_path, store)
+    uploader.start()
+    assert uploader.drain(timeout_s=10)
+    assert not store.objects

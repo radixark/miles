@@ -101,7 +101,9 @@ On Kubernetes or in a split deployment, pass a specific local `iter_N/adapter` d
 These launches cannot select a service root consistently across restarts or processes.
 
 The trainer reads `iter_N/adapter` and the rollout loader reads the same step's `rollout/N`.
-The local adapter link stays in place. The uploader stores its target as a plain
+Before committing locally or uploading, the service checks every shard and byte range required
+by the adapter's distributed checkpoint index against the file list. The local adapter link
+stays in place. The uploader stores its target as a plain
 `iter_N/adapter/` directory, including the training state, distributed adapter weights,
 optimizer state when saved, and the PEFT export when available. The frozen base stays
 separate. Keep `--load` local when downloading an adapter. Adapter downloads use

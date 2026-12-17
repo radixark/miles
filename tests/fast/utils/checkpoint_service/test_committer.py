@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
+import torch.distributed.checkpoint as dcp
 from tests.fast.utils.checkpoint_service.upload.upload_fixtures import (
     BlockingStore,
     FakeObjectStore,
@@ -126,6 +128,28 @@ class TestCommitPoint:
         committer, _ = _committer(args, FakeTrainer(), async_save=False)
 
         with pytest.raises(ValueError, match="missing LoRA checkpoint files"):
+            await committer.after_train(0)
+        assert committed_steps(args.save) == []
+
+    @pytest.mark.parametrize("damage", ["missing", "truncated"])
+    async def test_incomplete_adapter_shards_never_enter_the_manifest(self, tmp_path, damage):
+        args = _args(tmp_path, lora_rank=2)
+
+        async def save_parts(rollout_id, force_sync, save_subdir):
+            adapter = Path(args.save) / save_subdir / "iter_0000000/adapter"
+            writer = dcp.FileSystemWriter(adapter / "adapter_state", single_file_per_rank=False)
+            dcp.save({"a": torch.ones(2), "b": torch.ones(3)}, storage_writer=writer, no_dist=True)
+            (adapter / "training_state.json").write_text('{"iteration": 0}')
+            (adapter / "adapter_parametrization.json").write_text("{}")
+            first, second = sorted((adapter / "adapter_state").glob("*.distcp"))
+            assert first.is_file()
+            if damage == "missing":
+                second.unlink()
+            else:
+                second.write_bytes(second.read_bytes()[:-1])
+
+        committer = _new_committer(args, save_parts, trainers=[])
+        with pytest.raises(ValueError, match="missing or truncated adapter shard"):
             await committer.after_train(0)
         assert committed_steps(args.save) == []
 

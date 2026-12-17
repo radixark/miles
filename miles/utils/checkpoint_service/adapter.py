@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from miles.backends.training_utils.checkpoint.adapter.adapter_dir import TRAINING_STATE_FILENAME, read_training_state
-from miles.backends.training_utils.checkpoint.adapter.adapter_state import ADAPTER_STATE_DIRNAME
+from miles.backends.training_utils.checkpoint.adapter.adapter_state import ADAPTER_STATE_DIRNAME, adapter_shard_sizes
 from miles.backends.training_utils.checkpoint.adapter.commit import resolve_adapter_dir
 from miles.backends.training_utils.checkpoint.adapter.parametrization import PARAMETRIZATION_FILENAME
 
@@ -13,7 +13,7 @@ def adapter_path(root: Path, step: int) -> Path:
     return root / f"iter_{step:07d}" / "adapter"
 
 
-def _resolve_adapter_storage(root: Path, step: int, files: list[dict]) -> Path:
+def _resolve_adapter_storage(root: Path, step: int, files: list[dict], *, downloaded: bool = False) -> Path:
     adapter = adapter_path(root, step)
     physical = adapter
     if adapter.is_symlink():
@@ -22,19 +22,26 @@ def _resolve_adapter_storage(root: Path, step: int, files: list[dict]) -> Path:
             raise ValueError(f"{adapter} does not point to a committed adapter directory")
         physical = committed.path
     prefix = physical.relative_to(root).as_posix() + "/"
-    members = {entry["path"].removeprefix(prefix) for entry in files if entry["path"].startswith(prefix)}
+    members = {
+        entry["path"].removeprefix(prefix): entry["size"] for entry in files if entry["path"].startswith(prefix)
+    }
     required = {TRAINING_STATE_FILENAME, PARAMETRIZATION_FILENAME, f"{ADAPTER_STATE_DIRNAME}/.metadata"}
-    if missing := required - members:
+    if missing := required - members.keys():
         raise ValueError(f"Step {step} is missing LoRA checkpoint files for {adapter}: {sorted(missing)}")
+    # Check the writer's index before publishing either manifest. Never unpickle remote metadata on the driver.
+    if not downloaded:
+        for shard, size in adapter_shard_sizes(physical).items():
+            if members.get(f"{ADAPTER_STATE_DIRNAME}/{shard}", -1) < size:
+                raise ValueError(f"Step {step} has a missing or truncated adapter shard {shard} in {adapter}")
     state = read_training_state(physical)
     if state is None or state.get("iteration") != step:
         raise ValueError(f"The training state of {adapter} does not match checkpoint step {step}")
     return physical
 
 
-def resolve_rl_adapter(root: Path, step: int, files: list[dict]) -> Path:
+def resolve_rl_adapter(root: Path, step: int, files: list[dict], *, downloaded: bool = False) -> Path:
     """Keep the public name: the rollout loader recognizes iter_N/adapter and reads rollout/N beside iter_N."""
-    _resolve_adapter_storage(root, step, files)
+    _resolve_adapter_storage(root, step, files, downloaded=downloaded)
     return adapter_path(root, step)
 
 
