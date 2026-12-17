@@ -5733,3 +5733,18 @@ class TestPdWeightUpdateValidation:
         args = self._ns(update_weight_transfer_mode="disk-delta", pause_generation_mode="retract")
         assert not is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang)
         _check_pd_weight_update_args(args, sglang=frozen_pd_sglang)
+
+    def test_replay_load_format_checks_every_actor_group(self) -> None:
+        from miles.utils.arguments import _check_weight_update_replay_load_format
+
+        args = argparse.Namespace(check_weight_update_replay_dir="/tmp/replay")
+        ok_sglang = self._make_pd_sglang(
+            prefill_overrides={"load_format": "auto"}, decode_overrides={"load_format": "safetensors"}
+        )
+        _check_weight_update_replay_load_format(args, sglang=ok_sglang)
+
+        bad_sglang = self._make_pd_sglang(
+            prefill_overrides={"load_format": "auto"}, decode_overrides={"load_format": "dummy"}
+        )
+        with pytest.raises(ValueError, match="dummy"):
+            _check_weight_update_replay_load_format(args, sglang=bad_sglang)

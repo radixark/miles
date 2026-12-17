@@ -115,11 +115,16 @@ class GenerateState(metaclass=SingletonMeta):
             sampling_seed_base = args.rollout_seed
             self.group_sampling_seeds = [sampling_seed_base + i for i in range(args.n_samples_per_prompt)]
 
-        # dp rank balancing
-        self.dp_counts = [0] * sglang_num_dp_ranks(
-            dp_size=args.sglang.actor_value("dp_size") or 1,
-            attn_dp_size=args.sglang.actor_value("attn_dp_size") or 1,
+        # dp rank balancing (use max across actor groups for heterogeneous PD attn_dp_size)
+        num_dp_ranks = max(
+            sglang_num_dp_ranks(dp_size=dp_size or 1, attn_dp_size=attn_dp_size or 1)
+            for dp_size, attn_dp_size in zip(
+                args.sglang.actor_values("dp_size"),
+                args.sglang.actor_values("attn_dp_size"),
+                strict=True,
+            )
         )
+        self.dp_counts = [0] * num_dp_ranks
         self.dp_rank = 0
 
         self.reset()
