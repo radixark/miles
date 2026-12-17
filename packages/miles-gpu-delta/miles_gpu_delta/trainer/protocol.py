@@ -9,6 +9,7 @@ adds GPU Zstd, then packs the final payload for one D2H transfer.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
@@ -25,6 +26,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles_gpu_delta.trainer import client as gpu_delta_client
 from miles_gpu_delta.trainer import metrics as gpu_delta_metrics
@@ -99,6 +101,9 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
 
     use_weight_update_session = False
     accepts_rollout_id = True
+    # Each owner encodes the tensors it holds: experts stay on their ranks and the gathered tensors are divided among
+    # their data replicas, so no rank gathers or encodes the whole model.
+    required_placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, spread_across_replicas=True)
     # A receiver that fails mid-activation is marked errored and replaced; the others still commit.
     supports_partial_target = True
     # The receivers' base is the GPU tensors patched in place, which a new sender's stream does not know.
@@ -157,9 +162,6 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
             if pool is not None:
                 pool.shutdown(wait=False)
 
-    def attach_iterator(self, iterator, parallel_state):
-        iterator.local_consumer = self
-
     def _reset_sync(self):
         """Reset update-local work; retain the stream, pools, snapshots and checkpoint cache."""
         self._error, self._seen = None, set()
@@ -212,9 +214,17 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
 
     def initialize_export(self, parallel_state, placement):
         """Initialize producer ownership, the canonical plan and the recovery encoder before any receiver contact."""
-        if self.is_sender is None:
-            replica_rank, _ = get_data_replica_rank_and_size(parallel_state, placement)
+        if placement.spread_across_replicas:
+            # every rank takes the share of the gathered tensors the iterator gives it
+            self.is_sender = True
+        else:
+            # The gathered tensors are identical across a data replica set whether or not the experts are gathered.
+            replica_rank, _ = get_data_replica_rank_and_size(
+                parallel_state, dataclasses.replace(placement, gather_ep=True)
+            )
             self.is_sender = replica_rank == 0
+        # a rank that does not send the gathered tensors still owns the experts only it holds
+        self._owns_local_experts = not placement.gather_ep
         with _collective_phase("canonical plan"):
             self.get_export_plan()
         # Recovery, checkpoint and eval payloads always use the initial-sync codec.
@@ -359,7 +369,7 @@ class UpdateWeightFromGpuDelta(WeightTransferProtocol):
                     # Finish the export collectives even if this owner's local setup failed.
                     self.record_export_error(error)
                 for bucket in iter_buckets(materialize=self.is_sender):
-                    if self.is_sender:
+                    if self.is_sender or self._owns_local_experts:
                         self.send_bucket(bucket)
                 if self._error is not None:
                     raise self._error

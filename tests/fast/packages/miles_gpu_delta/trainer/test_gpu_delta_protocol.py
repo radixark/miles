@@ -245,7 +245,7 @@ def test_kimi_k3_narrowed_a_log_preserves_hf_tail_and_checkpoint_restore(tmp_pat
             )
         )
         protocol.is_sender = True
-        protocol.initialize_export(None, None)
+        protocol.initialize_export(None, gpu_delta.UpdateWeightFromGpuDelta.required_placement)
         return protocol
 
     updated_heads = torch.tensor([10.0, 20.0, 30.0, 40.0], dtype=torch.float32)
@@ -783,7 +783,7 @@ def test_disk_resume_branches_from_exact_saved_bytes_and_keeps_fresh_receivers(t
 def test_only_selected_restored_cell_publishes_eval_stream(tmp_path, single_rank, monkeypatch):
     models = [SimpleNamespace(name="eval")]
     original = _ready_protocol(tmp_path, monkeypatch, connect=False, eval_models=models)
-    original.initialize_export(None, None)
+    original.initialize_export(None, gpu_delta.UpdateWeightFromGpuDelta.required_placement)
     checkpoint = tmp_path / "iter_0000007"
     original.prepare_checkpoint(checkpoint, 7, 17, _buckets)
     original.finalize_checkpoint()
@@ -795,7 +795,7 @@ def test_only_selected_restored_cell_publishes_eval_stream(tmp_path, single_rank
     assert json.loads(record.read_bytes()) == {"stream_id": first._stream_id, "predecessor": predecessor}
 
     # The controller can select the standby for an eval export before that cell reconnects to rollout.
-    standby.initialize_export(None, None)
+    standby.initialize_export(None, gpu_delta.UpdateWeightFromGpuDelta.required_placement)
     snapshot = standby.export_snapshot(tmp_path / "eval", 8, 18, _buckets)
     assert json.loads(record.read_bytes()) == {"stream_id": snapshot["stream_id"], "predecessor": predecessor}
 
@@ -837,7 +837,7 @@ def test_rank_local_setup_failure_reaches_every_rank(tmp_path, single_rank, monk
         # For example, --hf-checkpoint is missing on one trainer node.
         protocol._plan, protocol.args.hf_checkpoint = {}, str(tmp_path / "missing")
         with pytest.raises(RuntimeError, match="canonical plan failed on rank 0: FileNotFoundError"):
-            protocol.initialize_export(None, None)
+            protocol.initialize_export(None, gpu_delta.UpdateWeightFromGpuDelta.required_placement)
     else:
         protocol.prepare_checkpoint(tmp_path / "iter_0000001", 0, 1, _buckets)
         monkeypatch.setattr(protocol, "_enqueue_ready_batches", Mock(side_effect=RuntimeError("enqueue failed")))
@@ -953,7 +953,7 @@ def test_eval_snapshot_needs_no_receivers_and_shares_checkpoint_payload(tmp_path
         yield from _buckets(materialize)
 
     assert not protocol._baseline_captured
-    protocol.initialize_export(None, None)
+    protocol.initialize_export(None, gpu_delta.UpdateWeightFromGpuDelta.required_placement)
     build_catalog = Mock(wraps=gpu_delta_publication.build_cached_catalog)
     monkeypatch.setattr(gpu_delta_publication, "build_cached_catalog", build_catalog)
     first = protocol.export_snapshot(str(tmp_path / "eval-first"), 0, 1, export)
@@ -1046,7 +1046,7 @@ def test_trainer_records_each_stream_it_starts_for_dedicated_eval(tmp_path, sing
         (Path(directory), readers, record.read_text() if record.exists() else None)
     )
     monkeypatch.setattr(gpu_delta, "compute_custom_function_config", lambda args, path: args)
-    protocol.initialize_export(None, None)
+    protocol.initialize_export(None, gpu_delta.UpdateWeightFromGpuDelta.required_placement)
 
     descriptor = protocol.export_snapshot(tmp_path / "eval", 0, 1, _buckets)
 
