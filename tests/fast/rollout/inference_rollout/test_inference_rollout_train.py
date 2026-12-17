@@ -11,9 +11,19 @@ from miles.utils.output_store.plan import StorePlanError
 
 
 class TestAbort:
-    @pytest.mark.parametrize("dynamo_config", [None, object()], ids=["sglang", "dynamo"])
+    @pytest.mark.parametrize(
+        "dynamo_config,admin_key",
+        [(None, None), (None, "test-admin"), (object(), None)],
+        ids=["sglang", "sglang-authenticated", "dynamo"],
+    )
     @pytest.mark.parametrize("controller_fails", [False, True])
-    async def test_aborts_managed_engines_and_still_runs_cleanup(self, monkeypatch, dynamo_config, controller_fails):
+    async def test_aborts_managed_engines_and_still_runs_cleanup(
+        self, monkeypatch, dynamo_config, admin_key, controller_fails
+    ):
+        if admin_key is None:
+            monkeypatch.delenv("SGLANG_ADMIN_API_KEY", raising=False)
+        else:
+            monkeypatch.setenv("SGLANG_ADMIN_API_KEY", admin_key)
         args = Namespace(
             partial_rollout=True,
             dynamo_config=dynamo_config,
