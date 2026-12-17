@@ -97,6 +97,8 @@ For example, add these flags to the original training command with the service e
 For a local resume, use `--lora-adapter-path /ckpt/run` without the download flags. A service
 root selects the newest committed step or, on Megatron, the one named by `--ckpt-step`.
 The selector applies to the adapter only. A direct adapter path keeps its usual behavior.
+On Kubernetes or in a split deployment, pass a specific local `iter_N/adapter` directory.
+These launches cannot select a service root consistently across restarts or processes.
 
 The trainer reads `iter_N/adapter` and the rollout loader reads the same step's `rollout/N`.
 The local adapter link stays in place. The uploader stores its target as a plain

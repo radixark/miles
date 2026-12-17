@@ -407,3 +407,14 @@ def test_adapter_download_refuses_a_cache_aliasing_the_base(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="overlaps"):
         prepare_args(args)
     assert (base / "step_000000000/run-0/iter_0000000/model.distcp").read_bytes() == b"weights of 0"
+
+
+@pytest.mark.parametrize("deployment", [{"cluster_backend": "kubernetes"}, {"deploy_component": "trainer"}])
+def test_deployments_that_cannot_share_adapter_selection_require_a_direct_path(tmp_path, deployment):
+    adapter, _ = _commit_adapter(tmp_path, 3)
+    with pytest.raises(ValueError, match="specific iter_N/adapter"):
+        prepare_args(_validation_args(lora_adapter_path=str(tmp_path), **deployment))
+
+    args = _validation_args(lora_adapter_path=str(adapter), **deployment)
+    prepare_args(args)
+    assert args.lora_adapter_path == str(adapter)

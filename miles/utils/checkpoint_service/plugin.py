@@ -192,6 +192,15 @@ def _resolve_local_adapter(args: Namespace, adapter: str) -> None:
     committed = resolve_committed_attempt(adapter, step=step)
     if committed is None:
         return
+    # Only the base load request is replayed on restart. Split launchers choose their steps independently.
+    if (
+        ClusterBackend(args.cluster_backend) is ClusterBackend.KUBERNETES
+        or DeployComponent(args.deploy_component).is_split()
+    ):
+        raise ValueError(
+            "Kubernetes and split deployments cannot resolve a LoRA service root consistently. "
+            "Pass a specific iter_N/adapter directory as --lora-adapter-path."
+        )
     request = LoadRequest(load=adapter, critic_load=args.critic_load, ckpt_step=step)
     resolved = _resolve_attempt_roots(request, committed)
     args.lora_adapter_path = str(
