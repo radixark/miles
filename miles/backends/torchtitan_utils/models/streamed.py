@@ -41,21 +41,32 @@ class _Replay(torch.autograd.Function):
     @staticmethod
     def forward(ctx, stage, x, *masters):
         ctx.stage = stage
-        ctx.save_for_backward(x, *masters)
         # On-policy modules select their training path based on grad mode.
         with stage.resident(masters, x.device), torch.enable_grad():
-            return stage.run(x.detach().requires_grad_(x.is_floating_point())).detach()
+            output = stage.run(x.detach().requires_grad_(x.is_floating_point())).detach()
+        # The next stage saves this same activation as its input. One reference suffices.
+        ctx.save_for_backward(x, output, *masters)
+        return output
 
     @staticmethod
     @once_differentiable
     def backward(ctx, dy):
-        x, *masters = ctx.saved_tensors
+        x, expected, *masters = ctx.saved_tensors
         stage = ctx.stage
         with stage.resident(masters, x.device), torch.enable_grad():
             inp = x.detach().requires_grad_(x.is_floating_point())
             inputs = [inp] if inp.requires_grad else []
             inputs.extend(stage.weights.values())
-            grads = torch.autograd.grad(stage.run(inp), inputs, dy, allow_unused=True)
+            replay = stage.run(inp)
+            if (
+                replay.shape != expected.shape
+                or replay.dtype != expected.dtype
+                or not (replay.detach() == expected).all().item()
+            ):
+                raise RuntimeError(
+                    "Streamed stages must be deterministic. Check for dropout, router noise or mutable state."
+                )
+            grads = torch.autograd.grad(replay, inputs, dy, allow_unused=True)
             dx = grads[0] if inp.requires_grad else None
             cpu_grads = [None if g is None else g.cpu().float() for g in grads[int(inp.requires_grad) :]]
         return None, dx, *cpu_grads
