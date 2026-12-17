@@ -23,7 +23,7 @@ inner = c.TpuKimiDeltaInnerAttention.Config(lower_bound=cfg["linear_attn_config"
 pre = "language_model.model."
 D, H, K = 7168, 96, 128
 E, L, R = 896, 3584, 16
-group = 128
+experts_per_shard = 128
 
 
 def norm(x, w):
@@ -110,8 +110,8 @@ def shard(x, wu, wd, offset):
     base, low, y, s, indices = x.split((3 * D, L, L, R, R), -1)
     # Keep global top-16 scores. Give out-of-shard slots zero mass before clamping ids.
     local = indices.int() - offset
-    probs = s * ((local >= 0) & (local < group))
-    ix = local.clamp(0, group - 1)
+    probs = s * ((local >= 0) & (local < experts_per_shard))
+    ix = local.clamp(0, experts_per_shard - 1)
     y = y + grouped_experts(low.bfloat16(), ix, probs, wu, wd, activation=act, output_dtype=torch.float32)
     return torch.cat((base, low, y, s, indices), -1)
 
@@ -143,15 +143,15 @@ def block(i):
     yield {src + k: v for k, v in p.items()}, lambda x: dense_or_route(i, p, bias, x)
     if not i:
         return
-    for j in range(0, E, group):
+    for j in range(0, E, experts_per_shard):
         yield make_shard(src, j)
     yield {src + k: v for k, v in tail.items()}, lambda x: merge(x, tail)
 
 
 def make_shard(src, j):
-    wu = torch.empty(group, 6144, L, dtype=torch.bfloat16)
-    wd = torch.empty(group, L, 3072, dtype=torch.bfloat16)
-    for ix in range(group):
+    wu = torch.empty(experts_per_shard, 6144, L, dtype=torch.bfloat16)
+    wd = torch.empty(experts_per_shard, L, 3072, dtype=torch.bfloat16)
+    for ix in range(experts_per_shard):
         for t, mat in [(1, wu[ix, :3072]), (3, wu[ix, 3072:]), (2, wd[ix])]:
             key = src + f"block_sparse_moe.experts.{j + ix}.w{t}.weight"
             mat.copy_(unpack(raw(key + "_packed"), raw(key + "_scale")))
