@@ -114,7 +114,12 @@ def test_router_and_dynamo_configuration_must_agree(frontend_args, router, confi
 
 @pytest.mark.parametrize(
     "override",
-    [{"rollout_external": True}, {"fully_async": True, "colocate": True}, {"sglang_router_policy": "manual"}],
+    [
+        {"rollout_external": True},
+        {"fully_async": True, "colocate": True},
+        {"sglang_router_policy": "manual"},
+        {"debug_skip_weight_update": True},
+    ],
 )
 def test_frontend_rejects_unsupported_launch_combinations(frontend_args, override):
 
@@ -149,4 +154,19 @@ def test_frontend_rejects_conflicting_engine_transport(frontend_args, name, valu
         model = model.model_copy(update={"server_groups": [group]})
         config = config.model_copy(update={"models": [model]})
     with pytest.raises(ValueError, match="owns"):
+        validate_frontend_args(frontend_args, sglang=config)
+
+
+@pytest.mark.parametrize("second_sidecar", ["dynamo.sglang.sidecar", "other.provider"])
+def test_frontend_validates_each_groups_effective_transport(frontend_args, second_sidecar):
+    model = frontend_args.sglang.models[0]
+    first = model.server_groups[0]
+    second = first.model_copy(update={"overrides": first.overrides | {"sidecar": second_sidecar}})
+    config = frontend_args.sglang.model_copy(
+        update={"models": [model.model_copy(update={"server_groups": [first, second]})]}
+    )
+    if second_sidecar == "other.provider":
+        with pytest.raises(ValueError, match="owns the SGLang sidecar"):
+            validate_frontend_args(frontend_args, sglang=config)
+    else:
         validate_frontend_args(frontend_args, sglang=config)

@@ -200,20 +200,6 @@ class TestInitLaunchesWorkers:
 
         assert fake_ray_cluster.handles[0].options["runtime_env"] == {"env_vars": {"MILES_TEST_VAR": "7"}}
 
-    async def test_remote_actor_env_drops_driver_ray_identity(self, fake_ray_cluster):
-        env = {
-            "RAY_JOB_ID": "driver-job",
-            "RAY_RAYLET_PID": "123",
-            "RAY_OVERRIDE_NODE_ID_FOR_TESTING": "driver-node",
-            "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
-            "DYN_NAMESPACE": "run-1",
-        }
-        await _launch([_make_spec("router", env_var=env)])
-        assert fake_ray_cluster.handles[0].options["runtime_env"]["env_vars"] == {
-            "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
-            "DYN_NAMESPACE": "run-1",
-        }
-
     async def test_each_phase_completes_for_all_workers_before_the_next_starts(self, fake_ray_cluster: FakeRayCluster):
         """Launching, port allocation and command start are global barriers, so every worker sees complete state."""
         await _launch([_make_spec("engine", num_cells=2, num_workers_per_cell=2), _make_spec("router")])

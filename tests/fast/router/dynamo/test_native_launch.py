@@ -295,11 +295,13 @@ def test_engine_spec_reserves_effective_dp_ports(config, scope, dp_size, attn_dp
 def test_frontend_uses_shared_router_spec_and_allocated_listener(config, monkeypatch):
 
     monkeypatch.setenv("DYN_HTTP_PORT", "9999")
+    monkeypatch.setenv("RAY_JOB_ID", "driver-job")
+    monkeypatch.setenv("LAUNCHER_ONLY", "driver-value")
     args = make_args(router="dynamo", dynamo_config=config)
     (spec,) = RouterSpec.create(args)
     early = WorkerLaunchContext(args=args, cell_index=0, worker_in_cell_index=0, num_workers_per_cell=1, gpu_ids=[])
     env = spec.env_var(early)
-    assert "DYN_HTTP_PORT" not in env
+    assert not ({"DYN_HTTP_PORT", "RAY_JOB_ID", "LAUNCHER_ONLY"} & env.keys())
     assert env["DYN_ROUTER_MIN_INITIAL_WORKERS"] == "0"
     assert env["DYN_SGLANG_ENABLE_GENERATE"] == "1"
     scaling = ScalingConfig.model_validate({name: getattr(args, name) for name in ScalingConfig.model_fields})

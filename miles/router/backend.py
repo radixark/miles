@@ -2,7 +2,6 @@
 
 import enum
 import logging
-import os
 from abc import ABC, abstractmethod
 from argparse import Namespace
 from collections.abc import Sequence
@@ -16,7 +15,7 @@ from miles.backends.sglang_utils.router_args_utils import (
 )
 from miles.router.config import compute_miles_router_config
 from miles.router.dynamo.config import Address
-from miles.router.dynamo.frontend import frontend_env, frontend_launch
+from miles.router.dynamo.frontend import frontend_command, frontend_env
 from miles.utils.http_utils import resolve_ip
 from miles.utils.workers.argv_utils import config_to_argv
 from miles.utils.workers.worker_spec import LaunchCommandContext, WorkerLaunchContext
@@ -145,13 +144,13 @@ class DynamoRouterBackend(RouterBackend):
         return False
 
     def env_var(self, ctx: WorkerLaunchContext) -> dict[str, str]:
-        return frontend_env(self.args.dynamo_config, inherited_env=os.environ)
+        return frontend_env(self.args.dynamo_config)
 
     def _launch_argv(
         self, ctx: LaunchCommandContext, *, model_cfg: "ModelConfig", interpreter_prefix: list[str]
     ) -> list[str]:
         primary = ctx.self_addrs["primary"]
-        return frontend_launch(
+        return frontend_command(
             self.args.dynamo_config,
             address=Address(host=primary.host.strip("[]"), port=primary.port),
             interpreter_prefix=interpreter_prefix,

@@ -64,8 +64,12 @@ def validate_frontend_args(args: Namespace, *, sglang: "SglangConfig") -> None:
         raise ValueError("Dynamo fully-async colocation needs admission deferred until the driver's resume")
     if args.sglang_router_policy is not None:
         raise ValueError("--sglang-router-policy does not apply to Dynamo; configure frontend.router_mode instead")
-    for name in ("grpc_mode", "sidecar_args", "grpc_port", "kv_events_config"):
-        if sglang.common_value(name):
-            raise ValueError(f"Dynamo owns --sglang-{name.replace('_', '-')}; use --dynamo-config")
-    if sglang.common_value("sidecar") not in (None, "dynamo.sglang.sidecar"):
-        raise ValueError("--dynamo-config owns the SGLang sidecar provider")
+    if args.debug_skip_weight_update:
+        raise ValueError("Dynamo does not support --debug-skip-weight-update; use --debug-rollout-only")
+    for model in sglang.models:
+        for group in model.server_groups:
+            for name in ("grpc_mode", "sidecar_args", "grpc_port", "kv_events_config"):
+                if sglang.get_value(name, group=group):
+                    raise ValueError(f"Dynamo owns --sglang-{name.replace('_', '-')}; use --dynamo-config")
+            if sglang.get_value("sidecar", group=group) not in (None, "dynamo.sglang.sidecar"):
+                raise ValueError("--dynamo-config owns the SGLang sidecar provider")
