@@ -303,13 +303,15 @@ def _train_one_dp_rank(rank: int, world_size: int, port: int) -> None:
     samples_per_rank = [_local_samples(r) for r in range(world_size)]
     expected_grads = []
     step_start = 0
-    for microbatches in _NUM_MICROBATCHES:
+    for step_id, microbatches in enumerate(_NUM_MICROBATCHES):
         step_samples = [
             sample
             for rank_samples in samples_per_rank
             for sample in rank_samples[step_start : step_start + microbatches]
         ]
-        expected_grads.append(torch.autograd.grad(_per_token_mean_nll(model, step_samples), model.weight)[0])
+        token_mean = _per_token_mean_nll(model, step_samples)
+        assert logged_losses[step_id] == pytest.approx(token_mean.item())
+        expected_grads.append(torch.autograd.grad(token_mean, model.weight)[0])
         step_start += microbatches
     # Step one has five rollouts, three trained, with four rows. The partial step has two.
     first = _per_token_mean_nll(model, [samples_per_rank[0][0], samples_per_rank[1][0]])
