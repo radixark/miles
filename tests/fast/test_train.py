@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 import train as train_driver
+from tests.fast.fixtures.args_fixtures import parser_defaults, resolve_parse_boundary_configs
 from tests.fast.fixtures.driver_fakes import (
     FakeInferenceController,
     FakeObjectStore,
@@ -13,7 +14,7 @@ from tests.fast.fixtures.driver_fakes import (
     FakeWorkerManager,
 )
 
-from miles.backends.megatron_utils.megatron_config import MegatronConfig, MegatronTrainerConfig
+from miles.backends.megatron_utils.megatron_config import MegatronTrainerConfig
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.ray import placement_group, wiring
 from miles.utils import object_store
@@ -23,51 +24,16 @@ from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo
 
 
 def _make_args(**overrides: Any) -> SimpleNamespace:
-    args = SimpleNamespace(
-        api_server_host="127.0.0.1",
-        api_server_port=None,
-        check_weight_update_allow_quant_error=False,
-        check_weight_update_equal=False,
-        check_weight_update_selector=None,
-        check_weight_update_skip_list=None,
-        colocate_memory_peak_device="cpu",
-        debug_exit_after_rollout=None,
-        eval_interval=None,
-        eval_uses_snapshots=False,
-        check_weight_update_replay_dir=None,
+    args = SimpleNamespace(**parser_defaults())
+    defaults: dict[str, Any] = dict(
         ft_components=[],
-        fully_async=False,
         hf_checkpoint="/base/checkpoint",
-        num_critic_only_steps=0,
         num_rollout=0,
-        offload_rollout=False,
-        offload_rollout_level="",
-        offload_train=False,
-        save=None,
-        save_interval=None,
-        keep_recent_checkpoints=None,
-        save_trigger_sentinel=None,
-        custom_checkpointer_path=None,
-        skip_eval_before_train=False,
         start_rollout_id=0,
-        use_critic=False,
     )
-    for key, value in overrides.items():
+    for key, value in {**defaults, **overrides}.items():
         setattr(args, key, value)
-    args.raw_megatron = MegatronConfig(
-        trainers=[
-            MegatronTrainerConfig(
-                trainer_id=role,
-                model_id=None,
-                role=role,
-                actor_index=0 if role == "actor" else None,
-                overrides={},
-            )
-            for role in (["actor", "critic"] if args.use_critic else ["actor"])
-        ],
-        base_args={},
-    )
-    return args
+    return resolve_parse_boundary_configs(args)
 
 
 def _startup_info(args: SimpleNamespace) -> ArgvOrchestratorStartupInfo:
