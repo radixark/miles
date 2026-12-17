@@ -190,12 +190,7 @@ __global__ void int4_quant_common_kernel(
     
     const int needed_warps = ceil_div(N, BLOCK_N);
     const int iters = ceil_div(BLOCK_M * BLOCK_N, 32);
-    int warp_rows = 1;
 
-    if (BLOCK_N <= WARP_SIZE) {
-        warp_rows = WARP_SIZE / BLOCK_N;
-    }
-    
     for (int item = warp_id; item < needed_warps; item += WARPS_PER_BLOCK) {
         float local_max = -INFINITY;
         float local_min = INFINITY;
@@ -203,18 +198,12 @@ __global__ void int4_quant_common_kernel(
         float val = 0.0f;
         float scale, zero = 0.0f;
 
-        const int row_off = lane_id / BLOCK_N;
-        const int col_off = lane_id % BLOCK_N;
         int row, col = 0;
-        
+
         for (int i = 0; i < iters; ++i) {
-            if (BLOCK_N <= WARP_SIZE) {
-                row = start_row + i * warp_rows + row_off;
-                col = item * BLOCK_N + col_off;
-            } else {
-                row = start_row;
-                col = item * BLOCK_N + i * WARP_SIZE + col_off;
-            }
+            const int idx = i * WARP_SIZE + lane_id;
+            row = start_row + idx / BLOCK_N;
+            col = item * BLOCK_N + idx % BLOCK_N;
 
             if (row < M && col < N) {
                 val = static_cast<float>(x[row * stride_xm + col * stride_xn]);
@@ -241,13 +230,9 @@ __global__ void int4_quant_common_kernel(
         }
 
         for (int i = 0; i < iters; ++i) {
-            if (BLOCK_N <= WARP_SIZE) {
-                row = start_row + i * warp_rows + row_off;
-                col = item * BLOCK_N + col_off;
-            } else {
-                row = start_row;
-                col = item * BLOCK_N + i * WARP_SIZE + col_off;
-            }
+            const int idx = i * WARP_SIZE + lane_id;
+            row = start_row + idx / BLOCK_N;
+            col = item * BLOCK_N + idx % BLOCK_N;
 
             if (row < M && col < N) {
                 float val = static_cast<float>(x[row * stride_xm + col * stride_xn]);
