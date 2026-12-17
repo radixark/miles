@@ -466,3 +466,30 @@ def test_a_model_without_an_indexer_trains_at_three_forwards():
     assert flops.train_flops([4096, 8192]) == pytest.approx(3 * flops.fwd_flops([4096, 8192]))
     assert not flops.has_indexers
     assert released_model_flops("deepseek-ai/DeepSeek-V3.2-Exp").has_indexers
+
+
+def test_kimi_k31_dsa_config_sizes_sparse_mla_and_frozen_indexer():
+    with open(hf_hub_download("moonshotai/Kimi-K3", "config.json")) as f:
+        k3_cfg = json.load(f)
+    k31_cfg = json.loads(json.dumps(k3_cfg))
+    k31_cfg["text_config"]["dsa_config"] = {
+        "dsa_layers": [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 93],
+        "index_topk": 2048,
+        "index_num_heads": 32,
+        "index_head_dim": 128,
+        "index_skip_topk_offset": 1,
+    }
+    k3_flops = model_flops_from_hf_config(k3_cfg)
+    k31_flops = model_flops_from_hf_config(k31_cfg)
+
+    assert not k3_flops.has_indexers
+    assert k31_flops.has_indexers
+    assert per_layer(k31_flops, 0) == per_layer(k3_flops, 0)
+    mla_per_key = per_layer(k3_flops, 3).key_terms[0].flops_per_key
+    assert per_layer(k31_flops, 3).key_terms == (
+        KeyTerm(mla_per_key, cap=2048),
+        KeyTerm(2 * 32 * 128, pool=1, indexer=True),
+    )
+    assert k31_flops.fwd_flops([131072]) < k3_flops.fwd_flops([131072])
+    assert k31_flops.train_flops([131072]) < 3 * k31_flops.fwd_flops([131072])
+    assert k31_flops.train_flops([131072], trains_indexers=True) == pytest.approx(3 * k31_flops.fwd_flops([131072]))

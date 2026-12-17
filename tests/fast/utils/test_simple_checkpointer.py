@@ -1,7 +1,9 @@
 from pathlib import Path
 
 import pytest
+from tests.fast.fixtures.fsync_recorder import record_fsyncs
 
+from miles.utils import simple_checkpointer
 from miles.utils.simple_checkpointer import atomic_save_folder, load_simple_checkpoint, save_simple_checkpoint
 
 
@@ -65,3 +67,14 @@ def test_saving_the_same_target_again_replaces_the_published_directory(tmp_path:
         (dir_temp / "second.pt").write_text("second")
 
     assert [one.name for one in target.iterdir()] == ["second.pt"]
+
+
+def test_the_folder_is_durable_once_published(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The rollout executor may run on another node, whose writes the committing driver cannot fsync."""
+    synced = record_fsyncs(monkeypatch, simple_checkpointer)
+    target = tmp_path / "rollout" / "2"
+
+    with atomic_save_folder(target) as dir_temp:
+        (dir_temp / "state.pt").write_text("state")
+
+    assert synced == [tmp_path, dir_temp / "state.pt", dir_temp, target.parent]

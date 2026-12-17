@@ -67,7 +67,7 @@ from miles.utils.run_uuid import generate_run_uuid, validate_run_uuid
 from miles.utils.workers.argv_utils import ORCHESTRATOR_CONFIG_FLAG, config_json_for_argv
 from miles.utils.workers.connection_config import StaticConnConfig
 from miles.utils.workers.naming import DNS_LABEL_PATTERN
-from miles.utils.workers.serving.utils import override_argv, override_env
+from miles.utils.workers.serving.utils import override_argv, override_env, override_sys_path
 from miles.utils.workers.serving.worker_config import OrchestratorWorkerConfig
 from miles.utils.workers.types import ClusterBackend, DeployComponent
 from miles.utils.workers.worker_provider.kubernetes.helm.naming import static_cell_addrs
@@ -128,7 +128,7 @@ def execute_train(
     run_directory = RunFiles.run_dir(shared_root=shared_root, run_id=run_id)
 
     scaling = ScalingConfig.slice_from(args)
-    with override_env(env):
+    with override_env(env), override_sys_path(request.extra_python_paths):
         specs = compute_specs(args)
         static_connections = compute_static_connections(specs, scaling=scaling)
 
@@ -165,6 +165,7 @@ def execute_train(
             orchestrator_command=orchestrator_command,
             worker_argv=worker_argv,
             env=env,
+            extra_python_paths=request.extra_python_paths,
             infra_env=infra.env or {},
             colocate=bool(args.colocate),
             mooncake_plan=_compute_mooncake_plan(args),
@@ -378,7 +379,9 @@ def _compute_train_argv(
     if ci_event_root is not None and not ArgvManipulator.is_defined(argv, "--ci-event-root"):
         argv = ArgvManipulator.set(argv, "--ci-event-root", str(ci_event_root))
 
-    with override_argv(argv), override_env(env):
+    # parsing imports every custom function the args name, and the pods find those on extra_python_paths;
+    # sglang and Megatron are imported before this, so the parser stays the image's even when a path leads with its own
+    with override_argv(argv), override_env(env), override_sys_path(request.extra_python_paths):
         args = parse_args()
     assert LAUNCHER_REPORT_ENV_VAR not in args.train_env_vars
 

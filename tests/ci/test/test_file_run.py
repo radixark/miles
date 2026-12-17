@@ -10,8 +10,10 @@ from pathlib import Path
 
 import pytest
 import yaml
+from tests.ci.ci_policy import resolve_policy
 from tests.ci.ci_register import CIRegistry, HWBackend, register_cpu_ci
 from tests.ci.file_run import CPU_SUITES, CUDA_SUITE_RUNS_ON, FileRunError, main, plan_file_run, resolve_file_run
+from tests.ci.hardware import CLUSTER_BACKENDS, CUDA_STAGES
 from tests.ci.rocm import main as rocm_main
 from tests.ci.run_suite import CI_SUITES
 
@@ -74,6 +76,7 @@ def _make(
     est_time: float = 60.0,
     nightly: bool = False,
     disabled: str | None = None,
+    cluster_backends: tuple[str, ...] = ("kubernetes", "ray"),
 ) -> CIRegistry:
     return CIRegistry(
         backend=backend,
@@ -84,6 +87,7 @@ def _make(
         nightly=nightly,
         disabled=disabled,
         implicit=False,
+        cluster_backends=cluster_backends,
     )
 
 
@@ -116,6 +120,7 @@ def test_cuda_file_resolves_to_its_suite_runner_and_image(suite, runner):
         _make("tests/e2e/x/test_b.py"),
     ]
     plan = plan_file_run(tests, "tests/e2e/x/test_a.py", "dev")
+    command = plan.pop("execute_command")
     assert plan == {
         "hw": "cuda",
         "num_gpus": runner[1].removesuffix("gpu"),
@@ -123,7 +128,116 @@ def test_cuda_file_resolves_to_its_suite_runner_and_image(suite, runner):
         "runs_on": json.dumps(runner),
         "container_image": "radixark/miles:dev",
         "timeout_seconds": "1800",
+        "executor": "b200-pool" if suite.endswith("-b200") else "runner-partition",
+        "cluster_backend": "ray",
     }
+    assert shlex.split(command) == [
+        "python3",
+        "tests/ci/run_suite.py",
+        "--hw",
+        "cuda",
+        "--suite",
+        suite,
+        "--test-file",
+        "tests/e2e/x/test_a.py",
+        "--cadence",
+        "release",
+        "--timeout-per-file",
+        "1800",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("cluster_backends", "expected_backend"),
+    [(("kubernetes", "ray"), "kubernetes"), (("kubernetes",), "kubernetes"), (("ray",), "ray")],
+)
+def test_kubernetes_stage_file_runs_on_the_backend_the_test_supports(cluster_backends, expected_backend):
+    tests = [_make("tests/e2e/x/test_a.py", suite="stage-c-8-gpu-h200", cluster_backends=cluster_backends)]
+    plan = plan_file_run(tests, "tests/e2e/x/test_a.py", "dev")
+    assert (plan["executor"], plan["cluster_backend"], plan["runs_on"]) == (
+        "k8s-workbench",
+        expected_backend,
+        json.dumps(["k8s"]),
+    )
+    # run_suite.py resolves the same backend from the command.
+    args = shlex.split(plan["execute_command"])
+    labels = set(args[args.index("--labels") + 1 :]) if "--labels" in args else set()
+    requested = resolve_policy("release", labels).cluster_backends
+    assert CUDA_STAGES["stage-c-8-gpu-h200"].run_backends(requested, cluster_backends) == (expected_backend,)
+    # A head whose run_suite.py still skips a test off the run's backend needs the label too.
+    assert labels == ({"run-on-ray"} if expected_backend == "ray" else set())
+
+
+@pytest.mark.parametrize(
+    ("cluster_backends", "requested"),
+    [
+        (("kubernetes", "ray"), "kubernetes"),
+        (("kubernetes", "ray"), "ray"),
+        (("kubernetes",), "kubernetes"),
+        (("ray",), "ray"),
+    ],
+)
+def test_kubernetes_stage_file_runs_on_the_requested_backend(cluster_backends, requested):
+    tests = [_make("tests/e2e/x/test_a.py", suite="stage-c-8-gpu-h200", cluster_backends=cluster_backends)]
+    plan = plan_file_run(tests, "tests/e2e/x/test_a.py", "dev", cluster_backend=requested)
+    assert (plan["executor"], plan["cluster_backend"]) == ("k8s-workbench", requested)
+    args = shlex.split(plan["execute_command"])
+    labels = set(args[args.index("--labels") + 1 :]) if "--labels" in args else set()
+    run_backends = CUDA_STAGES["stage-c-8-gpu-h200"].run_backends
+    assert run_backends(resolve_policy("release", labels).cluster_backends, cluster_backends) == (requested,)
+
+
+@pytest.mark.parametrize(("registered", "requested"), [(("ray",), "kubernetes"), (("kubernetes",), "ray")])
+def test_requested_backend_the_registration_lacks_is_refused(registered, requested):
+    tests = [_make("tests/e2e/x/test_a.py", suite="stage-c-8-gpu-h200", cluster_backends=registered)]
+    with pytest.raises(FileRunError) as error:
+        plan_file_run(tests, "tests/e2e/x/test_a.py", "dev", cluster_backend=requested)
+    assert str(error.value) == (
+        f"tests/e2e/x/test_a.py registers cluster_backends={list(registered)}, not {requested}. "
+        f"Post /rerun-test tests/e2e/x/test_a.py to run it on {registered[0]}"
+    )
+
+
+@pytest.mark.parametrize("suite", ["stage-c-4-gpu-h200", "stage-c-8-gpu-b200"])
+def test_kubernetes_on_a_ray_only_stage_is_refused(suite):
+    tests = [_make("tests/e2e/x/test_a.py", suite=suite)]
+    assert plan_file_run(tests, "tests/e2e/x/test_a.py", "dev", cluster_backend="ray")["cluster_backend"] == "ray"
+    with pytest.raises(FileRunError) as error:
+        plan_file_run(tests, "tests/e2e/x/test_a.py", "dev", cluster_backend="kubernetes")
+    executor = "b200-pool" if suite.endswith("-b200") else "runner-partition"
+    assert str(error.value) == (
+        f"{suite} runs only ['ray'] (its {executor} executor), not kubernetes. "
+        "Post /rerun-test tests/e2e/x/test_a.py to run it on ray"
+    )
+
+
+@pytest.mark.parametrize("requested", ["kubernetes", "ray"])
+def test_cluster_backend_with_rocm_is_refused(requested):
+    tests = [_make("tests/e2e/x/test_a.py", backend=HWBackend.ROCM, suite="stage-c-8-gpu-mi350")]
+    with pytest.raises(FileRunError, match=r"Post /rerun-test tests/e2e/x/test_a.py --hw rocm$"):
+        plan_file_run(tests, "tests/e2e/x/test_a.py", "miles-rocm", hw="rocm", cluster_backend=requested)
+
+
+def test_cluster_backend_on_a_cpu_file_is_refused():
+    tests = [_make("tests/fast/test_a.py", backend=HWBackend.CPU, suite="stage-a-cpu")]
+    with pytest.raises(FileRunError, match=r"is a CPU file.*Post /rerun-test tests/fast/test_a.py$"):
+        plan_file_run(tests, "tests/fast/test_a.py", "dev", cluster_backend="ray")
+
+
+def test_unknown_cluster_backend_is_refused():
+    tests = [_make("tests/e2e/x/test_a.py", suite="stage-c-8-gpu-h200")]
+    with pytest.raises(FileRunError, match="unsupported cluster backend: 'k8s'"):
+        plan_file_run(tests, "tests/e2e/x/test_a.py", "dev", cluster_backend="k8s")
+
+
+def test_dispatch_offers_every_ci_cluster_backend():
+    root = Path(__file__).resolve().parents[3]
+    workflow = yaml.safe_load((root / ".github/workflows/run-ci-file.yml").read_text())
+    # PyYAML reads the `on:` key as True.
+    choice = workflow[True]["workflow_dispatch"]["inputs"]["cluster_backend"]
+    assert (choice["options"], choice["default"]) == (["auto", *CLUSTER_BACKENDS], "auto")
+    resolver = next(step for step in workflow["jobs"]["resolve-file-run"]["steps"] if step.get("id") == "resolve")
+    assert resolver["env"]["CI_CLUSTER_BACKEND"] == "${{ inputs.cluster_backend }}"
 
 
 def test_cpu_file_resolves_without_runner_labels():
@@ -313,6 +427,7 @@ def test_main_writes_github_outputs(monkeypatch, tmp_path):
     output_path = tmp_path / "github-output"
     monkeypatch.setenv("TEST_FILE", "tests/ci/test/test_file_run.py")
     monkeypatch.setenv("CI_IMAGE_TAG", "")
+    monkeypatch.setenv("CI_CLUSTER_BACKEND", "auto")
     monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
     monkeypatch.setenv("GITHUB_REPOSITORY", "example/miles-copy")
 
@@ -323,6 +438,44 @@ def test_main_writes_github_outputs(monkeypatch, tmp_path):
     assert "runs_on=" in lines
     assert "container_image=example/miles-copy:dev" in lines
     assert "timeout_seconds=1800" in lines
+
+
+def test_main_forwards_cluster_backend_from_env(monkeypatch, tmp_path):
+    output_path = tmp_path / "github-output"
+    source = tmp_path / "source"
+    test_file = source / "tests" / "e2e" / "megatron" / "test_dual.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text(
+        'register_cuda_ci(est_time=600, suite="stage-c-8-gpu-h200", labels=["megatron"], hardware=["hopper"])\n'
+    )
+    (source / "tests" / "ci").mkdir()
+    shutil.copy(Path(__file__).parents[1] / "labels.py", source / "tests" / "ci" / "labels.py")
+    monkeypatch.delenv("CI_HW", raising=False)
+    monkeypatch.setenv("TEST_FILE", "tests/e2e/megatron/test_dual.py")
+    monkeypatch.setenv("CI_IMAGE_TAG", "")
+    monkeypatch.setenv("CI_SOURCE_ROOT", str(source))
+    monkeypatch.setenv("CI_CLUSTER_BACKEND", "ray")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/miles-copy")
+
+    assert main() == 0
+    outputs = dict(line.split("=", 1) for line in output_path.read_text().splitlines())
+    assert outputs["cluster_backend"] == "ray"
+    assert "--labels run-on-ray" in outputs["execute_command"]
+
+
+def test_a_head_registering_a_retired_suite_is_told_to_merge_the_default_branch(tmp_path):
+    source = tmp_path / "source"
+    test_file = source / "tests" / "e2e" / "deploy" / "test_old.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text(
+        'register_cuda_ci(est_time=600, suite="stage-c-8-gpu-h200-k8s", labels=["deploy"], hardware=["hopper"])\n'
+    )
+    (source / "tests" / "ci").mkdir()
+    shutil.copy(Path(__file__).parents[1] / "labels.py", source / "tests" / "ci" / "labels.py")
+
+    with pytest.raises(FileRunError, match="unknown CUDA suite 'stage-c-8-gpu-h200-k8s'.*merge the default branch"):
+        resolve_file_run("tests/e2e/deploy/test_old.py", "dev", source)
 
 
 def test_main_rejects_rocm_file_over_spur_budget_and_reports_the_limit(monkeypatch, tmp_path, capsys):
@@ -451,14 +604,16 @@ def test_target_workflow_keeps_orchestration_trusted_and_checks_out_exact_head()
     assert "execute_command: ${{ needs.resolve-file-run.outputs.execute_command }}" in rocm_job
     assert "execute_command: ${{ steps.resolve.outputs.execute_command }}" in workflow
     assert "if: always()" in report_job
-    assert "python3 tests/ci/run_suite.py --hw cuda" in workflow
     assert "pytest '${{ inputs.test_file }}' -v -x" in workflow
-    assert "--test-file '${{ inputs.test_file }}'" in workflow
-    # CPU wraps pytest in the file timeout; CUDA hands it to run_suite, whose
-    # per-file timer covers only the test, as in stage runs.
+    # CPU wraps pytest in the file timeout; CUDA hands the resolver's run_suite command the
+    # timeout, whose per-file timer covers only the test, as in stage runs.
     cuda_job = workflow.split("  run-cuda-file:", 1)[1].split("  run-rocm-file:", 1)[0]
     assert "timeout --signal" not in cuda_job
-    assert "--timeout-per-file '${{ needs.resolve-file-run.outputs.timeout_seconds }}'" in cuda_job
+    assert workflow.count("execute_command: ${{ needs.resolve-file-run.outputs.execute_command }}") == 3
+    assert "needs.resolve-file-run.outputs.executor != 'k8s-workbench'" in cuda_job
+    k8s_job = cuda_job.split("  run-k8s-file:", 1)[1]
+    assert "needs.resolve-file-run.outputs.executor == 'k8s-workbench'" in k8s_job
+    assert "cluster_backend: ${{ needs.resolve-file-run.outputs.cluster_backend }}" in k8s_job
     assert workflow.count("timeout --signal=TERM --kill-after=30s") == 1
     assert workflow.count("'${{ needs.resolve-file-run.outputs.timeout_seconds }}s'") == 1
     for reusable in (gpu_workflow, cpu_workflow):

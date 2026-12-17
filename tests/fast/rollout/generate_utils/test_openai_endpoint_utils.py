@@ -225,6 +225,34 @@ class TestOpenAIEndpointTracerCreate:
         assert bodies == [expected_body]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fit", "max_seq_len", "expected_body"),
+        [
+            (True, 4096, {"evaluation": False, "max_seq_len": 4096}),
+            (False, 4096, {"evaluation": False}),
+            (True, None, {"evaluation": False}),
+        ],
+        ids=["fitted", "flag_off", "no_limit"],
+    )
+    async def test_create_posts_the_sample_limit_only_under_session_fit_max_seq_len(
+        self, monkeypatch, fit, max_seq_len, expected_body
+    ):
+        bodies = self._capture_session_posts(monkeypatch)
+
+        await OpenAIEndpointTracer.create(
+            SimpleNamespace(
+                session_server_instances=[SessionServerInstance(addr="127.0.0.1:12345")],
+                use_sampling_support_replay=False,
+                use_session_server="v2",
+                session_fit_max_seq_len=fit,
+                rollout_temperature=1.0,
+            ),
+            max_seq_len=max_seq_len,
+        )
+
+        assert bodies == [expected_body]
+
+    @pytest.mark.asyncio
     async def test_agent_url_names_the_same_instance_from_outside_the_cluster(self, monkeypatch):
         """The agent's URL and the driver's URL are the chosen record's two views of one
         instance, so a session is never opened on one instance and dialed on another."""

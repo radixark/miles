@@ -3,6 +3,7 @@ from typing import Any
 
 import torch
 
+from miles import platforms
 from miles.rollout.generate_utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sample
 from miles.rollout.reward_shaping import (
     apply_length_penalty,
@@ -12,7 +13,7 @@ from miles.rollout.reward_shaping import (
 )
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
-from miles.utils.dp_schedule import TrainParallelConfig, build_dp_schedule
+from miles.utils.dp_schedule import TrainParallelConfig, build_dp_schedule, rows_left_out
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.media_refs import has_media
 from miles.utils.object_store import ValueSpec
@@ -67,6 +68,11 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "num_microbatches": ValueSpec(codec="auto"),
     "micro_batch_indices": ValueSpec(codec="auto"),
     "num_rollouts": ValueSpec(codec="auto"),
+    "num_trained_rollouts": ValueSpec(codec="auto"),
+    "num_score_only_microbatches": ValueSpec(codec="auto"),
+    "num_scored_rollouts": ValueSpec(codec="auto"),
+    "trained_seq_lens": ValueSpec(codec="auto"),
+    "num_local_rows_per_step": ValueSpec(codec="auto"),
 }
 
 
@@ -421,7 +427,12 @@ def split_train_data_by_dp(
                 "--use-dynamic-global-batch-size counts a compact batch in rollouts, which only the rollout-side "
                 "DP schedule trains; this batch is scheduled on the training side"
             )
-        shards = split_train_data_by_dp_raw(args, data, dp_size=train_parallel_config.dp_size)
+        shards = split_train_data_by_dp_raw(
+            args,
+            data,
+            dp_size=train_parallel_config.dp_size,
+            rows_multiple_of=train_parallel_config.micro_batch_alignment,
+        )
     return shards
 
 
@@ -449,27 +460,65 @@ def split_train_data_by_dp_scheduled_raw(
     data["total_lengths"] = total_lengths
 
     global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
-    partitions, micro_batch_indices, num_microbatches, num_rollouts = build_dp_schedule(
+    rows_without_gradient = _rows_without_gradient(args, data)
+    schedule = build_dp_schedule(
         args,
         train_parallel_config,
         total_lengths,
         global_batch_size=global_batch_size,
         rollout_indices=data["rollout_ids"],
+        rows_without_gradient=rows_without_gradient,
+        score_rows_without_gradient=args.score_untrained_samples,
     )
+    partitions = schedule.partitions
+    trained_partitions = [
+        [
+            partitions[rank][i]
+            for micro_batch in rank_micro_batches[: sum(schedule.num_microbatches)]
+            for i in micro_batch
+        ]
+        for rank, rank_micro_batches in enumerate(schedule.micro_batch_indices)
+    ]
 
-    _log_dp_schedule_trim(args=args, data=data, partitions=partitions)
+    # score-only rows are never consumed by a training step, so they count as dropped
+    _log_dp_schedule_trim(args=args, data=data, partitions=trained_partitions)
 
+    num_scheduled_rows = sum(len(partition) for partition in partitions)
+    num_trained_rows = sum(len(partition) for partition in trained_partitions)
     logger.info(
         f"Rollout-side DP schedule: num_samples={len(total_lengths)}, "
-        f"num_rollouts={num_rollouts}, num_microbatches={num_microbatches}"
+        f"num_rollouts={schedule.num_rollouts}, num_microbatches={schedule.num_microbatches}, "
+        f"rows_without_gradient={len(rows_without_gradient)} "
+        f"({sum(total_lengths[row] for row in rows_without_gradient)} tokens), "
+        f"num_trained_rows={num_trained_rows}, num_trained_rollouts={schedule.num_trained_rollouts}, "
+        f"num_score_only_rows={num_scheduled_rows - num_trained_rows}"
     )
 
     shards = _package_shards(args, data, partitions)
     for rank, shard in enumerate(shards):
-        shard["num_microbatches"] = num_microbatches
-        shard["micro_batch_indices"] = micro_batch_indices[rank]
-        shard["num_rollouts"] = num_rollouts
+        shard["num_microbatches"] = schedule.num_microbatches
+        shard["micro_batch_indices"] = schedule.micro_batch_indices[rank]
+        shard["num_rollouts"] = schedule.num_rollouts
+        shard["num_trained_rollouts"] = schedule.num_trained_rollouts
+        shard["num_score_only_microbatches"] = schedule.num_score_only_microbatches
+        shard["num_scored_rollouts"] = schedule.num_scored_rollouts
+        if num_trained_rows < len(total_lengths):
+            shard["trained_seq_lens"] = [total_lengths[row] for partition in trained_partitions for row in partition]
     return shards
+
+
+def _rows_without_gradient(args: Any, data: dict[str, Any]) -> frozenset[int]:
+    """Rows whose loss is identically zero, so training on them cannot change the gradient."""
+    if not args.sample_without_loss_has_no_gradient:
+        return frozenset()
+    # the ownership checker needs every output of a source trained, or every one dropped
+    if args.enable_sample_ownership_checker and any(count > 1 for count in data["lineage_output_counts"]):
+        return frozenset()
+    rows = {row for row, loss_mask in enumerate(data["loss_masks"]) if not any(loss_mask)}
+    # An "advantages" column replaces the reward as the advantage.
+    if args.zero_advantage_has_no_gradient and "advantages" not in data:
+        rows |= {row for row, reward in enumerate(data["rewards"]) if reward == 0}
+    return frozenset(rows)
 
 
 def _log_dp_schedule_trim(*, args, data: dict[str, Any], partitions: list[list[int]]) -> None:
@@ -488,15 +537,20 @@ def _log_dp_schedule_trim(*, args, data: dict[str, Any], partitions: list[list[i
     )
 
 
-def split_train_data_by_dp_raw(args, data: dict[str, Any], *, dp_size: int) -> list[dict[str, Any]]:
-    """Split the train data by data parallel size."""
+def split_train_data_by_dp_raw(
+    args, data: dict[str, Any], *, dp_size: int, rows_multiple_of: int | None = None
+) -> list[dict[str, Any]]:
+    """Split the train data by data parallel size. ``rows_multiple_of`` (default ``dp_size``) is the multiple the
+    trained row count keeps, so every rank still fills its micro-batch groups."""
     total_lengths = [len(t) for t in data["tokens"]]
     data["total_lengths"] = total_lengths
 
+    rows = _rows_of_training_side_schedule(args, data, multiple_of=rows_multiple_of or dp_size)
     if args.balance_data:
-        partitions = get_seqlen_balanced_partitions(total_lengths, dp_size, equal_size=True)
+        partitions = get_seqlen_balanced_partitions([total_lengths[row] for row in rows], dp_size, equal_size=True)
     else:
-        partitions = [range(i, len(total_lengths), dp_size) for i in range(dp_size)]
+        partitions = [range(i, len(rows), dp_size) for i in range(dp_size)]
+    partitions = [[rows[i] for i in partition] for partition in partitions]
 
     # Multi-LoRA: sort partitions by adapter slot so each microbatch is
     # contiguous-by-slot (required by the per-adapter token-count math).
@@ -504,7 +558,47 @@ def split_train_data_by_dp_raw(args, data: dict[str, Any], *, dp_size: int) -> l
     if adapter_slots is not None:
         partitions = [sorted(p, key=lambda i: adapter_slots[i]) for p in partitions]
 
-    return _package_shards(args, data, partitions)
+    shards = _package_shards(args, data, partitions)
+    if len(rows) < len(total_lengths):
+        _log_dp_schedule_trim(args=args, data=data, partitions=partitions)
+        logger.info(
+            f"Training-side DP schedule: num_samples={len(total_lengths)}, num_trained_rows={len(rows)}, "
+            f"rows_left_out={len(total_lengths) - len(rows)} "
+            f"({sum(total_lengths) - sum(total_lengths[row] for row in rows)} tokens)"
+        )
+        for shard in shards:
+            shard["num_local_rows_per_step"] = len(rows) // dp_size
+            shard["num_trained_rollouts"] = [len(rows)]
+            shard["trained_seq_lens"] = [total_lengths[row] for row in rows]
+    return shards
+
+
+def _rows_of_training_side_schedule(args: Any, data: dict[str, Any], *, multiple_of: int) -> list[int]:
+    """Rows the trainers schedule themselves: every row, less the rows that cannot change the gradient.
+
+    The trainer cuts its shard into steps of equal row counts, so rows only leave a rollout that is one
+    optimizer step, and the shortest of them stay to keep the count a multiple of ``multiple_of``."""
+    num_rows = len(data["tokens"])
+    every_row = list(range(num_rows))
+    if (
+        # a fixed micro-batch size cannot repack a smaller step
+        not args.use_dynamic_batch_size
+        # Multi-LoRA batches keep their per-adapter shapes
+        or "adapter_slots" in data
+        # the left-out rows are only scored through the rollout-side schedule
+        or args.score_untrained_samples
+        # a fixed-shape trainer compiled its programs for a full step
+        or not platforms.current_platform.dynamic_shapes
+        or num_rows != data.get("dynamic_global_batch_size", args.global_batch_size)
+    ):
+        return every_row
+    left_out = rows_left_out(
+        every_row,
+        _rows_without_gradient(args, data),
+        lengths=[len(t) for t in data["tokens"]],
+        multiple_of=multiple_of,
+    )
+    return [row for row in every_row if row not in left_out]
 
 
 def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, Any]]:
@@ -577,8 +671,8 @@ def process_rollout_data_shard(args, rollout_data):
     partition = rollout_data.pop("partition")
     total_lengths = rollout_data["total_lengths"]
 
-    # save the seqlen of the whole rollout batch
-    Timer().seq_lens = total_lengths
+    # the perf metrics count the tokens trained on; present only when the split left rows out
+    Timer().seq_lens = rollout_data.pop("trained_seq_lens", total_lengths)
     rollout_data["total_lengths"] = [total_lengths[i] for i in partition]
 
     return rollout_data
