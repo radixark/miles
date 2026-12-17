@@ -114,8 +114,6 @@ class TorchNativeTrainRayActor(TrainRayActor):
             supports_precomputed_schedule=platforms.current_platform.dynamic_shapes
             and state.pp.size == 1
             and self.max_samples_per_microbatch is None
-            # LR decay and TorchTitan resume assume a fixed number of full steps per rollout.
-            and not self.args.allow_partial_train_step
         )
 
     def _build_weight_updater(self, model, iterator_factory: Callable) -> WeightUpdater:

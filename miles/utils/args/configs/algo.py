@@ -341,7 +341,7 @@ class AlgoConfig(BaseConfig):
                 "policy-gradient loss) are left out of training. With this flag the trainer still scores them, "
                 "forward only, so the rollout/* log-prob metrics and rollout/train_rollout_logprob_abs_diff keep "
                 "covering every sample but at most dp_size - 1, which cannot give every rank the same count. "
-                "Requires a single pipeline stage without --indep-dp."
+                "Requires a single pipeline stage without --indep-dp and, on torch-native, dynamic shapes."
             )
         ),
     ] = False
