@@ -192,7 +192,10 @@ def _register_ops(window_size: int | None):
         " -> (Tensor, Tensor, Tensor)",
     )
     forward_op.register_fake(
-        lambda q, k, v, segment_ids: (torch.empty_like(q), q.new_empty(q.shape[:3], dtype=torch.float32))
+        lambda q, k, v, segment_ids: (
+            q.new_empty((*q.shape[:3], v.shape[-1])),
+            q.new_empty(q.shape[:3], dtype=torch.float32),
+        )
     )
     backward_op.register_fake(
         lambda q, k, v, out, lse, grad_out, segment_ids: (
@@ -242,3 +245,59 @@ def sliding_window_flash_attention(window_size: int):
     any compiled region: the first call for a window registers that window's torch ops."""
     forward_op, _ = _register_ops(window_size)
     return functools.partial(_flash_attention, forward_op=forward_op)
+
+
+def _bhtd(x: torch.Tensor) -> torch.Tensor:
+    return x.transpose(0, 1).unsqueeze(0)
+
+
+def _thd(x: torch.Tensor) -> torch.Tensor:
+    return x.squeeze(0).transpose(0, 1)
+
+
+def _packed_training(q, k, v, segment_ids, *, kernel, scale=None):
+    qk_dim, value_dim = q.shape[-1], v.shape[-1]
+    if qk_dim != value_dim:
+        # MLA materializes 192-wide Q/K and 128-wide V. Splash accepts separate lane-aligned widths.
+        if k.shape[-1] != qk_dim:
+            raise ValueError("packed attention requires matching query and key widths")
+        width = math.ceil(max(qk_dim, value_dim) / 128) * 128
+        q, k = (torch.nn.functional.pad(x, (0, width - qk_dim)) for x in (q, k))
+        if kernel is not flash_attention or value_dim % 128:
+            v = torch.nn.functional.pad(v, (0, width - value_dim))
+        if scale is None:
+            scale = qk_dim**-0.5
+    out = kernel(_bhtd(q), _bhtd(k), _bhtd(v), segment_ids=segment_ids.unsqueeze(0), scale=scale)
+    return _thd(out)[..., :value_dim] if qk_dim != value_dim else _thd(out)
+
+
+def bind_packed_attention(*, window_size: int | None = None, engine_forward=None):
+    """Bind before compilation. Both paths take [tokens, heads, dim] Q/K/V and per-token segment ids.
+
+    Training takes an optional scale. True on-policy also needs the same segments' start offsets for the
+    engine, which only supports causal attention at head_dim**-0.5. Inject it to keep SGLang optional.
+    """
+    if engine_forward is None:
+        kernel = flash_attention if window_size is None else sliding_window_flash_attention(window_size)
+        return functools.partial(_packed_training, kernel=kernel)
+
+    if window_size is not None:
+        raise ValueError("true on-policy packed attention does not support a sliding window")
+
+    class _PackedAttention(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, q, k, v, segment_ids, starts):
+            ctx.save_for_backward(q, k, v, segment_ids)
+            return engine_forward(q, k, v, starts, q.shape[-1] ** -0.5)
+
+        @staticmethod
+        def backward(ctx, grad):
+            q, k, v, segment_ids = ctx.saved_tensors
+            q4, k4, v4, g4 = (_bhtd(x).contiguous() for x in (q, k, v, grad))
+            seg = segment_ids.unsqueeze(0)
+            # Recompute both residuals together: Splash's LSE belongs to its own output, not the engine's.
+            out, lse = _forward_op(q4, k4, v4, seg)
+            dq, dk, dv = _backward_op(q4, k4, v4, out, lse, g4, seg)
+            return _thd(dq), _thd(dk), _thd(dv), None, None
+
+    return _PackedAttention.apply
