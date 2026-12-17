@@ -1787,6 +1787,7 @@ def _make_tower_iterator(hf_checkpoint, *, gather_pp: bool):
     iterator.model = object()
     iterator.placement = WeightUpdatePlacement(gather_pp=gather_pp)
     iterator._engine_dtypes = {}
+    iterator._merge_lora_scale = None
     iterator._owned_towers = None
     return iterator
 
@@ -1942,6 +1943,7 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
     iterator.model_name = "qwen3_5"
     iterator._q_lora_rank = None
     iterator._engine_dtypes = titan_weight_iterator.checkpoint_dtypes(str(tmp_path))
+    iterator._merge_lora_scale = None
     iterator._owned_towers = None
 
     with (
