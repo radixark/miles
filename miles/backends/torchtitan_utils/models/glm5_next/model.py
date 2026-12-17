@@ -16,6 +16,7 @@ from torchtitan.models.common.feed_forward import DenseFeedForward
 from torchtitan.models.common.flops import get_nparams_and_active_nparams, quadratic_attention_flops_per_token
 from torchtitan.models.common.moe import MoE
 
+from miles import platforms
 from miles.backends.torchtitan_utils.models.glm5_next.layers import (
     DSAAttention,
     Glm5NextRMSNorm,
@@ -107,6 +108,12 @@ class Glm5NextModel(Decoder):
         training: TrainingConfig,
         parallelism: ParallelismConfig,
     ) -> None:
+        if platforms.IS_TPU:
+            # Nested FSDP hooks break block compilation on torch 2.14. Use one BF16 gather per
+            # block. HyperConnection and the delta gate explicitly compute their logits in FP32.
+            return super()._apply_fsdp(
+                parallelism_context=parallelism_context, training=training, parallelism=parallelism
+            )
         dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
         fp32_policy = MixedPrecisionPolicy(
             param_dtype=torch.float32, reduce_dtype=torch.float32, cast_forward_inputs=False

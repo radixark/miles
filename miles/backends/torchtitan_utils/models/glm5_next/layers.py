@@ -2,19 +2,13 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
-from fla.modules.convolution import causal_conv1d
-from fla.modules.fused_norm_gate import rms_norm_gated
-from fla.ops.kda import chunk_kda
-from fla.ops.kda.gate import fused_kda_gate
 from torch import nn
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.activation import BinaryActivationFn
 from torchtitan.models.common.linear import Linear
 
+from miles import platforms
 from miles.backends.torchtitan_utils.models.glm5_next.packed_sequence import DocumentOffsets, PackedSequence
-from miles.kernels.attention.dsa import sparse_attention
-from miles.kernels.attention.dsa.kpool import build_pooled_keys, pool_boundaries
-from miles_plugins.models.glm5_next.ops.kpool_indexer import kpool_select_topk
 
 _SPARSE_MLA_TAIL_DIM = 64
 
@@ -144,6 +138,8 @@ class ShortConv(Module):
         nn.init.kaiming_uniform_(self.weight)
 
     def forward(self, x: torch.Tensor, cu_seqlens: torch.Tensor, cu_seqlens_cpu, cp_context) -> torch.Tensor:
+        from fla.modules.convolution import causal_conv1d
+
         out, _ = causal_conv1d(
             x=x,
             weight=self.weight.squeeze(1),
@@ -175,6 +171,8 @@ class KDAGate(Module):
         nn.init.zeros_(self.dt_bias)
 
     def forward(self, forget: torch.Tensor) -> torch.Tensor:
+        from fla.ops.kda.gate import fused_kda_gate
+
         return fused_kda_gate(
             forget.unflatten(-1, (self.num_heads, self.head_dim)),
             self.A_log,
@@ -198,6 +196,8 @@ class GatedRMSNorm(Module):
         nn.init.ones_(self.weight)
 
     def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        from fla.modules.fused_norm_gate import rms_norm_gated
+
         return rms_norm_gated(x, gate, self.weight, None, activation="sigmoid", eps=self.eps)
 
 
@@ -245,9 +245,33 @@ class KimiDeltaAttention(Module):
         self.g_b_proj = config.g_b_proj.build()
         self.gate = config.gate.build()
         self.o_norm = config.o_norm.build()
+        if platforms.IS_TPU:
+            from miles.backends.torchtitan_utils.config import TpuKimiDeltaInnerAttention
+
+            self.inner = TpuKimiDeltaInnerAttention.Config(lower_bound=self.gate.lower_bound).build()
         self.o_proj = config.o_proj.build()
 
     def forward(self, x_TD: torch.Tensor, sequence: PackedSequence) -> torch.Tensor:
+        if platforms.IS_TPU:
+            shape = (self.num_heads, self.head_dim)
+            positions = sequence.positions
+            segments = torch.arange(x_TD.size(0), device=x_TD.device, dtype=torch.int32) - positions
+            out = self.inner(
+                self.q_proj(x_TD),
+                self.k_proj(x_TD),
+                self.v_proj(x_TD),
+                self.f_b_proj(self.f_a_proj(x_TD)).unflatten(-1, shape),
+                self.b_proj(x_TD),
+                self.q_conv1d.weight,
+                self.k_conv1d.weight,
+                self.v_conv1d.weight,
+                self.gate.A_log,
+                self.gate.dt_bias.view(shape),
+                attention_metadata=segments,
+            )
+            gate = self.g_b_proj(self.g_a_proj(x_TD)).unflatten(-1, shape)
+            norm = F.rms_norm(out.float(), (self.head_dim,), self.o_norm.weight.float(), self.o_norm.eps)
+            return self.o_proj((norm * gate.float().sigmoid()).to(x_TD.dtype).flatten(-2))
         x_BLD = x_TD.unsqueeze(0)
         if sequence.cp_layout is None:
             cu_seqlens, cu_seqlens_cpu = _cu_seqlens(sequence.masks)
@@ -260,6 +284,8 @@ class KimiDeltaAttention(Module):
         return out.squeeze(0)
 
     def _forward_shard(self, x_BLD: torch.Tensor, *, cu_seqlens, cu_seqlens_cpu, cp_context) -> torch.Tensor:
+        from fla.ops.kda import chunk_kda
+
         heads = (self.num_heads, self.head_dim)
         conv_args = (cu_seqlens, cu_seqlens_cpu, cp_context)
         q = self.q_conv1d(self.q_proj(x_BLD), *conv_args).unflatten(-1, heads)
@@ -318,12 +344,28 @@ class KpoolIndexer(Module):
 
     @torch.no_grad()
     def forward(self, x_TD: torch.Tensor, q_lora_TR: torch.Tensor, sequence: PackedSequence) -> torch.Tensor:
-        cu_seqlens = sequence.masks.cu_seq_q
         x_TD = x_TD.detach()
         index_q = self.wq_b(q_lora_TR.detach()).unflatten(-1, (self.num_heads, self.head_dim))
         index_k = sequence.gather_tokens_detached(self.k_norm(self.wk(x_TD)).bfloat16())
         gate_score = sequence.gather_tokens_detached(F.linear(x_TD, self.index_kpool_compress_gate.to(x_TD.dtype)))
         head_weights = F.linear(x_TD.float(), self.weights_proj.weight.float()) * self.head_weight_scale
+        if platforms.IS_TPU:
+            from miles.kernels.tpu.sparse_attention import kpool_mask
+
+            return kpool_mask(
+                index_q,
+                index_k,
+                gate_score,
+                self.index_kpool_compress_ape,
+                head_weights,
+                sequence.positions,
+                width=self.kpool,
+                topk=self.topk,
+            )
+        from miles.kernels.attention.dsa.kpool import build_pooled_keys, pool_boundaries
+        from miles_plugins.models.glm5_next.ops.kpool_indexer import kpool_select_topk
+
+        cu_seqlens = sequence.masks.cu_seq_q
         pooled_k = build_pooled_keys(index_k, gate_score, self.index_kpool_compress_ape, cu_seqlens, self.kpool)
         return kpool_select_topk(
             index_q=index_q,
@@ -380,12 +422,19 @@ class DSAAttention(Module):
         query = torch.einsum("thd,hdm->thm", q, w_kc.to(q.dtype))
 
         topk_indices = self.indexer(x_TD, q_lora, sequence)
-        out = sparse_attention(
-            F.pad(query, (0, _SPARSE_MLA_TAIL_DIM)).unsqueeze(0),
-            F.pad(latent_kv, (0, _SPARSE_MLA_TAIL_DIM)).unsqueeze(1).unsqueeze(0),
-            topk_indices.unsqueeze(0),
-            self.softmax_scale,
-            d_v=self.kv_lora_rank,
-        ).squeeze(0)
+        if platforms.IS_TPU:
+            from miles.kernels.tpu.sparse_attention import latent_attention
+
+            out = latent_attention(query, latent_kv, topk_indices, self.softmax_scale)
+        else:
+            from miles.kernels.attention.dsa import sparse_attention
+
+            out = sparse_attention(
+                F.pad(query, (0, _SPARSE_MLA_TAIL_DIM)).unsqueeze(0),
+                F.pad(latent_kv, (0, _SPARSE_MLA_TAIL_DIM)).unsqueeze(1).unsqueeze(0),
+                topk_indices.unsqueeze(0),
+                self.softmax_scale,
+                d_v=self.kv_lora_rank,
+            ).squeeze(0)
         out = torch.einsum("thm,hdm->thd", out, w_vc.to(out.dtype))
         return self.o_proj(out.flatten(-2))

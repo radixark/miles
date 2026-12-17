@@ -78,7 +78,7 @@ class TitanHfWeightIterator(HfWeightIteratorBase):
         return tensor.to(target)
 
     def _hf_atomic_update_groups(self):
-        groups = get_hf_atomic_update_groups(self.model_name, q_lora_rank=self._q_lora_rank)
+        groups = get_hf_atomic_update_groups(self.model_name, q_lora_rank=self._q_lora_rank, native_v4_names=True)
         if self.placement.gather_pp:
             return groups
         return [replace(group, optional=True) for group in groups]

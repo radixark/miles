@@ -9,7 +9,6 @@ from tests.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
 
 pytest.importorskip("torchtitan")
-pytest.importorskip("fla")
 
 _HF_TEXT_CONFIG = dict(
     model_type="glm5_next_text",
@@ -214,3 +213,57 @@ def test_a_checkpoint_without_linear_attention_layers_builds_without_their_confi
         linear_attn_config=None,
     )
     assert [layer.kda for layer in model_config.layers] == [None, None]
+
+
+def test_tpu_packed_kda_and_sparse_mla_keep_mhc_documents_separate(tmp_path, monkeypatch):
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    from miles import platforms
+    from miles.backends.torchtitan_utils.models.glm5_next.packed_sequence import build_packed_sequence
+    from miles.backends.torchtitan_utils.models.pruned import build_model_config
+    from miles.utils.hf_utils.config import load_hf_config
+
+    path = _write_checkpoint_config(
+        tmp_path,
+        num_hidden_layers=3,
+        layer_types=_HF_TEXT_CONFIG["layer_types"][:3],
+        mlp_layer_types=_HF_TEXT_CONFIG["mlp_layer_types"][:3],
+        hidden_size=64,
+        vocab_size=256,
+        intermediate_size=128,
+        moe_intermediate_size=64,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        q_lora_rank=32,
+        kv_lora_rank=16,
+        qk_head_dim=16,
+        v_head_dim=16,
+        index_n_heads=2,
+        index_head_dim=16,
+        index_topk=8,
+        linear_attn_config={"num_heads": 2, "head_dim": 16, "short_conv_kernel_size": 4, "gate_lower_bound": -5.0},
+    )
+    hf = load_hf_config(path)
+    hf.miles_source_layer_ids = [0, 3, 4]
+    monkeypatch.setattr(platforms, "IS_TPU", True)
+    model = build_model_config(
+        "GLM-5.3-Flash", hf_config=hf, parallelism=ParallelismConfig(), seq_len=32, attn_backend="flex"
+    )
+    assert model.num_streams == 4
+    assert [layer.kda is not None for layer in model.layers] == [True, False, True]
+    # Check the two attention implementations through the full mHC residual path.
+    positions = torch.tensor([*range(5), *range(14)])
+    sequence = build_packed_sequence(positions, None, conv_kernel_size=4)
+    x = torch.randn(19, 4, 64, dtype=torch.bfloat16, requires_grad=True)
+    y = x
+    for block in model.layers:
+        layer = block.build().bfloat16()
+        with torch.no_grad():
+            for p in layer.parameters():
+                p.normal_(0, 0.05)
+        y = layer(y, sequence)
+    y[-1].sum().backward()
+    assert torch.isfinite(x.grad).all()
+    assert x.grad[:5].count_nonzero() == 0 and x.grad[5:].count_nonzero() > 0

@@ -152,3 +152,95 @@ def test_unpack_experts_and_trim_kda_padding(family, tmp_path):
         assert result["layers.1.block_sparse_moe.gate.e_score_correction_bias"].shape == (1,)
         with pytest.raises(ValueError, match="cover top-k"):
             prepare(src, tmp_path / "invalid", kimi_experts=0)
+
+
+def test_indexed_attention_never_selects_another_document_or_an_unfinished_pool():
+    from miles.kernels.tpu.sparse_attention import pool_ends, pool_mask
+
+    positions = torch.tensor([0, 1, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0])
+    ends = pool_ends(positions, 4)
+    assert ends.tolist() == [-1, 6, 10, -1]
+    scores = torch.tensor([99.0, 2.0, 1.0, 100.0]).expand(positions.numel(), -1)
+    mask = pool_mask(positions, ends, scores, width=4, topk=1)
+    for row, pos in enumerate(positions.tolist()):
+        start = row - pos
+        visible = list(range(start, row + 1))
+        if pos >= 7:
+            visible = visible[:4] + visible[8:]
+        assert mask[row].nonzero().flatten().tolist() == visible
+
+
+def test_v4_router_compressor_and_sink_gradients(pruned_builder):
+    build, parallelism = pruned_builder
+    text = SimpleNamespace(
+        num_hidden_layers=4,
+        hc_mult=4,
+        mlp_layer_types=["hash_moe", "hash_moe", "moe", "moe"],
+        layer_types=[
+            "sliding_attention",
+            "compressed_sparse_attention",
+            "heavily_compressed_attention",
+            "compressed_sparse_attention",
+        ],
+    )
+    hf = SimpleNamespace(model_type="deepseek_v4", miles_source_layer_ids=[0, 2, 3, 4], get_text_config=lambda: text)
+    config = build("DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
+    assert config.compress_ratios == (1, 4, 128, 4)
+    assert [layer.feed_forward.load_balance_coeff is None for layer in config.layers] == [True, True, False, False]
+    inner = config.layers[1].attention.inner_attention
+    metadata = inner.build_attention_metadata(torch.tensor([0, 1, 2, 3, 0, 1, 2, 3]))
+    q = torch.randn(8, 2, 4, requires_grad=True)
+    kv = torch.randn(8, 4, requires_grad=True)
+    compressed = torch.randn(2, 4, requires_grad=True)
+    sink = torch.randn(2, requires_grad=True)
+    output = inner.build()(
+        q, kv, compressed, q.detach(), compressed.detach(), torch.ones(8, 2), sink, attention_metadata=metadata
+    )
+    output[-1].sum().backward()
+    assert kv.grad[:4].count_nonzero() == 0 and compressed.grad[0].count_nonzero() == 0
+    for t in (q, kv, compressed, sink):
+        assert torch.isfinite(t.grad).all() and t.grad.count_nonzero() > 0
+
+
+def test_kimi_preserves_attention_residual_boundary(pruned_builder):
+    build, parallelism = pruned_builder
+    text = SimpleNamespace(
+        num_hidden_layers=4,
+        attn_res_block_size=3,
+        num_experts=128,
+        linear_attn_config={"kda_layers": [1, 2, 4], "full_attn_layers": [3]},
+    )
+    hf = SimpleNamespace(model_type="kimi_k3", miles_source_layer_ids=[0, 1, 3, 12], get_text_config=lambda: text)
+    model = build("Kimi-K3", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
+    assert [layer.layer_id for layer in model.layers] == [0, 1, 2, 3]
+    assert all(layer.attn_res_block_size == 3 for layer in model.layers)
+    for layer in model.layers[1:]:
+        moe = layer.feed_forward
+        assert moe.router.top_k == 16
+        assert moe.num_experts == moe.router.gate.out_features == moe.routed_experts.w13.group_size == 128
+        assert moe.routed_experts.token_dispatcher.num_experts == 128
+    text.attn_res_block_size = 4
+    with pytest.raises(ValueError, match="residual boundary"):
+        build("Kimi-K3", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
+
+
+def test_titan_v4_fused_weights_stay_together_before_sglang_remaps_keys():
+    from miles.backends.torchtitan_utils.hf_weight_iterator import TitanHfWeightIterator
+    from miles.backends.training_utils.weight_update.hf_weight_iterator.bucketing import assemble_atomic_update_groups
+
+    iterator = SimpleNamespace(
+        placement=SimpleNamespace(gather_pp=True), model_name="DeepSeek-V4-Flash", _q_lora_rank=1024
+    )
+    groups = TitanHfWeightIterator._hf_atomic_update_groups(iterator)
+    pairs = [
+        ("wq_a", "wkv"),
+        ("compressor.wkv", "compressor.wgate"),
+        ("indexer.compressor.wkv", "indexer.compressor.wgate"),
+    ]
+    # Send the right members first, interleaved across two compressed layers.
+    names = [[f"layers.{i}.attn.{part}.weight" for part in pair] for i in (1, 3) for pair in pairs]
+    units = [[(pair[j], torch.zeros(1))] for j in (1, 0) for pair in names]
+    buckets = list(assemble_atomic_update_groups(units, groups))
+    assert [[name for name, _ in bucket] for bucket in buckets] == names
+    with pytest.raises(AssertionError, match="Incomplete atomic update"):
+        list(assemble_atomic_update_groups(units[:-1], groups))
