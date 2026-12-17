@@ -40,6 +40,13 @@ ARG TPU_SYNC_WHEELS_TAG=tpu-sync-742977dc-torch214
 ARG TPU_SYNC_WHEEL=tpu_sync_torch-0.1.2.dev20261209010000-cp312-cp312-manylinux_2_31_x86_64.whl
 ARG TARGETARCH
 
+# ======================================== Apt dependencies =============================================
+
+# wget for older Ray/KubeRay exec readiness probes
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wget && \
+    rm -rf /var/lib/apt/lists/*
+
 # ====================================== Install sglang-torchtpu ============================================
 
 # The base image's /sgl-workspace/sglang is a source tree without git history, installed editable. The reinstall
