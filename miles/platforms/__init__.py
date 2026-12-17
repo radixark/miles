@@ -28,7 +28,8 @@ class Platform:
     rooted_reduce = True
     # the process group has PREMUL_SUM, which FSDP picks for a gradient divide factor other than the group size
     premul_sum_reduce = True
-    # the --update-weight-transfer-mode values an engine on this platform can receive; None: all of them
+    # the built-in --update-weight-transfer-mode values an engine on this platform can receive; None: all of them.
+    # custom is in no list: a protocol class from outside miles validates itself
     weight_transfer_modes: frozenset[str] | None = None
     # the engine reports the weight version each prompt's KV was computed under (--sglang-enable-prefill-weight-versions)
     prefill_weight_versions = True

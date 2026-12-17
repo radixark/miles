@@ -1,11 +1,18 @@
+import importlib.util
+import sys
 from argparse import Namespace
+from pathlib import Path
+from types import ModuleType
 
 import pytest
 from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
 
 from miles import platforms
 from miles.backends.fsdp_utils.arguments import validate_platform_args
+from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
+from miles.platforms.neuron import NeuronPlatform
 from miles.platforms.xpu import XpuPlatform
+from miles.utils.function_registry import function_registry
 
 
 @pytest.fixture
@@ -13,6 +20,24 @@ def on_xpu(monkeypatch):
     """The process platform takes the XpuPlatform facts the startup check reads."""
     for fact in ("triton_kernels", "weight_transfer_modes"):
         monkeypatch.setattr(platforms.current_platform, fact, getattr(XpuPlatform, fact))
+
+
+def _tpu_platform(monkeypatch):
+    """TpuPlatform, read from its module loaded against a stub torch_tpu."""
+    monkeypatch.setitem(sys.modules, "torch_tpu", ModuleType("torch_tpu"))
+    spec = importlib.util.spec_from_file_location("_test_tpu_modes", Path(platforms.__file__).with_name("tpu.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.TpuPlatform
+
+
+@pytest.fixture(params=["neuron", "tpu", "xpu"])
+def listed_modes(request, monkeypatch):
+    """The process platform takes the facts the startup check reads, from a platform that lists its transfer modes."""
+    platform = {"neuron": NeuronPlatform, "xpu": XpuPlatform}.get(request.param) or _tpu_platform(monkeypatch)
+    for fact in ("triton_kernels", "weight_transfer_modes"):
+        monkeypatch.setattr(platforms.current_platform, fact, getattr(platform, fact))
+    return platform.weight_transfer_modes
 
 
 def _args(**overrides) -> Namespace:
@@ -56,3 +81,32 @@ def test_an_xpu_fsdp_launch_is_refused_while_its_arguments_are_parsed(on_xpu):
     with pytest.raises(ValueError, match="on .* use --log-probs-backend torch"):
         parse_fsdp_test_config("--log-probs-backend", "fused")
     parse_fsdp_test_config()
+
+
+def test_a_custom_protocol_class_passes_where_the_platform_lists_its_modes(listed_modes):
+    """The list names the built-in modes the platform's engines take; a class from outside miles validates itself."""
+    assert "custom" not in listed_modes
+    validate_platform_args(_args(update_weight_transfer_mode="custom"))
+    # p2p is in none of the three lists: a built-in mode outside the list is still refused, and so is colocate
+    with pytest.raises(ValueError, match="got 'p2p'"):
+        validate_platform_args(_args(update_weight_transfer_mode="p2p"))
+    with pytest.raises(ValueError, match="got 'custom' with --colocate"):
+        validate_platform_args(_args(update_weight_transfer_mode="custom", colocate=True))
+
+
+def test_an_fsdp_launch_with_a_custom_protocol_class_parses_on_such_a_platform(listed_modes):
+    custom = ["--update-weight-transfer-mode", "custom", "--custom-weight-transfer-protocol-path", "test:protocol"]
+    with function_registry.temporary("test:protocol", WeightTransferProtocol):
+        parse_fsdp_test_config(*custom)
+
+
+def test_a_class_named_through_the_custom_path_is_not_checked_against_the_platform_s_list(listed_modes):
+    """Also when it is one of miles' own protocol classes: the check reads the mode, not the class."""
+    p2p = "miles.backends.training_utils.weight_update.protocols.p2p.UpdateWeightP2P"
+    assert "p2p" not in listed_modes
+    validate_platform_args(_args(update_weight_transfer_mode="custom", custom_weight_transfer_protocol_path=p2p))
+    parse_fsdp_test_config("--update-weight-transfer-mode", "custom", "--custom-weight-transfer-protocol-path", p2p)
+
+
+def test_cuda_takes_a_custom_protocol_class_as_before():
+    validate_platform_args(_args(update_weight_transfer_mode="custom"))

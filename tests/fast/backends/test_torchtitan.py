@@ -23,6 +23,7 @@ from miles.backends.torchtitan_utils import parallel as tp
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
 from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement, checkpoint_towers
+from miles.platforms.neuron import NeuronPlatform
 from miles.platforms.xpu import XpuPlatform
 from miles.utils.arguments import parse_args_and_get_parser
 from miles.utils.hf_utils.weight_mapping import HfWeightMapping
@@ -313,6 +314,26 @@ def test_xpu_weights_reach_disaggregated_engines_by_broadcast_or_http_lora_only(
         validate_torchtitan_args(_args(**unsupported))
     validate_torchtitan_args(_args(update_weight_transfer_mode="broadcast"))
     validate_torchtitan_args(_args(update_weight_transfer_mode="http-lora"))
+
+
+@pytest.fixture
+def on_neuron(monkeypatch):
+    """The process platform takes NeuronPlatform's facts."""
+    for fact in _PLATFORM_FACTS:
+        monkeypatch.setattr(platforms.current_platform, fact, getattr(NeuronPlatform, fact))
+
+
+@pytest.mark.parametrize("platform", ["on_tpu", "on_neuron", "on_xpu"])
+def test_a_custom_protocol_class_passes_every_platform_s_transfer_mode_list(monkeypatch, request, platform):
+    """A platform lists the built-in modes its engines take; a class from outside miles validates itself."""
+    request.getfixturevalue(platform)
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    validate_torchtitan_args(_args(update_weight_transfer_mode="custom"))
+    # p2p is in none of the three lists: a built-in mode outside the list is still refused, and so is colocate
+    with pytest.raises(ValueError, match="got 'p2p'"):
+        validate_torchtitan_args(_args(update_weight_transfer_mode="p2p"))
+    with pytest.raises(ValueError, match="got 'custom' with --colocate"):
+        validate_torchtitan_args(_args(update_weight_transfer_mode="custom", colocate=True))
 
 
 def test_xpu_validation_ignores_the_static_shape_limits(monkeypatch, on_xpu):
