@@ -60,6 +60,9 @@ def _args(tmp_path, **overrides) -> SimpleNamespace:
         debug_exit_after_rollout=None,
         start_rollout_id=0,
         run_uuid="run",
+        lora_rank=0,
+        lora_adapter_path=None,
+        debug_rollout_only=False,
         save_hf=None,
         hf_checkpoint=None,
         save_engine_weights_format="hf",
@@ -118,6 +121,14 @@ class TestSaveOwner:
 
 
 class TestCommitPoint:
+    async def test_a_lora_step_without_adapter_state_never_commits(self, tmp_path):
+        args = _args(tmp_path, lora_rank=2)
+        committer, _ = _committer(args, FakeTrainer(), async_save=False)
+
+        with pytest.raises(ValueError, match="missing LoRA checkpoint files"):
+            await committer.after_train(0)
+        assert committed_steps(args.save) == []
+
     async def test_the_attempt_is_made_durable_before_its_manifest(self, tmp_path, monkeypatch):
         """The manifest records the files as complete; a power loss must not keep it and lose them."""
         events = []

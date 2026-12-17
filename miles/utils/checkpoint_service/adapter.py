@@ -1,0 +1,57 @@
+"""Single-LoRA RL checkpoints use a committed adapter link locally and a plain directory remotely."""
+
+from collections.abc import Iterator
+from pathlib import Path
+
+from miles.backends.training_utils.checkpoint.adapter.adapter_dir import TRAINING_STATE_FILENAME, read_training_state
+from miles.backends.training_utils.checkpoint.adapter.adapter_state import ADAPTER_STATE_DIRNAME
+from miles.backends.training_utils.checkpoint.adapter.commit import resolve_adapter_dir
+from miles.backends.training_utils.checkpoint.adapter.parametrization import PARAMETRIZATION_FILENAME
+
+
+def adapter_path(root: Path, step: int) -> Path:
+    return root / f"iter_{step:07d}" / "adapter"
+
+
+def _resolve_adapter_storage(root: Path, step: int, files: list[dict]) -> Path:
+    adapter = adapter_path(root, step)
+    physical = adapter
+    if adapter.is_symlink():
+        committed = resolve_adapter_dir(adapter.parent, adapter.name, tenant=None)
+        if committed is None or committed.path.is_symlink():
+            raise ValueError(f"{adapter} does not point to a committed adapter directory")
+        physical = committed.path
+    prefix = physical.relative_to(root).as_posix() + "/"
+    members = {entry["path"].removeprefix(prefix) for entry in files if entry["path"].startswith(prefix)}
+    required = {TRAINING_STATE_FILENAME, PARAMETRIZATION_FILENAME, f"{ADAPTER_STATE_DIRNAME}/.metadata"}
+    if missing := required - members:
+        raise ValueError(f"Step {step} is missing LoRA checkpoint files for {adapter}: {sorted(missing)}")
+    state = read_training_state(physical)
+    if state is None or state.get("iteration") != step:
+        raise ValueError(f"The training state of {adapter} does not match checkpoint step {step}")
+    return physical
+
+
+def resolve_rl_adapter(root: Path, step: int, files: list[dict]) -> Path:
+    """Keep the public name: the rollout loader recognizes iter_N/adapter and reads rollout/N beside iter_N."""
+    _resolve_adapter_storage(root, step, files)
+    return adapter_path(root, step)
+
+
+def iter_upload_files(root: Path, step: int, files: list[dict]) -> Iterator[tuple[dict, Path]]:
+    """Pair remote entries with the original files. Never upload through a mutable link."""
+    adapter = adapter_path(root, step)
+    hidden = f"{adapter.parent.name}/.adapter."
+    if not adapter.is_symlink() and not any(entry["path"].startswith(hidden) for entry in files):
+        for entry in files:
+            yield entry, root / entry["path"]
+        return
+
+    physical = _resolve_adapter_storage(root, step, files)
+    for entry in files:
+        path = root / entry["path"]
+        if path.is_relative_to(physical):
+            public = adapter / path.relative_to(physical)
+            yield {**entry, "path": public.relative_to(root).as_posix()}, path
+        elif not entry["path"].startswith(hidden):
+            yield entry, path

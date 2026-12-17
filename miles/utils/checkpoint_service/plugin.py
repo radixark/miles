@@ -4,12 +4,15 @@ step exists once its manifest is committed (miles.utils.checkpoint_service.manif
 
 import logging
 from argparse import Namespace
+from pathlib import Path
 
 from miles.ray.checkpointer import CheckpointerContext
 from miles.utils.args.component_orchestrator import LoadRequest
 from miles.utils.args.schema import A, Arg, BaseConfig
+from miles.utils.checkpoint_service.adapter import adapter_path, resolve_rl_adapter
 from miles.utils.checkpoint_service.committer import CheckpointCommitter
 from miles.utils.checkpoint_service.manifest import (
+    CommittedAttempt,
     compute_attempt_dir,
     compute_step_dir,
     find_damaged_files,
@@ -21,7 +24,6 @@ from miles.utils.checkpoint_service.upload.object_store import (
     is_remote_uri,
     split_uri,
 )
-from miles.utils.lora.utils import is_lora_enabled
 from miles.utils.workers.types import ClusterBackend, DeployComponent
 
 logger = logging.getLogger(__name__)
@@ -56,13 +58,13 @@ class CheckpointServiceConfig(BaseConfig):
     ] = 1800
     load_download_dir: A[
         str | None,
-        Arg(help="Local directory a remote --load (s3:// or gs://) downloads its committed step into."),
+        Arg(help="Download a remote --load or --lora-adapter-path (s3:// or gs://) into this directory."),
     ] = None
     load_download_range_concurrency: A[
         int | None,
         Arg(
             help=(
-                "Concurrent byte-range GET streams shared across files when downloading an s3:// --load "
+                "Concurrent byte-range GET streams shared across files when downloading an S3 checkpoint "
                 f"(default: {DEFAULT_DOWNLOAD_RANGE_CONCURRENCY})."
             )
         ),
@@ -77,8 +79,8 @@ def create_checkpointer(args: Namespace, context: CheckpointerContext) -> Checkp
 
 
 def prepare_args(args: Namespace) -> None:
-    """Refuse options that save outside a step's attempt directory or that this service does not run, then download
-    a remote --load, so resolve_load sees a local directory."""
+    """Refuse options that save outside a step's attempt directory or that this service does not run, then resolve
+    remote checkpoints and adapter roots before the trainer reads its arguments."""
     for flag, path in (("--save", args.save), ("--critic-save", args.critic_save)):
         if is_remote_uri(path):
             raise ValueError(
@@ -101,7 +103,7 @@ def prepare_args(args: Namespace) -> None:
             "before it commits. Read committed steps from <save>/_manifests instead."
         )
     _validate_checkpoint_upload_args(args)
-    _download_remote_load(args)
+    _prepare_load(args)
 
 
 def resolve_load(request: LoadRequest) -> LoadRequest:
@@ -110,6 +112,13 @@ def resolve_load(request: LoadRequest) -> LoadRequest:
     committed = resolve_committed_attempt(request.load, step=request.ckpt_step)
     if committed is None:
         return request
+    resolved = _resolve_attempt_roots(request, committed)
+    if adapter_path(Path(resolved.load), committed.step).is_dir():
+        raise ValueError(f"Step {committed.step} of {request.load} is a LoRA checkpoint. Use --lora-adapter-path.")
+    return resolved
+
+
+def _resolve_attempt_roots(request: LoadRequest, committed: CommittedAttempt) -> LoadRequest:
     roots = {"save": request.load}
     if request.critic_load is not None:
         # critic step dir present: a missing attempt is damage
@@ -133,7 +142,7 @@ def resolve_load(request: LoadRequest) -> LoadRequest:
         label: str(compute_attempt_dir(root, step=committed.step, attempt=committed.attempt))
         for label, root in roots.items()
     }
-    logger.info(f"Resuming from committed step {committed.step}: --load {attempt_dirs['save']}")
+    logger.info(f"Resuming from committed step {committed.step} at {attempt_dirs['save']}")
     return request.model_copy(
         update={"load": attempt_dirs["save"], "critic_load": attempt_dirs.get("critic_save", request.critic_load)}
     )
@@ -149,31 +158,47 @@ def _validate_checkpoint_upload_args(args: Namespace) -> None:
     if args.save is None:
         raise ValueError("--save-upload-uri uploads the steps committed under --save: set --save.")
     split_uri(args.save_upload_uri)
-    if is_lora_enabled(args):
-        raise ValueError(
-            "--save-upload-uri does not upload LoRA checkpoints yet: their iter_N/adapter is a symlink, which the "
-            "manifest does not record, so a resumed run would not find the adapter."
-        )
     if args.save_upload_max_lag_hours is not None and args.save_upload_max_lag_hours <= 0:
         raise ValueError(f"--save-upload-max-lag-hours must be positive, got {args.save_upload_max_lag_hours}.")
     if args.save_upload_drain_timeout_s < 0:
         raise ValueError(f"--save-upload-drain-timeout-s must be >= 0, got {args.save_upload_drain_timeout_s}.")
 
 
-def _download_remote_load(args: Namespace) -> None:
-    if is_remote_uri(args.load):
+def _prepare_load(args: Namespace) -> None:
+    adapter = args.lora_adapter_path
+    remote_adapter = is_remote_uri(adapter)
+    if remote_adapter and is_remote_uri(args.load):
+        raise ValueError("A remote --lora-adapter-path needs a local base model. Download --load separately.")
+    if remote_adapter or is_remote_uri(args.load):
+        source = "--lora-adapter-path" if remote_adapter else "--load"
         if DeployComponent(args.deploy_component).is_split():
             raise ValueError(
-                f"--load {args.load} is remote, and --deploy-component {args.deploy_component} splits the run into "
-                "deployments that each parse these arguments, so each would pick and download its own step. "
-                "Download the step once and pass its local directory as --load."
+                f"{source} is remote, and --deploy-component {args.deploy_component} splits the run into "
+                "deployments that each parse these arguments. Download the step once and pass its local path."
             )
         if ClusterBackend(args.cluster_backend) is ClusterBackend.KUBERNETES:
             raise ValueError(
-                f"--load {args.load} is remote, and a Kubernetes launcher parses these arguments on its own machine, "
-                "so it would download the step there. Download the step once and pass its local directory as --load."
+                f"{source} is remote, and a Kubernetes launcher would download the step on its own machine. "
+                "Download the step once and pass its local path."
             )
-    resolve_remote_load(args)
+    if adapter is not None and not remote_adapter:
+        _resolve_local_adapter(args, adapter)
+    resolve_remote_load(args, adapter_uri=adapter if remote_adapter else None)
+
+
+def _resolve_local_adapter(args: Namespace, adapter: str) -> None:
+    # A direct adapter path (including a PEFT warm start) leaves --ckpt-step with the base model.
+    step = vars(args).get("ckpt_step")
+    committed = resolve_committed_attempt(adapter, step=step)
+    if committed is None:
+        return
+    request = LoadRequest(load=adapter, critic_load=args.critic_load, ckpt_step=step)
+    resolved = _resolve_attempt_roots(request, committed)
+    args.lora_adapter_path = str(
+        resolve_rl_adapter(Path(resolved.load), committed.step, committed.files.get("save", []))
+    )
+    args.critic_load = resolved.critic_load
+    args.ckpt_step = None  # the adapter consumed the step, the frozen base has its own iteration
 
 
 create_checkpointer.config_class = CheckpointServiceConfig

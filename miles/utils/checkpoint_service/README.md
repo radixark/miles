@@ -19,8 +19,8 @@ Its own flags exist only when it is selected:
 | `--save-upload-max-lag-hours H` | off | Stop the run once the oldest step not yet uploaded is older than this. |
 | `--save-upload-drain-timeout-s S` | 1800 | How long the last rollout waits for queued uploads. |
 | `--save-upload-allow-user-credentials` | off | Allow SSO or long-term user credentials instead of a workload identity. |
-| `--load-download-dir DIR` | – | Where a remote `--load` downloads its committed step. |
-| `--load-download-range-concurrency N` | 32 | Concurrent byte-range GET streams shared across files for an `s3://` `--load`. |
+| `--load-download-dir DIR` | – | Where a remote `--load` or `--lora-adapter-path` downloads its committed step. |
+| `--load-download-range-concurrency N` | 32 | Concurrent byte-range GET streams shared across files for an S3 download. |
 
 It reuses `--save-interval`, `--save-trigger-sentinel`, `--keep-recent-checkpoints`,
 `--keep-checkpoint-every`, `--save-finalize-timeout-s`, `--save-engine-weights-interval` and
@@ -84,6 +84,27 @@ or at the next remote prune for a step pinned later; deleting the local pin does
 remove the remote pin by hand to let the step be pruned there. Real `iter_*` directories left by a run
 from before manifests stay until removed by hand.
 
+## Single-adapter LoRA training
+
+Use the same save and upload flags as for full training. Keep the original frozen base and
+matching LoRA rank and targets. To resume, pass the service root as `--lora-adapter-path`.
+For example, add these flags to the original training command with the service enabled.
+
+```bash
+--lora-adapter-path s3://bucket/run --load-download-dir /ckpt/downloads
+```
+
+For a local resume, use `--lora-adapter-path /ckpt/run` without the download flags. A service
+root selects the newest committed step or, on Megatron, the one named by `--ckpt-step`.
+The selector applies to the adapter only. A direct adapter path keeps its usual behavior.
+
+The trainer reads `iter_N/adapter` and the rollout loader reads the same step's `rollout/N`.
+The local adapter link stays in place. The uploader stores its target as a plain
+`iter_N/adapter/` directory, including the training state, distributed adapter weights,
+optimizer state when saved, and the PEFT export when available. The frozen base stays
+separate. Keep `--load` local when downloading an adapter. The remote resume restrictions
+below also apply to adapters. Multi-LoRA uses the Tinker gateway for checkpointing.
+
 ## Engine weights for an eval service
 
 With `--save-engine-weights-interval N` (a multiple of `--save-interval` and
@@ -103,8 +124,8 @@ transfer protocol writes itself (its `engine_weights_formats`), and the manifest
 `model.format`.
 
 The step commits once the trainer parts and the export are both done. A failed export loses only
-that part: the step commits with `"engine_weights": "failed"` and the error in its manifest. LoRA
-runs are refused and `--hf-checkpoint` must be a local directory.
+that part: the step commits with `"engine_weights": "failed"` and the error in its manifest. Engine
+weights export remains unavailable for LoRA. For other runs, `--hf-checkpoint` must be a local directory.
 
 An eval service:
 

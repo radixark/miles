@@ -1,4 +1,4 @@
-"""Resume from a remote --load: download one committed step, verified, into --load-download-dir."""
+"""Download one verified model or adapter checkpoint into --load-download-dir."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from miles.utils.checkpoint_service.adapter import adapter_path, resolve_rl_adapter
 from miles.utils.checkpoint_service.manifest import step_name
 from miles.utils.checkpoint_service.upload.object_store import (
     ObjectStore,
@@ -37,47 +38,61 @@ class StepVerificationError(Exception):
     pass
 
 
-def resolve_remote_load(args) -> None:
-    """Replace a remote --load with the local copy of its newest committed step, or the one --ckpt-step names.
-
-    The step lands in ``<--load-download-dir>/step_NNNNNNNNN/<part root label>``; --load (and --critic-load, when
-    the step has a critic part) then name plain checkpoint roots."""
-    if not is_remote_uri(args.load):
+def resolve_remote_load(args, *, adapter_uri: str | None = None) -> None:
+    """Download one verified step, preserving the frozen base's --load when resuming an adapter."""
+    uri = adapter_uri or args.load
+    source = "--lora-adapter-path" if adapter_uri else "--load"
+    if not is_remote_uri(uri):
         if args.load_download_dir is not None:
-            raise ValueError("--load-download-dir is only used with a remote --load (s3:// or gs://).")
+            raise ValueError(
+                "--load-download-dir is only used with a remote --load or --lora-adapter-path (s3:// or gs://)."
+            )
         if args.load_download_range_concurrency is not None:
-            raise ValueError("--load-download-range-concurrency is only used with an s3:// --load.")
+            raise ValueError(
+                "--load-download-range-concurrency is only used with an s3:// --load or --lora-adapter-path."
+            )
         return
     if args.load_download_dir is None:
-        raise ValueError(f"--load {args.load} is remote: set --load-download-dir to a directory to download it into.")
+        raise ValueError(f"{source} {uri} is remote: set --load-download-dir to a directory to download it into.")
     if args.load_download_range_concurrency is not None:
         validate_download_range_concurrency(
-            args.load_download_range_concurrency, uri=args.load, name="--load-download-range-concurrency"
+            args.load_download_range_concurrency, uri=uri, name="--load-download-range-concurrency"
         )
     if args.critic_load is not None:
-        raise ValueError("With a remote --load, the critic is restored from the same step; do not set --critic-load.")
+        raise ValueError(
+            f"With a remote {source}, the critic is restored from the same step; do not set --critic-load."
+        )
     for flag, save_root in (("--save", args.save), ("--critic-save", args.critic_save)):
         if save_root is not None and Path(args.load_download_dir).resolve().is_relative_to(Path(save_root).resolve()):
             raise ValueError(
                 f"--load-download-dir {args.load_download_dir} is inside {flag} {save_root}: the first commit "
                 f"removes its step directories, which have no manifest there. Download outside {flag}."
             )
-    store = open_object_store(
-        args.load, retrier=Retrier(), download_range_concurrency=args.load_download_range_concurrency
-    )
+    store = open_object_store(uri, retrier=Retrier(), download_range_concurrency=args.load_download_range_concurrency)
     # only Megatron registers --ckpt-step
     requested_step = vars(args).get("ckpt_step")
-    uploads_back = args.save_upload_uri is not None and args.save_upload_uri.rstrip("/") == args.load.rstrip("/")
+    uploads_back = args.save_upload_uri is not None and args.save_upload_uri.rstrip("/") == uri.rstrip("/")
     if uploads_back and requested_step is not None:
-        _refuse_saving_newer_steps_again(store, uri=args.load, step=requested_step)  # before a long download
+        _refuse_saving_newer_steps_again(store, uri=uri, step=requested_step)  # before a long download
     step, step_dir, rejected = download_committed_step(
         store, download_dir=Path(args.load_download_dir), step=requested_step
     )
-    if uploads_back:
-        _prepare_to_upload_after(store, uri=args.load, step=step, rejected=rejected)
     files_by_label = json.loads((step_dir / _REMOTE_MANIFEST_FILENAME).read_text())["files"]
-    logger.info(f"Resuming from {args.load}: downloaded into {step_dir}")
-    args.load = str(step_dir / "save")
+    root = step_dir / "save"
+    if adapter_uri:
+        adapter = resolve_rl_adapter(root, step, files_by_label["save"])
+    elif adapter_path(root, step).is_dir():
+        raise ValueError(
+            f"Step {step} of {uri} is a LoRA checkpoint. Pass it as --lora-adapter-path instead of --load."
+        )
+    if uploads_back:
+        _prepare_to_upload_after(store, uri=uri, step=step, rejected=rejected)
+    logger.info(f"Resuming from {uri}: downloaded into {step_dir}")
+    if adapter_uri:
+        args.lora_adapter_path = str(adapter)
+        args.ckpt_step = None
+    else:
+        args.load = str(root)
     if "critic_save" in files_by_label:
         args.critic_load = str(step_dir / "critic_save")
 

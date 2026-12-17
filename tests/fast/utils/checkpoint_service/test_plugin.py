@@ -1,7 +1,10 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
+from tests.fast.backends.training_utils.checkpoint.adapter.test_adapter_dir import RUN, TARGETS, FakeMembers
 from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
 from tests.fast.utils.checkpoint_service.upload.upload_fixtures import (
     FakeObjectStore,
@@ -9,8 +12,15 @@ from tests.fast.utils.checkpoint_service.upload.upload_fixtures import (
     make_uploader,
 )
 
+from miles.backends.training_utils.checkpoint.adapter.adapter_dir import (
+    load_adapter_source,
+    read_training_state,
+    save_adapter_dir,
+)
+from miles.backends.training_utils.checkpoint.adapter.commit import commit_adapter_dir
+from miles.ray.placement_group import _resumed_checkpoint_root
 from miles.utils.args.component_orchestrator import LoadRequest
-from miles.utils.checkpoint_service.manifest import commit_step
+from miles.utils.checkpoint_service.manifest import commit_step, compute_attempt_dir, list_attempt_files
 from miles.utils.checkpoint_service.plugin import prepare_args, resolve_load
 from miles.utils.checkpoint_service.upload import download as checkpoint_download
 
@@ -233,7 +243,6 @@ class TestUploadArgs:
             ({"save_upload_uri": "s3://bucket/run", "save": None}, "set --save"),
             ({"save_upload_uri": "s3://bucket/run", "save_upload_max_lag_hours": 0}, "must be positive"),
             ({"save_upload_uri": "s3://bucket/run", "save_upload_drain_timeout_s": -1}, "must be >= 0"),
-            ({"save_upload_uri": "s3://bucket/run", "lora_rank": 8}, "does not upload LoRA checkpoints"),
         ],
     )
     def test_upload_flags_are_checked_before_the_run_starts(self, overrides, message):
@@ -251,3 +260,115 @@ class TestUploadArgs:
         """The launcher, or every split deployment, would download the step where no trainer reads it."""
         with pytest.raises(ValueError, match=message):
             prepare_args(_validation_args(load="s3://bucket/run", load_download_dir="/tmp/dl", **overrides))
+
+
+def _commit_adapter(save, step):
+    attempt = compute_attempt_dir(save, step=step, attempt="run-0")
+    iteration = attempt / f"iter_{step:07d}"
+    state = {
+        "iteration": step,
+        "first_rollout": 0,
+        "weight_version": step + 1,
+        "opt_param_scheduler": {"num_steps": 9},
+    }
+    written = save_adapter_dir(iteration, "adapter", FakeMembers(), 0, RUN, tenant_digest=None, training_state=state)
+    commit_adapter_dir(iteration, "adapter", written, overwrite=True)
+    rollout = attempt / "rollout" / str(step)
+    rollout.mkdir(parents=True)
+    (rollout / "state.pt").write_bytes(b"rollout")
+    commit_step(
+        save,
+        step=step,
+        attempt="run-0",
+        run_uuid="run",
+        parts=["actor", "rollout"],
+        files={"save": list_attempt_files(save, step=step, attempt="run-0")},
+    )
+    return iteration / "adapter", state
+
+
+@pytest.mark.parametrize("uri", ["s3://bucket/run", "gs://bucket/run"])
+def test_lora_upload_restores_adapter_optimizer_and_rollout_without_replacing_the_base(tmp_path, monkeypatch, uri):
+    save = tmp_path / "save"
+    prepare_args(_validation_args(train_backend="megatron", lora_rank=2, save=str(save), save_upload_uri=uri))
+    adapter, state = _commit_adapter(save, 0)
+    store = FakeObjectStore()
+    uploader, _ = make_uploader(save, store)
+    uploader.start()
+    assert uploader.drain(timeout_s=10)
+    assert adapter.is_symlink()
+    assert not any("/.adapter." in key for key in store.objects)
+    monkeypatch.setattr(checkpoint_download, "open_object_store", lambda *a, **kw: store)
+    args = _validation_args(
+        train_backend="megatron",
+        lora_rank=2,
+        load="/base",
+        lora_adapter_path=uri,
+        load_download_dir=str(tmp_path / "dl"),
+        ckpt_step=0,
+        debug_disable_optimizer=False,
+    )
+    prepare_args(args)
+
+    assert args.load == "/base" and args.ckpt_step is None
+    restored = Path(args.lora_adapter_path)
+    assert restored == tmp_path / "dl/step_000000000/save/iter_0000000/adapter"
+    assert not restored.is_symlink() and read_training_state(restored) == state
+    rollout_root = Path(_resumed_checkpoint_root(args, 0))
+    assert (rollout_root / "rollout/0/state.pt").read_bytes() == b"rollout"
+    members = FakeMembers()
+    load_adapter_source(restored, members, 0, RUN, TARGETS, load_optimizer=True)
+    expected = members.export_adapter_state(0)
+    assert members.imported.step == expected.step
+    for suffix, tensors in expected.tensors_by_suffix().items():
+        actual = members.imported.tensors_by_suffix()[suffix]
+        assert all(torch.equal(a, b) for a, b in zip(actual, tensors, strict=True))
+
+
+def test_local_adapter_selection_verifies_the_committed_attempt_without_legacy_links(tmp_path):
+    adapter, _ = _commit_adapter(tmp_path, 3)
+    latest, _ = _commit_adapter(tmp_path, 7)
+    args = _validation_args(lora_adapter_path=str(tmp_path), load="/base", ckpt_step=3)
+    prepare_args(args)
+    assert args.lora_adapter_path == str(adapter) and args.ckpt_step is None
+    args = _validation_args(lora_adapter_path=str(tmp_path))
+    prepare_args(args)
+    assert args.lora_adapter_path == str(latest)
+    with pytest.raises(ValueError, match="--lora-adapter-path"):
+        resolve_load(_request(tmp_path))
+    (latest / "training_state.json").unlink()
+    with pytest.raises(ValueError, match="missing or truncated"):
+        prepare_args(_validation_args(lora_adapter_path=str(tmp_path)))
+
+
+def test_a_retargeted_adapter_cannot_upload_or_resume_uncommitted_files(tmp_path):
+    adapter, _ = _commit_adapter(tmp_path, 1)
+    adapter.unlink()
+    adapter.symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="did not write"):
+        prepare_args(_validation_args(lora_adapter_path=str(tmp_path)))
+    store = FakeObjectStore()
+    uploader, _ = make_uploader(tmp_path, store)
+    uploader.start()
+    assert uploader.drain(timeout_s=10)
+    assert not store.objects
+
+
+def test_a_direct_adapter_path_leaves_the_base_step_alone(tmp_path):
+    args = _validation_args(lora_adapter_path=str(tmp_path), load="/base", ckpt_step=4)
+    prepare_args(args)
+    assert args.lora_adapter_path == str(tmp_path) and args.ckpt_step == 4
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"load": "s3://bucket/base"}, "local base model"),
+        ({"cluster_backend": "kubernetes"}, "Kubernetes launcher"),
+        ({"deploy_component": "trainer"}, "splits the run"),
+        ({}, "--load-download-dir"),
+    ],
+)
+def test_unsupported_remote_adapter_loads_fail_before_download(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        prepare_args(_validation_args(lora_adapter_path="s3://bucket/run", **overrides))
