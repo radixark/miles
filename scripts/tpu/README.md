@@ -142,6 +142,21 @@ python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --rollout-fp8 --train-fp8 -
   in BF16) with 0.163 s ICI engine weight reloads (zero `direct_compile` recompiles), and `train/train_rollout_kl`
   stays at 0.0027-0.0042 (`abs_diff` 0.025-0.036).
 
+## Score centering
+
+`--score-centering` on both commands trains with score centering (`examples/infra_features/score_centering`):
+
+```bash
+python3 scripts/tpu/run_qwen3_4b_torchtitan.py sglang --score-centering
+python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --score-centering --recipe full
+```
+
+- `sglang` enables FP32 logits with `--enable-fp32-lm-head`. If an external engine does not report
+  `enable_fp32_lm_head=true` in `/server_info`, `train` logs a warning and continues. The model configuration
+  can also enable FP32 logits.
+- `train` passes `--loss-type score_centering --rollout-top-logprobs-num 128` and skips `--compile-warmup`, which
+  refuses rollout top-k log-probs, so a cold first step compiles its passes.
+
 ## Notes
 
 - **Restart sglang with every training run.** Trainer rank 0 hosts the slice's TPU controller, so when a
