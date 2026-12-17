@@ -26,14 +26,15 @@ class Stage:
 
     @contextmanager
     def resident(self, masters, device):
-        # The handles belong only to this stage graph, never to the optimizer.
+        # A tied handle must regain its original dtype before another stage borrows it.
+        placeholders = [handle.detach() for handle in self.weights.values()]
         try:
             for handle, master in zip(self.weights.values(), masters, strict=True):
                 handle.data = master.detach().to(self.compute_dtype or handle.dtype).to(device)
             yield
         finally:
-            for handle in self.weights.values():
-                handle.data = torch.empty(0, dtype=handle.dtype, device="cpu")
+            for handle, placeholder in zip(self.weights.values(), placeholders, strict=True):
+                handle.data = placeholder
 
 
 class _Replay(torch.autograd.Function):
