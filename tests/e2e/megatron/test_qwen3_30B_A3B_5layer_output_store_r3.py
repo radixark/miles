@@ -4,7 +4,7 @@ Two three-rollout runs differ only in --use-output-store: a 5-layer Qwen3-30B-A3
 (DP 2 x CP 3) and served by two one-GPU SGLang engines. Deterministic inference with fixed per-sample seeds and
 one running request per engine makes both runs generate the same tokens, and --lr 0 keeps the weights, so every
 rollout does. --save-debug-train-data keeps rollout_routed_experts as routing replay consumed it on each rank;
-every sample must come back with the same tokens and a byte-identical R3 on each CP rank of its DP shard.
+every trained sample must come back with the same tokens and a byte-identical R3 on each CP rank of its DP shard.
 """
 
 import os
@@ -80,4 +80,4 @@ if __name__ == "__main__":
         os.environ.pop(proxy_var, None)
     execute("inline")
     execute("store")
-    assert_same_trainer_r3(DUMP_DIR, cp_size=CP_SIZE, num_samples=NUM_ROLLOUT * SAMPLES_PER_ROLLOUT)
+    assert_same_trainer_r3(DUMP_DIR, cp_size=CP_SIZE, num_rollout=NUM_ROLLOUT)

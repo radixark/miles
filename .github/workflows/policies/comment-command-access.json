@@ -65,6 +65,7 @@
         "run-ci-weight-update",
         "run-on-blackwell",
         "run-on-hopper",
+        "run-on-kubernetes",
         "run-on-ray"
       ]
     },

@@ -37,8 +37,14 @@ def train_token_rows(
 ) -> list[TrainTokens]:
     max_seq_lens = rollout_data.get("max_seq_lens")
     truncated = rollout_data.get("truncated")
+    # score-only micro-batches come last and are never trained on
+    num_score_only = rollout_data.get("num_score_only_microbatches", 0)
+    score_only_micro_batches = rollout_data["micro_batch_indices"][-num_score_only:] if num_score_only else []
+    score_only_rows = {i for micro_batch in score_only_micro_batches for i in micro_batch}
     rows = []
     for i, sample_index in enumerate(rollout_data["sample_indices"]):
+        if i in score_only_rows:
+            continue
         total_length = int(rollout_data["total_lengths"][i])
         response_length = int(rollout_data["response_lengths"][i])
         positions = response_positions(

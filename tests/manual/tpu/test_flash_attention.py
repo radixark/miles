@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 torch_tpu = pytest.importorskip("torch_tpu")
 
-from miles.kernels.tpu.flash_attention import flash_attention  # noqa: E402
+from miles.kernels.tpu.flash_attention import flash_attention, sliding_window_flash_attention  # noqa: E402
 
 # segments of 1500, 1300 and 900 tokens, then a 396-token padding tail: most cross a 1024-token kernel block
 _SEGMENT_LENGTHS = [1500, 1300, 900, 396]
@@ -22,16 +22,23 @@ def _errors(out, grads, ref, ref_grads):
     ]
 
 
+# gpt-oss slides 128-token windows over 64-dim heads, Gemma 4 1024-token windows over 256-dim heads
+@pytest.mark.parametrize(
+    "window_size, head_dim", [(None, 128), (128, 64), (1024, 256)], ids=["causal", "window-128", "window-1024"]
+)
 @pytest.mark.parametrize("scale", [None, 0.05], ids=["default-scale", "custom-scale"])
-def test_matches_dense_causal_attention_within_each_segment(scale):
+def test_matches_dense_causal_attention_within_each_segment(scale, window_size, head_dim):
     device = torch.device("tpu")
     positions = torch.cat([torch.arange(n) for n in _SEGMENT_LENGTHS])
     seq_len = positions.shape[0]
     segment_ids = (torch.arange(seq_len) - positions).to(torch.int32).unsqueeze(0)
-    mask = (segment_ids[:, :, None] == segment_ids[:, None, :]) & torch.ones(seq_len, seq_len, dtype=torch.bool).tril()
+    distance = torch.arange(seq_len)[:, None] - torch.arange(seq_len)[None, :]
+    in_window = (distance >= 0) & (distance < (seq_len if window_size is None else window_size))
+    mask = (segment_ids[:, :, None] == segment_ids[:, None, :]) & in_window
+    attention = flash_attention if window_size is None else sliding_window_flash_attention(window_size)
     torch.manual_seed(0)
-    q, grad_out = torch.randn(1, 8, seq_len, 128), torch.randn(1, 8, seq_len, 128)
-    k, v = torch.randn(1, 2, seq_len, 128), torch.randn(1, 2, seq_len, 128)
+    q, grad_out = torch.randn(1, 8, seq_len, head_dim), torch.randn(1, 8, seq_len, head_dim)
+    k, v = torch.randn(1, 2, seq_len, head_dim), torch.randn(1, 2, seq_len, head_dim)
 
     ref_inputs = [t.double().requires_grad_() for t in (q, k, v)]
     ref = F.scaled_dot_product_attention(*ref_inputs, attn_mask=mask.unsqueeze(1), enable_gqa=True, scale=scale)
@@ -46,7 +53,7 @@ def test_matches_dense_causal_attention_within_each_segment(scale):
 
     kernel = run(
         torch.compile(
-            lambda q, k, v: flash_attention(q, k, v, segment_ids=segment_ids.to(device), scale=scale),
+            lambda q, k, v: attention(q, k, v, segment_ids=segment_ids.to(device), scale=scale),
             backend="tpu",
             fullgraph=True,
         )

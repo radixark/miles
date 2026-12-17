@@ -73,3 +73,21 @@ class TestTypedRewardHooks:
         with function_registry.temporary("test86.typed", typed_reward):
             with pytest.raises(ValueError, match="its own config"):
                 await async_rm(args, sample)
+
+
+async def test_a_sample_naming_rule_based_rm_is_graded_by_its_rm_type_instead_of_the_run_hook() -> None:
+    """An eval dataset sets custom_rm_path to rule_based_rm to keep math grading under a run-wide reward hook."""
+    args = ImmutableNamespace(custom_rm_path=_hook("test.run_hook"), rm_type=None)
+    sample = Sample(
+        prompt="input",
+        response="The answer is \\boxed{4}.",
+        label="4",
+        metadata={"rm_type": "math"},
+        reward_spec=RewardSpec(custom_rm_path="miles.rollout.rm_hub.rule_based_rm"),
+    )
+
+    async def run_hook(view: ImmutableNamespace, value: Sample) -> float:
+        raise AssertionError("the run hook must not grade this sample")
+
+    with function_registry.temporary("test.run_hook", run_hook):
+        assert await async_rm(args, sample) == 1

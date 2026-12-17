@@ -85,6 +85,21 @@ def is_lora_model(model: Sequence[torch.nn.Module]) -> bool:
     return model[0].lora_attached
 
 
+def freeze_router_expert_bias(model: Sequence[torch.nn.Module]) -> None:
+    """Exclude every MoE router from Megatron's per-step expert-bias update: the adapter does not carry
+    the bias, so the rollout engine keeps routing with the checkpoint's."""
+    routers = [
+        module
+        for chunk in model
+        for module in chunk.modules()
+        if getattr(module, "expert_bias", None) is not None  # config-access-exempt: only MoE routers own expert_bias
+    ]
+    for router in routers:
+        router.frozen_expert_bias = True
+    if routers:
+        logger.info(f"[lora] froze the expert bias of {len(routers)} MoE routers: adapters do not export it")
+
+
 def adapter_named_parameters(model: Sequence[torch.nn.Module]) -> list[dict[str, torch.nn.Parameter]]:
     """Every adapter parameter of each model chunk, found by the module that owns it: a native adapter,
     or what a Bridge ``AdapterWrapper`` holds besides the base module it wraps.
@@ -157,6 +172,22 @@ def patch_param_grad_buffer_for_colocate_mode_lora() -> None:
 
     _ParamAndGradBuffer.__init__ = _patched_init
     logger.info("Patched _ParamAndGradBuffer.__init__ for LoRA colocate mode (disable cpu backup)")
+
+
+def keep_adapter_params_resident(model: Sequence[torch.nn.Module]) -> None:
+    """Move the adapter params out of the memory saver's "default" region.
+
+    Without the distributed optimizer DDP keeps no param buffer, so the adapter params stay
+    in the allocations they were created in, which sleep() pauses with the frozen base; the
+    weight sync then reads them from unmapped GPU memory. The distributed optimizer's param
+    buffer already lives in the unpaused "param_buffer" region.
+    """
+    from torch_memory_saver import torch_memory_saver
+
+    with torch_memory_saver.region(tag="lora_adapter", enable_cpu_backup=False):
+        for params in adapter_named_parameters(model):
+            for param in params.values():
+                param.data = param.data.clone()
 
 
 # ---------------------------------------------------------------------------

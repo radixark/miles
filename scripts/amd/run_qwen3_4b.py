@@ -58,8 +58,6 @@ def execute(args: ScriptArgs):
         os.environ.setdefault(name, "1")  # backend-parity-exempt: ray start reads it
     if hip_visible_devices := os.environ.get("HIP_VISIBLE_DEVICES"):
         os.environ["CUDA_VISIBLE_DEVICES"] = hip_visible_devices  # backend-parity-exempt: ray start reads it
-    # exported rather than passed as extra_env_vars so execute_train skips its nvidia-smi probe
-    os.environ.setdefault("NCCL_NVLS_ENABLE", "0")  # backend-parity-exempt: the Ray backend reads it here
 
     load_save_path = f"{args.output_dir}/checkpoints"
     ckpt_args = (
@@ -163,6 +161,8 @@ def execute(args: ScriptArgs):
         train_args=train_args,
         num_gpus_per_node=args.num_gpus_per_node,
         megatron_model_type=args.megatron_model_type,
+        # no NVLink SHARP on ROCm; naming it also spares execute_train's nvidia-smi probe
+        extra_env_vars={"NCCL_NVLS_ENABLE": "0"},
         megatron_path=args.megatron_path,
     )
 

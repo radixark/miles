@@ -110,6 +110,14 @@ class TestSubHostEngines:
         with pytest.raises(ValueError, match="--engine-tp 3 must be 1, 2 or 4"):
             _record(monkeypatch, tmp_path, _DENSE, entrypoint, engine_tp=3)
 
+    @pytest.mark.parametrize("entrypoint", ["sglang", "train"])
+    def test_opd_with_several_servers_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entrypoint: str
+    ) -> None:
+        """Server 1 would take --sglang-port + 10, the teacher's default port."""
+        with pytest.raises(ValueError, match="--opd serves the policy as one server"):
+            _record(monkeypatch, tmp_path, _DENSE, entrypoint, engine_tp=2, opd=True)
+
     @pytest.mark.parametrize(
         ("sig", "to_group"), [(signal.SIGINT, True), (signal.SIGTERM, False)], ids=["ctrl-c", "sigterm-to-shell"]
     )

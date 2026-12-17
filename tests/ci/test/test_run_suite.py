@@ -39,7 +39,7 @@ from tests.ci.ci_policy import (
 )
 from tests.ci.ci_register import CIRegistry, HWBackend, collect_tests, discover_ci_files, register_cpu_ci
 from tests.ci.labels import KNOWN_LABELS
-from tests.ci.run_suite import CI_SUITES, build_cpu_pytest_cmd, filter_tests
+from tests.ci.run_suite import CI_SUITES, backend_partition, build_cpu_pytest_cmd, cluster_backend_groups, filter_tests
 from tests.ci.stage_selection import PR_GPU_STAGES
 
 register_cpu_ci(est_time=30, suite="stage-a-cpu", labels=[])
@@ -674,9 +674,9 @@ class TestWorkflowScopeSeam:
         else:
             assert (
                 "partition_id: ${{ fromJSON(needs.resolve-ci-policy.outputs.cadence == 'regular' "
-                "&& '[0,1,2]' || '[0,1,2,3]') }}"
+                "&& '[0,1,2,3]' || '[0,1,2,3,4,5]') }}"
             ) in job
-            shard_count = 3 if cadence == REGULAR_CADENCE else 4
+            shard_count = 4 if cadence == REGULAR_CADENCE else 6
         scope = {"run-ci-image"} if cadence == REGULAR_CADENCE else set()
         policy = resolve_policy(cadence, scope | cluster_backend_labels)
         tests, _ = filter_tests(
@@ -687,10 +687,10 @@ class TestWorkflowScopeSeam:
             labels=set(policy.include_labels),
             dispatch_arches=policy.dispatch_arches,
             absorb=policy.absorb,
-            cluster_backend=policy.cluster_backend,
         )
+        groups = cluster_backend_groups(tests, HWBackend.CUDA, suite, policy.cluster_backends)
         loads = [
-            sum(test.est_time for test in run_suite_module.auto_partition(tests, rank, shard_count))
+            sum(test.est_time for test in backend_partition(groups, rank, shard_count)[1])
             for rank in range(shard_count)
         ]
         assert all(load > 0 for load in loads)
@@ -1099,11 +1099,50 @@ class TestRunSuitePolicyIntegration:
         assert run_suite_module.run_a_suite(args) == 0
         assert captured["gate_executing_suite"] == series
 
+    def test_each_shard_runs_one_backend_and_names_it_to_its_plan(self, monkeypatch, tmp_path):
+        # The run prefers Kubernetes; the Ray-only test still runs, in a shard of its own.
+        self._stub_collection(
+            monkeypatch,
+            [
+                _make("tests/e2e/test_both.py", suite="stage-c-8-gpu-h200"),
+                _make("tests/e2e/test_ray.py", suite="stage-c-8-gpu-h200", cluster_backends=("ray",)),
+            ],
+        )
+        captured = {}
 
-class TestFilterTestsClusterBackend:
+        def fake_run_unittest_files(ci_tests, **kwargs):
+            captured.update(kwargs, tests=ci_tests)
+            return 0
+
+        monkeypatch.setattr(run_suite_module, "run_unittest_files", fake_run_unittest_files)
+        shards = {}
+        for rank in range(2):
+            output = tmp_path / f"output-{rank}"
+            args = _run_args(
+                hw="cuda", suite="stage-c-8-gpu-h200", cadence=NIGHTLY_CADENCE, labels=["run-ci-megatron"]
+            )
+            args.auto_partition_id, args.auto_partition_size, args.github_output = rank, 2, str(output)
+            assert run_suite_module.run_a_suite(args) == 0
+            shards[output.read_text()] = (_names(captured["tests"]), captured["gate_executing_suite"])
+        assert shards == {
+            "has_tests=true\ncluster_backend=kubernetes\n": ({"tests/e2e/test_both.py"}, "stage-c-8-gpu-h200-k8s"),
+            "has_tests=true\ncluster_backend=ray\n": ({"tests/e2e/test_ray.py"}, "stage-c-8-gpu-h200"),
+        }
+        # Unsharded, the two backends would share one job's driver.
+        args = _run_args(hw="cuda", suite="stage-c-8-gpu-h200", cadence=NIGHTLY_CADENCE, labels=["run-ci-megatron"])
+        with pytest.raises(ValueError, match="cannot keep the cluster backends"):
+            run_suite_module.run_a_suite(args)
+
+
+class TestClusterBackendGroups:
     _TESTS = [
         _make("both.py", suite="stage-c-8-gpu-h200", hardware=["hopper", "blackwell"]),
-        _make("kubernetes.py", suite="stage-c-8-gpu-h200", cluster_backends=("kubernetes",)),
+        _make(
+            "kubernetes.py",
+            suite="stage-c-8-gpu-h200",
+            hardware=["hopper", "blackwell"],
+            cluster_backends=("kubernetes",),
+        ),
         _make("ray.py", suite="stage-c-8-gpu-h200", hardware=["hopper", "blackwell"], cluster_backends=("ray",)),
         _make("host.py", suite="stage-c-8-gpu-h100"),
     ]
@@ -1111,16 +1150,23 @@ class TestFilterTestsClusterBackend:
     @pytest.mark.parametrize(
         ("labels", "suite", "expected"),
         [
-            # The Kubernetes stage runs a test iff the run's backend is one the test supports.
-            (set(), "stage-c-8-gpu-h200", {"both.py", "kubernetes.py"}),
-            ({"run-on-ray"}, "stage-c-8-gpu-h200", {"both.py", "ray.py"}),
-            # A stage that runs only Ray selects what it always did, whatever the run's backend.
-            (set(), "stage-c-8-gpu-h100", {"host.py"}),
-            ({"run-on-ray"}, "stage-c-8-gpu-h100", {"host.py"}),
-            ({"run-on-blackwell"}, "stage-c-8-gpu-b200", {"both.py", "ray.py"}),
+            # The Kubernetes stage runs every test: on the run's backend when the test supports it, else on its own.
+            (set(), "stage-c-8-gpu-h200", {"kubernetes": {"both.py", "kubernetes.py"}, "ray": {"ray.py"}}),
+            ({"run-on-ray"}, "stage-c-8-gpu-h200", {"kubernetes": {"kubernetes.py"}, "ray": {"both.py", "ray.py"}}),
+            # Asking for both runs a test that supports both once on each.
+            (
+                {"run-on-kubernetes", "run-on-ray"},
+                "stage-c-8-gpu-h200",
+                {"kubernetes": {"both.py", "kubernetes.py"}, "ray": {"both.py", "ray.py"}},
+            ),
+            # A stage that runs only Ray runs what it always did, whatever the run prefers.
+            (set(), "stage-c-8-gpu-h100", {"ray": {"host.py"}}),
+            ({"run-on-ray"}, "stage-c-8-gpu-h100", {"ray": {"host.py"}}),
+            # A test that shares no backend with a stage never runs there.
+            ({"run-on-blackwell"}, "stage-c-8-gpu-b200", {"ray": {"both.py", "ray.py"}}),
         ],
     )
-    def test_selection_is_strict_on_the_run_backend(self, labels, suite, expected):
+    def test_a_test_runs_on_the_preferred_backend_or_else_one_it_supports(self, labels, suite, expected):
         policy = resolve_policy(REGULAR_CADENCE, {"run-ci-megatron", *labels})
         enabled, _ = filter_tests(
             self._TESTS,
@@ -1129,9 +1175,9 @@ class TestFilterTestsClusterBackend:
             labels=set(policy.include_labels),
             dispatch_arches=policy.dispatch_arches,
             absorb=policy.absorb,
-            cluster_backend=policy.cluster_backend,
         )
-        assert _names(enabled) == expected
+        groups = cluster_backend_groups(enabled, HWBackend.CUDA, suite, policy.cluster_backends)
+        assert {backend: _names(tests) for backend, tests in groups.items()} == expected
 
 
 # --- discover_ci_files: location-based discovery across the CI roots --------

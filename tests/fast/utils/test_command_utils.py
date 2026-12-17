@@ -852,6 +852,23 @@ class TestExecuteTrain:
 
         assert _runtime_env(_submit(commands))["NCCL_NVLS_ENABLE"] == "0"
 
+    def test_skips_the_nvlink_probe_for_a_value_the_job_env_names(self, commands, monkeypatch):
+        """A launcher hands NCCL_NVLS_ENABLE through extra_env_vars, which reaches both backends, not os.environ."""
+
+        def probe(self):
+            raise AssertionError("the job env already decided NCCL_NVLS_ENABLE")
+
+        patch_helper(monkeypatch, "_check_has_nvlink", probe, backend_class=RayCommandBackend)
+
+        _backend().execute_train(
+            train_args="",
+            num_gpus_per_node=8,
+            megatron_model_type="qwen3-4B",
+            extra_env_vars={"NCCL_NVLS_ENABLE": "0"},
+        )
+
+        assert _runtime_env(_submit(commands))["NCCL_NVLS_ENABLE"] == "0"
+
     def test_forwards_selected_nccl_variables_only_when_present(self, commands, monkeypatch):
         """Optional debug knobs are passed through, and absent ones must not appear as empty strings."""
         monkeypatch.setenv("NCCL_SOCKET_IFNAME", "eth0")

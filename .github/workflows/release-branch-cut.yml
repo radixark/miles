@@ -35,6 +35,7 @@ jobs:
   cut-release-branch:
     if: github.repository == 'radixark/miles'
     runs-on: ubuntu-latest
+    environment: release
     outputs:
       branch_name: ${{ github.event.inputs.branch_name }}
       ci_image_tag: ${{ steps.freeze.outputs.ci_image_tag }}
@@ -48,13 +49,14 @@ jobs:
 
       - name: Validate inputs
         id: validate
+        env:
+          BRANCH_NAME: ${{ github.event.inputs.branch_name }}
+          COMMIT_SHA: ${{ github.event.inputs.commit_sha }}
         run: |
-          BRANCH_NAME="${{ github.event.inputs.branch_name }}"
           if [[ ! "$BRANCH_NAME" =~ ^release/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Branch name must match 'release/vX.Y.Z', got '$BRANCH_NAME'"
             exit 1
           fi
-          COMMIT_SHA="${{ github.event.inputs.commit_sha }}"
           [ -z "$COMMIT_SHA" ] && COMMIT_SHA=$(git rev-parse HEAD)
           if ! git merge-base --is-ancestor "$COMMIT_SHA" main; then
             echo "::error::Commit '$COMMIT_SHA' is not on main"
@@ -64,8 +66,9 @@ jobs:
 
       - name: Check if branch already exists
         id: check_exists
+        env:
+          BRANCH_NAME: ${{ github.event.inputs.branch_name }}
         run: |
-          BRANCH_NAME="${{ github.event.inputs.branch_name }}"
           if git ls-remote --exit-code --heads origin "$BRANCH_NAME" > /dev/null 2>&1; then
             echo "Branch '$BRANCH_NAME' exists; skipping creation, re-running tests"
             echo "branch_exists=true" >> "$GITHUB_OUTPUT"
@@ -82,8 +85,9 @@ jobs:
 
       - name: Create branch and freeze release-lock.json
         id: freeze
+        env:
+          BRANCH_NAME: ${{ github.event.inputs.branch_name }}
         run: |
-          BRANCH_NAME="${{ github.event.inputs.branch_name }}"
           if [ "${{ steps.check_exists.outputs.branch_exists }}" = "true" ]; then
             # Existing branch: reuse its committed lockfile for the CI image tag.
             git fetch origin "$BRANCH_NAME"
@@ -132,10 +136,12 @@ jobs:
           echo "Froze: sglang=$SGLANG_SHA megatron=$MEGATRON_SHA image=$CI_IMAGE_TAG"
 
       - name: Summary
+        env:
+          BRANCH_NAME: ${{ github.event.inputs.branch_name }}
         run: |
           {
             echo "## Release Branch Cut"
-            echo "- Branch: \`${{ github.event.inputs.branch_name }}\`"
+            echo "- Branch: \`${BRANCH_NAME}\`"
             echo "- CI image: \`radixark/miles:${{ steps.freeze.outputs.ci_image_tag }}\`"
             echo "- Once fully green, confirm the branch still points to the tested SHA, keep it frozen, then tag:"
             echo "  \`gh workflow run release-tag.yml -f version=X.Y.Z -f ref=${{ steps.freeze.outputs.tested_sha }}\`"

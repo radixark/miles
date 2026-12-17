@@ -112,7 +112,8 @@ Qwen3.5-0.8B at 512 samples per step, 16 TP1 servers on the same chips as 2 TP8 
 14.6 s (GSM8K unchanged). A TP4 or larger server stays right for a model whose weights or KV cache need the HBM of 4
 devices, and every MoE launcher (each fixes `--ep-size 4`, the engine's 4 devices) takes `--engine-tp 4` only: the
 trainer's argument check rejects a MoE engine whose size or `--sglang-ep-size` differs from the trainer's 4 ranks.
-ICI weight sync (radixark/miles#5137) feeds every server in the shared slice.
+ICI weight sync (radixark/miles#5137) feeds every server in the shared slice. `--opd` serves the policy as one
+server only: a second server would take `--sglang-port` + 10, the OPD teacher's default port.
 
 wandb is on when `WANDB_API_KEY` is set. On `sglang-torchtpu` builds that include upstream SGLang's admin-endpoint
 gate (`sgl-project/sglang#49896`), export a shared `SGLANG_ADMIN_API_KEY` in both the `sglang` and `train` shells so
@@ -154,6 +155,21 @@ python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --rollout-fp8 --train-fp8 -
   serves rollouts at ~5,500 decode tokens/s, steady-state actor updates run in 3.32 s/step (21,485 tok/s vs 3.60 s/step
   in BF16) with 0.163 s ICI engine weight reloads (zero `direct_compile` recompiles), and `train/train_rollout_kl`
   stays at 0.0027-0.0042 (`abs_diff` 0.025-0.036).
+
+## Score centering
+
+`--score-centering` on both commands trains with score centering (`examples/infra_features/score_centering`):
+
+```bash
+python3 scripts/tpu/run_qwen3_4b_torchtitan.py sglang --score-centering
+python3 scripts/tpu/run_qwen3_4b_torchtitan.py train --score-centering --recipe full
+```
+
+- `sglang` enables FP32 logits with `--enable-fp32-lm-head`. If an external engine does not report
+  `enable_fp32_lm_head=true` in `/server_info`, `train` logs a warning and continues. The model configuration
+  can also enable FP32 logits.
+- `train` passes `--loss-type score_centering --rollout-top-logprobs-num 128` and skips `--compile-warmup`, which
+  refuses rollout top-k log-probs, so a cold first step compiles its passes.
 
 ## Notes
 
