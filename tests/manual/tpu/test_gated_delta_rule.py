@@ -44,7 +44,7 @@ def test_compiled_selective_checkpoint_matches_cpu(chunk_size, per_channel):
     inputs, ids = _inputs(), _segment_ids()
     if per_channel:
         q, k, v, _, beta = inputs
-        g = (-F.softplus(torch.randn(*v.shape[:2], q.size(-1)))).requires_grad_()
+        g = (-5.0 * torch.randn(*v.shape[:2], q.size(-1)).sigmoid()).requires_grad_()
         inputs = q, k, v, g, beta
     expected = gated_delta_rule(*inputs, segment_ids=ids, chunk_size=chunk_size)
     grad = torch.randn_like(expected)
@@ -53,7 +53,9 @@ def test_compiled_selective_checkpoint_matches_cpu(chunk_size, per_channel):
     tpu_ids = ids.to("tpu")
 
     def kernel(*xs):
-        return gated_delta_rule(*xs, segment_ids=tpu_ids, chunk_size=chunk_size)
+        return gated_delta_rule(
+            *xs, segment_ids=tpu_ids, chunk_size=chunk_size, log_decay_lower_bound=-5.0 if per_channel else None
+        )
 
     def recompute_everything(ctx, op, *args, **kwargs):
         return CheckpointPolicy.PREFER_RECOMPUTE

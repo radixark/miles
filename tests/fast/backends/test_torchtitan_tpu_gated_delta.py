@@ -74,7 +74,15 @@ def test_kimi_delta_resets_both_convolution_and_recurrent_state():
         )
 
     left, right = torch.arange(4), torch.arange(19)
-    packed = run(slice(None), torch.cat((left, right)))
+    saved_shapes = set()
+
+    def save(tensor):
+        saved_shapes.add(tuple(tensor.shape))
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(save, lambda tensor: tensor):
+        packed = run(slice(None), torch.cat((left, right)))
+    assert (2, 2, 16, 16, 8) not in saved_shapes  # [heads, chunks, query, key, channel]
     alone = torch.cat((run(slice(4), left), run(slice(4, None), right)))
     torch.testing.assert_close(packed, alone, atol=1e-5, rtol=1e-4)
     grad = torch.randn_like(packed)

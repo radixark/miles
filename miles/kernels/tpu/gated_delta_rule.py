@@ -187,11 +187,12 @@ def gated_delta_rule(
     *,
     segment_ids: torch.Tensor,
     chunk_size: int = 128,
+    log_decay_lower_bound: float | None = None,
 ) -> torch.Tensor:
     """attn_gym's `chunk_gdn` (gated delta rule on l2-normalized q, k; scale K^-0.5) with the state reset per segment.
 
     g_TH is log decay per head [T,H] (GDN) or per key channel [T,H,K] (Kimi Delta Attention).
-    For channel decay use small chunks (e.g. 16) as the pairwise weights have an extra K axis.
+    For channel decay, a known lower bound on each log decay lets short chunks use two matrix products.
     The chunked form of the recurrence, in fp32. Within a chunk, decays exp(G_i - G_j) are only taken for j <= i
     of one segment, so they never exceed 1; the state crosses chunks in a scan.
     """
@@ -219,10 +220,20 @@ def gated_delta_rule(
     if g_TH.ndim == 3:
         # Accumulate each key channel separately. Apply its decay before reducing the dot product.
         g = _segment_cumsum(chunked(g_TH).movedim(-1, 0), seg).movedim(0, -1).contiguous()
-        diff = g.unsqueeze(-2) - g.unsqueeze(-3)
-        weighted_keys = k.unsqueeze(-3) * torch.where(in_segment_causal[..., None], diff, -torch.inf).exp()
-        a_kk = (k.unsqueeze(-2) * weighted_keys).sum(-1)
-        a_qk = (q.unsqueeze(-2) * weighted_keys).sum(-1)
+        if log_decay_lower_bound is not None and -80.0 <= log_decay_lower_bound * chunk_size <= 0.0:
+            # Factor exp(g_i - g_j) across the dot product to avoid [H,N,C,C,K] activations.
+            # Center both factors in exp([-40, 40]) so even masked pairs fit in fp32.
+            centered = g - 0.5 * log_decay_lower_bound * chunk_size
+            scale = centered.exp()
+            keys = (k * (-centered).exp()).mT
+            a_kk = ((k * scale) @ keys).masked_fill(~in_segment_causal, 0.0)
+            a_qk = ((q * scale) @ keys).masked_fill(~in_segment_causal, 0.0)
+        else:
+            # For unbounded decays mask before exp to avoid overflow at a segment reset.
+            diff = g.unsqueeze(-2) - g.unsqueeze(-3)
+            weighted_keys = k.unsqueeze(-3) * torch.where(in_segment_causal[..., None], diff, -torch.inf).exp()
+            a_kk = (k.unsqueeze(-2) * weighted_keys).sum(-1)
+            a_qk = (q.unsqueeze(-2) * weighted_keys).sum(-1)
     else:
         prefix = _segment_cumsum(chunked(g_TH), seg).contiguous()
         decay = torch.where(in_segment_causal, prefix[..., :, None] - prefix[..., None, :], -torch.inf).exp()

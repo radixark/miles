@@ -361,6 +361,7 @@ class TpuKimiDeltaInnerAttention(InnerAttention):
             raw_beta_TH.float().sigmoid(),
             segment_ids=attention_metadata,
             chunk_size=16,
+            log_decay_lower_bound=self.lower_bound,
         )
 
 

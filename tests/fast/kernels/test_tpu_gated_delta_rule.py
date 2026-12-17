@@ -89,8 +89,15 @@ def _inputs(doc_lengths: list[int], *, num_key_heads: int = 2, decay: float | No
     return q, k, v, g, beta
 
 
-def _assert_matches_the_recurrence(inputs, doc_lengths: list[int], *, chunk_size: int) -> None:
-    out = gated_delta_rule(*inputs, segment_ids=_segment_ids(doc_lengths), chunk_size=chunk_size)
+def _assert_matches_the_recurrence(
+    inputs, doc_lengths: list[int], *, chunk_size: int, log_decay_lower_bound: float | None = None
+) -> None:
+    out = gated_delta_rule(
+        *inputs,
+        segment_ids=_segment_ids(doc_lengths),
+        chunk_size=chunk_size,
+        log_decay_lower_bound=log_decay_lower_bound
+    )
     expected = _per_document_gated_delta(*inputs, doc_lengths)
     torch.testing.assert_close(out, expected, atol=1e-5, rtol=1e-4)
 
@@ -299,6 +306,17 @@ def test_per_channel_decay_matches_kimi_delta_recurrence(chunk_size):
     q, k, v, _, beta = _inputs(_CHUNKED_DOC_LENGTHS)
     g = (-F.softplus(torch.randn(*v.shape[:2], q.size(-1)))).requires_grad_()
     _assert_matches_the_recurrence((q, k, v, g, beta), _CHUNKED_DOC_LENGTHS, chunk_size=chunk_size)
+
+
+@pytest.mark.parametrize("chunk_size", [16, 32])
+def test_kimi_decay_at_the_gate_bound_matches_the_recurrence(chunk_size):
+    lengths = [32, 1, 17]
+    q, k, v, _, beta = _inputs(lengths)
+    g = torch.full((*v.shape[:2], q.size(-1)), -5.0)
+    g[..., ::2] = 0.0
+    _assert_matches_the_recurrence(
+        (q, k, v, g.requires_grad_(), beta), lengths, chunk_size=chunk_size, log_decay_lower_bound=-5.0
+    )
 
 
 @pytest.mark.parametrize("length", [99, 128])
