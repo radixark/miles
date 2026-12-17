@@ -133,6 +133,9 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     compile_cache_dir: str = ""
     # compiles the first step's programs while the engine starts; off for a run whose options the warmup refuses
     compile_warmup: bool = True
+    # score centering (--loss-type score_centering) on both commands: the engine serves an fp32 LM head and returns
+    # each token's top candidates, whose log-probs the trainer's loss scores
+    score_centering: bool = False
     # channelwise W8A8 FP8 on sglang-torchtpu (--quantization fp8 --tpu-fp8-runtime channelwise)
     rollout_fp8: bool = False
     # matching dynamic rowwise W8A8 FP8 GEMMs on the torchtitan trainer (--titan-fp8-recipe)
@@ -146,6 +149,11 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     # train_async.py: generates rollout N+1 while training on N, so samples are one weight update old
     async_train: bool = False
 
+    @property
+    def compile_warmup_enabled(self) -> bool:
+        # the warmup's synthetic batch carries neither rollout top-k log-probs nor teacher log-probs (--use-opd)
+        return self.compile_warmup and not self.score_centering and not self.opd
+
     def __post_init__(self) -> None:
         if self.titan_fp8_recipe is not None and not self.train_fp8:
             raise ValueError("--titan-fp8-recipe requires --train-fp8")
@@ -155,6 +163,10 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             )
         if self.true_on_policy and (self.rollout_fp8 or self.train_fp8):
             raise ValueError("--true-on-policy serves and trains unquantized; drop --rollout-fp8 / --train-fp8")
+        if self.score_centering and self.opd:
+            raise ValueError("--score-centering is incompatible with --opd")
+        if self.true_on_policy and self.score_centering:
+            raise ValueError("--score-centering is incompatible with --true-on-policy")
         if self.true_on_policy and self.opd:
             raise ValueError("--true-on-policy runs on one chip, which leaves no devices for the --opd teacher")
         if self.async_train and self.fully_async:
@@ -305,6 +317,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         f"{model.sglang_args}"
         f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if args.rollout_fp8 else ''}"
         f"{'--enable-return-routed-experts ' if model.routing_replay else ''}"
+        f"{'--enable-fp32-lm-head ' if args.score_centering else ''}"
         f"{compile_cache_args}"
         f"--host 0.0.0.0 --port {args.sglang_port}"
     )
@@ -446,8 +459,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         "--micro-batch-size 1 "
         "--gradient-checkpointing "
         "--distributed-backend tpu_dist "
-        # the warmup's synthetic batch carries no teacher log-probs, so train.py refuses it with --use-opd
-        f"{'--compile-warmup ' if args.compile_warmup and not args.opd else ''}"
+        f"{'--compile-warmup ' if args.compile_warmup_enabled else ''}"
         f"{'--use-rollout-routing-replay ' if model.routing_replay else ''}"
         "--use-dynamic-batch-size "
         f"--max-tokens-per-gpu {SEQ_LEN} "
@@ -472,6 +484,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         f"{train_backend_args} "
         f"{misc_args} "
         f"{'--true-on-policy-mode ' if args.true_on_policy else ''}"
+        f"{'--loss-type score_centering --rollout-top-logprobs-num 128 ' if args.score_centering else ''}"
         f"{'--fully-async ' if args.fully_async else ''}"
         f"{args.extra_args} "
     )
