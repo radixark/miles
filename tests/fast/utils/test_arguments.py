@@ -2661,6 +2661,18 @@ class TestSnapshotEvalValidation:
         with pytest.raises(ValueError, match="--save-hf"):
             miles_validate_args(self._parse(["--save-hf", path]))
 
+    @pytest.mark.parametrize("template", ["snapshots/step_{rollout_id}", "snapshots", ".", "alias/step_{rollout_id}"])
+    def test_periodic_checkpoints_cannot_be_retired_by_eval(self, tmp_path, template):
+        (tmp_path / "alias").symlink_to(tmp_path / "snapshots", target_is_directory=True)
+        args = self._snapshot_eval_args(tmp_path, "--save-hf", str(tmp_path / template))
+        with pytest.raises(ValueError, match="--save-hf.*--eval-hf-dir"):
+            miles_validate_args(args)
+
+    def test_eval_and_periodic_exports_can_use_sibling_directories(self, tmp_path):
+        args = self._snapshot_eval_args(tmp_path, "--save-hf", str(tmp_path / "hf/step_{rollout_id}"))
+        miles_validate_args(args)
+        assert args.eval_uses_snapshots
+
     def test_snapshot_eval_rejects_load_debug_rollout_data(self, tmp_path):
         """The replay path loads no rollout functions, so there is nothing to run the eval with."""
         args = self._snapshot_eval_args(tmp_path, "--load-debug-rollout-data", "/tmp/rollout_{rollout_id}.pt")

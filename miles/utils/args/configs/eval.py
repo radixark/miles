@@ -46,7 +46,8 @@ class EvalConfig(BaseConfig):
             help=(
                 "Staging directory for per-eval HF snapshots (written to "
                 "`{eval_hf_dir}/step_{rollout_id}`). Point at tmpfs (e.g. /dev/shm/...) to "
-                "avoid disk. When unset and --save-hf is set, eval reuses the --save-hf "
+                "avoid disk. Keep this directory separate from --save-hf. "
+                "When unset and --save-hf is set, eval reuses the --save-hf "
                 "checkpoints instead of exporting its own snapshots."
             )
         ),

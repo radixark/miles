@@ -428,6 +428,29 @@ def make_dispatcher(eval_dispatch, manager, actor_model, **arg_overrides):
     return eval_dispatch.EvalDispatcher(args, actor_model, manager), args
 
 
+async def test_dispatcher_never_retires_periodic_exports_after_a_late_path_collision(dispatcher_env, tmp_path):
+    manager = FakeManagerActor()
+    actor = FakeActorModel()
+    dispatcher, _ = make_dispatcher(
+        dispatcher_env,
+        manager,
+        actor,
+        save_hf=str(tmp_path / "saved/step_{rollout_id}"),
+        eval_hf_dir=str(tmp_path / "staging"),
+        eval_keep_snapshots=0,
+    )
+    (tmp_path / "staging").symlink_to(tmp_path / "saved", target_is_directory=True)
+    saved = tmp_path / "saved/step_4"
+    saved.mkdir(parents=True)
+    (saved / ".complete").touch()
+
+    await dispatcher.dispatch(4)
+
+    assert actor.exports == []
+    assert manager.skip_calls == [(4, "export_failed")]
+    assert (saved / ".complete").is_file()
+
+
 async def test_dispatcher_exports_and_fires(dispatcher_env):
     manager = FakeManagerActor()
     actor_model = FakeActorModel()

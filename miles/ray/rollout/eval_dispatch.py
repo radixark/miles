@@ -5,6 +5,8 @@ import shutil
 import time
 from collections import deque
 
+from miles.utils.hf_utils.config import validate_hf_export_dirs
+
 logger = logging.getLogger(__name__)
 
 
@@ -46,6 +48,8 @@ class EvalDispatcher:
             else:
                 hf_dir = os.path.join(self.args.eval_hf_dir, f"step_{rollout_id}")
                 try:
+                    # Check the actual step and any symlinks created since launch before taking ownership.
+                    validate_hf_export_dirs(self.args.save_hf, self.args.eval_hf_dir, rollout_id)
                     export_time = await self._export(rollout_id, hf_dir)
                 except Exception as e:
                     logger.error(f"HF snapshot export for eval {rollout_id} failed: {e}")

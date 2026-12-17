@@ -58,7 +58,7 @@ from miles.utils.eval_config import EvalDatasetConfig, build_eval_dataset_config
 from miles.utils.file_arg_utils import resolve_file_arg
 from miles.utils.file_utils import resolve_checkpoint_destination
 from miles.utils.function_registry import load_function
-from miles.utils.hf_utils.config import is_dsa, load_hf_config
+from miles.utils.hf_utils.config import is_dsa, load_hf_config, validate_hf_export_dirs
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_after_megatron
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
@@ -2181,7 +2181,9 @@ def miles_validate_args(args):
                 "Snapshot eval during --debug-train-only requires an explicit --eval-function-path; "
                 "the training rollout function cannot evaluate snapshots."
             )
-        if args.eval_hf_dir is None:
+        if args.eval_hf_dir is not None:
+            validate_hf_export_dirs(args.save_hf, args.eval_hf_dir, rollout_id=0)
+        else:
             if not any(field == "rollout_id" for _, field, _, _ in Formatter().parse(args.save_hf)):
                 args.save_hf = os.path.join(args.save_hf, "step_{rollout_id}")
                 logger.info(f"Using per-step checkpoints for snapshot eval: --save-hf={args.save_hf}")
