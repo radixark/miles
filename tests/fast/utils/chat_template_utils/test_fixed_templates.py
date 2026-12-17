@@ -4,12 +4,13 @@ Each ``TITOTokenizer`` subclass registers a single ``FIXED_TEMPLATE``:
 template path, required kwargs, and the role surface that renderer supports.
 """
 
+import json
 import os
 from unittest.mock import MagicMock
 
 import pytest
 from miles.utils.chat_template_utils import TEMPLATE_DIR, TITOTokenizerType, resolve_fixed_chat_template
-from miles.utils.chat_template_utils.template import apply_chat_template_from_str
+from miles.utils.chat_template_utils.template import apply_chat_template, apply_chat_template_from_str
 from miles.utils.chat_template_utils.tito_tokenizer import (
     ALL_APPEND_ROLES,
     DeepSeekV4TITOTokenizer,
@@ -201,3 +202,39 @@ def test_qwen35_and_qwen36_preserve_family_tool_argument_serialization(family, e
     assert f"<parameter=nothing>\n{expected_nothing}\n</parameter>" in rendered
     assert "<parameter=array>\n[1, 2]\n</parameter>" in rendered
     assert '<parameter=object>\n{"a": 1}\n</parameter>' in rendered
+
+
+# Inkling names the function on tool-call and tool-result headers; Inkling2 (SGLang's renderer) names neither.
+@pytest.mark.parametrize(("tool_name_headers", "header"), [(True, "f"), (False, "")])
+def test_inkling_tool_headers_name_the_function_only_when_enabled(tool_name_headers, header):
+    template_path, _ = resolve_fixed_chat_template(TITOTokenizerType.INKLING)
+    with open(template_path, encoding="utf-8") as template_file:
+        chat_template = template_file.read()
+    rendered = apply_chat_template_from_str(
+        chat_template,
+        [
+            {"role": "user", "content": "call"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": {}}}],
+            },
+            {"role": "tool", "tool_call_id": "c", "content": "ok"},
+        ],
+        add_generation_prompt=False,
+        tool_name_headers=tool_name_headers,
+    )
+    assert f"<|message_model|>{header}<|content_invoke_tool_json|>" in rendered
+    assert f"<|message_tool|>{header}<|content_text|>ok" in rendered
+
+
+@pytest.mark.parametrize(("model_type", "default"), [("inkling_mm_model", True), ("inkling2", False)])
+def test_inkling_tool_header_default_can_be_overridden(tmp_path, model_type, default):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+    tokenizer = MagicMock(name_or_path=str(tmp_path))
+    messages = [{"role": "user", "content": "call"}]
+
+    apply_chat_template(messages, tokenizer=tokenizer)
+    assert tokenizer.apply_chat_template.call_args.kwargs["tool_name_headers"] is default
+    apply_chat_template(messages, tokenizer=tokenizer, tool_name_headers=not default)
+    assert tokenizer.apply_chat_template.call_args.kwargs["tool_name_headers"] is not default
