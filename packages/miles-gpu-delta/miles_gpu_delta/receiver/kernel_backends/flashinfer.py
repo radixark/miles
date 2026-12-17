@@ -295,23 +295,9 @@ def _blocked_scale_segments(images, rows, cols, padded_cols, mapped):
     return _factored_segments(images, rows, cols, 1, row_offset, 4, 1, 512)
 
 
-_MISSING = object()
-
-
 def _optional_module_attr(module, name):
-    """Read an optional nn.Module attribute without raising AttributeError on absence."""
-    state = module.__dict__
-    if name in state:
-        return state[name]
-    for bucket in ("_parameters", "_buffers", "_modules"):
-        mapping = state.get(bucket)
-        if mapping is not None and name in mapping:
-            return mapping[name]
-    if (
-        getattr(type(module), name, _MISSING) is not _MISSING
-    ):  # config-access-exempt: Support descriptors/class attrs on nn.Module subclasses.
-        return getattr(module, name, None)  # config-access-exempt: Fallback for descriptor-backed optional fields.
-    return None
+    # The backend sets these only for some activations or layouts; an absent one is captured as None.
+    return getattr(module, name, None)  # config-access-exempt: optional per-activation FlashInfer tensors
 
 
 def _consumer_field(owner, name):

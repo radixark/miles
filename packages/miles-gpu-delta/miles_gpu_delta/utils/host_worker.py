@@ -24,6 +24,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor, wait
 from functools import cache
 from multiprocessing.connection import Connection
@@ -492,28 +493,23 @@ def _read_verify_payloads(publication, backing, file_spans, definitions, pool, m
 
 
 def _load_libzstd():
-    """Bind system libzstd for direct-into-mmap decompression, or return None if unavailable."""
-    if sys.platform != "linux":
-        return None
+    """Bind system libzstd for direct-into-mmap decompression."""
     path = ctypes.util.find_library("zstd")
     if not path:
-        return None
-    try:
-        lib = ctypes.CDLL(path)
-        lib.ZSTD_createDCtx.argtypes = []
-        lib.ZSTD_createDCtx.restype = ctypes.c_void_p
-        lib.ZSTD_freeDCtx.argtypes = [ctypes.c_void_p]
-        lib.ZSTD_freeDCtx.restype = ctypes.c_size_t
-        lib.ZSTD_decompressDCtx.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-        ]
-        lib.ZSTD_decompressDCtx.restype = ctypes.c_size_t
-    except (OSError, AttributeError):
-        return None
+        raise RuntimeError("GPU-delta's forked Zstd decoders need the system libzstd")
+    lib = ctypes.CDLL(path)
+    lib.ZSTD_createDCtx.argtypes = []
+    lib.ZSTD_createDCtx.restype = ctypes.c_void_p
+    lib.ZSTD_freeDCtx.argtypes = [ctypes.c_void_p]
+    lib.ZSTD_freeDCtx.restype = ctypes.c_size_t
+    lib.ZSTD_decompressDCtx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.ZSTD_decompressDCtx.restype = ctypes.c_size_t
     return lib
 
 
@@ -556,6 +552,7 @@ def _zstd_helper_loop(directory, lib, cmd_fd, res_fd):
     _reset_host_affinity()
     dctx = lib.ZSTD_createDCtx()
     if not dctx:
+        print("GPU-delta Zstd helper: ZSTD_createDCtx failed", file=sys.stderr, flush=True)
         os._exit(2)
     decompress = lib.ZSTD_decompressDCtx
     enc_mm = enc_key = None
@@ -616,6 +613,9 @@ def _zstd_helper_loop(directory, lib, cmd_fd, res_fd):
             decode_us = int((time.perf_counter() - t0) * 1e6)
             _write_all(res_fd, struct.pack("<QQ", ok, decode_us))
     except BaseException:
+        # A forked child must not unwind into the parent's frames; the parent sees the closed pipe and raises.
+        traceback.print_exc()
+        sys.stderr.flush()
         os._exit(3)
     finally:
         work_arr = None
@@ -645,9 +645,10 @@ class _ZstdDirectPool:
         self._work_file = None
         self._work_cap = 0
         self._work_gen = 0
-        lib = _load_libzstd() if workers > 1 else None
-        if lib is None:
+        # a single worker decodes in its own process, with nothing to fork
+        if workers <= 1:
             return
+        lib = _load_libzstd()
         try:
             for _ in range(workers):
                 c_rd, p_wr = os.pipe()

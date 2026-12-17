@@ -917,8 +917,8 @@ def test_failed_tensor_drains_other_groups_before_releasing_views(codec, tmp_pat
 @pytest.mark.parametrize("finish", ["close", "failure", "missing", "corrupt-zstd"])
 def test_cpu_process_reuses_exact_publications_without_torch(tmp_path, monkeypatch, finish):
     direct = finish == "corrupt-zstd"
-    if direct and (sys.platform != "linux" or worker._load_libzstd() is None):
-        pytest.skip("direct libzstd pool requires Linux libzstd")
+    if direct and sys.platform != "linux":
+        pytest.skip("direct libzstd pool requires Linux")
     monkeypatch.setattr(host, "configured_cpu_workers", lambda: 2)
     cache = tmp_path / "cache"
     cache.mkdir()
