@@ -179,12 +179,35 @@ def _download_step(store: ObjectStore, *, step: int, download_dir: Path) -> Path
         partial = Path(staging) / "checkpoint"
         _download_files(store, manifest, partial)
         if final.exists():
-            record = final / _REMOTE_MANIFEST_FILENAME
-            if final.is_symlink() or record.is_symlink() or not record.is_file():
+            if not _can_replace_download(store, final, manifest):
                 raise ValueError(f"Refusing to replace {final}: it is not a checkpoint download.")
             shutil.rmtree(final)
         partial.rename(final)
     return final
+
+
+def _can_replace_download(store: ObjectStore, final: Path, incoming: dict) -> bool:
+    """Only remove a previous download if its inventory accounts for everything in the directory."""
+    record = final / _REMOTE_MANIFEST_FILENAME
+    if final.is_symlink() or record.is_symlink() or not record.is_file():
+        return False
+    try:
+        saved = record.read_bytes()
+        manifest = json.loads(saved) if saved else incoming
+        if manifest["step"] != incoming["step"] or not manifest["files"]["save"]:
+            return False
+        # A marker emptied by power loss is recoverable only if the files still match the incoming step.
+        if not saved and not _files_match(store, final, incoming):
+            return False
+        owned = {record}
+        for label, entries in manifest["files"].items():
+            for entry in entries:
+                path = final / label / entry["path"]
+                owned.add(path)
+                owned.update(path.parents)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return all(path in owned and not path.is_symlink() for path in final.rglob("*"))
 
 
 def _download_files(store: ObjectStore, manifest: dict, partial: Path) -> None:
@@ -222,6 +245,10 @@ def _is_complete_download(store: ObjectStore, final: Path, manifest: dict[str, A
             return False
     except (FileNotFoundError, ValueError):
         return False  # never finished, or emptied by a power loss after the rename
+    return _files_match(store, final, manifest)
+
+
+def _files_match(store: ObjectStore, final: Path, manifest: dict[str, Any]) -> bool:
     return all(
         (path := final / label / entry["path"]).is_file()
         and path.stat().st_size == entry["size"]

@@ -101,14 +101,17 @@ On Kubernetes or in a split deployment, pass a specific local `iter_N/adapter` d
 These launches cannot select a service root consistently across restarts or processes.
 
 The trainer reads `iter_N/adapter` and the rollout loader reads the same step's `rollout/N`.
-Before committing locally or uploading, the service checks every shard and byte range required
-by the adapter's distributed checkpoint index against the file list. The local adapter link
-stays in place. The uploader stores its target as a plain
+The service requires the matching rollout executor snapshot. If that attempt disappears,
+resume fails instead of taking the frozen base's data cursor. Before committing locally or
+uploading, the service checks every shard and byte range required by the adapter's distributed
+checkpoint index against the file list. An unreadable index in an older step blocks only that
+step's upload. The local adapter link stays in place. The uploader stores its target as a plain
 `iter_N/adapter/` directory, including the training state, distributed adapter weights,
 optimizer state when saved, and the PEFT export when available. The frozen base stays
 separate. Keep `--load` local when downloading an adapter. Adapter downloads use
-`<load-download-dir>/adapters/`, which must be separate from the base model. The remote resume restrictions
-below also apply to adapters. Multi-LoRA uses the Tinker gateway for checkpointing.
+`<load-download-dir>/adapters/`, which must be separate from the base model. Cache repair
+refuses to replace a directory containing files outside the download inventory. The remote
+resume restrictions below also apply to adapters. Multi-LoRA uses the Tinker gateway for checkpointing.
 
 ## Engine weights for an eval service
 

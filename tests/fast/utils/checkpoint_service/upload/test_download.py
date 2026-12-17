@@ -43,6 +43,20 @@ class TestDownload:
             download_committed_step(store, download_dir=cache, step=0)
         assert all(path.read_bytes() == b"original" for path in paths)
 
+    @pytest.mark.parametrize("marker", ["{}", "", None])
+    def test_repair_preserves_files_outside_the_download_inventory(self, tmp_path, marker):
+        store = _remote_with_steps(tmp_path, 0)
+        cache = tmp_path / "dl"
+        _, step, _ = download_committed_step(store, download_dir=cache, step=0)
+        if marker is not None:
+            (step / "remote_manifest.json").write_text(marker)
+        (step / "save/iter_0000000/model.distcp").unlink()
+        unrelated = step / "unrelated"
+        unrelated.write_bytes(b"keep")
+        with pytest.raises(ValueError, match="Refusing to replace"):
+            download_committed_step(store, download_dir=cache, step=0)
+        assert unrelated.read_bytes() == b"keep"
+
     def test_the_newest_step_is_downloaded_and_renamed_into_place(self, tmp_path):
         store = _remote_with_steps(tmp_path, 0, 1)
 
