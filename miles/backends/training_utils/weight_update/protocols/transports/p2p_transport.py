@@ -52,10 +52,11 @@ class NativeTransport(Protocol):
 class P2PTransport:
     """Writes tensors from this trainer process's registered memory into rollout engines over a `NativeTransport`.
 
-    The p2p protocol keeps one for the whole trainer process: it registers its transfer buffers once, calls `connect`
-    with each new set of rollout engines, then `write` for each rollout engine rank. Each rollout engine has its own
-    write thread, so a stuck engine holds up only its own writes. The native transport decides when registered memory
-    may be released, since only it knows whether a failed write can still read its source.
+    The p2p protocol keeps one for the whole trainer process: it registers its transfer buffers once, calls
+    `reset_connections` and `query_shards` (or `connect` for a single engine layout) with each new set of rollout
+    engines, then `write` for each rollout engine rank. Each rollout engine has its own write thread, so a stuck
+    engine holds up only its own writes. The native transport decides when registered memory may be released, since
+    only it knows whether a failed write can still read its source.
     """
 
     def __init__(self, native_transport: NativeTransport) -> None:
@@ -67,6 +68,30 @@ class P2PTransport:
     @property
     def transfer_buffer_device(self) -> torch.device:
         return self._native_transport.transfer_buffer_device
+
+    def reset_connections(self) -> None:
+        """Tear down previous write threads and transport peers before connecting a new engine set."""
+        for executor in self._executors_by_rollout_engine_ind.values():
+            executor.shutdown(wait=False, cancel_futures=True)
+        self._executors_by_rollout_engine_ind = {}
+        self._native_transport.remove_peers()
+
+    def query_shards(
+        self,
+        cell_updaters_of_cell_id: dict[str, _RolloutCellUpdater],
+        engine_cell_ids: Sequence[str],
+        assignments: Sequence[RolloutEngineRankAssignment],
+        runner_roles: Sequence[str],
+    ) -> dict[str, dict[int, list[RemoteShard]]]:
+        """Connect peers and return assigned shards by runner role and rollout rank for one engine layout."""
+        return query_remote_shards(
+            cell_updaters_of_cell_id,
+            engine_cell_ids,
+            assignments,
+            runner_roles,
+            self._native_transport.name,
+            self._native_transport.connect_peer,
+        )
 
     def connect(
         self,
@@ -80,18 +105,8 @@ class P2PTransport:
         Starts new write threads: a rollout engine index now names a new engine, which must not queue behind the
         writes of the one it replaced.
         """
-        for executor in self._executors_by_rollout_engine_ind.values():
-            executor.shutdown(wait=False, cancel_futures=True)
-        self._executors_by_rollout_engine_ind = {}
-        self._native_transport.remove_peers()
-        return query_remote_shards(
-            cell_updaters_of_cell_id,
-            engine_cell_ids,
-            assignments,
-            runner_roles,
-            self._native_transport.name,
-            self._native_transport.connect_peer,
-        )
+        self.reset_connections()
+        return self.query_shards(cell_updaters_of_cell_id, engine_cell_ids, assignments, runner_roles)
 
     def register_memory(self, tensor: torch.Tensor) -> None:
         self._registrations_by_address[tensor.data_ptr()] = (tensor, self._native_transport.register_tensor(tensor))
