@@ -8,11 +8,15 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import torch.distributed as dist
+from safetensors import SafetensorError
 
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.file_utils import resolve_checkpoint_destination
 
 logger = logging.getLogger(__name__)
+
+# safetensors reports filesystem failures from its Rust writer as SafetensorError.
+_WRITE_ERRORS = (OSError, SafetensorError)
 
 
 class CheckpointWriteError(RuntimeError):
@@ -77,7 +81,7 @@ def write_checkpoint_dir(
                 shutil.rmtree(checkpoint_dir)
             except OSError:
                 logger.exception(f"Failed to clean up checkpoint {checkpoint_dir}")
-        if completion_marker is not None and isinstance(exc, OSError):
+        if completion_marker is not None and isinstance(exc, _WRITE_ERRORS):
             raise CheckpointWriteError(str(exc)) from exc
         raise
 
@@ -96,7 +100,7 @@ def _run_checkpoint_phase(action: Callable[[], None]) -> Exception | None:
     dist.all_gather_object(
         errors,
         (
-            (isinstance(local_error, OSError), f"{type(local_error).__name__}: {local_error}")
+            (isinstance(local_error, _WRITE_ERRORS), f"{type(local_error).__name__}: {local_error}")
             if local_error is not None
             else None
         ),
@@ -106,6 +110,6 @@ def _run_checkpoint_phase(action: Callable[[], None]) -> Exception | None:
         return local_error
     if any(errors):
         failures = "; ".join(f"rank {rank}: {error[1]}" for rank, error in enumerate(errors) if error is not None)
-        error_type = OSError if all(error[0] for error in errors if error is not None) else RuntimeError
+        error_type = CheckpointWriteError if all(error[0] for error in errors if error is not None) else RuntimeError
         return error_type(f"Checkpoint write failed: {failures}")
     return None

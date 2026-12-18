@@ -295,6 +295,23 @@ async def test_incomplete_eval_directory_skips_one_point_and_keeps_training_aliv
     assert is_complete_hf_export(tmp_path / "stage/step_12")
 
 
+def test_real_safetensors_write_failure_is_recoverable(actor, tmp_path, monkeypatch):
+    monkeypatch.setattr("miles.backends.fsdp_utils.dtensor.current_platform.current_device", lambda: "cpu")
+    actor._init_weight_export(GPT2LMHeadModel(actor.hf_config), FSDPHfWeightIterator.build)
+    save_file = safetensors.torch.save_file
+
+    def write_to_missing_directory(tensors, path):
+        save_file(tensors, path.parent / "missing" / path.name)
+
+    target = tmp_path / "snapshot"
+    with monkeypatch.context() as patch:
+        patch.setattr(safetensors.torch, "save_file", write_to_missing_directory)
+        assert actor.export_hf(4, str(target)) is not None
+    assert not target.exists()
+    assert actor.export_hf(5, str(target)) is None
+    assert is_complete_hf_export(target)
+
+
 def test_collective_failure_still_fails_the_worker_rpc(actor, tmp_path):
     actor._snapshot_publisher = Mock()
     actor._snapshot_publisher.write_model.side_effect = RuntimeError("collective failed")
