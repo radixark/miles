@@ -191,10 +191,12 @@ class CancellableTasks:
             for awaitable in awaitables:
                 tasks.append(asyncio.ensure_future(awaitable))
             self._pending.update(tasks)
-            return await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
+            async with asyncio.timeout(timeout):
+                return list(await asyncio.gather(*tasks))
         finally:
             for task in tasks:
-                task.cancel()
+                if not task.done() and not (isinstance(task, asyncio.Task) and task.cancelling()):
+                    task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             self._pending.difference_update(tasks)
 
