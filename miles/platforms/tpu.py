@@ -42,6 +42,11 @@ class TpuPlatform(Platform):
     titan_auto_skip_actor_forward_only = True
     ray_accelerator_resource = "TPU"
 
+    def titan_passthrough_attention_types(self) -> tuple[type, ...]:
+        from miles.backends.torchtitan_utils.models.deepseek_v4_flash import PackedV4Attention
+
+        return (PackedV4Attention.Config,)
+
     def bind_device_before_process_group(self, local_rank: int) -> None:
         # touching the device before init_process_group breaks the multi-process rendezvous
         pass
