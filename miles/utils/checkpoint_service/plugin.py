@@ -107,13 +107,13 @@ def _is_adapter_output_load(args: Namespace) -> bool:
     )
 
 
-def _cleanup_can_remove_base(root: Path, bases: set[Path]) -> bool:
-    if root in bases and committed_steps(root):
+def _cleanup_can_remove(root: Path, inputs: set[Path]) -> bool:
+    if root in inputs and committed_steps(root):
         return True
     # Cleanup also removes attempts under a step, even if this run has no manifest for it.
-    for base in bases:
-        if base.is_relative_to(root):
-            parts = base.relative_to(root).parts
+    for path in inputs:
+        if path.is_relative_to(root):
+            parts = path.relative_to(root).parts
             if parts and STEP_DIRNAME.fullmatch(parts[0]):
                 return True
     return False
@@ -131,7 +131,7 @@ def prepare_args(args: Namespace) -> None:
                 f"{flag} {path} is remote, but checkpoints are written to a local directory. Set {flag} to a local "
                 "directory and --save-upload-uri to the remote prefix the committed steps are uploaded to."
             )
-        if bases and path is not None and _cleanup_can_remove_base(Path(path).resolve(), bases):
+        if bases and path is not None and _cleanup_can_remove(Path(path).resolve(), bases):
             raise ValueError(f"Use a separate {flag} directory for LoRA. Retention could prune the frozen base.")
     if args.megatron_config is not None:
         raise ValueError(
@@ -260,6 +260,16 @@ def _resolve_local_adapter(args: Namespace, adapter: str) -> None:
     critic = args.critic_load if committed.files.get("critic_save") else None
     request = LoadRequest(load=adapter, critic_load=critic, ckpt_step=step)
     resolved = _resolve_attempt_roots(request, committed)
+    # A fork cleans up both output trees using only the new actor's manifests.
+    if args.save and Path(args.save).resolve() != Path(adapter).resolve():
+        inputs = {Path(resolved.load).resolve()}
+        outputs = [Path(args.save).resolve()]
+        if args.advantage_estimator == "ppo":
+            inputs.add(Path(resolved.critic_load).resolve())
+            if args.critic_save:
+                outputs.append(Path(args.critic_save).resolve())
+        if any(_cleanup_can_remove(root, inputs) for root in outputs):
+            raise ValueError("Fork into separate --save and --critic-save roots. Cleanup could delete original attempts.")
     args.lora_adapter_path = str(
         resolve_rl_adapter(Path(resolved.load), committed.step, committed.files.get("save", []))
     )

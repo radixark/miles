@@ -344,6 +344,37 @@ def test_ppo_critic_follows_the_adapter_instead_of_the_frozen_base(tmp_path, mon
     assert (expected_critic / "iter_0000003/critic.distcp").read_bytes() == b"critic 3"
 
 
+@pytest.mark.parametrize(
+    ("actor_output", "critic_output", "allowed"),
+    [
+        ("new", "old_critic", False),
+        ("old_critic", "new_critic", False),
+        ("new", "old", False),
+        ("old", "old_critic", True),
+        ("new", "new_critic", True),
+    ],
+)
+def test_ppo_adapter_fork_does_not_clean_up_the_original_run(tmp_path, actor_output, critic_output, allowed):
+    run, critic = tmp_path / "old", tmp_path / "old_critic"
+    _commit_adapter(run, 3, critic_save=critic)
+    alias = tmp_path / "outputs"
+    alias.symlink_to(tmp_path)
+    args = _validation_args(
+        train_backend="megatron",
+        advantage_estimator="ppo",
+        lora_adapter_path=str(run),
+        critic_load=str(critic),
+        save=str(alias / actor_output),
+        critic_save=str(alias / critic_output),
+    )
+    if allowed:
+        prepare_args(args)
+        assert args.critic_load == str(compute_attempt_dir(critic, step=3, attempt="run-0"))
+    else:
+        with pytest.raises(ValueError, match="original.*attempt"):
+            prepare_args(args)
+
+
 @pytest.mark.parametrize("remote", [False, True])
 def test_ppo_cannot_resume_an_adapter_without_a_paired_critic(tmp_path, monkeypatch, remote):
     save = tmp_path / "run"

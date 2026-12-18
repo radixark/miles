@@ -101,7 +101,9 @@ Some Megatron launchers also pass the output directory as `--load`. When its lat
 commit is an adapter without a model tracker, pass `--lora-adapter-path` explicitly
 and keep the frozen weights in a separate `--ref-load` directory.
 PPO requires a step that saved both the adapter and its critic. For a local Megatron
-resume, point `--critic-load` at that run's `--critic-save` root.
+resume, point `--critic-load` at that run's `--critic-save` root. To fork a local PPO
+run, choose fresh roots for both `--save` and `--critic-save`. The new run cleans up
+both output directories using only its own manifests.
 A remote adapter restores its own critic automatically. The frozen base can come from a
 different step, even if its manifest also lists a critic. On a service adapter resume,
 Megatron's `--finetune` applies to the frozen base only. The critic resumes at the adapter
