@@ -8,6 +8,7 @@ import random
 from argparse import Namespace
 
 from miles.rollout.generate_utils.sampling_mask import should_return_sampling_mask
+from miles.rollout.session.auth import bearer_auth_headers, resolve_control_token_cached, session_server_auth_enabled
 from miles.rollout.session.errors import SessionContractError
 from miles.rollout.session.samples.codec import (
     COMPUTED_FIELDS,
@@ -36,6 +37,8 @@ class OpenAIEndpointTracer:
         session_server_instance_id: str | None = None,
         samples_wire_fields: tuple[str, ...] = COMPUTED_FIELDS,
         agent_router_url: str | None = None,
+        api_key: str | None = None,
+        control_token: str | None = None,
     ):
         self.router_url = router_url
         self.session_id = session_id
@@ -43,6 +46,8 @@ class OpenAIEndpointTracer:
         # The agent may run outside the cluster; the driver's own calls stay on base_url.
         self.agent_base_url = f"{agent_router_url or router_url}/sessions/{session_id}"
         self.session_server_instance_id = session_server_instance_id
+        self.api_key = api_key
+        self._control_token = control_token
         # The samples-wire allowlist must match the server's encode: v1 default,
         # extended under --use-session-server v2 (create() selects from args;
         # direct constructions keep v1).
@@ -91,14 +96,25 @@ class OpenAIEndpointTracer:
         samples_wire_fields = COMPUTED_FIELDS_V2 if use_v2 else COMPUTED_FIELDS
         if should_return_sampling_mask(args, sampling_params, evaluation=evaluation):
             samples_wire_fields += ROLLOUT_SAMPLING_MASK_FIELDS
-        response = await post(f"{session_url}/sessions", body.model_dump(exclude_none=True), action="post")
+        auth_enabled = session_server_auth_enabled(args)
+        control_token = resolve_control_token_cached(args.session_server_auth_token_file) if auth_enabled else None
+        auth_headers = bearer_auth_headers(control_token)
+        post_kwargs = {"headers": auth_headers} if auth_headers else {}
+        response = await post(
+            f"{session_url}/sessions", body.model_dump(exclude_none=True), action="post", **post_kwargs
+        )
         session_id = response["session_id"]
+        api_key = response.get("api_key")
+        if auth_enabled and not api_key:
+            raise RuntimeError("session server did not return an api_key for an authenticated session")
         return OpenAIEndpointTracer(
             router_url=session_url,
             session_id=session_id,
             session_server_instance_id=instance.instance_id,
             samples_wire_fields=samples_wire_fields,
             agent_router_url=instance.external_url,
+            api_key=api_key,
+            control_token=control_token,
         )
 
     async def collect_samples(
@@ -108,6 +124,8 @@ class OpenAIEndpointTracer:
         body: dict = {"max_seq_len": max_seq_len}
         if agent_metadata is not None:
             body["metadata"] = agent_metadata
+        auth_headers = bearer_auth_headers(self._control_token)
+        request_kwargs = {"headers": auth_headers} if auth_headers else {}
         reply = None
         try:
             # Timeouts and transport errors propagate after cleanup, for `generate` to handle.
@@ -115,6 +133,7 @@ class OpenAIEndpointTracer:
                 f"{self.base_url}/samples",
                 body,
                 timeout=_SESSION_REQUEST_TIMEOUT,
+                **request_kwargs,
             )
             reply = await asyncio.to_thread(
                 decode_samples_and_merge_input_sample,
@@ -132,7 +151,7 @@ class OpenAIEndpointTracer:
             delete_url = self.base_url if reply is not None else f"{self.base_url}?samples_received=false"
             try:
                 await asyncio.wait_for(
-                    post(delete_url, {}, action="delete"),
+                    post(delete_url, {}, action="delete", **request_kwargs),
                     timeout=_SESSION_REQUEST_TIMEOUT,
                 )
             except Exception as e:
