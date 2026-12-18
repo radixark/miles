@@ -346,6 +346,7 @@ class TestSaveHfModelRawLoRA:
         args = Namespace(
             megatron_to_hf_mode="raw",
             hf_checkpoint=_hf_dir(tmp_path),
+            hf_checkpoint_revision=None,
             save_hf=None,
             lora_rank=8,
             lora_alpha=16.0,
@@ -358,7 +359,7 @@ class TestSaveHfModelRawLoRA:
 
         merge.assert_called_once_with(model, dict(named_weights.return_value))
         publisher.write_model.assert_called_once_with(
-            tmp_path, weights=merge.return_value, hf_checkpoint=args.hf_checkpoint
+            tmp_path, weights=merge.return_value, hf_checkpoint=args.hf_checkpoint, revision=None
         )
         sampler_view.assert_called_once_with(
             tmp_path / "adapter", slots, 0, slots.parametrization.return_value, slots.targets, lora_dropout=0.05
@@ -405,6 +406,7 @@ def test_native_shared_outer_save_hf_writes_the_stacked_adapter_sglang_serves(
     args = Namespace(
         megatron_to_hf_mode="raw",
         hf_checkpoint=_hf_dir(tmp_path),
+        hf_checkpoint_revision=None,
         save_hf=None,
         lora_rank=2,
         lora_alpha=4.0,

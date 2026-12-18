@@ -58,6 +58,7 @@ def save_hf_model(
                 checkpoint_dir,
                 weights=merge_lora_into_weights(model, weights) if is_lora_model(model) else weights,
                 hf_checkpoint=args.hf_checkpoint,
+                revision=args.hf_checkpoint_revision,
             )
         else:
             bridge = _get_hf_bridge(args.hf_checkpoint)

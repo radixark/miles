@@ -327,12 +327,24 @@ def parse_args_and_get_parser(
         training_backend_arg_names.update(
             vars(args).keys() - {action.dest for action in parser._actions} - parser._defaults.keys()
         )
+        args.hf_checkpoint_revision = None
+        if (
+            args.hf_checkpoint
+            and args.megatron_to_hf_mode == "raw"
+            and (
+                args.save_hf is not None
+                or args.eval_hf_dir is not None
+                or args.check_weight_update_replay_dir is not None
+            )
+            and not Path(args.hf_checkpoint).is_dir()
+        ):
+            _, args.hf_checkpoint_revision = resolve_hf_checkpoint(args.hf_checkpoint)
         previous_arg_names = set(vars(args))
         args.compress_ratios = None
         args.rollout_indexer_topk_num_streams = None
         args.rollout_indexer_topk_width = None
         if args.hf_checkpoint:
-            hf_config = load_hf_config(args.hf_checkpoint)
+            hf_config = load_hf_config(args.hf_checkpoint, revision=args.hf_checkpoint_revision)
             args.compress_ratios = getattr(
                 hf_config, "compress_ratios", None
             )  # config-access-exempt: model-family schemas differ in optional compress_ratios metadata

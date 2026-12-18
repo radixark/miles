@@ -589,3 +589,50 @@ def test_export_preserves_tool_chat_template(actor, tmp_path, monkeypatch):
     assert restored.apply_chat_template(messages, tokenize=False) == "hi"
     assert restored.apply_chat_template(messages, tools=tools, tokenize=False) == "Tool hi"
     assert not (destination / "additional_chat_templates/old.bin").exists()
+
+
+@pytest.mark.parametrize("periodic", [True, False])
+def test_megatron_raw_exports_metadata_from_pinned_hub_snapshot(actor, tmp_path, monkeypatch, periodic):
+    from tests.fast.fixtures.args_fixtures import parse_megatron_test_config
+
+    from miles.backends.megatron_utils import hf_export
+    from miles.backends.training_utils.weight_update.snapshot_publisher import SnapshotPublisher
+
+    cache = tmp_path / "hub"
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", True)
+    repo = cache / "models--example--raw"
+    revision, newer = "a" * 40, "b" * 40
+    snapshot = repo / "snapshots" / revision
+    model = GPT2LMHeadModel(actor.hf_config)
+    model.save_pretrained(snapshot)
+    (snapshot / "tokenizer_config.json").write_text("{}")
+    GPT2Config(vocab_size=24).save_pretrained(repo / "snapshots" / newer)
+    (repo / "refs").mkdir()
+    ref = repo / "refs/main"
+    ref.write_text(revision)
+    export = ("--save-hf", actor.args.save_hf) if periodic else ("--eval-hf-dir", str(tmp_path / "stage"))
+    args = parse_megatron_test_config(
+        "--hf-checkpoint", "example/raw", "--hidden-size", "4", "--num-attention-heads", "1", *export
+    )
+    assert args.hf_checkpoint_revision == revision
+    ref.write_text(newer)
+    monkeypatch.setattr(hf_export, "get_parallel_state", MagicMock())
+    monkeypatch.setattr(hf_export, "named_params_and_buffers", lambda *a, **k: model.state_dict().items())
+    monkeypatch.setattr(hf_export, "is_lora_model", lambda model: False)
+    iterator = Mock()
+    iterator.iter_hf_weights.side_effect = lambda weights: [weights.items()]
+    dest = tmp_path / ("hf-003" if periodic else "eval")
+    assert hf_export.save_hf_model(
+        args,
+        3,
+        [],
+        publisher=SnapshotPublisher(iterator),
+        adapter_slots=None,
+        path=None if periodic else dest,
+        raise_on_error=not periodic,
+    )
+    assert is_complete_hf_export(dest)
+    assert (dest / "tokenizer_config.json").is_file()
+    restored = GPT2LMHeadModel.from_pretrained(dest, local_files_only=True)
+    torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
