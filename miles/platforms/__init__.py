@@ -59,6 +59,10 @@ class Platform:
     # Ray cluster resource key advertising accelerator devices on worker nodes
     ray_accelerator_resource = "GPU"
 
+    def titan_passthrough_attention_types(self) -> tuple[type, ...]:
+        """Inner attention configs the platform can run without replacement."""
+        return ()
+
     def bind_device_before_process_group(self, local_rank: int) -> None:
         torch.cuda.set_device(f"cuda:{local_rank}")
 
