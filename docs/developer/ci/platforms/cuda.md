@@ -45,7 +45,7 @@ The [stage roster](/developer/ci/00-stage#stage-roster) lists every stage. Each 
 
 ## Secrets
 
-CPU and CUDA stages call their reusable workflows with `secrets: inherit`.
+Each reusable workflow receives only the repository secrets it uses. The CPU test step gets `HF_TOKEN`, the CUDA test step gets `WANDB_API_KEY` and `NEON_DATABASE_URL`, and PR image builds get Docker Hub credentials. See [fork credentials](/developer/ci/07-execution#fork-credentials) for exceptions.
 
 ## Results and notifications
 
