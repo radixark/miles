@@ -50,18 +50,10 @@ def configure_rollout_topk_logprobs_request(args: Namespace, request: dict[str, 
         request["return_flat_raw_top_logprobs_b64"] = True
 
 
-def append_rollout_topk_logprobs(
-    sample: Sample, meta: Mapping[str, Any], k: int, *, sampling_logprobs_mode: str = "selected"
-) -> None:
-    """Append compact [response, k] arrays after appending generated tokens.
-
-    No rescoring is allowed: with stale rollouts it would replace the behavior
-    policy. Slots unavailable from the server are represented by ID -1/logp -inf.
-    append_sampling_metadata validates the sampling support on the same response,
-    and CI checks the whole sample with validate_rollout_topk_logprobs_sample.
-    """
-    if not k:
-        return
+def decode_rollout_topk_logprobs(
+    meta: Mapping[str, Any], k: int, *, sampling_logprobs_mode: str = "selected"
+) -> tuple[np.ndarray, np.ndarray]:
+    """Decode one turn's compact ``[n, k]`` candidate token IDs and log-probs without mutating a ``Sample``."""
     n = len(meta.get("output_token_logprobs") or [])
     ids = np.full((n, k), -1, dtype=np.int32)
     logps = np.full((n, k), -np.inf, dtype=np.float32)
@@ -93,6 +85,22 @@ def append_rollout_topk_logprobs(
             )
         ids[:] = flat_ids[:, :k]
         logps[:] = flat_logps[:, :k]
+    return ids, logps
+
+
+def append_rollout_topk_logprobs(
+    sample: Sample, meta: Mapping[str, Any], k: int, *, sampling_logprobs_mode: str = "selected"
+) -> None:
+    """Append compact [response, k] arrays after appending generated tokens.
+
+    No rescoring is allowed: with stale rollouts it would replace the behavior
+    policy. Slots unavailable from the server are represented by ID -1/logp -inf.
+    append_sampling_metadata validates the sampling support on the same response,
+    and CI checks the whole sample with validate_rollout_topk_logprobs_sample.
+    """
+    if not k:
+        return
+    ids, logps = decode_rollout_topk_logprobs(meta, k, sampling_logprobs_mode=sampling_logprobs_mode)
     for name, values in (("rollout_topk_token_ids", ids), ("rollout_topk_log_probs", logps)):
         previous = getattr(
             sample, name
