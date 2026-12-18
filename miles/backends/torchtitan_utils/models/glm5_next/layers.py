@@ -245,14 +245,14 @@ class KimiDeltaAttention(Module):
         self.g_b_proj = config.g_b_proj.build()
         self.gate = config.gate.build()
         self.o_norm = config.o_norm.build()
-        if platforms.IS_TPU:
+        if platforms.current_platform.glm5_packed_positions:
             from miles.backends.torchtitan_utils.config import TpuKimiDeltaInnerAttention
 
             self.inner = TpuKimiDeltaInnerAttention.Config(lower_bound=self.gate.lower_bound).build()
         self.o_proj = config.o_proj.build()
 
     def forward(self, x_TD: torch.Tensor, sequence: PackedSequence) -> torch.Tensor:
-        if platforms.IS_TPU:
+        if platforms.current_platform.glm5_packed_positions:
             shape = (self.num_heads, self.head_dim)
             positions = sequence.positions
             segments = torch.arange(x_TD.size(0), device=x_TD.device, dtype=torch.int32) - positions
@@ -349,7 +349,7 @@ class KpoolIndexer(Module):
         index_k = sequence.gather_tokens_detached(self.k_norm(self.wk(x_TD)).bfloat16())
         gate_score = sequence.gather_tokens_detached(F.linear(x_TD, self.index_kpool_compress_gate.to(x_TD.dtype)))
         head_weights = F.linear(x_TD.float(), self.weights_proj.weight.float()) * self.head_weight_scale
-        if platforms.IS_TPU:
+        if platforms.current_platform.glm5_packed_positions:
             from miles.kernels.tpu.sparse_attention import kpool_mask
 
             return kpool_mask(
@@ -422,7 +422,7 @@ class DSAAttention(Module):
         query = torch.einsum("thd,hdm->thm", q, w_kc.to(q.dtype))
 
         topk_indices = self.indexer(x_TD, q_lora, sequence)
-        if platforms.IS_TPU:
+        if platforms.current_platform.glm5_packed_positions:
             from miles.kernels.tpu.sparse_attention import latent_attention
 
             out = latent_attention(query, latent_kv, topk_indices, self.softmax_scale)

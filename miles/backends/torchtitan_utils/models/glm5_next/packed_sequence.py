@@ -64,7 +64,7 @@ class PackedSequence:
 def build_packed_sequence(
     positions_T: torch.Tensor, cp_group: dist.ProcessGroup | None, *, conv_kernel_size: int | None
 ) -> PackedSequence:
-    if platforms.IS_TPU:
+    if platforms.current_platform.glm5_packed_positions:
         if cp_group is not None:
             raise ValueError("GLM-5.3 TPU attention requires context parallel degree 1")
         return PackedSequence(masks=None, positions=positions_T.to(torch.int32))

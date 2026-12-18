@@ -27,6 +27,10 @@ class TpuPlatform(Platform):
     prefill_weight_versions = False
     # the tpu compile backend takes static shapes only
     dynamic_shapes = False
+    # GLM attention consumes document positions directly on the packed path.
+    glm5_packed_positions = True
+    # Nested FSDP hooks require a compiler that supports them inside the block.
+    glm5_nested_fsdp = False
     # sglang-torchtpu's true on-policy log-prob kernel returns fp32, as the trainer's same kernel does
     true_on_policy_fp32_logprobs = True
     nvml_numa_affinity = False
