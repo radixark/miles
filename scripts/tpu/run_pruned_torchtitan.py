@@ -60,15 +60,6 @@ class PrunedArgs(ScriptArgs):
     recipe: Literal["two_step", "smoke"] = "two_step"
     kv_cache_dtype: str | None = None
 
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        if self.model_name == "GLM-5.3-Flash":
-            if self.kv_cache_dtype not in (None, "fp8_e4m3"):
-                raise ValueError("GLM-5.3-Flash sparse MLA requires --kv-cache-dtype fp8_e4m3")
-            self.kv_cache_dtype = "fp8_e4m3"
-        elif self.kv_cache_dtype is None:
-            self.kv_cache_dtype = ScriptArgs.kv_cache_dtype
-
     # A preconverted checkpoint placed under model_dir on both hosts.
     prepared_checkpoint: str | None = None
 
@@ -78,6 +69,12 @@ class PrunedArgs(ScriptArgs):
             r"[a-zA-Z0-9][a-zA-Z0-9._-]*", self.prepared_checkpoint
         ):
             raise ValueError("--prepared-checkpoint must be a directory name under --model-dir")
+        if self.model_name == "GLM-5.3-Flash":
+            if self.kv_cache_dtype not in (None, "fp8_e4m3"):
+                raise ValueError("GLM-5.3-Flash sparse MLA requires --kv-cache-dtype fp8_e4m3")
+            self.kv_cache_dtype = "fp8_e4m3"
+        elif self.kv_cache_dtype is None:
+            self.kv_cache_dtype = ScriptArgs.kv_cache_dtype
 
     @property
     def checkpoint_name(self) -> str:
