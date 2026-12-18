@@ -1,16 +1,13 @@
-from types import SimpleNamespace
-
 import pytest
 import ray
 from tests.ci.ci_register import register_cpu_ci
 from tests.fast.ray.train.conftest import get_raw_actor_handles, make_alive_cell
+from tests.fast.ray.train.test_group import _make_controller as make_trainer_controller
 
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
-from miles.ray.specs.train import compute_trainer_pool_id
 from miles.ray.train import group as group_module
 from miles.ray.train.group import TrainerController
 from miles.ray.train.init_request import TrainerControllerInitRequest
-from miles.utils.init_once import InitOnce
 
 register_cpu_ci(est_time=20, suite="stage-a-cpu", labels=[])
 
@@ -32,25 +29,14 @@ class _FakeCell:
         return self.restored
 
 
-def _guard(*, initialized: bool) -> InitOnce:
-    guard = InitOnce("TrainerController")
-    if initialized:
-        with guard.guarding():
-            pass
-    return guard
-
-
 def _make_controller(
     cells: list[_FakeCell], *, initialized: bool, expected_num_cells: int | None = None
 ) -> TrainerController:
-    controller = object.__new__(TrainerController)
-    controller._cells_by_id = {f"trainer-engine-actor-{cell.cell_index}": cell for cell in cells}
-    controller._init_once = _guard(initialized=initialized)
-    controller._role = "actor"
-    controller._pool_id = compute_trainer_pool_id("actor")
-    controller.args = SimpleNamespace(
-        trainer_init_expected_num_cells=len(cells) if expected_num_cells is None else expected_num_cells
-    )
+    controller = make_trainer_controller(num_cells=len(cells) if expected_num_cells is None else expected_num_cells)
+    controller._cells_by_id = {cell.cell_id: cell for cell in cells}
+    if initialized:
+        with controller._init_once.guarding():
+            pass
     return controller
 
 

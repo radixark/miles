@@ -40,6 +40,7 @@ class SplitGateUpMLPSpec(LayoutSpec):
     """Fused ``[gate; up]`` FC1 plus row-parallel down projection."""
 
     name = "split_gate_up_mlp"
+    gated_linear_unit = True
     hf_block_pattern = r"mlp(?:\.shared_experts?)?"
     layout = ModuleLayout(
         name="split_gate_up_mlp",
@@ -147,6 +148,7 @@ class FusedGateUpMLPSpec(LayoutSpec):
     """An HF MLP whose gate/up is one ``gate_up_proj`` module (GLM-4, Inkling), plus the down projection."""
 
     name = "fused_gate_up_mlp"
+    gated_linear_unit = True
     hf_block_pattern = r"mlp(?:\.shared_experts?)?"
     layout = ModuleLayout(
         name="fused_gate_up_mlp",
@@ -164,6 +166,36 @@ class FusedGateUpMLPSpec(LayoutSpec):
                 projection=ProjectionSpec("down_proj", "fc2", ShardLayout.ROW),
                 module_attr="linear_fc2",
                 in_dim=_fc1_inter_local,
+                out_dim=L.hidden_size,
+                adapter_attr="lora_fc2_adapter",
+            ),
+        ),
+    )
+
+
+class ErgoSharedExpertSpec(LayoutSpec):
+    """Ergo's ungated shared expert, ``feed_forward.shared_up_proj``/``shared_down_proj``; the leading dense
+    FFN (a plain MLP) is not adapted."""
+
+    name = "ergo_shared_expert"
+    gated_linear_unit = False
+    hf_block_pattern = r"feed_forward"
+    layout = ModuleLayout(
+        name="ergo_shared_expert",
+        # marks MCore's SharedExpertMLP, which the dense MLP lacks
+        present_when_attr="use_shared_expert_gate",
+        singles=(
+            ProjectionBinding(
+                projection=ProjectionSpec("shared_up_proj", "up", ShardLayout.COLUMN),
+                module_attr="linear_fc1",
+                in_dim=L.hidden_size,
+                out_dim=L.host_out_local("linear_fc1"),
+                adapter_attr="lora_fc1_adapter",
+            ),
+            ProjectionBinding(
+                projection=ProjectionSpec("shared_down_proj", "down", ShardLayout.ROW),
+                module_attr="linear_fc2",
+                in_dim=L.host_in_local("linear_fc2"),
                 out_dim=L.hidden_size,
                 adapter_attr="lora_fc2_adapter",
             ),

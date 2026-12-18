@@ -4,6 +4,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from miles.rollout.session.auth import tokens_match
 from miles.rollout.session.config import SessionServerConfig
 from miles.rollout.session.errors import (
     MessageValidationError,
@@ -158,6 +159,7 @@ class LinearTrajectory:
 
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     closing: bool = field(default=False, repr=False, compare=False)
+    api_key: str | None = field(default=None, repr=False, compare=False)
     store_refs: SessionStoreRefs = field(default_factory=SessionStoreRefs, repr=False, compare=False)
     messages: list[dict[str, Any]] = field(default_factory=list)
     records: list[SessionRecord] = field(default_factory=list)
@@ -510,6 +512,7 @@ class SessionRegistry:
         extra_key: str | None = None,
         priority: int | None = None,
         max_seq_len: int | None = None,
+        api_key: str | None = None,
     ) -> str:
         assert extra_key is None, (
             f"session server v1 does not support the KV cache namespace {extra_key!r}; "
@@ -520,12 +523,17 @@ class SessionRegistry:
         ), f"session server v1 does not fit turns to max_seq_len={max_seq_len}. Run with --use-session-server v2"
         session_id = uuid.uuid4().hex
         self.sessions[session_id] = LinearTrajectory(
+            api_key=api_key,
             evaluation=evaluation,
             sampling_defaults=dict(sampling_defaults or {}),
             sampling_support_replay=sampling_support_replay,
             priority=priority,
         )
         return session_id
+
+    def verify_api_key(self, session_id: str, presented_key: str | None) -> bool:
+        session = self.sessions.get(session_id)
+        return session is not None and session.api_key is not None and tokens_match(presented_key, session.api_key)
 
     def get_session(self, session_id: str) -> LinearTrajectory:
         session = self.sessions.get(session_id)

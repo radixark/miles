@@ -418,6 +418,8 @@ def split_train_data_by_dp(
     if can_precompute_dp_schedule(args, data, train_parallel_config):
         shards = split_train_data_by_dp_scheduled_raw(args, data, train_parallel_config=train_parallel_config)
     else:
+        if args.trie_packing:
+            raise ValueError("--trie-packing requires a precomputed DP schedule with a full batch of text rollouts")
         rollout_ids = data.get("rollout_ids", [])
         if "dynamic_global_batch_size" in data and (
             len(set(rollout_ids)) < len(rollout_ids)
@@ -467,6 +469,7 @@ def split_train_data_by_dp_scheduled_raw(
         total_lengths,
         global_batch_size=global_batch_size,
         rollout_indices=data["rollout_ids"],
+        tokens=data["tokens"],
         rows_without_gradient=rows_without_gradient,
         score_rows_without_gradient=args.score_untrained_samples,
     )
@@ -548,9 +551,6 @@ def split_train_data_by_dp_raw(
     rows = _rows_of_training_side_schedule(args, data, multiple_of=rows_multiple_of or dp_size)
     if args.balance_data:
         partitions = get_seqlen_balanced_partitions([total_lengths[row] for row in rows], dp_size, equal_size=True)
-    elif args.trie_packing:
-        global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
-        partitions = _step_block_partitions(len(rows), dp_size=dp_size, global_batch_size=global_batch_size)
     else:
         partitions = [range(i, len(rows), dp_size) for i in range(dp_size)]
     partitions = [[rows[i] for i in partition] for partition in partitions]
@@ -602,26 +602,6 @@ def _rows_of_training_side_schedule(args: Any, data: dict[str, Any], *, multiple
         multiple_of=multiple_of,
     )
     return [row for row in every_row if row not in left_out]
-
-
-def _step_block_partitions(num_samples: int, *, dp_size: int, global_batch_size: int) -> list[list[int]]:
-    """Each rank's samples as one contiguous block per training step.
-
-    A step trains the same samples as under the strided split. A prompt's samples arrive adjacent, so when a
-    rank's block holds whole groups (the per-rank batch a multiple of the group size), each group stays on one
-    rank, where trie packing stores its prompt once; otherwise a block boundary splits a group between two ranks.
-    Samples past the last full step are dealt strided, as before.
-    """
-    local_batch_size = global_batch_size // dp_size
-    num_full = num_samples // global_batch_size * global_batch_size
-    partitions: list[list[int]] = [[] for _ in range(dp_size)]
-    for step_start in range(0, num_full, global_batch_size):
-        for rank in range(dp_size):
-            block_start = step_start + rank * local_batch_size
-            partitions[rank].extend(range(block_start, block_start + local_batch_size))
-    for rank in range(dp_size):
-        partitions[rank].extend(range(num_full + rank, num_samples, dp_size))
-    return partitions
 
 
 def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, Any]]:

@@ -28,8 +28,10 @@ _GATED_QUERY_MODEL_TYPES = (
     "qwen3_5_moe_text",
     "qwen4_exp",
     "qwen4_exp_text",
+    "qwen4_moe",
     "muse_spark",
     "muse_spark_text",
+    "beam",
 )
 # DeepSeek V4 picks top-k compressed entries with an indexer over overlapping groups at this ratio (CSA)
 # and attends every compressed entry at any other ratio (HCA)
@@ -39,6 +41,8 @@ _ATTENTION_LAYER_KINDS = {
     "sliding_attention": "sliding",
     "linear_attention": "linear",
     "deepseek_sparse_attention": "full",
+    # transformers renames GLM-5.3-Flash's deepseek_sparse_attention layers to indexed_attention when it loads the config
+    "indexed_attention": "full",
 }
 _MOE_MLP_LAYER_TYPES = {"dense": False, "sparse": True, "moe": True, "hash_moe": True}
 
