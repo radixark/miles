@@ -31,6 +31,7 @@ def _static_args() -> Namespace:
         use_dynamic_batch_size=False,
         multimodal_token_space_processing=False,
         backend=Namespace(global_batch_size=256, micro_batch_size=8),
+        trie_packing=False,
     )
 
 

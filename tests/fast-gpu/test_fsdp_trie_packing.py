@@ -47,7 +47,8 @@ from miles.backends.training_utils.data import context_parallel
 from miles.backends.training_utils.data import rollout as data_utils
 from miles.backends.training_utils.data.token_space_media_process import resolved_multimodal_train_inputs
 from miles.backends.training_utils.data.trie_batch import trie_sample_fields
-from miles.backends.training_utils.data.trie_packing import build_trie_layout, pack_trie_bins
+from miles.backends.training_utils.data.trie_packing import build_trie_layout
+from miles.utils.trie_packing import pack_trie_bins
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 

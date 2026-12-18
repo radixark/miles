@@ -10,6 +10,7 @@ import torch
 
 from miles.backends.training_utils.weight_update.hf_weight_iterator.bucketing import (
     AtomicUpdateGroup,
+    ReplicaSpread,
     assemble_atomic_update_groups,
     pack_units_by_size,
 )
@@ -110,3 +111,33 @@ class TestPackUnitsBySize:
 
     def test_empty_stream_yields_nothing(self):
         assert list(pack_units_by_size([], max_bytes=8)) == []
+
+
+class TestReplicaSpread:
+    def test_each_unit_goes_to_the_replica_holding_the_fewest_bytes(self):
+        spread = ReplicaSpread(2, [])
+
+        replicas = [spread.assign(_unit(f"w{i}", numel=numel)) for i, numel in enumerate([8, 2, 2, 2, 4])]
+
+        # 8 | 2, 2, 2 | then 4 joins the 6-byte replica rather than the 8-byte one
+        assert replicas == [0, 1, 1, 1, 1]
+
+    def test_replicas_fed_the_same_stream_agree(self):
+        units = [_unit(f"w{i}", numel=1 + i % 5) for i in range(40)]
+
+        first, second = (
+            [spread.assign(unit) for unit in units] for spread in (ReplicaSpread(3, []), ReplicaSpread(3, []))
+        )
+
+        assert first == second
+        assert set(first) == {0, 1, 2}
+
+    def test_an_atomic_update_group_stays_on_one_replica(self):
+        spread = ReplicaSpread(2, [PAIR_GROUP])
+
+        first_member = spread.assign(_unit("layers.0.b.weight", numel=8))
+        other_layer = spread.assign(_unit("layers.1.b.weight", numel=2))
+        # the replica holding fewer bytes is the other one; the group still decides
+        second_member = spread.assign(_unit("layers.0.c.weight", numel=2))
+
+        assert (first_member, other_layer, second_member) == (0, 1, 0)

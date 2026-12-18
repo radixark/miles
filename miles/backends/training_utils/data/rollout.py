@@ -21,12 +21,7 @@ from miles.backends.training_utils.data.token_space_media_process import (
     resolved_mrope_position_ids,
     resolved_multimodal_train_inputs,
 )
-from miles.backends.training_utils.data.trie_batch import (
-    TRIE_ROW_KEYS,
-    fill_trie_batch,
-    schedule_trie_micro_batches,
-    trie_sample_fields,
-)
+from miles.backends.training_utils.data.trie_batch import TRIE_ROW_KEYS, fill_trie_batch, trie_sample_fields
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.platforms import current_platform
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
@@ -627,11 +622,16 @@ def get_data_iterator(
 
     if "micro_batch_indices" in rollout_data:
         assert args.use_dynamic_global_batch_size == ("dynamic_global_batch_size" in rollout_data)
+        if args.trie_packing:
+            rollout_data.update(trie_sample_fields(rollout_data))
         micro_batch_indices = rollout_data["micro_batch_indices"]
         data_iterator = [
             DataIterator(rollout_data, micro_batch_indices=micro_batch_indices) for _ in range(parallel_state.vpp_size)
         ]
         return data_iterator, rollout_data["num_microbatches"]
+
+    if args.trie_packing:
+        raise ValueError("--trie-packing requires a precomputed DP schedule")
 
     dp_size = parallel_state.effective_dp.size
     dp_group = parallel_state.effective_dp.group
@@ -671,17 +671,6 @@ def get_data_iterator(
             )
         num_microbatches = [num_local_gbs // args.backend.micro_batch_size for _ in range(num_steps_per_rollout)]
         data_iterator = _generate_data_iterator(rollout_data, args.backend.micro_batch_size)
-    elif args.trie_packing:
-        assert vpp_size == 1, "trie packing does not support virtual pipeline parallelism"
-        rollout_data.update(trie_sample_fields(rollout_data))
-        micro_batch_indices, num_microbatches = schedule_trie_micro_batches(
-            rollout_data,
-            num_steps=num_steps_per_rollout,
-            num_local_gbs=num_local_gbs,
-            max_tokens_per_gpu=args.max_tokens_per_gpu,
-            dp_group=dp_group,
-        )
-        data_iterator = _generate_data_iterator(rollout_data, None, micro_batch_indices)
     else:
         assert args.max_tokens_per_gpu is not None
         # calculate the number of mirobatches for each step

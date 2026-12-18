@@ -1,5 +1,7 @@
 """TPU v7x through torch_tpu."""
 
+from collections.abc import Callable
+
 import torch
 import torch_tpu  # noqa: F401  registers the tpu device with torch
 
@@ -33,6 +35,7 @@ class TpuPlatform(Platform):
     rollout_kv_cache_dtype = "bfloat16"
     titan_fp8_rowwise = True
     titan_params_on_device = True
+    titan_auto_skip_actor_forward_only = True
     ray_accelerator_resource = "TPU"
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
@@ -45,6 +48,9 @@ class TpuPlatform(Platform):
 
     def device_name(self) -> str | None:
         return None
+
+    def spmd_safe(self, fn: Callable) -> Callable:
+        return torch.tpu.distributed.spmd_safe(fn)
 
     def optimization_barrier(self, tensor: torch.Tensor) -> torch.Tensor:
         if tensor.device.type == "tpu" and torch.compiler.is_compiling():
