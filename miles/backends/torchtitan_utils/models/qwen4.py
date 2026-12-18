@@ -176,8 +176,7 @@ class PackedPLE(hf.Qwen4ExpTextPLELayer):
 class Qwen4Router(TextRouter, hf.Qwen4ExpTextTopKRouter):
     def forward(self, hidden_states):
         logits = nn.functional.linear(hidden_states.reshape(-1, self.hidden_dim), self.weight)
-        scores = logits.softmax(dim=-1, dtype=torch.float32)
-        weights, indices = self.route(scores, normalize=self.norm_topk_prob)
+        _, weights, indices = self.route(logits, normalize=self.norm_topk_prob)
         return logits, weights.to(logits.dtype), indices
 
 
