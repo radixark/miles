@@ -288,6 +288,7 @@ class TestPdOrderedPauseResume:
         )
 
         class _StubProtocol:
+            joins_engine_group = False
             supports_lora = False
             required_placement = MagicMock()
             is_sender = True
