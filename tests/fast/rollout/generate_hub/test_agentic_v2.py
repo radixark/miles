@@ -294,7 +294,9 @@ async def test_v2_ignores_frozen_non_actor_speculative_algorithm(monkeypatch):
     from miles.backends.sglang_utils.sglang_api_client import WorkerType
     from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
 
-    tracer = _Tracer(SamplesReply(samples=[Sample()], session_metadata={}, empty_reason=None))
+    stale = {"session_id": "stale", "metrics": {}}
+    leaf = Sample(metadata={SESSION_ROLLOUT_METRICS_KEY: stale})
+    tracer = _Tracer(SamplesReply(samples=[leaf], session_metadata={}, empty_reason=None))
     _patch_agent(monkeypatch, tracer)
     generate_input = _generate_input(speculative_algorithm=None)
     generate_input.args.sglang = SglangConfig(
