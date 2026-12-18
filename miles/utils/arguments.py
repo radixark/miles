@@ -1322,6 +1322,12 @@ def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) ->
         except Exception:
             pass
     if is_fp8:
+        runner_backends = sglang.actor_values("moe_runner_backend")
+        a2a_backends = (
+            sglang.actor_values("moe_a2a_backend")
+            if any(runner == "auto" for runner in runner_backends)
+            else [None] * len(runner_backends)
+        )
         moe_scale_formats = {
             (
                 "ue8m0"
@@ -1331,11 +1337,7 @@ def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) ->
                 )
                 else "fp32"
             )
-            for runner_backend, a2a_backend in zip(
-                sglang.actor_values("moe_runner_backend"),
-                sglang.actor_values("moe_a2a_backend"),
-                strict=True,
-            )
+            for runner_backend, a2a_backend in zip(runner_backends, a2a_backends, strict=True)
         }
         if len(moe_scale_formats) > 1:
             raise ValueError(
