@@ -68,6 +68,30 @@ class P2PTransport:
     def transfer_buffer_device(self) -> torch.device:
         return self._native_transport.transfer_buffer_device
 
+    def reset_connections(self) -> None:
+        """Tear down previous write threads and transport peers before connecting a new engine set."""
+        for executor in self._executors_by_rollout_engine_ind.values():
+            executor.shutdown(wait=False, cancel_futures=True)
+        self._executors_by_rollout_engine_ind = {}
+        self._native_transport.remove_peers()
+
+    def query_shards(
+        self,
+        cell_updaters_of_cell_id: dict[str, _RolloutCellUpdater],
+        engine_cell_ids: Sequence[str],
+        assignments: Sequence[RolloutEngineRankAssignment],
+        runner_roles: Sequence[str],
+    ) -> dict[str, dict[int, list[RemoteShard]]]:
+        """Connect peers and return assigned shards by runner role and rollout rank for one layout group."""
+        return query_remote_shards(
+            cell_updaters_of_cell_id,
+            engine_cell_ids,
+            assignments,
+            runner_roles,
+            self._native_transport.name,
+            self._native_transport.connect_peer,
+        )
+
     def connect(
         self,
         cell_updaters_of_cell_id: dict[str, _RolloutCellUpdater],
@@ -80,18 +104,8 @@ class P2PTransport:
         Starts new write threads: a rollout engine index now names a new engine, which must not queue behind the
         writes of the one it replaced.
         """
-        for executor in self._executors_by_rollout_engine_ind.values():
-            executor.shutdown(wait=False, cancel_futures=True)
-        self._executors_by_rollout_engine_ind = {}
-        self._native_transport.remove_peers()
-        return query_remote_shards(
-            cell_updaters_of_cell_id,
-            engine_cell_ids,
-            assignments,
-            runner_roles,
-            self._native_transport.name,
-            self._native_transport.connect_peer,
-        )
+        self.reset_connections()
+        return self.query_shards(cell_updaters_of_cell_id, engine_cell_ids, assignments, runner_roles)
 
     def register_memory(self, tensor: torch.Tensor) -> None:
         self._registrations_by_address[tensor.data_ptr()] = (tensor, self._native_transport.register_tensor(tensor))

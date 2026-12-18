@@ -235,16 +235,45 @@ class TestConnect:
         assert p2p_sender.assignment_inputs == [(resolved_placement, [2])]
         assert p2p_sender.transfer_engine.written_sessions() == [api.session_id(0), api.session_id(1)]
 
-    def test_rollout_engines_holding_one_rank_in_different_layouts_are_rejected(
-        self, p2p_sender: Any, make_rollout_api: Any
+    def test_rollout_engines_holding_one_rank_in_different_layouts_get_separate_replicas(
+        self, p2p_sender: Any, make_rollout_api: Any, make_bucket: Any
     ) -> None:
-        """One model replica serves all engines of a rank, so their layouts must match."""
+        """Engines with different shard layouts (e.g. heterogeneous PD groups) split into separate layout groups
+        with their own ModelReplicas while sharing one set of transfer buffers."""
         protocol = p2p_sender.make_protocol()
         trtllm_api = make_rollout_api("cell-a", gpu_count=1, moe_runner_backend="flashinfer_trtllm")
         triton_api = make_rollout_api("cell-b", gpu_count=1, moe_runner_backend="triton")
 
-        with pytest.raises(AssertionError, match="different layouts"):
-            p2p_sender.connect(protocol, [trtllm_api, triton_api])
+        p2p_sender.connect(protocol, [trtllm_api, triton_api])
+        p2p_sender.begin_sync(protocol, weight_version=1)
+        protocol.send_bucket(make_bucket("hf.w"))
+        protocol.after_base_weights()
+
+        assert len(protocol._runner_senders) == 2
+        assert len(p2p_sender.replicas_created) == 2
+        assert set(p2p_sender.transfer_engine.written_sessions()) == {
+            trtllm_api.session_id(0),
+            triton_api.session_id(0),
+        }
+
+    def test_heterogeneous_pd_gpu_counts_split_into_separate_layout_groups(
+        self, p2p_sender: Any, make_rollout_api: Any, make_bucket: Any
+    ) -> None:
+        """Prefill TP4 (4 GPUs) and Decode TP8 (8 GPUs) never merge rank 0..3 into one replica."""
+        protocol = p2p_sender.make_protocol()
+        prefill_api = make_rollout_api("prefill-0", gpu_count=2)
+        decode_api = make_rollout_api("decode-0", gpu_count=4)
+
+        p2p_sender.connect(protocol, [prefill_api, decode_api])
+        p2p_sender.begin_sync(protocol, weight_version=1)
+        protocol.send_bucket(make_bucket("hf.w"))
+        protocol.after_base_weights()
+
+        assert len(protocol._runner_senders) == 2
+        expected_sessions = {prefill_api.session_id(r) for r in range(2)} | {
+            decode_api.session_id(r) for r in range(4)
+        }
+        assert set(p2p_sender.transfer_engine.written_sessions()) == expected_sessions
 
     def test_a_rollout_engine_placing_experts_a_replica_cannot_reproduce_is_rejected(
         self, p2p_sender: Any, make_rollout_api: Any
@@ -400,16 +429,24 @@ class TestDraftRunner:
         with pytest.raises(NotImplementedError, match=reason):
             p2p_sender.connect(protocol, [api])
 
-    def test_rollout_engines_running_different_runners_are_rejected(
-        self, p2p_sender: Any, make_rollout_api: Any
+    def test_rollout_engines_running_different_runners_get_separate_layout_groups(
+        self, p2p_sender: Any, make_rollout_api: Any, make_bucket: Any
     ) -> None:
-        """Mixed roles would leave a draft unwritten or query one that does not exist."""
+        """Engines with and without a draft model split by layout key so only drafting engines receive draft writes."""
         protocol = p2p_sender.make_protocol()
         drafting_api = make_rollout_api("cell-a", gpu_count=1, speculative_args=_EAGLE_MTP)
         plain_api = make_rollout_api("cell-b", gpu_count=1)
 
-        with pytest.raises(AssertionError, match="run different model runners"):
-            p2p_sender.connect(protocol, [drafting_api, plain_api])
+        p2p_sender.connect(protocol, [drafting_api, plain_api])
+        p2p_sender.begin_sync(protocol, weight_version=1)
+        protocol.send_bucket(make_bucket("hf.w", "hf.mtp"))
+        protocol.after_base_weights()
+
+        assert set(p2p_sender.transfer_engine.written_sessions()) == {
+            drafting_api.session_id(0, "target"),
+            drafting_api.session_id(0, "draft"),
+            plain_api.session_id(0, "target"),
+        }
 
 
 class TestHfNames:

@@ -475,13 +475,19 @@ class _P2PSenderHarness:
                     executor.shutdown(wait=True)
 
     def _assign_rollout_engine_ranks(
-        self, parallel_state: Any, placement: Any, engine_gpu_counts: list[int]
+        self,
+        parallel_state: Any,
+        placement: Any,
+        engine_gpu_counts: list[int],
+        *,
+        engine_layout_keys: list[Any] | None = None,
     ) -> list[Any]:
         self.assignment_inputs.append((placement, list(engine_gpu_counts)))
         return assign_rollout_engine_ranks_for_data_replica(
             data_replica_rank=self.data_replica_rank,
             data_replica_size=self.data_replica_size,
             engine_gpu_counts=engine_gpu_counts,
+            engine_layout_keys=engine_layout_keys,
         )
 
     def _create_transfer_engine(self) -> _FakeTransferEngine:

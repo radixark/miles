@@ -1297,7 +1297,6 @@ def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) ->
     )
     mode = args.update_weight_transfer_mode
     unsupported_messages = {
-        "p2p": "P2P weight transfer mode has not been tested when PD is enabled.",
         "disk-delta": "Disk-delta weight transfer mode has not been tested when PD is enabled.",
         "tpu-sync": "tpu-sync weight transfer does not support PD yet.",
         "ici": "ICI weight transfer does not support prefill-decode disaggregation.",
@@ -1347,7 +1346,7 @@ def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> No
     """The replay reload reads with the engines' launch load format; a dummy one would load random weights."""
     if args.check_weight_update_replay_dir is None:
         return
-    if sglang.actor_value("load_format") == "dummy" or os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1":
+    if any(v == "dummy" for v in sglang.actor_values("load_format")) or os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1":
         raise ValueError(
             "--check-weight-update-replay-dir reloads the exported checkpoint with the engines' load format, "
             "which is dummy here (--sglang-load-format dummy or MILES_SGLANG_DUMMY_LOAD=1)"
@@ -1936,7 +1935,6 @@ def miles_validate_args(args):
             "P2P weight transfer mode is not compatible with --colocate. "
             "Please use broadcast mode or disable colocate."
         )
-        assert not is_pd_disaggregation_enabled(args), "P2P weight transfer mode has not been tested when PD is enabled."
         assert args.lora_rank <= 0, "LoRA weight sync is not supported for p2p (RDMA) weight transfer."
 
     if args.update_weight_transfer_mode == "disk-delta":
