@@ -141,3 +141,45 @@ class TestGatherLoraChecksums:
     def test_other_ranks_get_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Only rank 0 passes the manifest to the engines."""
         assert self._gather(monkeypatch, rank=1, manifests=[{"lora": {}}, {"lora": {"x": "h"}}]) is None
+
+
+class TestVerifyEngineVersion:
+    class _FakeEngine:
+        def __init__(self, server_url: str, version: str) -> None:
+            self.server_url = server_url
+            self._version = version
+            self.calls = 0
+
+        async def get_weight_version(self) -> str:
+            self.calls += 1
+            return self._version
+
+    def _make_updater(self) -> updater_module.WeightUpdater:
+        return object.__new__(updater_module.WeightUpdater)
+
+    def test_verifies_every_engine_when_all_match(self) -> None:
+        engines = [
+            self._FakeEngine("http://prefill-0:20000", "3"),
+            self._FakeEngine("http://decode-0:20001", "3"),
+            self._FakeEngine("http://decode-1:20002", "3"),
+        ]
+
+        self._make_updater().verify_engine_version(engines, weight_version=3)
+
+        assert [engine.calls for engine in engines] == [1, 1, 1]
+
+    def test_reports_every_stale_engine_among_prefill_and_decode_pools(self) -> None:
+        engines = [
+            self._FakeEngine("http://prefill-0:20000", "4"),
+            self._FakeEngine("http://decode-0:20001", "3"),
+            self._FakeEngine("http://decode-1:20002", "4"),
+        ]
+
+        with pytest.raises(RuntimeError, match=r"http://decode-0:20001='3'") as exc_info:
+            self._make_updater().verify_engine_version(engines, weight_version=4)
+
+        assert "http://prefill-0:20000" not in str(exc_info.value)
+        assert [engine.calls for engine in engines] == [1, 1, 1]
+
+    def test_empty_engine_list_is_a_noop(self) -> None:
+        self._make_updater().verify_engine_version([], weight_version=0)

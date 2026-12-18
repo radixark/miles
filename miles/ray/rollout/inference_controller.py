@@ -282,8 +282,20 @@ class InferenceController:
         weight_version: str | None = None,
         replay_checkpoint_dir: str | None = None,
         replay_weight_version: str | None = None,
+        check_weights_equal: bool = False,
     ) -> list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure:
         updated_cell_ids = sorted(set(snapshot_cell_id_to_hashes) - set(failed_cell_ids))
+        if check_weights_equal and updated_cell_ids:
+            srv = self._get_updatable_server(model_id=checksum_model_id)
+            if srv is not None:
+                await srv.check_weights(
+                    action="compare",
+                    allow_quant_error=self.args.check_weight_update_allow_quant_error,
+                    selector=self.args.check_weight_update_selector,
+                    skip_list=self.args.check_weight_update_skip_list,
+                    cell_ids=updated_cell_ids,
+                )
+
         if replay_checkpoint_dir is not None:
             assert replay_weight_version is not None
             async with asyncio.timeout(self.args.check_weight_update_replay_timeout):

@@ -35,6 +35,52 @@ with external rollout engines (`--rollout-external-engine-addrs`); a PD
 external fleet declares itself with `--rollout-external-router-pd` instead
 (`arguments.py`).
 
+### Heterogeneous pools via `--sglang-config`
+
+When prefill and decode need different GPU counts or parallelism layouts (for
+example, 4-GPU TP4/EP4 prefill paired with 8-GPU TP8/EP8 decode), pass a YAML
+`--sglang-config` with explicit `worker_type: prefill` and `worker_type: decode`
+`server_groups`:
+
+```yaml
+sglang:
+  - name: default
+    server_groups:
+      - worker_type: prefill
+        num_gpus: 4
+        num_gpus_per_engine: 4
+        overrides:
+          ep_size: 4
+          disaggregation_transfer_backend: nixl
+      - worker_type: decode
+        num_gpus: 8
+        num_gpus_per_engine: 8
+        overrides:
+          ep_size: 8
+          disaggregation_transfer_backend: nixl
+          disaggregation_decode_enable_radix_cache: true
+```
+
+## Weight Updates in PD Mode
+
+Disaggregated PD supports the following weight-update configurations:
+
+| Setting | Supported with PD | Notes |
+|---|---|---|
+| `--update-weight-transfer-mode broadcast` / `broadcast_packed` | Yes | Homogeneous and heterogeneous P/D layouts |
+| `--update-weight-transfer-mode p2p` | Yes | Both Mooncake and NIXL transports, including heterogeneous P/D layouts (see [P2P Weight Transfer](/advanced/p2p-weight-transfer)) |
+| `--pause-generation-mode in_place` | Yes | Pauses prefill engines before decode engines and resumes decode before prefill so in-flight KV transfers drain cleanly |
+| `--sglang-api-key` | Yes | Forwarded to both router worker registration and SGLang rebootstrap requests |
+| `--sglang-enable-prefill-weight-versions` | Yes | Tracks per-token prefill weight versions across prefill, router merge, and decode RadixCache prefixes |
+| `--colocate` | No (fails at startup) | PD requires disaggregated trainer and rollout GPUs |
+| `disk-delta` / `http-lora` / `tpu-sync` / `ici` | No (fails at startup) | Explicitly rejected when PD is enabled via either `--prefill-num-servers` or `--sglang-config` |
+| Heterogeneous FP8 MoE scale formats across P and D | No (fails at startup) | Prefill and decode groups must use matching MoE quantization scale formats |
+
+During startup weight sync with `--check-weight-update-equal`, equality
+comparison runs before prefill and decode cells register with the router, and
+`verify_engine_version` checks every updated rollout engine rather than sampling
+one engine.
+
 ## When PD is worth it
 
 * Long prompts (≥ 4K). Prefill dominates total latency.

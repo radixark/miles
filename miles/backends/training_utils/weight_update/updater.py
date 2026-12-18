@@ -6,12 +6,12 @@ buckets (senders transmit, other ranks join the gathers), and orchestrates
 LoRA adapter pushes.
 """
 
+import asyncio
 import logging
-import random
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -152,10 +152,20 @@ class WeightUpdater:
     def verify_engine_version(self, rollout_engines: Sequence[SGLangApiClient], *, weight_version: int) -> None:
         if not rollout_engines:
             return
-        engine = random.choice(list(rollout_engines))
-        engine_version = async_utils.run(engine.get_weight_version())
-        if str(engine_version) != str(weight_version):
-            raise RuntimeError(f"Weight version mismatch! Engine: {engine_version}, Updater: {weight_version}")
+
+        async def _fetch_versions() -> list[Any]:
+            return list(await asyncio.gather(*(engine.get_weight_version() for engine in rollout_engines)))
+
+        versions = async_utils.run(_fetch_versions())
+        mismatches = [
+            f"{engine.server_url}={version!r}"
+            for engine, version in zip(rollout_engines, versions, strict=True)
+            if str(version) != str(weight_version)
+        ]
+        if mismatches:
+            raise RuntimeError(
+                f"Weight version mismatch! Updater: {weight_version}, mismatched engines: {', '.join(mismatches)}"
+            )
 
     def pop_metrics(self) -> dict[str, float]:
         """Return and clear the protocol's metrics; the actor drains them onto the step log."""

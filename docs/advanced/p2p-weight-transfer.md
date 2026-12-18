@@ -15,6 +15,12 @@ To enable P2P weight transfer, add the following flag to your training command:
 
 The rollout engines publish their weight addresses for the writes with `--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine`, and the writes go over Mooncake. To write over NIXL instead, add `--p2p-transport nixl` and start the rollout engines with `--sglang-remote-instance-weight-loader-start-seed-via-nixl`. `SGLANG_REMOTE_INSTANCE_NIXL_BACKEND` picks the NIXL plugin on both sides (default `UCX`).
 
+> **Important (`PYTORCH_CUDA_ALLOC_CONF`):** Do **not** set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` globally (for example in Ray `runtime_env.env_vars`) where SGLang rollout engines inherit it. CUDA VMM expandable segments break both RDMA transports on multi-block weights: `nvidia_peermem` fails `ibv_reg_mr` (`Bad address` / `-202`) on Mooncake, and UCX `rcache` invalidates KSM mkeys across merged adjacent VMM allocations (`IBV_WC_REM_ACCESS_ERR` / `NIXL_ERR_REMOTE_DISCONNECT`) on NIXL. If the trainer needs expandable segments, scope it exclusively to `--train-env-vars` and keep `expandable_segments:False` on rollout engines.
+
+### Heterogeneous Disaggregated PD
+
+P2P supports disaggregated prefill-decode (PD) deployments where prefill and decode pools have different GPU counts or parallelism layouts (e.g. `4P TP4/EP4 <-> 8D TP8/EP8`). On connect, rank 0 queries each rollout engine's server args to compute an immutable `layout_key`, broadcasts those keys over Gloo, groups rank assignments by `(layout_key, rollout_engine_rank)`, caches one `ModelReplicas` per `(runner_role, layout_key)`, and streams buckets to every layout through a single shared `TransferBuffers`. Both Mooncake and NIXL transports are supported alongside `--fully-async` and `--pause-generation-mode in_place`.
+
 ## How It Works
 
 The default weight transfer mode in miles is `broadcast`: after training, updated weights are broadcast via NCCL to all rollout engine ranks. This works but does not fully utilize the available bandwidth, as redundant copies of the same weights are transferred to multiple ranks.
@@ -92,6 +98,7 @@ All models below have been validated with `--check-weight-update-equal` in P2P m
 | GLM-4.7-9B-Flash | `Glm4MoeLiteForCausalLM` | 2 |
 | GLM-5_4layer | `DeepseekV3ForCausalLM` | 2 |
 | Qwen3-30B-A3B | `Qwen3MoeForCausalLM` | 4 |
+| Qwen3.5-35B-A3B (heterogeneous PD, Mooncake & NIXL) | `Qwen3_5MoeForConditionalGeneration` | 2 (16×H200) |
 | GLM-4.5-Air | `Glm4MoeForCausalLM` | 8 |
 
 > Enabling `--check-weight-update-equal` for Kimi-K2 is non-trivial due to several issues:
