@@ -267,7 +267,7 @@ class TestUploadArgs:
             prepare_args(_validation_args(load="s3://bucket/run", load_download_dir="/tmp/dl", **overrides))
 
 
-def _commit_adapter(save, step, *, critic_save=None):
+def _commit_adapter(save, step, *, critic_save=None, snapshot=b"rollout"):
     attempt = compute_attempt_dir(save, step=step, attempt="run-0")
     iteration = attempt / f"iter_{step:07d}"
     state = {
@@ -280,7 +280,7 @@ def _commit_adapter(save, step, *, critic_save=None):
     commit_adapter_dir(iteration, "adapter", written, overwrite=True)
     rollout = attempt / "rollout" / str(step) / "executor"
     rollout.mkdir(parents=True)
-    (rollout / "state.pt").write_bytes(b"rollout")
+    (rollout / "state.pt").write_bytes(snapshot)
     _commit_training_step(save, step, critic_save)
     return iteration / "adapter", state
 
@@ -317,9 +317,6 @@ def test_ppo_critic_follows_the_adapter_instead_of_the_frozen_base(tmp_path, mon
         monkeypatch.setattr(checkpoint_download, "open_object_store", lambda *a, **kw: store)
     if source == "s3_base":
         base_attempt = cache / "step_000000009/save"
-    if source == "s3_adapter":
-        adapter = cache / "adapters/step_000000003/save/iter_0000003/adapter"
-        expected_critic = cache / "adapters/step_000000003/critic_save"
 
     args = _validation_args(
         train_backend="megatron",
@@ -335,6 +332,10 @@ def test_ppo_critic_follows_the_adapter_instead_of_the_frozen_base(tmp_path, mon
     )
     prepare_checkpointer_args(args)
 
+    if source == "s3_adapter":
+        [step_dir] = (cache / "adapters").glob("*/step_000000003")
+        adapter = step_dir / "save/iter_0000003/adapter"
+        expected_critic = step_dir / "critic_save"
     assert args.load == str(base_attempt)
     assert args.lora_adapter_path == str(adapter)
     assert args.resolved_adapter_step == 3 and args.ckpt_step is None
@@ -417,7 +418,8 @@ def test_lora_upload_restores_adapter_optimizer_and_rollout_without_replacing_th
 
     assert args.load == "/base" and args.ckpt_step is None
     restored = Path(args.lora_adapter_path)
-    assert restored == tmp_path / "dl/adapters/step_000000000/save/iter_0000000/adapter"
+    [step_dir] = (tmp_path / "dl/adapters").glob("*/step_000000000")
+    assert restored == step_dir / "save/iter_0000000/adapter"
     assert not restored.is_symlink() and read_training_state(restored) == state
     rollout_root = Path(_resumed_checkpoint_root(args, 0))
     assert (rollout_root / "rollout/0/executor/state.pt").read_bytes() == b"rollout"
@@ -564,6 +566,25 @@ def test_lora_upload_cannot_prune_the_remote_frozen_base(tmp_path, monkeypatch, 
     )
     with pytest.raises(ValueError, match="--save-upload-uri.*frozen base"):
         prepare_args(args)
+
+
+def test_two_remote_adapters_at_the_same_step_keep_their_own_downloads(tmp_path, monkeypatch):
+    def download(run):
+        save = tmp_path / run
+        _commit_adapter(save, 3, snapshot=run.encode())
+        store = FakeObjectStore()
+        uploader, _ = make_uploader(save, store)
+        uploader.start()
+        assert uploader.drain(timeout_s=10)
+        monkeypatch.setattr(checkpoint_download, "open_object_store", lambda *a, **kw: store)
+        args = _validation_args(lora_adapter_path=f"s3://bucket/{run}", load_download_dir=str(tmp_path / "dl"))
+        prepare_args(args)
+        return Path(args.lora_adapter_path)
+
+    first = download("first")
+    second = download("second")
+    assert (first.parent.parent / "rollout/3/executor/state.pt").read_bytes() == b"first"
+    assert (second.parent.parent / "rollout/3/executor/state.pt").read_bytes() == b"second"
 
 
 def test_downloading_an_adapter_preserves_a_cached_base_at_the_same_step(tmp_path, monkeypatch):

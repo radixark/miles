@@ -120,7 +120,8 @@ including a base supplied by `--ref-load` or `--hf-checkpoint`.
 For a remote frozen base, give `--save-upload-uri` a different prefix from
 `--load` so adapter retention cannot prune the base. You can upload back to the adapter's
 own prefix. Keep `--load` local when downloading an adapter. Adapter downloads use
-`<load-download-dir>/adapters/`, which must be separate from the base model. Cache repair
+`<load-download-dir>/adapters/<manifest-hash>/`, separate from the base model. Different
+runs can share a cache without replacing each other's adapters at the same step. Cache repair
 refuses to replace a directory containing files outside the download inventory. The remote
 resume restrictions below also apply to adapters. Multi-LoRA uses the Tinker gateway for checkpointing.
 

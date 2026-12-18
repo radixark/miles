@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import logging
@@ -93,7 +94,9 @@ def resolve_remote_load(args, *, adapter_uri: str | None = None) -> None:
     uploads_back = args.save_upload_uri is not None and split_uri(args.save_upload_uri) == split_uri(uri)
     if uploads_back and requested_step is not None:
         _refuse_saving_newer_steps_again(store, uri=uri, step=requested_step)  # before a long download
-    step, step_dir, rejected = download_committed_step(store, download_dir=download_dir, step=requested_step)
+    step, step_dir, rejected = download_committed_step(
+        store, download_dir=download_dir, step=requested_step, isolate_manifest=adapter_uri is not None
+    )
     files_by_label = json.loads((step_dir / _REMOTE_MANIFEST_FILENAME).read_text())["files"]
     root = step_dir / "save"
     if adapter_uri:
@@ -148,7 +151,7 @@ def _refuse_saving_newer_steps_again(store: ObjectStore, *, uri: str, step: int,
 
 
 def download_committed_step(
-    store: ObjectStore, *, download_dir: Path, step: int | None
+    store: ObjectStore, *, download_dir: Path, step: int | None, isolate_manifest: bool = False
 ) -> tuple[int, Path, list[int]]:
     """Download ``step``, or the newest committed step; when the newest fails verification, the one before it.
     Returns the step, its directory and the steps that failed verification."""
@@ -161,21 +164,24 @@ def download_committed_step(
     rejected = []
     for candidate, fallback in itertools.pairwise(candidates):
         try:
-            return candidate, _download_step(store, step=candidate, download_dir=download_dir), rejected
+            return candidate, _download_step(store, step=candidate, download_dir=download_dir, isolate_manifest=isolate_manifest), rejected
         except StepVerificationError as error:
             rejected.append(candidate)
             logger.error(
                 f"remote step {candidate} fails verification ({error}); RESUMING FROM THE EARLIER STEP {fallback}"
             )
     try:
-        return candidates[-1], _download_step(store, step=candidates[-1], download_dir=download_dir), rejected
+        return candidates[-1], _download_step(store, step=candidates[-1], download_dir=download_dir, isolate_manifest=isolate_manifest), rejected
     except StepVerificationError as error:
         raise ValueError(f"remote step {candidates[-1]} fails verification: {error}") from error
 
 
-def _download_step(store: ObjectStore, *, step: int, download_dir: Path) -> Path:
-    final = download_dir / step_name(step)
+def _download_step(store: ObjectStore, *, step: int, download_dir: Path, isolate_manifest: bool) -> Path:
     manifest = read_remote_manifest(store, step)
+    if isolate_manifest:
+        # Trainers reopen the selected adapter later. A different run at the same step must not replace it.
+        download_dir /= hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+    final = download_dir / step_name(step)
     if _is_complete_download(store, final, manifest):
         return final
     if unverified := find_unverified_objects(store, manifest):
