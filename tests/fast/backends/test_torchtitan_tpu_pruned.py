@@ -86,7 +86,7 @@ def test_deepseek_block_scales_can_live_in_another_shard(tmp_path):
     key = "model.layers.1.mlp.experts.0.up_proj.weight"
     a, b = "a.safetensors", "b.safetensors"
     weight = torch.ones(129, 2).to(torch.float8_e4m3fn)
-    save_file({key: weight}, src / a)
+    save_file({key: weight, "model.layers.8.norm.weight": torch.ones(2)}, src / a)
     save_file({f"{key}_scale_inv": torch.tensor([[2.0], [3.0]])}, src / b)
     index = "model.safetensors.index.json"
     (src / index).write_text(json.dumps({"weight_map": {key: a, f"{key}_scale_inv": b}}))
@@ -151,4 +151,7 @@ def test_unpack_experts_and_trim_kda_padding(family, tmp_path):
         torch.testing.assert_close(result["layers.1.block_sparse_moe.gate.weight"], torch.arange(3)[None])
         assert result["layers.1.block_sparse_moe.gate.e_score_correction_bias"].shape == (1,)
         with pytest.raises(ValueError, match="cover top-k"):
-            prepare(src, tmp_path / "invalid", kimi_experts=0)
+            prepare(src, dst, kimi_experts=0)
+        prepare(src, dst, kimi_experts=1)
+        with pytest.raises(ValueError, match="Cached Kimi expert count"):
+            prepare(src, dst, kimi_experts=2)
