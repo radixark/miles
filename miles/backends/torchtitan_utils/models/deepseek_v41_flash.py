@@ -6,7 +6,6 @@ from pathlib import Path
 
 import torch
 from safetensors import safe_open
-from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
 from torch import nn
 from torch.nn import functional as F
 from torchtitan.models.base.module import Module
@@ -24,7 +23,10 @@ from .deepseek_v4_flash import PackedV4Attention, flash_config
 
 class FrozenEngram:
     def __init__(self, root, text):
-        from sglang.srt.layers.engram import EngramHasher, EngramLayout
+        # Only checkpoint loading requires the companion SGLang TPU Engram implementation.
+        from sglang.srt.layers.engram import EngramHasher, EngramLayout, compute_engram_hash_ids
+
+        self.hash_ids = compute_engram_hash_ids
 
         tokenizer = load_tokenizer(root, local_files_only=True)
         self.hasher = EngramHasher(
@@ -42,8 +44,6 @@ class FrozenEngram:
             raise ValueError("Engram rows and MXFP8 scales disagree")
 
     def __call__(self, tokens, positions):
-        from sglang.srt.layers.engram import compute_engram_hash_ids
-
         h = self.hasher
         pos = positions.cpu().reshape(-1)
         if pos.max().item() >= 512:
@@ -51,9 +51,7 @@ class FrozenEngram:
         back = torch.arange(4)
         offsets = torch.arange(pos.numel())[:, None] - back
         window = tokens.cpu().long().reshape(-1)[offsets.clamp_min(0)]
-        ids = compute_engram_hash_ids(
-            window, pos[:, None] < back, h.pad_id, h.token_map, h.multipliers, h.primes, h.offsets
-        )
+        ids = self.hash_ids(window, pos[:, None] < back, h.pad_id, h.token_map, h.multipliers, h.primes, h.offsets)
         weights = self.rows[ids].view(torch.float8_e4m3fn).float().unflatten(-1, (-1, 32))
         scale = self.scales[ids].view(torch.float8_e8m0fnu).float()
         return (weights * scale.unsqueeze(-1)).flatten(1).to(device=tokens.device, dtype=torch.bfloat16)
@@ -74,11 +72,12 @@ def _rotate(rope, x, positions, inverse=False):
     return torch.cat((x[..., :-64], rotated), dim=-1)
 
 
-def _window_kv(x):
-    blocks = x.detach().float().unflatten(-1, (-1, 32))
-    scale = torch.exp2((blocks.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448).log2().ceil())
-    values = (blocks / scale).to(torch.float8_e4m3fn).float() * scale
-    return values.flatten(-2).to(x.dtype) + (x - x.detach())
+def _compressed_kv(x):
+    """Mirror the TPU CSA2 record format with straight-through gradients."""
+    values = x.detach().float()
+    scale = values.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448
+    decoded = (values / scale).to(torch.float8_e4m3fn).float() * scale
+    return decoded.to(x.dtype) + (x - x.detach())
 
 
 def _local_attention(q, kv, positions, scale, sink):
@@ -185,7 +184,8 @@ class V41Block(DeepSeekV4TransformerBlock):
     def _attention(self, x, pos, carry):
         a = self.attention
         q = _rotate(a.rope, a.wq_b(a.q_norm(a.wq_a(x))).view(-1, 64, 512), pos)
-        kv = _window_kv(_rotate(a.rope, a.kv_norm(a.wkv(x)).unsqueeze(1), pos).squeeze(1))
+        # The TPU sliding-window cache stores all 512 lanes in BF16.
+        kv = _rotate(a.rope, a.kv_norm(a.wkv(x)).unsqueeze(1), pos).squeeze(1)
         sink = a.attn_sink.weight.flatten()
         if not self.index:
             out = _local_attention(q, kv, pos, a.softmax_scale, sink)
@@ -197,14 +197,15 @@ class V41Block(DeepSeekV4TransformerBlock):
             # Only complete pairs contribute. Each pair rotates at the first token's position.
             if self.index in (1, 2):
                 c = self.attn.compressor
-                raw = c.wkv(x)
+                # Match the TPU compressor, which rounds to BF16 only after normalization.
+                raw = F.linear(x.float(), c.wkv.weight.float())
                 if self.index == 1:
-                    gate = c.wgate(x).float()
+                    gate = F.linear(x.float(), c.wgate.weight.float())
                     scores = torch.stack((gate.roll(1, 0), gate), 1).softmax(1)
-                    raw = (torch.stack((raw.roll(1, 0), raw), 1).float() * scores).sum(1).to(x.dtype)
+                    raw = (torch.stack((raw.roll(1, 0), raw), 1) * scores).sum(1)
                 anchor = (pos - 1).clamp_min(0) if self.index == 1 else pos
-                latent = _rotate(a.rope, c.norm(raw).unsqueeze(1), anchor).squeeze(1)
-                carry = fake_quant_compressed_kv(latent.detach()) + (latent - latent.detach())
+                latent = _rotate(a.rope, c.norm(raw).to(x.dtype).unsqueeze(1), anchor).squeeze(1)
+                carry = _compressed_kv(latent)
             # With <=512 tokens per document, every eligible compressed key is selected, in any score order.
             eligible = (start[:, None] == start) & (distance >= 0)
             if self.index == 1:

@@ -4,9 +4,25 @@ import torch
 from miles.kernels.tpu.sparse_attention import latent_attention
 
 pytest.importorskip("torchtitan")
-pytest.importorskip("sglang.kernels.ops.quantization.fp4_fake_quant")
 
 from miles.backends.torchtitan_utils.config import _model_package  # noqa: E402
+
+
+def test_v41_compressed_kv_uses_one_fp8_scale_per_record():
+    compress = _model_package("deepseek_v41_flash")._compressed_kv
+    x = torch.linspace(-1, 1, 512, dtype=torch.bfloat16).repeat(3, 1)
+    x[0, -1] = 96
+    x[1].zero_()
+    x[2].mul_(1e-6)
+    x.requires_grad_()
+    result = compress(x)
+    expected = []
+    for row in x.detach().float():
+        scale = max(row.abs().max().item(), 1e-4) / torch.finfo(torch.float8_e4m3fn).max
+        expected.append((row / scale).to(torch.float8_e4m3fn).float() * scale)
+    torch.testing.assert_close(result, torch.stack(expected).to(x.dtype), rtol=0, atol=0)
+    grad = torch.randn_like(result)
+    torch.testing.assert_close(torch.autograd.grad(result, x, grad)[0], grad)
 
 
 def test_v41_tiles_match_packed_reference_and_sink_gradients():
