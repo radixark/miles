@@ -294,6 +294,9 @@ class WeightUpdater:
         for lora_name, adapter in adapters:
             if lora_name in self._registered_adapters:
                 continue
+            model_id = (
+                self.args.trainer_model_id if sum(m.update_weights for m in self.args.sglang.models) > 1 else None
+            )
             config = self._lora_sync_config
             if adapter is not None:
                 config = config | {"r": adapter.rank, "lora_alpha": adapter.alpha}
@@ -301,7 +304,7 @@ class WeightUpdater:
                 rollout_engines,
                 lora_name=lora_name,
                 lora_config=config,
-                pinned=self.args.sglang.actor_has_attention_dp(),
+                pinned=self.args.sglang.actor_has_attention_dp(model_id),
             )
             self._registered_adapters.add(lora_name)
 

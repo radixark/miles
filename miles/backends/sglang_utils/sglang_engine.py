@@ -6,17 +6,11 @@ import shlex
 
 from sglang.srt.server_args import ServerArgs
 
-from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.sglang_utils.server_args_utils import server_args_to_argv
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.backends.sglang_utils.sglang_config import ModelConfig
 from miles.platforms import current_platform
-from miles.utils.lora.utils import (
-    LORA_ADAPTER_NAME,
-    engine_loads_adapter_from_disk,
-    is_multi_lora_enabled,
-    lora_base_cpu_backup_enabled,
-    lora_rollout_enabled,
-)
+from miles.utils.lora.utils import is_multi_lora_enabled, lora_base_cpu_backup_enabled, lora_rollout_enabled
 from miles.utils.output_store.config import sglang_output_store_server_args
 from miles.utils.workers.argv_utils import _record_field_names
 
@@ -68,7 +62,7 @@ def compute_engine_launch_cmd(
     engine_info_bootstrap_port: int,
     gated_launch_port: int,
     random_seed: int,
-    update_weights: bool = True,
+    model_cfg: ModelConfig | None = None,
 ) -> str:
     _assert_launch_gate_served()
 
@@ -90,7 +84,7 @@ def compute_engine_launch_cmd(
         pp_size=pp_size,
         gated_launch_port=gated_launch_port,
         random_seed=random_seed,
-        update_weights=update_weights,
+        model_cfg=model_cfg,
     )
 
     launch_args = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
@@ -116,7 +110,7 @@ def _compute_server_args(
     pp_size: int,
     gated_launch_port: int,
     random_seed: int,
-    update_weights: bool = True,
+    model_cfg: ModelConfig | None = None,
 ):
     base_args = args.sglang.base_args
     _gpus_per_engine = num_gpus_per_engine or args.rollout_num_gpus_per_engine
@@ -183,7 +177,6 @@ def _compute_server_args(
     if engine_info_bootstrap_port is not None:
         kwargs["engine_info_bootstrap_port"] = engine_info_bootstrap_port
 
-    lora_requires_pinned = False
     if is_multi_lora_enabled(args):
         kwargs["enable_lora"] = True
         kwargs["max_loras_per_batch"] = args.multi_lora_n_adapters
@@ -192,30 +185,11 @@ def _compute_server_args(
             ["all"] if args.lora_adapter_targets == "all-linear" else args.lora_adapter_targets
         )
     elif lora_rollout_enabled(args):
-        effective_attn_dp_size = (sglang_overrides or {}).get("attn_dp_size", base_args["attn_dp_size"])
-        attention_dp = sglang_attention_dp_enabled(attn_dp_size=effective_attn_dp_size) or (
-            update_weights and args.sglang.actor_has_attention_dp(is_enabled=sglang_attention_dp_enabled)
-        )
-        lora_requires_pinned = attention_dp
-        kwargs["enable_lora"] = True
-        # attention DP serves only pinned adapters (sgl-project/sglang#36389), and SGLang never pins the last slot
-        kwargs["max_loras_per_batch"] = 2 if attention_dp else 1
+        kwargs.update(args.sglang.lora_server_args(args, model_cfg, sglang_overrides or {}))
         kwargs["max_lora_rank"] = max(args.lora_rank, 1)
         kwargs["lora_target_modules"] = (
             ["all"] if args.lora_adapter_targets == "all-linear" else args.lora_adapter_targets
         )
-
-        if engine_loads_adapter_from_disk(args):
-            if attention_dp:
-                kwargs["lora_paths"] = [
-                    {"lora_name": LORA_ADAPTER_NAME, "lora_path": args.lora_adapter_path, "pinned": True}
-                ]
-            else:
-                kwargs["lora_paths"] = [f"{LORA_ADAPTER_NAME}={args.lora_adapter_path}"]
-        elif args.lora_adapter_path is not None:
-            logger.info("Skipping startup lora_paths: the trainer pushes the adapter in the first weight sync")
-        else:
-            logger.info("No pre-trained LoRA adapter_path provided, will use random initial weights")
 
         if lora_base_cpu_backup_enabled(args):
             # Host-RAM mirror of the base weights so they survive
@@ -232,15 +206,6 @@ def _compute_server_args(
     # Last, so a per-group override wins over every args-derived default above.
     if sglang_overrides:
         kwargs.update(sglang_overrides)
-
-    effective_enable_lora = bool(kwargs.get("enable_lora")) or (
-        kwargs.get("enable_lora") is None and bool(kwargs.get("lora_paths"))
-    )
-    if lora_requires_pinned and effective_enable_lora and kwargs["max_loras_per_batch"] < 2:
-        raise ValueError(
-            "LoRA with attention DP requires max_loras_per_batch >= 2 for pinned adapter registration, "
-            f"got {kwargs['max_loras_per_batch']}"
-        )
 
     unused_keys = set(kwargs.keys())
     for name in _record_field_names(ServerArgs):

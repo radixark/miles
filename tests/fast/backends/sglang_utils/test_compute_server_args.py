@@ -380,7 +380,7 @@ def test_heterogeneous_pd_lora_reserves_pinned_slot_on_decode_when_prefill_uses_
         args,
         worker_type=WorkerType.REGULAR,
         sglang_overrides={"enable_lora": True, "max_loras_per_batch": 1},
-        update_weights=False,
+        model_cfg=args.sglang.models[0].model_copy(update={"update_weights": False}),
     )
     assert frozen_lora_args["enable_lora"] is True
     assert frozen_lora_args["max_loras_per_batch"] == 1
@@ -390,7 +390,29 @@ def test_heterogeneous_pd_lora_reserves_pinned_slot_on_decode_when_prefill_uses_
         args,
         worker_type=WorkerType.DECODE,
         sglang_overrides={"attn_dp_size": 1, "enable_lora": False, "max_loras_per_batch": 1},
-        update_weights=True,
+        model_cfg=args.sglang.models[0],
     )
     assert disabled_lora_args["enable_lora"] is False
     assert disabled_lora_args["max_loras_per_batch"] == 1
+
+    args.debug_skip_weight_update = True
+    args.lora_adapter_path = "/fake/adapter"
+    disk = compute(args, worker_type=WorkerType.DECODE, sglang_overrides={"attn_dp_size": 1})
+    assert disk["max_loras_per_batch"] == 1
+    assert disk["lora_paths"] == ["miles_lora=/fake/adapter"]
+
+
+def test_lora_capacity_honors_the_cli_and_preloaded_pinned_names():
+    with pytest.raises(ValueError, match="max_loras_per_batch >= 2"):
+        make_args(
+            lora_rank=8,
+            sglang_attn_dp_size=8,
+            rollout_num_gpus=8,
+            rollout_num_gpus_per_engine=8,
+            sglang_max_loras_per_batch=1,
+        )
+    args = make_args(lora_rank=8, sglang_max_loras_per_batch=4)
+    assert compute(args)["max_loras_per_batch"] == 4
+    args.sglang.base_args["lora_paths"] = [{"lora_name": "other", "lora_path": "/fake/path", "pinned": True}]
+    with pytest.raises(ValueError, match="max_loras_per_batch >= 3"):
+        compute(args, sglang_overrides={"attn_dp_size": 8, "enable_lora": None, "max_loras_per_batch": 2})

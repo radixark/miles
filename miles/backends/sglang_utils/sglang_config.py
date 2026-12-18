@@ -3,7 +3,6 @@
 import argparse
 import logging
 from argparse import Namespace
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,7 +21,12 @@ from miles.backends.sglang_utils.sglang_scaling_config import ServerGroupScaling
 from miles.utils.args.configs.sglang_client import SglangClientConfig
 from miles.utils.file_arg_utils import resolve_file_arg
 from miles.utils.hf_utils.config import load_hf_config
-from miles.utils.lora.utils import is_multi_lora_enabled
+from miles.utils.lora.utils import (
+    LORA_ADAPTER_NAME,
+    engine_loads_adapter_from_disk,
+    is_multi_lora_enabled,
+    lora_rollout_enabled,
+)
 from miles.utils.output_store.config import SGLANG_OUTPUT_STORE_FIELDS
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
 
@@ -312,9 +316,17 @@ class SglangConfig(FrozenStrictBaseModel):
     @classmethod
     def parse_args(cls, args: Namespace) -> tuple["SglangConfig", SglangScalingConfig]:
         base_args = _extract_base_args(args)
+        if base_args.get("max_loras_per_batch") is None:
+            base_args.pop("max_loras_per_batch", None)
         if args.fp16:
             base_args["dtype"] = "float16"
-        return cls.resolve(raw=_compute_raw_sglang_config(args), args=args, base_args=base_args)
+        config, scaling = cls.resolve(raw=_compute_raw_sglang_config(args), args=args, base_args=base_args)
+        if not is_multi_lora_enabled(args) and lora_rollout_enabled(args):
+            for model in config.models:
+                for group in model.server_groups:
+                    if group.worker_type != WorkerType.PLACEHOLDER:
+                        config.lora_server_args(args, model, group.overrides)
+        return config, scaling
 
     def get_value(self, name: str, group: ServerGroupConfig) -> Any:
         return group.overrides.get(name, self.base_args[name])
@@ -390,9 +402,39 @@ class SglangConfig(FrozenStrictBaseModel):
         """Effective speculative decoding algorithm for actor engines, or None when none enables it."""
         return next((v for v in self.actor_values("speculative_algorithm") if v is not None), None)
 
-    def actor_has_attention_dp(self, *, is_enabled: Callable[..., bool] = sglang_attention_dp_enabled) -> bool:
-        """Whether any updatable actor server group enables attention DP."""
-        return any(is_enabled(attn_dp_size=v) for v in self.actor_values("attn_dp_size"))
+    def actor_has_attention_dp(self, model_id: str | None = None) -> bool:
+        """The trainer submits one pinned flag to every receiver of this policy."""
+        return any(
+            sglang_attention_dp_enabled(attn_dp_size=v) for v in self.actor_values("attn_dp_size", model_id=model_id)
+        )
+
+    def lora_server_args(self, args: Namespace, model: ModelConfig | None, overrides: dict) -> dict:
+        """Size the single-adapter pool after resolving the engine's actual settings."""
+        local = self.base_args | overrides
+        disk = engine_loads_adapter_from_disk(args)
+        pinned = sglang_attention_dp_enabled(attn_dp_size=local["attn_dp_size"])
+        if not disk and (model is None or model.update_weights):
+            pinned |= self.actor_has_attention_dp(model.name if model else None)
+
+        result = {"enable_lora": True}
+        if disk:
+            result["lora_paths"] = (
+                [{"lora_name": LORA_ADAPTER_NAME, "lora_path": args.lora_adapter_path, "pinned": True}]
+                if pinned
+                else [f"{LORA_ADAPTER_NAME}={args.lora_adapter_path}"]
+            )
+        paths = overrides.get("lora_paths", result.get("lora_paths", local.get("lora_paths"))) or []
+        enabled = overrides.get("enable_lora", True)
+        reserved = {path["lora_name"] for path in paths if isinstance(path, dict) and path.get("pinned")}
+        if pinned:
+            reserved.add(LORA_ADAPTER_NAME)
+        # SGLang keeps the last slot available for an unpinned request.
+        minimum = len(reserved) + 1
+        slots = local.get("max_loras_per_batch", minimum)
+        if (enabled or (enabled is None and paths)) and slots < minimum:
+            raise ValueError(f"LoRA requires max_loras_per_batch >= {minimum} for pinned adapters, got {slots}")
+        result["max_loras_per_batch"] = slots
+        return result
 
     def fp8_moe_scale_formats(self, model_id: str | None = None) -> set[str | None]:
         """Distinct FP8 MoE scale formats (``"ue8m0"`` or ``None`` for FP32) required by actor server groups."""
@@ -518,6 +560,8 @@ def _add_prefixed_primary_server_args(parser: argparse.ArgumentParser) -> None:
     _add_prefixed_server_args(
         parser, flag_prefix="sglang", dest_prefix="sglang_", skipped_args=_SKIPPED_SERVER_ARGS, inherit=False
     )
+    # An omitted capacity is derived per engine. Preserve explicitly supplied CLI values.
+    parser.set_defaults(sglang_max_loras_per_batch=None)
 
 
 def _list_of_dicts_get(dicts: list[dict[str, Any]], key: str) -> Any:
