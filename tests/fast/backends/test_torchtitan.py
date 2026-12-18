@@ -92,6 +92,7 @@ def _args(**overrides) -> Namespace:
         custom_pg_loss_reducer_function_path=None,
         dump_details=None,
         multi_lora=False,
+        debug_rollout_only=False,
         multimodal_keys=None,
         multimodal_token_space_processing=False,
     )
@@ -961,6 +962,13 @@ def test_torchtitan_reads_media_only_through_token_space(monkeypatch):
         validate_torchtitan_args(_args(titan_model_name="qwen3_5", multimodal_keys={"image": "images"}))
     validate_torchtitan_args(
         _args(titan_model_name="qwen3_5", multimodal_keys={"image": "images"}, multimodal_token_space_processing=True)
+    )
+
+
+def test_rollout_only_accepts_media_without_token_space(monkeypatch):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    validate_torchtitan_args(
+        _args(titan_model_name="qwen3_5", multimodal_keys={"image": "images"}, debug_rollout_only=True)
     )
 
 

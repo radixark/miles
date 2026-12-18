@@ -203,7 +203,7 @@ def _validate_lora_args(args) -> None:
 
 
 def _validate_multimodal_args(args) -> None:
-    if args.multimodal_keys is not None and not args.multimodal_token_space_processing:
+    if not args.debug_rollout_only and args.multimodal_keys is not None and not args.multimodal_token_space_processing:
         raise ValueError(
             "--multimodal-keys on the torchtitan backend needs --multimodal-token-space-processing: the trainer "
             "reads media only as the token-space processor's tensors"
