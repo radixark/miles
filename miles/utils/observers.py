@@ -400,10 +400,17 @@ class _TrajectoryReporter:
             self._attempt_end(result if isinstance(result, list) else [result])
 
     def _attempt_end(self, samples: list) -> None:
+        # samples split from one compacted trajectory share the turns before each split, and
+        # each carries them in its own lifecycle; report every turn once
+        reported: set[tuple] = set()
         for sample in samples:
             value = (sample.metadata or {}).get("lifecycle")
             # one dict per turn-sample; a merged sample carries the list
             for segment in value if isinstance(value, list) else [value] if value else []:
+                key = (segment["turn"], segment.get("t0"), segment["t1"])
+                if key in reported:
+                    continue
+                reported.add(key)
                 gap_end = segment.get("req_ts") or segment.get("t0")
                 if segment.get("prev_t1") is not None and gap_end is not None:
                     # time between chat calls is agent-side work (tools, environment steps)

@@ -124,3 +124,16 @@ def test_a_turn_with_an_unknown_start_reports_only_its_end(recorder, reporter):
     ]
     assert (events[1]["ts"], events[2]["ts"]) == (110.0, 110.6)
     assert events[1]["detail"] == "agent gap"
+
+
+def test_turns_shared_by_split_samples_are_reported_once(recorder, reporter):
+    """Samples split from one compacted trajectory each carry the turns before the split."""
+    shared = [dict(t0=100.0, t1=110.0, turn=1), dict(t0=111.0, t1=120.0, turn=2, prev_t1=110.0)]
+    first, second = _sample(), _sample()
+    first.metadata["lifecycle"] = shared
+    second.metadata["lifecycle"] = [*shared, dict(t0=121.0, t1=130.0, turn=1, prev_t1=120.0)]
+
+    reporter.attempt_end([first, second])
+
+    gen_starts = [(event["turn"], event["ts"]) for event in recorder.events if event["kind"] == "gen_start"]
+    assert gen_starts == [(1, 100.0), (2, 111.0), (1, 121.0)]
