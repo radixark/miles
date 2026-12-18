@@ -58,6 +58,27 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, recipe, 
         assert "--seq-length 2048 " in train
 
 
+def test_prepared_checkpoint_is_shared_without_downloading_or_converting(monkeypatch):
+    backend = MagicMock()
+    monkeypatch.setattr(PrunedArgs, "create_backend", lambda self: backend)
+    args = PrunedArgs(model_name="Kimi-K3", prepared_checkpoint="Kimi-K3-5layer-128e")
+    _prepare(args)
+    serve_sglang(args, args.model)
+    execute_train(args, args.model, launcher_file=__file__)
+    path = f"{args.model_dir}/Kimi-K3-5layer-128e"
+    commands = [call.args[0] for call in backend.exec_command_cpu.call_args_list]
+    assert all("hf download" not in cmd and "prepare_deepseek_bf16" not in cmd for cmd in commands)
+    assert any(f"test -s {path}/model.safetensors.index.json" in cmd for cmd in commands)
+    assert f"--model-path {path} " in commands[-1]
+    assert f"--hf-checkpoint {path} " in backend.execute_train.call_args.kwargs["train_args"]
+
+
+@pytest.mark.parametrize("name", ["", "../other", "/mnt/path", "two words", "bad;echo"])
+def test_prepared_checkpoint_must_be_a_directory_name(name):
+    with pytest.raises(ValueError, match="prepared-checkpoint"):
+        PrunedArgs(prepared_checkpoint=name)
+
+
 def test_all_pruned_checkpoints_have_a_launcher():
     assert set(get_args(Policy)) == CHECKPOINTS.keys()
 
@@ -217,6 +238,24 @@ def test_indexed_attention_never_selects_another_document_or_an_unfinished_pool(
         assert mask[row].nonzero().flatten().tolist() == visible
 
 
+def test_contiguous_v4_keeps_all_three_hash_routers(packed_v4_builder):
+    build, parallelism = packed_v4_builder
+    text = SimpleNamespace(
+        num_hidden_layers=6,
+        hc_mult=4,
+        swiglu_limit=10.0,
+        mlp_layer_types=["hash_moe"] * 3 + ["moe"] * 3,
+        layer_types=["sliding_attention"] * 2 + ["compressed_sparse_attention", "heavily_compressed_attention"] * 2,
+    )
+    hf = SimpleNamespace(model_type="deepseek_v4", miles_source_layer_ids=list(range(6)), get_text_config=lambda: text)
+    config = build("DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
+    assert config.compress_ratios == (1, 1, 4, 128, 4, 128)
+    assert all(layer.feed_forward.router.n_hash_layers == 3 for layer in config.layers)
+    text.mlp_layer_types[2] = "moe"
+    with pytest.raises(ValueError, match="routing|routers"):
+        build("DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
+
+
 def test_v4_router_compressor_and_sink_gradients(packed_v4_builder, monkeypatch):
     from miles import platforms
 
@@ -269,19 +308,27 @@ def test_v4_router_compressor_and_sink_gradients(packed_v4_builder, monkeypatch)
         assert torch.isfinite(t.grad).all() and t.grad.count_nonzero() > 0
 
 
-def test_kimi_preserves_attention_residual_boundary(pruned_builder):
+@pytest.mark.parametrize(
+    "ids,boundary,kda,mla",
+    [
+        ([0, 1, 3, 12], 3, [1, 2, 4], [3]),
+        ([0, 1, 2, 3, 12], 4, [1, 2, 3, 5], [4]),
+        ([0, 1, 2, 3, 7, 11, 12, 15], 6, [1, 2, 3, 7], [4, 5, 6, 8]),
+    ],
+)
+def test_kimi_preserves_attention_residual_boundary(pruned_builder, ids, boundary, kda, mla):
     build, parallelism = pruned_builder
     text = SimpleNamespace(
-        num_hidden_layers=4,
-        attn_res_block_size=3,
+        num_hidden_layers=len(ids),
+        attn_res_block_size=boundary,
         num_experts=128,
         num_experts_per_token=16,
-        linear_attn_config={"kda_layers": [1, 2, 4], "full_attn_layers": [3]},
+        linear_attn_config={"kda_layers": kda, "full_attn_layers": mla},
     )
-    hf = SimpleNamespace(model_type="kimi_k3", miles_source_layer_ids=[0, 1, 3, 12], get_text_config=lambda: text)
+    hf = SimpleNamespace(model_type="kimi_k3", miles_source_layer_ids=ids, get_text_config=lambda: text)
     model = build("Kimi-K3", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
-    assert [layer.layer_id for layer in model.layers] == [0, 1, 2, 3]
-    assert all(layer.attn_res_block_size == 3 for layer in model.layers)
+    assert [layer.layer_id for layer in model.layers] == list(range(len(ids)))
+    assert all(layer.attn_res_block_size == boundary for layer in model.layers)
     for layer in model.layers[1:]:
         moe = layer.feed_forward
         assert moe.router.top_k == 16
@@ -291,7 +338,7 @@ def test_kimi_preserves_attention_residual_boundary(pruned_builder):
     with pytest.raises(ValueError, match="routing top-k"):
         build("Kimi-K3", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
     text.num_experts_per_token = 16
-    text.attn_res_block_size = 4
+    text.attn_res_block_size = boundary + 1
     with pytest.raises(ValueError, match="residual boundary"):
         build("Kimi-K3", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
 

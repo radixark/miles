@@ -17,6 +17,7 @@ Example:
     python -m scripts.tpu.run_pruned_torchtitan train --model-name Qwen3.5-35B-A3B --recipe two_step
 """
 
+import re
 from dataclasses import dataclass
 from shlex import quote
 from typing import Literal
@@ -59,8 +60,15 @@ class PrunedArgs(ScriptArgs):
     recipe: Literal["two_step", "smoke"] = "two_step"
     kv_cache_dtype: str | None = None
 
+    # A preconverted checkpoint placed under model_dir on both hosts.
+    prepared_checkpoint: str | None = None
+
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.prepared_checkpoint is not None and not re.fullmatch(
+            r"[a-zA-Z0-9][a-zA-Z0-9._-]*", self.prepared_checkpoint
+        ):
+            raise ValueError("--prepared-checkpoint must be a directory name under --model-dir")
         if self.model_name == "GLM-5.3-Flash":
             if self.kv_cache_dtype not in (None, "fp8_e4m3"):
                 raise ValueError("GLM-5.3-Flash sparse MLA requires --kv-cache-dtype fp8_e4m3")
@@ -69,12 +77,19 @@ class PrunedArgs(ScriptArgs):
             self.kv_cache_dtype = ScriptArgs.kv_cache_dtype
 
     @property
-    def model(self) -> TitanTpuModel:
+    def checkpoint_name(self) -> str:
+        if self.prepared_checkpoint is not None:
+            return self.prepared_checkpoint
         _, revision = checkpoint(self.model_name)
         depth = len(CHECKPOINTS[self.model_name]["layers"])
         name = f"{self.model_name}-{depth}layer-{revision[:12]}"
         if self.model_name == "Kimi-K3":
             name += f"-{KIMI_EXPERTS}e"
+        return name
+
+    @property
+    def model(self) -> TitanTpuModel:
+        name = self.checkpoint_name
         if self.model_name == "Qwen4-35B-A3B":
             # Dense rollout attention is exact within the QSA token budget.
             return TitanTpuModel(
@@ -150,8 +165,14 @@ class PrunedArgs(ScriptArgs):
 
 
 def _prepare(args: PrunedArgs) -> None:
+    path = f"{args.model_dir}/{args.checkpoint_name}"
+    if args.prepared_checkpoint is not None:
+        prepare_model_and_data(
+            args, [f"test -s {quote(path)}/config.json && test -s {quote(path)}/model.safetensors.index.json"]
+        )
+        return
+
     repo, revision = checkpoint(args.model_name)
-    path = f"{args.model_dir}/{args.model.name}"
     quantized = args.model_name.startswith(("DeepSeek-", "GLM-", "Kimi-"))
     src = f"{path}-fp8" if quantized else path
     commands = [f"hf download {repo} --revision {revision} --local-dir {quote(src)}"]

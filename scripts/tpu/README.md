@@ -71,6 +71,15 @@ The pruned launcher uses `--recipe two_step` for a PR and `--recipe smoke` for t
 lists the cases enabled for CI. Each step samples from SGLang and trains with GRPO. ICI sends the updated
 weights before the next rollout. Deterministic random rewards exercise the optimizer without measuring task quality.
 
+For an expanded fixture, place the prepared BF16 checkpoint under `--model-dir` and pass its directory name
+as `--prepared-checkpoint` on all three commands. This skips downloading and converting the model. The directory
+must include the tokenizer, indexed weights, and a config with zero-based `miles_source_layer_ids` and compact
+layer metadata. Use identical contents on both hosts. The default CI snapshots below stay pinned.
+
+Expanded selections include the first 6 or 8 layers for DeepSeek V4 and GLM, 4 or 8 for Qwen4, and 6 or 12 for
+Gemma 4. For Kimi, choose `0,1,2,3,12` or `0,1,2,3,7,11,12,15`. Source layer 12 starts a new residual block at
+compact position 4 or 6. Kimi's attention lists use one-based positions.
+
 | Selected policy | Original decoder layers, zero-based | Coverage |
 |---|---|---|
 | Qwen3.5 MoE | 0, 3 | Gated delta and full attention |
