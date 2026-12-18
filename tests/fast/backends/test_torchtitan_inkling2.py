@@ -117,6 +117,14 @@ def test_selection_bias_and_replay_gradients(policy, monkeypatch):
         torch.autograd.grad(weights[0, 0], for_grads), torch.autograd.grad(expected[0, 0], for_grads)
     )
 
+    # A stale policy can select experts whose current sigmoid scores both underflow in FP32.
+    stale = F.pad(torch.tensor([[2.0, -1.0, -100.0, -101.0]]), (0, 60)).requires_grad_()
+    ids, weights = router(stale)
+    scores = stale.double().gather(-1, ids).sigmoid()
+    expected = (scores / scores.sum(-1, keepdim=True) * 8).float()
+    torch.testing.assert_close(weights, expected)
+    torch.testing.assert_close(torch.autograd.grad(weights[0, 0], stale), torch.autograd.grad(expected[0, 0], stale))
+
 
 def test_full_policy_training_and_checkpoint(policy):
     torch.manual_seed(12)

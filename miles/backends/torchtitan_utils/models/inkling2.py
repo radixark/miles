@@ -61,10 +61,12 @@ class Inkling2Router(TextRouter, nn.Module):
         logits = F.linear(x.float(), self.weight.float())
         scores = logits.sigmoid()
         ids = self._select_experts(scores + self.bias.float())
-        # Replay replaces only ids. Recompute uncorrected scores for gradients, without a serial TPU gather.
+        # Replay replaces only ids. Select unbiased logits without a serial TPU gather.
         selected = ids.unsqueeze(-1) == torch.arange(scores.size(-1), device=x.device)
-        weights = torch.where(selected, scores.unsqueeze(1), 0.0).sum(-1)
-        return ids, weights / weights.sum(-1, keepdim=True) * self.route_scale
+        chosen = torch.where(selected, logits.unsqueeze(1), 0.0).sum(-1)
+        # log(sigmoid(x)) = -softplus(-x). Replayed sigmoid scores may all underflow.
+        log_scores = -F.softplus(-chosen)
+        return ids, log_scores.softmax(-1) * self.route_scale
 
 
 class Inkling2MoE(nn.Module):
