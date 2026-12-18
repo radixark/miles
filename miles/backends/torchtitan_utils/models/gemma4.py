@@ -19,7 +19,7 @@ from transformers.models.gemma4.modeling_gemma4 import (
     eager_attention_forward,
 )
 
-from miles import platforms
+from miles.platforms import current_platform
 
 from .text import GroupedExperts, TextDecoder, TextRouter, packed_mask, validate_text_config
 
@@ -161,7 +161,7 @@ def build_model_config(
         raise ValueError("Expected tied Gemma 4 without shared KV or per-layer embeddings")
     validate_text_config(text, seq_len, {"sliding_attention", "full_attention"})
     text._attn_implementation = "eager"
-    if platforms.IS_TPU and not text.attention_dropout:
+    if current_platform.tile_gemma_attention and not text.attention_dropout:
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
         ALL_ATTENTION_FUNCTIONS.register("miles_tpu_packed", _packed_attention)
