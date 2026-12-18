@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -136,6 +137,27 @@ async def test_disposing_an_executor_that_never_initialized_is_a_no_op() -> None
     await executor.dispose()
 
     assert executor._init_once.state is InitState.NOT_INITED
+
+
+async def test_dispose_during_store_setup_stops_rollout_initialization(monkeypatch: pytest.MonkeyPatch) -> None:
+    executor = _fresh_executor()
+    executor.args.starts_inference_engines = False
+    loop = asyncio.get_running_loop()
+
+    def setup(*args, **kwargs):
+        # The driver can dispose this worker while its init RPC is still running.
+        asyncio.run_coroutine_threadsafe(executor.dispose(), loop).result(timeout=5)
+
+    monkeypatch.setattr(executor_module, "init_tracking", MagicMock())
+    monkeypatch.setattr(executor_module.object_store, "init_instance", setup)
+    load = MagicMock(side_effect=AssertionError("loading the data source after disposal"))
+    monkeypatch.setattr(executor_module, "load_function", load)
+
+    with pytest.raises(RuntimeError, match="disposed"):
+        await executor.init()
+
+    load.assert_not_called()
+    assert await executor.get_init_state() == InitState.INIT_FAILED.value
 
 
 async def test_disposing_an_executor_whose_init_failed_still_sweeps_the_output_store(
