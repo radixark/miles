@@ -79,6 +79,7 @@ PERF_ARGS+=(
 | `--mtp-num-layers` | MTP layers the model has (1 matches GLM/DeepSeek release defaults). Built only with `--enable-mtp-training`. |
 | `--enable-mtp-training` | Build and train the MTP layers alongside the policy (Megatron only). Without it no MTP layer is built, so exported checkpoints carry no MTP weights. |
 | `--mtp-loss-scaling-factor` | Weight of the MTP loss in the combined gradient (default `0.2`). |
+| `--cross-entropy-loss-fusion --cross-entropy-fusion-impl linear` | Optional. Computes each MTP layer's loss without building its full logits, `[tokens × vocab / TP]` in fp32 per layer. A `GPTModel` on a GPU Megatron has a kernel for (Blackwell today) runs that kernel. Any other model or GPU runs a tile of `--log-probs-chunk-size` rows at a time, which does not work with `--defer-embedding-wgrad-compute` or LoRA on the output layer. |
 
 <Note>
 
