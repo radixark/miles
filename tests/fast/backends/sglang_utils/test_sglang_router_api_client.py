@@ -86,6 +86,31 @@ async def test_add_worker_includes_the_bootstrap_port_for_prefill_workers(client
     }
 
 
+@pytest.mark.parametrize("supports_worker_auth, key", [(True, ""), (False, "engine-key")])
+async def test_registration_omits_disabled_or_unused_worker_credentials(recorder, supports_worker_auth, key):
+    client = SGLangRouterApiClient(router_url=ROUTER_URL, supports_worker_auth=supports_worker_auth)
+    await client.add_worker(worker_url=WORKER_URL, worker_type=WorkerType.REGULAR, api_key=key)
+    assert recorder.calls[0][2]["json"] == {"url": WORKER_URL, "worker_type": "regular"}
+
+
+async def test_add_worker_includes_api_key_when_provided(client, recorder):
+    """Workers launched with --sglang-api-key must register their bearer key on /workers."""
+    await client.add_worker(
+        worker_url=WORKER_URL,
+        worker_type=WorkerType.PREFILL,
+        bootstrap_port=8998,
+        api_key="pd-secret",
+    )
+
+    assert len(recorder.calls) == 1
+    assert recorder.calls[0][2]["json"] == {
+        "url": WORKER_URL,
+        "worker_type": "prefill",
+        "bootstrap_port": 8998,
+        "api_key": "pd-secret",
+    }
+
+
 async def test_remove_worker_deletes_by_url_on_pre_0_3_routers(client, recorder, monkeypatch):
     """Routers in [0.2.2, 0.3.0) address workers by percent-encoded url."""
     monkeypatch.setattr(sglang_router, "__version__", "0.2.5")
