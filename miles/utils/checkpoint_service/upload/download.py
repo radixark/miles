@@ -164,14 +164,22 @@ def download_committed_step(
     rejected = []
     for candidate, fallback in itertools.pairwise(candidates):
         try:
-            return candidate, _download_step(store, step=candidate, download_dir=download_dir, isolate_manifest=isolate_manifest), rejected
+            return (
+                candidate,
+                _download_step(store, step=candidate, download_dir=download_dir, isolate_manifest=isolate_manifest),
+                rejected,
+            )
         except StepVerificationError as error:
             rejected.append(candidate)
             logger.error(
                 f"remote step {candidate} fails verification ({error}); RESUMING FROM THE EARLIER STEP {fallback}"
             )
     try:
-        return candidates[-1], _download_step(store, step=candidates[-1], download_dir=download_dir, isolate_manifest=isolate_manifest), rejected
+        return (
+            candidates[-1],
+            _download_step(store, step=candidates[-1], download_dir=download_dir, isolate_manifest=isolate_manifest),
+            rejected,
+        )
     except StepVerificationError as error:
         raise ValueError(f"remote step {candidates[-1]} fails verification: {error}") from error
 
