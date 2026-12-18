@@ -121,6 +121,13 @@ class TestPoolPodsShareTheHostSharedMemory:
 
         assert _shm_volume(pod_spec)["hostPath"]["path"] == "/run/shm"
 
+    def test_a_runner_that_shares_the_node_mounts_its_own_directory_of_it(self):
+        """Runners on one node each clear their own jobs' shm, so each job mounts its runner's directory."""
+        pod_spec = _pod_spec_of_sole_pool("--set", "infra.devShm.subPath=miles-ns-runner-a")
+
+        assert _shm_volume(pod_spec)["hostPath"]["path"] == "/dev/shm"
+        assert _shm_mounts(pod_spec)[0]["subPath"] == "miles-ns-runner-a"
+
     def test_a_cluster_that_would_rather_size_it_itself_can_ask_for_memory(self):
         """The size knob the run lost only ever made sense on a volume of the pod's own, which is this one."""
         pod_spec = _pod_spec_of_sole_pool(

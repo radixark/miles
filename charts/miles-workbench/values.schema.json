@@ -62,6 +62,13 @@
           "pattern": "^/",
           "type": "string"
         },
+        "subPath": {
+          "not": {
+            "pattern": "(^|/)\\.\\.(/|$)"
+          },
+          "pattern": "^([^/].*)?$",
+          "type": "string"
+        },
         "hostPath": {
           "$ref": "#/definitions/HostPathSource"
         },

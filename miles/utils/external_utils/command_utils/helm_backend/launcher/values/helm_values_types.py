@@ -232,6 +232,8 @@ class DevShm(ValuesModel):
     model_config = ConfigDict(json_schema_extra={"oneOf": [{"required": [key]} for key in _DEV_SHM_SOURCES]})
 
     mount_path: _AbsolutePath
+    # A directory of the source to mount instead of its root, e.g. one CI runner's under the node's /dev/shm.
+    sub_path: _RelativePath | None = None
     host_path: HostPathSource | None = None
     empty_dir: EmptyDirSource | None = None
 
