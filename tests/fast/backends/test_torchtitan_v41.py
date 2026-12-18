@@ -25,24 +25,52 @@ def test_v41_compressed_kv_uses_one_fp8_scale_per_record():
     torch.testing.assert_close(torch.autograd.grad(result, x, grad)[0], grad)
 
 
-def test_v41_tiles_match_packed_reference_and_sink_gradients():
-    local = _model_package("deepseek_v41_flash")._local_attention
+@pytest.mark.parametrize("ratio", [0, 2, 1])
+def test_v41_tiles_match_packed_reference_and_sink_gradients(ratio):
+    tiled = _model_package("deepseek_v41_flash")._tiled_attention
     generator = torch.Generator().manual_seed(173)
-    # A document crosses a tile boundary. The last tile has one token.
-    positions = torch.cat([torch.arange(n) for n in (17, 263, 233)])
+    # An odd document boundary changes pair parity. A full document crosses two tiles, leaving a one-row tail.
+    positions = torch.cat([torch.arange(n) for n in (17, 512, 240)])
     t = torch.arange(len(positions))
     start = t - positions
     distance = t[:, None] - t
-    mask = (start[:, None] == start) & (distance >= 0) & (distance < 128)
+    causal = (start[:, None] == start) & (distance >= 0)
+    mask = causal & (distance < 128)
     q, kv, sink = [
-        torch.randn(*shape, generator=generator, requires_grad=True) for shape in [(513, 2, 16), (513, 16), (2,)]
+        torch.randn(*shape, generator=generator, requires_grad=True) for shape in [(len(t), 2, 16), (len(t), 16), (2,)]
     ]
-    expected = latent_attention(q, kv, mask, 0.25, sink)
-    result = local(q, kv, positions, 0.25, sink)
+    inputs = (q, kv, sink)
+    compressed = None
+    keys = kv
+    if ratio:
+        compressed = torch.randn(kv.shape, generator=generator, requires_grad=True)
+        inputs += (compressed,)
+        complete = (positions + 1) % ratio == 0
+        mask = torch.cat((mask, causal & complete), dim=1)
+        keys = torch.cat((kv, compressed))
+    expected = latent_attention(q, keys, mask, 0.25, sink)
+    result = tiled(q, kv, positions, 0.25, sink, compressed=compressed, pairs_only=ratio == 2)
     torch.testing.assert_close(result, expected)
     dy = torch.randn(q.shape, generator=generator)
-    inputs = (q, kv, sink)
     torch.testing.assert_close(torch.autograd.grad(result, inputs, dy), torch.autograd.grad(expected, inputs, dy))
+
+
+def test_v41_long_pack_bounds_each_score_tile(monkeypatch):
+    v41 = _model_package("deepseek_v41_flash")
+    sizes = []
+
+    def record(q, kv, visible, scale, sink):
+        assert visible.shape == (q.size(0), kv.size(0))
+        sizes.append(visible.shape)
+        return q
+
+    monkeypatch.setattr(v41, "latent_attention", record)
+    positions = torch.arange(512).repeat(16)
+    q = torch.empty(len(positions), 1, 8)
+    kv = q[:, 0]
+    v41._tiled_attention(q, kv, positions, 1.0, None, compressed=kv)
+    assert sum(rows for rows, _ in sizes) == len(positions)
+    assert all(rows <= 256 and cols <= rows + 127 + rows + 511 for rows, cols in sizes)
 
 
 def test_only_split_padding_into_bounded_documents():

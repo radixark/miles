@@ -21,6 +21,10 @@ from miles.utils.processing_utils import load_tokenizer
 from .deepseek_v4_flash import PackedV4Attention, flash_config
 
 
+_DOCUMENT_SIZE = 512
+_WINDOW_SIZE = 128
+
+
 class FrozenEngram:
     def __init__(self, root, text):
         # Only checkpoint loading requires the companion SGLang TPU Engram implementation.
@@ -46,8 +50,8 @@ class FrozenEngram:
     def __call__(self, tokens, positions):
         h = self.hasher
         pos = positions.cpu().reshape(-1)
-        if pos.max().item() >= 512:
-            raise ValueError("The short V4.1 path requires documents no longer than index_topk=512")
+        if pos.max().item() >= _DOCUMENT_SIZE:
+            raise ValueError(f"The short V4.1 path requires documents no longer than index_topk={_DOCUMENT_SIZE}")
         back = torch.arange(4)
         offsets = torch.arange(pos.numel())[:, None] - back
         window = tokens.cpu().long().reshape(-1)[offsets.clamp_min(0)]
@@ -80,17 +84,27 @@ def _compressed_kv(x):
     return decoded.to(x.dtype) + (x - x.detach())
 
 
-def _local_attention(q, kv, positions, scale, sink):
-    """Each query needs at most 127 preceding keys, including across tile boundaries."""
+def _tiled_attention(q, kv, positions, scale, sink, *, compressed=None, pairs_only=False):
+    """Bound the key ranges for a tile by the window and the maximum document length."""
     t = torch.arange(q.size(0), device=q.device)
     start = t - positions
     pieces = []
-    for i in range(0, q.size(0), 256):
-        rows = slice(i, i + 256)
-        cols = slice(max(0, i - 127), i + 256)
-        distance = t[rows, None] - t[cols]
-        visible = (start[rows, None] == start[cols]) & (distance >= 0) & (distance < 128)
-        pieces.append(latent_attention(q[rows], kv[cols], visible, scale, sink))
+    tile = 256
+    for i in range(0, q.size(0), tile):
+        rows = slice(i, i + tile)
+        local = slice(max(0, i + 1 - _WINDOW_SIZE), i + tile)
+        distance = t[rows, None] - t[local]
+        visible = (start[rows, None] == start[local]) & (distance >= 0) & (distance < _WINDOW_SIZE)
+        keys = kv[local]
+        if compressed is not None:
+            # Every eligible compressed key fits index_topk, even in a document crossing a tile boundary.
+            cols = slice(max(0, i + 1 - _DOCUMENT_SIZE), i + tile)
+            eligible = (start[rows, None] == start[cols]) & (t[rows, None] >= t[cols])
+            if pairs_only:
+                eligible = eligible & (positions[cols] % 2 == 1)
+            visible = torch.cat((visible, eligible), dim=1)
+            keys = torch.cat((keys, compressed[cols]))
+        pieces.append(latent_attention(q[rows], keys, visible, scale, sink))
     return torch.cat(pieces)
 
 
@@ -187,32 +201,19 @@ class V41Block(DeepSeekV4TransformerBlock):
         # The TPU sliding-window cache stores all 512 lanes in BF16.
         kv = _rotate(a.rope, a.kv_norm(a.wkv(x)).unsqueeze(1), pos).squeeze(1)
         sink = a.attn_sink.weight.flatten()
-        if not self.index:
-            out = _local_attention(q, kv, pos, a.softmax_scale, sink)
-        else:
-            t = torch.arange(x.size(0), device=x.device)
-            start = t - pos
-            distance = t[:, None] - t
-            visible = (start[:, None] == start) & (distance >= 0) & (distance < 128)
-            # Only complete pairs contribute. Each pair rotates at the first token's position.
-            if self.index in (1, 2):
-                c = self.attn.compressor
-                # Match the TPU compressor, which rounds to BF16 only after normalization.
-                raw = F.linear(x.float(), c.wkv.weight.float())
-                if self.index == 1:
-                    gate = F.linear(x.float(), c.wgate.weight.float())
-                    scores = torch.stack((gate.roll(1, 0), gate), 1).softmax(1)
-                    raw = (torch.stack((raw.roll(1, 0), raw), 1) * scores).sum(1)
-                anchor = (pos - 1).clamp_min(0) if self.index == 1 else pos
-                latent = _rotate(a.rope, c.norm(raw).to(x.dtype).unsqueeze(1), anchor).squeeze(1)
-                carry = _compressed_kv(latent)
-            # With <=512 tokens per document, every eligible compressed key is selected, in any score order.
-            eligible = (start[:, None] == start) & (distance >= 0)
+        # Layer 1 compresses complete pairs, layer 2 refreshes each token and layer 3 reuses its records.
+        if self.index in (1, 2):
+            c = self.attn.compressor
+            # Match the TPU compressor, which rounds to BF16 only after normalization.
+            raw = F.linear(x.float(), c.wkv.weight.float())
             if self.index == 1:
-                eligible = eligible & (pos % 2 == 1)
-            visible = torch.cat((visible, eligible), 1)
-            kv = torch.cat((kv, carry))
-            out = latent_attention(q, kv, visible, a.softmax_scale, sink)
+                gate = F.linear(x.float(), c.wgate.weight.float())
+                scores = torch.stack((gate.roll(1, 0), gate), 1).softmax(1)
+                raw = (torch.stack((raw.roll(1, 0), raw), 1) * scores).sum(1)
+            anchor = (pos - 1).clamp_min(0) if self.index == 1 else pos
+            latent = _rotate(a.rope, c.norm(raw).to(x.dtype).unsqueeze(1), anchor).squeeze(1)
+            carry = _compressed_kv(latent)
+        out = _tiled_attention(q, kv, pos, a.softmax_scale, sink, compressed=carry, pairs_only=self.index == 1)
         out = _rotate(a.rope, out, pos, inverse=True).reshape(-1, 8, 4096)
         return a.wo_b(torch.einsum("tgd,grd->tgr", out, a.wo_a.weight.view(8, 1024, 4096)).flatten(1)), carry
 
@@ -228,7 +229,7 @@ class V41Block(DeepSeekV4TransformerBlock):
 
 
 class V41Policy(DeepSeekV4Model):
-    padding_document_size = 512
+    padding_document_size = _DOCUMENT_SIZE
 
     @dataclass(kw_only=True, slots=True)
     class Config(DeepSeekV4Model.Config):
@@ -270,7 +271,7 @@ def _kwargs(config):
 
 def build_model_config(flavor, *, parallelism, seq_len, hf_config, attn_backend="flex"):
     text = hf_config.get_text_config()
-    if flavor != "DeepSeek-V4.1-4layer" or text.compress_ratios != [0, 2, 1, 1] or text.index_topk != 512:
+    if flavor != "DeepSeek-V4.1-4layer" or text.compress_ratios != [0, 2, 1, 1] or text.index_topk != _DOCUMENT_SIZE:
         raise ValueError("Expected the V4.1 four-layer checkpoint")
     base = flash_config(parallelism, seq_len)
     base.tok_embeddings.embedding_dim = base.lm_head.in_features = base.norm.normalized_shape = base.dim = 5120
@@ -287,11 +288,11 @@ def build_model_config(flavor, *, parallelism, seq_len, hf_config, attn_backend=
         o_lora_rank=1024,
         n_groups=8,
         compress_ratios=base.compress_ratios,
-        window_size=128,
+        window_size=_WINDOW_SIZE,
         norm_eps=1e-20,
         index_n_heads=32,
         index_head_dim=128,
-        index_topk=512,
+        index_topk=_DOCUMENT_SIZE,
         moe_inter_dim=2304,
         num_experts=384,
         num_shared_experts=1,
@@ -315,7 +316,7 @@ def build_model_config(flavor, *, parallelism, seq_len, hf_config, attn_backend=
             block.attention.rope = replace(base.layers[2].attention.rope)
         inner = block.attention.inner_attention
         block.attention.inner_attention = PackedV4Attention.Config(
-            window_size=128, compress_ratio=1, softmax_scale=inner.softmax_scale, index_topk=512
+            window_size=_WINDOW_SIZE, compress_ratio=1, softmax_scale=inner.softmax_scale, index_topk=_DOCUMENT_SIZE
         )
     base.layers = [V41Block.Config(index=i, **_kwargs(block)) for i, block in enumerate(layers)]
     return V41Policy.Config(root=hf_config._name_or_path, text=text, **_kwargs(base))
