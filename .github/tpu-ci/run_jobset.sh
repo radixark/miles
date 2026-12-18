@@ -113,7 +113,7 @@ done
 kubectl -n "$ns" get pods -l "$sel" -o wide || true
 deadline=$(($(date +%s) + run_budget_s))
 
-# Stream the pod's log, re-attaching while the JobSet runs: the log is all that leaves the pod.
+# Stream the pod's log, re-attaching while the JobSet runs.
 refresh_cluster_token || echo "credential refresh failed; continuing with the current token"
 next_refresh=$(($(date +%s) + 2400))
 log="${RUNNER_TEMP:-/tmp}/tpu-pod-logs.txt"
@@ -152,6 +152,18 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   fi
   auth_fails=0
   if [[ " $conditions " == *" Completed "* ]]; then
+    if [ -n "${TPU_GATE_RECORD:-}" ]; then
+      # An earlier pod may have been evicted during admission. Read only the successful test container.
+      for attempt in 1 2 3; do
+        if kubectl -n "$ns" get pods -l "$sel" --field-selector=status.phase=Succeeded \
+          -o jsonpath='{.items[0].status.containerStatuses[?(@.name=="test")].state.terminated.message}' > "$TPU_GATE_RECORD"; then
+          break
+        fi
+        [ "$attempt" -lt 3 ] || { echo "Cannot retrieve TPU gate record for ${label}"; exit 1; }
+        sleep 5
+      done
+      [ -s "$TPU_GATE_RECORD" ] || { echo "Missing TPU gate record for ${label}"; exit 1; }
+    fi
     echo "✅ ${label} PASSED"
     exit 0
   fi
