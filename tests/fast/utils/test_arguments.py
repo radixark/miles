@@ -5646,6 +5646,11 @@ class TestPdWeightUpdateValidation:
             deploy_component="all",
             debug_rollout_only=False,
             debug_skip_weight_update=False,
+            train_backend="megatron",
+            lora_rank=0,
+            lora_adapter_path=None,
+            lora_train_only=False,
+            check_weight_update_equal=False,
             rollout_routed_expert_format=None,
             update_weight_transfer_mode="broadcast_packed",
             hf_checkpoint=None,
@@ -5722,8 +5727,26 @@ class TestPdWeightUpdateValidation:
             prefill_overrides={"quantization": "fp8", "moe_runner_backend": "deep_gemm"},
             decode_overrides={"quantization": "fp8", "moe_runner_backend": "auto"},
         )
+        hf_config = SimpleNamespace(
+            quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+            get_text_config=lambda: SimpleNamespace(num_experts=64),
+        )
+        monkeypatch.setattr(arguments_module, "load_hf_config", lambda _path: hf_config)
+        args = self._ns(hf_checkpoint="/fake/ckpt")
         with pytest.raises(AssertionError, match="Heterogeneous FP8 MoE scale formats"):
-            _check_pd_weight_update_args(self._ns(), sglang=sglang)
+            _check_pd_weight_update_args(args, sglang=sglang)
+
+        for overrides in (
+            {"debug_skip_weight_update": True},
+            {"debug_rollout_only": True},
+            {"train_backend": "fsdp"},
+            {"lora_rank": 8},
+        ):
+            _check_pd_weight_update_args(self._ns(hf_checkpoint="/fake/ckpt", **overrides), sglang=sglang)
+        hf_config.quantization_config["ignored_layers"] = ["model.layers.0.mlp.experts"]
+        _check_pd_weight_update_args(args, sglang=sglang)
+        hf_config.quantization_config = None
+        _check_pd_weight_update_args(args, sglang=sglang)
 
     def test_bf16_broadcast_packed_with_pd_passes(self) -> None:
         from miles.utils.arguments import _check_pd_weight_update_args
@@ -5754,7 +5777,7 @@ class TestPdWeightUpdateValidation:
     @pytest.mark.parametrize(
         "quant_cli,hf_cfg,routed_expert_format,cuda_avail,deepgemm_ue8m0,should_raise",
         [
-            ("mxfp8", None, None, False, True, False),
+            ("mxfp8", None, None, True, True, False),
             (
                 None,
                 SimpleNamespace(
@@ -5762,7 +5785,7 @@ class TestPdWeightUpdateValidation:
                     get_text_config=lambda: SimpleNamespace(num_experts=64),
                 ),
                 None,
-                False,
+                True,
                 True,
                 False,
             ),
@@ -5773,7 +5796,7 @@ class TestPdWeightUpdateValidation:
                     get_text_config=lambda: SimpleNamespace(),
                 ),
                 None,
-                False,
+                True,
                 True,
                 False,
             ),
@@ -5784,7 +5807,7 @@ class TestPdWeightUpdateValidation:
                     get_text_config=lambda: SimpleNamespace(num_experts=64),
                 ),
                 None,
-                False,
+                True,
                 True,
                 False,
             ),
