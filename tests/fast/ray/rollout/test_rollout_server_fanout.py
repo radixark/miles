@@ -258,18 +258,33 @@ class TestPdOrderedGenerationFanOut:
             ("decode", "continue_generation", "end"),
         ]
 
-    async def test_prefill_failure_still_resumes_decode_before_reraising(self):
+    async def test_prefill_failure_waits_for_all_prefills_and_still_resumes_decode_before_reraising(self):
         from miles.backends.sglang_utils.sglang_api_client import WorkerType
 
-        decode_resumed = False
+        events: list[str] = []
+        slow_prefill_started = asyncio.Event()
+        release_slow_prefill = asyncio.Event()
 
         class _FailingPrefillCell(_RecordingCell):
             def __init__(self):
-                super().__init__(cell_id="prefill", needs_offload=False)
+                super().__init__(cell_id="prefill-bad", needs_offload=False)
                 self.meta.worker_type = WorkerType.PREFILL
 
             async def continue_generation(self):
+                events.append("prefill-bad:fail")
                 raise RuntimeError("prefill resume failed")
+
+        class _SlowPrefillCell(_RecordingCell):
+            def __init__(self):
+                super().__init__(cell_id="prefill-slow", needs_offload=False)
+                self.meta.worker_type = WorkerType.PREFILL
+
+            async def continue_generation(self):
+                events.append("prefill-slow:start")
+                slow_prefill_started.set()
+                await release_slow_prefill.wait()
+                events.append("prefill-slow:end")
+                return "resumed-slow"
 
         class _HealthyDecodeCell(_RecordingCell):
             def __init__(self):
@@ -277,13 +292,22 @@ class TestPdOrderedGenerationFanOut:
                 self.meta.worker_type = WorkerType.DECODE
 
             async def continue_generation(self):
-                nonlocal decode_resumed
-                decode_resumed = True
+                events.append("decode:start")
                 return "resumed"
 
-        srv = _make_server([_HealthyDecodeCell(), _FailingPrefillCell()])
+        async def _release_after_start():
+            await slow_prefill_started.wait()
+            await asyncio.sleep(0.02)
+            release_slow_prefill.set()
 
-        async with srv.context_lock:
-            with pytest.raises(RuntimeError, match="prefill resume failed"):
-                await srv.continue_generation()
-        assert decode_resumed is True
+        srv = _make_server([_HealthyDecodeCell(), _FailingPrefillCell(), _SlowPrefillCell()])
+        releaser = asyncio.create_task(_release_after_start())
+        try:
+            async with srv.context_lock:
+                with pytest.raises(RuntimeError, match="prefill resume failed"):
+                    await srv.continue_generation()
+        finally:
+            await releaser
+
+        assert "decode:start" in events
+        assert events.index("prefill-slow:end") < events.index("decode:start")

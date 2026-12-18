@@ -5645,16 +5645,70 @@ class TestPdWeightUpdateValidation:
         with pytest.raises(AssertionError, match="--indep-dp"):
             _check_pd_weight_update_args(args, sglang=self._make_pd_sglang())
 
+    def test_snapshot_eval_pd_does_not_block_indep_dp_for_non_pd_actor(self) -> None:
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+        from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        eval_pd_sglang = SglangConfig(
+            models=[
+                ModelConfig(
+                    name="default",
+                    model_path=None,
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.REGULAR,
+                            num_gpus_per_engine=4,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={},
+                        )
+                    ],
+                    update_weights=True,
+                ),
+                ModelConfig(
+                    name="eval",
+                    model_path="/eval-ckpt",
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.PREFILL,
+                            num_gpus_per_engine=2,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={},
+                        ),
+                        ServerGroupConfig(
+                            worker_type=WorkerType.DECODE,
+                            num_gpus_per_engine=2,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={},
+                        ),
+                    ],
+                    update_weights=False,
+                ),
+            ],
+            base_args={"moe_runner_backend": "auto", "moe_a2a_backend": "none", "quantization": None},
+        )
+        args = self._ns(
+            update_weight_transfer_mode="p2p",
+            indep_dp=True,
+            colocate=False,
+            custom_weight_transfer_protocol_path=None,
+        )
+        _check_pd_weight_update_args(args, sglang=eval_pd_sglang)
+
     @pytest.mark.parametrize(
-        "quant_cli,hf_cfg,cuda_avail,deepgemm_ue8m0,should_raise",
+        "quant_cli,hf_cfg,routed_expert_format,cuda_avail,deepgemm_ue8m0,should_raise",
         [
-            ("mxfp8", None, False, True, False),
+            ("mxfp8", None, None, False, True, False),
             (
                 None,
                 SimpleNamespace(
                     quantization_config={"quant_method": "mxfp8", "weight_block_size": [128, 128]},
                     get_text_config=lambda: SimpleNamespace(num_experts=64),
                 ),
+                None,
                 False,
                 True,
                 False,
@@ -5665,6 +5719,7 @@ class TestPdWeightUpdateValidation:
                     quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
                     get_text_config=lambda: SimpleNamespace(),
                 ),
+                None,
                 False,
                 True,
                 False,
@@ -5675,6 +5730,7 @@ class TestPdWeightUpdateValidation:
                     quantization_config={"quant_method": "fp8"},
                     get_text_config=lambda: SimpleNamespace(num_experts=64),
                 ),
+                None,
                 False,
                 True,
                 False,
@@ -5685,6 +5741,29 @@ class TestPdWeightUpdateValidation:
                     quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
                     get_text_config=lambda: SimpleNamespace(num_experts=64),
                 ),
+                "mxfp8",
+                True,
+                True,
+                False,
+            ),
+            (
+                "fp8",
+                SimpleNamespace(
+                    quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+                    get_text_config=lambda: SimpleNamespace(num_experts=64),
+                ),
+                None,
+                False,
+                True,
+                False,
+            ),
+            (
+                "fp8",
+                SimpleNamespace(
+                    quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+                    get_text_config=lambda: SimpleNamespace(num_experts=64),
+                ),
+                None,
                 True,
                 False,
                 False,
@@ -5695,18 +5774,29 @@ class TestPdWeightUpdateValidation:
                     quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
                     get_text_config=lambda: SimpleNamespace(num_experts=64),
                 ),
+                None,
                 True,
                 True,
                 True,
             ),
         ],
-        ids=["mxfp8_cli", "mxfp8_ckpt", "dense_fp8", "per_tensor_fp8", "hopper_sm90_fp32", "blackwell_ue8m0"],
+        ids=[
+            "mxfp8_cli",
+            "mxfp8_ckpt",
+            "dense_fp8",
+            "per_tensor_fp8",
+            "mxfp8_routed_experts",
+            "cpu_driver_deferred",
+            "hopper_sm90_fp32",
+            "blackwell_ue8m0",
+        ],
     )
     def test_fp8_moe_scale_format_gate_filters_non_ue8m0_and_non_moe_cases(
         self,
         monkeypatch: pytest.MonkeyPatch,
         quant_cli: str | None,
         hf_cfg: object,
+        routed_expert_format: str | None,
         cuda_avail: bool,
         deepgemm_ue8m0: bool,
         should_raise: bool,
@@ -5725,7 +5815,10 @@ class TestPdWeightUpdateValidation:
             prefill_overrides={"quantization": quant_cli, "moe_runner_backend": "deep_gemm"},
             decode_overrides={"quantization": quant_cli, "moe_runner_backend": "auto"},
         )
-        args = self._ns(hf_checkpoint="/fake/ckpt" if hf_cfg is not None else None)
+        args = self._ns(
+            hf_checkpoint="/fake/ckpt" if hf_cfg is not None else None,
+            rollout_routed_expert_format=routed_expert_format,
+        )
         if should_raise:
             with pytest.raises(AssertionError, match="Heterogeneous FP8 MoE scale formats"):
                 _check_pd_weight_update_args(args, sglang=sglang)

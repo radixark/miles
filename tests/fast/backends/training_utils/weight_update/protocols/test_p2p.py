@@ -706,15 +706,27 @@ class TestWriteOrdering:
 
 
 class TestHeterogeneousPdP2PRegressions:
-    def test_equal_gpu_counts_with_different_attn_cp_or_moe_dp_split_into_separate_layouts(
-        self, p2p_sender: Any, make_rollout_api: Any, make_bucket: Any
+    @pytest.mark.parametrize(
+        ("prefill_field", "decode_field"),
+        [
+            ({"attn_cp_size": 2}, {"attn_cp_size": 1}),
+            ({"moe_dp_size": 2}, {"moe_dp_size": 1}),
+            ({"mm_enable_dp_encoder": True}, {"mm_enable_dp_encoder": False}),
+        ],
+        ids=["attn_cp_size", "moe_dp_size", "mm_enable_dp_encoder"],
+    )
+    def test_equal_gpu_counts_with_different_layout_fields_split_into_separate_layouts(
+        self,
+        p2p_sender: Any,
+        make_rollout_api: Any,
+        make_bucket: Any,
+        prefill_field: dict[str, Any],
+        decode_field: dict[str, Any],
     ) -> None:
-        """Prefill and Decode with the same GPU count but different attn_cp_size / moe_dp_size must not merge."""
+        """Each sharding field that changes replica layout must split equal-GPU engines on its own."""
         protocol = p2p_sender.make_protocol()
-        prefill_api = make_rollout_api(
-            "prefill-0", gpu_count=2, speculative_args={"attn_cp_size": 2, "moe_dp_size": 1}
-        )
-        decode_api = make_rollout_api("decode-0", gpu_count=2, speculative_args={"attn_cp_size": 1, "moe_dp_size": 2})
+        prefill_api = make_rollout_api("prefill-0", gpu_count=2, speculative_args=prefill_field)
+        decode_api = make_rollout_api("decode-0", gpu_count=2, speculative_args=decode_field)
 
         p2p_sender.connect(protocol, [prefill_api, decode_api])
         p2p_sender.begin_sync(protocol, weight_version=1)
@@ -836,3 +848,29 @@ class TestHeterogeneousPdP2PRegressions:
             p2p_sender.connect(
                 p1_nonft, [make_rollout_api("c0", gpu_count=1), make_rollout_api("c1", gpu_count=1, unreachable=True)]
             )
+
+        # 3. Single-engine multi-rank connection also broadcasts from rank 0 (rank 1 makes zero /server_info calls,
+        #    and a non-FT rank 0 failure propagates to rank 1 without deadlock).
+        broadcast_box.clear()
+        p0_single = p2p_sender.make_protocol()
+        p0_single.global_rank = 0
+        single_r0 = make_rollout_api("single-ok", gpu_count=2, moe_runner_backend="triton")
+        p2p_sender.connect(p0_single, [single_r0])
+
+        p1_single = p2p_sender.make_protocol()
+        p1_single.global_rank = 1
+        single_r1 = make_rollout_api("single-ok", gpu_count=2, moe_runner_backend="triton")
+        p2p_sender.connect(p1_single, [single_r1])
+        assert "get_server_info" not in single_r1.calls
+
+        broadcast_box.clear()
+        p0_single_bad = p2p_sender.make_protocol()
+        p0_single_bad.args.ft_components = []
+        p0_single_bad.global_rank = 0
+        with pytest.raises(ConnectionError, match="engine unreachable"):
+            p2p_sender.connect(p0_single_bad, [make_rollout_api("single-bad", gpu_count=2, unreachable=True)])
+        p1_single_bad = p2p_sender.make_protocol()
+        p1_single_bad.args.ft_components = []
+        p1_single_bad.global_rank = 1
+        with pytest.raises(RuntimeError, match="rank 0 failed while querying rollout engine layouts"):
+            p2p_sender.connect(p1_single_bad, [make_rollout_api("single-bad", gpu_count=2, unreachable=True)])

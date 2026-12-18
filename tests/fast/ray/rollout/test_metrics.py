@@ -346,6 +346,59 @@ class TestComputeSpecMetrics:
             "spec_accept_length": pytest.approx(5 / 2),
         }
 
+    def test_eval_spec_metrics_preserved_when_actor_disables_speculation(self):
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+        from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
+
+        args = make_args()
+        args.sglang = SglangConfig(
+            models=[
+                ModelConfig(
+                    name="default",
+                    model_path=None,
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.REGULAR,
+                            num_gpus_per_engine=4,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={"speculative_algorithm": None},
+                        )
+                    ],
+                    update_weights=True,
+                ),
+                ModelConfig(
+                    name="eval",
+                    model_path=None,
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.REGULAR,
+                            num_gpus_per_engine=4,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={"speculative_algorithm": "EAGLE"},
+                        )
+                    ],
+                    update_weights=False,
+                ),
+            ],
+            base_args={"speculative_algorithm": None},
+        )
+        # Actor rollout samples (no spec counters) emit nothing when actor disables speculation.
+        assert _compute_spec_metrics(args, make_samples_grouped(1, 2)) == {}
+        # Eval samples carrying EAGLE counters still emit real accept rate and length.
+        eval_sample = make_sample()
+        eval_sample.spec_info = Sample.SpecInfo(
+            spec_num_correct_drafts=4,
+            spec_num_proposed_drafts=8,
+            spec_verify_ct=2,
+            completion_tokens=6,
+        )
+        assert _compute_spec_metrics(args, [eval_sample]) == {
+            "spec_accept_rate": pytest.approx(4 / 8),
+            "spec_accept_length": pytest.approx(6 / 2),
+        }
+
 
 class TestTitoMismatchMetrics:
     def test_no_tito_metadata_emits_no_tito_keys(self):

@@ -70,12 +70,12 @@ Disaggregated PD supports the following weight-update configurations:
 | `--update-weight-transfer-mode broadcast` / `broadcast_packed` | Yes | Homogeneous and heterogeneous P/D layouts |
 | `--update-weight-transfer-mode p2p` | Yes | Both Mooncake and NIXL transports, including heterogeneous P/D layouts (see [P2P Weight Transfer](/advanced/p2p-weight-transfer)) |
 | `--pause-generation-mode in_place` | Yes | Pauses prefill engines before decode engines and resumes prefill before decode so in-flight KV transfers drain cleanly and decode rebootstrap sees live prefill servers |
-| `--sglang-api-key` | Yes | Forwarded to both router worker registration and SGLang rebootstrap requests |
-| `--sglang-enable-prefill-weight-versions` | Yes | Tracks per-token prefill weight versions across prefill, router merge, and decode RadixCache prefixes |
+| `--sglang-api-key` | Yes (with companion PRs) | Forwarded to both router worker registration and SGLang rebootstrap requests; requires `sgl-project/sglang#59196` and `radixark/sgl-router-for-miles#38` (stock images return `401` on authenticated PD rebootstrap) |
+| `--sglang-enable-prefill-weight-versions` | Yes (with companion PRs) | Tracks per-token prefill weight versions across prefill, router merge, and decode RadixCache prefixes; requires `sgl-project/sglang#59196` and `radixark/sgl-router-for-miles#38` (stock images reject the flag at startup) |
 | `--update-weight-transfer-mode p2p` with `--colocate` | No (fails at startup) | P2P weight transfer requires disaggregated trainer and rollout GPUs |
-| `--fully-async --colocate` with `--pause-generation-mode in_place` or `--use-fault-tolerance` | No (fails at startup) | Colocated `--fully-async` rejects `in_place` pausing and rollout FT (`broadcast` + `retract` without FT is allowed) |
+| `--fully-async --colocate` with `--pause-generation-mode in_place` or rollout FT | No (fails at startup) | Colocated `--fully-async` rejects `in_place` pausing and rollout FT (included in default `--use-fault-tolerance`); `broadcast` + `retract` without rollout FT is allowed |
 | `--indep-dp` (including train FT) with PD + `p2p` | No (fails at startup) | Independent trainer cells lack cross-cell Prefill-before-Decode pause/resume coordination |
-| `disk-delta` / `http-lora` / `tpu-sync` / `ici` | No (fails at startup) | Explicitly rejected when PD is enabled via `--prefill-num-servers`, `--sglang-config`, or `--rollout-external-router-pd` |
+| `disk-delta` / `http-lora` / `tpu-sync` / `ici` | No (fails at startup) | Explicitly rejected for updatable PD models (`update_weights: true`) enabled via `--prefill-num-servers`, `--sglang-config`, or `--rollout-external-router-pd` (frozen PD models such as reward servers are unaffected) |
 | Heterogeneous FP8 MoE scale formats across P and D | No (fails at startup) | On blockwise FP8 MoE runs where UE8M0 requant is active, prefill and decode groups must agree on MoE scale format |
 
 During startup weight sync with `--check-weight-update-equal`, equality

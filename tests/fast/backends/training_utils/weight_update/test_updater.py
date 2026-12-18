@@ -1,4 +1,6 @@
+import asyncio
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -154,8 +156,10 @@ class TestVerifyEngineVersion:
             self.calls += 1
             return self._version
 
-    def _make_updater(self) -> updater_module.WeightUpdater:
-        return object.__new__(updater_module.WeightUpdater)
+    def _make_updater(self, *, timeout: float = 10.0) -> updater_module.WeightUpdater:
+        updater = object.__new__(updater_module.WeightUpdater)
+        updater.args = Namespace(update_weight_engine_request_timeout=timeout)
+        return updater
 
     def test_verifies_every_engine_when_all_match(self) -> None:
         engines = [
@@ -198,3 +202,22 @@ class TestVerifyEngineVersion:
 
     def test_empty_engine_list_is_a_noop(self) -> None:
         self._make_updater().verify_engine_version([], weight_version=0)
+
+    def test_verify_engine_version_times_out_on_hanging_engine(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class _HangingEngine:
+            server_url = "http://prefill-0:20000"
+
+            async def get_weight_version(self) -> str:
+                await asyncio.Event().wait()
+                return "1"
+
+        monkeypatch.setattr(updater_module.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(updater_module.dist, "get_rank", lambda: 0)
+        updater = self._make_updater(timeout=0.05)
+
+        def _expect_timeout() -> None:
+            with pytest.raises(TimeoutError):
+                updater.verify_engine_version([_HangingEngine()], weight_version=1)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(_expect_timeout).result(timeout=2.0)

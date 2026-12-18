@@ -353,3 +353,6 @@ def test_heterogeneous_pd_lora_reserves_pinned_slot_on_decode_when_prefill_uses_
 
     assert decode_server_args["max_loras_per_batch"] == 2
     assert args.sglang.actor_has_attention_dp() is True
+
+    with pytest.raises(ValueError, match="max_loras_per_batch"):
+        compute(args, worker_type=WorkerType.DECODE, sglang_overrides={"attn_dp_size": 1, "max_loras_per_batch": 1})

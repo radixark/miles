@@ -703,14 +703,17 @@ class TestStartupWeightEqualityAdmission:
         )
         controller.args.update_weight_engine_request_timeout = 0.05
 
-        with pytest.raises(TimeoutError):
-            await update_weights(
-                args,
-                _actor_model([]),
-                SimpleNamespace(set_weight_version=AsyncMock()),
-                controller,
-                check_weights_equal=True,
-            )
+        async def _expect_timeout() -> None:
+            with pytest.raises(TimeoutError):
+                await update_weights(
+                    args,
+                    _actor_model([]),
+                    SimpleNamespace(set_weight_version=AsyncMock()),
+                    controller,
+                    check_weights_equal=True,
+                )
+
+        await asyncio.wait_for(_expect_timeout(), timeout=2.0)
 
         assert not controller.context_lock.locked
         for cell in controller.servers["default"].all_server_cells.values():

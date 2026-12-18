@@ -19,7 +19,7 @@ The rollout engines publish their weight addresses for the writes with `--sglang
 
 ### Heterogeneous Disaggregated PD
 
-P2P supports disaggregated prefill-decode (PD) deployments where prefill and decode pools have different GPU counts or parallelism layouts (e.g. `4P TP4/EP4 <-> 8D TP8/EP8`). On connect, rank 0 queries each rollout engine's server args to compute an immutable `layout_key`, broadcasts those keys over Gloo, groups rank assignments by `(layout_key, rollout_engine_rank)`, caches one `ModelReplicas` per `(runner_role, layout_key)`, and streams buckets to every layout through a single shared `TransferBuffers`. Both Mooncake and NIXL transports are supported alongside `--fully-async` and `--pause-generation-mode in_place`.
+P2P supports disaggregated prefill-decode (PD) deployments where prefill and decode pools have different GPU counts or parallelism layouts (e.g. `4P TP4/EP4 <-> 8D TP8/EP8`). On connect, rank 0 queries `/server_info` concurrently across rollout engines and broadcasts the raw payloads and errored engine indices over Gloo so every trainer rank computes the same immutable `layout_key` locally, groups rank assignments by `(layout_key, rollout_engine_rank)`, caches one `ModelReplicas` per `(runner_role, layout_key)`, and streams buckets to every layout through a single shared `TransferBuffers`. Both Mooncake and NIXL transports are supported alongside `--fully-async` and `--pause-generation-mode in_place`.
 
 ## How It Works
 

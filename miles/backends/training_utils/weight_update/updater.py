@@ -150,7 +150,8 @@ class WeightUpdater:
             return
 
         async def _fetch_versions() -> list[Any]:
-            return list(await asyncio.gather(*(engine.get_weight_version() for engine in rollout_engines)))
+            async with asyncio.timeout(self.args.update_weight_engine_request_timeout):
+                return list(await asyncio.gather(*(engine.get_weight_version() for engine in rollout_engines)))
 
         versions = async_utils.run(_fetch_versions())
         mismatches = [
