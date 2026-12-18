@@ -203,7 +203,9 @@ class Qwen4Decoder(TextDecoder):
     def __init__(self, config):
         super().__init__()
         self.config = config
-        self.enable_weight_tying = False
+        self.enable_weight_tying = config.enable_weight_tying
+        if self.enable_weight_tying:
+            raise ValueError("Qwen4 requires untied token embeddings and lm_head")
         text = config.text
         self.tok_embeddings = nn.Embedding(text.vocab_size, text.hidden_size)
         self.layers = nn.ModuleDict({str(i): Qwen4Block(text, i) for i in range(len(config.layers))})
@@ -241,7 +243,7 @@ def qwen4_config(text, ids, seq_len, root):
     expected = ["indexed_attention" if i % 4 == 3 else "linear_attention" for i in ids]
     if ids not in ([0, 1, 3], list(range(4)), list(range(8))) or text.layer_types != expected:
         raise ValueError("Qwen4 GDN and QSA do not match the selected layers")
-    if text.ple_layer_ids != [2] or text.hc_count != 4:
-        raise ValueError("Expected one PLE on the second layer and four residual streams")
+    if text.ple_layer_ids != [2] or text.hc_count != 4 or text.tie_word_embeddings:
+        raise ValueError("Expected untied Qwen4 with one PLE on the second layer and four residual streams")
     text._attn_implementation = "eager"
     return Qwen4Decoder.Config(text=text, root=root, layers=[Module.Config() for _ in ids], max_context_length=seq_len)
