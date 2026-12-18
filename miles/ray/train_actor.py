@@ -35,6 +35,7 @@ from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.hf_utils.config import load_hf_config
 from miles.utils.init_once import InitOnce, init_once
 from miles.utils.logging_utils import configure_logger, rebind_env_reporting
+from miles.utils.lora.utils import is_lora_enabled
 from miles.utils.memory_utils import clear_memory, print_memory
 from miles.utils.misc import NodeProbeMixin, get_current_node_ip, get_free_port, to_local_gpu_id
 from miles.utils.object_store import StoreObjectRef
@@ -175,7 +176,10 @@ class TrainRayActor(NodeProbeMixin):
         if model_flops is None:
             return None
         trains_indexers = model_flops.has_indexers and self._trains_indexers
-        return lambda seq_lens: model_flops.train_flops(seq_lens, trains_indexers) / dist.get_world_size() / 1e12
+        trains_weights = not is_lora_enabled(self.args)
+        return lambda seq_lens: (
+            model_flops.train_flops(seq_lens, trains_indexers, trains_weights) / dist.get_world_size() / 1e12
+        )
 
     def load_hf_assets(self, *, with_processor: bool = False) -> None:
         # A hub id downloads into a cache that may be shared across nodes, so it keeps one global turn per rank.

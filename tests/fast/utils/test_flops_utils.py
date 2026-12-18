@@ -500,6 +500,26 @@ def test_a_model_without_an_indexer_trains_at_three_forwards():
     assert released_model_flops("deepseek-ai/DeepSeek-V3.2-Exp").has_indexers
 
 
+def test_frozen_weights_train_at_two_forwards_of_weight_work_and_three_of_attention():
+    flops = released_model_flops("Qwen/Qwen3-8B")
+    seq_lens = [4096, 8192]
+    forward = flops.fwd_flops(seq_lens)
+    attention = forward - sum(seq_lens) * flops.per_token
+    assert flops.train_flops(seq_lens, trains_weights=False) == pytest.approx(2 * forward + attention)
+
+
+def test_frozen_weights_leave_a_frozen_indexer_forward_only():
+    flops = released_model_flops("deepseek-ai/DeepSeek-V3.2-Exp")
+    seq_lens = [131072]
+    indexer_forward = (flops.train_flops(seq_lens, trains_indexers=True) - flops.train_flops(seq_lens)) / 2
+    indexer_projections = sum(seq_lens) * sum(layer.indexer_per_token for layer in flops.layers)
+    # a trained indexer under frozen weights backpropagates its projections once and its key scores twice
+    indexer_backward = indexer_projections + 2 * (indexer_forward - indexer_projections)
+    assert flops.train_flops(seq_lens, trains_weights=False) == pytest.approx(
+        flops.train_flops(seq_lens, trains_indexers=True, trains_weights=False) - indexer_backward
+    )
+
+
 def test_kimi_k31_dsa_config_sizes_sparse_mla_and_frozen_indexer():
     with open(hf_hub_download("moonshotai/Kimi-K3", "config.json")) as f:
         k3_cfg = json.load(f)

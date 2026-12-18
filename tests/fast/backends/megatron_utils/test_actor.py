@@ -144,10 +144,26 @@ def test_train_tflops_counts_indexer_backward_only_under_an_indexer_loss(
     train_actor = object.__new__(actor_module.MegatronTrainRayActor)
     train_actor.args = make_trainer_config(dsa_indexer_loss_coeff=loss_coeff)
     train_actor._model_flops = SimpleNamespace(
-        has_indexers=True, train_flops=lambda seq_lens, trains_indexers: (2e12 if trains_indexers else 1e12)
+        has_indexers=True,
+        train_flops=lambda seq_lens, trains_indexers, trains_weights: (2e12 if trains_indexers else 1e12),
     )
 
     assert train_actor._train_tflops([8]) == (2.0 if trains_indexers else 1.0)
+
+
+@pytest.mark.parametrize(("lora_rank", "trains_weights"), [(0, True), (32, False)])
+def test_train_tflops_counts_frozen_weights_without_weight_gradients_under_lora(
+    actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch, lora_rank: int, trains_weights: bool
+) -> None:
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    train_actor = object.__new__(actor_module.MegatronTrainRayActor)
+    train_actor.args = make_trainer_config(lora_rank=lora_rank)
+    train_actor._model_flops = SimpleNamespace(
+        has_indexers=False,
+        train_flops=lambda seq_lens, trains_indexers, trains_weights: (3e12 if trains_weights else 2e12),
+    )
+
+    assert train_actor._train_tflops([8]) == (3.0 if trains_weights else 2.0)
 
 
 def _colocated_lora_actor(actor_module: ModuleType, monkeypatch: pytest.MonkeyPatch, **args) -> object:
