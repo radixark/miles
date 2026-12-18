@@ -186,13 +186,20 @@ class RolloutServer:
         prefill_and_other = [cell for cell in cells if cell.meta.worker_type != WorkerType.DECODE]
         decode = [cell for cell in cells if cell.meta.worker_type == WorkerType.DECODE]
         results: list[Any] = []
-        first_error: BaseException | None = None
+        first_error: Exception | None = None
         for phase_cells in (prefill_and_other, decode):
             if not phase_cells:
                 continue
             try:
-                results.extend(await async_utils.gather_and_raise_first([call_cell(cell) for cell in phase_cells]))
-            except BaseException as error:
+                results.extend(
+                    await async_utils.gather_and_raise_first(
+                        [
+                            asyncio.wait_for(call_cell(cell), timeout=self.args.update_weight_engine_request_timeout)
+                            for cell in phase_cells
+                        ]
+                    )
+                )
+            except Exception as error:
                 if first_error is None:
                     first_error = error
         if first_error is not None:

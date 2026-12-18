@@ -178,26 +178,55 @@ async def gather_and_raise_first(
 
 
 class CancellableTasks:
+    # An RPC may need asynchronous cleanup, but a stuck teardown must not hold the caller indefinitely.
+    _CLEANUP_TIMEOUT = 1.0
+
     def __init__(self) -> None:
         self._pending: set[asyncio.Future[Any]] = set()
 
     def cancel(self) -> None:
         for task in self._pending:
             task.cancel()
+        self._pending.clear()
+
+    async def _drain(self, tasks: list[asyncio.Future[Any]]) -> None:
+        _, pending = await asyncio.wait(tasks, timeout=self._CLEANUP_TIMEOUT)
+        for task in pending:
+            task.cancel()
+        if pending:
+            _, stuck = await asyncio.wait(pending, timeout=self._CLEANUP_TIMEOUT)
+            if stuck:
+                logger.warning("%d RPC tasks ignored cancellation during cleanup", len(stuck))
 
     async def gather(self, awaitables: Iterable[Awaitable[_T]], *, timeout: float | None) -> list[_T]:
         tasks: list[asyncio.Future[_T]] = []
         try:
             for awaitable in awaitables:
-                tasks.append(asyncio.ensure_future(awaitable))
-            self._pending.update(tasks)
+                task = asyncio.ensure_future(awaitable)
+                tasks.append(task)
+                self._pending.add(task)
+            if not tasks:
+                return []
+            if timeout is not None and timeout <= 0:
+                raise TimeoutError
+            # Own cancellation here. Task.cancelling() also counts earlier cancellations a task handled.
+            batch = asyncio.gather(*tasks)
             async with asyncio.timeout(timeout):
-                return list(await asyncio.gather(*tasks))
-        finally:
+                return list(await asyncio.shield(batch))
+        except BaseException:
             for task in tasks:
-                if not task.done() and not (isinstance(task, asyncio.Task) and task.cancelling()):
+                if task in self._pending:
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            self._pending.difference_update(tasks)
+            if tasks:
+                cleanup = asyncio.create_task(self._drain(tasks))
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    # An outer deadline during cleanup must not replace the original RPC error.
+                    await cleanup
+            raise
+        finally:
             self._pending.difference_update(tasks)
 
 

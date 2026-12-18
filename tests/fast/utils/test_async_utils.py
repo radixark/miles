@@ -938,6 +938,55 @@ class TestCancellableTasks:
         later.set_result("new batch")
         assert await calls.gather([later], timeout=None) == ["new batch"]
 
+    async def test_zero_timeout_does_not_start_an_rpc(self) -> None:
+        started = False
+
+        async def submit():
+            nonlocal started
+            started = True
+
+        with pytest.raises(TimeoutError):
+            await async_utils.CancellableTasks().gather([submit()], timeout=0)
+        assert not started
+
+    async def test_previously_cancelled_task_is_cancelled_again_on_peer_failure(self) -> None:
+        running = asyncio.Event()
+
+        async def retry():
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                running.set()
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(retry())
+        await asyncio.sleep(0)
+        task.cancel()
+        async with asyncio.timeout(2):
+            await running.wait()
+            failure = asyncio.get_running_loop().create_future()
+            failure.set_exception(RuntimeError("peer failed"))
+            with pytest.raises(RuntimeError, match="peer failed"):
+                await async_utils.CancellableTasks().gather([task, failure], timeout=None)
+        assert task.cancelled()
+
+    async def test_timeout_bounds_a_stalled_teardown(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = async_utils.CancellableTasks()
+        monkeypatch.setattr(calls, "_CLEANUP_TIMEOUT", 0.05)
+        teardown = asyncio.Event()
+
+        async def hang():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                teardown.set()
+                await asyncio.Event().wait()
+
+        async with asyncio.timeout(2):
+            with pytest.raises(TimeoutError):
+                await calls.gather([hang()], timeout=0.05)
+        assert teardown.is_set()
+
     async def test_timeout_cancels_every_submitted_future(self) -> None:
         """A timed-out RPC batch releases all submitted work before reporting its timeout."""
         calls = async_utils.CancellableTasks()
