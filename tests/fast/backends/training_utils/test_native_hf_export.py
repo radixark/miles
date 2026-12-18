@@ -2,7 +2,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 import safetensors.torch
@@ -15,8 +15,12 @@ from miles.backends.torchtitan_utils import hf_weight_iterator as titan
 from miles.backends.training_utils.torch_native import actor as native
 from miles.backends.training_utils.weight_update.protocols.ici import UpdateWeightFromIci
 from miles.ray.rollout.eval_dispatch import EvalDispatcher
+from miles.ray.train.cell import TrainerCell
+from miles.ray.train.group import TrainerController
 from miles.utils.arguments import parse_args_and_get_parser
+from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER, is_complete_hf_export
+from miles.utils.workers.worker_handle import BaseWorkerHandle
 
 
 @pytest.fixture
@@ -90,8 +94,7 @@ def test_hub_id_exports_cached_metadata_and_reloads_offline(actor, tmp_path, mon
     torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
 
     (snapshot / "config.json").unlink()
-    with pytest.raises(FileNotFoundError, match="config.json"):
-        actor.export_hf(2, str(tmp_path / "missing"))
+    assert "config.json" in actor.export_hf(2, str(tmp_path / "missing"))
     assert not (tmp_path / "missing").exists()
 
 
@@ -237,6 +240,69 @@ def test_titan_eval_gathers_all_experts_even_with_ici_transfer(actor, tmp_path, 
     actor._save_checkpoint.assert_not_called()
 
 
+async def test_incomplete_eval_directory_skips_one_point_and_keeps_training_alive(actor, tmp_path):
+    actor.args.eval_hf_dir = str(tmp_path / "stage")
+    actor.args.eval_uses_snapshots = True
+    actor.args.eval_max_in_flight = 2
+    actor.args.eval_keep_snapshots = 1
+    actor.args.offload_train = True
+    actor._snapshot_publisher = Mock()
+    partial = tmp_path / "stage/step_11/partial.safetensors"
+    partial.parent.mkdir(parents=True)
+    partial.write_bytes(b"keep")
+
+    worker = Mock(
+        spec=BaseWorkerHandle,
+        export_hf=AsyncMock(side_effect=actor.export_hf),
+        kill_self=AsyncMock(),
+        wake_up=AsyncMock(),
+        sleep=AsyncMock(),
+        clear_memory=AsyncMock(),
+    )
+    provider = Mock()
+    provider.get_worker_infos.return_value = [[MagicMock()]]
+    provider.get_handles_of_worker_infos.return_value = {"worker": worker}
+    cell = TrainerCell(
+        args=actor.args,
+        role="actor",
+        with_ref=False,
+        cell_id="c0",
+        cell_index=0,
+        workers_hash="test",
+        health_checker=Mock(),
+        provider=provider,
+    )
+    cell._mark_as_alive(IndepDPInfo.create_trivial())
+    controller = object.__new__(TrainerController)
+    controller._cells_by_id = {cell.cell_id: cell}
+    controller._health_checker_activeness = Mock()
+    manager = AsyncMock()
+    dispatcher = EvalDispatcher(actor.args, controller, manager)
+
+    await dispatcher.dispatch(11)
+
+    manager.report_eval_skip.assert_awaited_once_with(11, "export_failed")
+    manager.eval.assert_not_called()
+    assert partial.read_bytes() == b"keep"
+    worker.kill_self.assert_not_awaited()
+    worker.sleep.assert_awaited_once()
+    assert cell.is_alive
+    await controller.clear_memory()
+    worker.clear_memory.assert_awaited_once()
+    await dispatcher.dispatch(12)
+    await dispatcher.drain()
+    manager.eval.assert_awaited_once()
+    assert is_complete_hf_export(tmp_path / "stage/step_12")
+
+
+def test_collective_failure_still_fails_the_worker_rpc(actor, tmp_path):
+    actor._snapshot_publisher = Mock()
+    actor._snapshot_publisher.write_model.side_effect = RuntimeError("collective failed")
+
+    with pytest.raises(RuntimeError, match="collective failed"):
+        actor.export_hf(4, str(tmp_path / "failed"))
+
+
 def test_failed_export_cleans_up_and_only_eval_propagates_the_error(actor, tmp_path, caplog):
     actor._snapshot_publisher = Mock()
 
@@ -251,8 +317,7 @@ def test_failed_export_cleans_up_and_only_eval_propagates_the_error(actor, tmp_p
     actor.save_model(4)
     assert "disk full" in caplog.text
     assert not destination.exists()
-    with pytest.raises(OSError, match="disk full"):
-        actor.export_hf(4, str(destination))
+    assert "disk full" in actor.export_hf(4, str(destination))
     assert not destination.exists()
 
 
@@ -272,8 +337,7 @@ def test_export_cannot_replace_an_input_or_the_native_checkpoint(actor, tmp_path
     actor._snapshot_publisher = Mock()
     actor.args.backend.load = str(tmp_path / "resume")
     for path in (actor.args.hf_checkpoint, actor.args.backend.save, str(tmp_path), tmp_path / "resume/step-1"):
-        with pytest.raises(ValueError, match="overlaps protected checkpoint"):
-            actor.export_hf(3, path)
+        assert "overlaps protected checkpoint" in actor.export_hf(3, path)
     actor._snapshot_publisher.write_model.assert_not_called()
 
 
@@ -288,8 +352,7 @@ def test_export_preserves_the_working_directory_and_unrelated_files(actor, tmp_p
     sentinel.write_text("keep")
     actor._snapshot_publisher = Mock()
 
-    with pytest.raises(ValueError):
-        actor.export_hf(1, path)
+    assert actor.export_hf(1, path) is not None
 
     assert sentinel.read_text() == "keep"
     actor._snapshot_publisher.write_model.assert_not_called()

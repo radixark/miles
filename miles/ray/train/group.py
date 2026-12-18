@@ -486,11 +486,14 @@ class TrainerController:
             return None
 
     async def export_hf(self, rollout_id: int, path: str) -> None:
-        """Export current weights as an HF checkpoint. Only cell 0 exports to avoid file write conflicts."""
-        await retry(
+        """Retry lost cells, but report a rejected destination without taking down a healthy cell."""
+        errors = await retry(
             lambda _: self._execute_first_alive("export_hf", rollout_id=rollout_id, path=path),
             max_attempts=RETRY_MAX_ATTEMPTS,
         )
+        for error in errors:
+            if error is not None:
+                raise RuntimeError(f"HF export to {path} failed: {error}")
 
     async def update_weights(
         self, info: UpdatableEngines, rollout_id: int | None = None, export_dir: str | None = None

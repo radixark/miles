@@ -15,6 +15,10 @@ from miles.utils.file_utils import resolve_checkpoint_destination
 logger = logging.getLogger(__name__)
 
 
+class CheckpointWriteError(RuntimeError):
+    """The destination failed at a point where all ranks can safely resume training."""
+
+
 def write_checkpoint_dir(
     path: str | Path,
     write_shards: Callable[[Path], None],
@@ -53,6 +57,8 @@ def write_checkpoint_dir(
     if distributed:
         dist.broadcast_object_list(prepare_error, src=0, group=get_gloo_group())
     if prepare_error[0] is not None:
+        if completion_marker is not None:
+            raise CheckpointWriteError(str(prepare_error[0])) from prepare_error[0]
         raise prepare_error[0]
 
     # A node-local mkdir failure must reach every rank before anyone starts gathering weights.
@@ -65,12 +71,14 @@ def write_checkpoint_dir(
         if is_rank0:
             if completion_marker is not None:
                 (checkpoint_dir / completion_marker).touch()
-    except Exception:
+    except Exception as exc:
         if is_rank0:
             try:
                 shutil.rmtree(checkpoint_dir)
             except OSError:
                 logger.exception(f"Failed to clean up checkpoint {checkpoint_dir}")
+        if completion_marker is not None and isinstance(exc, OSError):
+            raise CheckpointWriteError(str(exc)) from exc
         raise
 
 
@@ -87,12 +95,17 @@ def _run_checkpoint_phase(action: Callable[[], None]) -> Exception | None:
     errors = [None] * dist.get_world_size()
     dist.all_gather_object(
         errors,
-        f"{type(local_error).__name__}: {local_error}" if local_error is not None else None,
+        (
+            (isinstance(local_error, OSError), f"{type(local_error).__name__}: {local_error}")
+            if local_error is not None
+            else None
+        ),
         group=get_gloo_group(),
     )
     if local_error is not None:
         return local_error
     if any(errors):
-        failures = "; ".join(f"rank {rank}: {error}" for rank, error in enumerate(errors) if error is not None)
-        return RuntimeError(f"Checkpoint write failed: {failures}")
+        failures = "; ".join(f"rank {rank}: {error[1]}" for rank, error in enumerate(errors) if error is not None)
+        error_type = OSError if all(error[0] for error in errors if error is not None) else RuntimeError
+        return error_type(f"Checkpoint write failed: {failures}")
     return None

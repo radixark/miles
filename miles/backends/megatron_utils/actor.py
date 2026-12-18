@@ -1074,7 +1074,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
     @with_logs
     @timer
-    def export_hf(self, rollout_id: int, path: str) -> None:
+    def _export_hf(self, rollout_id: int, path: str) -> None:
         """Export current weights as an HF checkpoint to ``path`` (collective).
 
         Uses the direct megatron->HF converters (the weight updater's machinery), so

@@ -69,6 +69,11 @@ class TestTheTrainerSurfaceIsCallableOverRpc:
 
 
 class TestWhatATrainStepSendsAndReturns:
+    @pytest.mark.parametrize("error", [None, "Refusing to overwrite incomplete checkpoint"])
+    def test_export_reports_recoverable_errors_over_rpc(self, error):
+        spec = collect_rpc_method_specs(TrainRayActor)["export_hf"]
+        assert spec.serializer.decode_result(spec.serializer.encode_result(error)) == error
+
     def test_the_rollout_data_reference_crosses_as_a_store_reference(self):
         """The reference has to arrive as the model the object store redeems, not as a plain mapping."""
         spec = collect_rpc_method_specs(TrainRayActor)["train"]

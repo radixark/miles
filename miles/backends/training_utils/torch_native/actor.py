@@ -190,7 +190,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
             self.finalize_save(wait=True)
         return hf_exported
 
-    def export_hf(self, rollout_id: int, path: str) -> None:
+    def _export_hf(self, rollout_id: int, path: str) -> None:
         """Collectively export the live model. Eval needs failures to reach its dispatcher."""
         self._write_hf(path)
 
