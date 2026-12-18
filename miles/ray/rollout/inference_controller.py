@@ -208,15 +208,15 @@ class InferenceController:
 
     @with_lock
     async def pause_generation(self, mode: str) -> None:
-        await asyncio.gather(*[srv.pause_generation(mode=mode) for srv in self.servers.values()])
+        await async_utils.gather_and_raise_first([srv.pause_generation(mode=mode) for srv in self.servers.values()])
 
     @with_lock
     async def continue_generation(self) -> None:
-        await asyncio.gather(*[srv.continue_generation() for srv in self.servers.values()])
+        await async_utils.gather_and_raise_first([srv.continue_generation() for srv in self.servers.values()])
 
     @with_lock
     async def flush_cache(self) -> None:
-        await asyncio.gather(*[srv.flush_cache() for srv in self.servers.values()])
+        await async_utils.gather_and_raise_first([srv.flush_cache() for srv in self.servers.values()])
 
     @with_lock
     async def get_engine_keys(self, model_name: str) -> list[str]:
