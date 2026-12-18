@@ -6,11 +6,7 @@ import pytest
 import torch
 from tests.fast.backends.training_utils.reference_trie_attention import reference_attention, reference_trie_attention
 
-from miles.backends.training_utils.data.trie_packing import (
-    build_trie_layout,
-    trie_packing_keys,
-    trie_replay_rows,
-)
+from miles.backends.training_utils.data.trie_packing import build_trie_layout, trie_packing_keys, trie_replay_rows
 from miles.utils.token_trie_builder import TokenTrieBuilder
 from miles.utils.trie_packing import pack_trie_bins
 
