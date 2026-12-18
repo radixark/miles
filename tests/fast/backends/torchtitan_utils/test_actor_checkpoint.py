@@ -143,3 +143,43 @@ def test_latest_torchtitan_step_dir_picks_highest_completed_numeric_step(tmp_pat
     monkeypatch.chdir(tmp_path)
     assert latest_torchtitan_step_dir("") is None
     assert latest_torchtitan_step_dir(tmp_path, dump_subdir="ref") is None
+
+
+@pytest.mark.parametrize("cache", ["empty", "config_only", "offline"])
+def test_hub_checkpoint_populates_worker_cache_before_titan_init(titan_actor_module, tmp_path, monkeypatch, cache):
+    titan = titan_actor_module
+    revision = "a" * 40
+    snapshot = tmp_path / revision
+    if cache != "empty":
+        snapshot.mkdir()
+        (snapshot / "config.json").write_text("{}")
+
+    def download(repo, *, revision, local_files_only=False):
+        assert repo == "example/tiny" and revision == snapshot.name
+        if not local_files_only and cache != "offline":
+            snapshot.mkdir(exist_ok=True)
+            for name in ("config.json", "tokenizer.json", "model.safetensors"):
+                (snapshot / name).touch()
+        return str(snapshot)
+
+    monkeypatch.setattr(titan, "snapshot_download", download)
+    monkeypatch.setattr(titan.compat, "install", lambda: None)
+    args = SimpleNamespace(
+        backend=titan.TorchtitanArgsNamespace(load=None), hf_checkpoint="example/tiny", hf_checkpoint_revision=revision
+    )
+    args.model_copy = lambda *, update: SimpleNamespace(**(vars(args) | update))
+
+    class AssetsReady(Exception):
+        pass
+
+    def inspect_assets(self, resolved, *a, **kwargs):
+        assert resolved.hf_checkpoint == str(snapshot)
+        assert resolved.hf_checkpoint_revision is None
+        assert (snapshot / "tokenizer.json").is_file()
+        assert (snapshot / "model.safetensors").is_file()
+        raise AssetsReady
+
+    monkeypatch.setattr(titan.TorchNativeTrainRayActor, "_init_common", inspect_assets)
+    actor = object.__new__(titan.TorchtitanTrainRayActor)
+    with pytest.raises(FileNotFoundError if cache == "offline" else AssetsReady):
+        actor.init(args, "actor", indep_dp_info=None, indep_dp_store_addr=None)

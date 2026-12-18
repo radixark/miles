@@ -3,6 +3,7 @@ import os
 import tempfile
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -67,10 +68,10 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         assert isinstance(args.backend, TorchtitanArgsNamespace)
         compat.install()
         if args.hf_checkpoint_revision is not None:
-            # TorchTitan opens shards by filename. Give its trainer and both iterators the same local snapshot.
-            snapshot = snapshot_download(
-                args.hf_checkpoint, revision=args.hf_checkpoint_revision, local_files_only=True
-            )
+            # The driver may have cached only config.json. Even on resume the HF iterator reads shard dtypes.
+            snapshot = snapshot_download(args.hf_checkpoint, revision=args.hf_checkpoint_revision)
+            if not any(Path(snapshot).glob("*.safetensors")):
+                raise FileNotFoundError(f"No TorchTitan weights in {snapshot}. Cache the complete HF snapshot.")
             args = args.model_copy(update={"hf_checkpoint": snapshot, "hf_checkpoint_revision": None})
         super()._init_common(args, role, with_ref, with_opd_teacher=with_opd_teacher)
         assert indep_dp_info.quorum_id == 0
