@@ -117,12 +117,18 @@ def configure_packed_layers(config, text):
         layer.hc_attn_pre = _packed_pre(layer.hc_attn_pre)
         layer.hc_ffn_pre = _packed_pre(layer.hc_ffn_pre)
         router = layer.feed_forward.router
+        inner = layer.attention.inner_attention
+        if (text.index_topk, text.sliding_window, text.num_experts_per_tok) != (
+            inner.index_topk,
+            inner.window_size,
+            router.top_k,
+        ):
+            raise ValueError("V4 attention or routing settings differ from the selected decoder")
         router.layer_id = i
         router.n_hash_layers = text.mlp_layer_types.count("hash_moe")
         if i < router.n_hash_layers:
             # Hash routers have a token-to-expert table instead of a load-balancing bias.
             layer.feed_forward.load_balance_coeff = None
-        inner = layer.attention.inner_attention
         layer.attention.inner_attention = PackedV4Attention.Config(
             window_size=inner.window_size,
             compress_ratio=inner.compress_ratio,

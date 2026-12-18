@@ -295,6 +295,10 @@ def test_full_v4_uses_native_layers_without_a_selection(pruned_builder):
     text = SimpleNamespace(
         num_hidden_layers=43,
         hc_mult=4,
+        swiglu_limit=10.0,
+        index_topk=512,
+        sliding_window=128,
+        num_experts_per_tok=6,
         mlp_layer_types=["hash_moe"] * 3 + ["moe"] * 40,
         layer_types=["sliding_attention"] * 2
         + ["compressed_sparse_attention", "heavily_compressed_attention"] * 20
@@ -310,6 +314,10 @@ def test_full_v4_uses_native_layers_without_a_selection(pruned_builder):
         isinstance(layer.attention.inner_attention, deepseek_v4_flash.PackedV4Attention.Config)
         for layer in model.layers
     )
+    text.num_experts_per_tok = 4
+    with pytest.raises(ValueError, match="attention or routing"):
+        deepseek_v4_flash.build_model_config("DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072)
+    text.num_experts_per_tok = 6
     text.num_hidden_layers = 6
     with pytest.raises(ValueError, match="full DeepSeek"):
         deepseek_v4_flash.build_model_config("DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072)
@@ -321,6 +329,9 @@ def test_contiguous_v4_keeps_all_three_hash_routers(pruned_builder):
         num_hidden_layers=6,
         hc_mult=4,
         swiglu_limit=10.0,
+        index_topk=512,
+        sliding_window=128,
+        num_experts_per_tok=6,
         mlp_layer_types=["hash_moe"] * 3 + ["moe"] * 3,
         layer_types=["sliding_attention"] * 2 + ["compressed_sparse_attention", "heavily_compressed_attention"] * 2,
     )
@@ -339,6 +350,9 @@ def test_v4_router_compressor_and_sink_gradients(pruned_builder):
         num_hidden_layers=4,
         hc_mult=4,
         swiglu_limit=10.0,
+        index_topk=512,
+        sliding_window=128,
+        num_experts_per_tok=6,
         mlp_layer_types=["hash_moe", "hash_moe", "moe", "moe"],
         layer_types=[
             "sliding_attention",
@@ -416,7 +430,7 @@ def test_kimi_preserves_attention_residual_boundary(pruned_builder, ids, boundar
 
 @pytest.mark.parametrize("replicated", [False, True])
 def test_text_decoder_includes_data_replicas_in_fsdp(monkeypatch, replicated, pruned_builder):
-    from miles.backends.torchtitan_utils.models.pruned import text
+    from miles.backends.torchtitan_utils.models import text
 
     context = SimpleNamespace(dp_replicate_enabled=replicated, get_mesh=lambda names: names)
     seen = []
