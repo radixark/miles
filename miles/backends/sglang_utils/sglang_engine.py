@@ -233,7 +233,10 @@ def _compute_server_args(
     if sglang_overrides:
         kwargs.update(sglang_overrides)
 
-    if lora_requires_pinned and kwargs.get("enable_lora") and kwargs["max_loras_per_batch"] < 2:
+    effective_enable_lora = bool(kwargs.get("enable_lora")) or (
+        kwargs.get("enable_lora") is None and bool(kwargs.get("lora_paths"))
+    )
+    if lora_requires_pinned and effective_enable_lora and kwargs["max_loras_per_batch"] < 2:
         raise ValueError(
             "LoRA with attention DP requires max_loras_per_batch >= 2 for pinned adapter registration, "
             f"got {kwargs['max_loras_per_batch']}"
