@@ -476,11 +476,10 @@ def _replace_inner_attention(model: BaseModel.Config) -> None:
             if isinstance(inner, MLAAttention.Config):
                 continue
             replacement = replacements.get(type(inner))
-            if replacement is None and platforms.IS_TPU:
-                from .models.pruned.deepseek_v4 import PackedV4Attention
-
-                if isinstance(inner, PackedV4Attention.Config):
-                    continue
+            if replacement is None and isinstance(
+                inner, platforms.current_platform.titan_passthrough_attention_types()
+            ):
+                continue
             if replacement is None:
                 raise ValueError(
                     f"on {platforms.current_platform.device_type} {type(inner).__qualname__} has no replacement; "
