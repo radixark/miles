@@ -86,6 +86,8 @@ def pack_trie_bins(
     return [builder.flatten() for builder in bin_builders]
 
 
-def build_trie(tokens: Sequence[Sequence[int]], packing_keys: Sequence[Sequence[int]] | None = None) -> TriePackedSequences:
+def build_trie(
+    tokens: Sequence[Sequence[int]], packing_keys: Sequence[Sequence[int]] | None = None
+) -> TriePackedSequences:
     (packed,) = pack_trie_bins(tokens, None, packing_keys)
     return packed
