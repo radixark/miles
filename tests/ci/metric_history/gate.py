@@ -48,6 +48,7 @@ _BACKEND_STR: dict[HWBackend, str] = {
     HWBackend.CPU: "cpu",
     HWBackend.CUDA: "cuda",
     HWBackend.ROCM: "rocm",
+    HWBackend.TPU: "tpu",
 }
 
 
