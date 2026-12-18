@@ -207,9 +207,10 @@ def _local_experts(
     """This rank's experts as whole HF tensors on its device, grouped for GPT-OSS or named by global expert id.
 
     Trainer rank i feeds TP rank i % k of an engine of k = ``engine_size`` devices (ICI pairs engine slice rank d with
-    trainer rank (d - trainer ranks) % trainer ranks), which loads only EP shard i % k of k. So rank i must hold
-    exactly that shard: FSDP over one engine's worth of ranks (k = trainer ranks), or HSDP whose shard group is one
-    engine (experts Shard(0) along dp_shard = k, replicated along dp_replicate). Any other split is refused below."""
+    trainer rank (d - trainer ranks) % trainer ranks), which loads only EP shard i % k of k. Rank i holds that shard
+    under FSDP over one engine's worth of ranks (k = trainer ranks) or HSDP whose shard group is one engine (experts
+    Shard(0) along dp_shard = k, replicated along dp_replicate); under a shard group m engines wide (dp_shard = m k)
+    it gathers the shard from the m ranks that hold it. Any other split is refused below."""
     rank, world = dist.get_rank() % engine_size, engine_size
     device = current_platform.current_device()
     if adapter_splits_experts_per_rank(sd_adapter):
@@ -280,10 +281,10 @@ def _grouped_experts(
     rank: int,
     world: int,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Send whole experts from the shard owned by the paired engine rank.
+    """Send the experts engine EP ``rank`` loads: this rank's own shard, or one gathered from a wider shard group.
 
     GPT-OSS loads the HF tensors directly, including biases and interleaved gate/up rows. Qwen's grouped
-    loader indexes all experts, so send its local slice under per-expert names with global ids instead.
+    loader indexes all experts, so send its slice under per-expert names with global ids instead.
     """
     for name, grouped in converted.items():
         assert isinstance(grouped, DTensor), f"{name} is not a DTensor sharded over the {world} ranks"
@@ -291,26 +292,105 @@ def _grouped_experts(
         local_shape, global_offset = compute_local_shape_and_global_offset(
             grouped.shape, grouped.device_mesh, grouped.placements
         )
-        # the engine skips experts it does not own, so any other split would leave some stale silently
-        assert (
-            local_shape == (num_experts // world, *grouped.shape[1:])
+        own_shard = (
+            num_experts % world == 0
+            and local_shape == (num_experts // world, *grouped.shape[1:])
             and global_offset[0] == rank * num_experts // world
-            and num_experts % world == 0
-        ), (
-            f"this rank feeds engine EP rank {rank} of {world} but holds rows {global_offset[0]}+{local_shape} of "
-            f"{name} ({grouped.placements} over mesh {tuple(grouped.device_mesh.shape)}), not whole experts of an "
-            "even split"
         )
-        # One move and cast per local tensor, including when FSDP offloads the shards to CPU.
-        local = grouped.to_local().to(device=device, dtype=engine_dtypes.get(name, grouped.dtype))
+        dtype = engine_dtypes.get(name, grouped.dtype)
+        # one move and cast for all of this rank's experts, not one per expert; a gather sends what the engine loads,
+        # from the device even when FSDP CPU offload keeps the shards on the host
+        experts = (
+            grouped.to_local().to(device=device, dtype=dtype)
+            if own_shard
+            else _engine_experts(grouped, name, rank=rank, engine_size=world, dtype=dtype, device=device)
+        )
+        # the engine skips experts it does not own, so any other split would leave some stale silently
+        assert experts is not None, (
+            f"this rank feeds engine EP rank {rank} of {world} but holds rows {global_offset[0]}+{local_shape} of "
+            f"{name} ({grouped.placements} over mesh {tuple(grouped.device_mesh.shape)}): not whole experts of an "
+            f"even split, nor an even Shard(0) of E={num_experts} over one mesh axis of a multiple of {world} ranks"
+        )
         if fused:
-            yield name, local
+            yield name, experts
+            del experts
             continue
         # Splitting rows is only valid for projections stacked in torchtitan's [E, out, in] layout.
         assert (
             tuple(grouped.shape[1:]) == rows_by_columns
         ), f"{name} {tuple(grouped.shape)} is not torchtitan's {rows_by_columns} with its projections stacked as rows"
-        yield from _per_expert(name, local, first_expert=rank * num_experts // world)
+        yield from _per_expert(name, experts, first_expert=rank * num_experts // world)
+        del experts
+
+
+def _expert_shard_axis(grouped: DTensor) -> int | None:
+    """The one mesh axis (of size > 1) ``grouped`` is Shard(0) along, if it is replicated on the others."""
+    sharded = [
+        dim for dim, size in enumerate(grouped.device_mesh.shape) if size > 1 and grouped.placements[dim].is_shard(0)
+    ]
+    others_replicated = all(
+        placement.is_replicate() or grouped.device_mesh.size(dim) == 1
+        for dim, placement in enumerate(grouped.placements)
+        if dim not in sharded
+    )
+    return sharded[0] if len(sharded) == 1 and others_replicated else None
+
+
+def _engine_experts(
+    grouped: DTensor, name: str, *, rank: int, engine_size: int, dtype: torch.dtype, device: torch.device
+) -> torch.Tensor | None:
+    """EP ``rank``'s experts gathered from the m shards of a shard group m engines wide; None for any other split."""
+    dim = _expert_shard_axis(grouped)
+    size = grouped.device_mesh.size(dim) if dim is not None else 0
+    num_experts = grouped.shape[0]
+    if dim is None or size <= engine_size or size % engine_size or num_experts % size:
+        return None
+    shard_group = grouped.device_mesh.get_group(dim)
+    shard_ranks = dist.get_process_group_ranks(shard_group)
+    if sorted(other % engine_size for other in shard_ranks) != sorted(
+        list(range(engine_size)) * (size // engine_size)
+    ):
+        # the group does not hold m ranks per engine EP rank; every rank sees the same mesh, so all refuse together
+        return None
+    my_rank = dist.get_rank()
+    assert my_rank % engine_size == rank, f"rank {my_rank} does not feed EP rank {rank} of {engine_size}"
+    sources, destinations = _engine_expert_plan(shard_ranks, my_rank, engine_size)
+    if size == dist.get_world_size():
+        group, members = shard_group, shard_ranks
+    else:
+        # an uneven all_to_all over two concurrent sub-groups hung on torch_tpu (HSDP 2 x 32), so under HSDP the
+        # exchange spans the world with zero-length splits; every rank must enter it, which PP stages would not.
+        # Cost: torch_tpu syncs offsets through the store, (2G + 2) ints per rank from each of G = world ranks
+        assert grouped.device_mesh.size() == dist.get_world_size(), (
+            f"{name} is split over a shard group of {size} ranks behind {engine_size}-device engines, but its mesh "
+            f"{tuple(grouped.device_mesh.shape)} does not span the {dist.get_world_size()} trainer ranks (PP?)"
+        )
+        group, members = None, list(range(dist.get_world_size()))
+    # send what the engine loads, from the device: the fp32 master would double the bytes and the buffers, and a
+    # CPU-offloaded shard cannot enter the device collective
+    local = grouped.to_local().to(device=device, dtype=dtype).contiguous()
+    rows, m = local.shape[0], len(sources)
+    input_splits = [rows if member in destinations else 0 for member in members]
+    output_splits = [rows if member in sources else 0 for member in members]
+    gathered = local.new_empty((m * rows, *local.shape[1:]))
+    dist.all_to_all_single(gathered, torch.cat([local] * m), output_splits, input_splits, group=group)
+    # the pieces land in group order; the engine loads them in expert order
+    received = [member for member in members if member in sources]
+    if received != sources:
+        order = [received.index(source) for source in sources]
+        gathered = gathered.view(m, rows, *local.shape[1:])[order].flatten(0, 1)
+    return gathered
+
+
+def _engine_expert_plan(shard_ranks: list[int], my_rank: int, engine_size: int) -> tuple[list[int], list[int]]:
+    """(ranks whose shards hold EP rank ``my_rank`` % k's experts, in order; ranks that need this rank's shard)."""
+    size, k = len(shard_ranks), engine_size
+    m = size // k
+    shard = shard_ranks.index(my_rank)
+    ep_rank = my_rank % k
+    sources = shard_ranks[ep_rank * m : (ep_rank + 1) * m]
+    destinations = [other for other in shard_ranks if other % k == shard // m]
+    return sources, destinations
 
 
 def _per_expert(name: str, local_experts: torch.Tensor, *, first_expert: int) -> Iterator[tuple[str, torch.Tensor]]:

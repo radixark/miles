@@ -523,18 +523,35 @@ def test_lora_defaults_are_the_values_torchtitan_honors(tmp_path, monkeypatch):
     assert (args.lora_type, args.lora_A_init_method) == ("lora", "kaiming")
 
 
+_SHARD_GROUP = "trainer's expert shard group"
+_WIDE_GROUP = "experts divisible by"
+
+
 @pytest.mark.parametrize(
-    "trainer_ranks, engine_devices, dp_replicate, accepted",
-    [(4, 4, 1, True), (2, 4, 1, False), (4, 2, 1, False), (8, 4, 2, True), (8, 8, 2, False), (8, 2, 2, False)],
+    "trainer_ranks, engine_devices, dp_replicate, num_experts, pp, refusal",
+    [
+        (4, 4, 1, 8, 1, None),
+        (2, 4, 1, 8, 1, _SHARD_GROUP),
+        (4, 2, 1, 8, 1, None),
+        (8, 4, 2, 8, 1, None),
+        (8, 8, 2, 8, 1, _SHARD_GROUP),
+        (8, 2, 2, 8, 1, None),
+        (6, 4, 1, 8, 1, _SHARD_GROUP),
+        # a group wider than the engine needs the experts split evenly over it, and no PP
+        (8, 2, 1, 12, 1, _WIDE_GROUP),
+        (8, 2, 1, 8, 2, _WIDE_GROUP),
+        (8, 8, 1, 12, 1, None),
+    ],
 )
-def test_ici_sends_moe_experts_only_to_engines_of_one_expert_shard_group(
-    tmp_path, monkeypatch, trainer_ranks, engine_devices, dp_replicate, accepted
+def test_ici_sends_moe_experts_only_to_engines_that_divide_the_expert_shard_group(
+    tmp_path, monkeypatch, trainer_ranks, engine_devices, dp_replicate, num_experts, pp, refusal
 ):
-    """Each trainer rank sends only its own experts, so an engine must be one expert shard group: all trainer ranks,
-    or one replica's dp_shard ranks under HSDP. Another engine size would leave experts stale."""
+    """Engine EP rank j's experts come from the trainer's expert shard group (all trainer ranks, or one replica's
+    dp_shard ranks under HSDP), so an engine must be that group or a whole fraction of it; any other size would leave
+    experts stale. A wider group is refused at startup when the export would refuse it only at the first sync."""
     from transformers import Qwen3MoeConfig
 
-    Qwen3MoeConfig(num_hidden_layers=1, num_experts=8).save_pretrained(tmp_path)
+    Qwen3MoeConfig(num_hidden_layers=2, num_experts=num_experts).save_pretrained(tmp_path)
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     monkeypatch.setenv("MILES_TPU_SHARED_SLICE", f"0,{trainer_ranks + engine_devices},localhost:29600")
     monkeypatch.setattr(
@@ -558,6 +575,8 @@ def test_ici_sends_moe_experts_only_to_engines_of_one_expert_shard_group(
             str(engine_devices),
             "--dp-replicate-size",
             str(dp_replicate),
+            "--pipeline-model-parallel-size",
+            str(pp),
             "--rollout-batch-size",
             "2",
             "--num-rollout",
@@ -568,10 +587,10 @@ def test_ici_sends_moe_experts_only_to_engines_of_one_expert_shard_group(
             "1024",
         ],
     )
-    if accepted:
+    if refusal is None:
         parse_args_and_get_parser()
         return
-    with pytest.raises(AssertionError, match="trainer's expert shard group"):
+    with pytest.raises(AssertionError, match=refusal):
         parse_args_and_get_parser()
 
 
@@ -1693,10 +1712,10 @@ def test_hsdp_experts_go_to_the_engine_rank_of_their_shard(fake_world):
     [
         # HSDP 2 x 8 sharded along dp_replicate instead of dp_shard
         (9, 16, (2, 8), ("dp_replicate", "dp_shard"), None, [Shard(0), Replicate()], 16, 8),
-        # plain FSDP over 16 ranks behind engines of 8
-        (9, 16, (16,), ("dp_shard",), None, [Shard(0)], 2, 8),
-        # HSDP 2 x 8 behind engines of 4
-        (9, 16, (2, 8), ("dp_replicate", "dp_shard"), None, [Replicate(), Shard(0)], 4, 4),
+        # FSDP over 16 ranks behind engines of 32
+        (9, 16, (16,), ("dp_shard",), None, [Shard(0)], 2, 32),
+        # FSDP over 16 ranks behind engines of 3
+        (9, 16, (16,), ("dp_shard",), None, [Shard(0)], 2, 3),
         # PP 2 x FSDP 4: rank 5 holds stage 1's experts split over its stage's 4 ranks
         (5, 8, (2, 4), ("pp", "dp_shard"), "dp_shard", [Shard(0)], 8, 8),
     ],
@@ -1716,6 +1735,23 @@ def test_an_expert_split_other_than_one_engine_is_refused(
         list(
             hf_weight_iterator._local_experts(
                 _GroupedExpertAdapter(), {key: w13}, [key], engine_size=engine_size, engine_dtypes={}
+            )
+        )
+
+
+def test_a_shard_group_wider_than_the_engine_under_pp_is_refused(fake_world):
+    """Gathering an engine rank's experts from several shards is one collective every rank enters in the same order,
+    which PP stages exporting different layers would not."""
+    from miles.backends.torchtitan_utils import hf_weight_iterator
+
+    fake_world(5, 8)
+    key = "layers.1.feed_forward.routed_experts.w13.weight"
+    mesh = init_device_mesh("cpu", (2, 4), mesh_dim_names=("pp", "dp_shard"))
+    w13 = _hsdp_w13(mesh["dp_shard"], [Shard(0)], num_local=8)
+    with pytest.raises(AssertionError, match="does not span"):
+        list(
+            hf_weight_iterator._local_experts(
+                _GroupedExpertAdapter(), {key: w13}, [key], engine_size=2, engine_dtypes={}
             )
         )
 
@@ -2003,6 +2039,27 @@ def test_build_trainer_config_rejects_split_expert_adapter_for_tpu_sync(tmp_path
             lr_total_steps=1,
             dump_subdir="actor",
         )
+
+
+def test_build_trainer_config_refuses_split_experts_from_a_group_wider_than_the_engine(
+    tmp_path, monkeypatch, single_gpu_dims
+):
+    """Only grouped experts are gathered across a shard group; a per-rank split adapter fails before the load."""
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils import config as titan_config
+
+    monkeypatch.setattr(titan_config.dist, "get_world_size", lambda group=None: 4)
+    hf = _checkpoint_dir(tmp_path, tie_word_embeddings=False)
+
+    def build(model_name, flavor, engine_size):
+        args = _config_args(update_weight_transfer_mode="ici", titan_model_name=model_name, titan_model_flavor=flavor)
+        args.rollout_num_gpus_per_engine = engine_size
+        titan_config.build_trainer_config(args, hf_assets_path=hf, lr_total_steps=1, dump_subdir="actor")
+
+    build("qwen3_5", "debugmodel", 2)
+    build("glm4_moe_lite", "4layer", 4)
+    with pytest.raises(ValueError, match="regroups grouped experts only"):
+        build("glm4_moe_lite", "4layer", 2)
 
 
 def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(tmp_path, rank_1_of_4_mesh):
