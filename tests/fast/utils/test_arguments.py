@@ -5910,3 +5910,134 @@ class TestPdWeightUpdateValidation:
         )
         config, _ = parse_args_and_get_parser()
         assert config.check_weight_update_selector == "target"
+
+
+class TestHiCacheIncompatibleArgs:
+    """Startup fail-loud on features incompatible with HiCache or offloaded KV tiers."""
+
+    @staticmethod
+    def _ns(**overrides):
+        return argparse.Namespace(
+            **(
+                {
+                    "use_rollout_routing_replay": False,
+                    "use_rollout_indexer_replay": False,
+                }
+                | overrides
+            )
+        )
+
+    @staticmethod
+    def _make_pd_sglang(*, base_args=None, prefill_overrides=None, decode_overrides=None):
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+        from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
+
+        return SglangConfig(
+            models=[
+                ModelConfig(
+                    name="default",
+                    model_path=None,
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.PREFILL,
+                            num_gpus_per_engine=2,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides=prefill_overrides or {},
+                        ),
+                        ServerGroupConfig(
+                            worker_type=WorkerType.DECODE,
+                            num_gpus_per_engine=4,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides=decode_overrides or {},
+                        ),
+                    ],
+                    update_weights=True,
+                )
+            ],
+            base_args={
+                "enable_prefill_weight_versions": False,
+                "enable_hierarchical_cache": False,
+                "disaggregation_decode_enable_radix_cache": False,
+                "disaggregation_decode_enable_offload_kvcache": False,
+                "enable_return_routed_experts": False,
+                "enable_return_indexer_topk": False,
+                **(base_args or {}),
+            },
+        )
+
+    def test_cli_hicache_and_prefill_weight_versions_fail_loud(self) -> None:
+        from miles.utils.arguments import _check_hicache_incompatible_args
+
+        sglang = self._make_pd_sglang(
+            base_args={"enable_prefill_weight_versions": True, "enable_hierarchical_cache": True}
+        )
+        with pytest.raises(ValueError, match="enable-hierarchical-cache"):
+            _check_hicache_incompatible_args(self._ns(), sglang=sglang)
+
+    def test_per_group_decode_hicache_override_and_prefill_weight_versions_fail_loud(self) -> None:
+        from miles.utils.arguments import _check_hicache_incompatible_args
+
+        sglang = self._make_pd_sglang(
+            base_args={"enable_prefill_weight_versions": True},
+            decode_overrides={"disaggregation_decode_enable_radix_cache": True, "enable_hierarchical_cache": True},
+        )
+        with pytest.raises(ValueError, match="enable-hierarchical-cache"):
+            _check_hicache_incompatible_args(self._ns(), sglang=sglang)
+
+    def test_decode_offload_kvcache_and_prefill_weight_versions_fail_loud(self) -> None:
+        from miles.utils.arguments import _check_hicache_incompatible_args
+
+        sglang = self._make_pd_sglang(
+            base_args={"enable_prefill_weight_versions": True},
+            decode_overrides={"disaggregation_decode_enable_offload_kvcache": True},
+        )
+        with pytest.raises(ValueError, match="disaggregation-decode-enable-offload-kvcache"):
+            _check_hicache_incompatible_args(self._ns(), sglang=sglang)
+
+    def test_decode_without_radix_cache_does_not_inherit_cli_hicache(self) -> None:
+        from miles.utils.arguments import _check_hicache_incompatible_args
+
+        # Prefill explicitly disables prefill_weight_versions; Decode does not inherit base HiCache without radix cache.
+        sglang = self._make_pd_sglang(
+            base_args={"enable_hierarchical_cache": True},
+            prefill_overrides={"enable_prefill_weight_versions": False},
+            decode_overrides={"enable_prefill_weight_versions": True},
+        )
+        _check_hicache_incompatible_args(self._ns(), sglang=sglang)
+
+    def test_hicache_and_rollout_routing_replay_fail_loud(self) -> None:
+        from miles.utils.arguments import _check_hicache_incompatible_args
+
+        sglang = self._make_pd_sglang(
+            base_args={"enable_hierarchical_cache": True},
+            decode_overrides={"disaggregation_decode_enable_radix_cache": True},
+        )
+        with pytest.raises(ValueError, match="enable-return-routed-experts"):
+            _check_hicache_incompatible_args(self._ns(use_rollout_routing_replay=True), sglang=sglang)
+
+    def test_hicache_and_per_group_return_routed_experts_fail_loud(self) -> None:
+        from miles.utils.arguments import _check_hicache_incompatible_args
+
+        sglang = self._make_pd_sglang(
+            prefill_overrides={"enable_hierarchical_cache": True, "enable_return_routed_experts": True},
+        )
+        with pytest.raises(ValueError, match="enable-return-routed-experts"):
+            _check_hicache_incompatible_args(self._ns(), sglang=sglang)
+
+    def test_hicache_and_rollout_indexer_replay_fail_loud(self) -> None:
+        from miles.utils.arguments import _check_hicache_incompatible_args
+
+        sglang = self._make_pd_sglang(base_args={"enable_hierarchical_cache": True})
+        with pytest.raises(ValueError, match="enable-return-indexer-topk"):
+            _check_hicache_incompatible_args(self._ns(use_rollout_indexer_replay=True), sglang=sglang)
+
+    def test_hicache_without_conflicting_features_is_allowed(self) -> None:
+        from miles.utils.arguments import _check_hicache_incompatible_args
+
+        sglang = self._make_pd_sglang(
+            base_args={"enable_hierarchical_cache": True},
+            decode_overrides={"disaggregation_decode_enable_radix_cache": True},
+        )
+        _check_hicache_incompatible_args(self._ns(), sglang=sglang)

@@ -9,6 +9,7 @@ from sglang.srt.server_args import ServerArgs
 from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.sglang_utils.server_args_utils import server_args_to_argv
 from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.backends.sglang_utils.sglang_config import decode_inherits_base_hicache
 from miles.platforms import current_platform
 from miles.utils.lora.utils import (
     LORA_ADAPTER_NAME,
@@ -244,11 +245,15 @@ def _compute_server_args(
 
     unused_keys = set(kwargs.keys())
     for name in _record_field_names(ServerArgs):
-        if worker_type == WorkerType.DECODE and name == "enable_hierarchical_cache":
+        unused_keys.discard(name)
+        if (
+            worker_type == WorkerType.DECODE
+            and name == "enable_hierarchical_cache"
+            and not decode_inherits_base_hicache(base_args, kwargs)
+        ):
             continue
         if name in base_args and name not in kwargs:
             kwargs[name] = base_args[name]
-        unused_keys.discard(name)
 
     # for compatibility with old args
     if len(unused_keys) > 0:

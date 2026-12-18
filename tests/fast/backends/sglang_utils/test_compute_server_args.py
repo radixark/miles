@@ -394,3 +394,56 @@ def test_heterogeneous_pd_lora_reserves_pinned_slot_on_decode_when_prefill_uses_
     )
     assert disabled_lora_args["enable_lora"] is False
     assert disabled_lora_args["max_loras_per_batch"] == 1
+
+
+class TestDecodeHiCacheForwarding:
+    """Decode workers forward HiCache when decode radix cache or an explicit override enables it."""
+
+    def test_cli_hicache_is_suppressed_on_decode_without_decode_radix_cache(self):
+        args = make_args(sglang_enable_hierarchical_cache=True)
+
+        prefill_args = compute(args, worker_type=WorkerType.PREFILL, disaggregation_bootstrap_port=30010)
+        decode_args = compute(args, worker_type=WorkerType.DECODE)
+
+        assert prefill_args["enable_hierarchical_cache"] is True
+        assert "enable_hierarchical_cache" not in decode_args
+
+    def test_cli_hicache_forwards_to_decode_when_decode_radix_cache_is_enabled(self):
+        args = make_args(sglang_enable_hierarchical_cache=True)
+
+        decode_args = compute(
+            args,
+            worker_type=WorkerType.DECODE,
+            sglang_overrides={"disaggregation_decode_enable_radix_cache": True},
+        )
+
+        assert decode_args["disaggregation_decode_enable_radix_cache"] is True
+        assert decode_args["enable_hierarchical_cache"] is True
+
+    def test_explicit_decode_override_for_hicache_is_preserved_not_stripped(self):
+        args = make_args(sglang_enable_hierarchical_cache=False)
+
+        decode_args = compute(
+            args,
+            worker_type=WorkerType.DECODE,
+            sglang_overrides={
+                "disaggregation_decode_enable_radix_cache": True,
+                "enable_hierarchical_cache": True,
+            },
+        )
+
+        assert decode_args["enable_hierarchical_cache"] is True
+
+    def test_explicit_decode_false_override_beats_cli_hicache(self):
+        args = make_args(sglang_enable_hierarchical_cache=True)
+
+        decode_args = compute(
+            args,
+            worker_type=WorkerType.DECODE,
+            sglang_overrides={
+                "disaggregation_decode_enable_radix_cache": True,
+                "enable_hierarchical_cache": False,
+            },
+        )
+
+        assert decode_args["enable_hierarchical_cache"] is False

@@ -22,7 +22,8 @@ from miles.backends.megatron_utils.megatron_config import (
 )
 from miles.backends.sglang_utils.arguments import collect_eval_sglang_overrides
 from miles.backends.sglang_utils.arguments import validate_args as sglang_validate_args
-from miles.backends.sglang_utils.sglang_config import SglangConfig
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.backends.sglang_utils.sglang_config import SglangConfig, decode_inherits_base_hicache
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
 from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_step_dir
@@ -463,6 +464,7 @@ def parse_args_and_get_parser(
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
     _check_weight_update_replay_load_format(args, sglang=sglang)
+    _check_hicache_incompatible_args(args, sglang=sglang)
     _check_pd_weight_update_args(args, sglang=sglang)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
@@ -1311,6 +1313,70 @@ def _check_pd_transfer_mode(args, *, sglang: SglangConfig | None = None) -> None
             "--indep-dp (including train fault tolerance) is not supported with disaggregated PD partial-target "
             "weight updates: independent trainer cells lack cross-cell Prefill-before-Decode pause/resume coordination."
         )
+
+
+def _check_hicache_incompatible_args(args, *, sglang: SglangConfig) -> None:
+    """Fail loud on SGLang features incompatible with HiCache or offloaded KV tiers."""
+    group_entries = [
+        (group.worker_type, sglang.base_args | group.overrides, group.overrides)
+        for model in sglang.models
+        for group in model.server_groups
+        if group.worker_type != WorkerType.PLACEHOLDER
+    ]
+    if not group_entries:
+        group_entries = [(WorkerType.REGULAR, sglang.base_args, {})]
+
+    for worker_type, effective, overrides in group_entries:
+        hicache_enabled = bool(
+            overrides["enable_hierarchical_cache"]
+            if "enable_hierarchical_cache" in overrides
+            else (
+                sglang.base_args.get("enable_hierarchical_cache")
+                and (worker_type != WorkerType.DECODE or decode_inherits_base_hicache(sglang.base_args, overrides))
+            )
+        )
+        if effective.get("enable_prefill_weight_versions"):
+            if hicache_enabled:
+                raise ValueError(
+                    "--sglang-enable-prefill-weight-versions cannot be combined with "
+                    "--sglang-enable-hierarchical-cache: KV restored from host or storage tiers "
+                    "carries no weight version, so reported prompt versions would be wrong."
+                )
+            if effective.get("disaggregation_decode_enable_offload_kvcache"):
+                raise ValueError(
+                    "--sglang-enable-prefill-weight-versions cannot be combined with "
+                    "--sglang-disaggregation-decode-enable-offload-kvcache: KV restored from "
+                    "offloaded tiers carries no weight version."
+                )
+        if hicache_enabled:
+            routed_experts_enabled = bool(
+                overrides["enable_return_routed_experts"]
+                if "enable_return_routed_experts" in overrides
+                else (
+                    effective.get("enable_return_routed_experts") or getattr(args, "use_rollout_routing_replay", False)
+                )
+            )
+            if routed_experts_enabled:
+                raise ValueError(
+                    "--sglang-enable-hierarchical-cache cannot be combined with "
+                    "--use-rollout-routing-replay / --sglang-enable-return-routed-experts: "
+                    "SGLang RoutedExpertsCapturer indexes rows by L1 device KV slots without "
+                    "backing them up to L2/L3, so HiCache load-back silently returns stale or zero expert IDs."
+                )
+            indexer_topk_enabled = bool(
+                overrides["enable_return_indexer_topk"]
+                if "enable_return_indexer_topk" in overrides
+                else (
+                    effective.get("enable_return_indexer_topk") or getattr(args, "use_rollout_indexer_replay", False)
+                )
+            )
+            if indexer_topk_enabled:
+                raise ValueError(
+                    "--sglang-enable-hierarchical-cache cannot be combined with "
+                    "--use-rollout-indexer-replay / --sglang-enable-return-indexer-topk: "
+                    "SGLang IndexerTopkCapturer indexes rows by L1 device KV slots without "
+                    "backing them up to L2/L3, so HiCache load-back silently returns stale or zero indexer indices."
+                )
 
 
 def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) -> None:
