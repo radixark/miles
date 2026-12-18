@@ -454,7 +454,11 @@ def _text_decoder_config(tmp_path, text, model_type, family, ids, pruned_builder
 
 
 @pytest.mark.parametrize("moe", [False, True])
-def test_gemma_packed_decoder_matches_independent_documents(moe, pruned_builder, tmp_path):
+@pytest.mark.parametrize("tiled", [False, True])
+def test_gemma_packed_decoder_matches_independent_documents(moe, tiled, pruned_builder, tmp_path, monkeypatch):
+    from miles.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "tile_gemma_attention", tiled)
     from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
     text = Gemma4TextConfig(
@@ -477,6 +481,7 @@ def test_gemma_packed_decoder_matches_independent_documents(moe, pruned_builder,
         moe_intermediate_size=64,
     )
     config = _text_decoder_config(tmp_path, text, "gemma4", "gemma4", [0, 5], pruned_builder)
+    assert config.text._attn_implementation == ("miles_tpu_packed" if tiled else "eager")
     model = config.build().bfloat16()
     count, flops = model.config.get_nparams_and_flops(model, 32)
     assert count == sum(p.numel() for p in model.parameters()) and flops > 0
@@ -657,7 +662,7 @@ def test_text_router_replays_ids_and_recomputes_weights(family, monkeypatch, pru
 
 
 @pytest.mark.parametrize("window", [None, 1024])
-def test_gemma_tiled_attention(window):
+def test_gemma_tiled_attention(window, pruned_builder):
     from miles.backends.torchtitan_utils.models.gemma4 import _packed_attention, eager_attention_forward, packed_mask
 
     model = SimpleNamespace(sliding_window=window, num_key_value_groups=2, training=True)
