@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import itertools
 import json
@@ -9,6 +10,7 @@ import logging
 import shutil
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -198,11 +200,17 @@ def _download_step(store: ObjectStore, *, step: int, download_dir: Path, isolate
     with tempfile.TemporaryDirectory(dir=download_dir, prefix=f"{final.name}.partial-") as staging:
         partial = Path(staging) / "checkpoint"
         _download_files(store, manifest, partial)
-        if final.exists():
-            if not _can_replace_download(store, final, manifest):
-                raise ValueError(f"Refusing to replace {final}: it is not a checkpoint download.")
-            shutil.rmtree(final)
-        partial.rename(final)
+        # Another driver may have published this manifest while we were downloading it.
+        with (download_dir / ".publish.lock").open("a") if isolate_manifest else nullcontext() as lock:
+            if lock is not None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if _is_complete_download(store, final, manifest):
+                    return final
+            if final.exists():
+                if not _can_replace_download(store, final, manifest):
+                    raise ValueError(f"Refusing to replace {final}: it is not a checkpoint download.")
+                shutil.rmtree(final)
+            partial.rename(final)
     return final
 
 

@@ -31,6 +31,23 @@ def _remote_with_steps(tmp_path, *steps) -> FakeObjectStore:
 
 
 class TestDownload:
+    def test_later_adapter_download_reuses_a_manifest_published_during_transfer(self, tmp_path, monkeypatch):
+        store = _remote_with_steps(tmp_path, 3)
+        cache = tmp_path / "dl"
+        transfer = download._download_files
+        published = []
+
+        def finish_second(store, manifest, partial):
+            transfer(store, manifest, partial)
+            # Let a concurrent launch publish after this transfer missed the cache but before it renames.
+            monkeypatch.setattr(download, "_download_files", transfer)
+            _, winner, _ = download_committed_step(store, download_dir=cache, step=3, isolate_manifest=True)
+            published.append(winner.stat().st_ino)
+
+        monkeypatch.setattr(download, "_download_files", finish_second)
+        _, final, _ = download_committed_step(store, download_dir=cache, step=3, isolate_manifest=True)
+        assert published == [final.stat().st_ino]
+
     def test_a_download_never_deletes_unowned_step_or_staging_directories(self, tmp_path):
         store = _remote_with_steps(tmp_path, 0)
         cache = tmp_path / "dl"
