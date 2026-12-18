@@ -18,5 +18,6 @@ source /sgl-workspace/sglang/benchmark/tpu/common_env.sh && SGLANG_TPU_SHARED_SL
   --max-running-requests 128
   --torch-compile-max-bs 128
   --ep-size 4
+  --enable-return-routed-experts
   --host 0.0.0.0
   --port 30000

@@ -42,7 +42,7 @@ def test_tpu_launcher_fp8_flags_wire_engine_and_trainer_and_reject_mismatched_tr
     fake_backend.execute_train.side_effect = _capture_train
     monkeypatch.setattr(ScriptArgs, "create_backend", lambda self: fake_backend)
 
-    model = TitanTpuModel(name="Qwen3-4B", titan_model_name="qwen3", titan_model_flavor="4B")
+    model = TitanTpuModel(name="Qwen3-4B", titan_model_name="qwen3", titan_model_flavor="4B", is_moe=False)
 
     assert get_args(TitanFp8Recipe) == TITAN_FP8_RECIPES
 
@@ -94,7 +94,7 @@ def test_tpu_launcher_fp8_flags_wire_engine_and_trainer_and_reject_mismatched_tr
 def test_score_centering_requests_matching_engine_and_trainer_settings(monkeypatch):
     backend = MagicMock()
     monkeypatch.setattr(ScriptArgs, "create_backend", lambda self: backend)
-    model = TitanTpuModel(name="Qwen3-4B", titan_model_name="qwen3", titan_model_flavor="4B")
+    model = TitanTpuModel(name="Qwen3-4B", titan_model_name="qwen3", titan_model_flavor="4B", is_moe=False)
     args = ScriptArgs(score_centering=True)
     serve_sglang(args, model)
     assert "--enable-fp32-lm-head " in backend.exec_command_cpu.call_args.args[0]
@@ -450,3 +450,17 @@ def test_float8_grouped_linear_forward_and_backward_match_fp32_reference(monkeyp
     assert (out_fp8.float() - out_ref).norm() / out_ref.norm() < 0.06
     assert (x_bf16.grad.float() - x_ref.grad).norm() / x_ref.grad.norm() < 0.08
     assert (fp8_grouped.weight.grad.float() - w_ref.grad).norm() / w_ref.grad.norm() < 0.02
+
+
+def test_true_on_policy_owns_moe_routing(monkeypatch):
+    from scripts.tpu.run_qwen3_30b_a3b_torchtitan import MODEL
+
+    backend = MagicMock()
+    monkeypatch.setattr(ScriptArgs, "create_backend", lambda self: backend)
+    args = ScriptArgs(true_on_policy=True)
+    serve_sglang(args, MODEL)
+    execute_train(args, MODEL, launcher_file=__file__)
+    assert "--enable-return-routed-experts" not in backend.exec_command_cpu.call_args.args[0]
+    train = backend.execute_train.call_args.kwargs["train_args"]
+    assert "--true-on-policy-mode" in train
+    assert "--use-rollout-routing-replay" not in train

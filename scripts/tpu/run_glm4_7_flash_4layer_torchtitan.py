@@ -38,8 +38,8 @@ from miles.utils.external_utils import command_utils
 
 _FULL_MODEL = "GLM-4.7-Flash"
 _NUM_LAYERS = 4
-# TODO: replay the rollout's expert routing (--use-rollout-routing-replay) once R3 compiles on TPU (#4218)
 MODEL = TitanTpuModel(
+    is_moe=True,
     name=f"{_FULL_MODEL}-{_NUM_LAYERS}layer",
     titan_model_name="glm4_moe_lite",
     titan_model_flavor=f"{_NUM_LAYERS}layer",

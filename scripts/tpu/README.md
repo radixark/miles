@@ -95,7 +95,12 @@ serves QSA densely within that budget. Its frozen n-gram table stays on the host
 rows and trains the PLE projections and convolution. Kimi keeps the first 128 of 896 routed experts per MoE layer
 and the matching gate and bias rows to fit host Adam on one v7x host. The top-16 rule, two shared experts and
 per-expert widths are unchanged. This changes routing decisions. The original pinned checkpoint stays intact.
-Kimi reads live KDA parameters and disables kernels that cache copies of trainable weights. Use the [TPU image](../../docker/Dockerfile.tpu) with its
+Kimi reads live KDA parameters and disables kernels that cache copies of trainable weights.
+
+TPU MoE recipes replay SGLang’s expert IDs in TitanTrainer. This keeps rounding near the top-k cutoff
+from switching experts between rollout and training. The trainer computes its own weights and gradients.
+Dense policies skip expert capture. True on-policy already shares the engine’s routing decisions.
+Use the [TPU image](../../docker/Dockerfile.tpu) with its
 [weight update patch](../../docker/tpu_patch/sglang_live_weights.patch) for these tests.
 
 ### Full text decoders in TitanTrainer

@@ -31,11 +31,14 @@ _initializing: dict | None = None
 
 
 def _part_routers(part: nn.Module) -> list[tuple[int, nn.Module]]:
+    # Both router types depend on the optional TorchTitan package.
     from torchtitan.models.common.moe import TokenChoiceTopKRouter
+
+    from miles.backends.torchtitan_utils.models.text import TextRouter
 
     routers: list[tuple[int, nn.Module]] = []
     for name, module in part.named_modules():
-        if not isinstance(module, TokenChoiceTopKRouter):
+        if not isinstance(module, (TokenChoiceTopKRouter, TextRouter)):
             continue
         layer_key = next((p for p in name.split(".") if p.isdigit()), None)
         if layer_key is None:
@@ -64,10 +67,7 @@ def install(model_parts: list[nn.Module]) -> int:
 
     part_routers = [_part_routers(part) for part in model_parts]
     if not any(part_routers):
-        raise ValueError(
-            "routing replay is enabled but this model has no torchtitan TokenChoiceTopKRouter; "
-            "R3 applies to MoE models only"
-        )
+        raise ValueError("Routing replay requires a supported MoE router in the model")
 
     for part, routers in zip(model_parts, part_routers, strict=True):
         replays = []
