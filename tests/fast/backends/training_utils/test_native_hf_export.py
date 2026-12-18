@@ -645,12 +645,8 @@ def test_megatron_raw_exports_metadata_from_pinned_hub_snapshot(actor, tmp_path,
     torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
 
 
-def test_megatron_raw_pins_each_policy_after_checkpoint_and_mode_overrides(actor, tmp_path, monkeypatch):
-    from tests.fast.fixtures.args_fixtures import parse_megatron_test_config
-    from tests.fast.fixtures.megatron_config_fixtures import write_megatron_config_trainers
-
-    from miles.utils.args.trainer_utils import compute_trainer_config
-
+@pytest.fixture
+def policy_cache(actor, tmp_path, monkeypatch):
     cache = tmp_path / "hub"
     monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(cache))
     monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", True)
@@ -659,6 +655,15 @@ def test_megatron_raw_pins_each_policy_after_checkpoint_and_mode_overrides(actor
         actor.hf_config.save_pretrained(repo / "snapshots" / (name * 40))
         (repo / "refs").mkdir()
         (repo / "refs/main").write_text(name * 40)
+    return cache
+
+
+def test_megatron_raw_pins_each_policy_after_checkpoint_and_mode_overrides(actor, tmp_path, policy_cache):
+    from tests.fast.fixtures.args_fixtures import parse_megatron_test_config
+    from tests.fast.fixtures.megatron_config_fixtures import write_megatron_config_trainers
+
+    from miles.utils.args.trainer_utils import compute_trainer_config
+
     local = tmp_path / "local"
     actor.hf_config.save_pretrained(local)
     policies = write_megatron_config_trainers(
@@ -683,7 +688,7 @@ def test_megatron_raw_pins_each_policy_after_checkpoint_and_mode_overrides(actor
         policies,
     )
     for name in ("a", "b"):
-        (cache / f"models--example--{name}" / "refs/main").write_text("c" * 40)
+        (policy_cache / f"models--example--{name}" / "refs/main").write_text("c" * 40)
     trainers = [compute_trainer_config(config, trainer) for trainer in config.raw_megatron.trainers]
     assert [(trainer.hf_checkpoint, trainer.hf_checkpoint_revision) for trainer in trainers] == [
         ("example/a", "a" * 40),
@@ -701,3 +706,37 @@ def test_weight_updater_without_snapshots_keeps_the_existing_builder_contract(ac
     updater = actor._build_weight_updater(object(), factory)
     assert updater is native.WeightUpdater.return_value
     factory.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", ["fsdp", "torchtitan"])
+@pytest.mark.parametrize("override", ["hub", "local"])
+def test_named_native_trainer_pins_its_own_source(actor, tmp_path, monkeypatch, policy_cache, backend, override):
+    from tests.fast.fixtures.megatron_config_fixtures import write_megatron_config_trainers
+
+    from miles.ray.specs.train import TrainerSpec
+
+    alias = tmp_path / "alias"
+    alias.symlink_to(actor.args.hf_checkpoint)
+    source = str(alias) if override == "local" else "example/b"
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    ref_alias = tmp_path / "ref"
+    ref_alias.symlink_to(reference)
+    overrides = {"hf_checkpoint": source, "ref_load": str(ref_alias)}
+    policies = write_megatron_config_trainers(tmp_path, [{"model_id": "policy", "overrides": overrides}])
+    config = _parse_export_args(
+        monkeypatch,
+        backend,
+        "example/a",
+        actor.args.save_hf,
+        "--megatron-config",
+        policies,
+    )
+    alias.unlink()
+    ref_alias.unlink()
+    (policy_cache / "models--example--b/refs/main").write_text("c" * 40)
+    [trainer] = TrainerSpec.slice_configs(config)
+    assert config.hf_checkpoint_revision == "a" * 40
+    expected = (actor.args.hf_checkpoint, None) if override == "local" else ("example/b", "b" * 40)
+    assert (trainer.hf_checkpoint, trainer.hf_checkpoint_revision) == expected
+    assert trainer.ref_load == str(reference)

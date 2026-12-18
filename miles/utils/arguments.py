@@ -317,7 +317,13 @@ def parse_args_and_get_parser(
         parser = add_miles_arguments(value)
         return parser
 
+    # A policy and its critic may share a source. Pin each one just once per launch.
+    resolve_source = cache(resolve_hf_checkpoint)
     requested_hf_checkpoint = None
+
+    def pin_reference(path: str | None) -> str | None:
+        return str(Path(path).resolve(strict=True)) if path and Path(path).is_dir() else path
+
     backend = parse_args_train_backend()
     if backend == "megatron":
         from miles.backends.megatron_utils.arguments import parse_args as megatron_parse_args
@@ -329,14 +335,12 @@ def parse_args_and_get_parser(
             vars(args).keys() - {action.dest for action in parser._actions} - parser._defaults.keys()
         )
 
-        # Resolve each raw-export source once per launch, even if several policies share it.
-        @cache
         def export_revision(checkpoint: str | None, mode: str) -> str | None:
             if not checkpoint or mode != "raw" or Path(checkpoint).is_dir():
                 return None
             if args.save_hf is None and args.eval_hf_dir is None and args.check_weight_update_replay_dir is None:
                 return None
-            return resolve_hf_checkpoint(checkpoint)[1]
+            return resolve_source(checkpoint)[1]
 
         args.hf_checkpoint_revision = export_revision(args.hf_checkpoint, args.megatron_to_hf_mode)
         previous_arg_names = set(vars(args))
@@ -375,9 +379,8 @@ def parse_args_and_get_parser(
             args.hf_checkpoint_revision = None
             if args.save_hf is not None or args.eval_hf_dir is not None:
                 requested_hf_checkpoint = args.hf_checkpoint
-                args.hf_checkpoint, args.hf_checkpoint_revision = resolve_hf_checkpoint(requested_hf_checkpoint)
-                if args.ref_load and Path(args.ref_load).is_dir():
-                    args.ref_load = str(Path(args.ref_load).resolve(strict=True))
+                args.hf_checkpoint, args.hf_checkpoint_revision = resolve_source(requested_hf_checkpoint)
+                args.ref_load = pin_reference(args.ref_load)
             args.num_layers = resolve_fsdp_num_layers(
                 load_hf_config(args.hf_checkpoint, revision=args.hf_checkpoint_revision)
             )
@@ -480,14 +483,23 @@ def parse_args_and_get_parser(
     sglang, sglang_scaling = SglangConfig.parse_args(args, requested_hf_checkpoint=requested_hf_checkpoint)
     validate_dynamo_frontend_args(args, sglang=sglang)
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
-    if backend == "megatron" and args.megatron_config is not None:
-        # Trainer overrides travel with the launch config. A different source must never inherit the base SHA.
+    if args.megatron_config is not None:
+        # Named trainers on all backends can override the model. Keep its path and revision together.
         for trainer in raw_megatron.trainers:
-            checkpoint = trainer.overrides.get("hf_checkpoint", args.hf_checkpoint)
-            mode = trainer.overrides.get("megatron_to_hf_mode", args.megatron_to_hf_mode)
-            revision = export_revision(checkpoint, mode)
-            if revision != args.hf_checkpoint_revision:
-                trainer.overrides["hf_checkpoint_revision"] = revision
+            overrides = trainer.overrides
+            if backend == "megatron":
+                checkpoint = overrides.get("hf_checkpoint", args.hf_checkpoint)
+                mode = overrides.get("megatron_to_hf_mode", args.megatron_to_hf_mode)
+                revision = export_revision(checkpoint, mode)
+                if revision != args.hf_checkpoint_revision:
+                    overrides["hf_checkpoint_revision"] = revision
+            elif requested_hf_checkpoint is not None:
+                if "hf_checkpoint" in overrides:
+                    overrides["hf_checkpoint"], overrides["hf_checkpoint_revision"] = resolve_source(
+                        overrides["hf_checkpoint"]
+                    )
+                if "ref_load" in overrides:
+                    overrides["ref_load"] = pin_reference(overrides["ref_load"])
     _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
     check_output_store_args(args, sglang=sglang, megatron=raw_megatron)
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
