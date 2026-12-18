@@ -1656,6 +1656,8 @@ class _FakeTrainerCell:
 def _make_partial_target_controller(cells: list[_FakeTrainerCell], *, timeout: float | None = 60.0):
     controller = TrainerController.__new__(TrainerController)
     controller.args = SimpleNamespace(
+        indep_dp=False,
+        debug_skip_weight_update=False,
         debug_train_only=False,
         debug_rollout_only=False,
         trainer_model_id=None,
@@ -1711,6 +1713,41 @@ class TestUpdateWeightsOnFirstAliveCell:
 
 
 class TestUpdateWeightsFromEveryAliveCell:
+    @pytest.mark.parametrize("failed_id", ["rollout-0", "rollout-1"])
+    async def test_cannot_publish_with_a_missing_pd_role(self, failed_id):
+        controller = _make_partial_target_controller([_FakeTrainerCell(cell_index=0, output=_output(7, failed_id))])
+        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
+        with pytest.raises(NonRetryableError, match="both Prefill and Decode"):
+            await controller.update_weights(info=info)
+
+    async def test_pd_can_lose_a_replica_if_both_roles_still_have_a_receiver(self):
+        controller = _make_partial_target_controller([_FakeTrainerCell(cell_index=0, output=_output(7, "rollout-0"))])
+        info = replace(
+            _make_engines(3), engine_worker_types=[WorkerType.PREFILL, WorkerType.PREFILL, WorkerType.DECODE]
+        )
+        output = await controller.update_weights(info=info)
+        assert output.weight_version == 7
+        assert output.failed_cell_ids == ("rollout-0",)
+
+    @pytest.mark.parametrize("option", ["debug_rollout_only", "debug_skip_weight_update"])
+    async def test_independent_trainer_can_dispatch_a_noop_update(self, option):
+        cell = _FakeTrainerCell(cell_index=0)
+        controller = _make_partial_target_controller([cell])
+        controller.args.indep_dp = True
+        setattr(controller.args, option, True)
+        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
+        await controller.update_weights(info=info)
+        assert _targets_of(cell) == [["rollout-0", "rollout-1"]]
+
+    async def test_independent_trainer_rejects_pd_first_discovered_at_dispatch(self):
+        cell = _FakeTrainerCell(cell_index=0)
+        controller = _make_partial_target_controller([cell])
+        controller.args.indep_dp = True
+        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
+        with pytest.raises(NonRetryableError, match="--indep-dp"):
+            await controller.update_weights(info=info)
+        assert _targets_of(cell) == []
+
     async def test_the_targets_are_split_disjointly_across_the_alive_trainer_cells(self):
         """Sending every engine from one cell wastes the other senders' links and their bandwidth."""
         cells = [_FakeTrainerCell(cell_index=i) for i in range(2)]

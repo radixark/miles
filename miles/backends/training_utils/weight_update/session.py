@@ -1,6 +1,6 @@
 """Engine-side RPCs for a weight-update session.
 
-The session frame is: pause -> begin -> (transfer) -> set version -> end ->
+The session frame is: pause -> begin -> (transfer) -> end -> set version ->
 resume. Callers gate driver-only calls (typically global rank 0) themselves.
 """
 
@@ -109,9 +109,17 @@ def resume_engines(engines: Sequence[SGLangApiClient], *, raise_errors: bool = T
         raise failures[0]
 
 
+def _lost_pd_role(cell_updaters: Sequence[_RolloutCellUpdater]) -> bool:
+    roles = {WorkerType.PREFILL, WorkerType.DECODE}
+    return roles.issubset(u.worker_type for u in cell_updaters) and not roles.issubset(
+        u.worker_type for u in cell_updaters if not u.is_errored
+    )
+
+
 def maybe_resume_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUpdater]) -> None:
     """Resume generation after a weight write (Prefill before Decode so decode rebootstrap sees a live prefill)."""
-    if driver_owns_generation_pause(args):
+    # Publishing the version can lose the last receiver of a role after a successful close.
+    if driver_owns_generation_pause(args) or _lost_pd_role(cell_updaters):
         return
     _run_pd_ordered(cell_updaters, lambda updater: updater.submit_client_call("continue_generation"))
 
@@ -154,6 +162,13 @@ def end_weight_update(
             updater.mark_errored(
                 RuntimeError(f"end_weight_update failed on a rollout engine: {result.get('message')}")
             )
+
+    # A partial transfer may lose a replica, but publishing only one half of a PD session
+    # would make the new version visible before the controller could reject the result.
+    if _lost_pd_role(cell_updaters):
+        for updater in cell_updaters:
+            if not updater.is_errored:
+                updater.mark_errored(RuntimeError("PD session lost all receivers of one role before publication"))
 
 
 def register_lora_adapter(

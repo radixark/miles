@@ -345,6 +345,43 @@ class TestPreparationFailure:
 
 
 class TestFinalizationFailure:
+    @pytest.mark.parametrize("lost", [0, 1])
+    def test_losing_a_pd_role_before_publication_keeps_the_session_paused(self, lost):
+        calls = []
+        updater = _make_updater(
+            _make_engines(calls, failing_method="end_weight_update", failing_engine_index=lost),
+            weight_update_ft=True,
+        )
+        updater.args = updater.args.model_copy(update={"colocate": False, "update_weight_transfer_mode": "p2p"})
+        cells = list(updater.protocol.cell_updaters_of_cell_id.values())
+        cells[0].worker_type = WorkerType.PREFILL
+        cells[1].worker_type = WorkerType.DECODE
+        _run(updater)
+        assert all(cell.is_errored for cell in cells)
+        assert not _engines_called(calls, "update_weight_version")
+        assert not _engines_called(calls, "continue_generation")
+
+    @pytest.mark.parametrize("backup_prefill", [False, True])
+    def test_decode_resumes_only_if_a_prefill_published_the_version(self, backup_prefill):
+        calls = []
+        engines = _make_engines(calls, failing_method="update_weight_version", failing_engine_index=0)
+        if backup_prefill:
+            engines.append(_RecordingApiClient(calls, 2))
+        updater = _make_updater(engines, weight_update_ft=True)
+        updater.args = updater.args.model_copy(update={"colocate": False, "update_weight_transfer_mode": "p2p"})
+        cells = list(updater.protocol.cell_updaters_of_cell_id.values())
+        cells[0].worker_type = WorkerType.PREFILL
+        cells[1].worker_type = WorkerType.DECODE
+        if backup_prefill:
+            cells[2].worker_type = WorkerType.PREFILL
+
+        _run(updater)
+
+        assert cells[0].is_errored
+        assert not cells[1].is_errored
+        assert _engines_called(calls, "update_weight_version") == ([1, 2] if backup_prefill else [1])
+        assert _engines_called(calls, "continue_generation") == ([1, 2] if backup_prefill else [])
+
     @pytest.mark.parametrize("failed_method", _FINALIZE_PHASES)
     def test_non_ft_finalization_errors_abort_the_update(self, failed_method: str) -> None:
         """A failed close, version publication, or resume must not return a successful update."""
