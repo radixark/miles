@@ -982,10 +982,34 @@ class TestCancellableTasks:
                 teardown.set()
                 await asyncio.Event().wait()
 
+        task = asyncio.create_task(hang())
         async with asyncio.timeout(2):
             with pytest.raises(TimeoutError):
-                await calls.gather([hang()], timeout=0.05)
+                await calls.gather([task], timeout=0.05)
         assert teardown.is_set()
+        assert task.cancelled()
+
+    async def test_a_second_cancel_reaches_an_rpc_that_handled_the_first(self):
+        calls = async_utils.CancellableTasks()
+        started = asyncio.Event()
+        interrupted = asyncio.Event()
+
+        async def rpc():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                interrupted.set()
+                await asyncio.Event().wait()
+
+        async with asyncio.timeout(2):
+            batch = asyncio.create_task(calls.gather([rpc()], timeout=None))
+            await started.wait()
+            calls.cancel()
+            await interrupted.wait()
+            calls.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await batch
 
     async def test_timeout_cancels_every_submitted_future(self) -> None:
         """A timed-out RPC batch releases all submitted work before reporting its timeout."""

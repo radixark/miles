@@ -187,7 +187,7 @@ class CancellableTasks:
     def cancel(self) -> None:
         for task in self._pending:
             task.cancel()
-        self._pending.clear()
+        # Keep the handles until gather exits. A task may suppress the first cancellation.
 
     async def _drain(self, tasks: list[asyncio.Future[Any]]) -> None:
         _, pending = await asyncio.wait(tasks, timeout=self._CLEANUP_TIMEOUT)
@@ -211,20 +211,23 @@ class CancellableTasks:
                 raise TimeoutError
             # Own cancellation here. Task.cancelling() also counts earlier cancellations a task handled.
             batch = asyncio.gather(*tasks)
+            # shield can detach the caller before gather reports a cancelled child's exception.
+            batch.add_done_callback(lambda done: None if done.cancelled() else done.exception())
             async with asyncio.timeout(timeout):
                 return list(await asyncio.shield(batch))
         except BaseException:
             for task in tasks:
                 if task in self._pending:
                     task.cancel()
-            self._pending.difference_update(tasks)
             if tasks:
                 cleanup = asyncio.create_task(self._drain(tasks))
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    # An outer deadline during cleanup must not replace the original RPC error.
-                    await cleanup
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        # Outer deadlines must not interrupt the bounded retry or mask the RPC error.
+                        continue
+                cleanup.result()
             raise
         finally:
             self._pending.difference_update(tasks)
