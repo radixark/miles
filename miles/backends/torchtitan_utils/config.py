@@ -12,7 +12,6 @@ from types import MethodType, ModuleType
 import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
-import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 from torchtitan.components.optim import AdamW, LRSchedulersContainer, Optim, OptimizersContainer
 from torchtitan.config import TrainingConfig
@@ -34,6 +33,7 @@ from torchtitan.models.common.attention import (
 )
 from torchtitan.models.common.attention.cp_attention import AllGatherKVFlexInnerAttention, Ulysses
 from torchtitan.models.common.attention.gdn import InnerGDN
+from torchtitan.models.common.attention.kda import InnerKDA
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE, RoutedExperts
 from torchtitan.models.common.multimodal import MultimodalModel
@@ -280,8 +280,10 @@ def _check_heads_divide_across_cp(model: BaseModel.Config, *, cp: int, tp: int) 
 def _check_gated_delta_runs_without_tp(model: BaseModel.Config, *, tp: int) -> None:
     """The TPU gated delta-net replaces `InnerGDN` without its head-parallel sharding, so each rank needs every head."""
     # TODO: carry InnerGDN's sharding config over to the replacement and test it with TP > 1
-    gated_delta = TpuGatedDeltaInnerAttention.Config
-    if tp > 1 and any(True for layer in model.layers for _ in layer.traverse(gated_delta, recurse=True)):
+    gated_delta = (TpuGatedDeltaInnerAttention.Config, TpuKimiDeltaInnerAttention.Config)
+    if tp > 1 and any(
+        True for layer in model.layers for kind in gated_delta for _ in layer.traverse(kind, recurse=True)
+    ):
         raise ValueError(
             f"--tensor-model-parallel-size {tp}: the TPU gated delta-net layers do not shard their heads across "
             "tensor-parallel ranks yet; use --tensor-model-parallel-size 1"
@@ -298,11 +300,10 @@ class TpuGatedDeltaInnerAttention(InnerAttention):
     def __init__(self, config: Config) -> None:
         super().__init__()
         # patches torch's scan dispatch, so only for a model with these layers
-        from miles.kernels.tpu.gated_delta_rule import allow_scan_in_selective_checkpoint, gated_delta_rule, short_conv
+        from miles.kernels.tpu.gated_delta_rule import allow_scan_in_selective_checkpoint, packed_gated_delta_net
 
         allow_scan_in_selective_checkpoint()
-        self.gated_delta_rule = gated_delta_rule
-        self.short_conv = short_conv
+        self.packed_gated_delta_net = packed_gated_delta_net
 
     def forward(
         self,
@@ -321,19 +322,67 @@ class TpuGatedDeltaInnerAttention(InnerAttention):
         value_head_dim: int,
         attention_metadata: torch.Tensor,
     ) -> torch.Tensor:
-        num_tokens = query_TC.shape[0]
-
-        def conv_heads(x_TC: torch.Tensor, weight_C1W: torch.Tensor, head_dim: int) -> torch.Tensor:
-            return self.short_conv(x_TC, weight_C1W, segment_ids=attention_metadata).reshape(num_tokens, -1, head_dim)
-
-        g_TH = -torch.exp(A_log_H.float()) * F.softplus(a_TH.float() + dt_bias_H)
-        return self.gated_delta_rule(
-            conv_heads(query_TC, conv_q_weight_C1W, key_head_dim),
-            conv_heads(key_TC, conv_k_weight_C1W, key_head_dim),
-            conv_heads(value_TC, conv_v_weight_C1W, value_head_dim),
-            g_TH,
-            torch.sigmoid(b_TH),
+        return self.packed_gated_delta_net(
+            query_TC,
+            key_TC,
+            value_TC,
+            a_TH,
+            b_TH,
+            (conv_q_weight_C1W, conv_k_weight_C1W, conv_v_weight_C1W),
+            A_log_H,
+            dt_bias_H,
+            key_head_dim=key_head_dim,
+            value_head_dim=value_head_dim,
             segment_ids=attention_metadata,
+        )
+
+
+class TpuKimiDeltaInnerAttention(InnerAttention):
+    """Kimi's per-channel bounded forget gate with the same packed recurrence and backward as GDN."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(_SegmentIdsConfig):
+        lower_bound: float
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        # Defer the TPU scan hooks until a model actually builds this attention.
+        from miles.kernels.tpu.gated_delta_rule import allow_scan_in_selective_checkpoint, gated_delta_rule, short_conv
+
+        allow_scan_in_selective_checkpoint()
+        self.gated_delta_rule = gated_delta_rule
+        self.short_conv = short_conv
+        self.lower_bound = config.lower_bound
+
+    def forward(
+        self,
+        query_TC,
+        key_TC,
+        value_TC,
+        raw_gate_THK,
+        raw_beta_TH,
+        conv_q_weight_C1W,
+        conv_k_weight_C1W,
+        conv_v_weight_C1W,
+        A_log_H,
+        dt_bias_HK,
+        *,
+        attention_metadata,
+    ):
+        def conv(x, weight):
+            return self.short_conv(x, weight, segment_ids=attention_metadata).reshape_as(raw_gate_THK)
+
+        rate = A_log_H.float().exp()[:, None]
+        g = self.lower_bound * torch.sigmoid(rate * (raw_gate_THK.float() + dt_bias_HK.float()))
+        return self.gated_delta_rule(
+            conv(query_TC, conv_q_weight_C1W),
+            conv(key_TC, conv_k_weight_C1W),
+            conv(value_TC, conv_v_weight_C1W),
+            g,
+            raw_beta_TH.float().sigmoid(),
+            segment_ids=attention_metadata,
+            chunk_size=16,
+            log_decay_lower_bound=self.lower_bound,
         )
 
 
@@ -416,6 +465,7 @@ def _replace_inner_attention(model: BaseModel.Config) -> None:
                 window_size=inner.window_size
             ),
             InnerGDN.Config: lambda _: TpuGatedDeltaInnerAttention.Config(),
+            InnerKDA.Config: lambda inner: TpuKimiDeltaInnerAttention.Config(lower_bound=inner.kernel.lower_bound),
         }
         if platforms.IS_TPU
         else {FlexInnerAttention.Config: lambda _: NeuronFlashInnerAttention.Config()}
