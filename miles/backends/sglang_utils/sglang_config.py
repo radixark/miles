@@ -362,7 +362,6 @@ class SglangConfig(FrozenStrictBaseModel):
         """
         return _list_of_dicts_get(self._actor_group_args(), name)
 
-
     @classmethod
     def add_arguments(cls, parser: argparse.ArgumentParser) -> None:
         SglangClientConfig.add_arguments(parser=parser)
