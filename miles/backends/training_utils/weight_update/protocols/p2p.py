@@ -30,6 +30,7 @@ from miles.backends.training_utils.weight_update.protocols.utils.model_replica i
     query_runner_roles,
 )
 from miles.backends.training_utils.weight_update.protocols.utils.rollout_engine_rank_assignment import (
+    RolloutEngineRankAssignment,
     assign_rollout_engine_ranks,
 )
 from miles.backends.training_utils.weight_update.protocols.utils.transfer_buffers import PendingWrite, TransferBuffers
@@ -88,6 +89,10 @@ class UpdateWeightP2P(WeightTransferProtocol):
                 for bucket in iter_buckets(materialize=True)
                 for hf_name, tensor in bucket
             }
+        self._prepare_transfer()
+        return True
+
+    def _prepare_transfer(self) -> None:
         if self.is_sender:
             for runner_sender in self._runner_senders:
                 runner_sender.model_replicas.map_hf_names(self._hf_tensor_specs)
@@ -99,7 +104,6 @@ class UpdateWeightP2P(WeightTransferProtocol):
             elif self._transfer_buffers.buffer_nbytes < buffer_nbytes:
                 self._transfer_buffers.release()
                 self._transfer_buffers = self._create_transfer_buffers(buffer_nbytes)
-        return True
 
     def after_base_weights(self) -> None:
         """Wait for healthy cells and isolate cells with failed or timed-out writes."""
@@ -132,9 +136,6 @@ class UpdateWeightP2P(WeightTransferProtocol):
     def _send_runner_bucket(
         self, runner_sender: _RunnerSender, converted_named_tensors: list[tuple[str, torch.Tensor]]
     ) -> None:
-        cell_updaters_of_cell_id = self.cell_updaters_of_cell_id
-        engine_cell_ids = self._engine_cell_ids
-
         ready_hf_tensors_by_param_group = runner_sender.model_param_stager.stage(converted_named_tensors)
         for param_groups in pack_into_buffers(
             ready_hf_tensors_by_param_group,
@@ -146,35 +147,42 @@ class UpdateWeightP2P(WeightTransferProtocol):
                 hf_tensor for param_group in param_groups for hf_tensor in ready_hf_tensors_by_param_group[param_group]
             ]
             for target in runner_sender.replica_targets:
-                buffer = self._transfer_buffers.acquire()
-                remote_shards = [
-                    shard
-                    for shard in target.remote_shards
-                    if not self.cell_updaters_of_cell_id[self._engine_cell_ids[shard.rollout_engine_ind]].is_errored
-                ]
-                if not remote_shards:
-                    continue
-                param_bytes_by_name = target.model_replica.load_into(buffer, param_names, hf_tensors)
-                sent_checksums = (
-                    checksum_utils.compute_send_checksums(param_bytes_by_name, list(param_bytes_by_name))
-                    if self.args.check_weight_transfer_checksum
-                    else None
-                )
-                writes = self._transport.write(
-                    remote_shards,
-                    param_bytes_by_name,
-                    run_write=lambda remote_shard, write, sent_checksums=sent_checksums: cell_updaters_of_cell_id[
-                        engine_cell_ids[remote_shard.rollout_engine_ind]
-                    ].run_write(write, remote_shard=remote_shard, sent_checksums=sent_checksums),
-                )
-                pending_writes = [
-                    PendingWrite(
-                        future=write,
-                        cell_updater=self.cell_updaters_of_cell_id[self._engine_cell_ids[shard.rollout_engine_ind]],
-                    )
-                    for shard, write in zip(remote_shards, writes, strict=True)
-                ]
-                self._transfer_buffers.release_after(buffer, pending_writes)
+                self._send_group(target, param_names, hf_tensors)
+
+    def _send_group(
+        self, target: _ReplicaTarget, param_names: list[str], hf_tensors: list[tuple[str, torch.Tensor]]
+    ) -> None:
+        cell_updaters_of_cell_id = self.cell_updaters_of_cell_id
+        engine_cell_ids = self._engine_cell_ids
+        buffer = self._transfer_buffers.acquire()
+        remote_shards = [
+            shard
+            for shard in target.remote_shards
+            if not cell_updaters_of_cell_id[engine_cell_ids[shard.rollout_engine_ind]].is_errored
+        ]
+        if not remote_shards:
+            return
+        param_bytes_by_name = target.model_replica.load_into(buffer, param_names, hf_tensors)
+        sent_checksums = (
+            checksum_utils.compute_send_checksums(param_bytes_by_name, list(param_bytes_by_name))
+            if self.args.check_weight_transfer_checksum
+            else None
+        )
+        writes = self._transport.write(
+            remote_shards,
+            param_bytes_by_name,
+            run_write=lambda remote_shard, write, sent_checksums=sent_checksums: cell_updaters_of_cell_id[
+                engine_cell_ids[remote_shard.rollout_engine_ind]
+            ].run_write(write, remote_shard=remote_shard, sent_checksums=sent_checksums),
+        )
+        pending_writes = [
+            PendingWrite(
+                future=write,
+                cell_updater=self.cell_updaters_of_cell_id[self._engine_cell_ids[shard.rollout_engine_ind]],
+            )
+            for shard, write in zip(remote_shards, writes, strict=True)
+        ]
+        self._transfer_buffers.release_after(buffer, pending_writes)
 
     def connect(
         self,
@@ -213,26 +221,35 @@ class UpdateWeightP2P(WeightTransferProtocol):
             if not any(configs_by_runner_role.values()):
                 self.is_sender = False
                 return
-            if self._transport is None:
-                self._transport = P2PTransport(
-                    NixlTransport(write_timeout=self.args.p2p_transfer_timeout)
-                    if self.args.p2p_transport == NixlTransport.name
-                    else MooncakeTransport()
-                )
-            remote_shards_by_runner_role = self._transport.connect(
-                self.cell_updaters_of_cell_id, engine_cell_ids, assignments, runner_roles
-            )
-            for runner_role in runner_roles:
-                if (
-                    runner_sender := self._connect_runner(
-                        runner_role=runner_role,
-                        configs_by_rollout_engine_rank=configs_by_runner_role[runner_role],
-                        remote_shards_by_rollout_engine_rank=remote_shards_by_runner_role[runner_role],
-                        engine_cell_ids=engine_cell_ids,
-                    )
-                ) is not None:
-                    self._runner_senders.append(runner_sender)
+            self._connect_runners(engine_cell_ids, assignments, configs_by_runner_role)
             self.is_sender = bool(self._runner_senders)
+
+    def _connect_runners(
+        self,
+        engine_cell_ids: Sequence[str],
+        assignments: Sequence[RolloutEngineRankAssignment],
+        configs_by_runner_role: dict[str, dict[int, RolloutEngineRankConfig]],
+    ) -> None:
+        runner_roles = tuple(configs_by_runner_role)
+        if self._transport is None:
+            self._transport = P2PTransport(
+                NixlTransport(write_timeout=self.args.p2p_transfer_timeout)
+                if self.args.p2p_transport == NixlTransport.name
+                else MooncakeTransport()
+            )
+        remote_shards_by_runner_role = self._transport.connect(
+            self.cell_updaters_of_cell_id, engine_cell_ids, assignments, runner_roles
+        )
+        for runner_role in runner_roles:
+            if (
+                runner_sender := self._connect_runner(
+                    runner_role=runner_role,
+                    configs_by_rollout_engine_rank=configs_by_runner_role[runner_role],
+                    remote_shards_by_rollout_engine_rank=remote_shards_by_runner_role[runner_role],
+                    engine_cell_ids=engine_cell_ids,
+                )
+            ) is not None:
+                self._runner_senders.append(runner_sender)
 
     def _connect_runner(
         self,

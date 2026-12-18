@@ -276,6 +276,7 @@ class RolloutRelatedConfig(BaseConfig):
             choices=list(WEIGHT_TRANSFER_MODES),
             help=(
                 "The method to transfer weights to remote rollout engines during update weight. "
+                "'modelexpress' publishes packed weights for versioned NIXL pulls. "
                 "'disk-delta' diffs each sync against a CPU snapshot of the previous one and publishes "
                 "only the changed bytes to --update-weight-disk-dir; each engine's /pull_weights applies "
                 "them into a host-local checkpoint that the engine reloads from. "
@@ -299,6 +300,13 @@ class RolloutRelatedConfig(BaseConfig):
                 "rollout engines, for --update-weight-transfer-mode custom. The class may declare its own "
                 "CLI arguments with ``config_class`` and reject unsupported combinations in ``validate_args``."
             ),
+        ),
+    ] = None
+    modelexpress_config: A[
+        Any,
+        Arg(
+            type_parser=json.loads,
+            help="""For ModelExpress pulls, pass --modelexpress-config '{"type":"nixl"}'.""",
         ),
     ] = None
     http_lora_ship: A[
