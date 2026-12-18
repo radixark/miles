@@ -31,9 +31,10 @@ _initializing: dict | None = None
 
 
 def _part_routers(part: nn.Module) -> list[tuple[int, nn.Module]]:
+    # Both router types depend on the optional TorchTitan package.
     from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
-    from .models.text import TextRouter
+    from miles.backends.torchtitan_utils.models.text import TextRouter
 
     routers: list[tuple[int, nn.Module]] = []
     for name, module in part.named_modules():
