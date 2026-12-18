@@ -51,7 +51,8 @@ Args:
   --rollout-fp8 / --train-fp8 / --titan-fp8-recipe: online channelwise W8A8 FP8 on rollout and/or
     trainer (rollout_fp8 defaults to True for Qwen3.5-35B-A3B, False for dense models).
   --fully-async: launch `train_async.py` with `--fully-async`.
-  MoE policies always replay the rollout expert IDs. The existing --routing-replay flag is optional.
+  --routing-replay / --no-routing-replay: replay rollout expert IDs by default on MoE policies.
+    Pass --no-routing-replay to both sglang and train to disable it.
   --optimizer-cpu-offload: offload optimizer state to host RAM (`--optimizer-cpu-offload`). Combine
     with `--extra-args "--titan-params-on-device"` to keep params/grads on device under `HostAdamW`
     when extra HBM headroom is needed (fused AdamW on 0-element FSDP shards is fixed in `dev-tpu` via #5332).
@@ -297,7 +298,7 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     train_fp8: bool = False
     titan_fp8_recipe: TitanFp8Recipe | None = None
     fully_async: bool = False
-    routing_replay: bool = False
+    routing_replay: bool | None = None
     optimizer_cpu_offload: bool = False
     tpu_sync_parallelism: int = 8
     tpu_sync_group_size: int = 16
@@ -314,7 +315,6 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             raise ValueError(f"--model-name {self.model_name!r}: expected one of {tuple(_MODELS)}")
         if self.routing_replay and not self.model.is_moe:
             raise ValueError("--routing-replay requires a MoE policy")
-        self.routing_replay = self.model.is_moe
         if self.recipe not in _RECIPES:
             raise ValueError(f"--recipe {self.recipe!r}: expected one of {tuple(_RECIPES)}")
         if self.num_nodes is not None and self.num_nodes < 1:
@@ -404,6 +404,10 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     @property
     def effective_rollout_fp8(self) -> bool:
         return self.model.default_rollout_fp8 if self.rollout_fp8 is None else self.rollout_fp8
+
+    @property
+    def effective_routing_replay(self) -> bool:
+        return self.model.is_moe if self.routing_replay is None else self.routing_replay
 
     @property
     def effective_mem_fraction_static(self) -> float:
@@ -537,7 +541,7 @@ def _sglang_slot_command(args: ScriptArgs, slot: int, *, exec_python: bool = Fal
         f"{model.sglang_args}"
         f"{f'--ep-size {ep_size} ' if ep_size > 1 else ''}"
         f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if rollout_fp8 else ''}"
-        f"{'--enable-return-routed-experts ' if args.routing_replay else ''}"
+        f"{'--enable-return-routed-experts ' if args.effective_routing_replay else ''}"
         f"{f'--unsafe-load-torch-compile-bundle {args.compile_cache_dir}/engine_slot{slot} ' if args.compile_cache_dir else ''}"
         f"{extra_sglang}"
         f"--host 0.0.0.0 --port {port} --nccl-port {nccl_port}"
@@ -778,7 +782,7 @@ def train(args: ScriptArgs) -> None:
         "--gradient-checkpointing "
         "--distributed-backend tpu_dist "
         f"{'--compile-warmup ' if args.compile_warmup else ''}"
-        f"{'--use-rollout-routing-replay ' if args.routing_replay else ''}"
+        f"{'--use-rollout-routing-replay ' if args.effective_routing_replay else ''}"
         "--use-dynamic-batch-size "
         f"--max-tokens-per-gpu {model.seq_len} "
         f"{fp8_args if args.train_fp8 else ''}"
