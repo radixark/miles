@@ -83,6 +83,8 @@ class TitanTpuModel:
     train_args: str = ""
     # MoE: replay the engine's expert routing (R3)
     routing_replay: bool = False
+    # JSON string passed to --apply-chat-template-kwargs; empty omits the flag
+    chat_template_kwargs: str = '{"enable_thinking":false}'
     # direct traces the engine's programs without dynamo: faster decode, a shorter startup, and warmup programs kept
     # across runs (--compile-cache-dir)
     compile_tracer: Literal["direct", "dynamo"] = "direct"
@@ -133,6 +135,9 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     compile_cache_dir: str = ""
     # compiles the first step's programs while the engine starts; off for a run whose options the warmup refuses
     compile_warmup: bool = True
+    # score centering (--loss-type score_centering) on both commands: the engine serves an fp32 LM head and returns
+    # each token's top candidates, whose log-probs the trainer's loss scores
+    score_centering: bool = False
     # channelwise W8A8 FP8 on sglang-torchtpu (--quantization fp8 --tpu-fp8-runtime channelwise)
     rollout_fp8: bool = False
     # matching dynamic rowwise W8A8 FP8 GEMMs on the torchtitan trainer (--titan-fp8-recipe)
@@ -146,6 +151,11 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
     # train_async.py: generates rollout N+1 while training on N, so samples are one weight update old
     async_train: bool = False
 
+    @property
+    def compile_warmup_enabled(self) -> bool:
+        # the warmup's synthetic batch carries neither rollout top-k log-probs nor teacher log-probs (--use-opd)
+        return self.compile_warmup and not self.score_centering and not self.opd
+
     def __post_init__(self) -> None:
         if self.titan_fp8_recipe is not None and not self.train_fp8:
             raise ValueError("--titan-fp8-recipe requires --train-fp8")
@@ -155,6 +165,10 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
             )
         if self.true_on_policy and (self.rollout_fp8 or self.train_fp8):
             raise ValueError("--true-on-policy serves and trains unquantized; drop --rollout-fp8 / --train-fp8")
+        if self.score_centering and self.opd:
+            raise ValueError("--score-centering is incompatible with --opd")
+        if self.true_on_policy and self.score_centering:
+            raise ValueError("--score-centering is incompatible with --true-on-policy")
         if self.true_on_policy and self.opd:
             raise ValueError("--true-on-policy runs on one chip, which leaves no devices for the --opd teacher")
         if self.async_train and self.fully_async:
@@ -206,16 +220,20 @@ def _clear_chip_masks() -> None:
         os.environ.pop(key, None)
 
 
-def _slice_env(args: ScriptArgs, libtpu_args: str) -> dict[str, str]:
-    """What both jobs share: one topology and the slice builders; each job brings its own libtpu flags."""
+def tpu_slice_env(
+    *,
+    topology: str,
+    slicebuilder_addresses: str,
+    libtpu_args: str = _ENGINE_LIBTPU_ARGS,
+    tier2_cache: str = "disabled",
+) -> dict[str, str]:
+    """Shared TPU slice environment: topology, slice builders, libtpu flags, inductor cache, and log levels."""
     return {
-        "TORCH_TPU_TOPOLOGY": _layout(args).topology,
-        "TORCH_TPU_SLICEBUILDER_ADDRESSES": ",".join(
-            f"localhost:{args.slice_port_base + index}" for index in range(_layout(args).slice_size)
-        ),
+        "TORCH_TPU_TOPOLOGY": topology,
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES": slicebuilder_addresses,
         "LIBTPU_INIT_ARGS": os.environ.get("LIBTPU_INIT_ARGS", libtpu_args),  # a caller's flag set wins
-        # the engine compiles each program itself; the trainer shares its programs across ranks (_trainer_env)
-        "TORCH_TPU_TIER2_COMPILATION_CACHE": "disabled",
+        # the engine compiles each program itself; the trainer shares its programs across ranks (tpu_trainer_env)
+        "TORCH_TPU_TIER2_COMPILATION_CACHE": tier2_cache,
         # these store torch_tpu programs without their devices: a 4-rank job would load the 8-device engine's
         "TORCHINDUCTOR_FX_GRAPH_CACHE": "0",
         "TORCHINDUCTOR_AUTOGRAD_CACHE": "0",
@@ -225,8 +243,71 @@ def _slice_env(args: ScriptArgs, libtpu_args: str) -> dict[str, str]:
     }
 
 
-def _engine_flags(args: ScriptArgs, compile_tracer: str) -> str:
-    """The server flags the student engine and the OPD teacher share."""
+def tpu_trainer_env(
+    *,
+    topology: str,
+    slicebuilder_addresses: str,
+    compile_cache_dir: str = "",
+    shared_slice: str | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Shared TorchTitan TPU trainer environment for both single-slice ICI and multi-slice tpu-sync launchers."""
+    compile_cache = {"TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": compile_cache_dir} if compile_cache_dir else {}
+    shared_slice_env = {"MILES_TPU_SHARED_SLICE": shared_slice} if shared_slice is not None else {}
+    sglang_admin_key = (
+        {"SGLANG_ADMIN_API_KEY": admin_api_key} if (admin_api_key := os.environ.get("SGLANG_ADMIN_API_KEY")) else {}
+    )
+    base = tpu_slice_env(
+        topology=topology,
+        slicebuilder_addresses=slicebuilder_addresses,
+        libtpu_args=_TRAINER_LIBTPU_ARGS,
+        # one rank compiles each program and the others load it; torch_tpu's tier-3 cache needs this tier on
+        tier2_cache="miles_trainer",
+    )
+    return {
+        **base,
+        **compile_cache,
+        "MILES_ACCELERATOR": "tpu",
+        **shared_slice_env,
+        # wandb's system-stats sampler polls the node's TPU device plugin, whose restarts kill TPU sessions
+        "WANDB_X_DISABLE_STATS": "true",
+        # no NVLink on a TPU host; naming it spares execute_train's nvidia-smi probe
+        "NCCL_NVLS_ENABLE": "0",
+        **sglang_admin_key,
+        **(extra_env or {}),
+    }
+
+
+def _slice_env(args: ScriptArgs, libtpu_args: str) -> dict[str, str]:
+    """What both jobs share: one topology and the slice builders; each job brings its own libtpu flags."""
+    return tpu_slice_env(
+        topology=_layout(args).topology,
+        slicebuilder_addresses=",".join(
+            f"localhost:{args.slice_port_base + index}" for index in range(_layout(args).slice_size)
+        ),
+        libtpu_args=libtpu_args,
+    )
+
+
+# Shared Qwen3.5 / Qwen3.6 / Qwen3.8 GDN engine & FP8 settings (reused by single-host and multi-slice launchers).
+# Warmup compiles the smallest extend buckets only for the multimodal variant, so a short text-only extend (a
+# prefix-cache hit) recompiles and fails_on_recompile kills the schedulers.
+QWEN35_ENGINE_ARGS = "--tpu-compile-tokens 128 256 512 1024 2048 "
+# An empty ladder skips the vision tower's precompile (~14 of ~17 startup minutes); rollouts are text only.
+QWEN35_ENGINE_ENV = "SGLANG_TPU_VIT_PRECOMPILE_SIZES='' "
+# GDN linear-attention gate projections (in_proj_ba / in_proj_b / in_proj_a) can shard to row counts % 16 != 0
+# (e.g. 27B at TP4: 2 * 48 / 4 = 24), so keep them in BF16 on both the FP8 engine and trainer.
+QWEN35_FP8_ENGINE_ENV = "SGLANG_FP8_IGNORED_LAYERS=in_proj_ba,in_proj_b,in_proj_a "
+QWEN35_TITAN_FP8_FILTER = "in_proj_a in_proj_b"
+
+
+def tpu_engine_flags(
+    *,
+    kv_cache_dtype: str,
+    context_length: int = SEQ_LEN,
+    compile_tracer: str = "direct",
+) -> str:
+    """Shared TPU sglang server flags for single-host (student/teacher) and multi-slice engines."""
     return (
         "--device tpu "
         "--dtype bfloat16 "
@@ -237,10 +318,15 @@ def _engine_flags(args: ScriptArgs, compile_tracer: str) -> str:
         # pallas_tpu_rpa_batched needs pages of at least 256 tokens
         "--attention-backend pallas_tpu_rpa_batched "
         "--page-size 256 "
-        f"--kv-cache-dtype {args.kv_cache_dtype} "
-        f"--context-length {SEQ_LEN} "
+        f"--kv-cache-dtype {kv_cache_dtype} "
+        f"--context-length {context_length} "
         "--chunked-prefill-size 2048 "
     )
+
+
+def _engine_flags(args: ScriptArgs, compile_tracer: str) -> str:
+    """The server flags the student engine and the OPD teacher share."""
+    return tpu_engine_flags(kv_cache_dtype=args.kv_cache_dtype, compile_tracer=compile_tracer)
 
 
 def serve_opd_teacher(args: ScriptArgs) -> None:
@@ -305,6 +391,7 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         f"{model.sglang_args}"
         f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if args.rollout_fp8 else ''}"
         f"{'--enable-return-routed-experts ' if model.routing_replay else ''}"
+        f"{'--enable-fp32-lm-head ' if args.score_centering else ''}"
         f"{compile_cache_args}"
         f"--host 0.0.0.0 --port {args.sglang_port}"
     )
@@ -328,25 +415,14 @@ def prepare_model_and_data(
 
 
 def _trainer_env(args: ScriptArgs) -> dict[str, str]:
-    compile_cache = (
-        {"TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": args.compile_cache_dir} if args.compile_cache_dir else {}
+    return tpu_trainer_env(
+        topology=_layout(args).topology,
+        slicebuilder_addresses=",".join(
+            f"localhost:{args.slice_port_base + index}" for index in range(_layout(args).slice_size)
+        ),
+        compile_cache_dir=args.compile_cache_dir,
+        shared_slice=_shared_slice(args, rank_offset=0),
     )
-    sglang_admin_key = (
-        {"SGLANG_ADMIN_API_KEY": admin_api_key} if (admin_api_key := os.environ.get("SGLANG_ADMIN_API_KEY")) else {}
-    )
-    return {
-        **_slice_env(args, _TRAINER_LIBTPU_ARGS),
-        # one rank compiles each program and the others load it; torch_tpu's tier-3 cache needs this tier on
-        "TORCH_TPU_TIER2_COMPILATION_CACHE": "miles_trainer",
-        **compile_cache,
-        "MILES_ACCELERATOR": "tpu",
-        "MILES_TPU_SHARED_SLICE": _shared_slice(args, rank_offset=0),
-        # wandb's system-stats sampler polls the node's TPU device plugin, whose restarts kill TPU sessions
-        "WANDB_X_DISABLE_STATS": "true",
-        # no NVLink on a TPU host; naming it spares execute_train's nvidia-smi probe
-        "NCCL_NVLS_ENABLE": "0",
-        **sglang_admin_key,
-    }
 
 
 def _opd_args(args: ScriptArgs) -> str:
@@ -387,8 +463,8 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         "--input-key prompt "
         "--label-key label "
         "--apply-chat-template "
-        # thinking off: a thinking response often runs out of tokens before its answer, so every reward is 0
-        """--apply-chat-template-kwargs '{"enable_thinking":false}' """
+        # thinking off by default: a thinking response often runs out of tokens before its answer, so every reward is 0
+        f"""{f"--apply-chat-template-kwargs '{model.chat_template_kwargs}' " if model.chat_template_kwargs else ""}"""
         "--rollout-shuffle "
         f"{_opd_args(args) if args.opd else model.rollout_args}"
         f"{'--num-epoch 1 ' if recipe.num_rollout is None else f'--num-rollout {recipe.num_rollout} '}"
@@ -446,8 +522,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         "--micro-batch-size 1 "
         "--gradient-checkpointing "
         "--distributed-backend tpu_dist "
-        # the warmup's synthetic batch carries no teacher log-probs, so train.py refuses it with --use-opd
-        f"{'--compile-warmup ' if args.compile_warmup and not args.opd else ''}"
+        f"{'--compile-warmup ' if args.compile_warmup_enabled else ''}"
         f"{'--use-rollout-routing-replay ' if model.routing_replay else ''}"
         "--use-dynamic-batch-size "
         f"--max-tokens-per-gpu {SEQ_LEN} "
@@ -472,6 +547,7 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         f"{train_backend_args} "
         f"{misc_args} "
         f"{'--true-on-policy-mode ' if args.true_on_policy else ''}"
+        f"{'--loss-type score_centering --rollout-top-logprobs-num 128 ' if args.score_centering else ''}"
         f"{'--fully-async ' if args.fully_async else ''}"
         f"{args.extra_args} "
     )
