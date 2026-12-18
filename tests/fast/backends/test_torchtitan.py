@@ -2076,6 +2076,7 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
 
     with (
         patch.object(titan_weight_iterator.current_platform, "current_device", return_value=torch.device("cpu")),
+        patch.object(torch.accelerator, "empty_cache"),
         patch.object(checkpoint_towers.current_platform, "current_device", return_value=torch.device("cpu")),
         patch.object(titan_weight_iterator, "gather_full_param", side_effect=AssertionError("must not gather")),
         patch.object(
