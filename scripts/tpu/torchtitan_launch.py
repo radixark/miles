@@ -85,6 +85,8 @@ class TitanTpuModel:
     smoke_context: int | None = None
     # MoE: replay the engine's expert routing (R3)
     routing_replay: bool = False
+    # JSON string passed to --apply-chat-template-kwargs; empty omits the flag
+    chat_template_kwargs: str = '{"enable_thinking":false}'
     # direct traces the engine's programs without dynamo: faster decode, a shorter startup, and warmup programs kept
     # across runs (--compile-cache-dir)
     compile_tracer: Literal["direct", "dynamo"] = "direct"
@@ -468,8 +470,8 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         "--input-key prompt "
         "--label-key label "
         "--apply-chat-template "
-        # thinking off: a thinking response often runs out of tokens before its answer, so every reward is 0
-        """--apply-chat-template-kwargs '{"enable_thinking":false}' """
+        # thinking off by default: a thinking response often runs out of tokens before its answer, so every reward is 0
+        f"""{f"--apply-chat-template-kwargs '{model.chat_template_kwargs}' " if model.chat_template_kwargs else ""}"""
         "--rollout-shuffle "
         f"{_opd_args(args) if args.opd else model.rollout_args}"
         f"{'--num-epoch 1 ' if recipe.num_rollout is None else f'--num-rollout {recipe.num_rollout} '}"

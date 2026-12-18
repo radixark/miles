@@ -113,7 +113,7 @@ async def wait_session_server_ready(args, *, provider: BaseWorkerProvider | None
         SessionServerInstance(
             addr=addr.netloc,
             external_addr=_compute_external_addr(args, addr),
-            instance_id=compute_session_server_instance_id(args, instance_index),
+            instance_id=compute_session_server_instance_id(args, str(instance_index)),
         )
         for instance_index, addr in enumerate(addrs)
     ]
