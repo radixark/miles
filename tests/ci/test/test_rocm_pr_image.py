@@ -102,6 +102,7 @@ def repository(tmp_path):
         "docker/build.py",
         "docker/image_inputs.py",
         "docker/install-kube-tools.sh",
+        "docker/install_checkpoint_upload.py",
         "docker/Dockerfile",
         "docker/Dockerfile.rubin",
         "docker/Dockerfile.rocm",
@@ -112,6 +113,7 @@ def repository(tmp_path):
         "docker/amd/install.py",
         "docker/patch/cuda.patch",
         "requirements.txt",
+        "setup.py",
         "source.py",
     ]
     for name in files:
@@ -130,7 +132,9 @@ def repository(tmp_path):
         ("docker/build.py", None),
         ("docker/image_inputs.py", None),
         ("docker/install-kube-tools.sh", None),
+        ("docker/install_checkpoint_upload.py", None),
         ("requirements.txt", None),
+        ("setup.py", None),
         ("docker/Dockerfile.rocm", [VARIANT]),
         ("docker/amd_patch/latest/fix.patch", [VARIANT]),
         ("docker/amd/install.py", [VARIANT]),

@@ -117,7 +117,7 @@ So a rerun, or a push that touches only source files, reuses the image the PR al
 
 | Group | Repository paths | Variants |
 |---|---|---|
-| Common | `.dockerignore`, `docker/build.py`, `docker/image_inputs.py`, `docker/install-kube-tools.sh`, `requirements.txt` | All |
+| Common | `.dockerignore`, `docker/build.py`, `docker/image_inputs.py`, `docker/install-kube-tools.sh`, `docker/install_checkpoint_upload.py`, `requirements.txt`, `setup.py` | All |
 | CUDA | `docker/Dockerfile`, `docker/Dockerfile.rubin`, their `.dockerignore` files, `docker/verify_transformer_engine.py`, `docker/patch/*` | `cu13`, `cu13-x86`, `cu13-aarch64`, `rubin` |
 | ROCm | `docker/Dockerfile.rocm`, its `.dockerignore` file, `docker/amd_patch/*`, `docker/amd/*` | `rocm724-mi35x`, `rocm10-mi35x`, `rocm10-mi30x`, `rocm10-mi35x-pr` |
 | TPU | `docker/Dockerfile.tpu`, its `.dockerignore` file, `docker/tpu_patch/*` | `tpu` |
