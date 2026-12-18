@@ -11,6 +11,7 @@ scripts/tpu/README.md describes the environment both expect.
 import dataclasses
 import json
 import os
+import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, get_args
@@ -156,6 +157,10 @@ class ScriptArgs(command_utils.ExecuteTrainConfig):
         # the warmup's synthetic batch carries neither rollout top-k log-probs nor teacher log-probs (--use-opd)
         return self.compile_warmup and not self.score_centering and not self.opd
 
+    # requests the sglang server decodes at once (also its torch.compile batch bucket); 0 = every sample of a rollout
+    # step (--rollout-batch-size x --n-samples-per-prompt of the recipe), so a step's samples decode as one wave
+    engine_max_running_requests: int = 0
+
     def __post_init__(self) -> None:
         if self.titan_fp8_recipe is not None and not self.train_fp8:
             raise ValueError("--titan-fp8-recipe requires --train-fp8")
@@ -206,6 +211,50 @@ def _layout(args: ScriptArgs) -> _Layout:
     if args.true_on_policy:
         return _ONE_CHIP
     return _OPD if args.opd else _WHOLE_HOST
+
+
+def _extra_args_int(extra_args: str, flag: str) -> int | None:
+    """The last value `flag` takes in `extra_args` (`--flag N` or `--flag=N`), as train.py's argparse reads it."""
+    tokens = shlex.split(extra_args)
+    value = None
+    for i, token in enumerate(tokens):
+        if token == flag and i + 1 < len(tokens):
+            value = tokens[i + 1]
+        elif token.startswith(f"{flag}="):
+            value = token.split("=", 1)[1]
+    return None if value is None else int(value)
+
+
+def _samples_per_step(args: ScriptArgs) -> int:
+    """A rollout step's samples: the recipe's batch x samples per prompt, after any `--extra-args` override of either.
+
+    The sglang and train commands run in separate processes, so each derives this from its own `--recipe` and
+    `--extra-args`; both commands must be given the same ones.
+    """
+    recipe = _RECIPES[args.recipe]
+    batch = _extra_args_int(args.extra_args, "--rollout-batch-size") or recipe.rollout_batch_size
+    n_samples = _extra_args_int(args.extra_args, "--n-samples-per-prompt") or recipe.n_samples_per_prompt
+    return batch * n_samples
+
+
+def _max_running_requests(args: ScriptArgs) -> int:
+    """The engine's running-request cap: a rollout step's samples all at once, unless the caller sized it.
+
+    A cap below the step's sample count splits the step into sequential waves, and each wave waits for its longest
+    sample before the next can start.
+    """
+    if args.engine_max_running_requests < 0:
+        raise ValueError(f"--engine-max-running-requests {args.engine_max_running_requests} must be 0 or positive")
+    return args.engine_max_running_requests or _samples_per_step(args)
+
+
+def _running_requests_log_line(args: ScriptArgs) -> str:
+    """The sglang command's log line; train prints its samples per step, so a mismatch shows in the two logs."""
+    source = "--engine-max-running-requests" if args.engine_max_running_requests else "samples per rollout step"
+    return (
+        f"engine running-request cap {_max_running_requests(args)} ({source}; recipe {args.recipe}, "
+        f"{_samples_per_step(args)} samples per rollout step)"
+    )
 
 
 def _shared_slice(args: ScriptArgs, rank_offset: int) -> str:
@@ -361,6 +410,8 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
     U = args.create_backend()
     _clear_chip_masks()
     os.environ.update(_slice_env(args, _ENGINE_LIBTPU_ARGS))  # backend-parity-exempt: the server below reads it
+    max_running_requests = _max_running_requests(args)
+    print(f"sglang: {_running_requests_log_line(args)}", flush=True)
     compile_cache_env, compile_cache_args = "", ""
     # the direct tracer's store hands back each warmup program it holds and traces, compiles and saves the rest;
     # under dynamo the flag loads a bundle saved beforehand, keyed by nothing, so a dynamo engine compiles cold
@@ -385,9 +436,9 @@ def serve_sglang(args: ScriptArgs, model: TitanTpuModel) -> None:
         "--gpu-id-step 1 "
         # no other job shares the engine's devices; the rest of HBM holds XLA's program buffers
         "--mem-fraction-static 0.7 "
-        # the bench and full recipes generate 128 samples per rollout: decode them all at once
-        "--max-running-requests 128 "
-        "--torch-compile-max-bs 128 "
+        # a rollout step's samples (128 for the bench and full recipes) decode as one wave
+        f"--max-running-requests {max_running_requests} "
+        f"--torch-compile-max-bs {max_running_requests} "
         f"{model.sglang_args}"
         f"{'--quantization fp8 --tpu-fp8-runtime channelwise ' if args.rollout_fp8 else ''}"
         f"{'--enable-return-routed-experts ' if model.routing_replay else ''}"
@@ -453,6 +504,12 @@ def execute_train(args: ScriptArgs, model: TitanTpuModel, *, launcher_file: str)
         raise ValueError(f"--opd has no recipe for {model.name}: its launcher sets no opd_eval_rm_type")
     U = args.create_backend()
     recipe = _RECIPES[args.recipe]
+    # the engine's cap is set by the sglang command; below this, a step decodes in sequential waves
+    print(
+        f"train: {_samples_per_step(args)} samples per rollout step (recipe {args.recipe}); the sglang command's "
+        "engine running-request cap should be at least this",
+        flush=True,
+    )
     _clear_chip_masks()
 
     model_path = f"{args.model_dir}/{model.name}"
