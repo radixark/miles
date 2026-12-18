@@ -12,6 +12,8 @@ from scripts.tpu.pruned_checkpoints import CHECKPOINTS, checkpoint
 from scripts.tpu.run_pruned_torchtitan import Policy, PrunedArgs, _prepare
 from scripts.tpu.torchtitan_launch import execute_train, serve_sglang
 
+_NO_TRAINER_EP = {"gemma-4-31B-it", "gemma-4-26B-A4B-it", "Qwen3.5-35B-A3B", "Qwen4-35B-A3B"}
+
 
 @pytest.mark.parametrize("recipe,steps", [("two_step", 2), ("smoke", 3)])
 @pytest.mark.parametrize("name", get_args(Policy))
@@ -38,8 +40,8 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, recipe, 
     assert "--rm-type deterministic_random " in train
     assert "--update-weight-transfer-mode ici " in train
 
-    no_ep = name.startswith("gemma-") or name in {"Qwen3.5-35B-A3B", "Qwen4-35B-A3B"}
-    assert ("--expert-model-parallel-size 4 " in train) == (not no_ep)
+    assert "--rollout-external-engine-discovery-timeout" not in train
+    assert ("--expert-model-parallel-size 4 " in train) == (name not in _NO_TRAINER_EP)
     assert any("prepare_deepseek_bf16" in cmd for cmd in commands) == name.startswith(("DeepSeek-", "Kimi-", "GLM-"))
     assert ("--sglang-ep-size 4 " in train) == (name != "gemma-4-31B-it")
     assert ("--ep-size 4 " in commands[-1]) == (name != "gemma-4-31B-it")
@@ -60,10 +62,7 @@ def test_pruned_policy_uses_one_snapshot_for_rollout_and_training(name, recipe, 
         assert "--seq-length 2048 " in train
 
 
-@pytest.mark.parametrize(
-    "name",
-    ["gemma-4-31B-it", "gemma-4-26B-A4B-it", "DeepSeek-V4-Flash", "GLM-5.3-Flash", "Kimi-K3", "Qwen4-35B-A3B"],
-)
+@pytest.mark.parametrize("name", get_args(Policy))
 def test_two_hosts_share_one_slice_but_use_local_devices(monkeypatch, name):
     backend = MagicMock()
     monkeypatch.setattr(PrunedArgs, "create_backend", lambda self: backend)
@@ -101,9 +100,8 @@ def test_two_hosts_share_one_slice_but_use_local_devices(monkeypatch, name):
     assert "--num-rollout 3 " in train
     assert ("--ep-size 8 " in server) == (name != "gemma-4-31B-it")
     assert ("--sglang-ep-size 8 " in train) == (name != "gemma-4-31B-it")
-    sparse = name.startswith(("DeepSeek", "Kimi", "GLM"))
-    assert ("--expert-model-parallel-size 8 " in train) == sparse
-    assert ("--rollout-external-engine-discovery-timeout 1800 " in train) == sparse
+    assert ("--expert-model-parallel-size 8 " in train) == (name not in _NO_TRAINER_EP)
+    assert "--rollout-external-engine-discovery-timeout 1800 " in train
 
 
 @pytest.mark.parametrize(

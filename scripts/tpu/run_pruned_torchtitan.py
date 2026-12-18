@@ -109,6 +109,9 @@ class PrunedArgs(ScriptArgs):
     def model(self) -> TitanTpuModel:
         name = self.checkpoint_name
         ep = self.engine_devices
+        train_args = "--optimizer-cpu-offload "
+        if len(self.slice_hosts) == 2:
+            train_args += "--rollout-external-engine-discovery-timeout 1800 "
         if self.model_name == "Qwen4-35B-A3B":
             # Dense rollout attention is exact within the QSA token budget.
             return TitanTpuModel(
@@ -121,7 +124,7 @@ class PrunedArgs(ScriptArgs):
                 sglang_env="SGLANG_TPU_VIT_PRECOMPILE_SIZES='' ",
                 compile_tracer="dynamo",
                 rollout_args="--rm-type deterministic_random ",
-                train_args=f"--optimizer-cpu-offload --sglang-ep-size {ep} ",
+                train_args=train_args + f"--sglang-ep-size {ep} ",
                 smoke_context=2048,
             )
         if self.model_name.startswith(("gemma-", "GLM-", "Kimi-")) or self.model_name == "DeepSeek-V4-Flash":
@@ -161,8 +164,7 @@ class PrunedArgs(ScriptArgs):
                 sglang_env=env,
                 compile_tracer="dynamo",
                 rollout_args="--rm-type deterministic_random ",
-                train_args="--optimizer-cpu-offload "
-                + ("--rollout-external-engine-discovery-timeout 1800 " if self.engine_host and not gemma else "")
+                train_args=train_args
                 + ("" if dense else f"--sglang-ep-size {ep} ")
                 + ("" if gemma else f"--expert-model-parallel-size {ep} "),
                 smoke_context=3072,
@@ -179,7 +181,8 @@ class PrunedArgs(ScriptArgs):
             # A pruned policy rarely solves math. A stable reward bit per output gives GRPO varying advantages.
             rollout_args="--rm-type deterministic_random ",
             # Shard large expert banks to bound reshapes and FP32 reductions (96.45 GiB for V3/R1 without EP).
-            train_args=f"--optimizer-cpu-offload --sglang-ep-size {ep} "
+            train_args=train_args
+            + f"--sglang-ep-size {ep} "
             + ("" if self.model_name == "Qwen3.5-35B-A3B" else f"--expert-model-parallel-size {ep} "),
         )
 
