@@ -140,7 +140,7 @@ def expected_sample(
         status=status,
         metadata={},
         train_metadata=None,
-        non_generation_time=0.0,
+        non_generation_time=None,
         spec_info=spec_info or Sample.SpecInfo(),
         prefix_cache_info=Sample.PrefixCacheInfo(cached_tokens=cached_tokens, total_prompt_tokens=prompt_tokens),
         kv_cache_namespace=kv_cache_namespace,

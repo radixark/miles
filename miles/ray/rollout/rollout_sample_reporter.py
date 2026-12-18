@@ -57,7 +57,10 @@ def _rollout_sample_record(sample: Sample, *, sample_occurrence: int) -> Rollout
 
 
 def _tool_call_count(sample: Sample) -> int | None:
+    # an agentic sample's tool results are in its conversation, not in the prompt it started from;
     # a plain-string prompt (single-turn math) has no message structure to count
-    if not isinstance(sample.prompt, list):
+    messages = (sample.metadata or {}).get("messages")
+    counted = messages if isinstance(messages, list) else sample.prompt
+    if not isinstance(counted, list):
         return None
-    return sum(1 for message in sample.prompt if isinstance(message, dict) and message.get("role") == "tool")
+    return sum(1 for message in counted if isinstance(message, dict) and message.get("role") == "tool")
