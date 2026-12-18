@@ -18,7 +18,7 @@ import torch.distributed as dist
 from tqdm import tqdm
 
 from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
-from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType
 from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.conn_status import ConnStatusManager
 from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol
@@ -133,6 +133,14 @@ class WeightUpdater:
         return True
 
     def reconnect(self, info: "UpdatableEngines") -> None:
+        # A separately deployed trainer may only see the primary's PD topology on reconnect.
+        if info.engine_worker_types and any(
+            role in (WorkerType.PREFILL, WorkerType.DECODE) for role in info.engine_worker_types
+        ):
+            # The argument parser imports training protocols during configuration resolution.
+            from miles.utils.arguments import validate_pd_transfer_mode
+
+            validate_pd_transfer_mode(self.args.update_weight_transfer_mode)
         self.connect_rollout_engines(
             info.rollout_engines,
             engine_gpu_counts=info.engine_gpu_counts,
