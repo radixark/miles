@@ -98,3 +98,33 @@ def test_only_inkling2_small_selects_the_multimodal_renderer(tmp_path, model_typ
     tokenizer = SimpleNamespace(name_or_path=str(tmp_path))
     assert inkling.is_inkling2(tokenizer) is uses_small_processor
     assert inkling.is_inkling2_checkpoint(str(tmp_path)) is uses_small_processor
+
+
+def test_tokenizer_repair_reads_the_pinned_revision_even_when_main_moves(tmp_path, monkeypatch):
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+
+    from miles.utils import processing_utils
+
+    cache = tmp_path / "hub"
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr(processing_utils, "_TOKENIZER_CACHE", {})
+    repo = cache / "models--example--repair"
+    revision = "a" * 40
+    snapshot = repo / "snapshots" / revision
+    snapshot.mkdir(parents=True)
+    raw = Tokenizer(models.WordLevel())
+    raw.pre_tokenizer = pre_tokenizers.ByteLevel()
+    raw.decoder = decoders.ByteLevel()
+    raw.save(str(snapshot / "tokenizer.json"))
+    (repo / "refs").mkdir()
+    (repo / "refs/main").write_text("b" * 40)
+
+    # Transformers v5 can reconstruct the wrong components even with the right vocab.
+    loaded = Tokenizer(models.WordLevel())
+    loaded.pre_tokenizer = pre_tokenizers.Whitespace()
+    monkeypatch.setattr(
+        processing_utils.AutoTokenizer, "from_pretrained", lambda *a, **kw: SimpleNamespace(_tokenizer=loaded)
+    )
+    tokenizer = processing_utils.load_tokenizer("example/repair", revision=revision)
+    assert isinstance(tokenizer._tokenizer.pre_tokenizer, pre_tokenizers.ByteLevel)
+    assert isinstance(tokenizer._tokenizer.decoder, decoders.ByteLevel)
