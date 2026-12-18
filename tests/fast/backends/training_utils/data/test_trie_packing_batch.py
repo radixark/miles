@@ -217,7 +217,9 @@ def test_the_token_budget_holds_for_samples_whose_images_differ():
         for batch in shard["micro_batch_indices"]:
             rows = [shard["partition"][i] for i in batch]
             layout = pack_trie_row(
-                [tokens[i].tolist() for i in rows], [3] * len(rows), pad_multiple=4,
+                [tokens[i].tolist() for i in rows],
+                [3] * len(rows),
+                pad_multiple=4,
                 packing_keys=[rollout["trie_packing_keys"][i] for i in rows],
             )
             assert layout.num_tokens <= budget

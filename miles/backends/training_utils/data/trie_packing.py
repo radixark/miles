@@ -111,6 +111,16 @@ def trie_packing_keys(
     return packing_keys
 
 
+def _media_span_id(item: MediaItem, span_tokens: Sequence[int], span_rows: Sequence[bytes] | None) -> int:
+    """An id of a media item's content and of its span's tokens (and their replay rows, if any)."""
+    digest = hashlib.blake2b(item.content_id.to_bytes(8, "little"), digest_size=8)
+    for token in span_tokens:
+        digest.update(token.to_bytes(8, "little"))
+    if span_rows is not None:
+        digest.update(b"".join(span_rows))
+    return int.from_bytes(digest.digest(), "little")
+
+
 @dataclass(frozen=True)
 class TriePackedLayout:
     """A ``TriePackedSequences`` tensorized as one model-ready row: the trie's tokens flattened depth-first, plus what
