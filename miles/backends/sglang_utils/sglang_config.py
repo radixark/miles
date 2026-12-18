@@ -305,6 +305,16 @@ class ModelConfig(FrozenStrictBaseModel):
         )
 
 
+def decode_inherits_base_hicache(base_args: dict[str, Any], overrides: dict[str, Any]) -> bool:
+    """Decode workers inherit base CLI enable_hierarchical_cache only when decode radix cache is enabled."""
+    return bool(
+        overrides.get(
+            "disaggregation_decode_enable_radix_cache",
+            base_args.get("disaggregation_decode_enable_radix_cache", False),
+        )
+    )
+
+
 class SglangConfig(FrozenStrictBaseModel):
     models: list[ModelConfig]
     base_args: dict[str, Any]
