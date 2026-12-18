@@ -2,14 +2,19 @@ import pytest
 
 pytest.importorskip("monarch")
 
+from miles.ray.train_actor import get_local_gpu_id
+from miles.utils.workers.env_vars import CELL_INDEX_ENV_VAR
 from miles.utils.workers.monarch import runtime
 from miles.utils.workers.monarch.runtime import (
     GpuLayoutRequest,
     GpuSlot,
+    MonarchWorkerRuntime,
     ProbedHost,
+    _compute_env,
     compute_monarch_gpu_layout,
     visible_gpu_ids,
 )
+from miles.utils.workers.worker_manager.runtime import GpuSlotRef, WorkerLaunchRequest
 
 
 def _request(
@@ -114,3 +119,112 @@ class TestVisibleGpuIds:
         monkeypatch.setattr(runtime.torch.accelerator, "device_count", lambda: 2)
 
         assert visible_gpu_ids() == [0, 1]
+
+
+class TestATrainerRankBindsTheGpuItsSlotNames:
+    @pytest.mark.parametrize(
+        ("num_hosts", "host_gpu_ids", "visible", "bound_gpu_ids"),
+        [
+            (1, [0, 1, 2, 3], None, [0, 1, 2, 3]),
+            # the host's processes see only gpus 2..5, e.g. a SLURM job given part of a node
+            (1, [2, 3, 4, 5], "2,3,4,5", [0, 1, 2, 3]),
+            (2, [0, 1, 2, 3], None, [0, 1, 0, 1]),
+        ],
+    )
+    def test_each_rank_of_a_host_binds_its_own_gpu(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        num_hosts: int,
+        host_gpu_ids: list[int],
+        visible: str | None,
+        bound_gpu_ids: list[int],
+    ):
+        """A gpu worker sees its whole host, so a rank that did not bind the gpu its slot names would share a
+        device with the other ranks of the host."""
+        monkeypatch.delenv(CELL_INDEX_ENV_VAR, raising=False)
+        monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+        if visible is None:
+            monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        else:
+            monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+        hosts = _hosts(*(f"10.0.0.{i}" for i in range(num_hosts)), gpu_ids=host_gpu_ids)
+        layout = compute_monarch_gpu_layout(
+            request=_request(num_gpus=4, num_gpus_per_node=4 // num_hosts), hosts=hosts
+        )
+        worker_runtime = MonarchWorkerRuntime(
+            head_host=None, worker_hosts=None, hosts=hosts, layout=layout, manager=None, capability_factory=None
+        )
+
+        bound = []
+        for rank in range(4):
+            slots = GpuSlotRef(layout_name="actor", first_slot_index=rank, num_slots=1)
+            launch = WorkerLaunchRequest(
+                pool_id="actor",
+                name=f"actor-0-{rank}",
+                actor_class=object,
+                ctor_kwargs={},
+                env_vars={},
+                num_cpus=1,
+                num_gpus=1,
+                gpu_slots=slots,
+                pin_to_head=False,
+            )
+            # the worker's process: the host's environment plus what the runtime starts it with
+            with monkeypatch.context() as process_env:
+                for name, value in _compute_env(launch, inherits_omp_num_threads=False).items():
+                    process_env.setenv(name, value)
+                bound.append(get_local_gpu_id(worker_runtime.physical_gpu_ids(slots)))
+
+        assert bound == bound_gpu_ids
+
+
+def _launch_on_slot(slot: int | None) -> WorkerLaunchRequest:
+    """A worker with one gpu, the one in ``slot`` of the actor layout; with no slot, a cpu-only worker."""
+    return WorkerLaunchRequest(
+        pool_id="actor",
+        name=f"actor-0-{slot}",
+        actor_class=object,
+        ctor_kwargs={},
+        env_vars={},
+        num_cpus=1,
+        num_gpus=0 if slot is None else 1,
+        gpu_slots=None if slot is None else GpuSlotRef(layout_name="actor", first_slot_index=slot, num_slots=1),
+        pin_to_head=False,
+    )
+
+
+class TestACellSitsOnARunOfHosts:
+    """Where a cell's workers go, with 3 hosts of 8 gpus and one gpu per worker, as in ``_place``'s examples.
+
+    A proc mesh puts the same number of processes on each of its hosts, so a cell of gpu workers needs a run of
+    consecutive hosts with as many workers on each.
+    """
+
+    @staticmethod
+    def _runtime() -> MonarchWorkerRuntime:
+        hosts = _hosts("10.0.0.0", "10.0.0.1", "10.0.0.2", gpu_ids=list(range(8)))
+        layout = compute_monarch_gpu_layout(request=_request(num_gpus=24, num_gpus_per_node=8), hosts=hosts)
+        return MonarchWorkerRuntime(
+            head_host="head", worker_hosts="workers", hosts=hosts, layout=layout, manager=None, capability_factory=None
+        )
+
+    @pytest.mark.parametrize(
+        ("slots", "host_ranks", "procs_per_host"),
+        [
+            (range(0, 8), [0] * 8, 8),
+            (range(8, 24), [1] * 8 + [2] * 8, 8),
+            (range(4, 12), [0] * 4 + [1] * 4, 4),
+        ],
+    )
+    def test_a_gpu_cell_spans_the_hosts_its_slots_name(self, slots: range, host_ranks: list[int], procs_per_host: int):
+        placed = self._runtime()._place([_launch_on_slot(slot) for slot in slots])
+
+        assert placed == ("workers", host_ranks, procs_per_host)
+
+    def test_a_cell_with_unequal_workers_on_its_hosts_is_refused(self):
+        """Slots 4..15 put 4 workers on host 0 and 8 on host 1, which one proc mesh cannot hold."""
+        with pytest.raises(AssertionError, match="same number of workers"):
+            self._runtime()._place([_launch_on_slot(slot) for slot in range(4, 16)])
+
+    def test_a_cell_of_cpu_only_workers_sits_on_the_head_host(self):
+        assert self._runtime()._place([_launch_on_slot(None)] * 3) == ("head", [0, 0, 0], 3)

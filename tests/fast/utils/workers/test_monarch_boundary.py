@@ -9,7 +9,9 @@ from tests.fast.source_scan import REPO_ROOT, imported_modules, imports_package,
 # nothing a ray or kubernetes run imports may import them at module level.
 MONARCH_USING_MODULES = {
     "miles/utils/workers/monarch/runtime.py": "the runtime spawns every cell as a monarch proc mesh",
+    "miles/utils/workers/monarch/manager.py": "the worker manager is a monarch actor that owns every cell",
     "miles/utils/workers/monarch/base.py": "the base class of every monarch actor miles defines",
+    "miles/utils/workers/monarch/handles.py": "reading the answers of monarch endpoint calls",
 }
 
 
