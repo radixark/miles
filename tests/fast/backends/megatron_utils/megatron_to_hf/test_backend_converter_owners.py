@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from miles.backends.megatron_utils.megatron_config import MegatronArgsNamespace
+from miles.backends.megatron_utils.megatron_to_hf import convert_to_hf_names
 from miles.backends.megatron_utils.megatron_to_hf.inkling import convert_inkling_to_hf
 from miles.backends.megatron_utils.megatron_to_hf.qwen3_5 import convert_qwen3_5_to_hf
 from miles.backends.megatron_utils.megatron_to_hf.qwen3_8_next import convert_qwen3_8_next_to_hf
@@ -13,6 +14,14 @@ from miles.utils.args.runtime import TrainerConfig
 
 
 class TestQwenBackendGeometry:
+    @pytest.mark.parametrize("model_name", ["Qwen4MoeConfig", "qwen4_moe", "qwen4_exp"])
+    def test_qwen4_names_use_the_hyper_connection_converter(self, model_name):
+        args = TrainerConfig.model_construct()
+        name = "module.module.decoder.hc_head_contraction.hc_norm_weight"
+        assert convert_to_hf_names(args, model_name, name, torch.empty(1, device="meta")) == [
+            "model.language_model.hyper_connection_mixer.hc_norm.weight"
+        ]
+
     @pytest.mark.parametrize("family", ["3.5", "3.8"])
     @pytest.mark.parametrize("kv_channels", [None, 1, 2])
     def test_weight_and_bias_exports_read_only_backend_geometry(self, family: str, kv_channels: int | None) -> None:
