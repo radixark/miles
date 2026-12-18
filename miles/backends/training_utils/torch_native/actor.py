@@ -93,6 +93,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
     # the most samples one microbatch may pack; a backend whose step holds a fixed number of sequences sets it
     max_samples_per_microbatch: int | None = None
     _pending_save: PendingSave | None = None
+    _pending_verify_version: tuple[Sequence, int] | None = None
 
     def _step_runner(self) -> StepRunner:
         raise NotImplementedError
@@ -140,6 +141,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
     def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
         if self.args.debug_rollout_only or self.args.backend.save is None:
             return
+        # Wait for any background weight transfer before persisting _published_weight_version.
+        self.wait_pending_weight_update()
         # one save in flight at a time
         self.finalize_save(wait=True)
         save_root = self._save_root(save_subdir)
@@ -191,6 +194,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
     @timer
     def sleep(self) -> None:
         if self.args.offload_train:
+            self.wait_pending_weight_update()
             self._move_train_state(to_host=True)
 
     @timer
@@ -441,6 +445,15 @@ class TorchNativeTrainRayActor(TrainRayActor):
                 get_position_ids=True,
             )
 
+    def wait_pending_weight_update(self) -> None:
+        if self.weight_updater is None:
+            return
+        self.weight_updater.wait_pending_sync()
+        pending_verify, self._pending_verify_version = self._pending_verify_version, None
+        if pending_verify is not None and self.args.ci_test:
+            rollout_engines, weight_version = pending_verify
+            self.weight_updater.verify_engine_version(rollout_engines, weight_version=weight_version)
+
     @timer
     def update_weights(
         self,
@@ -451,6 +464,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
     ) -> WeightUpdateOutput:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return WeightUpdateOutput(weight_version=None, failed_cell_ids=())
+        if self._pending_verify_version is not None:
+            self.wait_pending_weight_update()
         self.weight_updater.reconnect_if_needed(info)
         print_memory("before update_weights")
         next_version = self._published_weight_version + 1
@@ -459,9 +474,12 @@ class TorchNativeTrainRayActor(TrainRayActor):
         print_memory("after update_weights")
 
         if self.args.ci_test and self._published_weight_version > 0:
-            self.weight_updater.verify_engine_version(
-                info.rollout_engines, weight_version=self._published_weight_version
-            )
+            if self.weight_updater.has_pending_sync:
+                self._pending_verify_version = (info.rollout_engines, self._published_weight_version)
+            else:
+                self.weight_updater.verify_engine_version(
+                    info.rollout_engines, weight_version=self._published_weight_version
+                )
         # only a colocated engine, which onloads its KV cache next, needs the memory the sync left cached
         if self.args.colocate:
             clear_memory()

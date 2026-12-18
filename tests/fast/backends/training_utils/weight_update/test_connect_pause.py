@@ -39,7 +39,7 @@ class _Engine:
 def _updater(monkeypatch, events: list[str], *, rank: int = 0, joins: bool = True, connect_error=None, **args):
     updater = WeightUpdater.__new__(WeightUpdater)
     updater.args = Namespace(**{"pause_generation_mode": "retract", "fully_async": False, "colocate": False, **args})
-    updater.protocol = SimpleNamespace(joins_engine_group=joins)
+    updater.protocol = SimpleNamespace(joins_engine_group=joins, wait_pending_sync=lambda: None)
     updater.conn_status = SimpleNamespace(mark_reconnected=lambda hashes: events.append("mark"))
 
     def connect(rollout_engines, **kwargs) -> None:

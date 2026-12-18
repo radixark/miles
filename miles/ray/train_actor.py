@@ -375,6 +375,11 @@ class TrainRayActor(NodeProbeMixin):
             return None
         return self.weight_updater.finalize_weights_export(export_dir, wait=wait)
 
+    def wait_pending_weight_update(self) -> None:
+        """Block until any background weight transfer settles and surface its errors."""
+        if self.weight_updater is not None:
+            self.weight_updater.wait_pending_sync()
+
     @abc.abstractmethod
     def _get_parallel_config(self):
         raise NotImplementedError

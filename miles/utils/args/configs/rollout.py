@@ -436,6 +436,17 @@ class RolloutRelatedConfig(BaseConfig):
             ),
         ),
     ] = True
+    tpu_sync_return_after_d2h: A[
+        bool,
+        Arg(
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "In --fully-async mode, return from steady-state tpu-sync weight updates right after trainer D2H and "
+                "HBM unbind, streaming the DCN transfer (skip_d2h=True) and rollout install in a background thread "
+                "overlapped with the next training step. Sync #1 and topology changes always run synchronously."
+            ),
+        ),
+    ] = False
 
 
 class RolloutRelatedRolloutOnlyConfig(BaseConfig):

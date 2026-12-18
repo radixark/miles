@@ -436,6 +436,7 @@ class TestPublishedWeightVersion:
         actor.args.ci_test = True
         actor._published_weight_version = previous_version
         actor.weight_updater = MagicMock()
+        actor.weight_updater.has_pending_sync = False
         actor.weight_updater.update_weights.return_value = completed
         info = SimpleNamespace(rollout_engines=[object()])
         monkeypatch.setattr(base_module, "print_memory", lambda message: None)

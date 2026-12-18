@@ -101,6 +101,14 @@ class WeightTransferProtocol(ABC):
         update about to run."""
         raise NotImplementedError
 
+    @property
+    def has_pending_sync(self) -> bool:
+        """Whether a background weight transfer launched by an earlier sync is still in flight."""
+        return False
+
+    def wait_pending_sync(self) -> None:  # noqa: B027 — optional hook
+        """Block until any background weight transfer settles and surface its errors across all ranks."""
+
     def pop_metrics(self) -> dict[str, float]:
         metrics, self.update_weight_metrics = self.update_weight_metrics, {}
         return metrics
