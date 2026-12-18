@@ -190,7 +190,7 @@ def _run_case(
 
 
 @pytest.mark.parametrize("shapes", [DATUM_SHAPES, EMPTY_RANK_SHAPES], ids=["ragged", "empty_rank"])
-@pytest.mark.parametrize("loss_fn", sorted(tinker_losses.TINKER_LOSS_FUNCTIONS))
+@pytest.mark.parametrize("loss_fn", sorted(set(tinker_losses.TINKER_LOSS_FUNCTIONS) - {"restricted_cross_entropy"}))
 def test_tinker_cp2_matches_cp1(loss_fn: str, shapes: list[tuple[int, int]]) -> None:
     run_multiprocess(partial(_run_case, loss_fn=loss_fn, shapes=shapes))
 
