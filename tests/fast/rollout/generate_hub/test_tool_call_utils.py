@@ -2,8 +2,14 @@ import pytest
 from huggingface_hub import snapshot_download
 from tests.ci.ci_register import register_cpu_ci
 
-from miles.rollout.generate_utils.tool_call_utils import _DUMMY_USER, _build_dummy_assistant, tokenize_tool_responses
+from miles.rollout.generate_utils.tool_call_utils import (
+    _DUMMY_USER,
+    _build_dummy_assistant,
+    tokenize_tool_responses,
+    update_sample_with_tool_responses,
+)
 from miles.utils.processing_utils import load_tokenizer
+from miles.utils.types import Sample
 
 register_cpu_ci(est_time=40, suite="stage-b-cpu", labels=["rollout"])
 
@@ -122,3 +128,37 @@ class TestTokenizeToolResponses:
         )
         text_without = tokenizer.apply_chat_template(base_messages, tokenize=False, add_generation_prompt=False)
         return text_with[len(text_without) :]
+
+
+class TestUpdateSampleWithToolResponses:
+    @pytest.mark.parametrize("model_name", ["Qwen/Qwen3-0.6B", "Qwen/Qwen2.5-0.5B-Instruct"])
+    def test_tokens_match_chat_template_after_stop_token(self, model_name):
+        # The engine stops at the end-of-turn token, so a sampled tool-call turn ends with
+        # `<|im_end|>` and never with the `\n` the chat template writes after it.
+        tokenizer = load_tokenizer(model_name, trust_remote_code=True)
+        user = {"role": "user", "content": "What is 42 + year + temperature?"}
+        assistant = _build_dummy_assistant(SAMPLE_TOOL_RESPONSES)
+        prompt_ids = tokenizer.apply_chat_template(
+            [user], tokenize=True, add_generation_prompt=True, return_dict=False
+        )
+        full_ids = tokenizer.apply_chat_template(
+            [user, assistant, *SAMPLE_TOOL_RESPONSES], tokenize=True, add_generation_prompt=True, return_dict=False
+        )
+        im_end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
+        generated = full_ids[len(prompt_ids) : full_ids.index(im_end_id, len(prompt_ids)) + 1]
+        sample = Sample(
+            tokens=prompt_ids + generated,
+            response=tokenizer.decode(generated),
+            response_length=len(generated),
+            loss_mask=[1] * len(generated),
+            rollout_log_probs=[-0.5] * len(generated),
+        )
+
+        update_sample_with_tool_responses(sample, SAMPLE_TOOL_RESPONSES, tokenizer=tokenizer)
+
+        assert tokenizer.decode(sample.tokens) == tokenizer.decode(full_ids)
+        assert sample.tokens == full_ids
+        num_observed = len(full_ids) - len(prompt_ids) - len(generated)
+        assert sample.response_length == len(generated) + num_observed
+        assert sample.loss_mask == [1] * len(generated) + [0] * num_observed
+        assert sample.rollout_log_probs == [-0.5] * len(generated) + [0.0] * num_observed
