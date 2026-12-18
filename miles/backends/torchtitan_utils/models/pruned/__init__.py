@@ -15,14 +15,14 @@ def build_model_config(flavor: str, *, hf_config, parallelism: ParallelismConfig
     ):
         raise ValueError(f"Invalid source layer IDs for {flavor}: {ids!r}")
     if hf_config.model_type in {"qwen4_exp", "qwen4_moe"}:
-        from .. import qwen4
+        from miles.backends.torchtitan_utils.models import qwen4
 
         expected = ["indexed_attention" if i % 4 == 3 else "linear_attention" for i in ids]
         if ids not in ([0, 1, 3], list(range(4)), list(range(8))) or text.layer_types != expected:
             raise ValueError("Qwen4 GDN and QSA do not match the selected layers")
         return qwen4.build_model_config(flavor, hf_config=hf_config, parallelism=parallelism, seq_len=seq_len)
     if hf_config.model_type == "deepseek_v4":
-        from .. import deepseek_v4_flash
+        from miles.backends.torchtitan_utils.models import deepseek_v4_flash
 
         if ids not in ([0, 2, 3, 4], list(range(6)), list(range(8))):
             raise ValueError("Unexpected V4 Flash source layers")
@@ -31,7 +31,7 @@ def build_model_config(flavor: str, *, hf_config, parallelism: ParallelismConfig
         config.compress_ratios = tuple(config.compress_ratios[i] for i in ids)
         return deepseek_v4_flash.configure_packed_layers(config, text)
     if hf_config.model_type == "glm5_next":
-        from .. import glm5_next
+        from miles.backends.torchtitan_utils.models import glm5_next
 
         if (
             ids not in ([0, 3, 4], list(range(6)), list(range(8)))
@@ -42,7 +42,7 @@ def build_model_config(flavor: str, *, hf_config, parallelism: ParallelismConfig
             raise ValueError("Expected the GLM-5.3 KDA/dense, indexed/MoE and KDA/MoE blocks")
         return glm5_next.build_model_config(flavor, parallelism=parallelism, seq_len=seq_len, hf_config=hf_config)
     if hf_config.model_type == "gemma4":
-        from .. import gemma4
+        from miles.backends.torchtitan_utils.models import gemma4
 
         if ids not in ([0, 5], list(range(6)), list(range(12))):
             raise ValueError("Expected a sliding/global pair or one or two Gemma 4 periods")
