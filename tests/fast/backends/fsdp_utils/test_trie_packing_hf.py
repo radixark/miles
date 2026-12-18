@@ -49,9 +49,10 @@ from miles.backends.training_utils.data import rollout as data_utils
 from miles.backends.training_utils.data import token_space_media_process
 from miles.backends.training_utils.data.token_space_media_process import resolved_multimodal_train_inputs
 from miles.backends.training_utils.data.trie_batch import trie_row_layout, trie_sample_fields
-from miles.backends.training_utils.data.trie_packing import MediaItem, build_trie_layout, pack_trie_bins
+from miles.backends.training_utils.data.trie_packing import MediaItem, build_trie_layout
 from miles.backends.training_utils.replay import data as replay_data
 from miles.utils.replay_base import routing_replay_manager
+from miles.utils.trie_packing import pack_trie_bins
 
 _VOCAB = 128
 _WINDOW = 12
