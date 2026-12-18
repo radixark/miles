@@ -1469,7 +1469,7 @@ def _resolve_speculative_weight_update_args(args, *, speculative_algorithm: str 
         args.check_weight_update_selector = weight_update_selector(
             speculative_algorithm=speculative_algorithm,
             enable_mtp_training=args.enable_mtp_training,
-            external_p2p=args.update_weight_transfer_mode == "p2p" and _compute_rollout_external(args),
+            p2p=args.update_weight_transfer_mode == "p2p",
         )
 
 

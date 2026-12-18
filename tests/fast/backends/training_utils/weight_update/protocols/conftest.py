@@ -43,6 +43,9 @@ _PUBLISHED_PARAM_NAMES_BY_RUNNER_ROLE = {"target": ("w", "qk"), "draft": ("w", "
 class _FakeServerArgs:
     pp_size: int = 1
     dcp_replicate_q_proj: bool = False
+    language_model_only: bool = False
+    json_model_override_args: str = "{}"
+    speculative_draft_model_quantization: str | None = None
     enable_shared_experts_attn_tp: bool = False
     shared_experts_tp_size: int | None = None
     api_key: str | None = None

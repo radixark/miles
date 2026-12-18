@@ -1,3 +1,4 @@
+import json
 import logging
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -71,7 +72,7 @@ class RolloutEngineRankConfig:
 def _get_shard_layout_server_args(server_args: ServerArgs) -> dict[str, object]:
     """The server args that change the bytes a model replica writes and may differ between the rollout engines of
     one model, by PD role or a server group's sglang overrides. The other args that shape a replica, such as the
-    model path and its config overrides, are the same for every rollout engine of a model."""
+    model path, are the same for every rollout engine of a model."""
     field_names = (
         # precision: a server group may quantize the same weights its own way
         "quantization",
@@ -81,6 +82,8 @@ def _get_shard_layout_server_args(server_args: ServerArgs) -> dict[str, object]:
         "moe_dense_tp_size",
         "dcp_size",
         "dcp_replicate_q_proj",
+        "language_model_only",
+        "speculative_draft_model_quantization",
         "enable_shared_experts_attn_tp",
         "shared_experts_tp_size",
         "mm_enable_dp_encoder",
@@ -100,9 +103,14 @@ def _get_shard_layout_server_args(server_args: ServerArgs) -> dict[str, object]:
         "enable_w4a4_mxfp4_megamoe",
         "flashinfer_a2a_dispatch_type",
     )
-    return {
+    fields = {
         name: getattr(server_args, name) for name in field_names
     }  # config-access-exempt: server argument name is selected from the explicit shard-layout field list
+    overrides = server_args.json_model_override_args or "{}"
+    fields["json_model_override_args"] = json.dumps(
+        json.loads(overrides) if isinstance(overrides, str) else overrides, sort_keys=True
+    )
+    return fields
 
 
 def compute_engine_layout_key(server_args: ServerArgs, gpu_count: int) -> tuple[tuple[str, object], ...]:

@@ -114,7 +114,7 @@ class WeightUpdater:
         return weight_update_selector(
             speculative_algorithm=algorithm,
             enable_mtp_training=self.args.enable_mtp_training,
-            external_p2p=self.args.update_weight_transfer_mode == "p2p" and self.args.rollout_external,
+            p2p=self.args.update_weight_transfer_mode == "p2p",
         )
 
     def connect_rollout_engines(
