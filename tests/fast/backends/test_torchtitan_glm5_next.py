@@ -247,7 +247,7 @@ def test_tpu_packed_kda_and_sparse_mla_keep_mhc_documents_separate(tmp_path, mon
     )
     hf = load_hf_config(path)
     hf.miles_source_layer_ids = [0, 3, 4]
-    monkeypatch.setattr(platforms, "IS_TPU", True)
+    monkeypatch.setattr(platforms.current_platform, "glm5_packed_positions", True)
     model = build_model_config(
         "GLM-5.3-Flash", hf_config=hf, parallelism=ParallelismConfig(), seq_len=32, attn_backend="flex"
     )
