@@ -47,6 +47,17 @@ def pruned_builder():
     return build_model_config, ParallelismConfig()
 
 
+@pytest.fixture
+def packed_v4_builder(pruned_builder, monkeypatch):
+    from miles import platforms
+    from miles.backends.torchtitan_utils.models.pruned.deepseek_v4 import PackedV4Attention
+
+    monkeypatch.setattr(
+        platforms.current_platform, "titan_passthrough_attention_types", lambda: (PackedV4Attention.Config,)
+    )
+    return pruned_builder
+
+
 @pytest.mark.parametrize("name", get_args(Policy))
 def test_pruned_layer_kinds(name, pruned_builder):
     build_model_config, parallelism = pruned_builder
@@ -173,8 +184,10 @@ def test_indexed_attention_never_selects_another_document_or_an_unfinished_pool(
         assert mask[row].nonzero().flatten().tolist() == visible
 
 
-def test_v4_router_compressor_and_sink_gradients(pruned_builder):
-    build, parallelism = pruned_builder
+def test_v4_router_compressor_and_sink_gradients(packed_v4_builder, monkeypatch):
+    from miles import platforms
+
+    build, parallelism = packed_v4_builder
     text = SimpleNamespace(
         num_hidden_layers=4,
         hc_mult=4,
@@ -188,6 +201,10 @@ def test_v4_router_compressor_and_sink_gradients(pruned_builder):
         ],
     )
     hf = SimpleNamespace(model_type="deepseek_v4", miles_source_layer_ids=[0, 2, 3, 4], get_text_config=lambda: text)
+    with monkeypatch.context() as unsupported:
+        unsupported.setattr(platforms, "current_platform", platforms.Platform())
+        with pytest.raises(ValueError, match="Packed DeepSeek V4 Flash attention is unsupported"):
+            build("DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
     config = build("DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
     assert config.compress_ratios == (1, 4, 128, 4)
     for layer in config.layers:
