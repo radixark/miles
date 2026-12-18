@@ -848,6 +848,34 @@ class TestOneDirectoryPerRolloutCheckpoint:
 
         assert not (tmp_path / "rollout").exists()
 
+    async def test_get_skips_output_snapshot_capture_when_save_is_unset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When --save is unset, save() can never run, so get() skips retaining output snapshots in memory."""
+        executor = _make_executor(tmp_path, _CountingRolloutFn())
+        executor.args.save = None
+
+        async def generate_rollout_data(*, rollout_id: int, trainer_model_id: str | None):
+            return [Sample(index=10, tokens=[1, 2, 3])], {}
+
+        monkeypatch.setattr(executor, "_generate_rollout_data", generate_rollout_data)
+        monkeypatch.setattr(
+            rollout_executor_module, "convert_samples_to_train_data", lambda *_args, **_kw: {"sample_indices": [10]}
+        )
+        monkeypatch.setattr(
+            rollout_executor_module,
+            "split_train_data_by_dp",
+            lambda *_args: [_MooncakeStoreObjectRef(payload="shard-0")],
+        )
+        monkeypatch.setattr(rollout_executor_module.object_store, "get_instance", _FakeObjectStore)
+        monkeypatch.setattr(
+            rollout_executor_module.event_analyzer, "run_sample_ownership_analysis", lambda *, args: None
+        )
+
+        pack = await executor.get(rollout_id=7)
+        assert pack.sample_indices == [10]
+        assert executor._output_snapshotter._snapshots == {}
+
     async def test_a_configured_event_log_must_reach_the_checkpoint(self, tmp_path: Path) -> None:
         """An accounting-enabled run cannot publish a checkpoint that forgot the issued and terminal events."""
         executor = _make_executor(tmp_path, _CountingRolloutFn())
