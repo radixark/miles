@@ -4,6 +4,7 @@ from argparse import Namespace
 from miles.backends.fsdp_utils.config import FsdpArgsNamespace
 from miles.backends.megatron_utils.checkpoint_request import CHECKPOINT_LOAD_FIELDS, MegatronCkptLoadConfig
 from miles.backends.megatron_utils.megatron_config import (
+    ACTOR_ROLE,
     CRITIC_ROLE,
     MegatronArgsNamespace,
     MegatronTrainerConfig,
@@ -54,6 +55,11 @@ def compute_trainer_ckpt_load_config(
     # capture before raw-mode --ref-load fallback forces no_load_optim=True for the base weights
     adapter_no_load_optim = bool(args.no_load_optim)
     resume_from_ckpt = resolve_args_checkpoint_load(args, role=trainer.role)
+    if trainer.role == ACTOR_ROLE and all_config.resolved_adapter_step is not None:
+        # The frozen base may have a full-model optimizer. The adapter restores its own progress and moments.
+        args.finetune = True
+        args.no_load_optim = True
+        args.no_load_rng = True
     return MegatronCkptLoadConfig(
         load=args.load,
         resume_from_ckpt=resume_from_ckpt,
