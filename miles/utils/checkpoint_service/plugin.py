@@ -201,6 +201,10 @@ def _resolve_local_adapter(args: Namespace, adapter: str) -> None:
             "Kubernetes and split deployments cannot resolve a LoRA service root consistently. "
             "Pass a specific iter_N/adapter directory as --lora-adapter-path."
         )
+    if committed.files.get("critic_save") and args.advantage_estimator == "ppo" and args.critic_load is None:
+        raise ValueError(
+            f"LoRA step {committed.step} saved a critic. Set --critic-load to that run's --critic-save root."
+        )
     request = LoadRequest(load=adapter, critic_load=args.critic_load, ckpt_step=step)
     resolved = _resolve_attempt_roots(request, committed)
     args.lora_adapter_path = str(

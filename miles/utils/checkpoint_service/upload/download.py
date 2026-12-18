@@ -59,7 +59,9 @@ def resolve_remote_load(args, *, adapter_uri: str | None = None) -> None:
         validate_download_range_concurrency(
             args.load_download_range_concurrency, uri=uri, name="--load-download-range-concurrency"
         )
-    if args.critic_load is not None:
+    # A local adapter may have already selected the critic before this base download.
+    base_only = vars(args).get("resolved_adapter_step") is not None
+    if not base_only and args.critic_load is not None:
         raise ValueError(
             f"With a remote {source}, the critic is restored from the same step; do not set --critic-load."
         )
@@ -106,7 +108,7 @@ def resolve_remote_load(args, *, adapter_uri: str | None = None) -> None:
         args.ckpt_step = None
     else:
         args.load = str(root)
-    if "critic_save" in files_by_label:
+    if not base_only and "critic_save" in files_by_label:
         args.critic_load = str(step_dir / "critic_save")
 
 

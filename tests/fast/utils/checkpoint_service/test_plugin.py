@@ -19,6 +19,7 @@ from miles.backends.training_utils.checkpoint.adapter.adapter_dir import (
 )
 from miles.backends.training_utils.checkpoint.adapter.commit import commit_adapter_dir
 from miles.ray.placement_group import _resumed_checkpoint_root
+from miles.utils.args.checkpointer_args import prepare_checkpointer_args
 from miles.utils.args.component_orchestrator import LoadRequest
 from miles.utils.checkpoint_service.manifest import commit_step, compute_attempt_dir, list_attempt_files
 from miles.utils.checkpoint_service.plugin import prepare_args, resolve_load
@@ -119,6 +120,7 @@ def _validation_args(**overrides) -> SimpleNamespace:
         **{
             "megatron_config": None,
             "train_backend": "fsdp",
+            "advantage_estimator": "grpo",
             "save_retain_interval": None,
             "custom_megatron_post_save_hook_path": None,
             "lora_rank": 0,
@@ -264,7 +266,7 @@ class TestUploadArgs:
             prepare_args(_validation_args(load="s3://bucket/run", load_download_dir="/tmp/dl", **overrides))
 
 
-def _commit_adapter(save, step):
+def _commit_adapter(save, step, *, critic_save=None):
     attempt = compute_attempt_dir(save, step=step, attempt="run-0")
     iteration = attempt / f"iter_{step:07d}"
     state = {
@@ -278,15 +280,81 @@ def _commit_adapter(save, step):
     rollout = attempt / "rollout" / str(step) / "executor"
     rollout.mkdir(parents=True)
     (rollout / "state.pt").write_bytes(b"rollout")
-    commit_step(
-        save,
-        step=step,
-        attempt="run-0",
-        run_uuid="run",
-        parts=["actor", "rollout"],
-        files={"save": list_attempt_files(save, step=step, attempt="run-0")},
-    )
+    _commit_training_step(save, step, critic_save)
     return iteration / "adapter", state
+
+
+def _commit_training_step(save, step, critic_save):
+    parts = ["actor", "rollout"]
+    files = {"save": list_attempt_files(save, step=step, attempt="run-0")}
+    if critic_save is not None:
+        critic = compute_attempt_dir(critic_save, step=step, attempt="run-0") / f"iter_{step:07d}"
+        critic.mkdir(parents=True)
+        (critic / "critic.distcp").write_bytes(f"critic {step}".encode())
+        parts.append("critic")
+        files["critic_save"] = list_attempt_files(critic_save, step=step, attempt="run-0")
+    commit_step(save, step=step, attempt="run-0", run_uuid="run", parts=parts, files=files)
+
+
+@pytest.mark.parametrize("source", ["local", "s3_adapter", "s3_base"])
+def test_ppo_critic_follows_the_adapter_instead_of_the_frozen_base(tmp_path, monkeypatch, source):
+    base, save, critic = tmp_path / "base", tmp_path / "save", tmp_path / "critic"
+    base_attempt = compute_attempt_dir(base, step=9, attempt="run-0")
+    (base_attempt / "iter_0000009").mkdir(parents=True)
+    (base_attempt / "iter_0000009/model.distcp").write_bytes(b"base")
+    base_critic = tmp_path / "base_critic"
+    _commit_training_step(base, 9, base_critic)
+    adapter, _ = _commit_adapter(save, 3, critic_save=critic)
+    expected_critic = compute_attempt_dir(critic, step=3, attempt="run-0")
+    cache = tmp_path / "cache"
+    if source != "local":
+        root, paired = (save, critic) if source == "s3_adapter" else (base, base_critic)
+        store = FakeObjectStore()
+        uploader, _ = make_uploader(root, store, part_roots={"save": str(root), "critic_save": str(paired)})
+        uploader.start()
+        assert uploader.drain(timeout_s=10)
+        monkeypatch.setattr(checkpoint_download, "open_object_store", lambda *a, **kw: store)
+    if source == "s3_base":
+        base_attempt = cache / "step_000000009/save"
+    if source == "s3_adapter":
+        adapter = cache / "adapters/step_000000003/save/iter_0000003/adapter"
+        expected_critic = cache / "adapters/step_000000003/critic_save"
+
+    args = _validation_args(
+        train_backend="megatron",
+        advantage_estimator="ppo",
+        custom_checkpointer_path="miles.utils.checkpoint_service.plugin.create_checkpointer",
+        lora_rank=2,
+        load="s3://bucket/base" if source == "s3_base" else str(base),
+        lora_adapter_path="s3://bucket/run" if source == "s3_adapter" else str(save),
+        critic_load=None if source == "s3_adapter" else str(critic),
+        load_download_dir=None if source == "local" else str(cache),
+        ckpt_step=3,
+    )
+    prepare_checkpointer_args(args)
+
+    assert args.load == str(base_attempt)
+    assert args.lora_adapter_path == str(adapter)
+    assert args.resolved_adapter_step == 3 and args.ckpt_step is None
+    assert args.critic_load == str(expected_critic)
+    assert (expected_critic / "iter_0000003/critic.distcp").read_bytes() == b"critic 3"
+
+
+def test_local_ppo_adapter_requires_the_critic_root_that_was_saved_separately(tmp_path):
+    save = tmp_path / "save"
+    _commit_adapter(save, 3, critic_save=tmp_path / "critic")
+    with pytest.raises(ValueError, match="--critic-load"):
+        prepare_args(
+            _validation_args(train_backend="megatron", advantage_estimator="ppo", lora_adapter_path=str(save))
+        )
+
+
+def test_local_adapter_still_verifies_its_own_critic(tmp_path):
+    save, critic = tmp_path / "save", tmp_path / "critic"
+    _commit_adapter(save, 3, critic_save=critic)
+    (critic / "step_000000003/run-0/iter_0000003/critic.distcp").unlink()
+    with pytest.raises(ValueError, match="under .*critic is damaged"):
+        prepare_args(_validation_args(lora_adapter_path=str(save), critic_load=str(critic)))
 
 
 @pytest.mark.parametrize("uri", ["s3://bucket/run", "gs://bucket/run"])
