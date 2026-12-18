@@ -3,12 +3,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from miles.backends.torchtitan_utils.config import _disable_load_balancing, _model_package
-from miles.backends.torchtitan_utils.routing_replay import router_top_k
+pytest.importorskip("torchtitan")
 
 
 def _policy(name, layout):
     from torchtitan.config.parallelism import ParallelismConfig
+
+    from miles.backends.torchtitan_utils.config import _model_package
 
     text = SimpleNamespace(
         num_hidden_layers=len(layout),
@@ -29,6 +30,9 @@ def _policy(name, layout):
 
 @pytest.mark.parametrize("depth,name", [(4, "Muse-Spark-Open-last4-partial"), (62, "Muse-Spark-Open-816B-A42B")])
 def test_spark_policy(depth, name):
+    from miles.backends.torchtitan_utils.config import _disable_load_balancing
+    from miles.backends.torchtitan_utils.routing_replay import router_top_k
+
     layout = ["sliding_attention"] * depth
     layout[(depth - 1) % 4 :: 4] = ["full_attention"] * ((depth + 3) // 4)
     config = _policy(name, layout)
