@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 script_dir=$(dirname "$0")
+repo_root=$(cd "$script_dir/../../../.." && pwd)
+export PYTHONPATH="$repo_root${PYTHONPATH:+:$PYTHONPATH}"
 export MILES_ACCELERATOR=tpu SGLANG_PLATFORM=tpu
 export LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:---xla_tpu_use_associative_scan_emitter=false}"
 export TORCHINDUCTOR_FORCE_DISABLE_CACHES=1
