@@ -94,7 +94,7 @@ def repository(tmp_path):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
 
-    git("init", "-q")
+    git("init", "-q", "-b", "main")
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.invalid")
     files = [
@@ -175,6 +175,25 @@ def test_pr_eligibility_uses_common_and_hardware_inputs(repository, variant, pat
     base = IMAGE_INPUTS.compute("HEAD^1", root=root, variant=variant)
     current = IMAGE_INPUTS.compute("HEAD", root=root, variant=variant)
     assert (current != base) is eligible
+    assert _pr_image_eligible(root, variant, base_ref="trunk") is eligible
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_stacked_tpu_pr_compares_inherited_inputs_with_default_branch(repository, inherited):
+    root, git = repository
+    git("branch", "trunk")
+    git("remote", "add", "origin", root.as_uri())
+    if inherited:
+        (root / "docker/tpu_patch/fix.patch").write_text("parent patch\n")
+        git("commit", "-qam", "parent changes the TPU image")
+    git("branch", "parent")
+    (root / "source.py").write_text("child source\n")
+    git("commit", "-qam", "child changes only source")
+
+    assert _pr_image_eligible(root, "tpu", base_ref="parent") is inherited
+
+
+def _pr_image_eligible(root, variant, *, base_ref):
     if variant == "tpu":
         workflow_file, job, step_id, output_key = "pr-test-tpu.yml", "plan", "image", "build"
     else:
@@ -192,12 +211,15 @@ def test_pr_eligibility_uses_common_and_hardware_inputs(repository, variant, pat
             **os.environ,
             "ARCH": {"cu13": "amd64", VARIANT: "rocm10-mi35x"}.get(variant, ""),
             "BASE_SHA": "older-event-base",
+            "DEFAULT_BRANCH": "trunk",
+            "GITHUB_BASE_REF": base_ref,
             "PR_NUMBER": "42",
             "GITHUB_REPOSITORY": "radixark/miles",
             "GITHUB_OUTPUT": str(output),
         },
     )
-    assert f"{output_key}={str(eligible).lower()}" in output.read_text()
+    result = dict(line.split("=", 1) for line in output.read_text().splitlines())[output_key]
+    return {"true": True, "false": False}[result]
 
 
 @pytest.mark.parametrize(
