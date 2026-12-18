@@ -407,10 +407,15 @@ def parse_args_and_get_parser(
 
         validate_torchtitan_args(args)
     else:
-        from miles.backends.fsdp_utils.arguments import validate_hybrid_shard_args, validate_kernel_backend_args
+        from miles.backends.fsdp_utils.arguments import (
+            validate_hybrid_shard_args,
+            validate_kernel_backend_args,
+            validate_platform_args,
+        )
 
         validate_hybrid_shard_args(args)
         validate_kernel_backend_args(args)
+        validate_platform_args(args)
 
     if backend != "megatron":
         training_backend_arg_names.update(
@@ -744,6 +749,37 @@ def _compute_custom_inference_engine_provider_path(args: argparse.Namespace) -> 
 _DEPLOY_INSTANCE_ID_PATTERN = re.compile(DNS_LABEL_PATTERN)
 
 
+def _resolve_cluster_backend(args: argparse.Namespace) -> None:
+    """Fit the arguments to what --cluster-backend provides.
+
+    A backend with a Ray cluster needs nothing, and this returns at once. A backend without one, such as kubernetes,
+    refuses the features that need Ray (distributed post, and multi-LoRA, which drives RayWorkerManager), forces the
+    object store to mooncake in place of the Ray object store, and fills in the mooncake store's init kwargs when this
+    process runs the orchestration script and none were given.
+    """
+    cluster_backend = ClusterBackend(args.cluster_backend)
+    if cluster_backend.provides_ray_cluster():
+        return
+
+    flag = f"--cluster-backend {cluster_backend.value}"
+    assert (
+        not args.use_distributed_post
+    ), f"--use-distributed-post reads ray.nodes(), which {flag} has no Ray cluster for"
+    assert (
+        args.multi_lora_n_adapters == 0
+    ), f"--multi-lora-n-adapters drives RayWorkerManager, which {flag} does not use"
+    if ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE:
+        logger.info(
+            f"Overriding --object-store-backend {args.object_store_backend} with "
+            f"{ObjectStoreBackend.MOONCAKE.value} under {flag}, which has no Ray object store."
+        )
+        args.object_store_backend = ObjectStoreBackend.MOONCAKE.value
+    if not args.mooncake_store_init_kwargs and DeployComponent(args.deploy_component).deploys_orchestration_script():
+        args.mooncake_store_init_kwargs = (
+            compute_mooncake_init_kwargs_vanilla() | compute_mooncake_init_kwargs_from_env()
+        )
+
+
 def _validate_deploy_component(args: argparse.Namespace) -> None:
     component = DeployComponent(args.deploy_component)
 
@@ -756,12 +792,12 @@ def _validate_deploy_component(args: argparse.Namespace) -> None:
         return
 
     cluster_backend = ClusterBackend(args.cluster_backend)
-    assert cluster_backend is ClusterBackend.KUBERNETES or (
-        cluster_backend is ClusterBackend.RAY and WorkerCommBackend(args.worker_comm_backend) is WorkerCommBackend.RPC
+    assert not cluster_backend.launches_workers_from_driver() or (
+        WorkerCommBackend(args.worker_comm_backend) is WorkerCommBackend.RPC
     ), (
         f"--deploy-component {component.value} needs --cluster-backend {ClusterBackend.KUBERNETES.value}, or "
-        f"{ClusterBackend.RAY.value} with --worker-comm-backend {WorkerCommBackend.RPC.value} and a ray cluster "
-        f"per deployment; got --cluster-backend {args.cluster_backend} --worker-comm-backend "
+        f"a backend whose driver launches its workers with --worker-comm-backend {WorkerCommBackend.RPC.value} "
+        f"and a cluster per deployment; got --cluster-backend {args.cluster_backend} --worker-comm-backend "
         f"{args.worker_comm_backend}"
     )
 
@@ -778,7 +814,7 @@ def _validate_deploy_component(args: argparse.Namespace) -> None:
     if component is DeployComponent.TRAINER:
         _validate_single_deployed_trainer(args)
         assert not (
-            args.debug_rollout_only and cluster_backend is ClusterBackend.RAY
+            args.debug_rollout_only and cluster_backend.launches_workers_from_driver()
         ), f"--debug-rollout-only needs an inference side, which --deploy-component {component.value} has none"
 
     if component is not DeployComponent.INFERENCE:
@@ -929,8 +965,8 @@ def _validate_store_survives_a_lost_trainer(args: argparse.Namespace) -> None:
     ):
         return
     assert args.mooncake_replica_num >= 2, (
-        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} (which "
-        f"--cluster-backend {ClusterBackend.KUBERNETES.value} always uses) needs --mooncake-replica-num 2 or more: "
+        f"--ft-components train with --object-store-backend {ObjectStoreBackend.MOONCAKE.value} (which a cluster "
+        f"backend without a Ray cluster always uses) needs --mooncake-replica-num 2 or more: "
         f"trainers contribute the store's segments, so a lost trainer takes the only copy of every object it held "
         f"(got {args.mooncake_replica_num})"
     )
@@ -1634,6 +1670,10 @@ def miles_validate_args(args, *, defer_sglang_checks: bool = False):
     args.allow_stop_token_replace = _resolve_allow_stop_token_replace(args)
     args.allow_truncated_continuation = _resolve_allow_truncated_continuation(args)
     _validate_session_fit_max_seq_len(args)
+    if args.session_server_auth_token_file:
+        args.session_server_auth = True
+    if args.session_server_auth and not args.use_session_server:
+        raise ValueError("--session-server-auth requires --use-session-server")
 
     if args.debug_disable_optimizer:
         args.no_load_optim = True
@@ -1821,6 +1861,19 @@ def miles_validate_args(args, *, defer_sglang_checks: bool = False):
     # 2. multi-LoRA (auto-enabled, no compaction/subagent): the per-round sample count is
     #    a config-shaped multiple of dp_size trained as exactly one step on the legacy
     #    training-side schedule; static micro-batching stays valid there.
+    assert (
+        args.dynamic_global_batch_steps >= 1
+    ), f"--dynamic-global-batch-steps must be at least 1, got {args.dynamic_global_batch_steps}"
+    if args.dynamic_global_batch_steps != 1:
+        assert args.use_dynamic_global_batch_size, (
+            "--dynamic-global-batch-steps only applies with --use-dynamic-global-batch-size; "
+            "a fixed --global-batch-size already sets the number of steps per rollout"
+        )
+        assert not args.multi_lora, "--dynamic-global-batch-steps is not supported with multi-LoRA"
+        assert (
+            not args.disable_rollout_trim_samples
+        ), "--dynamic-global-batch-steps requires rollout trimming, which --disable-rollout-trim-samples bypasses"
+
     if args.use_dynamic_global_batch_size and not args.multi_lora:
         assert args.use_dynamic_batch_size, (
             "--use-dynamic-global-batch-size requires --use-dynamic-batch-size (with --max-tokens-per-gpu): "
@@ -1859,12 +1912,19 @@ def miles_validate_args(args, *, defer_sglang_checks: bool = False):
         )
 
     args.use_critic = args.advantage_estimator == "ppo"
-    if args.score_untrained_samples:
-        assert args.train_backend == "megatron" and not args.indep_dp, (
-            "--score-untrained-samples needs the micro-batch schedule computed on the rollout side, which only "
-            "the megatron backend without --indep-dp consumes"
+    if args.allow_partial_train_step:
+        assert args.train_backend == "megatron", (
+            "--allow-partial-train-step requires Megatron: torch-native LR decay and TorchTitan resume "
+            "assume a fixed number of full steps per rollout"
         )
-        assert all(trainer.pipeline_model_parallel_size == 1 for trainer in _trainer_args(args)), (
+    if args.score_untrained_samples:
+        assert (
+            args.train_backend == "megatron" or current_platform.dynamic_shapes
+        ), "--score-untrained-samples requires dynamic shapes for torch-native rollout-side scheduling"
+        assert not args.indep_dp, "--score-untrained-samples is unsupported with --indep-dp"
+        assert args.train_backend == "fsdp" or all(
+            trainer.pipeline_model_parallel_size == 1 for trainer in _trainer_args(args)
+        ), (
             "--score-untrained-samples is unsupported with pipeline parallelism: only the last stage holds the "
             "log-probs its metrics read, and the forward-only micro-batches are not grouped per virtual stage"
         )
@@ -2314,8 +2374,9 @@ def miles_validate_args(args, *, defer_sglang_checks: bool = False):
             args.fully_async and args.max_weight_staleness is not None and args.max_weight_staleness >= 0
         ), "--async-submit-within-staleness requires --fully-async and --max-weight-staleness >= 0"
         assert args.update_weights_interval == 1 and (
-            args.use_dynamic_global_batch_size
-            or args.global_batch_size == args.rollout_batch_size * args.n_samples_per_prompt
+            args.dynamic_global_batch_steps == 1
+            if args.use_dynamic_global_batch_size
+            else args.global_batch_size == args.rollout_batch_size * args.n_samples_per_prompt
         ), (
             "--async-submit-within-staleness requires one weight version per step: --update-weights-interval 1 and "
             "one optimizer step per rollout"
@@ -2376,26 +2437,7 @@ def miles_validate_args(args, *, defer_sglang_checks: bool = False):
     ).value
     validate_external_engine_discovery_timeout(args)
 
-    if ClusterBackend(args.cluster_backend) == ClusterBackend.KUBERNETES:
-        assert (
-            not args.use_distributed_post
-        ), "--use-distributed-post reads ray.nodes(), which --cluster-backend kubernetes has no Ray cluster for"
-        assert (
-            args.multi_lora_n_adapters == 0
-        ), "--multi-lora-n-adapters drives RayWorkerManager, which --cluster-backend kubernetes does not use"
-        if ObjectStoreBackend(args.object_store_backend) != ObjectStoreBackend.MOONCAKE:
-            logger.info(
-                f"Overriding --object-store-backend {args.object_store_backend} with "
-                f"{ObjectStoreBackend.MOONCAKE.value} under --cluster-backend {ClusterBackend.KUBERNETES.value}."
-            )
-            args.object_store_backend = ObjectStoreBackend.MOONCAKE.value
-        if (
-            not args.mooncake_store_init_kwargs
-            and DeployComponent(args.deploy_component).deploys_orchestration_script()
-        ):
-            args.mooncake_store_init_kwargs = (
-                compute_mooncake_init_kwargs_vanilla() | compute_mooncake_init_kwargs_from_env()
-            )
+    _resolve_cluster_backend(args)
 
     args.run_uuid = _resolve_run_uuid(args)
 
@@ -2497,6 +2539,11 @@ def _resolve_skip_actor_forward_only(args) -> bool:
 def _compute_unrequested_skip_blockers(args) -> list[str]:
     """What keeps the pass in a run that did not ask to skip it, beyond what rejects an explicit request."""
     blockers = []
+    if args.train_backend == "torchtitan":
+        if not current_platform.titan_auto_skip_actor_forward_only:
+            blockers.append("TorchTitan requires an explicit --skip-actor-forward-only on this platform")
+        if args.use_pytorch_profiler and "train_log_probs" in args.profile_target:
+            blockers.append("--profile-target train_log_probs needs the scoring pass")
     if args.debug_rollout_only:
         blockers.append("a rollout-only run has no trainer, so no pass to skip")
     # An explicit request trusts the rollout to fill one step and asserts it in the trainer; nobody asked here.
@@ -2523,24 +2570,19 @@ def _compute_unrequested_skip_blockers(args) -> list[str]:
 def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
     """Why these arguments cannot skip the actor's forward-only pass; empty when they can."""
     option = "--skip-actor-forward-only"
-    if args.train_backend != "megatron":
-        # the options below are megatron's, so other backends are not asked about them
-        return [f"{option} only supports --train-backend megatron"]
+    if args.train_backend not in ("megatron", "torchtitan"):
+        return [f"{option} only supports --train-backend megatron or torchtitan"]
     blockers = []
     if args.loss_type != "policy_loss":
         blockers.append(f"{option} only supports --loss-type policy_loss")
     if not args.compute_advantages_and_returns:
         blockers.append(f"{option} requires actor advantage computation")
 
-    incompatible_options = [
-        name
-        for name, enabled in (
-            ("--keep-old-actor", args.keep_old_actor),
-            ("--kl-coef", args.kl_coef != 0),
-            ("--use-opd", args.use_opd),
+    megatron_checks = ()
+    if args.train_backend == "megatron":
+        megatron_checks = (
             ("--hidden-dropout", args.hidden_dropout != 0),
             ("--attention-dropout", args.attention_dropout != 0),
-            ("--lora-dropout", args.lora_dropout != 0),
             ("--moe-input-jitter-eps", args.moe_input_jitter_eps not in (None, 0)),
             ("--moe-router-force-load-balancing", args.moe_router_force_load_balancing),
             ("--moe-router-force-biased", args.moe_router_force_biased is not None),
@@ -2548,6 +2590,15 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
                 "--moe-router-load-balancing-type sinkhorn",
                 "sinkhorn" in (args.moe_router_load_balancing_type or ()),
             ),
+        )
+    incompatible_options = [
+        name
+        for name, enabled in (
+            ("--keep-old-actor", args.keep_old_actor),
+            ("--kl-coef", args.kl_coef != 0),
+            ("--use-opd", args.use_opd),
+            *megatron_checks,
+            ("--lora-dropout", args.lora_dropout != 0),
             ("--use-rollout-entropy", args.use_rollout_entropy),
             # only the forward-only pass scores the rows left out of training
             ("--score-untrained-samples", args.score_untrained_samples),
@@ -2580,6 +2631,11 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
         blockers.append(
             f"{option} requires exactly one optimizer step per rollout; "
             f"got --num-steps-per-rollout {args.num_steps_per_rollout}"
+        )
+    if args.dynamic_global_batch_steps != 1:
+        blockers.append(
+            f"{option} requires exactly one optimizer step per rollout; "
+            f"got --dynamic-global-batch-steps {args.dynamic_global_batch_steps}"
         )
     if not args.use_dynamic_global_batch_size and not args.multi_lora:
         samples_per_rollout = args.rollout_batch_size * args.n_samples_per_prompt
