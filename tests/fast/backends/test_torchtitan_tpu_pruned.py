@@ -662,7 +662,9 @@ def test_text_router_replays_ids_and_recomputes_weights(family, monkeypatch, pru
 
 
 @pytest.mark.parametrize("window", [None, 1024])
-def test_gemma_tiled_attention(window, pruned_builder):
+@pytest.mark.parametrize("recompute", [False, True])
+def test_gemma_tiled_attention(window, recompute, monkeypatch, pruned_builder):
+    from miles.backends.torchtitan_utils.models import gemma4
     from miles.backends.torchtitan_utils.models.gemma4 import _packed_attention, eager_attention_forward, packed_mask
 
     model = SimpleNamespace(sliding_window=window, num_key_value_groups=2, training=True)
@@ -672,7 +674,20 @@ def test_gemma_tiled_attention(window, pruned_builder):
     q, k, v = [torch.randn(1, h, ids.numel(), 8, generator=generator, requires_grad=True) for h in (2, 1, 1)]
     mask = packed_mask(positions, q.dtype, window)
     expected, _ = eager_attention_forward(model, q, k, v, mask, scaling=1.0)
-    actual, _ = _packed_attention(model, q, k, v, ids, scaling=1.0, dropout=0.0)
+    if recompute:
+        monkeypatch.setattr(gemma4, "_RECOMPUTE_TOKENS", 1024)
+    saved = []
+
+    def record(tensor):
+        saved.append(tensor.shape)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(record, lambda tensor: tensor):
+        actual, _ = _packed_attention(model, q, k, v, ids, scaling=1.0, dropout=0.0)
+    if recompute:
+        # Q/K/V and one-dimensional metadata may survive, but no masks or attention scores.
+        assert saved and all(len(shape) <= 1 or shape[-1] == q.size(-1) for shape in saved)
+
     torch.testing.assert_close(actual, expected)
     dy = torch.randn(expected.shape, generator=generator)
     grads = [torch.autograd.grad(y, (q, k, v), dy) for y in (actual, expected)]
