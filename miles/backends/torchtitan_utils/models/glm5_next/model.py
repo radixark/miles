@@ -108,7 +108,7 @@ class Glm5NextModel(Decoder):
         training: TrainingConfig,
         parallelism: ParallelismConfig,
     ) -> None:
-        if platforms.IS_TPU:
+        if not platforms.current_platform.glm5_nested_fsdp:
             # Nested FSDP hooks break block compilation on torch 2.14. Use one BF16 gather per
             # block. HyperConnection and the delta gate explicitly compute their logits in FP32.
             return super()._apply_fsdp(
