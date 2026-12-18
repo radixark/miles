@@ -219,7 +219,7 @@ def _local_experts(
     if adapter_splits_experts_per_rank(sd_adapter):
         yield from _split_local_experts(sd_adapter, state, keys, device=device, rank=rank, world=world)
         return
-    fused = type(sd_adapter).__name__ in {"GptOssStateDictAdapter", "SparkAdapter"}
+    fused = type(sd_adapter).__name__ in {"GptOssStateDictAdapter", "SparkAdapter", "Inkling2Weights"}
     expert_name = _FUSED_EXPERT_NAME if fused else _GROUPED_EXPERT_NAME
     # the adapter's cost is per call, not per tensor, so keys of one torchtitan layout convert together
     keys_by_layout: dict[tuple[int, int], list[str]] = {}
@@ -271,7 +271,7 @@ def _split_local_experts(
 _PER_EXPERT_PROJECTIONS = {"gate_up_proj": ("gate_proj", "up_proj"), "down_proj": ("down_proj",)}
 _EXPERT_PROJECTION = rf"\.experts\.({'|'.join(_PER_EXPERT_PROJECTIONS)})"
 _GROUPED_EXPERT_NAME = re.compile(rf"{_EXPERT_PROJECTION}$")
-_FUSED_EXPERT_NAME = re.compile(rf"{_EXPERT_PROJECTION}(_bias)?$")
+_FUSED_EXPERT_NAME = re.compile(rf"(?:{_EXPERT_PROJECTION}(_bias)?|\.experts\.w(13|2)_weight)$")
 
 
 def _grouped_experts(
@@ -286,7 +286,7 @@ def _grouped_experts(
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Send whole experts from the shard owned by the paired engine rank.
 
-    GPT-OSS and Muse Spark load local expert stacks directly. Qwen's grouped
+    GPT-OSS, Muse Spark and Inkling2 load local expert stacks directly. Qwen's grouped
     loader indexes all experts, so send its local slice under per-expert names with global ids instead.
     """
     for name, grouped in converted.items():

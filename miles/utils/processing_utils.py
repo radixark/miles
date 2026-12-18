@@ -168,6 +168,10 @@ def load_processor(name_or_path: str, **kwargs):
 
         return InklingTrainProcessor(name_or_path)
     if is_inkling2_checkpoint(name_or_path):
+        # A text-only slice explicitly drops the vision tower. Older multimodal configs can omit this key.
+        config = json.loads((Path(name_or_path) / "config.json").read_text())
+        if "vision_config" in config and config["vision_config"] is None:
+            return None
         from miles_plugins.models.inkling2.mm_processor import Inkling2TrainProcessor
 
         return Inkling2TrainProcessor(name_or_path)

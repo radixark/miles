@@ -136,9 +136,13 @@ def register_hf_config_aliases() -> None:
     except ImportError:
         pass
     try:
-        import sglang.srt.configs.inkling2  # noqa: F401
+        from sglang.srt.configs.inkling2 import Inkling2MMConfig
     except ImportError:
         pass
+    else:
+        # sglang-torchtpu exposes the config but does not register it on import.
+        if Inkling2MMConfig.model_type not in CONFIG_MAPPING:
+            AutoConfig.register(Inkling2MMConfig.model_type, Inkling2MMConfig)
 
     try:
         import sglang.srt.configs.muse_spark  # noqa: F401

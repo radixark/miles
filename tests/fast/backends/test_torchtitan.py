@@ -1547,6 +1547,25 @@ def rank_1_of_4_mesh():
         dist.destroy_process_group()
 
 
+def test_inkling2_exports_interleaved_local_experts(monkeypatch, rank_1_of_4_mesh):
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.models.inkling2 import Inkling2Weights
+
+    monkeypatch.setattr(
+        titan_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
+    )
+    adapter = Inkling2Weights(None, None)
+    prefix = "layers.1.mlp.routed_experts."
+    local = {"w13_weight": torch.arange(48.0).reshape(2, 8, 3), "w2_weight": torch.arange(24.0).reshape(2, 3, 4)}
+    state = {prefix + k: DTensor.from_local(v, rank_1_of_4_mesh, [Shard(0)]) for k, v in local.items()}
+    expected = {"model.llm.layers.1.mlp.experts." + k: v.bfloat16() for k, v in local.items()}
+    dtypes = {key: torch.bfloat16 for key in expected}
+    exported = dict(
+        titan_weight_iterator._local_experts(adapter, state, list(state), engine_size=4, engine_dtypes=dtypes)
+    )
+    torch.testing.assert_close(exported, expected)
+
+
 def test_gpt_oss_exports_fused_local_expert_weights_and_biases(monkeypatch, rank_1_of_4_mesh):
     """The paired engine rank needs both projections and their biases in GPT-OSS checkpoint order."""
     pytest.importorskip("torchtitan")
