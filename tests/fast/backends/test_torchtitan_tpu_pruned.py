@@ -529,7 +529,11 @@ def _text_decoder_config(tmp_path, text, model_type, family, ids, pruned_builder
 
 
 @pytest.mark.parametrize("moe", [False, True])
-def test_gemma_packed_decoder_matches_independent_documents(moe, pruned_builder, tmp_path):
+@pytest.mark.parametrize("tiled", [False, True])
+def test_gemma_packed_decoder_matches_independent_documents(moe, tiled, pruned_builder, tmp_path, monkeypatch):
+    from miles.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "tile_gemma_attention", tiled)
     from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
     text = Gemma4TextConfig(
@@ -552,6 +556,7 @@ def test_gemma_packed_decoder_matches_independent_documents(moe, pruned_builder,
         moe_intermediate_size=64,
     )
     config = _text_decoder_config(tmp_path, text, "gemma4", "gemma4", [0, 5], pruned_builder)
+    assert config.text._attn_implementation == ("miles_tpu_packed" if tiled else "eager")
     model = config.build().bfloat16()
     count, flops = model.config.get_nparams_and_flops(model, 32)
     assert count == sum(p.numel() for p in model.parameters()) and flops > 0
@@ -753,3 +758,43 @@ def test_text_router_replays_ids_and_recomputes_weights(family, monkeypatch, pru
     torch.testing.assert_close(
         torch.autograd.grad(weights[:, 0].sum(), x), torch.autograd.grad(expected[:, 0].sum(), x)
     )
+
+
+@pytest.mark.parametrize("window", [None, 1024])
+@pytest.mark.parametrize("recompute", [False, True])
+def test_gemma_tiled_attention(window, recompute, monkeypatch, pruned_builder):
+    from miles.backends.torchtitan_utils.models import gemma4
+    from miles.backends.torchtitan_utils.models.gemma4 import _packed_attention, eager_attention_forward, packed_mask
+
+    model = SimpleNamespace(sliding_window=window, num_key_value_groups=2, training=True)
+    start = 63
+    positions = torch.cat((torch.arange(start), torch.arange(1030)))
+    ids = torch.arange(positions.numel()) - positions
+    generator = torch.Generator().manual_seed(12)
+    q, k, v = [torch.randn(1, h, ids.numel(), 8, generator=generator, requires_grad=True) for h in (2, 1, 1)]
+    mask = packed_mask(positions, q.dtype, window)
+    # Check document, causal and window boundaries independently of the shared mask helper.
+    edge = start + 1024
+    assert torch.isneginf(mask[0, 0, start, start - 1])
+    assert torch.isneginf(mask[0, 0, start, start + 1])
+    assert mask[0, 0, edge, start + 1] == 0
+    assert torch.isneginf(mask[0, 0, edge, start]) == (window is not None)
+    expected, _ = eager_attention_forward(model, q, k, v, mask, scaling=1.0)
+    if recompute:
+        monkeypatch.setattr(gemma4, "_RECOMPUTE_TOKENS", 1024)
+    saved = []
+
+    def record(tensor):
+        saved.append(tensor.shape)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(record, lambda tensor: tensor):
+        actual, _ = _packed_attention(model, q, k, v, ids, scaling=1.0, dropout=0.0)
+    if recompute:
+        # Q/K/V and one-dimensional metadata may survive, but no masks or attention scores.
+        assert saved and all(len(shape) <= 1 or shape[-1] == q.size(-1) for shape in saved)
+
+    torch.testing.assert_close(actual, expected)
+    dy = torch.randn(expected.shape, generator=generator)
+    grads = [torch.autograd.grad(y, (q, k, v), dy) for y in (actual, expected)]
+    torch.testing.assert_close(*grads)
