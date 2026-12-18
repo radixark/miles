@@ -178,24 +178,61 @@ async def gather_and_raise_first(
 
 
 class CancellableTasks:
+    # An RPC may need asynchronous cleanup, but a stuck teardown must not hold the caller indefinitely.
+    _CLEANUP_TIMEOUT = 1.0
+
     def __init__(self) -> None:
         self._pending: set[asyncio.Future[Any]] = set()
 
     def cancel(self) -> None:
         for task in self._pending:
             task.cancel()
+        # Keep the handles until gather exits. A task may suppress the first cancellation.
+
+    async def _drain(self, tasks: list[asyncio.Future[Any]]) -> None:
+        _, pending = await asyncio.wait(tasks, timeout=self._CLEANUP_TIMEOUT)
+        for task in pending:
+            task.cancel()
+        if pending:
+            _, stuck = await asyncio.wait(pending, timeout=self._CLEANUP_TIMEOUT)
+            if stuck:
+                logger.warning("%d RPC tasks ignored cancellation during cleanup", len(stuck))
 
     async def gather(self, awaitables: Iterable[Awaitable[_T]], *, timeout: float | None) -> list[_T]:
         tasks: list[asyncio.Future[_T]] = []
         try:
             for awaitable in awaitables:
-                tasks.append(asyncio.ensure_future(awaitable))
-            self._pending.update(tasks)
-            return await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
-        finally:
+                task = asyncio.ensure_future(awaitable)
+                tasks.append(task)
+                self._pending.add(task)
+            if not tasks:
+                return []
+            if timeout is not None and timeout <= 0:
+                raise TimeoutError
+            # Own cancellation here. Task.cancelling() also counts earlier cancellations a task handled.
+            batch = asyncio.gather(*tasks)
+            # shield can detach the caller before gather reports a cancelled child's exception.
+            batch.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            async with asyncio.timeout(timeout):
+                return list(await asyncio.shield(batch))
+        except BaseException:
             for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+                if task in self._pending:
+                    task.cancel()
+            if tasks:
+                cleanup = asyncio.create_task(self._drain(tasks))
+                cancellation = None
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError as exc:
+                        # Finish bounded cleanup before propagating caller cancellation.
+                        cancellation = exc
+                cleanup.result()
+                if cancellation is not None:
+                    raise cancellation from None
+            raise
+        finally:
             self._pending.difference_update(tasks)
 
 
