@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
+from tests.fast.backends.fsdp_utils.conftest import fsdp_debug_actor, fsdp_three_rank_state
 from tests.fast.dist_utils import init_gloo, run_multiprocess
 
 from miles.backends.training_utils.data.context_parallel import get_sum_of_sample_mean
@@ -36,6 +37,8 @@ from miles.platforms.neuron import NeuronPlatform
 from miles.utils.seqlen_balancing import get_seqlen_balanced_partitions
 
 from .loss_test_utils import make_args, make_batch, make_inputs, make_parallel_state
+
+__all__ = ["fsdp_debug_actor", "fsdp_three_rank_state"]
 
 PROMPT_LENS = [7, 30, 3]
 RESPONSE_LENS = [25, 2, 40]
@@ -506,6 +509,17 @@ def test_fsdp_on_neuron_scores_its_losses_on_padded_rows(on_neuron):
     args = _startup_args(train_backend="fsdp")
     assert response_layout.fsdp_fixed_shapes(args) and padded_rows_enabled(args)
     assert response_layout.response_layout_type(args) is PaddedRows
+
+
+def test_fsdp_where_the_platform_opts_in_takes_no_rollout_side_schedule(
+    on_neuron, fsdp_three_rank_state, fsdp_debug_actor, monkeypatch
+):
+    """A rollout-side schedule skips the count rounds and the refusal on every rank, so the trainer takes none here."""
+    set_parallel_state(fsdp_three_rank_state)
+    assert response_layout.fsdp_fixed_shapes(_startup_args(train_backend="fsdp"))
+    assert not fsdp_debug_actor.train_parallel_config.supports_precomputed_schedule
+    monkeypatch.setattr(response_layout.platforms.current_platform, "dynamic_shapes", True)  # the control
+    assert fsdp_debug_actor.train_parallel_config.supports_precomputed_schedule
 
 
 def test_neuron_opts_fsdp_in_and_torchtitan_does_not_read_the_opt_in(static_shapes, monkeypatch):
