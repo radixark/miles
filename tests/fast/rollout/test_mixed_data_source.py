@@ -263,6 +263,37 @@ class TestMixedRolloutDataSource:
         with pytest.raises(ValueError, match=f"'code' changed {next(iter(change))}.*--rollout-data-reset-on-load"):
             _make_source(tmp_path, datasets).load(tmp_path / "ckpt")
 
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [("@[0:4]", "@[4:8]"), ("", "@[1:]"), ("@[:4]", ""), ("@[1:5]", "@[1:6]")],
+    )
+    def test_resume_refuses_a_changed_row_slice(self, tmp_path, before, after):
+        path = _write_jsonl(tmp_path / "rows.jsonl", [f"p{i}" for i in range(8)])
+        datasets = {"train": {"path": f"{path}{before}", "samples_per_step": 1}}
+        source = _make_source(tmp_path, datasets, rollout_shuffle=False)
+        source.get_samples(1)
+        source.save(tmp_path / "ckpt")
+
+        datasets["train"]["path"] = f"{path}{after}"
+        resumed = _make_source(tmp_path, datasets, rollout_shuffle=False)
+        with pytest.raises(data_source.RolloutDataResumeMismatch, match="train.*--rollout-data-reset-on-load") as err:
+            resumed.load(tmp_path / "ckpt")
+        assert err.value.needs_flag
+
+    @pytest.mark.parametrize(("before", "after"), [("@[:3]", "@[0:3]"), ("", "@[0:]")])
+    def test_resume_keeps_position_when_the_same_rows_move(self, tmp_path, before, after):
+        path = _write_jsonl(tmp_path / "rows.jsonl", ["p0", "p1", "p2", "p3"])
+        datasets = {"train": {"path": f"{path}{before}", "samples_per_step": 1}}
+        source = _make_source(tmp_path, datasets, rollout_shuffle=False)
+        assert source.get_samples(1)[0][0].prompt == "p0"
+        source.save(tmp_path / "ckpt")
+
+        moved = path.rename(tmp_path / "moved.jsonl")
+        datasets["train"]["path"] = f"{moved}{after}"
+        resumed = _make_source(tmp_path, datasets, rollout_shuffle=False)
+        resumed.load(tmp_path / "ckpt")
+        assert resumed.get_samples(1)[0][0].prompt == "p1"
+
     def test_a_reset_keeps_counting_sample_ids_but_starts_every_dataset_over(self, tmp_path):
         """Reusing trained sample ids after a reset would collide with the restored ownership records."""
         datasets = _two_datasets(tmp_path)
@@ -277,13 +308,17 @@ class TestMixedRolloutDataSource:
         assert (reset.sample_index, reset.sample_group_index) == (source.sample_index, source.sample_group_index)
         assert reset.offsets == {"math": 0}
 
-    def test_a_checkpoint_saved_before_settings_were_recorded_still_resumes(self, tmp_path):
+    @pytest.mark.parametrize("has_settings", [True, False])
+    def test_a_checkpoint_saved_before_row_slices_were_recorded_still_resumes(self, tmp_path, has_settings):
         datasets = _two_datasets(tmp_path)
+        datasets["math"]["path"] += "@[1:5]"
         source = _make_source(tmp_path, datasets)
         source.get_samples(8)
         source.save(tmp_path / "ckpt")
         state = load_simple_checkpoint(directory=tmp_path / "ckpt")
-        del state["settings"]
+        del state["row_slices"]
+        if not has_settings:
+            del state["settings"]
         save_simple_checkpoint(directory=tmp_path / "old", data=state)
 
         resumed = _make_source(tmp_path, datasets)
