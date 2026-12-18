@@ -34,6 +34,10 @@ class Platform:
     prefill_weight_versions = True
     # torch.compile(dynamic=True) works here; a platform without it runs dynamic-shape helpers eager
     dynamic_shapes = True
+    # GLM attention consumes document positions directly on the packed path.
+    glm5_packed_positions = False
+    # Nested FSDP hooks require a compiler that supports them inside the block.
+    glm5_nested_fsdp = True
     # NVML sees the devices, so each training rank is pinned to its GPU's NUMA node
     nvml_numa_affinity = True
     # gather's backward (scatter_add) is ordered with the collectives around it
@@ -54,6 +58,10 @@ class Platform:
     titan_auto_skip_actor_forward_only = False
     # Ray cluster resource key advertising accelerator devices on worker nodes
     ray_accelerator_resource = "GPU"
+
+    def titan_passthrough_attention_types(self) -> tuple[type, ...]:
+        """Inner attention configs the platform can run without replacement."""
+        return ()
 
     def bind_device_before_process_group(self, local_rank: int) -> None:
         torch.cuda.set_device(f"cuda:{local_rank}")

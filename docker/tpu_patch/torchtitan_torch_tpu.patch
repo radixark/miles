@@ -1,6 +1,7 @@
 torchtitan on torch_tpu, applied by docker/Dockerfile.tpu at TORCHTITAN_COMMIT; rebase it whenever that commit moves.
 `patch` skips this text. Each hunk, and where it should end up:
 
+- moe.py skips optimizer hook setup for frozen routers. V4 hash layers have no expert bias to balance.
 - fsdp.py final norm in the root unit, not with the vocab-sized weight (tied unit, or lm_head when untied): TPU compile
   time (its dim / world elements misalign that unit's per-rank buffer; a Qwen3-4B trainer cold-compiled ~33 min before,
   ~6 min after). Upstream to torchtitan. With the norm out of that unit, the EP-only forward prefetch after the last
@@ -211,3 +212,14 @@ index 19ad4c4..32dc8b2 100644
                      model_part.init_weights(buffer_device=buffer_device)
                  model_part.train()
  
+diff --git a/torchtitan/models/common/moe/moe.py b/torchtitan/models/common/moe/moe.py
+--- a/torchtitan/models/common/moe/moe.py
++++ b/torchtitan/models/common/moe/moe.py
+@@ -1035,4 +1035,7 @@ def register_moe_load_balancing_hook(
+     moe_layers = [moe for _transformer_block, moe in _iter_moe_layers(model_parts)]
++    # Frozen V4 mixes hash routers without bias and learned routers with bias.
++    if all(moe.freeze_expert_bias for moe in moe_layers):
++        return
+     balanced_layers = [moe for moe in moe_layers if moe.load_balance_coeff is not None]
+     if 0 < len(balanced_layers) < len(moe_layers):
+         raise ValueError(
