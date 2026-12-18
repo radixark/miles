@@ -306,6 +306,19 @@ def test_sender_error_is_deferred_until_all_ranks_finish_iteration(protocol, mon
     protocol.on_finish.assert_called_once_with()
 
 
+def test_frozen_draft_is_skipped_and_trained_draft_rejected(protocol, p2p_sender, make_rollout_api):
+    protocol.args.hf_checkpoint = "/model"
+    api = make_rollout_api(
+        "cell-a",
+        gpu_count=1,
+        speculative_args={"speculative_algorithm": "EAGLE", "speculative_draft_model_path": "/model"},
+    )
+    p2p_sender.connect(protocol, [api], selector="target")
+    assert protocol._readers == {(None, 0, "target")}
+    with pytest.raises(ValueError, match="trained MTP"):
+        p2p_sender.connect(protocol, [api], selector="all")
+
+
 def test_all_engines_start_before_waiting_for_shared_slots(protocol, pull, monkeypatch):
     cells = [Mock(), Mock()]
     protocol.cell_updaters_of_cell_id = dict(enumerate(cells))
