@@ -89,6 +89,7 @@ def _mock_megatron_environment():
         _stub_module(
             "megatron.core.optimizer",
             {
+                "DistributedOptimizer": _DummyDistributedOptimizer,
                 "OptimizerConfig": _DummyOptimizerConfig,
                 "get_megatron_optimizer": MagicMock(),
                 "Adam": _DummyOptimizer,
@@ -127,6 +128,7 @@ def _mock_megatron_environment():
         _stub_module(
             "megatron.training.checkpointing",
             {
+                "get_checkpoint_name": MagicMock(),
                 "load_checkpoint": MagicMock(),
                 "save_checkpoint": MagicMock(),
             },
