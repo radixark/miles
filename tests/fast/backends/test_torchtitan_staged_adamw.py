@@ -1,4 +1,7 @@
+import pytest
 import torch
+
+pytest.importorskip("torchtitan")
 
 
 def test_host_adamw_matches_fused_with_multiple_groups_and_missing_grads(monkeypatch):
