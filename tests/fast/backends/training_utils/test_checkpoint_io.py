@@ -58,3 +58,40 @@ def test_a_rank_that_does_not_see_rank_0s_directory_creates_its_own(tmp_path, mo
     write_checkpoint_dir(checkpoint, lambda directory: (directory / "shard_1").write_text("rank 1"))
 
     assert (checkpoint / "shard_1").read_text() == "rank 1"
+
+
+def _check_local_prepare_failure(rank, root):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from miles.utils import distributed_utils
+
+    dist.init_process_group(
+        "gloo", init_method=(root / "init").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=20)
+    )
+    distributed_utils.GLOO_GROUP = dist.new_group(backend="gloo")
+    try:
+        # Node-local disks can have different contents at the same path.
+        parent = root / str(rank)
+        if rank == 1:
+            parent.touch()
+        entered = []
+
+        def write_shards(directory):
+            entered.append(rank)
+            dist.barrier()
+
+        with pytest.raises((RuntimeError, OSError), match="Not a directory"):
+            write_checkpoint_dir(parent / "snapshot", write_shards)
+        assert not entered
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_local_prepare_failure_stops_all_ranks_before_weight_collectives(tmp_path):
+    import torch.multiprocessing as mp
+
+    mp.spawn(_check_local_prepare_failure, args=(tmp_path,), nprocs=2)
+    assert not (tmp_path / "0/snapshot").exists()

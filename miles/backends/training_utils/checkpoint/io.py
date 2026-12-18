@@ -55,30 +55,13 @@ def write_checkpoint_dir(
     if prepare_error[0] is not None:
         raise prepare_error[0]
 
-    write_error = None
+    # A node-local mkdir failure must reach every rank before anyone starts gathering weights.
+    error = _run_checkpoint_phase(lambda: checkpoint_dir.mkdir(parents=True, exist_ok=True))
+    if error is None:
+        error = _run_checkpoint_phase(lambda: write_shards(checkpoint_dir))
     try:
-        # ranks may not share rank 0's view of the path (node-local disks); no-op on a shared one
-        checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        write_shards(checkpoint_dir)
-    except Exception as exc:
-        write_error = exc
-    errors = []
-    if distributed:
-        # This also waits for every writer; a failed collective must not trigger directory cleanup.
-        errors = [None] * dist.get_world_size()
-        dist.all_gather_object(
-            errors,
-            f"{type(write_error).__name__}: {write_error}" if write_error is not None else None,
-            group=get_gloo_group(),
-        )
-    try:
-        if write_error is not None:
-            raise write_error
-        if any(errors):
-            raise RuntimeError(
-                "Checkpoint write failed: "
-                + "; ".join(f"rank {rank}: {error}" for rank, error in enumerate(errors) if error is not None)
-            )
+        if error is not None:
+            raise error
         if is_rank0:
             if completion_marker is not None:
                 (checkpoint_dir / completion_marker).touch()
@@ -89,3 +72,27 @@ def write_checkpoint_dir(
             except OSError:
                 logger.exception(f"Failed to clean up checkpoint {checkpoint_dir}")
         raise
+
+
+def _run_checkpoint_phase(action: Callable[[], None]) -> Exception | None:
+    local_error = None
+    try:
+        action()
+    except Exception as exc:
+        local_error = exc
+    if not dist.is_initialized():
+        return local_error
+
+    # A failed collective must propagate without cleaning up files that peers may still be writing.
+    errors = [None] * dist.get_world_size()
+    dist.all_gather_object(
+        errors,
+        f"{type(local_error).__name__}: {local_error}" if local_error is not None else None,
+        group=get_gloo_group(),
+    )
+    if local_error is not None:
+        return local_error
+    if any(errors):
+        failures = "; ".join(f"rank {rank}: {error}" for rank, error in enumerate(errors) if error is not None)
+        return RuntimeError(f"Checkpoint write failed: {failures}")
+    return None
