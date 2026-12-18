@@ -44,14 +44,19 @@ class RayCommandBackend(BaseCommandBackend):
         mooncake_master_port = (
             None if config.external_mooncake else self._resolve_mooncake_master_port(request.train_args)
         )
+        job_env_vars = resolve_extra_env_vars(request.extra_env_vars, config)
 
         self._clean_up_previous_run(external_ray=external_ray, graceful=config.graceful_ray_stop)
 
         if not external_ray:
+            # TPU uses Ray's auto-detected TPU resource rather than fake --num-gpus slots (avoid importing
+            # TpuPlatform, which pulls in torch_tpu on CPU-only launcher hosts); neuron still uses "GPU".
+            accelerator = job_env_vars.get("MILES_ACCELERATOR") or os.environ.get("MILES_ACCELERATOR")
+            gpu_args = "" if accelerator == "tpu" else f" --num-gpus {request.num_gpus_per_node}"
             self.exec_command_cpu(
                 # will prevent ray from buffering stdout/stderr
                 f"export PYTHONUNBUFFERED=1 && "
-                f"ray start --head --node-ip-address {master_addr} --num-gpus {request.num_gpus_per_node} --disable-usage-stats"
+                f"ray start --head --node-ip-address {master_addr}{gpu_args} --disable-usage-stats"
                 f"{ray_worker_port_args()}"
             )
 
@@ -64,7 +69,6 @@ class RayCommandBackend(BaseCommandBackend):
         if (f := request.before_ray_job_submit) is not None:
             f()
 
-        job_env_vars = resolve_extra_env_vars(request.extra_env_vars, config)
         runtime_env_vars = train_env_vars(
             request, self._ray_env_vars(master_addr=master_addr, job_env_vars=job_env_vars), config=config
         )
