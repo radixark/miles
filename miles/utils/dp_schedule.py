@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from typing import NamedTuple
 
 from miles.utils.args.runtime import RolloutConfig, TrainerConfig
@@ -16,6 +16,7 @@ from miles.utils.seqlen_balancing import (
     first_fit_decreasing_pack,
     get_seqlen_balanced_partitions,
 )
+from miles.utils.trie_packing import build_trie, pack_trie_bins
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,59 @@ def rows_left_out(
     return set(sorted(without_gradient, key=lambda row: (lengths[row], row))[num_kept - num_trained :])
 
 
+def _pack_dynamic_batches(
+    lengths: list[int],
+    *,
+    max_tokens: int,
+    align_to: int,
+    rows: list[int],
+    tokens: Sequence[Sequence[int]] | None,
+    pad_multiple: int,
+    workloads: list[float] | None = None,
+) -> tuple[list[list[int]], list[int | float]]:
+    """Pack step-local rows and weigh the final micro-batches after DP alignment."""
+    if tokens is not None:
+        # FSDP has TP=CP=1, so get_batch pads each row directly to this multiple.
+        width = max_tokens // pad_multiple * pad_multiple
+        if max(lengths) > width:
+            raise ValueError(
+                f"--trie-packing: longest sample ({max(lengths)}) exceeds usable width {width} "
+                f"(--max-tokens-per-gpu={max_tokens}, padding multiple={pad_multiple})"
+            )
+        trie_tokens = [tokens[i] for i in rows]
+        tries = pack_trie_bins(trie_tokens, width)
+        bins = [list(packed.tags) for packed in tries]
+    elif workloads is not None:
+        # FLOPs balancing estimates the bin count without enforcing a per-bin token cap.
+        count = max(1, (sum(lengths) + max_tokens - 1) // max_tokens)
+        if count >= len(lengths):
+            bins = [[i] for i in range(len(lengths))]
+        else:
+            bins = get_seqlen_balanced_partitions(workloads, count, equal_size=False)
+    else:
+        bins = first_fit_decreasing_pack(lengths, max_tokens)
+
+    target = max((len(bins) + align_to - 1) // align_to * align_to, align_to)
+    if target != len(bins):
+        expand_bins_by_splitting(bins, target, lengths)
+        assert len(bins) == target, f"{len(lengths)} rows cannot fill {target} micro-batches after maximal splitting"
+
+    if tokens is not None:
+        # Splitting loses sharing between the halves. Only rebuild the affected tries.
+        sizes = {packed.tags: packed.trie.num_tokens for packed in tries}
+        weights = []
+        for batch in bins:
+            tags = tuple(batch)
+            if tags not in sizes:
+                sizes[tags] = build_trie([trie_tokens[i] for i in batch]).trie.num_tokens
+            weights.append(sizes[tags])
+        logger.info(f"Trie packing: {sum(lengths)} tokens -> {sum(weights)} distinct tokens in {len(bins)} rows")
+    else:
+        costs = workloads if workloads is not None else lengths
+        weights = [sum(costs[i] for i in batch) for batch in bins]
+    return bins, weights
+
+
 def build_dp_schedule(
     args: TrainerConfig | RolloutConfig,
     train_parallel_config: TrainParallelConfig,
@@ -105,6 +159,7 @@ def build_dp_schedule(
     *,
     global_batch_size: int,
     rollout_indices: list[int],
+    tokens: Sequence[Sequence[int]] | None = None,
     rows_without_gradient: Collection[int] = (),
     score_rows_without_gradient: bool = False,
 ) -> DPSchedule:
@@ -122,10 +177,16 @@ def build_dp_schedule(
     # micro-batch size per step must divide evenly across dp and vpp
     align_to = train_parallel_config.micro_batch_alignment
 
-    max_per_bin = None
     if args.use_dynamic_batch_size:
         assert args.max_tokens_per_gpu is not None
-        max_per_bin = args.max_tokens_per_gpu * cp_size
+        if args.trie_packing:
+            assert tokens is not None and not args.balance_by_flops
+        pack_rows = functools.partial(
+            _pack_dynamic_batches,
+            max_tokens=args.max_tokens_per_gpu * cp_size,
+            tokens=tokens if args.trie_packing else None,
+            pad_multiple=args.data_pad_size_multiplier if args.trie_packing else 1,
+        )
 
     # Rollout can include multiple samples (compaction, subagent, fork, etc.)
     # Samples in the same rollout should be trained in the same step, or dropped together.
@@ -158,7 +219,7 @@ def build_dp_schedule(
     untrained_indices: list[int] = []
 
     step_start = 0
-    for step_i, step_num_rollouts in enumerate(num_rollouts):
+    for step_num_rollouts in num_rollouts:
         picked_rollouts = rollout_ids[step_start : step_start + step_num_rollouts]
         step_start += step_num_rollouts
         sample_indices = [pos for rid in picked_rollouts for pos in rollout_id_to_sample_index[rid]]
@@ -177,30 +238,11 @@ def build_dp_schedule(
             f"each step needs at least one sample per rank."
         )
 
-        balance_by_flops = args.balance_by_flops
-        # Shared by FLOPs-balanced packing and FLOPs-balanced distribution below.
-        workloads = _calculate_workloads(step_lengths, args) if balance_by_flops else None
         if args.use_dynamic_batch_size:
-            # Pack under the token budget: first-fit, or FLOPs-balanced partitions under
-            # --balance-by-flops (which does not enforce the token cap per micro-batch).
-            if balance_by_flops:
-                total_tokens = sum(step_lengths)
-                micro_batch_count = max(1, (total_tokens + max_per_bin - 1) // max_per_bin)
-                if micro_batch_count >= len(step_lengths):
-                    step_micro_batches = [[i] for i in range(len(step_lengths))]
-                else:
-                    step_micro_batches = get_seqlen_balanced_partitions(workloads, micro_batch_count, equal_size=False)
-            else:
-                step_micro_batches = first_fit_decreasing_pack(step_lengths, max_per_bin)
-            # Grow the micro-batch count to a multiple of align_to by splitting multi-sample micro-batches.
-            target = max((len(step_micro_batches) + align_to - 1) // align_to * align_to, align_to)
-            if target != len(step_micro_batches):
-                expand_bins_by_splitting(step_micro_batches, target, step_lengths)
-                assert len(step_micro_batches) == target, (
-                    f"dynamic path: could only produce {len(step_micro_batches)} micro-batches after maximal "
-                    f"splitting; need {target}. step {step_i} has {len(sample_indices)} samples, below the "
-                    f"alignment threshold ({align_to})."
-                )
+            workloads = _calculate_workloads(step_lengths, args) if args.balance_by_flops else None
+            step_micro_batches, weights = pack_rows(
+                step_lengths, rows=sample_indices, align_to=align_to, workloads=workloads
+            )
         else:
             # Fixed-size chunks of micro_batch_size samples.
             assert args.micro_batch_size is not None
@@ -223,10 +265,8 @@ def build_dp_schedule(
         # Distribute the micro-batches across DP ranks, len(step_micro_batches) / dp_size each: strided
         # round-robin, or Karmarkar-Karp on micro-batch weights (tokens under --balance-data,
         # FLOPs under --balance-by-flops).
-        if args.balance_data or balance_by_flops:
-            if balance_by_flops:
-                weights = [sum(workloads[i] for i in micro_batch) for micro_batch in step_micro_batches]
-            else:
+        if args.balance_data or args.balance_by_flops:
+            if not args.use_dynamic_batch_size:
                 weights = [sum(step_lengths[i] for i in micro_batch) for micro_batch in step_micro_batches]
             rank_micro_batch_ids = get_seqlen_balanced_partitions(weights, dp_size, equal_size=True)
         else:
@@ -244,12 +284,8 @@ def build_dp_schedule(
         # rows that each fill a micro-batch give every rank the same count only in multiples of dp_size
         untrained_indices = untrained_indices[: len(untrained_indices) // dp_size * dp_size]
         lengths = [total_lengths[i] for i in untrained_indices]
-        score_micro_batches = first_fit_decreasing_pack(lengths, max_per_bin)
-        target = max((len(score_micro_batches) + dp_size - 1) // dp_size * dp_size, dp_size)
-        expand_bins_by_splitting(score_micro_batches, target, lengths)
-        assert len(score_micro_batches) == target, f"{len(untrained_indices)} rows cannot fill {target} micro-batches"
-        num_score_only_microbatches = target // dp_size
-        weights = [sum(lengths[i] for i in micro_batch) for micro_batch in score_micro_batches]
+        score_micro_batches, weights = pack_rows(lengths, rows=untrained_indices, align_to=dp_size)
+        num_score_only_microbatches = len(score_micro_batches) // dp_size
         for rank, micro_batch_ids in enumerate(get_seqlen_balanced_partitions(weights, dp_size, equal_size=True)):
             for k in micro_batch_ids:
                 local_start = len(partitions[rank])
