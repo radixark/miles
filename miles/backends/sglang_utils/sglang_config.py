@@ -317,6 +317,16 @@ class SglangConfig(FrozenStrictBaseModel):
     def get_value(self, name: str, group: ServerGroupConfig) -> Any:
         return group.overrides.get(name, self.base_args[name])
 
+    def _actor_group_args(self) -> list[dict[str, Any]]:
+        groups = [
+            self.base_args | group.overrides
+            for model in self.models
+            if model.update_weights
+            for group in model.server_groups
+            if group.worker_type != WorkerType.PLACEHOLDER
+        ]
+        return groups or [self.base_args]
+
     def values(self, name: str) -> list[Any]:
         """Effective values of ``name`` across all non-placeholder server groups (or base_args if none)."""
         groups = [
@@ -325,18 +335,17 @@ class SglangConfig(FrozenStrictBaseModel):
             for group in model.server_groups
             if group.worker_type != WorkerType.PLACEHOLDER
         ]
-        return [g[name] for g in (groups or [self.base_args])]
+        dicts = groups or [self.base_args]
+        if any(name not in g for g in dicts):
+            raise AttributeError(f"No common field {name!r}")
+        return [g[name] for g in dicts]
 
     def actor_values(self, name: str) -> list[Any]:
         """Effective values of ``name`` across all updatable actor server groups (or base_args if none)."""
-        groups = [
-            self.base_args | group.overrides
-            for model in self.models
-            if model.update_weights
-            for group in model.server_groups
-            if group.worker_type != WorkerType.PLACEHOLDER
-        ]
-        return [g[name] for g in (groups or [self.base_args])]
+        dicts = self._actor_group_args()
+        if any(name not in g for g in dicts):
+            raise AttributeError(f"No common field {name!r}")
+        return [g[name] for g in dicts]
 
     def common_value(self, name: str) -> Any:
         values = [

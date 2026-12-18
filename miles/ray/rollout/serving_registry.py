@@ -39,6 +39,8 @@ class SGLangServingRegistry:
     api_key: str | None = field(default=None, repr=False)
 
     def for_worker(self, *, worker_name: str, api_key: str | None) -> "SGLangServingRegistry":
+        if api_key == self.api_key:
+            return self
         return SGLangServingRegistry(client=self.client, api_key=api_key)
 
     async def register(
@@ -49,12 +51,14 @@ class SGLangServingRegistry:
         bootstrap_port: int | None,
         weight_version: str | None = None
     ) -> None:
-        await self.client.add_worker(
+        kwargs: dict[str, object] = dict(
             worker_url=worker_url,
             worker_type=worker_type,
             bootstrap_port=bootstrap_port,
-            api_key=self.api_key,
         )
+        if self.api_key is not None:
+            kwargs["api_key"] = self.api_key
+        await self.client.add_worker(**kwargs)
 
     async def unregister(self, *, worker_url: str) -> None:
         await self.client.remove_worker(worker_url=worker_url)
