@@ -45,6 +45,8 @@ class TorchtitanArgs(FSDPArgs):
     # with --optimizer-cpu-offload: fp32 params and grads stay on the device and only the AdamW update runs on the host,
     # one grad copy down and one param copy up per step (host_adamw.py); without it they live on the host too
     titan_params_on_device: bool = False
+    # NaN-fill the params that have a param_init instead of their random init; the load must overwrite them (checked)
+    titan_nan_param_init: bool = False
 
 
 def build_torchtitan_parser(extra_args_provider=None):
@@ -152,6 +154,10 @@ def validate_torchtitan_args(args) -> None:
                 f"--stream-optimizer-state-moment-dtype {args.stream_optimizer_state_moment_dtype} is unsupported"
             )
     if is_lora_enabled(args):
+        if args.titan_nan_param_init:
+            raise ValueError(
+                "--titan-nan-param-init needs every param from the checkpoint; LoRA adapters keep their init"
+            )
         _validate_lora_args(args)
     validate_response_layout_args(args)
 
