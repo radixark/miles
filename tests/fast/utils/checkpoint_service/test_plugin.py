@@ -496,13 +496,20 @@ def test_an_old_manifest_without_rollout_state_cannot_resume_or_upload(tmp_path)
     assert not store.objects
 
 
-def test_a_corrupt_adapter_index_does_not_block_a_later_milestone(tmp_path):
+@pytest.mark.parametrize("damage", ["invalid_pickle", "missing_module"])
+def test_a_corrupt_adapter_index_does_not_block_a_later_milestone(tmp_path, damage):
     adapter, _ = _commit_adapter(tmp_path, 0)
     index = adapter / "adapter_state/.metadata"
-    index.write_bytes(b"!" * index.stat().st_size)  # passes the inventory size check
+    # Keep the file size unchanged so both cases reach the index reader.
+    if damage == "missing_module":
+        index.write_bytes(index.read_bytes().replace(b"torch.distributed", b"vorch.distributed", 1))
+    else:
+        index.write_bytes(b"!" * index.stat().st_size)
     _commit_adapter(tmp_path, 1)
-    with pytest.raises(ValueError, match="Malformed adapter checkpoint index"):
+    with pytest.raises(ValueError, match="Malformed adapter checkpoint index") as error:
         prepare_args(_validation_args(lora_adapter_path=str(tmp_path), ckpt_step=0))
+    if damage == "missing_module":
+        assert isinstance(error.value.__cause__, ModuleNotFoundError)
 
     store = FakeObjectStore()
     uploader, _ = make_uploader(tmp_path, store, keep_every=1)

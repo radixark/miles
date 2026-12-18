@@ -226,7 +226,16 @@ def adapter_shard_sizes(directory: Path) -> dict[str, int]:
         for record in metadata.storage_data.values():
             path = record.relative_path
             sizes[path] = max(sizes.get(path, 0), record.offset + record.length)
-    except (UnpicklingError, EOFError, AttributeError, TypeError, ValueError, OverflowError, IndexError) as error:
+    except (
+        UnpicklingError,
+        EOFError,
+        ImportError,
+        AttributeError,
+        TypeError,
+        ValueError,
+        OverflowError,
+        IndexError,
+    ) as error:
         # Bad metadata belongs to one step. Storage errors still reach the uploader's retry policy.
         raise AdapterSourceError(f"Malformed adapter checkpoint index in {directory}") from error
     if not sizes:
