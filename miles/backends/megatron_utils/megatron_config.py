@@ -424,6 +424,8 @@ def _apply_critical_derived_overrides(ans: Namespace, *, base: Namespace, traine
         ans.tokenizer_model = ans.hf_checkpoint
     if "mtp_num_layers" in trainer.overrides:
         resolve_mtp_num_layers(ans)
+    if "min_lr" in trainer.overrides:
+        assert_valid_mtp_lr(ans)
     _resolve_moe_permute_fusion(ans, trainer=trainer)
 
 
@@ -458,6 +460,18 @@ def resolve_mtp_num_layers(args: Namespace) -> None:
         )
     # None, not 0: Megatron treats any non-None value as an MTP model, e.g. in its overlap_moe_expert_parallel_comm check
     args.mtp_num_layers = None
+
+
+def assert_valid_mtp_lr(args: Namespace) -> None:
+    """--mtp-lr is the max_lr of the MTP param groups, so it obeys the bounds Megatron's scheduler puts on --lr."""
+    if args.mtp_lr is None:
+        return
+    assert args.enable_mtp_training, "--mtp-lr needs --enable-mtp-training"
+    # Megatron warms every group up from --lr-warmup-init and decays it to --min-lr; a lower peak would run backwards.
+    assert args.mtp_lr >= max(args.min_lr, args.lr_warmup_init), (
+        f"--mtp-lr {args.mtp_lr} must be at least --min-lr {args.min_lr} "
+        f"and --lr-warmup-init {args.lr_warmup_init}"
+    )
 
 
 # ---------------------------- checkpoint dirs -----------------------------
