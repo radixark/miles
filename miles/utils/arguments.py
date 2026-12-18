@@ -1274,7 +1274,6 @@ def _apply_custom_config(args, data: dict) -> None:
 
 
 _UNSUPPORTED_PD_TRANSFER_MODES: dict[str, str] = {
-    "p2p": "P2P weight transfer mode has not been tested when PD is enabled.",
     "disk-delta": "Disk-delta weight transfer mode has not been tested when PD is enabled.",
     "tpu-sync": "tpu-sync weight transfer does not support PD yet.",
     "ici": "ICI weight transfer does not support prefill-decode disaggregation.",
@@ -1307,6 +1306,11 @@ def _check_pd_transfer_mode(args, *, sglang: SglangConfig | None = None) -> None
         return
     if (message := _UNSUPPORTED_PD_TRANSFER_MODES.get(args.update_weight_transfer_mode)) is not None:
         raise AssertionError(message)
+    if args.indep_dp and supports_partial_target_weight_update(args):
+        raise AssertionError(
+            "--indep-dp (including train fault tolerance) is not supported with disaggregated PD partial-target "
+            "weight updates: independent trainer cells lack cross-cell Prefill-before-Decode pause/resume coordination."
+        )
 
 
 def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) -> None:

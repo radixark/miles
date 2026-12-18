@@ -5537,6 +5537,7 @@ class TestPdWeightUpdateValidation:
         base = dict(
             prefill_num_servers=None,
             rollout_external_router_pd=False,
+            indep_dp=False,
             rollout_routed_expert_format=None,
             update_weight_transfer_mode="broadcast_packed",
             hf_checkpoint=None,
@@ -5552,12 +5553,17 @@ class TestPdWeightUpdateValidation:
         assert is_pd_disaggregation_enabled(self._ns(rollout_external_router_pd=True))
         assert is_pd_disaggregation_enabled(self._ns(), sglang=self._make_pd_sglang())
 
-    @pytest.mark.parametrize("mode", ["p2p", "disk-delta", "tpu-sync", "ici", "http-lora"])
+    @pytest.mark.parametrize("mode", ["disk-delta", "tpu-sync", "ici", "http-lora"])
     def test_unsupported_transfer_modes_with_pd_sglang_config_fail_loud(self, mode: str) -> None:
         from miles.utils.arguments import _check_pd_weight_update_args
 
         with pytest.raises(AssertionError):
             _check_pd_weight_update_args(self._ns(update_weight_transfer_mode=mode), sglang=self._make_pd_sglang())
+
+    def test_p2p_with_pd_sglang_config_is_accepted(self) -> None:
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        _check_pd_weight_update_args(self._ns(update_weight_transfer_mode="p2p"), sglang=self._make_pd_sglang())
 
     def test_heterogeneous_fp8_moe_scale_formats_fail_loud_in_pd(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from miles.backends.megatron_utils import sglang as megatron_sglang_module
@@ -5626,6 +5632,71 @@ class TestPdWeightUpdateValidation:
         assert is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang)
         assert not is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang, weight_updates_only=True)
         _check_pd_weight_update_args(args, sglang=frozen_pd_sglang)
+
+    def test_indep_dp_with_pd_p2p_fails_loud(self) -> None:
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        args = self._ns(
+            update_weight_transfer_mode="p2p",
+            indep_dp=True,
+            colocate=False,
+            custom_weight_transfer_protocol_path=None,
+        )
+        with pytest.raises(AssertionError, match="--indep-dp"):
+            _check_pd_weight_update_args(args, sglang=self._make_pd_sglang())
+
+    def test_snapshot_eval_pd_does_not_block_indep_dp_for_non_pd_actor(self) -> None:
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+        from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        eval_pd_sglang = SglangConfig(
+            models=[
+                ModelConfig(
+                    name="default",
+                    model_path=None,
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.REGULAR,
+                            num_gpus_per_engine=4,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={},
+                        )
+                    ],
+                    update_weights=True,
+                ),
+                ModelConfig(
+                    name="eval",
+                    model_path="/eval-ckpt",
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.PREFILL,
+                            num_gpus_per_engine=2,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={},
+                        ),
+                        ServerGroupConfig(
+                            worker_type=WorkerType.DECODE,
+                            num_gpus_per_engine=2,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={},
+                        ),
+                    ],
+                    update_weights=False,
+                ),
+            ],
+            base_args={"moe_runner_backend": "auto", "moe_a2a_backend": "none", "quantization": None},
+        )
+        args = self._ns(
+            update_weight_transfer_mode="p2p",
+            indep_dp=True,
+            colocate=False,
+            custom_weight_transfer_protocol_path=None,
+        )
+        _check_pd_weight_update_args(args, sglang=eval_pd_sglang)
 
     @pytest.mark.parametrize(
         "quant_cli,hf_cfg,routed_expert_format,cuda_avail,deepgemm_ue8m0,should_raise",

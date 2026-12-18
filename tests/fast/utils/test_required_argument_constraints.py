@@ -39,7 +39,7 @@ class TestRequiredArgumentConstraints:
 
         assert args.balance_by_flops and args.use_dynamic_batch_size
 
-    @pytest.mark.parametrize("transfer", ["p2p", "disk-delta"])
+    @pytest.mark.parametrize("transfer", ["disk-delta"])
     def test_partial_weight_transfers_reject_disaggregated_prefill_before_storage_setup(self, transfer: str) -> None:
         """Unsupported PD transfers fail on topology before disk paths or checkpoint assets are accessed."""
         args = _parse_megatron_args(["--update-weight-transfer-mode", transfer, "--prefill-num-servers", "1"])
