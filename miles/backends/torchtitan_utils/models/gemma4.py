@@ -9,6 +9,7 @@ from torch.utils.checkpoint import checkpoint
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.base.module import Module
 from torchtitan.models.base.state_dict_adapter import StateDictAdapter
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.gemma4.modeling_gemma4 import (
     Gemma4RMSNorm,
     Gemma4TextConfig,
@@ -181,8 +182,6 @@ def build_model_config(
     validate_text_config(text, seq_len, {"sliding_attention", "full_attention"})
     text._attn_implementation = "eager"
     if current_platform.tile_gemma_attention and not text.attention_dropout:
-        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-
         ALL_ATTENTION_FUNCTIONS.register("miles_tpu_packed", _packed_attention)
         text._attn_implementation = "miles_tpu_packed"
     return GemmaDecoder.Config(
