@@ -333,8 +333,12 @@ class UpdateWeightP2P(WeightTransferProtocol):
         """Discover per-engine layout keys and compute rank assignments so heterogeneous PD engines
         never merge into one ModelReplica. In multi-rank runs, rank 0 queries once concurrently and
         broadcasts raw /server_info and errored indices so every trainer rank plans identically."""
-        if not engine_cell_ids or not engine_gpu_counts:
+        if not engine_cell_ids:
             return {}, []
+        assert engine_gpu_counts is not None and len(engine_gpu_counts) == len(engine_cell_ids), (
+            f"[P2P-Shared] got {0 if engine_gpu_counts is None else len(engine_gpu_counts)} gpu counts "
+            f"for {len(engine_cell_ids)} rollout engines"
+        )
         is_distributed = dist.is_initialized() and dist.get_world_size(group=get_gloo_group()) > 1
         if is_distributed:
             server_args_by_ind, layout_keys = self._broadcast_engine_layout_keys(engine_cell_ids, engine_gpu_counts)
