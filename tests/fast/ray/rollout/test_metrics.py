@@ -346,6 +346,30 @@ class TestComputeSpecMetrics:
             "spec_accept_length": pytest.approx(5 / 2),
         }
 
+    def test_no_speculation_counters_means_no_acceptance_metrics(self):
+        args = make_args(sglang_speculative_algorithm="EAGLE")
+        samples = make_samples_grouped(1, 2)
+        assert _compute_spec_metrics(args, samples, evaluation=True) == {}
+        assert _compute_spec_metrics(args, samples) == {"spec_accept_rate": 0.0, "spec_accept_length": 0.0}
+
+    def test_external_eval_counters_do_not_require_a_local_speculative_engine(self):
+        args = make_args(sglang_speculative_algorithm=None)
+        sample = make_sample()
+        sample.update_from_meta_info(
+            args,
+            {
+                "spec_num_correct_drafts": 1,
+                "spec_num_proposed_drafts": 4,
+                "spec_verify_ct": 2,
+                "completion_tokens": 6,
+                "finish_reason": {"type": "stop"},
+            },
+        )
+        assert _compute_spec_metrics(args, [sample], evaluation=True) == {
+            "spec_accept_rate": 0.25,
+            "spec_accept_length": 3.0,
+        }
+
     def test_eval_spec_metrics_preserved_when_actor_disables_speculation(self):
         from miles.backends.sglang_utils.sglang_api_client import WorkerType
         from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig

@@ -168,6 +168,22 @@ class TestAbort:
 
 
 class TestGenerationStateReuse:
+    def test_dp_counts_pair_settings_within_each_actor_group(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(sglang_rollout.SingletonMeta, "_instances", {})
+        monkeypatch.setattr(sglang_rollout, "load_tokenizer", lambda *args, **kwargs: object())
+        monkeypatch.setattr(sglang_rollout, "load_processor", lambda *args, **kwargs: None)
+        args = resolve_parse_boundary_configs(
+            Namespace(**(parser_defaults() | {"rollout_num_gpus": 1, "ci_test": False}))
+        )
+        model = args.sglang.models[0]
+        groups = [
+            model.server_groups[0].model_copy(update={"overrides": {"dp_size": dp, "attn_dp_size": attn_dp}})
+            for dp, attn_dp in [(2, 1), (1, 4)]
+        ]
+        args.sglang = args.sglang.model_copy(update={"models": [model.model_copy(update={"server_groups": groups})]})
+
+        assert sglang_rollout.GenerateState(args).dp_counts == [0] * 4
+
     def test_changed_configuration_is_rejected_without_replacing_the_active_state(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

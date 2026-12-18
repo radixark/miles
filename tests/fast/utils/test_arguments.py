@@ -5770,8 +5770,10 @@ class TestPdWeightUpdateValidation:
         with pytest.raises(OSError, match="missing config.json"):
             _check_pd_weight_update_args(self._ns(hf_checkpoint="/broken/ckpt"), sglang=sglang)
 
-    def test_replay_load_format_checks_every_actor_group(self) -> None:
+    def test_replay_load_format_checks_every_actor_group(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from miles.utils.arguments import _check_weight_update_replay_load_format
+
+        monkeypatch.delenv("MILES_SGLANG_DUMMY_LOAD", raising=False)
 
         args = argparse.Namespace(check_weight_update_replay_dir="/tmp/replay")
         ok_sglang = self._make_pd_sglang(
@@ -5785,12 +5787,22 @@ class TestPdWeightUpdateValidation:
         with pytest.raises(ValueError, match="dummy"):
             _check_weight_update_replay_load_format(args, sglang=bad_sglang)
 
-    def test_custom_config_check_weight_update_selector_is_not_overwritten_during_full_parse(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    def test_tpu_sync_rejects_a_speculative_actor_even_with_an_explicit_selector(self):
+        from miles.utils.arguments import _resolve_speculative_weight_update_args
+
+        args = self._ns(
+            update_weight_transfer_mode="tpu-sync", enable_mtp_training=False, check_weight_update_selector="target"
+        )
+        with pytest.raises(AssertionError, match="does not support speculative decoding"):
+            _resolve_speculative_weight_update_args(args, speculative_algorithm="EAGLE")
+
+    @pytest.mark.parametrize("explicit_selector, expected", [(None, "target"), ("all", "all")])
+    def test_full_parse_resolves_actor_selector_unless_explicit(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, explicit_selector: str | None, expected: str
     ) -> None:
-        """A selector pinned in --custom-config-path YAML must survive SglangConfig resolution."""
+        """A decode override changes the default selector but cannot replace an explicit selection."""
         custom_yaml = tmp_path / "custom.yaml"
-        custom_yaml.write_text("check_weight_update_selector: target\n")
+        custom_yaml.write_text(f"check_weight_update_selector: {explicit_selector}\n" if explicit_selector else "{}\n")
         sglang_yaml = tmp_path / "pd.yaml"
         sglang_yaml.write_text(
             "sglang:\n"
@@ -5802,6 +5814,7 @@ class TestPdWeightUpdateValidation:
             "      - worker_type: decode\n"
             "        num_gpus: 1\n"
             "        num_gpus_per_engine: 1\n"
+            "        overrides: {speculative_algorithm: EAGLE}\n"
         )
         ckpt_dir = tmp_path / "ckpt"
         ckpt_dir.mkdir()
@@ -5838,4 +5851,4 @@ class TestPdWeightUpdateValidation:
             ],
         )
         config, _ = parse_args_and_get_parser()
-        assert config.check_weight_update_selector == "target"
+        assert config.check_weight_update_selector == expected

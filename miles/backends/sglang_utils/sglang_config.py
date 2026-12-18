@@ -317,6 +317,17 @@ class SglangConfig(FrozenStrictBaseModel):
     def get_value(self, name: str, group: ServerGroupConfig) -> Any:
         return group.overrides.get(name, self.base_args[name])
 
+    def requires_prefill_weight_versions(self, model_id: str | None) -> bool:
+        """A sample identifies its model, but not which of its prompt workers served it."""
+        prompt_groups = [
+            self.base_args | group.overrides
+            for model in self.models
+            if model.update_weights and (model_id is None or model.name == model_id)
+            for group in model.server_groups
+            if group.worker_type in (WorkerType.PREFILL, WorkerType.REGULAR)
+        ]
+        return _list_of_dicts_get(prompt_groups or [self.base_args], "enable_prefill_weight_versions")
+
     def _all_group_args(self) -> list[dict[str, Any]]:
         groups = [
             self.base_args | group.overrides
@@ -361,6 +372,17 @@ class SglangConfig(FrozenStrictBaseModel):
         (``--debug-train-only``) the base args stand in.
         """
         return _list_of_dicts_get(self._actor_group_args(), name)
+
+    def model_speculative_algorithm(self, name: str | None = None) -> str | None:
+        """Sessions use the primary router (model 0). Dedicated eval updates select the eval model."""
+        if not self.models:
+            return self.base_args["speculative_algorithm"]
+        model = self.models[0] if name is None else next(model for model in self.models if model.name == name)
+        for group in model.server_groups:
+            if group.worker_type in (WorkerType.REGULAR, WorkerType.DECODE):
+                if algorithm := self.get_value("speculative_algorithm", group):
+                    return algorithm
+        return None
 
     def actor_speculative_algorithm(self) -> str | None:
         """Effective speculative decoding algorithm for actor engines, or None when none enables it."""
