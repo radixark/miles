@@ -358,6 +358,12 @@ class TestPdOrderedPauseResume:
         from miles.backends.training_utils.weight_update.session import maybe_resume_engines
 
         decode_resumed = False
+        slow_finished = threading.Event()
+
+        class _SlowPrefillClient:
+            async def continue_generation(self):
+                await asyncio.sleep(0.02)
+                slow_finished.set()
 
         class _FailingPrefillClient:
             async def continue_generation(self) -> dict[str, bool]:
@@ -366,6 +372,7 @@ class TestPdOrderedPauseResume:
         class _HealthyDecodeClient:
             async def continue_generation(self) -> dict[str, bool]:
                 nonlocal decode_resumed
+                assert slow_finished.is_set()
                 decode_resumed = True
                 return {"success": True}
 
@@ -382,6 +389,9 @@ class TestPdOrderedPauseResume:
             ),
             _RolloutCellUpdater(
                 args=args, cell_id="cell-p", api_client=_FailingPrefillClient(), worker_type=WorkerType.PREFILL
+            ),
+            _RolloutCellUpdater(
+                args=args, cell_id="cell-slow", api_client=_SlowPrefillClient(), worker_type=WorkerType.PREFILL
             ),
         ]
 
