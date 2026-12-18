@@ -94,7 +94,7 @@ def repository(tmp_path):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
 
-    git("init", "-q")
+    git("init", "-q", "-b", "main")
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.invalid")
     files = [

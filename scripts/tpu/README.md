@@ -123,6 +123,9 @@ parallelism only. Keep Qwen4's frozen n-gram shards and their index on every tra
 entry uses the native expert count. The table describes model construction and weight mapping. Size the
 training and rollout jobs separately for a full checkpoint. The smoke recipes below use reduced models.
 
+For DeepSeek V4 Flash, set `--seq-length 4096` or less. The pinned TorchTitan flavor limits the sequence
+to 4,096 tokens. Keep the combined prompt and response budget within that limit.
+
 ### Pruned policies on two hosts
 
 Use two v7x hosts in the same 2x2x2 slice with the patched image from `docker/Dockerfile.tpu`.

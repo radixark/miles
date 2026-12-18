@@ -475,8 +475,10 @@ class _CommandActorManager(_BaseActorManager[BaseCommandSpec]):
         return self._compute_launch_of(CommandActor)
 
     async def post_setup(self) -> None:
+        launch_context = self.launch_context
         ctx = LaunchCommandContext(
-            **dict(self.launch_context),
+            **dict(launch_context),
+            cell_index_in_command=str(launch_context.cell_index),
             scaling=self.manager.scaling,
             self_addrs={
                 **self.self_addrs,
