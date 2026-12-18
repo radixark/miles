@@ -5,6 +5,7 @@ import os
 from argparse import Namespace
 from typing import TYPE_CHECKING
 
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sampling
 
 if TYPE_CHECKING:
@@ -51,13 +52,21 @@ def validate_score_centering_args(args: Namespace, *, sglang: "SglangConfig | No
             args.sglang_speculative_accept_threshold_acc,
         )
     else:
-        for algorithm, single, acc in zip(
-            sglang.actor_values("speculative_algorithm"),
-            sglang.actor_values("speculative_accept_threshold_single"),
-            sglang.actor_values("speculative_accept_threshold_acc"),
-            strict=True,
-        ):
-            _validate_speculation(algorithm, single, acc)
+        # The default generator routes to the first model even if its weights are frozen.
+        groups = [
+            group.overrides
+            for index, model in enumerate(sglang.models)
+            if index == 0 or model.update_weights
+            for group in model.server_groups
+            if group.worker_type in (WorkerType.REGULAR, WorkerType.DECODE)
+        ]
+        for overrides in groups or [{}]:
+            settings = sglang.base_args | overrides
+            _validate_speculation(
+                settings["speculative_algorithm"],
+                settings["speculative_accept_threshold_single"],
+                settings["speculative_accept_threshold_acc"],
+            )
     if os.environ.get("SGLANG_RETURN_ORIGINAL_LOGPROB", "").lower() in ("1", "true"):
         raise ValueError("Score centering requires SGLANG_RETURN_ORIGINAL_LOGPROB=0 on rollout servers")
 

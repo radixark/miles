@@ -134,6 +134,17 @@ class TestConnect:
         assert protocol.is_sender is True
         dist_mock.new_group.assert_not_called()
 
+    def test_placeholder_still_sends_to_remote_receivers_when_it_owns_the_broadcast(self) -> None:
+        engines = [MagicMock(name=f"engine{i}") for i in range(4)]
+        protocol = self._make_protocol()
+        self._connect(protocol, engines, rank=4, tp_rank=0)
+
+        assert protocol._ipc_gather_group is None
+        assert protocol.is_sender is True
+        with patch(f"{_TENSOR_MODULE}.update_weights_from_distributed", return_value=[]) as send:
+            protocol.send_bucket([])
+        send.assert_called_once_with("miles", protocol._model_update_groups, engines[3:], [], selector="all")
+
     def test_connect_clears_ipc_state_for_a_placeholder_rank(self) -> None:
         """A reserved GPU slot that no engine covers drops its stale gather group, or it would enter a collective nobody else joins."""
         engines = [MagicMock(name=f"engine{i}") for i in range(4)]
