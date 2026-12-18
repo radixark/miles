@@ -308,6 +308,5 @@ def _validate_true_on_policy_args(args) -> None:
         raise ValueError("--true-on-policy-mode does not cover --titan-fp8-recipe")
     if args.use_routing_replay or args.use_rollout_routing_replay:
         raise ValueError(
-            "--true-on-policy-mode reruns the engine's routing for the MoE value, so routing replay would reach only "
-            "the gradient; drop the routing replay flags"
+            "--true-on-policy-mode uses the engine's routing for both MoE passes. Drop the routing replay flags"
         )
