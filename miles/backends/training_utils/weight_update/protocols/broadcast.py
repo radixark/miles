@@ -26,6 +26,8 @@ class UpdateWeightFromDistributed(WeightTransferProtocol):
     only DP=TP=0 broadcasts. Non-expert (TP) and expert (EP) params separate.
     """
 
+    joins_engine_group = True
+
     supports_lora = True
 
     def __init__(self, args: Namespace) -> None:
