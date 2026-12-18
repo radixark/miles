@@ -247,3 +247,41 @@ class TestVerifyEngineVersion:
         with pytest.raises(ConnectionError, match="prefill down"):
             updater.verify_engine_version([_FailingEngine(), _HangingEngine()], weight_version=1)
         assert cancelled is True
+
+    def test_verify_engine_version_timeout_lets_slow_peer_finish_async_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cleanup_done = False
+        double_cancelled = False
+
+        class _FastCancelEngine:
+            server_url = "http://prefill-0:20000"
+
+            async def get_weight_version(self) -> str:
+                await asyncio.sleep(5.0)
+                return "1"
+
+        class _SlowCleanupEngine:
+            server_url = "http://decode-0:20001"
+
+            async def get_weight_version(self) -> str:
+                nonlocal cleanup_done, double_cancelled
+                try:
+                    await asyncio.sleep(5.0)
+                    return "1"
+                finally:
+                    try:
+                        await asyncio.sleep(0.05)
+                        cleanup_done = True
+                    except asyncio.CancelledError:
+                        double_cancelled = True
+                        raise
+
+        monkeypatch.setattr(updater_module.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(updater_module.dist, "get_rank", lambda: 0)
+        updater = self._make_updater(timeout=0.02)
+
+        with pytest.raises(TimeoutError):
+            updater.verify_engine_version([_FastCancelEngine(), _SlowCleanupEngine()], weight_version=1)
+        assert cleanup_done is True
+        assert double_cancelled is False
