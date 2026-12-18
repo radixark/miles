@@ -236,6 +236,8 @@ class V41Policy(DeepSeekV4Model):
         super().__init__(config)
         self.hc_head = nn.Identity()
         self._source = config
+        # Engram lookup, pair compression, per-token compression and reuse each guard the same forward.
+        self.compiled_block_variants = len(config.layers)
 
     def init_states(self, **kwargs):
         # DCP scans even the CPU-only Engram scale when reading safetensors metadata.

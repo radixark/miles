@@ -118,7 +118,8 @@ def test_v41_mix_preserves_a_suppressed_column_and_finite_gradients():
     assert torch.isfinite(torch.autograd.grad(matrix[0, 3, 3], bias)[0]).all()
 
 
-def test_v41_compiled_blocks_use_clamped_experts_and_out_of_place_gradients():
+@pytest.fixture
+def v41_policy():
     from types import SimpleNamespace
 
     from torchtitan.config.parallelism import ParallelismConfig
@@ -135,8 +136,29 @@ def test_v41_compiled_blocks_use_clamped_experts_and_out_of_place_gradients():
     )
     _prepare_blocks_for_compile(cfg)
     with torch.device("meta"):
-        layers = [spec.build() for spec in cfg.layers]
-    for layer in layers:
+        return cfg.build()
+
+
+def test_v41_reserves_graphs_for_reference_scoring_actor_scoring_and_training(v41_policy, monkeypatch):
+    from types import SimpleNamespace
+
+    from miles import platforms
+    from miles.backends.torchtitan_utils.trainer import TitanTrainer
+
+    monkeypatch.setattr(platforms.current_platform, "dynamic_shapes", False)
+    trainer = SimpleNamespace(
+        config=SimpleNamespace(true_on_policy=False),
+        parallelism=SimpleNamespace(ep_enabled=False),
+        model_parts=[v41_policy],
+    )
+    with torch._dynamo.config.patch(recompile_limit=8):
+        TitanTrainer.configure_fixed_shape_compile(trainer, num_passes=3)
+        assert torch._dynamo.config.recompile_limit == 3 * len(v41_policy.layers)
+
+
+def test_v41_compiled_blocks_use_clamped_experts_and_out_of_place_gradients(v41_policy):
+    v41 = _model_package("deepseek_v41_flash")
+    for layer in v41_policy.layers.values():
         for experts in (layer.feed_forward.routed_experts, layer.feed_forward.shared_experts):
             gate_up = torch.tensor([[12.0], [-13.0]], requires_grad=True)
             value = experts.activation_fn(gate_up)
