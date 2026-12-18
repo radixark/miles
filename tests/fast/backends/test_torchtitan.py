@@ -862,6 +862,90 @@ def test_gated_delta_layers_get_the_tpu_gated_delta_and_attention_layers_tpu_fla
     assert set(inner) == {TpuGatedDeltaInnerAttention.Config, TpuFlashInnerAttention.Config}
 
 
+@pytest.mark.parametrize("tpu", [True, False], ids=["tpu", "gpu"])
+def test_gpt_oss_grouped_linears_use_static_bias_only_on_tpu(request, tpu):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.gpt_oss.moe import GptOssGroupedLinear
+
+    from miles.backends.torchtitan_utils.config import build_model_config
+    from miles.backends.torchtitan_utils.models.gpt_oss.gpt_oss_moe import TpuGptOssGroupedLinear
+
+    if tpu:
+        request.getfixturevalue("on_tpu")
+    model = build_model_config(
+        _config_args(titan_model_name="gpt_oss", titan_model_flavor="debugmodel"), parallelism=ParallelismConfig()
+    )
+    expected = TpuGptOssGroupedLinear if tpu else GptOssGroupedLinear
+    with torch.device("meta"):
+        for layer in model.layers:
+            experts = layer.feed_forward.routed_experts
+            for config in (experts.w13, experts.w2):
+                linear = config.build()
+                assert type(linear) is expected
+                assert linear.bias.shape == linear.weight.shape[:-1]
+
+
+@pytest.mark.parametrize("offsets, rows", [([2, 2, 5], 7), ([0, 0, 0], 4), ([1, 3, 5], 5)])
+def test_gpt_oss_static_bias_matches_torchtitan_forward_and_backward(offsets, rows):
+    pytest.importorskip("torchtitan")
+    from torchtitan.models.gpt_oss.moe import GptOssGroupedLinear
+
+    from miles.backends.torchtitan_utils.models.gpt_oss.gpt_oss_moe import TpuGptOssGroupedLinear
+
+    bias = torch.arange(12.0).reshape(3, 4).requires_grad_()
+    ends = torch.tensor(offsets, dtype=torch.int32)
+    expected = GptOssGroupedLinear._expand_grouped_bias(bias, ends, rows)
+    actual = TpuGptOssGroupedLinear._expand_grouped_bias(bias, ends, rows)
+    torch.testing.assert_close(actual, expected)
+    grad = torch.arange(actual.numel()).reshape_as(actual).float()
+    torch.testing.assert_close(torch.autograd.grad(actual, bias, grad), torch.autograd.grad(expected, bias, grad))
+
+
+def test_gpt_oss_tpu_sinks_follow_the_local_query_heads(rank_1_of_4_mesh):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.gpt_oss import build_model_config
+
+    from miles.backends.torchtitan_utils.config import _local_attention_sinks
+
+    attention = build_model_config("debugmodel", parallelism=ParallelismConfig()).layers[0].attention.build()
+    heads = attention.sinks.numel()
+    assert _local_attention_sinks(None, heads) is None
+    assert _local_attention_sinks(attention._apply_sinks, heads) is attention.sinks
+
+    local = torch.arange(heads // 4, dtype=torch.float32)
+    attention.sinks = torch.nn.Parameter(DTensor.from_local(local, rank_1_of_4_mesh, [Shard(0)]))
+    torch.testing.assert_close(_local_attention_sinks(attention._apply_sinks, heads // 4), local)
+    with pytest.raises(AssertionError, match="one sink per local head"):
+        _local_attention_sinks(attention._apply_sinks, heads)
+
+
+def test_tpu_flash_rejects_a_different_transform_with_the_same_name():
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.config import _local_attention_sinks
+
+    class GptOssAttention:
+        def _apply_sinks(self, out, lse):
+            return out
+
+    with pytest.raises(NotImplementedError, match="out_transform"):
+        _local_attention_sinks(GptOssAttention()._apply_sinks, 4)
+
+
+def test_gpt_oss_refuses_ulysses_on_tpu(on_tpu):
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    from miles.backends.torchtitan_utils.config import build_model_config
+
+    with pytest.raises(NotImplementedError, match="sinks are not sharded over CP"):
+        build_model_config(
+            _config_args(titan_model_name="gpt_oss", titan_model_flavor="debugmodel"),
+            parallelism=ParallelismConfig(context_parallel_degree=2),
+        )
+
+
 def test_sliding_window_layers_get_tpu_flash_attention_with_their_window(on_tpu):
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig
@@ -1396,6 +1480,41 @@ def rank_1_of_4_mesh():
         yield init_device_mesh("cpu", (4,))
     finally:
         dist.destroy_process_group()
+
+
+def test_gpt_oss_exports_fused_local_expert_weights_and_biases(monkeypatch, rank_1_of_4_mesh):
+    """The paired engine rank needs both projections and their biases in GPT-OSS checkpoint order."""
+    pytest.importorskip("torchtitan")
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.gpt_oss import build_model_config
+    from torchtitan.models.gpt_oss.state_dict_adapter import GptOssStateDictAdapter
+
+    monkeypatch.setattr(
+        titan_weight_iterator, "current_platform", SimpleNamespace(current_device=lambda: torch.device("cpu"))
+    )
+    adapter = GptOssStateDictAdapter(build_model_config("20b", parallelism=ParallelismConfig()), None)
+    prefix = "layers.1.feed_forward.routed_experts"
+    gate_up = torch.arange(24.0).reshape(2, 2, 2, 3)
+    down = torch.arange(12.0).reshape(2, 3, 2)
+    local = {
+        f"{prefix}.w13.weight": gate_up,
+        f"{prefix}.w13.bias": gate_up[..., 0].contiguous(),
+        f"{prefix}.w2.weight": down,
+        f"{prefix}.w2.bias": down[..., 0].contiguous(),
+    }
+    state = {key: DTensor.from_local(tensor, rank_1_of_4_mesh, [Shard(0)]) for key, tensor in local.items()}
+    hf = "model.layers.1.mlp.experts"
+    expected = {
+        f"{hf}.gate_up_proj": gate_up.permute(0, 3, 2, 1).flatten(2),
+        f"{hf}.gate_up_proj_bias": gate_up[..., 0].transpose(1, 2).flatten(1),
+        f"{hf}.down_proj": down.transpose(1, 2),
+        f"{hf}.down_proj_bias": down[..., 0],
+    }
+    dtypes = {key: torch.bfloat16 for key in expected}
+    exported = dict(
+        titan_weight_iterator._local_experts(adapter, state, list(state), engine_size=4, engine_dtypes=dtypes)
+    )
+    torch.testing.assert_close(exported, {key: tensor.bfloat16() for key, tensor in expected.items()})
 
 
 def test_grouped_experts_go_out_only_under_an_even_split_in_torchtitans_layout(monkeypatch, rank_1_of_4_mesh):

@@ -7,11 +7,12 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
-from types import ModuleType
+from types import MethodType, ModuleType
 
 import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
+from torch.distributed.tensor import DTensor
 from torchtitan.components.optim import AdamW, DistMuon, LRSchedulersContainer, Optim, OptimizersContainer
 from torchtitan.config import TrainingConfig
 from torchtitan.config.configs import DebugConfig
@@ -36,6 +37,7 @@ from torchtitan.models.common.attention.kda import InnerKDA
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE, RoutedExperts
 from torchtitan.models.common.multimodal import MultimodalModel
+from torchtitan.models.gpt_oss.model import GptOssAttention, GptOssModel
 
 from miles import platforms
 from miles.backends.torchtitan_utils import float8, lora
@@ -131,6 +133,19 @@ class _SegmentIdsConfig(InnerAttention.Config):
         )
 
 
+def _local_attention_sinks(out_transform, num_heads: int) -> torch.Tensor | None:
+    if out_transform is None:
+        return None
+    if not isinstance(out_transform, MethodType) or out_transform.__func__ is not GptOssAttention._apply_sinks:
+        raise NotImplementedError("TPU flash attention only supports GptOssAttention._apply_sinks as out_transform")
+
+    sinks = out_transform.__self__.sinks
+    if isinstance(sinks, DTensor):
+        sinks = sinks.to_local()
+    assert sinks.shape == (num_heads,), f"expected one sink per local head ({num_heads},), got {tuple(sinks.shape)}"
+    return sinks
+
+
 class TpuFlashInnerAttention(InnerAttention):
     """torchtitan's inner attention on miles.kernels.tpu, causal or with a sliding window (`window_size` tokens, the
     current one included); its metadata is each token's segment id, shared by the full and sliding-window layers."""
@@ -164,9 +179,11 @@ class TpuFlashInnerAttention(InnerAttention):
         enable_gqa: bool = False,
         out_transform=None,
     ) -> torch.Tensor:
-        if score_mod is not None or out_transform is not None:
-            raise NotImplementedError("the TPU flash attention takes no score_mod or out_transform")
-        return self.packed_attention(q, k, v, attention_metadata, scale=scale)
+        if score_mod is not None:
+            raise NotImplementedError("the TPU flash attention takes no score_mod")
+        return self.packed_attention(
+            q, k, v, attention_metadata, sinks=_local_attention_sinks(out_transform, q.shape[1]), scale=scale
+        )
 
 
 class NeuronFlashInnerAttention(InnerAttention):
@@ -246,6 +263,10 @@ def _cp_all_to_all(x: torch.Tensor, group: dist.ProcessGroup, *, split_dim: int,
 
 def _check_heads_divide_across_cp(model: BaseModel.Config, *, cp: int, tp: int) -> None:
     """Ulysses splits each rank's heads (a tensor-parallel share of them) across the CP ranks."""
+    if isinstance(model, GptOssModel.Config):
+        raise NotImplementedError(
+            "GPT-OSS does not support Ulysses context parallelism on TPU because its per-head sinks are not sharded over CP."
+        )
     for layer in model.layers:
         for _, attention, _, _ in layer.traverse(GQAttention.Config):
             n_kv_heads = attention.n_heads if attention.n_kv_heads is None else attention.n_kv_heads
