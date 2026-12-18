@@ -3864,6 +3864,12 @@ class TestResolveSkipActorForwardOnly:
         """One optimizer step with nothing reading the pass: the training forward already yields its log-probs."""
         assert _resolve_skip_actor_forward_only(self._args()) is True
 
+    @pytest.mark.parametrize("overrides", [{"global_batch_size": 32}, {"use_opd": True}, {"use_routing_replay": True}])
+    def test_torchtitan_rejects_incompatible_explicit_skip(self, overrides):
+        args = self._args(train_backend="torchtitan", skip_actor_forward_only=True, **overrides)
+        with pytest.raises(AssertionError, match="--skip-actor-forward-only"):
+            _resolve_skip_actor_forward_only(args)
+
     @pytest.mark.parametrize(
         "overrides",
         [
