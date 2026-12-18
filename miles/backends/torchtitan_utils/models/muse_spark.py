@@ -16,8 +16,6 @@ _DEPTHS = {"Muse-Spark-Open-last4-partial": 4, "Muse-Spark-Open-816B-A42B": 62}
 
 
 class SparkAdapter(MuseSparkStateDictAdapter):
-    grouped_expert_stacks = True
-
     def _validate_checkpoint_index(self):
         if self.hf_assets_path is None:
             return super()._validate_checkpoint_index()
@@ -71,22 +69,30 @@ def build_model_config(flavor, *, parallelism, seq_len, attn_backend, hf_config)
         return muse_spark.build_model_config(flavor, **kwargs)
     text = hf_config.get_text_config()
     depth = _DEPTHS[flavor]
-    layers = ["full_attention" if i % 4 == 1 else "sliding_attention" for i in range(62 - depth, 62)]
-    if text.num_hidden_layers != depth or text.layer_types != layers:
-        raise ValueError(f"Unexpected layer layout for {flavor}")
-    if (text.hidden_size, text.num_local_experts, text.num_experts_per_tok, text.sliding_window) != (
-        8192,
-        256,
-        8,
-        2048,
-    ):
-        raise ValueError(f"Unexpected Muse Spark dimensions for {flavor}")
     base = muse_spark.build_model_config("816B-A42B", **kwargs)
+    layers = base.layers[-depth:]
+    attention = [layer.attention for layer in layers]
+    if (
+        text.num_hidden_layers != depth
+        or text.layer_types != ["full_attention" if a.window_size is None else "sliding_attention" for a in attention]
+        or text.layer_rope_theta != [a.rope.theta if a.rope else 0 for a in attention]
+        or text.mlp_layer_types != ["sparse"] * depth
+    ):
+        raise ValueError(f"Unexpected layer layout for {flavor}")
+    if (text.hidden_size, text.num_local_experts, text.num_experts_per_tok) != (8192, 256, 8):
+        raise ValueError(f"Unexpected Muse Spark dimensions for {flavor}")
+    geometry = (text.num_attention_heads, text.num_key_value_heads, text.head_dim, text.qk_scale_factor)
+    for a in attention:
+        if geometry != (a.n_heads, a.n_kv_heads, a.head_dim, a.scale_query_by) or a.window_size not in (
+            None,
+            text.sliding_window,
+        ):
+            raise ValueError(f"Unexpected Muse Spark attention for {flavor}")
     values = {
         f.name: getattr(base, f.name) for f in fields(base) if f.init
     }  # config-access-exempt: Copy init fields from the native decoder dataclass.
-    values["layers"] = base.layers[-depth:]
-    for layer in values["layers"]:
+    values["layers"] = layers
+    for layer in layers:
         moe = layer.feed_forward
         layer.feed_forward = SparkMoE.Config(
             **{f.name: getattr(moe, f.name) for f in fields(moe) if f.init}
