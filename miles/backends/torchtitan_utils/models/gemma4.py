@@ -20,10 +20,15 @@ from transformers.models.gemma4.modeling_gemma4 import (
     eager_attention_forward,
 )
 
+from miles.backends.torchtitan_utils.models.text import (
+    GroupedExperts,
+    TextDecoder,
+    TextRouter,
+    packed_mask,
+    packed_mask_block,
+    validate_text_config,
+)
 from miles.platforms import current_platform
-
-from .text import GroupedExperts, TextDecoder, TextRouter, packed_mask, packed_mask_block, validate_text_config
-
 
 _RECOMPUTE_TOKENS = 16384
 
