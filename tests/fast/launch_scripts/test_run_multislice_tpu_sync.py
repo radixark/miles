@@ -20,7 +20,8 @@ def _load_launcher(monkeypatch: pytest.MonkeyPatch):
     return import_launch_script(_LAUNCHER_PATH), rec
 
 
-def test_multihost_35b_fp8_async_train_and_sglang_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("overrides,replay", [({}, True), ({"routing_replay": False}, False)])
+def test_multihost_35b_fp8_async_train_and_sglang_commands(monkeypatch: pytest.MonkeyPatch, overrides, replay) -> None:
     launcher, rec = _load_launcher(monkeypatch)
     monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "test-admin-key")
 
@@ -32,6 +33,7 @@ def test_multihost_35b_fp8_async_train_and_sglang_commands(monkeypatch: pytest.M
         trainer_hosts="10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4",
         rollout_hosts="10.0.1.1,10.0.1.2",
         fully_async=True,
+        **overrides,
     )
     launcher.sglang(**kwargs)
     assert len(rec.commands) == 1
@@ -41,7 +43,7 @@ def test_multihost_35b_fp8_async_train_and_sglang_commands(monkeypatch: pytest.M
     assert "SGLANG_TPU_SHARED_SLICE=6,8,127.0.0.1:30108" in sglang_cmd
     assert "wait -n; rc=$?;" in sglang_cmd
     assert "exec python3 -m sglang.launch_server" in sglang_cmd
-    assert "--enable-return-routed-experts" in sglang_cmd
+    assert ("--enable-return-routed-experts" in sglang_cmd) == replay
     assert "--ep-size 2" in sglang_cmd
     assert "--quantization fp8 --tpu-fp8-runtime channelwise" in sglang_cmd
     assert "--mem-fraction-static 0.32" in sglang_cmd
@@ -55,7 +57,7 @@ def test_multihost_35b_fp8_async_train_and_sglang_commands(monkeypatch: pytest.M
     assert len(submit_cmds) == 1
     submit = submit_cmds[0]
     assert "train_async.py" in submit
-    assert "--use-rollout-routing-replay" in submit
+    assert ("--use-rollout-routing-replay" in submit) == replay
     assert "--fully-async" in submit
     assert "--rollout-external " not in submit
     assert "--rollout-external-engine-addrs http://10.0.1.1:30000" in submit
