@@ -55,11 +55,14 @@ def compute_trainer_ckpt_load_config(
     # capture before raw-mode --ref-load fallback forces no_load_optim=True for the base weights
     adapter_no_load_optim = bool(args.no_load_optim)
     resume_from_ckpt = resolve_args_checkpoint_load(args, role=trainer.role)
-    if trainer.role == ACTOR_ROLE and all_config.resolved_adapter_step is not None:
-        # The frozen base may have a full-model optimizer. The adapter restores its own progress and moments.
-        args.finetune = True
-        args.no_load_optim = True
-        args.no_load_rng = True
+    if all_config.resolved_adapter_step is not None:
+        # Finetune initializes the frozen actor only. The adapter and its paired critic resume training.
+        if trainer.role == ACTOR_ROLE:
+            args.finetune = True
+            args.no_load_optim = True
+            args.no_load_rng = True
+        elif trainer.role == CRITIC_ROLE:
+            args.finetune = False
     return MegatronCkptLoadConfig(
         load=args.load,
         resume_from_ckpt=resume_from_ckpt,

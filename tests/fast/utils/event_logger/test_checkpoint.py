@@ -67,11 +67,12 @@ class TestSnapshotRestoreRoundtrip:
         assert not (events / "straggler.jsonl").exists()
 
     @pytest.mark.parametrize("has_events,weights_only", [(True, False), (False, False), (True, True)])
+    @pytest.mark.parametrize("finetune", [False, True])
     def test_service_adapter_owns_the_event_history_even_when_the_base_has_a_tracker(
-        self, tmp_path: Path, has_events: bool, weights_only: bool
+        self, tmp_path: Path, has_events: bool, weights_only: bool, finetune: bool
     ) -> None:
         base, attempt, events = tmp_path / "base", tmp_path / "attempt", tmp_path / "events"
-        args = _args(event_dir=events, load=base)
+        args = _args(event_dir=events, load=base, finetune=finetune)
         _write_tracker(base, "9")
         events.mkdir()
         (events / "main.jsonl").write_text("base")

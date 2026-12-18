@@ -60,16 +60,15 @@ def discard(args: Namespace) -> None:
 
 
 def _restorable_snapshot_dir(args: Namespace) -> Path | None:
-    if args.train_backend == "megatron":
-        backend_args = args.raw_megatron.base_args | args.raw_megatron.trainers[0].overrides
-        if backend_args["finetune"]:
-            return None
-
     if selected := resolved_adapter_checkpoint(args):
         if args.debug_disable_optimizer:
             return None
         root, iteration = selected
     else:
+        if args.train_backend == "megatron":
+            backend_args = args.raw_megatron.base_args | args.raw_megatron.trainers[0].overrides
+            if backend_args["finetune"]:
+                return None
         if args.requested_load is None:
             return None
         iteration = _read_checkpoint_iteration(args)

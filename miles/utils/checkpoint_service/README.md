@@ -100,7 +100,9 @@ The selector applies to the adapter only. A direct adapter path keeps its usual 
 PPO requires a step that saved both the adapter and its critic. For a local Megatron
 resume, point `--critic-load` at that run's `--critic-save` root.
 A remote adapter restores its own critic automatically. The frozen base can come from a
-different step, even if its manifest also lists a critic.
+different step, even if its manifest also lists a critic. On a service adapter resume,
+Megatron's `--finetune` applies to the frozen base only. The critic resumes at the adapter
+step and the run restores that step's event history when available.
 
 On Kubernetes or in a split deployment, pass a specific local `iter_N/adapter` directory.
 These launches cannot select a service root consistently across restarts or processes.

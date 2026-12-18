@@ -11,7 +11,10 @@ from miles.utils.run_uuid import RUN_UUID_LENGTH
 
 class TestCheckpointLoadInputs:
     @pytest.mark.parametrize("no_load_optim", [False, True])
-    def test_service_adapter_uses_only_the_frozen_actors_weights(self, tmp_path: Path, no_load_optim: bool) -> None:
+    @pytest.mark.parametrize("finetune", [False, True])
+    def test_service_adapter_uses_only_the_frozen_actors_weights(
+        self, tmp_path: Path, no_load_optim: bool, finetune: bool
+    ) -> None:
         base, critic = tmp_path / "base", tmp_path / "critic"
         for root, step in [(base, 9), (critic, 3)]:
             root.mkdir()
@@ -23,6 +26,7 @@ class TestCheckpointLoadInputs:
             str(base),
             "--critic-load",
             str(critic),
+            *(["--finetune"] if finetune else []),
             *(["--no-load-optim"] if no_load_optim else []),
         )
         args = args.model_copy(update={"resolved_adapter_step": 3, "lora_adapter_path": "/run/iter_0000003/adapter"})
