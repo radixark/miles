@@ -91,9 +91,15 @@ jobs:
           declare -A timeout=([qwen3_4b]=90 [qwen3_30b_a3b]=180 [glm4_7_flash_4layer]=150 [qwen3_5:Qwen3.8-27B]=150 [qwen3_5:Qwen3.6-35B-A3B]=180 [qwen3_4b+true_on_policy]=90 [qwen3_5:Qwen3.5-2B+true_on_policy]=90 [qwen3_4b+fp8]=120 [qwen3_30b_a3b+ep]=180 [qwen3_4b+opd]=120)
           timeout[pruned:DeepSeek-R1-0528]=180
           timeout[pruned:DeepSeek-V3.1]=180
+          timeout[pruned:DeepSeek-V4-Flash]=180
+          timeout[pruned:GLM-5.3-Flash]=180
+          timeout[pruned:Kimi-K3]=180
           timeout[pruned:Qwen3.5-122B-A10B]=180
           timeout[pruned:Qwen3.5-35B-A3B]=180
           timeout[pruned:Qwen3.5-397B-A17B]=180
+          timeout[pruned:Qwen4-35B-A3B]=180
+          timeout[pruned:gemma-4-26B-A4B-it]=180
+          timeout[pruned:gemma-4-31B-it]=180
           # the map is the one row list: nightly and run-ci-tpu run every row it has
           all="${!timeout[*]}"
           recipe=smoke
