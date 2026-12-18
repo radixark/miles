@@ -451,10 +451,9 @@ class SglangConfig(FrozenStrictBaseModel):
     def has_pd_disaggregation(self) -> bool:
         return any(m.has_pd_disaggregation for m in self.models)
 
-    def has_updatable_pd_disaggregation(self, *, include_eval: bool = False) -> bool:
-        return any(
-            m.has_pd_disaggregation for m in self.models if m.update_weights or (include_eval and m.name == "eval")
-        )
+    @property
+    def has_updatable_pd_disaggregation(self) -> bool:
+        return any(m.has_pd_disaggregation for m in self.models if m.update_weights)
 
 
 def _validate_pp_layer_partition(partition: str, models: list[ModelConfig]) -> None:
