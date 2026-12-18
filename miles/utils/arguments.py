@@ -463,7 +463,7 @@ def parse_args_and_get_parser(
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
     _check_weight_update_replay_load_format(args, sglang=sglang)
-    _check_pd_weight_update_args(args, sglang=sglang)
+    _check_pd_weight_update_args(args, sglang=sglang, trainers=raw_megatron.trainers)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
         "raw_fsdp": FsdpArgsNamespace(**backend_values) if backend == "fsdp" else None,
@@ -1350,9 +1350,73 @@ def validate_pd_transfer_mode(mode: str) -> None:
         raise AssertionError(message)
 
 
-def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) -> None:
+def _check_pd_weight_update_args(
+    args, *, sglang: SglangConfig | None = None, trainers: list[MegatronTrainerConfig] | None = None
+) -> None:
     """Fail loud at startup on unsupported Disaggregated PD + weight-update combinations."""
     _check_pd_transfer_mode(args, sglang=sglang)
+    if sglang is None or not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
+        return
+
+    # Only Megatron sends these checkpoint scales. An engine's quantization override does not
+    # establish how the trainer encodes its weights.
+    if (
+        args.debug_rollout_only
+        or args.debug_skip_weight_update
+        or args.train_backend != "megatron"
+        or args.rollout_routed_expert_format is not None
+        or DeployComponent(args.deploy_component) is DeployComponent.INFERENCE
+        or (
+            is_lora_enabled(args)
+            and not args.lora_train_only
+            and not (args.lora_sync_sends_base if args.colocate else args.check_weight_update_equal)
+        )
+    ):
+        return
+    # With independent policies, only the sender knows which checkpoint and receivers belong together.
+    if sum(model.update_weights for model in sglang.models) > 1 or len(sglang.fp8_moe_scale_formats()) <= 1:
+        return
+
+    actors = [trainer for trainer in trainers or [] if trainer.role == ACTOR_ROLE]
+    if len(actors) > 1:
+        return
+    checkpoint = actors[0].overrides.get("hf_checkpoint", args.hf_checkpoint) if actors else args.hf_checkpoint
+    if not checkpoint:
+        return
+    hf_config = load_hf_config(checkpoint)
+    qcfg = getattr(
+        hf_config, "quantization_config", None
+    )  # config-access-exempt: HF schemas omit this field on unquantized checkpoints
+    if not isinstance(qcfg, dict) or qcfg.get("quant_method") != "fp8":
+        return
+    weight_block_size = qcfg.get("weight_block_size")
+    if not weight_block_size:
+        return
+    # Layer exclusions are resolved against real tensor names by the sender's quantizer.
+    if qcfg.get("ignored_layers", qcfg.get("modules_to_not_convert")):
+        return
+    text_cfg = hf_config.get_text_config()
+    if not any(
+        getattr(text_cfg, name, None)  # config-access-exempt: model families name the expert count differently
+        for name in ("n_routed_experts", "num_experts", "num_local_experts")
+    ):
+        return
+
+    # Defer CUDA and the optional SGLang kernel integration on hosts that only parse arguments.
+    import torch
+
+    if not torch.cuda.is_available():
+        return
+
+    from miles.backends.megatron_utils.sglang import should_deepgemm_weight_requant_ue8m0
+
+    if not (
+        should_deepgemm_weight_requant_ue8m0
+        and should_deepgemm_weight_requant_ue8m0(weight_block_size=weight_block_size, grouped_moe=True)
+    ):
+        return
+
+    sglang.resolve_fp8_moe_scale_format()
 
 
 def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> None:
