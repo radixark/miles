@@ -152,9 +152,8 @@ class UpdateWeightFromTensor(WeightTransferProtocol):
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
 
-        # Every engine-covered rank sends: the per-engine gather_object is
-        # collective among the group's members.
-        self.is_sender = self._ipc_gather_group is not None
+        # The remote broadcast source must send even when it occupies a local placeholder.
+        self.is_sender = self._ipc_gather_group is not None or (self.use_distribute and self._is_distributed_src_rank)
 
         # Remote engines (use_distribute) keep the base as well. Never true unless
         # args.lora_sync_sends_base, which is all the trainer's host backup reads.
