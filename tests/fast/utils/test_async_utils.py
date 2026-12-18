@@ -921,6 +921,31 @@ class TestCancellableTasks:
         assert caught.value is error
         assert pending.cancelled()
 
+    async def test_caller_cancellation_during_cleanup_takes_precedence_over_worker_failure(self) -> None:
+        cleaning = asyncio.Event()
+        release = asyncio.Event()
+        failed = asyncio.get_running_loop().create_future()
+
+        async def peer():
+            try:
+                failed.set_exception(RuntimeError("worker failed"))
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+
+        async with asyncio.timeout(2):
+            task = asyncio.create_task(peer())
+            batch = asyncio.create_task(async_utils.CancellableTasks().gather([task, failed], timeout=None))
+            await cleaning.wait()
+            batch.cancel("caller cancelled")
+            await asyncio.sleep(0)
+            assert not batch.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError, match="caller cancelled"):
+                await batch
+            assert task.cancelled()
+
     async def test_repeated_cancellation_reaches_every_concurrent_batch_and_allows_later_calls(self) -> None:
         """Cancelling a cell drains all current batches without poisoning subsequent task registration."""
         calls = async_utils.CancellableTasks()

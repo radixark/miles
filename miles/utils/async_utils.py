@@ -221,13 +221,16 @@ class CancellableTasks:
                     task.cancel()
             if tasks:
                 cleanup = asyncio.create_task(self._drain(tasks))
+                cancellation = None
                 while not cleanup.done():
                     try:
                         await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        # Outer deadlines must not interrupt the bounded retry or mask the RPC error.
-                        continue
+                    except asyncio.CancelledError as exc:
+                        # Finish bounded cleanup before propagating caller cancellation.
+                        cancellation = exc
                 cleanup.result()
+                if cancellation is not None:
+                    raise cancellation from None
             raise
         finally:
             self._pending.difference_update(tasks)
