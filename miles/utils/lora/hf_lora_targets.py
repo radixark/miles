@@ -262,6 +262,13 @@ def _qwen3_5_moe_targets(config):
     return _hybrid_attention_targets(config, _GDN_35), mlp
 
 
+def _inkling2_targets(config):
+    # TML's Inkling schema: no adapter on attn_sink_proj; every layer is MoE without shared experts.
+    assert config["n_shared_experts"] == 0, config["n_shared_experts"]
+    attention = _prefix_paths("attn", "wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "wo_ud")
+    return attention, _PACKED_EXPERTS
+
+
 def _inkling_targets(config):
     attention = _prefix_paths("self_attn", "q_proj", "k_proj", "v_proj", "r_proj", "o_proj")
     # Older Inkling configs encode leading dense layers instead of mlp_layer_types.
@@ -278,14 +285,6 @@ def _inkling_targets(config):
         if config["n_shared_experts"]:
             mlp.extend(_SHARED_EXPERTS)
     return attention, tuple(mlp)
-
-
-def _inkling2_targets(config):
-    # TML's Inkling schema (docs/models/thinkingmachines/inkling-2-small.md): no adapter on attn_sink_proj; every layer
-    # is MoE without shared experts, adapted shared-outer
-    assert config["n_shared_experts"] == 0, config["n_shared_experts"]
-    attention = _prefix_paths("attn", "wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "wo_ud")
-    return attention, _PACKED_EXPERTS
 
 
 def _ergo_targets(config):
@@ -418,6 +417,7 @@ _HF_LORA_MODELS = {
     # Inkling 2 Small and the looped Inkling 2 Mini share one layout; SGLang serves Inkling 2 adapters from
     # sgl-project/sglang#53710 on (Small not run)
     "inkling2": _INKLING2,
+    "inkling2_mm_model": _INKLING2,
     "inkling2_loop": replace(_INKLING2, merged_sync_when_train_only=True),
 }
 
