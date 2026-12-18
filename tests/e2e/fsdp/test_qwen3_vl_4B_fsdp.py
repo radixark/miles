@@ -4,8 +4,10 @@ from tests.ci.ci_register import register_cuda_ci
 
 from miles.utils.external_utils import command_utils
 
+# Two launches: the HF processor on the rollout side, then trie packing in token space. An upper bound, twice the
+# one launch's 800 s, until CI measures it.
 register_cuda_ci(
-    est_time=800, suite="stage-c-2-gpu-h200", labels=["fsdp", "multimodal"], hardware=["hopper"], num_gpus=2
+    est_time=1600, suite="stage-c-2-gpu-h200", labels=["fsdp", "multimodal"], hardware=["hopper"], num_gpus=2
 )
 
 ENABLE_EVAL = bool(int(os.environ.get("MILES_TEST_ENABLE_EVAL", "1")))
@@ -22,7 +24,11 @@ def prepare():
     U.hf_download_dataset(DATASET_NAME)
 
 
-def execute():
+def execute(*, token_space: bool = False, trie_packing: bool = False):
+    """``token_space``: SGLang expands the images and every trainer rank rebuilds the same tensors from the shared
+    image files (--multimodal-token-space-processing), instead of the HF processor on the rollout side.
+    ``trie_packing``: each micro-batch is one trie row, a shared image stored and fed once (--trie-packing, which
+    takes media in token space only)."""
     U = command_utils.default_config().create_backend()
     ckpt_args = f"--hf-checkpoint /root/models/{MODEL_NAME} "
 
@@ -43,6 +49,14 @@ def execute():
 
     # multimodal keys required for vlm datasets
     multimodal_args = '--multimodal-keys \'{"image": "images"}\' '
+    if token_space:
+        multimodal_args += (
+            f"--shared-media-dir /root/datasets/{DATASET_NAME.split('/')[-1]}/media "
+            "--multimodal-token-space-processing "
+            "--sglang-enable-token-space-processor "
+        )
+    if trie_packing:
+        multimodal_args += "--trie-packing --use-dynamic-batch-size --max-tokens-per-gpu 16384 --qkv-format thd "
 
     eval_args = (
         f"{'--eval-interval 20 ' if ENABLE_EVAL else ''}"
@@ -118,3 +132,4 @@ if __name__ == "__main__":
     os.environ.pop("HTTP_PROXY", None)
     os.environ.pop("HTTPS_PROXY", None)
     execute()
+    execute(token_space=True, trie_packing=True)

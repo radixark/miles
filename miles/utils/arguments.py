@@ -1324,10 +1324,10 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
         raise ValueError("--inline-media and --shared-media-dir are alternatives: pick one way to carry media")
     if not args.multimodal_token_space_processing:
         return
-    if args.train_backend != "megatron":
+    if args.train_backend not in ("megatron", "fsdp"):
         raise ValueError(
-            f"--multimodal-token-space-processing supports the Megatron backend only, not {args.train_backend}: "
-            "the other trainers never consume the rebuilt media features."
+            f"--multimodal-token-space-processing supports the Megatron and FSDP backends only, not "
+            f"{args.train_backend}: the other trainers never consume the rebuilt media features."
         )
     if not sglang.actor_value("enable_token_space_processor"):
         raise ValueError(
@@ -2391,6 +2391,11 @@ def miles_validate_args(args):
     if args.compile_warmup:
         validate_compile_warmup(args)
 
+    if args.trie_packing:
+        validate_trie_packing_args(args)
+    elif args.response_only_logits:
+        validate_response_only_logits_args(args)
+
     validate_score_centering_args(args)
 
     _maybe_apply_dumper_overrides(args)
@@ -2536,6 +2541,52 @@ def _compute_skip_actor_forward_only_blockers(args) -> list[str]:
                 f"got --global-batch-size {args.global_batch_size}"
             )
     return blockers
+
+
+def validate_response_only_logits_args(args, option: str = "--response-only-logits") -> None:
+    """Response-only logits: the rows of one thd micro-batch that predict a response, which FSDP's HF models compute
+    alone (logits_to_keep); FSDP runs no context parallelism, so each sample's rows are all on one rank."""
+    if args.train_backend != "fsdp":
+        raise ValueError(f"{option} only supports --train-backend fsdp")
+    if args.qkv_format != "thd":
+        raise ValueError(f"{option} keeps rows of a micro-batch packed as one row: it requires --qkv-format thd")
+    incompatible_options = [
+        name
+        for name, enabled in (
+            # the training forward must match the rollout bitwise, and an output layer over fewer rows may round apart
+            ("--true-on-policy-mode", args.true_on_policy_mode),
+            ("--multi-lora-n-adapters", args.multi_lora),
+            ("--enable-witness", args.enable_witness),
+            # a user loss cannot be assumed to read response-only logits
+            ("--loss-type custom_loss", args.loss_type == "custom_loss"),
+        )
+        if enabled
+    ]
+    if incompatible_options:
+        raise ValueError(f"{option} is incompatible with: {', '.join(incompatible_options)}")
+
+
+def validate_trie_packing_args(args) -> None:
+    """Trie rows are FSDP thd micro-batches; the FSDP actor checks the model once its HF config is loaded."""
+    option = "--trie-packing"
+    # a trie row holds only the rows that predict a response for the model to score: --trie-packing turns on
+    # --response-only-logits, whose checks apply under its name
+    args.response_only_logits = True
+    validate_response_only_logits_args(args, option)
+    if not args.use_dynamic_batch_size or args.max_tokens_per_gpu is None:
+        raise ValueError(
+            f"{option} bounds each trie by --max-tokens-per-gpu: it requires --use-dynamic-batch-size and "
+            "--max-tokens-per-gpu"
+        )
+    if args.balance_by_flops:
+        raise ValueError(f"{option} is incompatible with: --balance-by-flops")
+    if args.multimodal_keys is not None and not args.multimodal_token_space_processing:
+        raise ValueError(
+            f"{option} takes each sample's images and videos from the trainer's token-space processor, one item at "
+            "a time: with --multimodal-keys it requires --multimodal-token-space-processing"
+        )
+    if args.use_rollout_routing_replay and args.use_output_store:
+        raise ValueError(f"{option} needs inline routing for replay and cannot use --use-output-store")
 
 
 def validate_compile_warmup(args) -> None:

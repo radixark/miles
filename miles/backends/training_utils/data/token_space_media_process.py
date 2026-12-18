@@ -28,14 +28,16 @@ from typing import Any, NamedTuple
 
 import torch
 
+from miles.backends.training_utils.data.trie_packing import MediaItem
 from miles.utils.processing_utils import extract_multimodal_train_inputs
 
 
 class _SampleBuild(NamedTuple):
-    """One sample's rebuilt processor tensors and mRoPE positions."""
+    """One sample's rebuilt processor tensors and mRoPE positions, and, for trie packing, its media items."""
 
     multimodal_train_inputs: dict[str, torch.Tensor] | None
     mrope_position_ids: torch.Tensor | None
+    media_items: list[MediaItem] | None = None
 
 
 class TokenSpaceTrainInputs(NamedTuple):
@@ -52,6 +54,12 @@ def resolved_multimodal_train_inputs(
 ) -> list[dict[str, torch.Tensor] | None]:
     """Each sample's processor tensors, waiting for the builds still running in the background."""
     return [entry.result().multimodal_train_inputs if isinstance(entry, Future) else entry for entry in entries]
+
+
+def resolved_media_items(entries: Sequence[Future | dict[str, torch.Tensor] | None]) -> list[list[MediaItem]]:
+    """Each sample's media items from its build (``with_media_items``; none for a text-only sample or a build
+    without them), waiting for the builds still running in the background."""
+    return [(entry.result().media_items or []) if isinstance(entry, Future) else [] for entry in entries]
 
 
 def resolved_mrope_position_ids(entries: Sequence[Future | torch.Tensor]) -> list[torch.Tensor] | None:
@@ -117,6 +125,7 @@ def compute_multimodal_train_inputs(
     *,
     mm_processor_worker_num: int,
     with_sglang_placement: bool,
+    with_media_items: bool = False,
     device: torch.device,
 ) -> TokenSpaceTrainInputs:
     """Start rebuilding each sample's processor tensors and mRoPE positions on the trainer from its media references.
@@ -127,6 +136,7 @@ def compute_multimodal_train_inputs(
         tokens: Each sample's tokens, with the media placeholders SGLang expanded.
         mm_processor_worker_num: Samples built at once (--trainer-mm-processor-worker-num).
         with_sglang_placement: Also return the tower row placement and the mRoPE positions SGLang computes.
+        with_media_items: Also return each sample's media items for trie packing (``_sample_media_items``).
         device: This rank's device; the tensors land here, and it stands in for the engine's GPU.
 
     Returns:
@@ -140,6 +150,7 @@ def compute_multimodal_train_inputs(
             sample_tokens,
             mm_processor_worker_num=mm_processor_worker_num,
             with_sglang_placement=with_sglang_placement,
+            with_media_items=with_media_items,
             device=device,
         )
         for sample_multimodal_inputs, sample_tokens in zip(multimodal_inputs, tokens, strict=True)
@@ -160,23 +171,27 @@ def _submit_sample_build(
     *,
     mm_processor_worker_num: int,
     with_sglang_placement: bool,
+    with_media_items: bool,
     device: torch.device,
 ) -> Future:
     """Queue one sample's rebuild; the executor's future carries its ``_SampleBuild``, or the error that stopped it."""
 
     def rebuild() -> _SampleBuild:
+        media_items = None
         if multimodal_inputs:
-            sample_train_inputs, positions = _sample_train_inputs(
+            sample_train_inputs, positions, media_items = _sample_train_inputs(
                 trainer_processor,
                 multimodal_inputs,
                 tokens,
                 with_sglang_placement=with_sglang_placement,
+                with_media_items=with_media_items,
                 device=device,
             )
         else:
             sample_train_inputs = None
             positions = _text_mrope_positions(trainer_processor, tokens) if with_sglang_placement else None
-        return _SampleBuild(sample_train_inputs, None if positions is None else positions.T.contiguous().to(device))
+        positions = None if positions is None else positions.T.contiguous().to(device)
+        return _SampleBuild(sample_train_inputs, positions, media_items)
 
     return _build_executor(mm_processor_worker_num).submit(rebuild)
 
@@ -278,6 +293,7 @@ def _sample_train_inputs(
     tokens: torch.Tensor,
     *,
     with_sglang_placement: bool,
+    with_media_items: bool,
     device: torch.device,
 ):
     from sglang.srt.multimodal.modality import Modality
@@ -293,15 +309,22 @@ def _sample_train_inputs(
             mm_token_expansion_start_len=len(input_ids),
             image_device=trainer_processor.image_device,
             compute_mrope_positions=with_sglang_placement,
+            return_item_rows=with_media_items,
         )
     )
     train_inputs = extract_multimodal_train_inputs(batch_feature)
     modalities, spans = train_inputs.pop("mm_modalities"), train_inputs.pop("mm_spans")
+    item_rows = train_inputs.pop("mm_item_rows", None)
     mrope_positions = train_inputs.pop("mrope_positions", None)
     train_inputs.pop("mrope_position_delta", None)
+    media_items = (
+        _sample_media_items(trainer_processor, train_inputs, modalities, spans, item_rows)
+        if with_media_items
+        else None
+    )
     train_inputs = {key: value.to(device) for key, value in train_inputs.items()}
     if not with_sglang_placement:
-        return train_inputs, None
+        return train_inputs, None, media_items
     # The token index of every tower output row, from where SGLang placed each media (half-open spans).
     for modality, key in (
         (Modality.IMAGE, "mm_image_positions"),
@@ -316,7 +339,29 @@ def _sample_train_inputs(
         ]
         if rows:
             train_inputs[key] = torch.cat(rows).to(device)
-    return train_inputs, mrope_positions
+    return train_inputs, mrope_positions, media_items
+
+
+def _sample_media_items(
+    trainer_processor: TrainerProcessor,
+    train_inputs: dict[str, torch.Tensor],
+    modalities: Sequence[Any],
+    spans: Sequence[Sequence[tuple[int, int]]],
+    item_rows: Sequence[dict[str, tuple[int, int]]],
+) -> list[MediaItem]:
+    """Each media's item for trie packing, as the processor placed it: its placeholders, the token of its modality
+    (``mm_token_expansion_params``) where it placed the media in the sample (``mm_spans``), and its rows of the
+    sample's encoder inputs (``mm_item_rows``), whose content it hashes once, here in the background build."""
+    placeholders = trainer_processor.core.strategy.mm_token_expansion_params
+    return [
+        MediaItem.from_rows(
+            placeholders[f"{modality.name.lower()}_token_id"],
+            tuple((int(start), int(end)) for start, end in media_spans),
+            rows,
+            train_inputs,
+        )
+        for modality, media_spans, rows in zip(modalities, spans, item_rows, strict=True)
+    ]
 
 
 def _text_mrope_positions(trainer_processor: TrainerProcessor, tokens: torch.Tensor) -> torch.Tensor | None:
