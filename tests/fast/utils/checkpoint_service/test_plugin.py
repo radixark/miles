@@ -485,6 +485,18 @@ def test_unsupported_remote_adapter_loads_fail_before_download(overrides, messag
         prepare_args(_validation_args(lora_adapter_path="s3://bucket/run", **overrides))
 
 
+@pytest.mark.parametrize("flag", ["save", "critic_save"])
+def test_adapter_retention_cannot_prune_a_local_base_service_root(tmp_path, flag):
+    base, run = tmp_path / "base", tmp_path / "run"
+    commit_local_step(base, 1)
+    _commit_adapter(run, 3)
+    alias = tmp_path / "alias"
+    alias.symlink_to(base)
+    args = _validation_args(load=str(base), lora_adapter_path=str(run), **{flag: str(alias)})
+    with pytest.raises(ValueError, match="frozen base"):
+        prepare_args(args)
+
+
 @pytest.mark.parametrize("scheme", ["s3", "gs"])
 @pytest.mark.parametrize("adapter", [None, "/local/adapter"])
 def test_lora_upload_cannot_prune_the_remote_frozen_base(tmp_path, monkeypatch, scheme, adapter):
