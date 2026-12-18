@@ -436,6 +436,15 @@ class TestExternalRolloutValidation:
         with pytest.raises(AssertionError, match="rollout-external-router-pd"):
             miles_validate_args(args)
 
+    def test_external_pd_router_rejects_unsupported_transfer_during_validation(self):
+        args = self._parse(
+            EXTERNAL_ARGS + ["--rollout-external-router-pd", "--update-weight-transfer-mode", "disk-delta"]
+        )
+        with pytest.raises(
+            AssertionError, match="Disk-delta weight transfer mode has not been tested when PD is enabled"
+        ):
+            miles_validate_args(args)
+
     def test_the_external_pd_router_flag_is_accepted_with_external_engines(self):
         """This is the only channel external PD has, so the guard must not close it."""
         args = self._parse(EXTERNAL_ARGS + ["--rollout-external-router-pd"])
@@ -5537,12 +5546,40 @@ class TestPdWeightUpdateValidation:
         base = dict(
             prefill_num_servers=None,
             rollout_external_router_pd=False,
+            debug_rollout_only=False,
             rollout_routed_expert_format=None,
             update_weight_transfer_mode="broadcast_packed",
             hf_checkpoint=None,
         )
         base.update(overrides)
         return argparse.Namespace(**base)
+
+    def test_rollout_only_does_not_validate_an_unused_transfer_mode(self):
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        args = self._ns(debug_rollout_only=True, update_weight_transfer_mode="disk-delta")
+        _check_pd_weight_update_args(args, sglang=self._make_pd_sglang())
+
+    def test_full_parse_checks_pd_after_loading_the_server_groups(self, tmp_path: Path) -> None:
+        config = tmp_path / "pd.yaml"
+        config.write_text(
+            "sglang:\n"
+            "  - name: default\n"
+            "    server_groups:\n"
+            "      - {worker_type: prefill, num_gpus: 1, num_gpus_per_engine: 1}\n"
+            "      - {worker_type: decode, num_gpus: 1, num_gpus_per_engine: 1}\n"
+        )
+        with pytest.raises(AssertionError, match="P2P weight transfer mode has not been tested when PD is enabled"):
+            parse_megatron_test_config(
+                "--rollout-num-gpus",
+                "2",
+                "--rollout-num-gpus-per-engine",
+                "1",
+                "--sglang-config",
+                str(config),
+                "--update-weight-transfer-mode",
+                "p2p",
+            )
 
     def test_is_pd_disaggregation_enabled_detects_all_three_config_paths(self) -> None:
         from miles.utils.arguments import is_pd_disaggregation_enabled
