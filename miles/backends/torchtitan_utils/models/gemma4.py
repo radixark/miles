@@ -22,7 +22,7 @@ from transformers.models.gemma4.modeling_gemma4 import (
 
 from miles.platforms import current_platform
 
-from .text import GroupedExperts, TextDecoder, TextRouter, packed_mask, validate_text_config
+from .text import GroupedExperts, TextDecoder, TextRouter, packed_mask, packed_mask_block, validate_text_config
 
 
 _RECOMPUTE_TOKENS = 16384
@@ -30,12 +30,8 @@ _RECOMPUTE_TOKENS = 16384
 
 def _attention_tile(module, q, k, v, row_ids, col_ids, row_pos, col_pos, scaling):
     # Build the quadratic mask inside the checkpoint so backward retains only 1D metadata.
-    distance = row_pos[:, None] - col_pos
-    valid = (row_ids[:, None] == col_ids) & (distance >= 0)
-    if module.sliding_window:
-        valid = valid & (distance < module.sliding_window)
-    mask = torch.zeros_like(distance, dtype=q.dtype).masked_fill(~valid, -torch.inf)
-    out, _ = eager_attention_forward(module, q, k, v, mask[None, None], scaling=scaling)
+    mask = packed_mask_block(row_ids, col_ids, row_pos, col_pos, q.dtype, module.sliding_window)
+    out, _ = eager_attention_forward(module, q, k, v, mask, scaling=scaling)
     return out
 
 
@@ -161,7 +157,7 @@ class GemmaDecoder(TextDecoder):
         if cfg._attn_implementation == "miles_tpu_packed":
             segments = torch.arange(tokens.numel(), device=tokens.device, dtype=torch.int32) - positions.int()
         for block, kind in zip(self.layers.values(), cfg.layer_types, strict=True):
-            window = cfg.sliding_window if kind == "sliding_attention" else None
+            window = block.self_attn.sliding_window
             x = block(
                 x,
                 position_embeddings=self.rope(x, positions[None], kind),
