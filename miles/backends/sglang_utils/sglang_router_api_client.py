@@ -17,6 +17,7 @@ ROUTER_REQUEST_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 @dataclasses.dataclass(frozen=True)
 class SGLangRouterApiClient:
     router_url: str
+    supports_worker_auth: bool = True
 
     async def add_worker(
         self,
@@ -31,7 +32,7 @@ class SGLangRouterApiClient:
         }
         if worker_type == WorkerType.PREFILL:
             payload["bootstrap_port"] = bootstrap_port
-        if api_key is not None:
+        if self.supports_worker_auth and api_key:
             payload["api_key"] = api_key
         response = await GeneralHttpClientProvider.client().post(
             f"{self.router_url}/workers",

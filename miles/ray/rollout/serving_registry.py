@@ -51,14 +51,12 @@ class SGLangServingRegistry:
         bootstrap_port: int | None,
         weight_version: str | None = None
     ) -> None:
-        kwargs: dict[str, object] = dict(
+        await self.client.add_worker(
             worker_url=worker_url,
             worker_type=worker_type,
             bootstrap_port=bootstrap_port,
+            api_key=self.api_key,
         )
-        if self.api_key is not None:
-            kwargs["api_key"] = self.api_key
-        await self.client.add_worker(**kwargs)
 
     async def unregister(self, *, worker_url: str) -> None:
         await self.client.remove_worker(worker_url=worker_url)
