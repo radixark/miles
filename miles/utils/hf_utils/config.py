@@ -83,19 +83,6 @@ _CONFIG_ALIASES: tuple[_HFConfigAlias, ...] = (
     ),
 )
 
-# The released Qwen4 checkpoint uses qwen4_moe. Older Transformers builds only ship the
-# Qwen4Exp config, which translates full_attention to indexed_attention during construction.
-if "qwen4_exp" in CONFIG_MAPPING_NAMES and "qwen4_moe" not in CONFIG_MAPPING_NAMES:
-    _CONFIG_ALIASES += (
-        _HFConfigAlias(
-            model_type="qwen4_moe",
-            base_module="transformers.models.qwen4_exp.configuration_qwen4_exp",
-            base_class="Qwen4ExpConfig",
-            compat_class_name="Qwen4MoeConfig",
-            auto_model_classes=(),
-        ),
-    )
-
 _REGISTERED_ALIASES: set[str] = set()
 
 
