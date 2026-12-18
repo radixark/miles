@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from string import Formatter
 from typing import Any
@@ -327,18 +328,17 @@ def parse_args_and_get_parser(
         training_backend_arg_names.update(
             vars(args).keys() - {action.dest for action in parser._actions} - parser._defaults.keys()
         )
-        args.hf_checkpoint_revision = None
-        if (
-            args.hf_checkpoint
-            and args.megatron_to_hf_mode == "raw"
-            and (
-                args.save_hf is not None
-                or args.eval_hf_dir is not None
-                or args.check_weight_update_replay_dir is not None
-            )
-            and not Path(args.hf_checkpoint).is_dir()
-        ):
-            _, args.hf_checkpoint_revision = resolve_hf_checkpoint(args.hf_checkpoint)
+
+        # Resolve each raw-export source once per launch, even if several policies share it.
+        @cache
+        def export_revision(checkpoint: str | None, mode: str) -> str | None:
+            if not checkpoint or mode != "raw" or Path(checkpoint).is_dir():
+                return None
+            if args.save_hf is None and args.eval_hf_dir is None and args.check_weight_update_replay_dir is None:
+                return None
+            return resolve_hf_checkpoint(checkpoint)[1]
+
+        args.hf_checkpoint_revision = export_revision(args.hf_checkpoint, args.megatron_to_hf_mode)
         previous_arg_names = set(vars(args))
         args.compress_ratios = None
         args.rollout_indexer_topk_num_streams = None
@@ -480,6 +480,14 @@ def parse_args_and_get_parser(
     sglang, sglang_scaling = SglangConfig.parse_args(args, requested_hf_checkpoint=requested_hf_checkpoint)
     validate_dynamo_frontend_args(args, sglang=sglang)
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
+    if backend == "megatron" and args.megatron_config is not None:
+        # Trainer overrides travel with the launch config. A different source must never inherit the base SHA.
+        for trainer in raw_megatron.trainers:
+            checkpoint = trainer.overrides.get("hf_checkpoint", args.hf_checkpoint)
+            mode = trainer.overrides.get("megatron_to_hf_mode", args.megatron_to_hf_mode)
+            revision = export_revision(checkpoint, mode)
+            if revision != args.hf_checkpoint_revision:
+                trainer.overrides["hf_checkpoint_revision"] = revision
     _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
     check_output_store_args(args, sglang=sglang, megatron=raw_megatron)
     _check_stop_token_replace_streaming_session(args, sglang=sglang)

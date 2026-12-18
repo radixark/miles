@@ -59,7 +59,7 @@ def actor(tmp_path, monkeypatch):
 def test_fsdp_periodic_export_reloads_live_tied_weights_alongside_native_save(actor, tmp_path, monkeypatch):
     monkeypatch.setattr("miles.backends.fsdp_utils.dtensor.current_platform.current_device", lambda: "cpu")
     model = GPT2LMHeadModel(actor.hf_config)
-    actor._init_weight_export(model, FSDPHfWeightIterator.build)
+    actor.weight_updater = actor._build_weight_updater(model, FSDPHfWeightIterator.build)
     with torch.no_grad():
         model.transformer.wte.weight.add_(1)
 
@@ -86,7 +86,7 @@ def test_hub_id_exports_cached_metadata_and_reloads_offline(actor, tmp_path, mon
     actor.args.hf_checkpoint = "example/tiny"
     actor.args.hf_checkpoint_revision = revision
     model = GPT2LMHeadModel(actor.hf_config)
-    actor._init_weight_export(model, FSDPHfWeightIterator.build)
+    actor.weight_updater = actor._build_weight_updater(model, FSDPHfWeightIterator.build)
 
     destination = tmp_path / "export"
     actor.export_hf(1, str(destination))
@@ -146,7 +146,7 @@ def test_hub_export_keeps_the_loaded_revision_when_the_cache_advances(actor, tmp
     actor.args.hf_checkpoint_revision = args.hf_checkpoint_revision
 
     ref.write_text(newer)
-    actor._init_weight_export(model, FSDPHfWeightIterator.build)
+    actor.weight_updater = actor._build_weight_updater(model, FSDPHfWeightIterator.build)
     destination = tmp_path / "export"
     actor.export_hf(1, str(destination))
 
@@ -174,7 +174,7 @@ def test_local_checkpoint_symlink_is_pinned_before_loading(actor, tmp_path, monk
     latest.unlink()
     latest.symlink_to(newer)
 
-    actor._init_weight_export(model, FSDPHfWeightIterator.build)
+    actor.weight_updater = actor._build_weight_updater(model, FSDPHfWeightIterator.build)
     destination = tmp_path / "export"
     actor.export_hf(1, str(destination))
 
@@ -236,7 +236,7 @@ def test_exporter_keeps_the_local_source_when_a_link_moves_after_init(actor, tmp
     latest.symlink_to(actor.args.hf_checkpoint)
     actor.args.hf_checkpoint = str(latest)
     model = GPT2LMHeadModel(actor.hf_config)
-    actor._init_weight_export(model, FSDPHfWeightIterator.build)
+    actor.weight_updater = actor._build_weight_updater(model, FSDPHfWeightIterator.build)
 
     latest.unlink()
     latest.symlink_to(tmp_path / "newer")
@@ -272,7 +272,7 @@ def test_titan_eval_gathers_all_experts_even_with_ici_transfer(actor, tmp_path, 
     weights = {"model.layers.0.mlp.experts.gate_up_proj": torch.arange(8).view(2, 2, 2)}
     convert = Mock(return_value=weights.items())
     monkeypatch.setattr(titan, "hf_weights", convert)
-    actor._init_weight_export(object(), titan.TitanHfWeightIterator.build)
+    actor.weight_updater = actor._build_weight_updater(object(), titan.TitanHfWeightIterator.build)
     assert not UpdateWeightFromIci.required_placement.gather_ep
 
     destination = tmp_path / "eval/step_9"
@@ -346,7 +346,7 @@ async def test_incomplete_eval_directory_skips_one_point_and_keeps_training_aliv
 
 def test_real_safetensors_write_failure_is_recoverable(actor, tmp_path, monkeypatch):
     monkeypatch.setattr("miles.backends.fsdp_utils.dtensor.current_platform.current_device", lambda: "cpu")
-    actor._init_weight_export(GPT2LMHeadModel(actor.hf_config), FSDPHfWeightIterator.build)
+    actor.weight_updater = actor._build_weight_updater(GPT2LMHeadModel(actor.hf_config), FSDPHfWeightIterator.build)
     save_file = safetensors.torch.save_file
 
     def write_to_missing_directory(tensors, path):
@@ -546,7 +546,7 @@ def test_failed_replacement_reports_no_export_and_finishes_native_save(actor, tm
 async def test_resume_evaluates_restored_weights_and_retires_only_its_own_export(actor, tmp_path, monkeypatch):
     monkeypatch.setattr("miles.backends.fsdp_utils.dtensor.current_platform.current_device", lambda: "cpu")
     model = GPT2LMHeadModel(actor.hf_config)
-    actor._init_weight_export(model, FSDPHfWeightIterator.build)
+    actor.weight_updater = actor._build_weight_updater(model, FSDPHfWeightIterator.build)
     actor.args.eval_uses_snapshots = True
     actor.args.eval_max_in_flight = 2
     actor.args.offload_train = False
@@ -579,7 +579,7 @@ def test_export_preserves_tool_chat_template(actor, tmp_path, monkeypatch):
     source = Path(actor.args.hf_checkpoint)
     tokenizer.save_pretrained(source)
     (source / "additional_chat_templates/old.bin").write_bytes(b"old")
-    actor._init_weight_export(GPT2LMHeadModel(actor.hf_config), FSDPHfWeightIterator.build)
+    actor.weight_updater = actor._build_weight_updater(GPT2LMHeadModel(actor.hf_config), FSDPHfWeightIterator.build)
 
     destination = tmp_path / "eval"
     actor.export_hf(1, str(destination))
@@ -596,6 +596,7 @@ def test_megatron_raw_exports_metadata_from_pinned_hub_snapshot(actor, tmp_path,
     from tests.fast.fixtures.args_fixtures import parse_megatron_test_config
 
     from miles.backends.megatron_utils import hf_export
+    from miles.backends.training_utils.checkpoint.adapter.parametrization import base_model_fingerprint
     from miles.backends.training_utils.weight_update.snapshot_publisher import SnapshotPublisher
 
     cache = tmp_path / "hub"
@@ -617,6 +618,12 @@ def test_megatron_raw_exports_metadata_from_pinned_hub_snapshot(actor, tmp_path,
     )
     assert args.hf_checkpoint_revision == revision
     ref.write_text(newer)
+    slots = MagicMock()
+    slots.slot_spec.return_value = None
+    hf_export.single_lora_parametrization(slots, args)
+    assert slots.parametrization.call_args.kwargs["base_model_fingerprint"] == base_model_fingerprint(
+        actor.hf_config.to_dict()
+    )
     monkeypatch.setattr(hf_export, "get_parallel_state", MagicMock())
     monkeypatch.setattr(hf_export, "named_params_and_buffers", lambda *a, **k: model.state_dict().items())
     monkeypatch.setattr(hf_export, "is_lora_model", lambda model: False)
@@ -636,3 +643,61 @@ def test_megatron_raw_exports_metadata_from_pinned_hub_snapshot(actor, tmp_path,
     assert (dest / "tokenizer_config.json").is_file()
     restored = GPT2LMHeadModel.from_pretrained(dest, local_files_only=True)
     torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+
+
+def test_megatron_raw_pins_each_policy_after_checkpoint_and_mode_overrides(actor, tmp_path, monkeypatch):
+    from tests.fast.fixtures.args_fixtures import parse_megatron_test_config
+    from tests.fast.fixtures.megatron_config_fixtures import write_megatron_config_trainers
+
+    from miles.utils.args.trainer_utils import compute_trainer_config
+
+    cache = tmp_path / "hub"
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", True)
+    for name in ("a", "b"):
+        repo = cache / f"models--example--{name}"
+        actor.hf_config.save_pretrained(repo / "snapshots" / (name * 40))
+        (repo / "refs").mkdir()
+        (repo / "refs/main").write_text(name * 40)
+    local = tmp_path / "local"
+    actor.hf_config.save_pretrained(local)
+    policies = write_megatron_config_trainers(
+        tmp_path,
+        [
+            {"model_id": "base"},
+            {"model_id": "other", "overrides": {"hf_checkpoint": "example/b", "megatron_to_hf_mode": "raw"}},
+            {"model_id": "local", "overrides": {"hf_checkpoint": str(local)}},
+            {"model_id": "bridge", "overrides": {"megatron_to_hf_mode": "bridge"}},
+        ],
+    )
+    config = parse_megatron_test_config(
+        "--hf-checkpoint",
+        "example/a",
+        "--hidden-size",
+        "4",
+        "--num-attention-heads",
+        "1",
+        "--save-hf",
+        actor.args.save_hf,
+        "--megatron-config",
+        policies,
+    )
+    for name in ("a", "b"):
+        (cache / f"models--example--{name}" / "refs/main").write_text("c" * 40)
+    trainers = [compute_trainer_config(config, trainer) for trainer in config.raw_megatron.trainers]
+    assert [(trainer.hf_checkpoint, trainer.hf_checkpoint_revision) for trainer in trainers] == [
+        ("example/a", "a" * 40),
+        ("example/b", "b" * 40),
+        (str(local), None),
+        ("example/a", None),
+    ]
+
+
+def test_weight_updater_without_snapshots_keeps_the_existing_builder_contract(actor):
+    actor.args.save_hf = None
+    actor.args.eval_uses_snapshots = False
+    actor.args.check_weight_update_replay_dir = None
+    factory = Mock()
+    updater = actor._build_weight_updater(object(), factory)
+    assert updater is native.WeightUpdater.return_value
+    factory.assert_not_called()

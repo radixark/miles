@@ -123,7 +123,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
             and self.max_samples_per_microbatch is None
         )
 
-    def _init_weight_export(self, model, iterator_factory: Callable) -> None:
+    def _build_weight_updater(self, model, iterator_factory: Callable) -> WeightUpdater:
         model_name = self.args.model_name
         if model_name is None:
             model_name = type(self.hf_config).__name__.lower()
@@ -150,7 +150,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
             self._snapshot_publisher = SnapshotPublisher(iterator)
 
         is_lora = lora_rollout_enabled(self.args)
-        self.weight_updater = WeightUpdater(
+        return WeightUpdater(
             self.args,
             model,
             weights_getter=lambda: None,

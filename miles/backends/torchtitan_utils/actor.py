@@ -144,7 +144,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         if with_ref:
             self.ref_runner = self._build_ref_runner(args)
 
-        self._init_weight_export(self.trainer, TitanHfWeightIterator.build)
+        self.weight_updater = self._build_weight_updater(self.trainer, TitanHfWeightIterator.build)
 
         if args.compile_warmup:
             self._compile_warmup()

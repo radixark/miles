@@ -654,7 +654,9 @@ def single_lora_parametrization(
         lora_alpha=args.lora_alpha if spec is None else spec.alpha,
         lora_type=args.lora_type,
         experts_shared_outer_loras=args.experts_shared_outer_loras,
-        base_model_fingerprint=base_model_fingerprint(load_hf_config(args.hf_checkpoint).to_dict()),
+        base_model_fingerprint=base_model_fingerprint(
+            load_hf_config(args.hf_checkpoint, revision=args.hf_checkpoint_revision).to_dict()
+        ),
     )
 
 
