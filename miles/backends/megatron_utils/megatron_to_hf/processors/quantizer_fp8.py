@@ -205,4 +205,5 @@ def _get_scale_format(args, name, weight_block_size):
         return "ue8m0"
 
     # MoE expert weights: only ue8m0 when runner is deep_gemm.
-    return args.sglang.resolve_fp8_moe_scale_format()
+    model_id = args.trainer_model_id if sum(model.update_weights for model in args.sglang.models) > 1 else None
+    return args.sglang.resolve_fp8_moe_scale_format(model_id)

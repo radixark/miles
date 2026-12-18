@@ -78,3 +78,21 @@ class TestResolvedFp8ScaleFormat:
             quantizer_fp8._get_scale_format(
                 SimpleNamespace(sglang=config), "model.layers.0.mlp.experts.0.weight", [128, 128]
             )
+
+
+@pytest.mark.parametrize(
+    "first, second, expected", [("deep_gemm", "auto", "ue8m0"), ("triton", "flashinfer_trtllm", None)]
+)
+def test_scale_format_matches_the_receiving_policy_and_ignores_frozen_models(monkeypatch, first, second, expected):
+    monkeypatch.setattr(quantizer_fp8, "should_deepgemm_weight_requant_ue8m0", lambda **kwargs: True)
+    cfg = make_sglang_config(moe_runner_backend=first, moe_a2a_backend="deepep")
+    [model] = cfg.models
+    [group] = model.server_groups
+    other = group.model_copy(update={"overrides": {"moe_runner_backend": second}})
+    actor = model.model_copy(update={"server_groups": [group, other]})
+    opposite = group.model_copy(update={"overrides": {"moe_runner_backend": "triton" if expected else "deep_gemm"}})
+    peer = model.model_copy(update={"name": "peer", "server_groups": [opposite]})
+    for updatable in (False, True):
+        cfg = cfg.model_copy(update={"models": [actor, peer.model_copy(update={"update_weights": updatable})]})
+        args = SimpleNamespace(sglang=cfg, trainer_model_id=actor.name)
+        assert quantizer_fp8._get_scale_format(args, "model.layers.0.mlp.experts.0.weight", [128, 128]) == expected

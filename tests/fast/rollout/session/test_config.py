@@ -109,6 +109,20 @@ class TestComputeSessionServerConfig:
         )
         assert covered == set(SessionServerConfig.model_fields)
 
+    def test_a_frozen_primary_serves_sessions_with_its_own_speculation_settings(self):
+        args = _make_args(sglang_speculative_algorithm=None)
+        primary = args.sglang.models[0]
+        group = primary.server_groups[0].model_copy(update={"overrides": {"speculative_algorithm": "EAGLE"}})
+        evaluation = primary.model_copy(update={"name": "eval", "update_weights": False, "server_groups": [group]})
+        args.sglang = args.sglang.model_copy(update={"models": [evaluation]})
+
+        config = compute_session_server_config(
+            args, host="10.0.0.1", port=5001, instance_id="abc", backend_url="http://10.0.0.2:3000"
+        )
+
+        assert config.sglang_speculative_algorithm == "EAGLE"
+        assert args.sglang.actor_speculative_algorithm() is None
+
     def test_call_site_fields_are_copied(self):
         """Host, port, instance id, and backend url come from the caller, not from args."""
         config = compute_session_server_config(
