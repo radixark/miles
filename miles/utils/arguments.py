@@ -1314,40 +1314,41 @@ def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) ->
     if sglang is None or not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
         return
 
-    # Only inspect checkpoint/device metadata when actor server groups would disagree on FP8 MoE scale format
-    # and routed experts actually go through the blockwise FP8 quantizer (not mxfp8/mxfp4).
-    if args.rollout_routed_expert_format is not None or len(sglang.fp8_moe_scale_formats()) <= 1:
+    # Only Megatron sends these checkpoint scales. An engine's quantization override does not
+    # establish how the trainer encodes its weights.
+    if (
+        args.debug_rollout_only
+        or args.debug_skip_weight_update
+        or args.train_backend != "megatron"
+        or args.rollout_routed_expert_format is not None
+        or not args.hf_checkpoint
+        or (is_lora_enabled(args) and not args.lora_train_only and not args.check_weight_update_equal)
+    ):
+        return
+    # With independent policies, only the sender knows which checkpoint and receivers belong together.
+    if sum(model.update_weights for model in sglang.models) > 1 or len(sglang.fp8_moe_scale_formats()) <= 1:
         return
 
-    has_cli_fp8 = any(isinstance(q, str) and q.lower() == "fp8" for q in sglang.actor_values("quantization"))
-    weight_block_size: Any = [128, 128]
-    if args.hf_checkpoint:
-        hf_config = load_hf_config(args.hf_checkpoint)
-        text_cfg = hf_config.get_text_config()
-        is_moe = any(
-            getattr(text_cfg, name, None)  # config-access-exempt: model families name the expert count differently
-            for name in ("n_routed_experts", "num_experts", "num_local_experts")
-        )
-        if not is_moe:
-            return
-        qcfg = getattr(
-            hf_config, "quantization_config", None
-        )  # config-access-exempt: HF PretrainedConfig sets quantization_config only on quantized checkpoints
-        if isinstance(qcfg, dict):
-            quant_method = str(qcfg.get("quant_method", "")).lower()
-            if quant_method == "fp8":
-                weight_block_size = qcfg.get("weight_block_size")
-                is_blockwise_fp8 = weight_block_size is not None
-            else:
-                is_blockwise_fp8 = has_cli_fp8 and not quant_method
-        else:
-            is_blockwise_fp8 = has_cli_fp8
-    else:
-        is_blockwise_fp8 = has_cli_fp8
-
-    if not is_blockwise_fp8:
+    hf_config = load_hf_config(args.hf_checkpoint)
+    qcfg = getattr(
+        hf_config, "quantization_config", None
+    )  # config-access-exempt: HF schemas omit this field on unquantized checkpoints
+    if not isinstance(qcfg, dict) or qcfg.get("quant_method") != "fp8":
+        return
+    weight_block_size = qcfg.get("weight_block_size")
+    if not weight_block_size:
+        return
+    # Layer exclusions are resolved against real tensor names by the sender's quantizer.
+    if qcfg.get("ignored_layers", qcfg.get("modules_to_not_convert")):
+        return
+    text_cfg = hf_config.get_text_config()
+    if not any(
+        getattr(text_cfg, name, None)  # config-access-exempt: model families name the expert count differently
+        for name in ("n_routed_experts", "num_experts", "num_local_experts")
+    ):
         return
 
+    # Defer CUDA and the optional SGLang kernel integration on hosts that only parse arguments.
     import torch
 
     if not torch.cuda.is_available():

@@ -337,11 +337,11 @@ class SglangConfig(FrozenStrictBaseModel):
         ]
         return groups or [self.base_args]
 
-    def _actor_group_args(self) -> list[dict[str, Any]]:
+    def _actor_group_args(self, model_id: str | None = None) -> list[dict[str, Any]]:
         groups = [
             self.base_args | group.overrides
             for model in self.models
-            if model.update_weights
+            if model.update_weights and (model_id is None or model.name == model_id)
             for group in model.server_groups
             if group.worker_type != WorkerType.PLACEHOLDER
         ]
@@ -354,9 +354,9 @@ class SglangConfig(FrozenStrictBaseModel):
             raise AttributeError(f"No common field {name!r}")
         return [g[name] for g in dicts]
 
-    def actor_values(self, name: str) -> list[Any]:
+    def actor_values(self, name: str, *, model_id: str | None = None) -> list[Any]:
         """Effective values of ``name`` across all updatable actor server groups (or base_args if none)."""
-        dicts = self._actor_group_args()
+        dicts = self._actor_group_args(model_id)
         if any(name not in g for g in dicts):
             raise AttributeError(f"No common field {name!r}")
         return [g[name] for g in dicts]
@@ -388,11 +388,11 @@ class SglangConfig(FrozenStrictBaseModel):
         """Effective speculative decoding algorithm for actor engines, or None when none enables it."""
         return next((v for v in self.actor_values("speculative_algorithm") if v is not None), None)
 
-    def fp8_moe_scale_formats(self) -> set[str | None]:
+    def fp8_moe_scale_formats(self, model_id: str | None = None) -> set[str | None]:
         """Distinct FP8 MoE scale formats (``"ue8m0"`` or ``None`` for FP32) required by actor server groups."""
-        runner_backends = self.actor_values("moe_runner_backend")
+        runner_backends = self.actor_values("moe_runner_backend", model_id=model_id)
         a2a_backends = (
-            self.actor_values("moe_a2a_backend")
+            self.actor_values("moe_a2a_backend", model_id=model_id)
             if any(runner == "auto" for runner in runner_backends)
             else [None] * len(runner_backends)
         )
@@ -408,9 +408,9 @@ class SglangConfig(FrozenStrictBaseModel):
             for runner_backend, a2a_backend in zip(runner_backends, a2a_backends, strict=True)
         }
 
-    def resolve_fp8_moe_scale_format(self) -> str | None:
+    def resolve_fp8_moe_scale_format(self, model_id: str | None = None) -> str | None:
         """Resolve the single FP8 MoE scale format across actor server groups; fail loud if groups disagree."""
-        moe_scale_formats = self.fp8_moe_scale_formats()
+        moe_scale_formats = self.fp8_moe_scale_formats(model_id)
         assert len(moe_scale_formats) == 1, (
             "Heterogeneous FP8 MoE scale formats across rollout server groups are not supported: "
             f"resolved {sorted('fp32' if fmt is None else fmt for fmt in moe_scale_formats)}. "
