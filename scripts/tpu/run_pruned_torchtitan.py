@@ -1,7 +1,19 @@
 """Run a pinned decoder subset through TPU rollout, GRPO and ICI weight transfer.
 
-Run prepare once, then sglang and train in separate shells, with the same --model-name on each.
-Use --recipe two_step on a PR or --recipe smoke for the three-rollout nightly check.
+Use the Miles TPU image with access to the pinned Hugging Face repositories. Set the same
+SGLANG_ADMIN_API_KEY in both shells. Run prepare once, then keep sglang running while train runs
+in the other shell.
+
+Args:
+    --model-name: Policy to prepare, serve and train. Defaults to Qwen3.5-35B-A3B.
+    --recipe: Use two_step for PR validation or smoke for the three-rollout nightly check.
+    --model-dir: Local directory shared by all three commands for model weights.
+    --data-dir: Local directory for the math datasets.
+
+Example:
+    python -m scripts.tpu.run_pruned_torchtitan prepare --model-name Qwen3.5-35B-A3B
+    python -m scripts.tpu.run_pruned_torchtitan sglang --model-name Qwen3.5-35B-A3B --recipe two_step
+    python -m scripts.tpu.run_pruned_torchtitan train --model-name Qwen3.5-35B-A3B --recipe two_step
 """
 
 import re
