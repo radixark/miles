@@ -1058,6 +1058,20 @@ def test_offload_moves_frozen_vision_towers(monkeypatch, optimizer_cpu_offload):
     assert moved == [(expected_modules, expected_opts, True)]
 
 
+@pytest.mark.parametrize(
+    ("patches_key", "grid_key"), [("pixel_values", "image_grid_thw"), ("pixel_values_videos", "video_grid_thw")]
+)
+def test_media_without_token_positions_reports_required_flags(patches_key, grid_key):
+    """Structured prompts can carry media without declaring --multimodal-keys at launch."""
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.trainer import TitanTrainer
+
+    trainer = SimpleNamespace(device=torch.device("cpu"))
+    media = {patches_key: torch.ones(8, 4), grid_key: torch.tensor([[1, 2, 4]])}
+    with pytest.raises(ValueError, match="--multimodal-token-space-processing.*--sglang-enable-token-space-processor"):
+        TitanTrainer._multimodal_inputs(trainer, {"multimodal_train_inputs": media}, num_tokens=5)
+
+
 def test_media_rows_and_mrope_positions_become_model_inputs_padded_to_the_microbatch():
     """Bank index i at a token takes the tower's i-th row; padding keeps text embeddings and restarts its positions."""
     pytest.importorskip("torchtitan")

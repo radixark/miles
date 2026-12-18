@@ -228,8 +228,14 @@ class TitanTrainer(Configurable):
         for modality in MEDIA_MODALITIES:
             if modality.patches_key not in media:
                 continue
+            if (rows := media.get(modality.rows_key)) is None:
+                raise ValueError(
+                    f"torchtitan received {modality.patches_key} without {modality.rows_key}. "
+                    "Enable --multimodal-token-space-processing and --sglang-enable-token-space-processor "
+                    "to place the media features at their prompt tokens."
+                )
             # the tower's i-th row replaces the token at rows[i]; -1 keeps the text embedding
-            bank_indices = build_vision_bank_indices(media[modality.rows_key], num_tokens=num_tokens)
+            bank_indices = build_vision_bank_indices(rows, num_tokens=num_tokens)
             inputs[modality.patches_key] = media[modality.patches_key].to(self.device)
             inputs[modality.model_grid_key] = media[modality.grid_key].to(self.device)
             inputs[modality.bank_indices_key] = bank_indices.to(self.device)
