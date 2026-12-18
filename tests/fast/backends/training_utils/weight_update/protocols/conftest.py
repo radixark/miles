@@ -56,6 +56,9 @@ class _FakeServerArgs:
     ep_join_mode: str | None = None
     elastic_ep_initial_size: int | None = None
     dwdp_size: int = 1
+    attn_cp_size: int = 1
+    moe_dp_size: int = 1
+    mm_enable_dp_encoder: bool = False
     kt_weight_path: str | None = None
 
     def __getattr__(self, name: str) -> None:

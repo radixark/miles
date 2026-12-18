@@ -199,3 +199,188 @@ class TestLoraUpsertFanOut:
         assert set(errors) == {"a@h", "b@h"} and errors["a@h"] is None and "cannot load" in errors["b@h"]
         assert loaded.calls == [("upsert_lora_adapter", dict(lora_name="m@@inflight", lora_path="/exports/m/3"))]
         assert gated.calls == []
+
+
+class TestPdOrderedGenerationFanOut:
+    async def test_prefill_completes_before_decode_starts_for_pause_flush_and_resume(self):
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+
+        events: list[tuple[str, str, str]] = []
+
+        class _PdCell(_RecordingCell):
+            def __init__(self, cell_id: str, worker_type: WorkerType, *, delay: float = 0.0):
+                super().__init__(cell_id=cell_id, needs_offload=False)
+                self.meta.worker_type = worker_type
+                self._delay = delay
+
+            async def pause_generation(self, mode: str):
+                events.append((self.meta.cell_id, "pause_generation", "start"))
+                if self._delay:
+                    await asyncio.sleep(self._delay)
+                events.append((self.meta.cell_id, "pause_generation", "end"))
+                return f"paused-{self.meta.cell_id}"
+
+            async def flush_cache(self):
+                events.append((self.meta.cell_id, "flush_cache", "start"))
+                if self._delay:
+                    await asyncio.sleep(self._delay)
+                events.append((self.meta.cell_id, "flush_cache", "end"))
+                return f"flushed-{self.meta.cell_id}"
+
+            async def continue_generation(self):
+                events.append((self.meta.cell_id, "continue_generation", "start"))
+                if self._delay:
+                    await asyncio.sleep(self._delay)
+                events.append((self.meta.cell_id, "continue_generation", "end"))
+                return f"resumed-{self.meta.cell_id}"
+
+        decode = _PdCell("decode", WorkerType.DECODE)
+        prefill = _PdCell("prefill", WorkerType.PREFILL, delay=0.02)
+        srv = _make_server([decode, prefill])
+
+        async with srv.context_lock:
+            await srv.pause_generation(mode="retract")
+            await srv.flush_cache()
+            await srv.continue_generation()
+
+        assert events == [
+            ("prefill", "pause_generation", "start"),
+            ("prefill", "pause_generation", "end"),
+            ("decode", "pause_generation", "start"),
+            ("decode", "pause_generation", "end"),
+            ("prefill", "flush_cache", "start"),
+            ("prefill", "flush_cache", "end"),
+            ("decode", "flush_cache", "start"),
+            ("decode", "flush_cache", "end"),
+            ("prefill", "continue_generation", "start"),
+            ("prefill", "continue_generation", "end"),
+            ("decode", "continue_generation", "start"),
+            ("decode", "continue_generation", "end"),
+        ]
+
+    async def test_prefill_failure_waits_for_all_prefills_and_still_resumes_decode_before_reraising(self):
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+
+        events: list[str] = []
+        slow_prefill_started = asyncio.Event()
+        release_slow_prefill = asyncio.Event()
+
+        class _FailingPrefillCell(_RecordingCell):
+            def __init__(self):
+                super().__init__(cell_id="prefill-bad", needs_offload=False)
+                self.meta.worker_type = WorkerType.PREFILL
+
+            async def continue_generation(self):
+                events.append("prefill-bad:fail")
+                raise RuntimeError("prefill resume failed")
+
+        class _SlowPrefillCell(_RecordingCell):
+            def __init__(self):
+                super().__init__(cell_id="prefill-slow", needs_offload=False)
+                self.meta.worker_type = WorkerType.PREFILL
+
+            async def continue_generation(self):
+                events.append("prefill-slow:start")
+                slow_prefill_started.set()
+                await release_slow_prefill.wait()
+                events.append("prefill-slow:end")
+                return "resumed-slow"
+
+        class _HealthyDecodeCell(_RecordingCell):
+            def __init__(self):
+                super().__init__(cell_id="decode", needs_offload=False)
+                self.meta.worker_type = WorkerType.DECODE
+
+            async def continue_generation(self):
+                events.append("decode:start")
+                return "resumed"
+
+        async def _release_after_start():
+            await slow_prefill_started.wait()
+            await asyncio.sleep(0.02)
+            release_slow_prefill.set()
+
+        srv = _make_server([_HealthyDecodeCell(), _FailingPrefillCell(), _SlowPrefillCell()])
+        releaser = asyncio.create_task(_release_after_start())
+        try:
+            async with srv.context_lock:
+                with pytest.raises(RuntimeError, match="prefill resume failed"):
+                    await srv.continue_generation()
+        finally:
+            await releaser
+
+        assert "decode:start" in events
+        assert events.index("prefill-slow:end") < events.index("decode:start")
+
+    async def test_check_weights_cancels_hanging_peer_when_another_cell_errors(self):
+        cancelled = False
+
+        class _FailingCheckCell(_RecordingCell):
+            async def check_weights(self, **_kwargs):
+                raise RuntimeError("compare failed")
+
+        class _HangingCheckCell(_RecordingCell):
+            async def check_weights(self, **_kwargs):
+                nonlocal cancelled
+                try:
+                    await asyncio.sleep(5.0)
+                    return {"success": True}
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+
+        srv = _make_server(
+            [
+                _FailingCheckCell(cell_id="prefill-0", needs_offload=False),
+                _HangingCheckCell(cell_id="decode-0", needs_offload=False),
+            ]
+        )
+
+        async with srv.context_lock:
+            with pytest.raises(RuntimeError, match="compare failed"):
+                await srv.check_weights(action="compare")
+        assert cancelled is True
+
+    async def test_check_weights_timeout_lets_slow_peer_finish_async_cleanup_before_unlock(self):
+        cleanup_done = False
+        double_cancelled = False
+        cleanup_done_before_unlock = False
+
+        class _FastCancelCell(_RecordingCell):
+            async def check_weights(self, **_kwargs):
+                await asyncio.sleep(5.0)
+                return {"success": True}
+
+        class _SlowCleanupCell(_RecordingCell):
+            async def check_weights(self, **_kwargs):
+                nonlocal cleanup_done, double_cancelled
+                try:
+                    await asyncio.sleep(5.0)
+                    return {"success": True}
+                finally:
+                    try:
+                        await asyncio.sleep(0.05)
+                        cleanup_done = True
+                    except asyncio.CancelledError:
+                        double_cancelled = True
+                        raise
+
+        srv = _make_server(
+            [
+                _FastCancelCell(cell_id="prefill-0", needs_offload=False),
+                _SlowCleanupCell(cell_id="decode-0", needs_offload=False),
+            ]
+        )
+
+        with pytest.raises(TimeoutError):
+            async with srv.context_lock:
+                try:
+                    async with asyncio.timeout(0.02):
+                        await srv.check_weights(action="compare")
+                finally:
+                    cleanup_done_before_unlock = cleanup_done and srv.context_lock.locked
+
+        assert cleanup_done is True
+        assert cleanup_done_before_unlock is True
+        assert double_cancelled is False
+        assert not srv.context_lock.locked

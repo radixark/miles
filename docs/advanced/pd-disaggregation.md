@@ -35,6 +35,56 @@ with external rollout engines (`--rollout-external-engine-addrs`); a PD
 external fleet declares itself with `--rollout-external-router-pd` instead
 (`arguments.py`).
 
+### Heterogeneous pools via `--sglang-config`
+
+When prefill and decode need different GPU counts or parallelism layouts (for
+example, 4-GPU TP4/EP4 prefill paired with 8-GPU TP8/EP8 decode), pass a YAML
+`--sglang-config` with explicit `worker_type: prefill` and `worker_type: decode`
+`server_groups`:
+
+```yaml
+sglang:
+  - name: default
+    server_groups:
+      - worker_type: prefill
+        num_gpus: 4
+        num_gpus_per_engine: 4
+        overrides:
+          ep_size: 4
+          disaggregation_transfer_backend: nixl
+      - worker_type: decode
+        num_gpus: 8
+        num_gpus_per_engine: 8
+        overrides:
+          ep_size: 8
+          disaggregation_transfer_backend: nixl
+          disaggregation_decode_enable_radix_cache: true
+```
+
+> **Note:** When using `disaggregation_transfer_backend: nixl` with `total_kv_heads < prefill_tp < decode_tp` (for example a 2-KV-head model with TP4 prefill and TP8 decode), ensure SGLang includes the NIXL KV-group fix from `sgl-project/sglang#59196`.
+
+## Weight Updates in PD Mode
+
+Disaggregated PD supports the following weight-update configurations:
+
+| Setting | Supported with PD | Notes |
+|---|---|---|
+| `--update-weight-transfer-mode broadcast` / `broadcast_packed` | Yes | Homogeneous and heterogeneous P/D layouts |
+| `--update-weight-transfer-mode p2p` | Yes | Both Mooncake and NIXL transports, including heterogeneous P/D layouts (see [P2P Weight Transfer](/advanced/p2p-weight-transfer)) |
+| `--pause-generation-mode in_place` | Yes | Pauses prefill engines before decode engines and resumes prefill before decode so in-flight KV transfers drain cleanly and decode rebootstrap sees live prefill servers |
+| `--sglang-api-key` | Yes (with companion PRs) | Forwarded to both router worker registration and SGLang rebootstrap requests; requires `sgl-project/sglang#59196` and `radixark/sgl-router-for-miles#38` (stock images return `401` on authenticated PD rebootstrap) |
+| `--sglang-enable-prefill-weight-versions` | Yes (with companion PRs) | Tracks per-token prefill weight versions across prefill, router merge, and decode RadixCache prefixes; requires `sgl-project/sglang#59196` and `radixark/sgl-router-for-miles#38` (stock images reject the flag at startup) |
+| `--update-weight-transfer-mode p2p` with `--colocate` | No (fails at startup) | P2P weight transfer requires disaggregated trainer and rollout GPUs |
+| `--fully-async --colocate` with `--pause-generation-mode in_place` or rollout FT | No (fails at startup) | Colocated `--fully-async` rejects `in_place` pausing and rollout FT (included in default `--use-fault-tolerance`); `broadcast` + `retract` without rollout FT is allowed |
+| `--indep-dp` (including train FT) with PD + `p2p` | No (fails at startup) | Independent trainer cells lack cross-cell Prefill-before-Decode pause/resume coordination |
+| `disk-delta` / `http-lora` / `tpu-sync` / `ici` | No (fails at startup) | Explicitly rejected for updatable PD models (`update_weights: true`) enabled via `--prefill-num-servers`, `--sglang-config`, or `--rollout-external-router-pd` (frozen PD models such as reward servers are unaffected) |
+| Heterogeneous FP8 MoE scale formats across P and D | No (fails at startup) | On blockwise FP8 MoE runs where UE8M0 requant is active, prefill and decode groups must agree on MoE scale format |
+
+During startup weight sync with `--check-weight-update-equal`, equality
+comparison runs before prefill and decode cells register with the router. Under
+`--ci-test`, `verify_engine_version` checks every updated rollout engine after
+weight updates (excluding Megatron LoRA runs) rather than sampling one engine.
+
 ## When PD is worth it
 
 * Long prompts (≥ 4K). Prefill dominates total latency.

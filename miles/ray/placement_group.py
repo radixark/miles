@@ -525,6 +525,7 @@ async def update_weights(
     rollout_id: int | None = None,
     trainer_model_id: str | None = None,
     export_dir: str | None = None,
+    check_weights_equal: bool = False,
 ) -> None:
     if rollout_id is not None:
         await reach_fault_hook_async(
@@ -564,6 +565,7 @@ async def update_weights(
             ),
             replay_checkpoint_dir=replay_checkpoint_dir,
             replay_weight_version=None if replay_checkpoint_dir is None else str(output.weight_version),
+            check_weights_equal=check_weights_equal,
         )
     finally:
         if replay_checkpoint_dir is not None:

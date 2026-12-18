@@ -703,3 +703,174 @@ class TestWriteOrdering:
             (api.session_id(0), {api.target_address(0, "w"): [1.0, 2.0, 3.0, 4.0]}),
             (api.session_id(0), {api.target_address(0, "qk"): [5.0, 6.0, 7.0, 8.0]}),
         ]
+
+
+class TestHeterogeneousPdP2PRegressions:
+    @pytest.mark.parametrize(
+        ("prefill_field", "decode_field"),
+        [
+            ({"attn_cp_size": 2}, {"attn_cp_size": 1}),
+            ({"moe_dp_size": 2}, {"moe_dp_size": 1}),
+            ({"mm_enable_dp_encoder": True}, {"mm_enable_dp_encoder": False}),
+        ],
+        ids=["attn_cp_size", "moe_dp_size", "mm_enable_dp_encoder"],
+    )
+    def test_equal_gpu_counts_with_different_layout_fields_split_into_separate_layouts(
+        self,
+        p2p_sender: Any,
+        make_rollout_api: Any,
+        make_bucket: Any,
+        prefill_field: dict[str, Any],
+        decode_field: dict[str, Any],
+    ) -> None:
+        """Each sharding field that changes replica layout must split equal-GPU engines on its own."""
+        protocol = p2p_sender.make_protocol()
+        prefill_api = make_rollout_api("prefill-0", gpu_count=2, speculative_args=prefill_field)
+        decode_api = make_rollout_api("decode-0", gpu_count=2, speculative_args=decode_field)
+
+        p2p_sender.connect(protocol, [prefill_api, decode_api])
+        p2p_sender.begin_sync(protocol, weight_version=1)
+        protocol.send_bucket(make_bucket("hf.w"))
+        protocol.after_base_weights()
+
+        assert len(protocol._runner_senders) == 2
+        assert len(p2p_sender.replicas_created) == 4
+
+    def test_heterogeneous_layouts_write_each_layouts_own_replica_bytes_to_overlapping_rank_zero(
+        self, p2p_sender: Any, make_rollout_api: Any, make_bucket: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each layout must write its own replica's bytes to its engines rather than reusing another layout's bytes."""
+        original_build = p2p_sender._build_model_replica
+
+        def _layout_tagged_build(config: Any, model_path: str, *, transfer_buffer_device: Any) -> Any:
+            replica = original_build(config, model_path, transfer_buffer_device=transfer_buffer_device)
+            backend = config.server_args.moe_runner_backend
+            layout_bias = 1000.0 if backend == "flashinfer_trtllm" else 2000.0
+            base_load = replica.load_into
+
+            def _tagged_load(buffer: Any, param_names: list[str], hf_tensors: list[tuple[str, Any]]) -> Any:
+                shifted = [(name, tensor + layout_bias) for name, tensor in hf_tensors]
+                return base_load(buffer, param_names, shifted)
+
+            replica.load_into = _tagged_load
+            return replica
+
+        monkeypatch.setattr(p2p_sender._model_replica_module, "build_model_replica", _layout_tagged_build)
+
+        protocol = p2p_sender.make_protocol()
+        prefill_api = make_rollout_api("prefill-0", gpu_count=1, moe_runner_backend="flashinfer_trtllm")
+        decode_api = make_rollout_api("decode-0", gpu_count=1, moe_runner_backend="triton")
+
+        p2p_sender.connect(protocol, [prefill_api, decode_api])
+        p2p_sender.begin_sync(protocol, weight_version=1)
+        protocol.send_bucket(make_bucket("hf.w"))
+        protocol.after_base_weights()
+
+        assert p2p_sender.transfer_engine.payload_of(prefill_api.session_id(0)) == {
+            prefill_api.target_address(0, "w"): [1001.0, 1002.0, 1003.0, 1004.0]
+        }
+        assert p2p_sender.transfer_engine.payload_of(decode_api.session_id(0)) == {
+            decode_api.target_address(0, "w"): [2001.0, 2002.0, 2003.0, 2004.0]
+        }
+
+    def test_failed_shard_query_never_inserts_zero_gpu_count_cache_entry(
+        self, p2p_sender: Any, make_rollout_api: Any
+    ) -> None:
+        """When every shard query fails on reconnect, _connect_runner must return None without polluting the cache."""
+        protocol = p2p_sender.make_protocol()
+        api = make_rollout_api("cell-bad", gpu_count=1)
+        api.request_failures["get_remote_instance_transfer_engine_info target"] = RuntimeError("shard query failed")
+
+        p2p_sender.connect(protocol, [api])
+
+        assert not protocol.is_sender
+        assert protocol._model_replicas_by_runner_key == {}
+
+    def test_distributed_layout_discovery_broadcasts_server_info_and_errors_without_deadlock(
+        self, p2p_sender: Any, make_rollout_api: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Rank 0 broadcasts raw /server_info and errored indices so non-zero ranks make zero /server_info calls,
+        and a non-FT rank 0 exception is broadcast so non-zero ranks fail fast instead of deadlocking."""
+        from types import SimpleNamespace
+
+        p2p_module = p2p_sender._p2p_protocol
+        broadcast_box: list[Any] = []
+
+        def _fake_broadcast(payload: list[Any], *, src: int, group: Any) -> None:
+            assert src == 0
+            if not broadcast_box:
+                broadcast_box.append(list(payload))
+            else:
+                payload[:] = list(broadcast_box[0])
+
+        # 1. Healthy + FT-errored engine broadcast from rank 0 to rank 1.
+        monkeypatch.setattr(
+            p2p_module,
+            "dist",
+            SimpleNamespace(
+                is_initialized=lambda: True,
+                get_world_size=lambda group=None: 2,
+                get_rank=lambda group=None: 0,
+                broadcast_object_list=_fake_broadcast,
+            ),
+        )
+        p0 = p2p_sender.make_protocol()
+        p0.global_rank = 0
+        ok_api_r0 = make_rollout_api("cell-ok", gpu_count=2, moe_runner_backend="triton")
+        bad_api_r0 = make_rollout_api("cell-bad", gpu_count=2, unreachable=True)
+        p2p_sender.connect(p0, [ok_api_r0, bad_api_r0])
+
+        p1 = p2p_sender.make_protocol()
+        p1.global_rank = 1
+        ok_api_r1 = make_rollout_api("cell-ok", gpu_count=2, moe_runner_backend="triton")
+        bad_api_r1 = make_rollout_api("cell-bad", gpu_count=2, unreachable=True)
+        p2p_sender.connect(p1, [ok_api_r1, bad_api_r1])
+
+        assert "get_server_info" not in ok_api_r1.calls
+        assert "get_server_info" not in bad_api_r1.calls
+        assert p1.cell_updaters_of_cell_id["cell-bad"].is_errored
+
+        # 2. Non-FT rank 0 exception is broadcast so rank 1 raises instead of hanging.
+        broadcast_box.clear()
+        p0_nonft = p2p_sender.make_protocol()
+        p0_nonft.args.ft_components = []
+        p0_nonft.global_rank = 0
+        with pytest.raises(ConnectionError, match="engine unreachable"):
+            p2p_sender.connect(
+                p0_nonft, [make_rollout_api("c0", gpu_count=1), make_rollout_api("c1", gpu_count=1, unreachable=True)]
+            )
+        assert broadcast_box and broadcast_box[0][2] is not None
+
+        p1_nonft = p2p_sender.make_protocol()
+        p1_nonft.args.ft_components = []
+        p1_nonft.global_rank = 1
+        with pytest.raises(RuntimeError, match="rank 0 failed while querying rollout engine layouts"):
+            p2p_sender.connect(
+                p1_nonft, [make_rollout_api("c0", gpu_count=1), make_rollout_api("c1", gpu_count=1, unreachable=True)]
+            )
+
+        # 3. Single-engine multi-rank connection also broadcasts from rank 0 (rank 1 makes zero /server_info calls,
+        #    and a non-FT rank 0 failure propagates to rank 1 without deadlock).
+        broadcast_box.clear()
+        p0_single = p2p_sender.make_protocol()
+        p0_single.global_rank = 0
+        single_r0 = make_rollout_api("single-ok", gpu_count=2, moe_runner_backend="triton")
+        p2p_sender.connect(p0_single, [single_r0])
+
+        p1_single = p2p_sender.make_protocol()
+        p1_single.global_rank = 1
+        single_r1 = make_rollout_api("single-ok", gpu_count=2, moe_runner_backend="triton")
+        p2p_sender.connect(p1_single, [single_r1])
+        assert "get_server_info" not in single_r1.calls
+
+        broadcast_box.clear()
+        p0_single_bad = p2p_sender.make_protocol()
+        p0_single_bad.args.ft_components = []
+        p0_single_bad.global_rank = 0
+        with pytest.raises(ConnectionError, match="engine unreachable"):
+            p2p_sender.connect(p0_single_bad, [make_rollout_api("single-bad", gpu_count=2, unreachable=True)])
+        p1_single_bad = p2p_sender.make_protocol()
+        p1_single_bad.args.ft_components = []
+        p1_single_bad.global_rank = 1
+        with pytest.raises(RuntimeError, match="rank 0 failed while querying rollout engine layouts"):
+            p2p_sender.connect(p1_single_bad, [make_rollout_api("single-bad", gpu_count=2, unreachable=True)])
