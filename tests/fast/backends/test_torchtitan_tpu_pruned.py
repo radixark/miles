@@ -223,6 +223,7 @@ def test_contiguous_v4_keeps_all_three_hash_routers(pruned_builder):
     text = SimpleNamespace(
         num_hidden_layers=6,
         hc_mult=4,
+        swiglu_limit=10.0,
         mlp_layer_types=["hash_moe"] * 3 + ["moe"] * 3,
         layer_types=["sliding_attention"] * 2 + ["compressed_sparse_attention", "heavily_compressed_attention"] * 2,
     )
