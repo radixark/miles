@@ -109,9 +109,17 @@ def resume_engines(engines: Sequence[SGLangApiClient], *, raise_errors: bool = T
         raise failures[0]
 
 
+def _lost_pd_role(cell_updaters: Sequence[_RolloutCellUpdater]) -> bool:
+    roles = {WorkerType.PREFILL, WorkerType.DECODE}
+    return roles.issubset(u.worker_type for u in cell_updaters) and not roles.issubset(
+        u.worker_type for u in cell_updaters if not u.is_errored
+    )
+
+
 def maybe_resume_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUpdater]) -> None:
     """Resume generation after a weight write (Prefill before Decode so decode rebootstrap sees a live prefill)."""
-    if driver_owns_generation_pause(args):
+    # Publishing the version can lose the last receiver of a role after a successful close.
+    if driver_owns_generation_pause(args) or _lost_pd_role(cell_updaters):
         return
     _run_pd_ordered(cell_updaters, lambda updater: updater.submit_client_call("continue_generation"))
 
@@ -157,11 +165,9 @@ def end_weight_update(
 
     # A partial transfer may lose a replica, but publishing only one half of a PD session
     # would make the new version visible before the controller could reject the result.
-    roles = {WorkerType.PREFILL, WorkerType.DECODE}
-    if roles.issubset(u.worker_type for u in cell_updaters):
-        healthy = [u for u in cell_updaters if not u.is_errored]
-        if not roles.issubset(u.worker_type for u in healthy):
-            for updater in healthy:
+    if _lost_pd_role(cell_updaters):
+        for updater in cell_updaters:
+            if not updater.is_errored:
                 updater.mark_errored(RuntimeError("PD session lost all receivers of one role before publication"))
 
 
