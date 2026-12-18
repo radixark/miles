@@ -379,6 +379,7 @@ class InferenceEngineSpec(BaseCommandSpec):
             engine_info_bootstrap_port=ctx.self_addrs["engine_info_bootstrap"].port,
             gated_launch_port=ctx.self_addrs[GATE_PORT_NAME].port,
             random_seed=random_seed,
+            update_weights=self.model_cfg.update_weights,
         )
         if dynamo is not None:
             command = dynamo_launch.sidecar_command(
