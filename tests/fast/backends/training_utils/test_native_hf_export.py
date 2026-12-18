@@ -1,12 +1,14 @@
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import safetensors.torch
 import torch
-from transformers import GPT2Config, GPT2LMHeadModel
+from tokenizers import Tokenizer, models
+from transformers import AutoTokenizer, GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
 
 from miles.backends.fsdp_utils.hf_weight_iterator import FSDPHfWeightIterator
 from miles.backends.torchtitan_utils import hf_weight_iterator as titan
@@ -349,3 +351,22 @@ def test_failed_replacement_reports_no_export_and_finishes_native_save(actor, tm
     actor._save_checkpoint.assert_called_once()
     assert actor.finalize_save.call_count == 2
     actor.finalize_save.assert_called_with(wait=True)
+
+
+def test_export_preserves_tool_chat_template(actor, tmp_path, monkeypatch):
+    monkeypatch.setattr("miles.backends.fsdp_utils.dtensor.current_platform.current_device", lambda: "cpu")
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel({"hi": 0})))
+    tokenizer.chat_template = {"default": "{{ messages[0].content }}", "tool_use": "Tool {{ messages[0].content }}"}
+    source = Path(actor.args.hf_checkpoint)
+    tokenizer.save_pretrained(source)
+    (source / "additional_chat_templates/old.bin").write_bytes(b"old")
+    actor._init_weight_export(GPT2LMHeadModel(actor.hf_config), FSDPHfWeightIterator.build)
+
+    destination = tmp_path / "eval"
+    actor.export_hf(1, str(destination))
+    restored = AutoTokenizer.from_pretrained(destination, local_files_only=True)
+    messages = [{"role": "user", "content": "hi"}]
+    tools = [{"type": "function", "function": {"name": "calc"}}]
+    assert restored.apply_chat_template(messages, tokenize=False) == "hi"
+    assert restored.apply_chat_template(messages, tools=tools, tokenize=False) == "Tool hi"
+    assert not (destination / "additional_chat_templates/old.bin").exists()
