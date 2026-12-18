@@ -25,6 +25,8 @@ def _args(mode, *, colocate=False, http_lora_ship="path", plugin=None):
     return ImmutableNamespace(
         train_backend="megatron",
         colocate=colocate,
+        lora_rank=0,
+        lora_adapter_path=None,
         update_weight_transfer_mode=mode,
         http_lora_ship=http_lora_ship,
         custom_weight_transfer_protocol_path=plugin,

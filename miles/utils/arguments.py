@@ -61,7 +61,7 @@ from miles.utils.hf_utils.config import is_dsa, load_hf_config
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.lora.arguments import validate_lora_args, validate_lora_args_after_megatron
 from miles.utils.lora.hf_lora_targets import unembed_lora_targets
-from miles.utils.lora.utils import is_lora_enabled, lora_sync_sends_base
+from miles.utils.lora.utils import is_lora_enabled, lora_sync_needs_sglang_miles, lora_sync_sends_base
 from miles.utils.megatron_args_utils import compute_megatron_world_size_except_dp, pp_layer_splits
 from miles.utils.object_store_config import (
     MOONCAKE_MASTER_ADDRESS_KEY,
@@ -1989,6 +1989,15 @@ def miles_validate_args(args):
             "--check-lora-weight-equal verifies the adapter in the weight-update session's end_weight_update, "
             "which only --http-lora-ship tensors uses; path mode has no checksum to compare against."
         )
+
+    starts_own_engines = (
+        not _compute_rollout_external(args) and DeployComponent(args.deploy_component).deploys_own_inference_engines()
+    )
+    assert not (starts_own_engines and lora_sync_needs_sglang_miles(args)), (
+        "a non-colocated LoRA sync registers the adapter with the engines (register_lora_adapter), which only "
+        "sglang-miles has, and the installed SGLang is upstream: run --colocate (each sync then reloads the served "
+        "adapter), use --lora-train-only, or install sglang-miles"
+    )
 
     get_weight_transfer_protocol_class(args).validate_args(args)
 

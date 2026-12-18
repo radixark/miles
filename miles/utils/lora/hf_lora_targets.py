@@ -3,7 +3,7 @@
 import logging
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from miles.utils.lora.utils import matches_lora_target
 
@@ -29,6 +29,10 @@ class HfLoraTargets:
     packed_expert_gate_up_layout: str | None = None
     # the HF vocab: the most head lora_B rows an HF-shaped source may hold
     vocab_size: int | None = None
+    # with --lora-train-only the sync carries the base with the adapters merged in, so rollouts follow the trained
+    # policy on an engine started without LoRA. The engine's loader must take a weight update in buckets
+    # (sgl-project/sglang#53710 from 5ad02b7a48)
+    merged_sync_when_train_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,7 @@ class _HfLoraModelSpec:
     tinker_name_renames: tuple[tuple[str, str], ...] = ()
     component_rows_by_fused_module: Callable[[dict], tuple[tuple[str, tuple[int, ...]], ...]] = lambda config: ()
     packed_expert_gate_up_layout: str | None = None
+    merged_sync_when_train_only: bool = False
     # set when the trainer cannot adapt the output layer as SGLang serves it; the value is the reason
     unembed_refusal: str | None = None
 
@@ -313,6 +318,15 @@ def _beam_targets(config):
     return attention, tuple(mlp)
 
 
+# the text decoder sits under model.llm; the unembed is trained by default, every padded-vocab row
+_INKLING2 = _HfLoraModelSpec(
+    _inkling2_targets,
+    layer_prefix="model.llm.layers.*",
+    unembed="model.llm.unembed",
+    unwrap_text_config=True,
+    default_train_unembed=True,
+)
+
 _HF_LORA_MODELS = {
     "llama": _HfLoraModelSpec(_dense_targets),
     "qwen2": _HfLoraModelSpec(_dense_targets),
@@ -400,20 +414,11 @@ _HF_LORA_MODELS = {
         unwrap_text_config=True,
         default_train_unembed=True,
     ),
-    "inkling2": _HfLoraModelSpec(
-        _inkling2_targets,
-        layer_prefix="model.llm.layers.*",
-        unembed="model.llm.unembed",
-        unwrap_text_config=True,
-        default_train_unembed=True,
-    ),
-    "inkling2_mm_model": _HfLoraModelSpec(
-        _inkling2_targets,
-        layer_prefix="model.llm.layers.*",
-        unembed="model.llm.unembed",
-        unwrap_text_config=True,
-        default_train_unembed=True,
-    ),
+    # Inkling 2 Small and the looped Inkling 2 Mini share one layout; SGLang serves Inkling 2 adapters from
+    # sgl-project/sglang#53710 on (Small not run)
+    "inkling2": _INKLING2,
+    "inkling2_mm_model": _INKLING2,
+    "inkling2_loop": replace(_INKLING2, merged_sync_when_train_only=True),
 }
 
 
@@ -438,6 +443,7 @@ def get_hf_lora_targets(hf_config: dict) -> HfLoraTargets:
         component_rows_by_fused_module=spec.component_rows_by_fused_module(text_config),
         vocab_size=text_config.get("vocab_size"),
         packed_expert_gate_up_layout=spec.packed_expert_gate_up_layout,
+        merged_sync_when_train_only=spec.merged_sync_when_train_only,
     )
 
 

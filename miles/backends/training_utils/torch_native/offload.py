@@ -7,7 +7,10 @@ from miles.platforms import current_platform
 
 
 def _to_pinned_host(tensor: torch.Tensor) -> torch.Tensor:
-    return torch.empty_like(tensor, device="cpu", pin_memory=True).copy_(tensor, non_blocking=True)
+    # blocking: FSDP2's _apply re-pads an unevenly sharded parameter (a rank holding fewer rows) right after this
+    # returns, with a host-side copy out of this buffer; a non-blocking copy would still be filling it, and the
+    # padded parameter would keep whatever the pinned buffer held before
+    return torch.empty_like(tensor, device="cpu", pin_memory=True).copy_(tensor)
 
 
 def _to_device(tensor: torch.Tensor) -> torch.Tensor:

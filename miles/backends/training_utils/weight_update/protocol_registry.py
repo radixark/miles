@@ -7,6 +7,7 @@ parsing must not.
 from argparse import Namespace
 
 from miles.utils.args.custom_function import CustomFunctionConfig
+from miles.utils.lora.utils import lora_sync_reloads_adapter
 
 _PROTOCOLS = "miles.backends.training_utils.weight_update.protocols"
 
@@ -20,6 +21,7 @@ _PROTOCOL_PATH_OF_MODE = {
     "http-lora": f"{_PROTOCOLS}.http_lora.UpdateWeightHttpLoraPath",
 }
 _HTTP_LORA_TENSORS_PROTOCOL_PATH = f"{_PROTOCOLS}.http_lora.UpdateWeightHttpLoraTensors"
+_LORA_RELOAD_PROTOCOL_PATH = f"{_PROTOCOLS}.lora_reload.UpdateLoraFromTensorsReload"
 _COLOCATED_PROTOCOL_PATH = f"{_PROTOCOLS}.cuda_ipc.UpdateWeightFromTensor"
 
 CUSTOM_MODE = "custom"
@@ -45,7 +47,7 @@ def get_weight_transfer_protocol_path(args: Namespace) -> str | CustomFunctionCo
     validate_weight_transfer_mode(args)
     mode = args.update_weight_transfer_mode
     if args.colocate:
-        return _COLOCATED_PROTOCOL_PATH
+        return _LORA_RELOAD_PROTOCOL_PATH if lora_sync_reloads_adapter(args) else _COLOCATED_PROTOCOL_PATH
     if mode == CUSTOM_MODE:
         # still the raw path string while arguments are being validated
         return args.custom_weight_transfer_protocol_path
