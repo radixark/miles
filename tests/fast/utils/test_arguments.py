@@ -2305,6 +2305,48 @@ class TestScoreUntrainedSamplesValidation:
         miles_validate_args(args)
         return args
 
+    @pytest.mark.parametrize(
+        "backend,build_parser", [("fsdp", build_fsdp_parser), ("torchtitan", build_torchtitan_parser)]
+    )
+    def test_torch_native_can_score_untrained_samples(self, backend, build_parser):
+        parser = build_parser(extra_args_provider=get_miles_extra_args_provider())
+        args = parser.parse_args(
+            ["--train-backend", backend, "--score-untrained-samples", "--num-rollout", "1"]
+            + DYNAMIC_BATCH_ARGS
+            + REQUIRED_ARGS
+        )
+        miles_validate_args(args)
+        assert args.score_untrained_samples
+
+    @pytest.mark.parametrize(
+        "backend,build_parser", [("fsdp", build_fsdp_parser), ("torchtitan", build_torchtitan_parser)]
+    )
+    def test_torch_native_rejects_partial_steps(self, backend, build_parser):
+        parser = build_parser(extra_args_provider=get_miles_extra_args_provider())
+        args = parser.parse_args(
+            ["--train-backend", backend, "--allow-partial-train-step", "--num-rollout", "1"]
+            + DYNAMIC_BATCH_ARGS
+            + REQUIRED_ARGS
+        )
+        with pytest.raises(AssertionError, match="--allow-partial-train-step requires Megatron"):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize(
+        "dynamic_shapes, pp, match",
+        [(False, 1, "requires dynamic shapes"), (True, 2, "unsupported with pipeline parallelism")],
+    )
+    def test_torchtitan_rejects_score_only_without_rollout_scheduling(self, monkeypatch, dynamic_shapes, pp, match):
+        monkeypatch.setattr(arguments_module.current_platform, "dynamic_shapes", dynamic_shapes)
+        parser = build_torchtitan_parser(extra_args_provider=get_miles_extra_args_provider())
+        args = parser.parse_args(
+            ["--train-backend", "torchtitan", "--score-untrained-samples", "--num-rollout", "1"]
+            + ["--pipeline-model-parallel-size", str(pp)]
+            + DYNAMIC_BATCH_ARGS
+            + REQUIRED_ARGS
+        )
+        with pytest.raises(AssertionError, match=match):
+            miles_validate_args(args)
+
     def test_one_pipeline_stage_is_accepted(self):
         assert self._validate(DYNAMIC_BATCH_ARGS).score_untrained_samples
 
@@ -3822,6 +3864,12 @@ class TestResolveSkipActorForwardOnly:
         """One optimizer step with nothing reading the pass: the training forward already yields its log-probs."""
         assert _resolve_skip_actor_forward_only(self._args()) is True
 
+    @pytest.mark.parametrize("overrides", [{"global_batch_size": 32}, {"use_opd": True}, {"use_routing_replay": True}])
+    def test_torchtitan_rejects_incompatible_explicit_skip(self, overrides):
+        args = self._args(train_backend="torchtitan", skip_actor_forward_only=True, **overrides)
+        with pytest.raises(AssertionError, match="--skip-actor-forward-only"):
+            _resolve_skip_actor_forward_only(args)
+
     @pytest.mark.parametrize(
         "overrides",
         [
@@ -4769,6 +4817,26 @@ def test_checkpoint_decay_rejects_megatron_save_retain_interval() -> None:
     miles_validate_args(_parse_megatron_args(decay_args))
     with pytest.raises(AssertionError, match="cannot be combined with --save-retain-interval"):
         miles_validate_args(_parse_megatron_args(decay_args + ["--save-retain-interval", "20"]))
+
+
+def test_session_server_auth_requires_session_server_and_token_file_enables_it() -> None:
+    """Auth flags must fail fast without --use-session-server, and a token file enables auth on its own."""
+    with pytest.raises(ValueError, match="--session-server-auth requires --use-session-server"):
+        miles_validate_args(_parse_megatron_args(["--session-server-auth"]))
+    with pytest.raises(ValueError, match="--session-server-auth requires --use-session-server"):
+        miles_validate_args(_parse_megatron_args(["--session-server-auth-token-file", "/run/secrets/token"]))
+
+    args = _parse_megatron_args(
+        [
+            "--use-session-server",
+            "--hf-checkpoint",
+            "/fake/model",
+            "--session-server-auth-token-file",
+            "/run/secrets/token",
+        ]
+    )
+    miles_validate_args(args)
+    assert args.session_server_auth is True
 
 
 def test_async_save_without_the_persistent_worker_is_refused() -> None:
