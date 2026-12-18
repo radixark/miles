@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import get_args
 from unittest.mock import MagicMock
@@ -361,7 +362,12 @@ def test_qwen4_train_through_ple_gdn_and_indexed_attention(pruned_builder):
             "mrope_section": [2, 3, 3],
         },
     )
+    with pytest.raises(ValueError, match="Expected untied Qwen4"):
+        qwen4_config(replace(text, tie_word_embeddings=True), [0, 1, 3], 32, "")
     model = qwen4_config(text, [0, 1, 3], 32, "").build().bfloat16()
+    assert not model.enable_weight_tying and model.lm_head.weight is not model.tok_embeddings.weight
+    with pytest.raises(ValueError, match="Qwen4 requires untied"):
+        replace(model.config, enable_weight_tying=True).build()
     count, flops = model.config.get_nparams_and_flops(model, 32)
     assert count == sum(p.numel() for p in model.parameters()) and flops > 0
     with torch.no_grad():
