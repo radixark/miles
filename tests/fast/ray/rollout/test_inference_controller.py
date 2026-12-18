@@ -1853,6 +1853,30 @@ class TestErroredCellsLeaveTheUpdateWindow:
 
 
 class TestEndUpdateWeightsTakesFailedCellsOutOfService:
+    async def test_checksum_retry_stops_when_cleanup_outlasts_the_deadline(self):
+        controller, cells = self._controller()
+        controller.args.update_weight_engine_request_timeout = 0.05
+
+        async def fail_during_cleanup(**kwargs):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise RuntimeError("checksum failed during cleanup") from None
+
+        server = controller.servers["actor"]
+        server.check_weights = AsyncMock(side_effect=fail_during_cleanup)
+        snapshot = await controller.start_update_weights()
+        async with asyncio.timeout(1):
+            result = await controller.end_update_weights(
+                snapshot_cell_id_to_hashes=snapshot.snapshot_cell_id_to_hashes,
+                failed_cell_ids=[],
+                collect_checksums=True,
+            )
+            assert isinstance(result, ChecksumCollectionFailure)
+            server.check_weights.assert_awaited_once()
+            await controller.start_update_weights()
+            await controller.abort_update_weights()
+
     async def test_checksum_timeout_returns_failure_and_releases_the_update_window(self) -> None:
         """A published receiver that stops answering leaves explicit evidence without holding the update lock."""
         cell = _FakeUpdatableCell("hash-0", cell_id="engine-0", gpu_offset=0)

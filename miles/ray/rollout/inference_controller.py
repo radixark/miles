@@ -34,7 +34,7 @@ from miles.utils.ft_utils.api_server.models import CellStatus
 from miles.utils.init_once import InitOnce, init_once
 from miles.utils.logging_utils import configure_logger
 from miles.utils.misc import SimpleTicker
-from miles.utils.retry_utils import retry
+from miles.utils.retry_utils import retry_until_deadline
 from miles.utils.workers.registration.hub import RegistrationHub
 from miles.utils.workers.registration.models import RegistrationSnapshot
 from miles.utils.workers.worker_provider.base import BaseWorkerProvider, CellInfo, StopWatchFn
@@ -402,8 +402,13 @@ class InferenceController:
         srv = self._get_updatable_server(model_id=model_id)
         if srv is None:
             return []
-        return await retry(
+        # A sibling RPC can finish cleanup after the deadline and re-raise its original error.
+        # Bound retries as well as the in-flight request while the update lock is held.
+        return await retry_until_deadline(
             lambda _: srv.check_weights(action="checksum", cell_ids=cell_ids),
+            total_seconds=self.args.update_weight_engine_request_timeout,
+            retry_on=Exception,
+            jitter_ratio=0.0,
             initial_delay=2.0,
             max_delay=2.0,
         )
