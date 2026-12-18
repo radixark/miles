@@ -116,10 +116,11 @@ def maybe_resume_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUp
     _run_pd_ordered(cell_updaters, lambda updater: updater.submit_client_call("continue_generation"))
 
 
-def weight_update_selector(*, speculative_algorithm: str | None, enable_mtp_training: bool) -> str:
+def weight_update_selector(*, speculative_algorithm: str | None, enable_mtp_training: bool, p2p: bool = False) -> str:
     """Engine runners a weight sync covers. A speculative draft is synced only when the
     trainer trains its MTP layers (--enable-mtp-training); any other draft keeps its startup weights."""
-    if speculative_algorithm and not enable_mtp_training:
+    # A separately deployed P2P engine can run a draft that the local launch configuration does not describe.
+    if (speculative_algorithm or p2p) and not enable_mtp_training:
         return "target"
     return "all"
 

@@ -1503,7 +1503,9 @@ def _resolve_speculative_weight_update_args(args, *, speculative_algorithm: str 
     if args.check_weight_update_selector is None:
         # reset_tensors scrambles every tensor it covers, so it must cover only what the sync rewrites.
         args.check_weight_update_selector = weight_update_selector(
-            speculative_algorithm=speculative_algorithm, enable_mtp_training=args.enable_mtp_training
+            speculative_algorithm=speculative_algorithm,
+            enable_mtp_training=args.enable_mtp_training,
+            p2p=args.update_weight_transfer_mode == "p2p",
         )
 
 

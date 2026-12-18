@@ -114,7 +114,9 @@ class WeightUpdater:
             else sglang.actor_speculative_algorithm()
         )
         return weight_update_selector(
-            speculative_algorithm=algorithm, enable_mtp_training=self.args.enable_mtp_training
+            speculative_algorithm=algorithm,
+            enable_mtp_training=self.args.enable_mtp_training,
+            p2p=self.args.update_weight_transfer_mode == "p2p",
         )
 
     def connect_rollout_engines(
