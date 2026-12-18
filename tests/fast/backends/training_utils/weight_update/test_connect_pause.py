@@ -9,11 +9,13 @@ from argparse import Namespace
 from types import SimpleNamespace
 
 import pytest
+from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 
 from miles.backends.training_utils.weight_update import updater as updater_module
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocols.broadcast import UpdateWeightFromDistributed
 from miles.backends.training_utils.weight_update.protocols.cuda_ipc import UpdateWeightFromTensor
+from miles.backends.training_utils.weight_update.receiver_pool import ReceiverPools
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
 
 
@@ -194,7 +196,9 @@ class _PausableEngine(_Engine):
 def _real_protocol_updater(monkeypatch, events, protocol) -> WeightUpdater:
     updater, _ = _updater(monkeypatch, events)
     updater.protocol = protocol
-    updater.args.sglang = SimpleNamespace(base_args={"speculative_algorithm": None})
+    updater.args.sglang = make_sglang_config(speculative_algorithm=None)
+    updater.args.update_weight_transfer_mode = "broadcast"
+    updater._receiver_pools = ReceiverPools()
     updater.args.enable_mtp_training = False
     updater._registered_adapters = set()
     updater.parallel_state = SimpleNamespace(
