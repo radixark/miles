@@ -60,13 +60,8 @@ def create_rollout_cell_updaters(
     args: Namespace,
     rollout_engines: Sequence[SGLangApiClient],
     engine_cell_ids: Sequence[str],
-    *,
-    engine_worker_types: Sequence[WorkerType] | None = None,
 ) -> dict[str, _RolloutCellUpdater]:
-    worker_types = (
-        engine_worker_types if engine_worker_types is not None else [WorkerType.REGULAR] * len(rollout_engines)
-    )
     return {
-        cell_id: _RolloutCellUpdater(args=args, cell_id=cell_id, api_client=api_client, worker_type=worker_type)
-        for api_client, cell_id, worker_type in zip(rollout_engines, engine_cell_ids, worker_types, strict=True)
+        cell_id: _RolloutCellUpdater(args=args, cell_id=cell_id, api_client=api_client)
+        for api_client, cell_id in zip(rollout_engines, engine_cell_ids, strict=True)
     }
