@@ -186,11 +186,16 @@ def _unlock_cudnn_qsa_g8():
     from cudnn.QSA.indexed import api as iapi
 
     # Newer cudnn-frontend (>= 1.34) supports gq=8 natively and renamed QUERY_HEADS -> KV_HEADS.
-    if hasattr(iapi, "QUERY_HEADS"):
-        if 8 not in iapi.QUERY_HEADS:
-            iapi.QUERY_HEADS = tuple(sorted(set(iapi.QUERY_HEADS) | {8}))
+    query_heads = getattr(
+        iapi, "QUERY_HEADS", None
+    )  # config-access-exempt: cudnn.QSA.indexed.api is a third-party module whose attributes vary by version
+    if query_heads is not None:
+        if 8 not in query_heads:
+            iapi.QUERY_HEADS = tuple(sorted(set(query_heads) | {8}))
 
-        if not getattr(b_mod.LaunchPlan.__init__, "_miles_g8_unlocked", False):
+        if not getattr(
+            b_mod.LaunchPlan.__init__, "_miles_g8_unlocked", False
+        ):  # config-access-exempt: private patch marker on cudnn LaunchPlan.__init__
             orig_init = b_mod.LaunchPlan.__init__
 
             def _patched_init(

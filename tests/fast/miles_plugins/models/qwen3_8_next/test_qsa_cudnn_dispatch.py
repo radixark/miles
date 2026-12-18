@@ -2,10 +2,7 @@
 
 import torch
 
-from miles.kernels.attention.qsa.cudnn_indexed_attention import (
-    cudnn_qsa_indexed_available,
-    prepare_cudnn_qsa_indices,
-)
+from miles.kernels.attention.qsa.cudnn_indexed_attention import cudnn_qsa_indexed_available, prepare_cudnn_qsa_indices
 
 
 def test_prepare_cudnn_qsa_indices_padding_and_clamp():
