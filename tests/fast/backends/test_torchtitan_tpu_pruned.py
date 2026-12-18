@@ -631,6 +631,23 @@ def test_titan_v4_fused_weights_stay_together_before_sglang_remaps_keys():
         list(assemble_atomic_update_groups(units[:-1], groups))
 
 
+@pytest.mark.parametrize("normalize", [False, True])
+def test_text_router_preserves_finite_weights_for_unlikely_replayed_experts(monkeypatch, normalize, pruned_builder):
+    from miles.backends.torchtitan_utils.models.text import TextRouter
+
+    router = TextRouter()
+    ids = torch.tensor([[1, 2]])
+    monkeypatch.setattr(router, "_select_experts", lambda scores: ids)
+    logits = torch.tensor([[160.0, 0.0, 0.0, 0.0]], requires_grad=True)
+    scores, weights, chosen = router.route(logits, normalize=normalize)
+    assert torch.equal(chosen, ids)
+    assert scores.gather(-1, ids).count_nonzero() == 0
+    torch.testing.assert_close(weights, torch.full_like(weights, 0.5 if normalize else 0.0))
+    grad = torch.autograd.grad(weights[0, 0], logits)[0]
+    expected = torch.tensor([[0.0, 0.25, -0.25, 0.0]]) if normalize else torch.zeros_like(logits)
+    torch.testing.assert_close(grad, expected)
+
+
 @pytest.mark.parametrize("family", ["gemma4", "qwen4"])
 def test_text_router_replays_ids_and_recomputes_weights(family, monkeypatch, pruned_builder):
     from miles.backends.torchtitan_utils.routing_replay import install, router_top_k, routing_replay_manager

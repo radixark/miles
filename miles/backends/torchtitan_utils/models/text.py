@@ -20,12 +20,15 @@ class TextRouter:
     def _select_experts(self, scores, expert_bias_E=None):
         return scores.topk(self.top_k, dim=-1).indices
 
-    def route(self, scores, *, normalize):
+    def route(self, logits, *, normalize):
+        scores = logits.softmax(dim=-1, dtype=torch.float32)
         indices = self._select_experts(scores)
-        weights = scores.gather(-1, indices)
         if normalize:
-            weights = weights / weights.sum(-1, keepdim=True)
-        return weights, indices
+            # Replayed experts may all have underflowed in the full softmax.
+            weights = logits.gather(-1, indices).softmax(dim=-1, dtype=torch.float32)
+        else:
+            weights = scores.gather(-1, indices)
+        return scores, weights, indices
 
 
 class GroupedExperts:

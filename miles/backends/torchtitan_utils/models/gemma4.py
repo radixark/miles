@@ -49,8 +49,7 @@ class GemmaRouter(TextRouter, Gemma4TextRouter):
 
     def forward(self, hidden_states):
         logits = self.proj(self.norm(hidden_states) * self.scale * self.scalar_root_size)
-        scores = logits.softmax(dim=-1, dtype=torch.float32)
-        weights, indices = self.route(scores, normalize=True)
+        scores, weights, indices = self.route(logits, normalize=True)
         return scores, weights * self.per_expert_scale[indices], indices
 
 
