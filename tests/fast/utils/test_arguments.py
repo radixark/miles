@@ -5734,8 +5734,10 @@ class TestPdWeightUpdateValidation:
         assert not is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang)
         _check_pd_weight_update_args(args, sglang=frozen_pd_sglang)
 
-    def test_replay_load_format_checks_every_actor_group(self) -> None:
+    def test_replay_load_format_checks_every_actor_group(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from miles.utils.arguments import _check_weight_update_replay_load_format
+
+        monkeypatch.delenv("MILES_SGLANG_DUMMY_LOAD", raising=False)
 
         args = argparse.Namespace(check_weight_update_replay_dir="/tmp/replay")
         ok_sglang = self._make_pd_sglang(
