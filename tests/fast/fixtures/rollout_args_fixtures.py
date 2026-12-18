@@ -45,6 +45,7 @@ def make_args(**overrides: Any) -> Namespace:
         # batch / training
         global_batch_size=8,
         use_dynamic_global_batch_size=False,
+        dynamic_global_batch_steps=1,
         wandb_always_use_train_step=False,
         disable_rollout_trim_samples=False,
         balance_data=False,
@@ -122,6 +123,8 @@ def make_args(**overrides: Any) -> Namespace:
         session_server_external_host=None,
         session_server_port=None,
         session_server_workers=1,
+        session_server_auth=False,
+        session_server_auth_token_file=None,
         run_uuid="0123456789abcdef",
         # deployment
         deploy_component="all",
