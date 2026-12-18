@@ -156,9 +156,13 @@ class TestInitialWeightPublication:
 
     async def test_every_policy_compares_its_engines_against_its_own_trainer(self):
         """--ci-test asks for this comparison, and running it for one policy would leave the others unchecked."""
-        context = await _run(_make_args(num_rollout=0, check_weight_update_equal=True))
+        await _run(_make_args(num_rollout=0, check_weight_update_equal=True))
 
-        compared = [call.kwargs["model_id"] for call in context["inference_controller"].check_weights.await_args_list]
+        compared = [
+            call.kwargs["trainer_model_id"]
+            for call in multi_policy_driver.update_weights.await_args_list
+            if call.kwargs.get("check_weights_equal") is True
+        ]
         assert sorted(compared) == ["a", "b"]
 
     async def test_each_policy_stamps_its_startup_sync_with_its_own_restore_point(self):
@@ -174,9 +178,12 @@ class TestInitialWeightPublication:
 
     async def test_a_run_that_does_not_ask_for_the_comparison_does_not_pay_for_it(self):
         """The comparison walks every parameter, so it stays off unless the run turns it on."""
-        context = await _run(_make_args(num_rollout=0))
+        await _run(_make_args(num_rollout=0))
 
-        context["inference_controller"].check_weights.assert_not_awaited()
+        assert all(
+            call.kwargs.get("check_weights_equal") is False
+            for call in multi_policy_driver.update_weights.await_args_list
+        )
 
 
 class TestTerminalLifecycle:

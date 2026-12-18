@@ -34,7 +34,7 @@ from miles.utils.ft_utils.api_server.models import CellStatus
 from miles.utils.init_once import InitOnce, init_once
 from miles.utils.logging_utils import configure_logger
 from miles.utils.misc import SimpleTicker
-from miles.utils.retry_utils import retry
+from miles.utils.retry_utils import retry_until_deadline
 from miles.utils.workers.registration.hub import RegistrationHub
 from miles.utils.workers.registration.models import RegistrationSnapshot
 from miles.utils.workers.worker_provider.base import BaseWorkerProvider, CellInfo, StopWatchFn
@@ -282,8 +282,34 @@ class InferenceController:
         weight_version: str | None = None,
         replay_checkpoint_dir: str | None = None,
         replay_weight_version: str | None = None,
+        check_weights_equal: bool = False,
     ) -> list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure:
+        cells = [
+            (cell_id, cell)
+            for srv in self.servers.values()
+            for cell_id, cell in srv.all_server_cells.items()
+            if cell_id in snapshot_cell_id_to_hashes and snapshot_cell_id_to_hashes[cell_id] == cell.meta.workers_hash
+        ]
+
         updated_cell_ids = sorted(set(snapshot_cell_id_to_hashes) - set(failed_cell_ids))
+        if check_weights_equal and updated_cell_ids:
+            if failed_cell_ids:
+                # Withdraw failed transfers before comparison can interrupt the admission phase.
+                await async_utils.gather_and_raise_first(
+                    [cell.mark_errored() for cell_id, cell in cells if cell_id in failed_cell_ids]
+                )
+                cells = [(cell_id, cell) for cell_id, cell in cells if cell_id not in failed_cell_ids]
+            srv = self._get_updatable_server(model_id=checksum_model_id)
+            if srv is not None:
+                async with asyncio.timeout(self.args.update_weight_engine_request_timeout):
+                    await srv.check_weights(
+                        action="compare",
+                        allow_quant_error=self.args.check_weight_update_allow_quant_error,
+                        selector=self.args.check_weight_update_selector,
+                        skip_list=self.args.check_weight_update_skip_list,
+                        cell_ids=updated_cell_ids,
+                    )
+
         if replay_checkpoint_dir is not None:
             assert replay_weight_version is not None
             async with asyncio.timeout(self.args.check_weight_update_replay_timeout):
@@ -304,13 +330,6 @@ class InferenceController:
             except Exception as error:
                 logger.exception("Could not collect inference engine checksum observation")
                 checksum_results = ChecksumCollectionFailure(reason=repr(error))
-
-        cells = [
-            (cell_id, cell)
-            for srv in self.servers.values()
-            for cell_id, cell in srv.all_server_cells.items()
-            if cell_id in snapshot_cell_id_to_hashes and snapshot_cell_id_to_hashes[cell_id] == cell.meta.workers_hash
-        ]
 
         async def finish_cell(cell_id: str, cell: ServerCell) -> None:
             if cell_id in failed_cell_ids:
@@ -383,8 +402,13 @@ class InferenceController:
         srv = self._get_updatable_server(model_id=model_id)
         if srv is None:
             return []
-        return await retry(
+        # A sibling RPC can finish cleanup after the deadline and re-raise its original error.
+        # Bound retries as well as the in-flight request while the update lock is held.
+        return await retry_until_deadline(
             lambda _: srv.check_weights(action="checksum", cell_ids=cell_ids),
+            total_seconds=self.args.update_weight_engine_request_timeout,
+            retry_on=Exception,
+            jitter_ratio=0.0,
             initial_delay=2.0,
             max_delay=2.0,
         )

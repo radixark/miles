@@ -603,3 +603,146 @@ class TestChecksumCollectionOwnsTheUpdateWindow:
         assert reconciled.is_set()
         assert not controller.context_lock.locked
         assert not controller.servers["default"].all_server_cells["cell-0"].is_pending_weights
+
+
+class TestStartupWeightEqualityAdmission:
+    async def test_compare_runs_before_cells_mark_weights_ready(self) -> None:
+        """Startup weight equality comparison must pass before cells register with the router."""
+        from miles.ray.placement_group import update_weights
+
+        events: list[str] = []
+        compare_calls: list[dict[str, Any]] = []
+        args = _orchestration_args(log_inference_engine_weight_checksums=False)
+
+        async def check_weights(**kwargs: object) -> list[tuple[ServerCellMetadata, dict[str, Any]]]:
+            events.append(f"check_weights:{kwargs['action']}")
+            compare_calls.append(dict(kwargs))
+            return []
+
+        controller = make_checksum_controller(
+            args=args,
+            snapshot={"prefill-0": "hash-p0", "decode-0": "hash-d0"},
+            check_weights=check_weights,
+        )
+        controller.args.check_weight_update_allow_quant_error = True
+        controller.args.check_weight_update_selector = "target"
+        controller.args.check_weight_update_skip_list = ["visual"]
+
+        for cell_id, cell in controller.servers["default"].all_server_cells.items():
+            original = cell.mark_weights_ready
+
+            async def _tracked_ready(*, weight_version=None, _cid=cell_id, _orig=original) -> None:
+                events.append(f"mark_weights_ready:{_cid}")
+                await _orig(weight_version=weight_version)
+
+            cell.mark_weights_ready = _tracked_ready
+
+        await update_weights(
+            args,
+            _actor_model([]),
+            SimpleNamespace(set_weight_version=AsyncMock()),
+            controller,
+            check_weights_equal=True,
+        )
+
+        assert compare_calls == [
+            dict(
+                action="compare",
+                allow_quant_error=True,
+                selector="target",
+                skip_list=["visual"],
+                cell_ids=["decode-0", "prefill-0"],
+            )
+        ]
+        assert events[0] == "check_weights:compare"
+        assert sorted(events[1:]) == ["mark_weights_ready:decode-0", "mark_weights_ready:prefill-0"]
+
+    async def test_failed_compare_blocks_router_registration_for_all_cells(self) -> None:
+        """If startup weight equality check fails, no cell may transition to serving or register."""
+        from miles.ray.placement_group import update_weights
+
+        args = _orchestration_args(log_inference_engine_weight_checksums=False)
+
+        async def fail_compare(**_kwargs: object) -> list[tuple[ServerCellMetadata, dict[str, Any]]]:
+            raise RuntimeError("weights diverged")
+
+        controller = make_checksum_controller(
+            args=args,
+            snapshot={"prefill-0": "hash-p0", "decode-0": "hash-d0"},
+            check_weights=fail_compare,
+        )
+
+        with pytest.raises(RuntimeError, match="weights diverged"):
+            await update_weights(
+                args,
+                _actor_model([]),
+                SimpleNamespace(set_weight_version=AsyncMock()),
+                controller,
+                check_weights_equal=True,
+            )
+
+        assert not controller.context_lock.locked
+        for cell in controller.servers["default"].all_server_cells.values():
+            assert cell.is_pending_weights
+            assert not cell.is_serving
+
+    async def test_failed_transfer_is_isolated_even_if_a_peer_fails_comparison(self) -> None:
+        from miles.ray.placement_group import update_weights
+
+        args = _orchestration_args()
+        snapshot = {"bad": "hash-a", "pending": "hash-b"}
+
+        async def fail_compare(**kwargs):
+            assert kwargs["cell_ids"] == ["pending"]
+            assert cells["bad"].is_errored
+            raise RuntimeError("compare failed")
+
+        controller = make_checksum_controller(args=args, snapshot=snapshot, check_weights=fail_compare)
+        cells = controller.servers["default"].all_server_cells
+        output = WeightUpdateOutput(weight_version=11, failed_cell_ids=("bad",), debug_weight_update_id="update-11")
+        actor = SimpleNamespace(update_weights=AsyncMock(return_value=output))
+        with patch("miles.ray.placement_group.is_event_logger_initialized", return_value=True):
+            with patch("miles.ray.placement_group.get_event_logger") as logger:
+                with pytest.raises(RuntimeError, match="compare failed"):
+                    await update_weights(args, actor, SimpleNamespace(), controller, check_weights_equal=True)
+
+        assert not controller.context_lock.locked
+        assert not cells["pending"].is_serving
+        logger.return_value.log.assert_called_once()
+        _, event = logger.return_value.log.call_args.args
+        assert event["debug_weight_update_id"] == "update-11"
+        assert "compare failed" in event["reason"]
+
+    async def test_hanging_compare_times_out_releases_lock_and_blocks_registration(self) -> None:
+        """A hung startup equality comparison must time out, release the lock, and leave cells unregistered."""
+        from miles.ray.placement_group import update_weights
+
+        args = _orchestration_args(log_inference_engine_weight_checksums=False)
+
+        async def hang_compare(**_kwargs: object) -> list[tuple[ServerCellMetadata, dict[str, Any]]]:
+            await asyncio.Event().wait()
+            return []
+
+        controller = make_checksum_controller(
+            args=args,
+            snapshot={"prefill-0": "hash-p0", "decode-0": "hash-d0"},
+            check_weights=hang_compare,
+        )
+        controller.args.update_weight_engine_request_timeout = 0.05
+
+        async def _expect_timeout() -> None:
+            with pytest.raises(TimeoutError):
+                await update_weights(
+                    args,
+                    _actor_model([]),
+                    SimpleNamespace(set_weight_version=AsyncMock()),
+                    controller,
+                    check_weights_equal=True,
+                )
+
+        await asyncio.wait_for(_expect_timeout(), timeout=2.0)
+
+        assert not controller.context_lock.locked
+        for cell in controller.servers["default"].all_server_cells.values():
+            assert cell.is_pending_weights
+            assert not cell.is_serving
