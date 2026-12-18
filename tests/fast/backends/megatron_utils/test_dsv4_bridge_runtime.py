@@ -46,6 +46,9 @@ def _runtime_args(**overrides):
         "moe_aux_loss_coeff": None,
         "moe_router_load_balancing_type": None,
         "moe_z_loss_coeff": None,
+        "moe_router_freeze_gate": False,
+        "freeze_e_score_correction_bias": False,
+        "moe_router_dtype": None,
     }
     values.update(overrides)
     return SimpleNamespace(
@@ -73,6 +76,10 @@ class _Provider:
     enable_cuda_graph: bool = False
     external_cuda_graph: bool = False
     fp4: str | None = None
+    # as the DeepSeek-V4 Bridge provider builds them: no router freezes, fp32 router
+    moe_router_freeze_gate: bool = False
+    freeze_e_score_correction_bias: bool = False
+    moe_router_dtype: str | None = "fp32"
 
 
 @dataclasses.dataclass
@@ -106,6 +113,39 @@ def test_bridge_runtime_resolves_native_dsv4_kernel_default(backend):
     _apply_bridge_runtime_config(provider, _runtime_args(dsa_kernel_backend=backend, dsa_attention_backend="tilelang"))
 
     assert provider.dsa_kernel_backend == (backend or "cudnn")
+
+
+def test_bridge_runtime_freezes_the_router_as_scripts_run_deepseek_v4_asks():
+    """run_deepseek_v4.py always passes both ("bias-update during RL is forbidden"); the provider sets neither."""
+    provider = _provider()
+
+    _apply_bridge_runtime_config(
+        provider, _runtime_args(moe_router_freeze_gate=True, freeze_e_score_correction_bias=True)
+    )
+
+    assert provider.moe_router_freeze_gate is True
+    assert provider.freeze_e_score_correction_bias is True
+
+
+def test_bridge_runtime_keeps_a_provider_frozen_router_when_the_flags_are_absent():
+    provider = dataclasses.replace(_provider(), moe_router_freeze_gate=True, freeze_e_score_correction_bias=True)
+
+    _apply_bridge_runtime_config(provider, _runtime_args())
+
+    assert provider.moe_router_freeze_gate is True
+    assert provider.freeze_e_score_correction_bias is True
+
+
+@pytest.mark.parametrize(
+    ("provider_dtype", "requested", "expected"),
+    [("fp32", None, "fp32"), (None, None, None), (None, "fp32", "fp32"), ("fp32", "fp64", "fp64")],
+)
+def test_bridge_runtime_overrides_the_router_dtype_only_when_stated(provider_dtype, requested, expected):
+    provider = dataclasses.replace(_provider(), moe_router_dtype=provider_dtype)
+
+    _apply_bridge_runtime_config(provider, _runtime_args(moe_router_dtype=requested))
+
+    assert provider.moe_router_dtype == expected
 
 
 def test_bridge_runtime_sets_routed_expert_fake_quant_when_enabled():
