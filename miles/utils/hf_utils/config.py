@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, PretrainedConfig
-from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING, CONFIG_MAPPING_NAMES
 
 
 @dataclass(frozen=True)
@@ -83,7 +83,7 @@ _CONFIG_ALIASES: tuple[_HFConfigAlias, ...] = (
     ),
 )
 
-_REGISTERED_ALIASES: set[str] = set()
+_REGISTERED_ALIASES: dict[str, type] = {}
 
 
 def register_hf_config_aliases() -> None:
@@ -95,6 +95,11 @@ def register_hf_config_aliases() -> None:
     """
     for alias in _CONFIG_ALIASES:
         if alias.model_type in _REGISTERED_ALIASES:
+            # SGLang can install its own class after Miles registers. Restore the class
+            # already paired with our AutoModel mappings without creating a second one.
+            registered = _REGISTERED_ALIASES[alias.model_type]
+            if alias.model_type not in CONFIG_MAPPING or CONFIG_MAPPING[alias.model_type] is not registered:
+                AutoConfig.register(alias.model_type, registered, exist_ok=True)
             continue
         if alias.model_type in CONFIG_MAPPING_NAMES and not alias.override_hf_native:
             raise RuntimeError(
@@ -124,7 +129,7 @@ def register_hf_config_aliases() -> None:
                 base_model_cls.__name__, (base_model_cls,), {"config_class": compat_config, "__module__": __name__}
             )
             auto_cls.register(compat_config, compat_model_cls, exist_ok=alias.override_hf_native)
-        _REGISTERED_ALIASES.add(alias.model_type)
+        _REGISTERED_ALIASES[alias.model_type] = compat_config
 
     try:
         import sglang.srt.configs.inkling  # noqa: F401
