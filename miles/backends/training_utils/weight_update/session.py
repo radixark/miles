@@ -1,6 +1,6 @@
 """Engine-side RPCs for a weight-update session.
 
-The session frame is: pause -> begin -> (transfer) -> set version -> end ->
+The session frame is: pause -> begin -> (transfer) -> end -> set version ->
 resume. Callers gate driver-only calls (typically global rank 0) themselves.
 """
 
@@ -101,6 +101,15 @@ def end_weight_update(
             updater.mark_errored(
                 RuntimeError(f"end_weight_update failed on a rollout engine: {result.get('message')}")
             )
+
+    # A partial transfer may lose a replica, but publishing only one half of a PD session
+    # would make the new version visible before the controller could reject the result.
+    roles = {WorkerType.PREFILL, WorkerType.DECODE}
+    if roles.issubset(u.worker_type for u in cell_updaters):
+        healthy = [u for u in cell_updaters if not u.is_errored]
+        if not roles.issubset(u.worker_type for u in healthy):
+            for updater in healthy:
+                updater.mark_errored(RuntimeError("PD session lost all receivers of one role before publication"))
 
 
 def register_lora_adapter(

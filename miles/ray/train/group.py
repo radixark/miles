@@ -589,7 +589,7 @@ class TrainerController:
         # A trainer can order only its own session. Keep both halves of a PD fleet in the same session.
         roles = info.engine_worker_types or ()
         if WorkerType.PREFILL in roles and WorkerType.DECODE in roles:
-            if self.args.indep_dp:
+            if self.args.indep_dp and not self.args.debug_rollout_only and not self.args.debug_skip_weight_update:
                 raise NonRetryableError("--indep-dp cannot split a PD weight update across independent trainer cells")
             alive_cells = alive_cells[:1]
         splitted_infos = [info[sli] for sli in split_evenly(len(info.engine_cell_ids), len(alive_cells))]

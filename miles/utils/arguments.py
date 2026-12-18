@@ -1307,7 +1307,7 @@ def _check_pd_transfer_mode(args, *, sglang: SglangConfig | None = None) -> None
     if not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
         return
     validate_pd_transfer_mode(args.update_weight_transfer_mode)
-    if args.indep_dp and supports_partial_target_weight_update(args):
+    if args.indep_dp and not args.debug_skip_weight_update and supports_partial_target_weight_update(args):
         raise AssertionError(
             "--indep-dp (including train fault tolerance) is not supported with disaggregated PD partial-target "
             "weight updates: independent trainer cells lack cross-cell Prefill-before-Decode pause/resume coordination."

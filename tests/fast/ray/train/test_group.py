@@ -1657,6 +1657,7 @@ def _make_partial_target_controller(cells: list[_FakeTrainerCell], *, timeout: f
     controller = TrainerController.__new__(TrainerController)
     controller.args = SimpleNamespace(
         indep_dp=False,
+        debug_skip_weight_update=False,
         debug_train_only=False,
         debug_rollout_only=False,
         trainer_model_id=None,
@@ -1727,6 +1728,16 @@ class TestUpdateWeightsFromEveryAliveCell:
         output = await controller.update_weights(info=info)
         assert output.weight_version == 7
         assert output.failed_cell_ids == ("rollout-0",)
+
+    @pytest.mark.parametrize("option", ["debug_rollout_only", "debug_skip_weight_update"])
+    async def test_independent_trainer_can_dispatch_a_noop_update(self, option):
+        cell = _FakeTrainerCell(cell_index=0)
+        controller = _make_partial_target_controller([cell])
+        controller.args.indep_dp = True
+        setattr(controller.args, option, True)
+        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
+        await controller.update_weights(info=info)
+        assert _targets_of(cell) == [["rollout-0", "rollout-1"]]
 
     async def test_independent_trainer_rejects_pd_first_discovered_at_dispatch(self):
         cell = _FakeTrainerCell(cell_index=0)
