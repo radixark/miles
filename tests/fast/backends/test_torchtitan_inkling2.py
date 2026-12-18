@@ -168,6 +168,15 @@ def test_cpu_offload_materializes_frozen_bias_on_compute_device(policy):
         assert layer.mlp.gate.weight.device.type == "cpu"
 
 
+def test_reject_looped_checkpoint(policy, tmp_path):
+    path = tmp_path / "config.json"
+    cfg = json.loads(path.read_text())
+    cfg["text_config"]["loop_config"] = {"num_loops": 2}
+    path.write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match="loop"):
+        policy()
+
+
 def test_checkpoint_precision_manifest(policy, tmp_path):
     group = {"compute_dtype": "bfloat16", "tensors": ["model.llm.layers.1.mlp.experts.w13_weight"]}
     path = tmp_path / "hf_quant_config.json"
@@ -237,7 +246,7 @@ def test_interleaved_expert_projection_and_gradient():
     )
 
 
-def test_build_bf16_text_slice(tmp_path):
+def test_build_bf16_text_slice(tmp_path, monkeypatch):
     pytest.importorskip("torchtitan")
     pytest.importorskip("sglang.srt.configs.inkling2")
     from safetensors.torch import load_file, save_file
@@ -281,7 +290,12 @@ def test_build_bf16_text_slice(tmp_path):
     save_file(state, tmp_path / shard)
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(state, shard)}))
     dest = tmp_path / "slice"
+    # Preparing from inside the source must not apply its quantization manifest to the BF16 target.
+    group = {"compute_dtype": "nvfp4", "tensors": [key]}
+    (tmp_path / "hf_quant_config.json").write_text(json.dumps({"model": {"parameter_groups": [group]}}))
+    monkeypatch.chdir(tmp_path)
     prepare(tmp_path, dest)
+    assert json.loads((dest / "config.json").read_text())["vision_config"] is None
     index = json.loads((dest / "model.safetensors.index.json").read_text())["weight_map"]
     assert not any(k.endswith("_amax") for k in index)
     decoded = load_file(dest / index[key])[key]

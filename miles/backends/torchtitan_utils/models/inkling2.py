@@ -324,8 +324,11 @@ def build_model_config(flavor: str, *, parallelism: ParallelismConfig, seq_len: 
         raise ValueError("Expected an Inkling2 Small text config and a valid context length")
     if text.pre_norm_pre_affine or text.final_norm_pre_affine or text.tie_word_embeddings or not text.use_gate_bias:
         raise ValueError("Inkling2 Small needs post-affine norms, untied embeddings and a router selection bias")
-    precision = Path(hf_config._name_or_path) / "hf_quant_config.json"
-    if precision.is_file():
+    if text.to_dict().get("loop_config") is not None:
+        raise ValueError("Inkling2 Small does not support looped layers")
+    # In-memory BF16 target configs have no path. Never read the source manifest from the working directory.
+    checkpoint = hf_config._name_or_path
+    if checkpoint and (precision := Path(checkpoint) / "hf_quant_config.json").is_file():
         # Even the dequantized slice retains its per-group precision manifest.
         groups = json.loads(precision.read_text())["model"]["parameter_groups"]
         for group in groups:
