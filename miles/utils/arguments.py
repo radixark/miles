@@ -461,6 +461,7 @@ def parse_args_and_get_parser(
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
     sglang, sglang_scaling = SglangConfig.parse_args(args)
     validate_dynamo_frontend_args(args, sglang=sglang)
+    _check_modelexpress_actor_args(args, sglang=sglang)
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
     _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
     check_output_store_args(args, sglang=sglang, megatron=raw_megatron)
@@ -1265,6 +1266,18 @@ def _validate_session_fit_max_seq_len(args: argparse.Namespace) -> None:
     # A dataset's max_seq_len may only lower --max-seq-len, so the run-wide limit is the one required.
     if args.use_session_server != "v2" or args.max_seq_len is None:
         raise ValueError("--session-fit-max-seq-len requires --use-session-server v2 and --max-seq-len")
+
+
+def _check_modelexpress_actor_args(args: argparse.Namespace, *, sglang: SglangConfig) -> None:
+    if args.update_weight_transfer_mode != "modelexpress":
+        return
+    # Server groups can override the CLI after Miles has configured the trainer and its readers.
+    if sglang.actor_value("modelexpress_config") != args.sglang_modelexpress_config:
+        raise ValueError(
+            "Remove modelexpress_config from --sglang-config overrides on groups receiving weight updates"
+        )
+    if sglang.actor_value("enable_engine_info_bootstrap") is not True:
+        raise ValueError("ModelExpress requires enable_engine_info_bootstrap on all groups receiving weight updates")
 
 
 def _check_stop_token_replace_streaming_session(args: argparse.Namespace, *, sglang: SglangConfig) -> None:

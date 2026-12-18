@@ -4373,6 +4373,70 @@ class TestWeightTransferModeSelection:
             "rpc_timeout_seconds": args.update_weight_engine_request_timeout,
         }
 
+    @pytest.mark.parametrize(
+        "override, error",
+        [
+            ("modelexpress_config: {model_name: other}", "modelexpress_config"),
+            ("enable_engine_info_bootstrap: false", "enable_engine_info_bootstrap"),
+            ("moe_runner_backend: triton", None),
+        ],
+    )
+    def test_modelexpress_checks_only_updated_server_groups(self, monkeypatch, tmp_path, override, error):
+        config = tmp_path / "sglang.yaml"
+        config.write_text(
+            f"""sglang:
+  - name: actor
+    update_weights: true
+    server_groups:
+      - worker_type: regular
+        num_gpus: 1
+        overrides:
+          {override}
+  - name: reference
+    update_weights: false
+    server_groups:
+      - worker_type: regular
+        num_gpus: 1
+        overrides:
+          modelexpress_config: null
+          enable_engine_info_bootstrap: false
+"""
+        )
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+        argv = [
+            "test",
+            "--train-backend",
+            "fsdp",
+            "--rollout-batch-size",
+            "2",
+            "--num-rollout",
+            "1",
+            "--actor-num-gpus-per-node",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+            "--rollout-num-gpus",
+            "2",
+            "--rollout-num-gpus-per-engine",
+            "1",
+            "--update-weight-transfer-mode",
+            "modelexpress",
+            "--modelexpress-config",
+            '{"type":"nixl"}',
+            "--sglang-enable-engine-info-bootstrap",
+            "--sglang-config",
+            str(config),
+        ]
+        monkeypatch.setattr(sys, "argv", argv)
+        if error:
+            with pytest.raises(ValueError, match=error):
+                parse_args_and_get_parser()
+        else:
+            args, _ = parse_args_and_get_parser()
+            assert args.sglang.actor_value("moe_runner_backend") == "triton"
+
     @pytest.mark.parametrize("config", [None, "{}", '"nixl"', '{"type":"object_storage"}'])
     def test_modelexpress_requires_nixl_config(self, config):
         extra = [] if config is None else ["--modelexpress-config", config]

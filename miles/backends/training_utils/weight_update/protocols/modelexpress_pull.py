@@ -114,6 +114,9 @@ class UpdateWeightFromModelExpressNixl(UpdateWeightP2P):
         target_count = sum(role == "target" for _, _, role in readers)
         if len(set(readers)) != len(readers) or target_count != sum(engine_gpu_counts):
             raise ValueError("trainer-packed pull requires one publisher per rollout rank")
+        # A target-only pull would leave draft buckets waiting for acknowledgements.
+        if any(role == "draft" for _, _, role in readers):
+            raise ValueError("ModelExpress NIXL does not support trained MTP drafts")
         self._readers = frozenset(assignments[self.global_rank])
 
     def _connect_readers(self, *args: Any, **kwargs: Any) -> list[_Reader]:
