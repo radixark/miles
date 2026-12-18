@@ -654,3 +654,21 @@ def test_text_router_replays_ids_and_recomputes_weights(family, monkeypatch, pru
     torch.testing.assert_close(
         torch.autograd.grad(weights[:, 0].sum(), x), torch.autograd.grad(expected[:, 0].sum(), x)
     )
+
+
+@pytest.mark.parametrize("window", [None, 1024])
+def test_gemma_tiled_attention(window):
+    from miles.backends.torchtitan_utils.models.gemma4 import _packed_attention, eager_attention_forward, packed_mask
+
+    model = SimpleNamespace(sliding_window=window, num_key_value_groups=2, training=True)
+    positions = torch.cat((torch.arange(63), torch.arange(1030)))
+    ids = torch.arange(positions.numel()) - positions
+    generator = torch.Generator().manual_seed(12)
+    q, k, v = [torch.randn(1, h, ids.numel(), 8, generator=generator, requires_grad=True) for h in (2, 1, 1)]
+    mask = packed_mask(positions, q.dtype, window)
+    expected, _ = eager_attention_forward(model, q, k, v, mask, scaling=1.0)
+    actual, _ = _packed_attention(model, q, k, v, ids, scaling=1.0, dropout=0.0)
+    torch.testing.assert_close(actual, expected)
+    dy = torch.randn(expected.shape, generator=generator)
+    grads = [torch.autograd.grad(y, (q, k, v), dy) for y in (actual, expected)]
+    torch.testing.assert_close(*grads)
