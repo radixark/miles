@@ -6,7 +6,6 @@ import os
 import re
 import sys
 from argparse import Namespace
-from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 import pydantic
@@ -17,6 +16,7 @@ from miles.utils.args.custom_function import resolve_custom_function_overrides
 from miles.utils.args.enhanced_argparse_namespace import EnhancedArgparseNamespace, SerializableConfigDict
 from miles.utils.file_arg_utils import resolve_file_arg
 from miles.utils.megatron_args_utils import compute_trainer_num_cells
+from miles.utils.msc_utils import is_msc_path, join_storage_path, storage_is_dir
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
 from miles.utils.workers.argv_utils import coerce_dict_to_args, declared_arg_dests
 from miles.utils.workers.naming import DNS_LABEL_PATTERN, TRAINER_ID_MAX_LENGTH
@@ -466,7 +466,7 @@ def resolve_mtp_num_layers(args: Namespace) -> None:
 def compute_trainer_checkpoint_dir(*, base_dir: str | None, trainer_id: str) -> str | None:
     if base_dir is None:
         return None
-    return str(Path(base_dir) / TRAINER_CHECKPOINT_DIRNAME / trainer_id)
+    return join_storage_path(base_dir, TRAINER_CHECKPOINT_DIRNAME, trainer_id)
 
 
 def resolve_args_checkpoint_load(args: Namespace, *, role: str) -> bool:
@@ -493,10 +493,9 @@ def resolve_args_checkpoint_load(args: Namespace, *, role: str) -> bool:
         return True
 
     # TODO: During loading, we need to set the start_rollout_id here.
-    if args.megatron_to_hf_mode == "bridge":
-        # Fresh runs pass a not-yet-created `--load` dir; fall back to the reference
-        # weights (loaded via the HF bridge) instead of asserting in load_checkpoint.
-        # Mirrors the non-bridge branch below.
+    # MSC references are Megatron weights even in bridge mode. Honor the selected step
+    # without restoring the reference run's optimizer or RNG state.
+    if args.megatron_to_hf_mode == "bridge" and not is_msc_path(args.ref_load):
         args.load = args.ref_load or args.hf_checkpoint
         args.start_rollout_id = 0
     else:
@@ -512,10 +511,13 @@ def resolve_args_checkpoint_load(args: Namespace, *, role: str) -> bool:
 
 
 def has_megatron_checkpoint(load_dir: str | None, ckpt_step: int | None = None) -> bool:
+    # An empty --load is no checkpoint; find_tracked_checkpoint("") would resolve to the working directory.
+    if not load_dir:
+        return False
     if find_tracked_checkpoint(load_dir) is not None:
         return True
     selected = find_tracked_checkpoint(load_dir, iteration=ckpt_step) if ckpt_step is not None else None
-    return selected is not None and selected.directory.is_dir()
+    return selected is not None and storage_is_dir(selected.directory)
 
 
 def has_hf_checkpoint(load_dir: str | None) -> bool:
