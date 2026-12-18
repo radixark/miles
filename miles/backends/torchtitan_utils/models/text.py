@@ -43,8 +43,13 @@ class GroupedExperts:
 def packed_mask(positions, dtype, window):
     # A new document starts wherever the position resets to zero, including padding.
     doc = torch.arange(positions.numel(), device=positions.device) - positions
-    distance = positions[:, None] - positions
-    allowed = (doc[:, None] == doc) & (distance >= 0)
+    return packed_mask_block(doc, doc, positions, positions, dtype, window)
+
+
+def packed_mask_block(row_ids, col_ids, row_pos, col_pos, dtype, window):
+    # Within a document the distance is the same in absolute and document-relative coordinates.
+    distance = row_pos[:, None] - col_pos
+    allowed = (row_ids[:, None] == col_ids) & (distance >= 0)
     if window is not None:
         allowed = allowed & (distance < window)
     return torch.zeros_like(distance, dtype=dtype).masked_fill(~allowed, -torch.inf)[None, None]
