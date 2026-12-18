@@ -23,7 +23,7 @@ def test_muse_fp8_checks_quantization_on_outer_config(monkeypatch):
         )
 
 
-def _policy(name, layout):
+def _policy(name, layout, **overrides):
     from torchtitan.config.parallelism import ParallelismConfig
 
     from miles.backends.torchtitan_utils.config import _model_package
@@ -31,11 +31,18 @@ def _policy(name, layout):
     text = SimpleNamespace(
         num_hidden_layers=len(layout),
         layer_types=layout,
+        layer_rope_theta=[0 if kind == "full_attention" else 500000 for kind in layout],
+        mlp_layer_types=["sparse"] * len(layout),
+        num_attention_heads=128,
+        num_key_value_heads=16,
+        head_dim=64,
+        qk_scale_factor=5.4730064863875,
         hidden_size=8192,
         num_local_experts=256,
         num_experts_per_tok=8,
         sliding_window=2048,
     )
+    vars(text).update(overrides)
     return _model_package("muse_spark").build_model_config(
         name,
         parallelism=ParallelismConfig(),
@@ -86,3 +93,18 @@ def test_spark_policy(depth, name):
     assert {k: v.shape for k, v in staged.items()} == {k: v.shape for k, v in full.items()}
     with pytest.raises(ValueError, match="Unexpected layer layout"):
         _policy(name, layout[::-1] if depth == 4 else layout[:-1])
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"layer_rope_theta": [500000] * 4},
+        {"mlp_layer_types": ["dense"] + ["sparse"] * 3},
+        {"num_attention_heads": 64, "num_key_value_heads": 8, "head_dim": 128},
+        {"qk_scale_factor": 4.0},
+        {"sliding_window": 1024},
+    ],
+)
+def test_spark_rejects_incompatible_decoder_settings(overrides):
+    with pytest.raises(ValueError, match="Unexpected"):
+        _policy("Muse-Spark-Open-last4-partial", ["sliding_attention"] * 3 + ["full_attention"], **overrides)

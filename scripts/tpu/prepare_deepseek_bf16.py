@@ -50,8 +50,6 @@ def _convert(key, tensor, config, load):
 
 
 def prepare(src: Path, dst: Path, *, kimi_experts: int | None = None) -> None:
-    if dst.is_dir():
-        return
     config = json.loads((src / "config.json").read_text())
     family = _unquantize_config(config)
     if kimi_experts is not None:
@@ -61,6 +59,12 @@ def prepare(src: Path, dst: Path, *, kimi_experts: int | None = None) -> None:
         if not text["num_experts_per_token"] <= kimi_experts <= text["num_experts"]:
             raise ValueError("Kimi expert count must cover top-k and fit the source bank")
         text["num_experts"] = kimi_experts
+    if dst.is_dir():
+        if family == "kimi_k3":
+            cached = json.loads((dst / "config.json").read_text())
+            if cached["text_config"]["num_experts"] != config["text_config"]["num_experts"]:
+                raise ValueError("Cached Kimi expert count differs from the requested bank")
+        return
     index_name = "model.safetensors.index.json"
     source = json.loads((src / index_name).read_text())["weight_map"]
 
@@ -77,6 +81,8 @@ def prepare(src: Path, dst: Path, *, kimi_experts: int | None = None) -> None:
             shard = {}
             with safe_open(src / name, framework="pt") as tensors:
                 for key in tensors.keys():
+                    if source.get(key) != name:
+                        continue
                     if key.endswith((".weight_scale_inv", ".weight_scale")) or (
                         family == "deepseek_v4" and key.endswith(".scale")
                     ):
