@@ -246,6 +246,21 @@ def test_kimi_preserves_attention_residual_boundary(pruned_builder):
         build("Kimi-K3", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
 
 
+@pytest.mark.parametrize("replicated", [False, True])
+def test_text_decoder_includes_data_replicas_in_fsdp(monkeypatch, replicated, pruned_builder):
+    from miles.backends.torchtitan_utils.models.pruned import text
+
+    context = SimpleNamespace(dp_replicate_enabled=replicated, get_mesh=lambda names: names)
+    seen = []
+    training = SimpleNamespace(
+        mixed_precision_param="bfloat16", mixed_precision_reduce="float32", enable_cpu_offload=False
+    )
+    parallelism = SimpleNamespace(fsdp_reshard_after_forward="default")
+    monkeypatch.setattr(text, "apply_fsdp_to_decoder", lambda model, mesh, **kwargs: seen.append(mesh))
+    text.TextDecoder._apply_fsdp(None, parallelism_context=context, training=training, parallelism=parallelism)
+    assert seen == [["dp_replicate", "dp_shard"] if replicated else "dp_shard"]
+
+
 @pytest.mark.parametrize("moe", [False, True])
 def test_gemma_packed_decoder_matches_independent_documents(moe, pruned_builder):
     from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
