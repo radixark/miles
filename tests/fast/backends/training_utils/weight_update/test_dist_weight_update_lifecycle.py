@@ -356,21 +356,27 @@ class TestFinalizationFailure:
 
 
 @pytest.mark.parametrize(
-    "base_algorithm, group_algorithm, selector", [("EAGLE", None, "target"), (None, "EAGLE", "all")]
+    "base_algorithm, group_algorithm, update_weights, selector",
+    [
+        ("EAGLE", None, False, "target"),
+        (None, "EAGLE", False, "all"),
+        ("EAGLE", None, True, "all"),
+        (None, "EAGLE", True, "target"),
+    ],
 )
-def test_weight_sync_keeps_the_global_selector_with_group_overrides(
-    base_algorithm: str | None, group_algorithm: str | None, selector: str
+def test_weight_sync_selector_uses_actor_overrides_only(
+    base_algorithm: str | None, group_algorithm: str | None, update_weights: bool, selector: str
 ) -> None:
-    """Per-group overrides do not change the existing global weight-update selection."""
+    """Both connect and begin must use the effective actor algorithm and ignore frozen overrides."""
     calls: list[tuple[int, str, dict]] = []
     updater = _make_updater(_make_engines(calls))
     sglang = SglangConfig(
         base_args={"speculative_algorithm": base_algorithm},
         models=[
             ModelConfig(
-                name="eval",
+                name="actor" if update_weights else "eval",
                 model_path="/model",
-                update_weights=False,
+                update_weights=update_weights,
                 server_groups=[
                     ServerGroupConfig(
                         worker_type=WorkerType.REGULAR,
@@ -392,6 +398,33 @@ def test_weight_sync_keeps_the_global_selector_with_group_overrides(
     begins = [kwargs for _, name, kwargs in calls if name == "begin_weight_update"]
     assert len(begins) == _ENGINE_COUNT
     assert all(kwargs["selector"] == selector for kwargs in begins)
+
+
+def test_explicit_eval_update_uses_the_eval_selector_for_connect_and_begin():
+    calls = []
+    updater = _make_updater(_make_engines(calls))
+    group = ServerGroupConfig(worker_type=WorkerType.REGULAR, num_gpus_per_engine=1, pp_size=1, needs_offload=False)
+    actor = group.model_copy(update={"overrides": {"speculative_algorithm": None}})
+    sglang = SglangConfig(
+        base_args={"speculative_algorithm": "EAGLE"},
+        models=[
+            ModelConfig(name="actor", model_path=None, server_groups=[actor], update_weights=True),
+            ModelConfig(name="eval", model_path=None, server_groups=[group], update_weights=False),
+        ],
+    )
+    updater.args = updater.args.model_copy(update={"sglang": sglang})
+    updater.protocol.supports_receiver_pools = True
+    updater.protocol.connect = MagicMock()
+    with patch(
+        "miles.backends.training_utils.weight_update.receiver_pool.get_weight_transfer_protocol",
+        return_value=updater.protocol,
+    ):
+        with updater.receiver_pool("eval"):
+            updater.connect_rollout_engines([], None, None, [])
+            assert updater.protocol.connect.call_args.kwargs["selector"] == "target"
+            _run(updater)
+    begins = [kwargs["selector"] for _, name, kwargs in calls if name == "begin_weight_update"]
+    assert begins == ["target"] * _ENGINE_COUNT
 
 
 @pytest.mark.parametrize("gather_ep,buckets_sent", [(True, 0), (False, 1)])
