@@ -275,7 +275,9 @@ def _resolve_local_adapter(args: Namespace, adapter: str) -> None:
             if args.critic_save:
                 outputs.append(Path(args.critic_save).resolve())
         if any(_cleanup_can_remove(root, inputs) for root in outputs):
-            raise ValueError("Fork into separate --save and --critic-save roots. Cleanup could delete original attempts.")
+            raise ValueError(
+                "Fork into separate --save and --critic-save roots. Cleanup could delete original attempts."
+            )
     args.lora_adapter_path = str(
         resolve_rl_adapter(Path(resolved.load), committed.step, committed.files.get("save", []))
     )

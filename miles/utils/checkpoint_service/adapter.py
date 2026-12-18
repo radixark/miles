@@ -7,7 +7,10 @@ from pathlib import Path
 from miles.backends.training_utils.checkpoint.adapter.adapter_dir import TRAINING_STATE_FILENAME, read_training_state
 from miles.backends.training_utils.checkpoint.adapter.adapter_state import ADAPTER_STATE_DIRNAME, adapter_shard_sizes
 from miles.backends.training_utils.checkpoint.adapter.commit import resolve_adapter_dir
-from miles.backends.training_utils.checkpoint.adapter.parametrization import PARAMETRIZATION_FILENAME
+from miles.backends.training_utils.checkpoint.adapter.parametrization import (
+    PARAMETRIZATION_FILENAME,
+    read_parametrization,
+)
 
 
 def local_base_paths(args: Namespace) -> Iterator[tuple[str, Path]]:
@@ -56,9 +59,18 @@ def _resolve_adapter_storage(
         snapshot = rollout_executor_state_path(Path(), rollout_id=step).as_posix()
         if not any(entry["path"] == snapshot and entry["size"] > 0 for entry in files):
             raise ValueError(f"Step {step} is missing its rollout executor snapshot {snapshot}")
+    # Use the trainer's parser before a damaged local file gets a new remote checksum.
+    try:
+        read_parametrization(physical)
+    except (AssertionError, AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"Malformed adapter parametrization in {adapter}: {error}") from error
     state = read_training_state(physical)
     if not isinstance(state, dict) or state.get("iteration") != step:
         raise ValueError(f"The training state of {adapter} does not match checkpoint step {step}")
+    if type(state.get("first_rollout")) is not int:
+        raise ValueError(f"Missing or invalid first_rollout in the training state of {adapter}")
+    if "lr_scheduler" in state and any(type(state.get(key)) is not int for key in ("step", "steps_per_rollout")):
+        raise ValueError(f"Missing or invalid TorchTitan schedule in the training state of {adapter}")
     return physical
 
 

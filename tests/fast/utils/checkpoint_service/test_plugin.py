@@ -269,15 +269,14 @@ class TestUploadArgs:
             prepare_args(_validation_args(load="s3://bucket/run", load_download_dir="/tmp/dl", **overrides))
 
 
-def _commit_adapter(save, step, *, critic_save=None, snapshot=b"rollout"):
+def _commit_adapter(save, step, *, critic_save=None, snapshot=b"rollout", backend="megatron"):
     attempt = compute_attempt_dir(save, step=step, attempt="run-0")
     iteration = attempt / f"iter_{step:07d}"
-    state = {
-        "iteration": step,
-        "first_rollout": 0,
-        "weight_version": step + 1,
-        "opt_param_scheduler": {"num_steps": 9},
-    }
+    state = {"iteration": step, "first_rollout": 0}
+    if backend == "torchtitan":
+        state.update(step=step + 1, steps_per_rollout=1, lr_scheduler={"last_epoch": step + 1})
+    else:
+        state.update(weight_version=step + 1, opt_param_scheduler={"num_steps": 9})
     written = save_adapter_dir(iteration, "adapter", FakeMembers(), 0, RUN, tenant_digest=None, training_state=state)
     commit_adapter_dir(iteration, "adapter", written, overwrite=True)
     rollout = attempt / "rollout" / str(step) / "executor"
@@ -425,11 +424,14 @@ def test_local_adapter_still_verifies_its_own_critic(tmp_path):
         prepare_args(_validation_args(lora_adapter_path=str(save), critic_load=str(critic)))
 
 
+@pytest.mark.parametrize("backend", ["megatron", "torchtitan"])
 @pytest.mark.parametrize("uri", ["s3://bucket/run", "gs://bucket/run"])
-def test_lora_upload_restores_adapter_optimizer_and_rollout_without_replacing_the_base(tmp_path, monkeypatch, uri):
+def test_lora_upload_restores_adapter_optimizer_and_rollout_without_replacing_the_base(
+    tmp_path, monkeypatch, uri, backend
+):
     save = tmp_path / "save"
-    prepare_args(_validation_args(train_backend="megatron", lora_rank=2, save=str(save), save_upload_uri=uri))
-    adapter, state = _commit_adapter(save, 0)
+    prepare_args(_validation_args(train_backend=backend, lora_rank=2, save=str(save), save_upload_uri=uri))
+    adapter, state = _commit_adapter(save, 0, backend=backend)
     store = FakeObjectStore()
     uploader, _ = make_uploader(save, store)
     uploader.start()
@@ -438,13 +440,13 @@ def test_lora_upload_restores_adapter_optimizer_and_rollout_without_replacing_th
     assert not any("/.adapter." in key for key in store.objects)
     monkeypatch.setattr(checkpoint_download, "open_object_store", lambda *a, **kw: store)
     args = _validation_args(
-        train_backend="megatron",
+        train_backend=backend,
         lora_rank=2,
         load="/base",
         lora_adapter_path=uri,
         save_upload_uri=uri + "/",
         load_download_dir=str(tmp_path / "dl"),
-        ckpt_step=0,
+        **({"ckpt_step": 0} if backend == "megatron" else {}),
         debug_disable_optimizer=False,
     )
     prepare_args(args)
@@ -788,17 +790,29 @@ def test_an_old_manifest_without_rollout_state_cannot_resume_or_upload(tmp_path)
     assert not store.objects
 
 
-@pytest.mark.parametrize("damage", ["invalid_pickle", "missing_module"])
-def test_a_corrupt_adapter_index_does_not_block_a_later_milestone(tmp_path, damage):
-    adapter, _ = _commit_adapter(tmp_path, 0)
+@pytest.mark.parametrize(
+    "damage", ["invalid_pickle", "missing_module", "parametrization", "first_rollout", "schedule"]
+)
+def test_corrupt_adapter_metadata_does_not_block_a_later_milestone(tmp_path, damage):
+    adapter, _ = _commit_adapter(tmp_path, 0, backend="torchtitan" if damage == "schedule" else "megatron")
     index = adapter / "adapter_state/.metadata"
-    # Keep the file size unchanged so both cases reach the index reader.
-    if damage == "missing_module":
+    # Preserve sizes to exercise the readers after the inventory check.
+    message = "Malformed adapter checkpoint index"
+    if damage == "parametrization":
+        config = adapter / "adapter_parametrization.json"
+        config.write_bytes(config.read_bytes().replace(b"format_version", b"format_versiox"))
+        message = "parametrization"
+    elif damage in ("first_rollout", "schedule"):
+        state = adapter / "training_state.json"
+        field = b"first_rollout" if damage == "first_rollout" else b"steps_per_rollout"
+        state.write_bytes(state.read_bytes().replace(field, field[:-1] + b"x"))
+        message = "training state"
+    elif damage == "missing_module":
         index.write_bytes(index.read_bytes().replace(b"torch.distributed", b"vorch.distributed", 1))
     else:
         index.write_bytes(b"!" * index.stat().st_size)
     _commit_adapter(tmp_path, 1)
-    with pytest.raises(ValueError, match="Malformed adapter checkpoint index") as error:
+    with pytest.raises(ValueError, match=message) as error:
         prepare_args(_validation_args(lora_adapter_path=str(tmp_path), ckpt_step=0))
     if damage == "missing_module":
         assert isinstance(error.value.__cause__, ModuleNotFoundError)
