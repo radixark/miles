@@ -542,13 +542,15 @@ def test_ppo_checks_the_default_critic_save_before_loading_the_base(tmp_path):
 
 @pytest.mark.parametrize("flag", ["save", "critic_save"])
 @pytest.mark.parametrize("source", ["load", "ref_load", "hf_checkpoint"])
-def test_adapter_retention_cannot_prune_a_local_base_service_root(tmp_path, flag, source):
+@pytest.mark.parametrize("attempt", [False, True])
+def test_adapter_retention_cannot_prune_a_local_base_service_root(tmp_path, flag, source, attempt):
     base, run = tmp_path / "base", tmp_path / "run"
     commit_local_step(base, 1)
     _commit_adapter(run, 3)
     alias = tmp_path / "alias"
     alias.symlink_to(base)
-    args = _validation_args(lora_adapter_path=str(run), **{source: str(base), flag: str(alias)})
+    frozen = compute_attempt_dir(base, step=1, attempt="run-0") if attempt else base
+    args = _validation_args(lora_adapter_path=str(run), **{source: str(frozen), flag: str(alias)})
     with pytest.raises(ValueError, match="frozen base"):
         prepare_args(args)
 

@@ -17,6 +17,7 @@ from miles.utils.checkpoint_service.adapter import (
 )
 from miles.utils.checkpoint_service.committer import CheckpointCommitter
 from miles.utils.checkpoint_service.manifest import (
+    STEP_DIRNAME,
     CommittedAttempt,
     committed_steps,
     compute_attempt_dir,
@@ -85,6 +86,18 @@ def create_checkpointer(args: Namespace, context: CheckpointerContext) -> Checkp
     )
 
 
+def _cleanup_can_remove_base(root: Path, bases: set[Path]) -> bool:
+    if root in bases and committed_steps(root):
+        return True
+    # Cleanup also removes attempts under a step, even if this run has no manifest for it.
+    for base in bases:
+        if base.is_relative_to(root):
+            parts = base.relative_to(root).parts
+            if parts and STEP_DIRNAME.fullmatch(parts[0]):
+                return True
+    return False
+
+
 def prepare_args(args: Namespace) -> None:
     """Refuse options that save outside a step's attempt directory or that this service does not run, then resolve
     remote checkpoints and adapter roots before the trainer reads its arguments."""
@@ -95,7 +108,7 @@ def prepare_args(args: Namespace) -> None:
                 f"{flag} {path} is remote, but checkpoints are written to a local directory. Set {flag} to a local "
                 "directory and --save-upload-uri to the remote prefix the committed steps are uploaded to."
             )
-        if path is not None and Path(path).resolve() in bases and committed_steps(path):
+        if bases and path is not None and _cleanup_can_remove_base(Path(path).resolve(), bases):
             raise ValueError(f"Use a separate {flag} directory for LoRA. Retention could prune the frozen base.")
     if args.megatron_config is not None:
         raise ValueError(
