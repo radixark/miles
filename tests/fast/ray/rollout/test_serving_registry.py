@@ -147,7 +147,9 @@ async def test_registry_is_injected_at_creation_and_isolates_engine_incarnations
                 assert second is not first
                 assert second._session is None
             else:
-                assert first is second is server.serving_registry
+                assert isinstance(first, SGLangServingRegistry)
+                assert first.client is second.client is server.serving_registry.client
+                assert first.api_key == second.api_key == "engine-key"
             await server.remove_cell("cell-0")
             await server.add_cell(meta.model_copy(update=dict(workers_hash="replacement-incarnation")))
             replacement = server.all_server_cells["cell-0"].serving_registry
@@ -156,7 +158,9 @@ async def test_registry_is_injected_at_creation_and_isolates_engine_incarnations
                 assert replacement._session is None
                 assert replacement.require_trainer_version is (update_weights and not debug_rollout_only)
             else:
-                assert replacement is first
+                assert replacement == first
+                assert replacement.client is server.serving_registry.client
+                assert replacement.api_key == "engine-key"
         finally:
             await server.dispose()
 
@@ -267,3 +271,34 @@ async def test_failed_withdrawal_waits_for_the_other_receivers():
         with pytest.raises(RuntimeError, match="withdraw failed"):
             await task
     cells["slow"].prepare_weight_update.assert_awaited_once()
+
+
+async def test_sglang_serving_registry_forwards_per_worker_api_key_only_when_set():
+    client = AsyncMock()
+    base = SGLangServingRegistry(client=client)
+
+    default_reg = base.for_worker(worker_name="cell-0", api_key=None)
+    assert default_reg is base
+    await default_reg.register(worker_url="http://10.0.0.1:30000", worker_type=WorkerType.REGULAR, bootstrap_port=None)
+    client.add_worker.assert_awaited_once_with(
+        worker_url="http://10.0.0.1:30000",
+        worker_type=WorkerType.REGULAR,
+        bootstrap_port=None,
+    )
+
+    client.add_worker.reset_mock()
+    authed_reg = base.for_worker(worker_name="cell-1", api_key="engine-key")
+    assert authed_reg is not base
+    assert authed_reg.client is client
+    assert authed_reg.api_key == "engine-key"
+    await authed_reg.register(
+        worker_url="http://10.0.0.2:30000",
+        worker_type=WorkerType.PREFILL,
+        bootstrap_port=8998,
+    )
+    client.add_worker.assert_awaited_once_with(
+        worker_url="http://10.0.0.2:30000",
+        worker_type=WorkerType.PREFILL,
+        bootstrap_port=8998,
+        api_key="engine-key",
+    )
