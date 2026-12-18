@@ -374,12 +374,7 @@ def _compute_spec_metrics(args, all_samples: list[Sample]):
     num_proposed_drafts = sum(info.spec_num_proposed_drafts for info in spec_infos)
     spec_verify_ct = sum(info.spec_verify_ct for info in spec_infos)
     completion_tokens = sum(info.completion_tokens for info in spec_infos)
-    if (
-        args.sglang.actor_speculative_algorithm() is None
-        and not carriers
-        and spec_verify_ct == 0
-        and num_proposed_drafts == 0
-    ):
+    if args.sglang.actor_speculative_algorithm() is None and spec_verify_ct == 0 and num_proposed_drafts == 0:
         return {}
     return {
         "spec_accept_rate": num_correct_drafts / num_proposed_drafts if num_proposed_drafts > 0 else 0.0,
