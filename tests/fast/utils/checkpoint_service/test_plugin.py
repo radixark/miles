@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from tests.fast.backends.training_utils.checkpoint.adapter.test_adapter_dir import RUN, TARGETS, FakeMembers
-from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config
+from tests.fast.fixtures.args_fixtures import parse_fsdp_test_config, parse_megatron_test_config
 from tests.fast.utils.checkpoint_service.upload.upload_fixtures import (
     FakeObjectStore,
     commit_local_step,
@@ -483,6 +483,58 @@ def test_a_direct_adapter_path_leaves_the_base_step_alone(tmp_path):
 def test_unsupported_remote_adapter_loads_fail_before_download(overrides, message):
     with pytest.raises(ValueError, match=message):
         prepare_args(_validation_args(lora_adapter_path="s3://bucket/run", **overrides))
+
+
+def test_ppo_checks_the_default_critic_save_before_loading_the_base(tmp_path):
+    base = tmp_path / "run_critic"
+    commit_local_step(base, 1, {"iter_0000001/model.distcp": b"base", "latest_checkpointed_iteration.txt": b"1"})
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3",
+                "num_hidden_layers": 1,
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "vocab_size": 128,
+                "rms_norm_eps": 1e-5,
+            }
+        )
+    )
+    flags = [
+        "--custom-checkpointer-path",
+        "miles.utils.checkpoint_service.plugin.create_checkpointer",
+        "--advantage-estimator",
+        "ppo",
+        "--kl-coef",
+        "0",
+        "--hf-checkpoint",
+        str(tmp_path),
+        "--ffn-hidden-size",
+        "256",
+        "--untie-embeddings-and-output-weights",
+        "--lora-rank",
+        "2",
+        "--target-modules",
+        "q_proj",
+        "--lora-type",
+        "canonical_lora",
+        "--use-distributed-optimizer",
+        "--megatron-to-hf-mode",
+        "raw",
+        "--colocate",
+        "--save",
+        str(tmp_path / "run") + "/",
+        "--save-interval",
+        "1",
+        "--load",
+        str(base),
+    ]
+    with pytest.raises(ValueError, match="--critic-save.*frozen base"):
+        parse_megatron_test_config(*flags)
+    other = str(tmp_path / "other")
+    assert parse_megatron_test_config(*flags, "--critic-save", other).critic_save == other
 
 
 @pytest.mark.parametrize("flag", ["save", "critic_save"])
