@@ -668,11 +668,18 @@ def test_gemma_tiled_attention(window, recompute, monkeypatch, pruned_builder):
     from miles.backends.torchtitan_utils.models.gemma4 import _packed_attention, eager_attention_forward, packed_mask
 
     model = SimpleNamespace(sliding_window=window, num_key_value_groups=2, training=True)
-    positions = torch.cat((torch.arange(63), torch.arange(1030)))
+    start = 63
+    positions = torch.cat((torch.arange(start), torch.arange(1030)))
     ids = torch.arange(positions.numel()) - positions
     generator = torch.Generator().manual_seed(12)
     q, k, v = [torch.randn(1, h, ids.numel(), 8, generator=generator, requires_grad=True) for h in (2, 1, 1)]
     mask = packed_mask(positions, q.dtype, window)
+    # Check document, causal and window boundaries independently of the shared mask helper.
+    edge = start + 1024
+    assert torch.isneginf(mask[0, 0, start, start - 1])
+    assert torch.isneginf(mask[0, 0, start, start + 1])
+    assert mask[0, 0, edge, start + 1] == 0
+    assert torch.isneginf(mask[0, 0, edge, start]) == (window is not None)
     expected, _ = eager_attention_forward(model, q, k, v, mask, scaling=1.0)
     if recompute:
         monkeypatch.setattr(gemma4, "_RECOMPUTE_TOKENS", 1024)
