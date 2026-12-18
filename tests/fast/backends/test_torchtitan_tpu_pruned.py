@@ -1,5 +1,6 @@
 import json
 import os
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import get_args
 from unittest.mock import MagicMock
@@ -305,27 +306,26 @@ def test_indexed_attention_never_selects_another_document_or_an_unfinished_pool(
         assert mask[row].nonzero().flatten().tolist() == visible
 
 
-def test_full_v4_uses_native_layers_without_a_selection(packed_v4_builder):
+def test_full_v4_uses_native_layers_without_a_selection(tmp_path, packed_v4_builder):
     from miles.backends.torchtitan_utils.models import deepseek_v4_flash
+    from miles.utils.hf_utils.config import load_hf_config
 
     _, parallelism = packed_v4_builder
-    text = SimpleNamespace(
-        num_hidden_layers=43,
-        hc_mult=4,
-        swiglu_limit=10.0,
-        index_topk=512,
-        sliding_window=128,
-        num_experts_per_tok=6,
-        mlp_layer_types=["hash_moe"] * 3 + ["moe"] * 40,
-        layer_types=["sliding_attention"] * 2
-        + ["compressed_sparse_attention", "heavily_compressed_attention"] * 20
-        + ["compressed_sparse_attention"],
-    )
-    hf = SimpleNamespace(get_text_config=lambda: text)
+    checkpoint = {
+        "model_type": "deepseek_v4",
+        "num_hidden_layers": 43,
+        "num_hash_layers": 3,
+        "num_nextn_predict_layers": 1,
+        "compress_ratios": [0, 0] + [4, 128] * 20 + [4, 0],
+    }
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    hf = load_hf_config(str(tmp_path))
+    text = hf.get_text_config()
     model = deepseek_v4_flash.build_model_config(
         "DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072
     )
     assert len(model.layers) == model.n_layers == 43
+    assert all(layer.feed_forward.router.n_hash_layers == 3 for layer in model.layers)
     assert [layer.feed_forward.router.layer_id for layer in model.layers] == list(range(43))
     assert all(
         isinstance(layer.attention.inner_attention, deepseek_v4_flash.PackedV4Attention.Config)
@@ -606,9 +606,16 @@ def test_qwen4_train_through_ple_gdn_and_indexed_attention(pruned_builder, tmp_p
             "mrope_section": [2, 3, 3],
         },
     )
+    with pytest.raises(ValueError, match="Expected untied Qwen4"):
+        _text_decoder_config(
+            tmp_path, replace(text, tie_word_embeddings=True), "qwen4_moe", "qwen4", [0, 1, 3], pruned_builder
+        )
     config = _text_decoder_config(tmp_path, text, "qwen4_moe", "qwen4", [0, 1, 3], pruned_builder)
     assert config.root == str(tmp_path)
     model = config.build().bfloat16()
+    assert not model.enable_weight_tying and model.lm_head.weight is not model.tok_embeddings.weight
+    with pytest.raises(ValueError, match="Qwen4 requires untied"):
+        replace(model.config, enable_weight_tying=True).build()
     count, flops = model.config.get_nparams_and_flops(model, 32)
     assert count == sum(p.numel() for p in model.parameters()) and flops > 0
     with torch.no_grad():

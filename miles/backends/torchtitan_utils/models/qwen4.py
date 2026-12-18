@@ -14,10 +14,9 @@ from torchtitan.models.base.module import Module
 from torchtitan.models.base.state_dict_adapter import StateDictAdapter
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 
+from miles.backends.torchtitan_utils.models.text import GroupedExperts, TextDecoder, packed_mask, validate_text_config
 from miles.kernels.tpu.gated_delta_rule import allow_scan_in_selective_checkpoint, packed_gated_delta_net
 from miles.kernels.tpu.sparse_attention import pool_ends, pool_mask
-
-from .text import GroupedExperts, TextDecoder, packed_mask, validate_text_config
 
 _PREFIX = "model.language_model."
 _TABLE = _PREFIX + "layers.1.ple.ple_embedding."
@@ -204,7 +203,9 @@ class Qwen4Decoder(TextDecoder):
     def __init__(self, config):
         super().__init__()
         self.config = config
-        self.enable_weight_tying = False
+        self.enable_weight_tying = config.enable_weight_tying
+        if self.enable_weight_tying:
+            raise ValueError("Qwen4 requires untied token embeddings and lm_head")
         text = config.text
         self.tok_embeddings = nn.Embedding(text.vocab_size, text.hidden_size)
         self.layers = nn.ModuleDict({str(i): Qwen4Block(text, i) for i in range(len(config.layers))})

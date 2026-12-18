@@ -16,7 +16,7 @@ from transformers.models.gemma4.modeling_gemma4 import (
     Gemma4TextRotaryEmbedding,
 )
 
-from .text import GroupedExperts, TextDecoder, packed_mask, validate_text_config
+from miles.backends.torchtitan_utils.models.text import GroupedExperts, TextDecoder, packed_mask, validate_text_config
 
 
 class GemmaWeights(StateDictAdapter):
