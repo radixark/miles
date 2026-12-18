@@ -246,7 +246,9 @@ class TestTruncateToMaxSeqLen:
 
     def test_update_sample_from_response_trims_an_expanded_turn(self):
         """The engine expands <img> (9) into three tokens after max_new_tokens was budgeted from [1, 9, 2]."""
-        args = SimpleNamespace(**vars(_make_args()), sglang=SimpleNamespace(common_value=lambda key: None))
+        args = SimpleNamespace(
+            **vars(_make_args()), sglang=SimpleNamespace(common_value=lambda key: None, values=lambda key: [None])
+        )
         args.max_seq_len = 6
         payload = {"input_ids": [1, 9, 2], "return_prompt_token_ids": True, "sampling_params": {"max_new_tokens": 3}}
         output = {
@@ -269,7 +271,9 @@ class TestTruncateToMaxSeqLen:
 
     def test_update_sample_from_response_leaves_a_legacy_request_alone(self):
         """Without the token-space flag the prompt was expanded before the budget, so nothing is ever trimmed."""
-        args = SimpleNamespace(**vars(_make_args()), sglang=SimpleNamespace(common_value=lambda key: None))
+        args = SimpleNamespace(
+            **vars(_make_args()), sglang=SimpleNamespace(common_value=lambda key: None, values=lambda key: [None])
+        )
         args.max_seq_len = 4
         payload = {"input_ids": [1, 9, 2], "sampling_params": {"max_new_tokens": 3}}
         output = {

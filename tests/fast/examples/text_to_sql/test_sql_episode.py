@@ -155,7 +155,7 @@ async def _run(
         use_rollout_routing_replay=False,
         use_rollout_indexer_replay=False,
         use_output_store=False,
-        sglang=SimpleNamespace(common_value=lambda key: None),
+        sglang=SimpleNamespace(common_value=lambda key: None, values=lambda key: [None]),
     )
     monkeypatch.setattr(sql_episode, "compute_request_payload", fake_payload)
     sample = Sample(
