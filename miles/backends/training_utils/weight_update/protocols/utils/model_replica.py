@@ -106,11 +106,11 @@ def compute_engine_layout_key(server_args: ServerArgs, gpu_count: int) -> tuple[
     incompatible engines (e.g. heterogeneous PD prefill TP4 vs decode TP8) into one ModelReplica."""
     fields = _get_shard_layout_server_args(server_args) | {
         "gpu_count": gpu_count,
-        "tp_size": getattr(server_args, "tp_size", None),
-        "ep_size": getattr(server_args, "ep_size", None),
-        "pp_size": getattr(server_args, "pp_size", None),
-        "attn_dp_size": getattr(server_args, "attn_dp_size", None),
-        "dp_size": getattr(server_args, "dp_size", None),
+        "tp_size": server_args.tp_size,
+        "ep_size": server_args.ep_size,
+        "pp_size": server_args.pp_size,
+        "attn_dp_size": server_args.attn_dp_size,
+        "dp_size": server_args.dp_size,
         "speculative_algorithm": server_args.speculative_algorithm,
         "speculative_draft_model_path": server_args.speculative_draft_model_path,
         "enable_multi_layer_eagle": server_args.enable_multi_layer_eagle,

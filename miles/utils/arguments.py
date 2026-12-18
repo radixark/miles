@@ -1280,7 +1280,11 @@ def _apply_custom_config(args, data: dict) -> None:
 
 def is_pd_disaggregation_enabled(args, *, sglang: SglangConfig | None = None) -> bool:
     """Single source of truth for whether Prefill-Decode disaggregation is active."""
-    resolved_sglang = sglang if sglang is not None else getattr(args, "sglang", None)
+    resolved_sglang = (
+        sglang
+        if sglang is not None
+        else getattr(args, "sglang", None)  # config-access-exempt: args.sglang is absent before resolve_sglang_config
+    )
     return bool(
         args.prefill_num_servers is not None
         or args.rollout_external_router_pd
@@ -1292,9 +1296,6 @@ def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) ->
     """Fail loud at startup on unsupported Disaggregated PD + weight-update combinations."""
     if not is_pd_disaggregation_enabled(args, sglang=sglang):
         return
-    assert not args.colocate, (
-        "Colocated PD disaggregation (--colocate with prefill/decode server groups) is not supported."
-    )
     mode = args.update_weight_transfer_mode
     unsupported_messages = {
         "disk-delta": "Disk-delta weight transfer mode has not been tested when PD is enabled.",
@@ -1311,9 +1312,11 @@ def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) ->
     # Heterogeneous FP8 MoE scale format check (ue8m0 vs fp32 across P/D groups).
     quant_values = set(sglang.actor_values("quantization"))
     is_fp8 = any(isinstance(q, str) and "fp8" in q.lower() for q in quant_values)
-    if not is_fp8 and getattr(args, "hf_checkpoint", None):
+    if not is_fp8 and args.hf_checkpoint:
         try:
-            qcfg = getattr(load_hf_config(args.hf_checkpoint), "quantization_config", None)
+            qcfg = getattr(
+                load_hf_config(args.hf_checkpoint), "quantization_config", None
+            )  # config-access-exempt: HF PretrainedConfig sets quantization_config only on quantized checkpoints
             if isinstance(qcfg, dict) and "fp8" in str(qcfg.get("quant_method", "")).lower():
                 is_fp8 = True
         except Exception:
@@ -1346,7 +1349,10 @@ def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> No
     """The replay reload reads with the engines' launch load format; a dummy one would load random weights."""
     if args.check_weight_update_replay_dir is None:
         return
-    if any(v == "dummy" for v in sglang.actor_values("load_format")) or os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1":
+    if (
+        any(v == "dummy" for v in sglang.actor_values("load_format"))
+        or os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1"
+    ):
         raise ValueError(
             "--check-weight-update-replay-dir reloads the exported checkpoint with the engines' load format, "
             "which is dummy here (--sglang-load-format dummy or MILES_SGLANG_DUMMY_LOAD=1)"

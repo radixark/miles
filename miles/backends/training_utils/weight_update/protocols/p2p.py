@@ -282,9 +282,7 @@ class UpdateWeightP2P(WeightTransferProtocol):
         so every trainer rank plans with identical layout groups."""
         if len(engine_cell_ids) <= 1 or not engine_gpu_counts:
             return {}, None
-        is_distributed = getattr(dist, "is_initialized", lambda: False)() and dist.get_world_size(
-            group=get_gloo_group()
-        ) > 1
+        is_distributed = dist.is_initialized() and dist.get_world_size(group=get_gloo_group()) > 1
         if is_distributed:
             gloo_group = get_gloo_group()
             if self.global_rank == 0:
@@ -331,9 +329,7 @@ class UpdateWeightP2P(WeightTransferProtocol):
         sample_rank, sample_config = next(iter(configs_by_rollout_engine_rank.items()))
         sample_shards = remote_shards_by_rollout_engine_rank.get(sample_rank, ())
         sample_gpu_count = (
-            engine_gpu_counts[sample_shards[0].rollout_engine_ind]
-            if engine_gpu_counts and sample_shards
-            else 0
+            engine_gpu_counts[sample_shards[0].rollout_engine_ind] if engine_gpu_counts and sample_shards else 0
         )
         cache_key = (runner_role, compute_engine_layout_key(sample_config.server_args, sample_gpu_count))
         if cache_key not in self._model_replicas_by_runner_key:
