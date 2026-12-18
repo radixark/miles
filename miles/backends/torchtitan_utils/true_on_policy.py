@@ -31,8 +31,10 @@ from torchtitan.models.qwen3_5.moe import SigmoidGatedFeedForward
 
 from miles.backends.torchtitan_utils import packed_sequences
 from miles.kernels.tpu.flash_attention import bind_packed_attention
+from miles.kernels.tpu.gated_delta_rule import packed_gated_delta_net
 
 _packed_attention = bind_packed_attention(engine_forward=ops.packed_causal_attention)
+_packed_gdn = functools.partial(packed_gated_delta_net, engine_forward=ops.packed_gated_delta_net)
 
 # Sequence slots of the packed attention, a static count: a micro-batch's samples and its padding tail must fit
 # (check_microbatch). Arbitrary; each slot adds a page-table row and one scratch KV page to every attention call.
@@ -223,29 +225,20 @@ def _gated_delta_net(gdn, x, attention_metadata, positions):
     )
     conv = (gdn.conv_q.weight, gdn.conv_k.weight, gdn.conv_v.weight)
     segment_ids, starts = _unpack_attention_metadata(attention_metadata)
-    # The engine's op is its per-token recurrence, forward only; the trainer's kernel solves the same math in chunks
-    # and gives other bytes, so it only carries the gradient.
-    engine = ops.packed_gated_delta_net(
-        torch.cat([q, k, v], dim=-1).detach(),
-        b.detach(),
-        a.detach(),
-        torch.cat(conv).detach(),
-        gdn.A_log.detach().to(torch.bfloat16),
-        gdn.dt_bias.detach().to(torch.bfloat16),
-        starts,
-        q.shape[-1] // key_dim,
-        v.shape[-1] // value_dim,
-        key_dim,
-        value_dim,
+    core = _packed_gdn(
+        q,
+        k,
+        v,
+        a,
+        b,
+        conv,
+        gdn.A_log,
+        gdn.dt_bias,
+        key_head_dim=key_dim,
+        value_head_dim=value_dim,
+        segment_ids=segment_ids,
+        starts=starts,
     )
-    if not torch.is_grad_enabled():
-        core = engine  # a pass without a backward (log-probs) needs only the value
-    else:
-        own = gdn.inner_attention(
-            q, k, v, a, b, *conv, gdn.A_log, gdn.dt_bias,
-            key_head_dim=key_dim, value_head_dim=value_dim, attention_metadata=segment_ids,
-        )  # fmt: skip
-        core = engine + (own - own.detach()).to(engine.dtype)  # the engine's value, the trainer kernel's gradient
     gated = ops.gated_rms_norm(
         core.reshape(-1, value_dim), z.reshape(-1, value_dim), gdn.norm.weight.to(torch.bfloat16), _eps(gdn.norm)
     )

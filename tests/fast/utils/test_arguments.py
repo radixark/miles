@@ -2305,6 +2305,48 @@ class TestScoreUntrainedSamplesValidation:
         miles_validate_args(args)
         return args
 
+    @pytest.mark.parametrize(
+        "backend,build_parser", [("fsdp", build_fsdp_parser), ("torchtitan", build_torchtitan_parser)]
+    )
+    def test_torch_native_can_score_untrained_samples(self, backend, build_parser):
+        parser = build_parser(extra_args_provider=get_miles_extra_args_provider())
+        args = parser.parse_args(
+            ["--train-backend", backend, "--score-untrained-samples", "--num-rollout", "1"]
+            + DYNAMIC_BATCH_ARGS
+            + REQUIRED_ARGS
+        )
+        miles_validate_args(args)
+        assert args.score_untrained_samples
+
+    @pytest.mark.parametrize(
+        "backend,build_parser", [("fsdp", build_fsdp_parser), ("torchtitan", build_torchtitan_parser)]
+    )
+    def test_torch_native_rejects_partial_steps(self, backend, build_parser):
+        parser = build_parser(extra_args_provider=get_miles_extra_args_provider())
+        args = parser.parse_args(
+            ["--train-backend", backend, "--allow-partial-train-step", "--num-rollout", "1"]
+            + DYNAMIC_BATCH_ARGS
+            + REQUIRED_ARGS
+        )
+        with pytest.raises(AssertionError, match="--allow-partial-train-step requires Megatron"):
+            miles_validate_args(args)
+
+    @pytest.mark.parametrize(
+        "dynamic_shapes, pp, match",
+        [(False, 1, "requires dynamic shapes"), (True, 2, "unsupported with pipeline parallelism")],
+    )
+    def test_torchtitan_rejects_score_only_without_rollout_scheduling(self, monkeypatch, dynamic_shapes, pp, match):
+        monkeypatch.setattr(arguments_module.current_platform, "dynamic_shapes", dynamic_shapes)
+        parser = build_torchtitan_parser(extra_args_provider=get_miles_extra_args_provider())
+        args = parser.parse_args(
+            ["--train-backend", "torchtitan", "--score-untrained-samples", "--num-rollout", "1"]
+            + ["--pipeline-model-parallel-size", str(pp)]
+            + DYNAMIC_BATCH_ARGS
+            + REQUIRED_ARGS
+        )
+        with pytest.raises(AssertionError, match=match):
+            miles_validate_args(args)
+
     def test_one_pipeline_stage_is_accepted(self):
         assert self._validate(DYNAMIC_BATCH_ARGS).score_untrained_samples
 
@@ -3821,6 +3863,12 @@ class TestResolveSkipActorForwardOnly:
     def test_an_unset_flag_skips_the_pass_when_it_is_redundant(self):
         """One optimizer step with nothing reading the pass: the training forward already yields its log-probs."""
         assert _resolve_skip_actor_forward_only(self._args()) is True
+
+    @pytest.mark.parametrize("overrides", [{"global_batch_size": 32}, {"use_opd": True}, {"use_routing_replay": True}])
+    def test_torchtitan_rejects_incompatible_explicit_skip(self, overrides):
+        args = self._args(train_backend="torchtitan", skip_actor_forward_only=True, **overrides)
+        with pytest.raises(AssertionError, match="--skip-actor-forward-only"):
+            _resolve_skip_actor_forward_only(args)
 
     @pytest.mark.parametrize(
         "overrides",
