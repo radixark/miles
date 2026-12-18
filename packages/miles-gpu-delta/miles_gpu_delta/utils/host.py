@@ -268,6 +268,7 @@ class HostArena(_MetadataMapping):
         self.capacity = None
         self.hardware = None
         self.shared_allocation = self.shared_capacity = None
+        self._pin_lease = None
         self.directory = None
         self._namespace = self._live = None
         self.owner = False
@@ -298,6 +299,18 @@ class HostArena(_MetadataMapping):
         metrics["host_rank_allocation_calls"] = int(allocation is not None)
         metrics["host_rank_allocation_bytes"] = self.capacity["capacity"]
 
+    def _map_and_pin_shared(self, prepared, replace):
+        import torch
+
+        if replace:
+            self.shared_allocation = HostMapping(
+                _map_cache(self.directory, prepared, flags=mmap.MAP_SHARED | mmap.MAP_POPULATE)
+            )
+            self.shared_capacity = prepared
+        # A fresh preparation thread may have no current CUDA context.
+        torch.cuda.set_device(self.device)
+        self.shared_allocation.pin()
+
     def _attach_shared_arena(self, prepared, metrics, hardware, cancelled=None):
         replace = self.shared_capacity != prepared or (
             hardware and self.shared_allocation is not None and self.shared_allocation.registered
@@ -321,22 +334,40 @@ class HostArena(_MetadataMapping):
             self.shared_capacity = prepared
             metrics["host_rank_mapping_reused"] = 1
             return
-        import torch
 
-        # Serialize MAP_SHARED page fault + cuMemHostRegister across local ranks sharing this
-        # cohort. tmpfs allocates shmem folios with GFP_HIGHUSER_MOVABLE, so folios can land in
-        # CMA or ZONE_MOVABLE; NVIDIA's cuMemHostRegister pins with FOLL_LONGTERM and migrates
-        # those folios out. If a peer rank holds FOLL_PIN on the same shared inode concurrently,
-        # migrate_pages fails with -ENOMEM -> NV_ERR_INVALID_ADDRESS -> CUDA_ERROR_INVALID_VALUE.
-        with _exclusive_lock(self.directory / ".pin.lock", cancelled):
-            if replace:
-                self.shared_allocation = HostMapping(
-                    _map_cache(self.directory, prepared, flags=mmap.MAP_SHARED | mmap.MAP_POPULATE)
-                )
-                self.shared_capacity = prepared
-            # A fresh preparation thread may have no current CUDA context.
-            torch.cuda.set_device(self.device)
-            self.shared_allocation.pin()
+        # tmpfs allocates shmem folios with GFP_HIGHUSER_MOVABLE, so cold pages of prepared-N.bin
+        # can land in MIGRATE_CMA or ZONE_MOVABLE. NVIDIA's cuMemHostRegister pins with
+        # FOLL_LONGTERM and migrates unpinnable folios into ZONE_NORMAL; if two local ranks hold
+        # FOLL_PIN on the same shared inode concurrently before migration finishes, migrate_pages
+        # fails with -ENOMEM -> NV_ERR_INVALID_ADDRESS -> CUDA_ERROR_INVALID_VALUE.
+        #
+        # Only the first live rank for a generation pins alone under .pin.lock to migrate every
+        # folio into ZONE_NORMAL. Once it holds FOLL_PIN and downgrades .pinned-<gen> to LOCK_SH,
+        # no folio can move back, so remaining local ranks release .pin.lock and pin in parallel.
+        lease_path = self.directory / f".pinned-{prepared['generation']}"
+        lease = None
+        migrated = False
+        try:
+            with _exclusive_lock(self.directory / ".pin.lock", cancelled):
+                lease = lease_path.open("a+b")
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    migrated = True
+                else:
+                    self._map_and_pin_shared(prepared, replace)
+                    fcntl.flock(lease, fcntl.LOCK_SH)
+                    self._pin_lease = lease
+                    lease = None
+            if migrated:
+                self._map_and_pin_shared(prepared, replace)
+                fcntl.flock(lease, fcntl.LOCK_SH)
+                self._pin_lease = lease
+                lease = None
+        finally:
+            if lease is not None:
+                fcntl.flock(lease, fcntl.LOCK_UN)
+                lease.close()
         metrics["host_rank_allocation_calls"] = 1
         metrics["host_rank_allocation_bytes"] = prepared["capacity"]
         metrics["host_rank_allocation_s"] += time.perf_counter() - started
@@ -505,6 +536,11 @@ class HostArena(_MetadataMapping):
     def _close_shared(self):
         if self.hardware is False:
             self.tensor = self.mapping = self.capacity = None
+        if self._pin_lease is not None:
+            # Drop the lease before unpinning so peers never see a live lease without FOLL_PIN.
+            fcntl.flock(self._pin_lease, fcntl.LOCK_UN)
+            self._pin_lease.close()
+            self._pin_lease = None
         if self.shared_allocation is not None:
             self.shared_allocation.close()
             self.shared_allocation = None

@@ -732,41 +732,76 @@ class TestHostSnapshot(unittest.TestCase):
         host._attach_namespace(arena.root, arena.root / "next", reclaim=True).close()
         self.assertFalse(arena.directory.exists())
 
-    def test_shared_pin_serializes_ranks_supports_cancel_and_skips_lock_on_warm_reuse(self):
-        path, digest, expected = fixture(self.root / "v1")
-        owner, follower = self.arena(), self.arena(rank=1)
-        request = metadata() | dict(manifest_path=str(path), manifest_sha256=digest)
-        owner_metrics, follower_metrics = {}, {}
-        owner_pub = owner.prepare_publication(request, owner_metrics)
-        follower_pub = follower.prepare_publication(request, follower_metrics)
+    def test_shared_pin_serializes_first_rank_parallelizes_peers_and_skips_warm_reuse(self):
+        participants = [
+            dict(
+                engine_id="a",
+                rank_id=f"a-original-{rank}",
+                host_cache_id="shared-host-a",
+                pid=100 + rank,
+                tp_rank=rank,
+                dp_rank=0,
+                pp_rank=0,
+            )
+            for rank in range(3)
+        ]
+        arenas = [host.HostArena("a", 0, p) for p in participants]
+        for arena in arenas:
+            self.addCleanup(arena.close)
+        owner, follower1, follower2 = arenas
 
-        pin_entered, release_pin, follower_waiting = threading.Event(), threading.Event(), threading.Event()
+        path, digest, expected = fixture(self.root / "v1")
+        request = metadata() | dict(participants=participants) | dict(manifest_path=str(path), manifest_sha256=digest)
+        m_owner, m_f1, m_f2 = {}, {}, {}
+        owner_pub = owner.prepare_publication(request, m_owner)
+        f1_pub = follower1.prepare_publication(request, m_f1)
+        f2_pub = follower2.prepare_publication(request, m_f2)
+
+        pin_entered, release_pin = threading.Event(), threading.Event()
+        waiters_ready = threading.Barrier(3)
+        peer_parallel = threading.Barrier(2)
         state_lock = threading.Lock()
-        active_pins = [0, 0]  # [current, max]
+        active_pins = [0]
+        owner_max_concurrent = [0]
         real_flock = host.fcntl.flock
         pin_lock_path = str(owner.directory / ".pin.lock")
+        lease_path = str(owner.directory / ".pinned-1")
         pin_locks = []
+        notified_waiters = {threading.get_ident()}
 
         def tracked_pin(mapping):
             with state_lock:
                 active_pins[0] += 1
-                active_pins[1] = max(active_pins[1], active_pins[0])
-            try:
-                if not pin_entered.is_set():
+                is_first = not pin_entered.is_set()
+                if is_first:
                     pin_entered.set()
+                if not release_pin.is_set():
+                    owner_max_concurrent[0] = max(owner_max_concurrent[0], active_pins[0])
+            try:
+                if is_first:
                     assert release_pin.wait(5)
+                else:
+                    # Followers must be able to execute pin() concurrently after the first rank finishes.
+                    peer_parallel.wait(5)
                 mapping.registered = True
             finally:
                 with state_lock:
                     active_pins[0] -= 1
 
         def observed_flock(file, mode):
-            if file.name == pin_lock_path and mode != host.fcntl.LOCK_UN:
-                pin_locks.append(mode)
+            if file.name in (pin_lock_path, lease_path) and mode != host.fcntl.LOCK_UN:
+                pin_locks.append((Path(file.name).name, mode))
                 try:
                     return real_flock(file, mode)
                 except BlockingIOError:
-                    follower_waiting.set()
+                    if file.name == pin_lock_path:
+                        tid = threading.get_ident()
+                        with state_lock:
+                            first_block = tid not in notified_waiters
+                            if first_block:
+                                notified_waiters.add(tid)
+                        if first_block:
+                            waiters_ready.wait(5)
                     raise
             return real_flock(file, mode)
 
@@ -779,59 +814,72 @@ class TestHostSnapshot(unittest.TestCase):
             except BaseException as error:
                 errors.append((name, error))
 
-        follower_cancel = threading.Event()
+        f1_cancel, f2_cancel = threading.Event(), threading.Event()
         with (
             patch.object(FakeHostMapping, "pin", new=tracked_pin),
             patch.object(host.fcntl, "flock", new=observed_flock),
         ):
-            t_owner = threading.Thread(target=run, args=("owner", owner, owner_pub, owner_metrics))
-            t_follower = threading.Thread(
-                target=run, args=("follower", follower, follower_pub, follower_metrics, follower_cancel)
-            )
+            t_owner = threading.Thread(target=run, args=("owner", owner, owner_pub, m_owner))
+            t_f1 = threading.Thread(target=run, args=("f1", follower1, f1_pub, m_f1, f1_cancel))
+            t_f2 = threading.Thread(target=run, args=("f2", follower2, f2_pub, m_f2, f2_cancel))
             t_owner.start()
             try:
                 self.assertTrue(pin_entered.wait(5))
-                t_follower.start()
-                self.assertTrue(follower_waiting.wait(5))
-                # A second waiter that cancels while .pin.lock is held aborts promptly.
-                aborted_arena, aborted_metrics = self.arena(rank=1), {}
+                t_f1.start()
+                t_f2.start()
+                waiters_ready.wait(5)
+                # Both followers must still be blocked while the first rank migrates alone.
+                self.assertEqual(owner_max_concurrent[0], 1)
+                # A waiter that cancels while .pin.lock is held aborts promptly without leaking state.
+                aborted_arena, aborted_metrics = host.HostArena("a", 0, participants[1]), {}
+                self.addCleanup(aborted_arena.close)
                 aborted_pub = aborted_arena.prepare_publication(request, aborted_metrics)
                 with self.assertRaisesRegex(RuntimeError, "host preparation aborted"):
                     aborted_arena.prepare_local(aborted_pub, [TENSOR_IDS["dense"]], aborted_metrics, False, one_poll())
                 self.assertIsNone(aborted_arena.shared_allocation)
-                self.assertTrue(t_follower.is_alive())
+                self.assertIsNone(aborted_arena._pin_lease)
             finally:
                 release_pin.set()
                 t_owner.join(5)
-                if t_follower.ident is not None:
-                    t_follower.join(5)
+                for thread in (t_f1, t_f2):
+                    if thread.ident is not None:
+                        thread.join(5)
 
         self.assertEqual(errors, [])
-        self.assertEqual(active_pins[1], 1)
-        self.assertEqual(results["owner"][1]["host_rank_allocation_calls"], 1)
-        self.assertEqual(results["follower"][1]["host_rank_allocation_calls"], 1)
-        self.assertEqual(bytes(results["owner"][0].get(TENSOR_IDS["dense"])), expected["dense"])
-        self.assertEqual(bytes(results["follower"][0].get(TENSOR_IDS["dense"])), expected["dense"])
-        results["follower"][0].close()
+        self.assertEqual(owner_max_concurrent[0], 1)
+        for name in ("owner", "f1", "f2"):
+            self.assertEqual(results[name][1]["host_rank_allocation_calls"], 1)
+            self.assertEqual(bytes(results[name][0].get(TENSOR_IDS["dense"])), expected["dense"])
+        results["f2"][0].close()
+        results["f1"][0].close()
         results["owner"][0].close(True)
 
-        # Warm reuse on the same capacity generation must skip .pin.lock completely.
+        # Warm reuse on the same capacity generation must skip .pin.lock and .pinned-<gen> completely.
         path2, digest2, expected2 = fixture(self.root / "v2", 2)
-        request2 = metadata(2) | dict(manifest_path=str(path2), manifest_sha256=digest2)
-        warm_owner, warm_follower = {}, {}
+        request2 = (
+            metadata(2) | dict(participants=participants) | dict(manifest_path=str(path2), manifest_sha256=digest2)
+        )
+        warm_owner, warm_f1 = {}, {}
         owner_pub2 = owner.prepare_publication(request2, warm_owner)
-        follower_pub2 = follower.prepare_publication(request2, warm_follower)
+        f1_pub2 = follower1.prepare_publication(request2, warm_f1)
         pin_locks.clear()
         with patch.object(host.fcntl, "flock", new=observed_flock):
             s_owner = owner.prepare_local(owner_pub2, [TENSOR_IDS["dense"]], warm_owner, False)
-            s_follower = follower.prepare_local(follower_pub2, [TENSOR_IDS["dense"]], warm_follower, False)
+            s_f1 = follower1.prepare_local(f1_pub2, [TENSOR_IDS["dense"]], warm_f1, False)
         self.assertEqual(pin_locks, [])
         self.assertEqual(warm_owner["host_rank_mapping_reused"], 1)
-        self.assertEqual(warm_follower["host_rank_mapping_reused"], 1)
+        self.assertEqual(warm_f1["host_rank_mapping_reused"], 1)
         self.assertEqual(bytes(s_owner.get(TENSOR_IDS["dense"])), expected2["dense"])
-        self.assertEqual(bytes(s_follower.get(TENSOR_IDS["dense"])), expected2["dense"])
-        s_follower.close()
+        self.assertEqual(bytes(s_f1.get(TENSOR_IDS["dense"])), expected2["dense"])
+        s_f1.close()
         s_owner.close(True)
+
+        # Closing all arenas releases every .pinned-1 lease.
+        for arena in arenas:
+            arena.close()
+        with Path(lease_path).open("a+b") as probe:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe, fcntl.LOCK_UN)
 
 
 @pytest.mark.parametrize("pause", ["after-mkdir", "before-live-lock"])
