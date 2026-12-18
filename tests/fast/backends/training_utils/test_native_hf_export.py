@@ -98,7 +98,7 @@ def test_hub_id_exports_cached_metadata_and_reloads_offline(actor, tmp_path, mon
     assert not (tmp_path / "missing").exists()
 
 
-def _parse_export_args(monkeypatch, backend, checkpoint, save_hf):
+def _parse_export_args(monkeypatch, backend, checkpoint, save_hf, *extra_args):
     monkeypatch.setattr(
         sys,
         "argv",
@@ -119,6 +119,7 @@ def _parse_export_args(monkeypatch, backend, checkpoint, save_hf):
             checkpoint,
             "--save-hf",
             save_hf,
+            *extra_args,
         ],
     )
     args, _ = parse_args_and_get_parser()
@@ -179,6 +180,52 @@ def test_local_checkpoint_symlink_is_pinned_before_loading(actor, tmp_path, monk
     assert args.hf_checkpoint_revision is None
     restored = GPT2LMHeadModel.from_pretrained(destination, local_files_only=True)
     torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", ["fsdp", "torchtitan"])
+def test_pinning_a_local_checkpoint_preserves_sglang_update_targets(actor, tmp_path, monkeypatch, backend):
+    latest = tmp_path / "latest"
+    latest.symlink_to(actor.args.hf_checkpoint)
+    config = tmp_path / "engines.yaml"
+    config.write_text(
+        f"""sglang:
+  - name: actor
+    model_path: {latest}
+    server_groups:
+      - {{worker_type: regular, num_gpus: 1}}
+  - name: mixed
+    server_groups:
+      - {{worker_type: regular, num_gpus: 1}}
+      - {{worker_type: regular, num_gpus: 1, overrides: {{model_path: {latest}}}}}
+  - name: reference
+    model_path: {actor.args.hf_checkpoint}
+    server_groups:
+      - {{worker_type: regular, num_gpus: 1}}
+  - name: frozen
+    model_path: {latest}
+    update_weights: false
+    server_groups:
+      - {{worker_type: regular, num_gpus: 1}}
+"""
+    )
+    if backend == "torchtitan":
+        monkeypatch.setattr(torch, "__version__", "2.14.0")
+    args = _parse_export_args(
+        monkeypatch,
+        backend,
+        str(latest),
+        actor.args.save_hf,
+        "--sglang-config",
+        str(config),
+        "--rollout-num-gpus",
+        "5",
+    )
+
+    assert [model.update_weights for model in args.sglang.models] == [True, True, False, False]
+    assert args.sglang.models[0].model_path == actor.args.hf_checkpoint
+    for model in args.sglang.models:
+        for group in model.server_groups:
+            assert group.model_path == actor.args.hf_checkpoint
 
 
 def test_exporter_keeps_the_local_source_when_a_link_moves_after_init(actor, tmp_path, monkeypatch):

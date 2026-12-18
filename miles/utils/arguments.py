@@ -314,6 +314,7 @@ def parse_args_and_get_parser(
         parser = add_miles_arguments(value)
         return parser
 
+    requested_hf_checkpoint = None
     backend = parse_args_train_backend()
     if backend == "megatron":
         from miles.backends.megatron_utils.arguments import parse_args as megatron_parse_args
@@ -359,7 +360,8 @@ def parse_args_and_get_parser(
         if args.hf_checkpoint:
             args.hf_checkpoint_revision = None
             if args.save_hf is not None or args.eval_hf_dir is not None:
-                args.hf_checkpoint, args.hf_checkpoint_revision = resolve_hf_checkpoint(args.hf_checkpoint)
+                requested_hf_checkpoint = args.hf_checkpoint
+                args.hf_checkpoint, args.hf_checkpoint_revision = resolve_hf_checkpoint(requested_hf_checkpoint)
             args.num_layers = resolve_fsdp_num_layers(
                 load_hf_config(args.hf_checkpoint, revision=args.hf_checkpoint_revision)
             )
@@ -454,7 +456,7 @@ def parse_args_and_get_parser(
     validate_dynamo_rollout_args(args)
     backend_values = {name: value for name, value in vars(args).items() if name in training_backend_arg_names}
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
-    sglang, sglang_scaling = SglangConfig.parse_args(args)
+    sglang, sglang_scaling = SglangConfig.parse_args(args, requested_hf_checkpoint=requested_hf_checkpoint)
     validate_dynamo_frontend_args(args, sglang=sglang)
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
     _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
