@@ -244,6 +244,24 @@ class TestFaultToleranceDisabled:
 class TestPdOrderedPauseResume:
     """In PD disaggregation, Prefill engines must pause/flush/resume strictly before Decode engines."""
 
+    def test_separate_trainer_validates_pd_roles_before_connecting(self):
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+        from miles.backends.training_utils.weight_update.updater import WeightUpdater
+        from miles.ray.rollout.inference_controller import UpdatableEngines
+
+        updater = object.__new__(WeightUpdater)
+        updater.args = Namespace(update_weight_transfer_mode="disk-delta")
+        info = UpdatableEngines(
+            rollout_engines=[object(), object()],
+            engine_gpu_counts=[1, 1],
+            engine_gpu_offsets=[0, 1],
+            engine_cell_ids=["prefill", "decode"],
+            snapshot_cell_id_to_hashes={"prefill": "a", "decode": "b"},
+            engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE],
+        )
+        with pytest.raises(AssertionError, match="Disk-delta"):
+            updater.reconnect(info)
+
     @pytest.mark.parametrize("pause_mode", ["in_place", "retract"])
     def test_prefill_completes_before_decode_starts_through_weight_updater_reconnect(
         self, pause_mode: str, monkeypatch: pytest.MonkeyPatch
@@ -358,6 +376,12 @@ class TestPdOrderedPauseResume:
         from miles.backends.training_utils.weight_update.session import maybe_resume_engines
 
         decode_resumed = False
+        slow_finished = threading.Event()
+
+        class _SlowPrefillClient:
+            async def continue_generation(self):
+                await asyncio.sleep(0.02)
+                slow_finished.set()
 
         class _FailingPrefillClient:
             async def continue_generation(self) -> dict[str, bool]:
@@ -366,6 +390,7 @@ class TestPdOrderedPauseResume:
         class _HealthyDecodeClient:
             async def continue_generation(self) -> dict[str, bool]:
                 nonlocal decode_resumed
+                assert slow_finished.is_set()
                 decode_resumed = True
                 return {"success": True}
 
@@ -382,6 +407,9 @@ class TestPdOrderedPauseResume:
             ),
             _RolloutCellUpdater(
                 args=args, cell_id="cell-p", api_client=_FailingPrefillClient(), worker_type=WorkerType.PREFILL
+            ),
+            _RolloutCellUpdater(
+                args=args, cell_id="cell-slow", api_client=_SlowPrefillClient(), worker_type=WorkerType.PREFILL
             ),
         ]
 

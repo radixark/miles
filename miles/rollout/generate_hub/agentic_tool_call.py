@@ -60,7 +60,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         "Pass --use-session-server to start the session server."
     )
     use_v2 = input.args.use_session_server == "v2"
-    collect_spec_metrics = use_v2 and input.args.sglang.actor_speculative_algorithm() is not None
+    collect_spec_metrics = use_v2 and input.args.sglang.model_speculative_algorithm() is not None
     # a mixed dataset may name a lower length limit
     max_seq_len = lower_limit(input.args.max_seq_len, input.sample.max_seq_len)
     tracer = await OpenAIEndpointTracer.create(
@@ -135,7 +135,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     if collect_failed:
         sample = deepcopy(input.sample)
         sample.status = Sample.Status.ABORTED
-        if collect_spec_metrics:
+        if use_v2:
             sample.metadata.pop(SESSION_ROLLOUT_METRICS_KEY, None)
         return GenerateFnOutput(samples=[sample] if use_v2 else sample)
 
@@ -151,7 +151,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         sample.status = Sample.Status.ABORTED
         if refused_turns:
             sample.metadata[FORCING_REFUSED_TURNS_KEY] = refused_turns  # counted by MetricGatherer.on_forcing_refusals
-        if collect_spec_metrics:
+        if use_v2:
             sample.metadata.pop(SESSION_ROLLOUT_METRICS_KEY, None)
         return GenerateFnOutput(samples=[sample] if use_v2 else sample)
 
@@ -167,10 +167,12 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
             raise ValueError("a successful session collect must carry metrics")
 
     samples = result.samples
-    if collect_spec_metrics:
+    if use_v2:
         for sample in samples:
-            sample.metadata.pop(SESSION_ROLLOUT_METRICS_KEY, None)
-            sample.metadata[SESSION_ROLLOUT_METRICS_KEY] = session_rollout_metrics
+            if session_rollout_metrics is None:
+                sample.metadata.pop(SESSION_ROLLOUT_METRICS_KEY, None)
+            else:
+                sample.metadata[SESSION_ROLLOUT_METRICS_KEY] = session_rollout_metrics
     if use_v2 and len(samples) > 1:
         # FIXME: handle sample index issues.
         rollout_id = input.sample.rollout_id if input.sample.rollout_id is not None else input.sample.index

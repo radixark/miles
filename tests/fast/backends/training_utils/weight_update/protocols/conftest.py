@@ -41,6 +41,12 @@ _PUBLISHED_PARAM_NAMES_BY_RUNNER_ROLE = {"target": ("w", "qk"), "draft": ("w", "
 
 @dataclasses.dataclass
 class _FakeServerArgs:
+    pp_size: int = 1
+    dcp_replicate_q_proj: bool = False
+    enable_shared_experts_attn_tp: bool = False
+    shared_experts_tp_size: int | None = None
+    api_key: str | None = None
+    admin_api_key: str | None = None
     moe_runner_backend: str = "auto"
     moe_a2a_backend: str = "none"
     model_path: str = "/model"

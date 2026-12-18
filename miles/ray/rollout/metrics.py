@@ -42,7 +42,7 @@ def log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] 
             rewards = [0.0 if r is None else r for r in rewards]
         log_dict[f"eval/{key}"] = sum(rewards) / len(rewards) if len(rewards) > 0 else 0.0
         if (samples := data[key].get("samples")) is not None:
-            log_dict |= dict_add_prefix(_compute_metrics_from_samples(args, samples), f"eval/{key}/")
+            log_dict |= dict_add_prefix(_compute_metrics_from_samples(args, samples, evaluation=True), f"eval/{key}/")
         if "truncated" in data[key]:
             truncated = data[key]["truncated"]
             log_dict[f"eval/{key}-truncated_ratio"] = sum(truncated) / len(truncated)
@@ -106,7 +106,7 @@ def log_rollout_data(
     tracking.log(args, log_dict, step_key=step_key)
 
 
-def _compute_metrics_from_samples(args, samples):
+def _compute_metrics_from_samples(args, samples, *, evaluation: bool = False):
     response_lengths = [sample.effective_response_length for sample in samples]
 
     log_dict = {}
@@ -114,7 +114,7 @@ def _compute_metrics_from_samples(args, samples):
     log_dict |= _compute_episode_response_length_metrics(samples)
     log_dict |= dict_add_prefix(compute_statistics(response_lengths), "response_len/")
     log_dict |= _compute_zero_std_metrics(args, samples)
-    log_dict |= _compute_spec_metrics(args, samples)
+    log_dict |= _compute_spec_metrics(args, samples, evaluation=evaluation)
     log_dict |= _compute_prefix_cache_metrics(args, samples)
     log_dict |= _compute_reward_cat_metrics(args, samples)
     log_dict["repetition_frac"] = np.mean([int(has_repetition(s.response)) for s in samples]).item()
@@ -358,9 +358,7 @@ def _compute_zero_std_metrics(args, all_samples: list[Sample]):
     return log_dict
 
 
-def _compute_spec_metrics(args, all_samples: list[Sample]):
-    if not any(args.sglang.values("speculative_algorithm")):
-        return {}
+def _compute_spec_metrics(args, all_samples: list[Sample], *, evaluation: bool = False):
     carriers = {}
     spec_infos = []
     for sample in all_samples:
@@ -374,7 +372,11 @@ def _compute_spec_metrics(args, all_samples: list[Sample]):
     num_proposed_drafts = sum(info.spec_num_proposed_drafts for info in spec_infos)
     spec_verify_ct = sum(info.spec_verify_ct for info in spec_infos)
     completion_tokens = sum(info.completion_tokens for info in spec_infos)
-    if args.sglang.actor_speculative_algorithm() is None and spec_verify_ct == 0 and num_proposed_drafts == 0:
+    if (
+        spec_verify_ct == 0
+        and num_proposed_drafts == 0
+        and (evaluation or args.sglang.actor_speculative_algorithm() is None)
+    ):
         return {}
     return {
         "spec_accept_rate": num_correct_drafts / num_proposed_drafts if num_proposed_drafts > 0 else 0.0,

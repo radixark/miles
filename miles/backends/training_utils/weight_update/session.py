@@ -29,13 +29,13 @@ def _run_pd_ordered(
     submit_fn: Callable[[_RolloutCellUpdater], Future[Any]],
 ) -> None:
     """Run Prefill/regular updaters to completion before Decode; still issue Decode if the first phase fails."""
-    first_error: BaseException | None = None
+    first_error: Exception | None = None
     for phase_updaters in _partition_pd_updaters(cell_updaters):
         if not phase_updaters:
             continue
         try:
             async_utils.wait_futures([submit_fn(updater) for updater in phase_updaters])
-        except BaseException as error:
+        except Exception as error:
             if first_error is None:
                 first_error = error
     if first_error is not None:
@@ -63,10 +63,13 @@ def maybe_resume_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUp
     _run_pd_ordered(cell_updaters, lambda updater: updater.submit_client_call("continue_generation"))
 
 
-def weight_update_selector(*, speculative_algorithm: str | None, enable_mtp_training: bool) -> str:
+def weight_update_selector(
+    *, speculative_algorithm: str | None, enable_mtp_training: bool, external_p2p: bool = False
+) -> str:
     """Engine runners a weight sync covers. A speculative draft is synced only when the
     trainer trains its MTP layers (--enable-mtp-training); any other draft keeps its startup weights."""
-    if speculative_algorithm and not enable_mtp_training:
+    # An external P2P engine can run a draft that the local launch configuration does not describe.
+    if (speculative_algorithm or external_p2p) and not enable_mtp_training:
         return "target"
     return "all"
 

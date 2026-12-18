@@ -436,6 +436,15 @@ class TestExternalRolloutValidation:
         with pytest.raises(AssertionError, match="rollout-external-router-pd"):
             miles_validate_args(args)
 
+    def test_external_pd_router_rejects_unsupported_transfer_during_validation(self):
+        args = self._parse(
+            EXTERNAL_ARGS + ["--rollout-external-router-pd", "--update-weight-transfer-mode", "disk-delta"]
+        )
+        with pytest.raises(
+            AssertionError, match="Disk-delta weight transfer mode has not been tested when PD is enabled"
+        ):
+            miles_validate_args(args)
+
     def test_the_external_pd_router_flag_is_accepted_with_external_engines(self):
         """This is the only channel external PD has, so the guard must not close it."""
         args = self._parse(EXTERNAL_ARGS + ["--rollout-external-router-pd"])
@@ -5538,12 +5547,46 @@ class TestPdWeightUpdateValidation:
             prefill_num_servers=None,
             rollout_external_router_pd=False,
             indep_dp=False,
+            debug_rollout_only=False,
+            debug_skip_weight_update=False,
+            train_backend="megatron",
+            lora_rank=0,
+            lora_adapter_path=None,
+            lora_train_only=False,
+            check_weight_update_equal=False,
             rollout_routed_expert_format=None,
             update_weight_transfer_mode="broadcast_packed",
             hf_checkpoint=None,
         )
         base.update(overrides)
         return argparse.Namespace(**base)
+
+    def test_rollout_only_does_not_validate_an_unused_transfer_mode(self):
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        args = self._ns(debug_rollout_only=True, update_weight_transfer_mode="disk-delta")
+        _check_pd_weight_update_args(args, sglang=self._make_pd_sglang())
+
+    def test_full_parse_checks_pd_after_loading_the_server_groups(self, tmp_path: Path) -> None:
+        config = tmp_path / "pd.yaml"
+        config.write_text(
+            "sglang:\n"
+            "  - name: default\n"
+            "    server_groups:\n"
+            "      - {worker_type: prefill, num_gpus: 1, num_gpus_per_engine: 1}\n"
+            "      - {worker_type: decode, num_gpus: 1, num_gpus_per_engine: 1}\n"
+        )
+        parse_megatron_test_config(
+            "--rollout-num-gpus",
+            "2",
+            "--rollout-num-gpus-per-engine",
+            "1",
+            "--sglang-config",
+            str(config),
+            "--update-weight-transfer-mode",
+            "p2p",
+        )
+
 
     def test_is_pd_disaggregation_enabled_detects_all_three_config_paths(self) -> None:
         from miles.utils.arguments import is_pd_disaggregation_enabled
@@ -5575,8 +5618,26 @@ class TestPdWeightUpdateValidation:
             prefill_overrides={"quantization": "fp8", "moe_runner_backend": "deep_gemm"},
             decode_overrides={"quantization": "fp8", "moe_runner_backend": "auto"},
         )
+        hf_config = SimpleNamespace(
+            quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+            get_text_config=lambda: SimpleNamespace(num_experts=64),
+        )
+        monkeypatch.setattr(arguments_module, "load_hf_config", lambda _path: hf_config)
+        args = self._ns(hf_checkpoint="/fake/ckpt")
         with pytest.raises(AssertionError, match="Heterogeneous FP8 MoE scale formats"):
-            _check_pd_weight_update_args(self._ns(), sglang=sglang)
+            _check_pd_weight_update_args(args, sglang=sglang)
+
+        for overrides in (
+            {"debug_skip_weight_update": True},
+            {"debug_rollout_only": True},
+            {"train_backend": "fsdp"},
+            {"lora_rank": 8},
+        ):
+            _check_pd_weight_update_args(self._ns(hf_checkpoint="/fake/ckpt", **overrides), sglang=sglang)
+        hf_config.quantization_config["ignored_layers"] = ["model.layers.0.mlp.experts"]
+        _check_pd_weight_update_args(args, sglang=sglang)
+        hf_config.quantization_config = None
+        _check_pd_weight_update_args(args, sglang=sglang)
 
     def test_bf16_broadcast_packed_with_pd_passes(self) -> None:
         from miles.utils.arguments import _check_pd_weight_update_args
@@ -5701,7 +5762,7 @@ class TestPdWeightUpdateValidation:
     @pytest.mark.parametrize(
         "quant_cli,hf_cfg,routed_expert_format,cuda_avail,deepgemm_ue8m0,should_raise",
         [
-            ("mxfp8", None, None, False, True, False),
+            ("mxfp8", None, None, True, True, False),
             (
                 None,
                 SimpleNamespace(
@@ -5709,7 +5770,7 @@ class TestPdWeightUpdateValidation:
                     get_text_config=lambda: SimpleNamespace(num_experts=64),
                 ),
                 None,
-                False,
+                True,
                 True,
                 False,
             ),
@@ -5720,7 +5781,7 @@ class TestPdWeightUpdateValidation:
                     get_text_config=lambda: SimpleNamespace(),
                 ),
                 None,
-                False,
+                True,
                 True,
                 False,
             ),
@@ -5731,7 +5792,7 @@ class TestPdWeightUpdateValidation:
                     get_text_config=lambda: SimpleNamespace(num_experts=64),
                 ),
                 None,
-                False,
+                True,
                 True,
                 False,
             ),
@@ -5841,8 +5902,10 @@ class TestPdWeightUpdateValidation:
         with pytest.raises(OSError, match="missing config.json"):
             _check_pd_weight_update_args(self._ns(hf_checkpoint="/broken/ckpt"), sglang=sglang)
 
-    def test_replay_load_format_checks_every_actor_group(self) -> None:
+    def test_replay_load_format_checks_every_actor_group(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from miles.utils.arguments import _check_weight_update_replay_load_format
+
+        monkeypatch.delenv("MILES_SGLANG_DUMMY_LOAD", raising=False)
 
         args = argparse.Namespace(check_weight_update_replay_dir="/tmp/replay")
         ok_sglang = self._make_pd_sglang(
@@ -5856,12 +5919,22 @@ class TestPdWeightUpdateValidation:
         with pytest.raises(ValueError, match="dummy"):
             _check_weight_update_replay_load_format(args, sglang=bad_sglang)
 
-    def test_custom_config_check_weight_update_selector_is_not_overwritten_during_full_parse(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    def test_tpu_sync_rejects_a_speculative_actor_even_with_an_explicit_selector(self):
+        from miles.utils.arguments import _resolve_speculative_weight_update_args
+
+        args = self._ns(
+            update_weight_transfer_mode="tpu-sync", enable_mtp_training=False, check_weight_update_selector="target"
+        )
+        with pytest.raises(AssertionError, match="does not support speculative decoding"):
+            _resolve_speculative_weight_update_args(args, speculative_algorithm="EAGLE")
+
+    @pytest.mark.parametrize("explicit_selector, expected", [(None, "target"), ("all", "all")])
+    def test_full_parse_resolves_actor_selector_unless_explicit(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, explicit_selector: str | None, expected: str
     ) -> None:
-        """A selector pinned in --custom-config-path YAML must survive SglangConfig resolution."""
+        """A decode override changes the default selector but cannot replace an explicit selection."""
         custom_yaml = tmp_path / "custom.yaml"
-        custom_yaml.write_text("check_weight_update_selector: target\n")
+        custom_yaml.write_text(f"check_weight_update_selector: {explicit_selector}\n" if explicit_selector else "{}\n")
         sglang_yaml = tmp_path / "pd.yaml"
         sglang_yaml.write_text(
             "sglang:\n"
@@ -5873,6 +5946,7 @@ class TestPdWeightUpdateValidation:
             "      - worker_type: decode\n"
             "        num_gpus: 1\n"
             "        num_gpus_per_engine: 1\n"
+            "        overrides: {speculative_algorithm: EAGLE}\n"
         )
         ckpt_dir = tmp_path / "ckpt"
         ckpt_dir.mkdir()
@@ -5909,4 +5983,4 @@ class TestPdWeightUpdateValidation:
             ],
         )
         config, _ = parse_args_and_get_parser()
-        assert config.check_weight_update_selector == "target"
+        assert config.check_weight_update_selector == expected
