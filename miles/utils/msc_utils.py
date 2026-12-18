@@ -15,15 +15,15 @@ from typing import Any
 MSC_PREFIX = "msc://"
 
 
-def is_msc_path(path: str | Path) -> bool:
-    return str(path).startswith(MSC_PREFIX)
+def is_msc_path(path: str | Path | None) -> bool:
+    return path is not None and str(path).startswith(MSC_PREFIX)
 
 
 def reject_msc_checkpoint_args(args) -> None:
     """Non-Megatron backends read and write checkpoints on the local filesystem only, so an ``msc://``
     path would be skipped on load or written to a local ``./msc:/...`` directory."""
     for flag, path in (("--load", args.load), ("--save", args.save), ("--ref-load", args.ref_load)):
-        if is_msc_path(path or ""):
+        if is_msc_path(path):
             raise ValueError(
                 f"{flag} {path}: msc:// checkpoints are read only by --train-backend megatron, "
                 f"not {args.train_backend}."

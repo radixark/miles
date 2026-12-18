@@ -118,7 +118,7 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["save_checkpoint", "load_checkpoint"]
+__all__ = ["save_checkpoint", "load_checkpoint", "has_checkpoint_files"]
 
 
 class _CheckpointLoadResult(NamedTuple):
@@ -143,10 +143,10 @@ def load_checkpoint(
     has_local_checkpoint_manager = "local_checkpoint_manager" in (checkpointing_context or {})
     if has_local_checkpoint_manager:
         logger.info("Skipping disk path validation: using in-memory checkpoint via local_checkpoint_manager")
-    else:
-        assert (
-            load_path and storage_path(load_path).exists() and _is_dir_nonempty(load_path)
-        ), f"{args.backend.load=} does not exist or is an empty directory. Did you specify the wrong folder?"
+    elif not has_checkpoint_files(load_path):
+        raise FileNotFoundError(
+            f"Checkpoint {load_path!r} does not exist or is an empty directory. Check the path on this worker."
+        )
 
     if SNAPSHOT_TESTING_ENABLED:
         ConfigSnapshotDumper.dump(
@@ -368,5 +368,8 @@ def _load_checkpoint_hf(ddp_model, optimizer, args, load_path: str):
     return iteration, num_floating_point_operations_so_far
 
 
-def _is_dir_nonempty(path):
-    return any(storage_path(path).iterdir())
+def has_checkpoint_files(load_dir: str | None) -> bool:
+    if not load_dir:
+        return False
+    path = storage_path(load_dir)
+    return storage_is_dir(path) and any(path.iterdir())

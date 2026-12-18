@@ -52,7 +52,7 @@ from miles.utils.bf16_stochastic_rounding import (
 from miles.utils.dumper_utils import DumperMegatronUtil, DumperPhase
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.memory_utils import clear_memory
-from miles.utils.msc_utils import storage_is_dir, storage_path
+from miles.utils.msc_utils import is_msc_path
 from miles.utils.nvfp4_fake_qat import nvfp4_fake_qat_amax_cache
 from miles.utils.test_utils.fault_injector.controller import reach_fault_hook
 from miles.utils.test_utils.fault_injector.models import FaultHookName
@@ -61,7 +61,7 @@ from miles.utils.types import SampleLineage
 
 from ...utils.misc import filter_keys
 from ..training_utils.parallel import get_parallel_state
-from .checkpoint import load_checkpoint, save_checkpoint
+from .checkpoint import has_checkpoint_files, load_checkpoint, save_checkpoint
 from .ci_utils import (
     check_model_hashes,
     check_peak_gpu_memory_after_load,
@@ -83,16 +83,6 @@ from .optimizer_utils import is_chunked_optimizer_state_offload_enabled
 from .parallel import get_packed_seq_params
 
 logger = logging.getLogger(__name__)
-
-
-def _has_loadable_ckpt(load_dir: str | None) -> bool:
-    """Whether ``--load`` holds anything; ``load_checkpoint`` dispatches dist vs HF itself."""
-    if not load_dir:
-        return False
-    path = storage_path(load_dir)
-    # storage_is_dir raises on an S3, credential or network error that is_dir() would report as False,
-    # skipping the load and training from random weights.
-    return storage_is_dir(path) and any(path.iterdir())
 
 
 from .fp32_param_utils import enforce_marked_param_dtypes
@@ -1142,7 +1132,8 @@ def load_model_state(
         or "local_checkpoint_manager" in (checkpointing_context or {})
     )
     explicit_selection = args.backend.ckpt_step is not None or args.backend.exit_on_missing_checkpoint
-    if load_dir is None or explicit_selection or _has_loadable_ckpt(load_dir):
+    # An empty local resume directory can mean a fresh run. An MSC reference is always required.
+    if load_dir is None or explicit_selection or is_msc_path(load_dir) or has_checkpoint_files(load_dir):
         with load_ctx:
             iteration, restored_trained_iteration = load_checkpoint(
                 model,

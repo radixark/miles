@@ -16,7 +16,7 @@ from miles.utils.args.custom_function import resolve_custom_function_overrides
 from miles.utils.args.enhanced_argparse_namespace import EnhancedArgparseNamespace, SerializableConfigDict
 from miles.utils.file_arg_utils import resolve_file_arg
 from miles.utils.megatron_args_utils import compute_trainer_num_cells
-from miles.utils.msc_utils import join_storage_path, storage_is_dir
+from miles.utils.msc_utils import is_msc_path, join_storage_path, storage_is_dir
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
 from miles.utils.workers.argv_utils import coerce_dict_to_args, declared_arg_dests
 from miles.utils.workers.naming import DNS_LABEL_PATTERN, TRAINER_ID_MAX_LENGTH
@@ -493,10 +493,9 @@ def resolve_args_checkpoint_load(args: Namespace, *, role: str) -> bool:
         return True
 
     # TODO: During loading, we need to set the start_rollout_id here.
-    if args.megatron_to_hf_mode == "bridge":
-        # Fresh runs pass a not-yet-created `--load` dir; fall back to the reference
-        # weights (loaded via the HF bridge) instead of asserting in load_checkpoint.
-        # Mirrors the non-bridge branch below.
+    # MSC references are Megatron weights even in bridge mode. Honor the selected step
+    # without restoring the reference run's optimizer or RNG state.
+    if args.megatron_to_hf_mode == "bridge" and not is_msc_path(args.ref_load):
         args.load = args.ref_load or args.hf_checkpoint
         args.start_rollout_id = 0
     else:

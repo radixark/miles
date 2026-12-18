@@ -27,13 +27,14 @@ from miles.backends.megatron_utils.checkpoint import (  # noqa: E402
     LINEAR_ATTN_LAYOUT_KEY,
     _is_megatron_checkpoint,
     assert_linear_attn_checkpoint_is_current,
+    has_checkpoint_files,
 )
 from miles.backends.megatron_utils.megatron_config import (  # noqa: E402
     compute_trainer_checkpoint_dir,
     get_megatron_arg_parser,
     has_megatron_checkpoint,
 )
-from miles.backends.megatron_utils.model import _has_loadable_ckpt  # noqa: E402
+from miles.backends.megatron_utils.model import load_model_state  # noqa: E402
 from miles.backends.megatron_utils.msc import enable_megatron_msc  # noqa: E402
 from miles.utils.msc_utils import reject_msc_checkpoint_args  # noqa: E402
 from miles_plugins.models.deepseek_v4.arguments import assert_checkpoint_is_current  # noqa: E402
@@ -73,7 +74,7 @@ class TestMscCheckpointDiscovery:
 
         assert has_megatron_checkpoint(f"{url}/run")
         assert _is_megatron_checkpoint(f"{url}/run")
-        assert _has_loadable_ckpt(f"{url}/run")
+        assert has_checkpoint_files(f"{url}/run")
 
     def test_a_selected_step_without_a_tracker_is_found(self, bucket):
         root, url = bucket
@@ -89,8 +90,8 @@ class TestMscCheckpointDiscovery:
 
         assert not has_megatron_checkpoint(f"{url}/missing")
         assert not _is_megatron_checkpoint(f"{url}/empty")
-        assert not _has_loadable_ckpt(f"{url}/empty")
-        assert not _has_loadable_ckpt(f"{url}/missing")
+        assert not has_checkpoint_files(f"{url}/empty")
+        assert not has_checkpoint_files(f"{url}/missing")
 
     def test_an_empty_load_is_not_the_working_directory(self, tmp_path, monkeypatch):
         """storage_path("") is ".", so a tracker in the working directory would read as a resume."""
@@ -214,6 +215,16 @@ class TestMscHfCheckpointsAreRejected:
             (root / "run" / "latest_checkpointed_iteration.txt").unlink()
 
         _validated(["--enable-msc", "--ref-load", f"{url}/{path}", *extra])
+
+    @pytest.mark.parametrize("extra", [[], ["--ref-ckpt-step", "7"]], ids=["tracker", "selected-step"])
+    def test_missing_target_directory_is_rejected_even_with_a_tracker(self, bucket, extra):
+        root, url = bucket
+        _write_torch_dist(root, 3, ["w"])
+        if not extra:
+            (root / "run" / "latest_checkpointed_iteration.txt").write_text("7")
+
+        with pytest.raises(FileNotFoundError, match="iter_0000007"):
+            _validated(["--enable-msc", "--ref-load", f"{url}/run", *extra])
 
     @pytest.mark.parametrize("extra", [[], ["--ref-ckpt-step", "3"]], ids=["no-step", "selected-step"])
     def test_an_iteration_dir_msc_ref_load_is_rejected(self, bucket, extra):
@@ -363,11 +374,38 @@ class TestMscLoadCheckpoint:
             self._load(f"{url}/hf")
         assert not hf_loads and not megatron_loads
 
+    @pytest.mark.parametrize("empty", [True, False], ids=["empty", "missing"])
+    def test_worker_never_skips_an_unavailable_msc_reference(self, bucket, empty):
+        """A worker can see a different MSC profile than the driver that checked the reference."""
+        root, url = bucket
+        if empty:
+            (root / "run").mkdir()
+        args = make_trainer_args(
+            load=f"{url}/run",
+            finetune=True,
+            ckpt_step=None,
+            exit_on_missing_checkpoint=False,
+            lora_rank=0,
+            multi_lora=False,
+        )
+
+        with pytest.raises(FileNotFoundError, match="msc://"):
+            load_model_state(
+                args,
+                model=[],
+                optimizer=None,
+                opt_param_scheduler=None,
+                role="actor",
+                checkpointing_context=None,
+                resume_from_ckpt=False,
+                adapter_no_load_optim=False,
+            )
+
     def test_a_missing_msc_checkpoint_fails_the_load(self, bucket, megatron_loads):
         _, url = bucket
         MultiStorageClientFeature.enable()
 
-        with pytest.raises(AssertionError, match="does not exist or is an empty directory"):
+        with pytest.raises(FileNotFoundError, match="does not exist or is an empty directory"):
             self._load(f"{url}/missing")
         assert not megatron_loads
 
@@ -401,7 +439,7 @@ class TestMscStorageErrorsAreRaised:
         _FailingInfo(monkeypatch)
 
         with pytest.raises(PermissionError, match="403"):
-            _has_loadable_ckpt(f"{url}/run")
+            has_checkpoint_files(f"{url}/run")
 
     def test_loadable_checkpoint_check_makes_one_metadata_lookup(self, bucket, monkeypatch):
         """exists() then is_dir() was two lookups, and an error on the second was swallowed."""
@@ -409,7 +447,7 @@ class TestMscStorageErrorsAreRaised:
         _write_torch_dist(root, 3, ["w"])
         lookups = _FailingInfo(monkeypatch, succeed=1)
 
-        assert _has_loadable_ckpt(f"{url}/run")
+        assert has_checkpoint_files(f"{url}/run")
         assert lookups.calls == 1
 
     def test_megatron_checkpoint_detection(self, bucket, monkeypatch):
