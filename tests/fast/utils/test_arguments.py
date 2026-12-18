@@ -5745,6 +5745,14 @@ class TestPdWeightUpdateValidation:
         )
         _check_weight_update_replay_load_format(args, sglang=ok_sglang)
 
+        monkeypatch.setenv("MILES_SGLANG_DUMMY_LOAD", "1")
+        _check_weight_update_replay_load_format(args, sglang=ok_sglang)
+        with pytest.raises(ValueError, match="dummy"):
+            _check_weight_update_replay_load_format(
+                args, sglang=self._make_pd_sglang(prefill_overrides={"load_format": "auto"})
+            )
+        monkeypatch.delenv("MILES_SGLANG_DUMMY_LOAD")
+
         bad_sglang = self._make_pd_sglang(
             prefill_overrides={"load_format": "auto"}, decode_overrides={"load_format": "dummy"}
         )

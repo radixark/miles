@@ -1353,10 +1353,7 @@ def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> No
     """The replay reload reads with the engines' launch load format; a dummy one would load random weights."""
     if args.check_weight_update_replay_dir is None:
         return
-    if (
-        any(v == "dummy" for v in sglang.actor_values("load_format"))
-        or os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1"
-    ):
+    if "dummy" in sglang.actor_load_formats():
         raise ValueError(
             "--check-weight-update-replay-dir reloads the exported checkpoint with the engines' load format, "
             "which is dummy here (--sglang-load-format dummy or MILES_SGLANG_DUMMY_LOAD=1)"
