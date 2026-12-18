@@ -687,6 +687,7 @@ def _config_args(*, update_weight_transfer_mode: str = "broadcast", **overrides:
         titan_fsdp_gather_once=False,
         titan_moe_capacity_factor=None,
         titan_fsdp_reduce_dtype="float32",
+        titan_row_norm_projection=False,
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
         titan_params_on_device=False,
@@ -2005,7 +2006,7 @@ def test_titan_iterator_gather_fsdp_false_yields_dtensors_and_checkpoint_towers(
     iterator.placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, gather_fsdp=False)
     iterator.model_name = "qwen3_5"
     iterator._q_lora_rank = None
-    iterator._engine_dtypes = titan_weight_iterator._checkpoint_dtypes(str(tmp_path))
+    iterator._engine_dtypes = titan_weight_iterator.checkpoint_dtypes(str(tmp_path))
     iterator._owned_towers = None
 
     with (
