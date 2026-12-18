@@ -685,3 +685,34 @@ class TestStartupWeightEqualityAdmission:
         for cell in controller.servers["default"].all_server_cells.values():
             assert cell.is_pending_weights
             assert not cell.is_serving
+
+    async def test_hanging_compare_times_out_releases_lock_and_blocks_registration(self) -> None:
+        """A hung startup equality comparison must time out, release the lock, and leave cells unregistered."""
+        from miles.ray.placement_group import update_weights
+
+        args = _orchestration_args(log_inference_engine_weight_checksums=False)
+
+        async def hang_compare(**_kwargs: object) -> list[tuple[ServerCellMetadata, dict[str, Any]]]:
+            await asyncio.Event().wait()
+            return []
+
+        controller = make_checksum_controller(
+            args=args,
+            snapshot={"prefill-0": "hash-p0", "decode-0": "hash-d0"},
+            check_weights=hang_compare,
+        )
+        controller.args.update_weight_engine_request_timeout = 0.05
+
+        with pytest.raises(TimeoutError):
+            await update_weights(
+                args,
+                _actor_model([]),
+                SimpleNamespace(set_weight_version=AsyncMock()),
+                controller,
+                check_weights_equal=True,
+            )
+
+        assert not controller.context_lock.locked
+        for cell in controller.servers["default"].all_server_cells.values():
+            assert cell.is_pending_weights
+            assert not cell.is_serving

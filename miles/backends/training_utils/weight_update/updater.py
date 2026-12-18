@@ -146,7 +146,7 @@ class WeightUpdater:
         dist.barrier(group=get_gloo_group())
 
     def verify_engine_version(self, rollout_engines: Sequence[SGLangApiClient], *, weight_version: int) -> None:
-        if not rollout_engines:
+        if not rollout_engines or (dist.is_initialized() and dist.get_rank() != 0):
             return
 
         async def _fetch_versions() -> list[Any]:

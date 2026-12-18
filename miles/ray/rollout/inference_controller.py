@@ -288,13 +288,14 @@ class InferenceController:
         if check_weights_equal and updated_cell_ids:
             srv = self._get_updatable_server(model_id=checksum_model_id)
             if srv is not None:
-                await srv.check_weights(
-                    action="compare",
-                    allow_quant_error=self.args.check_weight_update_allow_quant_error,
-                    selector=self.args.check_weight_update_selector,
-                    skip_list=self.args.check_weight_update_skip_list,
-                    cell_ids=updated_cell_ids,
-                )
+                async with asyncio.timeout(self.args.update_weight_engine_request_timeout):
+                    await srv.check_weights(
+                        action="compare",
+                        allow_quant_error=self.args.check_weight_update_allow_quant_error,
+                        selector=self.args.check_weight_update_selector,
+                        skip_list=self.args.check_weight_update_skip_list,
+                        cell_ids=updated_cell_ids,
+                    )
 
         if replay_checkpoint_dir is not None:
             assert replay_weight_version is not None

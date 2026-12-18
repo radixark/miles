@@ -30,13 +30,11 @@ sglang:
         num_gpus: 1
         num_gpus_per_engine: 1
         overrides:
-          mem_fraction_static: 0.65
           disaggregation_transfer_backend: nixl
       - worker_type: decode
         num_gpus: 2
         num_gpus_per_engine: 2
         overrides:
-          mem_fraction_static: 0.65
           disaggregation_transfer_backend: nixl
           disaggregation_decode_enable_radix_cache: true
 """
@@ -101,12 +99,12 @@ def execute():
         "--adam-beta2 0.98 "
     )
 
+    # Re-enable --sglang-api-key and --sglang-enable-prefill-weight-versions once
+    # sgl-project/sglang#59196 and radixark/sgl-router-for-miles#38 land in the CI image.
     sglang_args = (
         "--rollout-num-gpus-per-engine 1 "
         "--sglang-mem-fraction-static 0.65 "
         "--sglang-cuda-graph-max-bs-decode 32 "
-        "--sglang-api-key pd-ci-test-key "
-        "--sglang-enable-prefill-weight-versions "
         "--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine "
         f"--sglang-config {config_arg} "
     )

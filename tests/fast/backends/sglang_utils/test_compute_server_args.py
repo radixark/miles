@@ -314,3 +314,42 @@ class TestPipelineLayerPartition:
         args = make_args(sglang_pp_size=2, sglang_pp_layer_partition="1,1", rollout_num_gpus=0)
 
         assert args.sglang.models == []
+
+
+def test_heterogeneous_pd_lora_reserves_pinned_slot_on_decode_when_prefill_uses_attention_dp():
+    """When any actor group enables attention DP, WeightUpdater registers pinned=True across all
+    engines, so every launched actor LoRA engine must reserve max_loras_per_batch=2."""
+    from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
+
+    args = make_args(lora_rank=8, target_modules=["linear_qkv"], sglang_attn_dp_size=1)
+    args.sglang = SglangConfig(
+        models=[
+            ModelConfig(
+                name="default",
+                model_path="/fake/model",
+                server_groups=[
+                    ServerGroupConfig(
+                        worker_type=WorkerType.PREFILL,
+                        num_gpus_per_engine=8,
+                        pp_size=1,
+                        needs_offload=False,
+                        overrides={"model_path": "/fake/model", "attn_dp_size": 8},
+                    ),
+                    ServerGroupConfig(
+                        worker_type=WorkerType.DECODE,
+                        num_gpus_per_engine=8,
+                        pp_size=1,
+                        needs_offload=False,
+                        overrides={"model_path": "/fake/model", "attn_dp_size": 1},
+                    ),
+                ],
+                update_weights=True,
+            )
+        ],
+        base_args=args.sglang.base_args,
+    )
+
+    decode_server_args = compute(args, worker_type=WorkerType.DECODE, sglang_overrides={"attn_dp_size": 1})
+
+    assert decode_server_args["max_loras_per_batch"] == 2
+    assert args.sglang.actor_has_attention_dp() is True

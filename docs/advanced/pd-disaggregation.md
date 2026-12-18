@@ -69,17 +69,19 @@ Disaggregated PD supports the following weight-update configurations:
 |---|---|---|
 | `--update-weight-transfer-mode broadcast` / `broadcast_packed` | Yes | Homogeneous and heterogeneous P/D layouts |
 | `--update-weight-transfer-mode p2p` | Yes | Both Mooncake and NIXL transports, including heterogeneous P/D layouts (see [P2P Weight Transfer](/advanced/p2p-weight-transfer)) |
-| `--pause-generation-mode in_place` | Yes | Pauses prefill engines before decode engines and resumes decode before prefill so in-flight KV transfers drain cleanly |
+| `--pause-generation-mode in_place` | Yes | Pauses prefill engines before decode engines and resumes prefill before decode so in-flight KV transfers drain cleanly and decode rebootstrap sees live prefill servers |
 | `--sglang-api-key` | Yes | Forwarded to both router worker registration and SGLang rebootstrap requests |
 | `--sglang-enable-prefill-weight-versions` | Yes | Tracks per-token prefill weight versions across prefill, router merge, and decode RadixCache prefixes |
-| `--colocate` with `--fully-async` or `p2p` | No (fails at startup) | `--fully-async` and `--update-weight-transfer-mode p2p` require disaggregated trainer and rollout GPUs |
-| `disk-delta` / `http-lora` / `tpu-sync` / `ici` | No (fails at startup) | Explicitly rejected when PD is enabled via either `--prefill-num-servers` or `--sglang-config` |
-| Heterogeneous FP8 MoE scale formats across P and D | No (fails at startup) | Prefill and decode groups must use matching MoE quantization scale formats |
+| `--update-weight-transfer-mode p2p` with `--colocate` | No (fails at startup) | P2P weight transfer requires disaggregated trainer and rollout GPUs |
+| `--fully-async --colocate` with `--pause-generation-mode in_place` or `--use-fault-tolerance` | No (fails at startup) | Colocated `--fully-async` rejects `in_place` pausing and rollout FT (`broadcast` + `retract` without FT is allowed) |
+| `--indep-dp` (including train FT) with PD + `p2p` | No (fails at startup) | Independent trainer cells lack cross-cell Prefill-before-Decode pause/resume coordination |
+| `disk-delta` / `http-lora` / `tpu-sync` / `ici` | No (fails at startup) | Explicitly rejected when PD is enabled via `--prefill-num-servers`, `--sglang-config`, or `--rollout-external-router-pd` |
+| Heterogeneous FP8 MoE scale formats across P and D | No (fails at startup) | On blockwise FP8 MoE runs where UE8M0 requant is active, prefill and decode groups must agree on MoE scale format |
 
 During startup weight sync with `--check-weight-update-equal`, equality
-comparison runs before prefill and decode cells register with the router, and
-`verify_engine_version` checks every updated rollout engine rather than sampling
-one engine.
+comparison runs before prefill and decode cells register with the router. Under
+`--ci-test`, `verify_engine_version` checks every updated rollout engine after
+weight updates (excluding Megatron LoRA runs) rather than sampling one engine.
 
 ## When PD is worth it
 

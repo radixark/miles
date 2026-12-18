@@ -164,15 +164,10 @@ class TestApiServer:
 
 
 class TestWeightEqualityCheck:
-    async def test_weight_equality_check_is_routed_to_the_inference_controller(self, monkeypatch: pytest.MonkeyPatch):
+    async def test_weight_equality_check_passes_through_startup_update_weights(self, monkeypatch: pytest.MonkeyPatch):
         """--check-weight-update-equal must gate startup weight publication before router registration."""
         events: list[str] = []
-        args = _make_args(
-            check_weight_update_equal=True,
-            check_weight_update_allow_quant_error=True,
-            check_weight_update_selector="layers.0",
-            check_weight_update_skip_list=["lm_head", "embed_tokens"],
-        )
+        args = _make_args(check_weight_update_equal=True)
         components = _install_driver_fakes(monkeypatch, args, events)
 
         await with_disposer(train_async_driver.train, _startup_info(args))

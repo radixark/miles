@@ -199,3 +199,91 @@ class TestLoraUpsertFanOut:
         assert set(errors) == {"a@h", "b@h"} and errors["a@h"] is None and "cannot load" in errors["b@h"]
         assert loaded.calls == [("upsert_lora_adapter", dict(lora_name="m@@inflight", lora_path="/exports/m/3"))]
         assert gated.calls == []
+
+
+class TestPdOrderedGenerationFanOut:
+    async def test_prefill_completes_before_decode_starts_for_pause_flush_and_resume(self):
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+
+        events: list[tuple[str, str, str]] = []
+
+        class _PdCell(_RecordingCell):
+            def __init__(self, cell_id: str, worker_type: WorkerType, *, delay: float = 0.0):
+                super().__init__(cell_id=cell_id, needs_offload=False)
+                self.meta.worker_type = worker_type
+                self._delay = delay
+
+            async def pause_generation(self, mode: str):
+                events.append((self.meta.cell_id, "pause_generation", "start"))
+                if self._delay:
+                    await asyncio.sleep(self._delay)
+                events.append((self.meta.cell_id, "pause_generation", "end"))
+                return f"paused-{self.meta.cell_id}"
+
+            async def flush_cache(self):
+                events.append((self.meta.cell_id, "flush_cache", "start"))
+                if self._delay:
+                    await asyncio.sleep(self._delay)
+                events.append((self.meta.cell_id, "flush_cache", "end"))
+                return f"flushed-{self.meta.cell_id}"
+
+            async def continue_generation(self):
+                events.append((self.meta.cell_id, "continue_generation", "start"))
+                if self._delay:
+                    await asyncio.sleep(self._delay)
+                events.append((self.meta.cell_id, "continue_generation", "end"))
+                return f"resumed-{self.meta.cell_id}"
+
+        decode = _PdCell("decode", WorkerType.DECODE)
+        prefill = _PdCell("prefill", WorkerType.PREFILL, delay=0.02)
+        srv = _make_server([decode, prefill])
+
+        async with srv.context_lock:
+            await srv.pause_generation(mode="retract")
+            await srv.flush_cache()
+            await srv.continue_generation()
+
+        assert events == [
+            ("prefill", "pause_generation", "start"),
+            ("prefill", "pause_generation", "end"),
+            ("decode", "pause_generation", "start"),
+            ("decode", "pause_generation", "end"),
+            ("prefill", "flush_cache", "start"),
+            ("prefill", "flush_cache", "end"),
+            ("decode", "flush_cache", "start"),
+            ("decode", "flush_cache", "end"),
+            ("prefill", "continue_generation", "start"),
+            ("prefill", "continue_generation", "end"),
+            ("decode", "continue_generation", "start"),
+            ("decode", "continue_generation", "end"),
+        ]
+
+    async def test_prefill_failure_still_resumes_decode_before_reraising(self):
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+
+        decode_resumed = False
+
+        class _FailingPrefillCell(_RecordingCell):
+            def __init__(self):
+                super().__init__(cell_id="prefill", needs_offload=False)
+                self.meta.worker_type = WorkerType.PREFILL
+
+            async def continue_generation(self):
+                raise RuntimeError("prefill resume failed")
+
+        class _HealthyDecodeCell(_RecordingCell):
+            def __init__(self):
+                super().__init__(cell_id="decode", needs_offload=False)
+                self.meta.worker_type = WorkerType.DECODE
+
+            async def continue_generation(self):
+                nonlocal decode_resumed
+                decode_resumed = True
+                return "resumed"
+
+        srv = _make_server([_HealthyDecodeCell(), _FailingPrefillCell()])
+
+        async with srv.context_lock:
+            with pytest.raises(RuntimeError, match="prefill resume failed"):
+                await srv.continue_generation()
+        assert decode_resumed is True

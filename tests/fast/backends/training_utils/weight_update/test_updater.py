@@ -170,16 +170,31 @@ class TestVerifyEngineVersion:
 
     def test_reports_every_stale_engine_among_prefill_and_decode_pools(self) -> None:
         engines = [
-            self._FakeEngine("http://prefill-0:20000", "4"),
+            self._FakeEngine("http://prefill-0:20000", "2"),
             self._FakeEngine("http://decode-0:20001", "3"),
             self._FakeEngine("http://decode-1:20002", "4"),
         ]
 
-        with pytest.raises(RuntimeError, match=r"http://decode-0:20001='3'") as exc_info:
+        with pytest.raises(RuntimeError) as exc_info:
             self._make_updater().verify_engine_version(engines, weight_version=4)
 
-        assert "http://prefill-0:20000" not in str(exc_info.value)
+        message = str(exc_info.value)
+        assert "http://prefill-0:20000='2'" in message
+        assert "http://decode-0:20001='3'" in message
+        assert "http://decode-1:20002" not in message
         assert [engine.calls for engine in engines] == [1, 1, 1]
+
+    def test_non_zero_rank_skips_redundant_version_queries(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        engines = [
+            self._FakeEngine("http://prefill-0:20000", "1"),
+            self._FakeEngine("http://decode-0:20001", "1"),
+        ]
+        monkeypatch.setattr(updater_module.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(updater_module.dist, "get_rank", lambda: 1)
+
+        self._make_updater().verify_engine_version(engines, weight_version=4)
+
+        assert [engine.calls for engine in engines] == [0, 0]
 
     def test_empty_engine_list_is_a_noop(self) -> None:
         self._make_updater().verify_engine_version([], weight_version=0)

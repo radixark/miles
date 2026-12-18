@@ -5580,3 +5580,238 @@ class TestPdWeightUpdateValidation:
         from miles.utils.arguments import _check_pd_weight_update_args
 
         _check_pd_weight_update_args(self._ns(), sglang=self._make_pd_sglang())
+
+    def test_frozen_pd_model_does_not_trip_weight_update_pd_gates(self) -> None:
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+        from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
+        from miles.utils.arguments import _check_pd_weight_update_args, is_pd_disaggregation_enabled
+
+        frozen_pd_sglang = SglangConfig(
+            models=[
+                ModelConfig(
+                    name="default",
+                    model_path=None,
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.REGULAR,
+                            num_gpus_per_engine=4,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={},
+                        )
+                    ],
+                    update_weights=True,
+                ),
+                ModelConfig(
+                    name="reward",
+                    model_path="/frozen-reward",
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.PREFILL,
+                            num_gpus_per_engine=2,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={},
+                        ),
+                        ServerGroupConfig(
+                            worker_type=WorkerType.DECODE,
+                            num_gpus_per_engine=2,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={},
+                        ),
+                    ],
+                    update_weights=False,
+                ),
+            ],
+            base_args={"moe_runner_backend": "auto", "moe_a2a_backend": "none", "quantization": None},
+        )
+        args = self._ns(update_weight_transfer_mode="disk-delta")
+        assert is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang)
+        assert not is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang, weight_updates_only=True)
+        _check_pd_weight_update_args(args, sglang=frozen_pd_sglang)
+
+    def test_indep_dp_with_pd_p2p_fails_loud(self) -> None:
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        args = self._ns(
+            update_weight_transfer_mode="p2p",
+            indep_dp=True,
+            colocate=False,
+            custom_weight_transfer_protocol_path=None,
+        )
+        with pytest.raises(AssertionError, match="--indep-dp"):
+            _check_pd_weight_update_args(args, sglang=self._make_pd_sglang())
+
+    @pytest.mark.parametrize(
+        "quant_cli,hf_cfg,cuda_avail,deepgemm_ue8m0,should_raise",
+        [
+            ("mxfp8", None, False, True, False),
+            (
+                None,
+                SimpleNamespace(
+                    quantization_config={"quant_method": "mxfp8", "weight_block_size": [128, 128]},
+                    get_text_config=lambda: SimpleNamespace(num_experts=64),
+                ),
+                False,
+                True,
+                False,
+            ),
+            (
+                None,
+                SimpleNamespace(
+                    quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+                    get_text_config=lambda: SimpleNamespace(),
+                ),
+                False,
+                True,
+                False,
+            ),
+            (
+                None,
+                SimpleNamespace(
+                    quantization_config={"quant_method": "fp8"},
+                    get_text_config=lambda: SimpleNamespace(num_experts=64),
+                ),
+                False,
+                True,
+                False,
+            ),
+            (
+                "fp8",
+                SimpleNamespace(
+                    quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+                    get_text_config=lambda: SimpleNamespace(num_experts=64),
+                ),
+                True,
+                False,
+                False,
+            ),
+            (
+                "fp8",
+                SimpleNamespace(
+                    quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]},
+                    get_text_config=lambda: SimpleNamespace(num_experts=64),
+                ),
+                True,
+                True,
+                True,
+            ),
+        ],
+        ids=["mxfp8_cli", "mxfp8_ckpt", "dense_fp8", "per_tensor_fp8", "hopper_sm90_fp32", "blackwell_ue8m0"],
+    )
+    def test_fp8_moe_scale_format_gate_filters_non_ue8m0_and_non_moe_cases(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        quant_cli: str | None,
+        hf_cfg: object,
+        cuda_avail: bool,
+        deepgemm_ue8m0: bool,
+        should_raise: bool,
+    ) -> None:
+        from miles.backends.megatron_utils import sglang as megatron_sglang_module
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_avail)
+        monkeypatch.setattr(
+            megatron_sglang_module, "should_deepgemm_weight_requant_ue8m0", lambda **_kw: deepgemm_ue8m0
+        )
+        if hf_cfg is not None:
+            monkeypatch.setattr(arguments_module, "load_hf_config", lambda _path: hf_cfg)
+
+        sglang = self._make_pd_sglang(
+            prefill_overrides={"quantization": quant_cli, "moe_runner_backend": "deep_gemm"},
+            decode_overrides={"quantization": quant_cli, "moe_runner_backend": "auto"},
+        )
+        args = self._ns(hf_checkpoint="/fake/ckpt" if hf_cfg is not None else None)
+        if should_raise:
+            with pytest.raises(AssertionError, match="Heterogeneous FP8 MoE scale formats"):
+                _check_pd_weight_update_args(args, sglang=sglang)
+        else:
+            _check_pd_weight_update_args(args, sglang=sglang)
+
+    def test_broken_hf_checkpoint_raises_loudly_when_pd_moe_runners_disagree(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        def _broken_load(_path: str) -> object:
+            raise OSError("missing config.json")
+
+        monkeypatch.setattr(arguments_module, "load_hf_config", _broken_load)
+        sglang = self._make_pd_sglang(
+            prefill_overrides={"moe_runner_backend": "deep_gemm"},
+            decode_overrides={"moe_runner_backend": "auto"},
+        )
+        with pytest.raises(OSError, match="missing config.json"):
+            _check_pd_weight_update_args(self._ns(hf_checkpoint="/broken/ckpt"), sglang=sglang)
+
+    def test_replay_load_format_checks_every_actor_group(self) -> None:
+        from miles.utils.arguments import _check_weight_update_replay_load_format
+
+        args = argparse.Namespace(check_weight_update_replay_dir="/tmp/replay")
+        ok_sglang = self._make_pd_sglang(
+            prefill_overrides={"load_format": "auto"}, decode_overrides={"load_format": "safetensors"}
+        )
+        _check_weight_update_replay_load_format(args, sglang=ok_sglang)
+
+        bad_sglang = self._make_pd_sglang(
+            prefill_overrides={"load_format": "auto"}, decode_overrides={"load_format": "dummy"}
+        )
+        with pytest.raises(ValueError, match="dummy"):
+            _check_weight_update_replay_load_format(args, sglang=bad_sglang)
+
+    def test_custom_config_check_weight_update_selector_is_not_overwritten_during_full_parse(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A selector pinned in --custom-config-path YAML must survive SglangConfig resolution."""
+        custom_yaml = tmp_path / "custom.yaml"
+        custom_yaml.write_text("check_weight_update_selector: target\n")
+        sglang_yaml = tmp_path / "pd.yaml"
+        sglang_yaml.write_text(
+            "sglang:\n"
+            "  - name: default\n"
+            "    server_groups:\n"
+            "      - worker_type: prefill\n"
+            "        num_gpus: 1\n"
+            "        num_gpus_per_engine: 1\n"
+            "      - worker_type: decode\n"
+            "        num_gpus: 1\n"
+            "        num_gpus_per_engine: 1\n"
+        )
+        ckpt_dir = tmp_path / "ckpt"
+        ckpt_dir.mkdir()
+        (ckpt_dir / "config.json").write_text('{"model_type": "qwen2", "num_hidden_layers": 2}\n')
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "test",
+                "--train-backend",
+                "fsdp",
+                "--hf-checkpoint",
+                str(ckpt_dir),
+                "--actor-num-nodes",
+                "1",
+                "--actor-num-gpus-per-node",
+                "1",
+                "--num-gpus-per-node",
+                "4",
+                "--rollout-num-gpus",
+                "2",
+                "--rollout-num-gpus-per-engine",
+                "1",
+                "--num-rollout",
+                "1",
+                "--rollout-batch-size",
+                "4",
+                "--global-batch-size",
+                "4",
+                "--sglang-config",
+                str(sglang_yaml),
+                "--custom-config-path",
+                str(custom_yaml),
+            ],
+        )
+        config, _ = parse_args_and_get_parser()
+        assert config.check_weight_update_selector == "target"
