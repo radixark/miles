@@ -39,18 +39,15 @@ external fleet declares itself with `--rollout-external-router-pd` instead
 
 For a TP4/EP4 prefill engine and a TP8/EP8 decode engine, allocate
 `--rollout-num-gpus 12` and pass the following file via `--sglang-config`.
-The two pools use four and eight GPUs respectively. Training GPUs are separate.
+On eight-GPU nodes, start the rollout allocation at a node boundary and place
+the eight-GPU decode engine first. It fills the first node. The four-GPU
+prefill engine occupies the first half of the next node. Use separate GPUs
+for training.
 
 ```yaml
 sglang:
   - name: default
     server_groups:
-      - worker_type: prefill
-        num_gpus: 4
-        num_gpus_per_engine: 4
-        overrides:
-          ep_size: 4
-          disaggregation_transfer_backend: nixl
       - worker_type: decode
         num_gpus: 8
         num_gpus_per_engine: 8
@@ -58,6 +55,12 @@ sglang:
           ep_size: 8
           disaggregation_transfer_backend: nixl
           disaggregation_decode_enable_radix_cache: true
+      - worker_type: prefill
+        num_gpus: 4
+        num_gpus_per_engine: 4
+        overrides:
+          ep_size: 4
+          disaggregation_transfer_backend: nixl
 ```
 
 > **Note:** When using `disaggregation_transfer_backend: nixl` with `total_kv_heads < prefill_tp < decode_tp` (for example a 2-KV-head model with TP4 prefill and TP8 decode), ensure SGLang includes the NIXL KV-group fix from `sgl-project/sglang#59196`.
@@ -65,17 +68,18 @@ sglang:
 ## Weight Updates in PD Mode
 
 Check the Miles revision on both the driver and trainer before using this table.
-The P2P path requires [#5489](https://github.com/radixark/miles/pull/5489)
-and its parent changes, including ordered control operations, startup checks
-and per-layout sharding. Worker authentication and startup verification have
+The table assumes [#5489](https://github.com/radixark/miles/pull/5489)
+and its parent changes. In particular, [#5482](https://github.com/radixark/miles/pull/5482)
+orders control operations for all transports and [#5486](https://github.com/radixark/miles/pull/5486)
+compares FP8 scale formats across groups. Worker authentication and startup verification have
 separate prerequisites below.
 
 | Setting | Supported with PD | Conditions |
 |---|---|---|
-| `broadcast` or `broadcast_packed` | Yes | Both handle homogeneous and heterogeneous pools on separate trainer and rollout GPUs. `broadcast_packed` requires separate GPUs. |
-| `--update-weight-transfer-mode p2p` | Yes | Use Mooncake or NIXL with separate trainer and rollout GPUs. See [P2P Weight Transfer](/advanced/p2p-weight-transfer). |
+| `broadcast` or `broadcast_packed` | Yes | Use separate GPUs for packed transfers and a trainer SGLang build with mixed-dtype bucket support. MXFP4 routed experts on separate GPUs require `broadcast_packed`. Neither broadcast mode supports [rollout fault tolerance](/advanced/fault-tolerance). |
+| `--update-weight-transfer-mode p2p` | Yes | Use Mooncake or NIXL on separate GPUs with rollout `pp_size: 1`. This mode excludes [LoRA](/advanced/lora). See [P2P Weight Transfer](/advanced/p2p-weight-transfer). |
 | `--pause-generation-mode in_place` | Yes | Prefill pauses before decode and resumes first so decode can reconnect. The ongoing requests retain their KV cache. |
-| `--sglang-api-key` | With matching builds | [Miles #5491](https://github.com/radixark/miles/pull/5491) sends the worker key during registration. [Router #38](https://github.com/radixark/sgl-router-for-miles/pull/38) and [SGLang #59196](https://github.com/sgl-project/sglang/pull/59196) are also required for authenticated forwarding and rebootstrap. |
+| `--sglang-api-key` | With matching builds | [Miles #5491](https://github.com/radixark/miles/pull/5491) sends the worker key during registration. [Router #38](https://github.com/radixark/sgl-router-for-miles/pull/38) and [SGLang #59196](https://github.com/sgl-project/sglang/pull/59196) are also required for authenticated forwarding and rebootstrap. Prefill must accept the key that decode sends during rebootstrap. |
 | `--sglang-enable-prefill-weight-versions` | Limited | The same router and SGLang changes merge version spans for non-streaming responses. Disable HiCache and decode KV offload. When decode reuses transferred KV across updates, the recorded version may reflect the receiver's version and understate `prefill_lag`. |
 | `--fully-async --colocate` with `in_place` or rollout fault tolerance | No | Colocation has additional backend and offload constraints. Choose separate GPUs for the example above. |
 | `--indep-dp` (including training fault tolerance) with PD P2P | No | Independent trainers cannot coordinate prefill and decode during partial updates. |
@@ -84,7 +88,9 @@ separate prerequisites below.
 
 With [Miles #5493](https://github.com/radixark/miles/pull/5493) and
 `--check-weight-update-equal`, startup compares the updated cells before
-registering them with the router. The parent change
+registering them with the router. If any trainer resumes a training checkpoint,
+Miles disables the comparison because the initial HF weights no longer match.
+The parent change
 [#5492](https://github.com/radixark/miles/pull/5492) checks each engine
 passed to `verify_engine_version` under `--ci-test`. Megatron LoRA skips that
 version check. Matching version labels alone do not establish tensor equality.
