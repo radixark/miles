@@ -515,8 +515,10 @@ class TrainerController:
 
         # A separately deployed trainer learns the roles here. Reject invalid configurations before
         # dispatch, where a worker exception would otherwise mark a healthy trainer cell failed.
-        if info.engine_worker_types and any(
-            role in (WorkerType.PREFILL, WorkerType.DECODE) for role in info.engine_worker_types
+        if (
+            not self.args.debug_rollout_only
+            and info.engine_worker_types
+            and any(role in (WorkerType.PREFILL, WorkerType.DECODE) for role in info.engine_worker_types)
         ):
             validate_pd_transfer_mode(self.args.update_weight_transfer_mode)
 
