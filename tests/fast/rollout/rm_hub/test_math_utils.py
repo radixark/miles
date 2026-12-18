@@ -121,6 +121,9 @@ class TestGradeAnswerSympy:
         # Every spelling of a huge power must be refused; otherwise sympy evaluates it and stalls the reward worker.
         assert not should_allow_eval(expr)
 
+    def test_expressions_with_three_variables_are_not_evaluated(self):
+        assert not should_allow_eval("x+y+z")
+
     @pytest.mark.parametrize(
         "given,ground_truth",
         [("2**(-10)", r"\frac{1}{1024}"), ("x**(1/2)", r"\sqrt{x}"), ("2**10/3", r"\frac{1024}{3}")],
@@ -133,6 +136,30 @@ class TestGradeAnswerSympy:
 
 
 class TestGradeAnswerVerl:
+    @pytest.mark.parametrize(
+        "given,ground_truth,expected",
+        [
+            (r"(-\infty, 0.5)", r"(-\infty, \frac{1}{2})", True),
+            (r"\left(\frac{1}{2}, \infty\right)", r"(0.5, \infty)", True),
+            (r"[-1.5, \infty)", r"[-\frac{3}{2}, \infty)", True),
+            (r"(0.5, +\infty)", r"(\frac{1}{2}, +\inf)", True),
+            (r"(0.5, oo)", r"(\frac{1}{2}, oo)", True),
+            (r"(-\infty, 0.6)", r"(-\infty, \frac{1}{2})", False),
+            (r"(-\infty, 0.5]", r"(-\infty, \frac{1}{2})", False),
+            (r"(0.5, \infty)", r"(-\infty, \frac{1}{2})", False),
+            # Only the same infinity token on both sides counts as a match.
+            (r"(-1.5, 0.5)", r"(-\infty, \frac{1}{2})", False),
+            (r"(-\infty, 0.5)", r"(-1.5, \frac{1}{2})", False),
+            (r"(\infty, 0.5)", r"(-\infty, \frac{1}{2})", False),
+        ],
+    )
+    def test_interval_with_an_infinite_endpoint(self, given, ground_truth, expected):
+        assert grade_answer_verl(rf"\boxed{{{given}}}", ground_truth) is expected
+
+    def test_matching_finite_elements_still_go_through_sympy(self):
+        # Base already scores this pair 0 (a known miss); it pins that the shortcut applies to infinity tokens only.
+        assert grade_answer_verl(r"\boxed{x+y+z+1,234}", "x+y+z+1234") is False
+
     @pytest.mark.parametrize(
         "solution,ground_truth,expected",
         [
