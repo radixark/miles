@@ -176,6 +176,7 @@ def _training_side_args(**overrides) -> SimpleNamespace:
         zero_advantage_has_no_gradient=True,
         score_untrained_samples=False,
         balance_data=False,
+        trie_packing=False,
         multi_lora=False,
         enable_sample_ownership_checker=False,
     )

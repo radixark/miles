@@ -4,6 +4,7 @@ from typing import Any
 import torch
 
 from miles import platforms
+from miles.backends.training_utils.data.trie_packing import trie_packing_keys
 from miles.rollout.generate_utils.rollout_topk_logprobs import validate_rollout_topk_logprobs_sample
 from miles.rollout.reward_shaping import (
     apply_length_penalty,
@@ -418,6 +419,10 @@ def split_train_data_by_dp(
     if can_precompute_dp_schedule(args, data, train_parallel_config):
         shards = split_train_data_by_dp_scheduled_raw(args, data, train_parallel_config=train_parallel_config)
     else:
+        if args.trie_packing:
+            raise ValueError(
+                "--trie-packing requires a precomputed DP schedule with a full batch of text or token-space rollouts"
+            )
         rollout_ids = data.get("rollout_ids", [])
         if "dynamic_global_batch_size" in data and (
             len(set(rollout_ids)) < len(rollout_ids)
@@ -444,7 +449,9 @@ def can_precompute_dp_schedule(
         return False
     if is_multi_lora_enabled(args):
         return False
-    if "multimodal_train_inputs" in data or "multimodal_inputs" in data:
+    if "multimodal_train_inputs" in data:
+        return False
+    if "multimodal_inputs" in data and not (args.trie_packing and args.multimodal_token_space_processing):
         return False
     if "rollout_ids" not in data:
         return False
@@ -461,12 +468,26 @@ def split_train_data_by_dp_scheduled_raw(
 
     global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
     rows_without_gradient = _rows_without_gradient(args, data)
+    schedule_tokens = data["tokens"]
+    if args.trie_packing and "rollout_routed_experts" in data:
+        schedule_tokens = trie_packing_keys(
+            [torch.as_tensor(row) for row in schedule_tokens],
+            routed_experts=[torch.as_tensor(row) for row in data["rollout_routed_experts"]],
+        )
+    if args.trie_packing and "multimodal_inputs" in data:
+        # Only the trainer knows the processed media content. Give each media row a unique root
+        # for budgeting, then let the trainer share identical items within the scheduled row.
+        schedule_tokens = [
+            [-1 - i, *row[1:]] if has_media(media) else row
+            for i, (row, media) in enumerate(zip(schedule_tokens, data["multimodal_inputs"], strict=True))
+        ]
     schedule = build_dp_schedule(
         args,
         train_parallel_config,
         total_lengths,
         global_batch_size=global_batch_size,
         rollout_indices=data["rollout_ids"],
+        tokens=schedule_tokens,
         rows_without_gradient=rows_without_gradient,
         score_rows_without_gradient=args.score_untrained_samples,
     )
