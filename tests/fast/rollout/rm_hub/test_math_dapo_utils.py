@@ -76,6 +76,40 @@ class TestIsCorrectMinerva:
         correct, pred = is_correct_minerva(solution, gt, gt_need_extract=gt_need_extract)
         assert correct == expected_correct
 
+    @pytest.mark.parametrize(
+        "solution,expected",
+        [
+            # A bold-opened label leaves its closing `**` at the start of the answer; it is not part of the answer.
+            ("**Answer:** 42", (True, "42")),
+            ("**Final Answer:** 42", (True, "42")),
+            ("**answer :** 42", (True, "42")),
+            (r"**Answer:** \boxed{42}", (True, "42")),
+            ("**Answer:** 41", (False, "41")),
+            ("**Final Answer:** x*", (False, "x*")),
+            # Anything else is graded as before.
+            ("**Answer**: Answer: 42", (True, "42")),
+            ("Answer:\n**Final Answer:** 42", (False, "**FinalAnswer:**42")),
+            ("Answer: **42**", (False, "**42**")),
+            ("**Answer:**\n42", (False, "**")),
+            ("**Answer:\n**42", (False, "**42")),
+            ("**Answer\n\n:** 42", (False, "**42")),
+            ("**Answer: **42**", (False, "**42**")),
+        ],
+    )
+    def test_bold_answer_label(self, solution, expected):
+        assert is_correct_minerva(solution, "42") == expected
+
+    @pytest.mark.parametrize(
+        "solution,answer_pattern,expected",
+        [
+            # A custom pattern is read with re.findall as before, without the bold-label correction.
+            ("**Answer:** 42", r"(?i)(?<=Answer:)[^\n]+", (False, "**42")),
+            ("Final: $42$", r"Answer:\s*(\d+)|Final:\s*(\$[^$]+\$)", (True, "42")),
+        ],
+    )
+    def test_custom_answer_pattern(self, solution, answer_pattern, expected):
+        assert is_correct_minerva(solution, "42", answer_pattern=answer_pattern) == expected
+
 
 class TestIsCorrectStrictBox:
     @pytest.mark.parametrize(

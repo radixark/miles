@@ -182,8 +182,24 @@ def normalize_final_answer(final_answer: str) -> str:
     return final_answer.strip()
 
 
+_ANSWER_PATTERN = r"(?i)Answer\s*:\s*([^\n]+)"
+# A bold label, `**Answer:** 16` or `**Final Answer:** 16`: its opening `**` sits right before `Answer`, and its
+# closing `**` right after the colon, followed by the answer on the same line.
+_BOLD_LABEL_OPENING = re.compile(r"\*\*(?:Final[ \t]+)?\Z", re.IGNORECASE)
+_BOLD_LABEL_CLOSING = re.compile(r"Answer[ \t]*:\*\*[ \t]*(\S.*)", re.IGNORECASE)
+
+
+def _drop_bold_label_closing(solution_str: str, answer: str) -> str:
+    """Drop a bold label's closing `**` from the answer of the last `_ANSWER_PATTERN` match; keep all else."""
+    last = list(re.finditer(_ANSWER_PATTERN, solution_str))[-1]
+    closing = _BOLD_LABEL_CLOSING.fullmatch(last.group(0))
+    if closing and _BOLD_LABEL_OPENING.search(solution_str[: last.start()]):
+        return closing.group(1)
+    return answer
+
+
 def is_correct_minerva(
-    solution_str: str, gt: str, gt_need_extract: bool = False, answer_pattern: str = r"(?i)Answer\s*:\s*([^\n]+)"
+    solution_str: str, gt: str, gt_need_extract: bool = False, answer_pattern: str = _ANSWER_PATTERN
 ) -> tuple[bool, str]:
     """Check if the solution is correct according to Minerva criteria.
 
@@ -199,6 +215,8 @@ def is_correct_minerva(
     # Extract answer from solution
     match = re.findall(answer_pattern, solution_str)
     extracted_answer = match[-1] if match else "[INVALID]"
+    if match and answer_pattern == _ANSWER_PATTERN:
+        extracted_answer = _drop_bold_label_closing(solution_str, extracted_answer)
     pred = normalize_final_answer(extracted_answer)
 
     # Process ground truth
