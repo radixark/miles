@@ -9,6 +9,7 @@ except ImportError:
     from backports.strenum import StrEnum
 
 
+from miles.utils import observers
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.ft_utils.process_group_utils import GroupInfo, GroupsInfo
 
@@ -18,6 +19,13 @@ _parallel_state: "ParallelState | None" = None
 def set_parallel_state(state: "ParallelState") -> None:
     global _parallel_state
     _parallel_state = state
+    reported = observers.Observers()
+    if not reported.hears("parallel_layout"):
+        return
+    dims = {"dp": state.effective_dp, "cp": state.cp, "tp": state.tp, "pp": state.pp, "ep": state.ep, "etp": state.etp}
+    reported.parallel_layout(
+        {name: observers.ParallelRank(rank=group.rank, size=group.size) for name, group in dims.items()}
+    )
 
 
 def get_parallel_state() -> "ParallelState":
