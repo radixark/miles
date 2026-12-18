@@ -1334,9 +1334,13 @@ def is_pd_disaggregation_enabled(
 
 
 def _check_pd_transfer_mode(args, *, sglang: SglangConfig | None = None) -> None:
-    if not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
+    if args.debug_rollout_only or not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
         return
-    if (message := _UNSUPPORTED_PD_TRANSFER_MODES.get(args.update_weight_transfer_mode)) is not None:
+    validate_pd_transfer_mode(args.update_weight_transfer_mode)
+
+
+def validate_pd_transfer_mode(mode: str) -> None:
+    if (message := _UNSUPPORTED_PD_TRANSFER_MODES.get(mode)) is not None:
         raise AssertionError(message)
 
 
