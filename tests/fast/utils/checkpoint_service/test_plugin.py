@@ -121,6 +121,7 @@ def _validation_args(**overrides) -> SimpleNamespace:
         **{
             "megatron_config": None,
             "train_backend": "fsdp",
+            "megatron_to_hf_mode": "raw",
             "advantage_estimator": "grpo",
             "save_retain_interval": None,
             "custom_megatron_post_save_hook_path": None,
@@ -574,6 +575,26 @@ def test_megatron_launcher_resumes_an_adapter_with_the_output_as_load(tmp_path, 
     assert actor.load == str(base) and actor.finetune and not actor.adapter_no_load_optim
     assert cfg.lora_adapter_path == str(adapter)
     assert _resumed_checkpoint_root(cfg, 3) == str(adapter.parent.parent)
+
+
+@pytest.mark.parametrize("source", ["bridge", "torchtitan", "fork"])
+@pytest.mark.parametrize("direct", [False, True])
+def test_adapter_only_load_keeps_the_backend_base_fallback(tmp_path, source, direct):
+    run = tmp_path / "run"
+    adapter, _ = _commit_adapter(run, 3)
+    args = _validation_args(
+        train_backend="torchtitan" if source == "torchtitan" else "megatron",
+        megatron_to_hf_mode="bridge" if source == "bridge" else "raw",
+        custom_checkpointer_path="miles.utils.checkpoint_service.plugin.create_checkpointer",
+        load=str(run),
+        save=str(tmp_path / "new" if source == "fork" else run),
+        hf_checkpoint=str(tmp_path / "hf"),
+        ref_load=str(tmp_path / "reference") if source == "fork" else None,
+        lora_adapter_path=str(adapter if direct else run),
+    )
+    prepare_checkpointer_args(args)
+    assert args.load is None and args.lora_adapter_path == str(adapter)
+    assert args.resolved_adapter_step == (None if direct else 3)
 
 
 @pytest.mark.parametrize("adapter_selected", [False, True])

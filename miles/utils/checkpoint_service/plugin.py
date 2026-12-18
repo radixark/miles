@@ -88,15 +88,21 @@ def create_checkpointer(args: Namespace, context: CheckpointerContext) -> Checkp
 
 
 def _is_adapter_output_load(args: Namespace) -> bool:
-    """Megatron launchers also pass --save as --load, falling back to --ref-load for the frozen weights."""
-    if args.train_backend != "megatron" or not args.lora_adapter_path or not args.ref_load:
+    """Launchers can name an adapter run as --load while the backend initializes from separate weights."""
+    adapter = args.lora_adapter_path
+    if not adapter or not args.load or is_remote_uri(args.load):
         return False
-    if (
-        not args.load
-        or not args.save
-        or is_remote_uri(args.load)
-        or Path(args.load).resolve() != Path(args.save).resolve()
-    ):
+    if args.train_backend == "megatron":
+        if not args.ref_load and not (args.hf_checkpoint and args.megatron_to_hf_mode == "bridge"):
+            return False
+    elif args.train_backend != "torchtitan" or not args.hf_checkpoint:
+        return False
+    load = Path(args.load).resolve()
+    output = args.save and load == Path(args.save).resolve()
+    if not output and (is_remote_uri(adapter) or not Path(adapter).resolve().is_relative_to(load)):
+        return False
+    # With a direct adapter, an explicit selector belongs to the base.
+    if vars(args).get("ckpt_step") is not None and not is_remote_uri(adapter) and not committed_steps(adapter):
         return False
     committed = resolve_committed_attempt(args.load, step=None)
     if committed is None:
@@ -123,7 +129,7 @@ def prepare_args(args: Namespace) -> None:
     """Refuse options that save outside a step's attempt directory or that this service does not run, then resolve
     remote checkpoints and adapter roots before the trainer reads its arguments."""
     if _is_adapter_output_load(args):
-        args.load = None  # leave Megatron to select --ref-load, including its own --ref-ckpt-step
+        args.load = None  # keep the backend's reference or HF initialization
     bases = {path for _, path in local_base_paths(args)} if is_lora_enabled(args) else set()
     for flag, path in (("--save", args.save), ("--critic-save", args.critic_save)):
         if is_remote_uri(path):
