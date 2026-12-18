@@ -72,7 +72,7 @@ Disaggregated PD supports the following weight-update configurations:
 | `--pause-generation-mode in_place` | Yes | Pauses prefill engines before decode engines and resumes decode before prefill so in-flight KV transfers drain cleanly |
 | `--sglang-api-key` | Yes | Forwarded to both router worker registration and SGLang rebootstrap requests |
 | `--sglang-enable-prefill-weight-versions` | Yes | Tracks per-token prefill weight versions across prefill, router merge, and decode RadixCache prefixes |
-| `--colocate` | No (fails at startup) | PD requires disaggregated trainer and rollout GPUs |
+| `--colocate` with `--fully-async` or `p2p` | No (fails at startup) | `--fully-async` and `--update-weight-transfer-mode p2p` require disaggregated trainer and rollout GPUs |
 | `disk-delta` / `http-lora` / `tpu-sync` / `ici` | No (fails at startup) | Explicitly rejected when PD is enabled via either `--prefill-num-servers` or `--sglang-config` |
 | Heterogeneous FP8 MoE scale formats across P and D | No (fails at startup) | Prefill and decode groups must use matching MoE quantization scale formats |
 
