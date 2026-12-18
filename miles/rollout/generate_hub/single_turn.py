@@ -9,6 +9,7 @@ from miles.rollout.generate_utils.generate_endpoint_utils import (
     compute_routing_headers,
     update_sample_from_response,
 )
+from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
 from miles.router.dynamo.api_client import post_generate
 from miles.utils.media_refs import has_media
 from miles.utils.types import Sample
@@ -17,6 +18,8 @@ from miles.utils.types import Sample
 async def generate(input: GenerateFnInput, url: str | None = None) -> GenerateFnOutput:
     args = input.args
     sample = input.sample
+    # A new direct request owns its own counters, even for a sample restored from a session.
+    sample.metadata.pop(SESSION_ROLLOUT_METRICS_KEY, None)
     sampling_params = input.sampling_params
     assert sample.status in {Sample.Status.PENDING, Sample.Status.ABORTED}, f"{sample.status=}"
     url = url or f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"

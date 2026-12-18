@@ -166,6 +166,13 @@ def _run_generate(variant: str, env: GenerateEnv, sample: Sample | None = None, 
 
 
 class TestBasicGeneration:
+    @pytest.mark.parametrize("variant", ["single_turn"])
+    def test_a_direct_request_drops_metrics_inherited_from_a_session(self, variant, generation_env):
+        sample = _make_sample()
+        sample.metadata["session_rollout_metrics"] = {"session_id": "stale", "metrics": {}}
+        result = _run_generate(variant, generation_env, sample)
+        assert "session_rollout_metrics" not in listify(result.sample)[0].metadata
+
     def test_basic_generation(self, variant, generation_env):
         result = _run_generate(variant, generation_env)
         assert result.requests == [expected_request(variant)]

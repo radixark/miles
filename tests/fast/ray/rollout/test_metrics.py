@@ -346,6 +346,99 @@ class TestComputeSpecMetrics:
             "spec_accept_length": pytest.approx(5 / 2),
         }
 
+    def test_no_speculation_counters_means_no_acceptance_metrics(self):
+        args = make_args(sglang_speculative_algorithm="EAGLE")
+        samples = make_samples_grouped(1, 2)
+        assert _compute_spec_metrics(args, samples, evaluation=True) == {}
+        assert _compute_spec_metrics(args, samples) == {"spec_accept_rate": 0.0, "spec_accept_length": 0.0}
+
+    def test_external_eval_counters_do_not_require_a_local_speculative_engine(self):
+        args = make_args(sglang_speculative_algorithm=None)
+        sample = make_sample()
+        sample.update_from_meta_info(
+            args,
+            {
+                "spec_num_correct_drafts": 1,
+                "spec_num_proposed_drafts": 4,
+                "spec_verify_ct": 2,
+                "completion_tokens": 6,
+                "finish_reason": {"type": "stop"},
+            },
+        )
+        assert _compute_spec_metrics(args, [sample], evaluation=True) == {
+            "spec_accept_rate": 0.25,
+            "spec_accept_length": 3.0,
+        }
+
+    def test_eval_spec_metrics_preserved_when_actor_disables_speculation(self):
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+        from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
+
+        args = make_args()
+        args.sglang = SglangConfig(
+            models=[
+                ModelConfig(
+                    name="default",
+                    model_path=None,
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.REGULAR,
+                            num_gpus_per_engine=4,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={"speculative_algorithm": None},
+                        )
+                    ],
+                    update_weights=True,
+                ),
+                ModelConfig(
+                    name="eval",
+                    model_path=None,
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.REGULAR,
+                            num_gpus_per_engine=4,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides={"speculative_algorithm": "EAGLE"},
+                        )
+                    ],
+                    update_weights=False,
+                ),
+            ],
+            base_args={"speculative_algorithm": None},
+        )
+        # Actor rollout samples (no spec counters, including all-zero session carriers) emit nothing.
+        assert _compute_spec_metrics(args, make_samples_grouped(1, 2)) == {}
+        zero_carrier = self._member(
+            "sess-zero",
+            {
+                "spec_info": {
+                    "spec_num_correct_drafts": 0,
+                    "spec_num_proposed_drafts": 0,
+                    "spec_verify_ct": 0,
+                    "completion_tokens": 0,
+                }
+            },
+        )
+        assert _compute_spec_metrics(args, [zero_carrier]) == {}
+        # Eval samples populated via update_from_meta_info keep EAGLE counters and emit real metrics.
+        eval_sample = make_sample()
+        eval_sample.update_from_meta_info(
+            args,
+            {
+                "spec_num_correct_drafts": 4,
+                "spec_num_proposed_drafts": 8,
+                "spec_verify_ct": 2,
+                "completion_tokens": 6,
+                "finish_reason": {"type": "stop"},
+            },
+        )
+        assert _compute_spec_metrics(args, [eval_sample]) == {
+            "spec_accept_rate": pytest.approx(4 / 8),
+            "spec_accept_length": pytest.approx(6 / 2),
+        }
+
 
 class TestTitoMismatchMetrics:
     def test_no_tito_metadata_emits_no_tito_keys(self):
