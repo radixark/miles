@@ -19,6 +19,7 @@ Example:
 
 import re
 from dataclasses import dataclass
+from ipaddress import IPv4Address
 from shlex import quote
 from typing import Literal
 
@@ -62,9 +63,20 @@ class PrunedArgs(ScriptArgs):
 
     # A preconverted checkpoint placed under model_dir on both hosts.
     prepared_checkpoint: str | None = None
+    trainer_host: str | None = None
+    engine_host: str | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.trainer_host is not None or self.engine_host is not None:
+            if not self.trainer_host or not self.engine_host or self.trainer_host == self.engine_host:
+                raise ValueError("Provide distinct --trainer-host and --engine-host IPv4 addresses")
+            for host in (self.trainer_host, self.engine_host):
+                address = IPv4Address(host)
+                if address.is_loopback or address.is_unspecified or address.is_multicast:
+                    raise ValueError(f"Expected a reachable host address, got {host}")
+            if self.opd or self.true_on_policy:
+                raise ValueError("Two hosts cannot use --opd or --true-on-policy")
         if self.prepared_checkpoint is not None and not re.fullmatch(
             r"[a-zA-Z0-9][a-zA-Z0-9._-]*", self.prepared_checkpoint
         ):
@@ -75,6 +87,12 @@ class PrunedArgs(ScriptArgs):
             self.kv_cache_dtype = "fp8_e4m3"
         elif self.kv_cache_dtype is None:
             self.kv_cache_dtype = ScriptArgs.kv_cache_dtype
+
+    @property
+    def slice_hosts(self) -> tuple[str, ...]:
+        if self.trainer_host and self.engine_host:
+            return self.trainer_host, self.engine_host
+        return super().slice_hosts
 
     @property
     def checkpoint_name(self) -> str:
@@ -90,19 +108,23 @@ class PrunedArgs(ScriptArgs):
     @property
     def model(self) -> TitanTpuModel:
         name = self.checkpoint_name
+        ep = self.engine_devices
+        train_args = "--optimizer-cpu-offload "
+        if len(self.slice_hosts) == 2:
+            train_args += "--rollout-external-engine-discovery-timeout 1800 "
         if self.model_name == "Qwen4-35B-A3B":
             # Dense rollout attention is exact within the QSA token budget.
             return TitanTpuModel(
                 name=name,
                 titan_model_name="pruned",
                 titan_model_flavor=self.model_name,
-                sglang_args="--ep-size 4 --context-length 2048 --page-size 64 --language-model-only --trust-remote-code "
+                sglang_args=f"--ep-size {ep} --context-length 2048 --page-size 64 --language-model-only --trust-remote-code "
                 "--attention-backend pallas_tpu_rpa_v3 --max-running-requests 4 --torch-compile-max-bs 4 "
                 "--tpu-compile-bs 1 2 4 --tpu-compile-tokens 512 2048 --max-total-tokens 16384 ",
                 sglang_env="SGLANG_TPU_VIT_PRECOMPILE_SIZES='' ",
                 compile_tracer="dynamo",
                 rollout_args="--rm-type deterministic_random ",
-                train_args="--optimizer-cpu-offload --sglang-ep-size 4 ",
+                train_args=train_args + f"--sglang-ep-size {ep} ",
                 smoke_context=2048,
             )
         if self.model_name.startswith(("gemma-", "GLM-", "Kimi-")) or self.model_name == "DeepSeek-V4-Flash":
@@ -118,20 +140,20 @@ class PrunedArgs(ScriptArgs):
             if gemma:
                 engine = "--attention-backend pallas_tpu_rpa_v3 --page-size 128 --disable-radix-cache "
                 if not dense:
-                    engine += "--ep-size 4 "
+                    engine += f"--ep-size {ep} "
             elif self.model_name == "DeepSeek-V4-Flash":
-                engine = "--attention-backend dsv4 --page-size 64 --disable-radix-cache --ep-size 4 "
+                engine = f"--attention-backend dsv4 --page-size 64 --disable-radix-cache --ep-size {ep} "
             elif self.model_name == "Kimi-K3":
                 engine = (
                     "--attention-backend pallas_tpu_mla --page-size 128 --trust-remote-code "
                     "--max-mamba-cache-size 64 --mamba-radix-cache-strategy extra_buffer --mamba-ssm-dtype bfloat16 --disable-shared-experts-fusion "
-                    "--watchdog-timeout 3600 --ep-size 4 "
+                    f"--watchdog-timeout 3600 --ep-size {ep} "
                 )
             else:
                 engine = (
                     "--attention-backend pallas_tpu_mla_sparse --page-size 128 --language-model-only "
                     "--max-mamba-cache-size 64 --mamba-radix-cache-strategy extra_buffer --disable-shared-experts-fusion "
-                    "--enable-attn-tp-input-scattered --ep-size 4 "
+                    f"--enable-attn-tp-input-scattered --ep-size {ep} "
                 )
             return TitanTpuModel(
                 name=name,
@@ -142,9 +164,9 @@ class PrunedArgs(ScriptArgs):
                 sglang_env=env,
                 compile_tracer="dynamo",
                 rollout_args="--rm-type deterministic_random ",
-                train_args="--optimizer-cpu-offload "
-                + ("" if dense else "--sglang-ep-size 4 ")
-                + ("" if gemma else "--expert-model-parallel-size 4 "),
+                train_args=train_args
+                + ("" if dense else f"--sglang-ep-size {ep} ")
+                + ("" if gemma else f"--expert-model-parallel-size {ep} "),
                 smoke_context=3072,
             )
         qwen = self.model_name.startswith("Qwen3.5-")
@@ -152,15 +174,16 @@ class PrunedArgs(ScriptArgs):
             name=name,
             titan_model_name="pruned",
             titan_model_flavor=self.model_name.removeprefix("Qwen3.5-") if qwen else "671B",
-            sglang_args="--ep-size 4 " + (QWEN35_ENGINE_ARGS if qwen else "--attention-backend pallas_tpu_mla "),
+            sglang_args=f"--ep-size {ep} " + (QWEN35_ENGINE_ARGS if qwen else "--attention-backend pallas_tpu_mla "),
             sglang_env=QWEN35_ENGINE_ENV if qwen else "",
             # The direct tracer binds MLA's derived KV weights across ICI updates.
             compile_tracer="direct" if qwen else "dynamo",
             # A pruned policy rarely solves math. A stable reward bit per output gives GRPO varying advantages.
             rollout_args="--rm-type deterministic_random ",
             # Shard large expert banks to bound reshapes and FP32 reductions (96.45 GiB for V3/R1 without EP).
-            train_args="--optimizer-cpu-offload --sglang-ep-size 4 "
-            + ("" if self.model_name == "Qwen3.5-35B-A3B" else "--expert-model-parallel-size 4 "),
+            train_args=train_args
+            + f"--sglang-ep-size {ep} "
+            + ("" if self.model_name == "Qwen3.5-35B-A3B" else f"--expert-model-parallel-size {ep} "),
         )
 
 
