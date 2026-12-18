@@ -23,6 +23,13 @@ def is_lora_enabled(args: Namespace) -> bool:
     return args.lora_rank > 0 or args.lora_adapter_path is not None
 
 
+def resolved_adapter_checkpoint(args: Namespace) -> tuple[Path, int] | None:
+    """A service-selected iter_N/adapter shares its attempt directory with the rollout and event history."""
+    if args.resolved_adapter_step is None:
+        return None
+    return Path(args.lora_adapter_path).parent.parent, args.resolved_adapter_step
+
+
 def exports_hf_snapshots(args: Namespace) -> bool:
     """The trainer writes HF snapshots: --save-hf, eval snapshots and weight-update replay checks."""
     return (

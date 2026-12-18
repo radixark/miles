@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from miles.utils.checkpoint_service import retention as checkpoint_retention
+from miles.utils.checkpoint_service.adapter import iter_upload_files
 from miles.utils.checkpoint_service.manifest import (
     EVALS_DIRNAME,
     committed_steps,
@@ -364,7 +365,12 @@ class Uploader:
             if damaged := find_damaged_files(root, step=step, attempt=attempt, files=entries):
                 raise _StepNotUploadable(f"{len(damaged)} committed files are missing or changed, e.g. {damaged[:3]}")
             attempt_dir = compute_attempt_dir(root, step=step, attempt=attempt)
-            jobs += [(label, entry, attempt_dir / entry["path"]) for entry in entries]
+            try:
+                # Only the actor attempt owns rollout state.
+                sources = iter_upload_files(attempt_dir, step, entries, require_rollout=label == "save")
+                jobs.extend((label, entry, path) for entry, path in sources)
+            except ValueError as error:
+                raise _StepNotUploadable(str(error)) from error
         futures = [
             self._files.submit(
                 self._upload_file,

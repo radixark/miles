@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
+import torch.distributed.checkpoint as dcp
 from tests.fast.utils.checkpoint_service.upload.upload_fixtures import (
     BlockingStore,
     FakeObjectStore,
@@ -60,6 +62,9 @@ def _args(tmp_path, **overrides) -> SimpleNamespace:
         debug_exit_after_rollout=None,
         start_rollout_id=0,
         run_uuid="run",
+        lora_rank=0,
+        lora_adapter_path=None,
+        debug_rollout_only=False,
         save_hf=None,
         hf_checkpoint=None,
         save_engine_weights_format="hf",
@@ -118,6 +123,37 @@ class TestSaveOwner:
 
 
 class TestCommitPoint:
+    async def test_a_lora_step_without_adapter_state_never_commits(self, tmp_path):
+        args = _args(tmp_path, lora_rank=2)
+        committer, _ = _committer(args, FakeTrainer(), async_save=False)
+
+        with pytest.raises(ValueError, match="missing LoRA checkpoint files"):
+            await committer.after_train(0)
+        assert committed_steps(args.save) == []
+
+    @pytest.mark.parametrize("damage", ["missing", "truncated", "missing_rollout"])
+    async def test_incomplete_adapter_steps_never_enter_the_manifest(self, tmp_path, damage):
+        args = _args(tmp_path, lora_rank=2)
+
+        async def save_parts(rollout_id, force_sync, save_subdir):
+            adapter = Path(args.save) / save_subdir / "iter_0000000/adapter"
+            writer = dcp.FileSystemWriter(adapter / "adapter_state", single_file_per_rank=False)
+            dcp.save({"a": torch.ones(2), "b": torch.ones(3)}, storage_writer=writer, no_dist=True)
+            (adapter / "training_state.json").write_text('{"iteration": 0}')
+            (adapter / "adapter_parametrization.json").write_text("{}")
+            first, second = sorted((adapter / "adapter_state").glob("*.distcp"))
+            assert first.is_file()
+            if damage == "missing":
+                second.unlink()
+            elif damage == "truncated":
+                second.write_bytes(second.read_bytes()[:-1])
+
+        committer = _new_committer(args, save_parts, trainers=[])
+        message = "rollout executor snapshot" if damage == "missing_rollout" else "missing or truncated adapter shard"
+        with pytest.raises(ValueError, match=message):
+            await committer.after_train(0)
+        assert committed_steps(args.save) == []
+
     async def test_the_attempt_is_made_durable_before_its_manifest(self, tmp_path, monkeypatch):
         """The manifest records the files as complete; a power loss must not keep it and lose them."""
         events = []
