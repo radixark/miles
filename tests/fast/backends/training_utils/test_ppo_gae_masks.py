@@ -1,7 +1,11 @@
 import pytest
 import torch
 
-from miles.backends.training_utils.loss.hub.math_utils import get_advantages_and_returns_batch, vanilla_gae
+from miles.backends.training_utils.loss.hub.math_utils import (
+    get_advantages_and_returns_batch,
+    get_reinforce_plus_plus_returns,
+    vanilla_gae,
+)
 from miles.backends.training_utils.parallel import GroupInfo, ParallelState, set_parallel_state
 
 
@@ -207,3 +211,33 @@ def test_truncation_uses_zero_bootstrap(chunked: bool) -> None:
     reward_tail_sums = torch.flip(torch.cumsum(torch.flip(rewards, dims=[0]), dim=0), dims=[0])
     expected = reward_tail_sums + terminal_reward - values
     torch.testing.assert_close(advantages[0], expected)
+
+
+@pytest.mark.parametrize("with_removed_sample", [False, True])
+def test_reinforce_plus_plus_returns_zero_a_fully_masked_sample(with_removed_sample: bool) -> None:
+    # A sample left out of the loss (`remove_sample`) arrives with an all-zero mask: it keeps its slot, gets
+    # all-zero returns however large its KL, and the other samples keep exactly the returns they had before.
+    # The [1, 0, 1, 0] sample ends on a masked token, so its reward must land on index 2, the last unmasked one.
+    kl = [torch.tensor([0.0, 1.0, 1.0, 0.0]), torch.tensor([0.0, 0.0])]
+    masks = [torch.tensor([1.0, 0.0, 1.0, 0.0]), torch.ones(2)]
+    rewards = [2.0, 1.0]
+    expected = [torch.tensor([0.125, 0.25, 1.5, 0.0]), torch.tensor([0.5, 1.0])]
+    if with_removed_sample:
+        kl.insert(0, torch.full((3,), 1e30))
+        masks.insert(0, torch.zeros(3))
+        rewards.insert(0, 3.0)
+        expected.insert(0, torch.zeros(3))
+
+    returns = get_reinforce_plus_plus_returns(
+        rewards=torch.tensor(rewards),
+        kl=kl,
+        loss_masks=masks,
+        response_lengths=[mask.numel() for mask in masks],
+        total_lengths=[mask.numel() + 1 for mask in masks],
+        kl_coef=0.5,
+        gamma=0.5,
+    )
+
+    assert len(returns) == len(expected)
+    for actual, want in zip(returns, expected, strict=True):
+        assert torch.equal(actual, want), (actual, want)
