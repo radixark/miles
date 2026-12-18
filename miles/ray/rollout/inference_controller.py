@@ -284,8 +284,21 @@ class InferenceController:
         replay_weight_version: str | None = None,
         check_weights_equal: bool = False,
     ) -> list[tuple[ServerCellMetadata, Any]] | ChecksumCollectionFailure:
+        cells = [
+            (cell_id, cell)
+            for srv in self.servers.values()
+            for cell_id, cell in srv.all_server_cells.items()
+            if cell_id in snapshot_cell_id_to_hashes and snapshot_cell_id_to_hashes[cell_id] == cell.meta.workers_hash
+        ]
+
         updated_cell_ids = sorted(set(snapshot_cell_id_to_hashes) - set(failed_cell_ids))
         if check_weights_equal and updated_cell_ids:
+            if failed_cell_ids:
+                # Withdraw failed transfers before comparison can interrupt the admission phase.
+                await async_utils.gather_and_raise_first(
+                    [cell.mark_errored() for cell_id, cell in cells if cell_id in failed_cell_ids]
+                )
+                cells = [(cell_id, cell) for cell_id, cell in cells if cell_id not in failed_cell_ids]
             srv = self._get_updatable_server(model_id=checksum_model_id)
             if srv is not None:
                 async with asyncio.timeout(self.args.update_weight_engine_request_timeout):
@@ -317,13 +330,6 @@ class InferenceController:
             except Exception as error:
                 logger.exception("Could not collect inference engine checksum observation")
                 checksum_results = ChecksumCollectionFailure(reason=repr(error))
-
-        cells = [
-            (cell_id, cell)
-            for srv in self.servers.values()
-            for cell_id, cell in srv.all_server_cells.items()
-            if cell_id in snapshot_cell_id_to_hashes and snapshot_cell_id_to_hashes[cell_id] == cell.meta.workers_hash
-        ]
 
         async def finish_cell(cell_id: str, cell: ServerCell) -> None:
             if cell_id in failed_cell_ids:

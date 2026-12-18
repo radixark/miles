@@ -550,23 +550,35 @@ async def update_weights(
             shutil.rmtree(replay_checkpoint_dir, ignore_errors=True)
         await inference_controller.abort_update_weights()
         raise
+    collect_checksums = (
+        args.log_inference_engine_weight_checksums
+        and is_event_logger_initialized()
+        and not args.debug_train_only
+        and not args.debug_rollout_only
+        and output.weight_version is not None
+    )
     try:
         checksum_results = await inference_controller.end_update_weights(
             snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
             failed_cell_ids=output.failed_cell_ids,
             weight_version=str(output.weight_version) if output.weight_version is not None else None,
             checksum_model_id=trainer_model_id,
-            collect_checksums=(
-                args.log_inference_engine_weight_checksums
-                and is_event_logger_initialized()
-                and not args.debug_train_only
-                and not args.debug_rollout_only
-                and output.weight_version is not None
-            ),
+            collect_checksums=collect_checksums,
             replay_checkpoint_dir=replay_checkpoint_dir,
             replay_weight_version=None if replay_checkpoint_dir is None else str(output.weight_version),
             check_weights_equal=check_weights_equal,
         )
+    except Exception as error:
+        if collect_checksums:
+            _log_inference_engine_weight_checksums(
+                args,
+                checksum_results=ChecksumCollectionFailure(reason=repr(error)),
+                rollout_id=rollout_id,
+                trainer_model_id=trainer_model_id,
+                output=output,
+                snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
+            )
+        raise
     finally:
         if replay_checkpoint_dir is not None:
             shutil.rmtree(replay_checkpoint_dir)

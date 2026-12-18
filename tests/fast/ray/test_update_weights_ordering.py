@@ -686,6 +686,33 @@ class TestStartupWeightEqualityAdmission:
             assert cell.is_pending_weights
             assert not cell.is_serving
 
+    async def test_failed_transfer_is_isolated_even_if_a_peer_fails_comparison(self) -> None:
+        from miles.ray.placement_group import update_weights
+
+        args = _orchestration_args()
+        snapshot = {"bad": "hash-a", "pending": "hash-b"}
+
+        async def fail_compare(**kwargs):
+            assert kwargs["cell_ids"] == ["pending"]
+            assert cells["bad"].is_errored
+            raise RuntimeError("compare failed")
+
+        controller = make_checksum_controller(args=args, snapshot=snapshot, check_weights=fail_compare)
+        cells = controller.servers["default"].all_server_cells
+        output = WeightUpdateOutput(weight_version=11, failed_cell_ids=("bad",), debug_weight_update_id="update-11")
+        actor = SimpleNamespace(update_weights=AsyncMock(return_value=output))
+        with patch("miles.ray.placement_group.is_event_logger_initialized", return_value=True):
+            with patch("miles.ray.placement_group.get_event_logger") as logger:
+                with pytest.raises(RuntimeError, match="compare failed"):
+                    await update_weights(args, actor, SimpleNamespace(), controller, check_weights_equal=True)
+
+        assert not controller.context_lock.locked
+        assert not cells["pending"].is_serving
+        logger.return_value.log.assert_called_once()
+        _, event = logger.return_value.log.call_args.args
+        assert event["debug_weight_update_id"] == "update-11"
+        assert "compare failed" in event["reason"]
+
     async def test_hanging_compare_times_out_releases_lock_and_blocks_registration(self) -> None:
         """A hung startup equality comparison must time out, release the lock, and leave cells unregistered."""
         from miles.ray.placement_group import update_weights
