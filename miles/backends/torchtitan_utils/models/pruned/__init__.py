@@ -64,6 +64,8 @@ def build_model_config(flavor: str, *, hf_config, parallelism: ParallelismConfig
             if i > 0:
                 # The dense first layer is unchanged. Route and dispatch to the same selected bank.
                 moe = layer.feed_forward
+                if text.num_experts_per_token != moe.router.top_k:
+                    raise ValueError("Kimi routing top-k differs from the selected decoder")
                 n = text.num_experts
                 if not moe.router.top_k <= n <= moe.num_experts or n % parallelism.expert_parallel_degree:
                     raise ValueError(f"Invalid Kimi expert bank size {n}")
