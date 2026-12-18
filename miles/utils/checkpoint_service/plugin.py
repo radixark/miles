@@ -9,7 +9,7 @@ from pathlib import Path
 from miles.ray.checkpointer import CheckpointerContext
 from miles.utils.args.component_orchestrator import LoadRequest
 from miles.utils.args.schema import A, Arg, BaseConfig
-from miles.utils.checkpoint_service.adapter import is_adapter_checkpoint, resolve_rl_adapter
+from miles.utils.checkpoint_service.adapter import is_adapter_checkpoint, resolve_rl_adapter, validate_adapter_critic
 from miles.utils.checkpoint_service.committer import CheckpointCommitter
 from miles.utils.checkpoint_service.manifest import (
     CommittedAttempt,
@@ -207,17 +207,20 @@ def _resolve_local_adapter(args: Namespace, adapter: str) -> None:
             "Kubernetes and split deployments cannot resolve a LoRA service root consistently. "
             "Pass a specific iter_N/adapter directory as --lora-adapter-path."
         )
-    if committed.files.get("critic_save") and args.advantage_estimator == "ppo" and args.critic_load is None:
+    validate_adapter_critic(committed.step, committed.files, advantage_estimator=args.advantage_estimator)
+    if args.advantage_estimator == "ppo" and args.critic_load is None:
         raise ValueError(
             f"LoRA step {committed.step} saved a critic. Set --critic-load to that run's --critic-save root."
         )
-    request = LoadRequest(load=adapter, critic_load=args.critic_load, ckpt_step=step)
+    critic = args.critic_load if committed.files.get("critic_save") else None
+    request = LoadRequest(load=adapter, critic_load=critic, ckpt_step=step)
     resolved = _resolve_attempt_roots(request, committed)
     args.lora_adapter_path = str(
         resolve_rl_adapter(Path(resolved.load), committed.step, committed.files.get("save", []))
     )
     args.resolved_adapter_step = committed.step
-    args.critic_load = resolved.critic_load
+    if critic is not None:
+        args.critic_load = resolved.critic_load
     args.ckpt_step = None  # the adapter consumed the step, the frozen base has its own iteration
 
 

@@ -341,6 +341,38 @@ def test_ppo_critic_follows_the_adapter_instead_of_the_frozen_base(tmp_path, mon
     assert (expected_critic / "iter_0000003/critic.distcp").read_bytes() == b"critic 3"
 
 
+@pytest.mark.parametrize("remote", [False, True])
+def test_ppo_cannot_resume_an_adapter_without_a_paired_critic(tmp_path, monkeypatch, remote):
+    save = tmp_path / "run"
+    _commit_adapter(save, 3)
+    args = _validation_args(train_backend="megatron", advantage_estimator="ppo", lora_adapter_path=str(save))
+    if remote:
+        store = FakeObjectStore()
+        uploader, _ = make_uploader(save, store)
+        uploader.start()
+        assert uploader.drain(timeout_s=10)
+        monkeypatch.setattr(checkpoint_download, "open_object_store", lambda *a, **kw: store)
+        args.lora_adapter_path = "s3://bucket/run"
+        args.load_download_dir = str(tmp_path / "download")
+    else:
+        # The same step number in an unrelated run does not imply the same attempt.
+        critic = tmp_path / "critic"
+        commit_local_step(critic, 3, attempt="different")
+        args.critic_load = str(critic)
+
+    with pytest.raises(ValueError, match="no paired critic"):
+        prepare_args(args)
+
+
+def test_an_adapter_without_a_critic_leaves_an_unrelated_load_alone(tmp_path):
+    save, critic = tmp_path / "run", tmp_path / "critic"
+    _commit_adapter(save, 3)
+    commit_local_step(critic, 3, attempt="different")
+    args = _validation_args(lora_adapter_path=str(save), critic_load=str(critic))
+    prepare_args(args)
+    assert args.critic_load == str(critic)
+
+
 def test_local_ppo_adapter_requires_the_critic_root_that_was_saved_separately(tmp_path):
     save = tmp_path / "save"
     _commit_adapter(save, 3, critic_save=tmp_path / "critic")

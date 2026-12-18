@@ -54,6 +54,11 @@ def _resolve_adapter_storage(
     return physical
 
 
+def validate_adapter_critic(step: int, files: dict, *, advantage_estimator: str) -> None:
+    if advantage_estimator == "ppo" and not files.get("critic_save"):
+        raise ValueError(f"LoRA step {step} has no paired critic. Resume PPO from a step that saved both models.")
+
+
 def resolve_rl_adapter(root: Path, step: int, files: list[dict], *, downloaded: bool = False) -> Path:
     """Keep the public name: the rollout loader recognizes iter_N/adapter and reads rollout/N beside iter_N."""
     _resolve_adapter_storage(root, step, files, downloaded=downloaded)
