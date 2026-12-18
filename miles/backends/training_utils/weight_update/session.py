@@ -29,13 +29,13 @@ def _run_pd_ordered(
     submit_fn: Callable[[_RolloutCellUpdater], Future[Any]],
 ) -> None:
     """Run Prefill/regular updaters to completion before Decode; still issue Decode if the first phase fails."""
-    first_error: BaseException | None = None
+    first_error: Exception | None = None
     for phase_updaters in _partition_pd_updaters(cell_updaters):
         if not phase_updaters:
             continue
         try:
             async_utils.wait_futures([submit_fn(updater) for updater in phase_updaters])
-        except BaseException as error:
+        except Exception as error:
             if first_error is None:
                 first_error = error
     if first_error is not None:
