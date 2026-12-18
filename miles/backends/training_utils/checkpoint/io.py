@@ -27,6 +27,7 @@ def write_checkpoint_dir(
     path: str | Path,
     write_shards: Callable[[Path], None],
     *,
+    write_adapter: Callable[[Path], None] | None = None,
     overwrite: bool = True,
     completion_marker: str | None = None,
     protected_paths: Sequence[str | Path | None] = (),
@@ -69,6 +70,9 @@ def write_checkpoint_dir(
     error = _run_checkpoint_phase(lambda: checkpoint_dir.mkdir(parents=True, exist_ok=True))
     if error is None:
         error = _run_checkpoint_phase(lambda: write_shards(checkpoint_dir))
+    # An adapter gathers tensors too. Do not enter its collectives while a peer reports a model write failure.
+    if error is None and write_adapter is not None:
+        error = _run_checkpoint_phase(lambda: write_adapter(checkpoint_dir))
     try:
         if error is not None:
             raise error
