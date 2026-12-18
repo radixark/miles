@@ -311,3 +311,76 @@ class TestPdOrderedGenerationFanOut:
 
         assert "decode:start" in events
         assert events.index("prefill-slow:end") < events.index("decode:start")
+
+    async def test_check_weights_cancels_hanging_peer_when_another_cell_errors(self):
+        cancelled = False
+
+        class _FailingCheckCell(_RecordingCell):
+            async def check_weights(self, **_kwargs):
+                raise RuntimeError("compare failed")
+
+        class _HangingCheckCell(_RecordingCell):
+            async def check_weights(self, **_kwargs):
+                nonlocal cancelled
+                try:
+                    await asyncio.sleep(5.0)
+                    return {"success": True}
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+
+        srv = _make_server(
+            [
+                _FailingCheckCell(cell_id="prefill-0", needs_offload=False),
+                _HangingCheckCell(cell_id="decode-0", needs_offload=False),
+            ]
+        )
+
+        async with srv.context_lock:
+            with pytest.raises(RuntimeError, match="compare failed"):
+                await srv.check_weights(action="compare")
+        assert cancelled is True
+
+    async def test_check_weights_timeout_lets_slow_peer_finish_async_cleanup_before_unlock(self):
+        cleanup_done = False
+        double_cancelled = False
+        cleanup_done_before_unlock = False
+
+        class _FastCancelCell(_RecordingCell):
+            async def check_weights(self, **_kwargs):
+                await asyncio.sleep(5.0)
+                return {"success": True}
+
+        class _SlowCleanupCell(_RecordingCell):
+            async def check_weights(self, **_kwargs):
+                nonlocal cleanup_done, double_cancelled
+                try:
+                    await asyncio.sleep(5.0)
+                    return {"success": True}
+                finally:
+                    try:
+                        await asyncio.sleep(0.05)
+                        cleanup_done = True
+                    except asyncio.CancelledError:
+                        double_cancelled = True
+                        raise
+
+        srv = _make_server(
+            [
+                _FastCancelCell(cell_id="prefill-0", needs_offload=False),
+                _SlowCleanupCell(cell_id="decode-0", needs_offload=False),
+            ]
+        )
+
+        with pytest.raises(TimeoutError):
+            async with srv.context_lock:
+                try:
+                    async with asyncio.timeout(0.02):
+                        await srv.check_weights(action="compare")
+                finally:
+                    cleanup_done_before_unlock = cleanup_done and srv.context_lock.locked
+
+        assert cleanup_done is True
+        assert cleanup_done_before_unlock is True
+        assert double_cancelled is False
+        assert not srv.context_lock.locked
