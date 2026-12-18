@@ -5546,6 +5546,8 @@ class TestPdWeightUpdateValidation:
         base = dict(
             prefill_num_servers=None,
             rollout_external_router_pd=False,
+            debug_train_only=False,
+            deploy_component="all",
             debug_rollout_only=False,
             rollout_routed_expert_format=None,
             update_weight_transfer_mode="broadcast_packed",
@@ -5553,6 +5555,13 @@ class TestPdWeightUpdateValidation:
         )
         base.update(overrides)
         return argparse.Namespace(**base)
+
+    @pytest.mark.parametrize("options", [{"debug_train_only": True}, {"deploy_component": "inference"}])
+    def test_runs_without_a_sender_ignore_unused_pd_transfer_options(self, options):
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        args = self._ns(rollout_external_router_pd=True, update_weight_transfer_mode="disk-delta", **options)
+        _check_pd_weight_update_args(args, sglang=self._make_pd_sglang())
 
     def test_rollout_only_does_not_validate_an_unused_transfer_mode(self):
         from miles.utils.arguments import _check_pd_weight_update_args
@@ -5661,6 +5670,14 @@ class TestPdWeightUpdateValidation:
             prefill_overrides={"load_format": "auto"}, decode_overrides={"load_format": "safetensors"}
         )
         _check_weight_update_replay_load_format(args, sglang=ok_sglang)
+
+        monkeypatch.setenv("MILES_SGLANG_DUMMY_LOAD", "1")
+        _check_weight_update_replay_load_format(args, sglang=ok_sglang)
+        with pytest.raises(ValueError, match="dummy"):
+            _check_weight_update_replay_load_format(
+                args, sglang=self._make_pd_sglang(prefill_overrides={"load_format": "auto"})
+            )
+        monkeypatch.delenv("MILES_SGLANG_DUMMY_LOAD")
 
         bad_sglang = self._make_pd_sglang(
             prefill_overrides={"load_format": "auto"}, decode_overrides={"load_format": "dummy"}

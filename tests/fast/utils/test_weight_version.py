@@ -160,6 +160,10 @@ class TestAssertSamplesWeightVersionSane:
             }
         )
         sample = _make_unstamped_prompt_sample(num_prompt_tokens=3)
+        sample.trainer_model_id = "typo"
+        with pytest.raises(ValueError, match="Unknown trainer_model_id 'typo'"):
+            assert_samples_weight_version_sane(args, samples=[sample])
+
         sample.trainer_model_id = "verifier"
         assert_samples_weight_version_sane(args, samples=[sample])
 
