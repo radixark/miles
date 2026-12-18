@@ -61,6 +61,8 @@ sglang:
           disaggregation_decode_enable_radix_cache: true
 ```
 
+> **Note:** When using `disaggregation_transfer_backend: nixl` with `total_kv_heads < prefill_tp < decode_tp` (for example a 2-KV-head model with TP4 prefill and TP8 decode), ensure SGLang includes the NIXL KV-group fix from `sgl-project/sglang#59196`.
+
 ## Weight Updates in PD Mode
 
 Disaggregated PD supports the following weight-update configurations:

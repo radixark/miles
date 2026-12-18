@@ -354,5 +354,20 @@ def test_heterogeneous_pd_lora_reserves_pinned_slot_on_decode_when_prefill_uses_
     assert decode_server_args["max_loras_per_batch"] == 2
     assert args.sglang.actor_has_attention_dp() is True
 
-    with pytest.raises(ValueError, match="max_loras_per_batch"):
-        compute(args, worker_type=WorkerType.DECODE, sglang_overrides={"attn_dp_size": 1, "max_loras_per_batch": 1})
+    with pytest.raises(ValueError, match="max_loras_per_batch") as exc_info:
+        compute(
+            args,
+            worker_type=WorkerType.DECODE,
+            sglang_overrides={"attn_dp_size": 1, "max_loras_per_batch": 1, "api_key": "super-secret-token"},
+        )
+    assert "super-secret-token" not in str(exc_info.value)
+
+    # Frozen non-actor models (update_weights=False) or groups that disable LoRA are not blocked by actor attention DP.
+    frozen_server_args = compute(
+        args,
+        worker_type=WorkerType.REGULAR,
+        sglang_overrides={"enable_lora": False, "max_loras_per_batch": 1},
+        update_weights=False,
+    )
+    assert frozen_server_args["enable_lora"] is False
+    assert frozen_server_args["max_loras_per_batch"] == 1

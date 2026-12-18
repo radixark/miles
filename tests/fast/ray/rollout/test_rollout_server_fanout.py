@@ -311,3 +311,32 @@ class TestPdOrderedGenerationFanOut:
 
         assert "decode:start" in events
         assert events.index("prefill-slow:end") < events.index("decode:start")
+
+    async def test_check_weights_cancels_hanging_peer_when_another_cell_errors(self):
+        cancelled = False
+
+        class _FailingCheckCell(_RecordingCell):
+            async def check_weights(self, **_kwargs):
+                raise RuntimeError("compare failed")
+
+        class _HangingCheckCell(_RecordingCell):
+            async def check_weights(self, **_kwargs):
+                nonlocal cancelled
+                try:
+                    await asyncio.sleep(5.0)
+                    return {"success": True}
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+
+        srv = _make_server(
+            [
+                _FailingCheckCell(cell_id="prefill-0", needs_offload=False),
+                _HangingCheckCell(cell_id="decode-0", needs_offload=False),
+            ]
+        )
+
+        async with srv.context_lock:
+            with pytest.raises(RuntimeError, match="compare failed"):
+                await srv.check_weights(action="compare")
+        assert cancelled is True

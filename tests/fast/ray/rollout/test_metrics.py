@@ -384,15 +384,31 @@ class TestComputeSpecMetrics:
             ],
             base_args={"speculative_algorithm": None},
         )
-        # Actor rollout samples (no spec counters) emit nothing when actor disables speculation.
+        # Actor rollout samples (no spec counters, including all-zero session carriers) emit nothing.
         assert _compute_spec_metrics(args, make_samples_grouped(1, 2)) == {}
-        # Eval samples carrying EAGLE counters still emit real accept rate and length.
+        zero_carrier = self._member(
+            "sess-zero",
+            {
+                "spec_info": {
+                    "spec_num_correct_drafts": 0,
+                    "spec_num_proposed_drafts": 0,
+                    "spec_verify_ct": 0,
+                    "completion_tokens": 0,
+                }
+            },
+        )
+        assert _compute_spec_metrics(args, [zero_carrier]) == {}
+        # Eval samples populated via update_from_meta_info keep EAGLE counters and emit real metrics.
         eval_sample = make_sample()
-        eval_sample.spec_info = Sample.SpecInfo(
-            spec_num_correct_drafts=4,
-            spec_num_proposed_drafts=8,
-            spec_verify_ct=2,
-            completion_tokens=6,
+        eval_sample.update_from_meta_info(
+            args,
+            {
+                "spec_num_correct_drafts": 4,
+                "spec_num_proposed_drafts": 8,
+                "spec_verify_ct": 2,
+                "completion_tokens": 6,
+                "finish_reason": {"type": "stop"},
+            },
         )
         assert _compute_spec_metrics(args, [eval_sample]) == {
             "spec_accept_rate": pytest.approx(4 / 8),

@@ -1,6 +1,5 @@
 import asyncio
 from argparse import Namespace
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -204,20 +203,47 @@ class TestVerifyEngineVersion:
         self._make_updater().verify_engine_version([], weight_version=0)
 
     def test_verify_engine_version_times_out_on_hanging_engine(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        class _HangingEngine:
+        class _SlowEngine:
             server_url = "http://prefill-0:20000"
 
             async def get_weight_version(self) -> str:
-                await asyncio.Event().wait()
+                await asyncio.sleep(0.5)
                 return "1"
 
         monkeypatch.setattr(updater_module.dist, "is_initialized", lambda: True)
         monkeypatch.setattr(updater_module.dist, "get_rank", lambda: 0)
         updater = self._make_updater(timeout=0.05)
 
-        def _expect_timeout() -> None:
-            with pytest.raises(TimeoutError):
-                updater.verify_engine_version([_HangingEngine()], weight_version=1)
+        with pytest.raises(TimeoutError):
+            updater.verify_engine_version([_SlowEngine()], weight_version=1)
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            pool.submit(_expect_timeout).result(timeout=2.0)
+    def test_verify_engine_version_cancels_hanging_peer_when_another_engine_errors(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cancelled = False
+
+        class _FailingEngine:
+            server_url = "http://prefill-0:20000"
+
+            async def get_weight_version(self) -> str:
+                raise ConnectionError("prefill down")
+
+        class _HangingEngine:
+            server_url = "http://decode-0:20001"
+
+            async def get_weight_version(self) -> str:
+                nonlocal cancelled
+                try:
+                    await asyncio.sleep(5.0)
+                    return "1"
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+
+        monkeypatch.setattr(updater_module.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(updater_module.dist, "get_rank", lambda: 0)
+        updater = self._make_updater(timeout=5.0)
+
+        with pytest.raises(ConnectionError, match="prefill down"):
+            updater.verify_engine_version([_FailingEngine(), _HangingEngine()], weight_version=1)
+        assert cancelled is True

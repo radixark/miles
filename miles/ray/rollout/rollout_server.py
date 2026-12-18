@@ -263,13 +263,14 @@ class RolloutServer:
         cell_ids: list[str] | None = None,
     ) -> list[tuple[ServerCellMetadata, Any]]:
         cells = [cell for cell in self._addressable_cells() if cell_ids is None or cell.meta.cell_id in cell_ids]
-        bodies = await asyncio.gather(
-            *[
+        bodies = await async_utils.CancellableTasks().gather(
+            (
                 cell.check_weights(
                     action=action, allow_quant_error=allow_quant_error, selector=selector, skip_list=skip_list
                 )
                 for cell in cells
-            ]
+            ),
+            timeout=None,
         )
         return [(cell.meta, body) for cell, body in zip(cells, bodies, strict=True)]
 

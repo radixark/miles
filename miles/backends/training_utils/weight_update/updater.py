@@ -6,7 +6,6 @@ buckets (senders transmit, other ranks join the gathers), and orchestrates
 LoRA adapter pushes.
 """
 
-import asyncio
 import logging
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
@@ -149,11 +148,12 @@ class WeightUpdater:
         if not rollout_engines or (dist.is_initialized() and dist.get_rank() != 0):
             return
 
-        async def _fetch_versions() -> list[Any]:
-            async with asyncio.timeout(self.args.update_weight_engine_request_timeout):
-                return list(await asyncio.gather(*(engine.get_weight_version() for engine in rollout_engines)))
-
-        versions = async_utils.run(_fetch_versions())
+        versions = async_utils.run(
+            async_utils.CancellableTasks().gather(
+                (engine.get_weight_version() for engine in rollout_engines),
+                timeout=self.args.update_weight_engine_request_timeout,
+            )
+        )
         mismatches = [
             f"{engine.server_url}={version!r}"
             for engine, version in zip(rollout_engines, versions, strict=True)
