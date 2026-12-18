@@ -1,7 +1,12 @@
+import pytest
 import torch
 
-from miles.backends.torchtitan_utils.config import _model_package
 from miles.kernels.tpu.sparse_attention import latent_attention
+
+pytest.importorskip("torchtitan")
+pytest.importorskip("sglang.kernels.ops.quantization.fp4_fake_quant")
+
+from miles.backends.torchtitan_utils.config import _model_package  # noqa: E402
 
 
 def test_v41_tiles_match_packed_reference_and_sink_gradients():
