@@ -362,6 +362,8 @@ def parse_args_and_get_parser(
             if args.save_hf is not None or args.eval_hf_dir is not None:
                 requested_hf_checkpoint = args.hf_checkpoint
                 args.hf_checkpoint, args.hf_checkpoint_revision = resolve_hf_checkpoint(requested_hf_checkpoint)
+                if args.ref_load and Path(args.ref_load).is_dir():
+                    args.ref_load = str(Path(args.ref_load).resolve(strict=True))
             args.num_layers = resolve_fsdp_num_layers(
                 load_hf_config(args.hf_checkpoint, revision=args.hf_checkpoint_revision)
             )

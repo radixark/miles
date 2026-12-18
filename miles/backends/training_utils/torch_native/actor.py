@@ -202,6 +202,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
             completion_marker=HF_EXPORT_COMPLETE_MARKER,
             protected_paths=(
                 self._hf_export_source,
+                self.args.ref_load,
                 self.args.backend.load,
                 self.args.backend.save,
                 protected_eval_dir,

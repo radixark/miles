@@ -39,6 +39,7 @@ def actor(tmp_path, monkeypatch):
         save_hf=str(tmp_path / "hf-{rollout_id:03d}"),
         hf_checkpoint=str(source),
         hf_checkpoint_revision=None,
+        ref_load=None,
         eval_hf_dir=None,
         model_name=None,
         lora_rank=0,
@@ -434,6 +435,29 @@ def test_export_can_replace_a_completed_snapshot(actor, tmp_path):
     assert is_complete_hf_export(target)
     assert not (target / "old").exists()
     actor._snapshot_publisher.write_model.assert_called_once()
+
+
+def test_periodic_and_eval_exports_preserve_a_completed_reference_model(actor, tmp_path, monkeypatch):
+    reference = tmp_path / "hf-003"
+    reference.mkdir()
+    (reference / HF_EXPORT_COMPLETE_MARKER).touch()
+    weights = reference / "model.safetensors"
+    weights.write_bytes(b"reference")
+    alias = tmp_path / "ref"
+    alias.symlink_to(reference)
+    args = _parse_export_args(
+        monkeypatch, "fsdp", actor.args.hf_checkpoint, actor.args.save_hf, "--ref-load", str(alias), "--use-kl-loss"
+    )
+    actor.args.ref_load = args.ref_load
+    alias.unlink()
+    alias.symlink_to(actor.args.hf_checkpoint)
+    actor._snapshot_publisher = Mock()
+
+    assert actor.save_model(3) is False
+    assert "overlaps protected checkpoint" in actor.export_hf(3, str(reference))
+
+    actor._snapshot_publisher.write_model.assert_not_called()
+    assert weights.read_bytes() == b"reference"
 
 
 def test_next_hf_export_preserves_previous_native_step(actor, tmp_path, caplog):
