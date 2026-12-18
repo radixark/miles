@@ -64,6 +64,9 @@ def _args(**overrides) -> Namespace:
         lr_warmup_fraction=None,
         lr_wsd_decay_iters=None,
         lr_decay_iters=None,
+        save_hf=None,
+        eval_uses_snapshots=False,
+        check_weight_update_replay_dir=None,
         lora_rank=0,
         lora_type="lora",
         lora_A_init_method="kaiming",
@@ -463,6 +466,10 @@ def test_recording_routes_in_a_compiled_block_is_refused_without_dynamic_shapes(
 def test_lora_flags_torchtitan_cannot_honor_are_rejected(monkeypatch):
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     validate_torchtitan_args(_args(lora_rank=8))
+    with pytest.raises(ValueError, match="cannot merge adapters"):
+        validate_torchtitan_args(_args(lora_rank=8, save_hf="hf"))
+    with pytest.raises(ValueError, match="cannot merge adapters"):
+        validate_torchtitan_args(_args(lora_rank=8, eval_uses_snapshots=True, eval_hf_dir="eval"))
     with pytest.raises(ValueError, match="qwen3 only"):
         validate_torchtitan_args(_args(lora_rank=8, titan_model_name="glm5_next"))
     with pytest.raises(ValueError, match="--lora-type lora"):

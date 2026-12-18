@@ -104,7 +104,11 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         # backend-level true-on-policy setup (batch-invariant ops)
         self._enable_true_on_policy_optimizations(args)
 
-        model = self._load_hf_model(self.args.hf_checkpoint, keep_fp32_master=self.precision_policy.keep_fp32_master)
+        model = self._load_hf_model(
+            self.args.hf_checkpoint,
+            keep_fp32_master=self.precision_policy.keep_fp32_master,
+            revision=self.args.hf_checkpoint_revision,
+        )
         routing_replay.install(model, self.arch_adapter.routing_replay)
 
         model.train()
@@ -211,9 +215,13 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
                 )  # config-access-exempt: attribute selected at runtime from native_cls_name
             return AutoModelForCausalLM
 
-    def _load_hf_model(self, checkpoint_path: str, *, keep_fp32_master: bool) -> torch.nn.Module:
+    def _load_hf_model(
+        self, checkpoint_path: str, *, keep_fp32_master: bool, revision: str | None = None
+    ) -> torch.nn.Module:
         """Build the HF model and apply the architecture's corrections; shared by the actor and ref model."""
-        model, n = self._build_model_with_attn_bridge(checkpoint_path, self._get_init_weight_context_manager())
+        model, n = self._build_model_with_attn_bridge(
+            checkpoint_path, self._get_init_weight_context_manager(), revision=revision
+        )
         if n > 0:
             logger.info(
                 f"[Rank {dist.get_rank()}] Applied triton attention patch to {n} layer(s) of {checkpoint_path}"
@@ -225,7 +233,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
             model = apply_fp32_master(model, self.precision_policy.sync_dtype_resolver)
         return model
 
-    def _build_model_with_attn_bridge(self, checkpoint_path: str, init_context):
+    def _build_model_with_attn_bridge(self, checkpoint_path: str, init_context, *, revision: str | None = None):
         """Build HF model and optionally apply Triton attention bridge patch."""
         if SNAPSHOT_TESTING_ENABLED:
             ConfigSnapshotDumper.dump(
@@ -239,6 +247,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         with init_context():
             model = self._get_model_cls().from_pretrained(
                 checkpoint_path,
+                revision=revision,
                 trust_remote_code=True,
                 attn_implementation=effective_attn,
             )

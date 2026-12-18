@@ -13,6 +13,7 @@ import torch.distributed as dist
 
 import miles.utils.eval_config
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
+from miles.backends.training_utils.checkpoint.io import CheckpointWriteError
 from miles.backends.training_utils.data.token_space_media_process import (
     RolloutEngineProcessorArgs,
     TrainerProcessor,
@@ -182,14 +183,18 @@ class TrainRayActor(NodeProbeMixin):
         # A local directory usually downloads nothing (an `auto_map` naming another hub repo still does), so only
         # ranks on one node, which share its Hugging Face modules cache, take turns.
         with one_rank_per_node_at_a_time(per_node=os.path.isdir(self.args.hf_checkpoint)):
-            self.hf_config = load_hf_config(self.args.hf_checkpoint)
+            revision = self.args.hf_checkpoint_revision
+            self.hf_config = load_hf_config(self.args.hf_checkpoint, revision=revision)
             self.tokenizer = load_tokenizer(
-                self.args.hf_checkpoint, chat_template_path=self.args.chat_template_path, trust_remote_code=True
+                self.args.hf_checkpoint,
+                chat_template_path=self.args.chat_template_path,
+                trust_remote_code=True,
+                revision=revision,
             )
             if with_processor and hasattr(
                 self.hf_config, "vision_config"
             ):  # config-access-exempt: HF text-only configurations omit vision_config
-                self.processor = load_processor(self.args.hf_checkpoint, trust_remote_code=True)
+                self.processor = load_processor(self.args.hf_checkpoint, trust_remote_code=True, revision=revision)
         # Built once per rank: it carries the processor clones and I/O threads every rebuild shares.
         self.token_space_processor = (
             build_trainer_processor(
@@ -341,8 +346,8 @@ class TrainRayActor(NodeProbeMixin):
         raise NotImplementedError
 
     @abc.abstractmethod
-    def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
-        """Save this trainer's state for ``rollout_id`` into its save root, or into ``<save root>/<save_subdir>``."""
+    def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> bool:
+        """Save trainer state and return whether this rank completed the periodic HF export."""
         raise NotImplementedError
 
     def _save_root(self, save_subdir: str | None) -> str:
@@ -353,8 +358,15 @@ class TrainRayActor(NodeProbeMixin):
         """Finish the pending checkpoint save; False while it is still being written. Collective on every rank."""
         return True
 
-    def export_hf(self, rollout_id: int, path: str) -> None:
-        """Export current weights as an HF checkpoint to ``path`` (eval snapshots)."""
+    def export_hf(self, rollout_id: int, path: str) -> str | None:
+        """Return recoverable write errors as data. A failed worker RPC kills the entire cell."""
+        try:
+            self._export_hf(rollout_id, path)
+        except CheckpointWriteError as exc:
+            return str(exc)
+        return None
+
+    def _export_hf(self, rollout_id: int, path: str) -> None:
         raise NotImplementedError(f"{type(self).__name__} does not support HF export")
 
     @abc.abstractmethod

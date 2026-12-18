@@ -7,7 +7,7 @@ import asyncio
 import pytest
 from tests.fast.ray.rollout.conftest import make_args
 
-from miles.ray.rollout.eval_dispatch import EvalDispatcher
+from miles.ray.rollout.eval_dispatch import EvalDispatcher, _EvalSnapshot
 
 
 class FakeRemoteMethod:
@@ -29,7 +29,7 @@ class FakeRolloutManager:
 
 
 def make_dispatcher(**overrides) -> EvalDispatcher:
-    args = make_args(eval_keep_snapshots=2, **overrides)
+    args = make_args(eval_hf_dir="/eval", eval_keep_snapshots=2, **overrides)
     return EvalDispatcher(args, actor_model=None, rollout_manager=FakeRolloutManager())
 
 
@@ -39,11 +39,20 @@ def failed_ref(error: Exception):
     return fut
 
 
+@pytest.fixture
+def exported_dir(tmp_path):
+    path = tmp_path / "step_3"
+    path.mkdir()
+    (path / ".complete").touch()
+    snapshot = _EvalSnapshot.capture(path)
+    assert snapshot is not None
+    return snapshot
+
+
 class TestSettle:
-    async def test_a_crashed_eval_fails_when_reporting_the_ci_skip(self, tmp_path):
+    async def test_a_crashed_eval_fails_when_reporting_the_ci_skip(self, exported_dir):
         """A crashed eval fails CI through the centralized skipped-point contract."""
         dispatcher = make_dispatcher(ci_test=True)
-        exported_dir = str(tmp_path / "step_3")
 
         class FailingRemoteMethod(FakeRemoteMethod):
             def __call__(self, *args):
@@ -62,20 +71,18 @@ class TestSettle:
         assert dispatcher.rollout_manager.log == [("report_eval_skip", (3, "crashed"))]
         assert dispatcher._exported == [exported_dir]
 
-    async def test_a_crashed_eval_degrades_to_a_skipped_point_outside_ci(self, tmp_path):
+    async def test_a_crashed_eval_degrades_to_a_skipped_point_outside_ci(self, exported_dir):
         """Without --ci-test a raised eval only logs a crashed skip and training continues."""
         dispatcher = make_dispatcher(ci_test=False)
-        exported_dir = str(tmp_path / "step_3")
 
         await dispatcher._settle(3, failed_ref(RuntimeError("engine gone")), exported_dir)
 
         assert dispatcher.rollout_manager.log == [("report_eval_skip", (3, "crashed"))]
         assert dispatcher._exported == [exported_dir]
 
-    async def test_a_settled_eval_reports_nothing_and_retires_its_snapshot(self, tmp_path):
+    async def test_a_settled_eval_reports_nothing_and_retires_its_snapshot(self, exported_dir):
         """A point that finished cleanly is neither reported as skipped nor re-raised."""
         dispatcher = make_dispatcher(ci_test=True)
-        exported_dir = str(tmp_path / "step_3")
         ref = asyncio.get_event_loop().create_future()
         ref.set_result(None)
 

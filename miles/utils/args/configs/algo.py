@@ -28,8 +28,8 @@ class AlgoConfig(BaseConfig):
         str | None,
         Arg(
             help=(
-                "Path to save the model in HuggingFace format when using Megatron backend. "
-                "The model will be saved to `save_hf.format(rollout_id)`. "
+                "Export the actor in Hugging Face format at each checkpoint save. "
+                "Include {rollout_id} in the path to keep a separate directory for each save."
             )
         ),
     ] = None

@@ -414,7 +414,10 @@ def dispatcher_env():
 
 
 def make_dispatcher(eval_dispatch, manager, actor_model, **arg_overrides):
+    from miles.backends.megatron_utils.megatron_config import resolve_megatron_config
+
     dispatcher_defaults = dict(
+        raw_megatron=resolve_megatron_config(Namespace(megatron_config=None, use_critic=False), base_args={}),
         eval_uses_snapshots=True,
         check_weight_update_replay_dir=None,
         eval_hf_dir="/dev/shm/eval_hf",
@@ -426,6 +429,29 @@ def make_dispatcher(eval_dispatch, manager, actor_model, **arg_overrides):
     dispatcher_defaults.update(arg_overrides)
     args = make_args(**dispatcher_defaults)
     return eval_dispatch.EvalDispatcher(args, actor_model, manager), args
+
+
+async def test_dispatcher_never_retires_periodic_exports_after_a_late_path_collision(dispatcher_env, tmp_path):
+    manager = FakeManagerActor()
+    actor = FakeActorModel()
+    dispatcher, _ = make_dispatcher(
+        dispatcher_env,
+        manager,
+        actor,
+        save_hf=str(tmp_path / "saved/step_{rollout_id}"),
+        eval_hf_dir=str(tmp_path / "staging"),
+        eval_keep_snapshots=0,
+    )
+    (tmp_path / "staging").symlink_to(tmp_path / "saved", target_is_directory=True)
+    saved = tmp_path / "saved/step_4"
+    saved.mkdir(parents=True)
+    (saved / ".complete").touch()
+
+    await dispatcher.dispatch(4)
+
+    assert actor.exports == []
+    assert manager.skip_calls == [(4, "export_failed")]
+    assert (saved / ".complete").is_file()
 
 
 async def test_dispatcher_exports_and_fires(dispatcher_env):
@@ -514,11 +540,77 @@ async def test_dispatcher_reuse_mode_uses_save_hf(dispatcher_env):
         dispatcher_env, manager, actor_model, eval_hf_dir=None, save_hf="/ckpt/hf/{rollout_id}"
     )
 
+    dispatcher.record_periodic_export(10, True)
     await dispatcher.dispatch(10)
 
     assert actor_model.exports == []  # no extra export in reuse mode
     assert manager.eval_calls[0][:2] == (10, "/ckpt/hf/10")
     assert manager.marker_flags == [True]  # reused checkpoints still need their marker
+
+
+async def test_reuse_reads_the_named_actor_snapshot_even_if_the_root_has_a_stale_marker(dispatcher_env, tmp_path):
+    from tests.fast.fixtures.megatron_config_fixtures import write_megatron_config_trainers
+
+    from miles.backends.megatron_utils.megatron_config import resolve_megatron_config
+
+    path = write_megatron_config_trainers(tmp_path, [{"model_id": "policy", "trainer_id": "named"}])
+    config = resolve_megatron_config(Namespace(megatron_config=path, use_critic=False), base_args={})
+    manager = FakeManagerActor()
+    dispatcher, _ = make_dispatcher(
+        dispatcher_env,
+        manager,
+        FakeActorModel(),
+        eval_hf_dir=None,
+        save_hf=str(tmp_path / "step_{rollout_id}"),
+        raw_megatron=config,
+    )
+    root = tmp_path / "step_3"
+    target = root / "trainers/named"
+    target.mkdir(parents=True)
+    (root / ".complete").touch()
+    (target / ".complete").touch()
+    dispatcher.record_periodic_export(3, True)
+    await dispatcher.dispatch(3)
+    manager.finish()
+    await dispatcher.drain()
+    assert manager.eval_calls[0][:2] == (3, str(target))
+    assert manager.marker_flags == [True]
+
+
+async def test_reuse_skips_failed_or_missing_exports_even_with_an_old_marker(dispatcher_env, tmp_path):
+    manager = FakeManagerActor()
+    dispatcher, _ = make_dispatcher(
+        dispatcher_env, manager, FakeActorModel(), eval_hf_dir=None, save_hf=str(tmp_path / "step_{rollout_id}")
+    )
+    old = tmp_path / "step_4"
+    old.mkdir()
+    (old / ".complete").touch()
+
+    dispatcher.record_periodic_export(4, True)
+    dispatcher.record_periodic_export(4, False)
+    await dispatcher.dispatch(4, force=True)
+    dispatcher.record_periodic_export(5, True)
+    await dispatcher.dispatch(6)
+
+    assert manager.eval_calls == []
+    assert manager.skip_calls == [(4, "export_failed"), (6, "export_failed")]
+    assert (old / ".complete").exists()
+
+
+async def test_failed_resume_export_never_falls_back_to_old_marker(dispatcher_env, tmp_path):
+    old = tmp_path / "3"
+    old.mkdir()
+    (old / ".complete").touch()
+    manager = FakeManagerActor()
+    dispatcher, _ = make_dispatcher(
+        dispatcher_env, manager, FakeActorModel(fail=True), eval_hf_dir=None, save_hf=str(tmp_path / "{rollout_id}")
+    )
+
+    await dispatcher.dispatch(3, resume=True)
+
+    assert manager.eval_calls == []
+    assert manager.skip_calls == [(3, "export_failed")]
+    assert (old / ".complete").exists()
 
 
 async def test_dispatcher_caller_supplied_dir_skips_marker(dispatcher_env):
@@ -546,6 +638,7 @@ class TestSnapshotOwnership:
     async def _dispatch_and_finish(self, dispatcher, manager, rollout_id, tmp_path, *, crash=False):
         snapshot = tmp_path / f"step_{rollout_id}"
         snapshot.mkdir()
+        (snapshot / ".complete").touch()
         await dispatcher.dispatch(rollout_id)
         index = len(manager._futures) - 1
         if crash:
@@ -554,6 +647,37 @@ class TestSnapshotOwnership:
             manager.finish(index)
         await dispatcher.drain()
         return snapshot
+
+    async def test_retargeting_staging_does_not_redirect_eval_or_cleanup(self, dispatcher_env, tmp_path):
+        original = tmp_path / "original"
+        saved = tmp_path / "saved"
+        staging = tmp_path / "staging"
+        staging.symlink_to(original)
+        for root in (original, saved):
+            (root / "step_4").mkdir(parents=True)
+            (root / "step_4/.complete").touch()
+        dispatcher, manager = self._make(dispatcher_env, staging, eval_keep_snapshots=0)
+
+        await dispatcher.dispatch(4)
+        staging.unlink()
+        staging.symlink_to(saved)
+        manager.finish()
+        await dispatcher.drain()
+
+        assert (saved / "step_4/.complete").is_file()
+        assert manager.eval_calls[0][1] == str(original / "step_4")
+        assert not (original / "step_4").exists()
+
+    async def test_retention_leaves_a_replacement_at_the_same_path(self, dispatcher_env, tmp_path):
+        dispatcher, manager = self._make(dispatcher_env, tmp_path, eval_keep_snapshots=1)
+        first = await self._dispatch_and_finish(dispatcher, manager, 1, tmp_path)
+        first.rename(tmp_path / "previous")
+        first.mkdir()
+        (first / ".complete").touch()
+
+        await self._dispatch_and_finish(dispatcher, manager, 2, tmp_path)
+
+        assert (first / ".complete").is_file()
 
     async def test_keeps_only_the_ring(self, dispatcher_env, tmp_path):
         dispatcher, manager = self._make(dispatcher_env, tmp_path, eval_keep_snapshots=2)
@@ -595,6 +719,7 @@ class TestSnapshotOwnership:
             dispatcher_env, manager, FakeActorModel(), eval_hf_dir=None, save_hf=str(save_hf), eval_keep_snapshots=0
         )
 
+        dispatcher.record_periodic_export(1, True)
         await dispatcher.dispatch(1)
         manager.finish()
         await dispatcher.drain()

@@ -40,22 +40,29 @@ def save_hf_model(
     adapter_slots: BridgeAdapterSlots | NativeAdapterSlots | None,
     path: str | Path | None = None,
     raise_on_error: bool = False,
-) -> None:
+) -> bool:
     """Collectively write an HF model, with an additional HF adapter for LoRA.
 
     Writes a ``.complete`` marker after all ranks finish. Export errors are logged
-    unless ``raise_on_error`` is set.
+    and return False unless ``raise_on_error`` is set.
     """
     should_log = get_parallel_state().effective_dp_cp.rank == 0 and get_parallel_state().tp.rank == 0
+    # Only periodic saves must stay out of the directory owned by eval.
+    protected_paths = (args.eval_hf_dir,) if path is None else ()
     path = Path(path if path is not None else args.save_hf.format(rollout_id=rollout_id))
 
+    is_lora = is_lora_model(model)
+    parametrization = None
+
     def write_weights(checkpoint_dir: Path):
+        nonlocal parametrization
         if args.megatron_to_hf_mode == "raw":
             weights = dict(named_params_and_buffers(args, model, convert_to_global_name=True))
             publisher.write_model(
                 checkpoint_dir,
-                weights=merge_lora_into_weights(model, weights) if is_lora_model(model) else weights,
+                weights=merge_lora_into_weights(model, weights) if is_lora else weights,
                 hf_checkpoint=args.hf_checkpoint,
+                revision=args.hf_checkpoint_revision,
             )
         else:
             bridge = _get_hf_bridge(args.hf_checkpoint)
@@ -73,35 +80,45 @@ def save_hf_model(
                     f"HF export to {path} produced no weight files — the megatron "
                     f"bridge likely has no mapping for this model architecture."
                 )
-        if is_lora_model(model):
+        if is_lora:
             assert adapter_slots is not None, "a LoRA export needs the model's adapter slots"
             parametrization = single_lora_parametrization(adapter_slots, args)
-            # native keeps sglang's stacked expert layout; a fused module whose components have their own A has no
-            # PEFT name, and sglang's names, as main wrote, do
-            write_export = (
-                write_sampler_export
-                if adapter_slots.bf16_adapter_key_style == "sampler"
-                or not has_plain_peft_form(parametrization, adapter_slots.targets)
-                else write_peft_export
-            )
-            write_export(
-                checkpoint_dir / "adapter",
-                adapter_slots,
-                0,
-                parametrization,
-                adapter_slots.targets,
-                lora_dropout=args.lora_dropout,
-            )
+
+    def write_adapter(checkpoint_dir: Path):
+        assert adapter_slots is not None and parametrization is not None
+        # native keeps sglang's stacked expert layout; a fused module whose components have their own A has no
+        # PEFT name, and sglang's names, as main wrote, do
+        write_export = (
+            write_sampler_export
+            if adapter_slots.bf16_adapter_key_style == "sampler"
+            or not has_plain_peft_form(parametrization, adapter_slots.targets)
+            else write_peft_export
+        )
+        write_export(
+            checkpoint_dir / "adapter",
+            adapter_slots,
+            0,
+            parametrization,
+            adapter_slots.targets,
+            lora_dropout=args.lora_dropout,
+        )
 
     if should_log:
         logger.info(f"Saving model in HuggingFace format to {path}")
     try:
-        write_checkpoint_dir(path, write_weights, completion_marker=HF_EXPORT_COMPLETE_MARKER)
+        write_checkpoint_dir(
+            path,
+            write_weights,
+            write_adapter=write_adapter if is_lora else None,
+            completion_marker=HF_EXPORT_COMPLETE_MARKER,
+            protected_paths=protected_paths,
+        )
     except Exception as e:
         if raise_on_error:
             raise
         if should_log:
             logger.error(f"Failed to save HuggingFace format: {e}")
-    else:
-        if should_log:
-            logger.info(f"Successfully saved HuggingFace model to {path}")
+        return False
+    if should_log:
+        logger.info(f"Successfully saved HuggingFace model to {path}")
+    return True

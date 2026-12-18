@@ -46,6 +46,7 @@ def _restore(path, *, convert_save=None, model=(), adapter_no_load_optim=True):
     """``restore_single_lora`` with the model-facing pieces mocked; returns (its result, scheduler, mocks)."""
     args = SimpleNamespace(
         hf_checkpoint="/hf",
+        hf_checkpoint_revision=None,
         lora_adapter_path=str(path),
         lora_adapter_convert_save=convert_save,
         lora_rank=8,
@@ -66,7 +67,7 @@ def _restore(path, *, convert_save=None, model=(), adapter_no_load_optim=True):
         MegatronBridgeCheckpointLoader=DEFAULT,
         load_adapter_source=DEFAULT,
         save_and_commit_adapter_dir=DEFAULT,
-        load_hf_config=lambda path: SimpleNamespace(to_dict=lambda: {"model_type": "qwen3"}),
+        load_hf_config=lambda path, revision: SimpleNamespace(to_dict=lambda: {"model_type": "qwen3"}),
     ) as mocks:
         mocks["load_adapter_source"].return_value = SimpleNamespace(lora_alpha=16.0)
         restored = restore_single_lora(
@@ -279,13 +280,20 @@ def test_a_parameters_world_slice_skips_the_earlier_buckets_end_padding():
 
 def _recorded_parametrization(monkeypatch, hf_checkpoint, hidden_size=2560):
     config = {"model_type": "qwen3", "hidden_size": hidden_size, "num_hidden_layers": 36, "vocab_size": 151936}
-    monkeypatch.setattr(lora_checkpoint, "load_hf_config", lambda path: SimpleNamespace(to_dict=lambda: config))
+    monkeypatch.setattr(
+        lora_checkpoint, "load_hf_config", lambda path, revision: SimpleNamespace(to_dict=lambda: config)
+    )
     slots = SimpleNamespace(
         slot_spec=lambda slot: None,
         parametrization=lambda **fields: AdapterParametrization(target_modules=("q",), **fields),
     )
     args = SimpleNamespace(
-        hf_checkpoint=hf_checkpoint, lora_rank=8, lora_alpha=16.0, lora_type="lora", experts_shared_outer_loras=False
+        hf_checkpoint=hf_checkpoint,
+        hf_checkpoint_revision=None,
+        lora_rank=8,
+        lora_alpha=16.0,
+        lora_type="lora",
+        experts_shared_outer_loras=False,
     )
     return lora_checkpoint.single_lora_parametrization(slots, args)
 
