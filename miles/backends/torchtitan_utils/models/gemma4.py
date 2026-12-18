@@ -24,6 +24,20 @@ from miles.platforms import current_platform
 from .text import GroupedExperts, TextDecoder, TextRouter, packed_mask, validate_text_config
 
 
+_RECOMPUTE_TOKENS = 16384
+
+
+def _attention_tile(module, q, k, v, row_ids, col_ids, row_pos, col_pos, scaling):
+    # Build the quadratic mask inside the checkpoint so backward retains only 1D metadata.
+    distance = row_pos[:, None] - col_pos
+    valid = (row_ids[:, None] == col_ids) & (distance >= 0)
+    if module.sliding_window:
+        valid = valid & (distance < module.sliding_window)
+    mask = torch.zeros_like(distance, dtype=q.dtype).masked_fill(~valid, -torch.inf)
+    out, _ = eager_attention_forward(module, q, k, v, mask[None, None], scaling=scaling)
+    return out
+
+
 def _packed_attention(module, q, k, v, segments, *, scaling, dropout, **kwargs):
     if dropout or q.shape[0] != 1:
         raise ValueError("Packed Gemma attention needs one token stream and zero dropout")
@@ -35,17 +49,22 @@ def _packed_attention(module, q, k, v, segments, *, scaling, dropout, **kwargs):
     for i in range(0, q.size(2), tile):
         rows = slice(i, i + tile)
         cols = slice(max(0, i - window) if window else 0, i + tile)
-        distance = t[rows, None] - t[cols]
-        valid = (segments[rows, None] == segments[cols]) & (distance >= 0)
-        if window:
-            valid = valid & (distance < window)
-        mask = torch.zeros_like(distance, dtype=q.dtype).masked_fill(~valid, -torch.inf)
-        args = (module, q[:, :, rows], k[:, :, cols], v[:, :, cols], mask[None, None])
-        if q.size(2) > 16384 and q.size(1) >= 32:
-            # Recompute the softmax in backward instead of retaining all tiles on the 64K path.
-            out, _ = checkpoint(eager_attention_forward, *args, scaling=scaling, use_reentrant=False)
+        args = (
+            module,
+            q[:, :, rows],
+            k[:, :, cols],
+            v[:, :, cols],
+            segments[rows],
+            segments[cols],
+            t[rows],
+            t[cols],
+            scaling,
+        )
+        if torch.is_grad_enabled() and q.size(2) > _RECOMPUTE_TOKENS:
+            # Both the 16-head and 32-head variants would retain all tiles' softmax outputs.
+            out = checkpoint(_attention_tile, *args, use_reentrant=False)
         else:
-            out, _ = eager_attention_forward(*args, scaling=scaling)
+            out = _attention_tile(*args)
         outputs.append(out)
     return torch.cat(outputs, dim=1), None
 
