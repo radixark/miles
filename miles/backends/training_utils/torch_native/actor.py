@@ -203,6 +203,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
             protected_paths=(
                 self._hf_export_source,
                 self.args.ref_load,
+                *self.args.sglang.engine_model_paths,
                 self.args.backend.load,
                 self.args.backend.save,
                 protected_eval_dir,

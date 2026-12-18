@@ -330,6 +330,16 @@ class SglangConfig(FrozenStrictBaseModel):
             requested_hf_checkpoint=requested_hf_checkpoint,
         )
 
+    @property
+    def engine_model_paths(self) -> tuple[str, ...]:
+        """Effective model sources, including frozen engines and per-group overrides."""
+        return tuple(
+            group.model_path
+            for model in self.models
+            for group in model.server_groups
+            if group.worker_type != WorkerType.PLACEHOLDER and group.model_path
+        )
+
     def get_value(self, name: str, group: ServerGroupConfig) -> Any:
         return group.overrides.get(name, self.base_args[name])
 

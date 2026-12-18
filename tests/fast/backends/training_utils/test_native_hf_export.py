@@ -40,6 +40,7 @@ def actor(tmp_path, monkeypatch):
         hf_checkpoint=str(source),
         hf_checkpoint_revision=None,
         ref_load=None,
+        sglang=SimpleNamespace(engine_model_paths=()),
         eval_hf_dir=None,
         model_name=None,
         lora_rank=0,
@@ -458,6 +459,43 @@ def test_periodic_and_eval_exports_preserve_a_completed_reference_model(actor, t
 
     actor._snapshot_publisher.write_model.assert_not_called()
     assert weights.read_bytes() == b"reference"
+
+
+def test_exports_preserve_the_model_path_override_of_a_frozen_engine(actor, tmp_path, monkeypatch):
+    frozen = tmp_path / "hf-006"
+    frozen.mkdir()
+    (frozen / HF_EXPORT_COMPLETE_MARKER).touch()
+    weights = frozen / "model.safetensors"
+    weights.write_bytes(b"frozen")
+    config = tmp_path / "engines.yaml"
+    config.write_text(
+        f"""sglang:
+  - name: actor
+    server_groups:
+      - {{worker_type: regular, num_gpus: 1}}
+  - name: reward
+    update_weights: false
+    server_groups:
+      - {{worker_type: regular, num_gpus: 1, overrides: {{model_path: {frozen}}}}}
+"""
+    )
+    args = _parse_export_args(
+        monkeypatch,
+        "fsdp",
+        actor.args.hf_checkpoint,
+        actor.args.save_hf,
+        "--sglang-config",
+        str(config),
+        "--rollout-num-gpus",
+        "2",
+    )
+    actor.args.sglang = args.sglang
+    actor._snapshot_publisher = Mock()
+
+    assert actor.save_model(6) is False
+    assert "overlaps protected checkpoint" in actor.export_hf(6, str(frozen))
+    actor._snapshot_publisher.write_model.assert_not_called()
+    assert weights.read_bytes() == b"frozen"
 
 
 def test_next_hf_export_preserves_previous_native_step(actor, tmp_path, caplog):
