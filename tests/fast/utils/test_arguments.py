@@ -5537,6 +5537,7 @@ class TestPdWeightUpdateValidation:
         base = dict(
             prefill_num_servers=None,
             rollout_external_router_pd=False,
+            indep_dp=False,
             rollout_routed_expert_format=None,
             update_weight_transfer_mode="broadcast_packed",
             hf_checkpoint=None,
@@ -5552,12 +5553,17 @@ class TestPdWeightUpdateValidation:
         assert is_pd_disaggregation_enabled(self._ns(rollout_external_router_pd=True))
         assert is_pd_disaggregation_enabled(self._ns(), sglang=self._make_pd_sglang())
 
-    @pytest.mark.parametrize("mode", ["p2p", "disk-delta", "tpu-sync", "ici", "http-lora"])
+    @pytest.mark.parametrize("mode", ["disk-delta", "tpu-sync", "ici", "http-lora"])
     def test_unsupported_transfer_modes_with_pd_sglang_config_fail_loud(self, mode: str) -> None:
         from miles.utils.arguments import _check_pd_weight_update_args
 
         with pytest.raises(AssertionError):
             _check_pd_weight_update_args(self._ns(update_weight_transfer_mode=mode), sglang=self._make_pd_sglang())
+
+    def test_p2p_with_pd_sglang_config_is_accepted(self) -> None:
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        _check_pd_weight_update_args(self._ns(update_weight_transfer_mode="p2p"), sglang=self._make_pd_sglang())
 
     def test_heterogeneous_fp8_moe_scale_formats_fail_loud_in_pd(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from miles.backends.megatron_utils import sglang as megatron_sglang_module

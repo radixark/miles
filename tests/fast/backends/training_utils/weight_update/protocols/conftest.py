@@ -400,7 +400,9 @@ class _P2PSenderHarness:
         )
         monkeypatch.setattr(p2p_protocol, "assign_rollout_engine_ranks", self._assign_rollout_engine_ranks)
         monkeypatch.setattr(p2p_protocol, "get_gloo_group", lambda: None)
-        monkeypatch.setattr(p2p_protocol, "dist", SimpleNamespace(get_rank=lambda group=None: 0))
+        monkeypatch.setattr(
+            p2p_protocol, "dist", SimpleNamespace(get_rank=lambda group=None: 0, is_initialized=lambda: False)
+        )
         self._model_replica_module = sys.modules[p2p_protocol.query_rollout_engine_rank_configs.__module__]
         monkeypatch.setattr(self._model_replica_module, "RankParallelismConfig", _FakeRankParallelismConfig)
         monkeypatch.setattr(self._model_replica_module, "ServerArgs", _FakeServerArgs)
@@ -475,13 +477,19 @@ class _P2PSenderHarness:
                     executor.shutdown(wait=True)
 
     def _assign_rollout_engine_ranks(
-        self, parallel_state: Any, placement: Any, engine_gpu_counts: list[int]
+        self,
+        parallel_state: Any,
+        placement: Any,
+        engine_gpu_counts: list[int],
+        *,
+        engine_layout_keys: list[Any] | None = None,
     ) -> list[Any]:
         self.assignment_inputs.append((placement, list(engine_gpu_counts)))
         return assign_rollout_engine_ranks_for_data_replica(
             data_replica_rank=self.data_replica_rank,
             data_replica_size=self.data_replica_size,
             engine_gpu_counts=engine_gpu_counts,
+            engine_layout_keys=engine_layout_keys,
         )
 
     def _create_transfer_engine(self) -> _FakeTransferEngine:
