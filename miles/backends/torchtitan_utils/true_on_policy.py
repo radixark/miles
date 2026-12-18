@@ -30,8 +30,11 @@ from torchtitan.models.qwen3_5.model import Qwen35Attention
 from torchtitan.models.qwen3_5.moe import SigmoidGatedFeedForward
 
 from miles.backends.torchtitan_utils import packed_sequences
-from miles.kernels.tpu.flash_attention import _backward_op as _splash_backward
-from miles.kernels.tpu.flash_attention import _forward_op as _splash_forward
+from miles.kernels.tpu.flash_attention import bind_packed_attention
+from miles.kernels.tpu.gated_delta_rule import packed_gated_delta_net
+
+_packed_attention = bind_packed_attention(engine_forward=ops.packed_causal_attention)
+_packed_gdn = functools.partial(packed_gated_delta_net, engine_forward=ops.packed_gated_delta_net)
 
 # Sequence slots of the packed attention, a static count: a micro-batch's samples and its padding tail must fit
 # (check_microbatch). Arbitrary; each slot adds a page-table row and one scratch KV page to every attention call.
@@ -190,7 +193,7 @@ def _attention(attention, rope, x, attention_metadata, positions):
     k = ops.rms_norm(k.reshape(-1, head_dim), None, attention.k_norm.weight, _eps(attention.k_norm)).view(k.shape)
     q, k = rope.forward_native(positions, q, k)
     segment_ids, starts = _unpack_attention_metadata(attention_metadata)
-    out = _PackedAttention.apply(
+    out = _packed_attention(
         q.view(tokens, -1, head_dim), k.view(tokens, -1, head_dim), v.view(tokens, -1, head_dim), segment_ids, starts
     )
     return ops.matmul(out.reshape(tokens, -1), attention.wo.weight)
@@ -207,7 +210,7 @@ def _gated_attention(attention, rope, x, attention_metadata, positions):
     k = ops.rms_norm(k.reshape(-1, head_dim), None, k_norm.weight, _eps(k_norm), gemma=True).view(tokens, -1)
     q, k = rope.forward_native(positions, q, k)
     segment_ids, starts = _unpack_attention_metadata(attention_metadata)
-    out = _PackedAttention.apply(
+    out = _packed_attention(
         q.view(tokens, -1, head_dim), k.view(tokens, -1, head_dim), v.view(tokens, -1, head_dim), segment_ids, starts
     )
     out = out.reshape(tokens, -1) * torch.sigmoid(gate.reshape(tokens, -1))
@@ -222,29 +225,20 @@ def _gated_delta_net(gdn, x, attention_metadata, positions):
     )
     conv = (gdn.conv_q.weight, gdn.conv_k.weight, gdn.conv_v.weight)
     segment_ids, starts = _unpack_attention_metadata(attention_metadata)
-    # The engine's op is its per-token recurrence, forward only; the trainer's kernel solves the same math in chunks
-    # and gives other bytes, so it only carries the gradient.
-    engine = ops.packed_gated_delta_net(
-        torch.cat([q, k, v], dim=-1).detach(),
-        b.detach(),
-        a.detach(),
-        torch.cat(conv).detach(),
-        gdn.A_log.detach().to(torch.bfloat16),
-        gdn.dt_bias.detach().to(torch.bfloat16),
-        starts,
-        q.shape[-1] // key_dim,
-        v.shape[-1] // value_dim,
-        key_dim,
-        value_dim,
+    core = _packed_gdn(
+        q,
+        k,
+        v,
+        a,
+        b,
+        conv,
+        gdn.A_log,
+        gdn.dt_bias,
+        key_head_dim=key_dim,
+        value_head_dim=value_dim,
+        segment_ids=segment_ids,
+        starts=starts,
     )
-    if not torch.is_grad_enabled():
-        core = engine  # a pass without a backward (log-probs) needs only the value
-    else:
-        own = gdn.inner_attention(
-            q, k, v, a, b, *conv, gdn.A_log, gdn.dt_bias,
-            key_head_dim=key_dim, value_head_dim=value_dim, attention_metadata=segment_ids,
-        )  # fmt: skip
-        core = engine + (own - own.detach()).to(engine.dtype)  # the engine's value, the trainer kernel's gradient
     gated = ops.gated_rms_norm(
         core.reshape(-1, value_dim), z.reshape(-1, value_dim), gdn.norm.weight.to(torch.bfloat16), _eps(gdn.norm)
     )
@@ -300,22 +294,3 @@ def _final_norm_forward(norm, gemma, x):
 def _lm_head_forward(lm_head, x):
     out = ops.matmul(x.reshape(-1, x.shape[-1]), lm_head.weight)
     return out.reshape(*x.shape[:-1], out.shape[-1])
-
-
-class _PackedAttention(torch.autograd.Function):
-    """Forward: the engine's attention. Backward: splash attention's gradient at the same inputs."""
-
-    @staticmethod
-    def forward(ctx, q, k, v, segment_ids, starts):
-        ctx.save_for_backward(q, k, v, segment_ids)
-        return ops.packed_causal_attention(q, k, v, starts, q.shape[-1] ** -0.5)  # _check_supported pins this scale
-
-    @staticmethod
-    def backward(ctx, grad):
-        q, k, v, segment_ids = ctx.saved_tensors
-        # splash takes [batch, heads, tokens, dim] and recomputes its own output and logsumexp
-        q4, k4, v4, g4 = (t.transpose(0, 1).unsqueeze(0).contiguous() for t in (q, k, v, grad))
-        seg = segment_ids.unsqueeze(0)
-        out, lse = _splash_forward(q4, k4, v4, seg)
-        dq, dk, dv = _splash_backward(q4, k4, v4, out, lse, g4, seg)
-        return (*(t.squeeze(0).transpose(0, 1) for t in (dq, dk, dv)), None, None)
