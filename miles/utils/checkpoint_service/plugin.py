@@ -16,7 +16,11 @@ from miles.utils.checkpoint_service.manifest import (
     resolve_committed_attempt,
 )
 from miles.utils.checkpoint_service.upload.download import resolve_remote_load
-from miles.utils.checkpoint_service.upload.object_store import is_remote_uri, split_uri
+from miles.utils.checkpoint_service.upload.object_store import (
+    DEFAULT_DOWNLOAD_RANGE_CONCURRENCY,
+    is_remote_uri,
+    split_uri,
+)
 from miles.utils.lora.utils import is_lora_enabled
 from miles.utils.workers.types import ClusterBackend, DeployComponent
 
@@ -53,6 +57,15 @@ class CheckpointServiceConfig(BaseConfig):
     load_download_dir: A[
         str | None,
         Arg(help="Local directory a remote --load (s3:// or gs://) downloads its committed step into."),
+    ] = None
+    load_download_range_concurrency: A[
+        int | None,
+        Arg(
+            help=(
+                "Concurrent byte-range GET streams shared across files when downloading an s3:// --load "
+                f"(default: {DEFAULT_DOWNLOAD_RANGE_CONCURRENCY})."
+            )
+        ),
     ] = None
 
 

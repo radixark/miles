@@ -24,7 +24,11 @@ from megatron.core.utils import get_model_config
 from megatron.training.training import get_model
 
 from miles.backends.megatron_utils.ft.indep_dp import allreduce_grads_and_losses_across_replicas
-from miles.backends.megatron_utils.lm_head import check_model_takes_output_processor, lm_head_forward_kwargs
+from miles.backends.megatron_utils.lm_head import (
+    check_model_takes_output_processor,
+    lm_head_forward_kwargs,
+    tile_mtp_loss,
+)
 from miles.backends.megatron_utils.local_weight_checksum import dump_local_weight_checksums
 from miles.backends.megatron_utils.lora.native import wrap_model_provider_with_lora
 from miles.backends.megatron_utils.optimizer_state_reset import reset_optimizer_states
@@ -35,6 +39,7 @@ from miles.backends.training_utils.metrics.checks import check_grad_norm, check_
 from miles.backends.training_utils.metrics.log_utils import (
     aggregate_forward_results,
     aggregate_train_losses,
+    compute_accumulated_step_id,
     log_train_step,
 )
 from miles.backends.training_utils.model_companion import (
@@ -50,6 +55,7 @@ from miles.utils.bf16_stochastic_rounding import (
     is_bf16_stochastic_rounding_enabled,
     validate_bf16_stochastic_rounding_optimizer,
 )
+from miles.utils.dp_schedule import compute_dynamic_global_batch
 from miles.utils.dumper_utils import DumperMegatronUtil, DumperPhase
 from miles.utils.lora.utils import is_multi_lora_enabled, lora_rollout_enabled
 from miles.utils.memory_utils import clear_memory
@@ -904,6 +910,8 @@ def train(
     if parallel_state.indep_dp.size > 1:
         assert num_steps_per_rollout == 1, "indep_dp is incompatible with num_steps_per_rollout>1 currently"
 
+    train_step_log_function = _load_train_step_log_function(args)
+
     # Run training iterations till done.
     for step_id in range(num_steps_per_rollout):
 
@@ -952,9 +960,25 @@ def train(
 
                     check_mtp_loss(mtp_depth_losses[0])
 
+        # On every rank and every step, since the function may run collectives; the rank that logs the step logs what
+        # it adds.
+        log_function_metrics: dict[str, float] = {}
+        if train_step_log_function is not None:
+            train_step_log_function(
+                rollout_id,
+                step_id,
+                model,
+                optimizer,
+                opt_param_scheduler,
+                num_microbatches[step_id],
+                log_function_metrics,
+            )
+
         # per train step log.
         if (train_step_outcome == TrainStepOutcome.NORMAL) and is_first_replica_megatron_main_rank():
-            accumulated_step_id = rollout_id * num_steps_per_rollout + step_id
+            accumulated_step_id = compute_accumulated_step_id(
+                args, rollout_id=rollout_id, step_id=step_id, num_steps_per_rollout=num_steps_per_rollout
+            )
             role = getattr(
                 model[0], "role", "actor"
             )  # config-access-exempt: upstream model wrappers do not carry Miles actor/critic roles
@@ -970,6 +994,13 @@ def train(
             if not disable_optimizer:
                 for param_group_id, param_group in enumerate(optimizer.param_groups):
                     extra_metrics[f"lr-pg_{param_group_id}"] = opt_param_scheduler.get_lr(param_group)
+            if clash := log_function_metrics.keys() & (
+                loss_dict.keys() | extra_metrics.keys() | {"grad_norm", "step"}
+            ):
+                raise ValueError(
+                    f"--custom-megatron-train-step-log-function-path logged metrics miles logs: {sorted(clash)}"
+                )
+            extra_metrics.update(log_function_metrics)
 
             log_dict = log_train_step(
                 args=args,
@@ -1006,6 +1037,21 @@ def train(
         optimizer.offload_optimizer_state_for_forward()
 
     return train_step_outcome
+
+
+def _load_train_step_log_function(args: TrainerConfig) -> Callable[..., None] | None:
+    if (x := args.custom_megatron_train_step_log_function_path) is None:
+        return None
+    from miles.utils.args.custom_view import compute_custom_function_config
+    from miles.utils.function_registry import load_function
+
+    log_function = load_function(x)
+    fn_args = compute_custom_function_config(args, x)
+
+    def call(rollout_id: int, step_id: int, *operands: object) -> None:
+        log_function(rollout_id, step_id, fn_args, *operands)
+
+    return call
 
 
 def save(
@@ -1103,6 +1149,8 @@ def build_model_and_optimizer(
     model[0].role = role
     if args.log_probs_backend == "fused_lm_head":
         check_model_takes_output_processor(model)
+    if args.enable_mtp_training:
+        tile_mtp_loss(args, model)
     clear_memory()
     return model, optimizer, opt_param_scheduler
 
@@ -1196,12 +1244,17 @@ def load_model_state(
             # the scheduler counts trained samples: a rollout trains whole global batches and trims the rest
             rollout_samples = args.rollout_batch_size * args.n_samples_per_prompt
             if args.use_dynamic_global_batch_size:
-                # one step on the rollout rounded down to the DP size
-                batch_size = get_parallel_state().effective_dp.size
+                # the batch and step count the rollout side trimmed each rollout to
+                batch_size, num_steps = compute_dynamic_global_batch(
+                    num_samples=rollout_samples,
+                    dp_size=get_parallel_state().effective_dp.size,
+                    steps=args.dynamic_global_batch_steps,
+                )
             else:
                 batch_size = args.backend.global_batch_size
+                num_steps = rollout_samples // batch_size
             # an adapter's iteration is its last completed rollout; its run trained from its first rollout on
-            increment = (adapter_iteration + 1 - adapter_first_rollout) * (rollout_samples // batch_size * batch_size)
+            increment = (adapter_iteration + 1 - adapter_first_rollout) * (num_steps * batch_size)
         else:
             increment = iteration * args.backend.global_batch_size
         opt_param_scheduler.step(increment=increment)

@@ -7,7 +7,11 @@ import torch
 from miles.utils.arguments import parse_args_and_get_parser
 
 
-def test_torchtitan_returns_its_parser_after_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("flags", "skip"),
+    [([], False), (["--skip-actor-forward-only", "--use-tis"], True), (["--no-skip-actor-forward-only"], False)],
+)
+def test_torchtitan_returns_its_parser_after_validation(monkeypatch: pytest.MonkeyPatch, flags, skip) -> None:
     """Parser capture must preserve TorchTitan startup and expose backend options."""
     monkeypatch.setattr(torch, "__version__", "2.14.0")
     monkeypatch.setattr(
@@ -19,6 +23,8 @@ def test_torchtitan_returns_its_parser_after_validation(monkeypatch: pytest.Monk
             "torchtitan",
             "--rollout-batch-size",
             "2",
+            "--global-batch-size",
+            "2",
             "--num-rollout",
             "1",
             "--actor-num-gpus-per-node",
@@ -27,10 +33,12 @@ def test_torchtitan_returns_its_parser_after_validation(monkeypatch: pytest.Monk
             "1",
             "--rollout-max-response-len",
             "1024",
+            *flags,
         ],
     )
     args, parser = parse_args_and_get_parser()
 
     assert args.train_backend == "torchtitan"
+    assert args.skip_actor_forward_only is skip
     assert isinstance(parser, ArgumentParser)
     assert parser.parse_args(sys.argv[1:] + ["--titan-model-flavor", "8B"]).titan_model_flavor == "8B"
