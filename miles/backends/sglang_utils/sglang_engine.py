@@ -68,6 +68,7 @@ def compute_engine_launch_cmd(
     engine_info_bootstrap_port: int,
     gated_launch_port: int,
     random_seed: int,
+    update_weights: bool = True,
 ) -> str:
     _assert_launch_gate_served()
 
@@ -89,6 +90,7 @@ def compute_engine_launch_cmd(
         pp_size=pp_size,
         gated_launch_port=gated_launch_port,
         random_seed=random_seed,
+        update_weights=update_weights,
     )
 
     launch_args = {**server_args_dict, "host": server_args_dict["host"].strip("[]")}
@@ -114,6 +116,7 @@ def _compute_server_args(
     pp_size: int,
     gated_launch_port: int,
     random_seed: int,
+    update_weights: bool = True,
 ):
     base_args = args.sglang.base_args
     _gpus_per_engine = num_gpus_per_engine or args.rollout_num_gpus_per_engine
@@ -180,6 +183,7 @@ def _compute_server_args(
     if engine_info_bootstrap_port is not None:
         kwargs["engine_info_bootstrap_port"] = engine_info_bootstrap_port
 
+    lora_requires_pinned = False
     if is_multi_lora_enabled(args):
         kwargs["enable_lora"] = True
         kwargs["max_loras_per_batch"] = args.multi_lora_n_adapters
@@ -188,7 +192,11 @@ def _compute_server_args(
             ["all"] if args.lora_adapter_targets == "all-linear" else args.lora_adapter_targets
         )
     elif lora_rollout_enabled(args):
-        attention_dp = sglang_attention_dp_enabled(attn_dp_size=base_args["attn_dp_size"])
+        effective_attn_dp_size = (sglang_overrides or {}).get("attn_dp_size", base_args["attn_dp_size"])
+        attention_dp = sglang_attention_dp_enabled(attn_dp_size=effective_attn_dp_size) or (
+            update_weights and args.sglang.actor_has_attention_dp(is_enabled=sglang_attention_dp_enabled)
+        )
+        lora_requires_pinned = attention_dp
         kwargs["enable_lora"] = True
         # attention DP serves only pinned adapters (sgl-project/sglang#36389), and SGLang never pins the last slot
         kwargs["max_loras_per_batch"] = 2 if attention_dp else 1
@@ -224,6 +232,15 @@ def _compute_server_args(
     # Last, so a per-group override wins over every args-derived default above.
     if sglang_overrides:
         kwargs.update(sglang_overrides)
+
+    effective_enable_lora = bool(kwargs.get("enable_lora")) or (
+        kwargs.get("enable_lora") is None and bool(kwargs.get("lora_paths"))
+    )
+    if lora_requires_pinned and effective_enable_lora and kwargs["max_loras_per_batch"] < 2:
+        raise ValueError(
+            "LoRA with attention DP requires max_loras_per_batch >= 2 for pinned adapter registration, "
+            f"got {kwargs['max_loras_per_batch']}"
+        )
 
     unused_keys = set(kwargs.keys())
     for name in _record_field_names(ServerArgs):

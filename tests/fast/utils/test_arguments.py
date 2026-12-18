@@ -5563,3 +5563,84 @@ class TestNonGpuWholeHostArgValidation:
         )
         ici_config, _ = parse_args_and_get_parser()
         assert ici_config.update_weight_transfer_mode == "ici"
+
+
+class TestPdWeightUpdateValidation:
+    """Startup fail-loud gates for Disaggregated PD across all three PD configuration paths."""
+
+    @staticmethod
+    def _make_pd_sglang(*, prefill_overrides: dict | None = None, decode_overrides: dict | None = None):
+        from miles.backends.sglang_utils.sglang_api_client import WorkerType
+        from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig, SglangConfig
+
+        return SglangConfig(
+            models=[
+                ModelConfig(
+                    name="default",
+                    model_path=None,
+                    server_groups=[
+                        ServerGroupConfig(
+                            worker_type=WorkerType.PREFILL,
+                            num_gpus_per_engine=4,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides=prefill_overrides or {},
+                        ),
+                        ServerGroupConfig(
+                            worker_type=WorkerType.DECODE,
+                            num_gpus_per_engine=8,
+                            pp_size=1,
+                            needs_offload=False,
+                            overrides=decode_overrides or {},
+                        ),
+                    ],
+                    update_weights=True,
+                )
+            ],
+            base_args={"moe_runner_backend": "auto", "moe_a2a_backend": "none", "quantization": None},
+        )
+
+    @staticmethod
+    def _ns(**overrides):
+        base = dict(
+            prefill_num_servers=None,
+            rollout_external_router_pd=False,
+            rollout_routed_expert_format=None,
+            update_weight_transfer_mode="broadcast_packed",
+            hf_checkpoint=None,
+        )
+        base.update(overrides)
+        return argparse.Namespace(**base)
+
+    def test_is_pd_disaggregation_enabled_detects_all_three_config_paths(self) -> None:
+        from miles.utils.arguments import is_pd_disaggregation_enabled
+
+        assert not is_pd_disaggregation_enabled(self._ns())
+        assert is_pd_disaggregation_enabled(self._ns(prefill_num_servers=1))
+        assert is_pd_disaggregation_enabled(self._ns(rollout_external_router_pd=True))
+        assert is_pd_disaggregation_enabled(self._ns(), sglang=self._make_pd_sglang())
+
+    @pytest.mark.parametrize("mode", ["p2p", "disk-delta", "tpu-sync", "ici", "http-lora"])
+    def test_unsupported_transfer_modes_with_pd_sglang_config_fail_loud(self, mode: str) -> None:
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        with pytest.raises(AssertionError):
+            _check_pd_weight_update_args(self._ns(update_weight_transfer_mode=mode), sglang=self._make_pd_sglang())
+
+    def test_heterogeneous_fp8_moe_scale_formats_fail_loud_in_pd(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from miles.backends.megatron_utils import sglang as megatron_sglang_module
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(megatron_sglang_module, "should_deepgemm_weight_requant_ue8m0", lambda **_kw: True)
+        sglang = self._make_pd_sglang(
+            prefill_overrides={"quantization": "fp8", "moe_runner_backend": "deep_gemm"},
+            decode_overrides={"quantization": "fp8", "moe_runner_backend": "auto"},
+        )
+        with pytest.raises(AssertionError, match="Heterogeneous FP8 MoE scale formats"):
+            _check_pd_weight_update_args(self._ns(), sglang=sglang)
+
+    def test_bf16_broadcast_packed_with_pd_passes(self) -> None:
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        _check_pd_weight_update_args(self._ns(), sglang=self._make_pd_sglang())
