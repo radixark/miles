@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from miles.backends.megatron_utils.megatron_config import ACTOR_ROLE, compute_trainer_checkpoint_dir
 from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER, validate_hf_export_dirs
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,10 @@ class EvalDispatcher:
                     await self.rollout_manager.report_eval_skip(rollout_id, "export_failed")
                     return
                 hf_dir = self.args.save_hf.format(rollout_id=rollout_id)
+                # Named trainers publish under their own directory, even with a single policy.
+                [actor] = [t for t in self.args.raw_megatron.trainers if t.role == ACTOR_ROLE]
+                if actor.model_id is not None:
+                    hf_dir = compute_trainer_checkpoint_dir(base_dir=hf_dir, trainer_id=actor.trainer_id)
             else:
                 try:
                     if self.args.eval_hf_dir is None:

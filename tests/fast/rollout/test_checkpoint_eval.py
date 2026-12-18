@@ -414,7 +414,10 @@ def dispatcher_env():
 
 
 def make_dispatcher(eval_dispatch, manager, actor_model, **arg_overrides):
+    from miles.backends.megatron_utils.megatron_config import resolve_megatron_config
+
     dispatcher_defaults = dict(
+        raw_megatron=resolve_megatron_config(Namespace(megatron_config=None, use_critic=False), base_args={}),
         eval_uses_snapshots=True,
         check_weight_update_replay_dir=None,
         eval_hf_dir="/dev/shm/eval_hf",
@@ -543,6 +546,35 @@ async def test_dispatcher_reuse_mode_uses_save_hf(dispatcher_env):
     assert actor_model.exports == []  # no extra export in reuse mode
     assert manager.eval_calls[0][:2] == (10, "/ckpt/hf/10")
     assert manager.marker_flags == [True]  # reused checkpoints still need their marker
+
+
+async def test_reuse_reads_the_named_actor_snapshot_even_if_the_root_has_a_stale_marker(dispatcher_env, tmp_path):
+    from tests.fast.fixtures.megatron_config_fixtures import write_megatron_config_trainers
+
+    from miles.backends.megatron_utils.megatron_config import resolve_megatron_config
+
+    path = write_megatron_config_trainers(tmp_path, [{"model_id": "policy", "trainer_id": "named"}])
+    config = resolve_megatron_config(Namespace(megatron_config=path, use_critic=False), base_args={})
+    manager = FakeManagerActor()
+    dispatcher, _ = make_dispatcher(
+        dispatcher_env,
+        manager,
+        FakeActorModel(),
+        eval_hf_dir=None,
+        save_hf=str(tmp_path / "step_{rollout_id}"),
+        raw_megatron=config,
+    )
+    root = tmp_path / "step_3"
+    target = root / "trainers/named"
+    target.mkdir(parents=True)
+    (root / ".complete").touch()
+    (target / ".complete").touch()
+    dispatcher.record_periodic_export(3, True)
+    await dispatcher.dispatch(3)
+    manager.finish()
+    await dispatcher.drain()
+    assert manager.eval_calls[0][:2] == (3, str(target))
+    assert manager.marker_flags == [True]
 
 
 async def test_reuse_skips_failed_or_missing_exports_even_with_an_old_marker(dispatcher_env, tmp_path):
