@@ -155,7 +155,9 @@ jobs:
     uses: ./.github/workflows/_build-pr-ci-image.yml
     with:
       arch: rocm10-mi35x
-    secrets: inherit
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   resolve-ci-image:
     needs: [resolve-ci-policy, docker-build-rocm10-mi35x]

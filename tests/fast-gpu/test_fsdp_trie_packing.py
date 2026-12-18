@@ -43,7 +43,8 @@ from miles.backends.fsdp_utils.adaptations.trie_attention import (
 from miles.backends.fsdp_utils.adaptations.trie_gather import gather_rows, trie_chains
 from miles.backends.training_utils.data import context_parallel
 from miles.backends.training_utils.data import rollout as data_utils
-from miles.backends.training_utils.data.trie_packing import build_trie_layout, pack_trie_bins
+from miles.backends.training_utils.data.trie_packing import build_trie_layout
+from miles.utils.trie_packing import pack_trie_bins
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 

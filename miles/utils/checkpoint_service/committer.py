@@ -7,23 +7,25 @@ engine-weights steps wait for it. A failed engine weights export commits the ste
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import secrets
-import shutil
 from argparse import Namespace
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
-from miles.backends.training_utils.weight_update.weights_export import WeightsExport
+from miles.backends.training_utils.weight_update.weights_export import (
+    ENGINE_WEIGHTS_DIRNAME,
+    WeightsExport,
+    finish_engine_weights_export,
+    prepare_engine_weights_dir,
+)
 from miles.ray.checkpointer import SAVE_OWNER_FILE, CheckpointerContext, is_last_rollout
 from miles.ray.train.group import RETRY_MAX_ATTEMPTS
 from miles.utils.checkpoint_service import retention as checkpoint_retention
 from miles.utils.checkpoint_service.manifest import (
-    ENGINE_WEIGHTS_DIRNAME,
     MANIFEST_DIRNAME,
     commit_step,
     committed_steps,
@@ -35,14 +37,12 @@ from miles.utils.checkpoint_service.manifest import (
 )
 from miles.utils.checkpoint_service.upload.uploader import UploadStoppedRunError, create_uploader
 from miles.utils.file_utils import atomic_write_text
-from miles.utils.hf_utils.metadata_files import copy_hf_metadata_files
 from miles.utils.misc import should_run_periodic_action
 
 if TYPE_CHECKING:
     from miles.utils.checkpoint_service.plugin import CheckpointServiceConfig
 
 logger = logging.getLogger(__name__)
-_SAFETENSORS_INDEX = "model.safetensors.index.json"
 
 
 class UploadDrainError(RuntimeError):
@@ -169,7 +169,7 @@ class CheckpointCommitter:
         self._last_export_started_step = rollout_id
         weights_dir = self._engine_weights_dir(pending)
         try:
-            await asyncio.to_thread(_create_engine_weights_dir, weights_dir, hf_checkpoint=self._args.hf_checkpoint)
+            await asyncio.to_thread(prepare_engine_weights_dir, weights_dir, hf_checkpoint=self._args.hf_checkpoint)
         except Exception as error:
             logger.exception(f"checkpoint: the engine weights export of rollout {rollout_id} could not start")
             self._export_start_failure = WeightsExport(state="failed", files={}, error=repr(error))
@@ -338,26 +338,16 @@ class CheckpointCommitter:
 
     def _engine_weights_manifest_section(self, pending: _PendingStep, export: WeightsExport | None) -> dict[str, Any]:
         """The manifest's ``model`` section; a failed export's partial files are removed."""
-        weights_dir = self._engine_weights_dir(pending)
-        error = "no export ran" if export is None else export.error
-        if export is not None and export.state == "saved" and not export.files:
-            error = "the export wrote no files"
-        elif export is not None and export.state == "saved":
-            try:
-                _write_safetensors_index(weights_dir, weight_map=export.files)
-            except OSError as index_error:
-                error = repr(index_error)
-            else:
-                error = None
+        error = finish_engine_weights_export(self._engine_weights_dir(pending), export)
         if error is not None:
             logger.error(
                 f"checkpoint: the engine weights export of rollout {pending.rollout_id} failed ({error}); the step "
                 "is committed without its engine weights"
             )
-            shutil.rmtree(weights_dir, ignore_errors=True)
         return {
             "engine_weights": "saved" if error is None else "failed",
             "error": error,
+            "format": self._args.save_engine_weights_format,
             "hf_checkpoint": self._args.hf_checkpoint,
             "weights_dir": ENGINE_WEIGHTS_DIRNAME,
             # engines quantizing on load need the same --quantization
@@ -436,19 +426,6 @@ class CheckpointCommitter:
 
     def _is_milestone(self, rollout_id: int) -> bool:
         return should_run_periodic_action(rollout_id, self._args.keep_checkpoint_every)
-
-
-def _create_engine_weights_dir(weights_dir: Path, *, hf_checkpoint: str) -> None:
-    """Copy the HF config and tokenizer so an engine can start from the directory; the exported weights keep the
-    checkpoint's format."""
-    weights_dir.mkdir(parents=True)
-    copy_hf_metadata_files(hf_checkpoint, weights_dir)
-
-
-def _write_safetensors_index(weights_dir: Path, *, weight_map: dict[str, str]) -> None:
-    total_size = sum((weights_dir / file).stat().st_size for file in set(weight_map.values()))
-    index = {"metadata": {"total_size": total_size}, "weight_map": dict(sorted(weight_map.items()))}
-    atomic_write_text(weights_dir / _SAFETENSORS_INDEX, json.dumps(index, indent=2))
 
 
 def _refuse_rewriting_committed_steps(args: Namespace) -> None:

@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -9,6 +10,7 @@ from miles.ray.rollout.rollout_executor import RolloutExecutor
 from miles.rollout.session.types import SessionServerInstance
 from miles.utils.args.component_rollout import InferenceRuntimeImmutState, InferenceRuntimeMutState
 from miles.utils.init_once import InitOnce, InitState
+from miles.utils.tracking_utils import tracking
 
 pytestmark = pytest.mark.asyncio
 
@@ -136,6 +138,66 @@ async def test_disposing_an_executor_that_never_initialized_is_a_no_op() -> None
     await executor.dispose()
 
     assert executor._init_once.state is InitState.NOT_INITED
+
+
+async def test_dispose_during_discovery_prevents_starting_tracking(monkeypatch: pytest.MonkeyPatch) -> None:
+    executor = _fresh_executor()
+
+    async def resolve_router(*args, **kwargs):
+        await executor.dispose()
+        return {}
+
+    # Exercise finish_tracking with no writers, before init_tracking has run.
+    monkeypatch.setattr(tracking, "_manager", tracking.TrackingManager({}))
+    monkeypatch.setattr(executor_module, "resolve_router_addrs", resolve_router)
+    init_tracking = MagicMock(side_effect=AssertionError("starting tracking after disposal"))
+    monkeypatch.setattr(executor_module, "init_tracking", init_tracking)
+
+    with pytest.raises(RuntimeError, match="disposed"):
+        await executor.init()
+
+    init_tracking.assert_not_called()
+    assert await executor.get_init_state() == InitState.INIT_FAILED.value
+
+
+async def test_dispose_during_store_setup_stops_rollout_initialization(monkeypatch: pytest.MonkeyPatch) -> None:
+    executor = _fresh_executor()
+    executor.args.starts_inference_engines = False
+    loop = asyncio.get_running_loop()
+
+    def setup(*args, **kwargs):
+        # The driver can dispose this worker while its init RPC is still running.
+        asyncio.run_coroutine_threadsafe(executor.dispose(), loop).result(timeout=5)
+
+    finish_tracking = MagicMock()
+    monkeypatch.setattr(executor_module, "init_tracking", MagicMock())
+    monkeypatch.setattr(executor_module, "finish_tracking", finish_tracking)
+    monkeypatch.setattr(executor_module.object_store, "init_instance", setup)
+    load = MagicMock(side_effect=AssertionError("loading the data source after disposal"))
+    monkeypatch.setattr(executor_module, "load_function", load)
+
+    with pytest.raises(RuntimeError, match="disposed"):
+        await executor.init()
+
+    await executor.dispose()
+    finish_tracking.assert_called_once_with()
+    load.assert_not_called()
+    assert await executor.get_init_state() == InitState.INIT_FAILED.value
+
+
+async def test_disposing_an_initialized_executor_finishes_its_tracking_writers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its W&B writer uploads in the background, so rows it has not sent are lost when the driver kills the actor."""
+    executor = _fresh_executor()
+    with executor._init_once.guarding():
+        pass
+    finished = []
+    monkeypatch.setattr(executor_module, "finish_tracking", lambda: finished.append(True))
+
+    await executor.dispose()
+
+    assert finished == [True]
 
 
 async def test_disposing_an_executor_whose_init_failed_still_sweeps_the_output_store(

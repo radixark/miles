@@ -8,16 +8,11 @@ import torch
 
 from miles.backends.training_utils.data import context_parallel
 from miles.backends.training_utils.data import rollout as data_utils
-from miles.backends.training_utils.data.trie_batch import (
-    TRIE_ROW_KEYS,
-    schedule_trie_micro_batches,
-    trie_row_layout,
-    trie_sample_fields,
-)
+from miles.backends.training_utils.data.trie_batch import trie_sample_fields
 from miles.backends.training_utils.data.trie_packing import pack_trie_row, trie_packing_keys
-from miles.ray.rollout.train_data_conversion import _step_block_partitions
+from miles.ray.rollout.train_data_conversion import split_train_data_by_dp
 from miles.utils.arguments import validate_trie_packing_args
-from miles.utils.output_store.plan import RoutedExpertsSegments
+from miles.utils.dp_schedule import TrainParallelConfig
 
 
 def _rollout(seed: int, num_prompts: int = 2, group_size: int = 3) -> dict:
@@ -123,72 +118,6 @@ def test_a_sample_without_a_prompt_token_is_refused():
         pack_trie_row([[5, 6, 7]], [3], pad_multiple=1)
 
 
-class _PeerMax:
-    """``all_reduce(MAX)`` against one DP peer that packed ``peer_counts`` tries per step."""
-
-    def __init__(self, peer_counts):
-        self.peer_counts = peer_counts
-
-    def all_reduce(self, tensor, group, op):
-        tensor.copy_(torch.maximum(tensor, torch.tensor(self.peer_counts, dtype=tensor.dtype)))
-
-
-def _schedule(monkeypatch, rollout, *, peer_counts, num_steps=1, max_tokens=10_000):
-    monkeypatch.setattr(data_utils.current_platform, "current_device", lambda: torch.device("cpu"))
-    monkeypatch.setattr(data_utils.GeneralPGUtil, "create", lambda group: _PeerMax(peer_counts))
-    return schedule_trie_micro_batches(
-        rollout,
-        num_steps=num_steps,
-        num_local_gbs=len(rollout["tokens"]) // num_steps,
-        max_tokens_per_gpu=max_tokens,
-        dp_group=None,
-    )
-
-
-def _row_sizes(rollout: dict, micro_batches: list[list[int]]) -> list[int]:
-    """The tokens of each micro-batch's trie row, as ``get_batch`` lays it out."""
-    return [
-        trie_row_layout(
-            {key: [rollout[key][i] for i in rows] for key in TRIE_ROW_KEYS if key in rollout}, pad_multiple=1
-        ).num_tokens
-        for rows in micro_batches
-    ]
-
-
-def test_a_step_packs_into_tries_within_the_token_budget(monkeypatch):
-    rollout = _rollout(4, num_prompts=4)
-    budget = max(rollout["total_lengths"]) + 10
-    micro_batches, counts = _schedule(monkeypatch, rollout, peer_counts=[0], max_tokens=budget)
-
-    assert counts == [len(micro_batches)] and len(micro_batches) > 1
-    assert sorted(i for micro_batch in micro_batches for i in micro_batch) == list(range(len(rollout["tokens"])))
-    assert max(_row_sizes(rollout, micro_batches)) <= budget
-
-
-def test_tries_split_to_match_a_dp_peer_with_more_micro_batches(monkeypatch):
-    rollout = _rollout(5, num_prompts=2)
-    micro_batches, counts = _schedule(monkeypatch, rollout, peer_counts=[4])
-
-    assert counts == [4] and len(micro_batches) == 4
-    assert sorted(i for micro_batch in micro_batches for i in micro_batch) == list(range(len(rollout["tokens"])))
-
-
-def test_each_step_keeps_its_samples_but_hands_each_rank_a_contiguous_block():
-    num_samples, dp_size, global_batch_size = 21, 2, 8
-    blocks = _step_block_partitions(num_samples, dp_size=dp_size, global_batch_size=global_batch_size)
-    strided = [list(range(rank, num_samples, dp_size)) for rank in range(dp_size)]
-    local = global_batch_size // dp_size
-
-    for step in range(num_samples // global_batch_size):
-        window = slice(step * local, (step + 1) * local)
-        assert sorted(i for rank in blocks for i in rank[window]) == sorted(
-            i for rank in strided for i in rank[window]
-        )
-        for rank in blocks:
-            assert rank[window] == list(range(rank[window][0], rank[window][0] + local))
-    assert sorted(i for rank in blocks for i in rank) == list(range(num_samples))
-
-
 def _trie_args(**overrides):
     values = dict(
         train_backend="fsdp",
@@ -201,14 +130,22 @@ def _trie_args(**overrides):
         use_dynamic_batch_size=True,
         max_tokens_per_gpu=8192,
         balance_data=False,
+        balance_by_flops=False,
         use_rollout_routing_replay=False,
         use_output_store=False,
+        trie_packing=True,
+        data_pad_size_multiplier=4,
+        allow_partial_train_step=False,
+        sample_without_loss_has_no_gradient=False,
+        enable_sample_ownership_checker=False,
+        score_untrained_samples=False,
+        zero_advantage_has_no_gradient=False,
     )
     return SimpleNamespace(**(values | overrides))
 
 
 def test_trie_packing_accepts_a_supported_run():
-    validate_trie_packing_args(_trie_args())
+    validate_trie_packing_args(_trie_args(balance_data=True))
 
 
 @pytest.mark.parametrize(
@@ -220,7 +157,8 @@ def test_trie_packing_accepts_a_supported_run():
         ({"multimodal_keys": {"image": "images"}}, "--multimodal-keys"),
         ({"loss_type": "custom_loss"}, "custom_loss"),
         ({"use_dynamic_batch_size": False}, "--use-dynamic-batch-size"),
-        ({"balance_data": True}, "--balance-data"),
+        ({"use_rollout_routing_replay": True, "use_output_store": True}, "--use-output-store"),
+        ({"balance_by_flops": True}, "--balance-by-flops"),
     ],
 )
 def test_trie_packing_refuses_what_it_does_not_implement(override, message):
@@ -228,30 +166,83 @@ def test_trie_packing_refuses_what_it_does_not_implement(override, message):
         validate_trie_packing_args(_trie_args(**override))
 
 
-def test_the_token_budget_holds_for_samples_whose_routing_differs(monkeypatch):
-    """Samples their rollouts routed apart share no token; the schedule must not count those tokens as shared."""
-    rng = random.Random(0)
-    shared = torch.tensor([rng.randrange(1, 50) for _ in range(30)])
-    tokens = [shared] * 8
-    routed_experts = [torch.full((len(shared) - 1, 2, 2), sample) for sample in range(8)]
-    rollout = {
-        "tokens": tokens,
-        "total_lengths": [len(sample) for sample in tokens],
-        "response_lengths": [3] * len(tokens),
-        "loss_masks": [torch.ones(3, dtype=torch.int)] * len(tokens),
-        "rollout_routed_experts": routed_experts,
-    }
-    rollout.update(trie_sample_fields(rollout))  # as get_data_iterator does
-    assert rollout["trie_packing_keys"] == trie_packing_keys(tokens, routed_experts=routed_experts)
-    budget = 3 * len(shared)
-    micro_batches, _ = _schedule(monkeypatch, rollout, peer_counts=[0], max_tokens=budget)
-
-    assert max(_row_sizes(rollout, micro_batches)) <= budget
+def _shards(tokens, *, dp=2, masks=None, columns=None, **overrides):
+    args = _trie_args(**({"global_batch_size": len(tokens), "max_tokens_per_gpu": 7} | overrides))
+    parallel = TrainParallelConfig(
+        dp_size=dp,
+        cp_size=1,
+        vpp_size=1,
+        microbatch_group_size_per_vp_stage=None,
+        independent_dp=False,
+        supports_precomputed_schedule=True,
+    )
+    data = {"tokens": tokens, "rollout_ids": list(range(len(tokens)))}
+    data.update(columns or {})
+    if masks is not None:
+        data["loss_masks"] = masks
+    return split_train_data_by_dp(args, data, parallel)
 
 
-def test_text_samples_pack_on_tokens_without_inline_routing_rows():
-    """Without routing replay, or with its rows in the output store (read per micro-batch), samples pack on tokens."""
-    rollout = _rollout(4, num_prompts=2)
-    assert trie_sample_fields(rollout) == {}
-    segments = [RoutedExpertsSegments() for _ in rollout["tokens"]]
-    assert trie_sample_fields(rollout | {"rollout_routed_experts": segments}) == {}
+@pytest.mark.parametrize("balance", [False, True])
+def test_global_packing_groups_interleaved_prefixes_within_each_step(balance):
+    tokens = [[1, 2, 3], [4, 5, 6], [1, 2, 7], [4, 5, 8]] * 2
+    shards = _shards(tokens, global_batch_size=4, balance_data=balance)
+    for shard in shards:
+        assert shard["num_microbatches"] == [1, 1]
+        assert shard["micro_batch_indices"] == [[0, 1], [2, 3]]
+    for step in range(2):
+        rows = [shard["partition"][2 * step : 2 * step + 2] for shard in shards]
+        assert sorted(rows) == [[i, i + 2] for i in (4 * step, 4 * step + 1)]
+
+
+def test_padding_limits_the_budget_for_training_and_scoring():
+    tokens = [[1, 2, i] for i in range(8)]
+    shards = _shards(
+        tokens,
+        dp=1,
+        masks=[[1]] * 4 + [[0]] * 4,
+        sample_without_loss_has_no_gradient=True,
+        score_untrained_samples=True,
+    )
+    (shard,) = shards
+    assert shard["num_microbatches"] == [2]
+    assert shard["num_score_only_microbatches"] == 2
+    for batch in shard["micro_batch_indices"]:
+        layout = pack_trie_row([shard["tokens"][i] for i in batch], [1] * len(batch), pad_multiple=4)
+        assert layout.num_tokens == 4
+    assert shard["partition"] == list(range(8))
+
+
+def test_padding_cannot_push_a_single_sample_over_budget():
+    with pytest.raises(ValueError, match="usable width 4"):
+        _shards([[1, 2, 3, 4, 5]], dp=1)
+
+
+def test_dp_alignment_splits_a_single_trie():
+    shards = _shards([[1, 2, i] for i in range(4)], max_tokens_per_gpu=8, balance_data=True)
+    assert sorted(i for shard in shards for i in shard["partition"]) == list(range(4))
+    assert all(shard["micro_batch_indices"] == [[0, 1]] for shard in shards)
+
+
+def test_balance_data_weighs_distinct_tokens():
+    tokens = [[n] * n for n in [8, 7, 6, 6, 5]]
+    shards = _shards(tokens, balance_data=True, max_tokens_per_gpu=8)
+    for shard in shards:
+        assert shard["num_microbatches"] == [2]
+        assert sum({len(row) for row in shard["tokens"]}) == 13
+
+
+def test_trie_packing_refuses_a_training_side_schedule():
+    with pytest.raises(ValueError, match="precomputed DP schedule"):
+        split_train_data_by_dp(_trie_args(), {}, None)
+
+
+def test_the_token_budget_holds_for_samples_whose_routing_differs():
+    tokens = [[1, 2, 3, 4]] * 4
+    experts = [torch.full((3, 2, 2), i, dtype=torch.int32) for i in (0, 1, 0, 1)]
+    shards = _shards(tokens, columns={"rollout_routed_experts": [row.numpy() for row in experts]})
+    assert sorted(shard["partition"] for shard in shards) == [[0, 2], [1, 3]]
+    rollout = {"tokens": list(map(torch.tensor, tokens)), "rollout_routed_experts": experts}
+    keys = trie_sample_fields(rollout)["trie_packing_keys"]
+    assert keys == trie_packing_keys(rollout["tokens"], routed_experts=experts)
+    assert keys[0] == keys[2] != keys[1]

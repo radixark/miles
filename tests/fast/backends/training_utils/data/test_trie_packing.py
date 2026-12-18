@@ -8,11 +8,11 @@ from tests.fast.backends.training_utils.reference_trie_attention import referenc
 
 from miles.backends.training_utils.data.trie_packing import (
     build_trie_layout,
-    pack_trie_bins,
     trie_packing_keys,
     trie_replay_rows,
 )
 from miles.utils.token_trie_builder import TokenTrieBuilder
+from miles.utils.trie_packing import pack_trie_bins
 
 
 def _samples(seed: int) -> list[list[int]]:

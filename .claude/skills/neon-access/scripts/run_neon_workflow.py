@@ -150,9 +150,9 @@ def main(argv=None):
 
     _run(["gh", "auth", "status"], capture=False)
     actor = _gh_api("user")["login"]
-    permission = _gh_api(f"repos/{REPOSITORY}/collaborators/{actor}/permission")["permission"]
-    if permission not in {"write", "admin"}:
-        raise SystemExit(f"GitHub user {actor} has {permission!r}, not write/admin permission")
+    role = _gh_api(f"repos/{REPOSITORY}/collaborators/{actor}/permission")["role_name"]
+    if role not in {"maintain", "admin"}:
+        raise SystemExit(f"GitHub user {actor} has role {role!r}, not maintain/admin")
 
     repository = _gh_api(f"repos/{REPOSITORY}")
     with tempfile.TemporaryDirectory(prefix="miles-neon-access-") as temp_name:
