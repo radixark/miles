@@ -174,21 +174,25 @@ def _hf_weights_on_device(
     state = {
         k: v for part in trainer.model_parts for k, v in part.state_dict().items() if not lora_names.is_adapter_key(k)
     }
+
+    def is_expert(key):
+        return _GROUPED_EXPERTS in key and not key.endswith(".routed_experts.output_postprocess.weight")
+
     if not gather_fsdp:
         if trainer.parallelism.get_optional_mesh("pp") is not None:
             raise NotImplementedError("local FSDP weight export does not support PP yet")
         device = current_platform.current_device()
-        dense = {k: _on_device(v, device) for k, v in state.items() if _GROUPED_EXPERTS not in k}
+        dense = {k: _on_device(v, device) for k, v in state.items() if not is_expert(k)}
         yield from sorted(sd_adapter.to_hf(dense).items())
-        for key in sorted(k for k in state if _GROUPED_EXPERTS in k):
+        for key in sorted(k for k in state if is_expert(k)):
             yield from sorted(sd_adapter.to_hf({key: _on_device(state[key], device)}).items())
         return
     layout = _StageLayout.from_trainer(trainer, complete_across_pp=complete_across_pp)
 
-    dense = {k: v for k, v in state.items() if _GROUPED_EXPERTS not in k}
+    dense = {k: v for k, v in state.items() if not is_expert(k)}
     yield from layout.stream(sd_adapter.to_hf(dense))
 
-    mine = sorted(k for k in state if _GROUPED_EXPERTS in k)
+    mine = sorted(k for k in state if is_expert(k))
     if local_experts:
         assert (
             engine_size is not None and engine_dtypes is not None
@@ -204,7 +208,7 @@ def _hf_weights_on_device(
 def _local_experts(
     sd_adapter, state, keys: list[str], *, engine_size: int, engine_dtypes: Mapping[str, torch.dtype]
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """This rank's experts as whole HF tensors on its device, grouped for GPT-OSS or named by global expert id.
+    """This rank's experts as whole HF tensors on its device, grouped for GPT-OSS and Muse Spark or named by global expert id.
 
     Trainer rank i feeds TP rank i % k of an engine of k = ``engine_size`` devices (ICI pairs engine slice rank d with
     trainer rank (d - trainer ranks) % trainer ranks), which loads only EP shard i % k of k. So rank i must hold
@@ -215,7 +219,7 @@ def _local_experts(
     if adapter_splits_experts_per_rank(sd_adapter):
         yield from _split_local_experts(sd_adapter, state, keys, device=device, rank=rank, world=world)
         return
-    fused = type(sd_adapter).__name__ == "GptOssStateDictAdapter"
+    fused = type(sd_adapter).__name__ in {"GptOssStateDictAdapter", "SparkAdapter"}
     expert_name = _FUSED_EXPERT_NAME if fused else _GROUPED_EXPERT_NAME
     # the adapter's cost is per call, not per tensor, so keys of one torchtitan layout convert together
     keys_by_layout: dict[tuple[int, int], list[str]] = {}
@@ -282,7 +286,7 @@ def _grouped_experts(
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Send whole experts from the shard owned by the paired engine rank.
 
-    GPT-OSS loads the HF tensors directly, including biases and interleaved gate/up rows. Qwen's grouped
+    GPT-OSS and Muse Spark load local expert stacks directly. Qwen's grouped
     loader indexes all experts, so send its local slice under per-expert names with global ids instead.
     """
     for name, grouped in converted.items():
