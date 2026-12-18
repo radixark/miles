@@ -712,8 +712,10 @@ class TestHeterogeneousPdP2PRegressions:
             ({"attn_cp_size": 2}, {"attn_cp_size": 1}),
             ({"moe_dp_size": 2}, {"moe_dp_size": 1}),
             ({"mm_enable_dp_encoder": True}, {"mm_enable_dp_encoder": False}),
+            ({"enable_shared_experts_attn_tp": True}, {"enable_shared_experts_attn_tp": False}),
+            ({"shared_experts_tp_size": 1}, {"shared_experts_tp_size": 2}),
+            ({"dcp_replicate_q_proj": True}, {"dcp_replicate_q_proj": False}),
         ],
-        ids=["attn_cp_size", "moe_dp_size", "mm_enable_dp_encoder"],
     )
     def test_equal_gpu_counts_with_different_layout_fields_split_into_separate_layouts(
         self,
@@ -786,10 +788,16 @@ class TestHeterogeneousPdP2PRegressions:
         assert not protocol.is_sender
         assert protocol._model_replicas_by_runner_key == {}
 
+    def test_pipeline_parallel_engine_is_rejected_before_replica_creation(self, p2p_sender, make_rollout_api):
+        engine = make_rollout_api("external", gpu_count=2, speculative_args={"pp_size": 2})
+        with pytest.raises(NotImplementedError, match="pipeline parallelism"):
+            p2p_sender.connect(p2p_sender.make_protocol(), [engine])
+        assert not p2p_sender.replicas_created
+
     def test_distributed_layout_discovery_broadcasts_server_info_and_errors_without_deadlock(
         self, p2p_sender: Any, make_rollout_api: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Rank 0 broadcasts raw /server_info and errored indices so non-zero ranks make zero /server_info calls,
+        """Rank 0 broadcasts replica settings and errored indices so non-zero ranks make zero /server_info calls,
         and a non-FT rank 0 exception is broadcast so non-zero ranks fail fast instead of deadlocking."""
         from types import SimpleNamespace
 

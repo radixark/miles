@@ -80,6 +80,9 @@ def _get_shard_layout_server_args(server_args: ServerArgs) -> dict[str, object]:
         "enable_dp_lm_head",
         "moe_dense_tp_size",
         "dcp_size",
+        "dcp_replicate_q_proj",
+        "enable_shared_experts_attn_tp",
+        "shared_experts_tp_size",
         "mm_enable_dp_encoder",
         # MoE structure: expert count, shared-expert fusion and its sharding
         "moe_a2a_backend",
@@ -118,6 +121,8 @@ def compute_engine_layout_key(server_args: ServerArgs, gpu_count: int) -> tuple[
         "speculative_draft_model_path": server_args.speculative_draft_model_path,
         "enable_multi_layer_eagle": server_args.enable_multi_layer_eagle,
     }
+    if server_args.pp_size != 1:
+        raise NotImplementedError("Rollout pipeline parallelism is not tested yet.")
     return tuple(sorted(fields.items()))
 
 
