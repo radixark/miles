@@ -26,6 +26,7 @@ def _reference(x: torch.Tensor, block: tuple[int, int], sym: bool) -> tuple[torc
         codes = torch.round(blocks / scale)
     else:
         low, high = blocks.aminmax(dim=2, keepdim=True)
+        low, high = low.clamp(max=0), high.clamp(min=0)
         scale = ((high - low) * (1 / 15)).clamp(min=1e-5)
         zero = (-torch.round(low / scale)).clamp(0, 15)
         codes = (torch.round(blocks / scale) + zero).clamp(0, 15)
@@ -41,6 +42,8 @@ def test_fake_int4_quant_matches_reference(block, sym, dtype):
     rows, cols = 3 * block[0], 11 * block[1]
     x = torch.randn(rows, cols, device="cuda", dtype=dtype) * torch.logspace(-3, 3, cols, device="cuda").to(dtype)
     x[: block[0], : block[1]] = 0
+    single_signed = torch.linspace(1, 2, block[0] * block[1], device="cuda").reshape(block)
+    x[: block[0], block[1] : 2 * block[1]], x[: block[0], 2 * block[1] : 3 * block[1]] = single_signed, -single_signed
     # max == -min here puts max / scale and the zero point both at 7.5, which round up to 8 each
     x[-1, -1], x[-block[0], -block[1]] = 10240, -10240
     out, scale, zero = fake_int4_quant_cuda.fake_int4_quant_cuda(x, block, sym)

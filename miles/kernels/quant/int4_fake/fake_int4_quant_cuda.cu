@@ -80,8 +80,8 @@ void int4_quant_1x32_kernel(
 
             val = rintf(val / scale);
         } else {
-            float block_min = warpReduceMin(val);
-            float block_max = warpReduceMax(val);
+            float block_min = fminf(warpReduceMin(val), 0.0f);
+            float block_max = fmaxf(warpReduceMax(val), 0.0f);
 
             scale = fmaxf((block_max - block_min) * ASYM_CONS, 1e-5f);
             zero = fminf(fmaxf(-rintf(block_min / scale), 0.0f), 15.0f);
@@ -146,8 +146,8 @@ void int4_quant_32x1_kernel(
 
             val = rintf(val / scale);
         } else {
-            float block_min = warpReduceMin(val);
-            float block_max = warpReduceMax(val);
+            float block_min = fminf(warpReduceMin(val), 0.0f);
+            float block_max = fmaxf(warpReduceMax(val), 0.0f);
 
             scale = fmaxf((block_max - block_min) * ASYM_CONS, 1e-5f);
             zero = fminf(fmaxf(-rintf(block_min / scale), 0.0f), 15.0f);
@@ -223,8 +223,8 @@ __global__ void int4_quant_common_kernel(
             float block_max = warpReduceMax(local_max);
             scale = fmaxf(block_max * SYM_CONS, 1e-5f);
         } else {
-            float block_max = warpReduceMax(local_max);
-            float block_min = warpReduceMin(local_min);
+            float block_max = fmaxf(warpReduceMax(local_max), 0.0f);
+            float block_min = fminf(warpReduceMin(local_min), 0.0f);
             scale = fmaxf((block_max - block_min) * ASYM_CONS, 1e-5f);
             zero = fminf(fmaxf(-rintf(block_min / scale), 0.0f), 15.0f);
         }
