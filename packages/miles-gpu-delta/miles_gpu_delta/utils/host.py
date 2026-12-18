@@ -121,6 +121,28 @@ def _is_live(namespace):
     return False
 
 
+@contextlib.contextmanager
+def _exclusive_lock(path, cancelled=None):
+    with path.open("a+b") as lock:
+        if cancelled is None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            while True:
+                if cancelled.is_set():
+                    raise RuntimeError("GPU-delta host preparation aborted")
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    break
+                cancelled.wait(0.001)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def _byte_tensor(mapping):
     import torch
 
@@ -276,30 +298,48 @@ class HostArena(_MetadataMapping):
         metrics["host_rank_allocation_calls"] = int(allocation is not None)
         metrics["host_rank_allocation_bytes"] = self.capacity["capacity"]
 
-    def _attach_shared_arena(self, prepared, metrics, hardware):
+    def _attach_shared_arena(self, prepared, metrics, hardware, cancelled=None):
         replace = self.shared_capacity != prepared or (
             hardware and self.shared_allocation is not None and self.shared_allocation.registered
         )
         started = time.perf_counter()
+        if hardware:
+            if replace:
+                self._close_shared()
+                if prepared["capacity"]:
+                    self.shared_allocation = HostMapping(
+                        _map_cache(self.directory, prepared, flags=mmap.MAP_SHARED | mmap.MAP_POPULATE)
+                    )
+                self.shared_capacity = prepared
+            return
+        if not replace and (self.shared_allocation is None or self.shared_allocation.registered):
+            metrics["host_rank_mapping_reused"] = 1
+            return
         if replace:
             self._close_shared()
-            if prepared["capacity"]:
+        if not prepared["capacity"]:
+            self.shared_capacity = prepared
+            metrics["host_rank_mapping_reused"] = 1
+            return
+        import torch
+
+        # Serialize MAP_SHARED page fault + cuMemHostRegister across local ranks sharing this
+        # cohort. tmpfs allocates shmem folios with GFP_HIGHUSER_MOVABLE, so folios can land in
+        # CMA or ZONE_MOVABLE; NVIDIA's cuMemHostRegister pins with FOLL_LONGTERM and migrates
+        # those folios out. If a peer rank holds FOLL_PIN on the same shared inode concurrently,
+        # migrate_pages fails with -ENOMEM -> NV_ERR_INVALID_ADDRESS -> CUDA_ERROR_INVALID_VALUE.
+        with _exclusive_lock(self.directory / ".pin.lock", cancelled):
+            if replace:
                 self.shared_allocation = HostMapping(
                     _map_cache(self.directory, prepared, flags=mmap.MAP_SHARED | mmap.MAP_POPULATE)
                 )
-            self.shared_capacity = prepared
-        if not hardware:
-            if self.shared_allocation is not None and not self.shared_allocation.registered:
-                import torch
-
-                # A fresh preparation thread may have no current CUDA context.
-                torch.cuda.set_device(self.device)
-                self.shared_allocation.pin()
-                metrics["host_rank_allocation_calls"] = 1
-                metrics["host_rank_allocation_bytes"] = prepared["capacity"]
-                metrics["host_rank_allocation_s"] += time.perf_counter() - started
-            else:
-                metrics["host_rank_mapping_reused"] = 1
+                self.shared_capacity = prepared
+            # A fresh preparation thread may have no current CUDA context.
+            torch.cuda.set_device(self.device)
+            self.shared_allocation.pin()
+        metrics["host_rank_allocation_calls"] = 1
+        metrics["host_rank_allocation_bytes"] = prepared["capacity"]
+        metrics["host_rank_allocation_s"] += time.perf_counter() - started
 
     @profiling.annotate("gpu_delta.host.prepare_encoded")
     def prepare_publication(self, request, timings, cancelled=None):
@@ -398,10 +438,10 @@ class HostArena(_MetadataMapping):
         return result
 
     @profiling.annotate("gpu_delta.host.prepare_local")
-    def prepare_local(self, publication, tensor_ids, timings, hardware=True):
+    def prepare_local(self, publication, tensor_ids, timings, hardware=True, cancelled=None):
         """Bind rank inputs using canonical ordinals, with DE-local rebasing."""
         index, tensors = publication.index, publication.tensors
-        self._attach_shared_arena(index["prepared"], timings, hardware)
+        self._attach_shared_arena(index["prepared"], timings, hardware, cancelled)
         layout_started = time.perf_counter()
         selected = np.asarray(tensor_ids, dtype=np.int64)
         staging_bytes = 0

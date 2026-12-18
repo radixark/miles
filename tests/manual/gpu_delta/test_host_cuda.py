@@ -559,13 +559,21 @@ def _pinned_mapping_consumer(rank, path, expected, barrier, output):
 
     torch.cuda.set_device(rank)
     stream = torch.cuda.Stream()
-    with Path(path).open("r+b") as source:
-        inode = (os.fstat(source.fileno()).st_dev, os.fstat(source.fileno()).st_ino)
-        mapping = mmap.mmap(source.fileno(), 0)
-    allocation = HostMapping(mapping)
-    tensor = torch.frombuffer(allocation.view, dtype=torch.uint8)
+    mapping = None
+    allocation = None
+    tensor = None
     try:
+        # Serialize shared tmpfs pin across ranks to avoid concurrent FOLL_LONGTERM CMA/Movable migration.
+        if rank == 1:
+            barrier.wait(timeout=90)
+        with Path(path).open("r+b") as source:
+            inode = (os.fstat(source.fileno()).st_dev, os.fstat(source.fileno()).st_ino)
+            mapping = mmap.mmap(source.fileno(), 0)
+        allocation = HostMapping(mapping)
+        tensor = torch.frombuffer(allocation.view, dtype=torch.uint8)
         allocation.pin()
+        if rank == 0:
+            barrier.wait(timeout=90)
         assert tensor.is_pinned()
         with torch.cuda.stream(stream):
             copied = tensor.to("cuda", non_blocking=True)
@@ -586,8 +594,10 @@ def _pinned_mapping_consumer(rank, path, expected, barrier, output):
     finally:
         stream.synchronize()
         tensor = None
-        allocation.close()
-        mapping.close()
+        if allocation is not None:
+            allocation.close()
+        if mapping is not None:
+            mapping.close()
 
 
 def test_shared_pinned_mapping_survives_peer_unregister():

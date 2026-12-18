@@ -312,7 +312,7 @@ class TestReceiverPreparation(unittest.TestCase):
             read_catalog=read_catalog,
         )
 
-        def prepare_local(actual, tensor_ids, timings, hardware):
+        def prepare_local(actual, tensor_ids, timings, hardware, cancelled=None):
             self.assertIs(actual, publication)
             self.assertTrue(hardware)
             self.assertIsNone(refs[-1]())

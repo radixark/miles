@@ -445,7 +445,9 @@ class PreparedDelta:
         table, reused_plan = _qualify_canonical_plan(backend, publication)
         self.timings["host_plan_validate_s"] = time.perf_counter() - plan_started
         self.timings["host_plan_cache_reused"] = int(reused_plan)
-        self.host_snapshot = backend.host_arena.prepare_local(publication, table.ordinals, self.timings, self.hardware)
+        self.host_snapshot = backend.host_arena.prepare_local(
+            publication, table.ordinals, self.timings, self.hardware, cancelled
+        )
         self.timings["host_rank_prepare_s"] = time.perf_counter() - preparation_started
 
         tensors_started = time.perf_counter()
