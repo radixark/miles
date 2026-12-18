@@ -32,6 +32,8 @@ class UpdateWeightFromIci(WeightTransferProtocol):
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)
         self.group_name = "miles-ici"
+        self._streaming = False
+        self._pending_load = None
 
     def connect(
         self,
@@ -96,15 +98,31 @@ class UpdateWeightFromIci(WeightTransferProtocol):
             ]
             async_utils.wait_futures(futures)
 
+    def begin_sync(self, weight_version: int, iter_buckets) -> bool:
+        # A previous stream must have drained before its weight version can be published.
+        if self._pending_load is not None:
+            raise RuntimeError("Previous ICI bucket has not finished loading")
+        self._streaming = True
+        return True
+
+    def after_base_weights(self) -> None:
+        self._streaming = False
+        self._finish_load()
+
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
         names = [name for name, _ in bucket]
         # pack before asking the engine to enter its receives, so a refused dtype cannot strand it there; rank 0 packs
         # even with no engine rank of its own, since only it posts the receives
-        packed = (
-            tpu_shared_slice.pack([tensor for _, tensor in bucket])
-            if self._dst_slice_ranks or dist.get_rank() == 0
-            else None
-        )
+        try:
+            packed = (
+                tpu_shared_slice.pack([tensor for _, tensor in bucket])
+                if self._dst_slice_ranks or dist.get_rank() == 0
+                else None
+            )
+        finally:
+            # Drain the previous load even when packing fails. Check every rank's
+            # result before posting another receive or advancing its tag.
+            self._finish_load()
         futures = []
         if dist.get_rank() == 0:
             # posts the engine's receives; each engine rank reads its paired trainer rank's names from the store
@@ -122,6 +140,17 @@ class UpdateWeightFromIci(WeightTransferProtocol):
         with timer("ici_send"):
             for dst_slice_rank in self._dst_slice_ranks:
                 tpu_shared_slice.send(packed, dst_slice_rank, names=names)
+        # Keep the source alive until the paired receiver has read it. Direct callers
+        # outside an update session still get a synchronous result.
+        self._pending_load = futures, packed
+        if not self._streaming:
+            self._finish_load()
+
+    def _finish_load(self) -> None:
+        if self._pending_load is None:
+            return
+        futures, packed = self._pending_load
+        self._pending_load = None
         with timer("ici_engine_load"):
             engine_error = None
             if futures:
