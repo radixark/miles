@@ -151,7 +151,7 @@ jobs:
 
       - name: Configure source paths
         shell: bash
-        run: echo "PYTHONPATH=$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT" >> "$GITHUB_ENV"
+        run: echo "PYTHONPATH=$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/3rdparty/miles-ext-kernels:$GITHUB_WORKSPACE/packages/miles-dashboard:$GITHUB_WORKSPACE/packages/miles-gpu-delta:$SGLANG_SOURCE_ROOT:$MEGATRON_SOURCE_ROOT" >> "$GITHUB_ENV"
 
       - name: Keep NVSHMEM on NVLink (RoCE-only runners)
         # NVSHMEM cannot connect over RoCE from this bridge-network container: a NIC
@@ -226,6 +226,13 @@ jobs:
         run: |
           python tests/ci/reconcile_dependencies.py \
             examples/multi_lora/requirements.txt requirements.txt
+
+      - name: Install workspace plugins
+        shell: bash
+        run: |
+          if [ -d packages/miles-gpu-delta ]; then
+            pip install -e packages/miles-gpu-delta --no-deps --no-build-isolation --break-system-packages
+          fi
 
       - name: Sync dependency sources
         if: ${{ !inputs.skip_dependency_install }}
