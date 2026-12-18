@@ -6,6 +6,7 @@ from typing import Any
 
 from miles.rollout.generate_utils.generate_endpoint_utils import compute_routing_headers, router_routes_by_key
 from miles.utils.http_utils import post
+from miles.utils.logit_temperature import logit_temperature
 from miles.utils.lora.utils import LORA_ADAPTER_NAME, lora_rollout_enabled
 from miles.utils.media_refs import has_media, rollout_media_payload
 from miles.utils.processing_utils import encode_image_for_rollout_engine
@@ -45,6 +46,11 @@ def _build_prefill_scoring_payload(
         # returned tail contains every response-token logprob.
         "logprob_start_len": prompt_len - 1,
     }
+    # Forced from --rollout-temperature, a launch constraint: the trainer scores tempered logits, but SGLang's
+    # input_token_logprobs are an untempered log_softmax unless the request sets input_logprob_temperature.
+    # The engine's echo is checked in _check_input_logprob_temperature.
+    if (temperature := logit_temperature(args.rollout_temperature)) is not None:
+        payload["input_logprob_temperature"] = temperature
 
     if (lora_path := _lora_path_for_sample(args, sample)) is not None:
         payload["lora_path"] = lora_path
@@ -87,9 +93,27 @@ def _build_batch_prefill_scoring_payload(
         "return_logprob": True,
         "logprob_start_len": logprob_start_len,
     }
+    if "input_logprob_temperature" in payloads[0]:
+        # A scalar applies to every request of the batch.
+        batch_payload["input_logprob_temperature"] = payloads[0]["input_logprob_temperature"]
     if (lora_path := next(iter(lora_paths))) is not None:
         batch_payload["lora_path"] = lora_path
     return batch_payload
+
+
+def _check_input_logprob_temperature(args: Any, meta_info: Mapping[str, Any]) -> None:
+    """Fail when the engine dropped input_logprob_temperature instead of scoring untempered in silence."""
+    expected = logit_temperature(args.rollout_temperature)
+    if expected is None:
+        return
+    echoed = meta_info.get("input_logprob_temperature")
+    if echoed is None or float(echoed) != expected:
+        raise ValueError(
+            f"SGLang prefill scoring did not apply input_logprob_temperature={expected} "
+            f"(meta_info.input_logprob_temperature={echoed!r}). The rollout engine needs input-logprob "
+            "temperature support (sgl-project/sglang#46342); without it the recomputed rollout log-probs "
+            "are untempered and do not match the trainer at --rollout-temperature != 1."
+        )
 
 
 def _extract_response_logprobs(sample: Sample, meta_info: Mapping[str, Any]) -> list[float]:
@@ -132,6 +156,7 @@ async def recompute_rollout_logprobs_via_prefill(
 
     payload = _build_prefill_scoring_payload(args, sample, sampling_params)
     output = await post(url, payload, headers=headers)
+    _check_input_logprob_temperature(args, output["meta_info"])
     sample.rollout_log_probs = _extract_response_logprobs(sample, output["meta_info"])
     sample.metadata["rollout_log_probs_source"] = "sglang_prefill_recompute"
 
@@ -175,6 +200,7 @@ async def recompute_samples_rollout_logprobs_via_prefill(
                     f"expected {len(batch_samples)}, got {len(outputs)}"
                 )
             for sample, output in zip(batch_samples, outputs, strict=True):
+                _check_input_logprob_temperature(args, output["meta_info"])
                 sample.rollout_log_probs = _extract_response_logprobs(sample, output["meta_info"])
                 sample.metadata["rollout_log_probs_source"] = "sglang_prefill_recompute"
         return

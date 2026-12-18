@@ -15,6 +15,7 @@ from miles.backends.training_utils.data.context_parallel import (
     slice_loss_masks_for_local_cp,
 )
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.logit_temperature import logit_temperature
 
 _LOG_RATIO_EXP_CLAMP = 20.0
 
@@ -1052,8 +1053,8 @@ def _upcast_chunk_to_fp32(logits_chunk: torch.Tensor, temperature: float) -> tor
     # copy=True: the TP cross-entropy mutates its input. Scaling after the upcast
     # keeps the division in fp32 when the caller hands model-precision logits.
     chunk = logits_chunk.to(torch.float32, copy=True)
-    if temperature > 0 and temperature != 1.0:
-        chunk.div_(temperature)
+    if (scale := logit_temperature(temperature)) is not None:
+        chunk.div_(scale)
     return chunk
 
 
