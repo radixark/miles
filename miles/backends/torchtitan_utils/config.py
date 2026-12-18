@@ -634,9 +634,8 @@ def build_trainer_config(
 
     params_on_device = args.backend.titan_params_on_device
     hf_config = load_hf_config(hf_assets_path)
-    if args.backend.titan_model_name == "muse_spark":
-        hf_config = hf_config.get_text_config()
-    ties_embeddings = hf_config.tie_word_embeddings
+    text_config = hf_config.get_text_config() if args.backend.titan_model_name == "muse_spark" else hf_config
+    ties_embeddings = text_config.tie_word_embeddings
     if ties_embeddings and args.backend.pipeline_model_parallel_size > 1:
         raise ValueError(
             "the checkpoint ties lm_head to the embedding, which torchtitan cannot do across pipeline "
