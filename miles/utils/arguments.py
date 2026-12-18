@@ -1441,6 +1441,7 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
 
 
 def _resolve_speculative_weight_update_args(args, *, speculative_algorithm: str | None) -> None:
+    # Import after parser initialization because the weight update modules also load argument definitions.
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
     if args.update_weight_transfer_mode == "tpu-sync":
