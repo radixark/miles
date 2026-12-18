@@ -317,6 +317,17 @@ class SglangConfig(FrozenStrictBaseModel):
     def get_value(self, name: str, group: ServerGroupConfig) -> Any:
         return group.overrides.get(name, self.base_args[name])
 
+    def requires_prefill_weight_versions(self, model_id: str | None) -> bool:
+        """A sample identifies its model, but not which of its prompt workers served it."""
+        prompt_groups = [
+            self.base_args | group.overrides
+            for model in self.models
+            if model.update_weights and (model_id is None or model.name == model_id)
+            for group in model.server_groups
+            if group.worker_type in (WorkerType.PREFILL, WorkerType.REGULAR)
+        ]
+        return _list_of_dicts_get(prompt_groups or [self.base_args], "enable_prefill_weight_versions")
+
     def _all_group_args(self) -> list[dict[str, Any]]:
         groups = [
             self.base_args | group.overrides
