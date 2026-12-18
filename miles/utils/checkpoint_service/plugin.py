@@ -24,6 +24,7 @@ from miles.utils.checkpoint_service.upload.object_store import (
     is_remote_uri,
     split_uri,
 )
+from miles.utils.lora.utils import is_lora_enabled
 from miles.utils.workers.types import ClusterBackend, DeployComponent
 
 logger = logging.getLogger(__name__)
@@ -157,7 +158,12 @@ def _validate_checkpoint_upload_args(args: Namespace) -> None:
         return
     if args.save is None:
         raise ValueError("--save-upload-uri uploads the steps committed under --save: set --save.")
-    split_uri(args.save_upload_uri)
+    destination = split_uri(args.save_upload_uri)
+    if is_lora_enabled(args) and is_remote_uri(args.load) and destination == split_uri(args.load):
+        raise ValueError(
+            "Use a separate --save-upload-uri for LoRA. Uploading adapters to the frozen base's --load prefix "
+            "would mix checkpoints and could prune the base."
+        )
     if args.save_upload_max_lag_hours is not None and args.save_upload_max_lag_hours <= 0:
         raise ValueError(f"--save-upload-max-lag-hours must be positive, got {args.save_upload_max_lag_hours}.")
     if args.save_upload_drain_timeout_s < 0:

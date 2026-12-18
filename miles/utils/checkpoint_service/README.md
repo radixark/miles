@@ -112,7 +112,9 @@ checkpoint index against the file list. An unreadable index in an older step blo
 step's upload. The local adapter link stays in place. The uploader stores its target as a plain
 `iter_N/adapter/` directory, including the training state, distributed adapter weights,
 optimizer state when saved, and the PEFT export when available. The frozen base stays
-separate. Keep `--load` local when downloading an adapter. Adapter downloads use
+separate. For a remote frozen base, give `--save-upload-uri` a different prefix from
+`--load` so adapter retention cannot prune the base. You can upload back to the adapter's
+own prefix. Keep `--load` local when downloading an adapter. Adapter downloads use
 `<load-download-dir>/adapters/`, which must be separate from the base model. Cache repair
 refuses to replace a directory containing files outside the download inventory. The remote
 resume restrictions below also apply to adapters. Multi-LoRA uses the Tinker gateway for checkpointing.

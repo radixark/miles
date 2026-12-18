@@ -329,6 +329,7 @@ def test_ppo_critic_follows_the_adapter_instead_of_the_frozen_base(tmp_path, mon
         lora_adapter_path="s3://bucket/run" if source == "s3_adapter" else str(save),
         critic_load=None if source == "s3_adapter" else str(critic),
         load_download_dir=None if source == "local" else str(cache),
+        save_upload_uri="s3://bucket/run",
         ckpt_step=3,
     )
     prepare_checkpointer_args(args)
@@ -374,6 +375,7 @@ def test_lora_upload_restores_adapter_optimizer_and_rollout_without_replacing_th
         lora_rank=2,
         load="/base",
         lora_adapter_path=uri,
+        save_upload_uri=uri + "/",
         load_download_dir=str(tmp_path / "dl"),
         ckpt_step=0,
         debug_disable_optimizer=False,
@@ -449,6 +451,21 @@ def test_a_direct_adapter_path_leaves_the_base_step_alone(tmp_path):
 def test_unsupported_remote_adapter_loads_fail_before_download(overrides, message):
     with pytest.raises(ValueError, match=message):
         prepare_args(_validation_args(lora_adapter_path="s3://bucket/run", **overrides))
+
+
+@pytest.mark.parametrize("scheme", ["s3", "gs"])
+@pytest.mark.parametrize("adapter", [None, "/local/adapter"])
+def test_lora_upload_cannot_prune_the_remote_frozen_base(tmp_path, monkeypatch, scheme, adapter):
+    monkeypatch.setattr(checkpoint_download, "open_object_store", lambda *a, **kw: pytest.fail("opened store"))
+    args = _validation_args(
+        load=f"{scheme}://bucket/base",
+        load_download_dir=str(tmp_path / "download"),
+        lora_rank=2,
+        lora_adapter_path=adapter,
+        save_upload_uri=f"{scheme}://bucket//base/",
+    )
+    with pytest.raises(ValueError, match="--save-upload-uri.*frozen base"):
+        prepare_args(args)
 
 
 def test_downloading_an_adapter_preserves_a_cached_base_at_the_same_step(tmp_path, monkeypatch):

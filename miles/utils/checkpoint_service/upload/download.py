@@ -17,6 +17,7 @@ from miles.utils.checkpoint_service.upload.object_store import (
     ObjectStore,
     is_remote_uri,
     open_object_store,
+    split_uri,
     validate_download_range_concurrency,
 )
 from miles.utils.checkpoint_service.upload.remote_layout import (
@@ -87,7 +88,7 @@ def resolve_remote_load(args, *, adapter_uri: str | None = None) -> None:
     store = open_object_store(uri, retrier=Retrier(), download_range_concurrency=args.load_download_range_concurrency)
     # only Megatron registers --ckpt-step
     requested_step = vars(args).get("ckpt_step")
-    uploads_back = args.save_upload_uri is not None and args.save_upload_uri.rstrip("/") == uri.rstrip("/")
+    uploads_back = args.save_upload_uri is not None and split_uri(args.save_upload_uri) == split_uri(uri)
     if uploads_back and requested_step is not None:
         _refuse_saving_newer_steps_again(store, uri=uri, step=requested_step)  # before a long download
     step, step_dir, rejected = download_committed_step(store, download_dir=download_dir, step=requested_step)
