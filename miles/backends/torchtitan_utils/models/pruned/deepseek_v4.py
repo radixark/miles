@@ -8,6 +8,7 @@ from torchtitan.models import deepseek_v4
 from torchtitan.models.deepseek_v4.attention import DSV4InnerAttention
 from torchtitan.models.deepseek_v4.mhc import HcPre
 
+from miles import platforms
 from miles.backends.torchtitan_utils.models.glm5_next.layers import ClampedSwiGLU, _sinkhorn
 from miles.kernels.tpu.sparse_attention import latent_attention, select_pools
 
@@ -85,6 +86,10 @@ class PackedV4Attention(DSV4InnerAttention):
 
 
 def v4_config(text, ids, parallelism, seq_len):
+    platform = platforms.current_platform
+    if PackedV4Attention.Config not in platform.titan_passthrough_attention_types():
+        raise ValueError(f"Packed DeepSeek V4 Flash attention is unsupported on {platform.device_type}")
+
     config = deepseek_v4.build_model_config(
         "deepseek_v4_flash", parallelism=parallelism, seq_len=seq_len, indexer_loss_coeff=0.0
     )
