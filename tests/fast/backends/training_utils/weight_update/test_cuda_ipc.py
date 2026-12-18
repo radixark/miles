@@ -123,6 +123,7 @@ class TestConnect:
 
         assert protocol.use_distribute is True
         assert protocol.rollout_engines == engines[:3]
+        assert set(protocol.cell_updaters_of_cell_id) == {f"cell-{i}" for i in range(len(engines))}
         assert protocol.distributed_rollout_engines == engines[3:]
         connect.assert_called_once_with("miles", engines[3:], engine_gpu_counts=[2])
         disconnect.assert_not_called()
@@ -132,6 +133,17 @@ class TestConnect:
         assert protocol._ipc_gather_src == expected_gather_src
         assert protocol.is_sender is True
         dist_mock.new_group.assert_not_called()
+
+    def test_placeholder_still_sends_to_remote_receivers_when_it_owns_the_broadcast(self) -> None:
+        engines = [MagicMock(name=f"engine{i}") for i in range(4)]
+        protocol = self._make_protocol()
+        self._connect(protocol, engines, rank=4, tp_rank=0)
+
+        assert protocol._ipc_gather_group is None
+        assert protocol.is_sender is True
+        with patch(f"{_TENSOR_MODULE}.update_weights_from_distributed", return_value=[]) as send:
+            protocol.send_bucket([])
+        send.assert_called_once_with("miles", protocol._model_update_groups, engines[3:], [], selector="all")
 
     def test_connect_clears_ipc_state_for_a_placeholder_rank(self) -> None:
         """A reserved GPU slot that no engine covers drops its stale gather group, or it would enter a collective nobody else joins."""
@@ -266,5 +278,6 @@ class TestObservedWorldSize:
         _, connect, _ = TestConnect._connect(protocol, engines, rank=0, tp_rank=0)
 
         assert protocol.rollout_engines == engines[:3]
+        assert set(protocol.cell_updaters_of_cell_id) == {f"cell-{i}" for i in range(len(engines))}
         assert protocol.distributed_rollout_engines == engines[3:]
         connect.assert_called_once_with("miles", engines[3:], engine_gpu_counts=[2])

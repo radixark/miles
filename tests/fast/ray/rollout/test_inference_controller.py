@@ -9,6 +9,7 @@ import pytest
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
 from tests.fast.ray.rollout.conftest import make_args, make_serving_registry
 
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.ray.rollout import inference_controller as inference_controller_module
 from miles.ray.rollout.engine_topology_reporter import EngineTopologyReporter
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, EvalFleetPin
@@ -129,6 +130,13 @@ class _RecordingServer:
     @property
     def engine_cell_ids(self) -> list[str]:
         return [cell.meta.cell_id for cell in self.engine_cells]
+
+    @property
+    def engine_worker_types(self) -> list[WorkerType]:
+        return [
+            WorkerType(cell.meta.worker_type) if hasattr(cell.meta, "worker_type") else WorkerType.REGULAR
+            for cell in self.engine_cells
+        ]
 
     async def offload(self, tags=None):
         self.calls.append(("offload",))
@@ -340,6 +348,26 @@ def _make_controller(
     controller._router_providers = [_FakeWorkerProvider([])]
     controller._engine_topology_reporter = EngineTopologyReporter()
     return controller
+
+
+async def test_generation_failure_keeps_the_lock_until_the_other_server_finishes():
+    finished = asyncio.Event()
+
+    async def slow_resume():
+        await asyncio.sleep(0.02)
+        assert controller.context_lock.locked
+        finished.set()
+
+    controller = _make_controller(
+        {
+            "bad": SimpleNamespace(continue_generation=AsyncMock(side_effect=RuntimeError("failed"))),
+            "slow": SimpleNamespace(continue_generation=slow_resume),
+        }
+    )
+    with pytest.raises(RuntimeError, match="failed"):
+        await controller.continue_generation()
+    assert finished.is_set()
+    assert not controller.context_lock.locked
 
 
 class TestAbortModel:
@@ -973,6 +1001,7 @@ class TestUpdatableModelSelection:
             engine_cell_ids=["eval-cell"],
             snapshot_cell_id_to_hashes={"eval-cell": "eval-incarnation"},
             receiver_pool="eval",
+            engine_worker_types=[WorkerType.REGULAR],
         )
         assert controller.context_lock.locked
         await controller.end_update_weights(info.snapshot_cell_id_to_hashes, failed_cell_ids=[])
@@ -1249,6 +1278,7 @@ class TestUpdatableEnginesPayload:
             engine_gpu_offsets=[0, 2],
             engine_cell_ids=["engine-0", "engine-1"],
             snapshot_cell_id_to_hashes={"engine-0": "hash-a", "engine-1": "hash-b"},
+            engine_worker_types=[WorkerType.REGULAR, WorkerType.REGULAR],
         )
 
     @pytest.mark.asyncio
