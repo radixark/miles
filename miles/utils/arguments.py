@@ -1334,7 +1334,13 @@ def is_pd_disaggregation_enabled(
 
 
 def _check_pd_transfer_mode(args, *, sglang: SglangConfig | None = None) -> None:
-    if args.debug_rollout_only or not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
+    if (
+        args.debug_rollout_only
+        or args.debug_train_only
+        or DeployComponent(args.deploy_component) is DeployComponent.INFERENCE
+    ):
+        return
+    if not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
         return
     validate_pd_transfer_mode(args.update_weight_transfer_mode)
 

@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,6 +16,7 @@ from tests.fast.train_parallel_config_utils import make_train_parallel_config
 
 import miles.ray.train.group as group_module
 import miles.utils.test_utils.fault_injector.controller as fault_hook_module
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
@@ -1556,7 +1558,9 @@ class TestUpdateWeightsReachesTheWorker:
     async def test_the_engine_snapshot_reaches_the_worker_and_its_version_comes_back(self):
         """A worker that never sees the snapshot broadcasts to engines that were not part of the update window."""
         info = SimpleNamespace(
-            engine_cell_ids=["trainer-actor-0"], snapshot_cell_id_to_hashes={"trainer-actor-0": "workers-hash-9"}
+            engine_worker_types=None,
+            engine_cell_ids=["trainer-actor-0"],
+            snapshot_cell_id_to_hashes={"trainer-actor-0": "workers-hash-9"},
         )
         group = await _make_alive_controller(num_cells=1)
         for handle in get_raw_actor_handles(_cell(group, 0)):
@@ -1571,7 +1575,7 @@ class TestUpdateWeightsReachesTheWorker:
 
     async def test_reloading_the_trainer_state_does_not_rewind_the_published_version(self):
         """A hot restart reloads the cells while the controller survives, and restarting at version 1 would republish an old ordinal."""
-        info = SimpleNamespace(engine_cell_ids=[], snapshot_cell_id_to_hashes={})
+        info = _make_engines(0)
         group = await _make_alive_controller(num_cells=1)
         handles = get_raw_actor_handles(_cell(group, 0))
         for handle in handles:
@@ -1597,9 +1601,7 @@ class TestUpdateWeightsCarriesTheRollout:
         for handle in get_raw_actor_handles(_cell(group, 0)):
             ray.get(handle.set_update_weights_return_value.remote(_output(1)))
 
-        output = await group.update_weights(
-            info=SimpleNamespace(engine_cell_ids=[], snapshot_cell_id_to_hashes={}), rollout_id=rollout_id
-        )
+        output = await group.update_weights(info=_make_engines(0), rollout_id=rollout_id)
 
         for handle in get_raw_actor_handles(_cell(group, 0)):
             [update_call] = [c for c in ray.get(handle.get_calls.remote()) if c[0] == "update_weights"]
@@ -1739,6 +1741,15 @@ class TestUpdateWeightsFromEveryAliveCell:
         assert _targets_of(cells[0]) == [["rollout-0"]]
         assert _targets_of(cells[1]) == [["rollout-1"]]
         assert _targets_of(cells[2]) == []
+
+    async def test_separate_trainer_rejects_unsupported_pd_transfer_before_dispatch(self):
+        cell = _FakeTrainerCell(cell_index=0)
+        controller = _make_partial_target_controller([cell])
+        controller.args.update_weight_transfer_mode = "disk-delta"
+        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
+        with pytest.raises(AssertionError, match="Disk-delta"):
+            await controller.update_weights(info=info)
+        assert _targets_of(cell) == []
 
     async def test_the_targets_are_shared_only_among_the_cells_that_are_alive(self):
         """A share handed to a dead cell would leave its engines on the previous weights."""

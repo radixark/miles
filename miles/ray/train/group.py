@@ -9,6 +9,7 @@ from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
 from miles.backends.megatron_utils.megatron_config import CRITIC_ROLE
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.training_utils.checkpoint.pending_save import SaveCellLostError
 from miles.backends.training_utils.types import TrainStepOutcome, TrainStepOutput
 from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
@@ -21,7 +22,7 @@ from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.ray.train_actor import WeightUpdateOutput
 from miles.utils import object_store
 from miles.utils.args.runtime import TrainerConfig
-from miles.utils.arguments import supports_partial_target_weight_update
+from miles.utils.arguments import supports_partial_target_weight_update, validate_pd_transfer_mode
 from miles.utils.async_utils import AsyncioGatherUtils, gather_and_raise_first
 from miles.utils.audit_utils.event_analyzer import analyzer as event_analyzer
 from miles.utils.audit_utils.event_logger.logger import get_event_logger, is_event_logger_initialized
@@ -511,6 +512,13 @@ class TrainerController:
         ``export_dir``, one cell also writes them there as an HF checkpoint (finalize_weights_export)."""
         log_structured(logger.info, tag="ft", op="update_weights", phase="start", rollout=rollout_id)
         debug_weight_update_id = uuid4().hex
+
+        # A separately deployed trainer learns the roles here. Reject invalid configurations before
+        # dispatch, where a worker exception would otherwise mark a healthy trainer cell failed.
+        if info.engine_worker_types and any(
+            role in (WorkerType.PREFILL, WorkerType.DECODE) for role in info.engine_worker_types
+        ):
+            validate_pd_transfer_mode(self.args.update_weight_transfer_mode)
 
         if supports_partial_target_weight_update(self.args):
             output = await self._update_weights_on_every_alive_cell(
