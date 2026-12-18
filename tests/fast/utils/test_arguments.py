@@ -5537,7 +5537,8 @@ class TestPdWeightUpdateValidation:
         base = dict(
             prefill_num_servers=None,
             rollout_external_router_pd=False,
-            colocate=False,
+            eval_num_gpus=0,
+            indep_dp=False,
             update_weight_transfer_mode="broadcast_packed",
             hf_checkpoint=None,
         )
@@ -5564,14 +5565,15 @@ class TestPdWeightUpdateValidation:
 
         _check_pd_weight_update_args(self._ns(update_weight_transfer_mode="p2p"), sglang=self._make_pd_sglang())
 
-    def test_heterogeneous_fp8_moe_scale_formats_fail_loud_in_pd(self) -> None:
+    def test_heterogeneous_fp8_moe_scale_formats_fail_loud_in_pd(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from miles.utils.arguments import _check_pd_weight_update_args
 
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
         sglang = self._make_pd_sglang(
             prefill_overrides={"quantization": "fp8", "moe_runner_backend": "deep_gemm"},
             decode_overrides={"quantization": "fp8", "moe_runner_backend": "auto"},
         )
-        with pytest.raises(ValueError, match="Heterogeneous FP8 MoE scale formats"):
+        with pytest.raises(AssertionError, match="Heterogeneous FP8 MoE scale formats"):
             _check_pd_weight_update_args(self._ns(), sglang=sglang)
 
     def test_bf16_broadcast_packed_with_pd_passes(self) -> None:

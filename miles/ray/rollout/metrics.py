@@ -359,7 +359,7 @@ def _compute_zero_std_metrics(args, all_samples: list[Sample]):
 
 
 def _compute_spec_metrics(args, all_samples: list[Sample]):
-    if not any(args.sglang.values("speculative_algorithm")):
+    if args.sglang.actor_speculative_algorithm() is None:
         return {}
     carriers = {}
     spec_infos = []

@@ -9,7 +9,7 @@ from miles.backends.training_utils.weight_update.protocols.utils.data_replica im
 
 @dataclass(frozen=True)
 class RolloutEngineRankAssignment:
-    """The weights of one rollout engine rank (within one layout group) that a trainer rank sends,
+    """The weights of one rollout engine rank (within one engine layout) that a trainer rank sends,
     and the rollout engines it sends them to.
 
     These rollout engines have the same layout, so the trainer rank prepares the weights once for all of them.
@@ -75,9 +75,9 @@ def assign_rollout_engine_ranks_for_data_replica(
 
     next_round_robin_data_replica = 0
     for layout_key, rollout_engine_ind, rollout_engine_rank in targets[data_replica_size:]:
-        group_key = (layout_key, rollout_engine_rank)
+        target_key = (layout_key, rollout_engine_rank)
         rollout_engine_counts_by_data_replica = [
-            len(rollout_engine_indices.get(group_key, ()))
+            len(rollout_engine_indices.get(target_key, ()))
             for rollout_engine_indices in rollout_engine_indices_by_data_replica
         ]
         if max(rollout_engine_counts_by_data_replica) > 0:
@@ -89,7 +89,7 @@ def assign_rollout_engine_ranks_for_data_replica(
         else:
             data_replica = next_round_robin_data_replica % data_replica_size
             next_round_robin_data_replica += 1
-        rollout_engine_indices_by_data_replica[data_replica][group_key].append(rollout_engine_ind)
+        rollout_engine_indices_by_data_replica[data_replica][target_key].append(rollout_engine_ind)
 
     return [
         RolloutEngineRankAssignment(

@@ -52,10 +52,11 @@ class NativeTransport(Protocol):
 class P2PTransport:
     """Writes tensors from this trainer process's registered memory into rollout engines over a `NativeTransport`.
 
-    The p2p protocol keeps one for the whole trainer process: it registers its transfer buffers once, calls `connect`
-    with each new set of rollout engines, then `write` for each rollout engine rank. Each rollout engine has its own
-    write thread, so a stuck engine holds up only its own writes. The native transport decides when registered memory
-    may be released, since only it knows whether a failed write can still read its source.
+    The p2p protocol keeps one for the whole trainer process: it registers its transfer buffers once, calls
+    `reset_connections` and `query_shards` (or `connect` for a single engine layout) with each new set of rollout
+    engines, then `write` for each rollout engine rank. Each rollout engine has its own write thread, so a stuck
+    engine holds up only its own writes. The native transport decides when registered memory may be released, since
+    only it knows whether a failed write can still read its source.
     """
 
     def __init__(self, native_transport: NativeTransport) -> None:
@@ -82,7 +83,7 @@ class P2PTransport:
         assignments: Sequence[RolloutEngineRankAssignment],
         runner_roles: Sequence[str],
     ) -> dict[str, dict[int, list[RemoteShard]]]:
-        """Connect peers and return assigned shards by runner role and rollout rank for one layout group."""
+        """Connect peers and return assigned shards by runner role and rollout rank for one engine layout."""
         return query_remote_shards(
             cell_updaters_of_cell_id,
             engine_cell_ids,

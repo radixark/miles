@@ -256,10 +256,10 @@ class TestConnect:
             triton_api.session_id(0),
         }
 
-    def test_heterogeneous_pd_gpu_counts_split_into_separate_layout_groups(
+    def test_heterogeneous_pd_gpu_counts_split_into_separate_layouts(
         self, p2p_sender: Any, make_rollout_api: Any, make_bucket: Any
     ) -> None:
-        """Prefill TP4 (4 GPUs) and Decode TP8 (8 GPUs) never merge rank 0..3 into one replica."""
+        """Prefill TP2 (2 GPUs) and Decode TP4 (4 GPUs) never merge rank 0..1 into one replica."""
         protocol = p2p_sender.make_protocol()
         prefill_api = make_rollout_api("prefill-0", gpu_count=2)
         decode_api = make_rollout_api("decode-0", gpu_count=4)
@@ -429,7 +429,7 @@ class TestDraftRunner:
         with pytest.raises(NotImplementedError, match=reason):
             p2p_sender.connect(protocol, [api])
 
-    def test_rollout_engines_running_different_runners_get_separate_layout_groups(
+    def test_rollout_engines_running_different_runners_get_separate_layouts(
         self, p2p_sender: Any, make_rollout_api: Any, make_bucket: Any
     ) -> None:
         """Engines with and without a draft model split by layout key so only drafting engines receive draft writes."""

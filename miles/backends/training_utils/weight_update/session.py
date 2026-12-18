@@ -5,7 +5,9 @@ resume. Callers gate driver-only calls (typically global rank 0) themselves.
 """
 
 from argparse import Namespace
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
+from typing import Any
 
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType
 from miles.backends.training_utils.weight_update.rollout_cell_updater import _RolloutCellUpdater
@@ -22,6 +24,24 @@ def _partition_pd_updaters(
     return prefill_and_other, decode
 
 
+def _run_pd_ordered(
+    cell_updaters: Sequence[_RolloutCellUpdater],
+    submit_fn: Callable[[_RolloutCellUpdater], Future[Any]],
+) -> None:
+    """Run Prefill/regular updaters to completion before Decode; still issue Decode if the first phase fails."""
+    first_error: BaseException | None = None
+    for phase_updaters in _partition_pd_updaters(cell_updaters):
+        if not phase_updaters:
+            continue
+        try:
+            async_utils.wait_futures([submit_fn(updater) for updater in phase_updaters])
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
+    if first_error is not None:
+        raise first_error
+
+
 def maybe_pause_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUpdater]) -> None:
     """Quiesce the engines for a weight write (Prefill before Decode in PD mode).
 
@@ -31,24 +51,16 @@ def maybe_pause_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUpd
     if driver_owns_generation_pause(args):
         return
     mode = args.pause_generation_mode
-    prefill_and_other, decode = _partition_pd_updaters(cell_updaters)
-    for group in (prefill_and_other, decode):
-        if group:
-            async_utils.wait_futures([updater.submit_client_call("pause_generation", mode=mode) for updater in group])
+    _run_pd_ordered(cell_updaters, lambda updater: updater.submit_client_call("pause_generation", mode=mode))
     if mode != "in_place":
-        for group in (prefill_and_other, decode):
-            if group:
-                async_utils.wait_futures([updater.submit_client_call("flush_cache") for updater in group])
+        _run_pd_ordered(cell_updaters, lambda updater: updater.submit_client_call("flush_cache"))
 
 
 def maybe_resume_engines(args: Namespace, cell_updaters: Sequence[_RolloutCellUpdater]) -> None:
     """Resume generation after a weight write (Prefill before Decode so decode rebootstrap sees a live prefill)."""
     if driver_owns_generation_pause(args):
         return
-    prefill_and_other, decode = _partition_pd_updaters(cell_updaters)
-    for group in (prefill_and_other, decode):
-        if group:
-            async_utils.wait_futures([updater.submit_client_call("continue_generation") for updater in group])
+    _run_pd_ordered(cell_updaters, lambda updater: updater.submit_client_call("continue_generation"))
 
 
 def weight_update_selector(*, speculative_algorithm: str | None, enable_mtp_training: bool) -> str:

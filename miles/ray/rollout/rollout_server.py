@@ -1,6 +1,7 @@
 import asyncio
 import dataclasses
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -179,40 +180,36 @@ class RolloutServer:
         )
 
     @requires_lock
-    async def pause_generation(self, mode: str):
+    async def _run_pd_ordered(self, call_cell: Callable[[ServerCell], Awaitable[Any]]) -> list[Any]:
+        """Run Prefill/regular cells before Decode; still issue Decode calls if the first phase fails."""
         cells = self._addressable_cells()
         prefill_and_other = [cell for cell in cells if cell.meta.worker_type != WorkerType.DECODE]
         decode = [cell for cell in cells if cell.meta.worker_type == WorkerType.DECODE]
-        results = []
-        if prefill_and_other:
-            results.extend(await asyncio.gather(*[cell.pause_generation(mode=mode) for cell in prefill_and_other]))
-        if decode:
-            results.extend(await asyncio.gather(*[cell.pause_generation(mode=mode) for cell in decode]))
+        results: list[Any] = []
+        first_error: BaseException | None = None
+        for phase_cells in (prefill_and_other, decode):
+            if not phase_cells:
+                continue
+            try:
+                results.extend(await asyncio.gather(*[call_cell(cell) for cell in phase_cells]))
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
         return results
+
+    @requires_lock
+    async def pause_generation(self, mode: str):
+        return await self._run_pd_ordered(lambda cell: cell.pause_generation(mode=mode))
 
     @requires_lock
     async def continue_generation(self):
-        cells = self._addressable_cells()
-        prefill_and_other = [cell for cell in cells if cell.meta.worker_type != WorkerType.DECODE]
-        decode = [cell for cell in cells if cell.meta.worker_type == WorkerType.DECODE]
-        results = []
-        if prefill_and_other:
-            results.extend(await asyncio.gather(*[cell.continue_generation() for cell in prefill_and_other]))
-        if decode:
-            results.extend(await asyncio.gather(*[cell.continue_generation() for cell in decode]))
-        return results
+        return await self._run_pd_ordered(lambda cell: cell.continue_generation())
 
     @requires_lock
     async def flush_cache(self):
-        cells = self._addressable_cells()
-        prefill_and_other = [cell for cell in cells if cell.meta.worker_type != WorkerType.DECODE]
-        decode = [cell for cell in cells if cell.meta.worker_type == WorkerType.DECODE]
-        results = []
-        if prefill_and_other:
-            results.extend(await asyncio.gather(*[cell.flush_cache() for cell in prefill_and_other]))
-        if decode:
-            results.extend(await asyncio.gather(*[cell.flush_cache() for cell in decode]))
-        return results
+        return await self._run_pd_ordered(lambda cell: cell.flush_cache())
 
     @requires_lock
     def engine_keys(self) -> list[str]:

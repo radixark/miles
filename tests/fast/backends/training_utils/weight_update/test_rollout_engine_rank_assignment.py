@@ -100,6 +100,9 @@ def test_heterogeneous_layout_keys_never_merge_engines_of_different_layouts():
         else:
             assert assignment.layout_key == "decode-tp8"
             assert set(assignment.rollout_engine_indices) <= {2, 3}
+    # Homogeneous engines within each layout still share assignments across replicas.
+    assert any(a.layout_key == "prefill-tp4" and len(a.rollout_engine_indices) == 2 for a in all_assignments)
+    assert any(a.layout_key == "decode-tp8" and len(a.rollout_engine_indices) == 2 for a in all_assignments)
 
 
 _WORLD_SIZE = 4
