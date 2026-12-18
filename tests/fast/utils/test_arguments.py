@@ -5546,12 +5546,16 @@ class TestPdWeightUpdateValidation:
         base = dict(
             prefill_num_servers=None,
             rollout_external_router_pd=False,
+            debug_train_only=False,
+            deploy_component="all",
             debug_rollout_only=False,
             debug_skip_weight_update=False,
             train_backend="megatron",
             lora_rank=0,
             lora_adapter_path=None,
             lora_train_only=False,
+            colocate=False,
+            lora_sync_sends_base=False,
             check_weight_update_equal=False,
             rollout_routed_expert_format=None,
             update_weight_transfer_mode="broadcast_packed",
@@ -5559,6 +5563,13 @@ class TestPdWeightUpdateValidation:
         )
         base.update(overrides)
         return argparse.Namespace(**base)
+
+    @pytest.mark.parametrize("options", [{"debug_train_only": True}, {"deploy_component": "inference"}])
+    def test_runs_without_a_sender_ignore_unused_pd_transfer_options(self, options):
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        args = self._ns(rollout_external_router_pd=True, update_weight_transfer_mode="disk-delta", **options)
+        _check_pd_weight_update_args(args, sglang=self._make_pd_sglang())
 
     def test_rollout_only_does_not_validate_an_unused_transfer_mode(self):
         from miles.utils.arguments import _check_pd_weight_update_args
@@ -5628,6 +5639,20 @@ class TestPdWeightUpdateValidation:
             {"lora_rank": 8},
         ):
             _check_pd_weight_update_args(self._ns(hf_checkpoint="/fake/ckpt", **overrides), sglang=sglang)
+        actor = SimpleNamespace(role=arguments_module.ACTOR_ROLE, overrides={"hf_checkpoint": "/bf16"})
+        monkeypatch.setattr(
+            arguments_module,
+            "load_hf_config",
+            lambda path: SimpleNamespace(quantization_config=None) if path == "/bf16" else hf_config,
+        )
+        _check_pd_weight_update_args(args, sglang=sglang, trainers=[actor])
+        actor.overrides["hf_checkpoint"] = "/fp8"
+        with pytest.raises(AssertionError, match="Heterogeneous FP8 MoE scale formats"):
+            _check_pd_weight_update_args(self._ns(hf_checkpoint="/bf16"), sglang=sglang, trainers=[actor])
+        with pytest.raises(AssertionError, match="Heterogeneous FP8 MoE scale formats"):
+            _check_pd_weight_update_args(
+                self._ns(hf_checkpoint="/fp8", lora_rank=8, colocate=True, lora_sync_sends_base=True), sglang=sglang
+            )
         hf_config.quantization_config["ignored_layers"] = ["model.layers.0.mlp.experts"]
         _check_pd_weight_update_args(args, sglang=sglang)
         hf_config.quantization_config = None
@@ -5841,6 +5866,14 @@ class TestPdWeightUpdateValidation:
             prefill_overrides={"load_format": "auto"}, decode_overrides={"load_format": "safetensors"}
         )
         _check_weight_update_replay_load_format(args, sglang=ok_sglang)
+
+        monkeypatch.setenv("MILES_SGLANG_DUMMY_LOAD", "1")
+        _check_weight_update_replay_load_format(args, sglang=ok_sglang)
+        with pytest.raises(ValueError, match="dummy"):
+            _check_weight_update_replay_load_format(
+                args, sglang=self._make_pd_sglang(prefill_overrides={"load_format": "auto"})
+            )
+        monkeypatch.delenv("MILES_SGLANG_DUMMY_LOAD")
 
         bad_sglang = self._make_pd_sglang(
             prefill_overrides={"load_format": "auto"}, decode_overrides={"load_format": "dummy"}

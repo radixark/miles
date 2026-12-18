@@ -458,7 +458,7 @@ def parse_args_and_get_parser(
     _check_stop_token_replace_streaming_session(args, sglang=sglang)
     _check_multimodal_token_space_processing_args(args, sglang=sglang)
     _check_weight_update_replay_load_format(args, sglang=sglang)
-    _check_pd_weight_update_args(args, sglang=sglang)
+    _check_pd_weight_update_args(args, sglang=sglang, trainers=raw_megatron.trainers)
     values = {name: value for name, value in vars(args).items() if name in AllConfig.model_fields} | {
         "raw_megatron": raw_megatron,
         "raw_fsdp": FsdpArgsNamespace(**backend_values) if backend == "fsdp" else None,
@@ -1298,7 +1298,13 @@ def is_pd_disaggregation_enabled(
 
 
 def _check_pd_transfer_mode(args, *, sglang: SglangConfig | None = None) -> None:
-    if args.debug_rollout_only or not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
+    if (
+        args.debug_rollout_only
+        or args.debug_train_only
+        or DeployComponent(args.deploy_component) is DeployComponent.INFERENCE
+    ):
+        return
+    if not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
         return
     validate_pd_transfer_mode(args.update_weight_transfer_mode)
 
@@ -1308,7 +1314,9 @@ def validate_pd_transfer_mode(mode: str) -> None:
         raise AssertionError(message)
 
 
-def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) -> None:
+def _check_pd_weight_update_args(
+    args, *, sglang: SglangConfig | None = None, trainers: list[MegatronTrainerConfig] | None = None
+) -> None:
     """Fail loud at startup on unsupported Disaggregated PD + weight-update combinations."""
     _check_pd_transfer_mode(args, sglang=sglang)
     if sglang is None or not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
@@ -1321,15 +1329,25 @@ def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) ->
         or args.debug_skip_weight_update
         or args.train_backend != "megatron"
         or args.rollout_routed_expert_format is not None
-        or not args.hf_checkpoint
-        or (is_lora_enabled(args) and not args.lora_train_only and not args.check_weight_update_equal)
+        or DeployComponent(args.deploy_component) is DeployComponent.INFERENCE
+        or (
+            is_lora_enabled(args)
+            and not args.lora_train_only
+            and not (args.lora_sync_sends_base if args.colocate else args.check_weight_update_equal)
+        )
     ):
         return
     # With independent policies, only the sender knows which checkpoint and receivers belong together.
     if sum(model.update_weights for model in sglang.models) > 1 or len(sglang.fp8_moe_scale_formats()) <= 1:
         return
 
-    hf_config = load_hf_config(args.hf_checkpoint)
+    actors = [trainer for trainer in trainers or [] if trainer.role == ACTOR_ROLE]
+    if len(actors) > 1:
+        return
+    checkpoint = actors[0].overrides.get("hf_checkpoint", args.hf_checkpoint) if actors else args.hf_checkpoint
+    if not checkpoint:
+        return
+    hf_config = load_hf_config(checkpoint)
     qcfg = getattr(
         hf_config, "quantization_config", None
     )  # config-access-exempt: HF schemas omit this field on unquantized checkpoints
@@ -1369,10 +1387,7 @@ def _check_weight_update_replay_load_format(args, *, sglang: SglangConfig) -> No
     """The replay reload reads with the engines' launch load format; a dummy one would load random weights."""
     if args.check_weight_update_replay_dir is None:
         return
-    if (
-        any(v == "dummy" for v in sglang.actor_values("load_format"))
-        or os.environ.get("MILES_SGLANG_DUMMY_LOAD") == "1"
-    ):
+    if "dummy" in sglang.actor_load_formats():
         raise ValueError(
             "--check-weight-update-replay-dir reloads the exported checkpoint with the engines' load format, "
             "which is dummy here (--sglang-load-format dummy or MILES_SGLANG_DUMMY_LOAD=1)"
