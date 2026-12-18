@@ -879,13 +879,15 @@ def test_gated_delta_layers_get_the_tpu_gated_delta_and_attention_layers_tpu_fla
 
 
 @pytest.mark.parametrize("tpu", [True, False], ids=["tpu", "gpu"])
-def test_gpt_oss_grouped_linears_use_static_bias_only_on_tpu(request, tpu):
+def test_gpt_oss_uses_static_experts_and_fixed_reduction_projections_only_on_tpu(request, tpu):
     pytest.importorskip("torchtitan")
     from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.common.linear import ColumnParallelLinear, RowParallelLinear
     from torchtitan.models.gpt_oss.moe import GptOssGroupedLinear
 
     from miles.backends.torchtitan_utils.config import build_model_config
     from miles.backends.torchtitan_utils.models.gpt_oss.gpt_oss_moe import TpuGptOssGroupedLinear
+    from miles.backends.torchtitan_utils.models.gpt_oss.linear import TpuGptOssOutput, TpuGptOssQKV
 
     if tpu:
         request.getfixturevalue("on_tpu")
@@ -895,11 +897,45 @@ def test_gpt_oss_grouped_linears_use_static_bias_only_on_tpu(request, tpu):
     expected = TpuGptOssGroupedLinear if tpu else GptOssGroupedLinear
     with torch.device("meta"):
         for layer in model.layers:
+            assert type(layer.attention.qkv_linear.wqkv.build()) is (TpuGptOssQKV if tpu else ColumnParallelLinear)
+            assert type(layer.attention.wo.build()) is (TpuGptOssOutput if tpu else RowParallelLinear)
             experts = layer.feed_forward.routed_experts
             for config in (experts.w13, experts.w2):
                 linear = config.build()
                 assert type(linear) is expected
                 assert linear.bias.shape == linear.weight.shape[:-1]
+
+
+@pytest.mark.parametrize("width, output", [(576, 512), (512, 576)])
+def test_gpt_oss_tpu_projection_uses_fixed_reduction_for_forward_and_dx(monkeypatch, width, output):
+    pytest.importorskip("torchtitan")
+    from miles.backends.torchtitan_utils.models.gpt_oss.linear import TpuGptOssQKV
+
+    calls = []
+
+    def matmul(x, weight):
+        calls.append((x.shape, weight.shape))
+        return x @ weight.to(x.dtype).t()
+
+    monkeypatch.setitem(sys.modules, "sglang_tpu.rl.true_on_policy", SimpleNamespace(matmul=matmul))
+    linear = TpuGptOssQKV.Config(in_features=width, out_features=output, bias=True, inplace_wgrad_accum=False).build()
+    linear.bfloat16()
+    rng = torch.Generator().manual_seed(7)
+    with torch.no_grad():
+        linear.weight.random_(-8, 9, generator=rng)
+        linear.bias.fill_(0.375)
+    x = torch.randint(-8, 9, (7, width), generator=rng, dtype=torch.bfloat16, requires_grad=True)
+    y = linear(x)
+    ref = (x.float() @ linear.weight.float().t() + linear.bias).bfloat16()
+    torch.testing.assert_close(y, ref, atol=0, rtol=0)
+    dy = torch.randint(-8, 9, y.shape, generator=rng, dtype=y.dtype)
+    inputs = (x, linear.weight, linear.bias)
+    actual = torch.autograd.grad(y, inputs, dy)
+    expected = (dy @ linear.weight, dy.t() @ x, dy.float().sum(0).bfloat16())
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    padded_width = 1024 if width == 576 else 512
+    padded_output = 1024 if output == 576 else 512
+    assert calls == [((7, padded_width), (output, padded_width)), ((7, padded_output), (width, padded_output))]
 
 
 @pytest.mark.parametrize("offsets, rows", [([2, 2, 5], 7), ([0, 0, 0], 4), ([1, 3, 5], 5)])
