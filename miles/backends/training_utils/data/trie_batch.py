@@ -2,11 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 
-from miles.backends.training_utils.data.trie_packing import (
-    TriePackedLayout,
-    pack_trie_row,
-    trie_logits_to_keep,
-)
+from miles.backends.training_utils.data.trie_packing import TriePackedLayout, pack_trie_row, trie_logits_to_keep
 from miles.platforms import current_platform
 
 # The per-sample fields a micro-batch's trie row is laid out from

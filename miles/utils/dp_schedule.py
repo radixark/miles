@@ -219,7 +219,9 @@ def build_dp_schedule(
 
         if args.use_dynamic_batch_size:
             workloads = _calculate_workloads(step_lengths, args) if args.balance_by_flops else None
-            step_micro_batches, weights = pack_rows(step_lengths, rows=sample_indices, align_to=align_to, workloads=workloads)
+            step_micro_batches, weights = pack_rows(
+                step_lengths, rows=sample_indices, align_to=align_to, workloads=workloads
+            )
         else:
             # Fixed-size chunks of micro_batch_size samples.
             assert args.micro_batch_size is not None

@@ -167,8 +167,12 @@ def test_trie_packing_refuses_what_it_does_not_implement(override, message):
 def _shards(tokens, *, dp=2, masks=None, **overrides):
     args = _trie_args(**({"global_batch_size": len(tokens), "max_tokens_per_gpu": 7} | overrides))
     parallel = TrainParallelConfig(
-        dp_size=dp, cp_size=1, vpp_size=1, microbatch_group_size_per_vp_stage=None,
-        independent_dp=False, supports_precomputed_schedule=True,
+        dp_size=dp,
+        cp_size=1,
+        vpp_size=1,
+        microbatch_group_size_per_vp_stage=None,
+        independent_dp=False,
+        supports_precomputed_schedule=True,
     )
     data = {"tokens": tokens, "rollout_ids": list(range(len(tokens)))}
     if masks is not None:
@@ -190,8 +194,13 @@ def test_global_packing_groups_interleaved_prefixes_within_each_step(balance):
 
 def test_padding_limits_the_budget_for_training_and_scoring():
     tokens = [[1, 2, i] for i in range(8)]
-    shards = _shards(tokens, dp=1, masks=[[1]] * 4 + [[0]] * 4,
-                     sample_without_loss_has_no_gradient=True, score_untrained_samples=True)
+    shards = _shards(
+        tokens,
+        dp=1,
+        masks=[[1]] * 4 + [[0]] * 4,
+        sample_without_loss_has_no_gradient=True,
+        score_untrained_samples=True,
+    )
     (shard,) = shards
     assert shard["num_microbatches"] == [2]
     assert shard["num_score_only_microbatches"] == 2
