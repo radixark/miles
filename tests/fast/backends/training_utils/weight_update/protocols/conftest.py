@@ -400,7 +400,9 @@ class _P2PSenderHarness:
         )
         monkeypatch.setattr(p2p_protocol, "assign_rollout_engine_ranks", self._assign_rollout_engine_ranks)
         monkeypatch.setattr(p2p_protocol, "get_gloo_group", lambda: None)
-        monkeypatch.setattr(p2p_protocol, "dist", SimpleNamespace(get_rank=lambda group=None: 0))
+        monkeypatch.setattr(
+            p2p_protocol, "dist", SimpleNamespace(get_rank=lambda group=None: 0, is_initialized=lambda: False)
+        )
         self._model_replica_module = sys.modules[p2p_protocol.query_rollout_engine_rank_configs.__module__]
         monkeypatch.setattr(self._model_replica_module, "RankParallelismConfig", _FakeRankParallelismConfig)
         monkeypatch.setattr(self._model_replica_module, "ServerArgs", _FakeServerArgs)

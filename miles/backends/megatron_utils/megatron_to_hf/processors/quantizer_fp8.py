@@ -209,10 +209,7 @@ def _get_scale_format(args, name, weight_block_size):
     moe_scale_formats = {
         (
             "ue8m0"
-            if (
-                runner_backend == "deep_gemm"
-                or (runner_backend == "auto" and a2a_backend in ("deepep", "mooncake"))
-            )
+            if (runner_backend == "deep_gemm" or (runner_backend == "auto" and a2a_backend in ("deepep", "mooncake")))
             else None
         )
         for runner_backend, a2a_backend in zip(
