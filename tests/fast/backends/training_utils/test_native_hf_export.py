@@ -124,7 +124,11 @@ def _parse_export_args(monkeypatch, backend, checkpoint, save_hf, *extra_args):
             *extra_args,
         ],
     )
-    args, _ = parse_args_and_get_parser()
+    with monkeypatch.context() as cli:
+        # CPU CI runs an older torch. Only bypass the version gate while parsing TorchTitan arguments.
+        if backend == "torchtitan":
+            cli.setattr(torch, "__version__", "2.14.0")
+        args, _ = parse_args_and_get_parser()
     return args
 
 
@@ -164,11 +168,7 @@ def test_local_checkpoint_symlink_is_pinned_before_loading(actor, tmp_path, monk
     GPT2Config(vocab_size=24).save_pretrained(newer)
     latest = tmp_path / "latest"
     latest.symlink_to(original)
-    with monkeypatch.context() as cli:
-        # CPU CI runs an older torch. Only exercise TorchTitan argument validation here.
-        if backend == "torchtitan":
-            cli.setattr(torch, "__version__", "2.14.0")
-        args = _parse_export_args(cli, backend, str(latest), actor.args.save_hf)
+    args = _parse_export_args(monkeypatch, backend, str(latest), actor.args.save_hf)
     actor.args.hf_checkpoint = args.hf_checkpoint
     model = GPT2LMHeadModel.from_pretrained(args.hf_checkpoint)
     latest.unlink()
@@ -210,8 +210,6 @@ def test_pinning_a_local_checkpoint_preserves_sglang_update_targets(actor, tmp_p
       - {{worker_type: regular, num_gpus: 1}}
 """
     )
-    if backend == "torchtitan":
-        monkeypatch.setattr(torch, "__version__", "2.14.0")
     args = _parse_export_args(
         monkeypatch,
         backend,
@@ -745,8 +743,6 @@ def test_named_native_trainer_pins_its_own_source(actor, tmp_path, monkeypatch, 
 @pytest.mark.parametrize("backend", ["fsdp", "torchtitan"])
 @pytest.mark.parametrize("staging", [False, True])
 def test_native_destination_overlap_is_rejected_before_training(actor, tmp_path, monkeypatch, backend, staging):
-    if backend == "torchtitan":
-        monkeypatch.setattr(torch, "__version__", "2.14.0")
     extra = ["--save", str(tmp_path / "native")]
     target = str(tmp_path / "native/hf/step_{rollout_id}")
     if staging:
