@@ -174,21 +174,25 @@ def _hf_weights_on_device(
     state = {
         k: v for part in trainer.model_parts for k, v in part.state_dict().items() if not lora_names.is_adapter_key(k)
     }
+
+    def is_expert(key):
+        return _GROUPED_EXPERTS in key and not key.endswith(".routed_experts.output_postprocess.weight")
+
     if not gather_fsdp:
         if trainer.parallelism.get_optional_mesh("pp") is not None:
             raise NotImplementedError("local FSDP weight export does not support PP yet")
         device = current_platform.current_device()
-        dense = {k: _on_device(v, device) for k, v in state.items() if _GROUPED_EXPERTS not in k}
+        dense = {k: _on_device(v, device) for k, v in state.items() if not is_expert(k)}
         yield from sorted(sd_adapter.to_hf(dense).items())
-        for key in sorted(k for k in state if _GROUPED_EXPERTS in k):
+        for key in sorted(k for k in state if is_expert(k)):
             yield from sorted(sd_adapter.to_hf({key: _on_device(state[key], device)}).items())
         return
     layout = _StageLayout.from_trainer(trainer, complete_across_pp=complete_across_pp)
 
-    dense = {k: v for k, v in state.items() if _GROUPED_EXPERTS not in k}
+    dense = {k: v for k, v in state.items() if not is_expert(k)}
     yield from layout.stream(sd_adapter.to_hf(dense))
 
-    mine = sorted(k for k in state if _GROUPED_EXPERTS in k)
+    mine = sorted(k for k in state if is_expert(k))
     if local_experts:
         assert (
             engine_size is not None and engine_dtypes is not None
@@ -228,6 +232,9 @@ def _local_experts(
         ), f"the adapter converted {layout_keys} to {list(converted)}, not grouped experts"
         yield from _grouped_experts_by_id(
             converted,
+            keep_grouped=getattr(
+                sd_adapter, "grouped_expert_stacks", False
+            ),  # config-access-exempt: Only grouped checkpoint adapters opt into stacked expert export.
             rows_by_columns=rows_by_columns,
             engine_dtypes=engine_dtypes,
             device=device,
@@ -268,6 +275,7 @@ _GROUPED_EXPERT_NAME = re.compile(rf"\.experts\.({'|'.join(_PER_EXPERT_PROJECTIO
 def _grouped_experts_by_id(
     converted: dict[str, DTensor],
     *,
+    keep_grouped: bool = False,
     rows_by_columns: tuple[int, int],
     engine_dtypes: Mapping[str, torch.dtype],
     device: torch.device,
@@ -304,6 +312,9 @@ def _grouped_experts_by_id(
         ), f"{name} {tuple(grouped.shape)} is not torchtitan's {rows_by_columns} with its projections stacked as rows"
         # one move and cast for all of this rank's experts, not one per expert
         local = grouped.to_local().to(device=device, dtype=engine_dtypes.get(name, grouped.dtype))
+        if keep_grouped:
+            yield name, local
+            continue
         yield from _per_expert(name, local, first_expert=rank * num_experts // world)
 
 

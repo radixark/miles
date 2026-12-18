@@ -255,7 +255,9 @@ def _thd(x: torch.Tensor) -> torch.Tensor:
     return x.squeeze(0).transpose(0, 1)
 
 
-def _packed_training(q, k, v, segment_ids, *, kernel, scale=None):
+def _packed_training(q, k, v, segment_ids, *, kernel, window_size=None, scale=None):
+    if window_size is not None and q.shape[0] <= window_size:
+        kernel = flash_attention
     qk_dim, value_dim = q.shape[-1], v.shape[-1]
     if qk_dim != value_dim:
         # MLA materializes 192-wide Q/K and 128-wide V. Splash accepts separate lane-aligned widths.
@@ -279,7 +281,7 @@ def bind_packed_attention(*, window_size: int | None = None, engine_forward=None
     """
     if engine_forward is None:
         kernel = flash_attention if window_size is None else sliding_window_flash_attention(window_size)
-        return functools.partial(_packed_training, kernel=kernel)
+        return functools.partial(_packed_training, kernel=kernel, window_size=window_size)
 
     if window_size is not None:
         raise ValueError("true on-policy packed attention does not support a sliding window")
