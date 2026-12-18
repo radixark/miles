@@ -7,6 +7,7 @@ save and load read and write them in place.
 """
 
 import logging
+from collections.abc import Iterator
 
 import torch
 from torch.distributed.tensor import DTensor
@@ -79,39 +80,43 @@ class HostAdamW:
             f"({sum(m.numel() for m in self.masters.values()) * 4 / 1e9:.1f} GB fp32 master per rank)"
         )
 
+    def _stage_gradient_batches(self) -> Iterator[list[torch.Tensor]]:
+        """Yield after staging each batch so the caller can consume it before the buffer is reused."""
+        assert self.staging is not None
+        batch = []
+        used = 0
+        for p in self.params:
+            if p.grad is None:
+                continue
+            master = self.masters[p]
+            size = master.numel()
+            if batch and used + size > self.staging.numel():
+                yield batch
+                batch = []
+                used = 0
+            master.grad = self.staging[used : used + size].view_as(master)
+            master.grad.copy_(_local(p.grad), non_blocking=True)
+            used += size
+            batch.append(p)
+        if batch:
+            yield batch
+
     @torch.no_grad()
     def step(self, closure=None):
         if closure is not None:
             raise ValueError("host AdamW does not take a closure")
         if self.host is None:
             self._materialize()
-        live = [p for p in self.params if p.grad is not None]
         for group, host_group in zip(self.optimizer.param_groups, self.host.param_groups, strict=True):
             host_group.update({k: group[k] for k in _HYPER})
-        assert self.staging is not None
-        start = 0
-        while start < len(live):
-            used = 0
-            end = start
-            while end < len(live):
-                p = live[end]
-                master = self.masters[p]
-                stop = used + master.numel()
-                if stop > self.staging.numel():
-                    break
-                master.grad = self.staging[used:stop].view_as(master)
-                master.grad.copy_(_local(p.grad), non_blocking=True)
-                used = stop
-                end += 1
-            assert end > start
+        for batch in self._stage_gradient_batches():
             torch.accelerator.synchronize()
             # AdamW skips parameters with grad=None. Each live tensor advances exactly once.
             self.host.step()
-            for p in live[start:end]:
+            for p in batch:
                 master = self.masters[p]
                 master.grad = None
                 _local(p).copy_(master, non_blocking=True)
-            start = end
         return None
 
     @torch.no_grad()
