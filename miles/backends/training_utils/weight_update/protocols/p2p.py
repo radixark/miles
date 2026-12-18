@@ -2,7 +2,7 @@ import logging
 from argparse import Namespace
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import NamedTuple
 
 import torch
@@ -205,11 +205,8 @@ class UpdateWeightP2P(WeightTransferProtocol):
             for api_client, cell_id in zip(rollout_engines, engine_cell_ids, strict=True)
         }
         self._runner_senders = []
-        server_args_by_engine_ind, engine_layout_keys = self._resolve_engine_layout_keys(
+        server_args_by_engine_ind, assignments = self._plan_assignments(
             engine_cell_ids, engine_gpu_counts, parallel_state, placement
-        )
-        assignments = assign_rollout_engine_ranks(
-            parallel_state, placement, engine_gpu_counts, engine_layout_keys=engine_layout_keys
         )
         self.is_sender = bool(assignments)
 
@@ -263,7 +260,6 @@ class UpdateWeightP2P(WeightTransferProtocol):
                             configs_by_rollout_engine_rank=configs_by_layout_and_role[(layout_key, runner_role)],
                             remote_shards_by_rollout_engine_rank=remote_shards_by_runner_role[runner_role],
                             engine_cell_ids=engine_cell_ids,
-                            engine_gpu_counts=engine_gpu_counts,
                         )
                     ) is not None:
                         self._runner_senders.append(runner_sender)
@@ -283,65 +279,91 @@ class UpdateWeightP2P(WeightTransferProtocol):
             for ind, gpu_count in enumerate(engine_gpu_counts)
         ]
 
-    def _resolve_engine_layout_keys(
+    def _broadcast_engine_layout_keys(
+        self,
+        engine_cell_ids: Sequence[str],
+        engine_gpu_counts: Sequence[int],
+    ) -> tuple[dict[int, object], list[Hashable]]:
+        """Query /server_info once on rank 0 and broadcast raw payloads and errors over Gloo."""
+        gloo_group = get_gloo_group()
+        rank0_error: BaseException | None = None
+        raw_server_info_by_ind: dict[int, dict | None] = {}
+        errored_engine_inds: list[int] = []
+        error_message: str | None = None
+        if self.global_rank == 0:
+            try:
+                raw_server_info_by_ind = query_engine_server_info(self.cell_updaters_of_cell_id, engine_cell_ids)
+                server_args_by_ind = parse_engine_server_args(raw_server_info_by_ind)
+                layout_keys = self._build_engine_layout_keys(server_args_by_ind, engine_gpu_counts)
+                errored_engine_inds = [
+                    ind
+                    for ind, cell_id in enumerate(engine_cell_ids)
+                    if self.cell_updaters_of_cell_id[cell_id].is_errored
+                ]
+            except BaseException as error:
+                rank0_error = error
+                raw_server_info_by_ind = {}
+                errored_engine_inds = []
+                error_message = f"{type(error).__name__}: {error}"
+        payload: list[object] = [raw_server_info_by_ind, errored_engine_inds, error_message]
+        dist.broadcast_object_list(payload, src=0, group=gloo_group)
+        broadcast_raw_info, broadcast_errored_inds, broadcast_error = payload
+        if broadcast_error is not None:
+            if rank0_error is not None:
+                raise rank0_error
+            raise RuntimeError(f"rank 0 failed while querying rollout engine layouts: {broadcast_error}")
+        if self.global_rank != 0:
+            for ind in broadcast_errored_inds:
+                cell_updater = self.cell_updaters_of_cell_id[engine_cell_ids[ind]]
+                if not cell_updater.is_errored:
+                    cell_updater.mark_errored(
+                        RuntimeError(f"rank 0 failed to query layout for rollout cell {cell_updater.cell_id}")
+                    )
+            server_args_by_ind = parse_engine_server_args(broadcast_raw_info)
+            layout_keys = self._build_engine_layout_keys(server_args_by_ind, engine_gpu_counts)
+        return server_args_by_ind, layout_keys
+
+    def _plan_assignments(
         self,
         engine_cell_ids: Sequence[str],
         engine_gpu_counts: Sequence[int] | None,
         parallel_state: ParallelState,
         placement: WeightUpdatePlacement,
-    ) -> tuple[dict[int, object], list[Hashable] | None]:
-        """Discover per-engine layout keys when multiple engines exist so heterogeneous PD engines
+    ) -> tuple[dict[int, object], list[RolloutEngineRankAssignment]]:
+        """Discover per-engine layout keys and compute rank assignments so heterogeneous PD engines
         never merge into one ModelReplica. In multi-rank runs, rank 0 queries once concurrently and
         broadcasts raw /server_info and errored indices so every trainer rank plans identically."""
-        if len(engine_cell_ids) <= 1 or not engine_gpu_counts:
-            return {}, None
+        if not engine_cell_ids or not engine_gpu_counts:
+            return {}, []
         is_distributed = dist.is_initialized() and dist.get_world_size(group=get_gloo_group()) > 1
         if is_distributed:
-            gloo_group = get_gloo_group()
-            rank0_error: BaseException | None = None
-            raw_server_info_by_ind: dict[int, dict | None] = {}
-            errored_engine_inds: list[int] = []
-            error_message: str | None = None
-            if self.global_rank == 0:
-                try:
-                    raw_server_info_by_ind = query_engine_server_info(self.cell_updaters_of_cell_id, engine_cell_ids)
-                    server_args_by_ind = parse_engine_server_args(raw_server_info_by_ind)
-                    layout_keys = self._build_engine_layout_keys(server_args_by_ind, engine_gpu_counts)
-                    errored_engine_inds = [
-                        ind
-                        for ind, cell_id in enumerate(engine_cell_ids)
-                        if self.cell_updaters_of_cell_id[cell_id].is_errored
-                    ]
-                except BaseException as error:
-                    rank0_error = error
-                    raw_server_info_by_ind = {}
-                    errored_engine_inds = []
-                    error_message = f"{type(error).__name__}: {error}"
-            payload: list[object] = [raw_server_info_by_ind, errored_engine_inds, error_message]
-            dist.broadcast_object_list(payload, src=0, group=gloo_group)
-            broadcast_raw_info, broadcast_errored_inds, broadcast_error = payload
-            if broadcast_error is not None:
-                if rank0_error is not None:
-                    raise rank0_error
-                raise RuntimeError(f"rank 0 failed while querying rollout engine layouts: {broadcast_error}")
-            if self.global_rank != 0:
-                for ind in broadcast_errored_inds:
-                    cell_updater = self.cell_updaters_of_cell_id[engine_cell_ids[ind]]
-                    if not cell_updater.is_errored:
-                        cell_updater.mark_errored(
-                            RuntimeError(f"rank 0 failed to query layout for rollout cell {cell_updater.cell_id}")
-                        )
-                server_args_by_ind = parse_engine_server_args(broadcast_raw_info)
-                layout_keys = self._build_engine_layout_keys(server_args_by_ind, engine_gpu_counts)
-            return server_args_by_ind, layout_keys
+            server_args_by_ind, layout_keys = self._broadcast_engine_layout_keys(engine_cell_ids, engine_gpu_counts)
+            assignments = assign_rollout_engine_ranks(
+                parallel_state, placement, engine_gpu_counts, engine_layout_keys=layout_keys
+            )
+            return server_args_by_ind, assignments
 
         # Single-rank / unit-test path: avoid querying engines if this rank receives no targets.
+        if len(engine_cell_ids) == 1:
+            assignments = assign_rollout_engine_ranks(parallel_state, placement, engine_gpu_counts)
+            if not assignments:
+                return {}, []
+            server_args_by_ind = parse_engine_server_args(
+                query_engine_server_info(self.cell_updaters_of_cell_id, engine_cell_ids)
+            )
+            (layout_key,) = self._build_engine_layout_keys(server_args_by_ind, engine_gpu_counts)
+            return server_args_by_ind, [replace(assignment, layout_key=layout_key) for assignment in assignments]
+
         if not assign_rollout_engine_ranks(parallel_state, placement, engine_gpu_counts):
-            return {}, None
+            return {}, []
         server_args_by_ind = parse_engine_server_args(
             query_engine_server_info(self.cell_updaters_of_cell_id, engine_cell_ids)
         )
-        return server_args_by_ind, self._build_engine_layout_keys(server_args_by_ind, engine_gpu_counts)
+        layout_keys = self._build_engine_layout_keys(server_args_by_ind, engine_gpu_counts)
+        assignments = assign_rollout_engine_ranks(
+            parallel_state, placement, engine_gpu_counts, engine_layout_keys=layout_keys
+        )
+        return server_args_by_ind, assignments
 
     def _connect_runner(
         self,
@@ -350,7 +372,6 @@ class UpdateWeightP2P(WeightTransferProtocol):
         configs_by_rollout_engine_rank: dict[int, RolloutEngineRankConfig],
         remote_shards_by_rollout_engine_rank: dict[int, list[RemoteShard]],
         engine_cell_ids: Sequence[str],
-        engine_gpu_counts: Sequence[int] | None,
     ) -> _RunnerSender | None:
         if not configs_by_rollout_engine_rank:
             return None
@@ -367,15 +388,7 @@ class UpdateWeightP2P(WeightTransferProtocol):
         ]
         if not healthy_shards_by_rank:
             return None
-        if layout_key != ():
-            effective_layout_key = layout_key
-        else:
-            first_rank, first_shards = healthy_shards_by_rank[0]
-            first_gpu_count = engine_gpu_counts[first_shards[0].rollout_engine_ind]
-            effective_layout_key = compute_engine_layout_key(
-                configs_by_rollout_engine_rank[first_rank].server_args, first_gpu_count
-            )
-        cache_key = (runner_role, effective_layout_key)
+        cache_key = (runner_role, layout_key)
         if cache_key not in self._model_replicas_by_runner_key:
             self._model_replicas_by_runner_key[cache_key] = ModelReplicas(
                 model_path=self.args.hf_checkpoint, transfer_buffer_device=self._transport.transfer_buffer_device

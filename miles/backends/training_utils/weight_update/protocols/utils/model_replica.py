@@ -80,6 +80,7 @@ def _get_shard_layout_server_args(server_args: ServerArgs) -> dict[str, object]:
         "enable_dp_lm_head",
         "moe_dense_tp_size",
         "dcp_size",
+        "mm_enable_dp_encoder",
         # MoE structure: expert count, shared-expert fusion and its sharding
         "moe_a2a_backend",
         "moe_runner_backend",
