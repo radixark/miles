@@ -15,7 +15,7 @@ import importlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
+from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, PretrainedConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 
 
@@ -77,7 +77,8 @@ _CONFIG_ALIASES: tuple[_HFConfigAlias, ...] = (
         base_module="transformers.models.qwen4_exp.configuration_qwen4_exp",
         base_class="Qwen4ExpConfig",
         compat_class_name="Qwen4MoeConfig",
-        auto_model_classes=(),
+        # the HF model carries the per-expert -> packed conversion that LoRA adapter naming resolves through
+        auto_model_classes=(AutoModelForImageTextToText,),
         normalize_kwargs="_normalize_qwen4_moe_kwargs",
     ),
 )
