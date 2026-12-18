@@ -103,10 +103,11 @@ class TextDecoder(BaseModel):
             raise ValueError("The Transformers text decoder supports data parallelism only")
 
     def _apply_fsdp(self, *, parallelism_context, training, parallelism):
-        # Plain HF parameters have no SPMD annotations. Use only the data-shard axis.
+        # A replicated data-parallel group must also reduce gradients across replicas.
+        mesh = ["dp_replicate", "dp_shard"] if parallelism_context.dp_replicate_enabled else "dp_shard"
         apply_fsdp_to_decoder(
             self,
-            parallelism_context.get_mesh("dp_shard"),
+            parallelism_context.get_mesh(mesh),
             param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
             reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
             pp_enabled=False,

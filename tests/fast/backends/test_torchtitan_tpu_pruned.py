@@ -205,7 +205,7 @@ def test_deepseek_block_scales_can_live_in_another_shard(tmp_path):
     key = "model.layers.1.mlp.experts.0.up_proj.weight"
     a, b = "a.safetensors", "b.safetensors"
     weight = torch.ones(129, 2).to(torch.float8_e4m3fn)
-    save_file({key: weight}, src / a)
+    save_file({key: weight, "model.layers.8.norm.weight": torch.ones(2)}, src / a)
     save_file({f"{key}_scale_inv": torch.tensor([[2.0], [3.0]])}, src / b)
     index = "model.safetensors.index.json"
     (src / index).write_text(json.dumps({"weight_map": {key: a, f"{key}_scale_inv": b}}))
@@ -270,7 +270,10 @@ def test_unpack_experts_and_trim_kda_padding(family, tmp_path):
         torch.testing.assert_close(result["layers.1.block_sparse_moe.gate.weight"], torch.arange(3)[None])
         assert result["layers.1.block_sparse_moe.gate.e_score_correction_bias"].shape == (1,)
         with pytest.raises(ValueError, match="cover top-k"):
-            prepare(src, tmp_path / "invalid", kimi_experts=0)
+            prepare(src, dst, kimi_experts=0)
+        prepare(src, dst, kimi_experts=1)
+        with pytest.raises(ValueError, match="Cached Kimi expert count"):
+            prepare(src, dst, kimi_experts=2)
 
 
 def test_indexed_attention_never_selects_another_document_or_an_unfinished_pool():
@@ -296,6 +299,10 @@ def test_full_v4_uses_native_layers_without_a_selection(pruned_builder):
     text = SimpleNamespace(
         num_hidden_layers=43,
         hc_mult=4,
+        swiglu_limit=10.0,
+        index_topk=512,
+        sliding_window=128,
+        num_experts_per_tok=6,
         mlp_layer_types=["hash_moe"] * 3 + ["moe"] * 40,
         layer_types=["sliding_attention"] * 2
         + ["compressed_sparse_attention", "heavily_compressed_attention"] * 20
@@ -311,6 +318,10 @@ def test_full_v4_uses_native_layers_without_a_selection(pruned_builder):
         isinstance(layer.attention.inner_attention, deepseek_v4_flash.PackedV4Attention.Config)
         for layer in model.layers
     )
+    text.num_experts_per_tok = 4
+    with pytest.raises(ValueError, match="attention or routing"):
+        deepseek_v4_flash.build_model_config("DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072)
+    text.num_experts_per_tok = 6
     text.num_hidden_layers = 6
     with pytest.raises(ValueError, match="full DeepSeek"):
         deepseek_v4_flash.build_model_config("DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072)
@@ -321,6 +332,10 @@ def test_contiguous_v4_keeps_all_three_hash_routers(pruned_builder):
     text = SimpleNamespace(
         num_hidden_layers=6,
         hc_mult=4,
+        swiglu_limit=10.0,
+        index_topk=512,
+        sliding_window=128,
+        num_experts_per_tok=6,
         mlp_layer_types=["hash_moe"] * 3 + ["moe"] * 3,
         layer_types=["sliding_attention"] * 2 + ["compressed_sparse_attention", "heavily_compressed_attention"] * 2,
     )
@@ -338,6 +353,10 @@ def test_v4_router_compressor_and_sink_gradients(pruned_builder):
     text = SimpleNamespace(
         num_hidden_layers=4,
         hc_mult=4,
+        swiglu_limit=10.0,
+        index_topk=512,
+        sliding_window=128,
+        num_experts_per_tok=6,
         mlp_layer_types=["hash_moe", "hash_moe", "moe", "moe"],
         layer_types=[
             "sliding_attention",
@@ -349,6 +368,19 @@ def test_v4_router_compressor_and_sink_gradients(pruned_builder):
     hf = SimpleNamespace(model_type="deepseek_v4", miles_source_layer_ids=[0, 2, 3, 4], get_text_config=lambda: text)
     config = build("DeepSeek-V4-Flash", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
     assert config.compress_ratios == (1, 4, 128, 4)
+    for layer in config.layers:
+        for experts in (layer.feed_forward.routed_experts, layer.feed_forward.shared_experts):
+            assert experts.activation_fn.swiglu_limit == text.swiglu_limit
+    for spec in (config.layers[0].hc_attn_pre, config.layers[0].hc_ffn_pre):
+        pre = spec.build()
+        with torch.no_grad():
+            pre.hc_fn.zero_()
+            pre.hc_base.zero_()
+            pre.hc_base[11::4] = -100
+            pre.hc_scale.fill_(1)
+        _, _, matrix = pre(torch.ones(1, 4, spec.dim))
+        torch.testing.assert_close(matrix, torch.full_like(matrix, 0.25))
+        assert torch.isfinite(torch.autograd.grad(matrix[0, 3, 3], pre.hc_base)[0]).all()
     assert [layer.feed_forward.load_balance_coeff is None for layer in config.layers] == [True, True, False, False]
     inner = config.layers[1].attention.inner_attention
     metadata = inner.build_attention_metadata(torch.tensor([0, 1, 2, 3, 0, 1, 2, 3]))
@@ -379,6 +411,7 @@ def test_kimi_preserves_attention_residual_boundary(pruned_builder, ids, boundar
         num_hidden_layers=len(ids),
         attn_res_block_size=boundary,
         num_experts=128,
+        num_experts_per_token=16,
         linear_attn_config={"kda_layers": kda, "full_attn_layers": mla},
     )
     hf = SimpleNamespace(model_type="kimi_k3", miles_source_layer_ids=ids, get_text_config=lambda: text)
@@ -390,9 +423,28 @@ def test_kimi_preserves_attention_residual_boundary(pruned_builder, ids, boundar
         assert moe.router.top_k == 16
         assert moe.num_experts == moe.router.gate.out_features == moe.routed_experts.w13.group_size == 128
         assert moe.routed_experts.token_dispatcher.num_experts == 128
+    text.num_experts_per_token = 8
+    with pytest.raises(ValueError, match="routing top-k"):
+        build("Kimi-K3", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
+    text.num_experts_per_token = 16
     text.attn_res_block_size = boundary + 1
     with pytest.raises(ValueError, match="residual boundary"):
         build("Kimi-K3", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
+
+
+@pytest.mark.parametrize("replicated", [False, True])
+def test_text_decoder_includes_data_replicas_in_fsdp(monkeypatch, replicated, pruned_builder):
+    from miles.backends.torchtitan_utils.models import text
+
+    context = SimpleNamespace(dp_replicate_enabled=replicated, get_mesh=lambda names: names)
+    seen = []
+    training = SimpleNamespace(
+        mixed_precision_param="bfloat16", mixed_precision_reduce="float32", enable_cpu_offload=False
+    )
+    parallelism = SimpleNamespace(fsdp_reshard_after_forward="default")
+    monkeypatch.setattr(text, "apply_fsdp_to_decoder", lambda model, mesh, **kwargs: seen.append(mesh))
+    text.TextDecoder._apply_fsdp(None, parallelism_context=context, training=training, parallelism=parallelism)
+    assert seen == [["dp_replicate", "dp_shard"] if replicated else "dp_shard"]
 
 
 @pytest.mark.parametrize(
