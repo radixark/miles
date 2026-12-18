@@ -18,7 +18,7 @@ from torchtitan.models.deepseek_v4.model import DeepSeekV4Model, DeepSeekV4Trans
 from miles.kernels.tpu.sparse_attention import latent_attention
 from miles.utils.processing_utils import load_tokenizer
 
-from .deepseek_v4_flash import PackedV4Attention, flash_config
+from .deepseek_v4_flash import PackedV4Attention, configure_experts, flash_config, mix_branches
 
 
 _DOCUMENT_SIZE = 512
@@ -59,12 +59,6 @@ class FrozenEngram:
         weights = self.rows[ids].view(torch.float8_e4m3fn).float().unflatten(-1, (-1, 32))
         scale = self.scales[ids].view(torch.float8_e8m0fnu).float()
         return (weights * scale.unsqueeze(-1)).flatten(1).to(device=tokens.device, dtype=torch.bfloat16)
-
-
-def _mix(module, x):
-    flat = x.flatten(1).float()
-    proj = F.linear(flat, module.hc_fn.float()) * torch.rsqrt(flat.square().mean(-1, keepdim=True) + module.norm_eps)
-    return module.sinkhorn(proj, module.hc_scale.float(), module.hc_base.float())
 
 
 def _collapse(x, pre):
@@ -192,7 +186,9 @@ class V41Block(DeepSeekV4TransformerBlock):
         weight = self.engram.q_weight.float() * self.engram.k_weight.float()
         norm = torch.rsqrt(x.float().square().mean(-1) + 1e-20) * torch.rsqrt(key.square().mean(-1) + 1e-20)
         dot = (x.float() * weight * key).sum(-1) * norm * 5120**-0.5
-        gate = (dot.abs().clamp_min(1e-6).sqrt() * dot.sign()).sigmoid()
+        magnitude = dot.abs().clamp_min(1e-6).sqrt()
+        # Match the rollout gate at zero, including the sign bit of negative zero.
+        gate = torch.where(dot.view(torch.int32) < 0, -magnitude, magnitude).sigmoid()
         return (x.float() + gate.unsqueeze(-1) * value.float().unsqueeze(1)).to(x.dtype)
 
     def _attention(self, x, pos, carry):
@@ -220,10 +216,10 @@ class V41Block(DeepSeekV4TransformerBlock):
     def forward(self, x, positions, pre, carry, rows):
         if not self.index:
             x = self._lookup(x, rows)
-        next_pre, post, comb = _mix(self.hc_attn_pre, x)
+        next_pre, post, comb = mix_branches(self.hc_attn_pre, x)
         out, carry = self._attention(self.attention_norm(_collapse(x, pre)), positions, carry)
         x = self.hc_post(out, x, post, comb)
-        pre, post, comb = _mix(self.hc_ffn_pre, x)
+        pre, post, comb = mix_branches(self.hc_ffn_pre, x)
         out = self.feed_forward(self.ffn_norm(_collapse(x, next_pre)))
         return self.hc_post(out, x, post, comb), pre, carry
 
@@ -312,6 +308,7 @@ def build_model_config(flavor, *, parallelism, seq_len, hf_config, attn_backend=
         enable_ep=parallelism.expert_parallel_degree > 1,
     )
     for i, block in enumerate(layers):
+        configure_experts(block, text)
         if i:
             block.attention.rope = replace(base.layers[2].attention.rope)
         inner = block.attention.inner_attention

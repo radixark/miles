@@ -98,7 +98,27 @@ def test_only_split_padding_into_bounded_documents():
         assert torch.equal(result["positions"][3:], torch.arange(1021) % (limit or 1024))
 
 
-def test_v41_custom_projections_support_compiled_backward():
+def test_v41_mix_preserves_a_suppressed_column_and_finite_gradients():
+    from types import SimpleNamespace
+
+    mix = _model_package("deepseek_v41_flash").mix_branches
+    bias = torch.zeros(24)
+    bias[11::4] = -100
+    module = SimpleNamespace(
+        hc_fn=torch.zeros(24, 4),
+        hc_scale=torch.ones(3),
+        hc_base=bias.requires_grad_(),
+        norm_eps=1e-20,
+        sinkhorn=SimpleNamespace(eps=1e-6, sinkhorn_iters=20),
+    )
+    pre, post, matrix = mix(module, torch.ones(1, 4, 1))
+    torch.testing.assert_close(pre, torch.full_like(pre, 0.500001))
+    torch.testing.assert_close(post, torch.ones_like(post))
+    torch.testing.assert_close(matrix, torch.full_like(matrix, 0.25))
+    assert torch.isfinite(torch.autograd.grad(matrix[0, 3, 3], bias)[0]).all()
+
+
+def test_v41_compiled_blocks_use_clamped_experts_and_out_of_place_gradients():
     from types import SimpleNamespace
 
     from torchtitan.config.parallelism import ParallelismConfig
@@ -106,7 +126,7 @@ def test_v41_custom_projections_support_compiled_backward():
     from miles.backends.torchtitan_utils.config import _prepare_blocks_for_compile
 
     v41 = _model_package("deepseek_v41_flash")
-    text = SimpleNamespace(compress_ratios=[0, 2, 1, 1], index_topk=512)
+    text = SimpleNamespace(compress_ratios=[0, 2, 1, 1], index_topk=512, swiglu_limit=10.0)
     cfg = v41.build_model_config(
         "DeepSeek-V4.1-4layer",
         parallelism=ParallelismConfig(expert_parallel_degree=8),
@@ -117,6 +137,25 @@ def test_v41_custom_projections_support_compiled_backward():
     with torch.device("meta"):
         layers = [spec.build() for spec in cfg.layers]
     for layer in layers:
+        for experts in (layer.feed_forward.routed_experts, layer.feed_forward.shared_experts):
+            gate_up = torch.tensor([[12.0], [-13.0]], requires_grad=True)
+            value = experts.activation_fn(gate_up)
+            torch.testing.assert_close(value, -10 * torch.nn.functional.silu(torch.tensor([10.0])))
+            assert torch.equal(torch.autograd.grad(value, gate_up)[0], torch.zeros_like(gate_up))
         projections = [module for module in layer.modules() if isinstance(module, v41.Linear)]
         assert projections
         assert all(not module.inplace_wgrad_accum for module in projections)
+
+
+def test_v41_orthogonal_engram_key_uses_the_clamped_magnitude():
+    from types import SimpleNamespace
+
+    block = _model_package("deepseek_v41_flash").V41Block
+    engram = SimpleNamespace(wkv=torch.nn.Identity(), q_weight=torch.ones(4, 5120), k_weight=torch.ones(4, 5120))
+    x = torch.zeros(1, 4, 5120)
+    x[:, :, 0] = -0.5
+    rows = torch.zeros(1, 25600)
+    rows[:, 1:20480:5120] = 1
+    rows[:, 20480] = 1
+    result = block._lookup(SimpleNamespace(engram=engram), x, rows)
+    torch.testing.assert_close(result[0, :, 0], torch.full((4,), torch.sigmoid(torch.tensor(0.001)) - 0.5))
