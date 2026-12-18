@@ -15,7 +15,7 @@ import importlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
+from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, PretrainedConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 from transformers.utils import cached_file
 from transformers.utils.hub import extract_commit_hash
@@ -48,6 +48,15 @@ def _normalize_deepseek_v41_kwargs(kwargs: dict) -> dict:
     return kwargs
 
 
+def _normalize_qwen4_moe_kwargs(kwargs: dict) -> dict:
+    """Qwen4 ships the Qwen4Exp schema under new model_type names; point the nested configs back at it."""
+    kwargs = dict(kwargs)
+    for key, sub_model_type in (("text_config", "qwen4_exp_text"), ("vision_config", "qwen4_exp_vision")):
+        if isinstance(kwargs.get(key), dict):
+            kwargs[key] = {**kwargs[key], "model_type": sub_model_type}
+    return kwargs
+
+
 _CONFIG_ALIASES: tuple[_HFConfigAlias, ...] = (
     _HFConfigAlias(
         model_type="deepseek_v32",
@@ -64,6 +73,15 @@ _CONFIG_ALIASES: tuple[_HFConfigAlias, ...] = (
         auto_model_classes=(),
         override_hf_native=True,
         normalize_kwargs="_normalize_deepseek_v41_kwargs",
+    ),
+    _HFConfigAlias(
+        model_type="qwen4_moe",
+        base_module="transformers.models.qwen4_exp.configuration_qwen4_exp",
+        base_class="Qwen4ExpConfig",
+        compat_class_name="Qwen4MoeConfig",
+        # the HF model carries the per-expert -> packed conversion that LoRA adapter naming resolves through
+        auto_model_classes=(AutoModelForImageTextToText,),
+        normalize_kwargs="_normalize_qwen4_moe_kwargs",
     ),
 )
 

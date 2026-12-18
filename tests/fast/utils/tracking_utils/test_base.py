@@ -1,10 +1,12 @@
 import logging
+import sys
+from argparse import Namespace
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from miles.utils.tracking_utils.base import PrometheusBackend, TrackingBackend, TrackingManager
+from miles.utils.tracking_utils.base import MlflowBackend, PrometheusBackend, TrackingBackend, TrackingManager
 from miles.utils.tracking_utils.tracking import BACKEND_REGISTRY
 from miles.utils.workers.types import ClusterBackend
 
@@ -48,6 +50,31 @@ class TestPrometheusBackendIsSupported:
     def test_follows_the_cluster_backend(self, cluster_backend, expected):
         """The collector is a named Ray actor, so it exists only under the ray backend."""
         assert PrometheusBackend.is_supported(SimpleNamespace(cluster_backend=cluster_backend.value)) is expected
+
+
+class TestMlflowBackendFinish:
+    def test_a_secondary_leaves_the_shared_run_running(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A secondary's end_run would mark the run the primary still logs to finished."""
+        ended: list[str] = []
+        active: list[SimpleNamespace] = []
+        sdk = SimpleNamespace(
+            set_experiment=lambda name: None,
+            start_run=lambda run_id: active.append(SimpleNamespace(info=SimpleNamespace(run_id=run_id))),
+            active_run=lambda: active[-1] if active else None,
+            end_run=lambda: ended.append(active.pop().info.run_id),
+        )
+        monkeypatch.setitem(sys.modules, "mlflow", sdk)
+        monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+        backend = MlflowBackend()
+        backend.init(
+            Namespace(use_mlflow=True, mlflow_tracking_uri=None, mlflow_experiment_name="exp", mlflow_run_id="run-1"),
+            primary=False,
+        )
+
+        backend.finish()
+
+        assert ended == []
+        assert sdk.active_run().info.run_id == "run-1"
 
 
 class TestTrackingManagerInit:
