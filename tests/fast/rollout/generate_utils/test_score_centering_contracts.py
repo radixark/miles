@@ -34,6 +34,8 @@ def test_score_centering_checks_dflash_thresholds_on_the_same_actor_group():
 
     frozen = serving.model_copy(update={"name": "eval", "update_weights": False})
     validate_score_centering_args(_args(), sglang=cfg.model_copy(update={"models": [actor, frozen]}))
+    with pytest.raises(ValueError, match="threshold-acc"):
+        validate_score_centering_args(_args(), sglang=cfg.model_copy(update={"models": [frozen, actor]}))
 
 
 @pytest.mark.parametrize("field", ["rollout_topk_token_ids", "rollout_topk_log_probs", "rollout_log_probs"])

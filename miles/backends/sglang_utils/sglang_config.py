@@ -365,7 +365,10 @@ class SglangConfig(FrozenStrictBaseModel):
             return self.base_args["speculative_algorithm"]
         model = self.models[0] if name is None else next(model for model in self.models if model.name == name)
         for group in model.server_groups:
-            if group.worker_type in (WorkerType.REGULAR, WorkerType.DECODE):
+            if group.worker_type == WorkerType.PLACEHOLDER:
+                continue
+            # Sessions only count generated tokens. An explicit sync reaches prefill runners too.
+            if name is not None or group.worker_type != WorkerType.PREFILL:
                 if algorithm := self.get_value("speculative_algorithm", group):
                     return algorithm
         return None
