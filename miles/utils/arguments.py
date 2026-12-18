@@ -2533,14 +2533,10 @@ def validate_trie_packing_args(args) -> None:
             f"{option} bounds each trie by --max-tokens-per-gpu: it requires --use-dynamic-batch-size and "
             "--max-tokens-per-gpu"
         )
-    if args.balance_data:
-        raise ValueError(
-            f"{option} keeps a prompt's samples on one rank, where they share its prompt; --balance-data's "
-            "length-balanced DP split scatters them across ranks"
-        )
     incompatible_options = [
         name
         for name, enabled in (
+            ("--balance-by-flops", args.balance_by_flops),
             ("--use-rollout-routing-replay", args.use_rollout_routing_replay),
             ("--multimodal-keys", args.multimodal_keys is not None),
         )
