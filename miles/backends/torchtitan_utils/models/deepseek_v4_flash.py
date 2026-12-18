@@ -1,14 +1,51 @@
 """DeepSeek V4 Flash with the native compressor, mHC and hash router on TPU."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import NamedTuple
 
 import torch
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models import deepseek_v4
 from torchtitan.models.deepseek_v4.attention import DSV4InnerAttention
+from torchtitan.models.deepseek_v4.mhc import HcPre
 
+from miles.backends.torchtitan_utils.models.glm5_next.layers import ClampedSwiGLU, _sinkhorn
 from miles.kernels.tpu.sparse_attention import latent_attention, select_pools
+
+
+def mix_branches(module, x):
+    flat = x.flatten(-2).float()
+    proj = torch.nn.functional.linear(flat, module.hc_fn.float()) * torch.rsqrt(
+        flat.square().mean(-1, keepdim=True) + module.norm_eps
+    )
+    scale, bias = module.hc_scale.float(), module.hc_base.float()
+    eps = module.sinkhorn.eps
+    pre = (proj[..., :4] * scale[0] + bias[:4]).sigmoid() + eps
+    post = 2 * (proj[..., 4:8] * scale[1] + bias[4:8]).sigmoid()
+    logits = (proj[..., 8:] * scale[2] + bias[8:]).unflatten(-1, (4, 4))
+    # The rollout adds eps to every row probability before the first column normalization.
+    return pre, post, _sinkhorn(logits, module.sinkhorn.sinkhorn_iters, eps)
+
+
+class PackedHcPre(HcPre):
+    @dataclass(kw_only=True, slots=True)
+    class Config(HcPre.Config):
+        pass
+
+    def forward(self, x):
+        pre, post, comb = mix_branches(self, x)
+        return (x.float() * pre.unsqueeze(-1)).sum(-2).to(x.dtype), post, comb
+
+
+def configure_experts(layer, text):
+    for experts in (layer.feed_forward.routed_experts, layer.feed_forward.shared_experts):
+        experts.activation_fn = ClampedSwiGLU.Config(swiglu_limit=text.swiglu_limit)
+
+
+def _packed_pre(config):
+    return PackedHcPre.Config(
+        **{f.name: getattr(config, f.name) for f in fields(config) if f.init}
+    )  # config-access-exempt: Preserve the native hyperconnection configuration and sharding.
 
 
 class PackedDocuments(NamedTuple):
@@ -76,6 +113,9 @@ def configure_packed_layers(config, text):
         raise ValueError("V4 compression schedule differs from the selected source layers")
     config.n_layers = len(config.layers)
     for i, layer in enumerate(config.layers):
+        configure_experts(layer, text)
+        layer.hc_attn_pre = _packed_pre(layer.hc_attn_pre)
+        layer.hc_ffn_pre = _packed_pre(layer.hc_ffn_pre)
         router = layer.feed_forward.router
         router.layer_id = i
         router.n_hash_layers = text.mlp_layer_types.count("hash_moe")
