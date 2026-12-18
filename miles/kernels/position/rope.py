@@ -7,12 +7,12 @@ import triton.language as tl
 def _rope_kernel(
     x_ptr, f_ptr, n_rows, seqlen, inner, row_stride, HALF: tl.constexpr, INVERSE: tl.constexpr, ROWS: tl.constexpr
 ):
-    pid = tl.program_id(0)
-    rows = pid * ROWS + tl.arange(0, ROWS)
+    pid = tl.program_id(0).to(tl.int64)
+    rows = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
     rmask = rows < n_rows
     pos = (rows // inner) % seqlen
-    k = tl.arange(0, HALF)
-    x_offs = rows[:, None] * row_stride + 2 * k[None, :]
+    k = tl.arange(0, HALF).to(tl.int64)
+    x_offs = rows[:, None] * tl.cast(row_stride, tl.int64) + 2 * k[None, :]
     mask = rmask[:, None] & (k[None, :] < HALF)
     xr = tl.load(x_ptr + x_offs, mask=mask, other=0.0).to(tl.float32)
     xi = tl.load(x_ptr + x_offs + 1, mask=mask, other=0.0).to(tl.float32)
