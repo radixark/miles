@@ -96,6 +96,7 @@ async def run(
     prompt: Any,
     request_kwargs: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
+    api_key: str | None = None,
     **kwargs,
 ) -> dict[str, Any] | None:
     """Run a single task instance via the Harbor agent server."""
@@ -119,6 +120,8 @@ async def run(
         "model": f"openai/{model_name}",
         "sampling_params": request_kwargs,
     }
+    if api_key:
+        request["api_key"] = api_key
 
     max_seq_len = metadata.get("max_seq_len")
     if max_seq_len is not None:
