@@ -5537,8 +5537,8 @@ class TestPdWeightUpdateValidation:
         base = dict(
             prefill_num_servers=None,
             rollout_external_router_pd=False,
-            eval_num_gpus=0,
             indep_dp=False,
+            rollout_routed_expert_format=None,
             update_weight_transfer_mode="broadcast_packed",
             hf_checkpoint=None,
         )
@@ -5566,9 +5566,11 @@ class TestPdWeightUpdateValidation:
         _check_pd_weight_update_args(self._ns(update_weight_transfer_mode="p2p"), sglang=self._make_pd_sglang())
 
     def test_heterogeneous_fp8_moe_scale_formats_fail_loud_in_pd(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from miles.backends.megatron_utils import sglang as megatron_sglang_module
         from miles.utils.arguments import _check_pd_weight_update_args
 
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(megatron_sglang_module, "should_deepgemm_weight_requant_ue8m0", lambda **_kw: True)
         sglang = self._make_pd_sglang(
             prefill_overrides={"quantization": "fp8", "moe_runner_backend": "deep_gemm"},
             decode_overrides={"quantization": "fp8", "moe_runner_backend": "auto"},

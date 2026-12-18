@@ -191,7 +191,7 @@ class RolloutServer:
             if not phase_cells:
                 continue
             try:
-                results.extend(await asyncio.gather(*[call_cell(cell) for cell in phase_cells]))
+                results.extend(await async_utils.gather_and_raise_first([call_cell(cell) for cell in phase_cells]))
             except BaseException as error:
                 if first_error is None:
                     first_error = error

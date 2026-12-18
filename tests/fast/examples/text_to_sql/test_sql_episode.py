@@ -5,6 +5,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from tests.fast.fixtures.sglang_config_fixtures import make_sglang_config
 from tests.fast.import_isolation_utils import REPO_ROOT
 
 from miles.rollout.base_types import GenerateFnInput
@@ -155,7 +156,7 @@ async def _run(
         use_rollout_routing_replay=False,
         use_rollout_indexer_replay=False,
         use_output_store=False,
-        sglang=SimpleNamespace(common_value=lambda key: None, values=lambda key: [None]),
+        sglang=make_sglang_config(speculative_algorithm=None),
     )
     monkeypatch.setattr(sql_episode, "compute_request_payload", fake_payload)
     sample = Sample(
