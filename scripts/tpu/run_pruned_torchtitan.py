@@ -11,6 +11,8 @@ from typing import Literal
 import typer
 from scripts.tpu.pruned_checkpoints import checkpoint
 from scripts.tpu.torchtitan_launch import (
+    QWEN35_ENGINE_ARGS,
+    QWEN35_ENGINE_ENV,
     ScriptArgs,
     TitanTpuModel,
     execute_train,
@@ -36,9 +38,8 @@ class PrunedArgs(ScriptArgs):
             name=f"{self.model_name}-2layer-{revision[:12]}",
             titan_model_name="pruned",
             titan_model_flavor=self.model_name.removeprefix("Qwen3.5-") if qwen else "671B",
-            sglang_args="--ep-size 4 "
-            + ("--tpu-compile-tokens 128 256 512 1024 2048 " if qwen else "--attention-backend pallas_tpu_mla "),
-            sglang_env="SGLANG_TPU_VIT_PRECOMPILE_SIZES='' " if qwen else "",
+            sglang_args="--ep-size 4 " + (QWEN35_ENGINE_ARGS if qwen else "--attention-backend pallas_tpu_mla "),
+            sglang_env=QWEN35_ENGINE_ENV if qwen else "",
             # The direct tracer binds MLA's derived KV weights across ICI updates.
             compile_tracer="direct" if qwen else "dynamo",
             # A pruned policy rarely solves math. A stable reward bit per output gives GRPO varying advantages.
