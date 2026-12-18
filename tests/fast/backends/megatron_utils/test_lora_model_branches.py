@@ -321,6 +321,7 @@ def test_periodic_export_protects_eval_staging(parallel_state, tmp_path):
     with pytest.raises(ValueError, match="overlaps protected checkpoint"):
         save_hf_model(args, 2, [], publisher=MagicMock(), adapter_slots=None, raise_on_error=True)
 
+    assert save_hf_model(args, 2, [], publisher=MagicMock(), adapter_slots=None) is False
     assert (snapshot / ".complete").is_file()
 
 

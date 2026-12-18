@@ -348,8 +348,8 @@ class TrainRayActor(NodeProbeMixin):
         raise NotImplementedError
 
     @abc.abstractmethod
-    def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
-        """Save this trainer's state for ``rollout_id`` into its save root, or into ``<save root>/<save_subdir>``."""
+    def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> bool:
+        """Save trainer state and return whether this rank completed the periodic HF export."""
         raise NotImplementedError
 
     def _save_root(self, save_subdir: str | None) -> str:

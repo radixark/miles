@@ -40,11 +40,11 @@ def save_hf_model(
     adapter_slots: BridgeAdapterSlots | NativeAdapterSlots | None,
     path: str | Path | None = None,
     raise_on_error: bool = False,
-) -> None:
+) -> bool:
     """Collectively write an HF model, with an additional HF adapter for LoRA.
 
     Writes a ``.complete`` marker after all ranks finish. Export errors are logged
-    unless ``raise_on_error`` is set.
+    and return False unless ``raise_on_error`` is set.
     """
     should_log = get_parallel_state().effective_dp_cp.rank == 0 and get_parallel_state().tp.rank == 0
     # Only periodic saves must stay out of the directory owned by eval.
@@ -106,6 +106,7 @@ def save_hf_model(
             raise
         if should_log:
             logger.error(f"Failed to save HuggingFace format: {e}")
-    else:
-        if should_log:
-            logger.info(f"Successfully saved HuggingFace model to {path}")
+        return False
+    if should_log:
+        logger.info(f"Successfully saved HuggingFace model to {path}")
+    return True

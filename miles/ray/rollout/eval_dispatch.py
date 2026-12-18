@@ -52,8 +52,14 @@ class EvalDispatcher:
         self.rollout_manager = rollout_manager
         self.pending: deque[tuple[int, asyncio.Task, _EvalSnapshot | None]] = deque()
         self._exported: list[_EvalSnapshot] = []
+        self._periodic_export_rollout_id: int | None = None
 
-    async def dispatch(self, rollout_id: int, hf_dir: str | None = None, force: bool = False) -> None:
+    def record_periodic_export(self, rollout_id: int, succeeded: bool) -> None:
+        self._periodic_export_rollout_id = rollout_id if succeeded else None
+
+    async def dispatch(
+        self, rollout_id: int, hf_dir: str | None = None, force: bool = False, *, resume: bool = False
+    ) -> None:
         """A caller-supplied ``hf_dir`` is an existing checkpoint, not one of our exports."""
         if not self.args.eval_uses_snapshots:
             await self.rollout_manager.eval(rollout_id)
@@ -71,6 +77,10 @@ class EvalDispatcher:
         require_marker = hf_dir is None
         if hf_dir is None:
             if self.args.eval_hf_dir is None:
+                # On resume the save predates this driver. During training an old .complete can survive a failed retry.
+                if not resume and self._periodic_export_rollout_id != rollout_id:
+                    await self.rollout_manager.report_eval_skip(rollout_id, "export_failed")
+                    return
                 hf_dir = self.args.save_hf.format(rollout_id=rollout_id)
             else:
                 try:

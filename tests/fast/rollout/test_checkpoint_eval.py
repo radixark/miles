@@ -537,11 +537,44 @@ async def test_dispatcher_reuse_mode_uses_save_hf(dispatcher_env):
         dispatcher_env, manager, actor_model, eval_hf_dir=None, save_hf="/ckpt/hf/{rollout_id}"
     )
 
+    dispatcher.record_periodic_export(10, True)
     await dispatcher.dispatch(10)
 
     assert actor_model.exports == []  # no extra export in reuse mode
     assert manager.eval_calls[0][:2] == (10, "/ckpt/hf/10")
     assert manager.marker_flags == [True]  # reused checkpoints still need their marker
+
+
+async def test_reuse_skips_failed_or_missing_exports_even_with_an_old_marker(dispatcher_env, tmp_path):
+    manager = FakeManagerActor()
+    dispatcher, _ = make_dispatcher(
+        dispatcher_env, manager, FakeActorModel(), eval_hf_dir=None, save_hf=str(tmp_path / "step_{rollout_id}")
+    )
+    old = tmp_path / "step_4"
+    old.mkdir()
+    (old / ".complete").touch()
+
+    dispatcher.record_periodic_export(4, True)
+    dispatcher.record_periodic_export(4, False)
+    await dispatcher.dispatch(4, force=True)
+    dispatcher.record_periodic_export(5, True)
+    await dispatcher.dispatch(6)
+
+    assert manager.eval_calls == []
+    assert manager.skip_calls == [(4, "export_failed"), (6, "export_failed")]
+    assert (old / ".complete").exists()
+
+
+async def test_resume_can_reuse_a_completed_export_from_before_launch(dispatcher_env):
+    manager = FakeManagerActor()
+    dispatcher, _ = make_dispatcher(
+        dispatcher_env, manager, FakeActorModel(), eval_hf_dir=None, save_hf="/hf/{rollout_id}"
+    )
+    await dispatcher.dispatch(3, resume=True)
+    assert manager.eval_calls[0][:2] == (3, "/hf/3")
+    assert manager.marker_flags == [True]
+    manager.finish()
+    await dispatcher.drain()
 
 
 async def test_dispatcher_caller_supplied_dir_skips_marker(dispatcher_env):
@@ -650,6 +683,7 @@ class TestSnapshotOwnership:
             dispatcher_env, manager, FakeActorModel(), eval_hf_dir=None, save_hf=str(save_hf), eval_keep_snapshots=0
         )
 
+        dispatcher.record_periodic_export(1, True)
         await dispatcher.dispatch(1)
         manager.finish()
         await dispatcher.drain()

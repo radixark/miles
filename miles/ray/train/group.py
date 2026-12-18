@@ -415,23 +415,23 @@ class TrainerController:
         self._debug_trainer_load_state_timestamp = time.time()
         return [item for sublist in cell_results for item in sublist]
 
-    async def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> None:
-        """Save actor model. Only cell 0 saves to avoid file write conflicts."""
+    async def save_model(self, rollout_id: int, force_sync: bool = False, save_subdir: str | None = None) -> bool:
+        """Save on one cell and report whether all its ranks completed the HF export."""
 
-        async def save_on_first_alive(_attempt: int) -> None:
+        async def save_on_first_alive(_attempt: int) -> bool:
             cell = self._first_alive_cell()
-            await self._execute_on(
+            exported = await self._execute_on(
                 cell, "save_model", rollout_id=rollout_id, force_sync=force_sync, save_subdir=save_subdir
             )
             self._pending_save_cell = cell
+            return bool(exported) and all(exported)
 
         if save_subdir is None:
             # Catch with vanilla retry: cells w/ exceptions are auto marked errored, thus retry will find the next one
-            await retry(save_on_first_alive, max_attempts=RETRY_MAX_ATTEMPTS)
-            return
+            return await retry(save_on_first_alive, max_attempts=RETRY_MAX_ATTEMPTS)
         # no retry: the failed cell may still be writing into save_subdir
         try:
-            await save_on_first_alive(0)
+            return await save_on_first_alive(0)
         except NonRetryableError:
             raise
         except Exception as error:

@@ -258,6 +258,28 @@ class TestApiServerWiring:
 
 
 class TestCheckpointPublication:
+    async def test_resume_reuses_previous_snapshot_but_training_requires_a_fresh_export(self, monkeypatch):
+        events = []
+        args = _make_args(
+            start_rollout_id=1,
+            num_rollout=3,
+            save_interval=1,
+            eval_interval=1,
+            eval_uses_snapshots=True,
+            save_hf="/hf/{rollout_id}",
+        )
+        components = _install_driver_fakes(monkeypatch, args, events)
+        components.actor_model.hf_exports.add(1)
+
+        await with_disposer(train_driver.train, _startup_info(args))
+
+        assert components.actor_model.saved == [1, 2]
+        assert [e for e in events if e.startswith(("eval:", "eval_skip:"))] == [
+            "eval:0",
+            "eval:1",
+            "eval_skip:2:export_failed",
+        ]
+
     async def test_checkpoint_and_eval_share_the_completed_rollout_cadence(self, monkeypatch: pytest.MonkeyPatch):
         events: list[str] = []
         args = _make_args(num_rollout=40, save_interval=20, eval_interval=20, skip_eval_before_train=True)

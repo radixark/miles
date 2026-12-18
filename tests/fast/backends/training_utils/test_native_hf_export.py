@@ -54,7 +54,7 @@ def test_fsdp_periodic_export_reloads_live_tied_weights_alongside_native_save(ac
     with torch.no_grad():
         model.transformer.wte.weight.add_(1)
 
-    actor.save_model(7, save_subdir="attempt")
+    assert actor.save_model(7, save_subdir="attempt")
 
     actor._save_checkpoint.assert_called_once_with(7, save_root=str(tmp_path / "native/attempt"))
     destination = tmp_path / "hf-007"
@@ -328,3 +328,24 @@ def test_only_the_training_actor_exports(actor, role, rollout_only):
     actor._snapshot_publisher = Mock()
     actor.save_model(7)
     actor._snapshot_publisher.write_model.assert_not_called()
+
+
+def test_failed_replacement_reports_no_export_and_finishes_native_save(actor, tmp_path, monkeypatch):
+    destination = tmp_path / "hf-004"
+    destination.mkdir()
+    marker = destination / HF_EXPORT_COMPLETE_MARKER
+    marker.write_text("old")
+    actor._snapshot_publisher = Mock()
+    actor.finalize_save = Mock()
+
+    def deny_replacement(path):
+        assert path == destination
+        raise PermissionError("read-only checkpoint")
+
+    monkeypatch.setattr("miles.backends.training_utils.checkpoint.io.shutil.rmtree", deny_replacement)
+    assert actor.save_model(4, force_sync=True) is False
+    assert marker.read_text() == "old"
+    actor._snapshot_publisher.write_model.assert_not_called()
+    actor._save_checkpoint.assert_called_once()
+    assert actor.finalize_save.call_count == 2
+    actor.finalize_save.assert_called_with(wait=True)
