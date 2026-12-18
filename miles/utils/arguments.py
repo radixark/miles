@@ -372,7 +372,7 @@ def parse_args_and_get_parser(
     args.entry = entry
     if preprocess_args is not None:
         preprocess_args(args)
-    miles_validate_args(args, resolve_check_weight_update_selector=False)
+    miles_validate_args(args, defer_sglang_checks=True)
 
     if backend == "megatron":
         previous_arg_names = set(vars(args))
@@ -449,13 +449,8 @@ def parse_args_and_get_parser(
     backend_values = {name: value for name, value in vars(args).items() if name in training_backend_arg_names}
     _validate_argument_ownership(args, parser=parser, training_backend_arg_names=training_backend_arg_names)
     sglang, sglang_scaling = SglangConfig.parse_args(args)
-    if args.check_weight_update_selector is None:
-        from miles.backends.training_utils.weight_update.session import weight_update_selector
-
-        args.check_weight_update_selector = weight_update_selector(
-            speculative_algorithm=sglang.actor_speculative_algorithm(),
-            enable_mtp_training=args.enable_mtp_training,
-        )
+    validate_score_centering_args(args, sglang=sglang)
+    _resolve_speculative_weight_update_args(args, speculative_algorithm=sglang.actor_speculative_algorithm())
     validate_dynamo_frontend_args(args, sglang=sglang)
     raw_megatron = resolve_megatron_config(args, base_args=backend_values if backend == "megatron" else {})
     _disable_weight_update_check_on_trained_load(args, trainers=raw_megatron.trainers)
@@ -1390,9 +1385,22 @@ def _validate_rollout_routing_replay_forcing(args) -> None:
         )
 
 
-def miles_validate_args(args, *, resolve_check_weight_update_selector: bool = True):
-    from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
+def _resolve_speculative_weight_update_args(args, *, speculative_algorithm: str | None) -> None:
     from miles.backends.training_utils.weight_update.session import weight_update_selector
+
+    if args.update_weight_transfer_mode == "tpu-sync":
+        assert (
+            not speculative_algorithm and not args.enable_mtp_training
+        ), "tpu-sync weight transfer does not support speculative decoding / MTP yet."
+    if args.check_weight_update_selector is None:
+        # reset_tensors scrambles every tensor it covers, so it must cover only what the sync rewrites.
+        args.check_weight_update_selector = weight_update_selector(
+            speculative_algorithm=speculative_algorithm, enable_mtp_training=args.enable_mtp_training
+        )
+
+
+def miles_validate_args(args, *, defer_sglang_checks: bool = False):
+    from miles.backends.training_utils.weight_update.protocol import get_weight_transfer_protocol_class
 
     if args.custom_config_path:
         logger.warning("--custom-config-path is deprecated; use the custom function's declared CLI arguments instead.")
@@ -1864,11 +1872,8 @@ def miles_validate_args(args, *, resolve_check_weight_update_selector: bool = Tr
     if args.check_weight_transfer_checksum is None:
         args.check_weight_transfer_checksum = args.ci_test
 
-    if resolve_check_weight_update_selector and args.check_weight_update_selector is None:
-        # reset_tensors scrambles every tensor it covers, so it must cover only what the sync rewrites
-        args.check_weight_update_selector = weight_update_selector(
-            speculative_algorithm=args.sglang_speculative_algorithm, enable_mtp_training=args.enable_mtp_training
-        )
+    if not defer_sglang_checks:
+        _resolve_speculative_weight_update_args(args, speculative_algorithm=args.sglang_speculative_algorithm)
 
     if args.check_weight_update_replay_dir is not None:
         assert args.train_backend == "megatron", (
@@ -1946,9 +1951,6 @@ def miles_validate_args(args, *, resolve_check_weight_update_selector: bool = Tr
         assert (
             args.pipeline_model_parallel_size == 1
         ), "tpu-sync weight transfer does not support pipeline parallelism yet."
-        assert (
-            not args.sglang_speculative_algorithm and not args.enable_mtp_training
-        ), "tpu-sync weight transfer does not support speculative decoding / MTP yet."
 
     if args.update_weight_transfer_mode == "ici":
         assert (
@@ -2381,7 +2383,8 @@ def miles_validate_args(args, *, resolve_check_weight_update_selector: bool = Tr
     if args.compile_warmup:
         validate_compile_warmup(args)
 
-    validate_score_centering_args(args)
+    if not defer_sglang_checks:
+        validate_score_centering_args(args)
 
     _maybe_apply_dumper_overrides(args)
     _validate_store_survives_a_lost_trainer(args)
