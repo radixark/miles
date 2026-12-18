@@ -491,8 +491,14 @@ def test_gemma_packed_decoder_matches_independent_documents(moe, pruned_builder,
     logits[-1].sum().backward()
     assert model.lm_head.weight is model.tok_embeddings.weight
     assert model.tok_embeddings.weight.grad.count_nonzero() > 0
+    for block in model.layers.values():
+        assert "layer_scalar" in dict(block.named_buffers())
+        assert not block.layer_scalar.requires_grad
     if moe:
         assert model.layers["0"].experts.down_proj.grad.count_nonzero() > 0
+        router = model.layers["0"].router
+        for weight in (router.proj.weight, router.scale, router.per_expert_scale):
+            assert weight.grad is not None and torch.isfinite(weight.grad).all()
 
 
 def test_qwen4_train_through_ple_gdn_and_indexed_attention(pruned_builder, tmp_path):
@@ -547,12 +553,33 @@ def test_qwen4_train_through_ple_gdn_and_indexed_attention(pruned_builder, tmp_p
     tokens = torch.randint(0, 512, (19,))
     positions = torch.tensor([*range(5), *range(14)])
     rows = torch.randn(1, len(tokens), 64, dtype=torch.bfloat16, requires_grad=True)
+    indexer = model.layers["2"].self_attn.indexer
+    index_grad_modes = []
+    indexer.index_qk_proj.register_forward_pre_hook(lambda *_: index_grad_modes.append(torch.is_grad_enabled()))
     model(tokens, positions, rows)[-1].sum().backward()
+    assert index_grad_modes == [False]
+    assert all(p.grad is None for p in indexer.parameters())
     assert rows.grad[:, :5].count_nonzero() == 0 and rows.grad[:, 5:].count_nonzero() > 0
+    # With every token in budget the causal mask is sufficient, even across a document reset.
+    with torch.no_grad():
+        short = model(tokens[:8], positions[:8], rows[:, :8])
+        assert index_grad_modes == [False]
+        attention = model.layers["2"].self_attn
+        budget = attention.config.indexer_budget
+        attention.config.indexer_budget = 0
+        try:
+            torch.testing.assert_close(model(tokens[:8], positions[:8], rows[:, :8]), short, rtol=0, atol=0)
+            assert index_grad_modes == [False, False]
+        finally:
+            attention.config.indexer_budget = budget
     for weight in (
         model.layers["0"].linear_attn.in_proj_qkv.weight,
         model.layers["1"].ple.key_proj.weight,
+        model.layers["1"].ple.value_proj.weight,
+        model.layers["1"].ple.conv1d.weight,
         model.layers["2"].self_attn.q_proj.weight,
+        model.layers["2"].self_attn.k_proj.weight,
+        model.layers["2"].self_attn.v_proj.weight,
     ):
         assert torch.isfinite(weight.grad).all() and weight.grad.count_nonzero() > 0
 

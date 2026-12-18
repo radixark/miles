@@ -112,6 +112,8 @@ class PackedGDN(hf.Qwen4ExpTextGatedDeltaNet):
 
 
 class PackedQSA(hf.Qwen4ExpTextQSAIndexer):
+    # Match Megatron's QSA selection. Only the attention over selected tokens carries a gradient.
+    @torch.no_grad()
     def forward(self, x, embeddings, mask, past_key_values):
         cos, sin = embeddings
         width = self.compress_ratio
@@ -143,7 +145,10 @@ class Qwen4Attention(hf.Qwen4ExpTextAttention):
         k = self.k_norm(self.k_proj(hidden_states).view(shape)).transpose(1, 2)
         v = self.v_proj(hidden_states).view(shape).transpose(1, 2)
         q, k = hf.apply_rotary_pos_emb(q, k, *position_embeddings)
-        selected = self.indexer(hidden_states, position_embeddings, attention_mask, past_key_values)
+        # When the whole sequence fits the index budget no legal key can be pruned.
+        selected = attention_mask
+        if q.size(2) > self.config.indexer_budget or past_key_values is not None:
+            selected = self.indexer(hidden_states, position_embeddings, attention_mask, past_key_values)
         output, _ = hf.eager_attention_forward(
             self, q, _kv_round_trip(k), _kv_round_trip(v), selected, scaling=self.scaling
         )
