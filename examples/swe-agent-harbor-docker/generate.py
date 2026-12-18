@@ -30,15 +30,19 @@ logger = logging.getLogger(__name__)
 # -- Reward --
 
 
-async def reward_func(args, samples: Sample | list[Sample], **kwargs) -> float | list[float]:
+async def reward_func(args, samples: Sample | list[Sample], **kwargs) -> float | None | list[float | None]:
     """Reward is pre-computed by the agent environment during generate().
+
+    Returns ``None`` when ``reward`` is absent (e.g., when the agent server timed out
+    or returned no verdict) so ``apply_missing_reward_filter`` drops the unscored
+    group instead of silently training on it as a ``0.0`` behavioral failure.
 
     Handles both single-sample calls (from ``async_rm``) and batched calls
     (from ``batched_async_rm`` when ``--custom-rm-path`` is set).
     """
     if isinstance(samples, list):
-        return [s.metadata.get("reward", 0.0) for s in samples]
-    return samples.metadata.get("reward", 0.0)
+        return [(s.metadata or {}).get("reward") for s in samples]
+    return (samples.metadata or {}).get("reward")
 
 
 # -- Agent Metrics Aggregation --
