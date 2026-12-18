@@ -384,6 +384,30 @@ class TestEnvironmentVariables:
             env_vars["NVTE_FP8_BLOCK_SCALING_FP32_SCALES"],
         ) == ("1", "0", "1")
 
+    def test_megatron_deterministic_mode_allows_only_deterministic_te_algorithms(self, monkeypatch):
+        """Megatron raises at startup on --deterministic-mode unless this variable is 0, so the flag alone is unusable."""
+        monkeypatch.delenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", raising=False)
+        args = _make_args(deterministic_mode=True)
+        (spec,) = specs_trainer(args)
+
+        assert spec.env_var(_make_context(spec, args))["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] == "0"
+
+    def test_without_deterministic_mode_the_variable_is_left_alone(self, monkeypatch):
+        """Nondeterministic TE algorithms are faster; only deterministic mode needs them off."""
+        monkeypatch.delenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", raising=False)
+        args = _make_args()
+        (spec,) = specs_trainer(args)
+
+        assert "NVTE_ALLOW_NONDETERMINISTIC_ALGO" not in spec.env_var(_make_context(spec, args))
+
+    def test_an_explicit_nondeterministic_algo_setting_still_wins(self, monkeypatch):
+        """A user who set the variable keeps it; Megatron then reports the conflict itself."""
+        monkeypatch.delenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", raising=False)
+        args = _make_args(deterministic_mode=True, train_env_vars={"NVTE_ALLOW_NONDETERMINISTIC_ALGO": "1"})
+        (spec,) = specs_trainer(args)
+
+        assert spec.env_var(_make_context(spec, args))["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] == "1"
+
     def test_the_fp8_scaling_default_is_captured_when_the_spec_is_built(self, monkeypatch):
         """The environment is rendered later inside the gpu-less worker manager, which would decide the wrong default."""
         monkeypatch.delenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", raising=False)
