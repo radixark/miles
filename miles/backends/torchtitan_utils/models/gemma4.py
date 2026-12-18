@@ -17,7 +17,13 @@ from transformers.models.gemma4.modeling_gemma4 import (
     Gemma4TextRouter,
 )
 
-from .text import GroupedExperts, TextDecoder, TextRouter, packed_mask, validate_text_config
+from miles.backends.torchtitan_utils.models.text import (
+    GroupedExperts,
+    TextDecoder,
+    TextRouter,
+    packed_mask,
+    validate_text_config,
+)
 
 
 class GemmaWeights(StateDictAdapter):
