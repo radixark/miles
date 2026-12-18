@@ -5759,3 +5759,28 @@ class TestPdWeightUpdateValidation:
         assert is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang)
         assert not is_pd_disaggregation_enabled(args, sglang=frozen_pd_sglang, weight_updates_only=True)
         _check_pd_weight_update_args(args, sglang=frozen_pd_sglang)
+
+    def test_replay_load_format_checks_every_actor_group(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from miles.utils.arguments import _check_weight_update_replay_load_format
+
+        monkeypatch.delenv("MILES_SGLANG_DUMMY_LOAD", raising=False)
+
+        args = argparse.Namespace(check_weight_update_replay_dir="/tmp/replay")
+        ok_sglang = self._make_pd_sglang(
+            prefill_overrides={"load_format": "auto"}, decode_overrides={"load_format": "safetensors"}
+        )
+        _check_weight_update_replay_load_format(args, sglang=ok_sglang)
+
+        monkeypatch.setenv("MILES_SGLANG_DUMMY_LOAD", "1")
+        _check_weight_update_replay_load_format(args, sglang=ok_sglang)
+        with pytest.raises(ValueError, match="dummy"):
+            _check_weight_update_replay_load_format(
+                args, sglang=self._make_pd_sglang(prefill_overrides={"load_format": "auto"})
+            )
+        monkeypatch.delenv("MILES_SGLANG_DUMMY_LOAD")
+
+        bad_sglang = self._make_pd_sglang(
+            prefill_overrides={"load_format": "auto"}, decode_overrides={"load_format": "dummy"}
+        )
+        with pytest.raises(ValueError, match="dummy"):
+            _check_weight_update_replay_load_format(args, sglang=bad_sglang)
