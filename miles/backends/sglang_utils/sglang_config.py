@@ -317,7 +317,7 @@ class SglangConfig(FrozenStrictBaseModel):
     @classmethod
     def parse_args(cls, args: Namespace) -> tuple["SglangConfig", SglangScalingConfig]:
         base_args = _extract_base_args(args)
-        if base_args.get("max_loras_per_batch") is None:
+        if args.sglang_max_loras_per_batch is None and not is_multi_lora_enabled(args) and lora_rollout_enabled(args):
             base_args.pop("max_loras_per_batch", None)
         if args.fp16:
             base_args["dtype"] = "float16"
@@ -580,8 +580,8 @@ def _extract_base_args(args: Namespace) -> dict[str, Any]:
     parser = argparse.ArgumentParser(add_help=False)
     _add_prefixed_primary_server_args(parser)
     values = vars(args)
-    if args.sglang_max_loras_per_batch is None and (is_multi_lora_enabled(args) or not lora_rollout_enabled(args)):
-        # All other deployments keep the upstream default in their serialized server arguments.
+    if values.get("sglang_max_loras_per_batch", argparse.SUPPRESS) is None:
+        # Keep the upstream default when building the serialized server arguments.
         values = values | {"sglang_max_loras_per_batch": parser.get_default("sglang_max_loras_per_batch")}
     return {
         action.dest.removeprefix("sglang_"): values[action.dest]
