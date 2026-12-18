@@ -2,7 +2,7 @@
 # TPU CI pod entrypoint (render_jobset.py): run one scripts/tpu launcher's recipe on the pod's v7x 2x2x1 host.
 # Env: MILES_SHA, LAUNCHER (run_<LAUNCHER>_torchtitan.py), MODEL_NAME (the launcher's --model-name, may be empty),
 # TRUE_ON_POLICY, FP8, EP and OPD (true or false), RECIPE, COMPILE_CACHE_ROOT (set with the cache mounted). Exits with
-# train's code, or 1 if sglang or opd-teacher dies first.
+# train's code, or 1 if a server dies first or the pruned run's metrics fail validation.
 set -uo pipefail
 
 # core files of crashed TPU processes run to tens of GB
@@ -26,6 +26,13 @@ script="scripts/tpu/run_${LAUNCHER}_torchtitan.py"
 args=(--recipe "$RECIPE" --model-dir /data/models --data-dir /data/datasets)
 if [ -n "${MODEL_NAME:-}" ]; then
   args+=(--model-name "$MODEL_NAME")
+fi
+if [ "$LAUNCHER" = pruned ]; then
+  # Keep the version check. Ownership needs Megatron, the weight checker counts rotary buffers,
+  # and recomputing actor log-probs would change the training path these runs cover.
+  args+=(--extra-args "--ci-test --no-enable-sample-ownership-checker --ci-disable-weight-update-checker --ci-disable-logprobs-checker")
+  MILES_CI_GATE_RECORD_DIR=$(mktemp -d) || exit 1
+  export MILES_CI_GATE_RECORD_DIR
 fi
 if [ "$TRUE_ON_POLICY" = true ]; then
   # --ci-test fails the rollout whose trainer log-probs differ from the engine's (log_utils.py); bitwise equality does
@@ -96,4 +103,7 @@ echo "== train exited rc=${rc} =="
 # the pod's exit ends the servers; SIGTERM first so they can release the slice cleanly
 kill -TERM "$engine" 2>/dev/null || true
 [ -n "$teacher" ] && kill -TERM "$teacher" 2>/dev/null || true
+if [ "$rc" -eq 0 ] && [ "$LAUNCHER" = pruned ]; then
+  python3 -m tests.ci.tpu_metrics "$RECIPE" || exit 1
+fi
 exit "$rc"
