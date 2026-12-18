@@ -263,6 +263,64 @@ def test_kimi_preserves_attention_residual_boundary(pruned_builder):
         build("Kimi-K3", hf_config=hf, parallelism=parallelism, seq_len=3072, attn_backend="flex")
 
 
+@pytest.mark.parametrize("replicated", [False, True])
+def test_text_decoder_includes_data_replicas_in_fsdp(monkeypatch, replicated, pruned_builder):
+    from miles.backends.torchtitan_utils.models.pruned import text
+
+    context = SimpleNamespace(dp_replicate_enabled=replicated, get_mesh=lambda names: names)
+    seen = []
+    training = SimpleNamespace(
+        mixed_precision_param="bfloat16", mixed_precision_reduce="float32", enable_cpu_offload=False
+    )
+    parallelism = SimpleNamespace(fsdp_reshard_after_forward="default")
+    monkeypatch.setattr(text, "apply_fsdp_to_decoder", lambda model, mesh, **kwargs: seen.append(mesh))
+    text.TextDecoder._apply_fsdp(None, parallelism_context=context, training=training, parallelism=parallelism)
+    assert seen == [["dp_replicate", "dp_shard"] if replicated else "dp_shard"]
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_gemma_packed_decoder_matches_independent_documents(moe, pruned_builder):
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    from miles.backends.torchtitan_utils.models.pruned.gemma import gemma_config
+
+    text = Gemma4TextConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_global_key_value_heads=2,
+        hidden_size_per_layer_input=0,
+        head_dim=16,
+        global_head_dim=32,
+        sliding_window=4,
+        layer_types=["sliding_attention", "full_attention"],
+        attention_k_eq_v=True,
+        enable_moe_block=moe,
+        num_experts=4,
+        top_k_experts=2,
+        moe_intermediate_size=64,
+    )
+    model = gemma_config(text, 32).build().bfloat16()
+    count, flops = model.config.get_nparams_and_flops(model, 32)
+    assert count == sum(p.numel() for p in model.parameters()) and flops > 0
+    with torch.no_grad():
+        for p in model.parameters():
+            p.normal_(0, 0.1)
+    tokens = torch.randint(0, 256, (16,))
+    positions = torch.arange(8).repeat(2)
+    logits = model(tokens, positions)
+    separate = model(tokens[8:], positions[8:])
+    torch.testing.assert_close(logits[8:], separate, rtol=0.03, atol=0.005)
+    logits[-1].sum().backward()
+    assert model.lm_head.weight is model.tok_embeddings.weight
+    assert model.tok_embeddings.weight.grad.count_nonzero() > 0
+    if moe:
+        assert model.layers["0"].experts.down_proj.grad.count_nonzero() > 0
+
+
 def test_titan_v4_fused_weights_stay_together_before_sglang_remaps_keys():
     from miles.backends.torchtitan_utils.hf_weight_iterator import TitanHfWeightIterator
     from miles.backends.training_utils.weight_update.hf_weight_iterator.bucketing import assemble_atomic_update_groups

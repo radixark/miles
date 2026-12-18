@@ -29,6 +29,13 @@ def build_model_config(flavor: str, *, hf_config, parallelism: ParallelismConfig
         ):
             raise ValueError("Expected the GLM-5.3 KDA/dense, indexed/MoE and KDA/MoE blocks")
         return glm5_next.build_model_config(flavor, parallelism=parallelism, seq_len=seq_len, hf_config=hf_config)
+    if hf_config.model_type == "gemma4":
+        from .gemma import gemma_config
+
+        if ids != [0, 5]:
+            raise ValueError("Expected the first sliding/global Gemma 4 pair")
+        return gemma_config(text, seq_len)
+
     if hf_config.model_type == "qwen3_5_moe":
         if parallelism.context_parallel_degree != 1:
             raise ValueError("Qwen3.5 GDN requires context parallel degree 1")
