@@ -173,7 +173,12 @@ class TitanTrainer(Configurable):
             pad = self.padded_length(tokens.shape[0]) - tokens.shape[0]
             if pad:
                 tokens = torch.nn.functional.pad(tokens, (0, pad), value=0)
-                positions = torch.cat([positions, torch.arange(pad, device=positions.device, dtype=positions.dtype)])
+                tail = torch.arange(pad, device=positions.device, dtype=positions.dtype)
+                if (
+                    size := getattr(self.model_parts[0], "padding_document_size", None)
+                ) is not None:  # config-access-exempt: Only short-context policies declare a padding document limit.
+                    tail = tail.remainder(size)
+                positions = torch.cat([positions, tail])
             if self.config.true_on_policy:
                 from miles.backends.torchtitan_utils import true_on_policy
 
