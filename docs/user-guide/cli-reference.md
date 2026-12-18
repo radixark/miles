@@ -223,7 +223,7 @@ Sections mirror the launch-script argument groups.
 | `--eval-top-k` | int | – | Eval top-k. Inherits from rollout if unset. |
 | `--eval-num-gpus` | int | `0` | Dedicated eval fleet size. `0` = shared-engine eval. Requires `train_async.py`. |
 | `--eval-num-gpus-per-engine` | int | `1` | GPUs of each eval engine (its TP size times its pp size), independent of the rollout engines. |
-| `--eval-hf-dir` | str | – | Staging dir for per-eval HF snapshots (tmpfs recommended). If unset, training reuses successful `--save-hf` exports. On resume, the initial eval writes a temporary snapshot of the restored weights next to the periodic checkpoint and removes it after evaluation. |
+| `--eval-hf-dir` | str | – | Staging dir for per-eval HF snapshots (tmpfs recommended). If unset, training reuses successful `--save-hf` exports. For pre-training eval on resume, `train.py` writes a temporary snapshot of the restored weights next to the periodic checkpoint and removes it after evaluation. `train_async.py` skips pre-training eval on resume. |
 | `--eval-max-in-flight` | int | `2` | Snapshots the trainer may export ahead of the eval backend. Evals are serialized, so this buys lead time, not concurrency — and one more staged snapshot. |
 | `--eval-overflow-policy` | str | `backpressure` | At the cap: await the oldest eval, or `skip` the new point (logged as `eval/skipped_busy`). |
 | `--eval-keep-snapshots` | int | `2` | Retired snapshots kept under `--eval-hf-dir`; with `--eval-max-in-flight` this bounds the staging dir. `--save-hf` output is never deleted. |
