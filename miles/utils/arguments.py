@@ -22,6 +22,7 @@ from miles.backends.megatron_utils.megatron_config import (
 )
 from miles.backends.sglang_utils.arguments import collect_eval_sglang_overrides
 from miles.backends.sglang_utils.arguments import validate_args as sglang_validate_args
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import SglangConfig
 from miles.backends.sglang_utils.sglang_scaling_config import SglangScalingConfig
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
@@ -1318,6 +1319,18 @@ def _check_pd_weight_update_args(args, *, sglang: SglangConfig | None = None) ->
     if sglang is None or not is_pd_disaggregation_enabled(args, sglang=sglang, weight_updates_only=True):
         return
 
+    if (
+        args.update_weight_transfer_mode == "p2p"
+        and not args.debug_rollout_only
+        and any(
+            group.pp_size != 1
+            for model in sglang.models
+            if model.update_weights
+            for group in model.server_groups
+            if group.worker_type != WorkerType.PLACEHOLDER
+        )
+    ):
+        raise AssertionError("PD P2P requires pp_size=1 on every weight receiver")
     # Only Megatron sends these checkpoint scales. An engine's quantization override does not
     # establish how the trainer encodes its weights.
     if (

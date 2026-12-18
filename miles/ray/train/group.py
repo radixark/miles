@@ -509,8 +509,19 @@ class TrainerController:
             output = await self._update_weights_on_first_alive_cell(
                 info, debug_weight_update_id=debug_weight_update_id, rollout_id=rollout_id, export_dir=export_dir
             )
-        if info.engine_cell_ids and set(output.failed_cell_ids) == set(info.engine_cell_ids):
+        failed = set(output.failed_cell_ids)
+        if info.engine_cell_ids and failed == set(info.engine_cell_ids):
             raise NonRetryableError("No inference cell received the weights")
+
+        if failed and info.engine_worker_types:
+            pd_roles = {WorkerType.PREFILL, WorkerType.DECODE}
+            updated_roles = {
+                role
+                for cell_id, role in zip(info.engine_cell_ids, info.engine_worker_types, strict=True)
+                if cell_id not in failed
+            }
+            if pd_roles.issubset(info.engine_worker_types) and not pd_roles.issubset(updated_roles):
+                raise NonRetryableError("PD weight update requires a successful receiver in both Prefill and Decode")
 
         output = replace(
             output,
@@ -518,7 +529,7 @@ class TrainerController:
             debug_weight_update_id=debug_weight_update_id,
         )
 
-        updated_cell_ids = [cell_id for cell_id in info.engine_cell_ids if cell_id not in set(output.failed_cell_ids)]
+        updated_cell_ids = [cell_id for cell_id in info.engine_cell_ids if cell_id not in failed]
         if is_event_logger_initialized():
             get_event_logger().log(
                 WeightUpdateResultEvent,
@@ -571,6 +582,8 @@ class TrainerController:
         # A trainer can order only its own session. Keep both halves of a PD fleet in the same session.
         roles = info.engine_worker_types or ()
         if WorkerType.PREFILL in roles and WorkerType.DECODE in roles:
+            if self.args.indep_dp:
+                raise NonRetryableError("--indep-dp cannot split a PD weight update across independent trainer cells")
             alive_cells = alive_cells[:1]
         splitted_infos = [info[sli] for sli in split_evenly(len(info.engine_cell_ids), len(alive_cells))]
         cells_and_splitted_infos = [

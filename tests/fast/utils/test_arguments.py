@@ -5587,7 +5587,6 @@ class TestPdWeightUpdateValidation:
             "p2p",
         )
 
-
     def test_is_pd_disaggregation_enabled_detects_all_three_config_paths(self) -> None:
         from miles.utils.arguments import is_pd_disaggregation_enabled
 
@@ -5607,6 +5606,15 @@ class TestPdWeightUpdateValidation:
         from miles.utils.arguments import _check_pd_weight_update_args
 
         _check_pd_weight_update_args(self._ns(update_weight_transfer_mode="p2p"), sglang=self._make_pd_sglang())
+
+    def test_p2p_rejects_a_pipelined_pd_receiver_at_startup(self) -> None:
+        from miles.utils.arguments import _check_pd_weight_update_args
+
+        config = self._make_pd_sglang()
+        groups = config.models[0].server_groups
+        groups[1] = groups[1].model_copy(update={"pp_size": 2})
+        with pytest.raises(AssertionError, match="pp_size=1"):
+            _check_pd_weight_update_args(self._ns(update_weight_transfer_mode="p2p"), sglang=config)
 
     def test_heterogeneous_fp8_moe_scale_formats_fail_loud_in_pd(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from miles.backends.megatron_utils import sglang as megatron_sglang_module
