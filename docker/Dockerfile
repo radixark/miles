@@ -223,6 +223,9 @@ RUN pip install "spmd_types==0.3.1" "torch_remat==0.2.2" "torch_checkpointing==0
 COPY requirements.txt /tmp/requirements.txt
 RUN rm -rf /usr/lib/python3/dist-packages/jwt /usr/lib/python3/dist-packages/PyJWT* && pip install -r /tmp/requirements.txt
 
+# CUDA 13 nvCOMP C library required by packages/miles-gpu-delta (installed here so PR images carry it before merge).
+RUN pip install --no-deps "nvidia-libnvcomp-cu13==6.0.0.12"
+
 # The apt copy shadows the pip one in ldconfig and the loader interleaves the two,
 # so transformer_engine gets a mixed set of libcudnn sub-libraries. The packages are
 # held, hence --allow-change-held-packages.
@@ -259,14 +262,13 @@ RUN bash /tmp/install-kube-tools.sh "${TARGETARCH}" && rm -f /tmp/install-kube-t
 # ====================================== Install main package ============================================
 
 ARG MILES_COMMIT=main
-# the dashboard and gpu-delta plugins are installed only when MILES_COMMIT already has them; gpu-delta brings its
-# pinned nvCOMP library (its other dependencies are already here) and registers its SGLang entry point
+# the dashboard and gpu-delta plugins are installed only when MILES_COMMIT already has them
 RUN git clone https://github.com/radixark/miles.git /root/miles && \
     cd /root/miles && \
     git checkout ${MILES_COMMIT} && \
     pip install -e . --no-deps && \
     if [ -d packages/miles-dashboard ]; then pip install -e packages/miles-dashboard --no-deps; fi && \
-    if [ -d packages/miles-gpu-delta ]; then pip install -e packages/miles-gpu-delta; fi
+    if [ -d packages/miles-gpu-delta ]; then pip install -e packages/miles-gpu-delta --no-deps; fi
 
 # int4 fake-quant extension (source: miles/kernels/quant/int4_fake)
 RUN pip install /tmp/wheels/fake_int4_quant_cuda-*.whl

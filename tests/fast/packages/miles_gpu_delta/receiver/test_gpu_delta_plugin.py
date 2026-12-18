@@ -1,5 +1,6 @@
 """The sglang.srt.plugins entry point installs the receiver through hooks instead of SGLang call sites."""
 
+import importlib.metadata
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +30,12 @@ def test_entry_point_names_register():
     pyproject = tomllib.loads((Path(__file__).parents[5] / "packages/miles-gpu-delta/pyproject.toml").read_text())
     entry = pyproject["project"]["entry-points"]["sglang.srt.plugins"]["miles_gpu_delta"]
     assert entry == "miles_gpu_delta.receiver.integration:register"
+
+
+def test_entry_point_discovered_by_importlib_metadata():
+    entries = list(importlib.metadata.entry_points(group="sglang.srt.plugins").select(name="miles_gpu_delta"))
+    assert [entry.value for entry in entries] == ["miles_gpu_delta.receiver.integration:register"]
+    assert entries[0].load() is integration.register
 
 
 def test_hooks_target_the_three_former_call_sites(hooks):
