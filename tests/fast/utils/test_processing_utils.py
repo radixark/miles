@@ -98,3 +98,15 @@ def test_only_inkling2_small_selects_the_multimodal_renderer(tmp_path, model_typ
     tokenizer = SimpleNamespace(name_or_path=str(tmp_path))
     assert inkling.is_inkling2(tokenizer) is uses_small_processor
     assert inkling.is_inkling2_checkpoint(str(tmp_path)) is uses_small_processor
+
+
+@pytest.mark.parametrize(
+    "vision, expected", [({}, True), ({"vision_config": None}, False), ({"vision_config": {}}, True)]
+)
+def test_inkling2_only_drops_processor_for_explicit_text_slice(tmp_path, monkeypatch, vision, expected):
+    from miles.utils.processing_utils import load_processor
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "inkling2", **vision}))
+    stub = SimpleNamespace(Inkling2TrainProcessor=lambda path: path)
+    monkeypatch.setitem(sys.modules, "miles_plugins.models.inkling2.mm_processor", stub)
+    assert load_processor(str(tmp_path)) == (str(tmp_path) if expected else None)

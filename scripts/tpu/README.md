@@ -103,6 +103,41 @@ Dense policies skip expert capture. True on-policy already shares the engine’s
 Use the [TPU image](../../docker/Dockerfile.tpu) with its
 [weight update patch](../../docker/tpu_patch/sglang_live_weights.patch) for these tests.
 
+### Inkling2 Small
+
+The local `Inkling2-8layer-64e-bf16` checkpoint uses the same `model.llm` weights as the Megatron
+text recipe. Layers 0–4 and 6–7 use sliding attention, layer 5 uses full attention and layer 6
+starts the next attention residual block. All text parameters train except the selection bias.
+Use the patched TPU image on both sides. This path requires BF16 experts and omits vision and MTP.
+
+To build the slice from a local copy of the [public checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Small/tree/885d78bfca61a7e9a498e33cfa7ad35850533b8c),
+run the following command once on a CPU host with room for the 37.9 GB output and working memory.
+The converter decodes each selected NVFP4 expert to BF16. It keeps the selection bias and residual
+queries in FP32 and copies the tokenizer files.
+
+```bash
+python -m scripts.tpu.prepare_inkling2_bf16 /root/models/Inkling-2-Small /root/models/Inkling2-8layer-64e-bf16
+```
+
+For a short model test, generate a narrow checkpoint in a fresh directory before launching
+the engine. It keeps all eight layers and 64 experts. The helper downloads only the configuration and
+tokenizer. Pass `--tokenizer-dir` for offline use. Random weights exercise the pipeline only.
+To use the real BF16 slice, skip generation and omit `--prepared-checkpoint`.
+
+```bash
+python -m tests.manual.tpu.prepare_inkling2 /root/models/decoder-fixture
+# Use the same options and SGLANG_ADMIN_API_KEY in both shells.
+opts="--model-name Inkling2-8layer-64e-bf16 --prepared-checkpoint decoder-fixture --recipe two_step"
+python -m scripts.tpu.run_pruned_torchtitan prepare $opts
+python -m scripts.tpu.run_pruned_torchtitan sglang $opts
+# In a second shell, set opts as above and start training.
+python -m scripts.tpu.run_pruned_torchtitan train $opts
+```
+
+The launcher uses a 2,048-token context and deterministic synthetic rewards. The trainer
+shards the expert banks with FSDP and sends each rollout rank its local interleaved gate/up
+and down weights over ICI. Keep rollout routing replay enabled.
+
 ### Full text decoders in TitanTrainer
 
 For a full checkpoint, use `train.py --train-backend torchtitan` with the model arguments below and a local

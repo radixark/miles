@@ -74,16 +74,31 @@
      for layer in model.model.layers:
 --- a/sglang_tpu/shared_slice.py
 +++ b/sglang_tpu/shared_slice.py
-@@ -58,4 +58,7 @@
+@@ -58,5 +58,12 @@
      job = JobRank(int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"]))
 -    os.environ["RANK"] = os.environ["LOCAL_RANK"] = str(shared.rank_offset + job.rank)
+-    os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(shared.size)
 +    devices = int(os.environ.get("TORCH_TPU_DEVICES_PER_HOST", shared.size))
 +    os.environ["RANK"] = str(shared.rank_offset + job.rank)
 +    os.environ["LOCAL_RANK"] = str((shared.rank_offset + job.rank) % devices)
--    os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(shared.size)
 +    os.environ["WORLD_SIZE"] = str(shared.size)
 +    os.environ["LOCAL_WORLD_SIZE"] = str(min(devices, shared.size))
      return job
++
++
++class SharedSliceBucket(list[tuple[str, torch.Tensor]]):
++    """One rank's partial update. Disk checkpoint iterators never carry this marker."""
+
+@@ -104,3 +111,3 @@
+         assert len(own_names) == len(shapes), (len(own_names), len(shapes))
+-        return [
++        return SharedSliceBucket(
+             (
+@@ -114,3 +121,3 @@
+             )
+-        ]
++        )
+
 --- a/python/sglang/srt/layers/moe/hash_topk.py
 +++ b/python/sglang/srt/layers/moe/hash_topk.py
 @@ -9,2 +9,3 @@
@@ -104,3 +119,30 @@
 +        text = model_config.hf_text_config
 +        topk_size = text.top_k_experts if text.model_type == "gemma4_text" else text.num_experts_per_tok
          num_layers = model_config.hf_text_config.num_hidden_layers
+--- a/sglang_tpu/models/inkling2_small/model.py
++++ b/sglang_tpu/models/inkling2_small/model.py
+@@ -43,2 +43,4 @@
+ from sglang.srt.runtime_context import get_parallel
++from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
++from sglang_tpu import shared_slice
+ from sglang_tpu.compilation.hybrid_linear_direct_compile import ConvStateModule
+@@ -528,2 +530,3 @@
+         super().__init__()
++        self.layer_id = layer_id
+         self.num_experts = config.n_routed_experts
+@@ -585,2 +588,4 @@
+             )
++        if (capturer := get_global_experts_capturer()) is not None:
++            capturer.capture(layer_id=self.layer_id, topk_indices=topk.topk_ids)
+         return self.experts(x, topk)
+@@ -809,2 +814,3 @@
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
++        incremental = isinstance(weights, shared_slice.SharedSliceBucket)
+         params = dict(self.named_parameters())
+@@ -833,2 +839,6 @@
+             loaded.add(name)
++        # An ICI bucket may contain just one projection. Only disk loads
++        # and rollbacks have a complete parameter manifest.
++        if incremental:
++            return
+         missing = sorted(

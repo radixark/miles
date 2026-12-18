@@ -8,6 +8,7 @@ Args:
     --model-name: Policy to prepare, serve and train. Defaults to Qwen3.5-35B-A3B.
     --recipe: Use two_step for PR validation or smoke for the three-rollout nightly check.
     --model-dir: Local directory shared by all three commands for model weights.
+        Inkling2-8layer-64e-bf16 uses the local Megatron BF16 slice or --prepared-checkpoint.
     --data-dir: Local directory for the math datasets.
     --kv-cache-dtype: GLM-5.3-Flash requires fp8_e4m3. Other policies default to bfloat16.
 
@@ -57,7 +58,7 @@ Policy = Literal[
 
 @dataclass
 class PrunedArgs(ScriptArgs):
-    model_name: Policy = "Qwen3.5-35B-A3B"
+    model_name: Literal[Policy, "Inkling2-8layer-64e-bf16"] = "Qwen3.5-35B-A3B"
     recipe: Literal["two_step", "smoke"] = "two_step"
     kv_cache_dtype: str | None = None
 
@@ -81,6 +82,11 @@ class PrunedArgs(ScriptArgs):
             r"[a-zA-Z0-9][a-zA-Z0-9._-]*", self.prepared_checkpoint
         ):
             raise ValueError("--prepared-checkpoint must be a directory name under --model-dir")
+        if self.model_name == "Inkling2-8layer-64e-bf16":
+            if self.true_on_policy or self.train_fp8 or self.rollout_fp8 or self.opd:
+                raise ValueError("Inkling2 supports BF16 training with rollout routing replay")
+            if self.prepared_checkpoint is None:
+                self.prepared_checkpoint = self.model_name
         if self.model_name == "GLM-5.3-Flash":
             if self.kv_cache_dtype not in (None, "fp8_e4m3"):
                 raise ValueError("GLM-5.3-Flash sparse MLA requires --kv-cache-dtype fp8_e4m3")
@@ -112,6 +118,23 @@ class PrunedArgs(ScriptArgs):
         train_args = "--optimizer-cpu-offload "
         if len(self.slice_hosts) == 2:
             train_args += "--rollout-external-engine-discovery-timeout 1800 "
+        if self.model_name == "Inkling2-8layer-64e-bf16":
+            return TitanTpuModel(
+                name=name,
+                titan_model_name="inkling2",
+                titan_model_flavor="small",
+                is_moe=True,
+                sglang_args=f"--ep-size {ep} --context-length 2048 --page-size 128 "
+                "--attention-backend pallas_tpu_rpa_v3 --moe-runner-backend pallas_tpu_fused_rs "
+                "--mamba-track-interval 128 --max-mamba-cache-size 64 --max-running-requests 4 "
+                "--torch-compile-max-bs 4 --tpu-compile-bs 1 2 4 --tpu-compile-tokens 512 2048 "
+                # Keep enough window pages for all four requests across live weight updates.
+                "--max-total-tokens 16384 --swa-full-tokens-ratio 1.0 ",
+                rollout_args="--rm-type deterministic_random ",
+                train_args=train_args + f"--sglang-ep-size {ep} ",
+                chat_template_kwargs="",
+                smoke_context=2048,
+            )
         if self.model_name == "Qwen4-35B-A3B":
             # Dense rollout attention is exact within the QSA token budget.
             return TitanTpuModel(
