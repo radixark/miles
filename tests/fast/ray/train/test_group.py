@@ -1779,6 +1779,18 @@ class TestUpdateWeightsFromEveryAliveCell:
         assert _targets_of(cells[1]) == [["rollout-1"]]
         assert _targets_of(cells[2]) == []
 
+    async def test_rollout_only_skips_validation_of_an_unused_pd_transfer_mode(self):
+        cell = _FakeTrainerCell(cell_index=0, output=_output(None))
+        controller = _make_partial_target_controller([cell])
+        controller.args.debug_rollout_only = True
+        controller.args.update_weight_transfer_mode = "disk-delta"
+        info = replace(_make_engines(2), engine_worker_types=[WorkerType.PREFILL, WorkerType.DECODE])
+
+        output = await controller.update_weights(info=info)
+
+        assert output.weight_version is None
+        assert cell.received_infos == [info]
+
     async def test_separate_trainer_rejects_unsupported_pd_transfer_before_dispatch(self):
         cell = _FakeTrainerCell(cell_index=0)
         controller = _make_partial_target_controller([cell])
