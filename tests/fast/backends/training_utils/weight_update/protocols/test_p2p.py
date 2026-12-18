@@ -820,13 +820,24 @@ class TestHeterogeneousPdP2PRegressions:
                 get_world_size=lambda group=None: 2,
                 get_rank=lambda group=None: 0,
                 broadcast_object_list=_fake_broadcast,
+                all_gather_object=lambda errors, local, group: errors.__setitem__(1, local),
             ),
         )
         p0 = p2p_sender.make_protocol()
         p0.global_rank = 0
-        ok_api_r0 = make_rollout_api("cell-ok", gpu_count=2, moe_runner_backend="triton")
+        ok_api_r0 = make_rollout_api(
+            "cell-ok",
+            gpu_count=2,
+            moe_runner_backend="triton",
+            speculative_args={
+                "api_key": "worker-placeholder",
+                "admin_api_key": "admin-placeholder",
+                "internal_states": [{}],
+            },
+        )
         bad_api_r0 = make_rollout_api("cell-bad", gpu_count=2, unreachable=True)
         p2p_sender.connect(p0, [ok_api_r0, bad_api_r0])
+        assert not {"api_key", "admin_api_key", "internal_states"} & broadcast_box[0][0][0].keys()
 
         p1 = p2p_sender.make_protocol()
         p1.global_rank = 1
@@ -837,6 +848,15 @@ class TestHeterogeneousPdP2PRegressions:
         assert "get_server_info" not in ok_api_r1.calls
         assert "get_server_info" not in bad_api_r1.calls
         assert p1.cell_updaters_of_cell_id["cell-bad"].is_errored
+
+        with monkeypatch.context() as mp:
+
+            def reject_server_args(_settings):
+                raise ValueError("invalid local settings")
+
+            mp.setattr(p2p_module, "parse_engine_server_args", reject_server_args)
+            with pytest.raises(RuntimeError, match="rank 1 failed to resolve"):
+                p2p_sender.connect(p1, [ok_api_r1, bad_api_r1])
 
         # 2. Non-FT rank 0 exception is broadcast so rank 1 raises instead of hanging.
         broadcast_box.clear()

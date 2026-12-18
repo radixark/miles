@@ -284,16 +284,17 @@ class UpdateWeightP2P(WeightTransferProtocol):
         engine_cell_ids: Sequence[str],
         engine_gpu_counts: Sequence[int],
     ) -> tuple[dict[int, object], list[Hashable]]:
-        """Query /server_info once on rank 0 and broadcast raw payloads and errors over Gloo."""
+        """Query /server_info once on rank 0 and broadcast filtered settings and errors over Gloo."""
         gloo_group = get_gloo_group()
         rank0_error: BaseException | None = None
-        raw_server_info_by_ind: dict[int, dict | None] = {}
+        replica_settings: dict[int, dict | None] = {}
+        layout_keys: list[Hashable] = []
         errored_engine_inds: list[int] = []
         error_message: str | None = None
         if self.global_rank == 0:
             try:
-                raw_server_info_by_ind = query_engine_server_info(self.cell_updaters_of_cell_id, engine_cell_ids)
-                server_args_by_ind = parse_engine_server_args(raw_server_info_by_ind)
+                replica_settings = query_engine_server_info(self.cell_updaters_of_cell_id, engine_cell_ids)
+                server_args_by_ind = parse_engine_server_args(replica_settings)
                 layout_keys = self._build_engine_layout_keys(server_args_by_ind, engine_gpu_counts)
                 errored_engine_inds = [
                     ind
@@ -302,25 +303,39 @@ class UpdateWeightP2P(WeightTransferProtocol):
                 ]
             except BaseException as error:
                 rank0_error = error
-                raw_server_info_by_ind = {}
+                replica_settings = {}
                 errored_engine_inds = []
                 error_message = f"{type(error).__name__}: {error}"
-        payload: list[object] = [raw_server_info_by_ind, errored_engine_inds, error_message]
+        payload: list[object] = [replica_settings, errored_engine_inds, error_message, layout_keys]
         dist.broadcast_object_list(payload, src=0, group=gloo_group)
-        broadcast_raw_info, broadcast_errored_inds, broadcast_error = payload
+        broadcast_settings, broadcast_errored_inds, broadcast_error, expected_keys = payload
         if broadcast_error is not None:
             if rank0_error is not None:
                 raise rank0_error
             raise RuntimeError(f"rank 0 failed while querying rollout engine layouts: {broadcast_error}")
+        # ServerArgs resolves local settings. All ranks must agree to continue before assignment collectives.
+        local_error = None
         if self.global_rank != 0:
-            for ind in broadcast_errored_inds:
-                cell_updater = self.cell_updaters_of_cell_id[engine_cell_ids[ind]]
-                if not cell_updater.is_errored:
-                    cell_updater.mark_errored(
-                        RuntimeError(f"rank 0 failed to query layout for rollout cell {cell_updater.cell_id}")
-                    )
-            server_args_by_ind = parse_engine_server_args(broadcast_raw_info)
-            layout_keys = self._build_engine_layout_keys(server_args_by_ind, engine_gpu_counts)
+            try:
+                for ind in broadcast_errored_inds:
+                    cell_updater = self.cell_updaters_of_cell_id[engine_cell_ids[ind]]
+                    if not cell_updater.is_errored:
+                        cell_updater.mark_errored(
+                            RuntimeError(f"rank 0 failed to query layout for rollout cell {cell_updater.cell_id}")
+                        )
+                server_args_by_ind = parse_engine_server_args(broadcast_settings)
+                layout_keys = self._build_engine_layout_keys(server_args_by_ind, engine_gpu_counts)
+                if layout_keys != expected_keys:
+                    raise ValueError("local shard layouts differ from rank 0")
+            except Exception as error:
+                local_error = error
+        errors = [None] * dist.get_world_size(group=gloo_group)
+        dist.all_gather_object(errors, type(local_error).__name__ if local_error else None, group=gloo_group)
+        for rank, failure in enumerate(errors):
+            if failure:
+                raise RuntimeError(
+                    f"rank {rank} failed to resolve rollout engine layouts ({failure})"
+                ) from local_error
         return server_args_by_ind, layout_keys
 
     def _plan_assignments(
@@ -332,7 +347,7 @@ class UpdateWeightP2P(WeightTransferProtocol):
     ) -> tuple[dict[int, object], list[RolloutEngineRankAssignment]]:
         """Discover per-engine layout keys and compute rank assignments so heterogeneous PD engines
         never merge into one ModelReplica. In multi-rank runs, rank 0 queries once concurrently and
-        broadcasts raw /server_info and errored indices so every trainer rank plans identically."""
+        broadcasts replica settings and errored indices so every trainer rank plans identically."""
         if not engine_cell_ids:
             return {}, []
         assert engine_gpu_counts is not None and len(engine_gpu_counts) == len(engine_cell_ids), (
