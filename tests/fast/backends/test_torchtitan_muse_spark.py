@@ -6,6 +6,23 @@ import torch
 pytest.importorskip("torchtitan")
 
 
+def test_muse_fp8_checks_quantization_on_outer_config(monkeypatch):
+    from miles.backends.torchtitan_utils import config
+
+    text = SimpleNamespace(tie_word_embeddings=False, to_dict=lambda: {})
+    hf = SimpleNamespace(
+        get_text_config=lambda: text, to_dict=lambda: {"quantization_config": {"quant_method": "fp8"}}
+    )
+    monkeypatch.setattr(config, "load_hf_config", lambda path: hf)
+    backend = SimpleNamespace(
+        optimizer="adam", titan_params_on_device=True, titan_model_name="muse_spark", titan_fp8_recipe="rowwise"
+    )
+    with pytest.raises(ValueError, match="pre-quantized"):
+        config.build_trainer_config(
+            SimpleNamespace(backend=backend), hf_assets_path=".", lr_total_steps=1, dump_subdir="actor"
+        )
+
+
 def _policy(name, layout):
     from torchtitan.config.parallelism import ParallelismConfig
 

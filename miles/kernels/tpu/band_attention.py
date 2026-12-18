@@ -18,6 +18,10 @@ _SUBLANES, _LANES = 8, 128
 _MASK_VALUE = -1e30
 
 
+def _block_size(group: int, head_dim: int, window: int) -> int:
+    return 128 if group == 8 and head_dim == 64 and window == 2048 else BLOCK
+
+
 def _reach(window: int) -> int:
     """Rows before a block that its window reaches, rounded up to whole lanes."""
     return -(-(window - 1) // _LANES) * _LANES
@@ -124,7 +128,7 @@ def band_forward(q, k, v, segment_ids, *, window: int, interpret: bool = False):
     and the `window - 1` tokens before it within its segment. Returns out [B, Hq, L, D] and lse [B, Hq, L] float32."""
     batch, num_kv_heads, seq_len, head_dim = k.shape
     group, reach = q.shape[1] // num_kv_heads, _reach(window)
-    block = 128 if group == 8 and head_dim == 64 and window == 2048 else BLOCK
+    block = _block_size(group, head_dim, window)
     q_seg, _ = _segments(segment_ids)
     _, kv_seg = _segments(segment_ids, before=reach)
     # left padding makes every block's slice [i * block, i * block + reach + block) of the padded rows in bounds
@@ -160,7 +164,7 @@ def band_backward(q, k, v, out, lse, grad_out, segment_ids, *, window: int, inte
     """Gradients of `band_forward`; dq is with respect to the pre-scaled q."""
     batch, num_kv_heads, seq_len, head_dim = k.shape
     group, reach = q.shape[1] // num_kv_heads, _reach(window)
-    block = 128 if group == 8 and head_dim == 64 and window == 2048 else BLOCK
+    block = _block_size(group, head_dim, window)
     delta = jnp.sum(out.astype(jnp.float32) * grad_out.astype(jnp.float32), axis=-1)
     q, do = _heads(q, num_kv_heads), _heads(grad_out.astype(q.dtype), num_kv_heads)
     lse, delta = _heads(lse, num_kv_heads), _heads(delta, num_kv_heads)
