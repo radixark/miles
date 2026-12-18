@@ -2292,6 +2292,10 @@ def miles_validate_args(args):
             "unset MILES_USE_LEGACY_ROLLOUT_V1 or pass --no-namespaced-radix-cache"
         )
 
+    # Periodic writes protect the staging tree even when eval is disabled or shares rollout engines.
+    if args.eval_hf_dir is not None:
+        validate_hf_export_dirs(args.save_hf, args.eval_hf_dir, rollout_id=0)
+
     # Both snapshot postures drive the same RolloutManager._eval_checkpoint path.
     # (The fleet-vs-CheckpointEvalFn conflict is asserted where the posture is derived.)
     if args.eval_uses_snapshots:
@@ -2313,9 +2317,7 @@ def miles_validate_args(args):
                 "Snapshot eval during --debug-train-only requires an explicit --eval-function-path; "
                 "the training rollout function cannot evaluate snapshots."
             )
-        if args.eval_hf_dir is not None:
-            validate_hf_export_dirs(args.save_hf, args.eval_hf_dir, rollout_id=0)
-        else:
+        if args.eval_hf_dir is None:
             if not any(field == "rollout_id" for _, field, _, _ in Formatter().parse(args.save_hf)):
                 args.save_hf = os.path.join(args.save_hf, "step_{rollout_id}")
                 logger.info(f"Using per-step checkpoints for snapshot eval: --save-hf={args.save_hf}")

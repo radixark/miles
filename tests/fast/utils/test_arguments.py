@@ -2704,13 +2704,13 @@ class TestSnapshotEvalValidation:
         parser = get_megatron_arg_parser()
         return parser.parse_args(extra + ["--num-rollout", "1"] + REQUIRED_ARGS)
 
-    def _snapshot_eval_args(self, tmp_path, *extra):
+    def _snapshot_eval_args(self, tmp_path, *extra, eval_num_gpus=1):
         prompts = tmp_path / "eval.jsonl"
         prompts.write_text("{}\n")
         return self._parse(
             [
                 "--eval-num-gpus",
-                "1",
+                str(eval_num_gpus),
                 "--eval-interval",
                 "5",
                 "--eval-hf-dir",
@@ -2734,9 +2734,14 @@ class TestSnapshotEvalValidation:
             miles_validate_args(self._parse(["--save-hf", path]))
 
     @pytest.mark.parametrize("template", ["snapshots/step_{rollout_id}", "snapshots", ".", "alias/step_{rollout_id}"])
-    def test_periodic_checkpoints_cannot_be_retired_by_eval(self, tmp_path, template):
+    @pytest.mark.parametrize("mode", ["disabled", "shared", "snapshot"])
+    def test_periodic_checkpoints_stay_outside_eval_staging(self, tmp_path, template, mode):
         (tmp_path / "alias").symlink_to(tmp_path / "snapshots", target_is_directory=True)
-        args = self._snapshot_eval_args(tmp_path, "--save-hf", str(tmp_path / template))
+        save = ["--save-hf", str(tmp_path / template)]
+        if mode == "disabled":
+            args = self._parse([*save, "--eval-hf-dir", str(tmp_path / "snapshots")])
+        else:
+            args = self._snapshot_eval_args(tmp_path, *save, eval_num_gpus=1 if mode == "snapshot" else 0)
         with pytest.raises(ValueError, match="--save-hf.*--eval-hf-dir"):
             miles_validate_args(args)
 
